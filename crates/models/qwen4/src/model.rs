@@ -22,29 +22,42 @@ use metal::kv_pool::{
 use metal::metallib::{MOE_GROUPED_KERNEL_FUNCTIONS, MOE_SPLIT_GROUPED_KERNELS};
 use metal::nn::gated_hc::{
     block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
-    encode_bf16_router_shared_gate_f16x_into, encode_gdn_decode_prep_bf16_batched8_f32,
-    encode_gdn_decode_prep_f32, encode_gdn_deferred_prep_bf16_batched8,
-    encode_gdn_deferred_prep_f32_batched8, encode_gdn_deferred_prep_tree_bf16,
-    encode_gdn_deferred_prep_tree_f32_batched8, encode_gdn_norm_sigmoid_f32,
-    encode_gdn_norm_sigmoid_to_f16_into, encode_gdn_step_batched8_r1_f32,
-    encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
-    encode_grouped_rmsnorm, encode_hc_inject_scale_add, encode_ngram_hash_splitmix64_u32,
-    encode_qsa_compact_tree_kv, encode_qsa_decode_prep_bf16_batched4_with_idx_format,
+    block_sparse_tree_r8_batched8_workspace_layout, encode_bf16_router_shared_gate_f16x_into,
+    encode_block_indexer_q_f32_mrope_bf16_batched8, encode_block_indexer_score_bf16_batched8,
+    encode_block_indexer_topk_batched8, encode_block_sparse_gqa_tree_buf_tensor_r8_batched8,
+    encode_capture_compact_tree_rows_batched8, encode_gdn_compact_tree_pending_batched30,
+    encode_gdn_decode_prep_bf16_batched8_f32, encode_gdn_decode_prep_f32,
+    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_f32_batched8,
+    encode_gdn_deferred_prep_tree_bf16, encode_gdn_deferred_prep_tree_f32_batched8,
+    encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16_into,
+    encode_gdn_step_batched8_r1_f32, encode_gdn_step_deferred_batched8,
+    encode_gdn_step_tree_wy_deferred_batched8, encode_grouped_rmsnorm, encode_hc_inject_scale_add,
+    encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_qsa_compact_tree_kv_batched10, encode_qsa_decode_prep_bf16_batched4_with_idx_format,
     encode_qsa_multirow_prep_bf16_batched4_with_idx_format,
     encode_qsa_multirow_prep_int8_batched4_with_idx_format, encode_row_cache_gather_q4g64_f32,
     encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
-    GdnDecodePrepShape, GdnDeferredLaneArg, GdnDeferredTreeLaneArg, GroupedRmsNormShape,
-    HcGatedMixShape, NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape, QsaMultirowLaneArg,
+    select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerScoreBf16Lane,
+    BlockIndexerTopkLane, BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane,
+    CaptureCompactTreeLane, GdnCompactTreeSlabArg, GdnDecodePrepShape, GdnDeferredLaneArg,
+    GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc,
+    NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
     RowCacheGatherQ4G64Shape, TreeVerifyPrepShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
-    BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL,
-    BLOCK_INDEXER_SCORE_BF16_KERNEL, BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
+    BLOCK_INDEXER_SCORE_BF16_KERNEL, BLOCK_INDEXER_TOPK_BATCHED8_KERNEL,
+    BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_BATCHED8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_BATCHED8_KERNEL,
+    CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL, GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL,
     GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL, GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_TREE_BF16_KERNEL, GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL,
     GDN_NORM_SIGMOID_TO_F16_KERNEL, GDN_STEP_DEFERRED_BATCHED8_KERNEL,
     GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL, MAX_GDN_BATCHED_DECODE_LANES,
-    MAX_QSA_BATCHED_DECODE_LANES, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
-    QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
-    ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+    MAX_GDN_COMPACT_BATCHED_SLABS, MAX_QSA_BATCHED_DECODE_LANES, MAX_QSA_BATCHED_VERIFY_LANES,
+    MAX_QSA_COMPACT_BATCHED_LAYERS, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+    QSA_COMPACT_TREE_KV_BATCHED10_KERNEL, QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
+    QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
 };
 use metal::nn::host_step::{HostStepGpuMode, DEFAULT_HOST_STEP_AWAKE_SPIN_ITERS};
 use metal::nn::linear_dispatch::{required_moe_kernels, MoeWeightFormat};
@@ -55,7 +68,8 @@ use metal::nn::loop_ops::{
     MAX_MOE_INDIRECT_GEMV_TOKENS, MOE_ROUTE_TOPK_E512_F32_KERNEL,
 };
 use metal::nn::moe::{
-    can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
+    can_piggyback_moe_shared_q4_r1, encode_copy_bf16_unpadded,
+    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
     encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
@@ -65,16 +79,21 @@ use metal::nn::moe::{
     encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue,
     encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
     encode_q6_matmul_tensor_f16_fast_typed, encode_q8_matmul_tensor_f16_fast_typed,
-    MoeCombineEpilogue, MoeSharedQ4Weights, MoeW13Weights, EXTRA_SMALL_M_KERNELS,
-    MAX_MOE_TILED_R8_INDIRECT_TOKENS, Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+    MoeCombineEpilogue, MoeSharedQ4Weights, MoeW13Weights, COPY_BF16_VEC4_KERNEL,
+    EXTRA_SMALL_M_KERNELS, MAX_MOE_TILED_R8_INDIRECT_TOKENS,
+    Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
 };
 use metal::nn::quant_tensor::{
     encode_bf16_to_i8_g64_typed, encode_planar_gate_up_swiglu_bf16a_typed,
-    encode_planar_siblings_bf16a_typed, encode_q6_planar_matmul_tensor_w6a8_typed,
-    encode_q8_planar_matmul_tensor_w8a8_typed, PlanarAffineWeight, PlanarSiblingLeg,
+    encode_planar_siblings_bf16a_typed, encode_planar_siblings_f16a_m16_typed,
+    encode_q6_planar_matmul_f16a_m16_typed, encode_q6_planar_matmul_tensor_w6a8_typed,
+    encode_q8_planar_matmul_f16a_m16_typed, encode_q8_planar_matmul_tensor_w8a8_typed,
+    PlanarAffineWeight, PlanarM16Schedule, PlanarSiblingLeg,
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
-    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL, PLANAR_W8A8_TENSOR_KERNELS,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL, PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    PLANAR_W8A8_TENSOR_KERNELS, Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
 };
 use metal::nn::relpos_prefill::{MoeTensorPrefillScratch, MOE_TENSOR_KERNELS};
 use metal::nn::state_codec::{
@@ -178,6 +197,7 @@ const Q4_AUX_KERNELS: &[&str] = &[
     SWIGLU_MUL_KERNEL,
     COPY_F32_KERNEL,
     COPY_VEC4_F32_KERNEL,
+    COPY_BF16_VEC4_KERNEL,
     MOE_ROUTE_TOPK_E512_F32_KERNEL,
 ];
 
@@ -858,7 +878,8 @@ impl Qwen4GpuScratch {
         let idx_q_dim = cfg.indexer_num_heads * cfg.indexer_head_dim;
         let idx_hd = cfg.indexer_head_dim;
         let block_topk = (cfg.indexer_budget / cfg.indexer_compress_ratio.max(1)).max(1);
-        let qsa_max_split_slots = (128 * nq).max(max_tokens * nq);
+        // Sized for a full 40-core Apple10 `r8` multi-lane split-KV wave (`16` rows × `16` splits × `nq`).
+        let qsa_max_split_slots = (256 * nq).max(max_tokens * nq);
         let shared_inter = cfg.shared_expert_intermediate_size;
 
         let max_k = h
@@ -1361,13 +1382,66 @@ struct PleCaptureSpan {
     channels: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct QsaLayerCaptureSpan {
+    k_dst_offset: usize,
+    k_src_offset: usize,
+    k_bytes: usize,
+    k_skew: usize,
+    v_dst_offset: usize,
+    v_src_offset: usize,
+    v_bytes: usize,
+    v_skew: usize,
+    pooled_dst_offset: usize,
+    pooled_src_offset: usize,
+    pooled_bytes: usize,
+    pooled_skew: usize,
+    raw_dst_offset: usize,
+    raw_src_offset: usize,
+    raw_bytes: usize,
+    raw_skew: usize,
+    kv_row_bytes: usize,
+    idx_row_bytes: usize,
+    indexer_head_dim: usize,
+}
+
+#[derive(Debug, Clone)]
+struct QsaCapturePlan {
+    start_tok: usize,
+    end_tok: usize,
+    start_blk: usize,
+    tail_raw_rows: usize,
+    kv_format: KvFormat,
+    indexer_format: QsaIndexerFormat,
+    compress_ratio: usize,
+    layers: Vec<QsaLayerCaptureSpan>,
+}
+
+/// Host-only metadata paired with a completed [`Qwen4GpuStateCapture`] so a
+/// background worker thread can materialize a [`Qwen4ChunkedSnapshot`] without
+/// accessing any live [`Qwen4Session`] buffers.
+#[derive(Debug, Clone)]
+pub struct Qwen4GpuCaptureHostMeta {
+    pub seq_len: usize,
+    pub kv_format: KvFormat,
+    pub indexer_format: QsaIndexerFormat,
+    pub num_layers: usize,
+    pub compress_ratio: usize,
+    pub positions: Vec<[i32; 3]>,
+    pub ple_token_contexts: Vec<(usize, Vec<i64>)>,
+    pub chunk_ids: Vec<[u64; 2]>,
+    pub existing_full: Vec<([u64; 2], Arc<QsaKvChunk>)>,
+}
+
 /// Reusable contiguous GPU staging buffer for single-graph prefix-checkpoint
-/// state capture of all GDN recurrent/conv states and PLE dilated conv states.
+/// state capture of all GDN recurrent/conv states, PLE dilated conv states,
+/// and (when armed via [`Self::prepare_qsa_capture`]) un-snapshotted QSA KV +
+/// indexer spans.
 ///
 /// Encoding [`Qwen4Session::encode_gpu_state_capture`] inside the same Metal
-/// `Encoder` as target prefill captures recurrent states directly on GPU
+/// `Encoder` as target prefill captures recurrent and QSA states directly on GPU
 /// (optionally quantized directly to block-32 `int8` + `bf16` scales) without
-/// extra command buffers or CPU quantization stalls.
+/// extra command buffers or synchronous host readback stalls.
 pub struct Qwen4GpuStateCapture {
     staging_buf: Buffer,
     total_elems: usize,
@@ -1375,6 +1449,8 @@ pub struct Qwen4GpuStateCapture {
     gdn_i8_total_bytes: usize,
     gdn_spans: Vec<GdnCaptureSpan>,
     ple_spans: Vec<PleCaptureSpan>,
+    qsa_staging_buf: Option<Buffer>,
+    qsa_plan: Option<QsaCapturePlan>,
 }
 
 impl fmt::Debug for Qwen4GpuStateCapture {
@@ -1384,6 +1460,10 @@ impl fmt::Debug for Qwen4GpuStateCapture {
             .field("gdn_i8_total_bytes", &self.gdn_i8_total_bytes)
             .field("gdn_layers", &self.gdn_spans.len())
             .field("ple_layers", &self.ple_spans.len())
+            .field(
+                "qsa_staging_bytes",
+                &self.qsa_staging_buf.as_ref().map_or(0, Buffer::len),
+            )
             .finish()
     }
 }
@@ -1399,10 +1479,392 @@ impl Qwen4GpuStateCapture {
         self.gdn_i8_buf.is_some()
     }
 
+    /// Whether a QSA GPU capture plan is currently armed on this capture slot.
+    pub const fn has_qsa_capture(&self) -> bool {
+        self.qsa_plan.is_some()
+    }
+
+    /// Clear any armed QSA capture plan without freeing the reusable staging buffer.
+    pub fn clear_qsa_capture(&mut self) {
+        self.qsa_plan = None;
+    }
+
     /// Total bytes of the underlying GPU staging buffers.
     pub fn byte_len(&self) -> usize {
-        self.staging_buf.len() + self.gdn_i8_buf.as_ref().map_or(0, Buffer::len)
+        self.staging_buf.len()
+            + self.gdn_i8_buf.as_ref().map_or(0, Buffer::len)
+            + self.qsa_staging_buf.as_ref().map_or(0, Buffer::len)
     }
+
+    /// Prepare (and lazily allocate/grow) the contiguous `StorageModeShared`
+    /// QSA staging buffer for capturing all QSA KV, pooled indexer, and raw
+    /// indexer tail spans covering `[start_tok..end_tok)` inside the next
+    /// [`Qwen4Session::encode_gpu_state_capture`] call.
+    pub fn prepare_qsa_capture(
+        &mut self,
+        device: &Device,
+        session: &Qwen4Session,
+        start_tok: usize,
+        end_tok: usize,
+    ) -> Result<(), Qwen4ModelError> {
+        if start_tok > end_tok
+            || !start_tok.is_multiple_of(QWEN4_KV_CHUNK_TOKENS)
+            || end_tok > session.max_context
+        {
+            return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                "invalid QSA GPU capture token span [{start_tok}..{end_tok}) for max_context {}",
+                session.max_context
+            )));
+        }
+        let compress_ratio = session.compress_ratio;
+        let tok_count = end_tok - start_tok;
+        let start_blk = start_tok / compress_ratio;
+        let end_blk = end_tok / compress_ratio;
+        let blk_count = end_blk.saturating_sub(start_blk);
+        let tail_raw_start = end_blk * compress_ratio;
+        let tail_raw_rows = end_tok.saturating_sub(tail_raw_start);
+
+        let mut layers = Vec::new();
+        let mut cursor = 0usize;
+        let mut plan_span = |src_offset: usize,
+                             len: usize|
+         -> Result<(usize, usize), Qwen4ModelError> {
+            if len == 0 {
+                return Ok((cursor, 0));
+            }
+            if !len.is_multiple_of(2) || !src_offset.is_multiple_of(2) {
+                return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                        "QSA GPU capture requires even byte offset/length, got offset={src_offset}, len={len}"
+                    )));
+            }
+            let skew = src_offset % 8;
+            let dst_offset = cursor;
+            cursor = cursor
+                .checked_add(len + skew)
+                .ok_or_else(|| {
+                    Qwen4ModelError::InvalidSnapshot("QSA capture size overflow".into())
+                })?
+                .next_multiple_of(16);
+            Ok((dst_offset, skew))
+        };
+
+        for layer in &session.layers {
+            let LayerSessionState::Qsa(qsa) = layer else {
+                continue;
+            };
+            let idx_row_bytes = qsa.indexer_head_dim * session.indexer_format.elem_bytes();
+            let k_src_offset = start_tok * qsa.kv_row_bytes;
+            let k_bytes = tok_count * qsa.kv_row_bytes;
+            let (k_dst_offset, k_skew) = plan_span(k_src_offset, k_bytes)?;
+
+            let v_src_offset = k_src_offset;
+            let v_bytes = k_bytes;
+            let (v_dst_offset, v_skew) = plan_span(v_src_offset, v_bytes)?;
+
+            let pooled_src_offset = start_blk * idx_row_bytes;
+            let pooled_bytes = blk_count * idx_row_bytes;
+            let (pooled_dst_offset, pooled_skew) = plan_span(pooled_src_offset, pooled_bytes)?;
+
+            let raw_src_offset = tail_raw_start * idx_row_bytes;
+            let raw_bytes = tail_raw_rows * idx_row_bytes;
+            let (raw_dst_offset, raw_skew) = plan_span(raw_src_offset, raw_bytes)?;
+
+            layers.push(QsaLayerCaptureSpan {
+                k_dst_offset,
+                k_src_offset,
+                k_bytes,
+                k_skew,
+                v_dst_offset,
+                v_src_offset,
+                v_bytes,
+                v_skew,
+                pooled_dst_offset,
+                pooled_src_offset,
+                pooled_bytes,
+                pooled_skew,
+                raw_dst_offset,
+                raw_src_offset,
+                raw_bytes,
+                raw_skew,
+                kv_row_bytes: qsa.kv_row_bytes,
+                idx_row_bytes,
+                indexer_head_dim: qsa.indexer_head_dim,
+            });
+        }
+
+        let needed_bytes = cursor.max(64);
+        let need_alloc = self
+            .qsa_staging_buf
+            .as_ref()
+            .is_none_or(|buf| buf.len() < needed_bytes);
+        if need_alloc {
+            self.qsa_staging_buf = Some(device.buffer(needed_bytes)?);
+        }
+        self.qsa_plan = Some(QsaCapturePlan {
+            start_tok,
+            end_tok,
+            start_blk,
+            tail_raw_rows,
+            kv_format: session.kv_format,
+            indexer_format: session.indexer_format,
+            compress_ratio,
+            layers,
+        });
+        Ok(())
+    }
+
+    /// Materialize a complete [`Qwen4ChunkedSnapshot`] (plus optional GPU-encoded
+    /// block-32 INT8 GDN recurrent states) strictly from this capture slot's
+    /// `StorageModeShared` buffers and host metadata — safe to run on a
+    /// background worker thread with zero access to any live [`Qwen4Session`].
+    pub fn materialize_chunked(
+        &self,
+        meta: &Qwen4GpuCaptureHostMeta,
+    ) -> Result<(Qwen4ChunkedSnapshot, Option<Vec<GdnInt8SnapshotEntry>>), Qwen4ModelError> {
+        let Some(plan) = self.qsa_plan.as_ref() else {
+            return Err(Qwen4ModelError::InvalidSession(
+                "Qwen4GpuStateCapture has no armed QSA capture plan".to_owned(),
+            ));
+        };
+        let Some(qsa_buf) = self.qsa_staging_buf.as_ref() else {
+            return Err(Qwen4ModelError::InvalidSession(
+                "Qwen4GpuStateCapture is missing QSA staging buffer".to_owned(),
+            ));
+        };
+        if plan.end_tok != meta.seq_len
+            || plan.kv_format != meta.kv_format
+            || plan.indexer_format != meta.indexer_format
+            || plan.compress_ratio != meta.compress_ratio
+        {
+            return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                "QSA GPU capture plan mismatch: plan end_tok={} vs meta seq_len={}",
+                plan.end_tok, meta.seq_len
+            )));
+        }
+        let full_count = meta.seq_len / QWEN4_KV_CHUNK_TOKENS;
+        if meta.chunk_ids.len() < full_count {
+            return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                "chunk_ids length {} < full_count {full_count}",
+                meta.chunk_ids.len()
+            )));
+        }
+
+        let (gdn_layers, gdn_i8) = if let Some(i8_buf) = self.gdn_i8_buf.as_ref() {
+            let mut gdn_i8_layers = Vec::with_capacity(self.gdn_spans.len());
+            for span in &self.gdn_spans {
+                let conv_state = if span.conv_elems == 0 {
+                    Vec::new()
+                } else {
+                    self.staging_buf
+                        .read_range_f32(span.conv_elem_offset * size_of::<f32>(), span.conv_elems)?
+                };
+                let recurrent_i8_b32 = if span.rec_i8_bytes == 0 {
+                    Vec::new()
+                } else {
+                    i8_buf.read_range(span.rec_i8_byte_offset, span.rec_i8_bytes)?
+                };
+                gdn_i8_layers.push(GdnInt8SnapshotEntry {
+                    layer_idx: span.layer_idx,
+                    conv_state,
+                    recurrent_elems: span.rec_elems,
+                    recurrent_i8_b32,
+                });
+            }
+            (Vec::new(), Some(gdn_i8_layers))
+        } else {
+            let mut gdn_fp32_layers = Vec::with_capacity(self.gdn_spans.len());
+            for span in &self.gdn_spans {
+                let conv_state = if span.conv_elems == 0 {
+                    Vec::new()
+                } else {
+                    self.staging_buf
+                        .read_range_f32(span.conv_elem_offset * size_of::<f32>(), span.conv_elems)?
+                };
+                let recurrent_state = if span.rec_elems == 0 {
+                    Vec::new()
+                } else {
+                    self.staging_buf
+                        .read_range_f32(span.rec_elem_offset * size_of::<f32>(), span.rec_elems)?
+                };
+                gdn_fp32_layers.push(GdnSnapshotEntry {
+                    layer_idx: span.layer_idx,
+                    conv_state,
+                    recurrent_state,
+                });
+            }
+            (gdn_fp32_layers, None)
+        };
+
+        let mut ple_layers = Vec::with_capacity(self.ple_spans.len());
+        for span in &self.ple_spans {
+            let token_context = meta
+                .ple_token_contexts
+                .iter()
+                .find(|(idx, _)| *idx == span.layer_idx)
+                .map(|(_, ctx)| ctx.clone())
+                .ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing PLE host token context at layer {} for GPU state capture",
+                        span.layer_idx
+                    ))
+                })?;
+            let conv_state = if span.conv_elems == 0 {
+                Vec::new()
+            } else {
+                self.staging_buf
+                    .read_range_f32(span.conv_elem_offset * size_of::<f32>(), span.conv_elems)?
+            };
+            ple_layers.push(PleSnapshotEntry {
+                layer_idx: span.layer_idx,
+                state: PleState {
+                    token_context,
+                    conv_state,
+                    conv_state_len: span.conv_state_len,
+                    channels: span.channels,
+                },
+            });
+        }
+
+        let read_captured_qsa_span =
+            |abs_start_tok: usize, tok_count: usize| -> Result<QsaKvChunk, Qwen4ModelError> {
+                if abs_start_tok < plan.start_tok || abs_start_tok + tok_count > plan.end_tok {
+                    return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                    "requested QSA span [{abs_start_tok}..{}) outside captured [{start}..{end})",
+                    abs_start_tok + tok_count,
+                    start = plan.start_tok,
+                    end = plan.end_tok,
+                )));
+                }
+                let rel_tok = abs_start_tok - plan.start_tok;
+                let abs_start_blk = abs_start_tok / plan.compress_ratio;
+                let abs_end_blk = (abs_start_tok + tok_count) / plan.compress_ratio;
+                let rel_blk = abs_start_blk - plan.start_blk;
+                let blk_count = abs_end_blk.saturating_sub(abs_start_blk);
+
+                let mut k_layers = Vec::with_capacity(plan.layers.len());
+                let mut v_layers = Vec::with_capacity(plan.layers.len());
+                let mut pooled_layers = Vec::with_capacity(plan.layers.len());
+                for span in &plan.layers {
+                    let kv_rel_off = rel_tok * span.kv_row_bytes;
+                    let kv_len = tok_count * span.kv_row_bytes;
+                    k_layers.push(
+                        qsa_buf.read_range(span.k_dst_offset + span.k_skew + kv_rel_off, kv_len)?,
+                    );
+                    v_layers.push(
+                        qsa_buf.read_range(span.v_dst_offset + span.v_skew + kv_rel_off, kv_len)?,
+                    );
+                    let p_len = blk_count * span.idx_row_bytes;
+                    if p_len > 0 {
+                        let p_rel_off = rel_blk * span.idx_row_bytes;
+                        pooled_layers.push(qsa_buf.read_range(
+                            span.pooled_dst_offset + span.pooled_skew + p_rel_off,
+                            p_len,
+                        )?);
+                    } else {
+                        pooled_layers.push(Vec::new());
+                    }
+                }
+                Ok(QsaKvChunk {
+                    token_count: tok_count,
+                    kv_format: plan.kv_format,
+                    indexer_format: plan.indexer_format,
+                    k_layers,
+                    v_layers,
+                    pooled_layers,
+                })
+            };
+
+        let captured_start_chunk = plan.start_tok / QWEN4_KV_CHUNK_TOKENS;
+        let mut full_chunks = Vec::with_capacity(full_count);
+        for (c, &cid) in meta.chunk_ids.iter().take(full_count).enumerate() {
+            if c < captured_start_chunk {
+                if let Some((ex_id, ex_arc)) = meta.existing_full.get(c) {
+                    if *ex_id == cid
+                        && ex_arc.token_count == QWEN4_KV_CHUNK_TOKENS
+                        && ex_arc.kv_format == plan.kv_format
+                        && ex_arc.indexer_format == plan.indexer_format
+                    {
+                        full_chunks.push((cid, Arc::clone(ex_arc)));
+                        continue;
+                    }
+                }
+                return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                    "missing reusable existing_full chunk {c} below captured start_tok {}",
+                    plan.start_tok
+                )));
+            }
+            let chunk = read_captured_qsa_span(c * QWEN4_KV_CHUNK_TOKENS, QWEN4_KV_CHUNK_TOKENS)?;
+            full_chunks.push((cid, Arc::new(chunk)));
+        }
+
+        let tail_start = full_count * QWEN4_KV_CHUNK_TOKENS;
+        let tail_tokens = meta.seq_len.saturating_sub(tail_start);
+        let tail_chunk = if tail_tokens > 0 {
+            Some(read_captured_qsa_span(tail_start, tail_tokens)?)
+        } else {
+            None
+        };
+
+        let mut qsa_tail_raw_keys = Vec::with_capacity(plan.layers.len());
+        for span in &plan.layers {
+            if plan.tail_raw_rows == 0 {
+                qsa_tail_raw_keys.push(Vec::new());
+            } else {
+                let raw_bytes =
+                    qsa_buf.read_range(span.raw_dst_offset + span.raw_skew, span.raw_bytes)?;
+                let mut vals = Vec::with_capacity(plan.tail_raw_rows * span.indexer_head_dim);
+                match plan.indexer_format {
+                    QsaIndexerFormat::Fp32 => {
+                        for b in raw_bytes.as_chunks::<4>().0 {
+                            vals.push(f32::from_le_bytes(*b));
+                        }
+                    }
+                    QsaIndexerFormat::Bf16 => {
+                        for b in raw_bytes.as_chunks::<2>().0 {
+                            vals.push(bf16_to_f32(u16::from_le_bytes(*b)));
+                        }
+                    }
+                }
+                qsa_tail_raw_keys.push(vals);
+            }
+        }
+
+        let snap = Qwen4ChunkedSnapshot {
+            seq_len: meta.seq_len,
+            kv_format: meta.kv_format,
+            indexer_format: meta.indexer_format,
+            num_layers: meta.num_layers,
+            compress_ratio: meta.compress_ratio,
+            positions: meta.positions.clone(),
+            gdn_layers,
+            ple_layers,
+            full_chunks,
+            tail_chunk,
+            qsa_tail_raw_keys,
+        };
+        Ok((snap, gdn_i8))
+    }
+}
+
+fn encode_copy_bytes_aligned(
+    enc: &Encoder<'_>,
+    src: &Buffer,
+    src_offset: usize,
+    dst: &Buffer,
+    dst_offset: usize,
+    len: usize,
+    skew: usize,
+) -> Result<(), GpuError> {
+    if len == 0 {
+        return Ok(());
+    }
+    let aligned_src = src_offset
+        .checked_sub(skew)
+        .ok_or_else(|| GpuError::Encode(format!("aligned_src underflow: {src_offset} - {skew}")))?;
+    let aligned_len = len + skew;
+    let src_view = src.byte_slice(aligned_src, aligned_len)?;
+    let dst_view = dst.byte_slice(dst_offset, aligned_len)?;
+    encode_copy_bf16_unpadded(enc, &src_view, &dst_view, aligned_len / 2)
 }
 
 struct SessionTreeMetaBuffers {
@@ -2346,12 +2808,22 @@ impl Qwen4Session {
         }
     }
 
-    /// Encode GPU-to-GPU copies of all GDN conv/recurrent states and PLE
-    /// dilated conv states into `dst` inside an active Metal [`Encoder`].
+    /// Encode GPU-to-GPU copies of all GDN conv/recurrent states, PLE dilated
+    /// conv states, and any armed QSA capture plan into `dst` inside an active
+    /// Metal [`Encoder`].
     pub fn encode_gpu_state_capture(
         &self,
         enc: &Encoder<'_>,
         dst: &Qwen4GpuStateCapture,
+    ) -> Result<(), Qwen4ModelError> {
+        self.encode_gpu_state_capture_at(enc, dst, self.seq_len)
+    }
+
+    fn encode_gpu_state_capture_at(
+        &self,
+        enc: &Encoder<'_>,
+        dst: &Qwen4GpuStateCapture,
+        expected_seq_len: usize,
     ) -> Result<(), Qwen4ModelError> {
         for span in &dst.gdn_spans {
             let Some(LayerSessionState::Gdn(gdn)) = self.layers.get(span.layer_idx) else {
@@ -2412,7 +2884,112 @@ impl Qwen4Session {
                 encode_copy_f32(enc, &ple.conv_state, &dst_conv, span.conv_elems)?;
             }
         }
+        if let (Some(plan), Some(qsa_buf)) = (dst.qsa_plan.as_ref(), dst.qsa_staging_buf.as_ref()) {
+            if plan.end_tok != expected_seq_len
+                || plan.kv_format != self.kv_format
+                || plan.indexer_format != self.indexer_format
+                || plan.compress_ratio != self.compress_ratio
+            {
+                return Err(Qwen4ModelError::InvalidSession(format!(
+                    "QSA GPU capture plan mismatch at encode: plan end_tok={} vs expected seq_len={expected_seq_len}",
+                    plan.end_tok
+                )));
+            }
+            let mut qsa_idx = 0usize;
+            for layer in &self.layers {
+                let LayerSessionState::Qsa(qsa) = layer else {
+                    continue;
+                };
+                let Some(span) = plan.layers.get(qsa_idx) else {
+                    return Err(Qwen4ModelError::InvalidSession(
+                        "QSA GPU capture layer count mismatch".to_owned(),
+                    ));
+                };
+                qsa_idx += 1;
+                encode_copy_bytes_aligned(
+                    enc,
+                    qsa.k_cache.buffer(),
+                    span.k_src_offset,
+                    qsa_buf,
+                    span.k_dst_offset,
+                    span.k_bytes,
+                    span.k_skew,
+                )?;
+                encode_copy_bytes_aligned(
+                    enc,
+                    qsa.v_cache.buffer(),
+                    span.v_src_offset,
+                    qsa_buf,
+                    span.v_dst_offset,
+                    span.v_bytes,
+                    span.v_skew,
+                )?;
+                encode_copy_bytes_aligned(
+                    enc,
+                    qsa.indexer_pooled_keys.buffer(),
+                    span.pooled_src_offset,
+                    qsa_buf,
+                    span.pooled_dst_offset,
+                    span.pooled_bytes,
+                    span.pooled_skew,
+                )?;
+                encode_copy_bytes_aligned(
+                    enc,
+                    qsa.indexer_raw_keys.buffer(),
+                    span.raw_src_offset,
+                    qsa_buf,
+                    span.raw_dst_offset,
+                    span.raw_bytes,
+                    span.raw_skew,
+                )?;
+            }
+            if qsa_idx != plan.layers.len() {
+                return Err(Qwen4ModelError::InvalidSession(
+                    "QSA GPU capture layer count mismatch".to_owned(),
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Capture lightweight host-only metadata needed to materialize a completed
+    /// [`Qwen4GpuStateCapture`] on a background worker thread without reading
+    /// any GPU buffers on the scheduler thread.
+    pub fn capture_gpu_host_meta(
+        &self,
+        chunk_ids: Vec<[u64; 2]>,
+        existing_full: Vec<([u64; 2], Arc<QsaKvChunk>)>,
+    ) -> Result<Qwen4GpuCaptureHostMeta, Qwen4ModelError> {
+        if self.spec_inflight_rows > 0 || self.has_pending_speculative_state() {
+            return Err(Qwen4ModelError::InvalidSession(
+                "flush pending speculative state before taking a Qwen4Session chunked snapshot"
+                    .to_owned(),
+            ));
+        }
+        let full_count = self.seq_len / QWEN4_KV_CHUNK_TOKENS;
+        if chunk_ids.len() < full_count {
+            return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                "chunk_ids length {} < full_count {full_count}",
+                chunk_ids.len()
+            )));
+        }
+        let mut ple_token_contexts = Vec::new();
+        for (layer_idx, ple_opt) in self.ple_states.iter().enumerate() {
+            if let Some(ple) = ple_opt {
+                ple_token_contexts.push((layer_idx, ple.token_context.clone()));
+            }
+        }
+        Ok(Qwen4GpuCaptureHostMeta {
+            seq_len: self.seq_len,
+            kv_format: self.kv_format,
+            indexer_format: self.indexer_format,
+            num_layers: self.layers.len(),
+            compress_ratio: self.compress_ratio,
+            positions: self.positions.clone(),
+            ple_token_contexts,
+            chunk_ids,
+            existing_full,
+        })
     }
 
     /// Materialize a [`Qwen4ChunkedSnapshot`] using GDN and PLE states already
@@ -4489,6 +5066,8 @@ impl Qwen4Model {
             gdn_i8_total_bytes: i8_byte_offset,
             gdn_spans,
             ple_spans,
+            qsa_staging_buf: None,
+            qsa_plan: None,
         })
     }
 
@@ -6675,10 +7254,299 @@ impl Qwen4Model {
         let compress_ratio = text.indexer_compress_ratio;
         let idx_cfg = QsaIndexerConfig::from_text_config(text)?;
 
-        for sess in sessions.iter_mut() {
-            let Some(comp) = sess.pending_tree_compaction.take() else {
-                continue;
-            };
+        let mut pending_jobs: Vec<(usize, PendingTreeCompaction)> = Vec::new();
+        for (sess_idx, sess) in sessions.iter_mut().enumerate() {
+            if let Some(comp) = sess.pending_tree_compaction.take() {
+                pending_jobs.push((sess_idx, comp));
+            }
+        }
+        if pending_jobs.is_empty() {
+            return Ok(());
+        }
+
+        let can_batch_phase0 = self
+            .device
+            .max_threads_per_threadgroup(CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL)
+            .is_some()
+            && self
+                .device
+                .max_threads_per_threadgroup(GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL)
+                .is_some()
+            && self
+                .device
+                .max_threads_per_threadgroup(QSA_COMPACT_TREE_KV_BATCHED10_KERNEL)
+                .is_some()
+            && pending_jobs.iter().all(|(_, comp)| comp.path.len() <= 16);
+
+        if can_batch_phase0 {
+            // Phase 0A: Batch all in-place capture, 30-layer GDN slab, and 10-layer QSA KV
+            // tree compactions across active lanes inside one concurrent dispatch block.
+            for job_chunk in pending_jobs.chunks(8) {
+                let mut move_paths: Vec<&[usize]> = Vec::new();
+                let mut job_path_idx: Vec<Option<usize>> = Vec::with_capacity(job_chunk.len());
+                for (_, comp) in job_chunk {
+                    let k = comp.path.len();
+                    let needs_move = comp.path.iter().enumerate().any(|(i, &n)| n != i);
+                    if k > 0 && needs_move {
+                        let pi = move_paths.len();
+                        move_paths.push(&comp.path);
+                        job_path_idx.push(Some(pi));
+                    } else {
+                        job_path_idx.push(None);
+                    }
+                }
+                if !move_paths.is_empty() {
+                    let h = text.hidden_size;
+                    let mut cap_lanes: Vec<CaptureCompactTreeLane<'_>> = Vec::new();
+                    let mut gdn_slabs: Vec<GdnCompactTreeSlabArg<'_>> = Vec::new();
+                    let mut qsa_entries: Vec<QsaCompactTreeKvLayerArg<'_>> = Vec::new();
+
+                    for (ji, &(sess_idx, ref comp)) in job_chunk.iter().enumerate() {
+                        let Some(path_idx) = job_path_idx[ji] else {
+                            continue;
+                        };
+                        let sess = &sessions[sess_idx];
+                        if let (Some(cap_off), Some(cap)) =
+                            (comp.capture_row_offset, self.external_capture.as_ref())
+                        {
+                            let max_node = comp.path.iter().copied().max().unwrap_or(0);
+                            if cap_off + max_node < cap.max_rows {
+                                cap_lanes.push(CaptureCompactTreeLane {
+                                    row_offset: cap_off,
+                                    path: &comp.path,
+                                });
+                            }
+                        }
+                        let cur_slot = sess.spec_gdn_active;
+                        let idx_row_bytes = idx_hd * sess.indexer_format.elem_bytes();
+                        for (layer_idx, layer) in self.layers.iter().enumerate() {
+                            match (&layer.attn, &sess.layers[layer_idx]) {
+                                (
+                                    LayerAttnGpuWeights::Gdn(_),
+                                    LayerSessionState::Gdn(gdn_state),
+                                ) => {
+                                    let pending = gdn_state.pending.as_ref().ok_or_else(|| {
+                                        Qwen4ModelError::InvalidSession(format!(
+                                            "missing GDN pending buffers at layer {layer_idx}"
+                                        ))
+                                    })?;
+                                    gdn_slabs.push(GdnCompactTreeSlabArg {
+                                        slab: &pending.slab,
+                                        cap_rows: pending.cap_rows,
+                                        cur_slot,
+                                        path_idx,
+                                    });
+                                }
+                                (
+                                    LayerAttnGpuWeights::Qsa(_),
+                                    LayerSessionState::Qsa(qsa_state),
+                                ) => {
+                                    qsa_entries.push(QsaCompactTreeKvLayerArg {
+                                        old_len: comp.old_len,
+                                        kv_row_bytes: qsa_state.kv_row_bytes,
+                                        idx_row_bytes,
+                                        path_idx,
+                                        k_cache: qsa_state.k_cache.buffer(),
+                                        v_cache: qsa_state.v_cache.buffer(),
+                                        idx_raw_keys: qsa_state.indexer_raw_keys.buffer(),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    enc.with_concurrent(|| -> Result<(), GpuError> {
+                        if !cap_lanes.is_empty() {
+                            if let Some(cap) = self.external_capture.as_ref() {
+                                let slot_refs: Vec<&Buffer> = cap.slots.iter().collect();
+                                for slot_chunk in slot_refs.chunks(8) {
+                                    encode_capture_compact_tree_rows_batched8(
+                                        enc, h, slot_chunk, &cap_lanes,
+                                    )?;
+                                }
+                            }
+                        }
+                        for slab_chunk in gdn_slabs.chunks(MAX_GDN_COMPACT_BATCHED_SLABS) {
+                            encode_gdn_compact_tree_pending_batched30(
+                                enc,
+                                conv_dim,
+                                hv,
+                                slab_chunk,
+                                &move_paths,
+                            )?;
+                        }
+                        for qsa_chunk in qsa_entries.chunks(MAX_QSA_COMPACT_BATCHED_LAYERS) {
+                            encode_qsa_compact_tree_kv_batched10(enc, qsa_chunk, &move_paths)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+
+            // Phase 0B: Pool newly completed QSA blocks (BF16 pooling writes disjoint per-layer
+            // buffers with zero shared scratch so all active layers/lanes run concurrently).
+            let mut has_bf16_pool = false;
+            let mut has_fp32_pool = false;
+            for &(sess_idx, ref comp) in &pending_jobs {
+                let k = comp.path.len();
+                let old_blocks = comp.old_len / compress_ratio;
+                let new_blocks = comp.new_len / compress_ratio;
+                if k > 0 && new_blocks > old_blocks {
+                    match sessions[sess_idx].indexer_format {
+                        QsaIndexerFormat::Bf16 => has_bf16_pool = true,
+                        QsaIndexerFormat::Fp32 => has_fp32_pool = true,
+                    }
+                }
+            }
+            if has_bf16_pool {
+                enc.with_concurrent(|| -> Result<(), GpuError> {
+                    for &(sess_idx, ref comp) in &pending_jobs {
+                        let k = comp.path.len();
+                        let old_blocks = comp.old_len / compress_ratio;
+                        let new_blocks = comp.new_len / compress_ratio;
+                        if k == 0 || new_blocks <= old_blocks {
+                            continue;
+                        }
+                        let sess = &sessions[sess_idx];
+                        let max_blocks = sess.max_context.div_ceil(compress_ratio).max(1);
+                        for (layer_idx, layer) in self.layers.iter().enumerate() {
+                            let LayerAttnGpuWeights::Qsa(qsa) = &layer.attn else {
+                                continue;
+                            };
+                            let LayerSessionState::Qsa(qsa_state) = &sess.layers[layer_idx] else {
+                                continue;
+                            };
+                            if qsa_state.indexer_format != QsaIndexerFormat::Bf16 {
+                                continue;
+                            }
+                            let raw_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_raw_keys.buffer().clone(),
+                                sess.max_context,
+                                idx_hd,
+                            )?;
+                            let pooled_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_pooled_keys.buffer().clone(),
+                                max_blocks,
+                                idx_hd,
+                            )?;
+                            encode_qsa_pool_blocks_bf16_gpu(
+                                enc,
+                                &idx_cfg,
+                                new_blocks - old_blocks,
+                                old_blocks * compress_ratio,
+                                old_blocks,
+                                &raw_bf16,
+                                &qsa.index_k_norm_one_centered,
+                                sess.block_positions_buf.buffer(),
+                                &self.mrope_selector,
+                                &pooled_bf16,
+                            )
+                            .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            if has_fp32_pool {
+                for &(sess_idx, ref comp) in &pending_jobs {
+                    let k = comp.path.len();
+                    let old_blocks = comp.old_len / compress_ratio;
+                    let new_blocks = comp.new_len / compress_ratio;
+                    if k == 0 || new_blocks <= old_blocks {
+                        continue;
+                    }
+                    let sess = &sessions[sess_idx];
+                    let max_blocks = sess.max_context.div_ceil(compress_ratio).max(1);
+                    for (layer_idx, layer) in self.layers.iter().enumerate() {
+                        let LayerAttnGpuWeights::Qsa(qsa) = &layer.attn else {
+                            continue;
+                        };
+                        let LayerSessionState::Qsa(qsa_state) = &sess.layers[layer_idx] else {
+                            continue;
+                        };
+                        if qsa_state.indexer_format != QsaIndexerFormat::Fp32 {
+                            continue;
+                        }
+                        encode_qsa_pool_blocks_gpu(
+                            enc,
+                            &idx_cfg,
+                            new_blocks - old_blocks,
+                            old_blocks * compress_ratio,
+                            old_blocks,
+                            max_blocks,
+                            qsa_state.indexer_raw_keys.buffer(),
+                            &qsa.index_k_norm_one_centered,
+                            sess.block_positions_buf.buffer(),
+                            &self.mrope_selector,
+                            &self.scratch.qsa_cache.qsa_idx_pool_raw,
+                            &self.scratch.qsa_cache.qsa_idx_pool_norm,
+                            qsa_state.indexer_pooled_keys.buffer(),
+                        )?;
+                    }
+                }
+            }
+
+            // Phase 0C: Advance Layer-1 PLE `conv_state` with `[saved_conv_state, staged_normed_conv[path]]`.
+            for &(sess_idx, ref comp) in &pending_jobs {
+                let k = comp.path.len();
+                let sess = &mut sessions[sess_idx];
+                for ple in sess.ple_states.iter_mut().flatten() {
+                    let state_len = ple.conv_state_len;
+                    let channels = ple.channels;
+                    let Some(backup) = ple.spec_backup.as_ref() else {
+                        continue;
+                    };
+                    if state_len == 0 || channels == 0 || k == 0 {
+                        continue;
+                    }
+                    let row_bytes = channels * size_of::<f32>();
+                    if k >= state_len {
+                        for (dst_idx, &node) in comp.path[k - state_len..].iter().enumerate() {
+                            let src = self.device.buffer_view(
+                                &backup.staged_normed_conv,
+                                node * row_bytes,
+                                row_bytes,
+                            )?;
+                            let dst = self.device.buffer_view(
+                                &ple.conv_state,
+                                dst_idx * row_bytes,
+                                row_bytes,
+                            )?;
+                            encode_copy_f32(enc, &src, &dst, channels)?;
+                        }
+                    } else {
+                        let tail_old = state_len - k;
+                        let src_old = self.device.buffer_view(
+                            &backup.saved_conv_state,
+                            k * row_bytes,
+                            tail_old * row_bytes,
+                        )?;
+                        let dst_old =
+                            self.device
+                                .buffer_view(&ple.conv_state, 0, tail_old * row_bytes)?;
+                        encode_copy_f32(enc, &src_old, &dst_old, tail_old * channels)?;
+                        for (i, &node) in comp.path.iter().enumerate() {
+                            let src = self.device.buffer_view(
+                                &backup.staged_normed_conv,
+                                node * row_bytes,
+                                row_bytes,
+                            )?;
+                            let dst = self.device.buffer_view(
+                                &ple.conv_state,
+                                (tail_old + i) * row_bytes,
+                                row_bytes,
+                            )?;
+                            encode_copy_f32(enc, &src, &dst, channels)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        for (sess_idx, comp) in pending_jobs {
+            let sess = &mut sessions[sess_idx];
             let k = comp.path.len();
             let needs_move = comp.path.iter().enumerate().any(|(i, &n)| n != i);
             let old_blocks = comp.old_len / compress_ratio;
@@ -8016,7 +8884,8 @@ impl Qwen4Model {
             }
             if let Some(cap) = state_capture {
                 if sessions.len() == 1 {
-                    sessions[0].encode_gpu_state_capture(enc, cap)?;
+                    let post_seq_len = lane_specs[0].old_seq_len + lane_specs[0].rows;
+                    sessions[0].encode_gpu_state_capture_at(enc, cap, post_seq_len)?;
                 }
             }
             tail(enc, &self.scratch.logits_out)?;
@@ -10354,6 +11223,25 @@ impl Qwen4Model {
                 &gdn.norm_weight,
                 &self.scratch.linear_activation,
             )?;
+            if total_rows <= 8
+                && self
+                    .device
+                    .max_threads_per_threadgroup(Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)
+                    .is_some()
+            {
+                if let Some(PlanarAffineWeight::Q8(ref pl8)) = gdn.out_proj_planar {
+                    let _ = encode_q8_planar_matmul_f16a_m16_typed(
+                        enc,
+                        &out_raw,
+                        pl8,
+                        &self.scratch.attn_branch,
+                        pl8.out_features,
+                        false,
+                        PlanarM16Schedule::Sk8M16,
+                    )?;
+                    return Ok(false);
+                }
+            }
             let _ = self.encode_model_linear_raw_f16(
                 enc,
                 total_rows,
@@ -10786,21 +11674,80 @@ impl Qwen4Model {
             }
             if !used_planar_qkv {
                 if let Some(raw_f16) = mixed_raw_act {
-                    let _ = self.encode_model_linear_siblings_raw_f16(
-                        enc,
-                        total_rows,
-                        &self.scratch.mixed,
-                        &[
-                            (&qsa.q_proj, &self.scratch.qsa_q_and_gate),
-                            (&qsa.k_proj, &self.scratch.qsa_k_raw),
-                            (&qsa.v_proj, &self.scratch.qsa_v_raw),
-                            (&qsa.index_k_proj, &self.scratch.qsa_idx_k_raw_tmp),
-                        ],
-                        prefer_w4a8,
-                        None,
-                        Some(raw_f16),
-                    )?;
-                    qsa_mxu_act = None;
+                    let mut used_planar_r8 = false;
+                    if total_rows <= 8
+                        && text.hidden_size.is_multiple_of(64)
+                        && raw_f16.rows() == total_rows
+                        && raw_f16.cols() == text.hidden_size
+                        && self
+                            .device
+                            .max_threads_per_threadgroup(
+                                PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                            )
+                            .is_some()
+                    {
+                        if let (Some(q_w), Some(k_w), Some(v_w), Some(ik_w)) = (
+                            as_planar_sibling_weight(&qsa.q_proj, qsa.q_proj_planar.as_ref()),
+                            as_planar_sibling_weight(&qsa.k_proj, qsa.k_proj_planar.as_ref()),
+                            as_planar_sibling_weight(&qsa.v_proj, qsa.v_proj_planar.as_ref()),
+                            as_planar_sibling_weight(
+                                &qsa.index_k_proj,
+                                qsa.index_k_proj_planar.as_ref(),
+                            ),
+                        ) {
+                            let _ = encode_planar_siblings_f16a_m16_typed(
+                                enc,
+                                &raw_f16,
+                                &[
+                                    PlanarSiblingLeg {
+                                        weight: q_w,
+                                        out: &self.scratch.qsa_q_and_gate,
+                                        out_byte_offset: 0,
+                                        out_stride: 2 * q_dim,
+                                    },
+                                    PlanarSiblingLeg {
+                                        weight: k_w,
+                                        out: &self.scratch.qsa_k_raw,
+                                        out_byte_offset: 0,
+                                        out_stride: kv_dim,
+                                    },
+                                    PlanarSiblingLeg {
+                                        weight: v_w,
+                                        out: &self.scratch.qsa_v_raw,
+                                        out_byte_offset: 0,
+                                        out_stride: kv_dim,
+                                    },
+                                    PlanarSiblingLeg {
+                                        weight: ik_w,
+                                        out: &self.scratch.qsa_idx_k_raw_tmp,
+                                        out_byte_offset: 0,
+                                        out_stride: idx_hd,
+                                    },
+                                ],
+                                false,
+                                PlanarM16Schedule::Sk4M16,
+                            )?;
+                            qsa_mxu_act = None;
+                            used_planar_r8 = true;
+                        }
+                    }
+                    if !used_planar_r8 {
+                        let _ = self.encode_model_linear_siblings_raw_f16(
+                            enc,
+                            total_rows,
+                            &self.scratch.mixed,
+                            &[
+                                (&qsa.q_proj, &self.scratch.qsa_q_and_gate),
+                                (&qsa.k_proj, &self.scratch.qsa_k_raw),
+                                (&qsa.v_proj, &self.scratch.qsa_v_raw),
+                                (&qsa.index_k_proj, &self.scratch.qsa_idx_k_raw_tmp),
+                            ],
+                            prefer_w4a8,
+                            None,
+                            Some(raw_f16),
+                        )?;
+                        qsa_mxu_act = None;
+                    }
                 } else {
                     qsa_mxu_act = self.encode_model_linear_siblings_ext(
                         enc,
@@ -11075,595 +12022,865 @@ impl Qwen4Model {
                 &self.scratch.qsa_idx_q_norm,
             )?;
         }
-        for spec in lane_specs {
-            let sess = &sessions[spec.lane_idx];
-            let qsa_state = match &sess.layers[layer_idx] {
-                LayerSessionState::Qsa(s) => s,
-                LayerSessionState::Gdn(_) => {
-                    return Err(Qwen4ModelError::InvalidSession(format!(
-                        "layer {layer_idx} session state mismatch (expected QSA)"
-                    )));
+
+        // Multi-lane batched QSA tree verify (`2..=8` lanes on Apple10+):
+        // fuses BF16 indexer Q-prep, BF16 block scoring, 4-pass radix top-K, and
+        // TensorOps `r8` tree-masked block-sparse GQA across all active lanes in 1 launch
+        // per stage per layer (halving serial dispatches and doubling GPU core occupancy at c>=2).
+        let can_batched8_qsa_verify = (batched_bf16_prep
+            || multirow_bf16_prep
+            || multirow_int8_prep)
+            && lane_specs.len() >= 2
+            && lane_specs.len() <= MAX_QSA_BATCHED_VERIFY_LANES
+            && enc.supports_block_sparse_tensor()
+            && hd == 256
+            && self
+                .device
+                .max_threads_per_threadgroup(BLOCK_INDEXER_TOPK_BATCHED8_KERNEL)
+                .is_some()
+            && self
+                .device
+                .max_threads_per_threadgroup(
+                    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_BATCHED8_KERNEL,
+                )
+                .is_some()
+            && self
+                .device
+                .max_threads_per_threadgroup(
+                    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_BATCHED8_KERNEL,
+                )
+                .is_some()
+            && (!any_sparse
+                || (batched_sparse_idx_q
+                    && self
+                        .device
+                        .max_threads_per_threadgroup(BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL)
+                        .is_some()
+                    && self
+                        .device
+                        .max_threads_per_threadgroup(BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL)
+                        .is_some()));
+
+        let mut handled_batched8 = false;
+        if can_batched8_qsa_verify {
+            let first_sess = &sessions[lane_specs[0].lane_idx];
+            let first_kv_fmt = first_sess.kv_format;
+            let first_kv_row_bytes = match &first_sess.layers[layer_idx] {
+                LayerSessionState::Qsa(s) => s.kv_row_bytes,
+                LayerSessionState::Gdn(_) => 0,
+            };
+            let idx_q_cols = idx_cfg.num_heads * idx_cfg.head_dim;
+            let mut all_lanes_ok = matches!(first_kv_fmt, KvFormat::Bf16 | KvFormat::Int8)
+                && first_kv_row_bytes > 0
+                && self.scratch.qsa_block_indices.len()
+                    >= total_rows * block_topk * size_of::<i32>()
+                && self.scratch.qsa_query_ends.len() >= total_rows * size_of::<i32>();
+            let mut score_stride = 0usize;
+            for sp in lane_specs {
+                let sess = &sessions[sp.lane_idx];
+                let LayerSessionState::Qsa(qsa_state) = &sess.layers[layer_idx] else {
+                    all_lanes_ok = false;
+                    break;
+                };
+                if sp.rows == 0
+                    || sp.rows > 16
+                    || sess.kv_format != first_kv_fmt
+                    || qsa_state.kv_row_bytes != first_kv_row_bytes
+                    || !matches!(sp.tree_anc_masks, Some(LaneTreeMasks::GpuBuf { .. }))
+                {
+                    all_lanes_ok = false;
+                    break;
                 }
-            };
-            let old_len = spec.old_seq_len;
-            let new_len = old_len + spec.rows;
-            let old_blocks = old_len / compress_ratio;
-            let new_blocks = new_len / compress_ratio;
-            let max_blocks = sess.max_context.div_ceil(compress_ratio).max(1);
-            let is_tree = spec.tree_anc_masks.is_some();
-            // Tree verify defers pooling of `[old_len..old_len+W)` until the winning
-            // path is compacted, so all `W` tree nodes attend over `old_blocks` complete
-            // prefix blocks plus the tree-masked tail `[old_blocks*compress_ratio .. new_len)`.
-            let active_blocks = if is_tree { old_blocks } else { new_blocks };
-            let is_sparse = active_blocks > block_topk;
-            let effective_topk = if is_sparse {
-                block_topk
-            } else {
-                active_blocks.max(1)
-            };
-
-            let q_rot_view = self.device.buffer_view(
-                &self.scratch.qsa_q_rot,
-                spec.row_offset * q_row_bytes,
-                spec.rows * q_row_bytes,
-            )?;
-            let attn_out_view = self.device.buffer_view(
-                &self.scratch.qsa_attn_out,
-                spec.row_offset * q_row_bytes,
-                spec.rows * q_row_bytes,
-            )?;
-
-            let idx_is_bf16 = qsa_state.indexer_format == QsaIndexerFormat::Bf16;
-            if batched_bf16_prep || multirow_bf16_prep || multirow_int8_prep {
-                if !is_tree && new_blocks > old_blocks {
-                    if idx_is_bf16 {
-                        let raw_bf16 = RawBf16Act::unpadded(
-                            qsa_state.indexer_raw_keys.buffer().clone(),
-                            sess.max_context,
-                            idx_hd,
-                        )?;
-                        let pooled_bf16 = RawBf16Act::unpadded(
-                            qsa_state.indexer_pooled_keys.buffer().clone(),
-                            max_blocks,
-                            idx_hd,
-                        )?;
-                        encode_qsa_pool_blocks_bf16_gpu(
-                            enc,
-                            idx_cfg,
-                            new_blocks - old_blocks,
-                            old_blocks * compress_ratio,
-                            old_blocks,
-                            &raw_bf16,
-                            &qsa.index_k_norm_one_centered,
-                            sess.block_positions_buf.buffer(),
-                            &self.mrope_selector,
-                            &pooled_bf16,
-                        )?;
-                    } else {
-                        encode_qsa_pool_blocks_gpu(
-                            enc,
-                            idx_cfg,
-                            new_blocks - old_blocks,
-                            old_blocks * compress_ratio,
-                            old_blocks,
-                            max_blocks,
-                            qsa_state.indexer_raw_keys.buffer(),
-                            &qsa.index_k_norm_one_centered,
-                            sess.block_positions_buf.buffer(),
-                            &self.mrope_selector,
-                            &self.scratch.qsa_cache.qsa_idx_pool_raw,
-                            &self.scratch.qsa_cache.qsa_idx_pool_norm,
-                            qsa_state.indexer_pooled_keys.buffer(),
-                        )?;
+                let active_blocks = sp.old_seq_len / compress_ratio;
+                if active_blocks > block_topk {
+                    if qsa_state.indexer_format != QsaIndexerFormat::Bf16 {
+                        all_lanes_ok = false;
+                        break;
                     }
+                    score_stride = score_stride.max(active_blocks);
                 }
-            } else {
-                let q_norm_view = self.device.buffer_view(
-                    &self.scratch.qsa_q_normed,
+            }
+            if all_lanes_ok
+                && any_sparse
+                && (self.scratch.qsa_cache.qsa_scores.len()
+                    < total_rows * score_stride * size_of::<f32>()
+                    || self.scratch.qsa_idx_q_rot.len()
+                        < total_rows * idx_q_cols * size_of::<u16>())
+            {
+                all_lanes_ok = false;
+            }
+
+            if all_lanes_ok {
+                let kv_scales_offset = match first_kv_fmt {
+                    KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
+                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
+                };
+                let cfg = BlockSparseTreeBufR8Batched8Config {
+                    num_q_heads: nq,
+                    num_kv_heads: nkv,
+                    head_dim: hd,
+                    block_size: compress_ratio,
+                    topk_stride: block_topk,
+                    kv_format: first_kv_fmt,
+                    kv_row_bytes: first_kv_row_bytes,
+                    kv_scales_offset,
+                    scale: attn_scale,
+                };
+                let mut attn_lanes: Vec<BlockSparseTreeBufR8Lane<'_>> =
+                    Vec::with_capacity(lane_specs.len());
+                let mut topk_lanes: Vec<BlockIndexerTopkLane> =
+                    Vec::with_capacity(lane_specs.len());
+                for sp in lane_specs {
+                    let sess = &sessions[sp.lane_idx];
+                    let LayerSessionState::Qsa(qsa_state) = &sess.layers[layer_idx] else {
+                        unreachable!();
+                    };
+                    let Some(LaneTreeMasks::GpuBuf { buf, offset }) = sp.tree_anc_masks.as_ref()
+                    else {
+                        unreachable!();
+                    };
+                    let old_len = sp.old_seq_len;
+                    let new_len = old_len + sp.rows;
+                    let active_blocks = old_len / compress_ratio;
+                    let is_sparse = active_blocks > block_topk;
+                    let topk_for_attn = if is_sparse { block_topk } else { active_blocks };
+                    let topk_for_sel = if is_sparse {
+                        block_topk
+                    } else {
+                        active_blocks.max(1)
+                    };
+                    topk_lanes.push(BlockIndexerTopkLane {
+                        row_offset: sp.row_offset,
+                        tokens: sp.rows,
+                        num_blocks: if is_sparse { active_blocks } else { 0 },
+                        topk_blocks: topk_for_sel,
+                        query_offset: old_len,
+                        dense_only: !is_sparse,
+                    });
+                    attn_lanes.push(BlockSparseTreeBufR8Lane {
+                        row_offset: sp.row_offset,
+                        tokens: sp.rows,
+                        topk_blocks: topk_for_attn,
+                        cache_len: new_len,
+                        tree_base: old_len,
+                        anc_mask_offset: *offset,
+                        k_cache: qsa_state.k_cache.buffer(),
+                        v_cache: qsa_state.v_cache.buffer(),
+                        anc_masks_buf: buf,
+                    });
+                }
+
+                let splits = select_block_sparse_tree_r8_batched8_splits(
+                    cfg,
+                    &attn_lanes,
+                    self.scratch.qsa_split_partial.len(),
+                    self.scratch.qsa_split_meta.len(),
+                );
+                let ws = block_sparse_tree_r8_batched8_workspace_layout(cfg, &attn_lanes, splits);
+                if ws.total_partial_bytes <= self.scratch.qsa_split_partial.len()
+                    && (splits <= 1
+                        || block_sparse_split_meta_bytes(ws.total_split_slots)
+                            <= self.scratch.qsa_split_meta.len())
+                {
+                    if any_sparse {
+                        *dense_qsa_topk_ready = false;
+                        let q_norm_act = F32Act::new(
+                            self.scratch.qsa_idx_q_norm.clone(),
+                            total_rows,
+                            idx_q_cols,
+                        )?;
+                        let q_rot_bf16 = RawBf16Act::unpadded(
+                            self.scratch.qsa_idx_q_rot.clone(),
+                            total_rows,
+                            idx_q_cols,
+                        )?;
+                        let mut q_prep_lanes: Vec<BlockIndexerQPrepLane<'_>> =
+                            Vec::with_capacity(lane_specs.len());
+                        let mut pooled_acts: Vec<RawBf16Act> = Vec::with_capacity(lane_specs.len());
+                        for sp in lane_specs {
+                            let sess = &sessions[sp.lane_idx];
+                            let LayerSessionState::Qsa(qsa_state) = &sess.layers[layer_idx] else {
+                                unreachable!();
+                            };
+                            let max_blocks = sess.max_context.div_ceil(compress_ratio).max(1);
+                            pooled_acts.push(RawBf16Act::unpadded(
+                                qsa_state.indexer_pooled_keys.buffer().clone(),
+                                max_blocks,
+                                idx_hd,
+                            )?);
+                            q_prep_lanes.push(BlockIndexerQPrepLane {
+                                row_offset: sp.row_offset,
+                                tokens: sp.rows,
+                                pos_offset: sp.old_seq_len,
+                                positions: sess.positions_buf.buffer(),
+                            });
+                        }
+                        encode_block_indexer_q_f32_mrope_bf16_batched8(
+                            enc,
+                            idx_cfg.num_heads,
+                            idx_cfg.head_dim,
+                            idx_cfg.rotary_dim,
+                            MROPE_THETA,
+                            &q_norm_act,
+                            &self.mrope_selector,
+                            &q_rot_bf16,
+                            &q_prep_lanes,
+                        )?;
+                        let mut score_lanes: Vec<BlockIndexerScoreBf16Lane<'_>> =
+                            Vec::with_capacity(lane_specs.len());
+                        for (i, sp) in lane_specs.iter().enumerate() {
+                            let active_blocks = sp.old_seq_len / compress_ratio;
+                            let is_sparse = active_blocks > block_topk;
+                            score_lanes.push(BlockIndexerScoreBf16Lane {
+                                row_offset: sp.row_offset,
+                                tokens: sp.rows,
+                                num_blocks: if is_sparse { active_blocks } else { 0 },
+                                query_offset: sp.old_seq_len,
+                                pooled_k: &pooled_acts[i],
+                            });
+                        }
+                        encode_block_indexer_score_bf16_batched8(
+                            enc,
+                            idx_cfg.num_heads,
+                            idx_cfg.head_dim,
+                            compress_ratio,
+                            score_stride,
+                            &q_rot_bf16,
+                            &self.scratch.qsa_cache.qsa_scores,
+                            &score_lanes,
+                        )?;
+                        encode_block_indexer_topk_batched8(
+                            enc,
+                            compress_ratio,
+                            score_stride,
+                            block_topk,
+                            &self.scratch.qsa_cache.qsa_scores,
+                            &self.scratch.qsa_block_indices,
+                            &self.scratch.qsa_query_ends,
+                            &topk_lanes,
+                        )?;
+                    } else if !*dense_qsa_topk_ready {
+                        encode_block_indexer_topk_batched8(
+                            enc,
+                            compress_ratio,
+                            1,
+                            block_topk,
+                            &self.scratch.qsa_cache.qsa_scores,
+                            &self.scratch.qsa_block_indices,
+                            &self.scratch.qsa_query_ends,
+                            &topk_lanes,
+                        )?;
+                        *dense_qsa_topk_ready = true;
+                    }
+
+                    encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
+                        enc,
+                        cfg,
+                        &attn_lanes,
+                        &self.scratch.qsa_q_rot,
+                        &self.scratch.qsa_block_indices,
+                        &self.scratch.qsa_query_ends,
+                        &self.scratch.qsa_attn_out,
+                        &self.scratch.qsa_split_partial,
+                        &self.scratch.qsa_split_meta,
+                        splits,
+                    )?;
+                    handled_batched8 = true;
+                }
+            }
+        }
+
+        if !handled_batched8 {
+            for spec in lane_specs {
+                let sess = &sessions[spec.lane_idx];
+                let qsa_state = match &sess.layers[layer_idx] {
+                    LayerSessionState::Qsa(s) => s,
+                    LayerSessionState::Gdn(_) => {
+                        return Err(Qwen4ModelError::InvalidSession(format!(
+                            "layer {layer_idx} session state mismatch (expected QSA)"
+                        )));
+                    }
+                };
+                let old_len = spec.old_seq_len;
+                let new_len = old_len + spec.rows;
+                let old_blocks = old_len / compress_ratio;
+                let new_blocks = new_len / compress_ratio;
+                let max_blocks = sess.max_context.div_ceil(compress_ratio).max(1);
+                let is_tree = spec.tree_anc_masks.is_some();
+                // Tree verify defers pooling of `[old_len..old_len+W)` until the winning
+                // path is compacted, so all `W` tree nodes attend over `old_blocks` complete
+                // prefix blocks plus the tree-masked tail `[old_blocks*compress_ratio .. new_len)`.
+                let active_blocks = if is_tree { old_blocks } else { new_blocks };
+                let is_sparse = active_blocks > block_topk;
+                let effective_topk = if is_sparse {
+                    block_topk
+                } else {
+                    active_blocks.max(1)
+                };
+
+                let q_rot_view = self.device.buffer_view(
+                    &self.scratch.qsa_q_rot,
                     spec.row_offset * q_row_bytes,
                     spec.rows * q_row_bytes,
                 )?;
-                let k_norm_view = self.device.buffer_view(
-                    k_norm_base,
-                    spec.row_offset * kv_row_f32_bytes,
-                    spec.rows * kv_row_f32_bytes,
+                let attn_out_view = self.device.buffer_view(
+                    &self.scratch.qsa_attn_out,
+                    spec.row_offset * q_row_bytes,
+                    spec.rows * q_row_bytes,
                 )?;
-                let v_raw_view = self.device.buffer_view(
-                    v_raw_buf,
-                    spec.row_offset * kv_row_f32_bytes,
-                    spec.rows * kv_row_f32_bytes,
-                )?;
-                let idx_k_src = self.device.buffer_view(
-                    idx_k_raw_buf,
-                    spec.row_offset * idx_k_row_bytes,
-                    spec.rows * idx_k_row_bytes,
-                )?;
-                if idx_is_bf16 {
-                    let enc_shape = StateCodecShape::packed_bf16(spec.rows, idx_hd)?;
-                    let idx_bf16_row_bytes = idx_hd * size_of::<u16>();
-                    encode_state_codec_f32_to_bf16(
-                        enc,
-                        enc_shape,
-                        &idx_k_src,
-                        0,
-                        qsa_state.indexer_raw_keys.buffer(),
-                        old_len * idx_bf16_row_bytes,
-                    )?;
+
+                let idx_is_bf16 = qsa_state.indexer_format == QsaIndexerFormat::Bf16;
+                if batched_bf16_prep || multirow_bf16_prep || multirow_int8_prep {
+                    if !is_tree && new_blocks > old_blocks {
+                        if idx_is_bf16 {
+                            let raw_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_raw_keys.buffer().clone(),
+                                sess.max_context,
+                                idx_hd,
+                            )?;
+                            let pooled_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_pooled_keys.buffer().clone(),
+                                max_blocks,
+                                idx_hd,
+                            )?;
+                            encode_qsa_pool_blocks_bf16_gpu(
+                                enc,
+                                idx_cfg,
+                                new_blocks - old_blocks,
+                                old_blocks * compress_ratio,
+                                old_blocks,
+                                &raw_bf16,
+                                &qsa.index_k_norm_one_centered,
+                                sess.block_positions_buf.buffer(),
+                                &self.mrope_selector,
+                                &pooled_bf16,
+                            )?;
+                        } else {
+                            encode_qsa_pool_blocks_gpu(
+                                enc,
+                                idx_cfg,
+                                new_blocks - old_blocks,
+                                old_blocks * compress_ratio,
+                                old_blocks,
+                                max_blocks,
+                                qsa_state.indexer_raw_keys.buffer(),
+                                &qsa.index_k_norm_one_centered,
+                                sess.block_positions_buf.buffer(),
+                                &self.mrope_selector,
+                                &self.scratch.qsa_cache.qsa_idx_pool_raw,
+                                &self.scratch.qsa_cache.qsa_idx_pool_norm,
+                                qsa_state.indexer_pooled_keys.buffer(),
+                            )?;
+                        }
+                    }
                 } else {
-                    let idx_k_dst = self.device.buffer_view(
-                        qsa_state.indexer_raw_keys.buffer(),
-                        old_len * idx_k_row_bytes,
+                    let q_norm_view = self.device.buffer_view(
+                        &self.scratch.qsa_q_normed,
+                        spec.row_offset * q_row_bytes,
+                        spec.rows * q_row_bytes,
+                    )?;
+                    let k_norm_view = self.device.buffer_view(
+                        k_norm_base,
+                        spec.row_offset * kv_row_f32_bytes,
+                        spec.rows * kv_row_f32_bytes,
+                    )?;
+                    let v_raw_view = self.device.buffer_view(
+                        v_raw_buf,
+                        spec.row_offset * kv_row_f32_bytes,
+                        spec.rows * kv_row_f32_bytes,
+                    )?;
+                    let idx_k_src = self.device.buffer_view(
+                        idx_k_raw_buf,
+                        spec.row_offset * idx_k_row_bytes,
                         spec.rows * idx_k_row_bytes,
                     )?;
-                    encode_copy_f32(enc, &idx_k_src, &idx_k_dst, spec.rows * idx_hd)?;
-                }
-
-                if !is_tree && new_blocks > old_blocks {
                     if idx_is_bf16 {
-                        let raw_bf16 = RawBf16Act::unpadded(
-                            qsa_state.indexer_raw_keys.buffer().clone(),
-                            sess.max_context,
-                            idx_hd,
-                        )?;
-                        let pooled_bf16 = RawBf16Act::unpadded(
-                            qsa_state.indexer_pooled_keys.buffer().clone(),
-                            max_blocks,
-                            idx_hd,
-                        )?;
-                        encode_qsa_pool_blocks_bf16_gpu(
+                        let enc_shape = StateCodecShape::packed_bf16(spec.rows, idx_hd)?;
+                        let idx_bf16_row_bytes = idx_hd * size_of::<u16>();
+                        encode_state_codec_f32_to_bf16(
                             enc,
-                            idx_cfg,
-                            new_blocks - old_blocks,
-                            old_blocks * compress_ratio,
-                            old_blocks,
-                            &raw_bf16,
-                            &qsa.index_k_norm_one_centered,
-                            sess.block_positions_buf.buffer(),
-                            &self.mrope_selector,
-                            &pooled_bf16,
-                        )?;
-                    } else {
-                        encode_qsa_pool_blocks_gpu(
-                            enc,
-                            idx_cfg,
-                            new_blocks - old_blocks,
-                            old_blocks * compress_ratio,
-                            old_blocks,
-                            max_blocks,
+                            enc_shape,
+                            &idx_k_src,
+                            0,
                             qsa_state.indexer_raw_keys.buffer(),
-                            &qsa.index_k_norm_one_centered,
-                            sess.block_positions_buf.buffer(),
-                            &self.mrope_selector,
-                            &self.scratch.qsa_cache.qsa_idx_pool_raw,
-                            &self.scratch.qsa_cache.qsa_idx_pool_norm,
-                            qsa_state.indexer_pooled_keys.buffer(),
-                        )?;
-                    }
-                }
-
-                // Rotate Q with interleaved 3D MRoPE.
-                let q_mrope_shape = MropeShape::new(
-                    spec.rows,
-                    nq,
-                    nkv,
-                    hd,
-                    rotary_dim,
-                    old_len,
-                    new_len,
-                    sess.max_context,
-                )?;
-                encode_mrope_q(
-                    enc,
-                    q_mrope_shape,
-                    &q_norm_view,
-                    sess.positions_buf.buffer(),
-                    &self.mrope_selector,
-                    &q_rot_view,
-                )?;
-
-                // Rotate K + store K/V into session cache according to KvFormat.
-                match sess.kv_format {
-                    KvFormat::Fp32 => {
-                        encode_mrope_k(
-                            enc,
-                            q_mrope_shape,
-                            &k_norm_view,
-                            sess.positions_buf.buffer(),
-                            &self.mrope_selector,
-                            qsa_state.k_cache.buffer(),
-                        )?;
-                        let v_dst = self.device.buffer_view(
-                            qsa_state.v_cache.buffer(),
-                            old_len * kv_row_f32_bytes,
-                            spec.rows * kv_row_f32_bytes,
-                        )?;
-                        encode_copy_f32(enc, &v_raw_view, &v_dst, spec.rows * kv_dim)?;
-                    }
-                    KvFormat::Bf16 => {
-                        let pos_step_view = self.device.buffer_view(
-                            sess.positions_buf.buffer(),
-                            old_len * 12,
-                            spec.rows * 12,
-                        )?;
-                        let k_tmp_shape = MropeShape::new(
-                            spec.rows, nq, nkv, hd, rotary_dim, 0, spec.rows, spec.rows,
-                        )?;
-                        encode_mrope_k(
-                            enc,
-                            k_tmp_shape,
-                            &k_norm_view,
-                            &pos_step_view,
-                            &self.mrope_selector,
-                            &self.scratch.qsa_k_rot_tmp,
-                        )?;
-                        let enc_shape = StateCodecShape::packed_bf16(spec.rows, kv_dim)?;
-                        encode_state_codec_f32_to_bf16(
-                            enc,
-                            enc_shape,
-                            &self.scratch.qsa_k_rot_tmp,
-                            0,
-                            qsa_state.k_cache.buffer(),
-                            old_len * qsa_state.kv_row_bytes,
-                        )?;
-                        encode_state_codec_f32_to_bf16(
-                            enc,
-                            enc_shape,
-                            &v_raw_view,
-                            0,
-                            qsa_state.v_cache.buffer(),
-                            old_len * qsa_state.kv_row_bytes,
-                        )?;
-                    }
-                    KvFormat::Int8 => {
-                        let pos_step_view = self.device.buffer_view(
-                            sess.positions_buf.buffer(),
-                            old_len * 12,
-                            spec.rows * 12,
-                        )?;
-                        let k_tmp_shape = MropeShape::new(
-                            spec.rows, nq, nkv, hd, rotary_dim, 0, spec.rows, spec.rows,
-                        )?;
-                        encode_mrope_k(
-                            enc,
-                            k_tmp_shape,
-                            &k_norm_view,
-                            &pos_step_view,
-                            &self.mrope_selector,
-                            &self.scratch.qsa_k_rot_tmp,
-                        )?;
-                        let enc_shape = StateCodecShape {
-                            layers: spec.rows,
-                            elements_per_layer: kv_dim,
-                            state_layer_bytes: kv_row_f32_bytes,
-                            encoded_layer_bytes: qsa_state.kv_row_bytes,
-                        };
-                        encode_state_codec_quantize_i8_b32(
-                            enc,
-                            enc_shape,
-                            &self.scratch.qsa_k_rot_tmp,
-                            0,
-                            qsa_state.k_cache.buffer(),
-                            old_len * qsa_state.kv_row_bytes,
-                        )?;
-                        encode_state_codec_quantize_i8_b32(
-                            enc,
-                            enc_shape,
-                            &v_raw_view,
-                            0,
-                            qsa_state.v_cache.buffer(),
-                            old_len * qsa_state.kv_row_bytes,
-                        )?;
-                    }
-                }
-            }
-
-            // Select block indices directly on GPU (reusing dense indices across QSA layers on single-lane passes).
-            if !is_sparse {
-                if !single_lane || !*dense_qsa_topk_ready {
-                    encode_qsa_topk_gpu_with_limit(
-                        enc,
-                        idx_cfg,
-                        effective_topk,
-                        spec.rows,
-                        0,
-                        old_len,
-                        true,
-                        &self.scratch.qsa_cache.qsa_scores,
-                        &self.scratch.qsa_block_indices,
-                        &self.scratch.qsa_query_ends,
-                    )?;
-                    if single_lane {
-                        *dense_qsa_topk_ready = true;
-                    }
-                }
-            } else {
-                *dense_qsa_topk_ready = false;
-                // Sparse regime (`new_blocks > block_topk`): project indexer queries, score on GPU,
-                // and run 4-pass 8-bit radix top-K directly into GPU scratch buffers.
-                let idx_q_cols = idx_cfg.num_heads * idx_cfg.head_dim;
-                if batched_sparse_idx_q {
-                    let q_norm_view = self.device.buffer_view(
-                        &self.scratch.qsa_idx_q_norm,
-                        spec.row_offset * idx_q_row_bytes,
-                        spec.rows * idx_q_row_bytes,
-                    )?;
-                    if idx_is_bf16 {
-                        let q_norm_act = F32Act::new(q_norm_view, spec.rows, idx_q_cols)?;
-                        let q_rot_bf16 = RawBf16Act::unpadded(
-                            self.scratch.qsa_idx_q_rot.clone(),
-                            spec.rows,
-                            idx_q_cols,
-                        )?;
-                        let pooled_bf16 = RawBf16Act::unpadded(
-                            qsa_state.indexer_pooled_keys.buffer().clone(),
-                            max_blocks,
-                            idx_hd,
-                        )?;
-                        encode_qsa_indexer_score_prenormed_f32q_bf16_gpu(
-                            enc,
-                            idx_cfg,
-                            spec.rows,
-                            active_blocks,
-                            old_len,
-                            &q_norm_act,
-                            sess.positions_buf.buffer(),
-                            &self.mrope_selector,
-                            &q_rot_bf16,
-                            &pooled_bf16,
-                            &self.scratch.qsa_cache.qsa_scores,
+                            old_len * idx_bf16_row_bytes,
                         )?;
                     } else {
-                        encode_qsa_indexer_score_prenormed_gpu(
+                        let idx_k_dst = self.device.buffer_view(
+                            qsa_state.indexer_raw_keys.buffer(),
+                            old_len * idx_k_row_bytes,
+                            spec.rows * idx_k_row_bytes,
+                        )?;
+                        encode_copy_f32(enc, &idx_k_src, &idx_k_dst, spec.rows * idx_hd)?;
+                    }
+
+                    if !is_tree && new_blocks > old_blocks {
+                        if idx_is_bf16 {
+                            let raw_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_raw_keys.buffer().clone(),
+                                sess.max_context,
+                                idx_hd,
+                            )?;
+                            let pooled_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_pooled_keys.buffer().clone(),
+                                max_blocks,
+                                idx_hd,
+                            )?;
+                            encode_qsa_pool_blocks_bf16_gpu(
+                                enc,
+                                idx_cfg,
+                                new_blocks - old_blocks,
+                                old_blocks * compress_ratio,
+                                old_blocks,
+                                &raw_bf16,
+                                &qsa.index_k_norm_one_centered,
+                                sess.block_positions_buf.buffer(),
+                                &self.mrope_selector,
+                                &pooled_bf16,
+                            )?;
+                        } else {
+                            encode_qsa_pool_blocks_gpu(
+                                enc,
+                                idx_cfg,
+                                new_blocks - old_blocks,
+                                old_blocks * compress_ratio,
+                                old_blocks,
+                                max_blocks,
+                                qsa_state.indexer_raw_keys.buffer(),
+                                &qsa.index_k_norm_one_centered,
+                                sess.block_positions_buf.buffer(),
+                                &self.mrope_selector,
+                                &self.scratch.qsa_cache.qsa_idx_pool_raw,
+                                &self.scratch.qsa_cache.qsa_idx_pool_norm,
+                                qsa_state.indexer_pooled_keys.buffer(),
+                            )?;
+                        }
+                    }
+
+                    // Rotate Q with interleaved 3D MRoPE.
+                    let q_mrope_shape = MropeShape::new(
+                        spec.rows,
+                        nq,
+                        nkv,
+                        hd,
+                        rotary_dim,
+                        old_len,
+                        new_len,
+                        sess.max_context,
+                    )?;
+                    encode_mrope_q(
+                        enc,
+                        q_mrope_shape,
+                        &q_norm_view,
+                        sess.positions_buf.buffer(),
+                        &self.mrope_selector,
+                        &q_rot_view,
+                    )?;
+
+                    // Rotate K + store K/V into session cache according to KvFormat.
+                    match sess.kv_format {
+                        KvFormat::Fp32 => {
+                            encode_mrope_k(
+                                enc,
+                                q_mrope_shape,
+                                &k_norm_view,
+                                sess.positions_buf.buffer(),
+                                &self.mrope_selector,
+                                qsa_state.k_cache.buffer(),
+                            )?;
+                            let v_dst = self.device.buffer_view(
+                                qsa_state.v_cache.buffer(),
+                                old_len * kv_row_f32_bytes,
+                                spec.rows * kv_row_f32_bytes,
+                            )?;
+                            encode_copy_f32(enc, &v_raw_view, &v_dst, spec.rows * kv_dim)?;
+                        }
+                        KvFormat::Bf16 => {
+                            let pos_step_view = self.device.buffer_view(
+                                sess.positions_buf.buffer(),
+                                old_len * 12,
+                                spec.rows * 12,
+                            )?;
+                            let k_tmp_shape = MropeShape::new(
+                                spec.rows, nq, nkv, hd, rotary_dim, 0, spec.rows, spec.rows,
+                            )?;
+                            encode_mrope_k(
+                                enc,
+                                k_tmp_shape,
+                                &k_norm_view,
+                                &pos_step_view,
+                                &self.mrope_selector,
+                                &self.scratch.qsa_k_rot_tmp,
+                            )?;
+                            let enc_shape = StateCodecShape::packed_bf16(spec.rows, kv_dim)?;
+                            encode_state_codec_f32_to_bf16(
+                                enc,
+                                enc_shape,
+                                &self.scratch.qsa_k_rot_tmp,
+                                0,
+                                qsa_state.k_cache.buffer(),
+                                old_len * qsa_state.kv_row_bytes,
+                            )?;
+                            encode_state_codec_f32_to_bf16(
+                                enc,
+                                enc_shape,
+                                &v_raw_view,
+                                0,
+                                qsa_state.v_cache.buffer(),
+                                old_len * qsa_state.kv_row_bytes,
+                            )?;
+                        }
+                        KvFormat::Int8 => {
+                            let pos_step_view = self.device.buffer_view(
+                                sess.positions_buf.buffer(),
+                                old_len * 12,
+                                spec.rows * 12,
+                            )?;
+                            let k_tmp_shape = MropeShape::new(
+                                spec.rows, nq, nkv, hd, rotary_dim, 0, spec.rows, spec.rows,
+                            )?;
+                            encode_mrope_k(
+                                enc,
+                                k_tmp_shape,
+                                &k_norm_view,
+                                &pos_step_view,
+                                &self.mrope_selector,
+                                &self.scratch.qsa_k_rot_tmp,
+                            )?;
+                            let enc_shape = StateCodecShape {
+                                layers: spec.rows,
+                                elements_per_layer: kv_dim,
+                                state_layer_bytes: kv_row_f32_bytes,
+                                encoded_layer_bytes: qsa_state.kv_row_bytes,
+                            };
+                            encode_state_codec_quantize_i8_b32(
+                                enc,
+                                enc_shape,
+                                &self.scratch.qsa_k_rot_tmp,
+                                0,
+                                qsa_state.k_cache.buffer(),
+                                old_len * qsa_state.kv_row_bytes,
+                            )?;
+                            encode_state_codec_quantize_i8_b32(
+                                enc,
+                                enc_shape,
+                                &v_raw_view,
+                                0,
+                                qsa_state.v_cache.buffer(),
+                                old_len * qsa_state.kv_row_bytes,
+                            )?;
+                        }
+                    }
+                }
+
+                // Select block indices directly on GPU (reusing dense indices across QSA layers on single-lane passes).
+                if !is_sparse {
+                    if !single_lane || !*dense_qsa_topk_ready {
+                        encode_qsa_topk_gpu_with_limit(
                             enc,
                             idx_cfg,
+                            effective_topk,
                             spec.rows,
-                            active_blocks,
+                            0,
                             old_len,
-                            new_len,
-                            &q_norm_view,
-                            sess.positions_buf.buffer(),
-                            &self.mrope_selector,
-                            &self.scratch.qsa_idx_q_rot,
-                            qsa_state.indexer_pooled_keys.buffer(),
+                            true,
                             &self.scratch.qsa_cache.qsa_scores,
+                            &self.scratch.qsa_block_indices,
+                            &self.scratch.qsa_query_ends,
                         )?;
+                        if single_lane {
+                            *dense_qsa_topk_ready = true;
+                        }
                     }
                 } else {
-                    let mut idx_q_raw_is_bf16 = false;
-                    let used_bf16_idx_q = if spec.row_offset == 0 && spec.rows == total_rows {
-                        if let Some(ref bf16_act) = mixed_bf16_act {
-                            if bf16_act.rows() == total_rows
-                                && bf16_act.cols() == text.hidden_size
-                                && self.can_consume_raw_bf16(
-                                    &qsa.index_q_proj,
-                                    qsa.index_q_proj_planar.as_ref(),
-                                    spec.rows,
-                                    prefer_w4a8,
-                                    false,
-                                    enc,
-                                )
-                            {
-                                idx_q_raw_is_bf16 = self.encode_model_linear_raw_bf16(
-                                    enc,
-                                    spec.rows,
-                                    &qsa.index_q_proj,
-                                    qsa.index_q_proj_planar.as_ref(),
-                                    bf16_act,
-                                    &self.scratch.qsa_idx_q_raw,
-                                    prefer_w4a8,
-                                    idx_is_bf16,
-                                )?;
-                                true
+                    *dense_qsa_topk_ready = false;
+                    // Sparse regime (`new_blocks > block_topk`): project indexer queries, score on GPU,
+                    // and run 4-pass 8-bit radix top-K directly into GPU scratch buffers.
+                    let idx_q_cols = idx_cfg.num_heads * idx_cfg.head_dim;
+                    if batched_sparse_idx_q {
+                        let q_norm_view = self.device.buffer_view(
+                            &self.scratch.qsa_idx_q_norm,
+                            spec.row_offset * idx_q_row_bytes,
+                            spec.rows * idx_q_row_bytes,
+                        )?;
+                        if idx_is_bf16 {
+                            let q_norm_act = F32Act::new(q_norm_view, spec.rows, idx_q_cols)?;
+                            let q_rot_bf16 = RawBf16Act::unpadded(
+                                self.scratch.qsa_idx_q_rot.clone(),
+                                spec.rows,
+                                idx_q_cols,
+                            )?;
+                            let pooled_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_pooled_keys.buffer().clone(),
+                                max_blocks,
+                                idx_hd,
+                            )?;
+                            encode_qsa_indexer_score_prenormed_f32q_bf16_gpu(
+                                enc,
+                                idx_cfg,
+                                spec.rows,
+                                active_blocks,
+                                old_len,
+                                &q_norm_act,
+                                sess.positions_buf.buffer(),
+                                &self.mrope_selector,
+                                &q_rot_bf16,
+                                &pooled_bf16,
+                                &self.scratch.qsa_cache.qsa_scores,
+                            )?;
+                        } else {
+                            encode_qsa_indexer_score_prenormed_gpu(
+                                enc,
+                                idx_cfg,
+                                spec.rows,
+                                active_blocks,
+                                old_len,
+                                new_len,
+                                &q_norm_view,
+                                sess.positions_buf.buffer(),
+                                &self.mrope_selector,
+                                &self.scratch.qsa_idx_q_rot,
+                                qsa_state.indexer_pooled_keys.buffer(),
+                                &self.scratch.qsa_cache.qsa_scores,
+                            )?;
+                        }
+                    } else {
+                        let mut idx_q_raw_is_bf16 = false;
+                        let used_bf16_idx_q = if spec.row_offset == 0 && spec.rows == total_rows {
+                            if let Some(ref bf16_act) = mixed_bf16_act {
+                                if bf16_act.rows() == total_rows
+                                    && bf16_act.cols() == text.hidden_size
+                                    && self.can_consume_raw_bf16(
+                                        &qsa.index_q_proj,
+                                        qsa.index_q_proj_planar.as_ref(),
+                                        spec.rows,
+                                        prefer_w4a8,
+                                        false,
+                                        enc,
+                                    )
+                                {
+                                    idx_q_raw_is_bf16 = self.encode_model_linear_raw_bf16(
+                                        enc,
+                                        spec.rows,
+                                        &qsa.index_q_proj,
+                                        qsa.index_q_proj_planar.as_ref(),
+                                        bf16_act,
+                                        &self.scratch.qsa_idx_q_raw,
+                                        prefer_w4a8,
+                                        idx_is_bf16,
+                                    )?;
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
                                 false
                             }
                         } else {
                             false
-                        }
-                    } else {
-                        false
-                    };
-                    if !used_bf16_idx_q {
-                        let mixed_view = self.device.buffer_view(
-                            &self.scratch.mixed,
-                            spec.row_offset * h_row_bytes,
-                            spec.rows * h_row_bytes,
-                        )?;
-                        let reuse_mxu = if spec.row_offset == 0 && spec.rows == total_rows {
-                            qsa_mxu_act.clone()
-                        } else {
-                            None
                         };
-                        let _ = self.encode_model_linear_ext(
-                            enc,
-                            spec.rows,
-                            &qsa.index_q_proj,
-                            &mixed_view,
-                            &self.scratch.qsa_idx_q_raw,
-                            prefer_w4a8,
-                            reuse_mxu,
-                        )?;
-                    }
-                    if idx_is_bf16 {
-                        let q_rot_bf16 = RawBf16Act::unpadded(
-                            self.scratch.qsa_idx_q_rot.clone(),
-                            spec.rows,
-                            idx_q_cols,
-                        )?;
-                        let pooled_bf16 = RawBf16Act::unpadded(
-                            qsa_state.indexer_pooled_keys.buffer().clone(),
-                            max_blocks,
-                            idx_hd,
-                        )?;
-                        if idx_q_raw_is_bf16 {
-                            let q_raw_bf16 = RawBf16Act::unpadded(
-                                self.scratch.qsa_idx_q_raw.clone(),
+                        if !used_bf16_idx_q {
+                            let mixed_view = self.device.buffer_view(
+                                &self.scratch.mixed,
+                                spec.row_offset * h_row_bytes,
+                                spec.rows * h_row_bytes,
+                            )?;
+                            let reuse_mxu = if spec.row_offset == 0 && spec.rows == total_rows {
+                                qsa_mxu_act.clone()
+                            } else {
+                                None
+                            };
+                            let _ = self.encode_model_linear_ext(
+                                enc,
+                                spec.rows,
+                                &qsa.index_q_proj,
+                                &mixed_view,
+                                &self.scratch.qsa_idx_q_raw,
+                                prefer_w4a8,
+                                reuse_mxu,
+                            )?;
+                        }
+                        if idx_is_bf16 {
+                            let q_rot_bf16 = RawBf16Act::unpadded(
+                                self.scratch.qsa_idx_q_rot.clone(),
                                 spec.rows,
                                 idx_q_cols,
                             )?;
-                            encode_qsa_indexer_score_bf16_gpu(
-                                enc,
-                                idx_cfg,
-                                spec.rows,
-                                active_blocks,
-                                old_len,
-                                &q_raw_bf16,
-                                &qsa.index_q_norm_tiled_one_centered,
-                                true,
-                                sess.positions_buf.buffer(),
-                                &self.mrope_selector,
-                                &q_rot_bf16,
-                                &pooled_bf16,
-                                &self.scratch.qsa_cache.qsa_scores,
+                            let pooled_bf16 = RawBf16Act::unpadded(
+                                qsa_state.indexer_pooled_keys.buffer().clone(),
+                                max_blocks,
+                                idx_hd,
                             )?;
+                            if idx_q_raw_is_bf16 {
+                                let q_raw_bf16 = RawBf16Act::unpadded(
+                                    self.scratch.qsa_idx_q_raw.clone(),
+                                    spec.rows,
+                                    idx_q_cols,
+                                )?;
+                                encode_qsa_indexer_score_bf16_gpu(
+                                    enc,
+                                    idx_cfg,
+                                    spec.rows,
+                                    active_blocks,
+                                    old_len,
+                                    &q_raw_bf16,
+                                    &qsa.index_q_norm_tiled_one_centered,
+                                    true,
+                                    sess.positions_buf.buffer(),
+                                    &self.mrope_selector,
+                                    &q_rot_bf16,
+                                    &pooled_bf16,
+                                    &self.scratch.qsa_cache.qsa_scores,
+                                )?;
+                            } else {
+                                let q_raw_f32 = F32Act::new(
+                                    self.scratch.qsa_idx_q_raw.clone(),
+                                    spec.rows,
+                                    idx_q_cols,
+                                )?;
+                                encode_qsa_indexer_score_f32q_bf16_gpu(
+                                    enc,
+                                    idx_cfg,
+                                    spec.rows,
+                                    active_blocks,
+                                    old_len,
+                                    &q_raw_f32,
+                                    &qsa.index_q_norm_tiled_one_centered,
+                                    true,
+                                    sess.positions_buf.buffer(),
+                                    &self.mrope_selector,
+                                    &q_rot_bf16,
+                                    &pooled_bf16,
+                                    &self.scratch.qsa_cache.qsa_scores,
+                                )?;
+                            }
                         } else {
-                            let q_raw_f32 = F32Act::new(
-                                self.scratch.qsa_idx_q_raw.clone(),
-                                spec.rows,
-                                idx_q_cols,
-                            )?;
-                            encode_qsa_indexer_score_f32q_bf16_gpu(
+                            encode_qsa_indexer_score_gpu(
                                 enc,
                                 idx_cfg,
                                 spec.rows,
                                 active_blocks,
                                 old_len,
-                                &q_raw_f32,
+                                new_len,
+                                &self.scratch.qsa_idx_q_raw,
                                 &qsa.index_q_norm_tiled_one_centered,
-                                true,
                                 sess.positions_buf.buffer(),
                                 &self.mrope_selector,
-                                &q_rot_bf16,
-                                &pooled_bf16,
+                                &self.scratch.qsa_idx_q_norm,
+                                &self.scratch.qsa_idx_q_rot,
+                                qsa_state.indexer_pooled_keys.buffer(),
                                 &self.scratch.qsa_cache.qsa_scores,
                             )?;
                         }
-                    } else {
-                        encode_qsa_indexer_score_gpu(
-                            enc,
-                            idx_cfg,
-                            spec.rows,
-                            active_blocks,
-                            old_len,
-                            new_len,
-                            &self.scratch.qsa_idx_q_raw,
-                            &qsa.index_q_norm_tiled_one_centered,
-                            sess.positions_buf.buffer(),
-                            &self.mrope_selector,
-                            &self.scratch.qsa_idx_q_norm,
-                            &self.scratch.qsa_idx_q_rot,
-                            qsa_state.indexer_pooled_keys.buffer(),
-                            &self.scratch.qsa_cache.qsa_scores,
-                        )?;
                     }
+                    encode_qsa_topk_gpu_with_limit(
+                        enc,
+                        idx_cfg,
+                        effective_topk,
+                        spec.rows,
+                        active_blocks,
+                        old_len,
+                        false,
+                        &self.scratch.qsa_cache.qsa_scores,
+                        &self.scratch.qsa_block_indices,
+                        &self.scratch.qsa_query_ends,
+                    )?;
                 }
-                encode_qsa_topk_gpu_with_limit(
-                    enc,
-                    idx_cfg,
-                    effective_topk,
-                    spec.rows,
-                    active_blocks,
-                    old_len,
-                    false,
-                    &self.scratch.qsa_cache.qsa_scores,
-                    &self.scratch.qsa_block_indices,
-                    &self.scratch.qsa_query_ends,
-                )?;
-            }
 
-            // Direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse GQA — reads only the
-            // selected `<= effective_topk * compress_ratio` KV tokens (zero O(KV) decode!).
-            let kv_scales_offset = match sess.kv_format {
-                KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
-                KvFormat::Fp32 | KvFormat::Bf16 => 0,
-            };
-            if let Some(ref tree_masks) = spec.tree_anc_masks {
-                let tree_blocks_buf = if active_blocks == 0 {
-                    &self.scratch.qsa_tree_empty_blocks
-                } else {
-                    &self.scratch.qsa_block_indices
+                // Direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse GQA — reads only the
+                // selected `<= effective_topk * compress_ratio` KV tokens (zero O(KV) decode!).
+                let kv_scales_offset = match sess.kv_format {
+                    KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
+                    KvFormat::Fp32 | KvFormat::Bf16 => 0,
                 };
-                match tree_masks {
-                    LaneTreeMasks::Inline(anc_masks) => {
-                        encode_qsa_attention_tree_direct_gpu(
-                            enc,
-                            spec.rows,
-                            nq,
-                            nkv,
-                            hd,
-                            effective_topk,
-                            compress_ratio,
-                            new_len,
-                            old_len,
-                            &anc_masks[..spec.rows],
-                            sess.kv_format,
-                            qsa_state.kv_row_bytes,
-                            kv_scales_offset,
-                            attn_scale,
-                            &q_rot_view,
-                            qsa_state.k_cache.buffer(),
-                            qsa_state.v_cache.buffer(),
-                            tree_blocks_buf,
-                            &self.scratch.qsa_query_ends,
-                            &attn_out_view,
-                            &self.scratch.qsa_split_partial,
-                            &self.scratch.qsa_split_meta,
-                            self.scratch.qsa_max_split_slots,
-                        )?;
+                if let Some(ref tree_masks) = spec.tree_anc_masks {
+                    let tree_blocks_buf = if active_blocks == 0 {
+                        &self.scratch.qsa_tree_empty_blocks
+                    } else {
+                        &self.scratch.qsa_block_indices
+                    };
+                    match tree_masks {
+                        LaneTreeMasks::Inline(anc_masks) => {
+                            encode_qsa_attention_tree_direct_gpu(
+                                enc,
+                                spec.rows,
+                                nq,
+                                nkv,
+                                hd,
+                                effective_topk,
+                                compress_ratio,
+                                new_len,
+                                old_len,
+                                &anc_masks[..spec.rows],
+                                sess.kv_format,
+                                qsa_state.kv_row_bytes,
+                                kv_scales_offset,
+                                attn_scale,
+                                &q_rot_view,
+                                qsa_state.k_cache.buffer(),
+                                qsa_state.v_cache.buffer(),
+                                tree_blocks_buf,
+                                &self.scratch.qsa_query_ends,
+                                &attn_out_view,
+                                &self.scratch.qsa_split_partial,
+                                &self.scratch.qsa_split_meta,
+                                self.scratch.qsa_max_split_slots,
+                            )?;
+                        }
+                        LaneTreeMasks::GpuBuf { buf, offset } => {
+                            encode_qsa_attention_tree_buf_direct_gpu(
+                                enc,
+                                spec.rows,
+                                nq,
+                                nkv,
+                                hd,
+                                effective_topk,
+                                compress_ratio,
+                                new_len,
+                                old_len,
+                                buf,
+                                *offset,
+                                sess.kv_format,
+                                qsa_state.kv_row_bytes,
+                                kv_scales_offset,
+                                attn_scale,
+                                &q_rot_view,
+                                qsa_state.k_cache.buffer(),
+                                qsa_state.v_cache.buffer(),
+                                tree_blocks_buf,
+                                &self.scratch.qsa_query_ends,
+                                &attn_out_view,
+                                &self.scratch.qsa_split_partial,
+                                &self.scratch.qsa_split_meta,
+                                self.scratch.qsa_max_split_slots,
+                            )?;
+                        }
                     }
-                    LaneTreeMasks::GpuBuf { buf, offset } => {
-                        encode_qsa_attention_tree_buf_direct_gpu(
-                            enc,
-                            spec.rows,
-                            nq,
-                            nkv,
-                            hd,
-                            effective_topk,
-                            compress_ratio,
-                            new_len,
-                            old_len,
-                            buf,
-                            *offset,
-                            sess.kv_format,
-                            qsa_state.kv_row_bytes,
-                            kv_scales_offset,
-                            attn_scale,
-                            &q_rot_view,
-                            qsa_state.k_cache.buffer(),
-                            qsa_state.v_cache.buffer(),
-                            tree_blocks_buf,
-                            &self.scratch.qsa_query_ends,
-                            &attn_out_view,
-                            &self.scratch.qsa_split_partial,
-                            &self.scratch.qsa_split_meta,
-                            self.scratch.qsa_max_split_slots,
-                        )?;
-                    }
+                } else {
+                    encode_qsa_attention_direct_gpu(
+                        enc,
+                        spec.rows,
+                        nq,
+                        nkv,
+                        hd,
+                        effective_topk,
+                        compress_ratio,
+                        new_len,
+                        sess.kv_format,
+                        qsa_state.kv_row_bytes,
+                        kv_scales_offset,
+                        attn_scale,
+                        &q_rot_view,
+                        qsa_state.k_cache.buffer(),
+                        qsa_state.v_cache.buffer(),
+                        &self.scratch.qsa_block_indices,
+                        &self.scratch.qsa_query_ends,
+                        &attn_out_view,
+                        &self.scratch.qsa_split_partial,
+                        &self.scratch.qsa_split_meta,
+                        self.scratch.qsa_max_split_slots,
+                    )?;
                 }
-            } else {
-                encode_qsa_attention_direct_gpu(
-                    enc,
-                    spec.rows,
-                    nq,
-                    nkv,
-                    hd,
-                    effective_topk,
-                    compress_ratio,
-                    new_len,
-                    sess.kv_format,
-                    qsa_state.kv_row_bytes,
-                    kv_scales_offset,
-                    attn_scale,
-                    &q_rot_view,
-                    qsa_state.k_cache.buffer(),
-                    qsa_state.v_cache.buffer(),
-                    &self.scratch.qsa_block_indices,
-                    &self.scratch.qsa_query_ends,
-                    &attn_out_view,
-                    &self.scratch.qsa_split_partial,
-                    &self.scratch.qsa_split_meta,
-                    self.scratch.qsa_max_split_slots,
-                )?;
             }
         }
 
@@ -12697,10 +13914,62 @@ impl Qwen4Model {
                 *shared_f16_slot.borrow_mut() = Some(act);
                 Ok(())
             };
+            let shared_down_planar = moe.shared_down_proj_planar.as_ref();
+            let has_planar_down_r8 = self
+                .device
+                .max_threads_per_threadgroup(Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)
+                .is_some()
+                && self
+                    .device
+                    .max_threads_per_threadgroup(Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)
+                    .is_some();
+            let has_planar_down_m16 = self
+                .device
+                .max_threads_per_threadgroup(Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL)
+                .is_some();
             let mut run_shared_down = |e: &Encoder<'_>| {
                 let f16_act = shared_f16_slot.borrow_mut().take().ok_or_else(|| {
                     GpuError::Encode("run_shared_down missing staged RawF16Act".to_owned())
                 })?;
+                if let Some(down_pl) = shared_down_planar {
+                    // M5 Max measured wins for narrow `in_features <= 1024` shared `down_proj`:
+                    // `rows <= 8` (`Sk8M16` -> `_r8` `-6.3%..-7.2%`) and `rows in 17..=32` (`Sk4M16` `-4.0%`).
+                    let planar_sched = if total_rows <= 8 && has_planar_down_r8 {
+                        Some(PlanarM16Schedule::Sk8M16)
+                    } else if (17..=32).contains(&total_rows)
+                        && down_aff.in_features <= 1024
+                        && has_planar_down_m16
+                        && matches!(down_pl, PlanarAffineWeight::Q6(_))
+                    {
+                        Some(PlanarM16Schedule::Sk4M16)
+                    } else {
+                        None
+                    };
+                    if let Some(sched) = planar_sched {
+                        return match down_pl {
+                            PlanarAffineWeight::Q6(pl6) => encode_q6_planar_matmul_f16a_m16_typed(
+                                e,
+                                &f16_act,
+                                pl6,
+                                &self.scratch.shared_out,
+                                pl6.out_features,
+                                false,
+                                sched,
+                            )
+                            .map(|_| ()),
+                            PlanarAffineWeight::Q8(pl8) => encode_q8_planar_matmul_f16a_m16_typed(
+                                e,
+                                &f16_act,
+                                pl8,
+                                &self.scratch.shared_out,
+                                pl8.out_features,
+                                false,
+                                sched,
+                            )
+                            .map(|_| ()),
+                        };
+                    }
+                }
                 match down_aff.bits {
                     QuantBits::Q6 => encode_q6_matmul_tensor_f16_fast_typed(
                         e,
@@ -15648,6 +16917,8 @@ mod tests {
                 conv_state_len: 2,
                 channels: 16,
             }],
+            qsa_staging_buf: None,
+            qsa_plan: None,
         };
         let enc = device.encode().unwrap();
         sess_a.encode_gpu_state_capture(&enc, &gpu_cap).unwrap();
@@ -15865,6 +17136,8 @@ mod tests {
                     conv_state_len: 2,
                     channels: 16,
                 }],
+                qsa_staging_buf: None,
+                qsa_plan: None,
             };
 
             let enc = device.encode().unwrap();
@@ -15984,5 +17257,228 @@ mod tests {
             assert_eq!(scratch.router_logits.gpu_address(), main_moe_addr);
         }
         assert!(scratch.qsa_cache.qsa_scores.len() > orig_scores_len);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_state_capture_qsa_materialize_is_bit_exact_and_decoupled_from_session_reset() {
+        let mut kernels = vec![COPY_F32_KERNEL, COPY_BF16_VEC4_KERNEL];
+        kernels.extend_from_slice(STATE_CODEC_KERNELS);
+        let device = Arc::new(Device::open(&kernels).expect("open Metal device"));
+        let pool = PagedArenaPool::new(DEFAULT_PAGED_ARENA_PAGE_TOKENS, None)
+            .expect("create paged arena pool");
+        let max_context = 4_096usize;
+        let compress_ratio = 4usize;
+        let max_blocks = max_context.div_ceil(compress_ratio);
+        let idx_hd = 16usize;
+
+        for (kv_format, indexer_format) in [
+            (KvFormat::Bf16, QsaIndexerFormat::Bf16),
+            (KvFormat::Int8, QsaIndexerFormat::Fp32),
+        ] {
+            let row_bytes = kv_row_bytes(kv_format, 64).unwrap();
+            let idx_row_bytes = idx_hd * indexer_format.elem_bytes();
+
+            let mut gdn_conv = device.buffer(3 * 32 * size_of::<f32>()).unwrap();
+            let mut gdn_rec = device.buffer(256 * size_of::<f32>()).unwrap();
+            let mut ple_conv = device.buffer(2 * 16 * size_of::<f32>()).unwrap();
+            let gdn_conv_vals: Vec<f32> = (0..3 * 32).map(|i| (i as f32) * 0.125 - 2.0).collect();
+            let gdn_rec_vals: Vec<f32> =
+                (0..256).map(|i| ((i % 29) as f32 - 14.0) * 0.25).collect();
+            let ple_conv_vals: Vec<f32> = (0..2 * 16).map(|i| (i as f32) * -0.5 + 3.0).collect();
+            gdn_conv
+                .write_range(
+                    0,
+                    &gdn_conv_vals
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            gdn_rec
+                .write_range(
+                    0,
+                    &gdn_rec_vals
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            ple_conv
+                .write_range(
+                    0,
+                    &ple_conv_vals
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+
+            let mut sess = Qwen4Session {
+                device: Arc::clone(&device),
+                max_context,
+                kv_lease: pool.acquire_lease(),
+                kv_format,
+                indexer_format,
+                seq_len: 0,
+                compress_ratio,
+                positions: Vec::new(),
+                positions_buf: PagedArenaBuffer::new(&device, max_context, 3 * size_of::<u32>())
+                    .unwrap(),
+                block_positions_buf: PagedArenaBuffer::new(
+                    &device,
+                    max_blocks,
+                    3 * size_of::<u32>(),
+                )
+                .unwrap(),
+                layers: vec![
+                    LayerSessionState::Gdn(GdnSessionState {
+                        conv_state: gdn_conv,
+                        conv_state_len: 3,
+                        conv_dim: 32,
+                        recurrent_state: gdn_rec,
+                        recurrent_elems: 256,
+                        pending: None,
+                    }),
+                    LayerSessionState::Qsa(QsaSessionState {
+                        k_cache: PagedArenaBuffer::new(&device, max_context, row_bytes).unwrap(),
+                        v_cache: PagedArenaBuffer::new(&device, max_context, row_bytes).unwrap(),
+                        kv_row_bytes: row_bytes,
+                        indexer_format,
+                        indexer_raw_keys: PagedArenaBuffer::new(
+                            &device,
+                            max_context,
+                            idx_row_bytes,
+                        )
+                        .unwrap(),
+                        indexer_pooled_keys: PagedArenaBuffer::new(
+                            &device,
+                            max_blocks,
+                            idx_row_bytes,
+                        )
+                        .unwrap(),
+                        indexer_head_dim: idx_hd,
+                        indexer_compress_ratio: compress_ratio,
+                        indexer_complete_blocks: 0,
+                    }),
+                ],
+                ple_states: vec![
+                    None,
+                    Some(PleSessionState {
+                        token_context: vec![11, 22, 33],
+                        conv_state: ple_conv,
+                        conv_state_len: 2,
+                        channels: 16,
+                        eos_token_id: 0,
+                        spec_backup: None,
+                    }),
+                ],
+                spec_gdn_pending_rows: 0,
+                spec_gdn_active: 0,
+                spec_inflight_rows: 0,
+                spec_step_positions: Vec::new(),
+                tree_meta: None,
+                pending_tree_compaction: None,
+                resident_chunk_ids: Vec::new(),
+            };
+
+            // Populate 1 full chunk (1024 tokens) + 19 tail tokens (4 complete blocks + 3 raw tail rows).
+            let seq_len = QWEN4_KV_CHUNK_TOKENS + 19;
+            sess.ensure_capacity(seq_len).unwrap();
+            sess.seq_len = seq_len;
+            sess.positions = (0..seq_len as i32).map(|i| [i, i, i]).collect();
+            if let LayerSessionState::Qsa(qsa) = &mut sess.layers[1] {
+                let k_bytes: Vec<u8> = (0..seq_len * row_bytes)
+                    .map(|i| ((i * 37 + 13) & 0xff) as u8)
+                    .collect();
+                let v_bytes: Vec<u8> = (0..seq_len * row_bytes)
+                    .map(|i| ((i * 53 + 7) & 0xff) as u8)
+                    .collect();
+                let pooled_blks = seq_len / compress_ratio;
+                let pooled_bytes: Vec<u8> = (0..pooled_blks * idx_row_bytes)
+                    .map(|i| ((i * 29 + 5) & 0xff) as u8)
+                    .collect();
+                let raw_bytes: Vec<u8> = (0..seq_len * idx_row_bytes)
+                    .map(|i| ((i * 19 + 3) & 0xff) as u8)
+                    .collect();
+                qsa.k_cache.write_range(0, &k_bytes).unwrap();
+                qsa.v_cache.write_range(0, &v_bytes).unwrap();
+                qsa.indexer_pooled_keys
+                    .write_range(0, &pooled_bytes)
+                    .unwrap();
+                qsa.indexer_raw_keys.write_range(0, &raw_bytes).unwrap();
+                qsa.indexer_complete_blocks = pooled_blks;
+            }
+
+            let tokens: Vec<u32> = (0..seq_len as u32).map(|i| (i % 100) + 1).collect();
+            let chunk_ids = compute_chunk_prefix_ids(0x1234_5678, &tokens);
+            assert_eq!(chunk_ids.len(), 1);
+
+            let i8_bytes = state_codec_i8_b32_layer_bytes(256);
+            let i8_stride = i8_bytes.next_multiple_of(4);
+            let total_elems = gdn_conv_vals.len() + ple_conv_vals.len();
+            let mut gpu_cap = Qwen4GpuStateCapture {
+                staging_buf: device.buffer(total_elems * size_of::<f32>()).unwrap(),
+                total_elems,
+                gdn_i8_buf: Some(device.buffer(i8_stride).unwrap()),
+                gdn_i8_total_bytes: i8_stride,
+                gdn_spans: vec![GdnCaptureSpan {
+                    layer_idx: 0,
+                    conv_elem_offset: 0,
+                    conv_elems: gdn_conv_vals.len(),
+                    rec_elem_offset: 0,
+                    rec_elems: gdn_rec_vals.len(),
+                    rec_i8_byte_offset: 0,
+                    rec_i8_bytes: i8_bytes,
+                    rec_i8_stride_bytes: i8_stride,
+                }],
+                ple_spans: vec![PleCaptureSpan {
+                    layer_idx: 1,
+                    conv_elem_offset: gdn_conv_vals.len(),
+                    conv_elems: ple_conv_vals.len(),
+                    conv_state_len: 2,
+                    channels: 16,
+                }],
+                qsa_staging_buf: None,
+                qsa_plan: None,
+            };
+
+            // 1. Full capture from start_tok = 0 (captures chunk 0 + tail + raw tail).
+            gpu_cap
+                .prepare_qsa_capture(&device, &sess, 0, seq_len)
+                .unwrap();
+            let enc = device.encode().unwrap();
+            sess.encode_gpu_state_capture(&enc, &gpu_cap).unwrap();
+            enc.finish().unwrap();
+
+            let (ref_snap, ref_i8) = sess
+                .snapshot_chunked_i8_from_gpu_capture(&gpu_cap, &chunk_ids, &[])
+                .unwrap();
+            let meta_full = sess
+                .capture_gpu_host_meta(chunk_ids.clone(), Vec::new())
+                .unwrap();
+            let (mat_snap, mat_i8) = gpu_cap.materialize_chunked(&meta_full).unwrap();
+            assert_eq!(mat_snap, ref_snap);
+            assert_eq!(mat_i8.as_deref(), Some(ref_i8.as_slice()));
+
+            // 2. Delta capture from start_tok = 1024 reusing chunk 0 via `existing_full`,
+            //    followed by immediate `sess.reset()` BEFORE `materialize_chunked`!
+            gpu_cap
+                .prepare_qsa_capture(&device, &sess, QWEN4_KV_CHUNK_TOKENS, seq_len)
+                .unwrap();
+            let enc2 = device.encode().unwrap();
+            sess.encode_gpu_state_capture(&enc2, &gpu_cap).unwrap();
+            enc2.finish().unwrap();
+            let meta_delta = sess
+                .capture_gpu_host_meta(chunk_ids.clone(), ref_snap.full_chunks.clone())
+                .unwrap();
+
+            // Destroy and zero all live session buffers immediately after GPU capture.
+            sess.reset();
+
+            let (delta_snap, delta_i8) = gpu_cap.materialize_chunked(&meta_delta).unwrap();
+            assert_eq!(delta_snap, ref_snap);
+            assert_eq!(delta_i8.as_deref(), Some(ref_i8.as_slice()));
+        }
     }
 }

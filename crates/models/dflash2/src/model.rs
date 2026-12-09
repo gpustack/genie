@@ -83,6 +83,7 @@ use metal::dflash::{
     ConvBuffers, ConvShape, DflashError, DraftAttentionShape, Fp8Shape, SelectGeometry,
     SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
 };
+use metal::nn::moe::{encode_copy_bf16_unpadded, COPY_BF16_VEC4_KERNEL};
 use metal::nn::{
     encode_bf16_matmul_tensor_strided, encode_f32_to_bf16_into, encode_f32_to_f16_g64_into,
     encode_f32_to_f16_into, encode_f32_to_i8_g64_into, encode_mma_f32_to_f16,
@@ -147,6 +148,7 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "dflash_embed_q4_fwht32_rmsnorm_to_i8_g32",
     "dflash_capture_stage_bf16_ring",
     "dflash_capture_unstage_bf16_ring",
+    COPY_BF16_VEC4_KERNEL,
     "q4_matmul_few_rows_partial",
     "q4_matmul_few_rows_reduce",
     "add",
@@ -2358,6 +2360,97 @@ impl DrafterContextSnapshot {
     }
 }
 
+/// Reusable `StorageModeShared` GPU staging buffer for single-graph capture of
+/// a [`DrafterContext`]'s live BF16 K/V sliding-window rings.
+///
+/// Encoding [`DrafterContext::encode_gpu_snapshot`] inside the same Metal
+/// [`Encoder`] as prefill + drafter commit captures all live ring rows on GPU
+/// so the scheduler can hand off the capture handle to a background worker
+/// thread with zero synchronous CPU readback between Token 1 and Token 2.
+pub struct DrafterGpuStateCapture {
+    staging_buf: Buffer,
+    layers: usize,
+    sliding_window: usize,
+    row_bytes: usize,
+    layer_stride_bytes: usize,
+    captured_committed: u64,
+    captured_active_rows: usize,
+}
+
+impl fmt::Debug for DrafterGpuStateCapture {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DrafterGpuStateCapture")
+            .field("layers", &self.layers)
+            .field("sliding_window", &self.sliding_window)
+            .field("row_bytes", &self.row_bytes)
+            .field("captured_committed", &self.captured_committed)
+            .field("captured_active_rows", &self.captured_active_rows)
+            .finish()
+    }
+}
+
+impl DrafterGpuStateCapture {
+    /// Allocate a contiguous `StorageModeShared` staging buffer covering all
+    /// key and value ring slots for `geometry`.
+    pub fn new(device: &Device, geometry: &DrafterGeometry) -> Result<Self, DrafterError> {
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .saturating_mul(geometry.attention.head_dim)
+            .saturating_mul(2);
+        let max_layer_bytes = geometry.sliding_window.saturating_mul(row_bytes);
+        let layer_stride_bytes = max_layer_bytes.next_multiple_of(16);
+        let total_bytes = geometry
+            .layers
+            .saturating_mul(2)
+            .saturating_mul(layer_stride_bytes)
+            .max(64);
+        let staging_buf = device.buffer(total_bytes)?;
+        Ok(Self {
+            staging_buf,
+            layers: geometry.layers,
+            sliding_window: geometry.sliding_window,
+            row_bytes,
+            layer_stride_bytes,
+            captured_committed: 0,
+            captured_active_rows: 0,
+        })
+    }
+
+    /// Total bytes of the underlying GPU staging buffer.
+    pub fn byte_len(&self) -> usize {
+        self.staging_buf.len()
+    }
+
+    /// Materialize a host [`DrafterContextSnapshot`] from the completed GPU
+    /// capture without touching any live [`DrafterContext`].
+    pub fn materialize(&self) -> Result<DrafterContextSnapshot, DrafterError> {
+        let copy_bytes = self.captured_active_rows.saturating_mul(self.row_bytes);
+        let mut keys = Vec::with_capacity(self.layers);
+        let mut values = Vec::with_capacity(self.layers);
+        for layer_idx in 0..self.layers {
+            if copy_bytes == 0 {
+                keys.push(Vec::new());
+                values.push(Vec::new());
+            } else {
+                let k_off = layer_idx
+                    .saturating_mul(2)
+                    .saturating_mul(self.layer_stride_bytes);
+                let v_off = k_off.saturating_add(self.layer_stride_bytes);
+                keys.push(self.staging_buf.read_range(k_off, copy_bytes)?);
+                values.push(self.staging_buf.read_range(v_off, copy_bytes)?);
+            }
+        }
+        Ok(DrafterContextSnapshot {
+            committed: self.captured_committed,
+            active_rows: self.captured_active_rows,
+            keys,
+            values,
+        })
+    }
+}
+
 impl DrafterContext {
     /// Clear any unflushed staged prefill capture without deallocating its ring buffer.
     pub fn clear_staged(&self) {
@@ -2430,6 +2523,78 @@ impl DrafterContext {
             keys,
             values,
         })
+    }
+
+    /// Encode bit-exact GPU-to-GPU copies of the live ring rows (`0..active_rows`)
+    /// into `dst` inside an active Metal [`Encoder`].
+    ///
+    /// Uses `copy_bf16_vec4` (`ushort`/`ushort4` integer loads/stores) so
+    /// arbitrary BF16 payloads are preserved bit-for-bit without NaN
+    /// canonicalization.
+    pub fn encode_gpu_snapshot(
+        &self,
+        encoder: &Encoder<'_>,
+        geometry: &DrafterGeometry,
+        dst: &mut DrafterGpuStateCapture,
+    ) -> Result<(), DrafterError> {
+        {
+            let guard = self.staged_uzu.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|s| s.rows > 0) {
+                return Err(DrafterError::CaptureShape(
+                    "staged prefill capture pending flush".to_string(),
+                ));
+            }
+        }
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .saturating_mul(geometry.attention.head_dim)
+            .saturating_mul(2);
+        if self.keys.len() != dst.layers
+            || self.values.len() != dst.layers
+            || row_bytes != dst.row_bytes
+            || geometry.sliding_window > dst.sliding_window
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "drafter_gpu_state_capture.geometry".to_string(),
+                found: vec![
+                    self.keys.len(),
+                    self.values.len(),
+                    row_bytes,
+                    geometry.sliding_window,
+                ],
+                wanted: vec![dst.layers, dst.layers, dst.row_bytes, dst.sliding_window],
+            });
+        }
+        let active_rows = self.context_rows(geometry);
+        let copy_bytes = active_rows.saturating_mul(row_bytes);
+        dst.captured_committed = self.committed;
+        dst.captured_active_rows = active_rows;
+        if copy_bytes == 0 {
+            return Ok(());
+        }
+        if !copy_bytes.is_multiple_of(2) {
+            return Err(DrafterError::UnexpectedShape {
+                name: "drafter_gpu_state_capture.copy_bytes".to_string(),
+                found: vec![copy_bytes],
+                wanted: vec![copy_bytes.next_multiple_of(2)],
+            });
+        }
+        let elem_count = copy_bytes / 2;
+        encoder.memory_barrier_buffers();
+        for (layer_idx, (k, v)) in self.keys.iter().zip(self.values.iter()).enumerate() {
+            let k_off = layer_idx
+                .saturating_mul(2)
+                .saturating_mul(dst.layer_stride_bytes);
+            let v_off = k_off.saturating_add(dst.layer_stride_bytes);
+            let k_src = k.byte_slice(0, copy_bytes)?;
+            let k_dst = dst.staging_buf.byte_slice(k_off, copy_bytes)?;
+            encode_copy_bf16_unpadded(encoder, &k_src, &k_dst, elem_count)?;
+            let v_src = v.byte_slice(0, copy_bytes)?;
+            let v_dst = dst.staging_buf.byte_slice(v_off, copy_bytes)?;
+            encode_copy_bf16_unpadded(encoder, &v_src, &v_dst, elem_count)?;
+        }
+        Ok(())
     }
 
     /// Restore a previously captured [`DrafterContextSnapshot`] into the
@@ -9045,6 +9210,88 @@ mod tests {
             STANDALONE_DRAFTER_KERNELS.contains(&CONTEXT_KV_RING_BF16_PAIR_KERNEL),
             "STANDALONE_DRAFTER_KERNELS must register {CONTEXT_KV_RING_BF16_PAIR_KERNEL}"
         );
+        assert!(
+            STANDALONE_DRAFTER_KERNELS.contains(&COPY_BF16_VEC4_KERNEL),
+            "STANDALONE_DRAFTER_KERNELS must register {COPY_BF16_VEC4_KERNEL}"
+        );
+    }
+
+    #[test]
+    fn drafter_gpu_state_capture_matches_cpu_snapshot_bit_exact() {
+        let Ok(device) = Device::open(&[COPY_BF16_VEC4_KERNEL]) else {
+            return;
+        };
+        let geometry = DrafterGeometry {
+            block_size: 4,
+            layers: 3,
+            hidden: 64,
+            intermediate: 128,
+            attention: AttentionSplit {
+                query_dim: 512,
+                kv_dim: 256,
+                query_heads: 4,
+                kv_heads: 2,
+                head_dim: 128,
+            },
+            conv_group_size: 0,
+            conv_kernel_size: 0,
+            capture_layers: 2,
+            target_layer_ids: vec![0, 1],
+            vocab_size: 128,
+            rope_theta: 10_000.0,
+            sliding_window: 16,
+            mask_token_id: 0,
+            is_causal: true,
+            has_weaver_anchor: false,
+        };
+        let mut ctx = DrafterContext::new(&device, geometry.clone()).unwrap();
+        let mut cap = DrafterGpuStateCapture::new(&device, &geometry).unwrap();
+
+        // Populate rings with deterministic bytes including FP32 sNaN-like patterns
+        // to prove bit-exact integer copy without NaN canonicalization.
+        let row_bytes = geometry.attention.kv_heads * geometry.attention.head_dim * 2;
+        let full_ring_bytes = geometry.sliding_window * row_bytes;
+        for l in 0..geometry.layers {
+            let k_bytes: Vec<u8> = (0..full_ring_bytes)
+                .map(|i| {
+                    if i % 8 < 4 {
+                        [0x01, 0x00, 0x80, 0x7f][i % 4] // sNaN bit pattern
+                    } else {
+                        ((l * 53 + i * 17 + 9) & 0xff) as u8
+                    }
+                })
+                .collect();
+            let v_bytes: Vec<u8> = (0..full_ring_bytes)
+                .map(|i| ((l * 97 + i * 31 + 3) & 0xff) as u8)
+                .collect();
+            ctx.keys[l].write_range(0, &k_bytes).unwrap();
+            ctx.values[l].write_range(0, &v_bytes).unwrap();
+        }
+
+        // Test empty (0), partial (7), and wrapped full-window (29 > 16) committed counts.
+        for committed in [0u64, 7, 29] {
+            ctx.committed = committed;
+            let expected = ctx.snapshot(&geometry).unwrap();
+            let enc = device.encode().unwrap();
+            ctx.encode_gpu_snapshot(&enc, &geometry, &mut cap).unwrap();
+            enc.finish().unwrap();
+
+            // Mutate live rings immediately after GPU capture completes to prove
+            // `materialize` is completely decoupled from `DrafterContext`.
+            let sentinel = vec![0xAAu8; full_ring_bytes];
+            if committed == 29 {
+                for l in 0..geometry.layers {
+                    ctx.keys[l].write_range(0, &sentinel).unwrap();
+                    ctx.values[l].write_range(0, &sentinel).unwrap();
+                }
+            }
+
+            let actual = cap.materialize().unwrap();
+            assert_eq!(actual.committed, expected.committed);
+            assert_eq!(actual.active_rows, expected.active_rows);
+            assert_eq!(actual.keys, expected.keys);
+            assert_eq!(actual.values, expected.values);
+        }
     }
 
     #[test]
