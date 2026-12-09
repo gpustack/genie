@@ -11923,7 +11923,7 @@ mod tests {
         use super::super::loop_ops::{
             encode_moe_route_topk, required_loop_ops_kernels, MoeScoringKind,
         };
-        use super::super::{encode_f32_to_f16, Device};
+        use super::super::{encode_f32_to_f16, q4_tensor_padded_rows, Device};
 
         const TOLERANCE_ABS: f32 = 1e-4;
         const UNALIGNED_OFFSET: usize = 9;
@@ -12140,7 +12140,9 @@ mod tests {
             b
         };
         let x_all = device.buffer_from_bytes(&f32_to_bytes(&x_host)).unwrap();
-        let x_half_all = device.buffer(max_tokens * d * 2).unwrap();
+        let x_half_all = device
+            .buffer(q4_tensor_padded_rows(max_tokens) * d * 2)
+            .unwrap();
         if scratch.is_some() {
             let enc = device.encode().unwrap();
             encode_f32_to_f16(&enc, &x_all, &x_half_all, max_tokens, d).unwrap();
