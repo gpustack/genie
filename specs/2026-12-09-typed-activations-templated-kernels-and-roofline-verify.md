@@ -1,6 +1,6 @@
 # Spec: Typed Activation Views, Bit-Width-Templated Small-M Kernels, and Roofline Verification Gates
 
-Status: Planned
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -177,59 +177,59 @@ impl RawF16Act {
 
 ### Implementation Plan
 
-- [ ] **T1 · Typed activation module and LinearScratch expand**
+- [x] **T1 · Typed activation module and LinearScratch expand**
       Blocked by: None
       Owns: `crates/metal/src/nn/activation.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/nn/linear_dispatch.rs`, `crates/metal/src/nn/moe.rs`, `crates/metal/src/nn/gated_hc.rs`
       Gate: review
       Acceptance: `F32Act`, `RawF16Act` (separating `rows` from `zero_padded_rows`), `RawBf16Act`, `SkinnyF16Act`, `MxuF16G64Act`, `W4A8Int8Act`, and `LinearInput` exist with bounds and same-buffer overlap checks. `LinearScratch` separates `skinny_row_sums` from `mxu_or_w4a8_scales` while keeping legacy `activation_ready` compiling. `encode_f32_to_f16_into` sets `zero_padded_rows = q4_tensor_padded_rows(rows)`. `check_q8_tensor_buffers` and `linear_dispatch.rs` require only `rows` for `sg_tensor_*` while cooperative `matmul_tensor` enforces `require_zero_padded_rows(q4_tensor_padded_rows(rows))`.
       Verify: `cargo test -p metal --lib activation && cargo test -p metal --lib linear_dispatch`
 
-- [ ] **T2 · Migrate `qwen4` and `engine` vocabulary bridge**
+- [x] **T2 · Migrate `qwen4` and `engine` vocabulary bridge**
       Blocked by: T1
       Owns: `crates/models/qwen4/src/**`, `crates/engine/src/qwen4_resident.rs`
       Acceptance: `hc.rs`, `model.rs`, and `qwen4_resident.rs` replace `HcF16Format` and raw `f16_ready` / `raw_f16_ready` booleans with typed activation views. `crates/models/qwen4/src/model.rs` fixes its `total_rows.next_multiple_of(32)` staging guard to `q4_tensor_padded_rows(total_rows)`. `x_pre_half` and `alongside_route_plan -> alongside_w13` pass `RawF16Act`.
       Verify: `cargo test -p qwen4 --lib && cargo test -p engine --lib qwen4`
 
-- [ ] **T3 · Migrate `qwen3_5` and `dflash2`**
+- [x] **T3 · Migrate `qwen3_5` and `dflash2`**
       Blocked by: T1
       Owns: `crates/models/qwen3_5/src/**`, `crates/models/dflash2/src/**`
       Acceptance: `qwen3_5` `partial` sub-views (`F32Act`, unpadded `RawF16Act` for `HalfMmaWide`, padded `RawF16Act` for `TensorMatmul`, `MxuF16G64Act`) and `dflash2` `MetalVocabularyRef` plus `workspace` sub-views construct typed views with zero `row_sums`/`scales` aliasing.
       Verify: `cargo test -p qwen3_5 --lib && cargo test -p dflash2 --lib`
 
-- [ ] **T4 · Migrate `inkling2`, `hy4_flash`, `minicpm5`, and `ane`**
+- [x] **T4 · Migrate `inkling2`, `hy4_flash`, `minicpm5`, and `ane`**
       Blocked by: T1
       Owns: `crates/models/inkling2/src/**`, `crates/models/hy4_flash/src/**`, `crates/models/minicpm5/src/**`, `crates/models/ane/src/**`
       Acceptance: `inkling2` `DualActivationScratch` replaces bool flags with `Option<RawF16Act>` and `Option<W4A8Int8Act>`. `minicpm5` separates `skinny_row_sums` from `mxu_or_w4a8_scales`. `hy4_flash` and `ane/src/prefill.rs` use typed activation constructors.
       Verify: `cargo test -p inkling2 --lib && cargo test -p hy4_flash --lib && cargo test -p minicpm5 --lib && cargo test -p ane --lib`
 
-- [ ] **T5 · Contract legacy `activation_ready` and untyped scratch aliases**
+- [x] **T5 · Contract legacy `activation_ready` and untyped scratch aliases**
       Blocked by: T2, T3, T4
-      Owns: `crates/metal/src/nn.rs`, `crates/metal/src/nn/linear_dispatch.rs`, `crates/metal/src/nn/moe.rs`
+      Owns: `crates/metal/src/nn.rs`, `crates/metal/src/nn/linear_dispatch.rs`, `crates/metal/src/nn/moe.rs`, `crates/metal/src/nn/moe_pool.rs`, `crates/metal/tests/test_inkling2_prefill.rs`, `tools/verify/src/kernels.rs`
       Gate: review
       Acceptance: `LinearScratch.activation_ready`, untyped `row_sums` alias, and raw `Option<&Buffer>` `x_pre_half` overloads are deleted. Zero legacy callers remain across the workspace.
       Verify: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --lib`
 
-- [ ] **T6 · PoC and MSL template unification for `Q4/Q5/Q6/Q8` small-M TensorOps**
+- [x] **T6 · PoC and MSL template unification for `Q4/Q5/Q6/Q8` small-M TensorOps**
       Blocked by: None
       Owns: `crates/metal/kernels/nn_linear_tensor.metal`, `crates/metal/kernels/nn_relpos_attention_split.metal`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`
       Gate: review
       Acceptance: One `template <uint BITS>` unpacker (with specialized `Q5` `(cx >> 1) * 5 + (cx & 1) * 2` 3-word window addressing and branchless FP16 exponent injection staying under `104` VGPRs on `SK = 8`) instantiates `Q4/Q5/Q6/Q8` across `sk{4,8}_r8`, `sk{4,8}_m16`, `sk4_m32`, `sk{4,8}_r32`, `m16_sk8_part`, `gate_up_swiglu_sg_tensor_sk8_m16_to_f16`, and `hc_up_gated_mix_q{4,5,6,8}_g64_m16`. `Q6` `sk{4_m32,8_m16,4_r32,8_r32}` moves atomically out of `nn_relpos_attention_split.metal`. `TENSOR_KERNEL_FUNCTIONS`, `KernelFamily::classify`, and `shipped_kernel_names_forbid_small_m_row_count_tokens` (including `RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS` and `QUANT_TENSOR_KERNELS`) are updated and compile cleanly.
       Verify: `make lint metallib && cargo test -p metal --lib metallib && cargo test -p metal --lib attribution`
 
-- [ ] **T7 · Wire unified `Q4/Q5/Q6/Q8` small-M dispatch and verify latency parity**
+- [x] **T7 · Wire unified `Q4/Q5/Q6/Q8` small-M dispatch and verify latency parity**
       Blocked by: T5, T6
       Owns: `crates/metal/src/nn/linear_dispatch.rs`, `crates/metal/src/nn/moe.rs`, `crates/metal/tests/test_gated_hc_kernels.rs`, `.agents/skills/genie-metal-kernels-overview/**`
       Gate: review
       Acceptance: Typed encoders wire all new `Q4/Q5/Q6/Q8` small-M kernels. `linear_dispatch.rs` splits `K_Q{5,6,8}_SKINNY_TENSOR` from `BaselineMma`/`HalfMma` `K_Q{5,6,8}_SKINNY`, routes `Q5/Q6/Q8` uniformly, and routes non-MXU `Q4` `M = 2..8` only where head-to-head measurements beat `Q4SkinnyF16` (`S = 8`). Existing `Q6` and `Q8` latencies remain within `<= 2%`. Hardware findings are recorded in `.agents/skills/genie-metal-kernels-overview/`.
       Verify: `cargo test -p metal --lib linear_dispatch && cargo test -p metal --features device-tests --test test_gated_hc_kernels`
 
-- [ ] **T8 · Precision-matrix parity suite and `TENSOR_METALLIB` digest**
+- [x] **T8 · Precision-matrix parity suite and `TENSOR_METALLIB` digest**
       Blocked by: T7
       Owns: `tools/verify/src/kernels.rs`, `tools/verify/src/kernels/gated_hc_suites.rs`, `tools/verify/README.md`
       Acceptance: `tools/verify` JSON output includes both `KERNEL_METALLIB` and `TENSOR_METALLIB` SHA-256 digests. `affine_g64_small_m_matrix` passes FP64 CPU parity across `Q4/Q5/Q6/Q8`, `M ∈ {1, 2, 7, 8, 9, 14, 16, 17, 32, 35, 129, 140}`, `K ∈ {64, 128, 2048, 8192}`, unaligned `N ∈ {17, 33, 130, 132, 2560, 4100}`, stale `0x7E00` (`f16::NAN`) tail-row poisoning, and rejects `--negative-control` (including a 1-bit-shifted `Q5` bitstream).
       Verify: `make verify && make verify negative-control`
 
-- [ ] **T9 · Hardware-sensed cold-DRAM Roofline gate and CI wiring**
+- [x] **T9 · Hardware-sensed cold-DRAM Roofline gate and CI wiring**
       Blocked by: T7
       Owns: `tools/verify/src/roofline.rs`, `tools/verify/src/main.rs`, `hack/verify.sh`, `hack/ci.sh`
       Gate: review

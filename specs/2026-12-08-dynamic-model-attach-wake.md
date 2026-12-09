@@ -1,6 +1,6 @@
 # Spec: Dynamic Model Attach, Detach, and On-Demand Wake
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary
