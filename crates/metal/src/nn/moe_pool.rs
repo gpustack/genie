@@ -1539,6 +1539,7 @@ pub fn encode_moe_interleave_w13_slots(
 #[cfg(all(test, feature = "device-tests"))]
 mod tests {
     use super::*;
+    use crate::nn::activation::RawF16Act;
     use crate::nn::encode_f32_to_f16;
     use crate::nn::loop_ops::{
         encode_moe_route_topk, required_loop_ops_kernels, MoeActivationKind, MoeGroupedWorkspace,
@@ -1546,8 +1547,9 @@ mod tests {
     };
     use crate::nn::moe::{
         encode_moe_bucketed_gemm_tensor_w4a8_wave,
-        encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue, encode_moe_bucketed_gemm_tensor_wave,
-        encode_moe_bucketed_gemm_tensor_with_x_half_epilogue, encode_moe_bucketed_gemm_wave,
+        encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue,
+        encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue,
+        encode_moe_bucketed_gemm_tensor_with_x_half_act_wave, encode_moe_bucketed_gemm_wave,
         encode_moe_bucketed_gemm_with_epilogue, encode_moe_combine_canonical,
         encode_moe_combine_rows, encode_moe_combine_rows_canonical, encode_moe_indirect_gemv_wave,
         encode_moe_indirect_gemv_with_epilogue, MoeCombineEpilogue,
@@ -3149,13 +3151,14 @@ mod tests {
                 // C2: Apple10 FP16 TensorOps (`x_pre_half = None` and `Some`) + W4A8 TensorOps:
                 if !matches!(prec_case, TestPrec::F32) && device.supports_moe_tensor_gemm() {
                     for use_pre_half in [false, true] {
-                        let xh_opt = use_pre_half.then_some(&x_half_buf);
+                        let xh_opt = use_pre_half
+                            .then(|| RawF16Act::unpadded(x_half_buf.clone(), t_pre, d).unwrap());
                         let out_full = device.buffer(t_pre * d * 4).unwrap();
                         let enc = device.encode().unwrap();
-                        encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+                        encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
                             &enc,
                             &x_buf,
-                            xh_opt,
+                            xh_opt.clone(),
                             full_w13_view,
                             full_w2_view,
                             &ws_full,
@@ -3186,11 +3189,11 @@ mod tests {
                             stream_ws.write_wave_topk_ids(wave_idx, &w_slots).unwrap();
 
                             let enc_w = device.encode().unwrap();
-                            ey_bf16 = encode_moe_bucketed_gemm_tensor_wave(
+                            ey_bf16 = encode_moe_bucketed_gemm_tensor_with_x_half_act_wave(
                                 &enc_w,
                                 stream_ws.wave_topk_buffer(wave_idx),
                                 &x_buf,
-                                xh_opt,
+                                xh_opt.clone(),
                                 pool.w13_view(),
                                 pool.w2_view(),
                                 &ws_stream,
@@ -3497,7 +3500,7 @@ mod tests {
                     )
                     .unwrap();
                 } else if device.supports_moe_tensor_gemm() {
-                    encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+                    encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
                         &enc_f,
                         &x_buf,
                         None,
@@ -3565,7 +3568,7 @@ mod tests {
                         )
                         .unwrap()
                     } else if device.supports_moe_tensor_gemm() {
-                        encode_moe_bucketed_gemm_tensor_wave(
+                        encode_moe_bucketed_gemm_tensor_with_x_half_act_wave(
                             &enc_w,
                             stream_ws.wave_topk_buffer(wave_idx),
                             &x_buf,

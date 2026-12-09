@@ -135,19 +135,42 @@ impl KernelFamily {
             | "q4_f16_staged_residual_m64"
             | "q4_f16_staged_up_swiglu_m48"
             | "q4_f16_staged_up_swiglu_m64"
+            | "q4_matmul_sg_tensor_sk4_r8"
+            | "q4_matmul_sg_tensor_sk8_r8"
+            | "q4_matmul_sg_tensor_sk4_m16"
+            | "q4_matmul_sg_tensor_sk8_m16"
+            | "q4_matmul_sg_tensor_sk4_m32"
+            | "q4_matmul_sg_tensor_sk4_r32"
+            | "q4_matmul_sg_tensor_sk8_r32"
+            | "q4_matmul_sg_tensor_m16_sk8_part"
+            | "q4_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
+            | "hc_up_gated_mix_q4_g64_m16"
             | "q5_matmul_tensor"
             | "q5_matmul_tensor_m64"
+            | "q5_matmul_sg_tensor_sk4_r8"
+            | "q5_matmul_sg_tensor_sk8_r8"
+            | "q5_matmul_sg_tensor_sk4_m16"
+            | "q5_matmul_sg_tensor_sk8_m16"
+            | "q5_matmul_sg_tensor_sk4_m32"
+            | "q5_matmul_sg_tensor_sk4_r32"
+            | "q5_matmul_sg_tensor_sk8_r32"
+            | "q5_matmul_sg_tensor_m16_sk8_part"
+            | "q5_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
+            | "hc_up_gated_mix_q5_g64_m16"
             | "q6_matmul_tensor"
             | "q6_matmul_tensor_m64"
             | "q6_matmul_tensor_m32"
             | "q6_matmul_sg_tensor_m32"
+            | "q6_matmul_sg_tensor_sk4_m16"
             | "q6_matmul_sg_tensor_sk4_m32"
             | "q6_matmul_sg_tensor_sk8_m16"
             | "q6_matmul_sg_tensor_sk4_r32"
             | "q6_matmul_sg_tensor_sk8_r32"
             | "q6_matmul_sg_tensor_sk4_r8"
             | "q6_matmul_sg_tensor_sk8_r8"
+            | "q6_matmul_sg_tensor_m16_sk8_part"
             | "q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
+            | "hc_up_gated_mix_q6_g64_m16"
             | "q6_matmul_tensor_split5"
             | "q6_matmul_tensor_split5_m64"
             | "q6_matmul_tensor_split5_m32"
@@ -161,8 +184,15 @@ impl KernelFamily {
             | "q8_matmul_tensor_m64"
             | "q8_matmul_tensor_m32"
             | "q8_matmul_sg_tensor_m32"
+            | "q8_matmul_sg_tensor_sk4_r8"
+            | "q8_matmul_sg_tensor_sk8_r8"
             | "q8_matmul_sg_tensor_sk4_m16"
+            | "q8_matmul_sg_tensor_sk8_m16"
+            | "q8_matmul_sg_tensor_sk4_m32"
+            | "q8_matmul_sg_tensor_sk4_r32"
+            | "q8_matmul_sg_tensor_sk8_r32"
             | "q8_matmul_sg_tensor_m16_sk8_part"
+            | "q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
             | "hc_up_gated_mix_q8_g64_m16"
             | "loop_down_bf16_f16a_batched_row_f16out"
             | "loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16"
@@ -1990,6 +2020,36 @@ mod tests {
                 KernelFamily::Matmul,
                 "{kernel} must classify as matmul"
             );
+        }
+    }
+
+    #[test]
+    fn templated_affine_g64_small_m_tensor_kernels_classify_under_matmul() {
+        for bits in [4, 5, 6, 8] {
+            for pattern in [
+                format!("q{bits}_matmul_sg_tensor_sk4_r8"),
+                format!("q{bits}_matmul_sg_tensor_sk8_r8"),
+                format!("q{bits}_matmul_sg_tensor_sk4_m16"),
+                format!("q{bits}_matmul_sg_tensor_sk8_m16"),
+                format!("q{bits}_matmul_sg_tensor_sk4_m32"),
+                format!("q{bits}_matmul_sg_tensor_sk4_r32"),
+                format!("q{bits}_matmul_sg_tensor_sk8_r32"),
+                format!("q{bits}_matmul_sg_tensor_m16_sk8_part"),
+                format!("q{bits}_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"),
+                format!("hc_up_gated_mix_q{bits}_g64_m16"),
+            ] {
+                let family = KernelFamily::classify(&pattern);
+                assert_ne!(
+                    family,
+                    KernelFamily::Other,
+                    "{pattern} must not fall through to KernelFamily::Other"
+                );
+                assert_eq!(
+                    family,
+                    KernelFamily::Matmul,
+                    "{pattern} must classify as KernelFamily::Matmul"
+                );
+            }
         }
     }
 }

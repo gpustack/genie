@@ -32,8 +32,8 @@ Maximize DRAM bandwidth and Neural Accelerator utilization across the entire sma
   - `8×` (`W = 4`, `32` rows via zero-SRAM `q4_matmul_tensor_m32`): **`162.6–167.0 → 190.8 tok/s`** end-to-end (**`+14.3–17.4%`**), **`194.8 → 248.0–256.6 tok/s`** post-TTFT pure decode (**`+27–32%`**)! `[MEASURED]`
 
 ## When Needed (Trigger)
-- Apple10 `M in 2..=8` wide projections (`K >= 512`): route `r1_n2_s8`, `fused2_r1_s8`, and `fused3_r1_s8` to `S = 8` (`256` threads).
-- Apple10 `M in 9..=32` (`skinny_qmm_max_block_rows(true) == 8`): route Q4 block/speculative projections to zero-SRAM `q4_matmul_tensor_m32` (`64` threads `1×2` for `M <= 16`, `128` threads `2×2` for `17 <= M <= 32`, `BN = 64`), and route `BF16` drafter projections (`M >= 9`) to `bf16_matmul_tensor_strided`. Keep `Q4_SKINNY_MAX_ROWS = 16` on non-TensorOps families (`apple8`).
+- Apple10 `M in 2..=8` wide projections (`K >= 512`): keep `F32Act`/`SkinnyF16Act` on `Q4SkinnyF16` `S = 8` (`256` threads: `r1_n2_s8`, `fused2_r1_s8`, `fused3_r1_s8`, winning `510 vs 489 GB/s` over `f32_to_f16 + q4_matmul_sg_tensor_sk4_r8` on `248,320 × 5,120`), while routing pre-staged `RawF16Act` directly to `q4_matmul_sg_tensor_sk{4,8}_r8` (`398–521 GB/s`, `0` conversion cost, no `32`-row padding requirement).
+- Apple10 `M in 9..=32` (`skinny_qmm_max_block_rows(true) == 8`): route `Q4G64` (`OutputFormat::F32`, both `F32Act` and `RawF16Act`) to intra-TG Split-K `q4_matmul_sg_tensor_sk{4,8}_{m16,r32,m32}` (`504–540 GB/s` at `M = 16`, `1.16×–2.62×` faster than unsplit `q4_matmul_tensor_m32`; `OutputFormat::Bf16` keeps `q4_matmul_tensor_bf16_m32`), and route `BF16` drafter projections (`M >= 9`) to `bf16_matmul_tensor_strided`. Keep `Q4_SKINNY_MAX_ROWS = 16` on non-TensorOps families (`apple8`).
 
 ## Gotchas & Refutations
 - **Refutation (`skinny_f16` `r2` for `M = 9..=16` on Apple10)**: Legacy `simdgroup_matrix<half, 8, 8>` `skinny_f16` `r2` caps at `255–272 GB/s` on M5 Max, losing by `1.56×–1.84×` to zero-SRAM `q4_matmul_tensor_m32` (`420–484 GB/s`). Cap `skinny_qmm` block routing at `M = 8` when `supports_tensor_matmul()` is true. `[MEASURED]`

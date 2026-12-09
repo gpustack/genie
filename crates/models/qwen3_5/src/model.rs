@@ -1319,34 +1319,35 @@ impl<'a> QuantizedWeightRef<'a> {
         let try_mxu_w4a8 = |encoder: &Encoder| -> Result<bool, GpuError> {
             if encoder.device().supports_w4a8_mxu() && in_features.is_multiple_of(nn::Q4_GROUP) {
                 if let Some(mxu_w) = self.inner.mxu.as_deref() {
-                    let storage_rows = nn::w4a8_storage_rows(rows);
-                    let codes_len = (storage_rows * in_features).div_ceil(16) * 16;
-                    let scales_len = (in_features / nn::Q4_GROUP) * storage_rows * 8;
+                    let codes_len = nn::w4a8_codes_bytes(rows, in_features).div_ceil(16) * 16;
+                    let scales_len = nn::w4a8_scales_bytes(rows, in_features);
                     if partial.len() >= codes_len + scales_len {
                         let x_codes = encoder.device().buffer_view(partial, 0, codes_len)?;
                         let x_scales = encoder
                             .device()
                             .buffer_view(partial, codes_len, scales_len)?;
-                        if let Some(signs) = in_signs {
+                        let w4a8_act = if let Some(signs) = in_signs {
+                            let act = nn::W4A8Int8Act::new(x_codes, x_scales, rows, in_features)?;
                             nn::encode_fwht32_in_to_i8_g64(
                                 encoder,
                                 rows,
                                 in_features,
                                 input,
                                 signs,
-                                &x_codes,
-                                &x_scales,
+                                act.codes(),
+                                act.scales(),
                             )?;
+                            act
                         } else {
-                            nn::encode_f32_to_i8_g64(
+                            nn::encode_f32_to_i8_g64_into(
                                 encoder,
                                 rows,
                                 in_features,
                                 input,
                                 &x_codes,
                                 &x_scales,
-                            )?;
-                        }
+                            )?
+                        };
                         let epilogue = match out_signs {
                             Some(out_signs) if out_features.is_multiple_of(32) => {
                                 nn::MxuEpilogue::Fwht32F32 { out_signs }
@@ -1357,8 +1358,8 @@ impl<'a> QuantizedWeightRef<'a> {
                             encoder,
                             rows,
                             in_features,
-                            &x_codes,
-                            &x_scales,
+                            w4a8_act.codes(),
+                            w4a8_act.scales(),
                             mxu_w,
                             out,
                             out_features,
@@ -1383,26 +1384,29 @@ impl<'a> QuantizedWeightRef<'a> {
                 let mxu_w = self.inner.mxu.as_deref().ok_or_else(|| {
                     GpuError::Encode("MxuOnlyQ4 weight missing mxu payload".to_string())
                 })?;
-                let rot_buf;
                 let mat_in = if let Some(signs) = in_signs {
                     let rot_bytes = rows * in_features * 4;
                     if partial.len() >= rot_bytes {
-                        rot_buf = encoder.device().buffer_view(partial, 0, rot_bytes)?;
+                        let rot = nn::F32Act::new(
+                            encoder.device().buffer_view(partial, 0, rot_bytes)?,
+                            rows,
+                            in_features,
+                        )?;
                         nn::encode_fwht32_in_f32(
                             encoder,
                             rows,
                             in_features,
                             input,
                             signs,
-                            &rot_buf,
+                            rot.buf(),
                         )?;
-                        &rot_buf
+                        rot
                     } else {
                         nn::encode_fwht32_in_f32(encoder, rows, in_features, input, signs, input)?;
-                        input
+                        nn::F32Act::new(input.clone(), rows, in_features)?
                     }
                 } else {
-                    input
+                    nn::F32Act::new(input.clone(), rows, in_features)?
                 };
                 let epilogue = match out_signs {
                     Some(out_signs) if out_features.is_multiple_of(32) => {
@@ -1414,7 +1418,7 @@ impl<'a> QuantizedWeightRef<'a> {
                     encoder,
                     rows,
                     in_features,
-                    mat_in,
+                    mat_in.buf(),
                     mxu_w,
                     out,
                     out_features,
@@ -1451,33 +1455,35 @@ impl<'a> QuantizedWeightRef<'a> {
                             encoder
                                 .device()
                                 .buffer_view(partial, row_sums_off, row_sums_bytes)?;
-                        if let Some(signs) = in_signs {
+                        let skinny_act = if let Some(signs) = in_signs {
+                            let act = nn::SkinnyF16Act::new(x_half, row_sums, rows, in_features)?;
                             nn::encode_fwht32_in_to_f16_rowsums(
                                 encoder,
                                 rows,
                                 in_features,
                                 input,
                                 signs,
-                                &x_half,
-                                &row_sums,
+                                act.half(),
+                                act.row_sums(),
                             )?;
+                            act
                         } else {
-                            nn::encode_skinny_f32_to_f16_rowsums(
+                            nn::encode_skinny_f32_to_f16_rowsums_into(
                                 encoder,
                                 rows,
                                 in_features,
                                 input,
                                 &x_half,
                                 &row_sums,
-                            )?;
-                        }
+                            )?
+                        };
                         nn::encode_q4_matmul_skinny_f16(
                             encoder,
                             rows,
                             out_features,
                             in_features,
-                            &x_half,
-                            &row_sums,
+                            skinny_act.half(),
+                            skinny_act.row_sums(),
                             packed,
                             scales,
                             biases,
@@ -1502,26 +1508,29 @@ impl<'a> QuantizedWeightRef<'a> {
                     return finish_out(encoder);
                 }
                 if rows == 1 {
-                    let rot_buf;
                     let mat_in = if let Some(signs) = in_signs {
                         let rot_bytes = in_features * 4;
                         if partial.len() >= rot_bytes {
-                            rot_buf = encoder.device().buffer_view(partial, 0, rot_bytes)?;
+                            let rot = nn::F32Act::new(
+                                encoder.device().buffer_view(partial, 0, rot_bytes)?,
+                                1,
+                                in_features,
+                            )?;
                             nn::encode_fwht32_in_f32(
                                 encoder,
                                 1,
                                 in_features,
                                 input,
                                 signs,
-                                &rot_buf,
+                                rot.buf(),
                             )?;
-                            &rot_buf
+                            rot
                         } else {
                             nn::encode_fwht32_in_f32(encoder, 1, in_features, input, signs, input)?;
-                            input
+                            nn::F32Act::new(input.clone(), 1, in_features)?
                         }
                     } else {
-                        input
+                        nn::F32Act::new(input.clone(), 1, in_features)?
                     };
                     if encoder.supports_row_matmul() && nn::q4_row_serves(in_features) {
                         if nn::q4_row_consolidated() {
@@ -1530,7 +1539,7 @@ impl<'a> QuantizedWeightRef<'a> {
                                 1,
                                 out_features,
                                 in_features,
-                                mat_in,
+                                mat_in.buf(),
                                 packed,
                                 scales,
                                 biases,
@@ -1541,7 +1550,7 @@ impl<'a> QuantizedWeightRef<'a> {
                                 encoder,
                                 out_features,
                                 in_features,
-                                mat_in,
+                                mat_in.buf(),
                                 packed,
                                 scales,
                                 biases,
@@ -1554,7 +1563,7 @@ impl<'a> QuantizedWeightRef<'a> {
                             1,
                             out_features,
                             in_features,
-                            [mat_in, packed, scales, biases, out],
+                            [mat_in.buf(), packed, scales, biases, out],
                         )?;
                     }
                     return finish_out(encoder);
@@ -1564,28 +1573,37 @@ impl<'a> QuantizedWeightRef<'a> {
                         return Ok(());
                     }
                     if encoder.supports_tensor_matmul() {
-                        let needed_half = nn::q4_tensor_padded_rows(rows) * in_features * 2;
+                        let padded_rows = nn::q4_tensor_padded_rows(rows);
+                        let needed_half = padded_rows * in_features * 2;
                         if partial.len() >= needed_half {
                             let x_half = encoder.device().buffer_view(partial, 0, needed_half)?;
                             let shape =
                                 nn::TensorMatmulShape::new(rows, out_features, in_features)?;
-                            if let Some(signs) = in_signs {
+                            let x_act = if let Some(signs) = in_signs {
+                                let act =
+                                    nn::RawF16Act::new(x_half, rows, padded_rows, in_features)?;
                                 nn::encode_fwht32_in_to_tensor_f16(
                                     encoder,
                                     rows,
                                     in_features,
                                     input,
                                     signs,
-                                    &x_half,
+                                    act.buf(),
                                 )?;
-                                nn::encode_q4_matmul_tensor_f16(
-                                    encoder, shape, &x_half, packed, scales, biases, out,
-                                )?;
+                                act
                             } else {
-                                nn::encode_q4_matmul_tensor(
-                                    encoder, shape, input, &x_half, packed, scales, biases, out,
-                                )?;
-                            }
+                                nn::encode_f32_to_f16_into(
+                                    encoder,
+                                    input,
+                                    &x_half,
+                                    rows,
+                                    in_features,
+                                )?
+                            };
+                            let x_buf = x_act.require_zero_padded_rows(padded_rows)?;
+                            nn::encode_q4_matmul_tensor_f16(
+                                encoder, shape, x_buf, packed, scales, biases, out,
+                            )?;
                             return finish_out(encoder);
                         }
                     }
@@ -1598,6 +1616,7 @@ impl<'a> QuantizedWeightRef<'a> {
                             && partial.len() >= needed_half
                         {
                             let x_half = encoder.device().buffer_view(partial, 0, needed_half)?;
+                            let x_act = nn::RawF16Act::unpadded(x_half, rows, in_features)?;
                             if let Some(signs) = in_signs {
                                 nn::encode_fwht32_in_to_f16(
                                     encoder,
@@ -1606,32 +1625,48 @@ impl<'a> QuantizedWeightRef<'a> {
                                     rows,
                                     input,
                                     signs,
-                                    &x_half,
+                                    x_act.buf(),
                                 )?;
                                 nn::encode_q4_matmul_mma_half_wide_f16(
-                                    encoder, shape, &x_half, packed, scales, biases, out,
+                                    encoder,
+                                    shape,
+                                    x_act.buf(),
+                                    packed,
+                                    scales,
+                                    biases,
+                                    out,
                                 )?;
                             } else {
                                 nn::encode_q4_matmul_mma_half_wide(
-                                    encoder, shape, input, &x_half, packed, scales, biases, out,
+                                    encoder,
+                                    shape,
+                                    input,
+                                    x_act.buf(),
+                                    packed,
+                                    scales,
+                                    biases,
+                                    out,
                                 )?;
                             }
                             return finish_out(encoder);
                         }
-                        let rot_buf;
                         let mat_in = if let Some(signs) = in_signs {
                             let rot_bytes = rows * in_features * 4;
                             if partial.len() >= rot_bytes {
-                                rot_buf = encoder.device().buffer_view(partial, 0, rot_bytes)?;
+                                let rot = nn::F32Act::new(
+                                    encoder.device().buffer_view(partial, 0, rot_bytes)?,
+                                    rows,
+                                    in_features,
+                                )?;
                                 nn::encode_fwht32_in_f32(
                                     encoder,
                                     rows,
                                     in_features,
                                     input,
                                     signs,
-                                    &rot_buf,
+                                    rot.buf(),
                                 )?;
-                                &rot_buf
+                                rot
                             } else {
                                 nn::encode_fwht32_in_f32(
                                     encoder,
@@ -1641,13 +1676,19 @@ impl<'a> QuantizedWeightRef<'a> {
                                     signs,
                                     input,
                                 )?;
-                                input
+                                nn::F32Act::new(input.clone(), rows, in_features)?
                             }
                         } else {
-                            input
+                            nn::F32Act::new(input.clone(), rows, in_features)?
                         };
                         nn::encode_q4_matmul_mma_half(
-                            encoder, shape, mat_in, packed, scales, biases, out,
+                            encoder,
+                            shape,
+                            mat_in.buf(),
+                            packed,
+                            scales,
+                            biases,
+                            out,
                         )?;
                         return finish_out(encoder);
                     }
@@ -1686,20 +1727,18 @@ impl<'a> QuantizedWeightRef<'a> {
                 biases,
                 ..
             } => {
-                nn::encode_linear(
+                let f32_act = nn::F32Act::new(input.clone(), rows, in_features)?;
+                nn::encode_linear_typed(
                     encoder,
                     nn::LinearParams::f32_out(rows, out_features, in_features),
-                    input,
+                    f32_act.into(),
                     nn::LinearWeight::Q5G64 {
                         packed,
                         scales,
                         biases,
                     },
                     out,
-                    nn::LinearScratch {
-                        activation: Some(partial),
-                        ..nn::LinearScratch::default()
-                    },
+                    nn::LinearScratch::new().with_activation(Some(partial)),
                 )?;
                 Ok(())
             }
@@ -1710,20 +1749,18 @@ impl<'a> QuantizedWeightRef<'a> {
                 biases,
                 ..
             } => {
-                nn::encode_linear(
+                let f32_act = nn::F32Act::new(input.clone(), rows, in_features)?;
+                nn::encode_linear_typed(
                     encoder,
                     nn::LinearParams::f32_out(rows, out_features, in_features),
-                    input,
+                    f32_act.into(),
                     nn::LinearWeight::Q6G64 {
                         packed,
                         scales,
                         biases,
                     },
                     out,
-                    nn::LinearScratch {
-                        activation: Some(partial),
-                        ..nn::LinearScratch::default()
-                    },
+                    nn::LinearScratch::new().with_activation(Some(partial)),
                 )?;
                 Ok(())
             }
@@ -1734,34 +1771,30 @@ impl<'a> QuantizedWeightRef<'a> {
                 biases,
                 ..
             } => {
-                nn::encode_linear(
+                let f32_act = nn::F32Act::new(input.clone(), rows, in_features)?;
+                nn::encode_linear_typed(
                     encoder,
                     nn::LinearParams::f32_out(rows, out_features, in_features),
-                    input,
+                    f32_act.into(),
                     nn::LinearWeight::Q8G64 {
                         packed,
                         scales,
                         biases,
                     },
                     out,
-                    nn::LinearScratch {
-                        activation: Some(partial),
-                        ..nn::LinearScratch::default()
-                    },
+                    nn::LinearScratch::new().with_activation(Some(partial)),
                 )?;
                 Ok(())
             }
             WeightStorage::Bf16 { weight } => {
-                nn::encode_linear(
+                let f32_act = nn::F32Act::new(input.clone(), rows, in_features)?;
+                nn::encode_linear_typed(
                     encoder,
                     nn::LinearParams::f32_out(rows, out_features, in_features),
-                    input,
+                    f32_act.into(),
                     nn::LinearWeight::Bf16 { weight },
                     out,
-                    nn::LinearScratch {
-                        activation: Some(partial),
-                        ..nn::LinearScratch::default()
-                    },
+                    nn::LinearScratch::new().with_activation(Some(partial)),
                 )?;
                 Ok(())
             }
@@ -7851,12 +7884,11 @@ impl Model {
         out: &Buffer,
         rows: usize,
     ) -> Result<(), GpuError> {
-        let linear_scratch = nn::LinearScratch {
-            activation: (weight.input <= scratch.half_activation_width)
-                .then_some(&scratch.half_activation),
-            ..nn::LinearScratch::default()
-        };
+        let linear_scratch = nn::LinearScratch::new().with_activation(
+            (weight.input <= scratch.half_activation_width).then_some(&scratch.half_activation),
+        );
         let params = nn::LinearParams::f32_out(rows, weight.out, weight.input);
+        let f32_input = nn::F32Act::new(input.clone(), rows, weight.input)?;
         match &weight.storage {
             WeightStorage::Affine {
                 bits: QuantBits::Q4,
@@ -7872,10 +7904,10 @@ impl Model {
                 biases,
                 ..
             } => {
-                nn::encode_linear(
+                nn::encode_linear_typed(
                     encoder,
                     params,
-                    input,
+                    f32_input.into(),
                     nn::LinearWeight::Q5G64 {
                         packed,
                         scales,
@@ -7893,10 +7925,10 @@ impl Model {
                 biases,
                 ..
             } => {
-                nn::encode_linear(
+                nn::encode_linear_typed(
                     encoder,
                     params,
-                    input,
+                    f32_input.into(),
                     nn::LinearWeight::Q6G64 {
                         packed,
                         scales,
@@ -7914,10 +7946,10 @@ impl Model {
                 biases,
                 ..
             } => {
-                nn::encode_linear(
+                nn::encode_linear_typed(
                     encoder,
                     params,
-                    input,
+                    f32_input.into(),
                     nn::LinearWeight::Q8G64 {
                         packed,
                         scales,
@@ -7929,10 +7961,10 @@ impl Model {
                 Ok(())
             }
             WeightStorage::Bf16 { weight: table } => {
-                nn::encode_linear(
+                nn::encode_linear_typed(
                     encoder,
                     params,
-                    input,
+                    f32_input.into(),
                     nn::LinearWeight::Bf16 { weight: table },
                     out,
                     linear_scratch,
@@ -8145,7 +8177,7 @@ impl Model {
                 && scratch.w4a8_scales.len() >= metal::nn::w4a8_scales_bytes(rows, weight.input)
             {
                 if self.uses_w4a16_mxu(scratch, rows, weight) {
-                    metal::nn::encode_f32_to_f16_g64(
+                    let act = metal::nn::encode_f32_to_f16_g64_into(
                         encoder,
                         rows,
                         weight.input,
@@ -8157,8 +8189,8 @@ impl Model {
                         encoder,
                         rows,
                         weight.input,
-                        &scratch.half_activation,
-                        &scratch.w4a8_scales,
+                        act.half(),
+                        act.scales(),
                         mxu,
                         out,
                         0,
@@ -8169,7 +8201,7 @@ impl Model {
                 if self.activation_format != metal::nn::ActivationFormat::Fp32
                     && scratch.w4a8_codes.len() >= metal::nn::w4a8_codes_bytes(rows, weight.input)
                 {
-                    metal::nn::encode_f32_to_i8_g64(
+                    let act = metal::nn::encode_f32_to_i8_g64_into(
                         encoder,
                         rows,
                         weight.input,
@@ -8181,8 +8213,8 @@ impl Model {
                         encoder,
                         rows,
                         weight.input,
-                        &scratch.w4a8_codes,
-                        &scratch.w4a8_scales,
+                        act.codes(),
+                        act.scales(),
                         mxu,
                         out,
                         0,
@@ -8373,7 +8405,7 @@ impl Model {
                 && scratch.w4a8_scales.len() >= metal::nn::w4a8_scales_bytes(rows, weight.input)
             {
                 if self.uses_w4a16_mxu(scratch, rows, weight) {
-                    metal::nn::encode_f32_to_f16_g64(
+                    let act = metal::nn::encode_f32_to_f16_g64_into(
                         encoder,
                         rows,
                         weight.input,
@@ -8385,8 +8417,8 @@ impl Model {
                         encoder,
                         rows,
                         weight.input,
-                        &scratch.half_activation,
-                        &scratch.w4a8_scales,
+                        act.half(),
+                        act.scales(),
                         mxu,
                         out,
                         0,
@@ -8397,7 +8429,7 @@ impl Model {
                 if self.activation_format != metal::nn::ActivationFormat::Fp32
                     && scratch.w4a8_codes.len() >= metal::nn::w4a8_codes_bytes(rows, weight.input)
                 {
-                    metal::nn::encode_f32_to_i8_g64(
+                    let act = metal::nn::encode_f32_to_i8_g64_into(
                         encoder,
                         rows,
                         weight.input,
@@ -8409,8 +8441,8 @@ impl Model {
                         encoder,
                         rows,
                         weight.input,
-                        &scratch.w4a8_codes,
-                        &scratch.w4a8_scales,
+                        act.codes(),
+                        act.scales(),
                         mxu,
                         out,
                         0,
@@ -8518,9 +8550,8 @@ impl Model {
                 .map_err(|error| GpuError::Encode(error.to_string()))?;
             if self.takes_w4a8_mxu(encoder, scratch, Projection::PerRow, rows, weight) {
                 let mxu = weight.mxu().expect("checked mxu");
-                let use_f16 = self.uses_w4a16_mxu(scratch, rows, weight);
-                let act = if use_f16 {
-                    metal::nn::encode_f32_to_f16_g64(
+                if self.uses_w4a16_mxu(scratch, rows, weight) {
+                    let act = metal::nn::encode_f32_to_f16_g64_into(
                         encoder,
                         rows,
                         weight.input,
@@ -8528,25 +8559,35 @@ impl Model {
                         &scratch.half_activation,
                         &scratch.w4a8_scales,
                     )?;
-                    &scratch.half_activation
-                } else {
-                    metal::nn::encode_f32_to_i8_g64(
+                    return self.encode_mxu_q4_matmul(
                         encoder,
+                        true,
                         rows,
                         weight.input,
-                        input,
-                        &scratch.w4a8_codes,
-                        &scratch.w4a8_scales,
-                    )?;
-                    &scratch.w4a8_codes
-                };
-                return self.encode_mxu_q4_matmul(
+                        act.half(),
+                        act.scales(),
+                        mxu,
+                        out,
+                        0,
+                        None,
+                        metal::nn::MxuEpilogue::F32,
+                    );
+                }
+                let act = metal::nn::encode_f32_to_i8_g64_into(
                     encoder,
-                    use_f16,
                     rows,
                     weight.input,
-                    act,
+                    input,
+                    &scratch.w4a8_codes,
                     &scratch.w4a8_scales,
+                )?;
+                return self.encode_mxu_q4_matmul(
+                    encoder,
+                    false,
+                    rows,
+                    weight.input,
+                    act.codes(),
+                    act.scales(),
                     mxu,
                     out,
                     0,

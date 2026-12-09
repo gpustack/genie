@@ -19,12 +19,13 @@ Unpack MLX-exact affine 5-bit group-64 (`Q5G64`, `10 u32` = `40 bytes` per 64-we
   - `M = 1` decode (`q5_matmul_row`, `1×17408×5120`, ~61 MB > SLC): **`0.112 ms` (`547.61 GB/s`)**; `q5_matmul_row_bf16`: **`0.114 ms` (`538.32 GB/s`)** (~100% of M5 Max RO DRAM ceiling) `[MEASURED]`.
   - `M = 512` prefill (`q5_matmul_mma`, `512×17408×5120`, `64×64` tile, `9.5 KiB` TG SRAM): **`6.865 ms` (`13.30 TFLOPS`)**; `q5_matmul_mma_bf16`: **`6.832 ms` (`13.36 TFLOPS`)** (~87–88% of `q4_matmul_mma_half`'s `15.21 TFLOPS` on the same host) `[MEASURED]`.
   - `M = 512` Apple10 Metal 4 prefill (`q5_matmul_tensor`, `512×4608×2304`, `128×64×64`, `8 KiB` TG-staged `half` weight + direct device `half` activation): **`0.239 ms` (`45.56 TFLOPS`)** vs `q5_matmul_mma` `0.848 ms` (`12.82 TFLOPS`) = **`3.55×` speedup** (`max_abs = 2.38e-6` vs MMA, `2.6e-4..4.2e-4` scaled vs FP64) `[MEASURED]`.
+  - `M = 2..=32` Apple10 Metal 4 small-M intra-TG Split-K (`q5_matmul_sg_tensor_sk{4,8}_{r8,m16,r32,m32}`, `m16_sk8_part`, `gate_up_swiglu_sg_tensor_sk8_m16_to_f16`, `hc_up_gated_mix_q5_g64_m16`, `>= 256 MiB` cold-DRAM ring on M5 Max): specializing 80-bit (`2.5 u32`) lane straddling on `(cx >> 1) * 5 + (cx & 1) * 2` (`3`-word window shifted by `(cx & 1) * 16`) with branchless FP16 exponent injection (`0x6400u | code`, `0` `uitofp`) compiles all `10` `Q5G64` small-M kernels to `max_threads_per_threadgroup = 1024` (`<= 80` VGPRs even on `SK = 8`), reaching **`399–408 GB/s`** (`RawF16`) / **`360–368 GB/s`** (`F32`, `+13.5%` vs `q5_matmul_skinny`) at `M = 2..8` on `4096×2048` and **`391–403 GB/s` (`3.51×` vs `q5_matmul_tensor_m64`'s `114.8 GB/s`; `4.73×` on `2048×2048`)** at `M = 16` `[MEASURED]`.
 
 ## When Needed (Trigger)
 - `Q5G64` layers in `q5` or mixed-precision `q5-dynamic` checkpoints (`in_features % 64 == 0`).
 - `q5_matmul_row{,_bf16}` for `M = 1` memory-bound decode, narrow outputs (`N < 256` via 4-way intra-TG split-K), and exact FP32 small-batch rows.
 - `q5_matmul_mma{,_bf16}` for universal Apple7–Apple10+ prefill (`M >= 16`) where baseline `simdgroup_half8x8` + FP32 accumulation is needed.
-- **When NOT to use `q5_matmul_mma`**: On Apple10 (`metal4`) large prefill (`M >> 32`), a dedicated `mpp::tensor_ops::matmul2d` FP16/INT8 kernel in `nn_linear_tensor.metal` can exceed the `~15.5 TFLOPS` `simdgroup_half8x8` ceiling by `3–4×` (keep `q5_matmul_mma` as the universal cross-family path and fallback).
+- **When NOT to use `q5_matmul_mma` or `q5_matmul_tensor_m64` on Apple10 small-M**: On Apple10 (`metal4`), route `M = 2..=32` (and `M > 128` `1..=32` tails) to `q5_matmul_sg_tensor_sk{4,8}_{r8,m16,r32,m32}` (`3.5–4.7×` faster than `q5_matmul_tensor_m64`), and route large prefill (`M > 32`) to `q5_matmul_tensor{,_m64}` (`3.55×` faster than `q5_matmul_mma`); keep `q5_matmul_skinny` and `q5_matmul_mma` strictly for `BaselineMma`/`HalfMma` (`apple7`–`apple9`) and scratch-omitted fallbacks.
 
 ## Data Orchestration & Minimal MSL Pattern
 ```metal

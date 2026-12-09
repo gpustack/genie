@@ -19,7 +19,7 @@ use metal::kv_pool::{
 };
 use metal::metallib::MOE_SPLIT_GROUPED_KERNELS;
 use metal::nn::linear_dispatch::{
-    encode_embed_gather, encode_linear, required_embed_kernels, required_linear_kernels,
+    encode_embed_gather, encode_linear_typed, required_embed_kernels, required_linear_kernels,
     required_moe_kernels, EmbedWeightFormat, HardwareTier, LinearParams, LinearScratch,
     MoeWeightFormat, WeightFormat,
 };
@@ -30,19 +30,19 @@ use metal::nn::loop_ops::{
 use metal::nn::moe::{
     can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
     encode_moe_bucketed_gemm_w13_with_epilogue,
-    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue,
+    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue, MoeCombineEpilogue,
     MoeSharedQ4Weights,
 };
 use metal::nn::quant_tensor::{
     encode_attention_decode_tensor_paged_split, encode_attention_prefill_tensor_paged,
-    encode_attention_prefill_tensor_paged_split, encode_f32_to_f16_g64,
-    encode_mul_sigmoid_to_f16_g64, encode_q4_gemv_mxu, encode_q4_matmul_w4a16_mxu,
-    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
-    encode_rmsnorm_to_f16_g64, encode_rmsnorm_to_i8_g64, encode_split3_bf16_to_f32,
-    encode_swiglu_concat_bf16_to_f16_g64, encode_swiglu_concat_bf16_to_i8_g64,
-    supports_attention_prefill_tensor_paged, tensor_split_attn_plan, tensor_split_decode_attn_plan,
+    encode_attention_prefill_tensor_paged_split, encode_mul_sigmoid_to_f16_g64, encode_q4_gemv_mxu,
+    encode_q4_matmul_w4a16_mxu, encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16,
+    encode_q4_matmul_w4a8_mxu, encode_rmsnorm_to_f16_g64, encode_rmsnorm_to_i8_g64,
+    encode_split3_bf16_to_f32, encode_swiglu_concat_bf16_to_f16_g64,
+    encode_swiglu_concat_bf16_to_i8_g64, supports_attention_prefill_tensor_paged,
+    tensor_split_attn_plan, tensor_split_decode_attn_plan,
     uses_attention_decode_tensor_paged_split, uses_attention_prefill_tensor_paged_split,
     MxuEpilogue, MxuQ4Weight, MxuSchedule, ATTENTION_PREFILL_TENSOR_PAGED_HD128_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_HD128_INT8_KERNEL,
@@ -62,13 +62,13 @@ use metal::nn::quant_tensor::{
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
     attention_split_count, encode_add, encode_attention_combine,
-    encode_attention_prefill_mma_paged, encode_bf16_matmul_bfloat_mma, encode_f32_to_i8_g64,
-    encode_mul_sigmoid_to_i8_g64, encode_q4_decode_g64_add_f32, encode_q4_decode_g64_fused3_f32,
-    encode_q4_decode_g64_gate_up_swiglu_f32, encode_rmsnorm, q4_tensor_padded_rows,
-    skinny_padded_rows, skinny_row_sums_bytes, supports_attention_prefill_mma_paged,
-    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, AttentionShape, AttentionSplitShape,
-    Buffer, DeferredCommit, Device, Encoder, GpuError, ATTENTION_SPLIT_MAX_SLICES,
-    MUL_SIGMOID_TO_I8_G64_KERNEL, Q4_DECODE_G64_KERNELS,
+    encode_attention_prefill_mma_paged, encode_bf16_matmul_bfloat_mma, encode_f32_to_f16_g64_into,
+    encode_f32_to_i8_g64_into, encode_mul_sigmoid_to_i8_g64, encode_q4_decode_g64_add_f32,
+    encode_q4_decode_g64_fused3_f32, encode_q4_decode_g64_gate_up_swiglu_f32, encode_rmsnorm,
+    q4_tensor_padded_rows, skinny_padded_rows, skinny_row_sums_bytes,
+    supports_attention_prefill_mma_paged, w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat,
+    AttentionShape, AttentionSplitShape, Buffer, DeferredCommit, Device, Encoder, F32Act, GpuError,
+    ATTENTION_SPLIT_MAX_SLICES, MUL_SIGMOID_TO_I8_G64_KERNEL, Q4_DECODE_G64_KERNELS,
 };
 
 use crate::config::{MiniCpm5Config, MiniCpm5ConfigError};
@@ -610,21 +610,15 @@ impl MiniCpm5Workspace {
 
     fn linear_scratch(&self, activation_format: ActivationFormat) -> LinearScratch<'_> {
         match activation_format {
-            ActivationFormat::Fp32 => LinearScratch::default(),
-            ActivationFormat::Bf16 => LinearScratch {
-                activation: Some(&self.linear_act_scratch),
-                activation_ready: false,
-                row_sums: Some(&self.linear_row_sums),
-                w4a8_codes: None,
-                w4a8_scales: None,
-            },
-            ActivationFormat::Auto | ActivationFormat::Int8 => LinearScratch {
-                activation: Some(&self.linear_act_scratch),
-                activation_ready: false,
-                row_sums: Some(&self.linear_row_sums),
-                w4a8_codes: Some(&self.linear_w4a8_codes),
-                w4a8_scales: Some(&self.linear_w4a8_scales),
-            },
+            ActivationFormat::Fp32 => LinearScratch::new(),
+            ActivationFormat::Bf16 => LinearScratch::new()
+                .with_activation(Some(&self.linear_act_scratch))
+                .with_skinny_row_sums(Some(&self.linear_row_sums)),
+            ActivationFormat::Auto | ActivationFormat::Int8 => LinearScratch::new()
+                .with_activation(Some(&self.linear_act_scratch))
+                .with_skinny_row_sums(Some(&self.linear_row_sums))
+                .with_w4a8_codes(Some(&self.linear_w4a8_codes))
+                .with_mxu_or_w4a8_scales(Some(&self.linear_w4a8_scales)),
         }
     }
 }
@@ -2962,22 +2956,34 @@ impl MiniCpm5Model {
                             &self.ws.linear_w4a8_codes,
                             &self.ws.linear_w4a8_scales,
                         )?;
-                    } else {
-                        encode_f32_to_i8_g64(
+                        return encode_q4_matmul_w4a8_mxu(
                             encoder,
                             rows,
                             attn_dim,
-                            &self.ws.attn_out,
                             &self.ws.linear_w4a8_codes,
                             &self.ws.linear_w4a8_scales,
-                        )?;
+                            o_mxu,
+                            &self.ws.hidden,
+                            0,
+                            None,
+                            MxuEpilogue::AddF32,
+                            MxuSchedule::Auto,
+                        );
                     }
+                    let i8_act = encode_f32_to_i8_g64_into(
+                        encoder,
+                        rows,
+                        attn_dim,
+                        &self.ws.attn_out,
+                        &self.ws.linear_w4a8_codes,
+                        &self.ws.linear_w4a8_scales,
+                    )?;
                     return encode_q4_matmul_w4a8_mxu(
                         encoder,
                         rows,
                         attn_dim,
-                        &self.ws.linear_w4a8_codes,
-                        &self.ws.linear_w4a8_scales,
+                        i8_act.codes(),
+                        i8_act.scales(),
                         o_mxu,
                         &self.ws.hidden,
                         0,
@@ -2997,22 +3003,33 @@ impl MiniCpm5Model {
                         &self.ws.linear_act_scratch,
                         &self.ws.linear_w4a8_scales,
                     )?;
-                } else {
-                    encode_f32_to_f16_g64(
+                    return encode_q4_matmul_w4a16_mxu(
                         encoder,
                         rows,
                         attn_dim,
-                        &self.ws.attn_out,
                         &self.ws.linear_act_scratch,
                         &self.ws.linear_w4a8_scales,
-                    )?;
+                        o_mxu,
+                        &self.ws.hidden,
+                        0,
+                        None,
+                        MxuEpilogue::AddF32,
+                    );
                 }
+                let mxu_act = encode_f32_to_f16_g64_into(
+                    encoder,
+                    rows,
+                    attn_dim,
+                    &self.ws.attn_out,
+                    &self.ws.linear_act_scratch,
+                    &self.ws.linear_w4a8_scales,
+                )?;
                 return encode_q4_matmul_w4a16_mxu(
                     encoder,
                     rows,
                     attn_dim,
-                    &self.ws.linear_act_scratch,
-                    &self.ws.linear_w4a8_scales,
+                    mxu_act.half(),
+                    mxu_act.scales(),
                     o_mxu,
                     &self.ws.hidden,
                     0,
@@ -3668,7 +3685,7 @@ impl MiniCpm5Model {
                         .moe_tensor_scratch
                         .as_ref()
                         .expect("checked moe_tensor_scratch");
-                    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
+                    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
                         encoder,
                         &self.ws.router_logits,
                         Some(&moe.e_score_correction_bias),
@@ -3803,10 +3820,11 @@ impl MiniCpm5Model {
             in_features,
             self.activation_format.uses_w4a8_prefill(),
         );
-        encode_linear(
+        let f32_act = F32Act::new(x.clone(), rows, in_features)?;
+        encode_linear_typed(
             encoder,
             params,
-            x,
+            f32_act.into(),
             linear.as_linear_weight(),
             out,
             self.ws.linear_scratch(self.activation_format),

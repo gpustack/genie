@@ -64,11 +64,11 @@ use metal::nn::mla::{
     MlaTreeSpec, MlaVupGateShape, MlaWriteKvShape, MAX_MLA_TREE_NODES,
 };
 use metal::nn::moe::{
-    encode_moe_bucketed_gemm_tensor_wave, encode_moe_bucketed_gemm_tensor_with_epilogue,
-    encode_moe_bucketed_gemm_wave, encode_moe_bucketed_gemm_with_epilogue,
-    encode_moe_combine_canonical, encode_moe_indirect_gemv_wave,
-    encode_moe_indirect_gemv_with_epilogue, encode_moe_route_and_indirect_gemv_with_epilogue,
-    MoeCombineEpilogue,
+    encode_moe_bucketed_gemm_tensor_with_epilogue,
+    encode_moe_bucketed_gemm_tensor_with_x_half_act_wave, encode_moe_bucketed_gemm_wave,
+    encode_moe_bucketed_gemm_with_epilogue, encode_moe_combine_canonical,
+    encode_moe_indirect_gemv_wave, encode_moe_indirect_gemv_with_epilogue,
+    encode_moe_route_and_indirect_gemv_with_epilogue, MoeCombineEpilogue,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
@@ -76,11 +76,11 @@ use metal::nn::moe_pool::{
 };
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
-    encode_embed_gather, encode_gdn_copy_f32_offsets, encode_linear, encode_q5_matmul_row,
+    encode_embed_gather, encode_gdn_copy_f32_offsets, encode_linear_typed, encode_q5_matmul_row,
     encode_q6_matmul_row, encode_q8_matmul_row, encode_q8_matmul_skinny_f16,
     encode_q8_matmul_skinny_f16_fused2, encode_q8_matmul_skinny_f16_fused3, encode_rmsnorm,
     encode_skinny_f32_to_f16_rowsums, encode_swiglu_f32_to_f16_rowsums, ActivationFormat, Buffer,
-    Device, EmbedWeight, Encoder, GpuError, LinearParams, LinearScratch, LinearWeight,
+    Device, EmbedWeight, Encoder, F32Act, GpuError, LinearParams, LinearScratch, LinearWeight,
     CONCAT2_F32_KERNEL, GDN_COPY_F32_KERNEL, Q4_DECODE_PAIR_KERNELS, Q4_DECODE_R2_KERNELS,
     Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_SKINNY_KERNELS, Q8_SKINNY_F16_KERNELS,
     VISION_SCALED_RESIDUAL_ADD_KERNEL,
@@ -812,96 +812,72 @@ impl GpuLinear2d {
                 in_features,
             } => {
                 let bufs = [x_f32, packed, scales, biases, out_f32];
-                match bits {
-                    QuantBits::Q4 => {
-                        let scratch = LinearScratch {
-                            activation: activation_scratch,
-                            ..LinearScratch::default()
-                        };
-                        encode_linear(
-                            encoder,
-                            LinearParams::f32_out(rows, *out_features, *in_features),
-                            x_f32,
-                            LinearWeight::Q4G64 {
-                                packed,
-                                scales,
-                                biases,
-                            },
-                            out_f32,
-                            scratch,
-                        )?;
-                        Ok(())
-                    }
+                let weight = match bits {
+                    QuantBits::Q4 => LinearWeight::Q4G64 {
+                        packed,
+                        scales,
+                        biases,
+                    },
                     QuantBits::Q5 => {
                         if *out_features < 64 {
-                            encode_q5_matmul_row(encoder, rows, *out_features, *in_features, bufs)
-                        } else {
-                            let scratch = LinearScratch {
-                                activation: activation_scratch,
-                                ..LinearScratch::default()
-                            };
-                            encode_linear(
+                            return encode_q5_matmul_row(
                                 encoder,
-                                LinearParams::f32_out(rows, *out_features, *in_features),
-                                x_f32,
-                                LinearWeight::Q5G64 {
-                                    packed,
-                                    scales,
-                                    biases,
-                                },
-                                out_f32,
-                                scratch,
-                            )?;
-                            Ok(())
+                                rows,
+                                *out_features,
+                                *in_features,
+                                bufs,
+                            );
+                        }
+                        LinearWeight::Q5G64 {
+                            packed,
+                            scales,
+                            biases,
                         }
                     }
                     QuantBits::Q6 => {
                         if *out_features < 64 {
-                            encode_q6_matmul_row(encoder, rows, *out_features, *in_features, bufs)
-                        } else {
-                            let scratch = LinearScratch {
-                                activation: activation_scratch,
-                                ..LinearScratch::default()
-                            };
-                            encode_linear(
+                            return encode_q6_matmul_row(
                                 encoder,
-                                LinearParams::f32_out(rows, *out_features, *in_features),
-                                x_f32,
-                                LinearWeight::Q6G64 {
-                                    packed,
-                                    scales,
-                                    biases,
-                                },
-                                out_f32,
-                                scratch,
-                            )?;
-                            Ok(())
+                                rows,
+                                *out_features,
+                                *in_features,
+                                bufs,
+                            );
+                        }
+                        LinearWeight::Q6G64 {
+                            packed,
+                            scales,
+                            biases,
                         }
                     }
                     QuantBits::Q8 => {
                         if *out_features < 64 {
-                            encode_q8_matmul_row(encoder, rows, *out_features, *in_features, bufs)
-                        } else {
-                            let scratch = LinearScratch {
-                                activation: activation_scratch,
-                                ..LinearScratch::default()
-                            };
-                            encode_linear(
+                            return encode_q8_matmul_row(
                                 encoder,
-                                LinearParams::f32_out(rows, *out_features, *in_features),
-                                x_f32,
-                                LinearWeight::Q8G64 {
-                                    packed,
-                                    scales,
-                                    biases,
-                                },
-                                out_f32,
-                                scratch,
-                            )?;
-                            Ok(())
+                                rows,
+                                *out_features,
+                                *in_features,
+                                bufs,
+                            );
+                        }
+                        LinearWeight::Q8G64 {
+                            packed,
+                            scales,
+                            biases,
                         }
                     }
-                }
+                };
+                let f32_act = F32Act::new(x_f32.clone(), rows, *in_features)?;
+                let scratch = LinearScratch::new().with_activation(activation_scratch);
+                encode_linear_typed(
+                    encoder,
+                    LinearParams::f32_out(rows, *out_features, *in_features),
+                    f32_act.into(),
+                    weight,
+                    out_f32,
+                    scratch,
+                )?;
+                Ok(())
             }
             Self::Bf16 {
                 weight,
@@ -935,13 +911,14 @@ impl GpuLinear2d {
                 out_features,
                 in_features,
             } => {
-                encode_linear(
+                let f32_act = F32Act::new(x_f32.clone(), rows, *in_features)?;
+                encode_linear_typed(
                     encoder,
                     LinearParams::f32_out(rows, *out_features, *in_features),
-                    x_f32,
+                    f32_act.into(),
                     LinearWeight::F32 { weight },
                     out_f32,
-                    LinearScratch::default(),
+                    LinearScratch::new(),
                 )?;
                 Ok(())
             }
@@ -8839,7 +8816,7 @@ impl Hy4GpuTrunk {
                     self.moe_activation,
                 )?
             } else if let Some(ts) = &ws.moe_tensor_scratch {
-                encode_moe_bucketed_gemm_tensor_wave(
+                encode_moe_bucketed_gemm_tensor_with_x_half_act_wave(
                     enc,
                     st.stream_ws.wave_topk_buffer(wave_idx),
                     &ws.latent_z,

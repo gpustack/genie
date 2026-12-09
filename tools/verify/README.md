@@ -11,8 +11,9 @@ regressions in **the exact compiled `.metallib` archives embedded into the
 release binary**, separate from unit tests and model benchmarks:
 
 1. **Real GPU + Shipped `.metallib` Execution**: Opens `metal::nn::Device::open`
-   against the local Apple Silicon GPU and records the GPU name and embedded
-   `KERNEL_METALLIB` SHA-256 digest in every JSON report.
+   against the local Apple Silicon GPU and records the GPU name plus both
+   embedded SHA-256 digests (`metallib_digest` for `KERNEL_METALLIB` and
+   `tensor_metallib_digest` for `TENSOR_METALLIB`) in every JSON report.
 2. **Independent CPU References**: Every suite checks canonical and unaligned
    tail shapes against an independent CPU FP64/FP32 reference with explicit
    `tolerance_abs` / `tolerance_rel` bounds.
@@ -47,7 +48,8 @@ verification failure, and `2` on CLI usage error.
 
 - **Quantized Linear & Matmul**: `q4_decode_pair`, `apple8_mlp`,
   `q4_decode_r2_r3`, `q4_matmul_skinny`, `q4_matmul_mma_half`, `q5_affine`,
-  `q6_q8_affine`, `linear_matrix`, `mxu_w4a8_w4a16`, `q6_r8_and_attn_res`
+  `q6_q8_affine`, `linear_matrix`, `mxu_w4a8_w4a16`, `q6_r8_and_attn_res`,
+  `affine_g64_small_m_matrix`
 - **Activations, Norms & Drafter Primitives**: `bf16_activations`, `rmsnorm`,
   `dflash`, `draft_select_tree`
 - **Attention & Recurrence**: `attention_prefill_mma_paged`, `gdn_deferred`,

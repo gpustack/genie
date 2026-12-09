@@ -28,14 +28,14 @@ use std::fmt;
 use metal::nn::loop_ops::encode_bf16_matmul_f32;
 use metal::nn::{
     encode_bf16_matmul_tensor_bias_scaled_residual_f32, encode_bf16_matmul_tensor_epilogue,
-    encode_f32_to_bf16, encode_vision_axial_rope_interleaved, encode_vision_bf16_matmul_tensor,
-    encode_vision_bias, encode_vision_gelu, encode_vision_layer_norm,
-    encode_vision_layer_norm_bf16, encode_vision_qkv_rope_interleaved_bf16,
-    encode_vision_scaled_residual_add, encode_vision_segment_attention,
-    encode_vision_segment_attention_tensor, encode_vision_segment_attention_tensor_fast, Buffer,
-    Device, Encoder, GpuError, VisionAttentionShape, VisionBiasShape,
-    VisionError as MetalVisionError, VisionNormShape, VisionRopeShape,
-    BF16_TENSOR_BIAS_BF16_KERNEL, BF16_TENSOR_BIAS_F32_KERNEL,
+    encode_f32_to_bf16_into, encode_vision_axial_rope_interleaved,
+    encode_vision_bf16_matmul_tensor, encode_vision_bias, encode_vision_gelu,
+    encode_vision_layer_norm, encode_vision_layer_norm_bf16,
+    encode_vision_qkv_rope_interleaved_bf16, encode_vision_scaled_residual_add,
+    encode_vision_segment_attention, encode_vision_segment_attention_tensor,
+    encode_vision_segment_attention_tensor_fast, Buffer, Device, Encoder, GpuError,
+    VisionAttentionShape, VisionBiasShape, VisionError as MetalVisionError, VisionNormShape,
+    VisionRopeShape, BF16_TENSOR_BIAS_BF16_KERNEL, BF16_TENSOR_BIAS_F32_KERNEL,
     BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL, BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL,
     VISION_AXIAL_ROPE_INTERLEAVED_KERNEL, VISION_BF16_TENSOR_BIAS_BF16_KERNEL,
     VISION_BF16_TENSOR_BIAS_F32_KERNEL, VISION_BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL,
@@ -1880,7 +1880,9 @@ impl Inkling2VisionTower {
         // 4. 2x2 Spatial Merger / Projector (drops trailing CLS row by reading `merged` rows
         // of width `4 * hidden` directly from contiguous block-major `hidden[0..patches]`).
         let merged_src = sc.hidden_f32.f32_rows(0, merged, merged_hidden)?;
-        encode_f32_to_bf16(enc, &merged_src, &sc.merged_bf16, merged, merged_hidden)?;
+        let merged_bf16_act =
+            encode_f32_to_bf16_into(enc, &merged_src, &sc.merged_bf16, merged, merged_hidden)?;
+        let merged_bf16 = merged_bf16_act.require_zero_padded_rows(merged.div_ceil(64) * 64)?;
         if use_vision_tensor_v2 {
             encode_vision_bf16_matmul_tensor(
                 enc,
@@ -1888,7 +1890,7 @@ impl Inkling2VisionTower {
                 merged,
                 proj_hidden,
                 merged_hidden,
-                &sc.merged_bf16,
+                merged_bf16,
                 &self.proj_in_w_bf16,
                 &self.proj_in_b_f32,
                 &sc.proj_mid_bf16,
@@ -1911,7 +1913,7 @@ impl Inkling2VisionTower {
                 merged,
                 proj_hidden,
                 merged_hidden,
-                &sc.merged_bf16,
+                merged_bf16,
                 &self.proj_in_w_bf16,
                 &self.proj_in_b_f32,
                 &sc.proj_mid_bf16,

@@ -2396,6 +2396,40 @@ pub fn encode_gdn_norm_sigmoid_to_f16(
     encoder.dispatch_threadgroups(GDN_NORM_SIGMOID_TO_F16_KERNEL, heads.div_ceil(4), rows, 128)
 }
 
+/// Typed [`super::activation::RawF16Act`] wrapper around [`encode_gdn_norm_sigmoid_to_f16`]
+/// returning an unpadded `RawF16Act` (`zero_padded_rows = rows`, `cols = heads * head_dim`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_norm_sigmoid_to_f16_into(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    delta_out: &Buffer,
+    z: &Buffer,
+    z_bf16_cfg: Option<(usize, usize)>,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let cols = heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| GpuError::Encode("gdn_norm_sigmoid_to_f16 cols overflow".into()))?;
+    let dst = super::activation::RawF16Act::unpadded(out_half.clone(), rows, cols)?;
+    encode_gdn_norm_sigmoid_to_f16(
+        encoder,
+        rows,
+        heads,
+        head_dim,
+        eps,
+        delta_out,
+        z,
+        z_bf16_cfg,
+        norm_weight,
+        out_half,
+    )?;
+    Ok(dst)
+}
+
 /// Encode single-token (`M = 1`) 4-row register-shared x `SK = 4` Q4G64 `down_and_inject`
 /// (or `MixOnly` `down` when `inject_out.is_none()`) GEMV + SiLU + `2 * sigmoid` gates.
 #[allow(clippy::too_many_arguments)]
@@ -3284,6 +3318,47 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64(
     )
 }
 
+/// Typed [`super::activation::MxuF16G64Act`] wrapper around
+/// [`encode_hc_inject_scale_add_rmsnorm_f16_g64`], validating bounds and non-overlapping spans
+/// before GPU dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64_into(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+    norm_scales: &Buffer,
+) -> Result<super::activation::MxuF16G64Act, GpuError> {
+    let cols = shape
+        .num_streams
+        .checked_mul(shape.hidden_size)
+        .ok_or_else(|| GpuError::Encode("hc_inject_rmsnorm_f16_g64 cols overflow".into()))?;
+    let dst = super::activation::MxuF16G64Act::new(
+        norm_half.clone(),
+        norm_scales.clone(),
+        shape.tokens,
+        cols,
+    )?;
+    encode_hc_inject_scale_add_rmsnorm_f16_g64(
+        encoder,
+        shape,
+        hyper_in,
+        branch,
+        inject_w,
+        norm_weight,
+        hyper_out,
+        norm_out,
+        norm_half,
+        norm_scales,
+    )?;
+    Ok(dst)
+}
+
 /// Like [`encode_hc_inject_scale_add_rmsnorm_f16_g64`], writing contiguous row-major
 /// raw FP16 (`half4`) into `norm_half` for non-MXU TensorOps consumers.
 #[allow(clippy::too_many_arguments)]
@@ -3367,6 +3442,39 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16(
         1,
         256,
     )
+}
+
+/// Typed [`super::activation::RawF16Act`] wrapper around [`encode_hc_inject_scale_add_rmsnorm_f16`],
+/// returning an unpadded `RawF16Act` (`zero_padded_rows = shape.tokens`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16_into(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let cols = shape
+        .num_streams
+        .checked_mul(shape.hidden_size)
+        .ok_or_else(|| GpuError::Encode("hc_inject_rmsnorm_f16 cols overflow".into()))?;
+    let dst = super::activation::RawF16Act::unpadded(norm_half.clone(), shape.tokens, cols)?;
+    encode_hc_inject_scale_add_rmsnorm_f16(
+        encoder,
+        shape,
+        hyper_in,
+        branch,
+        inject_w,
+        norm_weight,
+        hyper_out,
+        norm_out,
+        norm_half,
+    )?;
+    Ok(dst)
 }
 
 /// Encode fused folded HC `[tokens, lowrank + num_streams]` SiLU down-scale ->
@@ -3484,6 +3592,74 @@ pub fn encode_hc_split_silu_inject_to_f16_g64_splitk(
     )
 }
 
+/// Typed [`super::activation::MxuF16G64Act`] wrapper around
+/// [`encode_hc_split_silu_inject_to_f16_g64`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_split_silu_inject_to_f16_g64_into(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    lowrank: usize,
+    num_streams: usize,
+    src_stride: usize,
+    inv_scale: f32,
+    src: &Buffer,
+    down_half: &Buffer,
+    down_scales: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<super::activation::MxuF16G64Act, GpuError> {
+    encode_hc_split_silu_inject_to_f16_g64_splitk_into(
+        encoder,
+        tokens,
+        lowrank,
+        num_streams,
+        src_stride,
+        1,
+        inv_scale,
+        src,
+        down_half,
+        down_scales,
+        inject_out,
+    )
+}
+
+/// Typed [`super::activation::MxuF16G64Act`] wrapper around
+/// [`encode_hc_split_silu_inject_to_f16_g64_splitk`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_split_silu_inject_to_f16_g64_splitk_into(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    lowrank: usize,
+    num_streams: usize,
+    src_stride: usize,
+    k_splits: usize,
+    inv_scale: f32,
+    src: &Buffer,
+    down_half: &Buffer,
+    down_scales: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<super::activation::MxuF16G64Act, GpuError> {
+    let dst = super::activation::MxuF16G64Act::new(
+        down_half.clone(),
+        down_scales.clone(),
+        tokens,
+        lowrank,
+    )?;
+    encode_hc_split_silu_inject_to_f16_g64_splitk(
+        encoder,
+        tokens,
+        lowrank,
+        num_streams,
+        src_stride,
+        k_splits,
+        inv_scale,
+        src,
+        down_half,
+        down_scales,
+        inject_out,
+    )?;
+    Ok(dst)
+}
+
 /// Like [`encode_hc_split_silu_inject_to_f16_g64_splitk`], writing contiguous row-major
 /// raw FP16 (`half4`) into `down_half` for non-MXU TensorOps consumers (`hc_up_gated_mix_q8_g64_m16`).
 #[allow(clippy::too_many_arguments)]
@@ -3560,6 +3736,37 @@ pub fn encode_hc_split_silu_inject_to_f16_splitk(
     encoder.dispatch_threadgroups(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL, lowrank / 64, tokens, 32)
 }
 
+/// Typed [`super::activation::RawF16Act`] wrapper around [`encode_hc_split_silu_inject_to_f16_splitk`],
+/// returning an unpadded `RawF16Act` (`zero_padded_rows = tokens`, `cols = lowrank`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_split_silu_inject_to_f16_splitk_into(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    lowrank: usize,
+    num_streams: usize,
+    src_stride: usize,
+    k_splits: usize,
+    inv_scale: f32,
+    src: &Buffer,
+    down_half: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let dst = super::activation::RawF16Act::unpadded(down_half.clone(), tokens, lowrank)?;
+    encode_hc_split_silu_inject_to_f16_splitk(
+        encoder,
+        tokens,
+        lowrank,
+        num_streams,
+        src_stride,
+        k_splits,
+        inv_scale,
+        src,
+        down_half,
+        inject_out,
+    )?;
+    Ok(dst)
+}
+
 /// Encode fused `hc_gated_mix` -> FP32 `mixed_out` + MXU `(mixed_half, mixed_scales)`
 /// (`hidden_size % 64 == 0`).
 pub fn encode_hc_gated_mix_to_f16_g64(
@@ -3629,6 +3836,34 @@ pub fn encode_hc_gated_mix_to_f16_g64(
         shape.tokens.div_ceil(4),
         128,
     )
+}
+
+/// Typed [`super::activation::MxuF16G64Act`] wrapper around [`encode_hc_gated_mix_to_f16_g64`].
+pub fn encode_hc_gated_mix_to_f16_g64_into(
+    encoder: &Encoder<'_>,
+    shape: HcGatedMixShape,
+    normed: &Buffer,
+    up_gate: &Buffer,
+    mixed_out: &Buffer,
+    mixed_half: &Buffer,
+    mixed_scales: &Buffer,
+) -> Result<super::activation::MxuF16G64Act, GpuError> {
+    let dst = super::activation::MxuF16G64Act::new(
+        mixed_half.clone(),
+        mixed_scales.clone(),
+        shape.tokens,
+        shape.hidden_size,
+    )?;
+    encode_hc_gated_mix_to_f16_g64(
+        encoder,
+        shape,
+        normed,
+        up_gate,
+        mixed_out,
+        mixed_half,
+        mixed_scales,
+    )?;
+    Ok(dst)
 }
 
 /// Encode fused exact-FP32-input `[num_experts + 1, in_features]` BF16 router + shared-expert
@@ -3737,6 +3972,38 @@ pub fn encode_bf16_router_shared_gate_f16x(
         row_tiles,
         128,
     )
+}
+
+/// Typed [`super::activation::RawF16Act`] wrapper around
+/// [`encode_bf16_router_shared_gate_f16x`], returning `Option<RawF16Act>` (`zero_padded_rows = rows`)
+/// when `x_half_out` is supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_router_shared_gate_f16x_into(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    num_experts: usize,
+    in_features: usize,
+    x: &Buffer,
+    router_and_shared_w_bf16: &Buffer,
+    router_out: &Buffer,
+    shared_gate_out: &Buffer,
+    x_half_out: Option<&Buffer>,
+) -> Result<Option<super::activation::RawF16Act>, GpuError> {
+    let dst = x_half_out
+        .map(|xh| super::activation::RawF16Act::unpadded(xh.clone(), rows, in_features))
+        .transpose()?;
+    encode_bf16_router_shared_gate_f16x(
+        encoder,
+        rows,
+        num_experts,
+        in_features,
+        x,
+        router_and_shared_w_bf16,
+        router_out,
+        shared_gate_out,
+        x_half_out,
+    )?;
+    Ok(dst)
 }
 
 /// Per-lane slice metadata for [`encode_qsa_multirow_prep_bf16_batched4_f32`].
@@ -4691,6 +4958,35 @@ pub fn encode_hc_gated_mix_bf16_to_f16_g64(
         shape.tokens.div_ceil(4),
         128,
     )
+}
+
+/// Typed [`super::activation::MxuF16G64Act`] wrapper around
+/// [`encode_hc_gated_mix_bf16_to_f16_g64`].
+pub fn encode_hc_gated_mix_bf16_to_f16_g64_into(
+    encoder: &Encoder<'_>,
+    shape: HcGatedMixShape,
+    normed: &Buffer,
+    up_gate_bf16: &Buffer,
+    mixed_out: &Buffer,
+    mixed_half: &Buffer,
+    mixed_scales: &Buffer,
+) -> Result<super::activation::MxuF16G64Act, GpuError> {
+    let dst = super::activation::MxuF16G64Act::new(
+        mixed_half.clone(),
+        mixed_scales.clone(),
+        shape.tokens,
+        shape.hidden_size,
+    )?;
+    encode_hc_gated_mix_bf16_to_f16_g64(
+        encoder,
+        shape,
+        normed,
+        up_gate_bf16,
+        mixed_out,
+        mixed_half,
+        mixed_scales,
+    )?;
+    Ok(dst)
 }
 
 /// Per-lane token slice and rolling prior context for [`encode_ngram_hash_splitmix64_u32`].

@@ -1644,7 +1644,7 @@ impl GpuFfnProbeScratch {
                 weights.down.input,
             )
             .map_err(|e| e.to_string())?;
-            metal::nn::encode_f32_to_i8_g64(
+            let i8_act = metal::nn::encode_f32_to_i8_g64_into(
                 encoder,
                 rows,
                 weights.gate.input,
@@ -1656,8 +1656,8 @@ impl GpuFfnProbeScratch {
             metal::nn::encode_q4_matmul_tensor_w4a8_i8_bf16_out(
                 encoder,
                 gate_shape,
-                codes,
-                scales,
+                i8_act.codes(),
+                i8_act.scales(),
                 &weights.gate.packed,
                 &weights.gate.scales,
                 &weights.gate.biases,
@@ -1667,8 +1667,8 @@ impl GpuFfnProbeScratch {
             metal::nn::encode_q4_matmul_tensor_w4a8_i8_bf16_out(
                 encoder,
                 up_shape,
-                codes,
-                scales,
+                i8_act.codes(),
+                i8_act.scales(),
                 &weights.up.packed,
                 &weights.up.scales,
                 &weights.up.biases,
@@ -1685,11 +1685,14 @@ impl GpuFfnProbeScratch {
                 scales,
             )
             .map_err(|e| e.to_string())?;
+            let down_i8_act =
+                metal::nn::W4A8Int8Act::new(codes.clone(), scales.clone(), rows, gpu_channels)
+                    .map_err(|e| e.to_string())?;
             metal::nn::encode_q4_matmul_tensor_w4a8_i8(
                 encoder,
                 down_shape,
-                codes,
-                scales,
+                down_i8_act.codes(),
+                down_i8_act.scales(),
                 &weights.down.packed,
                 &weights.down.scales,
                 &weights.down.biases,
@@ -1714,7 +1717,7 @@ impl GpuFfnProbeScratch {
             .map_err(|e| e.to_string())?;
             if is_full_pure_gpu && self.activation_format.uses_bf16_prefill() {
                 let padded_rows = metal::nn::q4_tensor_padded_rows(rows);
-                metal::nn::encode_f32_to_f16(
+                let half_act = metal::nn::encode_f32_to_f16_into(
                     encoder,
                     &self.normed,
                     &self.half_act,
@@ -1722,10 +1725,13 @@ impl GpuFfnProbeScratch {
                     weights.gate.input,
                 )
                 .map_err(|e| e.to_string())?;
+                let padded_half = half_act
+                    .require_zero_padded_rows(padded_rows)
+                    .map_err(|e| e.to_string())?;
                 metal::nn::encode_q4_matmul_tensor_f16(
                     encoder,
                     gate_shape,
-                    &self.half_act,
+                    padded_half,
                     &weights.gate.packed,
                     &weights.gate.scales,
                     &weights.gate.biases,
@@ -1735,7 +1741,7 @@ impl GpuFfnProbeScratch {
                 metal::nn::encode_q4_matmul_tensor_f16(
                     encoder,
                     up_shape,
-                    &self.half_act,
+                    padded_half,
                     &weights.up.packed,
                     &weights.up.scales,
                     &weights.up.biases,
@@ -1752,10 +1758,20 @@ impl GpuFfnProbeScratch {
                     &self.half_act,
                 )
                 .map_err(|e| e.to_string())?;
+                let down_half_act = metal::nn::RawF16Act::new(
+                    self.half_act.clone(),
+                    rows,
+                    padded_rows,
+                    gpu_channels,
+                )
+                .map_err(|e| e.to_string())?;
+                let down_padded_half = down_half_act
+                    .require_zero_padded_rows(padded_rows)
+                    .map_err(|e| e.to_string())?;
                 metal::nn::encode_q4_matmul_tensor_f16(
                     encoder,
                     down_shape,
-                    &self.half_act,
+                    down_padded_half,
                     &weights.down.packed,
                     &weights.down.scales,
                     &weights.down.biases,

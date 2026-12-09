@@ -9,4 +9,5 @@ source "${ROOT_DIR}/hack/lib/init.sh"
 
 make -C "${ROOT_DIR}" lint
 make -C "${ROOT_DIR}" test
+make -C "${ROOT_DIR}" verify roofline
 make -C "${ROOT_DIR}" build

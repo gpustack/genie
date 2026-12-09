@@ -3010,3 +3010,1049 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
         tol_rel: TOL_REL,
     })
 }
+
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let mant = b & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | (u16::from(mant != 0) * 0x0200);
+    }
+    let hexp = exp - 127 + 15;
+    if hexp >= 31 {
+        return sign | 0x7C00;
+    }
+    if hexp <= 0 {
+        if hexp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - hexp) as u32;
+        let half_m = (m >> shift) as u16;
+        let round = ((m >> (shift - 1)) & 1) as u16;
+        return sign | (half_m + round);
+    }
+    let half_m = (mant >> 13) as u16;
+    let round = ((mant >> 12) & 1) as u16;
+    let rest = mant & 0x0FFF;
+    let inc = u16::from(round == 1 && (rest != 0 || (half_m & 1) == 1));
+    sign.wrapping_add(((hexp as u16) << 10) | half_m)
+        .wrapping_add(inc)
+}
+
+fn pack_affine_g64(bits: u32, codes: &[u8]) -> Vec<u8> {
+    match bits {
+        4 => {
+            let mut out = Vec::with_capacity(codes.len() / 2);
+            for pair in codes.as_chunks::<2>().0 {
+                out.push((pair[0] & 0x0F) | ((pair[1] & 0x0F) << 4));
+            }
+            out
+        }
+        5 => {
+            let mut out = Vec::with_capacity(codes.len() * 5 / 8);
+            for chunk in codes.as_chunks::<8>().0 {
+                let [q0, q1, q2, q3, q4, q5, q6, q7] = [
+                    chunk[0] & 0x1F,
+                    chunk[1] & 0x1F,
+                    chunk[2] & 0x1F,
+                    chunk[3] & 0x1F,
+                    chunk[4] & 0x1F,
+                    chunk[5] & 0x1F,
+                    chunk[6] & 0x1F,
+                    chunk[7] & 0x1F,
+                ];
+                out.push(q0 | ((q1 & 0x07) << 5));
+                out.push((q1 >> 3) | (q2 << 2) | ((q3 & 0x01) << 7));
+                out.push((q3 >> 1) | ((q4 & 0x0F) << 4));
+                out.push((q4 >> 4) | (q5 << 1) | ((q6 & 0x03) << 6));
+                out.push((q6 >> 2) | (q7 << 3));
+            }
+            out
+        }
+        6 => pack_q6_bytes(codes),
+        8 => codes.to_vec(),
+        _ => unreachable!("unsupported affine bit width {bits}"),
+    }
+}
+
+struct AffineTestWeight {
+    packed: Buffer,
+    scales: Buffer,
+    biases: Buffer,
+    packed_bytes: Vec<u8>,
+    dequant: Vec<f64>,
+}
+
+fn make_affine_test_weight(
+    device: &metal::nn::Device,
+    bits: u32,
+    out_features: usize,
+    in_features: usize,
+    seed: u64,
+) -> Result<AffineTestWeight, String> {
+    let groups = in_features / 64;
+    let max_q = 1u32 << bits;
+    let mut state = seed | 1;
+    let mut codes = Vec::with_capacity(out_features * in_features);
+    for _ in 0..out_features * in_features {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        codes.push(((state >> 33) as u32 % max_q) as u8);
+    }
+    let scale_step = 0.08f32 / (max_q as f32);
+    let scales: Vec<u16> = prng_f32(out_features * groups, seed ^ 0xA11CE, 1.0)
+        .into_iter()
+        .map(|v| bf16_rne_bits(scale_step * v.abs() + 2e-4))
+        .collect();
+    let biases: Vec<u16> = prng_f32(out_features * groups, seed ^ 0xB1A5, 0.03)
+        .into_iter()
+        .map(bf16_rne_bits)
+        .collect();
+    let mut dequant = vec![0.0f64; out_features * in_features];
+    for r in 0..out_features {
+        for g in 0..groups {
+            let s = f64::from(bf16_to_f32(scales[r * groups + g]));
+            let b = f64::from(bf16_to_f32(biases[r * groups + g]));
+            let base = r * in_features + g * 64;
+            for j in 0..64 {
+                dequant[base + j] = f64::from(codes[base + j]) * s + b;
+            }
+        }
+    }
+    let packed_bytes = pack_affine_g64(bits, &codes);
+    Ok(AffineTestWeight {
+        packed: device
+            .buffer_from_bytes(&packed_bytes)
+            .map_err(|e| gpu_err("affine packed", e))?,
+        scales: device
+            .buffer_from_bytes(&u16_bytes(&scales))
+            .map_err(|e| gpu_err("affine scales", e))?,
+        biases: device
+            .buffer_from_bytes(&u16_bytes(&biases))
+            .map_err(|e| gpu_err("affine biases", e))?,
+        packed_bytes,
+        dequant,
+    })
+}
+
+fn make_nan_poisoned_f16_buf(
+    device: &metal::nn::Device,
+    x_f32: &[f32],
+    rows: usize,
+    cols: usize,
+    cap_rows: usize,
+) -> Result<(Buffer, Vec<f64>), String> {
+    let mut words = vec![0x7E00u16; cap_rows * cols];
+    for (dst, &src) in words[..rows * cols].iter_mut().zip(&x_f32[..rows * cols]) {
+        *dst = f32_to_f16_bits(src);
+    }
+    let x_quant_f64: Vec<f64> = words[..rows * cols]
+        .iter()
+        .map(|&h| f64::from(f16_to_f32(h)))
+        .collect();
+    let buf = device
+        .buffer_from_bytes(&u16_bytes(&words))
+        .map_err(|e| gpu_err("nan_poisoned_f16", e))?;
+    Ok((buf, x_quant_f64))
+}
+
+fn linear_weight_for_bits(bits: u32, w: &AffineTestWeight) -> metal::nn::LinearWeight<'_> {
+    match bits {
+        4 => metal::nn::LinearWeight::Q4G64 {
+            packed: &w.packed,
+            scales: &w.scales,
+            biases: &w.biases,
+        },
+        5 => metal::nn::LinearWeight::Q5G64 {
+            packed: &w.packed,
+            scales: &w.scales,
+            biases: &w.biases,
+        },
+        6 => metal::nn::LinearWeight::Q6G64 {
+            packed: &w.packed,
+            scales: &w.scales,
+            biases: &w.biases,
+        },
+        8 => metal::nn::LinearWeight::Q8G64 {
+            packed: &w.packed,
+            scales: &w.scales,
+            biases: &w.biases,
+        },
+        _ => unreachable!("unsupported affine bit width {bits}"),
+    }
+}
+
+fn cpu_matmul_f32_ref(x: &[f32], w_dq: &[f64], rows: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * n];
+    for r in 0..rows {
+        let xr = &x[r * k..(r + 1) * k];
+        for c in 0..n {
+            let wr = &w_dq[c * k..(c + 1) * k];
+            let mut acc = 0.0f64;
+            for j in 0..k {
+                acc += f64::from(xr[j]) * wr[j];
+            }
+            out[r * n + c] = acc as f32;
+        }
+    }
+    out
+}
+
+/// Shipped-metallib precision-matrix verification suite (`affine_g64_small_m_matrix`).
+///
+/// Sweeps `Q4G64`, `Q5G64`, `Q6G64`, and `Q8G64` through `encode_linear_typed` with typed
+/// `F32Act` and `RawF16Act` inputs across `M ∈ {1, 2, 7, 8, 9, 14, 16, 17, 32, 35, 129, 140}`,
+/// `K ∈ {64, 128, 2048, 8192}`, and unaligned `N ∈ {17, 33, 130, 132, 2560, 4100}` against
+/// exact FP64 CPU references. On Apple10 TensorOps devices, also verifies fused
+/// `m16_sk8_part`, `gate_up_swiglu_sg_tensor_sk8_m16_to_f16`, and `hc_up_gated_mix_q*_g64_m16`,
+/// stale `0x7E00` (`f16::NAN`) tail-row poisoning safety (`M = 7` into `sg_tensor`), pre-dispatch
+/// rejection of unpadded `RawF16Act` at `M = 35`, and 1-bit-shifted `Q5` negative control.
+pub(super) fn verify_affine_g64_small_m_matrix(
+    inject_perturbation: bool,
+) -> Result<SuiteOutcome, String> {
+    use metal::nn::gated_hc::{
+        encode_hc_split_silu_inject_to_f16_splitk_into, HC_SPLIT_SILU_INJECT_TO_F16_KERNEL,
+    };
+    use metal::nn::moe::{
+        encode_hc_up_gated_mix_q4_g64_m16_typed, encode_hc_up_gated_mix_q5_g64_m16_typed,
+        encode_hc_up_gated_mix_q6_g64_m16_typed, encode_hc_up_gated_mix_q8_g64_m16_typed,
+        encode_q4_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
+        encode_q4_matmul_sg_tensor_m16_sk8_part_typed,
+        encode_q5_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
+        encode_q5_matmul_sg_tensor_m16_sk8_part_typed,
+        encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
+        encode_q6_matmul_sg_tensor_m16_sk8_part_typed,
+        encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
+        encode_q8_matmul_sg_tensor_m16_sk8_part_typed, HC_UP_GATED_MIX_Q4_G64_M16_KERNEL,
+        HC_UP_GATED_MIX_Q5_G64_M16_KERNEL, HC_UP_GATED_MIX_Q6_G64_M16_KERNEL,
+        HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        Q4_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        Q4_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        Q5_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        Q5_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        Q6_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    };
+    use metal::nn::{
+        encode_f32_to_f16_into, encode_linear_typed, q4_tensor_padded_rows,
+        required_linear_kernels, skinny_row_sums_bytes, w4a8_codes_bytes, w4a8_scales_bytes,
+        F32Act, HardwareTier, LinearInput, LinearParams, LinearScratch, RawF16Act, WeightFormat,
+        F32_TO_F16_KERNEL,
+    };
+
+    const TOL_ABS: f32 = 8.0e-3;
+    const TOL_REL: f32 = 8.0e-3;
+    const ALL_AFFINE_M: &[usize] = &[1, 2, 7, 8, 9, 14, 16, 17, 32, 35, 129, 140];
+    const K8192_M: &[usize] = &[1, 7, 8, 9, 16, 17, 32, 35, 129, 140];
+    const N2560_M: &[usize] = &[1, 8, 9, 16, 17, 32];
+
+    let probe = open_device(&[])?;
+    let local_tier = HardwareTier::from_device(&probe);
+    drop(probe);
+
+    let affine_formats = [
+        WeightFormat::Q4G64,
+        WeightFormat::Q5G64,
+        WeightFormat::Q6G64,
+        WeightFormat::Q8G64,
+    ];
+    let mut kernels = required_linear_kernels(&affine_formats, local_tier, false);
+    if local_tier == HardwareTier::TensorOps {
+        for k in required_gated_hc_kernels() {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+        for k in [F32_TO_F16_KERNEL, HC_SPLIT_SILU_INJECT_TO_F16_KERNEL] {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+    }
+    let device = open_device(&kernels)?;
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    let mut record = |label: &str, expected: &[f32], got: &mut [f32]| -> Result<(), String> {
+        let (a, r) = check_parity(label, expected, got, TOL_ABS, TOL_REL, false)?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 1;
+        Ok(())
+    };
+
+    // Negative control: 1-bit-shifted Q5 packed bitstream through `encode_linear_typed` against
+    // the uncorrupted FP64 CPU reference MUST fail parity across every Apple Silicon tier.
+    if inject_perturbation {
+        let (rows, n, k) = (7usize, 130usize, 128usize);
+        let x_raw = prng_f32(rows * k, 0xAF00_0001, 0.8);
+        let x_f16_q: Vec<f32> = x_raw
+            .iter()
+            .map(|&v| f16_to_f32(f32_to_f16_bits(v)))
+            .collect();
+        let w = make_affine_test_weight(&device, 5, n, k, 0xAF00_0002)?;
+        let want = cpu_matmul_f32_ref(&x_f16_q, &w.dequant, rows, n, k);
+
+        let mut corrupted_bytes = w.packed_bytes.clone();
+        for b in &mut corrupted_bytes {
+            *b = b.rotate_left(1);
+        }
+        let bad_packed = device
+            .buffer_from_bytes(&corrupted_bytes)
+            .map_err(|e| gpu_err("q5_neg_ctrl.packed", e))?;
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f16_q))
+            .map_err(|e| gpu_err("q5_neg_ctrl.x", e))?;
+        let out_buf = device
+            .buffer(rows * n * 4)
+            .map_err(|e| gpu_err("q5_neg_ctrl.out", e))?;
+        let act_scratch = device
+            .buffer((q4_tensor_padded_rows(rows) * k * 2).max(rows * k * 4))
+            .map_err(|e| gpu_err("q5_neg_ctrl.act_scratch", e))?;
+        let scratch = LinearScratch::new().with_activation(Some(&act_scratch));
+        let enc = device.encode().map_err(|e| gpu_err("q5_neg_ctrl.enc", e))?;
+        encode_linear_typed(
+            &enc,
+            LinearParams::f32_out(rows, n, k),
+            LinearInput::F32(
+                F32Act::new(x_buf, rows, k).map_err(|e| gpu_err("q5_neg_ctrl.act", e))?,
+            ),
+            metal::nn::LinearWeight::Q5G64 {
+                packed: &bad_packed,
+                scales: &w.scales,
+                biases: &w.biases,
+            },
+            &out_buf,
+            scratch,
+        )
+        .map_err(|e| gpu_err("q5_neg_ctrl.dispatch", e))?;
+        enc.finish().map_err(|e| gpu_err("q5_neg_ctrl.finish", e))?;
+
+        let mut got = read_f32_vec(&out_buf, rows * n)?;
+        check_parity(
+            "affine_g64_small_m_matrix.q5_bitshift_neg_ctrl",
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        return Err(
+            "1-bit-shifted Q5 bitstream negative control unexpectedly passed parity".to_string(),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Precision-matrix sweep across Q4G64, Q5G64, Q6G64, Q8G64 via
+    //    `encode_linear_typed` (`F32Act` on all tiers; unpadded/padded `RawF16Act`
+    //    + stale `0x7E00` NaN tail-row poisoning & `M = 35` guard on TensorOps).
+    // -------------------------------------------------------------------------
+    const MAX_M: usize = 140;
+    const MAX_K: usize = 8192;
+    let act_scratch = device
+        .buffer((q4_tensor_padded_rows(MAX_M) * MAX_K * 2).max(MAX_M * MAX_K * 4))
+        .map_err(|e| gpu_err("affine_matrix.act_scratch", e))?;
+    let sums_scratch = device
+        .buffer(skinny_row_sums_bytes(MAX_K))
+        .map_err(|e| gpu_err("affine_matrix.sums_scratch", e))?;
+    let w4a8_codes_scratch = device
+        .buffer(w4a8_codes_bytes(MAX_M, MAX_K))
+        .map_err(|e| gpu_err("affine_matrix.w4a8_codes", e))?;
+    let w4a8_scales_scratch = device
+        .buffer(w4a8_scales_bytes(MAX_M, MAX_K))
+        .map_err(|e| gpu_err("affine_matrix.w4a8_scales", e))?;
+    let scratch = LinearScratch::new()
+        .with_activation(Some(&act_scratch))
+        .with_skinny_row_sums(Some(&sums_scratch))
+        .with_w4a8_codes(Some(&w4a8_codes_scratch))
+        .with_mxu_or_w4a8_scales(Some(&w4a8_scales_scratch));
+
+    let shape_matrix: &[(usize, usize, &[usize])] = &[
+        (17, 64, ALL_AFFINE_M),
+        (132, 128, ALL_AFFINE_M),
+        (130, 2048, ALL_AFFINE_M),
+        (33, 8192, K8192_M),
+        (2560, 2048, N2560_M),
+        (4100, 128, ALL_AFFINE_M),
+    ];
+
+    for &(n, k, m_list) in shape_matrix {
+        let m_cap = *m_list.iter().max().unwrap_or(&1);
+        let x_raw = prng_f32(m_cap * k, 0xA800 ^ ((n as u64) << 16) ^ k as u64, 0.75);
+        let x_f16_q: Vec<f32> = x_raw
+            .into_iter()
+            .map(|v| f16_to_f32(f32_to_f16_bits(v)))
+            .collect();
+        let x_f32_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f16_q))
+            .map_err(|e| gpu_err("affine_matrix.x_f32", e))?;
+
+        for bits in [4u32, 5, 6, 8] {
+            let w = make_affine_test_weight(
+                &device,
+                bits,
+                n,
+                k,
+                0xA900 + u64::from(bits) * 97 + (n as u64) * 7 + k as u64,
+            )?;
+            let ref_full = cpu_matmul_f32_ref(&x_f16_q, &w.dequant, m_cap, n, k);
+            let out_buf = device
+                .buffer(m_cap * n * 4)
+                .map_err(|e| gpu_err("affine_matrix.out", e))?;
+
+            for &m in m_list {
+                let ref_m = &ref_full[..m * n];
+                let x_sub = x_f32_buf
+                    .f32_rows(0, m, k)
+                    .map_err(|e| gpu_err("affine_matrix.x_sub", e))?;
+                let out_sub = out_buf
+                    .f32_rows(0, m, n)
+                    .map_err(|e| gpu_err("affine_matrix.out_sub", e))?;
+
+                // 1a. `LinearInput::F32` parity across all Apple Silicon tiers.
+                {
+                    let enc = device.encode().map_err(|e| gpu_err("enc f32", e))?;
+                    let f32_act =
+                        F32Act::new(x_sub.clone(), m, k).map_err(|e| gpu_err("F32Act", e))?;
+                    encode_linear_typed(
+                        &enc,
+                        LinearParams::f32_out(m, n, k),
+                        LinearInput::F32(f32_act),
+                        linear_weight_for_bits(bits, &w),
+                        &out_sub,
+                        scratch,
+                    )
+                    .map_err(|e| gpu_err(&format!("Q{bits} F32 ({m}x{n}x{k})"), e))?;
+                    enc.finish()
+                        .map_err(|e| gpu_err(&format!("Q{bits} F32 finish ({m}x{n}x{k})"), e))?;
+                    let mut got = read_f32_vec(&out_sub, m * n)?;
+                    record(&format!("q{bits}_f32(M={m},N={n},K={k})"), ref_m, &mut got)?;
+                }
+
+                // 1b. `LinearInput::RawF16` on Apple10 TensorOps (`M >= 2`).
+                if local_tier == HardwareTier::TensorOps && m >= 2 {
+                    let cap_rows = if m <= 64 { 64 } else { 256 };
+                    let (poisoned_buf, _) =
+                        make_nan_poisoned_f16_buf(&device, &x_f16_q, m, k, cap_rows)?;
+                    let unpadded = RawF16Act::unpadded(poisoned_buf.clone(), m, k)
+                        .map_err(|e| gpu_err("RawF16Act::unpadded", e))?;
+
+                    if m == 35 {
+                        // Cooperative `matmul_tensor_m64` at `M = 35` MUST reject unpadded `RawF16Act`
+                        // before GPU dispatch!
+                        let enc_bad = device.encode().map_err(|e| gpu_err("enc bad m35", e))?;
+                        let rejected = encode_linear_typed(
+                            &enc_bad,
+                            LinearParams::f32_out(m, n, k),
+                            LinearInput::RawF16(unpadded),
+                            linear_weight_for_bits(bits, &w),
+                            &out_sub,
+                            LinearScratch::default(),
+                        )
+                        .is_err();
+                        drop(enc_bad);
+                        if !rejected {
+                            return Err(format!(
+                                "q{bits}_m35(N={n},K={k}): cooperative matmul_tensor_m64 must reject unpadded RawF16Act"
+                            ));
+                        }
+
+                        // Zero-padded `RawF16Act` (`zero_padded_rows = 64`) at `M = 35` succeeds!
+                        let padded_buf = device
+                            .buffer(q4_tensor_padded_rows(m) * k * 2)
+                            .map_err(|e| gpu_err("m35 padded_buf", e))?;
+                        let enc = device.encode().map_err(|e| gpu_err("enc m35 padded", e))?;
+                        let padded_act = encode_f32_to_f16_into(&enc, &x_sub, &padded_buf, m, k)
+                            .map_err(|e| gpu_err("m35 f32_to_f16", e))?;
+                        encode_linear_typed(
+                            &enc,
+                            LinearParams::f32_out(m, n, k),
+                            LinearInput::RawF16(padded_act),
+                            linear_weight_for_bits(bits, &w),
+                            &out_sub,
+                            LinearScratch::default(),
+                        )
+                        .map_err(|e| {
+                            gpu_err(&format!("Q{bits} padded RawF16 M=35 ({n}x{k})"), e)
+                        })?;
+                        enc.finish().map_err(|e| gpu_err("finish m35 padded", e))?;
+                        let mut got = read_f32_vec(&out_sub, m * n)?;
+                        record(
+                            &format!("q{bits}_raw_f16_padded(M={m},N={n},K={k})"),
+                            ref_m,
+                            &mut got,
+                        )?;
+                    } else {
+                        let enc = device.encode().map_err(|e| gpu_err("enc raw_f16", e))?;
+                        encode_linear_typed(
+                            &enc,
+                            LinearParams::f32_out(m, n, k),
+                            LinearInput::RawF16(unpadded),
+                            linear_weight_for_bits(bits, &w),
+                            &out_sub,
+                            LinearScratch::default(),
+                        )
+                        .map_err(|e| {
+                            gpu_err(&format!("Q{bits} unpadded RawF16 ({m}x{n}x{k})"), e)
+                        })?;
+                        enc.finish().map_err(|e| gpu_err("finish raw_f16", e))?;
+                        let mut got = read_f32_vec(&out_sub, m * n)?;
+                        record(
+                            &format!("q{bits}_raw_f16_unpadded(M={m},N={n},K={k})"),
+                            ref_m,
+                            &mut got,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Apple10-only fused TensorOps kernels (`m16_sk8_part`,
+    //    `hc_up_gated_mix_q{4,5,6,8}_g64_m16`, `gate_up_swiglu_sg_tensor_sk8_m16_to_f16`)
+    //    with stale `0x7E00` (`f16::NAN`) 64-row scratch poisoning at `M = 7`.
+    //    Cleanly skipped on Apple7–Apple9 devices without TensorOps PSOs.
+    // -------------------------------------------------------------------------
+    let has_apple10_fused = local_tier == HardwareTier::TensorOps
+        && [
+            Q4_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+            Q5_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+            Q6_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+            Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+            HC_UP_GATED_MIX_Q4_G64_M16_KERNEL,
+            HC_UP_GATED_MIX_Q5_G64_M16_KERNEL,
+            HC_UP_GATED_MIX_Q6_G64_M16_KERNEL,
+            HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+            Q4_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+            Q5_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+            Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+            Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+            HC_SPLIT_SILU_INJECT_TO_F16_KERNEL,
+        ]
+        .iter()
+        .all(|&k| device.max_threads_per_threadgroup(k).is_some());
+
+    if has_apple10_fused {
+        for bits in [4u32, 5, 6, 8] {
+            // 2a. `m16_sk8_part` -> `hc_split_silu_inject_to_f16` (into 64-row `0x7E00` NaN scratch)
+            //     -> `hc_up_gated_mix_q{4,5,6,8}_g64_m16` -> unpadded `sg_tensor` (`M = 7`, `M = 14`).
+            let hc_count = 4usize;
+            let hidden = 128usize;
+            let hc_hidden = hc_count * hidden;
+            let lowrank = 128usize;
+            let down_out = lowrank + hc_count;
+            let out_stride = 144usize;
+            let inv_scale = 0.25f32;
+
+            let down_w = make_affine_test_weight(
+                &device,
+                bits,
+                down_out,
+                hc_hidden,
+                0xB100 + u64::from(bits),
+            )?;
+            let up_w = make_affine_test_weight(
+                &device,
+                bits,
+                hc_hidden,
+                lowrank,
+                0xB200 + u64::from(bits),
+            )?;
+            let post_w =
+                make_affine_test_weight(&device, bits, 130, hidden, 0xB300 + u64::from(bits))?;
+
+            for &rows in &[7usize, 14] {
+                let normed_src = prng_f32(
+                    rows * hc_hidden,
+                    0xB400 + u64::from(bits) * 31 + rows as u64,
+                    0.7,
+                );
+                let (normed_f16_buf, normed_f64) =
+                    make_nan_poisoned_f16_buf(&device, &normed_src, rows, hc_hidden, 64)?;
+                let normed_f32_q: Vec<f32> = normed_f64.iter().map(|&v| v as f32).collect();
+                let normed_b = device
+                    .buffer_from_bytes(&f32_bytes(&normed_f32_q))
+                    .map_err(|e| gpu_err("hc.normed", e))?;
+                let normed_act = RawF16Act::unpadded(normed_f16_buf, rows, hc_hidden)
+                    .map_err(|e| gpu_err("hc.normed_act", e))?;
+
+                let mut cpu_inj = vec![0.0f32; rows * hc_count];
+                let mut cpu_down_f16 = vec![0.0f64; rows * lowrank];
+                for r in 0..rows {
+                    for c in 0..down_out {
+                        let mut acc = 0.0f64;
+                        for j in 0..hc_hidden {
+                            acc +=
+                                normed_f64[r * hc_hidden + j] * down_w.dequant[c * hc_hidden + j];
+                        }
+                        let scaled = acc * f64::from(inv_scale);
+                        if c < lowrank {
+                            let s_f32 = silu_f64(scaled) as f32;
+                            cpu_down_f16[r * lowrank + c] =
+                                f64::from(f16_to_f32(f32_to_f16_bits(s_f32)));
+                        } else {
+                            cpu_inj[r * hc_count + (c - lowrank)] =
+                                (2.0 * sigmoid_f64(scaled)) as f32;
+                        }
+                    }
+                }
+                let mut cpu_mixed = vec![0.0f32; rows * hidden];
+                for r in 0..rows {
+                    for d in 0..hidden {
+                        let mut acc = 0.0f64;
+                        for s in 0..hc_count {
+                            let row_w = s * hidden + d;
+                            let mut u = 0.0f64;
+                            for j in 0..lowrank {
+                                u += cpu_down_f16[r * lowrank + j]
+                                    * up_w.dequant[row_w * lowrank + j];
+                            }
+                            acc += sigmoid_f64(u) * normed_f64[r * hc_hidden + row_w];
+                        }
+                        cpu_mixed[r * hidden + d] = (acc * f64::from(inv_scale)) as f32;
+                    }
+                }
+                let cpu_mixed_f16_q: Vec<f32> = cpu_mixed
+                    .iter()
+                    .map(|&v| f16_to_f32(f32_to_f16_bits(v)))
+                    .collect();
+                let cpu_post =
+                    cpu_matmul_f32_ref(&cpu_mixed_f16_q, &post_w.dequant, rows, 130, hidden);
+
+                let part_b = device
+                    .buffer(8 * rows * out_stride * 4)
+                    .map_err(|e| gpu_err("hc.part", e))?;
+                // Pre-fill 64-row FP16 scratch buffers with `0x7E00` (`f16::NAN`).
+                let (down_f16_poisoned, _) =
+                    make_nan_poisoned_f16_buf(&device, &[], 0, lowrank, 64)?;
+                let (mixed_f16_poisoned, _) =
+                    make_nan_poisoned_f16_buf(&device, &[], 0, hidden, 64)?;
+                let inj_out_b = device
+                    .buffer(rows * hc_count * 4)
+                    .map_err(|e| gpu_err("hc.inj", e))?;
+                let mixed_b = device
+                    .buffer(rows * hidden * 4)
+                    .map_err(|e| gpu_err("hc.mixed", e))?;
+                let post_out_b = device
+                    .buffer(rows * 130 * 4)
+                    .map_err(|e| gpu_err("hc.post", e))?;
+
+                let enc = device.encode().map_err(|e| gpu_err("hc.enc", e))?;
+                match bits {
+                    4 => encode_q4_matmul_sg_tensor_m16_sk8_part_typed(
+                        &enc,
+                        down_out,
+                        out_stride,
+                        &normed_act,
+                        &down_w.packed,
+                        &down_w.scales,
+                        &down_w.biases,
+                        &part_b,
+                    ),
+                    5 => encode_q5_matmul_sg_tensor_m16_sk8_part_typed(
+                        &enc,
+                        down_out,
+                        out_stride,
+                        &normed_act,
+                        &down_w.packed,
+                        &down_w.scales,
+                        &down_w.biases,
+                        &part_b,
+                    ),
+                    6 => encode_q6_matmul_sg_tensor_m16_sk8_part_typed(
+                        &enc,
+                        down_out,
+                        out_stride,
+                        &normed_act,
+                        &down_w.packed,
+                        &down_w.scales,
+                        &down_w.biases,
+                        &part_b,
+                    ),
+                    8 => encode_q8_matmul_sg_tensor_m16_sk8_part_typed(
+                        &enc,
+                        down_out,
+                        out_stride,
+                        &normed_act,
+                        &down_w.packed,
+                        &down_w.scales,
+                        &down_w.biases,
+                        &part_b,
+                    ),
+                    _ => unreachable!(),
+                }
+                .map_err(|e| gpu_err("m16_sk8_part", e))?;
+
+                let down_act = encode_hc_split_silu_inject_to_f16_splitk_into(
+                    &enc,
+                    rows,
+                    lowrank,
+                    hc_count,
+                    out_stride,
+                    8,
+                    inv_scale,
+                    &part_b,
+                    &down_f16_poisoned,
+                    Some(&inj_out_b),
+                )
+                .map_err(|e| gpu_err("hc_split_silu_inject_to_f16", e))?;
+
+                let encode_hc_mix =
+                    |enc: &metal::nn::Encoder<'_>,
+                     down_act: &RawF16Act,
+                     normed: &Buffer,
+                     mixed_out: &Buffer,
+                     mixed_half: Option<&Buffer>| {
+                        match bits {
+                            4 => encode_hc_up_gated_mix_q4_g64_m16_typed(
+                                enc,
+                                hidden,
+                                inv_scale,
+                                down_act,
+                                &up_w.packed,
+                                &up_w.scales,
+                                &up_w.biases,
+                                normed,
+                                mixed_out,
+                                mixed_half,
+                            ),
+                            5 => encode_hc_up_gated_mix_q5_g64_m16_typed(
+                                enc,
+                                hidden,
+                                inv_scale,
+                                down_act,
+                                &up_w.packed,
+                                &up_w.scales,
+                                &up_w.biases,
+                                normed,
+                                mixed_out,
+                                mixed_half,
+                            ),
+                            6 => encode_hc_up_gated_mix_q6_g64_m16_typed(
+                                enc,
+                                hidden,
+                                inv_scale,
+                                down_act,
+                                &up_w.packed,
+                                &up_w.scales,
+                                &up_w.biases,
+                                normed,
+                                mixed_out,
+                                mixed_half,
+                            ),
+                            8 => encode_hc_up_gated_mix_q8_g64_m16_typed(
+                                enc,
+                                hidden,
+                                inv_scale,
+                                down_act,
+                                &up_w.packed,
+                                &up_w.scales,
+                                &up_w.biases,
+                                normed,
+                                mixed_out,
+                                mixed_half,
+                            ),
+                            _ => unreachable!(),
+                        }
+                    };
+                let mixed_act = encode_hc_mix(
+                    &enc,
+                    &down_act,
+                    &normed_b,
+                    &mixed_b,
+                    Some(&mixed_f16_poisoned),
+                )
+                .map_err(|e| gpu_err("hc_up_gated_mix", e))?
+                .ok_or_else(|| "hc_up_gated_mix did not return RawF16Act".to_string())?;
+
+                // Feed unpadded `mixed_act` directly into `sg_tensor` via `encode_linear_typed`.
+                encode_linear_typed(
+                    &enc,
+                    LinearParams::f32_out(rows, 130, hidden),
+                    LinearInput::RawF16(mixed_act),
+                    linear_weight_for_bits(bits, &post_w),
+                    &post_out_b,
+                    LinearScratch::default(),
+                )
+                .map_err(|e| gpu_err("hc_mixed -> sg_tensor", e))?;
+                enc.finish().map_err(|e| gpu_err("hc.finish", e))?;
+
+                let mut got_inj = read_f32_vec(&inj_out_b, rows * hc_count)?;
+                let mut got_mixed = read_f32_vec(&mixed_b, rows * hidden)?;
+                let mut got_post = read_f32_vec(&post_out_b, rows * 130)?;
+                record(
+                    &format!("q{bits}_m16_sk8_part_inj(M={rows})"),
+                    &cpu_inj,
+                    &mut got_inj,
+                )?;
+                record(
+                    &format!("hc_up_gated_mix_q{bits}_g64_m16(M={rows})"),
+                    &cpu_mixed,
+                    &mut got_mixed,
+                )?;
+                record(
+                    &format!("hc_mixed_poisoned_to_sg_tensor_q{bits}(M={rows})"),
+                    &cpu_post,
+                    &mut got_post,
+                )?;
+            }
+
+            // 2a-prefill. 2D M-tiled `hc_up_gated_mix_q{4,5,6,8}_g64_m16` at `M = 35` (`grid.y = 3`)
+            //             with `0x7E00` NaN tail rows `35..64`.
+            {
+                let rows = 35usize;
+                let down_src = prng_f32(rows * lowrank, 0xB500 + u64::from(bits), 0.5);
+                let (down_poisoned, down_f64) =
+                    make_nan_poisoned_f16_buf(&device, &down_src, rows, lowrank, 64)?;
+                let down_act = RawF16Act::unpadded(down_poisoned, rows, lowrank)
+                    .map_err(|e| gpu_err("hc_pf.down_act", e))?;
+                let normed_f32 = prng_f32(rows * hc_hidden, 0xB550 + u64::from(bits), 0.5);
+                let normed_b = device
+                    .buffer_from_bytes(&f32_bytes(&normed_f32))
+                    .map_err(|e| gpu_err("hc_pf.normed", e))?;
+                let mixed_b = device
+                    .buffer(rows * hidden * 4)
+                    .map_err(|e| gpu_err("hc_pf.mixed", e))?;
+
+                let mut cpu_mixed = vec![0.0f32; rows * hidden];
+                for r in 0..rows {
+                    for d in 0..hidden {
+                        let mut acc = 0.0f64;
+                        for s in 0..hc_count {
+                            let row_w = s * hidden + d;
+                            let mut u = 0.0f64;
+                            for j in 0..lowrank {
+                                u += down_f64[r * lowrank + j] * up_w.dequant[row_w * lowrank + j];
+                            }
+                            acc += sigmoid_f64(u) * f64::from(normed_f32[r * hc_hidden + row_w]);
+                        }
+                        cpu_mixed[r * hidden + d] = (acc * f64::from(inv_scale)) as f32;
+                    }
+                }
+
+                let enc = device.encode().map_err(|e| gpu_err("hc_pf.enc", e))?;
+                match bits {
+                    4 => encode_hc_up_gated_mix_q4_g64_m16_typed(
+                        &enc,
+                        hidden,
+                        inv_scale,
+                        &down_act,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &normed_b,
+                        &mixed_b,
+                        None,
+                    ),
+                    5 => encode_hc_up_gated_mix_q5_g64_m16_typed(
+                        &enc,
+                        hidden,
+                        inv_scale,
+                        &down_act,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &normed_b,
+                        &mixed_b,
+                        None,
+                    ),
+                    6 => encode_hc_up_gated_mix_q6_g64_m16_typed(
+                        &enc,
+                        hidden,
+                        inv_scale,
+                        &down_act,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &normed_b,
+                        &mixed_b,
+                        None,
+                    ),
+                    8 => encode_hc_up_gated_mix_q8_g64_m16_typed(
+                        &enc,
+                        hidden,
+                        inv_scale,
+                        &down_act,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &normed_b,
+                        &mixed_b,
+                        None,
+                    ),
+                    _ => unreachable!(),
+                }
+                .map_err(|e| gpu_err("hc_up_gated_mix(M=35)", e))?;
+                enc.finish().map_err(|e| gpu_err("hc_pf.finish", e))?;
+
+                let mut got_mixed = read_f32_vec(&mixed_b, rows * hidden)?;
+                record(
+                    &format!("hc_up_gated_mix_q{bits}_g64_m16(M=35)"),
+                    &cpu_mixed,
+                    &mut got_mixed,
+                )?;
+            }
+
+            // 2b. `q{4,5,6,8}_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` into 64-row `0x7E00`
+            //     NaN-poisoned scratch, feeding unpadded `RawF16Act` at `M = 7` into `sg_tensor`.
+            for &(m, n, k, test_downstream) in &[
+                (7usize, 192usize, 64usize, true),
+                (2usize, 130usize, 128usize, false),
+                (16usize, 256usize, 512usize, false),
+            ] {
+                let x_src = prng_f32(m * k, 0xC100 + u64::from(bits) * 43 + (m * n) as u64, 0.7);
+                let (x_poisoned, x_f64) = make_nan_poisoned_f16_buf(&device, &x_src, m, k, 64)?;
+                let x_act = RawF16Act::unpadded(x_poisoned, m, k)
+                    .map_err(|e| gpu_err("swiglu.x_act", e))?;
+                let gate_w = make_affine_test_weight(
+                    &device,
+                    bits,
+                    n,
+                    k,
+                    0xC200 + u64::from(bits) * 17 + n as u64,
+                )?;
+                let up_w = make_affine_test_weight(
+                    &device,
+                    bits,
+                    n,
+                    k,
+                    0xC300 + u64::from(bits) * 19 + n as u64,
+                )?;
+
+                let mut cpu_y = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut ag = 0.0f64;
+                        let mut au = 0.0f64;
+                        for j in 0..k {
+                            let xv = x_f64[r * k + j];
+                            ag += xv * gate_w.dequant[c * k + j];
+                            au += xv * up_w.dequant[c * k + j];
+                        }
+                        cpu_y[r * n + c] = (silu_f64(ag) * au) as f32;
+                    }
+                }
+
+                let (out_poisoned, _) = make_nan_poisoned_f16_buf(&device, &[], 0, n, 64)?;
+                let enc = device.encode().map_err(|e| gpu_err("swiglu.enc", e))?;
+                let swiglu_act = match bits {
+                    4 => encode_q4_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
+                        &enc,
+                        n,
+                        &x_act,
+                        &gate_w.packed,
+                        &gate_w.scales,
+                        &gate_w.biases,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &out_poisoned,
+                    ),
+                    5 => encode_q5_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
+                        &enc,
+                        n,
+                        &x_act,
+                        &gate_w.packed,
+                        &gate_w.scales,
+                        &gate_w.biases,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &out_poisoned,
+                    ),
+                    6 => encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
+                        &enc,
+                        n,
+                        &x_act,
+                        &gate_w.packed,
+                        &gate_w.scales,
+                        &gate_w.biases,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &out_poisoned,
+                    ),
+                    8 => encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
+                        &enc,
+                        n,
+                        &x_act,
+                        &gate_w.packed,
+                        &gate_w.scales,
+                        &gate_w.biases,
+                        &up_w.packed,
+                        &up_w.scales,
+                        &up_w.biases,
+                        &out_poisoned,
+                    ),
+                    _ => unreachable!(),
+                }
+                .map_err(|e| gpu_err("gate_up_swiglu", e))?;
+
+                if test_downstream {
+                    let down_n = 128usize;
+                    let down_w = make_affine_test_weight(
+                        &device,
+                        bits,
+                        down_n,
+                        n,
+                        0xC400 + u64::from(bits),
+                    )?;
+                    let down_out_b = device
+                        .buffer(m * down_n * 4)
+                        .map_err(|e| gpu_err("swiglu.down_out", e))?;
+                    encode_linear_typed(
+                        &enc,
+                        LinearParams::f32_out(m, down_n, n),
+                        LinearInput::RawF16(swiglu_act.clone()),
+                        linear_weight_for_bits(bits, &down_w),
+                        &down_out_b,
+                        LinearScratch::default(),
+                    )
+                    .map_err(|e| gpu_err("swiglu -> sg_tensor", e))?;
+                    enc.finish().map_err(|e| gpu_err("swiglu.finish_ds", e))?;
+
+                    let mut got_y = read_f16_as_f32_vec(swiglu_act.buf(), m * n)?;
+                    record(
+                        &format!("q{bits}_gate_up_swiglu(M={m},N={n},K={k})"),
+                        &cpu_y,
+                        &mut got_y,
+                    )?;
+                    let cpu_y_f16_q: Vec<f32> = cpu_y
+                        .iter()
+                        .map(|&v| f16_to_f32(f32_to_f16_bits(v)))
+                        .collect();
+                    let cpu_down = cpu_matmul_f32_ref(&cpu_y_f16_q, &down_w.dequant, m, down_n, n);
+                    let mut got_down = read_f32_vec(&down_out_b, m * down_n)?;
+                    record(
+                        &format!("q{bits}_swiglu_poisoned_to_sg_tensor(M={m},N={down_n},K={n})"),
+                        &cpu_down,
+                        &mut got_down,
+                    )?;
+                } else {
+                    enc.finish().map_err(|e| gpu_err("swiglu.finish", e))?;
+                    let mut got_y = read_f16_as_f32_vec(swiglu_act.buf(), m * n)?;
+                    record(
+                        &format!("q{bits}_gate_up_swiglu(M={m},N={n},K={k})"),
+                        &cpu_y,
+                        &mut got_y,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}

@@ -28,12 +28,58 @@
 
 use std::cmp::Ordering;
 
+use std::mem::size_of;
+
 use serde::Serialize;
 
-use crate::nn::{Buffer, Device, GpuError};
+use crate::nn::{Buffer, Device, Encoder, GpuError};
 
 /// The kernel that writes the fill pattern.
 pub const FILL_KERNEL: &str = "write_pattern";
+
+/// Independent Read-Only `uint4` streaming bandwidth probe kernel (`64 KiB` / TG).
+pub const STREAM_RO_UINT4_KERNEL: &str = "stream_ro_uint4";
+
+/// Exact byte tile read by one `stream_ro_uint4` threadgroup (`256` threads x `16` `uint4`s).
+pub const STREAM_RO_UINT4_TILE_BYTES: usize = 256 * 16 * 16;
+
+/// Encode one Read-Only `uint4` streaming bandwidth sweep over `src` (non-empty multiple of
+/// `64 KiB`, 16-byte aligned), writing one `u32` checksum per `64 KiB` tile into `sink`.
+pub fn encode_stream_ro_uint4(
+    encoder: &Encoder<'_>,
+    src: &Buffer,
+    sink: &Buffer,
+) -> Result<(), GpuError> {
+    if !src.byte_offset().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "stream_ro_uint4 src needs a 16-byte aligned offset".to_owned(),
+        ));
+    }
+    if !sink.byte_offset().is_multiple_of(size_of::<u32>()) {
+        return Err(GpuError::Encode(
+            "stream_ro_uint4 sink needs a 4-byte aligned offset".to_owned(),
+        ));
+    }
+    let src_bytes = src.len();
+    if src_bytes == 0 || !src_bytes.is_multiple_of(STREAM_RO_UINT4_TILE_BYTES) {
+        return Err(GpuError::Encode(format!(
+            "stream_ro_uint4 src length ({src_bytes}) must be a non-zero multiple of {STREAM_RO_UINT4_TILE_BYTES}"
+        )));
+    }
+    let num_tgs = src_bytes / STREAM_RO_UINT4_TILE_BYTES;
+    let sink_needed = num_tgs
+        .checked_mul(size_of::<u32>())
+        .ok_or_else(|| GpuError::Encode("stream_ro_uint4 sink byte overflow".to_owned()))?;
+    if sink.len() < sink_needed {
+        return Err(GpuError::Encode(format!(
+            "stream_ro_uint4 sink buffer ({}) smaller than required ({sink_needed})",
+            sink.len()
+        )));
+    }
+    encoder.bind(0, src);
+    encoder.bind(1, sink);
+    encoder.dispatch_threadgroups(STREAM_RO_UINT4_KERNEL, num_tgs, 1, 256)
+}
 
 /// The fewest warmup iterations a run may use.
 pub const MIN_WARMUP_ITERATIONS: usize = 10;

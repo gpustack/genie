@@ -27,3 +27,40 @@ kernel void write_pattern(device uint* output [[buffer(0)]],
                           uint index [[thread_position_in_grid]]) {
     output[index] = (index + iteration) * 0x9E3779B9u;
 }
+
+// Independent Read-Only `uint4` streaming bandwidth probe (`64 KiB` / TG).
+//
+// Each 256-thread threadgroup streams `4096` coalesced `uint4` vectors (`64 KiB`)
+// through 4 independent XOR accumulators to expose full memory-level parallelism
+// without dead-code elimination, then writes one `uint` checksum (`4 B` / `64 KiB`)
+// to `sink[tg_idx]` so write traffic stays below `0.01%` of DRAM reads.
+kernel void stream_ro_uint4(device const uint4* src [[buffer(0)]],
+                            device uint* sink [[buffer(1)]],
+                            uint tg_idx [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint simd_idx [[simdgroup_index_in_threadgroup]],
+                            uint simd_lane [[thread_index_in_simdgroup]]) {
+    const ulong base = ulong(tg_idx) * 4096ul + ulong(tid);
+    uint4 acc0 = uint4(0u);
+    uint4 acc1 = uint4(0u);
+    uint4 acc2 = uint4(0u);
+    uint4 acc3 = uint4(0u);
+    for (uint iter = 0u; iter < 16u; iter += 4u) {
+        acc0 ^= src[base + ulong(iter) * 256ul];
+        acc1 ^= src[base + ulong(iter + 1u) * 256ul];
+        acc2 ^= src[base + ulong(iter + 2u) * 256ul];
+        acc3 ^= src[base + ulong(iter + 3u) * 256ul];
+    }
+    const uint4 folded = (acc0 ^ acc1) ^ (acc2 ^ acc3);
+    uint lane_xor = folded.x ^ folded.y ^ folded.z ^ folded.w;
+    lane_xor = simd_xor(lane_xor);
+    threadgroup uint tg_xor[8];
+    if (simd_lane == 0u) {
+        tg_xor[simd_idx] = lane_xor;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        sink[tg_idx] = tg_xor[0] ^ tg_xor[1] ^ tg_xor[2] ^ tg_xor[3] ^ tg_xor[4] ^ tg_xor[5] ^
+                       tg_xor[6] ^ tg_xor[7];
+    }
+}

@@ -16,7 +16,7 @@ use metal::kv_pool::{
     encode_cache_write_v_paged, encode_rope_k_paged, KvFormat, KvPagePool, KvPoolLayout,
     PAGED_KV_KERNELS,
 };
-use metal::metallib::KERNEL_METALLIB;
+use metal::metallib::{KERNEL_METALLIB, TENSOR_METALLIB};
 use metal::nn::{
     encode_attention_prefill_mma_paged, encode_bf16_to_i8_g64, encode_conv1d_silu_deferred,
     encode_embed_gather_q5, encode_f32_to_f16, encode_gdn_copy_f32, encode_gdn_step_deferred,
@@ -78,6 +78,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "q6_r8_and_attn_res",
     "relpos_split_t16",
     "draft_select_tree",
+    "affine_g64_small_m_matrix",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -86,6 +87,7 @@ pub struct KernelsReport {
     pub passed: bool,
     pub gpu: String,
     pub metallib_digest: String,
+    pub tensor_metallib_digest: String,
     pub suites_run: usize,
     pub suites_failed: usize,
     pub suites_skipped: usize,
@@ -148,6 +150,7 @@ pub fn run_suites(suites: &[&str], negative_control: bool) -> Result<KernelsRepo
     drop(probe);
 
     let metallib_digest = sha256_hex(KERNEL_METALLIB);
+    let tensor_metallib_digest = sha256_hex(TENSOR_METALLIB);
     let mut results = Vec::with_capacity(suites.len());
     let mut inject_pending = negative_control;
 
@@ -167,6 +170,7 @@ pub fn run_suites(suites: &[&str], negative_control: bool) -> Result<KernelsRepo
         passed: suites_failed == 0,
         gpu,
         metallib_digest,
+        tensor_metallib_digest,
         suites_run,
         suites_failed,
         suites_skipped,
@@ -210,6 +214,9 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "q6_r8_and_attn_res" => metal4_tree_suites::verify_q6_r8_and_attn_res(inject_perturbation),
         "relpos_split_t16" => metal4_tree_suites::verify_relpos_split_t16(inject_perturbation),
         "draft_select_tree" => metal4_tree_suites::verify_draft_select_tree(inject_perturbation),
+        "affine_g64_small_m_matrix" => {
+            gated_hc_suites::verify_affine_g64_small_m_matrix(inject_perturbation)
+        }
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -2913,9 +2920,9 @@ fn fwht32_block_f64(data: &mut [f64]) {
 
 fn verify_linear_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     use metal::nn::{
-        encode_embed_gather, encode_linear, pack_fwht32_signs, required_embed_kernels,
-        required_linear_kernels, skinny_row_sums_bytes, EmbedWeight, EmbedWeightFormat,
-        HardwareTier, LinearParams, LinearScratch, LinearWeight, WeightFormat,
+        encode_embed_gather, encode_linear_typed, pack_fwht32_signs, required_embed_kernels,
+        required_linear_kernels, skinny_row_sums_bytes, EmbedWeight, EmbedWeightFormat, F32Act,
+        HardwareTier, LinearInput, LinearParams, LinearScratch, LinearWeight, WeightFormat,
         EMBED_DISPATCH_TABLE, LINEAR_DISPATCH_TABLE,
     };
     use metal::validation::q6_q8_affine::{pack_q6_words, pack_q8_words};
@@ -2964,13 +2971,11 @@ fn verify_linear_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, Strin
     let w4a8_scales_scratch = device
         .buffer(w4a8_scales_bytes(MAX_ROWS, K))
         .map_err(|e| gpu_err("linear_matrix w4a8_scales", e))?;
-    let scratch = LinearScratch {
-        activation: Some(&act_scratch),
-        activation_ready: false,
-        row_sums: Some(&row_sums_scratch),
-        w4a8_codes: Some(&w4a8_codes_scratch),
-        w4a8_scales: Some(&w4a8_scales_scratch),
-    };
+    let scratch = LinearScratch::new()
+        .with_activation(Some(&act_scratch))
+        .with_skinny_row_sums(Some(&row_sums_scratch))
+        .with_w4a8_codes(Some(&w4a8_codes_scratch))
+        .with_mxu_or_w4a8_scales(Some(&w4a8_scales_scratch));
 
     // Prepare deterministic weights for all 8 WeightFormats once.
     // 1. Q4G64
@@ -3284,8 +3289,16 @@ fn verify_linear_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, Strin
                 entry.backend
             );
             let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
-            let actual_backend = encode_linear(&enc, params, &x_view, weight, &out_view, scratch)
-                .map_err(|e| gpu_err(&label, e))?;
+            let x_act = F32Act::new(x_view.clone(), rows, K).map_err(|e| gpu_err(&label, e))?;
+            let actual_backend = encode_linear_typed(
+                &enc,
+                params,
+                LinearInput::F32(x_act),
+                weight,
+                &out_view,
+                scratch,
+            )
+            .map_err(|e| gpu_err(&label, e))?;
             if actual_backend != entry.backend {
                 return Err(format!(
                     "{label}: backend drift (expected {:?}, actual {:?})",
@@ -4168,6 +4181,23 @@ mod w4a8_verify_tests {
         assert!(
             mla_moe_suites::verify_moe_e512_clamped(true).is_err(),
             "negative control unclamped SwiGLU on moe_e512_clamped suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn affine_g64_small_m_matrix_gate_passes_clean_and_rejects_q5_bitshift() {
+        let report = run_suites(&["affine_g64_small_m_matrix"], false)
+            .expect("affine_g64_small_m_matrix clean report");
+        assert!(
+            report.passed,
+            "clean affine_g64_small_m_matrix suite must pass: {:?}",
+            report.results
+        );
+        assert_eq!(report.metallib_digest, sha256_hex(KERNEL_METALLIB));
+        assert_eq!(report.tensor_metallib_digest, sha256_hex(TENSOR_METALLIB));
+        assert!(
+            gated_hc_suites::verify_affine_g64_small_m_matrix(true).is_err(),
+            "negative control 1-bit-shifted Q5 bitstream on affine_g64_small_m_matrix must be rejected"
         );
     }
 }

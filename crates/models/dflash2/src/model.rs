@@ -84,20 +84,21 @@ use metal::dflash::{
     SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
 };
 use metal::nn::{
-    encode_bf16_matmul_tensor_strided, encode_f32_to_bf16, encode_f32_to_f16,
-    encode_f32_to_f16_g64, encode_f32_to_i8_g64, encode_mma_f32_to_f16, encode_q4_matmul_mma_half,
-    encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row,
-    encode_q4_matmul_rows, encode_q4_matmul_scalar, encode_q4_matmul_skinny,
+    encode_bf16_matmul_tensor_strided, encode_f32_to_bf16_into, encode_f32_to_f16_g64_into,
+    encode_f32_to_f16_into, encode_f32_to_i8_g64_into, encode_mma_f32_to_f16,
+    encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16,
+    encode_q4_matmul_row, encode_q4_matmul_rows, encode_q4_matmul_scalar, encode_q4_matmul_skinny,
     encode_q4_matmul_skinny_f16, encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor,
     encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
     encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q4_matmul_w4a16_mxu,
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_wide,
-    encode_skinny_f32_to_f16_rowsums, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
+    encode_skinny_f32_to_f16_rowsums_into, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
     encode_swiglu_f32_to_f16_rowsums, q4_row_consolidated, q4_row_serves, q4_tensor_padded_rows,
     q4_wide_serves, repack_q4_slices_to_mxu, skinny_padded_rows, skinny_row_sums_bytes,
-    w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer, Device, Encoder, GpuError,
-    HalfMmaMatmulShape, MxuEpilogue, MxuGroupSize, MxuQ4Weight, TensorMatmulShape,
-    W4A8_MAX_EXACT_OUT_FEATURES, W4A8_MIN_IN_FEATURES,
+    w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer, Device, Encoder, F32Act,
+    GpuError, HalfMmaMatmulShape, MxuEpilogue, MxuF16G64Act, MxuGroupSize, MxuQ4Weight, RawF16Act,
+    SkinnyF16Act, TensorMatmulShape, W4A8Int8Act, W4A8_MAX_EXACT_OUT_FEATURES,
+    W4A8_MIN_IN_FEATURES,
 };
 
 use crate::config::{DflashConfig, SelectorSoftcapMode};
@@ -896,14 +897,16 @@ impl<'a> TargetVocabulary<'a> {
             TargetVocabInner::Inkling(i) => Ok(i.encode_head(encoder, rows, input, out)?),
             TargetVocabInner::Metal(m) => match m.head {
                 MetalVocabHead::Linear(head) => {
-                    let mut scratch = m.linear_scratch;
-                    if scratch.activation.is_none() {
-                        scratch.activation = Some(partial);
-                    }
-                    metal::nn::encode_linear(
+                    let scratch = if m.linear_scratch.activation.is_some() {
+                        m.linear_scratch
+                    } else {
+                        m.linear_scratch.with_activation(Some(partial))
+                    };
+                    let f32_input = F32Act::new(input.clone(), rows, m.hidden_size)?;
+                    metal::nn::encode_linear_typed(
                         encoder,
                         metal::nn::LinearParams::f32_out(rows, m.head_vocab_size, m.hidden_size),
-                        input,
+                        f32_input.into(),
                         head,
                         out,
                         scratch,
@@ -1005,40 +1008,52 @@ fn encode_mxu_q4_head_rows(
     }
     let need_half = rows * hidden_size * 2;
     let need_scales = metal::nn::w4a8_scales_bytes(rows, hidden_size);
-    if let (Some(x_half), Some(x_scales)) = (scratch.activation, scratch.row_sums) {
+    let mxu_act = if let (Some(x_half), Some(x_scales)) =
+        (scratch.activation, scratch.mxu_or_w4a8_scales())
+    {
         if x_half.len() >= need_half && x_scales.len() >= need_scales {
-            metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, x_half, x_scales)?;
-            metal::nn::encode_q4_matmul_w4a16_mxu(
+            Some(encode_f32_to_f16_g64_into(
                 encoder,
                 rows,
                 hidden_size,
+                input,
                 x_half,
                 x_scales,
-                weight,
-                out,
-                0,
-                None,
-                metal::nn::MxuEpilogue::F32,
-            )?;
-            return Ok(());
+            )?)
+        } else {
+            None
         }
-    }
-    let half_aligned = need_half.next_multiple_of(16);
-    let (x_half, x_scales) = if workspace.len() >= half_aligned + need_scales {
-        (
-            device.buffer_view(workspace, 0, need_half)?,
-            device.buffer_view(workspace, half_aligned, need_scales)?,
-        )
     } else {
-        (device.buffer(need_half)?, device.buffer(need_scales)?)
+        None
     };
-    metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, &x_half, &x_scales)?;
-    metal::nn::encode_q4_matmul_w4a16_mxu(
+    let mxu_act = match mxu_act {
+        Some(act) => act,
+        None => {
+            let views = match f16_g64_scratch_views(device, workspace, rows, hidden_size) {
+                Some(views) => views,
+                None => MxuF16G64Act::new(
+                    device.buffer(need_half)?,
+                    device.buffer(need_scales)?,
+                    rows,
+                    hidden_size,
+                )?,
+            };
+            encode_f32_to_f16_g64_into(
+                encoder,
+                rows,
+                hidden_size,
+                input,
+                views.half(),
+                views.scales(),
+            )?
+        }
+    };
+    encode_q4_matmul_w4a16_mxu(
         encoder,
         rows,
         hidden_size,
-        &x_half,
-        &x_scales,
+        mxu_act.half(),
+        mxu_act.scales(),
         weight,
         out,
         0,
@@ -1092,64 +1107,64 @@ fn encode_mxu_q4_head_pair(
     }
     let need_half = rows * hidden_size * 2;
     let need_scales = metal::nn::w4a8_scales_bytes(rows, hidden_size);
-    if let (Some(x_half), Some(x_scales)) = (scratch.activation, scratch.row_sums) {
+    let mxu_act = if let (Some(x_half), Some(x_scales)) =
+        (scratch.activation, scratch.mxu_or_w4a8_scales())
+    {
         if x_half.len() >= need_half && x_scales.len() >= need_scales {
-            metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, x_half, x_scales)?;
-            metal::nn::encode_q4_matmul_w4a16_mxu(
+            Some(encode_f32_to_f16_g64_into(
                 encoder,
                 rows,
                 hidden_size,
+                input,
                 x_half,
                 x_scales,
-                lead_weight,
-                out_lead,
-                0,
-                None,
-                metal::nn::MxuEpilogue::F32,
-            )?;
-            metal::nn::encode_q4_matmul_w4a16_mxu(
-                encoder,
-                rows,
-                hidden_size,
-                x_half,
-                x_scales,
-                trail_weight,
-                out_trail,
-                0,
-                None,
-                metal::nn::MxuEpilogue::F32,
-            )?;
-            return Ok(());
+            )?)
+        } else {
+            None
         }
-    }
-    let half_aligned = need_half.next_multiple_of(16);
-    let (x_half, x_scales) = if workspace.len() >= half_aligned + need_scales {
-        (
-            device.buffer_view(workspace, 0, need_half)?,
-            device.buffer_view(workspace, half_aligned, need_scales)?,
-        )
     } else {
-        (device.buffer(need_half)?, device.buffer(need_scales)?)
+        None
     };
-    metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, &x_half, &x_scales)?;
-    metal::nn::encode_q4_matmul_w4a16_mxu(
+    let mxu_act = match mxu_act {
+        Some(act) => act,
+        None => {
+            let views = match f16_g64_scratch_views(device, workspace, rows, hidden_size) {
+                Some(views) => views,
+                None => MxuF16G64Act::new(
+                    device.buffer(need_half)?,
+                    device.buffer(need_scales)?,
+                    rows,
+                    hidden_size,
+                )?,
+            };
+            encode_f32_to_f16_g64_into(
+                encoder,
+                rows,
+                hidden_size,
+                input,
+                views.half(),
+                views.scales(),
+            )?
+        }
+    };
+    encode_q4_matmul_w4a16_mxu(
         encoder,
         rows,
         hidden_size,
-        &x_half,
-        &x_scales,
+        mxu_act.half(),
+        mxu_act.scales(),
         lead_weight,
         out_lead,
         0,
         None,
         metal::nn::MxuEpilogue::F32,
     )?;
-    metal::nn::encode_q4_matmul_w4a16_mxu(
+    encode_q4_matmul_w4a16_mxu(
         encoder,
         rows,
         hidden_size,
-        &x_half,
-        &x_scales,
+        mxu_act.half(),
+        mxu_act.scales(),
         trail_weight,
         out_trail,
         0,
@@ -3383,7 +3398,7 @@ impl Drafter {
             }) = layer.qkv_fused.as_ref()
             {
                 if can_fuse_conv_f16 && *in_features == geometry.hidden {
-                    if let Some((xh_in, rs_in)) = skinny_f16_scratch_views(
+                    if let Some(skinny_in) = skinny_f16_scratch_views(
                         encoder.device(),
                         &scratch.head_partial,
                         rows,
@@ -3400,8 +3415,8 @@ impl Drafter {
                                 residual: &scratch.hidden[current],
                                 output: &scratch.convolved,
                             },
-                            &xh_in,
-                            &rs_in,
+                            skinny_in.half(),
+                            skinny_in.row_sums(),
                             padded_skinny_rows,
                             false,
                         )?;
@@ -3410,8 +3425,8 @@ impl Drafter {
                             rows,
                             *out_features,
                             *in_features,
-                            &xh_in,
-                            &rs_in,
+                            skinny_in.half(),
+                            skinny_in.row_sums(),
                             packed,
                             scales,
                             biases,
@@ -3554,7 +3569,7 @@ impl Drafter {
                     && din.is_multiple_of(metal::nn::Q4_GROUP)
                     && *din >= metal::nn::Q4_ROW_WIDTH
                 {
-                    if let (Some((xh_in, rs_in)), Some((xh_mid, rs_mid))) = (
+                    if let (Some(skinny_in), Some(skinny_mid)) = (
                         skinny_f16_scratch_views(
                             encoder.device(),
                             &scratch.head_partial,
@@ -3579,8 +3594,8 @@ impl Drafter {
                                 residual: &scratch.residual,
                                 output: &scratch.convolved,
                             },
-                            &xh_in,
-                            &rs_in,
+                            skinny_in.half(),
+                            skinny_in.row_sums(),
                             padded_skinny_rows,
                             false,
                         )?;
@@ -3590,8 +3605,8 @@ impl Drafter {
                             *gout,
                             *uout,
                             *gin,
-                            &xh_in,
-                            &rs_in,
+                            skinny_in.half(),
+                            skinny_in.row_sums(),
                             gp,
                             gs,
                             gb,
@@ -3607,16 +3622,16 @@ impl Drafter {
                             geometry.intermediate,
                             &scratch.intermediate,
                             &scratch.projected,
-                            &xh_mid,
-                            &rs_mid,
+                            skinny_mid.half(),
+                            skinny_mid.row_sums(),
                         )?;
                         encode_q4_matmul_skinny_f16(
                             encoder,
                             rows,
                             *dout,
                             *din,
-                            &xh_mid,
-                            &rs_mid,
+                            skinny_mid.half(),
+                            skinny_mid.row_sums(),
                             dp,
                             ds,
                             db,
@@ -4051,14 +4066,14 @@ impl Drafter {
         } else {
             None
         };
-        if let Some((ref xh_h, ref rs_h)) = shared_skinny {
+        if let Some(ref skinny_h) = shared_skinny {
             encode_rmsnorm_to_f16_rowsums(
                 encoder,
                 weights.hidden_norm.norm_buffer()?,
                 &scratch.committed,
                 &scratch.hidden[0],
-                xh_h,
-                rs_h,
+                skinny_h.half(),
+                skinny_h.row_sums(),
                 geometry.hidden,
                 rows,
                 skinny_padded_rows(rows),
@@ -4082,7 +4097,7 @@ impl Drafter {
         let qkv_stride = attention.qkv_width();
         for (index, layer) in weights.layers.iter().enumerate() {
             let (k_off, v_off, stride) = if let (
-                Some((ref xh_h, ref rs_h)),
+                Some(ref skinny_h),
                 Some(DrafterWeight::Q4Affine {
                     packed,
                     scales,
@@ -4098,8 +4113,8 @@ impl Drafter {
                     rows,
                     *out_features,
                     *in_features,
-                    xh_h,
-                    rs_h,
+                    skinny_h.half(),
+                    skinny_h.row_sums(),
                     packed,
                     scales,
                     biases,
@@ -4404,13 +4419,20 @@ impl Drafter {
                         out_features,
                         in_features,
                     } if chunk > 16 && supports_tensor => {
-                        encode_f32_to_bf16(&encoder, capture_buf, x_half_buf, chunk, *in_features)?;
+                        let bf16_act = encode_f32_to_bf16_into(
+                            &encoder,
+                            capture_buf,
+                            x_half_buf,
+                            chunk,
+                            *in_features,
+                        )?;
+                        let x_bf16 = bf16_act.require_zero_padded_rows(chunk.div_ceil(64) * 64)?;
                         encode_bf16_matmul_tensor_strided(
                             &encoder,
                             chunk,
                             *out_features,
                             *in_features,
-                            x_half_buf,
+                            x_bf16,
                             bits,
                             committed_buf,
                             0,
@@ -4442,9 +4464,18 @@ impl Drafter {
                 let kv_tensor_q4 = chunk > 16 && all_kv_q4 && supports_tensor;
                 let kv_wide_q4 = chunk > 16 && all_kv_q4 && supports_wide_mma;
                 let kv_tensor_bf16 = chunk > 16 && all_kv_bf16 && supports_tensor;
-                if kv_tensor_q4 {
-                    encode_f32_to_f16(&encoder, hidden_buf, x_half_buf, chunk, geometry.hidden)?;
-                } else if kv_wide_q4 {
+                let kv_tensor_f16_act = if kv_tensor_q4 {
+                    Some(encode_f32_to_f16_into(
+                        &encoder,
+                        hidden_buf,
+                        x_half_buf,
+                        chunk,
+                        geometry.hidden,
+                    )?)
+                } else {
+                    None
+                };
+                let kv_wide_f16_act = if !kv_tensor_q4 && kv_wide_q4 {
                     encode_mma_f32_to_f16(
                         &encoder,
                         chunk,
@@ -4452,12 +4483,28 @@ impl Drafter {
                         hidden_buf,
                         x_half_buf,
                     )?;
-                } else if kv_tensor_bf16 {
-                    encode_f32_to_bf16(&encoder, hidden_buf, x_half_buf, chunk, geometry.hidden)?;
-                }
+                    Some(RawF16Act::unpadded(
+                        x_half_buf.clone(),
+                        chunk,
+                        geometry.hidden,
+                    )?)
+                } else {
+                    None
+                };
+                let kv_tensor_bf16_act = if !kv_tensor_q4 && !kv_wide_q4 && kv_tensor_bf16 {
+                    Some(encode_f32_to_bf16_into(
+                        &encoder,
+                        hidden_buf,
+                        x_half_buf,
+                        chunk,
+                        geometry.hidden,
+                    )?)
+                } else {
+                    None
+                };
 
                 for (index, layer) in weights.layers.iter().enumerate() {
-                    let (k_off, v_off, stride) = if kv_tensor_q4 {
+                    let (k_off, v_off, stride) = if let Some(ref f16_act) = kv_tensor_f16_act {
                         let Some(DrafterWeight::Q4Affine {
                             packed,
                             scales,
@@ -4470,11 +4517,13 @@ impl Drafter {
                             unreachable!("checked all_kv_q4");
                         };
                         let mshape = TensorMatmulShape::new(chunk, *out_features, *in_features)?;
+                        let x_f16 =
+                            f16_act.require_zero_padded_rows(q4_tensor_padded_rows(chunk))?;
                         encode_q4_matmul_tensor_f16(
-                            &encoder, mshape, x_half_buf, packed, scales, biases, qkv_buf,
+                            &encoder, mshape, x_f16, packed, scales, biases, qkv_buf,
                         )?;
                         (0, attention.kv_dim, 2 * attention.kv_dim)
-                    } else if kv_wide_q4 {
+                    } else if let Some(ref wide_act) = kv_wide_f16_act {
                         let Some(DrafterWeight::Q4Affine {
                             packed,
                             scales,
@@ -4488,10 +4537,17 @@ impl Drafter {
                         };
                         let mshape = HalfMmaMatmulShape::new(chunk, *out_features, *in_features)?;
                         encode_q4_matmul_mma_half_wide_f16(
-                            &encoder, mshape, x_half_buf, packed, scales, biases, qkv_buf,
+                            &encoder,
+                            mshape,
+                            wide_act.buf(),
+                            packed,
+                            scales,
+                            biases,
+                            qkv_buf,
                         )?;
                         (0, attention.kv_dim, 2 * attention.kv_dim)
-                    } else if kv_tensor_bf16 {
+                    } else if let Some(ref bf16_act) = kv_tensor_bf16_act {
+                        let x_bf16 = bf16_act.require_zero_padded_rows(chunk.div_ceil(64) * 64)?;
                         if let Some(DrafterWeight::Bf16 {
                             bits,
                             out_features,
@@ -4503,7 +4559,7 @@ impl Drafter {
                                 chunk,
                                 *out_features,
                                 *in_features,
-                                x_half_buf,
+                                x_bf16,
                                 bits,
                                 qkv_buf,
                                 0,
@@ -4528,15 +4584,15 @@ impl Drafter {
                                 unreachable!("checked all_kv_bf16");
                             };
                             encode_bf16_matmul_tensor_strided(
-                                &encoder, chunk, *k_out, *k_in, x_half_buf, k_bits, qkv_buf,
-                                kv_offset, qkv_stride,
+                                &encoder, chunk, *k_out, *k_in, x_bf16, k_bits, qkv_buf, kv_offset,
+                                qkv_stride,
                             )?;
                             encode_bf16_matmul_tensor_strided(
                                 &encoder,
                                 chunk,
                                 *v_out,
                                 *v_in,
-                                x_half_buf,
+                                x_bf16,
                                 v_bits,
                                 qkv_buf,
                                 kv_offset + attention.kv_dim,
@@ -4784,24 +4840,24 @@ impl Drafter {
                 && in_features.is_multiple_of(metal::nn::Q4_GROUP)
                 && *in_features >= metal::nn::Q4_ROW_WIDTH
             {
-                if let Some((x_half, row_sums)) =
+                if let Some(skinny_views) =
                     skinny_f16_scratch_views(encoder.device(), scratch_partial, rows, *in_features)
                 {
-                    encode_skinny_f32_to_f16_rowsums(
+                    let skinny = encode_skinny_f32_to_f16_rowsums_into(
                         encoder,
                         rows,
                         *in_features,
                         input,
-                        &x_half,
-                        &row_sums,
+                        skinny_views.half(),
+                        skinny_views.row_sums(),
                     )?;
                     return Ok(encode_q4_matmul_skinny_f16(
                         encoder,
                         rows,
                         *out_features,
                         *in_features,
-                        &x_half,
-                        &row_sums,
+                        skinny.half(),
+                        skinny.row_sums(),
                         packed,
                         scales,
                         biases,
@@ -5107,17 +5163,35 @@ impl Drafter {
                 && encoder.supports_w4a8_tensor_matmul()
                 && in_features >= W4A8_MIN_IN_FEATURES
             {
-                if let Some((x_codes, x_scales)) =
-                    w4a8_scratch_views(device, workspace, rows, in_features)
-                {
+                if let Some(w4a8_views) = w4a8_scratch_views(device, workspace, rows, in_features) {
                     let s_lead = TensorMatmulShape::new(rows, lead_rows, in_features)?;
                     let s_trail = TensorMatmulShape::new(rows, trail_rows, in_features)?;
-                    encode_f32_to_i8_g64(encoder, rows, in_features, input, &x_codes, &x_scales)?;
-                    encode_q4_matmul_tensor_w4a8_i8(
-                        encoder, s_lead, &x_codes, &x_scales, &lead_p, &lead_s, &lead_b, &out_lead,
+                    let w4a8 = encode_f32_to_i8_g64_into(
+                        encoder,
+                        rows,
+                        in_features,
+                        input,
+                        w4a8_views.codes(),
+                        w4a8_views.scales(),
                     )?;
                     encode_q4_matmul_tensor_w4a8_i8(
-                        encoder, s_trail, &x_codes, &x_scales, &trail_p, &trail_s, &trail_b,
+                        encoder,
+                        s_lead,
+                        w4a8.codes(),
+                        w4a8.scales(),
+                        &lead_p,
+                        &lead_s,
+                        &lead_b,
+                        &out_lead,
+                    )?;
+                    encode_q4_matmul_tensor_w4a8_i8(
+                        encoder,
+                        s_trail,
+                        w4a8.codes(),
+                        w4a8.scales(),
+                        &trail_p,
+                        &trail_s,
+                        &trail_b,
                         &out_trail,
                     )?;
                     return Ok(Some(subset));
@@ -5125,17 +5199,20 @@ impl Drafter {
             }
 
             if rows > max_skinny_rows && encoder.supports_tensor_matmul() {
-                let need_half = q4_tensor_padded_rows(rows) * in_features * 2;
+                let padded_rows = q4_tensor_padded_rows(rows);
+                let need_half = padded_rows * in_features * 2;
                 if workspace.len() >= need_half {
                     let x_half = device.buffer_view(workspace, 0, need_half)?;
                     let s_lead = TensorMatmulShape::new(rows, lead_rows, in_features)?;
                     let s_trail = TensorMatmulShape::new(rows, trail_rows, in_features)?;
-                    encode_f32_to_f16(encoder, input, &x_half, rows, in_features)?;
+                    let f16_act =
+                        encode_f32_to_f16_into(encoder, input, &x_half, rows, in_features)?;
+                    let x_f16 = f16_act.require_zero_padded_rows(padded_rows)?;
                     encode_q4_matmul_tensor_f16(
-                        encoder, s_lead, &x_half, &lead_p, &lead_s, &lead_b, &out_lead,
+                        encoder, s_lead, x_f16, &lead_p, &lead_s, &lead_b, &out_lead,
                     )?;
                     encode_q4_matmul_tensor_f16(
-                        encoder, s_trail, &x_half, &trail_p, &trail_s, &trail_b, &out_trail,
+                        encoder, s_trail, x_f16, &trail_p, &trail_s, &trail_b, &out_trail,
                     )?;
                     return Ok(Some(subset));
                 }
@@ -5145,24 +5222,24 @@ impl Drafter {
                 && device.supports_skinny_qmm()
                 && in_features >= metal::nn::Q4_ROW_WIDTH
             {
-                if let Some((x_half, row_sums)) =
+                if let Some(skinny_views) =
                     skinny_f16_scratch_views(device, workspace, rows, in_features)
                 {
-                    encode_skinny_f32_to_f16_rowsums(
+                    let skinny = encode_skinny_f32_to_f16_rowsums_into(
                         encoder,
                         rows,
                         in_features,
                         input,
-                        &x_half,
-                        &row_sums,
+                        skinny_views.half(),
+                        skinny_views.row_sums(),
                     )?;
                     encode_q4_matmul_skinny_f16(
                         encoder,
                         rows,
                         lead_rows,
                         in_features,
-                        &x_half,
-                        &row_sums,
+                        skinny.half(),
+                        skinny.row_sums(),
                         &lead_p,
                         &lead_s,
                         &lead_b,
@@ -5173,8 +5250,8 @@ impl Drafter {
                         rows,
                         trail_rows,
                         in_features,
-                        &x_half,
-                        &row_sums,
+                        skinny.half(),
+                        skinny.row_sums(),
                         &trail_p,
                         &trail_s,
                         &trail_b,
@@ -5191,12 +5268,18 @@ impl Drafter {
             && head_out > W4A8_MAX_EXACT_OUT_FEATURES
             && in_features >= W4A8_MIN_IN_FEATURES
         {
-            if let Some((x_codes, x_scales)) =
-                w4a8_scratch_views(device, workspace, rows, in_features)
-            {
+            if let Some(w4a8_views) = w4a8_scratch_views(device, workspace, rows, in_features) {
                 let shape = TensorMatmulShape::new(rows, head_out, in_features)?;
                 encode_q4_matmul_tensor_w4a8(
-                    encoder, shape, input, &x_codes, &x_scales, packed, scales, biases, out,
+                    encoder,
+                    shape,
+                    input,
+                    w4a8_views.codes(),
+                    w4a8_views.scales(),
+                    packed,
+                    scales,
+                    biases,
+                    out,
                 )?;
                 return Ok(Some(SelectVocabSubset {
                     leading_cols: head_out,
@@ -7454,36 +7537,36 @@ impl Drafter {
         if rows > max_skinny_rows && rows <= 16 && encoder.device().supports_w4a8_mxu() {
             if let (Some(gu_mxu), Some(down_mxu)) = (layer.gate_up_mxu.as_ref(), down_mxu.as_ref())
             {
-                if let (Some((x_half, x_scales)), Some((mid_half, mid_scales))) = (
+                if let (Some(x_mxu_views), Some(mid_mxu)) = (
                     f16_g64_scratch_views(encoder.device(), &batch.workspace, rows, *gin),
                     f16_g64_scratch_views(encoder.device(), &batch.intermediate, rows, *din),
                 ) {
-                    encode_f32_to_f16_g64(
+                    let x_mxu = encode_f32_to_f16_g64_into(
                         encoder,
                         rows,
                         *gin,
                         &batch.convolved,
-                        &x_half,
-                        &x_scales,
+                        x_mxu_views.half(),
+                        x_mxu_views.scales(),
                     )?;
                     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
                         encoder,
                         rows,
                         self.geometry.intermediate,
                         *gin,
-                        &x_half,
-                        &x_scales,
+                        x_mxu.half(),
+                        x_mxu.scales(),
                         gu_mxu,
-                        &mid_half,
-                        &mid_scales,
+                        mid_mxu.half(),
+                        mid_mxu.scales(),
                         false,
                     )?;
                     encode_q4_matmul_w4a16_mxu(
                         encoder,
                         rows,
                         *din,
-                        &mid_half,
-                        &mid_scales,
+                        mid_mxu.half(),
+                        mid_mxu.scales(),
                         down_mxu,
                         &batch.projected,
                         0,
@@ -7499,17 +7582,17 @@ impl Drafter {
             && *gin >= metal::nn::Q4_ROW_WIDTH
             && *din >= metal::nn::Q4_ROW_WIDTH
         {
-            if let (Some((xh_in, rs_in)), Some((xh_mid, rs_mid))) = (
+            if let (Some(skinny_in_views), Some(skinny_mid)) = (
                 skinny_f16_scratch_views(encoder.device(), &batch.workspace, rows, *gin),
                 skinny_f16_scratch_views(encoder.device(), &batch.workspace, rows, *din),
             ) {
-                encode_skinny_f32_to_f16_rowsums(
+                let skinny_in = encode_skinny_f32_to_f16_rowsums_into(
                     encoder,
                     rows,
                     *gin,
                     &batch.convolved,
-                    &xh_in,
-                    &rs_in,
+                    skinny_in_views.half(),
+                    skinny_in_views.row_sums(),
                 )?;
                 encode_q4_matmul_skinny_f16_fused2(
                     encoder,
@@ -7517,8 +7600,8 @@ impl Drafter {
                     *gout,
                     *uout,
                     *gin,
-                    &xh_in,
-                    &rs_in,
+                    skinny_in.half(),
+                    skinny_in.row_sums(),
                     gp,
                     gs,
                     gb,
@@ -7534,16 +7617,16 @@ impl Drafter {
                     self.geometry.intermediate,
                     &batch.intermediate,
                     &batch.projected,
-                    &xh_mid,
-                    &rs_mid,
+                    skinny_mid.half(),
+                    skinny_mid.row_sums(),
                 )?;
                 encode_q4_matmul_skinny_f16(
                     encoder,
                     rows,
                     *dout,
                     *din,
-                    &xh_mid,
-                    &rs_mid,
+                    skinny_mid.half(),
+                    skinny_mid.row_sums(),
                     dp,
                     ds,
                     db,
@@ -7562,19 +7645,26 @@ impl Drafter {
             && *din >= W4A8_MIN_IN_FEATURES
         {
             let dev = encoder.device();
-            if let (Some((xc_in, xs_in)), Some((xc_mid, xs_mid))) = (
+            if let (Some(w4a8_in_views), Some(w4a8_mid)) = (
                 w4a8_scratch_views(dev, &batch.workspace, rows, *gin),
                 w4a8_scratch_views(dev, &batch.workspace, rows, *din),
             ) {
                 let g_shape = TensorMatmulShape::new(rows, *gout, *gin)?;
                 let u_shape = TensorMatmulShape::new(rows, *uout, *uin)?;
                 let d_shape = TensorMatmulShape::new(rows, *dout, *din)?;
-                encode_f32_to_i8_g64(encoder, rows, *gin, &batch.convolved, &xc_in, &xs_in)?;
+                let w4a8_in = encode_f32_to_i8_g64_into(
+                    encoder,
+                    rows,
+                    *gin,
+                    &batch.convolved,
+                    w4a8_in_views.codes(),
+                    w4a8_in_views.scales(),
+                )?;
                 encode_q4_matmul_tensor_w4a8_i8_bf16_out(
                     encoder,
                     g_shape,
-                    &xc_in,
-                    &xs_in,
+                    w4a8_in.codes(),
+                    w4a8_in.scales(),
                     gp,
                     gs,
                     gb,
@@ -7583,8 +7673,8 @@ impl Drafter {
                 encode_q4_matmul_tensor_w4a8_i8_bf16_out(
                     encoder,
                     u_shape,
-                    &xc_in,
-                    &xs_in,
+                    w4a8_in.codes(),
+                    w4a8_in.scales(),
                     up,
                     us,
                     ub,
@@ -7596,14 +7686,14 @@ impl Drafter {
                     self.geometry.intermediate,
                     &batch.intermediate,
                     &batch.projected,
-                    &xc_mid,
-                    &xs_mid,
+                    w4a8_mid.codes(),
+                    w4a8_mid.scales(),
                 )?;
                 encode_q4_matmul_tensor_w4a8_i8(
                     encoder,
                     d_shape,
-                    &xc_mid,
-                    &xs_mid,
+                    w4a8_mid.codes(),
+                    w4a8_mid.scales(),
                     dp,
                     ds,
                     db,
@@ -7625,25 +7715,19 @@ impl Drafter {
                 let g_shape = TensorMatmulShape::new(rows, *gout, *gin)?;
                 let u_shape = TensorMatmulShape::new(rows, *uout, *uin)?;
                 let d_shape = TensorMatmulShape::new(rows, *dout, *din)?;
-                encode_f32_to_f16(encoder, &batch.convolved, &xh_in, rows, *gin)?;
+                let f16_in = encode_f32_to_f16_into(encoder, &batch.convolved, &xh_in, rows, *gin)?;
+                let x_in = f16_in.require_zero_padded_rows(padded_rows)?;
                 encode_q4_matmul_tensor_f16(
                     encoder,
                     g_shape,
-                    &xh_in,
+                    x_in,
                     gp,
                     gs,
                     gb,
                     &batch.intermediate,
                 )?;
-                encode_q4_matmul_tensor_f16(
-                    encoder,
-                    u_shape,
-                    &xh_in,
-                    up,
-                    us,
-                    ub,
-                    &batch.projected,
-                )?;
+                encode_q4_matmul_tensor_f16(encoder, u_shape, x_in, up, us, ub, &batch.projected)?;
+                let f16_mid = RawF16Act::new(xh_mid, rows, padded_rows, *din)?;
                 encode_swiglu_f32_to_f16(
                     encoder,
                     rows,
@@ -7651,17 +7735,10 @@ impl Drafter {
                     padded_rows,
                     &batch.intermediate,
                     &batch.projected,
-                    &xh_mid,
+                    f16_mid.buf(),
                 )?;
-                encode_q4_matmul_tensor_f16(
-                    encoder,
-                    d_shape,
-                    &xh_mid,
-                    dp,
-                    ds,
-                    db,
-                    &batch.projected,
-                )?;
+                let x_mid = f16_mid.require_zero_padded_rows(padded_rows)?;
+                encode_q4_matmul_tensor_f16(encoder, d_shape, x_mid, dp, ds, db, &batch.projected)?;
                 return Ok(true);
             }
         }
@@ -7686,10 +7763,7 @@ impl Drafter {
             return self
                 .encode_projection_with_scratch(encoder, weight, rows, input, out, workspace);
         }
-        let scratch = metal::nn::LinearScratch {
-            activation: Some(workspace),
-            ..metal::nn::LinearScratch::default()
-        };
+        let scratch = metal::nn::LinearScratch::new().with_activation(Some(workspace));
         match weight {
             DrafterWeight::Q4Affine {
                 packed,
@@ -7701,23 +7775,23 @@ impl Drafter {
             } if in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
                 if rows <= 32 && encoder.device().supports_w4a8_mxu() {
                     if let Some(mxu_w) = mxu.as_ref() {
-                        if let Some((x_half, x_scales)) =
+                        if let Some(mxu_views) =
                             f16_g64_scratch_views(encoder.device(), workspace, rows, *in_features)
                         {
-                            encode_f32_to_f16_g64(
+                            let mxu_act = encode_f32_to_f16_g64_into(
                                 encoder,
                                 rows,
                                 *in_features,
                                 input,
-                                &x_half,
-                                &x_scales,
+                                mxu_views.half(),
+                                mxu_views.scales(),
                             )?;
                             encode_q4_matmul_w4a16_mxu(
                                 encoder,
                                 rows,
                                 *in_features,
-                                &x_half,
-                                &x_scales,
+                                mxu_act.half(),
+                                mxu_act.scales(),
                                 mxu_w,
                                 out,
                                 0,
@@ -7733,20 +7807,29 @@ impl Drafter {
                     && *out_features > W4A8_MAX_EXACT_OUT_FEATURES
                     && *in_features >= W4A8_MIN_IN_FEATURES
                 {
-                    if let Some((x_codes, x_scales)) =
+                    if let Some(w4a8_views) =
                         w4a8_scratch_views(encoder.device(), workspace, rows, *in_features)
                     {
                         let shape = TensorMatmulShape::new(rows, *out_features, *in_features)?;
                         encode_q4_matmul_tensor_w4a8(
-                            encoder, shape, input, &x_codes, &x_scales, packed, scales, biases, out,
+                            encoder,
+                            shape,
+                            input,
+                            w4a8_views.codes(),
+                            w4a8_views.scales(),
+                            packed,
+                            scales,
+                            biases,
+                            out,
                         )?;
                         return Ok(());
                     }
                 }
-                metal::nn::encode_linear(
+                let f32_input = F32Act::new(input.clone(), rows, *in_features)?;
+                metal::nn::encode_linear_typed(
                     encoder,
                     metal::nn::LinearParams::f32_out(rows, *out_features, *in_features),
-                    input,
+                    f32_input.into(),
                     metal::nn::LinearWeight::Q4G64 {
                         packed,
                         scales,
@@ -7771,10 +7854,11 @@ impl Drafter {
                 if rows <= 16 {
                     return self.encode_projection(encoder, weight, rows, input, out);
                 }
-                metal::nn::encode_linear(
+                let f32_input = F32Act::new(input.clone(), rows, *in_features)?;
+                metal::nn::encode_linear_typed(
                     encoder,
                     metal::nn::LinearParams::f32_out(rows, *out_features, *in_features),
-                    input,
+                    f32_input.into(),
                     metal::nn::LinearWeight::Bf16 { weight: bits },
                     out,
                     scratch,
@@ -7871,14 +7955,14 @@ pub fn upload_tensor(
     }
 }
 
-/// Carve `(x_half, row_sums)` views out of an existing scratch buffer for
+/// Carve a typed [`SkinnyF16Act`] view out of an existing scratch buffer for
 /// `q4_matmul_skinny_f16` without increasing drafter resident memory.
 fn skinny_f16_scratch_views(
     device: &Device,
     workspace: &Buffer,
     rows: usize,
     in_features: usize,
-) -> Option<(Buffer, Buffer)> {
+) -> Option<SkinnyF16Act> {
     let x_half_bytes = skinny_padded_rows(rows)
         .checked_mul(in_features)?
         .checked_mul(2)?;
@@ -7891,7 +7975,7 @@ fn skinny_f16_scratch_views(
     let row_sums = device
         .buffer_view(workspace, row_sums_off, row_sums_bytes)
         .ok()?;
-    Some((x_half, row_sums))
+    SkinnyF16Act::new(x_half, row_sums, rows, in_features).ok()
 }
 
 fn f16_g64_scratch_views(
@@ -7899,7 +7983,7 @@ fn f16_g64_scratch_views(
     workspace: &Buffer,
     rows: usize,
     in_features: usize,
-) -> Option<(Buffer, Buffer)> {
+) -> Option<MxuF16G64Act> {
     if rows == 0 || !in_features.is_multiple_of(metal::nn::Q4_GROUP) {
         return None;
     }
@@ -7916,7 +8000,7 @@ fn f16_g64_scratch_views(
     let x_scales = device
         .buffer_view(workspace, scales_off, scales_bytes)
         .ok()?;
-    Some((x_half, x_scales))
+    MxuF16G64Act::new(x_half, x_scales, rows, in_features).ok()
 }
 
 fn maybe_repack_q4_to_mxu(
@@ -7994,7 +8078,7 @@ fn w4a8_scratch_views(
     workspace: &Buffer,
     rows: usize,
     in_features: usize,
-) -> Option<(Buffer, Buffer)> {
+) -> Option<W4A8Int8Act> {
     let codes_bytes = w4a8_codes_bytes(rows, in_features);
     let scales_off = align16(codes_bytes);
     let scales_bytes = w4a8_scales_bytes(rows, in_features);
@@ -8005,7 +8089,7 @@ fn w4a8_scratch_views(
     let scales = device
         .buffer_view(workspace, scales_off, scales_bytes)
         .ok()?;
-    Some((codes, scales))
+    W4A8Int8Act::new(codes, scales, rows, in_features).ok()
 }
 
 /// Dispatch one contiguous Q4G64 drafter projection onto Genie's verified

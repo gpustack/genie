@@ -48,12 +48,13 @@ use metal::nn::moe::{
     encode_attn_res_mix_bf16_blocks_with_scratch, encode_attn_res_mix_f32_with_optional_rmsnorm,
     encode_copy_bf16_unpadded, encode_copy_f32_to_bf16_unpadded, encode_kv_prep_paged_batched_fmt,
     encode_loop_controllers_bf16_batched_with_f16_down, encode_moe_bucketed_gemm_tensor_w4a8_wave,
-    encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue, encode_moe_bucketed_gemm_tensor_wave,
-    encode_moe_bucketed_gemm_wave, encode_moe_bucketed_gemm_with_epilogue,
-    encode_moe_combine_canonical, encode_moe_combine_rows, encode_moe_combine_rows_canonical,
-    encode_moe_indirect_gemv_wave, encode_moe_indirect_gemv_with_epilogue,
-    encode_q6_matmul_tensor_f16_fast, encode_q6_matmul_tensor_split5_f16_fast,
-    encode_q8_matmul_tensor_f16_fast, encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt,
+    encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue,
+    encode_moe_bucketed_gemm_tensor_with_x_half_act_wave, encode_moe_bucketed_gemm_wave,
+    encode_moe_bucketed_gemm_with_epilogue, encode_moe_combine_canonical, encode_moe_combine_rows,
+    encode_moe_combine_rows_canonical, encode_moe_indirect_gemv_wave,
+    encode_moe_indirect_gemv_with_epilogue, encode_q6_matmul_tensor_f16_fast_typed,
+    encode_q6_matmul_tensor_split5_f16_fast, encode_q8_matmul_tensor_f16_fast_typed,
+    encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt,
     encode_relpos_paged_attention_mma_hd128_fmt,
     encode_relpos_paged_attention_split_batched_fmt_t16_opt,
     encode_relpos_paged_attention_split_fmt,
@@ -75,13 +76,14 @@ use metal::nn::relpos_attention_split::{
 use metal::nn::relpos_prefill::{MoeTensorPrefillScratch, MAX_RELPOS_FLASH_DIM};
 use metal::nn::{
     encode_bf16_f16a_matmul_tensor_f16, encode_bf16_matmul_bfloat_mma,
-    encode_bf16_matmul_tensor_strided, encode_embed_gather, encode_f32_to_bf16, encode_f32_to_f16,
-    encode_f32_to_i8_g64, encode_kv_compact_tree_paged, encode_linear, encode_q4_matmul_mma_half,
-    encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_w4a8_i8, encode_q5_matmul_row,
-    encode_q6_matmul_row, encode_q8_matmul_row, encode_rmsnorm, q4_tensor_padded_rows,
-    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, Buffer, DeferredCommit, Device,
-    EmbedWeight, Encoder, GpuError, HalfMmaMatmulShape, LinearParams, LinearScratch, LinearWeight,
-    TensorMatmulShape,
+    encode_bf16_matmul_tensor_strided, encode_embed_gather, encode_f32_to_bf16_into,
+    encode_f32_to_f16_into, encode_f32_to_i8_g64_into, encode_kv_compact_tree_paged,
+    encode_linear_typed, encode_q4_matmul_mma_half, encode_q4_matmul_tensor_f16,
+    encode_q4_matmul_tensor_w4a8_i8, encode_q5_matmul_row, encode_q6_matmul_row,
+    encode_q8_matmul_row, encode_rmsnorm, q4_tensor_padded_rows, w4a8_codes_bytes,
+    w4a8_scales_bytes, ActivationFormat, Buffer, DeferredCommit, Device, EmbedWeight, Encoder,
+    F32Act, GpuError, HalfMmaMatmulShape, LinearInput, LinearParams, LinearScratch, LinearWeight,
+    RawBf16Act, RawF16Act, TensorMatmulShape, W4A8Int8Act,
 };
 
 use crate::config::{ConfigError, Inkling2Config, Inkling2VisionConfig};
@@ -509,15 +511,15 @@ impl GpuEmbed {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DualActivationScratch<'a> {
     x_half: &'a Buffer,
     x_bf16: &'a Buffer,
     x_i8_codes: &'a Buffer,
     x_i8_scales: &'a Buffer,
-    x_half_ready: bool,
-    x_bf16_ready: bool,
-    x_i8_ready: bool,
+    x_half_act: Option<RawF16Act>,
+    x_bf16_act: Option<RawBf16Act>,
+    x_i8_act: Option<W4A8Int8Act>,
     allow_f16_prefill: bool,
     allow_w4a8: bool,
 }
@@ -535,12 +537,135 @@ impl<'a> DualActivationScratch<'a> {
             x_bf16,
             x_i8_codes,
             x_i8_scales,
-            x_half_ready: false,
-            x_bf16_ready: false,
-            x_i8_ready: false,
+            x_half_act: None,
+            x_bf16_act: None,
+            x_i8_act: None,
             allow_f16_prefill: activation_format.uses_bf16_prefill(),
             allow_w4a8: activation_format.uses_w4a8_prefill(),
         }
+    }
+
+    const fn reset_ready(&self) -> Self {
+        Self {
+            x_half: self.x_half,
+            x_bf16: self.x_bf16,
+            x_i8_codes: self.x_i8_codes,
+            x_i8_scales: self.x_i8_scales,
+            x_half_act: None,
+            x_bf16_act: None,
+            x_i8_act: None,
+            allow_f16_prefill: self.allow_f16_prefill,
+            allow_w4a8: self.allow_w4a8,
+        }
+    }
+
+    fn resolve_half_act(
+        &self,
+        encoder: &Encoder<'_>,
+        x: &Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<RawF16Act, GpuError> {
+        if let Some(act) = &self.x_half_act {
+            if act.rows() == rows && act.cols() == cols {
+                return Ok(act.clone());
+            }
+        }
+        encode_f32_to_f16_into(encoder, x, self.x_half, rows, cols)
+    }
+
+    fn ensure_half_act(
+        &mut self,
+        encoder: &Encoder<'_>,
+        x: &Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<&RawF16Act, GpuError> {
+        let needs_populate = !matches!(
+            &self.x_half_act,
+            Some(act) if act.rows() == rows && act.cols() == cols
+        );
+        if needs_populate {
+            self.x_half_act = Some(encode_f32_to_f16_into(encoder, x, self.x_half, rows, cols)?);
+        }
+        Ok(self.x_half_act.as_ref().expect("populated x_half_act"))
+    }
+
+    fn resolve_bf16_act(
+        &self,
+        encoder: &Encoder<'_>,
+        x: &Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<RawBf16Act, GpuError> {
+        if let Some(act) = &self.x_bf16_act {
+            if act.rows() == rows && act.cols() == cols {
+                return Ok(act.clone());
+            }
+        }
+        encode_f32_to_bf16_into(encoder, x, self.x_bf16, rows, cols)
+    }
+
+    fn ensure_bf16_act(
+        &mut self,
+        encoder: &Encoder<'_>,
+        x: &Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<&RawBf16Act, GpuError> {
+        let needs_populate = !matches!(
+            &self.x_bf16_act,
+            Some(act) if act.rows() == rows && act.cols() == cols
+        );
+        if needs_populate {
+            self.x_bf16_act = Some(encode_f32_to_bf16_into(
+                encoder,
+                x,
+                self.x_bf16,
+                rows,
+                cols,
+            )?);
+        }
+        Ok(self.x_bf16_act.as_ref().expect("populated x_bf16_act"))
+    }
+
+    fn resolve_i8_act(
+        &self,
+        encoder: &Encoder<'_>,
+        x: &Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<W4A8Int8Act, GpuError> {
+        if let Some(act) = &self.x_i8_act {
+            if act.rows() == rows && act.cols() == cols {
+                return Ok(act.clone());
+            }
+        }
+        encode_f32_to_i8_g64_into(encoder, rows, cols, x, self.x_i8_codes, self.x_i8_scales)
+    }
+
+    fn ensure_i8_act(
+        &mut self,
+        encoder: &Encoder<'_>,
+        x: &Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<&W4A8Int8Act, GpuError> {
+        let needs_populate = !matches!(
+            &self.x_i8_act,
+            Some(act) if act.rows() == rows && act.cols() == cols
+        );
+        if needs_populate {
+            self.x_i8_act = Some(encode_f32_to_i8_g64_into(
+                encoder,
+                rows,
+                cols,
+                x,
+                self.x_i8_codes,
+                self.x_i8_scales,
+            )?);
+        }
+        Ok(self.x_i8_act.as_ref().expect("populated x_i8_act"))
     }
 }
 
@@ -756,7 +881,7 @@ impl GpuLinear2d {
         &self,
         device: &Device,
         rows: usize,
-        scratch: DualActivationScratch<'_>,
+        scratch: &DualActivationScratch<'_>,
     ) -> bool {
         if !scratch.allow_f16_prefill || self.uses_w4a8_tensor(device, rows, scratch.allow_w4a8) {
             return false;
@@ -815,14 +940,11 @@ impl GpuLinear2d {
             return Ok(false);
         }
         let shape = TensorMatmulShape::new(rows, *out_features, *in_features)?;
-        if !scratch.x_half_ready {
-            encode_f32_to_f16(encoder, x, scratch.x_half, rows, *in_features)?;
-            scratch.x_half_ready = true;
-        }
+        let half_act = scratch.ensure_half_act(encoder, x, rows, *in_features)?;
         encode_q6_matmul_tensor_split5_f16_fast(
             encoder,
             shape,
-            scratch.x_half,
+            half_act.buf(),
             packed,
             scales,
             biases,
@@ -835,7 +957,7 @@ impl GpuLinear2d {
         &self,
         device: &Device,
         rows: usize,
-        scratch: DualActivationScratch<'_>,
+        scratch: &DualActivationScratch<'_>,
     ) -> bool {
         if !scratch.allow_f16_prefill {
             return false;
@@ -858,7 +980,7 @@ impl GpuLinear2d {
         rows: usize,
         x: &Buffer,
         out: &Buffer,
-        scratch: Option<DualActivationScratch<'_>>,
+        scratch: Option<&DualActivationScratch<'_>>,
     ) -> Result<(), GpuError> {
         let dev = encoder.device();
         match self {
@@ -885,21 +1007,12 @@ impl GpuLinear2d {
                             scratch.filter(|sc| self.uses_w4a8_tensor(dev, rows, sc.allow_w4a8))
                         {
                             let shape = TensorMatmulShape::new(rows, *out_features, *in_features)?;
-                            if !sc.x_i8_ready {
-                                encode_f32_to_i8_g64(
-                                    encoder,
-                                    rows,
-                                    *in_features,
-                                    x,
-                                    sc.x_i8_codes,
-                                    sc.x_i8_scales,
-                                )?;
-                            }
+                            let i8_act = sc.resolve_i8_act(encoder, x, rows, *in_features)?;
                             encode_q4_matmul_tensor_w4a8_i8(
                                 encoder,
                                 shape,
-                                sc.x_i8_codes,
-                                sc.x_i8_scales,
+                                i8_act.codes(),
+                                i8_act.scales(),
                                 packed,
                                 scales,
                                 biases,
@@ -909,11 +1022,12 @@ impl GpuLinear2d {
                             if let Some(sc) = scratch.filter(|sc| sc.allow_f16_prefill) {
                                 let shape =
                                     TensorMatmulShape::new(rows, *out_features, *in_features)?;
-                                if !sc.x_half_ready {
-                                    encode_f32_to_f16(encoder, x, sc.x_half, rows, *in_features)?;
-                                }
+                                let half_act =
+                                    sc.resolve_half_act(encoder, x, rows, *in_features)?;
+                                let x_half = half_act
+                                    .require_zero_padded_rows(q4_tensor_padded_rows(rows))?;
                                 encode_q4_matmul_tensor_f16(
-                                    encoder, shape, sc.x_half, packed, scales, biases, out,
+                                    encoder, shape, x_half, packed, scales, biases, out,
                                 )
                             } else if dev.supports_half_mma()
                                 && scratch.is_none_or(|sc| sc.allow_f16_prefill)
@@ -953,15 +1067,26 @@ impl GpuLinear2d {
                         if *out_features < 64 {
                             encode_q5_matmul_row(encoder, rows, *out_features, *in_features, bufs)
                         } else {
-                            let disp_scratch = LinearScratch {
-                                activation: scratch.map(|s| s.x_half),
-                                activation_ready: scratch.is_some_and(|s| s.x_half_ready),
-                                ..LinearScratch::default()
-                            };
-                            encode_linear(
+                            let input =
+                                match scratch.and_then(|s| s.x_half_act.as_ref()).filter(|act| {
+                                    act.rows() == rows
+                                        && act.cols() == *in_features
+                                        && rows > 8
+                                        && dev.supports_q5_tensor_matmul()
+                                }) {
+                                    Some(act) => LinearInput::RawF16(act.clone()),
+                                    None => LinearInput::F32(F32Act::new(
+                                        x.clone(),
+                                        rows,
+                                        *in_features,
+                                    )?),
+                                };
+                            let disp_scratch =
+                                LinearScratch::new().with_activation(scratch.map(|s| s.x_half));
+                            encode_linear_typed(
                                 encoder,
                                 LinearParams::f32_out(rows, *out_features, *in_features),
-                                x,
+                                input,
                                 LinearWeight::Q5G64 {
                                     packed,
                                     scales,
@@ -978,24 +1103,35 @@ impl GpuLinear2d {
                             encode_q6_matmul_row(encoder, rows, *out_features, *in_features, bufs)
                         } else if rows >= 2 && dev.supports_q6_tensor_matmul() {
                             if let Some(sc) = scratch.filter(|sc| sc.allow_f16_prefill) {
-                                let shape =
-                                    TensorMatmulShape::new(rows, *out_features, *in_features)?;
-                                if !sc.x_half_ready {
-                                    encode_f32_to_f16(encoder, x, sc.x_half, rows, *in_features)?;
-                                }
-                                encode_q6_matmul_tensor_f16_fast(
-                                    encoder, shape, sc.x_half, packed, scales, biases, out,
+                                let half_act =
+                                    sc.resolve_half_act(encoder, x, rows, *in_features)?;
+                                encode_q6_matmul_tensor_f16_fast_typed(
+                                    encoder,
+                                    *out_features,
+                                    &half_act,
+                                    packed,
+                                    scales,
+                                    biases,
+                                    out,
                                 )
                             } else {
-                                let disp_scratch = LinearScratch {
-                                    activation: scratch.map(|s| s.x_half),
-                                    activation_ready: scratch.is_some_and(|s| s.x_half_ready),
-                                    ..LinearScratch::default()
+                                let input = match scratch
+                                    .and_then(|s| s.x_half_act.as_ref())
+                                    .filter(|act| act.rows() == rows && act.cols() == *in_features)
+                                {
+                                    Some(act) => LinearInput::RawF16(act.clone()),
+                                    None => LinearInput::F32(F32Act::new(
+                                        x.clone(),
+                                        rows,
+                                        *in_features,
+                                    )?),
                                 };
-                                encode_linear(
+                                let disp_scratch =
+                                    LinearScratch::new().with_activation(scratch.map(|s| s.x_half));
+                                encode_linear_typed(
                                     encoder,
                                     LinearParams::f32_out(rows, *out_features, *in_features),
-                                    x,
+                                    input,
                                     LinearWeight::Q6G64 {
                                         packed,
                                         scales,
@@ -1007,15 +1143,12 @@ impl GpuLinear2d {
                                 Ok(())
                             }
                         } else {
-                            let disp_scratch = LinearScratch {
-                                activation: scratch.map(|s| s.x_half),
-                                activation_ready: scratch.is_some_and(|s| s.x_half_ready),
-                                ..LinearScratch::default()
-                            };
-                            encode_linear(
+                            let disp_scratch =
+                                LinearScratch::new().with_activation(scratch.map(|s| s.x_half));
+                            encode_linear_typed(
                                 encoder,
                                 LinearParams::f32_out(rows, *out_features, *in_features),
-                                x,
+                                F32Act::new(x.clone(), rows, *in_features)?.into(),
                                 LinearWeight::Q6G64 {
                                     packed,
                                     scales,
@@ -1032,24 +1165,35 @@ impl GpuLinear2d {
                             encode_q8_matmul_row(encoder, rows, *out_features, *in_features, bufs)
                         } else if rows > 8 && dev.supports_q8_tensor_matmul() {
                             if let Some(sc) = scratch.filter(|sc| sc.allow_f16_prefill) {
-                                let shape =
-                                    TensorMatmulShape::new(rows, *out_features, *in_features)?;
-                                if !sc.x_half_ready {
-                                    encode_f32_to_f16(encoder, x, sc.x_half, rows, *in_features)?;
-                                }
-                                encode_q8_matmul_tensor_f16_fast(
-                                    encoder, shape, sc.x_half, packed, scales, biases, out,
+                                let half_act =
+                                    sc.resolve_half_act(encoder, x, rows, *in_features)?;
+                                encode_q8_matmul_tensor_f16_fast_typed(
+                                    encoder,
+                                    *out_features,
+                                    &half_act,
+                                    packed,
+                                    scales,
+                                    biases,
+                                    out,
                                 )
                             } else {
-                                let disp_scratch = LinearScratch {
-                                    activation: scratch.map(|s| s.x_half),
-                                    activation_ready: scratch.is_some_and(|s| s.x_half_ready),
-                                    ..LinearScratch::default()
+                                let input = match scratch
+                                    .and_then(|s| s.x_half_act.as_ref())
+                                    .filter(|act| act.rows() == rows && act.cols() == *in_features)
+                                {
+                                    Some(act) => LinearInput::RawF16(act.clone()),
+                                    None => LinearInput::F32(F32Act::new(
+                                        x.clone(),
+                                        rows,
+                                        *in_features,
+                                    )?),
                                 };
-                                encode_linear(
+                                let disp_scratch =
+                                    LinearScratch::new().with_activation(scratch.map(|s| s.x_half));
+                                encode_linear_typed(
                                     encoder,
                                     LinearParams::f32_out(rows, *out_features, *in_features),
-                                    x,
+                                    input,
                                     LinearWeight::Q8G64 {
                                         packed,
                                         scales,
@@ -1061,15 +1205,26 @@ impl GpuLinear2d {
                                 Ok(())
                             }
                         } else {
-                            let disp_scratch = LinearScratch {
-                                activation: scratch.map(|s| s.x_half),
-                                activation_ready: scratch.is_some_and(|s| s.x_half_ready),
-                                ..LinearScratch::default()
-                            };
-                            encode_linear(
+                            let raw_ok = (rows > 8
+                                || (rows >= 2 && *in_features >= 1024 && *out_features >= 256))
+                                && dev.supports_q8_tensor_matmul();
+                            let input =
+                                match scratch.and_then(|s| s.x_half_act.as_ref()).filter(|act| {
+                                    raw_ok && act.rows() == rows && act.cols() == *in_features
+                                }) {
+                                    Some(act) => LinearInput::RawF16(act.clone()),
+                                    None => LinearInput::F32(F32Act::new(
+                                        x.clone(),
+                                        rows,
+                                        *in_features,
+                                    )?),
+                                };
+                            let disp_scratch =
+                                LinearScratch::new().with_activation(scratch.map(|s| s.x_half));
+                            encode_linear_typed(
                                 encoder,
                                 LinearParams::f32_out(rows, *out_features, *in_features),
-                                x,
+                                input,
                                 LinearWeight::Q8G64 {
                                     packed,
                                     scales,
@@ -1105,15 +1260,13 @@ impl GpuLinear2d {
                         && dev.supports_bf16_f16a_tensor_matmul()
                     {
                         if let Some(sc) = scratch.filter(|sc| sc.allow_f16_prefill) {
-                            if !sc.x_half_ready {
-                                encode_f32_to_f16(encoder, x, sc.x_half, rows, *in_features)?;
-                            }
+                            let half_act = sc.resolve_half_act(encoder, x, rows, *in_features)?;
                             return encode_bf16_f16a_matmul_tensor_f16(
                                 encoder,
                                 rows,
                                 *out_features,
                                 *in_features,
-                                sc.x_half,
+                                half_act.buf(),
                                 weight,
                                 out,
                             );
@@ -1155,15 +1308,14 @@ impl GpuLinear2d {
                     )
                 } else if dev.supports_bf16_tensor_matmul() {
                     if let Some(sc) = scratch {
-                        if !sc.x_bf16_ready {
-                            encode_f32_to_bf16(encoder, x, sc.x_bf16, rows, *in_features)?;
-                        }
+                        let bf16_act = sc.resolve_bf16_act(encoder, x, rows, *in_features)?;
+                        let x_bf16 = bf16_act.require_zero_padded_rows(rows.div_ceil(64) * 64)?;
                         encode_bf16_matmul_tensor_strided(
                             encoder,
                             rows,
                             *out_features,
                             *in_features,
-                            sc.x_bf16,
+                            x_bf16,
                             weight,
                             out,
                             0,
@@ -1197,13 +1349,13 @@ impl GpuLinear2d {
                 out_features,
                 in_features,
             } => {
-                encode_linear(
+                encode_linear_typed(
                     encoder,
                     LinearParams::f32_out(rows, *out_features, *in_features),
-                    x,
+                    F32Act::new(x.clone(), rows, *in_features)?.into(),
                     LinearWeight::F32 { weight },
                     out,
-                    LinearScratch::default(),
+                    LinearScratch::new(),
                 )?;
                 Ok(())
             }
@@ -2016,7 +2168,7 @@ impl GpuController {
         gate_scratch: &Buffer,
         forget_scratch: &Buffer,
         gain_scratch: &Buffer,
-        scratch: DualActivationScratch<'_>,
+        scratch: &DualActivationScratch<'_>,
         out: &Buffer,
         batch: usize,
         hidden_size: usize,
@@ -2097,33 +2249,31 @@ impl GpuController {
         }
         // Share one activation conversion across `forget` and `gain` when both read `gate_scratch`.
         let dev = encoder.device();
-        let mut gate_sc = DualActivationScratch {
-            x_half_ready: false,
-            x_bf16_ready: false,
-            x_i8_ready: false,
-            ..scratch
-        };
-        if self.forget.uses_f16_tensor(dev, batch, gate_sc)
-            || self.gain.uses_f16_tensor(dev, batch, gate_sc)
+        let mut gate_sc = scratch.reset_ready();
+        if self.forget.uses_f16_tensor(dev, batch, &gate_sc)
+            || self.gain.uses_f16_tensor(dev, batch, &gate_sc)
         {
-            encode_f32_to_f16(encoder, gate_scratch, gate_sc.x_half, batch, rank)?;
-            gate_sc.x_half_ready = true;
+            gate_sc.ensure_half_act(encoder, gate_scratch, batch, rank)?;
         }
-        if self.forget.uses_bf16_tensor(dev, batch, gate_sc)
-            || self.gain.uses_bf16_tensor(dev, batch, gate_sc)
+        if self.forget.uses_bf16_tensor(dev, batch, &gate_sc)
+            || self.gain.uses_bf16_tensor(dev, batch, &gate_sc)
         {
-            encode_f32_to_bf16(encoder, gate_scratch, gate_sc.x_bf16, batch, rank)?;
-            gate_sc.x_bf16_ready = true;
+            gate_sc.ensure_bf16_act(encoder, gate_scratch, batch, rank)?;
         }
         self.forget.encode_with_scratch(
             encoder,
             batch,
             gate_scratch,
             forget_scratch,
-            Some(gate_sc),
+            Some(&gate_sc),
         )?;
-        self.gain
-            .encode_with_scratch(encoder, batch, gate_scratch, gain_scratch, Some(gate_sc))?;
+        self.gain.encode_with_scratch(
+            encoder,
+            batch,
+            gate_scratch,
+            gain_scratch,
+            Some(&gate_sc),
+        )?;
         encode_loop_controller_apply(
             encoder,
             cur,
@@ -3864,7 +4014,7 @@ impl<'a> Inkling2VocabRef<'a> {
             )
         });
         self.lm_head
-            .encode_with_scratch(encoder, rows, input, out, scratch)
+            .encode_with_scratch(encoder, rows, input, out, scratch.as_ref())
     }
 }
 
@@ -7917,7 +8067,7 @@ impl Inkling2Model {
                     batch,
                     &ws.h_norm,
                     &ws.logits_raw,
-                    Some(scratch),
+                    Some(&scratch),
                 )?;
                 if let Some(cap) = t.final_logit_softcapping {
                     let v_eff = t.effective_vocab_size();
@@ -7945,7 +8095,7 @@ impl Inkling2Model {
                         k,
                         &last_h,
                         &ws.logits_raw,
-                        Some(scratch),
+                        Some(&scratch),
                     )?;
                 } else {
                     for (li, lane) in lanes.iter().enumerate() {
@@ -7959,7 +8109,7 @@ impl Inkling2Model {
                         out_rows,
                         &packed_h,
                         &ws.logits_raw,
-                        Some(scratch),
+                        Some(&scratch),
                     )?;
                 }
                 if let Some(cap) = t.final_logit_softcapping {
@@ -8278,14 +8428,14 @@ impl Inkling2Model {
                     ..
                 } if out_features >= 64
             )
-            && layer.wsink.uses_f16_tensor(dev, batch, fresh_scratch)
+            && layer.wsink.uses_f16_tensor(dev, batch, &fresh_scratch)
             && layer.kv_sconv_dyn_proj.as_ref().is_none_or(|(kp, vp)| {
-                kp.uses_f16_tensor(dev, batch, fresh_scratch)
-                    && vp.uses_f16_tensor(dev, batch, fresh_scratch)
+                kp.uses_f16_tensor(dev, batch, &fresh_scratch)
+                    && vp.uses_f16_tensor(dev, batch, &fresh_scratch)
             });
 
         let mut batched_norm_views: Option<(Buffer, Buffer, Buffer)> = None;
-        let mut batched_qkv_half_views: Option<(Buffer, Buffer, Buffer)> = None;
+        let mut batched_qkv_half_views: Option<(RawF16Act, RawF16Act, RawF16Act)> = None;
         if has_msgs {
             let ctrls = layer.controllers.as_ref().ok_or_else(|| {
                 ModelError::InvalidRollback(format!(
@@ -8335,11 +8485,26 @@ impl Inkling2Model {
                                 eps,
                             )?;
                             batched_qkv_half_views = Some((
-                                ws.x_half_qkv.byte_slice(0, qkv_gate_h_bytes)?,
-                                ws.x_half_qkv
-                                    .byte_slice(qkv_gate_h_bytes, qkv_gate_h_bytes)?,
-                                ws.x_half_qkv
-                                    .byte_slice(2 * qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                                RawF16Act::new(
+                                    ws.x_half_qkv.byte_slice(0, qkv_gate_h_bytes)?,
+                                    batch,
+                                    qkv_padded_rows,
+                                    d,
+                                )?,
+                                RawF16Act::new(
+                                    ws.x_half_qkv
+                                        .byte_slice(qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                                    batch,
+                                    qkv_padded_rows,
+                                    d,
+                                )?,
+                                RawF16Act::new(
+                                    ws.x_half_qkv
+                                        .byte_slice(2 * qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                                    batch,
+                                    qkv_padded_rows,
+                                    d,
+                                )?,
                             ));
                         } else {
                             encode_rmsnorm_batched(
@@ -8380,11 +8545,26 @@ impl Inkling2Model {
                                 eps,
                             )?;
                             batched_qkv_half_views = Some((
-                                ws.x_half_qkv.byte_slice(0, qkv_gate_h_bytes)?,
-                                ws.x_half_qkv
-                                    .byte_slice(qkv_gate_h_bytes, qkv_gate_h_bytes)?,
-                                ws.x_half_qkv
-                                    .byte_slice(2 * qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                                RawF16Act::new(
+                                    ws.x_half_qkv.byte_slice(0, qkv_gate_h_bytes)?,
+                                    batch,
+                                    qkv_padded_rows,
+                                    d,
+                                )?,
+                                RawF16Act::new(
+                                    ws.x_half_qkv
+                                        .byte_slice(qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                                    batch,
+                                    qkv_padded_rows,
+                                    d,
+                                )?,
+                                RawF16Act::new(
+                                    ws.x_half_qkv
+                                        .byte_slice(2 * qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                                    batch,
+                                    qkv_padded_rows,
+                                    d,
+                                )?,
                             ));
                         } else {
                             encode_rmsnorm_batched(
@@ -8441,11 +8621,26 @@ impl Inkling2Model {
                         eps,
                     )?;
                     batched_qkv_half_views = Some((
-                        ws.x_half_qkv.byte_slice(0, qkv_gate_h_bytes)?,
-                        ws.x_half_qkv
-                            .byte_slice(qkv_gate_h_bytes, qkv_gate_h_bytes)?,
-                        ws.x_half_qkv
-                            .byte_slice(2 * qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                        RawF16Act::new(
+                            ws.x_half_qkv.byte_slice(0, qkv_gate_h_bytes)?,
+                            batch,
+                            qkv_padded_rows,
+                            d,
+                        )?,
+                        RawF16Act::new(
+                            ws.x_half_qkv
+                                .byte_slice(qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                            batch,
+                            qkv_padded_rows,
+                            d,
+                        )?,
+                        RawF16Act::new(
+                            ws.x_half_qkv
+                                .byte_slice(2 * qkv_gate_h_bytes, qkv_gate_h_bytes)?,
+                            batch,
+                            qkv_padded_rows,
+                            d,
+                        )?,
                     ));
                 } else {
                     encode_rmsnorm_batched(
@@ -8489,7 +8684,7 @@ impl Inkling2Model {
                         &ws.ctrl_gate,
                         &ws.ctrl_forget,
                         &ws.ctrl_gain,
-                        fresh_scratch,
+                        &fresh_scratch,
                         &ws.ctrl_tmp,
                         batch,
                         d,
@@ -8504,7 +8699,7 @@ impl Inkling2Model {
                         &ws.ctrl_gate,
                         &ws.ctrl_forget,
                         &ws.ctrl_gain,
-                        fresh_scratch,
+                        &fresh_scratch,
                         &ws.o_proj,
                         batch,
                         d,
@@ -8519,7 +8714,7 @@ impl Inkling2Model {
                         &ws.ctrl_gate,
                         &ws.ctrl_forget,
                         &ws.ctrl_gain,
-                        fresh_scratch,
+                        &fresh_scratch,
                         &ws.mlp_in,
                         batch,
                         d,
@@ -8576,10 +8771,10 @@ impl Inkling2Model {
             .as_ref()
             .filter(|_| batch == 1 && share_kv_with_q)
         {
-            fused5.encode_with_scratch(enc, 1, q_src, &ws.qkv_fused, Some(fresh_scratch))?;
+            fused5.encode_with_scratch(enc, 1, q_src, &ws.qkv_fused, Some(&fresh_scratch))?;
             layer
                 .wsink
-                .encode_with_scratch(enc, 1, q_src, &ws.sinks, Some(fresh_scratch))?;
+                .encode_with_scratch(enc, 1, q_src, &ws.sinks, Some(&fresh_scratch))?;
             let mut off = 0usize;
             q_view_opt = Some(ws.qkv_fused.byte_slice(off, q_dim * 4)?);
             off += q_dim * 4;
@@ -8591,16 +8786,16 @@ impl Inkling2Model {
             off += kv_dim * 4;
             v_view_opt = Some(ws.qkv_fused.byte_slice(off, kv_dim * 4)?);
         } else if let Some(fused3) = layer.wqrg_fused.as_ref().filter(|_| batch == 1) {
-            fused3.encode_with_scratch(enc, 1, q_src, &ws.qkv_fused, Some(fresh_scratch))?;
+            fused3.encode_with_scratch(enc, 1, q_src, &ws.qkv_fused, Some(&fresh_scratch))?;
             layer
                 .wsink
-                .encode_with_scratch(enc, 1, q_src, &ws.sinks, Some(fresh_scratch))?;
+                .encode_with_scratch(enc, 1, q_src, &ws.sinks, Some(&fresh_scratch))?;
             layer
                 .wk
-                .encode_with_scratch(enc, 1, k_src, &ws.k_raw, Some(fresh_scratch))?;
+                .encode_with_scratch(enc, 1, k_src, &ws.k_raw, Some(&fresh_scratch))?;
             layer
                 .wv
-                .encode_with_scratch(enc, 1, v_src, &ws.v_raw, Some(fresh_scratch))?;
+                .encode_with_scratch(enc, 1, v_src, &ws.v_raw, Some(&fresh_scratch))?;
             let mut off = 0usize;
             q_view_opt = Some(ws.qkv_fused.byte_slice(off, q_dim * 4)?);
             off += q_dim * 4;
@@ -8612,7 +8807,7 @@ impl Inkling2Model {
             .as_ref()
             .filter(|_| split_vec4_ok && share_kv_with_q)
         {
-            let mut q_scratch = fresh_scratch;
+            let mut q_scratch = fresh_scratch.clone();
             let outs5 = [
                 (&ws.q_proj, q_dim),
                 (&ws.r_raw, r_dim),
@@ -8622,110 +8817,87 @@ impl Inkling2Model {
             ];
             if !fused5.try_encode_q6_split5(enc, batch, q_src, &mut q_scratch, &outs5)? {
                 if fused5.uses_w4a8_tensor(dev, batch, q_scratch.allow_w4a8) {
-                    encode_f32_to_i8_g64(
-                        enc,
-                        batch,
-                        d,
-                        q_src,
-                        q_scratch.x_i8_codes,
-                        q_scratch.x_i8_scales,
-                    )?;
-                    q_scratch.x_i8_ready = true;
-                } else if fused5.uses_f16_tensor(dev, batch, q_scratch) && !q_scratch.x_half_ready {
-                    encode_f32_to_f16(enc, q_src, q_scratch.x_half, batch, d)?;
-                    q_scratch.x_half_ready = true;
+                    q_scratch.ensure_i8_act(enc, q_src, batch, d)?;
+                } else if fused5.uses_f16_tensor(dev, batch, &q_scratch) {
+                    q_scratch.ensure_half_act(enc, q_src, batch, d)?;
                 }
-                fused5.encode_with_scratch(enc, batch, q_src, &ws.qkv_fused, Some(q_scratch))?;
+                fused5.encode_with_scratch(enc, batch, q_src, &ws.qkv_fused, Some(&q_scratch))?;
                 encode_split_rows_5way_f32(enc, &ws.qkv_fused, batch, &outs5)?;
             }
             layer
                 .wsink
-                .encode_with_scratch(enc, batch, q_src, &ws.sinks, Some(q_scratch))?;
+                .encode_with_scratch(enc, batch, q_src, &ws.sinks, Some(&q_scratch))?;
             shared_q_scratch = Some(q_scratch);
         } else if let Some(fused3) = layer.wqrg_fused.as_ref().filter(|_| split_vec4_ok) {
-            let mut q_scratch = fresh_scratch;
+            let mut q_scratch = fresh_scratch.clone();
             if let Some(qh) = pre_qh_opt {
-                q_scratch.x_half = qh;
-                q_scratch.x_half_ready = true;
+                q_scratch.x_half_act = Some(qh.clone());
             }
             let outs3 = [(&ws.q_proj, q_dim), (&ws.r_raw, r_dim), (&ws.gate_a, q_dim)];
             if !fused3.try_encode_q6_split5(enc, batch, q_src, &mut q_scratch, &outs3)? {
                 if fused3.uses_w4a8_tensor(dev, batch, q_scratch.allow_w4a8) {
-                    encode_f32_to_i8_g64(
-                        enc,
-                        batch,
-                        d,
-                        q_src,
-                        q_scratch.x_i8_codes,
-                        q_scratch.x_i8_scales,
-                    )?;
-                    q_scratch.x_i8_ready = true;
-                } else if fused3.uses_f16_tensor(dev, batch, q_scratch) && !q_scratch.x_half_ready {
-                    encode_f32_to_f16(enc, q_src, q_scratch.x_half, batch, d)?;
-                    q_scratch.x_half_ready = true;
+                    q_scratch.ensure_i8_act(enc, q_src, batch, d)?;
+                } else if fused3.uses_f16_tensor(dev, batch, &q_scratch) {
+                    q_scratch.ensure_half_act(enc, q_src, batch, d)?;
                 }
-                fused3.encode_with_scratch(enc, batch, q_src, &ws.qkv_fused, Some(q_scratch))?;
+                fused3.encode_with_scratch(enc, batch, q_src, &ws.qkv_fused, Some(&q_scratch))?;
                 encode_split_rows_5way_f32(enc, &ws.qkv_fused, batch, &outs3)?;
             }
             layer
                 .wsink
-                .encode_with_scratch(enc, batch, q_src, &ws.sinks, Some(q_scratch))?;
+                .encode_with_scratch(enc, batch, q_src, &ws.sinks, Some(&q_scratch))?;
             if share_kv_with_q {
-                shared_q_scratch = Some(q_scratch);
+                shared_q_scratch = Some(q_scratch.clone());
                 layer
                     .wk
-                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(q_scratch))?;
+                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(&q_scratch))?;
                 layer
                     .wv
-                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(q_scratch))?;
+                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(&q_scratch))?;
             } else {
-                let mut k_scratch = fresh_scratch;
+                let mut k_scratch = fresh_scratch.clone();
                 if let Some(kh) = pre_kh_opt {
-                    k_scratch.x_half = kh;
-                    k_scratch.x_half_ready = true;
+                    k_scratch.x_half_act = Some(kh.clone());
                 } else {
-                    let k_needs_half = layer.wk.uses_f16_tensor(dev, batch, k_scratch)
+                    let k_needs_half = layer.wk.uses_f16_tensor(dev, batch, &k_scratch)
                         || layer
                             .kv_sconv_dyn_proj
                             .as_ref()
-                            .is_some_and(|(kp, _)| kp.uses_f16_tensor(dev, batch, k_scratch));
+                            .is_some_and(|(kp, _)| kp.uses_f16_tensor(dev, batch, &k_scratch));
                     if k_needs_half {
-                        encode_f32_to_f16(enc, k_src, k_scratch.x_half, batch, d)?;
-                        k_scratch.x_half_ready = true;
+                        k_scratch.ensure_half_act(enc, k_src, batch, d)?;
                     }
                 }
                 layer
                     .wk
-                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(k_scratch))?;
+                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(&k_scratch))?;
                 if let Some((kp, _)) = &layer.kv_sconv_dyn_proj {
-                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(k_scratch))?;
+                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(&k_scratch))?;
                 }
 
-                let mut v_scratch = fresh_scratch;
+                let mut v_scratch = fresh_scratch.clone();
                 if let Some(vh) = pre_vh_opt {
-                    v_scratch.x_half = vh;
-                    v_scratch.x_half_ready = true;
+                    v_scratch.x_half_act = Some(vh.clone());
                 } else {
-                    let v_needs_half = layer.wv.uses_f16_tensor(dev, batch, v_scratch)
+                    let v_needs_half = layer.wv.uses_f16_tensor(dev, batch, &v_scratch)
                         || layer
                             .kv_sconv_dyn_proj
                             .as_ref()
-                            .is_some_and(|(_, vp)| vp.uses_f16_tensor(dev, batch, v_scratch));
+                            .is_some_and(|(_, vp)| vp.uses_f16_tensor(dev, batch, &v_scratch));
                     if v_needs_half {
-                        encode_f32_to_f16(enc, v_src, v_scratch.x_half, batch, d)?;
-                        v_scratch.x_half_ready = true;
+                        v_scratch.ensure_half_act(enc, v_src, batch, d)?;
                     }
                 }
                 layer
                     .wv
-                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(v_scratch))?;
+                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(&v_scratch))?;
                 if let Some((_, vp)) = &layer.kv_sconv_dyn_proj {
-                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(v_scratch))?;
+                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(&v_scratch))?;
                     dyn_kv_emitted = true;
                 }
             }
         } else {
-            let mut q_scratch = fresh_scratch;
+            let mut q_scratch = fresh_scratch.clone();
             let q_needs_i8 = layer.wq.uses_w4a8_tensor(dev, batch, q_scratch.allow_w4a8)
                 || layer.wr.uses_w4a8_tensor(dev, batch, q_scratch.allow_w4a8)
                 || layer
@@ -8738,93 +8910,81 @@ impl Inkling2Model {
                     && (layer.wk.uses_w4a8_tensor(dev, batch, q_scratch.allow_w4a8)
                         || layer.wv.uses_w4a8_tensor(dev, batch, q_scratch.allow_w4a8)));
             if q_needs_i8 {
-                encode_f32_to_i8_g64(
-                    enc,
-                    batch,
-                    d,
-                    q_src,
-                    q_scratch.x_i8_codes,
-                    q_scratch.x_i8_scales,
-                )?;
-                q_scratch.x_i8_ready = true;
+                q_scratch.ensure_i8_act(enc, q_src, batch, d)?;
             }
-            let q_needs_half = layer.wq.uses_f16_tensor(dev, batch, q_scratch)
-                || layer.wr.uses_f16_tensor(dev, batch, q_scratch)
-                || layer.wsink.uses_f16_tensor(dev, batch, q_scratch)
-                || layer.wgate.uses_f16_tensor(dev, batch, q_scratch)
+            let q_needs_half = layer.wq.uses_f16_tensor(dev, batch, &q_scratch)
+                || layer.wr.uses_f16_tensor(dev, batch, &q_scratch)
+                || layer.wsink.uses_f16_tensor(dev, batch, &q_scratch)
+                || layer.wgate.uses_f16_tensor(dev, batch, &q_scratch)
                 || (share_kv_with_q
-                    && (layer.wk.uses_f16_tensor(dev, batch, q_scratch)
-                        || layer.wv.uses_f16_tensor(dev, batch, q_scratch)));
+                    && (layer.wk.uses_f16_tensor(dev, batch, &q_scratch)
+                        || layer.wv.uses_f16_tensor(dev, batch, &q_scratch)));
             if q_needs_half {
-                encode_f32_to_f16(enc, q_src, q_scratch.x_half, batch, d)?;
-                q_scratch.x_half_ready = true;
+                q_scratch.ensure_half_act(enc, q_src, batch, d)?;
             }
-            let q_needs_bf16 = layer.wq.uses_bf16_tensor(dev, batch, q_scratch)
-                || layer.wr.uses_bf16_tensor(dev, batch, q_scratch)
-                || layer.wsink.uses_bf16_tensor(dev, batch, q_scratch)
-                || layer.wgate.uses_bf16_tensor(dev, batch, q_scratch)
+            let q_needs_bf16 = layer.wq.uses_bf16_tensor(dev, batch, &q_scratch)
+                || layer.wr.uses_bf16_tensor(dev, batch, &q_scratch)
+                || layer.wsink.uses_bf16_tensor(dev, batch, &q_scratch)
+                || layer.wgate.uses_bf16_tensor(dev, batch, &q_scratch)
                 || (share_kv_with_q
-                    && (layer.wk.uses_bf16_tensor(dev, batch, q_scratch)
-                        || layer.wv.uses_bf16_tensor(dev, batch, q_scratch)));
+                    && (layer.wk.uses_bf16_tensor(dev, batch, &q_scratch)
+                        || layer.wv.uses_bf16_tensor(dev, batch, &q_scratch)));
             if q_needs_bf16 {
-                encode_f32_to_bf16(enc, q_src, q_scratch.x_bf16, batch, d)?;
-                q_scratch.x_bf16_ready = true;
+                q_scratch.ensure_bf16_act(enc, q_src, batch, d)?;
             }
 
             layer
                 .wq
-                .encode_with_scratch(enc, batch, q_src, &ws.q_proj, Some(q_scratch))?;
+                .encode_with_scratch(enc, batch, q_src, &ws.q_proj, Some(&q_scratch))?;
             layer
                 .wr
-                .encode_with_scratch(enc, batch, q_src, &ws.r_raw, Some(q_scratch))?;
+                .encode_with_scratch(enc, batch, q_src, &ws.r_raw, Some(&q_scratch))?;
             layer
                 .wsink
-                .encode_with_scratch(enc, batch, q_src, &ws.sinks, Some(q_scratch))?;
+                .encode_with_scratch(enc, batch, q_src, &ws.sinks, Some(&q_scratch))?;
             layer
                 .wgate
-                .encode_with_scratch(enc, batch, q_src, &ws.gate_a, Some(q_scratch))?;
+                .encode_with_scratch(enc, batch, q_src, &ws.gate_a, Some(&q_scratch))?;
 
             if share_kv_with_q {
-                shared_q_scratch = Some(q_scratch);
+                shared_q_scratch = Some(q_scratch.clone());
                 layer
                     .wk
-                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(q_scratch))?;
+                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(&q_scratch))?;
                 layer
                     .wv
-                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(q_scratch))?;
+                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(&q_scratch))?;
             } else {
-                let mut k_scratch = fresh_scratch;
-                let k_needs_half = layer.wk.uses_f16_tensor(dev, batch, k_scratch)
+                let mut k_scratch = fresh_scratch.clone();
+                let k_needs_half = layer.wk.uses_f16_tensor(dev, batch, &k_scratch)
                     || layer
                         .kv_sconv_dyn_proj
                         .as_ref()
-                        .is_some_and(|(kp, _)| kp.uses_f16_tensor(dev, batch, k_scratch));
+                        .is_some_and(|(kp, _)| kp.uses_f16_tensor(dev, batch, &k_scratch));
                 if k_needs_half {
-                    encode_f32_to_f16(enc, k_src, k_scratch.x_half, batch, d)?;
-                    k_scratch.x_half_ready = true;
+                    k_scratch.ensure_half_act(enc, k_src, batch, d)?;
                 }
                 layer
                     .wk
-                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(k_scratch))?;
+                    .encode_with_scratch(enc, batch, k_src, &ws.k_raw, Some(&k_scratch))?;
                 if let Some((kp, _)) = &layer.kv_sconv_dyn_proj {
-                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(k_scratch))?;
+                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(&k_scratch))?;
                 }
 
-                let mut v_scratch = fresh_scratch;
-                let v_needs_half = layer.wv.uses_f16_tensor(dev, batch, v_scratch)
+                let mut v_scratch = fresh_scratch.clone();
+                let v_needs_half = layer.wv.uses_f16_tensor(dev, batch, &v_scratch)
                     || layer
                         .kv_sconv_dyn_proj
                         .as_ref()
-                        .is_some_and(|(_, vp)| vp.uses_f16_tensor(dev, batch, v_scratch));
+                        .is_some_and(|(_, vp)| vp.uses_f16_tensor(dev, batch, &v_scratch));
                 if v_needs_half {
-                    encode_f32_to_f16(enc, v_src, v_scratch.x_half, batch, d)?;
-                    v_scratch.x_half_ready = true;
+                    v_scratch.ensure_half_act(enc, v_src, batch, d)?;
                 }
                 layer
                     .wv
-                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(v_scratch))?;
+                    .encode_with_scratch(enc, batch, v_src, &ws.v_raw, Some(&v_scratch))?;
                 if let Some((_, vp)) = &layer.kv_sconv_dyn_proj {
-                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(v_scratch))?;
+                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(&v_scratch))?;
                     dyn_kv_emitted = true;
                 }
             }
@@ -8839,17 +8999,14 @@ impl Inkling2Model {
         let has_dyn_kv = if let Some((kp, vp)) = &layer.kv_sconv_dyn_proj {
             if !dyn_kv_emitted {
                 if let Some(mut sc) = shared_q_scratch {
-                    if (kp.uses_f16_tensor(dev, batch, sc) || vp.uses_f16_tensor(dev, batch, sc))
-                        && !sc.x_half_ready
-                    {
-                        encode_f32_to_f16(enc, k_src, sc.x_half, batch, d)?;
-                        sc.x_half_ready = true;
+                    if kp.uses_f16_tensor(dev, batch, &sc) || vp.uses_f16_tensor(dev, batch, &sc) {
+                        sc.ensure_half_act(enc, k_src, batch, d)?;
                     }
-                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(sc))?;
-                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(sc))?;
+                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(&sc))?;
+                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(&sc))?;
                 } else {
-                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(fresh_scratch))?;
-                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(fresh_scratch))?;
+                    kp.encode_with_scratch(enc, batch, k_src, &ws.k_dyn, Some(&fresh_scratch))?;
+                    vp.encode_with_scratch(enc, batch, v_src, &ws.v_dyn, Some(&fresh_scratch))?;
                 }
             }
             true
@@ -9138,7 +9295,7 @@ impl Inkling2Model {
                 && !use_batched_int8_tensor_split
                 && lanes.iter().all(|l| l.rows < 16));
 
-        let mut attn_out_half_ready = false;
+        let mut attn_out_half_act: Option<RawF16Act> = None;
         let log_scale = (!is_local).then_some((t.log_scaling_n_floor, t.log_scaling_alpha));
         if use_batched_int8_tensor_split || use_batched_mma_bq8 || use_batched_split {
             let base_cfg = RelPosPagedAttentionLaunch {
@@ -9171,7 +9328,7 @@ impl Inkling2Model {
                 out: &ws.attn_out,
             };
             if use_batched_int8_tensor_split {
-                let can_batched_split_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch)
+                let can_batched_split_f16 = layer.wo.uses_f16_tensor(dev, batch, &fresh_scratch)
                     && dev
                         .max_threads_per_threadgroup(ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL)
                         .is_some();
@@ -9190,7 +9347,12 @@ impl Inkling2Model {
                         Some((&ws.x_half, padded_rows)),
                         layer.rel_logits_proj_t.as_ref(),
                     )?;
-                    attn_out_half_ready = true;
+                    attn_out_half_act = Some(RawF16Act::new(
+                        ws.x_half.clone(),
+                        batch,
+                        padded_rows,
+                        q_dim,
+                    )?);
                 } else {
                     encode_relpos_paged_int8_tensor_gqa_split_batched_t16_opt(
                         enc,
@@ -9208,7 +9370,7 @@ impl Inkling2Model {
                 }
             } else if use_batched_bf16_tensor_split && lanes.len() == 1 {
                 let pl = paged_lanes[0];
-                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch);
+                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, &fresh_scratch);
                 let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
                 let mut single_cfg = base_cfg;
                 single_cfg.start_pos = pl.start_pos;
@@ -9228,7 +9390,14 @@ impl Inkling2Model {
                     can_f16.then_some((&ws.x_half, padded_rows)),
                     None,
                 )?;
-                attn_out_half_ready = can_f16;
+                if can_f16 {
+                    attn_out_half_act = Some(RawF16Act::new(
+                        ws.x_half.clone(),
+                        batch,
+                        padded_rows,
+                        q_dim,
+                    )?);
+                }
             } else if let Some(rpt) = (use_batched_bf16_tensor_split
                 && dev
                     .max_threads_per_threadgroup(
@@ -9238,7 +9407,7 @@ impl Inkling2Model {
             .then_some(layer.rel_logits_proj_t.as_ref())
             .flatten()
             {
-                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch);
+                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, &fresh_scratch);
                 let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
                 metal::nn::relpos_prefill::encode_relpos_paged_attention_bf16_tensor_gqa_split_batched_opt(
                     enc,
@@ -9253,7 +9422,14 @@ impl Inkling2Model {
                     can_f16.then_some((&ws.x_half, padded_rows)),
                     rpt,
                 )?;
-                attn_out_half_ready = can_f16;
+                if can_f16 {
+                    attn_out_half_act = Some(RawF16Act::new(
+                        ws.x_half.clone(),
+                        batch,
+                        padded_rows,
+                        q_dim,
+                    )?);
+                }
             } else if use_batched_mma_bq8 {
                 encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt(enc, base_cfg, &paged_lanes)?;
             } else {
@@ -9285,7 +9461,7 @@ impl Inkling2Model {
                 && t.d_rel <= MAX_RELPOS_FLASH_DIM
                 && enc.supports_relpos_paged_attention_tensor_gqa_split_hd128();
             let can_direct_f16_int8_split = prefer_single_int8_tensor_split
-                && layer.wo.uses_f16_tensor(dev, batch, fresh_scratch)
+                && layer.wo.uses_f16_tensor(dev, batch, &fresh_scratch)
                 && dev
                     .max_threads_per_threadgroup(ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL)
                     .is_some();
@@ -9296,7 +9472,7 @@ impl Inkling2Model {
                 && t.head_dim == 128
                 && t.d_rel <= MAX_RELPOS_FLASH_DIM
                 && (2..=4).contains(&gqa_ratio)
-                && layer.wo.uses_f16_tensor(dev, batch, fresh_scratch)
+                && layer.wo.uses_f16_tensor(dev, batch, &fresh_scratch)
                 && match pool_layout.format {
                     KvFormat::Bf16 => enc.supports_relpos_paged_attention_tensor_gqa2_hd128(),
                     KvFormat::Int8 => enc.supports_relpos_paged_attention_tensor_gqa2_int8_hd128(),
@@ -9304,7 +9480,7 @@ impl Inkling2Model {
                 };
             if prefer_single_bf16_tensor_split {
                 let pl = paged_lanes[0];
-                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch);
+                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, &fresh_scratch);
                 let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
                 let launch = RelPosPagedAttentionLaunch {
                     num_queries: batch,
@@ -9353,7 +9529,14 @@ impl Inkling2Model {
                     can_f16.then_some((&ws.x_half, padded_rows)),
                     prequant_k,
                 )?;
-                attn_out_half_ready = can_f16;
+                if can_f16 {
+                    attn_out_half_act = Some(RawF16Act::new(
+                        ws.x_half.clone(),
+                        batch,
+                        padded_rows,
+                        q_dim,
+                    )?);
+                }
             } else if can_direct_f16_int8_split {
                 let pl = paged_lanes[0];
                 let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
@@ -9399,7 +9582,12 @@ impl Inkling2Model {
                     Some((&ws.x_half, padded_rows)),
                     layer.rel_logits_proj_t.as_ref(),
                 )?;
-                attn_out_half_ready = true;
+                attn_out_half_act = Some(RawF16Act::new(
+                    ws.x_half.clone(),
+                    batch,
+                    padded_rows,
+                    q_dim,
+                )?);
             } else if can_direct_f16_attn {
                 let pl = paged_lanes[0];
                 let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
@@ -9467,7 +9655,12 @@ impl Inkling2Model {
                         padded_rows,
                     )?;
                 }
-                attn_out_half_ready = true;
+                attn_out_half_act = Some(RawF16Act::new(
+                    ws.x_half.clone(),
+                    batch,
+                    padded_rows,
+                    q_dim,
+                )?);
             } else {
                 for (li, lane) in lanes.iter().enumerate() {
                     let pl = paged_lanes[li];
@@ -9527,11 +9720,11 @@ impl Inkling2Model {
         }
 
         // 7. Shared O-Projection + fused Post-Attention ShortConv + `AttnRes` block boundary.
-        let mut wo_scratch = fresh_scratch;
-        wo_scratch.x_half_ready = attn_out_half_ready;
+        let mut wo_scratch = fresh_scratch.clone();
+        wo_scratch.x_half_act = attn_out_half_act;
         layer
             .wo
-            .encode_with_scratch(enc, batch, &ws.attn_out, &ws.o_proj, Some(wo_scratch))?;
+            .encode_with_scratch(enc, batch, &ws.attn_out, &ws.o_proj, Some(&wo_scratch))?;
         if let Some(stage) = sconv_stage {
             if stage.max_lags > 0 {
                 for (ci, &rel_d) in stage.rel_depths.iter().enumerate() {
@@ -9746,18 +9939,22 @@ impl Inkling2Model {
             && d.is_multiple_of(64)
             && t.intermediate_size.is_multiple_of(64);
 
-        let mut mlp_scratch = fresh_scratch;
+        let mut mlp_scratch = fresh_scratch.clone();
         let can_fuse_mlp_f16_norm = batch > gemv_max_tokens
             && !use_w4a8_moe
             && d.is_multiple_of(4)
             && qkv_gate_h_bytes.is_multiple_of(256)
             && fresh_scratch.allow_f16_prefill
             && (moe_tensor_scratch.is_some()
-                || layer.router_gate.uses_f16_tensor(dev, batch, fresh_scratch));
+                || layer
+                    .router_gate
+                    .uses_f16_tensor(dev, batch, &fresh_scratch));
         let mlp_only_needs_f16 = !is_streamed_moe
             && can_fuse_mlp_f16_norm
             && moe_tensor_scratch.is_some()
-            && layer.router_gate.uses_f16_tensor(dev, batch, fresh_scratch);
+            && layer
+                .router_gate
+                .uses_f16_tensor(dev, batch, &fresh_scratch);
 
         let fuse_mlp_rms = !has_msgs && !can_fuse_mlp_f16_norm;
         let mlp_mix_dst: &Buffer = if fuse_mlp_rms {
@@ -9796,7 +9993,7 @@ impl Inkling2Model {
                 &ws.ctrl_gate,
                 &ws.ctrl_forget,
                 &ws.ctrl_gain,
-                fresh_scratch,
+                &fresh_scratch,
                 &ws.ctrl_tmp,
                 batch,
                 d,
@@ -9818,7 +10015,8 @@ impl Inkling2Model {
                     true,
                     eps,
                 )?;
-                mlp_scratch.x_half_ready = true;
+                mlp_scratch.x_half_act =
+                    Some(RawF16Act::new(x_h_slice, batch, qkv_padded_rows, d)?);
             } else {
                 encode_rmsnorm(
                     enc,
@@ -9846,7 +10044,8 @@ impl Inkling2Model {
                     true,
                     eps,
                 )?;
-                mlp_scratch.x_half_ready = true;
+                mlp_scratch.x_half_act =
+                    Some(RawF16Act::new(x_h_slice, batch, qkv_padded_rows, d)?);
             } else {
                 encode_rmsnorm(
                     enc,
@@ -9859,15 +10058,19 @@ impl Inkling2Model {
                 )?;
             }
         }
-        let router_populated_x_half =
-            mlp_scratch.x_half_ready || layer.router_gate.uses_f16_tensor(dev, batch, mlp_scratch);
+        if mlp_scratch.x_half_act.is_none()
+            && layer.router_gate.uses_f16_tensor(dev, batch, &mlp_scratch)
+        {
+            mlp_scratch.ensure_half_act(enc, &ws.mlp_normed, batch, d)?;
+        }
         layer.router_gate.encode_with_scratch(
             enc,
             batch,
             &ws.mlp_normed,
             &ws.router_logits,
-            Some(mlp_scratch),
+            Some(&mlp_scratch),
         )?;
+        let moe_x_half_act = mlp_scratch.x_half_act;
         let use_fused_tensor_route_plan = !is_streamed_moe
             && batch > gemv_max_tokens
             && moe_tensor_scratch.is_some()
@@ -9969,7 +10172,7 @@ impl Inkling2Model {
                             epilogue,
                         )?;
                     } else if use_fused_tensor_route_plan {
-                        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
+                        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
                             enc,
                             &ws.router_logits,
                             layer.router_bias.as_ref(),
@@ -9977,7 +10180,7 @@ impl Inkling2Model {
                             self.router_config.route_scale,
                             self.router_config.norm_topk_prob,
                             &ws.mlp_normed,
-                            router_populated_x_half.then_some(fresh_scratch.x_half),
+                            moe_x_half_act,
                             w13,
                             w2,
                             &ws.moe,
@@ -9991,10 +10194,10 @@ impl Inkling2Model {
                             epilogue,
                         )?;
                     } else {
-                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_w13_with_x_half_epilogue(
+                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
                             enc,
                             &ws.mlp_normed,
-                            router_populated_x_half.then_some(fresh_scratch.x_half),
+                            moe_x_half_act,
                             w13,
                             w2,
                             &ws.moe,
@@ -10061,7 +10264,7 @@ impl Inkling2Model {
                     gemv_max_tokens,
                     use_w4a8_moe,
                     moe_tensor_scratch,
-                    router_populated_x_half.then_some(fresh_scratch.x_half),
+                    moe_x_half_act,
                     can_fuse_moe_sconv,
                     epilogue,
                     sconv_stage,
@@ -10140,7 +10343,7 @@ impl Inkling2Model {
         gemv_max_tokens: usize,
         use_w4a8_moe: bool,
         moe_tensor_scratch: Option<&MoeTensorPrefillScratch>,
-        x_pre_half: Option<&Buffer>,
+        x_pre_half_act: Option<RawF16Act>,
         can_fuse_moe_sconv: bool,
         epilogue: MoeCombineEpilogue<'_>,
         sconv_stage: Option<&IntraChunkSconvStage<'_>>,
@@ -10248,10 +10451,10 @@ impl Inkling2Model {
                         epilogue,
                     )?;
                 } else {
-                    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+                    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
                         enc,
                         &ws.mlp_normed,
-                        x_pre_half,
+                        x_pre_half_act,
                         w13_view,
                         w2_view,
                         &ws.moe,
@@ -10322,7 +10525,7 @@ impl Inkling2Model {
             } else {
                 StreamedMoeRegime::TensorF16 {
                     scratch: ts,
-                    x_pre_half,
+                    x_pre_half_act,
                 }
             }
         } else {
@@ -10434,7 +10637,7 @@ impl Inkling2Model {
                     let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
                     encode_single_moe_wave(
                         enc,
-                        regime,
+                        &regime,
                         st.stream_ws.wave_topk_buffer(0),
                         &ws.mlp_normed,
                         layer_pool.w13_view(),
@@ -10573,7 +10776,7 @@ impl Inkling2Model {
                     let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
                     encode_single_moe_wave(
                         enc,
-                        regime,
+                        &regime,
                         st.stream_ws.wave_topk_buffer(0),
                         &ws.mlp_normed,
                         layer_pool.w13_view(),
@@ -10625,7 +10828,7 @@ impl Inkling2Model {
                 let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
                 encode_single_moe_wave(
                     enc,
-                    regime,
+                    &regime,
                     st.stream_ws.wave_topk_buffer(1),
                     &ws.mlp_normed,
                     layer_pool.w13_view(),
@@ -10710,7 +10913,7 @@ impl Inkling2Model {
                 let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
                 encode_single_moe_wave(
                     enc,
-                    regime,
+                    &regime,
                     st.stream_ws.wave_topk_buffer(wave_idx),
                     &ws.mlp_normed,
                     layer_pool.w13_view(),
@@ -10786,13 +10989,12 @@ impl Inkling2Model {
     }
 }
 
-#[derive(Clone, Copy)]
 enum StreamedMoeRegime<'a> {
     IndirectGemv,
     TensorW4A8(&'a MoeTensorPrefillScratch),
     TensorF16 {
         scratch: &'a MoeTensorPrefillScratch,
-        x_pre_half: Option<&'a Buffer>,
+        x_pre_half_act: Option<RawF16Act>,
     },
     BucketedHmma,
 }
@@ -10800,7 +11002,7 @@ enum StreamedMoeRegime<'a> {
 #[allow(clippy::too_many_arguments)]
 fn encode_single_moe_wave(
     enc: &Encoder<'_>,
-    regime: StreamedMoeRegime<'_>,
+    regime: &StreamedMoeRegime<'_>,
     topk_ids_buf: &Buffer,
     x: &Buffer,
     w13: MoeExpertWeights<'_>,
@@ -10848,12 +11050,12 @@ fn encode_single_moe_wave(
         ),
         StreamedMoeRegime::TensorF16 {
             scratch,
-            x_pre_half,
-        } => encode_moe_bucketed_gemm_tensor_wave(
+            x_pre_half_act,
+        } => encode_moe_bucketed_gemm_tensor_with_x_half_act_wave(
             enc,
             topk_ids_buf,
             x,
-            x_pre_half,
+            x_pre_half_act.clone(),
             w13,
             w2,
             ws,

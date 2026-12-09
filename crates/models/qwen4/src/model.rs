@@ -9,6 +9,7 @@
 //! (`vision`) into a single Metal runtime with prefix-cache snapshots and
 //! multi-lane batched decode.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::mem::size_of;
 use std::path::Path;
@@ -18,12 +19,12 @@ use metal::kv_pool::KvFormat;
 use metal::metallib::{MOE_GROUPED_KERNEL_FUNCTIONS, MOE_SPLIT_GROUPED_KERNELS};
 use metal::nn::gated_hc::{
     block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
-    encode_bf16_router_shared_gate_f16x, encode_gdn_decode_prep_bf16_batched8_f32,
+    encode_bf16_router_shared_gate_f16x_into, encode_gdn_decode_prep_bf16_batched8_f32,
     encode_gdn_decode_prep_f32, encode_gdn_deferred_prep_bf16_batched8,
     encode_gdn_deferred_prep_f32_batched8, encode_gdn_deferred_prep_tree_bf16,
-    encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16, encode_gdn_step_batched8_r1_f32,
-    encode_gdn_step_deferred_batched8, encode_grouped_rmsnorm, encode_hc_inject_scale_add,
-    encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16_into,
+    encode_gdn_step_batched8_r1_f32, encode_gdn_step_deferred_batched8, encode_grouped_rmsnorm,
+    encode_hc_inject_scale_add, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_decode_prep_bf16_batched4_f32, encode_qsa_multirow_prep_bf16_batched4_f32,
     encode_qsa_multirow_prep_int8_batched4_f32, encode_row_cache_gather_q4g64_f32,
     encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
@@ -46,16 +47,16 @@ use metal::nn::loop_ops::{
 use metal::nn::moe::{
     can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
     encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_indirect_gemv_w13_with_epilogue,
-    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue,
+    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_deferred_combine,
-    encode_moe_route_and_only_m16_gemm_tensor_w13_concurrent,
-    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_epilogue,
+    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent,
+    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue,
-    encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16, encode_q6_matmul_tensor_f16_fast,
-    encode_q8_matmul_tensor_f16_fast, MoeCombineEpilogue, MoeSharedQ4Weights, MoeW13Weights,
-    EXTRA_SMALL_M_KERNELS, MAX_MOE_TILED_R8_INDIRECT_TOKENS,
-    Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+    encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
+    encode_q6_matmul_tensor_f16_fast_typed, encode_q8_matmul_tensor_f16_fast_typed,
+    MoeCombineEpilogue, MoeSharedQ4Weights, MoeW13Weights, EXTRA_SMALL_M_KERNELS,
+    MAX_MOE_TILED_R8_INDIRECT_TOKENS, Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
 };
 use metal::nn::relpos_prefill::{MoeTensorPrefillScratch, MOE_TENSOR_KERNELS};
 use metal::nn::state_codec::{
@@ -66,12 +67,12 @@ use metal::nn::state_codec::{
 use metal::nn::{
     build_interleaved_mrope_selector, encode_bf16_f16a_matmul_tensor_f16, encode_conv1d_silu,
     encode_conv1d_silu_deferred, encode_conv1d_silu_tree_deferred, encode_embed_gather,
-    encode_f32_to_f16, encode_f32_to_f16_g64, encode_f32_to_i8_g64,
+    encode_f32_to_f16_g64_into, encode_f32_to_f16_into, encode_f32_to_i8_g64_into,
     encode_gdn_bf16_strided_prep_norm_zskip, encode_gdn_compact_tree_pending,
     encode_gdn_gather_rows_f32, encode_gdn_norm_sigmoid_to_f16_g64_zstrided,
     encode_gdn_norm_sigmoid_to_i8_g64_zstrided, encode_gdn_step, encode_gdn_step_deferred,
     encode_gdn_step_tree_deferred, encode_gdn_wy_prefill, encode_gdn_wy_tensor_prefill_ext,
-    encode_linear, encode_mrope_k, encode_mrope_q, encode_mul_sigmoid_to_f16_g64,
+    encode_linear_typed, encode_mrope_k, encode_mrope_q, encode_mul_sigmoid_to_f16_g64,
     encode_mul_sigmoid_to_i8_g64, encode_normalize_qk_warp_any_rows, encode_q4_decode_g64_f32,
     encode_q4_decode_g64_gate_up_swiglu_f32, encode_q4_gemv_mxu, encode_q4_matmul_w4a16_mxu,
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
@@ -81,12 +82,13 @@ use metal::nn::{
     encode_swiglu_concat_bf16_to_i8_g64, gdn_wy_workspace_bytes, q4_tensor_padded_rows,
     required_embed_kernels, required_linear_kernels, supports_gdn_wy_tensor_prefill,
     w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, Buffer, Device, EmbedWeight,
-    EmbedWeightFormat, Encoder, GdnDeferredShape, GdnStepShape, GdnTreeDeferredShape, GpuError,
-    HardwareTier, HostBufferMutView, HostBufferView, HostStepError, HostStepRunner, LinearParams,
-    LinearScratch, LinearWeight, MropeError, MropeShape, MxuEpilogue, MxuQ4Weight, MxuSchedule,
-    TensorMatmulShape, WeightFormat, BF16_F16A_TENSOR_SK4_M16_KERNEL, CONV1D_SILU_DEFERRED_KERNEL,
-    CONV1D_SILU_TREE_DEFERRED_KERNEL, GDN_COMPACT_TREE_PENDING_KERNEL, GDN_GATHER_ROWS_F32_KERNEL,
-    GDN_STEP_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_W16_KERNEL,
+    EmbedWeightFormat, Encoder, F32Act, GdnDeferredShape, GdnStepShape, GdnTreeDeferredShape,
+    GpuError, HardwareTier, HostBufferMutView, HostBufferView, HostStepError, HostStepRunner,
+    LinearInput, LinearParams, LinearScratch, LinearWeight, MropeError, MropeShape, MxuEpilogue,
+    MxuF16G64Act, MxuQ4Weight, MxuSchedule, RawF16Act, WeightFormat,
+    BF16_F16A_TENSOR_SK4_M16_KERNEL, CONV1D_SILU_DEFERRED_KERNEL, CONV1D_SILU_TREE_DEFERRED_KERNEL,
+    GDN_COMPACT_TREE_PENDING_KERNEL, GDN_GATHER_ROWS_F32_KERNEL, GDN_STEP_DEFERRED_KERNEL,
+    GDN_STEP_TREE_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_W16_KERNEL,
     GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_KERNELS, MROPE_THETA,
     MUL_SIGMOID_TO_I8_G64_KERNEL, MXU_OUT_BLOCK, Q4_DECODE_G64_KERNELS, Q8_MULTI_PROJ_KERNELS,
     QUANT_TENSOR_KERNELS,
@@ -99,8 +101,8 @@ use crate::hc::{
     as_q4g64_slices, as_q8_projection, buffer_from_f32, encode_hc_inject_and_rmsnorm,
     encode_hc_inject_and_rmsnorm_bf16_rows, encode_hc_inject_bf16_rows, encode_hc_mix_with_options,
     encode_repack_q4_slices_to_mxu, f32_to_le_bytes, one_centered_norm_weights, read_buffer_f32,
-    repack_linear_to_mxu_in_place, required_hc_kernels, HcError, HcF16Format, HcGpuScratch,
-    HcGpuWeights,
+    repack_linear_to_mxu_in_place, required_hc_kernels, HcError, HcGpuScratch, HcGpuWeights,
+    StagedAct,
 };
 use crate::ple::{
     encode_ple_residual_gpu, encode_ple_residual_tree_gpu, PleError, PleGpuScratch, PleGpuSlab,
@@ -3373,13 +3375,16 @@ impl Qwen4Model {
             hidden_size: self.config.text.hidden_size,
             embed,
             head,
-            linear_scratch: LinearScratch {
-                activation: Some(&self.scratch.linear_activation),
-                activation_ready: false,
-                row_sums: Some(&self.scratch.linear_row_sums),
-                w4a8_codes: self.scratch.w4a8_codes.as_ref(),
-                w4a8_scales: self.scratch.w4a8_scales.as_ref(),
-            },
+            linear_scratch: LinearScratch::new()
+                .with_activation(Some(&self.scratch.linear_activation))
+                .with_skinny_row_sums(Some(&self.scratch.linear_row_sums))
+                .with_w4a8_codes(self.scratch.w4a8_codes.as_ref())
+                .with_mxu_or_w4a8_scales(
+                    self.scratch
+                        .w4a8_scales
+                        .as_ref()
+                        .or(Some(&self.scratch.linear_row_sums)),
+                ),
             is_direct_q4_head,
         }
     }
@@ -4606,14 +4611,14 @@ impl Qwen4Model {
 
         let mut hyper_in_b = false;
         let mut normed_ready = false;
-        let mut norm_f16_ready = HcF16Format::None;
+        let mut norm_f16: Option<StagedAct> = None;
         let mut dense_qsa_topk_ready = false;
         let mut host_step_ticket = None;
         let mut start_layer = 0usize;
 
         let encode_embed_and_expand = |enc: &Encoder<'_>,
                                        normed: &mut bool,
-                                       norm_f16: &mut HcF16Format|
+                                       norm_f16_slot: &mut Option<StagedAct>|
          -> Result<(), Qwen4ModelError> {
             encode_embed_gather(
                 enc,
@@ -4625,15 +4630,16 @@ impl Qwen4Model {
                 &self.scratch.embed_out,
             )?;
             if !self.layers.is_empty() && self.layers[0].ple.is_none() {
-                let hc_norm_f16_dst = if use_hc_f16 {
-                    Some((
-                        &self.scratch.hc_scratch.linear_activation,
-                        &self.scratch.hc_scratch.linear_row_sums,
-                    ))
-                } else {
-                    None
-                };
-                *norm_f16 = encode_hc_inject_and_rmsnorm(
+                let norm_f16_target = use_hc_f16
+                    .then(|| {
+                        self.layers[0].attn_hc.preferred_norm_f16_target(
+                            total_rows,
+                            &self.scratch.hc_scratch.linear_activation,
+                            &self.scratch.hc_scratch.linear_row_sums,
+                        )
+                    })
+                    .flatten();
+                *norm_f16_slot = encode_hc_inject_and_rmsnorm(
                     enc,
                     total_rows,
                     hc_count,
@@ -4645,8 +4651,7 @@ impl Qwen4Model {
                     &self.layers[0].attn_hc.hc_norm_one_centered,
                     &self.scratch.hyper_a,
                     &self.scratch.hc_scratch.normed,
-                    hc_norm_f16_dst,
-                    self.layers[0].attn_hc.preferred_norm_f16_format(total_rows),
+                    norm_f16_target,
                 )?;
                 *normed = true;
             } else {
@@ -4660,7 +4665,7 @@ impl Qwen4Model {
                     &self.scratch.hyper_a,
                 )?;
                 *normed = false;
-                *norm_f16 = HcF16Format::None;
+                *norm_f16_slot = None;
             }
             Ok(())
         };
@@ -4720,7 +4725,7 @@ impl Qwen4Model {
                 // Layer 0 itself needs PLE embeddings -> HostStepMode::Inline before Layer 0.
                 let ticket = encoder.host_step_inline(&self.host_step_runner, host_fn)?;
                 host_step_ticket = Some(ticket);
-                encode_embed_and_expand(&encoder, &mut normed_ready, &mut norm_f16_ready)?;
+                encode_embed_and_expand(&encoder, &mut normed_ready, &mut norm_f16)?;
             } else {
                 // Standard Qwen4 layout (`ple_layer_ids = [1]`): HostStepMode::Beside
                 // overlaps PLE slot staging + cold NVMe pread with `embed_q4` + Layer 0!
@@ -4728,7 +4733,7 @@ impl Qwen4Model {
                     &self.host_step_runner,
                     host_fn,
                     |enc| -> Result<(), Qwen4ModelError> {
-                        encode_embed_and_expand(enc, &mut normed_ready, &mut norm_f16_ready)?;
+                        encode_embed_and_expand(enc, &mut normed_ready, &mut norm_f16)?;
                         self.encode_decoder_layer_body(
                             enc,
                             0,
@@ -4741,7 +4746,7 @@ impl Qwen4Model {
                             true,
                             &mut hyper_in_b,
                             &mut normed_ready,
-                            &mut norm_f16_ready,
+                            &mut norm_f16,
                             &mut dense_qsa_topk_ready,
                         )?;
                         Ok(())
@@ -4751,7 +4756,7 @@ impl Qwen4Model {
                 start_layer = 1;
             }
         } else {
-            encode_embed_and_expand(&encoder, &mut normed_ready, &mut norm_f16_ready)?;
+            encode_embed_and_expand(&encoder, &mut normed_ready, &mut norm_f16)?;
         }
 
         // Remaining decoder layers (with GPU raw Q4G64 gather at every PLE layer).
@@ -4804,7 +4809,7 @@ impl Qwen4Model {
                     true,
                     &mut hyper_in_b,
                     &mut normed_ready,
-                    &mut norm_f16_ready,
+                    &mut norm_f16,
                 )?;
             }
 
@@ -4820,7 +4825,7 @@ impl Qwen4Model {
                 true,
                 &mut hyper_in_b,
                 &mut normed_ready,
-                &mut norm_f16_ready,
+                &mut norm_f16,
                 &mut dense_qsa_topk_ready,
             )?;
 
@@ -4848,7 +4853,7 @@ impl Qwen4Model {
             } else {
                 None
             };
-            let final_mixed_f16_fmt = encode_hc_mix_with_options(
+            let final_mixed_act = encode_hc_mix_with_options(
                 &encoder,
                 &self.hyper_connection_mixer,
                 total_rows,
@@ -4857,7 +4862,7 @@ impl Qwen4Model {
                 None,
                 &self.scratch.hc_scratch,
                 normed_ready,
-                norm_f16_ready,
+                norm_f16.take(),
                 None,
                 mixed_f16_dst,
             )?;
@@ -4875,27 +4880,15 @@ impl Qwen4Model {
                     }
                 }
             }
-            if final_mixed_f16_fmt == HcF16Format::RawF16 {
-                let _ = self.encode_model_linear_raw_f16(
-                    &encoder,
-                    total_rows,
-                    &self.lm_head,
-                    &self.scratch.mixed,
-                    &self.scratch.logits_out,
-                    prefer_w4a8,
-                    true,
-                )?;
-            } else {
-                let _ = self.encode_model_linear_ext(
-                    &encoder,
-                    total_rows,
-                    &self.lm_head,
-                    &self.scratch.mixed,
-                    &self.scratch.logits_out,
-                    prefer_w4a8,
-                    final_mixed_f16_fmt == HcF16Format::MxuG64,
-                )?;
-            }
+            self.encode_model_linear_staged(
+                &encoder,
+                total_rows,
+                &self.lm_head,
+                &self.scratch.mixed,
+                &self.scratch.logits_out,
+                prefer_w4a8,
+                final_mixed_act,
+            )?;
             tail(&encoder, &self.scratch.logits_out)?;
         }
 
@@ -6035,7 +6028,7 @@ impl Qwen4Model {
         let mut keepalive: Vec<Buffer> = Vec::new();
         let encoder = device.encode()?;
         let mut normed_ready = false;
-        let mut norm_f16_ready = HcF16Format::None;
+        let mut norm_f16: Option<StagedAct> = None;
         let mut dense_qsa_topk_ready = false;
 
         if speculative_deferred {
@@ -6088,15 +6081,16 @@ impl Qwen4Model {
             }
 
             if !self.layers.is_empty() && self.layers[0].ple.is_none() {
-                let hc_norm_f16_dst = if use_hc_f16 {
-                    Some((
-                        &self.scratch.hc_scratch.linear_activation,
-                        &self.scratch.hc_scratch.linear_row_sums,
-                    ))
-                } else {
-                    None
-                };
-                norm_f16_ready = encode_hc_inject_and_rmsnorm(
+                let norm_f16_target = use_hc_f16
+                    .then(|| {
+                        self.layers[0].attn_hc.preferred_norm_f16_target(
+                            total_rows,
+                            &self.scratch.hc_scratch.linear_activation,
+                            &self.scratch.hc_scratch.linear_row_sums,
+                        )
+                    })
+                    .flatten();
+                norm_f16 = encode_hc_inject_and_rmsnorm(
                     enc,
                     total_rows,
                     hc_count,
@@ -6108,8 +6102,7 @@ impl Qwen4Model {
                     &self.layers[0].attn_hc.hc_norm_one_centered,
                     &self.scratch.hyper_a,
                     &self.scratch.hc_scratch.normed,
-                    hc_norm_f16_dst,
-                    self.layers[0].attn_hc.preferred_norm_f16_format(total_rows),
+                    norm_f16_target,
                 )?;
                 normed_ready = true;
             } else {
@@ -6174,7 +6167,7 @@ impl Qwen4Model {
                     speculative_deferred,
                     &mut hyper_in_b,
                     &mut normed_ready,
-                    &mut norm_f16_ready,
+                    &mut norm_f16,
                 )?;
             }
 
@@ -6190,7 +6183,7 @@ impl Qwen4Model {
                 speculative_deferred,
                 &mut hyper_in_b,
                 &mut normed_ready,
-                &mut norm_f16_ready,
+                &mut norm_f16,
                 &mut dense_qsa_topk_ready,
             )?;
 
@@ -6233,7 +6226,7 @@ impl Qwen4Model {
                                 None,
                                 &self.scratch.hc_scratch,
                                 false,
-                                HcF16Format::None,
+                                None,
                                 None,
                                 None,
                             )?;
@@ -6257,7 +6250,7 @@ impl Qwen4Model {
                         None,
                         &self.scratch.hc_scratch,
                         false,
-                        HcF16Format::None,
+                        None,
                         None,
                         None,
                     )?;
@@ -6291,7 +6284,7 @@ impl Qwen4Model {
                     } else {
                         None
                     };
-                    let final_f16_fmt = encode_hc_mix_with_options(
+                    let final_mixed_act = encode_hc_mix_with_options(
                         enc,
                         &self.hyper_connection_mixer,
                         out_rows,
@@ -6300,31 +6293,19 @@ impl Qwen4Model {
                         None,
                         &self.scratch.hc_scratch,
                         false,
-                        HcF16Format::None,
+                        None,
                         None,
                         mixed_f16_dst,
                     )?;
-                    if final_f16_fmt == HcF16Format::RawF16 {
-                        let _ = self.encode_model_linear_raw_f16(
-                            enc,
-                            out_rows,
-                            &self.lm_head,
-                            &self.scratch.mixed,
-                            &self.scratch.logits_out,
-                            prefer_w4a8,
-                            true,
-                        )?;
-                    } else {
-                        let _ = self.encode_model_linear_ext(
-                            enc,
-                            out_rows,
-                            &self.lm_head,
-                            &self.scratch.mixed,
-                            &self.scratch.logits_out,
-                            prefer_w4a8,
-                            final_f16_fmt == HcF16Format::MxuG64,
-                        )?;
-                    }
+                    self.encode_model_linear_staged(
+                        enc,
+                        out_rows,
+                        &self.lm_head,
+                        &self.scratch.mixed,
+                        &self.scratch.logits_out,
+                        prefer_w4a8,
+                        final_mixed_act,
+                    )?;
                 }
             } else {
                 let mixed_f16_dst = if use_hc_f16 && !last_only {
@@ -6335,7 +6316,7 @@ impl Qwen4Model {
                 } else {
                     None
                 };
-                let final_mixed_f16_fmt = encode_hc_mix_with_options(
+                let final_mixed_act = encode_hc_mix_with_options(
                     enc,
                     &self.hyper_connection_mixer,
                     total_rows,
@@ -6344,7 +6325,7 @@ impl Qwen4Model {
                     None,
                     &self.scratch.hc_scratch,
                     normed_ready,
-                    norm_f16_ready,
+                    norm_f16.take(),
                     None,
                     mixed_f16_dst,
                 )?;
@@ -6362,27 +6343,15 @@ impl Qwen4Model {
                         }
                     }
                 }
-                if final_mixed_f16_fmt == HcF16Format::RawF16 {
-                    let _ = self.encode_model_linear_raw_f16(
-                        enc,
-                        out_rows,
-                        &self.lm_head,
-                        &self.scratch.mixed,
-                        &self.scratch.logits_out,
-                        prefer_w4a8,
-                        true,
-                    )?;
-                } else {
-                    let _ = self.encode_model_linear_ext(
-                        enc,
-                        out_rows,
-                        &self.lm_head,
-                        &self.scratch.mixed,
-                        &self.scratch.logits_out,
-                        prefer_w4a8,
-                        final_mixed_f16_fmt == HcF16Format::MxuG64,
-                    )?;
-                }
+                self.encode_model_linear_staged(
+                    enc,
+                    out_rows,
+                    &self.lm_head,
+                    &self.scratch.mixed,
+                    &self.scratch.logits_out,
+                    prefer_w4a8,
+                    final_mixed_act,
+                )?;
             }
             tail(enc, &self.scratch.logits_out)?;
         }
@@ -6403,7 +6372,7 @@ impl Qwen4Model {
         speculative_deferred: bool,
         hyper_in_b: &mut bool,
         normed_ready: &mut bool,
-        norm_f16_ready: &mut HcF16Format,
+        norm_f16: &mut Option<StagedAct>,
     ) -> Result<(), Qwen4ModelError> {
         let hc_hidden = self.config.text.hc_hidden_size();
         let ple_embed_dim = self.config.text.ple_embed_dim;
@@ -6510,7 +6479,7 @@ impl Qwen4Model {
         }
         *hyper_in_b = !*hyper_in_b;
         *normed_ready = false;
-        *norm_f16_ready = HcF16Format::None;
+        *norm_f16 = None;
         Ok(())
     }
 
@@ -6528,20 +6497,12 @@ impl Qwen4Model {
         speculative_deferred: bool,
         hyper_in_b: &mut bool,
         normed_ready: &mut bool,
-        norm_f16_ready: &mut HcF16Format,
+        norm_f16: &mut Option<StagedAct>,
         dense_qsa_topk_ready: &mut bool,
     ) -> Result<(), Qwen4ModelError> {
         let h = self.config.text.hidden_size;
         let hc_count = self.config.text.hc_count;
         let rms_norm_eps = self.config.text.rms_norm_eps;
-        let hc_norm_f16_dst = if use_hc_f16 {
-            Some((
-                &self.scratch.hc_scratch.linear_activation,
-                &self.scratch.hc_scratch.linear_row_sums,
-            ))
-        } else {
-            None
-        };
         let mixed_f16_dst = if use_hc_f16 {
             Some((
                 &self.scratch.linear_activation,
@@ -6553,7 +6514,7 @@ impl Qwen4Model {
         let layer = &self.layers[layer_idx];
 
         // Attention HC mix (always W4A16 to protect 4-stream residual mixing).
-        let attn_mixed_f16_ready = {
+        let attn_mixed_act = {
             let h_cur = if *hyper_in_b {
                 &self.scratch.hyper_b
             } else {
@@ -6568,7 +6529,7 @@ impl Qwen4Model {
                 Some(&self.scratch.inject_w),
                 &self.scratch.hc_scratch,
                 *normed_ready,
-                *norm_f16_ready,
+                norm_f16.take(),
                 None,
                 mixed_f16_dst,
             )?
@@ -6600,7 +6561,7 @@ impl Qwen4Model {
                     total_rows,
                     prefer_w4a8,
                     speculative_deferred,
-                    attn_mixed_f16_ready,
+                    attn_mixed_act,
                 )?;
             }
             LayerAttnGpuWeights::Qsa(qsa) => {
@@ -6613,7 +6574,7 @@ impl Qwen4Model {
                     total_rows,
                     prefer_w4a8,
                     speculative_deferred,
-                    attn_mixed_f16_ready,
+                    attn_mixed_act,
                     dense_qsa_topk_ready,
                 )?;
             }
@@ -6626,7 +6587,16 @@ impl Qwen4Model {
             } else {
                 (&self.scratch.hyper_a, &self.scratch.hyper_b)
             };
-            *norm_f16_ready = encode_hc_inject_and_rmsnorm(
+            let norm_f16_target = use_hc_f16
+                .then(|| {
+                    layer.mlp_hc.preferred_norm_f16_target(
+                        total_rows,
+                        &self.scratch.hc_scratch.linear_activation,
+                        &self.scratch.hc_scratch.linear_row_sums,
+                    )
+                })
+                .flatten();
+            *norm_f16 = encode_hc_inject_and_rmsnorm(
                 enc,
                 total_rows,
                 hc_count,
@@ -6638,15 +6608,14 @@ impl Qwen4Model {
                 &layer.mlp_hc.hc_norm_one_centered,
                 h_out,
                 &self.scratch.hc_scratch.normed,
-                hc_norm_f16_dst,
-                layer.mlp_hc.preferred_norm_f16_format(total_rows),
+                norm_f16_target,
             )?;
             *hyper_in_b = !*hyper_in_b;
             *normed_ready = true;
         }
 
         // MLP HC mix.
-        let mlp_mixed_f16_ready = {
+        let mlp_mixed_act = {
             let h_cur = if *hyper_in_b {
                 &self.scratch.hyper_b
             } else {
@@ -6661,7 +6630,7 @@ impl Qwen4Model {
                 Some(&self.scratch.inject_w),
                 &self.scratch.hc_scratch,
                 *normed_ready,
-                *norm_f16_ready,
+                norm_f16.take(),
                 None,
                 mixed_f16_dst,
             )?
@@ -6674,7 +6643,7 @@ impl Qwen4Model {
             total_rows,
             prefer_w4a8,
             speculative_deferred,
-            mlp_mixed_f16_ready,
+            mlp_mixed_act,
         )?;
 
         // MLP HC inject fused with next layer's attn_hc (or final mixer) norm when no PLE intervenes.
@@ -6701,7 +6670,16 @@ impl Qwen4Model {
                 Some(&self.hyper_connection_mixer)
             };
             if let Some(nhc) = next_hc {
-                *norm_f16_ready = encode_hc_inject_and_rmsnorm_bf16_rows(
+                let norm_f16_target = use_hc_f16
+                    .then(|| {
+                        nhc.preferred_norm_f16_target(
+                            total_rows,
+                            &self.scratch.hc_scratch.linear_activation,
+                            &self.scratch.hc_scratch.linear_row_sums,
+                        )
+                    })
+                    .flatten();
+                *norm_f16 = encode_hc_inject_and_rmsnorm_bf16_rows(
                     enc,
                     total_rows,
                     hc_count,
@@ -6714,8 +6692,7 @@ impl Qwen4Model {
                     &nhc.hc_norm_one_centered,
                     h_out,
                     &self.scratch.hc_scratch.normed,
-                    hc_norm_f16_dst,
-                    nhc.preferred_norm_f16_format(total_rows),
+                    norm_f16_target,
                 )?;
                 *normed_ready = true;
             } else {
@@ -6731,7 +6708,7 @@ impl Qwen4Model {
                     h_out,
                 )?;
                 *normed_ready = false;
-                *norm_f16_ready = HcF16Format::None;
+                *norm_f16 = None;
             }
             *hyper_in_b = !*hyper_in_b;
         }
@@ -6749,10 +6726,8 @@ impl Qwen4Model {
         total_rows: usize,
         prefer_w4a8: bool,
         speculative_deferred: bool,
-        mixed_f16_fmt: HcF16Format,
+        mixed_act: Option<StagedAct>,
     ) -> Result<(), Qwen4ModelError> {
-        let mixed_f16_ready = mixed_f16_fmt == HcF16Format::MxuG64;
-        let mixed_raw_f16_ready = mixed_f16_fmt == HcF16Format::RawF16;
         let text = &self.config.text;
         let h = text.hidden_size;
         let hk = text.linear_num_key_heads;
@@ -6970,22 +6945,27 @@ impl Qwen4Model {
                 if qzba_cols.is_multiple_of(4) {
                     let prep_shape = GdnDecodePrepShape::new(conv_dim, hv, hk, dk, 1e-6)?;
                     let step_shape = GdnStepShape::new(1, hv, dv, dk, hk, key_dim)?;
-                    if !mixed_f16_ready {
-                        encode_f32_to_f16_g64(
+                    let mxu_act = match mixed_act {
+                        Some(StagedAct::MxuG64(act))
+                            if act.rows() == total_rows && act.cols() == h =>
+                        {
+                            act
+                        }
+                        _ => encode_f32_to_f16_g64_into(
                             enc,
                             total_rows,
                             h,
                             &self.scratch.mixed,
                             &self.scratch.linear_activation,
                             &self.scratch.linear_row_sums,
-                        )?;
-                    }
+                        )?,
+                    };
                     encode_q4_matmul_w4a16_mxu(
                         enc,
                         total_rows,
                         h,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
+                        mxu_act.half(),
+                        mxu_act.scales(),
                         qzba,
                         &self.scratch.gdn_qzba_bf16,
                         0,
@@ -7102,22 +7082,27 @@ impl Qwen4Model {
                         .max_threads_per_threadgroup(GDN_STEP_DEFERRED_BATCHED8_KERNEL)
                         .is_some();
                 if qzba_cols.is_multiple_of(4) && prep_ok {
-                    if !mixed_f16_ready {
-                        encode_f32_to_f16_g64(
+                    let mxu_act = match mixed_act {
+                        Some(StagedAct::MxuG64(act))
+                            if act.rows() == total_rows && act.cols() == h =>
+                        {
+                            act
+                        }
+                        _ => encode_f32_to_f16_g64_into(
                             enc,
                             total_rows,
                             h,
                             &self.scratch.mixed,
                             &self.scratch.linear_activation,
                             &self.scratch.linear_row_sums,
-                        )?;
-                    }
+                        )?,
+                    };
                     encode_q4_matmul_w4a16_mxu(
                         enc,
                         total_rows,
                         h,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
+                        mxu_act.half(),
+                        mxu_act.scales(),
                         qzba,
                         &self.scratch.gdn_qzba_bf16,
                         0,
@@ -7341,7 +7326,7 @@ impl Qwen4Model {
                         None
                     };
                     if let Some((codes, scales)) = w4a8_pair {
-                        encode_f32_to_i8_g64(
+                        let w4a8_act = encode_f32_to_i8_g64_into(
                             enc,
                             total_rows,
                             h,
@@ -7353,8 +7338,8 @@ impl Qwen4Model {
                             enc,
                             total_rows,
                             h,
-                            codes,
-                            scales,
+                            w4a8_act.codes(),
+                            w4a8_act.scales(),
                             qzba,
                             &self.scratch.gdn_qzba_bf16,
                             0,
@@ -7363,22 +7348,27 @@ impl Qwen4Model {
                             MxuSchedule::Auto,
                         )?;
                     } else {
-                        if !mixed_f16_ready {
-                            encode_f32_to_f16_g64(
+                        let mxu_act = match mixed_act {
+                            Some(StagedAct::MxuG64(act))
+                                if act.rows() == total_rows && act.cols() == h =>
+                            {
+                                act
+                            }
+                            _ => encode_f32_to_f16_g64_into(
                                 enc,
                                 total_rows,
                                 h,
                                 &self.scratch.mixed,
                                 &self.scratch.linear_activation,
                                 &self.scratch.linear_row_sums,
-                            )?;
-                        }
+                            )?,
+                        };
                         encode_q4_matmul_w4a16_mxu(
                             enc,
                             total_rows,
                             h,
-                            &self.scratch.linear_activation,
-                            &self.scratch.linear_row_sums,
+                            mxu_act.half(),
+                            mxu_act.scales(),
                             qzba,
                             &self.scratch.gdn_qzba_bf16,
                             0,
@@ -7554,35 +7544,38 @@ impl Qwen4Model {
         }
 
         // General / multi-lane path (`Decode 8x`, short prompts `< 64`, mixed-quant checkpoints).
-        if mixed_raw_f16_ready {
-            let _ = self.encode_model_linear_siblings_raw_f16(
-                enc,
-                total_rows,
-                &self.scratch.mixed,
-                &[
-                    (&gdn.in_proj_qkv, &self.scratch.gdn_qkv),
-                    (&gdn.in_proj_z, &self.scratch.gdn_z),
-                    (&gdn.in_proj_a, &self.scratch.gdn_a),
-                    (&gdn.in_proj_b, &self.scratch.gdn_b),
-                ],
-                prefer_w4a8,
-                false,
-                true,
-            )?;
-        } else {
-            self.encode_model_linear_siblings_ext(
-                enc,
-                total_rows,
-                &self.scratch.mixed,
-                &[
-                    (&gdn.in_proj_qkv, &self.scratch.gdn_qkv),
-                    (&gdn.in_proj_z, &self.scratch.gdn_z),
-                    (&gdn.in_proj_a, &self.scratch.gdn_a),
-                    (&gdn.in_proj_b, &self.scratch.gdn_b),
-                ],
-                prefer_w4a8,
-                mixed_f16_ready,
-            )?;
+        match mixed_act {
+            Some(StagedAct::RawF16(raw_f16)) => {
+                let _ = self.encode_model_linear_siblings_raw_f16(
+                    enc,
+                    total_rows,
+                    &self.scratch.mixed,
+                    &[
+                        (&gdn.in_proj_qkv, &self.scratch.gdn_qkv),
+                        (&gdn.in_proj_z, &self.scratch.gdn_z),
+                        (&gdn.in_proj_a, &self.scratch.gdn_a),
+                        (&gdn.in_proj_b, &self.scratch.gdn_b),
+                    ],
+                    prefer_w4a8,
+                    None,
+                    Some(raw_f16),
+                )?;
+            }
+            other => {
+                let _ = self.encode_model_linear_siblings_ext(
+                    enc,
+                    total_rows,
+                    &self.scratch.mixed,
+                    &[
+                        (&gdn.in_proj_qkv, &self.scratch.gdn_qkv),
+                        (&gdn.in_proj_z, &self.scratch.gdn_z),
+                        (&gdn.in_proj_a, &self.scratch.gdn_a),
+                        (&gdn.in_proj_b, &self.scratch.gdn_b),
+                    ],
+                    prefer_w4a8,
+                    other.and_then(StagedAct::into_mxu),
+                )?;
+            }
         }
 
         let conv_row_bytes = conv_dim * size_of::<f32>();
@@ -7958,7 +7951,7 @@ impl Qwen4Model {
                 >= q4_tensor_padded_rows(total_rows) * val_dim * size_of::<u16>();
 
         if out_proj_raw_f16 {
-            encode_gdn_norm_sigmoid_to_f16(
+            let out_raw = encode_gdn_norm_sigmoid_to_f16_into(
                 enc,
                 total_rows,
                 hv,
@@ -7977,7 +7970,7 @@ impl Qwen4Model {
                 &self.scratch.gdn_gated,
                 &self.scratch.attn_branch,
                 prefer_w4a8,
-                true,
+                Some(out_raw),
             )?;
             return Ok(());
         }
@@ -8050,11 +8043,14 @@ impl Qwen4Model {
         total_rows: usize,
         prefer_w4a8: bool,
         _speculative_deferred: bool,
-        mixed_f16_fmt: HcF16Format,
+        mixed_act: Option<StagedAct>,
         dense_qsa_topk_ready: &mut bool,
     ) -> Result<(), Qwen4ModelError> {
-        let mixed_f16_ready = mixed_f16_fmt == HcF16Format::MxuG64;
-        let mixed_raw_f16_ready = mixed_f16_fmt == HcF16Format::RawF16;
+        let (mut qsa_mxu_act, mixed_raw_act) = match mixed_act {
+            Some(StagedAct::MxuG64(act)) => (Some(act), None),
+            Some(StagedAct::RawF16(act)) => (None, Some(act)),
+            None => (None, None),
+        };
         let text = &self.config.text;
         let nq = text.num_attention_heads;
         let nkv = text.num_key_value_heads;
@@ -8105,7 +8101,6 @@ impl Qwen4Model {
                 row1_views = Some((qg_v, k_v, v_v, ik_v));
             }
         }
-        let mut qsa_mixed_f16_ready = mixed_f16_ready;
         let mut used_fused_qkv_idx = false;
         let mut precomputed_sparse_idx_q = false;
         let any_sparse = lane_specs.iter().any(|sp| {
@@ -8136,7 +8131,7 @@ impl Qwen4Model {
                 if use_w4a8 {
                     let codes = self.scratch.w4a8_codes.as_ref().expect("checked Some");
                     let scales = self.scratch.w4a8_scales.as_ref().expect("checked Some");
-                    encode_f32_to_i8_g64(
+                    let w4a8_act = encode_f32_to_i8_g64_into(
                         enc,
                         total_rows,
                         text.hidden_size,
@@ -8148,8 +8143,8 @@ impl Qwen4Model {
                         enc,
                         total_rows,
                         text.hidden_size,
-                        codes,
-                        scales,
+                        w4a8_act.codes(),
+                        w4a8_act.scales(),
                         qkv_idx,
                         &self.scratch.gdn_qzba_bf16,
                         0,
@@ -8170,17 +8165,19 @@ impl Qwen4Model {
                         ],
                     )?;
                 } else {
-                    if !qsa_mixed_f16_ready {
-                        encode_f32_to_f16_g64(
+                    let mxu_act = match qsa_mxu_act.take() {
+                        Some(act) if act.rows() == total_rows && act.cols() == text.hidden_size => {
+                            act
+                        }
+                        _ => encode_f32_to_f16_g64_into(
                             enc,
                             total_rows,
                             text.hidden_size,
                             &self.scratch.mixed,
                             &self.scratch.linear_activation,
                             &self.scratch.linear_row_sums,
-                        )?;
-                        qsa_mixed_f16_ready = true;
-                    }
+                        )?,
+                    };
                     if overlap_idx_q {
                         let GpuLinearWeight::MxuQ4(ref idx_q_mxu) = qsa.index_q_proj else {
                             unreachable!("checked MxuQ4 above");
@@ -8197,8 +8194,8 @@ impl Qwen4Model {
                                 enc,
                                 total_rows,
                                 text.hidden_size,
-                                &self.scratch.linear_activation,
-                                &self.scratch.linear_row_sums,
+                                mxu_act.half(),
+                                mxu_act.scales(),
                                 qkv_idx,
                                 &self.scratch.gdn_qzba_bf16,
                                 0,
@@ -8209,8 +8206,8 @@ impl Qwen4Model {
                                 enc,
                                 total_rows,
                                 text.hidden_size,
-                                &self.scratch.linear_activation,
-                                &self.scratch.linear_row_sums,
+                                mxu_act.half(),
+                                mxu_act.scales(),
                                 idx_q_mxu,
                                 &self.scratch.qsa_idx_q_raw,
                                 0,
@@ -8246,8 +8243,8 @@ impl Qwen4Model {
                             enc,
                             total_rows,
                             text.hidden_size,
-                            &self.scratch.linear_activation,
-                            &self.scratch.linear_row_sums,
+                            mxu_act.half(),
+                            mxu_act.scales(),
                             qkv_idx,
                             &self.scratch.gdn_qzba_bf16,
                             0,
@@ -8267,12 +8264,13 @@ impl Qwen4Model {
                             ],
                         )?;
                     }
+                    qsa_mxu_act = Some(mxu_act);
                 }
                 used_fused_qkv_idx = true;
             }
         }
         if row1_views.is_none() && !used_fused_qkv_idx {
-            if mixed_raw_f16_ready {
+            if let Some(raw_f16) = mixed_raw_act {
                 let _ = self.encode_model_linear_siblings_raw_f16(
                     enc,
                     total_rows,
@@ -8284,12 +8282,12 @@ impl Qwen4Model {
                         (&qsa.index_k_proj, &self.scratch.qsa_idx_k_raw_tmp),
                     ],
                     prefer_w4a8,
-                    false,
-                    true,
+                    None,
+                    Some(raw_f16),
                 )?;
-                qsa_mixed_f16_ready = false;
+                qsa_mxu_act = None;
             } else {
-                qsa_mixed_f16_ready = self.encode_model_linear_siblings_ext(
+                qsa_mxu_act = self.encode_model_linear_siblings_ext(
                     enc,
                     total_rows,
                     &self.scratch.mixed,
@@ -8300,7 +8298,7 @@ impl Qwen4Model {
                         (&qsa.index_k_proj, &self.scratch.qsa_idx_k_raw_tmp),
                     ],
                     prefer_w4a8,
-                    mixed_f16_ready,
+                    qsa_mxu_act.take(),
                 )?;
             }
         }
@@ -8533,7 +8531,7 @@ impl Qwen4Model {
                 &self.scratch.mixed,
                 &self.scratch.qsa_idx_q_raw,
                 prefer_w4a8,
-                qsa_mixed_f16_ready,
+                qsa_mxu_act.take(),
             )?;
             encode_grouped_rmsnorm(
                 enc,
@@ -8815,8 +8813,11 @@ impl Qwen4Model {
                         spec.row_offset * h_row_bytes,
                         spec.rows * h_row_bytes,
                     )?;
-                    let reuse_mixed_f16 =
-                        qsa_mixed_f16_ready && spec.row_offset == 0 && spec.rows == total_rows;
+                    let reuse_mxu = if spec.row_offset == 0 && spec.rows == total_rows {
+                        qsa_mxu_act.clone()
+                    } else {
+                        None
+                    };
                     let _ = self.encode_model_linear_ext(
                         enc,
                         spec.rows,
@@ -8824,7 +8825,7 @@ impl Qwen4Model {
                         &mixed_view,
                         &self.scratch.qsa_idx_q_raw,
                         prefer_w4a8,
-                        reuse_mixed_f16,
+                        reuse_mxu,
                     )?;
                     encode_qsa_indexer_score_gpu(
                         enc,
@@ -9034,10 +9035,13 @@ impl Qwen4Model {
         total_rows: usize,
         prefer_w4a8: bool,
         speculative_deferred: bool,
-        mixed_f16_fmt: HcF16Format,
+        mixed_act: Option<StagedAct>,
     ) -> Result<usize, Qwen4ModelError> {
-        let mixed_f16_ready = mixed_f16_fmt == HcF16Format::MxuG64;
-        let mixed_raw_f16_ready = mixed_f16_fmt == HcF16Format::RawF16;
+        let (mut mxu_act, mixed_raw_act) = match mixed_act {
+            Some(StagedAct::MxuG64(act)) => (Some(act), None),
+            Some(StagedAct::RawF16(act)) => (None, Some(act)),
+            None => (None, None),
+        };
         let text = &self.config.text;
         let h = text.hidden_size;
         let num_experts = text.num_experts;
@@ -9209,7 +9213,6 @@ impl Qwen4Model {
             if let (Some(ref gate_up_mxu), Some(ref down_mxu)) =
                 (&moe.shared_gate_up_mxu, &moe.shared_down_mxu)
             {
-                let mut f16_ready = mixed_f16_ready;
                 let use_only_m16 = (2..=63).contains(&total_rows)
                     && num_experts >= 128
                     && self.scratch.moe_tensor_scratch.is_some();
@@ -9243,20 +9246,21 @@ impl Qwen4Model {
                                     .is_some()
                         })
                     {
-                        if !f16_ready {
-                            encode_f32_to_f16_g64(
+                        let mxu_in = match mxu_act.take() {
+                            Some(act) if act.rows() == total_rows && act.cols() == h => act,
+                            _ => encode_f32_to_f16_g64_into(
                                 enc,
                                 total_rows,
                                 h,
                                 &self.scratch.mixed,
                                 &self.scratch.linear_activation,
                                 &self.scratch.linear_row_sums,
-                            )?;
-                        }
+                            )?,
+                        };
                         let tensor_scratch = self.scratch.moe_tensor_scratch.as_ref().unwrap();
                         enc.with_concurrent(|| {
                             // Wave 1: BF16 router + shared-gate + x_half || shared_expert gate_up.
-                            encode_bf16_router_shared_gate_f16x(
+                            let x_pre_half_act = encode_bf16_router_shared_gate_f16x_into(
                                 enc,
                                 total_rows,
                                 num_experts,
@@ -9271,8 +9275,8 @@ impl Qwen4Model {
                                 enc,
                                 total_rows,
                                 h,
-                                &self.scratch.linear_activation,
-                                &self.scratch.linear_row_sums,
+                                mxu_in.half(),
+                                mxu_in.scales(),
                                 gate_up_mxu,
                                 &self.scratch.shared_gate,
                                 0,
@@ -9282,26 +9286,40 @@ impl Qwen4Model {
                             enc.memory_barrier_buffers();
 
                             // Wave 2: route_plan (1 TG) || shared_expert SwiGLU (4 TGs).
+                            let shared_mxu_slot: RefCell<Option<MxuF16G64Act>> = RefCell::new(None);
                             let mut swiglu_hook = |e: &Encoder<'_>| {
+                                let act = MxuF16G64Act::new(
+                                    self.scratch.shared_act.clone(),
+                                    self.scratch.shared_act_scales.clone(),
+                                    total_rows,
+                                    shared_inter,
+                                )?;
                                 encode_swiglu_concat_bf16_gated_to_f16_g64(
                                     e,
                                     total_rows,
                                     shared_inter,
                                     &self.scratch.shared_gate,
                                     &self.scratch.shared_scalar_gate,
-                                    &self.scratch.shared_act,
-                                    &self.scratch.shared_act_scales,
-                                )
+                                    act.half(),
+                                    act.scales(),
+                                )?;
+                                *shared_mxu_slot.borrow_mut() = Some(act);
+                                Ok(())
                             };
                             // Wave 3: MoE w13 || shared_expert down -> mlp_branch, then
                             // Wave 4 (MoE w2) -> Wave 5 (combine += mlp_branch).
                             let mut shared_down_hook = |e: &Encoder<'_>| {
+                                let act = shared_mxu_slot.borrow_mut().take().ok_or_else(|| {
+                                    GpuError::Encode(
+                                        "shared_down_hook missing staged MxuF16G64Act".to_owned(),
+                                    )
+                                })?;
                                 encode_q4_matmul_w4a16_mxu(
                                     e,
                                     total_rows,
                                     shared_inter,
-                                    &self.scratch.shared_act,
-                                    &self.scratch.shared_act_scales,
+                                    act.half(),
+                                    act.scales(),
                                     down_mxu,
                                     &self.scratch.mlp_branch,
                                     0,
@@ -9309,7 +9327,7 @@ impl Qwen4Model {
                                     MxuEpilogue::F32,
                                 )
                             };
-                            encode_moe_route_and_only_m16_gemm_tensor_w13_concurrent(
+                            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent(
                                 enc,
                                 &self.scratch.router_logits,
                                 None,
@@ -9317,7 +9335,7 @@ impl Qwen4Model {
                                 1.0,
                                 text.norm_topk_prob,
                                 &self.scratch.mixed,
-                                Some(&self.scratch.moe_ws.x_half),
+                                x_pre_half_act,
                                 w13,
                                 w2,
                                 &self.scratch.moe_ws,
@@ -9337,8 +9355,7 @@ impl Qwen4Model {
                     }
                 }
 
-                let mut x_half_ready = false;
-                if let Some(rg_shared_bf16) =
+                let x_pre_half_act = if let Some(rg_shared_bf16) =
                     moe.router_and_shared_gate_bf16.as_ref().filter(|_| {
                         total_rows <= 64
                             && h.is_multiple_of(4)
@@ -9346,9 +9363,8 @@ impl Qwen4Model {
                                 .device()
                                 .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_KERNEL)
                                 .is_some()
-                    })
-                {
-                    encode_bf16_router_shared_gate_f16x(
+                    }) {
+                    encode_bf16_router_shared_gate_f16x_into(
                         enc,
                         total_rows,
                         num_experts,
@@ -9358,8 +9374,7 @@ impl Qwen4Model {
                         &self.scratch.router_logits,
                         &self.scratch.shared_scalar_gate,
                         want_x_half.then_some(&self.scratch.moe_ws.x_half),
-                    )?;
-                    x_half_ready = want_x_half;
+                    )?
                 } else {
                     match &moe.router_gate {
                         GpuLinearWeight::Bf16 {
@@ -9396,17 +9411,17 @@ impl Qwen4Model {
                             } else {
                                 // Stage BF16 activation conversion into `hc_scratch.linear_activation`
                                 // so `self.scratch.linear_activation` preserves MXU `f16_g64` `mixed`.
-                                let bf16_scratch = LinearScratch {
-                                    activation: Some(&self.scratch.hc_scratch.linear_activation),
-                                    activation_ready: false,
-                                    row_sums: None,
-                                    w4a8_codes: None,
-                                    w4a8_scales: None,
-                                };
-                                encode_linear(
+                                let bf16_scratch = LinearScratch::new().with_activation(Some(
+                                    &self.scratch.hc_scratch.linear_activation,
+                                ));
+                                encode_linear_typed(
                                     enc,
                                     LinearParams::f32_out(total_rows, *out_features, *in_features),
-                                    &self.scratch.mixed,
+                                    LinearInput::F32(F32Act::new(
+                                        self.scratch.mixed.clone(),
+                                        total_rows,
+                                        *in_features,
+                                    )?),
                                     LinearWeight::Bf16 { weight },
                                     &self.scratch.router_logits,
                                     bf16_scratch,
@@ -9414,14 +9429,14 @@ impl Qwen4Model {
                             }
                         }
                         other => {
-                            f16_ready = self.encode_model_linear_ext(
+                            mxu_act = self.encode_model_linear_ext(
                                 enc,
                                 total_rows,
                                 other,
                                 &self.scratch.mixed,
                                 &self.scratch.router_logits,
                                 prefer_w4a8,
-                                f16_ready,
+                                mxu_act.take(),
                             )?;
                         }
                     }
@@ -9442,23 +9457,23 @@ impl Qwen4Model {
                             )?;
                         }
                         other => {
-                            f16_ready = self.encode_model_linear_ext(
+                            mxu_act = self.encode_model_linear_ext(
                                 enc,
                                 total_rows,
                                 other,
                                 &self.scratch.mixed,
                                 &self.scratch.shared_scalar_gate,
                                 prefer_w4a8,
-                                f16_ready,
+                                mxu_act.take(),
                             )?;
                         }
                     }
-                }
+                    None
+                };
 
-                let x_pre_half = x_half_ready.then_some(&self.scratch.moe_ws.x_half);
                 if use_only_m16 {
                     let tensor_scratch = self.scratch.moe_tensor_scratch.as_ref().unwrap();
-                    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_epilogue(
+                    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue(
                         enc,
                         &self.scratch.router_logits,
                         None,
@@ -9466,7 +9481,7 @@ impl Qwen4Model {
                         1.0,
                         text.norm_topk_prob,
                         &self.scratch.mixed,
-                        x_pre_half,
+                        x_pre_half_act,
                         w13,
                         w2,
                         &self.scratch.moe_ws,
@@ -9534,7 +9549,7 @@ impl Qwen4Model {
                             epilogue,
                         )?;
                     } else {
-                        encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
+                        encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
                             enc,
                             &self.scratch.router_logits,
                             None,
@@ -9542,7 +9557,7 @@ impl Qwen4Model {
                             1.0,
                             text.norm_topk_prob,
                             &self.scratch.mixed,
-                            x_pre_half,
+                            x_pre_half_act,
                             w13,
                             w2,
                             &self.scratch.moe_ws,
@@ -9631,23 +9646,24 @@ impl Qwen4Model {
                 // launches enough threadgroups (`>= 32`) to keep the GPU cores busy; for narrow
                 // `shared_inter == 512` (`8` TGs), `m16_sk8` (`32` TGs) + `swiglu_concat` is ~2x faster.
                 if total_rows <= 16 && (shared_inter / 64) * total_rows.div_ceil(16) >= 32 {
-                    if !f16_ready {
-                        encode_f32_to_f16_g64(
+                    let mxu_in = match mxu_act.take() {
+                        Some(act) if act.rows() == total_rows && act.cols() == h => act,
+                        _ => encode_f32_to_f16_g64_into(
                             enc,
                             total_rows,
                             h,
                             &self.scratch.mixed,
                             &self.scratch.linear_activation,
                             &self.scratch.linear_row_sums,
-                        )?;
-                    }
+                        )?,
+                    };
                     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
                         enc,
                         total_rows,
                         shared_inter,
                         h,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
+                        mxu_in.half(),
+                        mxu_in.scales(),
                         gate_up_mxu,
                         &self.scratch.shared_act,
                         &self.scratch.shared_act_scales,
@@ -9672,13 +9688,20 @@ impl Qwen4Model {
                 {
                     let codes = self.scratch.w4a8_codes.as_ref().unwrap();
                     let scales = self.scratch.w4a8_scales.as_ref().unwrap();
-                    encode_f32_to_i8_g64(enc, total_rows, h, &self.scratch.mixed, codes, scales)?;
+                    let w4a8_act = encode_f32_to_i8_g64_into(
+                        enc,
+                        total_rows,
+                        h,
+                        &self.scratch.mixed,
+                        codes,
+                        scales,
+                    )?;
                     encode_q4_matmul_w4a8_mxu(
                         enc,
                         total_rows,
                         h,
-                        codes,
-                        scales,
+                        w4a8_act.codes(),
+                        w4a8_act.scales(),
                         gate_up_mxu,
                         &self.scratch.shared_gate,
                         0,
@@ -9714,22 +9737,23 @@ impl Qwen4Model {
                     )
                     .is_some()
                 {
-                    if !f16_ready {
-                        encode_f32_to_f16_g64(
+                    let mxu_in = match mxu_act.take() {
+                        Some(act) if act.rows() == total_rows && act.cols() == h => act,
+                        _ => encode_f32_to_f16_g64_into(
                             enc,
                             total_rows,
                             h,
                             &self.scratch.mixed,
                             &self.scratch.linear_activation,
                             &self.scratch.linear_row_sums,
-                        )?;
-                    }
+                        )?,
+                    };
                     encode_q4_matmul_w4a16_mxu(
                         enc,
                         total_rows,
                         h,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
+                        mxu_in.half(),
+                        mxu_in.scales(),
                         gate_up_mxu,
                         &self.scratch.shared_gate,
                         0,
@@ -9759,22 +9783,23 @@ impl Qwen4Model {
                     )?;
                     return Ok(0);
                 } else {
-                    if !f16_ready {
-                        encode_f32_to_f16_g64(
+                    let mxu_in = match mxu_act.take() {
+                        Some(act) if act.rows() == total_rows && act.cols() == h => act,
+                        _ => encode_f32_to_f16_g64_into(
                             enc,
                             total_rows,
                             h,
                             &self.scratch.mixed,
                             &self.scratch.linear_activation,
                             &self.scratch.linear_row_sums,
-                        )?;
-                    }
+                        )?,
+                    };
                     encode_q4_matmul_w4a16_mxu(
                         enc,
                         total_rows,
                         h,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
+                        mxu_in.half(),
+                        mxu_in.scales(),
                         gate_up_mxu,
                         &self.scratch.shared_gate,
                         0,
@@ -9846,9 +9871,10 @@ impl Qwen4Model {
                     && d.in_features == shared_inter
                     && d.out_features == h
             )
-            && self.scratch.linear_activation.len() >= total_rows * h * size_of::<u16>()
+            && self.scratch.linear_activation.len()
+                >= q4_tensor_padded_rows(total_rows) * h * size_of::<u16>()
             && self.scratch.hc_scratch.linear_activation.len()
-                >= total_rows.next_multiple_of(32) * shared_inter * size_of::<u16>();
+                >= q4_tensor_padded_rows(total_rows) * shared_inter * size_of::<u16>();
 
         if fused_q6_shared_overlap {
             // Critical-path schedule:
@@ -9858,7 +9884,7 @@ impl Qwen4Model {
             //    single-TG `moe_route_topk_plan` (~16.5 us) via `alongside_route_plan`.
             // 3. Overlap `shared_down_proj` (reading raw FP16 directly) with routed MoE `w13`
             //    via `alongside_w13`.
-            let raw_f16_ready = self.encode_model_linear_siblings_raw_f16(
+            let raw_f16_act = self.encode_model_linear_siblings_raw_f16(
                 enc,
                 total_rows,
                 &self.scratch.mixed,
@@ -9867,18 +9893,19 @@ impl Qwen4Model {
                     (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
                 ],
                 prefer_w4a8,
-                mixed_f16_ready,
-                mixed_raw_f16_ready,
+                mxu_act.take(),
+                mixed_raw_act,
             )?;
-            if !raw_f16_ready {
-                encode_f32_to_f16(
+            let x_raw_f16 = match raw_f16_act {
+                Some(act) => act,
+                None => encode_f32_to_f16_into(
                     enc,
                     &self.scratch.mixed,
                     &self.scratch.linear_activation,
                     total_rows,
                     h,
-                )?;
-            }
+                )?,
+            };
             let tensor_scratch = self.scratch.moe_tensor_scratch.as_ref().unwrap();
             let (gate_aff, up_aff, down_aff) = match (
                 &moe.shared_gate_proj,
@@ -9892,13 +9919,12 @@ impl Qwen4Model {
                 ) => (g, u, d),
                 _ => unreachable!(),
             };
+            let shared_f16_slot: RefCell<Option<RawF16Act>> = RefCell::new(None);
             let mut run_shared_gate_up_swiglu = |e: &Encoder<'_>| {
-                encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16(
+                let act = encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
                     e,
-                    total_rows,
                     shared_inter,
-                    h,
-                    &self.scratch.linear_activation,
+                    &x_raw_f16,
                     &gate_aff.weight,
                     &gate_aff.scales,
                     &gate_aff.biases,
@@ -9906,28 +9932,28 @@ impl Qwen4Model {
                     &up_aff.scales,
                     &up_aff.biases,
                     &self.scratch.hc_scratch.linear_activation,
-                )
+                )?;
+                *shared_f16_slot.borrow_mut() = Some(act);
+                Ok(())
             };
             let mut run_shared_down = |e: &Encoder<'_>| {
-                let shape = TensorMatmulShape::new(
-                    total_rows,
-                    down_aff.out_features,
-                    down_aff.in_features,
-                )?;
+                let f16_act = shared_f16_slot.borrow_mut().take().ok_or_else(|| {
+                    GpuError::Encode("run_shared_down missing staged RawF16Act".to_owned())
+                })?;
                 match down_aff.bits {
-                    QuantBits::Q6 => encode_q6_matmul_tensor_f16_fast(
+                    QuantBits::Q6 => encode_q6_matmul_tensor_f16_fast_typed(
                         e,
-                        shape,
-                        &self.scratch.hc_scratch.linear_activation,
+                        down_aff.out_features,
+                        &f16_act,
                         &down_aff.weight,
                         &down_aff.scales,
                         &down_aff.biases,
                         &self.scratch.shared_out,
                     ),
-                    QuantBits::Q8 => encode_q8_matmul_tensor_f16_fast(
+                    QuantBits::Q8 => encode_q8_matmul_tensor_f16_fast_typed(
                         e,
-                        shape,
-                        &self.scratch.hc_scratch.linear_activation,
+                        down_aff.out_features,
+                        &f16_act,
                         &down_aff.weight,
                         &down_aff.scales,
                         &down_aff.biases,
@@ -9936,7 +9962,7 @@ impl Qwen4Model {
                     _ => unreachable!(),
                 }
             };
-            encode_moe_route_and_only_m16_gemm_tensor_w13_concurrent(
+            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent(
                 enc,
                 &self.scratch.router_logits,
                 None,
@@ -9944,7 +9970,7 @@ impl Qwen4Model {
                 1.0,
                 text.norm_topk_prob,
                 &self.scratch.mixed,
-                Some(&self.scratch.linear_activation),
+                Some(x_raw_f16.clone()),
                 w13,
                 w2,
                 &self.scratch.moe_ws,
@@ -9976,7 +10002,7 @@ impl Qwen4Model {
         // `Q6G64` shared expert weights, `fused_q6_shared_overlap` above must handle the layer by
         // overlapping `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` with `moe_route_topk_plan`
         // and `shared_down_proj` with routed `w13`.
-        let raw_f16_ready = self.encode_model_linear_siblings_raw_f16(
+        let raw_f16_act = self.encode_model_linear_siblings_raw_f16(
             enc,
             total_rows,
             &self.scratch.mixed,
@@ -9987,13 +10013,10 @@ impl Qwen4Model {
                 (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
             ],
             prefer_w4a8,
-            mixed_f16_ready,
-            mixed_raw_f16_ready,
+            mxu_act.take(),
+            mixed_raw_act,
         )?;
-        let x_pre_half = (raw_f16_ready
-            && total_rows <= 32
-            && self.scratch.linear_activation.len() >= total_rows * h * size_of::<u16>())
-        .then_some(&self.scratch.linear_activation);
+        let x_pre_half_act = raw_f16_act.filter(|_| total_rows <= 32);
         let mut shared_done = false;
         if use_only_m16 {
             let tensor_scratch = self.scratch.moe_tensor_scratch.as_ref().unwrap();
@@ -10004,23 +10027,29 @@ impl Qwen4Model {
                 && shared_inter.is_multiple_of(64)
                 && enc.supports_q6_tensor_matmul()
                 && self.scratch.hc_scratch.linear_activation.len()
-                    >= total_rows.next_multiple_of(32) * shared_inter * size_of::<u16>();
+                    >= q4_tensor_padded_rows(total_rows) * shared_inter * size_of::<u16>();
             if shared_down_q68 {
                 enc.bind(0, &self.scratch.shared_gate);
                 enc.bind(1, &self.scratch.shared_up);
                 enc.bind(2, &self.scratch.shared_act);
                 enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
+                let shared_f16_slot: RefCell<Option<RawF16Act>> = RefCell::new(None);
                 let mut prep_shared_f16 = |e: &Encoder<'_>| {
-                    encode_f32_to_f16(
+                    let act = encode_f32_to_f16_into(
                         e,
                         &self.scratch.shared_act,
                         &self.scratch.hc_scratch.linear_activation,
                         total_rows,
                         shared_inter,
-                    )
+                    )?;
+                    *shared_f16_slot.borrow_mut() = Some(act);
+                    Ok(())
                 };
                 let mut run_shared_down = |e: &Encoder<'_>| match &moe.shared_down_proj {
                     GpuLinearWeight::AffineG64(aff) => {
+                        let f16_act = shared_f16_slot.borrow_mut().take().ok_or_else(|| {
+                            GpuError::Encode("shared_down_q68 missing staged RawF16Act".to_owned())
+                        })?;
                         let linear_w = match aff.bits {
                             QuantBits::Q6 => LinearWeight::Q6G64 {
                                 packed: &aff.weight,
@@ -10034,26 +10063,19 @@ impl Qwen4Model {
                             },
                             _ => unreachable!(),
                         };
-                        let scratch = LinearScratch {
-                            activation: Some(&self.scratch.hc_scratch.linear_activation),
-                            activation_ready: true,
-                            row_sums: None,
-                            w4a8_codes: None,
-                            w4a8_scales: None,
-                        };
-                        let _ = encode_linear(
+                        let _ = encode_linear_typed(
                             e,
                             LinearParams::f32_out(total_rows, aff.out_features, aff.in_features),
-                            &self.scratch.shared_act,
+                            LinearInput::RawF16(f16_act),
                             linear_w,
                             &self.scratch.shared_out,
-                            scratch,
+                            LinearScratch::new(),
                         )?;
                         Ok(())
                     }
                     _ => unreachable!(),
                 };
-                encode_moe_route_and_only_m16_gemm_tensor_w13_concurrent(
+                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent(
                     enc,
                     &self.scratch.router_logits,
                     None,
@@ -10061,7 +10083,7 @@ impl Qwen4Model {
                     1.0,
                     text.norm_topk_prob,
                     &self.scratch.mixed,
-                    x_pre_half,
+                    x_pre_half_act,
                     w13,
                     w2,
                     &self.scratch.moe_ws,
@@ -10078,7 +10100,7 @@ impl Qwen4Model {
                 )?;
                 shared_done = true;
             } else {
-                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_epilogue(
+                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue(
                     enc,
                     &self.scratch.router_logits,
                     None,
@@ -10086,7 +10108,7 @@ impl Qwen4Model {
                     1.0,
                     text.norm_topk_prob,
                     &self.scratch.mixed,
-                    x_pre_half,
+                    x_pre_half_act,
                     w13,
                     w2,
                     &self.scratch.moe_ws,
@@ -10155,7 +10177,7 @@ impl Qwen4Model {
                     epilogue,
                 )?;
             } else {
-                encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
+                encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
                     enc,
                     &self.scratch.router_logits,
                     None,
@@ -10163,7 +10185,7 @@ impl Qwen4Model {
                     1.0,
                     text.norm_topk_prob,
                     &self.scratch.mixed,
-                    x_pre_half,
+                    x_pre_half_act,
                     w13,
                     w2,
                     &self.scratch.moe_ws,
@@ -10252,6 +10274,52 @@ impl Qwen4Model {
         Ok(0)
     }
 
+    fn default_linear_scratch(&self) -> LinearScratch<'_> {
+        LinearScratch::new()
+            .with_activation(Some(&self.scratch.linear_activation))
+            .with_skinny_row_sums(Some(&self.scratch.linear_row_sums))
+            .with_w4a8_codes(self.scratch.w4a8_codes.as_ref())
+            .with_mxu_or_w4a8_scales(self.scratch.w4a8_scales.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_model_linear_staged(
+        &self,
+        enc: &Encoder<'_>,
+        rows: usize,
+        weight: &GpuLinearWeight,
+        input: &Buffer,
+        out: &Buffer,
+        prefer_w4a8: bool,
+        staged_act: Option<StagedAct>,
+    ) -> Result<(), Qwen4ModelError> {
+        match staged_act {
+            Some(StagedAct::RawF16(raw_f16)) => {
+                let _ = self.encode_model_linear_raw_f16(
+                    enc,
+                    rows,
+                    weight,
+                    input,
+                    out,
+                    prefer_w4a8,
+                    Some(raw_f16),
+                )?;
+            }
+            other => {
+                let _ = self.encode_model_linear_ext(
+                    enc,
+                    rows,
+                    weight,
+                    input,
+                    out,
+                    prefer_w4a8,
+                    other.and_then(StagedAct::into_mxu),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Encode up to 4 sibling projections reading the same `input` buffer,
     /// fusing all `Q8G64` legs into one `q8_matmul_{row,skinny}_{pair,triple,quad}`
     /// dispatch on decode / skinny batches (`rows <= 8`) while seamlessly
@@ -10264,8 +10332,7 @@ impl Qwen4Model {
         legs: &[(&GpuLinearWeight, &Buffer)],
         prefer_w4a8: bool,
     ) -> Result<(), Qwen4ModelError> {
-        let _ =
-            self.encode_model_linear_siblings_ext(enc, rows, input, legs, prefer_w4a8, false)?;
+        let _ = self.encode_model_linear_siblings_ext(enc, rows, input, legs, prefer_w4a8, None)?;
         Ok(())
     }
 
@@ -10277,8 +10344,8 @@ impl Qwen4Model {
         input: &Buffer,
         legs: &[(&GpuLinearWeight, &Buffer)],
         prefer_w4a8: bool,
-        f16_ready: bool,
-    ) -> Result<bool, Qwen4ModelError> {
+        mxu_act: Option<MxuF16G64Act>,
+    ) -> Result<Option<MxuF16G64Act>, Qwen4ModelError> {
         debug_assert!(legs.len() <= 4);
         if rows <= 8 && enc.supports_q8_multi_proj() {
             let mut q8_in: Option<usize> = None;
@@ -10308,14 +10375,14 @@ impl Qwen4Model {
                         for (w, o) in other_legs {
                             self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
                         }
-                        return Ok(false);
+                        return Ok(None);
                     }
                     [a, b, c] => {
                         encode_q8_matmul_triple(enc, rows, in_f, input, [a.2, b.2, c.2])?;
                         for (w, o) in other_legs {
                             self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
                         }
-                        return Ok(false);
+                        return Ok(None);
                     }
                     [a, b] => {
                         encode_q8_matmul_pair(enc, rows, in_f, input, [a.2, b.2])?;
@@ -10326,11 +10393,11 @@ impl Qwen4Model {
                                 input,
                                 &other_legs,
                                 prefer_w4a8,
-                                false,
-                                false,
+                                None,
+                                None,
                             )?;
                         }
-                        return Ok(false);
+                        return Ok(None);
                     }
                     _ => {}
                 }
@@ -10362,14 +10429,15 @@ impl Qwen4Model {
                         if let (Some(codes), Some(scales)) =
                             (&self.scratch.w4a8_codes, &self.scratch.w4a8_scales)
                         {
-                            encode_f32_to_i8_g64(enc, rows, in_f, input, codes, scales)?;
+                            let w4a8_act =
+                                encode_f32_to_i8_g64_into(enc, rows, in_f, input, codes, scales)?;
                             for &(mxu, out) in &mxu_legs {
                                 encode_q4_matmul_w4a8_mxu(
                                     enc,
                                     rows,
                                     in_f,
-                                    codes,
-                                    scales,
+                                    w4a8_act.codes(),
+                                    w4a8_act.scales(),
                                     mxu,
                                     out,
                                     0,
@@ -10381,26 +10449,27 @@ impl Qwen4Model {
                             for (w, o) in rest_legs {
                                 self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
                             }
-                            return Ok(false);
+                            return Ok(None);
                         }
                     }
-                    if !f16_ready {
-                        encode_f32_to_f16_g64(
+                    let mxu_f16 = match mxu_act {
+                        Some(act) if act.rows() == rows && act.cols() == in_f => act,
+                        _ => encode_f32_to_f16_g64_into(
                             enc,
                             rows,
                             in_f,
                             input,
                             &self.scratch.linear_activation,
                             &self.scratch.linear_row_sums,
-                        )?;
-                    }
+                        )?,
+                    };
                     for &(mxu, out) in &mxu_legs {
                         encode_q4_matmul_w4a16_mxu(
                             enc,
                             rows,
                             in_f,
-                            &self.scratch.linear_activation,
-                            &self.scratch.linear_row_sums,
+                            mxu_f16.half(),
+                            mxu_f16.scales(),
                             mxu,
                             out,
                             0,
@@ -10408,24 +10477,26 @@ impl Qwen4Model {
                             MxuEpilogue::F32,
                         )?;
                     }
-                    let mut still_f16 = rest_legs.is_empty();
+                    if rest_legs.is_empty() {
+                        return Ok(Some(mxu_f16));
+                    }
+                    let mut still_mxu: Option<MxuF16G64Act> = None;
                     for (w, o) in rest_legs {
-                        still_f16 = self.encode_model_linear_ext(
+                        still_mxu = self.encode_model_linear_ext(
                             enc,
                             rows,
                             w,
                             input,
                             o,
                             prefer_w4a8,
-                            false,
+                            None,
                         )?;
                     }
-                    return Ok(still_f16);
+                    return Ok(still_mxu);
                 }
             }
         }
 
-        let mut cur_f16 = f16_ready;
         // When no MXU-Q4 legs were present, convert `input` to raw unscaled FP16 ONCE
         // for `rows >= 2` when at least one sibling uses `Q6`/`Q8` tensor kernels,
         // eliminating redundant per-leg `f32_to_f16` conversions on both verify and prefill.
@@ -10446,22 +10517,23 @@ impl Qwen4Model {
                 input,
                 legs,
                 prefer_w4a8,
-                false,
-                false,
+                None,
+                None,
             )?;
-            return Ok(false);
+            return Ok(None);
         }
+        let mut cur_mxu = mxu_act;
         for &(weight, out) in legs {
-            cur_f16 =
-                self.encode_model_linear_ext(enc, rows, weight, input, out, prefer_w4a8, cur_f16)?;
+            cur_mxu =
+                self.encode_model_linear_ext(enc, rows, weight, input, out, prefer_w4a8, cur_mxu)?;
         }
-        Ok(cur_f16)
+        Ok(cur_mxu)
     }
 
     /// Encode sibling projections sharing `input` by pre-converting `input` ONCE into
     /// raw unscaled FP16 (`self.scratch.linear_activation`) when `rows in 2..=32` and
     /// `Q6`/`Q8` sg_tensor or `bf16_f16a_sk4_m16` can consume it (skipping conversion when
-    /// `raw_f16_already_ready` is true from `hc_up_gated_mix_q8_g64_m16`). Dispatches all
+    /// `raw_f16_act` is already staged by `hc_up_gated_mix_q8_g64_m16`). Dispatches all
     /// read-only sibling projections concurrently via `enc.with_concurrent`.
     #[allow(clippy::too_many_arguments)]
     fn encode_model_linear_siblings_raw_f16(
@@ -10471,20 +10543,24 @@ impl Qwen4Model {
         input: &Buffer,
         legs: &[(&GpuLinearWeight, &Buffer)],
         prefer_w4a8: bool,
-        mxu_f16_ready: bool,
-        raw_f16_already_ready: bool,
-    ) -> Result<bool, Qwen4ModelError> {
+        mxu_act: Option<MxuF16G64Act>,
+        raw_f16_act: Option<RawF16Act>,
+    ) -> Result<Option<RawF16Act>, Qwen4ModelError> {
         let weight_in = |w: &GpuLinearWeight| match w {
             GpuLinearWeight::Bf16 { in_features, .. } => *in_features,
             GpuLinearWeight::AffineG64(a) => a.in_features,
             GpuLinearWeight::MxuQ4(m) => m.in_features,
         };
-        let mut raw_f16_ready = raw_f16_already_ready
-            && ((2..=32).contains(&rows) || rows == q4_tensor_padded_rows(rows));
         let common_in = legs.first().map(|&(w, _)| weight_in(w)).unwrap_or(0);
         let all_same_in = common_in > 0
             && common_in.is_multiple_of(64)
             && legs.iter().all(|&(w, _)| weight_in(w) == common_in);
+        let mut raw_f16 = raw_f16_act.filter(|act| {
+            act.rows() == rows
+                && act.cols() == common_in
+                && ((2..=32).contains(&rows)
+                    || act.zero_padded_rows() >= q4_tensor_padded_rows(rows))
+        });
         let any_mxu = legs
             .iter()
             .any(|&(w, _)| matches!(w, GpuLinearWeight::MxuQ4(_)));
@@ -10495,7 +10571,7 @@ impl Qwen4Model {
             ) || matches!(w, GpuLinearWeight::Bf16 { .. })
         });
         let needed_half_bytes = q4_tensor_padded_rows(rows) * common_in * size_of::<u16>();
-        if !raw_f16_ready
+        if raw_f16.is_none()
             && rows >= 2
             && !any_mxu
             && all_same_in
@@ -10503,83 +10579,86 @@ impl Qwen4Model {
             && enc.supports_q6_tensor_matmul()
             && self.scratch.linear_activation.len() >= needed_half_bytes
         {
-            encode_f32_to_f16(enc, input, &self.scratch.linear_activation, rows, common_in)?;
-            raw_f16_ready = true;
+            raw_f16 = Some(encode_f32_to_f16_into(
+                enc,
+                input,
+                &self.scratch.linear_activation,
+                rows,
+                common_in,
+            )?);
         }
-        let all_read_only_raw_f16 = raw_f16_ready
-            && rows <= 32
-            && legs.len() >= 2
-            && legs.iter().all(|&(w, _)| match w {
-                GpuLinearWeight::AffineG64(a) => matches!(a.bits, QuantBits::Q6 | QuantBits::Q8),
-                GpuLinearWeight::Bf16 { in_features, .. } => {
-                    *in_features >= 512
-                        && enc
-                            .device()
-                            .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_M16_KERNEL)
-                            .is_some()
-                }
-                GpuLinearWeight::MxuQ4(_) => false,
-            });
-        if all_read_only_raw_f16 {
-            enc.with_concurrent(|| {
-                for &(weight, out) in legs {
-                    match weight {
-                        GpuLinearWeight::Bf16 {
-                            out_features,
-                            in_features,
-                            weight,
-                        } => {
-                            encode_bf16_f16a_matmul_tensor_f16(
-                                enc,
-                                rows,
-                                *out_features,
-                                *in_features,
-                                &self.scratch.linear_activation,
-                                weight,
-                                out,
-                            )?;
-                        }
-                        GpuLinearWeight::AffineG64(aff) => {
-                            let scratch = LinearScratch {
-                                activation: Some(&self.scratch.linear_activation),
-                                activation_ready: true,
-                                row_sums: Some(&self.scratch.linear_row_sums),
-                                w4a8_codes: self.scratch.w4a8_codes.as_ref(),
-                                w4a8_scales: self.scratch.w4a8_scales.as_ref(),
-                            };
-                            let linear_w = match aff.bits {
-                                QuantBits::Q6 => LinearWeight::Q6G64 {
-                                    packed: &aff.weight,
-                                    scales: &aff.scales,
-                                    biases: &aff.biases,
-                                },
-                                QuantBits::Q8 => LinearWeight::Q8G64 {
-                                    packed: &aff.weight,
-                                    scales: &aff.scales,
-                                    biases: &aff.biases,
-                                },
-                                _ => unreachable!(),
-                            };
-                            let params = LinearParams {
-                                rows,
-                                out_features: aff.out_features,
-                                in_features: aff.in_features,
-                                output_format: metal::nn::OutputFormat::F32,
-                                prefer_w4a8: false,
-                            };
-                            let _ = encode_linear(enc, params, input, linear_w, out, scratch)?;
-                        }
-                        GpuLinearWeight::MxuQ4(_) => unreachable!(),
+        if let Some(ref f16_act) = raw_f16 {
+            let all_read_only_raw_f16 = rows <= 32
+                && legs.len() >= 2
+                && legs.iter().all(|&(w, _)| match w {
+                    GpuLinearWeight::AffineG64(a) => {
+                        matches!(a.bits, QuantBits::Q6 | QuantBits::Q8)
                     }
-                }
-                Ok(())
-            })?;
-            return Ok(true);
+                    GpuLinearWeight::Bf16 { in_features, .. } => {
+                        *in_features >= 512
+                            && enc
+                                .device()
+                                .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_M16_KERNEL)
+                                .is_some()
+                    }
+                    GpuLinearWeight::MxuQ4(_) => false,
+                });
+            if all_read_only_raw_f16 {
+                enc.with_concurrent(|| {
+                    for &(weight, out) in legs {
+                        match weight {
+                            GpuLinearWeight::Bf16 {
+                                out_features,
+                                in_features,
+                                weight,
+                            } => {
+                                encode_bf16_f16a_matmul_tensor_f16(
+                                    enc,
+                                    rows,
+                                    *out_features,
+                                    *in_features,
+                                    f16_act.buf(),
+                                    weight,
+                                    out,
+                                )?;
+                            }
+                            GpuLinearWeight::AffineG64(aff) => {
+                                let linear_w = match aff.bits {
+                                    QuantBits::Q6 => LinearWeight::Q6G64 {
+                                        packed: &aff.weight,
+                                        scales: &aff.scales,
+                                        biases: &aff.biases,
+                                    },
+                                    QuantBits::Q8 => LinearWeight::Q8G64 {
+                                        packed: &aff.weight,
+                                        scales: &aff.scales,
+                                        biases: &aff.biases,
+                                    },
+                                    _ => unreachable!(),
+                                };
+                                let params =
+                                    LinearParams::f32_out(rows, aff.out_features, aff.in_features);
+                                let _ = encode_linear_typed(
+                                    enc,
+                                    params,
+                                    LinearInput::RawF16(f16_act.clone()),
+                                    linear_w,
+                                    out,
+                                    self.default_linear_scratch(),
+                                )?;
+                            }
+                            GpuLinearWeight::MxuQ4(_) => unreachable!(),
+                        }
+                    }
+                    Ok(())
+                })?;
+                return Ok(raw_f16);
+            }
         }
         // For `rows > 32` (prefill), run all `Q6`/`Q8` legs first so every one consumes the
         // shared zero-padded `linear_activation` without any non-Q6/Q8 leg (e.g. BF16 router)
         // clobbering it beforehand.
-        if raw_f16_ready && rows > 32 {
+        if let Some(f16_act) = raw_f16.as_ref().filter(|_| rows > 32).cloned() {
             for &(weight, out) in legs {
                 if matches!(
                     weight,
@@ -10592,26 +10671,27 @@ impl Qwen4Model {
                         input,
                         out,
                         prefer_w4a8,
-                        true,
+                        Some(f16_act.clone()),
                     )?;
                 }
             }
-            let mut kept = true;
+            let mut kept = Some(f16_act);
+            let mut cur_mxu = mxu_act;
             for &(weight, out) in legs {
                 if !matches!(
                     weight,
                     GpuLinearWeight::AffineG64(a) if matches!(a.bits, QuantBits::Q6 | QuantBits::Q8)
                 ) {
-                    let _ = self.encode_model_linear_ext(
+                    cur_mxu = self.encode_model_linear_ext(
                         enc,
                         rows,
                         weight,
                         input,
                         out,
                         prefer_w4a8,
-                        mxu_f16_ready,
+                        cur_mxu,
                     )?;
-                    kept = false;
+                    kept = None;
                 }
             }
             return Ok(kept);
@@ -10619,31 +10699,31 @@ impl Qwen4Model {
         // SLOW PATH (sequential unshared sibling linear fallback): reached only when siblings have
         // mismatched `in_features`, contain `MxuQ4`, or lack raw-FP16 TensorOps eligibility. Each
         // leg executes sequentially and converts `input` independently.
+        let mut cur_mxu = mxu_act;
         for &(weight, out) in legs {
-            if raw_f16_ready {
-                let kept = self.encode_model_linear_raw_f16(
+            if let Some(f16_act) = raw_f16.take() {
+                raw_f16 = self.encode_model_linear_raw_f16(
                     enc,
                     rows,
                     weight,
                     input,
                     out,
                     prefer_w4a8,
-                    true,
+                    Some(f16_act),
                 )?;
-                raw_f16_ready = kept;
             } else {
-                let _ = self.encode_model_linear_ext(
+                cur_mxu = self.encode_model_linear_ext(
                     enc,
                     rows,
                     weight,
                     input,
                     out,
                     prefer_w4a8,
-                    mxu_f16_ready,
+                    cur_mxu,
                 )?;
             }
         }
-        Ok(raw_f16_ready)
+        Ok(raw_f16)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10655,44 +10735,50 @@ impl Qwen4Model {
         input: &Buffer,
         out: &Buffer,
         prefer_w4a8: bool,
-        raw_f16_ready: bool,
-    ) -> Result<bool, Qwen4ModelError> {
+        raw_f16_act: Option<RawF16Act>,
+    ) -> Result<Option<RawF16Act>, Qwen4ModelError> {
         match weight {
             GpuLinearWeight::Bf16 {
                 out_features,
                 in_features,
-                weight,
+                weight: bf16_weight,
             } if (2..=32).contains(&rows)
-                && raw_f16_ready
                 && *in_features >= 512
-                && self.scratch.linear_activation.len()
-                    >= rows * *in_features * size_of::<u16>()
                 && enc
                     .device()
                     .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_M16_KERNEL)
                     .is_some() =>
             {
-                encode_bf16_f16a_matmul_tensor_f16(
-                    enc,
-                    rows,
-                    *out_features,
-                    *in_features,
-                    &self.scratch.linear_activation,
-                    weight,
-                    out,
-                )?;
-                Ok(true)
+                if let Some(f16_act) =
+                    raw_f16_act.filter(|a| a.rows() == rows && a.cols() == *in_features)
+                {
+                    encode_bf16_f16a_matmul_tensor_f16(
+                        enc,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        f16_act.buf(),
+                        bf16_weight,
+                        out,
+                    )?;
+                    Ok(Some(f16_act))
+                } else {
+                    let _ = self.encode_model_linear_ext(
+                        enc,
+                        rows,
+                        weight,
+                        input,
+                        out,
+                        prefer_w4a8,
+                        None,
+                    )?;
+                    Ok(None)
+                }
             }
             GpuLinearWeight::AffineG64(aff)
                 if rows >= 2 && matches!(aff.bits, QuantBits::Q6 | QuantBits::Q8) =>
             {
-                let scratch = LinearScratch {
-                    activation: Some(&self.scratch.linear_activation),
-                    activation_ready: raw_f16_ready,
-                    row_sums: Some(&self.scratch.linear_row_sums),
-                    w4a8_codes: self.scratch.w4a8_codes.as_ref(),
-                    w4a8_scales: self.scratch.w4a8_scales.as_ref(),
-                };
+                let scratch = self.default_linear_scratch();
                 let linear_w = match aff.bits {
                     QuantBits::Q6 => LinearWeight::Q6G64 {
                         packed: &aff.weight,
@@ -10706,27 +10792,43 @@ impl Qwen4Model {
                     },
                     _ => unreachable!(),
                 };
-                let params = LinearParams {
-                    rows,
-                    out_features: aff.out_features,
-                    in_features: aff.in_features,
-                    output_format: metal::nn::OutputFormat::F32,
-                    prefer_w4a8: false,
+                let params = LinearParams::f32_out(rows, aff.out_features, aff.in_features);
+                let can_use_raw = match aff.bits {
+                    QuantBits::Q6 => enc.supports_q6_tensor_matmul(),
+                    QuantBits::Q8 => enc.supports_q8_tensor_matmul(),
+                    _ => false,
                 };
-                encode_linear(enc, params, input, linear_w, out, scratch)?;
-                Ok(raw_f16_ready)
+                if let Some(f16_act) = raw_f16_act.filter(|a| {
+                    can_use_raw
+                        && a.rows() == rows
+                        && a.cols() == aff.in_features
+                        && (rows <= 32 || a.zero_padded_rows() >= q4_tensor_padded_rows(rows))
+                }) {
+                    encode_linear_typed(
+                        enc,
+                        params,
+                        LinearInput::RawF16(f16_act.clone()),
+                        linear_w,
+                        out,
+                        scratch,
+                    )?;
+                    Ok(Some(f16_act))
+                } else {
+                    encode_linear_typed(
+                        enc,
+                        params,
+                        LinearInput::F32(F32Act::new(input.clone(), rows, aff.in_features)?),
+                        linear_w,
+                        out,
+                        scratch,
+                    )?;
+                    Ok(None)
+                }
             }
             _ => {
-                let _ = self.encode_model_linear_ext(
-                    enc,
-                    rows,
-                    weight,
-                    input,
-                    out,
-                    prefer_w4a8,
-                    false,
-                )?;
-                Ok(false)
+                let _ =
+                    self.encode_model_linear_ext(enc, rows, weight, input, out, prefer_w4a8, None)?;
+                Ok(None)
             }
         }
     }
@@ -10740,7 +10842,7 @@ impl Qwen4Model {
         out: &Buffer,
         prefer_w4a8: bool,
     ) -> Result<(), Qwen4ModelError> {
-        let _ = self.encode_model_linear_ext(enc, rows, weight, input, out, prefer_w4a8, false)?;
+        let _ = self.encode_model_linear_ext(enc, rows, weight, input, out, prefer_w4a8, None)?;
         Ok(())
     }
 
@@ -10753,8 +10855,8 @@ impl Qwen4Model {
         input: &Buffer,
         out: &Buffer,
         prefer_w4a8: bool,
-        f16_ready: bool,
-    ) -> Result<bool, Qwen4ModelError> {
+        mxu_act: Option<MxuF16G64Act>,
+    ) -> Result<Option<MxuF16G64Act>, Qwen4ModelError> {
         if let GpuLinearWeight::MxuQ4(mxu) = weight {
             if rows == 1 {
                 encode_q4_gemv_mxu(
@@ -10768,19 +10870,26 @@ impl Qwen4Model {
                     None,
                     MxuEpilogue::F32,
                 )?;
-                return Ok(f16_ready);
+                return Ok(mxu_act);
             }
             if rows > 16 && prefer_w4a8 {
                 if let (Some(codes), Some(scales)) =
                     (&self.scratch.w4a8_codes, &self.scratch.w4a8_scales)
                 {
-                    encode_f32_to_i8_g64(enc, rows, mxu.in_features, input, codes, scales)?;
+                    let w4a8_act = encode_f32_to_i8_g64_into(
+                        enc,
+                        rows,
+                        mxu.in_features,
+                        input,
+                        codes,
+                        scales,
+                    )?;
                     encode_q4_matmul_w4a8_mxu(
                         enc,
                         rows,
                         mxu.in_features,
-                        codes,
-                        scales,
+                        w4a8_act.codes(),
+                        w4a8_act.scales(),
                         mxu,
                         out,
                         0,
@@ -10788,32 +10897,33 @@ impl Qwen4Model {
                         MxuEpilogue::F32,
                         MxuSchedule::Auto,
                     )?;
-                    return Ok(f16_ready);
+                    return Ok(mxu_act);
                 }
             }
-            if !f16_ready {
-                encode_f32_to_f16_g64(
+            let mxu_f16 = match mxu_act {
+                Some(act) if act.rows() == rows && act.cols() == mxu.in_features => act,
+                _ => encode_f32_to_f16_g64_into(
                     enc,
                     rows,
                     mxu.in_features,
                     input,
                     &self.scratch.linear_activation,
                     &self.scratch.linear_row_sums,
-                )?;
-            }
+                )?,
+            };
             encode_q4_matmul_w4a16_mxu(
                 enc,
                 rows,
                 mxu.in_features,
-                &self.scratch.linear_activation,
-                &self.scratch.linear_row_sums,
+                mxu_f16.half(),
+                mxu_f16.scales(),
                 mxu,
                 out,
                 0,
                 None,
                 MxuEpilogue::F32,
             )?;
-            return Ok(true);
+            return Ok(Some(mxu_f16));
         }
 
         if let GpuLinearWeight::AffineG64(aff) = weight {
@@ -10836,27 +10946,21 @@ impl Qwen4Model {
                     &aff.biases,
                     out,
                 )?;
-                return Ok(f16_ready);
+                return Ok(mxu_act);
             }
         }
 
-        let scratch = LinearScratch {
-            activation: Some(&self.scratch.linear_activation),
-            activation_ready: false,
-            row_sums: Some(&self.scratch.linear_row_sums),
-            w4a8_codes: self.scratch.w4a8_codes.as_ref(),
-            w4a8_scales: self.scratch.w4a8_scales.as_ref(),
-        };
+        let scratch = self.default_linear_scratch();
         match weight {
             GpuLinearWeight::Bf16 {
                 out_features,
                 in_features,
                 weight,
             } => {
-                encode_linear(
+                encode_linear_typed(
                     enc,
                     LinearParams::f32_out(rows, *out_features, *in_features),
-                    input,
+                    LinearInput::F32(F32Act::new(input.clone(), rows, *in_features)?),
                     LinearWeight::Bf16 { weight },
                     out,
                     scratch,
@@ -10869,33 +10973,26 @@ impl Qwen4Model {
                     && aff.in_features.is_multiple_of(64)
                     && enc.supports_q6_tensor_matmul()
                 {
-                    encode_f32_to_f16(
+                    let raw_f16 = encode_f32_to_f16_into(
                         enc,
                         input,
                         &self.scratch.linear_activation,
                         rows,
                         aff.in_features,
                     )?;
-                    let raw_scratch = LinearScratch {
-                        activation: Some(&self.scratch.linear_activation),
-                        activation_ready: true,
-                        row_sums: None,
-                        w4a8_codes: None,
-                        w4a8_scales: None,
-                    };
-                    encode_linear(
+                    encode_linear_typed(
                         enc,
                         LinearParams::f32_out(rows, aff.out_features, aff.in_features),
-                        input,
+                        LinearInput::RawF16(raw_f16),
                         LinearWeight::Q6G64 {
                             packed: &aff.weight,
                             scales: &aff.scales,
                             biases: &aff.biases,
                         },
                         out,
-                        raw_scratch,
+                        LinearScratch::new(),
                     )?;
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let linear_w = match aff.bits {
                     QuantBits::Q4 => LinearWeight::Q4G64 {
@@ -10919,18 +11016,24 @@ impl Qwen4Model {
                         biases: &aff.biases,
                     },
                 };
-                let params = LinearParams {
+                let params = LinearParams::with_w4a8(
                     rows,
-                    out_features: aff.out_features,
-                    in_features: aff.in_features,
-                    output_format: metal::nn::OutputFormat::F32,
-                    prefer_w4a8: prefer_w4a8 && aff.bits == QuantBits::Q4,
-                };
-                encode_linear(enc, params, input, linear_w, out, scratch)?;
+                    aff.out_features,
+                    aff.in_features,
+                    prefer_w4a8 && aff.bits == QuantBits::Q4,
+                );
+                encode_linear_typed(
+                    enc,
+                    params,
+                    LinearInput::F32(F32Act::new(input.clone(), rows, aff.in_features)?),
+                    linear_w,
+                    out,
+                    scratch,
+                )?;
             }
             GpuLinearWeight::MxuQ4(_) => unreachable!("handled above"),
         }
-        Ok(false)
+        Ok(None)
     }
 }
 

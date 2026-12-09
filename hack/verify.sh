@@ -26,6 +26,21 @@ function verify_negative_control() {
   genie::log::info "negative control rejected as expected (${suite})"
 }
 
+function verify_roofline() {
+  genie::log::info "running hardware-sensed cold-DRAM Roofline verification"
+  cargo run --quiet --release -p genie-verify -- roofline "$@"
+}
+
+function verify_roofline_negative_control() {
+  genie::log::info "running hardware-sensed Roofline negative-control check"
+  local status=0
+  cargo run --quiet --release -p genie-verify -- roofline --negative-control >/dev/null || status=$?
+  if [[ "${status}" -ne 1 ]]; then
+    genie::log::fatal "expected roofline negative control to exit with code 1, got ${status}"
+  fi
+  genie::log::info "roofline negative control rejected with exit code 1 as expected"
+}
+
 genie::log::info "+++ VERIFY +++"
 case "${1:-}" in
   "")
@@ -42,11 +57,18 @@ case "${1:-}" in
     shift
     verify_negative_control "${1:-rmsnorm}"
     ;;
+  roofline)
+    shift
+    verify_roofline "$@"
+    ;;
+  roofline-negative-control)
+    verify_roofline_negative_control
+    ;;
   --*)
     verify_kernels "$@"
     ;;
   *)
-    genie::log::fatal "unknown verify target '${1}'; expected: [kernels|list|negative-control|--kernel ...]"
+    genie::log::fatal "unknown verify target '${1}'; expected: [kernels|list|negative-control|roofline|roofline-negative-control|--kernel ...]"
     ;;
 esac
 genie::log::info "--- VERIFY ---"

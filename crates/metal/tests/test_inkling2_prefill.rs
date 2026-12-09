@@ -2078,10 +2078,11 @@ fn loop_rms_down_and_rmsnorm_f16_padded_and_idx_moe_and_q6_tail_match_oracle() {
         true,
     )
     .unwrap();
-    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+    let mx_half_act = metal::nn::RawF16Act::unpadded(mx_half.clone(), m_toks, d).unwrap();
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
         &enc,
         &mx_b,
-        Some(&mx_half),
+        Some(mx_half_act),
         w13_v,
         w2_v,
         &ws,
@@ -2095,7 +2096,7 @@ fn loop_rms_down_and_rmsnorm_f16_padded_and_idx_moe_and_q6_tail_match_oracle() {
         metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_idx),
     )
     .unwrap();
-    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
         &enc,
         &mx_b,
         None,
@@ -2590,30 +2591,16 @@ fn moe_pre_half_gather_matches_fp32_gather_and_rejects_short_pre_half() {
         up_softcap: 12.0,
     };
 
-    // Negative control: undersized `x_pre_half` MUST be rejected immediately.
+    // Negative control: undersized `x_pre_half` MUST be rejected immediately by `RawF16Act::unpadded`.
     let short_half = device.buffer(tokens * d * 2 - 2).unwrap();
-    let bad_enc = device.encode().unwrap();
-    let err = metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
-        &bad_enc,
-        &x_buf,
-        Some(&short_half),
-        w13,
-        w2,
-        &ws,
-        &ts,
-        tokens,
-        experts,
-        top_k,
-        d,
-        inter,
-        act,
-        metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_f16),
+    assert!(
+        metal::nn::RawF16Act::unpadded(short_half, tokens, d).is_err(),
+        "undersized x_pre_half must be rejected"
     );
-    assert!(err.is_err(), "undersized x_pre_half must be rejected");
-    let _ = bad_enc.finish();
 
     let enc = device.encode().unwrap();
     metal::nn::encode_f32_to_f16(&enc, &x_buf, &x_half, tokens, d).unwrap();
+    let x_half_act = metal::nn::RawF16Act::unpadded(x_half.clone(), tokens, d).unwrap();
     encode_moe_route_topk(
         &enc,
         &logits,
@@ -2628,7 +2615,7 @@ fn moe_pre_half_gather_matches_fp32_gather_and_rejects_short_pre_half() {
         true,
     )
     .unwrap();
-    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
         &enc,
         &x_buf,
         None,
@@ -2645,10 +2632,10 @@ fn moe_pre_half_gather_matches_fp32_gather_and_rejects_short_pre_half() {
         metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_f32),
     )
     .unwrap();
-    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
         &enc,
         &x_buf,
-        Some(&x_half),
+        Some(x_half_act),
         w13,
         w2,
         &ws,
@@ -2932,7 +2919,9 @@ fn moe_verify_sk4_m16_and_fused_router_matrix_and_edge_cases() {
         )
         .unwrap();
         encode_moe_bucketed_gemm(&enc, &x_buf, w13, w2, &ws_ref, &out_ref, tokens, act).unwrap();
-        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_epilogue(
+        let x_half_act = use_pre_half
+            .then(|| metal::nn::RawF16Act::unpadded(x_half.clone(), tokens, d).unwrap());
+        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_act_epilogue(
             &enc,
             &logits_buf,
             has_bias.then_some(&bias_buf),
@@ -2940,7 +2929,7 @@ fn moe_verify_sk4_m16_and_fused_router_matrix_and_edge_cases() {
             2.4,
             true,
             &x_buf,
-            use_pre_half.then_some(&x_half),
+            x_half_act,
             w13,
             w2,
             &ws_new,
@@ -3013,7 +3002,7 @@ fn moe_verify_sk4_m16_and_fused_router_matrix_and_edge_cases() {
 
     let enc1 = device.encode().unwrap();
     assert!(
-        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_epilogue(
+        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_act_epilogue(
             &enc1,
             &logits_ok,
             None,
@@ -3041,7 +3030,7 @@ fn moe_verify_sk4_m16_and_fused_router_matrix_and_edge_cases() {
 
     let enc2 = device.encode().unwrap();
     assert!(
-        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_epilogue(
+        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_act_epilogue(
             &enc2,
             &logits_short, // undersized logits
             None,

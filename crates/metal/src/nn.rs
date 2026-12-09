@@ -25,6 +25,7 @@
 //! therefore take one closed type per slot shape the kernels actually declare,
 //! and each one writes the full padded slot.
 
+pub mod activation;
 pub mod cpu_coprefill;
 pub mod draft_select_tree;
 pub mod dsa;
@@ -44,6 +45,11 @@ pub mod relpos_attention_split;
 pub mod relpos_prefill;
 mod roofline;
 pub mod state_codec;
+pub use activation::{
+    encode_f32_to_bf16_into, encode_f32_to_f16_g64_into, encode_f32_to_f16_into,
+    encode_f32_to_i8_g64_into, encode_skinny_f32_to_f16_rowsums_into, ensure_disjoint_buffers,
+    F32Act, LinearInput, MxuF16G64Act, RawBf16Act, RawF16Act, SkinnyF16Act, W4A8Int8Act,
+};
 pub use draft_select_tree::{
     encode_draft_select_tree, encode_lane_descs, required_draft_select_tree_kernels,
     DraftSelectSoftcapMode, DraftSelectTreeBuffers, DraftSelectTreeLaneDesc, DraftSelectTreeShape,
@@ -87,24 +93,29 @@ pub use fwht32::{
 };
 pub use gated_hc::{
     block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
-    encode_bf16_router_shared_gate_f16x, encode_block_indexer_score, encode_block_indexer_topk,
-    encode_block_pool_mean, encode_block_sparse_gqa, encode_block_sparse_gqa_direct,
-    encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor,
-    encode_block_sparse_gqa_tree_buf_direct, encode_block_sparse_gqa_tree_direct,
-    encode_dilated_conv1d_silu_add, encode_dilated_conv1d_silu_add_tree,
-    encode_gated_broadcast_mul, encode_gdn_decode_prep_bf16_batched8_f32,
-    encode_gdn_decode_prep_bf16_strided_f32, encode_gdn_decode_prep_f32,
-    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_f32_batched8,
-    encode_gdn_deferred_prep_tree_bf16, encode_gdn_norm_sigmoid_f32,
-    encode_gdn_norm_sigmoid_to_f16, encode_gdn_step_batched8_r1_f32,
+    encode_bf16_router_shared_gate_f16x, encode_bf16_router_shared_gate_f16x_into,
+    encode_block_indexer_score, encode_block_indexer_topk, encode_block_pool_mean,
+    encode_block_sparse_gqa, encode_block_sparse_gqa_direct, encode_block_sparse_gqa_split,
+    encode_block_sparse_gqa_tensor, encode_block_sparse_gqa_tree_buf_direct,
+    encode_block_sparse_gqa_tree_direct, encode_dilated_conv1d_silu_add,
+    encode_dilated_conv1d_silu_add_tree, encode_gated_broadcast_mul,
+    encode_gdn_decode_prep_bf16_batched8_f32, encode_gdn_decode_prep_bf16_strided_f32,
+    encode_gdn_decode_prep_f32, encode_gdn_deferred_prep_bf16_batched8,
+    encode_gdn_deferred_prep_f32_batched8, encode_gdn_deferred_prep_tree_bf16,
+    encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16,
+    encode_gdn_norm_sigmoid_to_f16_into, encode_gdn_step_batched8_r1_f32,
     encode_gdn_step_deferred_batched8, encode_grouped_rmsnorm, encode_hc_down_inject_q4_g64_r1,
-    encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64, encode_hc_gated_mix_to_f16_g64,
-    encode_hc_inject_gate, encode_hc_inject_scale_add, encode_hc_inject_scale_add_bf16_rows,
-    encode_hc_inject_scale_add_rmsnorm, encode_hc_inject_scale_add_rmsnorm_bf16_rows,
-    encode_hc_inject_scale_add_rmsnorm_f16, encode_hc_inject_scale_add_rmsnorm_f16_g64,
-    encode_hc_mxu_g64_r1, encode_hc_silu_scale, encode_hc_split_silu_inject_gate,
-    encode_hc_split_silu_inject_to_f16_g64, encode_hc_split_silu_inject_to_f16_g64_splitk,
-    encode_hc_split_silu_inject_to_f16_splitk, encode_hc_up_gated_mix_q4_g64_r1,
+    encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64,
+    encode_hc_gated_mix_bf16_to_f16_g64_into, encode_hc_gated_mix_to_f16_g64,
+    encode_hc_gated_mix_to_f16_g64_into, encode_hc_inject_gate, encode_hc_inject_scale_add,
+    encode_hc_inject_scale_add_bf16_rows, encode_hc_inject_scale_add_rmsnorm,
+    encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16,
+    encode_hc_inject_scale_add_rmsnorm_f16_g64, encode_hc_inject_scale_add_rmsnorm_f16_g64_into,
+    encode_hc_inject_scale_add_rmsnorm_f16_into, encode_hc_mxu_g64_r1, encode_hc_silu_scale,
+    encode_hc_split_silu_inject_gate, encode_hc_split_silu_inject_to_f16_g64,
+    encode_hc_split_silu_inject_to_f16_g64_into, encode_hc_split_silu_inject_to_f16_g64_splitk,
+    encode_hc_split_silu_inject_to_f16_g64_splitk_into, encode_hc_split_silu_inject_to_f16_splitk,
+    encode_hc_split_silu_inject_to_f16_splitk_into, encode_hc_up_gated_mix_q4_g64_r1,
     encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_decode_prep_bf16_batched4_f32, encode_qsa_multirow_prep_bf16_batched4_f32,
     encode_qsa_multirow_prep_int8_batched4_f32, encode_row_cache_gather_q4g64_f32,
@@ -167,12 +178,12 @@ pub use ihc_engram::{
     NGRAM_PER_HEAD_NORM_F32_KERNEL,
 };
 pub use linear_dispatch::{
-    encode_embed_gather, encode_embed_gather_f32, encode_linear, required_embed_kernels,
-    required_linear_kernels, required_moe_kernels, resolve_embed_entry, resolve_linear_entry,
-    resolve_moe_entry, EmbedDispatchEntry, EmbedWeight, EmbedWeightFormat, EntryStatus,
-    HardwareTier, LinearBackend, LinearDispatchEntry, LinearParams, LinearScratch, LinearWeight,
-    MoeBackend, MoeDispatchEntry, MoeRegime, MoeWeightFormat, OutputFormat, RowRegime,
-    WeightFormat, EMBED_DISPATCH_TABLE, EMBED_GATHER_F32_KERNEL, LINEAR_DISPATCH_TABLE,
+    encode_embed_gather, encode_embed_gather_f32, encode_linear, encode_linear_typed,
+    required_embed_kernels, required_linear_kernels, required_moe_kernels, resolve_embed_entry,
+    resolve_linear_entry, resolve_moe_entry, EmbedDispatchEntry, EmbedWeight, EmbedWeightFormat,
+    EntryStatus, HardwareTier, LinearBackend, LinearDispatchEntry, LinearParams, LinearScratch,
+    LinearWeight, MoeBackend, MoeDispatchEntry, MoeRegime, MoeWeightFormat, OutputFormat,
+    RowRegime, WeightFormat, EMBED_DISPATCH_TABLE, EMBED_GATHER_F32_KERNEL, LINEAR_DISPATCH_TABLE,
     MOE_DISPATCH_TABLE,
 };
 pub use mla::{
@@ -557,6 +568,15 @@ pub struct Buffer {
     _keepalive: Option<Arc<keepalive::TrackedBuffer>>,
 }
 
+impl std::fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Buffer")
+            .field("offset", &self.span.start())
+            .field("len", &self.span.len())
+            .finish()
+    }
+}
+
 impl Buffer {
     /// Whether this buffer uses `MTLResourceStorageModePrivate` (GPU-only,
     /// not CPU-mapped and excluded from host process RSS).
@@ -628,6 +648,11 @@ impl Buffer {
     /// The byte length exposed by this buffer.
     pub fn len(&self) -> usize {
         self.span.len()
+    }
+
+    /// The byte offset into the underlying Metal buffer allocation.
+    pub(crate) fn byte_offset(&self) -> usize {
+        self.span.start()
     }
 
     /// Whether the buffer holds no bytes at all.
@@ -11727,6 +11752,16 @@ pub fn encode_f32_to_f16(
     // The block is padded to whole tiles of activation rows (64 for small
     // blocks using `*_m64`, 128 otherwise), so the last tile is zero-padded.
     let padded_rows = q4_tensor_padded_rows(rows);
+    let in_bytes = rows
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("f32_to_f16 x byte overflow".into()))?;
+    let out_bytes = padded_rows
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("f32_to_f16 out byte overflow".into()))?;
+    Range::check(0, in_bytes, x.span.len())?;
+    Range::check(0, out_bytes, out.span.len())?;
     encoder.bind(0, x);
     encoder.bind(1, out);
     encoder.set_u32x2(6, [rows as u32, width as u32]);

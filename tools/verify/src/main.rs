@@ -2,13 +2,15 @@
 //!
 //! Opens the real Apple Silicon Metal device against the shipped embedded
 //! `.metallib` archives and verifies each hot-path kernel family against an
-//! independent CPU reference across canonical and tail shapes, including
-//! `--negative-control` perturbation rejection.
+//! independent CPU reference across canonical and tail shapes, or enforces a
+//! hardware-sensed cold-DRAM Roofline floor, including `--negative-control`
+//! perturbation rejection.
 //!
 //! Every command prints one JSON object (or array) to stdout and exits zero on
 //! pass, one on verification failure, and two on CLI usage errors.
 
 mod kernels;
+mod roofline;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -34,21 +36,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if command != "kernels" {
-        eprintln!("{TOOL}: unknown command '{command}'");
-        print_usage();
-        return ExitCode::from(2);
-    }
-
-    let options = match Options::parse_with_flags(arg_slice, &["list", "negative-control"]) {
-        Ok(options) => options,
-        Err(message) => {
-            eprintln!("{TOOL}: {message}");
+    let result = match command {
+        "kernels" => Options::parse_with_flags(arg_slice, &["list", "negative-control"])
+            .and_then(|options| run_kernels(&options)),
+        "roofline" => Options::parse_with_flags(arg_slice, &["negative-control"])
+            .and_then(|options| run_roofline(&options)),
+        _ => {
+            eprintln!("{TOOL}: unknown command '{command}'");
+            print_usage();
             return ExitCode::from(2);
         }
     };
 
-    match run_kernels(&options) {
+    match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(message) => {
@@ -119,6 +119,7 @@ fn print_usage() {
 
 usage:
   {TOOL} kernels [--kernel <name[,name...]|all>] [--list] [--negative-control]
+  {TOOL} roofline [--negative-control]
   {TOOL} help
 
 Options:
@@ -150,4 +151,38 @@ fn run_kernels(options: &Options) -> Result<bool, String> {
         serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
     );
     Ok(report.passed)
+}
+
+/// Run the hardware-sensed cold-DRAM Roofline verification gate.
+fn run_roofline(options: &Options) -> Result<bool, String> {
+    if let Some(unexpected) = options.values.keys().next() {
+        return Err(format!("unknown roofline option '--{unexpected}'"));
+    }
+    let negative_control = options.has_flag("negative-control");
+    let report = roofline::run_roofline(negative_control).map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+    );
+    Ok(report.passed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roofline_options_accept_negative_control_and_reject_unknown_keys() {
+        let clean = Options::parse_with_flags(&[], &["negative-control"]).expect("empty args");
+        assert!(!clean.has_flag("negative-control"));
+        assert!(clean.values.is_empty());
+
+        let neg =
+            Options::parse_with_flags(&["--negative-control".to_owned()], &["negative-control"])
+                .expect("negative-control flag");
+        assert!(neg.has_flag("negative-control"));
+
+        let bad_flag = Options::parse_with_flags(&["--unknown".to_owned()], &["negative-control"]);
+        assert!(bad_flag.is_err());
+    }
 }
