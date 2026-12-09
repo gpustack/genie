@@ -31,6 +31,12 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 pub use blocks::NormWeightCentering;
+use metal::nn::linear_dispatch::{HardwareTier, LinearWeight};
+use metal::nn::quant_tensor::{
+    planar_q6_layout, planar_q8_layout, repack_q6_planar_cpu, repack_q6_to_planar,
+    repack_q8_planar_cpu, repack_q8_to_planar, PlanarAffineWeight, PlanarQ6Weight, PlanarQ8Weight,
+    PlanarSiblingWeight, Q6_REPACK_PLANAR_G64_KERNEL, Q8_REPACK_PLANAR_G64_KERNEL,
+};
 use metal::nn::{Buffer, Device, GpuError, MxuQ4Weight};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -474,6 +480,275 @@ impl fmt::Debug for GpuLinearWeight {
     }
 }
 
+/// Default safety reserve (`1 GiB`) kept free in unified memory for KV pages,
+/// activations, and command buffers when deriving a [`PlanarRepackBudget`] from
+/// [`Device::uma_headroom_bytes`].
+pub const DEFAULT_PLANAR_UMA_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Unified-memory budget controller guarding load-time 64-column planar `Q6`/`Q8`
+/// repacking.
+///
+/// Tracks remaining extra UMA capacity above the safety reserve so streaming
+/// per-layer planar repacking falls back cleanly to zero-copy `AffineG64` views
+/// whenever allocating planar buffers or transient repack scratch would exceed
+/// budget.
+#[derive(Debug, Clone)]
+pub struct PlanarRepackBudget {
+    remaining_extra_bytes: u64,
+    reserve_bytes: u64,
+    explicit_cap: bool,
+    repacked_count: usize,
+    fallback_count: usize,
+}
+
+impl PlanarRepackBudget {
+    /// Derive a hardware-sensed planar repack budget from `device.uma_headroom_bytes()`
+    /// minus [`DEFAULT_PLANAR_UMA_RESERVE_BYTES`].
+    pub fn from_device(device: &Device) -> Self {
+        Self::from_device_with_reserve(device, DEFAULT_PLANAR_UMA_RESERVE_BYTES)
+    }
+
+    /// Derive a hardware-sensed planar repack budget from `device.uma_headroom_bytes()`
+    /// minus `reserve_bytes`.
+    pub fn from_device_with_reserve(device: &Device, reserve_bytes: u64) -> Self {
+        let remaining_extra_bytes = device.uma_headroom_bytes().saturating_sub(reserve_bytes);
+        Self {
+            remaining_extra_bytes,
+            reserve_bytes,
+            explicit_cap: false,
+            repacked_count: 0,
+            fallback_count: 0,
+        }
+    }
+
+    /// Construct an explicit maximum extra-byte budget (used by tests and strict
+    /// memory-cap configurations to trigger deterministic zero-copy fallback).
+    pub const fn with_max_extra_bytes(max_extra_bytes: u64) -> Self {
+        Self {
+            remaining_extra_bytes: max_extra_bytes,
+            reserve_bytes: 0,
+            explicit_cap: true,
+            repacked_count: 0,
+            fallback_count: 0,
+        }
+    }
+
+    /// Remaining extra bytes available for net planar allocations.
+    pub const fn remaining_extra_bytes(&self) -> u64 {
+        self.remaining_extra_bytes
+    }
+
+    /// Number of projections repacked into 64-col planar layout under this budget.
+    pub const fn repacked_count(&self) -> usize {
+        self.repacked_count
+    }
+
+    /// Number of eligible `Q6`/`Q8` projections that fell back to `AffineG64`.
+    pub const fn fallback_count(&self) -> usize {
+        self.fallback_count
+    }
+
+    fn current_limit(&self, device: &Device) -> u64 {
+        if self.explicit_cap {
+            self.remaining_extra_bytes
+        } else {
+            self.remaining_extra_bytes.min(
+                device
+                    .uma_headroom_bytes()
+                    .saturating_sub(self.reserve_bytes),
+            )
+        }
+    }
+
+    /// Check and reserve `planar_bytes` when the source tensor lives inside a
+    /// pinned zero-copy safetensors shard `MTLBuffer` (steady-state extra memory
+    /// equals `planar_bytes`).
+    pub fn try_reserve_zero_copy_repack(&mut self, device: &Device, planar_bytes: usize) -> bool {
+        let needed = planar_bytes as u64;
+        if needed > self.current_limit(device) {
+            self.fallback_count += 1;
+            return false;
+        }
+        self.remaining_extra_bytes = self.remaining_extra_bytes.saturating_sub(needed);
+        self.repacked_count += 1;
+        true
+    }
+
+    /// Check and reserve net extra bytes when converting an owned [`GpuAffineWeight`]
+    /// on GPU and immediately dropping its source `(weight, scales, biases)` buffers:
+    /// transient peak needs `planar_bytes` while both buffers coexist for one repack
+    /// command buffer, and steady-state consumes `planar_bytes.saturating_sub(released_source_bytes)`.
+    pub fn try_reserve_owned_gpu_repack(
+        &mut self,
+        device: &Device,
+        planar_bytes: usize,
+        released_source_bytes: usize,
+    ) -> bool {
+        let transient_peak = planar_bytes as u64;
+        if transient_peak > self.current_limit(device) {
+            self.fallback_count += 1;
+            return false;
+        }
+        let net_steady = planar_bytes.saturating_sub(released_source_bytes) as u64;
+        self.remaining_extra_bytes = self.remaining_extra_bytes.saturating_sub(net_steady);
+        self.repacked_count += 1;
+        true
+    }
+
+    /// Check and reserve net extra bytes when streaming a non-zero-copy shard tensor
+    /// directly through the CPU planar repacker into one final GPU buffer without
+    /// ever allocating un-repacked GPU source buffers.
+    pub fn try_reserve_streaming_cpu_repack(
+        &mut self,
+        device: &Device,
+        planar_bytes: usize,
+        avoided_source_gpu_bytes: usize,
+    ) -> bool {
+        let net_extra = planar_bytes.saturating_sub(avoided_source_gpu_bytes) as u64;
+        if net_extra > self.current_limit(device) {
+            self.fallback_count += 1;
+            return false;
+        }
+        self.remaining_extra_bytes = self.remaining_extra_bytes.saturating_sub(net_extra);
+        self.repacked_count += 1;
+        true
+    }
+}
+
+/// Metal GPU weight handle supporting load-time 64-column planar `Q6G64`/`Q8G64`
+/// alongside zero-copy `AffineG64`, `BF16`, and Apple10 `MxuQ4`.
+pub enum GpuPlanarOrAffineWeight {
+    Bf16 {
+        out_features: usize,
+        in_features: usize,
+        weight: Buffer,
+    },
+    AffineG64(GpuAffineWeight),
+    MxuQ4(MxuQ4Weight),
+    Planar(PlanarAffineWeight),
+}
+
+impl GpuPlanarOrAffineWeight {
+    /// Logical `(out_features, in_features)` dimensions of this projection.
+    pub const fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Bf16 {
+                out_features,
+                in_features,
+                ..
+            } => (*out_features, *in_features),
+            Self::AffineG64(aff) => (aff.out_features, aff.in_features),
+            Self::MxuQ4(mxu) => (mxu.out_features, mxu.in_features),
+            Self::Planar(p) => p.shape(),
+        }
+    }
+
+    /// Whether this projection was repacked into 64-column planar `Q6G64`/`Q8G64` layout.
+    pub const fn is_planar(&self) -> bool {
+        matches!(self, Self::Planar(_))
+    }
+
+    /// Borrow as a unified [`LinearWeight`] for `encode_linear` / `encode_linear_typed`
+    /// (`None` only for `MxuQ4`, which dispatches through MXU encoders).
+    pub fn as_linear_weight(&self) -> Option<LinearWeight<'_>> {
+        match self {
+            Self::Bf16 { weight, .. } => Some(LinearWeight::Bf16 { weight }),
+            Self::AffineG64(aff) => Some(match aff.bits {
+                QuantBits::Q4 => LinearWeight::Q4G64 {
+                    packed: &aff.weight,
+                    scales: &aff.scales,
+                    biases: &aff.biases,
+                },
+                QuantBits::Q5 => LinearWeight::Q5G64 {
+                    packed: &aff.weight,
+                    scales: &aff.scales,
+                    biases: &aff.biases,
+                },
+                QuantBits::Q6 => LinearWeight::Q6G64 {
+                    packed: &aff.weight,
+                    scales: &aff.scales,
+                    biases: &aff.biases,
+                },
+                QuantBits::Q8 => LinearWeight::Q8G64 {
+                    packed: &aff.weight,
+                    scales: &aff.scales,
+                    biases: &aff.biases,
+                },
+            }),
+            Self::Planar(PlanarAffineWeight::Q6(w)) => Some(LinearWeight::Q6G64Planar(w)),
+            Self::Planar(PlanarAffineWeight::Q8(w)) => Some(LinearWeight::Q8G64Planar(w)),
+            Self::MxuQ4(_) => None,
+        }
+    }
+
+    /// Borrow as a [`PlanarSiblingWeight`] for fused multi-segment sibling prefill
+    /// (`q|k|v`, `qkv|z|ab`, `gate|up`) when backed by `PlanarQ6`, `PlanarQ8`, or `Bf16`.
+    pub fn as_planar_sibling_weight(&self) -> Option<PlanarSiblingWeight<'_>> {
+        match self {
+            Self::Planar(PlanarAffineWeight::Q6(w)) => Some(PlanarSiblingWeight::PlanarQ6(w)),
+            Self::Planar(PlanarAffineWeight::Q8(w)) => Some(PlanarSiblingWeight::PlanarQ8(w)),
+            Self::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            } => Some(PlanarSiblingWeight::DenseBf16 {
+                weight,
+                out_features: *out_features,
+                in_features: *in_features,
+            }),
+            Self::AffineG64(_) | Self::MxuQ4(_) => None,
+        }
+    }
+}
+
+impl From<GpuLinearWeight> for GpuPlanarOrAffineWeight {
+    fn from(value: GpuLinearWeight) -> Self {
+        match value {
+            GpuLinearWeight::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            } => Self::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            },
+            GpuLinearWeight::AffineG64(aff) => Self::AffineG64(aff),
+            GpuLinearWeight::MxuQ4(mxu) => Self::MxuQ4(mxu),
+        }
+    }
+}
+
+impl fmt::Debug for GpuPlanarOrAffineWeight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            } => f
+                .debug_struct("GpuPlanarOrAffineWeight::Bf16")
+                .field("out_features", out_features)
+                .field("in_features", in_features)
+                .field("weight_bytes", &weight.len())
+                .finish(),
+            Self::AffineG64(aff) => f
+                .debug_tuple("GpuPlanarOrAffineWeight::AffineG64")
+                .field(aff)
+                .finish(),
+            Self::MxuQ4(mxu) => f
+                .debug_struct("GpuPlanarOrAffineWeight::MxuQ4")
+                .field("out_features", &mxu.out_features)
+                .field("in_features", &mxu.in_features)
+                .finish(),
+            Self::Planar(p) => f
+                .debug_tuple("GpuPlanarOrAffineWeight::Planar")
+                .field(p)
+                .finish(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scalar conversion & loader-side G128 -> G64 metadata expansion helpers
 // ---------------------------------------------------------------------------
@@ -856,6 +1131,124 @@ impl PleMmapTable {
     /// Whether every segment in this table is uniform `Q4G64` (`BF16` or `F16` scales/biases).
     pub fn is_uniform_q4g64(&self) -> bool {
         self.uniform_q4g64_scale_dtype().is_some()
+    }
+
+    /// Read a contiguous range of `count` global flat `Q4G64` rows starting at
+    /// `row_start` directly into interleaved `[packed | (s0,b0,s1,b1,...)]` records
+    /// using bulk sequential segment reads (`3` syscalls per segment chunk instead
+    /// of `3 * count` per-row `pread`s).
+    pub fn read_rows_range_interleaved_q4g64(
+        &self,
+        row_start: usize,
+        count: usize,
+        dst_interleaved: &mut [u8],
+        scratch_w: &mut Vec<u8>,
+        scratch_s: &mut Vec<u8>,
+        scratch_b: &mut Vec<u8>,
+    ) -> Result<(), Qwen4WeightError> {
+        let w_row_bytes = self.row_width / 2;
+        let groups = self.row_width / 64;
+        let m_row_bytes = groups * 4;
+        let row_stride = w_row_bytes + m_row_bytes;
+        if count == 0 {
+            return Ok(());
+        }
+        if row_start
+            .checked_add(count)
+            .is_none_or(|end| end > self.row_count)
+        {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.range", self.layer_idx),
+                expected: format!("<= {}", self.row_count),
+                actual: vec![row_start, count],
+            });
+        }
+        let expected_bytes = count * row_stride;
+        if dst_interleaved.len() != expected_bytes {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.range_dst", self.layer_idx),
+                expected: format!("{expected_bytes}B"),
+                actual: vec![dst_interleaved.len()],
+            });
+        }
+        let mut cursor = row_start;
+        let end = row_start + count;
+        let mut dst_row_offset = 0usize;
+        while cursor < end {
+            let seg_idx = match self
+                .segments
+                .binary_search_by_key(&cursor, |seg| seg.row_start)
+            {
+                Ok(idx) => idx,
+                Err(next) => next.saturating_sub(1),
+            };
+            let seg = &self.segments[seg_idx];
+            let local_row = cursor
+                .checked_sub(seg.row_start)
+                .filter(|&r| r < seg.row_count)
+                .ok_or_else(|| Qwen4WeightError::ShapeMismatch {
+                    name: format!("ple.layer{}.segment", self.layer_idx),
+                    expected: format!(
+                        "row_idx in {}..{}",
+                        seg.row_start,
+                        seg.row_start + seg.row_count
+                    ),
+                    actual: vec![cursor],
+                })?;
+            let scale_dtype = match seg.format {
+                PleRowFormat::Affine {
+                    bits: QuantBits::Q4,
+                    group_size: 64,
+                    scale_dtype: d @ (Dtype::Bf16 | Dtype::F16),
+                } => d,
+                other => {
+                    return Err(Qwen4WeightError::UnsupportedQuant {
+                        name: seg.weight.name.clone(),
+                        reason: format!(
+                            "read_rows_range_interleaved_q4g64 requires Q4G64 BF16/F16, got {other:?}"
+                        ),
+                    });
+                }
+            };
+            let s_meta = seg
+                .scales
+                .as_ref()
+                .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                    name: format!("{}.scales", seg.weight.name),
+                })?;
+            let b_meta = seg
+                .biases
+                .as_ref()
+                .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                    name: format!("{}.biases", seg.weight.name),
+                })?;
+            let take = (end - cursor).min(seg.row_count - local_row);
+            let sb_row_bytes = groups * scale_dtype.width();
+            let w_bytes = take * w_row_bytes;
+            let sb_bytes = take * sb_row_bytes;
+            scratch_w.resize(w_bytes, 0);
+            scratch_s.resize(sb_bytes, 0);
+            scratch_b.resize(sb_bytes, 0);
+            self.read_ple_span(&seg.weight, local_row * w_row_bytes, w_bytes, scratch_w)?;
+            self.read_ple_span(s_meta, local_row * sb_row_bytes, sb_bytes, scratch_s)?;
+            self.read_ple_span(b_meta, local_row * sb_row_bytes, sb_bytes, scratch_b)?;
+            for i in 0..take {
+                let dst = &mut dst_interleaved
+                    [(dst_row_offset + i) * row_stride..(dst_row_offset + i + 1) * row_stride];
+                dst[..w_row_bytes]
+                    .copy_from_slice(&scratch_w[i * w_row_bytes..(i + 1) * w_row_bytes]);
+                let dst_m = &mut dst[w_row_bytes..];
+                let s_row = &scratch_s[i * sb_row_bytes..(i + 1) * sb_row_bytes];
+                let b_row = &scratch_b[i * sb_row_bytes..(i + 1) * sb_row_bytes];
+                for g in 0..groups {
+                    dst_m[g * 4..g * 4 + 2].copy_from_slice(&s_row[g * 2..g * 2 + 2]);
+                    dst_m[g * 4 + 2..g * 4 + 4].copy_from_slice(&b_row[g * 2..g * 2 + 2]);
+                }
+            }
+            cursor += take;
+            dst_row_offset += take;
+        }
+        Ok(())
     }
 
     /// Read raw `Q4G64` packed nibbles (`row_width / 2` bytes) and interleaved
@@ -1762,6 +2155,343 @@ impl<'a> Qwen4UploadContext<'a> {
                 }
             }
         }
+    }
+
+    fn supports_planar_tensor_ops(&self) -> bool {
+        HardwareTier::from_device(self.device) == HardwareTier::TensorOps
+    }
+
+    fn tensor_is_zero_copy_view(&self, meta: &TensorMeta, alignment: usize) -> bool {
+        meta.byte_len > 0
+            && usize::try_from(meta.file_offset)
+                .is_ok_and(|off| alignment == 0 || off.is_multiple_of(alignment))
+            && self
+                .shard_buffers
+                .get(meta.shard_index)
+                .is_some_and(Option::is_some)
+    }
+
+    /// Repack an already-uploaded [`GpuAffineWeight`] (`Q6G64` or `Q8G64`) into 64-column
+    /// planar layout and **immediately release** `(aff.weight, aff.scales, aff.biases)`
+    /// before returning, or return `AffineG64(aff)` unmodified when non-TensorOps or
+    /// when `budget` forbids transient scratch.
+    pub fn repack_affine_to_planar_releasing_source(
+        &self,
+        aff: GpuAffineWeight,
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<GpuPlanarOrAffineWeight, Qwen4WeightError> {
+        if !self.supports_planar_tensor_ops()
+            || !matches!(aff.bits, QuantBits::Q6 | QuantBits::Q8)
+            || aff.group_size != QUANT_GROUP_64
+        {
+            return Ok(GpuPlanarOrAffineWeight::AffineG64(aff));
+        }
+
+        let planar_bytes = match aff.bits {
+            QuantBits::Q6 => planar_q6_layout(aff.out_features, aff.in_features)?.total_bytes,
+            QuantBits::Q8 => planar_q8_layout(aff.out_features, aff.in_features)?.total_bytes,
+            _ => unreachable!(),
+        };
+        let released_source_bytes = aff.weight.len() + aff.scales.len() + aff.biases.len();
+        if !budget.try_reserve_owned_gpu_repack(self.device, planar_bytes, released_source_bytes) {
+            // SLOW PATH (UMA budget forbids transient planar repack scratch): zero-copy AffineG64 fallback.
+            return Ok(GpuPlanarOrAffineWeight::AffineG64(aff));
+        }
+
+        let out_features = aff.out_features;
+        let in_features = aff.in_features;
+        let planar = match aff.bits {
+            QuantBits::Q6 => {
+                if self
+                    .device
+                    .max_threads_per_threadgroup(Q6_REPACK_PLANAR_G64_KERNEL)
+                    .is_some()
+                {
+                    let w = repack_q6_to_planar(
+                        self.device,
+                        out_features,
+                        in_features,
+                        QUANT_GROUP_64,
+                        &aff.weight,
+                        &aff.scales,
+                        &aff.biases,
+                    )?;
+                    drop(aff);
+                    PlanarAffineWeight::Q6(w)
+                } else {
+                    let w_raw = aff.weight.read_range(0, aff.weight.len())?;
+                    let s_raw = aff.scales.read_range(0, aff.scales.len())?;
+                    let b_raw = aff.biases.read_range(0, aff.biases.len())?;
+                    drop(aff);
+                    let (layout, bytes) = repack_q6_planar_cpu(
+                        out_features,
+                        in_features,
+                        QUANT_GROUP_64,
+                        &w_raw,
+                        &s_raw,
+                        &b_raw,
+                    )?;
+                    drop(w_raw);
+                    drop(s_raw);
+                    drop(b_raw);
+                    let storage = self.upload_bytes(&bytes)?;
+                    PlanarAffineWeight::Q6(PlanarQ6Weight::new(
+                        storage,
+                        layout.lo_offset,
+                        layout.hi_offset,
+                        layout.meta_offset,
+                        out_features,
+                        in_features,
+                    )?)
+                }
+            }
+            QuantBits::Q8 => {
+                if self
+                    .device
+                    .max_threads_per_threadgroup(Q8_REPACK_PLANAR_G64_KERNEL)
+                    .is_some()
+                {
+                    let w = repack_q8_to_planar(
+                        self.device,
+                        out_features,
+                        in_features,
+                        QUANT_GROUP_64,
+                        &aff.weight,
+                        &aff.scales,
+                        &aff.biases,
+                    )?;
+                    drop(aff);
+                    PlanarAffineWeight::Q8(w)
+                } else {
+                    let w_raw = aff.weight.read_range(0, aff.weight.len())?;
+                    let s_raw = aff.scales.read_range(0, aff.scales.len())?;
+                    let b_raw = aff.biases.read_range(0, aff.biases.len())?;
+                    drop(aff);
+                    let (layout, bytes) = repack_q8_planar_cpu(
+                        out_features,
+                        in_features,
+                        QUANT_GROUP_64,
+                        &w_raw,
+                        &s_raw,
+                        &b_raw,
+                    )?;
+                    drop(w_raw);
+                    drop(s_raw);
+                    drop(b_raw);
+                    let storage = self.upload_bytes(&bytes)?;
+                    PlanarAffineWeight::Q8(PlanarQ8Weight::new(
+                        storage,
+                        layout.plane_offset,
+                        layout.meta_offset,
+                        out_features,
+                        in_features,
+                    )?)
+                }
+            }
+            _ => unreachable!(),
+        };
+        Ok(GpuPlanarOrAffineWeight::Planar(planar))
+    }
+
+    /// Stream-load and repack a single linear projection into 64-column planar layout
+    /// (`Q6`/`Q8`, supporting both `G64` and direct `G128 -> G64` in one pass) while
+    /// releasing any temporary source buffers immediately, or fall back cleanly to
+    /// zero-copy `AffineG64` when `budget` forbids extra UMA usage.
+    pub fn upload_linear_planar_streaming(
+        &self,
+        spec: &LinearTensorSpec,
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<GpuPlanarOrAffineWeight, Qwen4WeightError> {
+        let LinearFormat::Affine {
+            bits,
+            group_size,
+            scale_dtype,
+        } = spec.format
+        else {
+            return Ok(self.upload_linear(spec)?.into());
+        };
+        if !self.supports_planar_tensor_ops() || !matches!(bits, QuantBits::Q6 | QuantBits::Q8) {
+            return Ok(self.upload_linear(spec)?.into());
+        }
+        if group_size != QUANT_GROUP_64 && group_size != QUANT_GROUP_128 {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: spec.module_key.clone(),
+                reason: format!("planar repacking supports group_size 64 or 128, got {group_size}"),
+            });
+        }
+        let s_meta = spec
+            .scales
+            .as_ref()
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}.scales", spec.module_key),
+            })?;
+        let b_meta = spec
+            .biases
+            .as_ref()
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}.biases", spec.module_key),
+            })?;
+
+        let out_features = spec.out_features;
+        let in_features = spec.in_features;
+        let planar_bytes = match bits {
+            QuantBits::Q6 => planar_q6_layout(out_features, in_features)?.total_bytes,
+            QuantBits::Q8 => planar_q8_layout(out_features, in_features)?.total_bytes,
+            _ => unreachable!(),
+        };
+
+        let weight_zero_copy = self.tensor_is_zero_copy_view(&spec.weight, WEIGHT_BUFFER_ALIGNMENT);
+        let meta_zero_copy = scale_dtype == Dtype::Bf16
+            && self.tensor_is_zero_copy_view(s_meta, SCALE_BUFFER_ALIGNMENT)
+            && self.tensor_is_zero_copy_view(b_meta, SCALE_BUFFER_ALIGNMENT);
+
+        if weight_zero_copy {
+            if !budget.try_reserve_zero_copy_repack(self.device, planar_bytes) {
+                // SLOW PATH (UMA budget forbids extra planar allocation over pinned zero-copy shard): zero-copy fallback.
+                return Ok(self.upload_linear(spec)?.into());
+            }
+            let repack_kernel = match bits {
+                QuantBits::Q6 => Q6_REPACK_PLANAR_G64_KERNEL,
+                QuantBits::Q8 => Q8_REPACK_PLANAR_G64_KERNEL,
+                _ => unreachable!(),
+            };
+            if meta_zero_copy
+                && self
+                    .device
+                    .max_threads_per_threadgroup(repack_kernel)
+                    .is_some()
+            {
+                let src_w = self.upload_raw(&spec.weight, WEIGHT_BUFFER_ALIGNMENT)?;
+                let src_s = self.upload_raw(s_meta, SCALE_BUFFER_ALIGNMENT)?;
+                let src_b = self.upload_raw(b_meta, SCALE_BUFFER_ALIGNMENT)?;
+                let planar = match bits {
+                    QuantBits::Q6 => PlanarAffineWeight::Q6(repack_q6_to_planar(
+                        self.device,
+                        out_features,
+                        in_features,
+                        group_size,
+                        &src_w,
+                        &src_s,
+                        &src_b,
+                    )?),
+                    QuantBits::Q8 => PlanarAffineWeight::Q8(repack_q8_to_planar(
+                        self.device,
+                        out_features,
+                        in_features,
+                        group_size,
+                        &src_w,
+                        &src_s,
+                        &src_b,
+                    )?),
+                    _ => unreachable!(),
+                };
+                // Immediately release temporary zero-copy sub-views before returning.
+                drop(src_w);
+                drop(src_s);
+                drop(src_b);
+                return Ok(GpuPlanarOrAffineWeight::Planar(planar));
+            }
+        } else {
+            let avoided_gpu_bytes =
+                spec.weight.byte_len + 2 * (out_features * (in_features / QUANT_GROUP_64) * 2);
+            if !budget.try_reserve_streaming_cpu_repack(
+                self.device,
+                planar_bytes,
+                avoided_gpu_bytes,
+            ) {
+                // SLOW PATH (UMA budget forbids planar padding overhead): fallback to AffineG64 upload.
+                return Ok(self.upload_linear(spec)?.into());
+            }
+        }
+
+        // Stream directly through CPU planar repacker into ONE final GPU buffer without
+        // allocating intermediate GPU source buffers, releasing raw host slices immediately.
+        let w_raw = self.read_tensor_bytes(&spec.weight)?;
+        let s_raw = self.read_tensor_bytes(s_meta)?;
+        let b_raw = self.read_tensor_bytes(b_meta)?;
+        let s_bf16: Cow<'_, [u8]> = if scale_dtype == Dtype::Bf16 {
+            s_raw
+        } else {
+            Cow::Owned(cast_metadata_to_bf16(
+                &s_raw,
+                scale_dtype,
+                s_meta.elements(),
+            )?)
+        };
+        let b_bf16: Cow<'_, [u8]> = if scale_dtype == Dtype::Bf16 {
+            b_raw
+        } else {
+            Cow::Owned(cast_metadata_to_bf16(
+                &b_raw,
+                scale_dtype,
+                b_meta.elements(),
+            )?)
+        };
+
+        let planar = match bits {
+            QuantBits::Q6 => {
+                let (layout, planar_raw) = repack_q6_planar_cpu(
+                    out_features,
+                    in_features,
+                    group_size,
+                    &w_raw,
+                    &s_bf16,
+                    &b_bf16,
+                )?;
+                drop(w_raw);
+                drop(s_bf16);
+                drop(b_bf16);
+                let storage = self.upload_bytes(&planar_raw)?;
+                drop(planar_raw);
+                PlanarAffineWeight::Q6(PlanarQ6Weight::new(
+                    storage,
+                    layout.lo_offset,
+                    layout.hi_offset,
+                    layout.meta_offset,
+                    out_features,
+                    in_features,
+                )?)
+            }
+            QuantBits::Q8 => {
+                let (layout, planar_raw) = repack_q8_planar_cpu(
+                    out_features,
+                    in_features,
+                    group_size,
+                    &w_raw,
+                    &s_bf16,
+                    &b_bf16,
+                )?;
+                drop(w_raw);
+                drop(s_bf16);
+                drop(b_bf16);
+                let storage = self.upload_bytes(&planar_raw)?;
+                drop(planar_raw);
+                PlanarAffineWeight::Q8(PlanarQ8Weight::new(
+                    storage,
+                    layout.plane_offset,
+                    layout.meta_offset,
+                    out_features,
+                    in_features,
+                )?)
+            }
+            _ => unreachable!(),
+        };
+        Ok(GpuPlanarOrAffineWeight::Planar(planar))
+    }
+
+    /// Stream-load all linear projections of one transformer/GDN/HC layer sequentially,
+    /// releasing each projection's source staging immediately before starting the next
+    /// tensor so peak load RSS never doubles.
+    pub fn upload_layer_linears_planar_streaming(
+        &self,
+        specs: &[LinearTensorSpec],
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<Vec<GpuPlanarOrAffineWeight>, Qwen4WeightError> {
+        let mut out = Vec::with_capacity(specs.len());
+        for spec in specs {
+            out.push(self.upload_linear_planar_streaming(spec, budget)?);
+        }
+        Ok(out)
     }
 }
 
@@ -4463,5 +5193,362 @@ mod tests {
             detect_vision_prefix(&tensors).as_deref(),
             Some("model.vision_tower.")
         );
+    }
+
+    #[test]
+    fn planar_streaming_upload_repacks_q6_q8_g64_g128_and_releases_source_without_doubling_rss() {
+        use metal::nn::activation::{LinearInput, RawBf16Act};
+        use metal::nn::linear_dispatch::{
+            encode_linear_typed, required_linear_kernels, LinearParams, LinearScratch, WeightFormat,
+        };
+
+        let Ok(probe) = Device::open(&[]) else {
+            return;
+        };
+        let tier = HardwareTier::from_device(&probe);
+        if tier != HardwareTier::TensorOps {
+            return;
+        }
+        drop(probe);
+
+        let kernels =
+            required_linear_kernels(&[WeightFormat::Q6G64, WeightFormat::Q8G64], tier, true);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+
+        let gpu_allocated_bytes = |dev: &Device| -> usize {
+            dev.recommended_max_working_set_bytes()
+                .saturating_sub(dev.uma_headroom_bytes()) as usize
+        };
+
+        // 1. Owned `GpuAffineWeight -> Planar` immediate source-buffer release check:
+        //    Verify live Metal device allocated bytes after converting 6 layer projections
+        //    equals ONLY `sum(planar_bytes)` (all 6 source buffers deallocated immediately!).
+        {
+            let baseline_alloc = gpu_allocated_bytes(&device);
+            let shapes = [
+                (QuantBits::Q6, 256usize, 512usize),
+                (QuantBits::Q6, 196, 512),
+                (QuantBits::Q8, 260, 512),
+                (QuantBits::Q8, 512, 256),
+                (QuantBits::Q6, 384, 512),
+                (QuantBits::Q8, 128, 512),
+            ];
+            let dir = fresh_temp_dir("planar_rss_guard");
+            fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+            write_safetensors_file(
+                &dir.join("model.safetensors"),
+                &[raw_tensor(
+                    "model.layers.0.input_layernorm.weight",
+                    "BF16",
+                    vec![16],
+                    bf16_bytes(&[1.0f32; 16]),
+                )],
+            );
+            let dummy_weights = Qwen4Weights::open(&dir).unwrap();
+            let upload = dummy_weights.upload_context(&device);
+            let mut budget = PlanarRepackBudget::from_device_with_reserve(&device, 0);
+
+            let mut expected_planar_total = 0usize;
+            let mut total_source_bytes = 0usize;
+            let mut peak_observed_delta = 0usize;
+            let mut converted = Vec::with_capacity(shapes.len());
+
+            for &(bits, n, k) in &shapes {
+                let w_bytes = bits.packed_words(k) * 4 * n;
+                let sb_bytes = n * (k / 64) * 2;
+                total_source_bytes += w_bytes + 2 * sb_bytes;
+                let aff = GpuAffineWeight {
+                    bits,
+                    group_size: QUANT_GROUP_64,
+                    out_features: n,
+                    in_features: k,
+                    weight: device.buffer(w_bytes).unwrap(),
+                    scales: device.buffer(sb_bytes).unwrap(),
+                    biases: device.buffer(sb_bytes).unwrap(),
+                    expanded_from_g128: false,
+                };
+                let p_bytes = match bits {
+                    QuantBits::Q6 => planar_q6_layout(n, k).unwrap().total_bytes,
+                    QuantBits::Q8 => planar_q8_layout(n, k).unwrap().total_bytes,
+                    _ => unreachable!(),
+                };
+                expected_planar_total += p_bytes;
+
+                let res = upload
+                    .repack_affine_to_planar_releasing_source(aff, &mut budget)
+                    .unwrap();
+                assert!(res.is_planar());
+                let cur_delta = gpu_allocated_bytes(&device).saturating_sub(baseline_alloc);
+                peak_observed_delta = peak_observed_delta.max(cur_delta);
+                converted.push(res);
+            }
+
+            let steady_delta = gpu_allocated_bytes(&device).saturating_sub(baseline_alloc);
+            assert_eq!(budget.repacked_count(), shapes.len());
+            assert_eq!(budget.fallback_count(), 0);
+            // Every source buffer was dropped immediately per projection, so steady-state
+            // tracked GPU memory equals only the planar buffers (never `source + planar` = 2x!).
+            assert!(
+                steady_delta <= expected_planar_total + 64 * 1024,
+                "source buffers leaked! steady_delta={steady_delta} > expected_planar_total={expected_planar_total} (total_source={total_source_bytes})"
+            );
+            assert!(
+                peak_observed_delta <= expected_planar_total + 64 * 1024,
+                "peak post-projection allocation {peak_observed_delta} exceeded 1x planar budget {expected_planar_total}"
+            );
+            drop(converted);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. End-to-end safetensors checkpoint test (`Q6G64`, `Q8G128` on aligned zero-copy shard
+        //    AND `Q6G128`, `Q8G64` on unaligned `F_NOCACHE` shard) + deterministic zero-copy fallback
+        //    when `PlanarRepackBudget` forbids extra scratch!
+        let dir = fresh_temp_dir("planar_streaming_e2e");
+        fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+
+        let (rows, cols) = (100usize, 128usize); // unaligned rows (100 % 64 != 0) + G128-compatible cols
+        let q6_vals: Vec<u32> = (0..rows * cols)
+            .map(|i| ((i * 19 + 5) & 0x3F) as u32)
+            .collect();
+        let q8_vals: Vec<u32> = (0..rows * cols)
+            .map(|i| ((i * 37 + 13) & 0xFF) as u32)
+            .collect();
+        let packed_q6 = pack_affine_rows(&q6_vals, rows, cols, QuantBits::Q6);
+        let packed_q8 = pack_affine_rows(&q8_vals, rows, cols, QuantBits::Q8);
+
+        let s64_f32: Vec<f32> = (0..rows * (cols / 64))
+            .map(|i| 0.01 + (i % 11) as f32 * 0.002)
+            .collect();
+        let b64_f32: Vec<f32> = (0..rows * (cols / 64))
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.03)
+            .collect();
+        let s128_f32: Vec<f32> = (0..rows * (cols / 128))
+            .map(|i| 0.006 + (i % 13) as f32 * 0.001)
+            .collect();
+        let b128_f32: Vec<f32> = (0..rows * (cols / 128))
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.02)
+            .collect();
+
+        // Shard 0: 16-byte aligned zero-copy shard (`q6_g64` + `q8_g128`)
+        write_safetensors_file_with_mod16(
+            &dir.join("model-00001-of-00002.safetensors"),
+            &[
+                raw_tensor(
+                    "model.layers.0.q6_zc.weight",
+                    "U32",
+                    vec![rows, QuantBits::Q6.packed_words(cols)],
+                    packed_q6.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.0.q6_zc.scales",
+                    "BF16",
+                    vec![rows, cols / 64],
+                    bf16_bytes(&s64_f32),
+                ),
+                raw_tensor(
+                    "model.layers.0.q6_zc.biases",
+                    "BF16",
+                    vec![rows, cols / 64],
+                    bf16_bytes(&b64_f32),
+                ),
+                raw_tensor("__genie_align_0", "U8", vec![8], vec![0u8; 8]),
+                raw_tensor(
+                    "model.layers.0.q8_g128_zc.weight",
+                    "U32",
+                    vec![rows, QuantBits::Q8.packed_words(cols)],
+                    packed_q8.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.0.q8_g128_zc.scales",
+                    "BF16",
+                    vec![rows, cols / 128],
+                    bf16_bytes(&s128_f32),
+                ),
+                raw_tensor(
+                    "model.layers.0.q8_g128_zc.biases",
+                    "BF16",
+                    vec![rows, cols / 128],
+                    bf16_bytes(&b128_f32),
+                ),
+            ],
+            0,
+            16,
+        );
+
+        // Shard 1: 8-mod-16 unaligned `F_NOCACHE` shard (`q6_g128_nc` + `q8_nc`)
+        write_safetensors_file_with_mod16(
+            &dir.join("model-00002-of-00002.safetensors"),
+            &[
+                raw_tensor(
+                    "model.layers.1.q6_g128_nc.weight",
+                    "U32",
+                    vec![rows, QuantBits::Q6.packed_words(cols)],
+                    packed_q6.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.1.q6_g128_nc.scales",
+                    "BF16",
+                    vec![rows, cols / 128],
+                    bf16_bytes(&s128_f32),
+                ),
+                raw_tensor(
+                    "model.layers.1.q6_g128_nc.biases",
+                    "BF16",
+                    vec![rows, cols / 128],
+                    bf16_bytes(&b128_f32),
+                ),
+                raw_tensor(
+                    "model.layers.1.q8_nc.weight",
+                    "U32",
+                    vec![rows, QuantBits::Q8.packed_words(cols)],
+                    packed_q8.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.1.q8_nc.scales",
+                    "BF16",
+                    vec![rows, cols / 64],
+                    bf16_bytes(&s64_f32),
+                ),
+                raw_tensor(
+                    "model.layers.1.q8_nc.biases",
+                    "BF16",
+                    vec![rows, cols / 64],
+                    bf16_bytes(&b64_f32),
+                ),
+            ],
+            8,
+            16,
+        );
+
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.layers.0.q6_zc.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.q6_zc.scales": "model-00001-of-00002.safetensors",
+                "model.layers.0.q6_zc.biases": "model-00001-of-00002.safetensors",
+                "__genie_align_0": "model-00001-of-00002.safetensors",
+                "model.layers.0.q8_g128_zc.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.q8_g128_zc.scales": "model-00001-of-00002.safetensors",
+                "model.layers.0.q8_g128_zc.biases": "model-00001-of-00002.safetensors",
+                "model.layers.1.q6_g128_nc.weight": "model-00002-of-00002.safetensors",
+                "model.layers.1.q6_g128_nc.scales": "model-00002-of-00002.safetensors",
+                "model.layers.1.q6_g128_nc.biases": "model-00002-of-00002.safetensors",
+                "model.layers.1.q8_nc.weight": "model-00002-of-00002.safetensors",
+                "model.layers.1.q8_nc.scales": "model-00002-of-00002.safetensors",
+                "model.layers.1.q8_nc.biases": "model-00002-of-00002.safetensors",
+            }
+        });
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        let weights = Qwen4Weights::open(&dir).unwrap();
+        let upload = weights.upload_context(&device);
+        assert!(upload.is_shard_zero_copy(0));
+        assert!(!upload.is_shard_zero_copy(1));
+
+        let specs = [
+            weights
+                .resolve_text_linear("layers.0.q6_zc", rows, cols)
+                .unwrap(),
+            weights
+                .resolve_text_linear("layers.0.q8_g128_zc", rows, cols)
+                .unwrap(),
+            weights
+                .resolve_text_linear("layers.1.q6_g128_nc", rows, cols)
+                .unwrap(),
+            weights
+                .resolve_text_linear("layers.1.q8_nc", rows, cols)
+                .unwrap(),
+        ];
+
+        // A. Zero-budget gate: zero-copy shard projections MUST fall back cleanly to zero-copy `AffineG64`
+        //    allocating ZERO extra bytes for `q6_zc`!
+        {
+            let alloc_before = gpu_allocated_bytes(&device);
+            let mut zero_budget = PlanarRepackBudget::with_max_extra_bytes(0);
+            let zc_fallback = upload
+                .upload_linear_planar_streaming(&specs[0], &mut zero_budget)
+                .unwrap();
+            assert!(
+                !zc_fallback.is_planar(),
+                "zero-budget upload on zero-copy shard must fall back to AffineG64"
+            );
+            assert_eq!(zero_budget.fallback_count(), 1);
+            assert_eq!(zero_budget.repacked_count(), 0);
+            assert_eq!(
+                gpu_allocated_bytes(&device),
+                alloc_before,
+                "zero-copy fallback must allocate zero extra GPU bytes"
+            );
+        }
+
+        // B. Full streaming upload + GPU numerical parity between planar and fallback `AffineG64`:
+        let mut full_budget = PlanarRepackBudget::with_max_extra_bytes(64 * 1024 * 1024);
+        let loaded_planar = upload
+            .upload_layer_linears_planar_streaming(&specs, &mut full_budget)
+            .unwrap();
+        assert_eq!(loaded_planar.len(), 4);
+        assert!(loaded_planar.iter().all(|w| w.is_planar()));
+        assert_eq!(full_budget.repacked_count(), 4);
+
+        let m = 49usize;
+        let x_bf16_vals: Vec<f32> = (0..m * cols)
+            .map(|i| (((i * 23 + 7) % 61) as f32 - 30.0) * 0.03125)
+            .collect();
+        let x_bf16_buf = device.buffer_from_bytes(&bf16_bytes(&x_bf16_vals)).unwrap();
+        let x_f32_rounded: Vec<f32> = x_bf16_vals
+            .iter()
+            .map(|&v| bf16_to_f32(f32_to_bf16_rne(v)))
+            .collect();
+        let x_f32_bytes: Vec<u8> = x_f32_rounded.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_f32_buf = device.buffer_from_bytes(&x_f32_bytes).unwrap();
+        let raw_bf16 = RawBf16Act::unpadded(x_bf16_buf, m, cols).unwrap();
+        let act_scratch = device.buffer(64 * cols * 2).unwrap();
+        let scratch = LinearScratch::new().with_activation(Some(&act_scratch));
+
+        for (spec, planar_w) in specs.iter().zip(loaded_planar.iter()) {
+            let ref_aff = GpuPlanarOrAffineWeight::from(upload.upload_linear(spec).unwrap());
+            let out_planar = device.buffer(m * rows * 4).unwrap();
+            let out_ref = device.buffer(m * rows * 4).unwrap();
+            let enc = device.encode_plain().unwrap();
+            encode_linear_typed(
+                &enc,
+                LinearParams::f32_out(m, rows, cols),
+                LinearInput::RawBf16(raw_bf16.clone()),
+                planar_w.as_linear_weight().unwrap(),
+                &out_planar,
+                scratch,
+            )
+            .unwrap();
+            metal::nn::linear_dispatch::encode_linear(
+                &enc,
+                LinearParams::f32_out(m, rows, cols),
+                &x_f32_buf,
+                ref_aff.as_linear_weight().unwrap(),
+                &out_ref,
+                scratch,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got_p = out_planar.read_f32().unwrap();
+            let got_r = out_ref.read_f32().unwrap();
+            for i in 0..m * rows {
+                let diff = (got_p[i] - got_r[i]).abs();
+                assert!(
+                    diff < 1.5e-2,
+                    "planar vs AffineG64 mismatch on '{}' at {i}: planar={}, ref={} (diff={diff})",
+                    spec.module_key,
+                    got_p[i],
+                    got_r[i]
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

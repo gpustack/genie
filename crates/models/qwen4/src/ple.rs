@@ -13,11 +13,19 @@
 //!   block with snapshot/restore and binary codec support for prefix caching.
 
 use std::collections::{HashMap, VecDeque};
+use std::env;
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+
+use sha2::{Digest, Sha256};
 
 use metal::nn::{
     encode_dilated_conv1d_silu_add, encode_dilated_conv1d_silu_add_tree,
@@ -54,6 +62,29 @@ pub const PLE_GATE_EPS: f32 = 1e-6;
 
 const PLE_STATE_MAGIC: [u8; 4] = *b"Q4PL";
 const PLE_STATE_VERSION: u32 = 1;
+
+/// Magic header for packed single-`pread` PLE row cache files (`ple-rows.bin`).
+pub const PLE_PACKED_ROWS_MAGIC: [u8; 8] = *b"Q4PLEROW";
+/// Binary format version for packed single-`pread` PLE row cache files.
+pub const PLE_PACKED_ROWS_VERSION: u32 = 1;
+/// Fixed header size in bytes for `ple-rows.bin`.
+pub const PLE_PACKED_ROWS_HEADER_BYTES: usize = 128;
+/// Maximum stored `weights_key` byte length inside the `ple-rows.bin` header.
+const PLE_PACKED_ROWS_MAX_KEY_BYTES: usize = 64;
+/// Environment variable overriding the root Genie cache directory.
+pub const GENIE_CACHE_DIR_ENV: &str = "GENIE_CACHE_DIR";
+/// Subdirectory under the Genie cache root storing repacked weight caches.
+const WEIGHTS_CACHE_SUBDIR: &str = "weights-cache";
+/// Default filename for the primary PLE layer's packed single-`pread` row file.
+pub const PLE_PACKED_ROWS_FILENAME: &str = "ple-rows.bin";
+/// Atomic counter for unique temporary filenames during `ple-rows.bin` writes.
+static PACKED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Virtual memory page stride used to pre-fault newly grown PLE LRU slab pages.
+#[cfg(target_os = "macos")]
+const PREFAULT_PAGE_STRIDE_BYTES: usize = 16_384;
+#[cfg(not(target_os = "macos"))]
+const PREFAULT_PAGE_STRIDE_BYTES: usize = 4_096;
 
 /// Errors produced by PLE hashing, table lookup, state codec, or forward passes.
 #[derive(Debug)]
@@ -693,6 +724,13 @@ impl PleState {
 /// test fixtures).
 pub trait PleTableSource {
     fn row_width(&self) -> usize;
+
+    /// Total flat row count backing this table when known (required to build
+    /// or validate a contiguous single-`pread` packed row file).
+    fn row_count(&self) -> Option<usize> {
+        None
+    }
+
     fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError>;
 
     /// Return `Some(scale_dtype)` when this source serves uniform `Q4G64` rows
@@ -713,6 +751,47 @@ pub trait PleTableSource {
         Err(PleError::InvalidState(
             "PLE source does not support raw Q4G64 reads".to_owned(),
         ))
+    }
+
+    /// Read raw `Q4G64` bytes by flat global row index `0..row_count()`.
+    fn read_flat_row_raw_q4g64(
+        &self,
+        flat_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.read_lookup_raw_q4g64(
+            PleHeadLookup {
+                head_idx: 0,
+                local_row: flat_row,
+                global_row: flat_row,
+            },
+            dst_packed,
+            dst_meta,
+        )
+    }
+
+    /// Bulk-read `count` consecutive global flat `Q4G64` rows starting at `row_start`
+    /// into contiguous `[packed | interleaved_meta]` records. Defaults to row-by-row
+    /// for synthetic test sources; `PleMmapTable` overrides with sequential bulk I/O.
+    fn read_flat_rows_interleaved_q4g64(
+        &self,
+        row_start: usize,
+        count: usize,
+        dst_interleaved: &mut [u8],
+        _scratch_w: &mut Vec<u8>,
+        _scratch_s: &mut Vec<u8>,
+        _scratch_b: &mut Vec<u8>,
+    ) -> Result<(), PleError> {
+        let packed_row_bytes = self.row_width() / 2;
+        let meta_row_bytes = (self.row_width() / 64) * 4;
+        let row_stride = packed_row_bytes + meta_row_bytes;
+        for local in 0..count {
+            let dst = &mut dst_interleaved[local * row_stride..(local + 1) * row_stride];
+            let (dst_p, dst_m) = dst.split_at_mut(packed_row_bytes);
+            self.read_flat_row_raw_q4g64(row_start + local, dst_p, dst_m)?;
+        }
+        Ok(())
     }
 
     /// Whether this source supports issuing the 3 raw `Q4G64` tensors (`weight`,
@@ -738,6 +817,10 @@ pub trait PleTableSource {
 impl PleTableSource for PleMmapTable {
     fn row_width(&self) -> usize {
         PleMmapTable::row_width(self)
+    }
+
+    fn row_count(&self) -> Option<usize> {
+        Some(PleMmapTable::row_count(self))
     }
 
     fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
@@ -778,6 +861,36 @@ impl PleTableSource for PleMmapTable {
         Ok(())
     }
 
+    fn read_flat_row_raw_q4g64(
+        &self,
+        flat_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.read_row_raw_q4g64(flat_row, dst_packed, dst_meta)?;
+        Ok(())
+    }
+
+    fn read_flat_rows_interleaved_q4g64(
+        &self,
+        row_start: usize,
+        count: usize,
+        dst_interleaved: &mut [u8],
+        scratch_w: &mut Vec<u8>,
+        scratch_s: &mut Vec<u8>,
+        scratch_b: &mut Vec<u8>,
+    ) -> Result<(), PleError> {
+        self.read_rows_range_interleaved_q4g64(
+            row_start,
+            count,
+            dst_interleaved,
+            scratch_w,
+            scratch_s,
+            scratch_b,
+        )?;
+        Ok(())
+    }
+
     fn supports_split_raw_q4g64_parts(&self) -> bool {
         PleMmapTable::is_uniform_q4g64(self)
     }
@@ -806,6 +919,709 @@ fn interleave_q4g64_meta(scales: &[u8], biases: &[u8], dst: &mut [u8]) {
     for g in 0..groups {
         dst[g * 4..g * 4 + 2].copy_from_slice(&scales[g * 2..g * 2 + 2]);
         dst[g * 4 + 2..g * 4 + 4].copy_from_slice(&biases[g * 2..g * 2 + 2]);
+    }
+}
+
+/// Resolve the weights-cache root directory from the process environment:
+/// `$GENIE_CACHE_DIR/weights-cache` when `GENIE_CACHE_DIR` is non-empty, else
+/// `$HOME/.cache/genie/weights-cache`.
+pub fn resolve_ple_weights_cache_root() -> Option<PathBuf> {
+    resolve_ple_weights_cache_root_with(|key| env::var(key).ok())
+}
+
+/// Testable resolver for the weights-cache root directory using an injected
+/// environment lookup.
+pub fn resolve_ple_weights_cache_root_with<F>(var: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let usable = |key: &str| var(key).filter(|value| !value.is_empty());
+    if let Some(explicit) = usable(GENIE_CACHE_DIR_ENV) {
+        return Some(PathBuf::from(explicit).join(WEIGHTS_CACHE_SUBDIR));
+    }
+    if let Some(home) = usable("HOME") {
+        return Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("genie")
+                .join(WEIGHTS_CACHE_SUBDIR),
+        );
+    }
+    None
+}
+
+/// Normalize a `weights_key` into a safe directory-name and header identity
+/// (`<= 64` ASCII hex/safe bytes). Rejects empty keys.
+fn normalize_weights_key(weights_key: &str) -> Option<String> {
+    if weights_key.is_empty() {
+        return None;
+    }
+    let is_safe_direct = weights_key.len() <= PLE_PACKED_ROWS_MAX_KEY_BYTES
+        && weights_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if is_safe_direct {
+        return Some(weights_key.to_owned());
+    }
+    let digest = Sha256::digest(weights_key.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Build the target path for a packed single-`pread` PLE row file under
+/// `weights_cache_root`:
+/// `<weights_cache_root>/<weights_key>/ple-rows.bin` for the primary PLE layer
+/// (`ple_layer_index == 0`), or `ple-rows-layer-<layer_idx>.bin` for additional
+/// PLE layers.
+pub fn ple_packed_rows_path(
+    weights_cache_root: &Path,
+    weights_key: &str,
+    ple_layer_index: usize,
+    layer_idx: usize,
+) -> Option<PathBuf> {
+    let key = normalize_weights_key(weights_key)?;
+    let filename = if ple_layer_index == 0 {
+        PLE_PACKED_ROWS_FILENAME.to_owned()
+    } else {
+        format!("ple-rows-layer-{layer_idx}.bin")
+    };
+    Some(weights_cache_root.join(key).join(filename))
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+    file.read_exact_at(dst, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(_file: &File, _offset: u64, _dst: &mut [u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positioned pread is only supported on Unix",
+    ))
+}
+
+fn encode_scale_dtype(scale_dtype: RowCacheScaleDtype) -> u32 {
+    match scale_dtype {
+        RowCacheScaleDtype::Bf16 => 0,
+        RowCacheScaleDtype::F16 => 1,
+    }
+}
+
+fn decode_scale_dtype(raw: u32) -> Option<RowCacheScaleDtype> {
+    match raw {
+        0 => Some(RowCacheScaleDtype::Bf16),
+        1 => Some(RowCacheScaleDtype::F16),
+        _ => None,
+    }
+}
+
+/// Validated on-disk single-`pread` packed PLE row cache (`ple-rows.bin`).
+///
+/// Binary layout:
+/// - Bytes `0..128`: fixed little-endian header (`magic`, `version`, `layer_idx`,
+///   `scale_dtype`, `row_width`, `packed_row_bytes`, `meta_row_bytes`,
+///   `row_stride`, `weights_key_len`, `row_count`, `payload_bytes`, `reserved`,
+///   `weights_key[64]`).
+/// - Bytes `128..`: `row_count` contiguous rows of `row_stride = packed_row_bytes
+///   + meta_row_bytes` bytes (`[packed_nibbles | interleaved_(scale, bias)]`),
+///   collapsing 3 separate `F_NOCACHE` `pread` syscalls per cold miss into 1.
+#[derive(Debug)]
+pub struct PlePackedRowFile {
+    file: File,
+    path: PathBuf,
+    layer_idx: usize,
+    scale_dtype: RowCacheScaleDtype,
+    row_count: usize,
+    row_width: usize,
+    packed_row_bytes: usize,
+    meta_row_bytes: usize,
+    row_stride: usize,
+    pread_count: AtomicU64,
+}
+
+impl PlePackedRowFile {
+    /// Open and strictly validate an existing packed `ple-rows.bin` file.
+    pub fn open_validated(
+        path: &Path,
+        expected_weights_key: &str,
+        expected_layer_idx: usize,
+        expected_scale_dtype: RowCacheScaleDtype,
+        expected_row_count: usize,
+        expected_row_width: usize,
+    ) -> Result<Self, PleError> {
+        let norm_key = normalize_weights_key(expected_weights_key).ok_or_else(|| {
+            PleError::InvalidState("empty weights_key for packed PLE rows".to_owned())
+        })?;
+        if expected_row_width == 0 || !expected_row_width.is_multiple_of(64) {
+            return Err(PleError::InvalidShape {
+                context: "PlePackedRowFile::open_validated",
+                detail: format!(
+                    "row_width ({expected_row_width}) must be a positive multiple of 64"
+                ),
+            });
+        }
+        let file = match crate::mmap::open_nocache_readonly(path) {
+            Ok(f) => f,
+            Err(_) => File::open(path).map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to open packed PLE row file {}: {err}",
+                    path.display()
+                ))
+            })?,
+        };
+        let file_len = file
+            .metadata()
+            .map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to stat packed PLE row file {}: {err}",
+                    path.display()
+                ))
+            })?
+            .len();
+        if file_len < PLE_PACKED_ROWS_HEADER_BYTES as u64 {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE row file {} too short ({file_len} bytes)",
+                path.display()
+            )));
+        }
+
+        let mut hdr = [0u8; PLE_PACKED_ROWS_HEADER_BYTES];
+        read_exact_at(&file, 0, &mut hdr).map_err(|err| {
+            PleError::InvalidState(format!(
+                "failed to read packed PLE header {}: {err}",
+                path.display()
+            ))
+        })?;
+
+        if hdr[0..8] != PLE_PACKED_ROWS_MAGIC {
+            return Err(PleError::InvalidState(
+                "invalid packed PLE row file magic".to_owned(),
+            ));
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        if version != PLE_PACKED_ROWS_VERSION {
+            return Err(PleError::InvalidState(format!(
+                "unsupported packed PLE row file version {version}"
+            )));
+        }
+        let layer_idx = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        if layer_idx != expected_layer_idx {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE layer_idx mismatch: expected {expected_layer_idx}, got {layer_idx}"
+            )));
+        }
+        let raw_dtype = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let scale_dtype = decode_scale_dtype(raw_dtype).ok_or_else(|| {
+            PleError::InvalidState(format!("invalid packed PLE scale_dtype tag {raw_dtype}"))
+        })?;
+        if scale_dtype != expected_scale_dtype {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE scale_dtype mismatch: expected {expected_scale_dtype:?}, got {scale_dtype:?}"
+            )));
+        }
+        let row_width = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+        let packed_row_bytes = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
+        let meta_row_bytes = u32::from_le_bytes(hdr[28..32].try_into().unwrap()) as usize;
+        let row_stride = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
+        let expected_packed = RowCacheGatherQ4G64Shape::packed_bytes_per_row(expected_row_width);
+        let expected_meta = RowCacheGatherQ4G64Shape::meta_bytes_per_row(expected_row_width);
+        let expected_stride = expected_packed + expected_meta;
+        if row_width != expected_row_width
+            || packed_row_bytes != expected_packed
+            || meta_row_bytes != expected_meta
+            || row_stride != expected_stride
+        {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE geometry mismatch: expected width={expected_row_width} stride={expected_stride}, got width={row_width} stride={row_stride}"
+            )));
+        }
+        let key_len = u32::from_le_bytes(hdr[36..40].try_into().unwrap()) as usize;
+        if key_len > PLE_PACKED_ROWS_MAX_KEY_BYTES {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE weights_key_len {key_len} exceeds {PLE_PACKED_ROWS_MAX_KEY_BYTES}"
+            )));
+        }
+        let key_bytes = &hdr[64..64 + key_len];
+        let key_pad = &hdr[64 + key_len..128];
+        if key_bytes != norm_key.as_bytes() || key_pad.iter().any(|&b| b != 0) {
+            return Err(PleError::InvalidState(
+                "packed PLE weights_key mismatch".to_owned(),
+            ));
+        }
+
+        let row_count_u64 = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+        let row_count = usize::try_from(row_count_u64).map_err(|_| {
+            PleError::InvalidState("packed PLE row_count overflows usize".to_owned())
+        })?;
+        if row_count != expected_row_count {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE row_count mismatch: expected {expected_row_count}, got {row_count}"
+            )));
+        }
+        let payload_bytes = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
+        let reserved = u64::from_le_bytes(hdr[56..64].try_into().unwrap());
+        if reserved != 0 {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE header reserved field must be 0, got {reserved}"
+            )));
+        }
+        let expected_payload = (row_count as u64)
+            .checked_mul(row_stride as u64)
+            .ok_or_else(|| {
+                PleError::InvalidState("packed PLE payload byte size overflow".to_owned())
+            })?;
+        let expected_file_len = (PLE_PACKED_ROWS_HEADER_BYTES as u64)
+            .checked_add(expected_payload)
+            .ok_or_else(|| {
+                PleError::InvalidState("packed PLE total file size overflow".to_owned())
+            })?;
+        if payload_bytes != expected_payload || file_len != expected_file_len {
+            return Err(PleError::InvalidState(format!(
+                "packed PLE byte length mismatch: expected file={expected_file_len} payload={expected_payload}, got file={file_len} payload={payload_bytes}"
+            )));
+        }
+
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            layer_idx,
+            scale_dtype,
+            row_count,
+            row_width,
+            packed_row_bytes,
+            meta_row_bytes,
+            row_stride,
+            pread_count: AtomicU64::new(0),
+        })
+    }
+
+    /// Build `path` atomically (write unique sibling temp file + `fs::rename`)
+    /// from any uniform `Q4G64` [`PleTableSource`] and return the validated
+    /// `F_NOCACHE` reader handle.
+    pub fn build_atomic_from_source<S: PleTableSource + Send + Sync>(
+        path: &Path,
+        source: &S,
+        weights_key: &str,
+        layer_idx: usize,
+    ) -> Result<Self, PleError> {
+        let norm_key = normalize_weights_key(weights_key).ok_or_else(|| {
+            PleError::InvalidState("empty weights_key for packed PLE rows".to_owned())
+        })?;
+        let scale_dtype = source.uniform_q4g64_scale_dtype().ok_or_else(|| {
+            PleError::InvalidState("source is not uniform Q4G64 for packed PLE rows".to_owned())
+        })?;
+        let row_count = source.row_count().ok_or_else(|| {
+            PleError::InvalidState(
+                "source does not expose row_count for packed PLE rows".to_owned(),
+            )
+        })?;
+        let row_width = source.row_width();
+        let packed_row_bytes = RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width);
+        let meta_row_bytes = RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width);
+        let row_stride = packed_row_bytes + meta_row_bytes;
+        let payload_bytes = (row_count as u64)
+            .checked_mul(row_stride as u64)
+            .ok_or_else(|| {
+                PleError::InvalidState("packed PLE payload byte size overflow".to_owned())
+            })?;
+
+        let parent = path.parent().ok_or_else(|| {
+            PleError::InvalidState(format!(
+                "packed PLE path {} has no parent directory",
+                path.display()
+            ))
+        })?;
+        fs::create_dir_all(parent).map_err(|err| {
+            PleError::InvalidState(format!(
+                "failed to create packed PLE cache dir {}: {err}",
+                parent.display()
+            ))
+        })?;
+
+        let tmp_id = PACKED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(PLE_PACKED_ROWS_FILENAME);
+        let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{tmp_id}", std::process::id()));
+
+        let write_result = (|| -> Result<(), PleError> {
+            let tmp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|err| {
+                    PleError::InvalidState(format!(
+                        "failed to create packed PLE temp file {}: {err}",
+                        tmp_path.display()
+                    ))
+                })?;
+            let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, tmp_file);
+
+            let mut hdr = [0u8; PLE_PACKED_ROWS_HEADER_BYTES];
+            hdr[0..8].copy_from_slice(&PLE_PACKED_ROWS_MAGIC);
+            hdr[8..12].copy_from_slice(&PLE_PACKED_ROWS_VERSION.to_le_bytes());
+            hdr[12..16].copy_from_slice(&(layer_idx as u32).to_le_bytes());
+            hdr[16..20].copy_from_slice(&encode_scale_dtype(scale_dtype).to_le_bytes());
+            hdr[20..24].copy_from_slice(&(row_width as u32).to_le_bytes());
+            hdr[24..28].copy_from_slice(&(packed_row_bytes as u32).to_le_bytes());
+            hdr[28..32].copy_from_slice(&(meta_row_bytes as u32).to_le_bytes());
+            hdr[32..36].copy_from_slice(&(row_stride as u32).to_le_bytes());
+            hdr[36..40].copy_from_slice(&(norm_key.len() as u32).to_le_bytes());
+            hdr[40..48].copy_from_slice(&(row_count as u64).to_le_bytes());
+            hdr[48..56].copy_from_slice(&payload_bytes.to_le_bytes());
+            hdr[56..64].copy_from_slice(&0u64.to_le_bytes());
+            hdr[64..64 + norm_key.len()].copy_from_slice(norm_key.as_bytes());
+            writer.write_all(&hdr).map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to write packed PLE header {}: {err}",
+                    tmp_path.display()
+                ))
+            })?;
+
+            const BATCH_ROWS: usize = 65_536;
+            let mut batch_buf = vec![0u8; row_count.min(BATCH_ROWS) * row_stride];
+            let mut scratch_w = Vec::new();
+            let mut scratch_s = Vec::new();
+            let mut scratch_b = Vec::new();
+            let mut row_start = 0usize;
+            while row_start < row_count {
+                let batch_len = (row_count - row_start).min(BATCH_ROWS);
+                let slice = &mut batch_buf[..batch_len * row_stride];
+                source.read_flat_rows_interleaved_q4g64(
+                    row_start,
+                    batch_len,
+                    slice,
+                    &mut scratch_w,
+                    &mut scratch_s,
+                    &mut scratch_b,
+                )?;
+                writer.write_all(slice).map_err(|err| {
+                    PleError::InvalidState(format!(
+                        "failed to write packed PLE rows {}: {err}",
+                        tmp_path.display()
+                    ))
+                })?;
+                row_start += batch_len;
+            }
+
+            writer.flush().map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to flush packed PLE temp file {}: {err}",
+                    tmp_path.display()
+                ))
+            })?;
+            let inner_file = writer.into_inner().map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to finalize packed PLE temp file {}: {}",
+                    tmp_path.display(),
+                    err.error()
+                ))
+            })?;
+            inner_file.sync_data().map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to sync packed PLE temp file {}: {err}",
+                    tmp_path.display()
+                ))
+            })?;
+            drop(inner_file);
+
+            fs::rename(&tmp_path, path).map_err(|err| {
+                PleError::InvalidState(format!(
+                    "failed to rename packed PLE file {} -> {}: {err}",
+                    tmp_path.display(),
+                    path.display()
+                ))
+            })?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        Self::open_validated(
+            path,
+            weights_key,
+            layer_idx,
+            scale_dtype,
+            row_count,
+            row_width,
+        )
+    }
+
+    /// Read one contiguous `(packed, interleaved_meta)` row in a single `pread` syscall.
+    pub fn read_row_raw_q4g64(
+        &self,
+        global_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        if global_row >= self.row_count {
+            return Err(PleError::InvalidShape {
+                context: "PlePackedRowFile::read_row_raw_q4g64",
+                detail: format!(
+                    "global_row {global_row} out of bounds (row_count = {})",
+                    self.row_count
+                ),
+            });
+        }
+        if dst_packed.len() != self.packed_row_bytes || dst_meta.len() != self.meta_row_bytes {
+            return Err(PleError::InvalidShape {
+                context: "PlePackedRowFile::read_row_raw_q4g64",
+                detail: format!(
+                    "expected packed={}B meta={}B, got packed={}B meta={}B",
+                    self.packed_row_bytes,
+                    self.meta_row_bytes,
+                    dst_packed.len(),
+                    dst_meta.len()
+                ),
+            });
+        }
+        let offset = (PLE_PACKED_ROWS_HEADER_BYTES as u64)
+            .checked_add((global_row as u64).saturating_mul(self.row_stride as u64))
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "PlePackedRowFile::read_row_raw_q4g64",
+                detail: "packed row file offset overflow".to_owned(),
+            })?;
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf;
+        let row_buf: &mut [u8] = if self.row_stride <= stack_buf.len() {
+            &mut stack_buf[..self.row_stride]
+        } else {
+            heap_buf = vec![0u8; self.row_stride];
+            &mut heap_buf
+        };
+        read_exact_at(&self.file, offset, row_buf).map_err(|err| {
+            PleError::InvalidState(format!(
+                "packed PLE single-pread failed at row {global_row} ({}): {err}",
+                self.path.display()
+            ))
+        })?;
+        self.pread_count.fetch_add(1, Ordering::Relaxed);
+        dst_packed.copy_from_slice(&row_buf[..self.packed_row_bytes]);
+        dst_meta.copy_from_slice(&row_buf[self.packed_row_bytes..self.row_stride]);
+        Ok(())
+    }
+
+    /// Path of the backing packed row file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Total single-`pread` row reads issued against this file.
+    pub fn pread_count(&self) -> u64 {
+        self.pread_count.load(Ordering::Relaxed)
+    }
+
+    /// Row stride in bytes (`packed_row_bytes + meta_row_bytes`).
+    pub const fn row_stride(&self) -> usize {
+        self.row_stride
+    }
+
+    /// Number of packed rows stored in this file.
+    pub const fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Layer index encoded in the header.
+    pub const fn layer_idx(&self) -> usize {
+        self.layer_idx
+    }
+}
+
+/// [`PleTableSource`] adapter that serves uniform `Q4G64` PLE rows via a
+/// single contiguous `F_NOCACHE` `pread` from `ple-rows.bin` when available,
+/// falling back seamlessly to the underlying 3-read source if the cache
+/// directory is read-only, unavailable, or the table is non-`Q4G64`.
+#[derive(Debug)]
+pub struct PackedPleTable<S: PleTableSource> {
+    inner: S,
+    packed: Option<PlePackedRowFile>,
+}
+
+impl<S: PleTableSource> PackedPleTable<S> {
+    /// Wrap `inner` without a packed single-`pread` cache file (legacy 3-read path).
+    pub const fn uncached(inner: S) -> Self {
+        Self {
+            inner,
+            packed: None,
+        }
+    }
+
+    /// Whether cold row reads are served by the single-`pread` packed file.
+    pub const fn is_packed_active(&self) -> bool {
+        self.packed.is_some()
+    }
+
+    /// Backing `ple-rows.bin` path when packed single-`pread` is active.
+    pub fn packed_path(&self) -> Option<&Path> {
+        self.packed.as_ref().map(PlePackedRowFile::path)
+    }
+
+    /// Total single-`pread` reads served by the packed file (`0` when uncached).
+    pub fn packed_pread_count(&self) -> u64 {
+        self.packed
+            .as_ref()
+            .map_or(0, PlePackedRowFile::pread_count)
+    }
+
+    /// Borrow the underlying PLE table source.
+    pub const fn inner(&self) -> &S {
+        &self.inner
+    }
+}
+
+impl<S: PleTableSource + Send + Sync> PackedPleTable<S> {
+    /// Open and validate `path`, atomically rebuilding it from `inner` if missing,
+    /// corrupted, or mismatched. Falls back cleanly to `inner` if the cache
+    /// directory is read-only or unavailable, or if `inner` is not uniform `Q4G64`.
+    pub fn open_or_build(inner: S, path: &Path, weights_key: &str, layer_idx: usize) -> Self {
+        let Some(scale_dtype) = inner.uniform_q4g64_scale_dtype() else {
+            return Self::uncached(inner);
+        };
+        let Some(row_count) = inner.row_count() else {
+            return Self::uncached(inner);
+        };
+        let row_width = inner.row_width();
+        if let Ok(validated) = PlePackedRowFile::open_validated(
+            path,
+            weights_key,
+            layer_idx,
+            scale_dtype,
+            row_count,
+            row_width,
+        ) {
+            return Self {
+                inner,
+                packed: Some(validated),
+            };
+        }
+        match PlePackedRowFile::build_atomic_from_source(path, &inner, weights_key, layer_idx) {
+            Ok(built) => Self {
+                inner,
+                packed: Some(built),
+            },
+            Err(_) => {
+                // SLOW PATH (read-only or unavailable weights-cache dir): fall back
+                // cleanly to the existing 3-read mmap/pread path on `inner`.
+                Self::uncached(inner)
+            }
+        }
+    }
+
+    /// Like [`Self::open_or_build`], resolving the cache path under
+    /// `$GENIE_CACHE_DIR/weights-cache/<weights_key>/ple-rows.bin` (default
+    /// `~/.cache/genie/weights-cache/<weights_key>/ple-rows.bin`).
+    pub fn open_or_build_default(
+        inner: S,
+        weights_key: &str,
+        ple_layer_index: usize,
+        layer_idx: usize,
+    ) -> Self {
+        let Some(root) = resolve_ple_weights_cache_root() else {
+            return Self::uncached(inner);
+        };
+        let Some(path) = ple_packed_rows_path(&root, weights_key, ple_layer_index, layer_idx)
+        else {
+            return Self::uncached(inner);
+        };
+        Self::open_or_build(inner, &path, weights_key, layer_idx)
+    }
+}
+
+impl<S: PleTableSource> PleTableSource for PackedPleTable<S> {
+    fn row_width(&self) -> usize {
+        self.inner.row_width()
+    }
+
+    fn row_count(&self) -> Option<usize> {
+        self.inner.row_count()
+    }
+
+    fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
+        if let Some(packed) = &self.packed {
+            if dst.len() != packed.row_width {
+                return Err(PleError::InvalidShape {
+                    context: "PackedPleTable::read_lookup_f32",
+                    detail: format!("expected width {}, got {}", packed.row_width, dst.len()),
+                });
+            }
+            let mut p_stack = [0u8; 256];
+            let mut m_stack = [0u8; 64];
+            let (mut p_heap, mut m_heap);
+            let p_dst: &mut [u8] = if packed.packed_row_bytes <= p_stack.len() {
+                &mut p_stack[..packed.packed_row_bytes]
+            } else {
+                p_heap = vec![0u8; packed.packed_row_bytes];
+                &mut p_heap
+            };
+            let m_dst: &mut [u8] = if packed.meta_row_bytes <= m_stack.len() {
+                &mut m_stack[..packed.meta_row_bytes]
+            } else {
+                m_heap = vec![0u8; packed.meta_row_bytes];
+                &mut m_heap
+            };
+            packed.read_row_raw_q4g64(lookup.global_row, p_dst, m_dst)?;
+            dequant_raw_q4g64_to_f32(p_dst, m_dst, packed.scale_dtype, dst);
+            return Ok(());
+        }
+        self.inner.read_lookup_f32(lookup, dst)
+    }
+
+    fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
+        self.inner.uniform_q4g64_scale_dtype()
+    }
+
+    fn read_lookup_raw_q4g64(
+        &self,
+        lookup: PleHeadLookup,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        if let Some(packed) = &self.packed {
+            return packed.read_row_raw_q4g64(lookup.global_row, dst_packed, dst_meta);
+        }
+        self.inner
+            .read_lookup_raw_q4g64(lookup, dst_packed, dst_meta)
+    }
+
+    fn read_flat_row_raw_q4g64(
+        &self,
+        flat_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        if let Some(packed) = &self.packed {
+            return packed.read_row_raw_q4g64(flat_row, dst_packed, dst_meta);
+        }
+        self.inner
+            .read_flat_row_raw_q4g64(flat_row, dst_packed, dst_meta)
+    }
+
+    fn supports_split_raw_q4g64_parts(&self) -> bool {
+        if self.packed.is_some() {
+            // Single-pread packed layout reads (weight, scales, biases) in one
+            // contiguous syscall; disable legacy 3-part split dispatch.
+            false
+        } else {
+            self.inner.supports_split_raw_q4g64_parts()
+        }
+    }
+
+    fn read_lookup_raw_q4g64_part(
+        &self,
+        lookup: PleHeadLookup,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.inner.read_lookup_raw_q4g64_part(lookup, part, dst)
     }
 }
 
@@ -946,6 +1762,7 @@ struct PlePreadJob {
     /// Flat pre-allocated staging storage (zero per-miss `Mutex<Vec<...>>` allocations).
     staging: Mutex<PlePreadStaging>,
     first_err: Mutex<Option<PleError>>,
+    canceled: AtomicBool,
     next_idx: AtomicUsize,
     remaining: AtomicUsize,
     done_lock: Mutex<()>,
@@ -970,6 +1787,7 @@ impl PlePreadJob {
                 buf: vec![0.0f32; count * width],
             }),
             first_err: Mutex::new(None),
+            canceled: AtomicBool::new(false),
             next_idx: AtomicUsize::new(0),
             remaining: AtomicUsize::new(count),
             done_lock: Mutex::new(()),
@@ -1002,6 +1820,7 @@ impl PlePreadJob {
                     biases: vec![0u8; count * sb_row_bytes],
                 }),
                 first_err: Mutex::new(None),
+                canceled: AtomicBool::new(false),
                 next_idx: AtomicUsize::new(0),
                 remaining: AtomicUsize::new(work_count),
                 done_lock: Mutex::new(()),
@@ -1021,12 +1840,26 @@ impl PlePreadJob {
                     meta: vec![0u8; count * meta_row_bytes],
                 }),
                 first_err: Mutex::new(None),
+                canceled: AtomicBool::new(false),
                 next_idx: AtomicUsize::new(0),
                 remaining: AtomicUsize::new(count),
                 done_lock: Mutex::new(()),
                 done_cv: Condvar::new(),
             })
         }
+    }
+
+    fn cancel(&self) {
+        self.canceled.store(true, Ordering::Release);
+        let _done = self
+            .done_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.done_cv.notify_all();
+    }
+
+    fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
     }
 
     fn execute_index(&self, work_id: usize) {
@@ -1158,6 +1991,9 @@ impl PlePreadJob {
     fn drain_available(&self) {
         let len = self.work_count;
         loop {
+            if self.canceled.load(Ordering::Acquire) {
+                break;
+            }
             let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
             if idx >= len {
                 break;
@@ -1167,19 +2003,20 @@ impl PlePreadJob {
     }
 
     fn wait_completed(&self) {
-        if self.remaining.load(Ordering::Acquire) == 0 {
+        if self.remaining.load(Ordering::Acquire) == 0 || self.canceled.load(Ordering::Acquire) {
             return;
         }
         // Help workers drain any unclaimed miss indices before blocking.
         self.drain_available();
-        if self.remaining.load(Ordering::Acquire) == 0 {
+        if self.remaining.load(Ordering::Acquire) == 0 || self.canceled.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self
             .done_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while self.remaining.load(Ordering::Acquire) != 0 {
+        while self.remaining.load(Ordering::Acquire) != 0 && !self.canceled.load(Ordering::Acquire)
+        {
             guard = self
                 .done_cv
                 .wait(guard)
@@ -1260,7 +2097,7 @@ impl PlePreadPool {
                 loop {
                     if let Some(job) = guard.jobs.front() {
                         let len = job.work_count;
-                        if job.next_idx.load(Ordering::Relaxed) < len {
+                        if !job.is_canceled() && job.next_idx.load(Ordering::Relaxed) < len {
                             break Some(Arc::clone(job));
                         }
                         guard.jobs.pop_front();
@@ -1392,6 +2229,73 @@ impl PlePrefetchTicket {
     /// Returns `true` when background `pread` workers are fetching uncached rows.
     pub const fn has_pending_io(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Cancel any in-flight background `pread` work immediately.
+    pub fn cancel(mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+    }
+}
+
+impl Drop for PlePrefetchTicket {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+    }
+}
+
+fn fingerprint_chunk_readahead(token_context: &[i64], token_ids: &[u32]) -> u64 {
+    let mut h = splitmix64(token_context.len() as u64 ^ ((token_ids.len() as u64) << 32));
+    for &ctx in token_context {
+        h = splitmix64(h ^ (ctx as u64));
+    }
+    for &tok in token_ids {
+        h = splitmix64(h ^ u64::from(tok));
+    }
+    h
+}
+
+/// Cross-chunk async PLE read-ahead ticket launched while chunk `k` executes on
+/// the GPU and consumed (or discarded on mismatch/cancel) when chunk `k + 1`
+/// begins.
+#[derive(Debug)]
+pub struct PleReadaheadTicket {
+    pre_token_context: Vec<i64>,
+    post_token_context: Vec<i64>,
+    token_ids: Vec<u32>,
+    fingerprint: u64,
+    eviction_generation: u64,
+    hit_count: u64,
+    miss_count: u64,
+    ticket: PlePrefetchTicket,
+}
+
+impl PleReadaheadTicket {
+    /// Returns `true` when `token_context` and `token_ids` match the exact
+    /// chunk this read-ahead was launched for.
+    pub fn matches(&self, token_context: &[i64], token_ids: &[u32]) -> bool {
+        if self.token_ids.len() != token_ids.len()
+            || self.pre_token_context.len() != token_context.len()
+        {
+            return false;
+        }
+        if self.fingerprint != fingerprint_chunk_readahead(token_context, token_ids) {
+            return false;
+        }
+        self.pre_token_context == token_context && self.token_ids == token_ids
+    }
+
+    /// Returns `true` when background `pread` workers are fetching uncached rows.
+    pub const fn has_pending_io(&self) -> bool {
+        self.ticket.has_pending_io()
+    }
+
+    /// Cancel any in-flight background `pread` work immediately.
+    pub fn cancel(self) {
+        self.ticket.cancel();
     }
 }
 
@@ -1565,6 +2469,47 @@ fn next_geometric_slab_capacity(current: usize, needed: usize, max_cap: usize) -
     cap.max(needed).min(ceiling)
 }
 
+fn prefault_byte_slice(slice: &mut [u8], start_byte: usize) {
+    let len = slice.len();
+    if start_byte >= len {
+        return;
+    }
+    let mut off = start_byte;
+    while off < len {
+        slice[off] = 0;
+        off = off.saturating_add(PREFAULT_PAGE_STRIDE_BYTES);
+    }
+    slice[len - 1] = 0;
+}
+
+fn prefault_f32_slice(slice: &mut [f32], start_elem: usize) {
+    let len = slice.len();
+    if start_elem >= len {
+        return;
+    }
+    let stride = (PREFAULT_PAGE_STRIDE_BYTES / size_of::<f32>()).max(1);
+    let mut off = start_elem;
+    while off < len {
+        slice[off] = 0.0;
+        off = off.saturating_add(stride);
+    }
+    slice[len - 1] = 0.0;
+}
+
+fn prefault_u16_slice(slice: &mut [u16], start_elem: usize) {
+    let len = slice.len();
+    if start_elem >= len {
+        return;
+    }
+    let stride = (PREFAULT_PAGE_STRIDE_BYTES / size_of::<u16>()).max(1);
+    let mut off = start_elem;
+    while off < len {
+        slice[off] = 0;
+        off = off.saturating_add(stride);
+    }
+    slice[len - 1] = 0;
+}
+
 #[derive(Debug)]
 enum PleRowSlab {
     Fp32(Vec<f32>),
@@ -1584,20 +2529,58 @@ impl PleRowSlab {
         matches!(self, Self::GpuQ4G64 { .. })
     }
 
-    fn push_row_f32(&mut self, row: &[f32]) {
+    fn prefaulted_slots(&self, row_width: usize) -> usize {
+        if row_width == 0 {
+            return 0;
+        }
         match self {
-            Self::Fp32(buf) => buf.extend_from_slice(row),
-            Self::Bf16(buf) => {
-                buf.reserve(row.len());
-                for &v in row {
-                    buf.push(f32_to_bf16_bits(v));
+            Self::Fp32(buf) => buf.len() / row_width,
+            Self::Bf16(buf) => buf.len() / row_width,
+            Self::GpuQ4G64 {
+                allocated_slots, ..
+            } => *allocated_slots,
+        }
+    }
+
+    /// Grow and pre-fault host RAM LRU slab pages geometrically off the hot path.
+    fn ensure_host_prefaulted_slots(
+        &mut self,
+        row_width: usize,
+        needed_slots: usize,
+        max_rows: usize,
+    ) {
+        if row_width == 0 || max_rows == 0 || needed_slots == 0 {
+            return;
+        }
+        let target = needed_slots.min(max_rows);
+        match self {
+            Self::Fp32(buf) => {
+                let current_slots = buf.len() / row_width;
+                if target <= current_slots {
+                    return;
                 }
+                let new_slots = next_geometric_slab_capacity(current_slots, target, max_rows);
+                let old_elems = current_slots * row_width;
+                let new_elems = new_slots * row_width;
+                buf.resize(new_elems, 0.0);
+                prefault_f32_slice(buf, old_elems);
+            }
+            Self::Bf16(buf) => {
+                let current_slots = buf.len() / row_width;
+                if target <= current_slots {
+                    return;
+                }
+                let new_slots = next_geometric_slab_capacity(current_slots, target, max_rows);
+                let old_elems = current_slots * row_width;
+                let new_elems = new_slots * row_width;
+                buf.resize(new_elems, 0);
+                prefault_u16_slice(buf, old_elems);
             }
             Self::GpuQ4G64 { .. } => {}
         }
     }
 
-    fn overwrite_row_f32(&mut self, slot: usize, row_width: usize, row: &[f32]) {
+    fn write_row_f32(&mut self, slot: usize, row_width: usize, row: &[f32]) {
         let start = slot * row_width;
         match self {
             Self::Fp32(buf) => buf[start..start + row_width].copy_from_slice(row),
@@ -1735,6 +2718,7 @@ pub struct PleRowCache<S: PleTableSource> {
     round_epoch: u32,
     slab: PleRowSlab,
     evict_cursor: usize,
+    eviction_generation: u64,
     hits: u64,
     misses: u64,
     pread_pool: PlePreadPool,
@@ -1784,6 +2768,7 @@ impl<S: PleTableSource> PleRowCache<S> {
             round_epoch: 0,
             slab,
             evict_cursor: 0,
+            eviction_generation: 0,
             hits: 0,
             misses: 0,
             pread_pool: PlePreadPool::new(DEFAULT_PLE_PREAD_THREADS),
@@ -1803,6 +2788,26 @@ impl<S: PleTableSource> PleRowCache<S> {
             } => *allocated_slots,
             _ => 0,
         }
+    }
+
+    /// Number of pre-faulted slots currently backed in the active RAM/GPU LRU slab.
+    pub fn prefaulted_slots(&self) -> usize {
+        self.slab.prefaulted_slots(self.row_width)
+    }
+
+    /// Pre-fault bounded host RAM LRU slab pages off the hot path for `Fp32`/`Bf16`
+    /// slabs so cold PLE misses avoid kernel page-fault storms during prefill.
+    pub fn prefault_slab_headroom(&mut self, max_new_rows: usize) {
+        if self.max_rows == 0 || max_new_rows == 0 || self.slab.is_gpu_q4g64() {
+            return;
+        }
+        let needed = self
+            .slot_keys
+            .len()
+            .saturating_add(max_new_rows)
+            .min(self.max_rows);
+        self.slab
+            .ensure_host_prefaulted_slots(self.row_width, needed, self.max_rows);
     }
 
     /// Borrow the underlying table source.
@@ -1861,6 +2866,7 @@ impl<S: PleTableSource> PleRowCache<S> {
             meta,
         } = &mut self.slab
         else {
+            self.prefault_slab_headroom(max_new_rows);
             return Ok(());
         };
         if max_new_rows == 0 && *allocated_slots > 0 {
@@ -1908,14 +2914,18 @@ impl<S: PleTableSource> PleRowCache<S> {
         let mut new_meta_view = HostBufferMutView::whole(&new_meta);
 
         let used_rows = self.slot_keys.len();
+        let copy_p = used_rows * *packed_row_bytes;
+        let copy_m = used_rows * *meta_row_bytes;
         if used_rows > 0 {
             if let (Some(old_p), Some(old_m)) = (packed.as_ref(), meta.as_ref()) {
-                let copy_p = used_rows * *packed_row_bytes;
-                let copy_m = used_rows * *meta_row_bytes;
                 new_packed_view.write_bytes_at(0, &old_p.as_slice()[..copy_p])?;
                 new_meta_view.write_bytes_at(0, &old_m.as_slice()[..copy_m])?;
             }
         }
+        // Pre-fault newly grown `StorageModeShared` pages off the hot path so
+        // cold PLE miss staging avoids kernel page-fault storms during prefill.
+        prefault_byte_slice(new_packed_view.as_mut_slice(), copy_p);
+        prefault_byte_slice(new_meta_view.as_mut_slice(), copy_m);
 
         gpu_slab.row_width = self.row_width;
         gpu_slab.scale_dtype = *scale_dtype;
@@ -1956,7 +2966,7 @@ impl<S: PleTableSource> PleRowCache<S> {
         let mut slot = self.evict_cursor;
         let max_scan = self.max_rows.saturating_mul(2);
         for _ in 0..max_scan {
-            if self.slot_pin_epoch[slot] != epoch {
+            if epoch == 0 || self.slot_pin_epoch[slot] != epoch {
                 if self.referenced[slot] == 0 {
                     self.evict_cursor = if slot + 1 >= self.max_rows {
                         0
@@ -1965,6 +2975,7 @@ impl<S: PleTableSource> PleRowCache<S> {
                     };
                     let old_key = self.slot_keys[slot];
                     self.entries.remove(&old_key);
+                    self.eviction_generation = self.eviction_generation.wrapping_add(1);
                     self.slot_keys[slot] = key;
                     self.referenced[slot] = 1;
                     self.slot_pin_epoch[slot] = epoch;
@@ -1987,18 +2998,17 @@ impl<S: PleTableSource> PleRowCache<S> {
             return;
         }
         let existed = self.entries.contains_key(&key);
-        let prev_len = self.slot_keys.len();
         let Some(slot) = self.alloc_clock_slot(key, 0) else {
             return;
         };
         if existed {
             return;
         }
-        if slot == prev_len {
-            self.slab.push_row_f32(row);
-        } else {
-            self.slab.overwrite_row_f32(slot, self.row_width, row);
+        if slot >= self.slab.prefaulted_slots(self.row_width) {
+            self.slab
+                .ensure_host_prefaulted_slots(self.row_width, slot + 1, self.max_rows);
         }
+        self.slab.write_row_f32(slot, self.row_width, row);
     }
 
     fn insert_cached_row_raw_q4g64(
@@ -2312,6 +3322,19 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         ngram_heads: usize,
         lookups: &[PleHeadLookup],
     ) -> Result<PlePrefetchTicket, PleError> {
+        let (ticket, hits, misses) =
+            self.prefetch_embeddings_inner(tokens, ngram_heads, lookups)?;
+        self.hits += hits;
+        self.misses += misses;
+        Ok(ticket)
+    }
+
+    fn prefetch_embeddings_inner(
+        &mut self,
+        tokens: usize,
+        ngram_heads: usize,
+        lookups: &[PleHeadLookup],
+    ) -> Result<(PlePrefetchTicket, u64, u64), PleError> {
         if lookups.len() != tokens * ngram_heads {
             return Err(PleError::InvalidShape {
                 context: "PleRowCache::prefetch_embeddings",
@@ -2327,18 +3350,20 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         let mut miss_index_by_key: HashMap<u64, usize> = HashMap::new();
         let mut unique_misses: Vec<PleHeadLookup> = Vec::new();
         let mut miss_keys: Vec<u64> = Vec::new();
+        let mut hit_count = 0u64;
+        let mut miss_count = 0u64;
 
         for &lookup in lookups {
             let key = pack_ple_key(lookup.head_idx, lookup.local_row);
             if self.max_rows > 0 {
                 if let Some(&slot) = self.entries.get(&key) {
                     self.referenced[slot as usize] = 1;
-                    self.hits += 1;
+                    hit_count += 1;
                     slots.push(PleTicketSlot::Hit(key));
                     continue;
                 }
             }
-            self.misses += 1;
+            miss_count += 1;
             let miss_idx = if let Some(&existing) = miss_index_by_key.get(&key) {
                 existing
             } else {
@@ -2366,19 +3391,75 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
             }
         };
 
-        Ok(PlePrefetchTicket {
-            width,
-            slots,
-            miss_keys,
-            job,
+        Ok((
+            PlePrefetchTicket {
+                width,
+                slots,
+                miss_keys,
+                job,
+            },
+            hit_count,
+            miss_count,
+        ))
+    }
+
+    /// Launch cross-chunk async PLE read-ahead for `input_ids` given the
+    /// pre-chunk `token_context` (non-mutating on `token_context`).
+    ///
+    /// Background `pread` threads begin fetching chunk `k + 1` immediately while
+    /// chunk `k` executes on the GPU. Consume via [`Self::consume_chunk_readahead`]
+    /// or discard cleanly via [`PleReadaheadTicket::cancel`] / `Drop`.
+    pub fn prefetch_chunk_readahead(
+        &mut self,
+        hash_spec: &PleHashSpec,
+        token_context: &[i64],
+        input_ids: &[u32],
+    ) -> Result<PleReadaheadTicket, PleError> {
+        let mut post_token_context = token_context.to_vec();
+        let lookups = hash_spec.hash_tokens(input_ids, &mut post_token_context)?;
+        let (ticket, hit_count, miss_count) =
+            self.prefetch_embeddings_inner(input_ids.len(), hash_spec.ngram_heads, &lookups)?;
+        Ok(PleReadaheadTicket {
+            pre_token_context: token_context.to_vec(),
+            post_token_context,
+            token_ids: input_ids.to_vec(),
+            fingerprint: fingerprint_chunk_readahead(token_context, input_ids),
+            eviction_generation: self.eviction_generation,
+            hit_count,
+            miss_count,
+            ticket,
         })
+    }
+
+    /// Consume `readahead` if and only if `(token_context, input_ids)` match
+    /// and no cache eviction invalidated any pre-resolved hit slot.
+    ///
+    /// On match, advances `token_context` in place, accounts for hit/miss stats,
+    /// and returns `Ok(Some(ticket))`. On mismatch or invalidation, cancels the
+    /// background read-ahead job immediately and returns `Ok(None)`.
+    pub fn consume_chunk_readahead(
+        &mut self,
+        readahead: PleReadaheadTicket,
+        token_context: &mut [i64],
+        input_ids: &[u32],
+    ) -> Result<Option<PlePrefetchTicket>, PleError> {
+        if !readahead.matches(token_context, input_ids)
+            || readahead.eviction_generation != self.eviction_generation
+        {
+            readahead.cancel();
+            return Ok(None);
+        }
+        token_context.copy_from_slice(&readahead.post_token_context);
+        self.hits += readahead.hit_count;
+        self.misses += readahead.miss_count;
+        Ok(Some(readahead.ticket))
     }
 
     /// Wait for `ticket` to finish, scatter little-endian FP32 bytes directly into
     /// `dst_bytes` (`tokens * ngram_heads * width * 4` bytes), and populate the cache.
     pub fn finish_prefetch_into_le_bytes(
         &mut self,
-        ticket: PlePrefetchTicket,
+        mut ticket: PlePrefetchTicket,
         dst_bytes: &mut [u8],
     ) -> Result<(), PleError> {
         let expected_bytes = ticket.slots.len() * ticket.width * size_of::<f32>();
@@ -2392,7 +3473,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
             });
         }
 
-        let job_opt = ticket.job;
+        let job_opt = ticket.job.take();
+        let miss_keys = std::mem::take(&mut ticket.miss_keys);
         if let Some(job) = &job_opt {
             job.wait_completed();
             if let Some(err) = job
@@ -2438,11 +3520,11 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                             }
                         }
                     }
-                    if self.max_rows > 0 && !ticket.miss_keys.is_empty() {
-                        let total = ticket.miss_keys.len();
+                    if self.max_rows > 0 && !miss_keys.is_empty() {
+                        let total = miss_keys.len();
                         let keep = total.min(self.max_rows);
                         let skip = total - keep;
-                        for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                        for (m_idx, key) in miss_keys.into_iter().enumerate().skip(skip) {
                             let src = &buf[m_idx * *width..(m_idx + 1) * *width];
                             self.insert_cached_row_f32(key, src);
                         }
@@ -2489,16 +3571,14 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                             }
                         }
                     }
-                    if self.max_rows > 0
-                        && self.allocated_gpu_slots() > 0
-                        && !ticket.miss_keys.is_empty()
+                    if self.max_rows > 0 && self.allocated_gpu_slots() > 0 && !miss_keys.is_empty()
                     {
                         let epoch = self.bump_round_epoch();
-                        let total = ticket.miss_keys.len();
+                        let total = miss_keys.len();
                         let keep = total.min(self.max_rows).min(self.allocated_gpu_slots());
                         let skip = total - keep;
                         let mut overflow_cursor = 0usize;
-                        for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                        for (m_idx, key) in miss_keys.into_iter().enumerate().skip(skip) {
                             if self.slot_keys.len() >= self.allocated_gpu_slots()
                                 && self.slot_keys.len() < self.max_rows
                             {
@@ -2572,16 +3652,14 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                             }
                         }
                     }
-                    if self.max_rows > 0
-                        && self.allocated_gpu_slots() > 0
-                        && !ticket.miss_keys.is_empty()
+                    if self.max_rows > 0 && self.allocated_gpu_slots() > 0 && !miss_keys.is_empty()
                     {
                         let epoch = self.bump_round_epoch();
-                        let total = ticket.miss_keys.len();
+                        let total = miss_keys.len();
                         let keep = total.min(self.max_rows).min(self.allocated_gpu_slots());
                         let skip = total - keep;
                         let mut overflow_cursor = 0usize;
-                        for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                        for (m_idx, key) in miss_keys.into_iter().enumerate().skip(skip) {
                             if self.slot_keys.len() >= self.allocated_gpu_slots()
                                 && self.slot_keys.len() < self.max_rows
                             {
@@ -2625,10 +3703,14 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
     /// Wait for `ticket` to finish and insert all fetched rows into the cache
     /// without scattering into a destination byte buffer (used to overlap anchor
     /// PLE lookups with speculative drafting).
-    pub fn finish_prefetch_warmup(&mut self, ticket: PlePrefetchTicket) -> Result<(), PleError> {
-        let Some(job) = ticket.job else {
+    pub fn finish_prefetch_warmup(
+        &mut self,
+        mut ticket: PlePrefetchTicket,
+    ) -> Result<(), PleError> {
+        let Some(job) = ticket.job.take() else {
             return Ok(());
         };
+        let miss_keys = std::mem::take(&mut ticket.miss_keys);
         job.wait_completed();
         if let Some(err) = job
             .first_err
@@ -2638,7 +3720,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         {
             return Err(err);
         }
-        if self.max_rows == 0 || ticket.miss_keys.is_empty() {
+        if self.max_rows == 0 || miss_keys.is_empty() {
             return Ok(());
         }
         let staging = job
@@ -2647,10 +3729,10 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &*staging {
             PlePreadStaging::F32 { width, buf } => {
-                let total = ticket.miss_keys.len();
+                let total = miss_keys.len();
                 let keep = total.min(self.max_rows);
                 let skip = total - keep;
-                for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                for (m_idx, key) in miss_keys.into_iter().enumerate().skip(skip) {
                     let src = &buf[m_idx * *width..(m_idx + 1) * *width];
                     self.insert_cached_row_f32(key, src);
                 }
@@ -2665,11 +3747,11 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     return Ok(());
                 }
                 let epoch = self.bump_round_epoch();
-                let total = ticket.miss_keys.len();
+                let total = miss_keys.len();
                 let keep = total.min(self.max_rows).min(self.allocated_gpu_slots());
                 let skip = total - keep;
                 let mut overflow_cursor = 0usize;
-                for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                for (m_idx, key) in miss_keys.into_iter().enumerate().skip(skip) {
                     if self.slot_keys.len() >= self.allocated_gpu_slots()
                         && self.slot_keys.len() < self.max_rows
                     {
@@ -2707,11 +3789,11 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     &mut m_heap
                 };
                 let epoch = self.bump_round_epoch();
-                let total = ticket.miss_keys.len();
+                let total = miss_keys.len();
                 let keep = total.min(self.max_rows).min(self.allocated_gpu_slots());
                 let skip = total - keep;
                 let mut overflow_cursor = 0usize;
-                for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                for (m_idx, key) in miss_keys.into_iter().enumerate().skip(skip) {
                     if self.slot_keys.len() >= self.allocated_gpu_slots()
                         && self.slot_keys.len() < self.max_rows
                     {
@@ -3954,6 +5036,10 @@ mod tests {
             self.row_width
         }
 
+        fn row_count(&self) -> Option<usize> {
+            Some(self.row_count)
+        }
+
         fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
             let p_row = RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.row_width);
             let m_row = RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.row_width);
@@ -4155,6 +5241,555 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn weights_cache_root_and_packed_rows_path_resolution() {
+        let explicit = resolve_ple_weights_cache_root_with(|k| match k {
+            "GENIE_CACHE_DIR" => Some("/tmp/custom-genie-cache".to_owned()),
+            "HOME" => Some("/Users/example".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            explicit,
+            Some(PathBuf::from("/tmp/custom-genie-cache/weights-cache"))
+        );
+
+        // Empty GENIE_CACHE_DIR falls through to $HOME/.cache/genie/weights-cache.
+        let home_default = resolve_ple_weights_cache_root_with(|k| match k {
+            "GENIE_CACHE_DIR" => Some(String::new()),
+            "HOME" => Some("/Users/example".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            home_default,
+            Some(PathBuf::from("/Users/example/.cache/genie/weights-cache"))
+        );
+
+        let none = resolve_ple_weights_cache_root_with(|_| None);
+        assert_eq!(none, None);
+
+        let root = Path::new("/Users/example/.cache/genie/weights-cache");
+        let primary = ple_packed_rows_path(root, "deadbeef01234567", 0, 1).unwrap();
+        assert_eq!(
+            primary,
+            PathBuf::from(
+                "/Users/example/.cache/genie/weights-cache/deadbeef01234567/ple-rows.bin"
+            )
+        );
+        let secondary = ple_packed_rows_path(root, "deadbeef01234567", 1, 5).unwrap();
+        assert_eq!(
+            secondary,
+            PathBuf::from(
+                "/Users/example/.cache/genie/weights-cache/deadbeef01234567/ple-rows-layer-5.bin"
+            )
+        );
+        assert!(ple_packed_rows_path(root, "", 0, 1).is_none());
+    }
+
+    #[test]
+    fn packed_single_pread_matches_legacy_3_read_byte_for_byte() {
+        let dir = temp_dir("packed-parity");
+        let row_width = 128usize;
+        let row_count = 64usize;
+
+        for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+            let synthetic = SyntheticQ4G64PleTable::new(row_count, row_width, scale_dtype);
+            let weights_key = format!("testkey-{scale_dtype:?}");
+            let packed_path = dir.join(format!("{scale_dtype:?}")).join("ple-rows.bin");
+            let packed_table =
+                PackedPleTable::open_or_build(synthetic.clone(), &packed_path, &weights_key, 1);
+            assert!(packed_table.is_packed_active());
+            assert!(!PleTableSource::supports_split_raw_q4g64_parts(
+                &packed_table
+            ));
+            assert_eq!(packed_table.packed_path(), Some(packed_path.as_path()));
+
+            let p_len = RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width);
+            let m_len = RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width);
+            let expected_file_len =
+                (PLE_PACKED_ROWS_HEADER_BYTES + row_count * (p_len + m_len)) as u64;
+            assert_eq!(fs::metadata(&packed_path).unwrap().len(), expected_file_len);
+
+            // Verify every row matches byte-for-byte in raw Q4G64 and FP32 dequant,
+            // issuing exactly 1 pread per lookup.
+            let mut p_legacy = vec![0u8; p_len];
+            let mut m_legacy = vec![0u8; m_len];
+            let mut p_packed = vec![0u8; p_len];
+            let mut m_packed = vec![0u8; m_len];
+            let mut f_legacy = vec![0.0f32; row_width];
+            let mut f_packed = vec![0.0f32; row_width];
+
+            for r in 0..row_count {
+                let lk = PleHeadLookup {
+                    head_idx: r % 4,
+                    local_row: r,
+                    global_row: r,
+                };
+                synthetic
+                    .read_lookup_raw_q4g64(lk, &mut p_legacy, &mut m_legacy)
+                    .unwrap();
+                packed_table
+                    .read_lookup_raw_q4g64(lk, &mut p_packed, &mut m_packed)
+                    .unwrap();
+                assert_eq!(p_packed, p_legacy);
+                assert_eq!(m_packed, m_legacy);
+
+                synthetic.read_lookup_f32(lk, &mut f_legacy).unwrap();
+                packed_table.read_lookup_f32(lk, &mut f_packed).unwrap();
+                assert_eq!(f_packed, f_legacy);
+            }
+            assert_eq!(packed_table.packed_pread_count(), (row_count * 2) as u64);
+
+            // Re-opening warm cache reuses the validated file without rebuilding.
+            let reopened = PackedPleTable::open_or_build(synthetic, &packed_path, &weights_key, 1);
+            assert!(reopened.is_packed_active());
+            assert_eq!(reopened.packed_pread_count(), 0);
+        }
+
+        // Also test against a real Q4G64 safetensors PleMmapTable (3-read legacy vs 1-pread).
+        let model_dir = dir.join("q4-model");
+        fs::create_dir_all(&model_dir).unwrap();
+        let cfg_json = r#"{
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "quantization": { "group_size": 64, "bits": 4 },
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "vocab_size": 128,
+                "max_position_embeddings": 256,
+                "rms_norm_eps": 1e-6,
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 16,
+                "linear_value_head_dim": 16,
+                "linear_conv_kernel_dim": 4,
+                "indexer_n_heads": 2,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 16,
+                "indexer_budget": 8,
+                "indexer_compress_ratio": 4,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32,
+                "norm_topk_prob": true,
+                "hc_count": 4,
+                "hc_lowrank": 16,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": 256,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 1,
+                "ngram_vocab_size_base": 11,
+                "make_ngram_vocab_size_divisible_by": 4,
+                "split_ngram_parts": 1,
+                "seed": 42,
+                "output_gate_type": "sigmoid",
+                "eos_token_id": [15],
+                "rope_parameters": {
+                    "rope_theta": 10000000.0,
+                    "partial_rotary_factor": 0.5,
+                    "mrope_section": [2, 1, 1],
+                    "mrope_interleaved": true
+                }
+            }
+        }"#;
+        fs::write(model_dir.join("config.json"), cfg_json).unwrap();
+        let cfg = Qwen4Config::from_json_str(cfg_json).unwrap();
+        let spec = PleHashSpec::from_config(&cfg.text, 1).unwrap();
+        assert_eq!(spec.ple_head_dim, 128);
+        let rows = spec.padded_vocab_size;
+        let synth = SyntheticQ4G64PleTable::new(rows, 128, RowCacheScaleDtype::Bf16);
+        let groups = 128 / 64;
+        let mut scales_bytes = Vec::with_capacity(rows * groups * 2);
+        let mut biases_bytes = Vec::with_capacity(rows * groups * 2);
+        for r in 0..rows {
+            for g in 0..groups {
+                let off = r * (groups * 4) + g * 4;
+                scales_bytes.extend_from_slice(&synth.meta[off..off + 2]);
+                biases_bytes.extend_from_slice(&synth.meta[off + 2..off + 4]);
+            }
+        }
+        write_safetensors(
+            &model_dir.join("model.safetensors"),
+            &[
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+                    "U32",
+                    vec![rows, 128 / 8],
+                    synth.packed.clone(),
+                ),
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.scales",
+                    "BF16",
+                    vec![rows, groups],
+                    scales_bytes,
+                ),
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.biases",
+                    "BF16",
+                    vec![rows, groups],
+                    biases_bytes,
+                ),
+            ],
+        );
+        let weights = Qwen4Weights::open(&model_dir).unwrap();
+        let legacy_table = weights.open_ple_table(1).unwrap();
+        assert!(PleTableSource::supports_split_raw_q4g64_parts(
+            &legacy_table
+        ));
+        let packed_cache_path = dir
+            .join("weights-cache")
+            .join(weights.weight_identity())
+            .join("ple-rows.bin");
+        let packed_mmap = PackedPleTable::open_or_build(
+            weights.open_ple_table(1).unwrap(),
+            &packed_cache_path,
+            weights.weight_identity(),
+            1,
+        );
+        assert!(packed_mmap.is_packed_active());
+        assert!(!PleTableSource::supports_split_raw_q4g64_parts(
+            &packed_mmap
+        ));
+
+        let mut ctx = vec![spec.eos_token_id; spec.context_len()];
+        let lookups = spec.hash_tokens(&[3, 7, 15, 9, 11, 2], &mut ctx).unwrap();
+        let mut legacy_cache = PleRowCache::new(legacy_table, 0);
+        let mut packed_cache = PleRowCache::new(packed_mmap, 0);
+        let legacy_emb = legacy_cache
+            .gather_embeddings(6, spec.ngram_heads, &lookups)
+            .unwrap();
+        let packed_emb = packed_cache
+            .gather_embeddings(6, spec.ngram_heads, &lookups)
+            .unwrap();
+        assert_eq!(packed_emb, legacy_emb);
+        assert_eq!(
+            packed_cache.source().packed_pread_count(),
+            lookups.len() as u64
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_truncated_mismatched_packed_file_rebuilds_and_readonly_falls_back() {
+        let dir = temp_dir("packed-corrupt");
+        let row_width = 128usize;
+        let row_count = 32usize;
+        let source = SyntheticQ4G64PleTable::new(row_count, row_width, RowCacheScaleDtype::Bf16);
+        let packed_path = dir.join("cache").join("ple-rows.bin");
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // Build initial valid file.
+        let valid = PackedPleTable::open_or_build(source.clone(), &packed_path, key, 1);
+        assert!(valid.is_packed_active());
+        let good_bytes = fs::read(&packed_path).unwrap();
+        drop(valid);
+
+        // 1. Bad magic -> rejected by open_validated, atomically rebuilt by open_or_build.
+        let mut bad_magic = good_bytes.clone();
+        bad_magic[0] ^= 0xFF;
+        fs::write(&packed_path, &bad_magic).unwrap();
+        assert!(PlePackedRowFile::open_validated(
+            &packed_path,
+            key,
+            1,
+            RowCacheScaleDtype::Bf16,
+            row_count,
+            row_width
+        )
+        .is_err());
+        let rebuilt = PackedPleTable::open_or_build(source.clone(), &packed_path, key, 1);
+        assert!(rebuilt.is_packed_active());
+        assert_eq!(fs::read(&packed_path).unwrap(), good_bytes);
+
+        // 2. Unsupported version -> rejected.
+        let mut bad_ver = good_bytes.clone();
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        fs::write(&packed_path, &bad_ver).unwrap();
+        assert!(PlePackedRowFile::open_validated(
+            &packed_path,
+            key,
+            1,
+            RowCacheScaleDtype::Bf16,
+            row_count,
+            row_width
+        )
+        .is_err());
+
+        // 3. Mismatched weights_key -> rejected.
+        fs::write(&packed_path, &good_bytes).unwrap();
+        assert!(PlePackedRowFile::open_validated(
+            &packed_path,
+            "different-weights-key",
+            1,
+            RowCacheScaleDtype::Bf16,
+            row_count,
+            row_width
+        )
+        .is_err());
+
+        // 4. Mismatched layer_idx, row_count, scale_dtype -> rejected.
+        assert!(PlePackedRowFile::open_validated(
+            &packed_path,
+            key,
+            2,
+            RowCacheScaleDtype::Bf16,
+            row_count,
+            row_width
+        )
+        .is_err());
+        assert!(PlePackedRowFile::open_validated(
+            &packed_path,
+            key,
+            1,
+            RowCacheScaleDtype::Bf16,
+            row_count + 1,
+            row_width
+        )
+        .is_err());
+        assert!(PlePackedRowFile::open_validated(
+            &packed_path,
+            key,
+            1,
+            RowCacheScaleDtype::F16,
+            row_count,
+            row_width
+        )
+        .is_err());
+
+        // 5. Truncated payload -> rejected and cleanly rebuilt.
+        fs::write(&packed_path, &good_bytes[..good_bytes.len() - 7]).unwrap();
+        assert!(PlePackedRowFile::open_validated(
+            &packed_path,
+            key,
+            1,
+            RowCacheScaleDtype::Bf16,
+            row_count,
+            row_width
+        )
+        .is_err());
+        let rebuilt_trunc = PackedPleTable::open_or_build(source.clone(), &packed_path, key, 1);
+        assert!(rebuilt_trunc.is_packed_active());
+        assert_eq!(fs::read(&packed_path).unwrap(), good_bytes);
+
+        // 6. Unavailable / non-directory parent path -> graceful fallback to legacy 3-read path.
+        let blocker_file = dir.join("not-a-directory");
+        fs::write(&blocker_file, b"blocker").unwrap();
+        let blocked_path = blocker_file.join("ple-rows.bin");
+        let fallback = PackedPleTable::open_or_build(source.clone(), &blocked_path, key, 1);
+        assert!(!fallback.is_packed_active());
+        let mut p_fb = vec![0u8; RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width)];
+        let mut m_fb = vec![0u8; RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width)];
+        let mut p_ref = vec![0u8; p_fb.len()];
+        let mut m_ref = vec![0u8; m_fb.len()];
+        let lk = PleHeadLookup {
+            head_idx: 0,
+            local_row: 5,
+            global_row: 5,
+        };
+        fallback
+            .read_lookup_raw_q4g64(lk, &mut p_fb, &mut m_fb)
+            .unwrap();
+        source
+            .read_lookup_raw_q4g64(lk, &mut p_ref, &mut m_ref)
+            .unwrap();
+        assert_eq!(p_fb, p_ref);
+        assert_eq!(m_fb, m_ref);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_chunk_readahead_hit_mismatch_discard_and_cancel() {
+        #[derive(Debug)]
+        struct DelayCountingTable {
+            inner: InMemoryPleTable,
+            reads: AtomicUsize,
+            delay_us: u64,
+        }
+        impl PleTableSource for DelayCountingTable {
+            fn row_width(&self) -> usize {
+                self.inner.row_width()
+            }
+            fn read_lookup_f32(
+                &self,
+                lookup: PleHeadLookup,
+                dst: &mut [f32],
+            ) -> Result<(), PleError> {
+                if self.delay_us > 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(self.delay_us));
+                }
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_lookup_f32(lookup, dst)
+            }
+        }
+
+        let cfg = Qwen4Config::from_json_str(&tiny_ple_config_json(11, 2)).unwrap();
+        let spec = PleHashSpec::from_config(&cfg.text, 1).unwrap();
+        let rows = det_vec(spec.padded_vocab_size * spec.ple_head_dim, 909, 0.5);
+
+        let ref_table =
+            InMemoryPleTable::new(spec.padded_vocab_size, spec.ple_head_dim, rows.clone()).unwrap();
+        let table = DelayCountingTable {
+            inner: InMemoryPleTable::new(spec.padded_vocab_size, spec.ple_head_dim, rows).unwrap(),
+            reads: AtomicUsize::new(0),
+            delay_us: 0,
+        };
+
+        let chunk0 = [3u32, 7, 11, 4];
+        let chunk1 = [9u32, 2, 15, 6];
+        let wrong_chunk = [8u32, 1, 5, 10];
+
+        // 1. Cross-chunk hit: prefetch chunk1 with post-chunk0 context, consume on chunk1,
+        // verify bit-for-bit parity with synchronous gather and zero duplicate reads.
+        let mut ref_ctx = vec![spec.eos_token_id; spec.context_len()];
+        let mut ref_cache = PleRowCache::new(ref_table, 64);
+        let lk0 = spec.hash_tokens(&chunk0, &mut ref_ctx).unwrap();
+        let _ = ref_cache
+            .gather_embeddings(chunk0.len(), spec.ngram_heads, &lk0)
+            .unwrap();
+        let lk1 = spec.hash_tokens(&chunk1, &mut ref_ctx).unwrap();
+        let ref_emb1 = ref_cache
+            .gather_embeddings(chunk1.len(), spec.ngram_heads, &lk1)
+            .unwrap();
+
+        let mut ctx = vec![spec.eos_token_id; spec.context_len()];
+        let mut cache = PleRowCache::new(table, 64);
+        let c0_lk = spec.hash_tokens(&chunk0, &mut ctx).unwrap();
+        let t0 = cache
+            .prefetch_embeddings(chunk0.len(), spec.ngram_heads, &c0_lk)
+            .unwrap();
+        let mut b0 = vec![0u8; c0_lk.len() * spec.ple_head_dim * 4];
+        cache.finish_prefetch_into_le_bytes(t0, &mut b0).unwrap();
+
+        let ra1 = cache
+            .prefetch_chunk_readahead(&spec, &ctx, &chunk1)
+            .unwrap();
+        assert!(ra1.matches(&ctx, &chunk1));
+        assert!(!ra1.matches(&ctx, &wrong_chunk));
+
+        let consumed = cache
+            .consume_chunk_readahead(ra1, &mut ctx, &chunk1)
+            .unwrap()
+            .expect("matching chunk1 read-ahead must hit");
+        assert_eq!(ctx, ref_ctx);
+        let mut b1 = vec![0u8; chunk1.len() * spec.ngram_heads * spec.ple_head_dim * 4];
+        cache
+            .finish_prefetch_into_le_bytes(consumed, &mut b1)
+            .unwrap();
+        let got_emb1: Vec<f32> = b1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        assert_eq!(got_emb1, ref_emb1);
+
+        // 2. Mismatch discard: read-ahead launched for `chunk1` is cleanly rejected when
+        // `wrong_chunk` arrives, leaving `ctx` untouched.
+        let ctx_before_mismatch = ctx.clone();
+        let ra_mismatch = cache
+            .prefetch_chunk_readahead(&spec, &ctx, &chunk1)
+            .unwrap();
+        let res = cache
+            .consume_chunk_readahead(ra_mismatch, &mut ctx, &wrong_chunk)
+            .unwrap();
+        assert!(res.is_none(), "mismatched chunk must discard read-ahead");
+        assert_eq!(
+            ctx, ctx_before_mismatch,
+            "mismatch must not mutate token_context"
+        );
+
+        // 3. Cancellation stops remaining background work without leaking or stalling.
+        let slow_rows = det_vec(spec.padded_vocab_size * spec.ple_head_dim, 910, 0.5);
+        let slow_table = DelayCountingTable {
+            inner: InMemoryPleTable::new(spec.padded_vocab_size, spec.ple_head_dim, slow_rows)
+                .unwrap(),
+            reads: AtomicUsize::new(0),
+            delay_us: 200,
+        };
+        let mut slow_cache = PleRowCache::new(slow_table, 0);
+        let big_chunk: Vec<u32> = (0..64).map(|i| (i % 14) as u32 + 1).collect();
+        let ra_cancel = slow_cache
+            .prefetch_chunk_readahead(&spec, &ctx, &big_chunk)
+            .unwrap();
+        ra_cancel.cancel();
+        // Dropping a fresh ticket without consuming also cancels cleanly.
+        let ra_drop = slow_cache
+            .prefetch_chunk_readahead(&spec, &ctx, &big_chunk)
+            .unwrap();
+        drop(ra_drop);
+    }
+
+    #[test]
+    fn prefaulted_ram_lru_slab_eviction_and_lookup_correctness() {
+        let row_width = 128usize;
+        let total_rows = 96usize;
+        let max_rows = 16usize;
+        let data = det_vec(total_rows * row_width, 777, 0.75);
+
+        // Test both FP32 and BF16 host slabs.
+        for use_bf16 in [false, true] {
+            let table = InMemoryPleTable::new(total_rows, row_width, data.clone()).unwrap();
+            let mut cache = if use_bf16 {
+                PleRowCache::new_bf16(table.clone(), max_rows)
+            } else {
+                PleRowCache::new(table.clone(), max_rows)
+            };
+
+            // Zero bytes upfront before headroom pre-fault.
+            assert_eq!(cache.prefaulted_slots(), 0);
+            cache.prefault_slab_headroom(max_rows);
+            assert_eq!(cache.prefaulted_slots(), max_rows);
+
+            // Insert 3x capacity to force multiple CLOCK eviction sweeps.
+            let round1: Vec<PleHeadLookup> = (0..48)
+                .map(|r| PleHeadLookup {
+                    head_idx: r % 4,
+                    local_row: r,
+                    global_row: r,
+                })
+                .collect();
+            let got1 = cache.gather_embeddings(12, 4, &round1).unwrap();
+            assert_eq!(cache.len(), max_rows);
+            assert_eq!(cache.prefaulted_slots(), max_rows);
+
+            // Re-query the trailing `max_rows` entries: all must be cache hits.
+            let prev_hits = cache.hits();
+            let prev_misses = cache.misses();
+            let tail = &round1[round1.len() - max_rows..];
+            let got_tail = cache.gather_embeddings(4, 4, tail).unwrap();
+            assert_eq!(cache.hits() - prev_hits, max_rows as u64);
+            assert_eq!(cache.misses(), prev_misses);
+
+            for (i, &lk) in round1.iter().enumerate() {
+                let expected = &data[lk.global_row * row_width..(lk.global_row + 1) * row_width];
+                let actual = &got1[i * row_width..(i + 1) * row_width];
+                let tol = if use_bf16 { 1e-2 } else { 0.0 };
+                assert!(
+                    max_abs_diff(actual, expected) <= tol,
+                    "use_bf16={use_bf16} row={i} diff={}",
+                    max_abs_diff(actual, expected)
+                );
+            }
+            for (i, &lk) in tail.iter().enumerate() {
+                let expected = &data[lk.global_row * row_width..(lk.global_row + 1) * row_width];
+                let actual = &got_tail[i * row_width..(i + 1) * row_width];
+                let tol = if use_bf16 { 1e-2 } else { 0.0 };
+                assert!(max_abs_diff(actual, expected) <= tol);
             }
         }
     }

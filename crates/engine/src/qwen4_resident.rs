@@ -25,14 +25,20 @@ use cache::cold::{
 };
 use cache::page::{Page, PageRef};
 use cache::Namespace;
-use dflash2::model::{BatchContextCommit, BatchDraftLane, DrafterBatchScratch, PendingCommitSpec};
+use dflash2::model::{
+    encode_bf16_strided, encode_fp8_strided, BatchContextCommit, BatchDraftLane,
+    DrafterBatchScratch, DrafterWeight, PendingCommitSpec,
+};
 use dflash2::selector::{DraftTree, LookupAcceptance, LookupAgreement, LookupObservation};
 use dflash2::{
     qwen_draft_subset_holds_window, CalibrationLabel, CalibrationTracker, Drafter, DrafterContext,
     DrafterContextSnapshot, DrafterScratch, MetalVocabHead, MetalVocabularyRef, TargetVocabulary,
     STANDALONE_DRAFTER_KERNELS,
 };
-use metal::dflash::WalkGate;
+use metal::dflash::{
+    encode_capture_gather_at, encode_capture_stage_bf16_ring, encode_draft_context_kv_ring_bf16,
+    encode_rmsnorm as encode_dflash_rmsnorm, DraftAttentionShape, WalkGate,
+};
 use qwen3_5::state_codec::{dequantize_i8_b32_layer, quantize_i8_b32_layer, CachedStateFormat};
 use qwen3_5::{CaptureGeometry as QwenCaptureGeometry, CapturePlan as QwenCapturePlan};
 use qwen4::chat::{
@@ -43,8 +49,8 @@ use qwen4::chat::{
 use qwen4::config::{Qwen4Config, Qwen4LayerType, Qwen4VisionConfig, MODEL_TYPE};
 use qwen4::model::{
     compute_chunk_prefix_ids, GdnSnapshotEntry, QsaKvChunk, Qwen4ChunkedSnapshot,
-    Qwen4GpuTreeBuffers, Qwen4Model, Qwen4ModelError, Qwen4RuntimeOptions, Qwen4Session,
-    Qwen4SessionSnapshot, Qwen4Spec1SyncLane, Qwen4SpecLaneInput, VisionInjection,
+    Qwen4GpuStateCapture, Qwen4GpuTreeBuffers, Qwen4Model, Qwen4ModelError, Qwen4RuntimeOptions,
+    Qwen4Session, Qwen4SessionSnapshot, Qwen4Spec1SyncLane, Qwen4SpecLaneInput, VisionInjection,
 };
 use qwen4::vision::VisionGrid;
 use sampling::verify_match::StopIds;
@@ -3406,9 +3412,22 @@ impl Qwen4SpecLane {
     }
 }
 
+struct PrefillCommitScratch {
+    chunk_cap: usize,
+    rope_cap_rows: usize,
+    capture_buf: metal::nn::Buffer,
+    committed_buf: metal::nn::Buffer,
+    hidden_buf: metal::nn::Buffer,
+    qkv_buf: metal::nn::Buffer,
+    x_half_buf: metal::nn::Buffer,
+    cos_buf: metal::nn::Buffer,
+    sin_buf: metal::nn::Buffer,
+}
+
 struct Qwen4Speculator {
     drafter: Drafter,
     scratch: DrafterScratch,
+    prefill_commit_scratch: Option<PrefillCommitScratch>,
     batch_scratch: Option<DrafterBatchScratch>,
     batch_max_lanes: usize,
     draft_select_ws: metal::nn::DraftSelectTreeWorkspace,
@@ -3428,6 +3447,22 @@ struct Qwen4Speculator {
     verify_budget_pair: VerifyBudget,
     verify_budget_wide: VerifyBudget,
     use_calibrated_budget: bool,
+    /// Non-blocking `DeferredCommit` for a small single-lane drafter context commit
+    /// submitted on the shared serial command queue so CPU encoding of the next
+    /// target forward overlaps without a standalone host-sync commit barrier.
+    pending_commit_fence: Option<metal::nn::DeferredCommit>,
+    #[cfg(test)]
+    deferred_commit_count: usize,
+    #[cfg(test)]
+    single_graph_prefill_commit_count: usize,
+}
+
+impl Drop for Qwen4Speculator {
+    fn drop(&mut self) {
+        if let Some(fence) = self.pending_commit_fence.take() {
+            let _ = fence.wait();
+        }
+    }
 }
 
 /// Kaplan-Meier conditional survival prior `P(accepted_drafts > pos | accepted_drafts >= pos)`
@@ -3701,6 +3736,7 @@ impl Qwen4Speculator {
         Ok(Self {
             drafter,
             scratch,
+            prefill_commit_scratch: None,
             batch_scratch,
             batch_max_lanes,
             draft_select_ws,
@@ -3720,6 +3756,11 @@ impl Qwen4Speculator {
             verify_budget_pair,
             verify_budget_wide,
             use_calibrated_budget,
+            pending_commit_fence: None,
+            #[cfg(test)]
+            deferred_commit_count: 0,
+            #[cfg(test)]
+            single_graph_prefill_commit_count: 0,
         })
     }
 
@@ -4357,11 +4398,836 @@ impl Qwen4Speculator {
             .map_err(|e| GenerationError::Device(e.to_string()))
     }
 
+    /// Prepare reusable scratch and RoPE tables so DFlash2 prefill context
+    /// commits can be encoded directly inside the target prefill command graph
+    /// (`forward_prefill_with_graph`) with zero mid-prefill host stalls.
+    ///
+    /// Returns `Ok(true)` when the commit will execute inside the enclosing
+    /// target prefill encoder, or `Ok(false)` if the caller should use the
+    /// standalone fallback [`Self::commit_captured_for_lane`].
+    fn prepare_prefill_commit_in_graph(
+        &mut self,
+        device: &metal::nn::Device,
+        lane: &mut Qwen4SpecLane,
+        rows: usize,
+        rotary_base: u64,
+    ) -> Result<bool, GenerationError> {
+        if rows == 0 {
+            return Ok(false);
+        }
+        self.drain_pending_commit_fence()?;
+        let geometry = self.drafter.geometry();
+        let block_size = geometry.block_size.max(1);
+
+        if self.drafter.is_uzu_speculator() {
+            let has_staged = self.drafter.has_staged_capture(&lane.context);
+            if rows <= block_size && !has_staged {
+                return Ok(true);
+            }
+            if rows > 128 || has_staged {
+                let window = geometry.sliding_window.max(1);
+                let keep_rows = rows.min(window);
+                let skip_rows = rows - keep_rows;
+                let write_ring_base = lane.context.committed.saturating_add(skip_rows as u64);
+                let write_rotary_base = rotary_base.saturating_add(skip_rows as u64);
+                let guard = lane
+                    .context
+                    .staged_uzu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some(st) = guard.as_ref() else {
+                    return Ok(false);
+                };
+                if st.rows > 0
+                    && keep_rows < window
+                    && (write_ring_base != st.ring_start.saturating_add(st.rows as u64)
+                        || write_rotary_base != st.rotary_start.saturating_add(st.rows as u64))
+                {
+                    return Ok(false);
+                }
+                return Ok(st.ring_bf16.len() >= window * geometry.hidden * 2);
+            }
+            return Ok(false);
+        }
+
+        if self.drafter.weights().is_none() {
+            return Ok(false);
+        }
+        if rows <= block_size {
+            return Ok(true);
+        }
+
+        let attention = &geometry.attention;
+        let capture_width = geometry.capture_layers * geometry.hidden;
+        let qkv_stride = attention.qkv_width();
+        let pairs = attention.head_dim / 2;
+        let supports_tensor = device.supports_tensor_matmul();
+        let supports_wide_mma =
+            !supports_tensor && device.supports_half_mma() && device.supports_wide_gemm();
+        let chunk_max = if supports_tensor {
+            128usize
+        } else if supports_wide_mma {
+            64usize
+        } else {
+            block_size
+        };
+
+        let need_alloc = self
+            .prefill_commit_scratch
+            .as_ref()
+            .is_none_or(|s| s.chunk_cap < chunk_max || s.rope_cap_rows < rows);
+        if need_alloc {
+            let rope_cap = rows
+                .next_power_of_two()
+                .max(PREFILL_COLD_CHUNK_ROWS)
+                .max(rows);
+            let x_half_padded =
+                metal::nn::q4_tensor_padded_rows(chunk_max).max(chunk_max.div_ceil(64) * 64);
+            let x_half_width = capture_width.max(geometry.hidden);
+            let alloc_err = |e: metal::nn::GpuError| GenerationError::Device(e.to_string());
+            self.prefill_commit_scratch = Some(PrefillCommitScratch {
+                chunk_cap: chunk_max,
+                rope_cap_rows: rope_cap,
+                capture_buf: device
+                    .buffer((chunk_max * capture_width * 4).max(64))
+                    .map_err(alloc_err)?,
+                committed_buf: device
+                    .buffer((chunk_max * geometry.hidden * 4).max(64))
+                    .map_err(alloc_err)?,
+                hidden_buf: device
+                    .buffer((chunk_max * geometry.hidden * 4).max(64))
+                    .map_err(alloc_err)?,
+                qkv_buf: device
+                    .buffer((chunk_max * qkv_stride * 4).max(64))
+                    .map_err(alloc_err)?,
+                x_half_buf: device
+                    .buffer((x_half_padded * x_half_width * 2).max(64))
+                    .map_err(alloc_err)?,
+                cos_buf: device
+                    .buffer((rope_cap * pairs * 4).max(64))
+                    .map_err(alloc_err)?,
+                sin_buf: device
+                    .buffer((rope_cap * pairs * 4).max(64))
+                    .map_err(alloc_err)?,
+            });
+        }
+
+        let (cos_all, sin_all) = self.drafter.rope_tables(rotary_base, rows);
+        let cos_bytes: Vec<u8> = cos_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sin_bytes: Vec<u8> = sin_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let scratch = self
+            .prefill_commit_scratch
+            .as_mut()
+            .expect("allocated above");
+        scratch
+            .cos_buf
+            .write_range(0, &cos_bytes)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        scratch
+            .sin_buf
+            .write_range(0, &sin_bytes)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Encode DFlash2 prefill context commits directly inside the active target
+    /// prefill Metal [`metal::nn::Encoder`] so target prefill, GPU state capture,
+    /// and DFlash2 context commit execute in one command graph with zero
+    /// mid-prefill host sync stalls.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_prefill_commit_in_graph(
+        &mut self,
+        encoder: &metal::nn::Encoder<'_>,
+        lane: &mut Qwen4SpecLane,
+        slot_row_offset: usize,
+        rows: usize,
+        rotary_base: u64,
+    ) -> Result<(), metal::nn::GpuError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let geometry = self.drafter.geometry();
+        let block_size = geometry.block_size.max(1);
+        let layers = self.qwen_capture.layers();
+        let width = self.qwen_capture.width();
+        let slot_rows = self.qwen_capture.rows();
+        let slots = self.qwen_capture.slots();
+
+        if self.drafter.is_uzu_speculator() {
+            let has_staged = self.drafter.has_staged_capture(&lane.context);
+            if rows <= block_size && !has_staged {
+                self.drafter
+                    .encode_commit_captured_slots_small(
+                        encoder,
+                        &mut self.scratch,
+                        &mut lane.context,
+                        layers,
+                        width,
+                        slot_rows,
+                        slots,
+                        slot_row_offset,
+                        rows,
+                        rotary_base,
+                    )
+                    .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                #[cfg(test)]
+                {
+                    self.single_graph_prefill_commit_count += 1;
+                }
+                return Ok(());
+            }
+
+            let window = geometry.sliding_window.max(1);
+            let keep_rows = rows.min(window);
+            let skip_rows = rows - keep_rows;
+            let write_ring_base = lane.context.committed.saturating_add(skip_rows as u64);
+            let write_rotary_base = rotary_base.saturating_add(skip_rows as u64);
+
+            let (ring_bf16, draft_capture_layers) = {
+                let mut st_guard = lane
+                    .context
+                    .staged_uzu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let st = st_guard.as_mut().ok_or_else(|| {
+                    metal::nn::GpuError::Encode("missing staged_uzu ring buffer".to_owned())
+                })?;
+                let bytes_per_layer = window * geometry.hidden * 2;
+                let draft_capture_layers = st
+                    .ring_bf16
+                    .len()
+                    .checked_div(bytes_per_layer)
+                    .map_or(0, |n| n.min(slots.len()));
+                if keep_rows >= window || st.rows == 0 {
+                    st.ring_start = write_ring_base;
+                    st.rotary_start = write_rotary_base;
+                    st.rows = keep_rows;
+                } else {
+                    let combined = st.rows + keep_rows;
+                    if combined > window {
+                        let overflow = combined - window;
+                        st.ring_start = st.ring_start.saturating_add(overflow as u64);
+                        st.rotary_start = st.rotary_start.saturating_add(overflow as u64);
+                        st.rows = window;
+                    } else {
+                        st.rows = combined;
+                    }
+                }
+                (st.ring_bf16.clone(), draft_capture_layers)
+            };
+
+            for (idx, slot) in slots.iter().enumerate().take(draft_capture_layers) {
+                encode_capture_stage_bf16_ring(
+                    encoder,
+                    slot_row_offset + skip_rows,
+                    keep_rows,
+                    geometry.hidden,
+                    idx * geometry.hidden,
+                    draft_capture_layers,
+                    window,
+                    write_ring_base,
+                    slot,
+                    &ring_bf16,
+                )
+                .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+            }
+            if geometry.has_weaver_anchor {
+                let final_target_layer = self.drafter.config().num_target_layers.saturating_sub(1);
+                if let (Some(anchor_slot), Some(anchor_dst)) = (
+                    geometry
+                        .target_layer_ids
+                        .iter()
+                        .position(|&id| id == final_target_layer),
+                    lane.context.target_anchor_hidden.as_ref(),
+                ) {
+                    encode_capture_gather_at(
+                        encoder,
+                        slot_row_offset + rows - 1,
+                        1,
+                        geometry.hidden,
+                        0,
+                        1,
+                        &slots[anchor_slot],
+                        anchor_dst,
+                    )
+                    .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                    lane.context.has_target_anchor = true;
+                }
+            }
+            lane.context.committed = lane.context.committed.saturating_add(rows as u64);
+            #[cfg(test)]
+            {
+                self.single_graph_prefill_commit_count += 1;
+            }
+            return Ok(());
+        }
+
+        if rows <= block_size {
+            self.drafter
+                .encode_commit_captured_slots_small(
+                    encoder,
+                    &mut self.scratch,
+                    &mut lane.context,
+                    layers,
+                    width,
+                    slot_rows,
+                    slots,
+                    slot_row_offset,
+                    rows,
+                    rotary_base,
+                )
+                .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+            #[cfg(test)]
+            {
+                self.single_graph_prefill_commit_count += 1;
+            }
+            return Ok(());
+        }
+
+        let weights = self.drafter.weights().ok_or_else(|| {
+            metal::nn::GpuError::Encode("drafter weights not uploaded".to_owned())
+        })?;
+        let prefill_scratch = self.prefill_commit_scratch.as_ref().ok_or_else(|| {
+            metal::nn::GpuError::Encode("prefill_commit_scratch not prepared".to_owned())
+        })?;
+        let device = encoder.device();
+        let attention = &geometry.attention;
+        let qkv_stride = attention.qkv_width();
+        let kv_offset = attention.query_dim;
+        let pairs = attention.head_dim / 2;
+        let supports_tensor = device.supports_tensor_matmul();
+        let supports_wide_mma =
+            !supports_tensor && device.supports_half_mma() && device.supports_wide_gemm();
+        let chunk_cap = prefill_scratch.chunk_cap.min(rows);
+
+        let all_kv_q4 = weights.layers.iter().all(|l| {
+            matches!(
+                l.kv_fused,
+                Some(DrafterWeight::Q4Affine { in_features, .. })
+                    if in_features.is_multiple_of(metal::nn::Q4_GROUP)
+            )
+        });
+        let all_kv_bf16 = !all_kv_q4
+            && weights.layers.iter().all(|l| {
+                matches!(l.kv_fused, Some(DrafterWeight::Bf16 { .. }))
+                    || (matches!(l.k_proj, DrafterWeight::Bf16 { .. })
+                        && matches!(l.v_proj, DrafterWeight::Bf16 { .. }))
+            });
+
+        let mut done = 0usize;
+        while done < rows {
+            let chunk = (rows - done).min(chunk_cap);
+            let cos_view = prefill_scratch.cos_buf.f32_rows(done, chunk, pairs)?;
+            let sin_view = prefill_scratch.sin_buf.f32_rows(done, chunk, pairs)?;
+            let ring_slot_base = lane.context.committed;
+            let context_rows = (lane.context.committed as usize).min(geometry.sliding_window);
+            let shape = DraftAttentionShape::new(
+                chunk,
+                attention.query_heads,
+                attention.kv_heads,
+                attention.head_dim,
+                geometry.sliding_window,
+                context_rows,
+            )
+            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+
+            // Small tail chunks (`chunk <= block_size`) reuse Drafter's exact
+            // small-block path so all Q4/BF16/FP8 weight formats work seamlessly.
+            if chunk <= block_size {
+                self.drafter
+                    .gather_capture_slots_at(
+                        encoder,
+                        &self.scratch,
+                        layers,
+                        width,
+                        slot_rows,
+                        slots,
+                        slot_row_offset + done,
+                        chunk,
+                    )
+                    .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                self.drafter
+                    .commit_context_with_rope(
+                        encoder,
+                        &self.scratch,
+                        &mut lane.context,
+                        shape,
+                        &cos_view,
+                        &sin_view,
+                        ring_slot_base,
+                        chunk,
+                    )
+                    .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                done += chunk;
+                continue;
+            }
+
+            let capture_buf = &prefill_scratch.capture_buf;
+            let committed_buf = &prefill_scratch.committed_buf;
+            let hidden_buf = &prefill_scratch.hidden_buf;
+            let qkv_buf = &prefill_scratch.qkv_buf;
+            let x_half_buf = &prefill_scratch.x_half_buf;
+
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                encode_capture_gather_at(
+                    encoder,
+                    slot_row_offset + done,
+                    chunk,
+                    geometry.hidden,
+                    slot_idx * geometry.hidden,
+                    geometry.capture_layers,
+                    slot,
+                    capture_buf,
+                )
+                .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+            }
+
+            match &weights.capture_projection {
+                DrafterWeight::Q4Affine {
+                    packed,
+                    scales,
+                    biases,
+                    out_features,
+                    in_features,
+                    ..
+                } if chunk > 16 && in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
+                    if supports_tensor {
+                        let mshape =
+                            metal::nn::TensorMatmulShape::new(chunk, *out_features, *in_features)?;
+                        metal::nn::encode_q4_matmul_tensor(
+                            encoder,
+                            mshape,
+                            capture_buf,
+                            x_half_buf,
+                            packed,
+                            scales,
+                            biases,
+                            committed_buf,
+                        )?;
+                    } else if supports_wide_mma {
+                        let mshape =
+                            metal::nn::HalfMmaMatmulShape::new(chunk, *out_features, *in_features)?;
+                        metal::nn::encode_q4_matmul_mma_half_wide(
+                            encoder,
+                            mshape,
+                            capture_buf,
+                            x_half_buf,
+                            packed,
+                            scales,
+                            biases,
+                            committed_buf,
+                        )?;
+                    } else {
+                        let mshape =
+                            metal::nn::MmaMatmulShape::new(chunk, *out_features, *in_features)?;
+                        metal::nn::encode_q4_matmul_mma(
+                            encoder,
+                            mshape,
+                            capture_buf,
+                            packed,
+                            scales,
+                            biases,
+                            committed_buf,
+                        )?;
+                    }
+                }
+                DrafterWeight::Bf16 {
+                    bits,
+                    out_features,
+                    in_features,
+                } if chunk > 16 && supports_tensor => {
+                    let bf16_act = metal::nn::encode_f32_to_bf16_into(
+                        encoder,
+                        capture_buf,
+                        x_half_buf,
+                        chunk,
+                        *in_features,
+                    )?;
+                    let x_bf16 = bf16_act.require_zero_padded_rows(chunk.div_ceil(64) * 64)?;
+                    metal::nn::encode_bf16_matmul_tensor_strided(
+                        encoder,
+                        chunk,
+                        *out_features,
+                        *in_features,
+                        x_bf16,
+                        bits,
+                        committed_buf,
+                        0,
+                        *out_features,
+                    )?;
+                }
+                DrafterWeight::Bf16 { out_features, .. } => {
+                    encode_bf16_strided(
+                        encoder,
+                        &weights.capture_projection,
+                        chunk,
+                        capture_buf,
+                        committed_buf,
+                        0,
+                        *out_features,
+                    )
+                    .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                }
+                DrafterWeight::Fp8Blockwise { out_features, .. } => {
+                    encode_fp8_strided(
+                        encoder,
+                        &weights.capture_projection,
+                        chunk,
+                        capture_buf,
+                        committed_buf,
+                        0,
+                        *out_features,
+                    )
+                    .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                }
+                DrafterWeight::Q4Affine {
+                    packed,
+                    scales,
+                    biases,
+                    out_features,
+                    in_features,
+                    ..
+                } => {
+                    let mshape =
+                        metal::nn::MmaMatmulShape::new(chunk, *out_features, *in_features)?;
+                    metal::nn::encode_q4_matmul_mma(
+                        encoder,
+                        mshape,
+                        capture_buf,
+                        packed,
+                        scales,
+                        biases,
+                        committed_buf,
+                    )?;
+                }
+                DrafterWeight::Norm { .. }
+                | DrafterWeight::ConvKernel { .. }
+                | DrafterWeight::Projection { .. } => {
+                    return Err(metal::nn::GpuError::Encode(
+                        "unexpected non-linear DrafterWeight for capture_projection".to_owned(),
+                    ));
+                }
+            }
+
+            encode_dflash_rmsnorm(
+                encoder,
+                weights
+                    .hidden_norm
+                    .norm_buffer()
+                    .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?,
+                committed_buf,
+                hidden_buf,
+                geometry.hidden,
+                chunk,
+            )
+            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+
+            let kv_tensor_q4 = chunk > 16 && all_kv_q4 && supports_tensor;
+            let kv_wide_q4 = chunk > 16 && all_kv_q4 && supports_wide_mma;
+            let kv_tensor_bf16 = chunk > 16 && all_kv_bf16 && supports_tensor;
+            let kv_tensor_f16_act = if kv_tensor_q4 {
+                Some(metal::nn::encode_f32_to_f16_into(
+                    encoder,
+                    hidden_buf,
+                    x_half_buf,
+                    chunk,
+                    geometry.hidden,
+                )?)
+            } else {
+                None
+            };
+            let kv_wide_f16_act = if !kv_tensor_q4 && kv_wide_q4 {
+                metal::nn::encode_mma_f32_to_f16(
+                    encoder,
+                    chunk,
+                    geometry.hidden,
+                    hidden_buf,
+                    x_half_buf,
+                )?;
+                Some(metal::nn::RawF16Act::unpadded(
+                    x_half_buf.clone(),
+                    chunk,
+                    geometry.hidden,
+                )?)
+            } else {
+                None
+            };
+            let kv_tensor_bf16_act = if !kv_tensor_q4 && !kv_wide_q4 && kv_tensor_bf16 {
+                Some(metal::nn::encode_f32_to_bf16_into(
+                    encoder,
+                    hidden_buf,
+                    x_half_buf,
+                    chunk,
+                    geometry.hidden,
+                )?)
+            } else {
+                None
+            };
+
+            for (index, layer) in weights.layers.iter().enumerate() {
+                let (k_off, v_off, stride) = if let Some(ref f16_act) = kv_tensor_f16_act {
+                    let Some(DrafterWeight::Q4Affine {
+                        packed,
+                        scales,
+                        biases,
+                        out_features,
+                        in_features,
+                        ..
+                    }) = layer.kv_fused.as_ref()
+                    else {
+                        unreachable!("checked all_kv_q4");
+                    };
+                    let mshape =
+                        metal::nn::TensorMatmulShape::new(chunk, *out_features, *in_features)?;
+                    let x_f16 = f16_act
+                        .require_zero_padded_rows(metal::nn::q4_tensor_padded_rows(chunk))?;
+                    metal::nn::encode_q4_matmul_tensor_f16(
+                        encoder, mshape, x_f16, packed, scales, biases, qkv_buf,
+                    )?;
+                    (0, attention.kv_dim, 2 * attention.kv_dim)
+                } else if let Some(ref wide_act) = kv_wide_f16_act {
+                    let Some(DrafterWeight::Q4Affine {
+                        packed,
+                        scales,
+                        biases,
+                        out_features,
+                        in_features,
+                        ..
+                    }) = layer.kv_fused.as_ref()
+                    else {
+                        unreachable!("checked all_kv_q4");
+                    };
+                    let mshape =
+                        metal::nn::HalfMmaMatmulShape::new(chunk, *out_features, *in_features)?;
+                    metal::nn::encode_q4_matmul_mma_half_wide_f16(
+                        encoder,
+                        mshape,
+                        wide_act.buf(),
+                        packed,
+                        scales,
+                        biases,
+                        qkv_buf,
+                    )?;
+                    (0, attention.kv_dim, 2 * attention.kv_dim)
+                } else if let Some(ref bf16_act) = kv_tensor_bf16_act {
+                    let x_bf16 = bf16_act.require_zero_padded_rows(chunk.div_ceil(64) * 64)?;
+                    if let Some(DrafterWeight::Bf16 {
+                        bits,
+                        out_features,
+                        in_features,
+                    }) = layer.kv_fused.as_ref()
+                    {
+                        metal::nn::encode_bf16_matmul_tensor_strided(
+                            encoder,
+                            chunk,
+                            *out_features,
+                            *in_features,
+                            x_bf16,
+                            bits,
+                            qkv_buf,
+                            0,
+                            *out_features,
+                        )?;
+                        (0, attention.kv_dim, 2 * attention.kv_dim)
+                    } else {
+                        let DrafterWeight::Bf16 {
+                            bits: k_bits,
+                            out_features: k_out,
+                            in_features: k_in,
+                        } = &layer.k_proj
+                        else {
+                            unreachable!("checked all_kv_bf16");
+                        };
+                        let DrafterWeight::Bf16 {
+                            bits: v_bits,
+                            out_features: v_out,
+                            in_features: v_in,
+                        } = &layer.v_proj
+                        else {
+                            unreachable!("checked all_kv_bf16");
+                        };
+                        metal::nn::encode_bf16_matmul_tensor_strided(
+                            encoder, chunk, *k_out, *k_in, x_bf16, k_bits, qkv_buf, kv_offset,
+                            qkv_stride,
+                        )?;
+                        metal::nn::encode_bf16_matmul_tensor_strided(
+                            encoder,
+                            chunk,
+                            *v_out,
+                            *v_in,
+                            x_bf16,
+                            v_bits,
+                            qkv_buf,
+                            kv_offset + attention.kv_dim,
+                            qkv_stride,
+                        )?;
+                        (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
+                    }
+                } else if let Some(kv) = layer.kv_fused.as_ref() {
+                    match kv {
+                        DrafterWeight::Bf16 { out_features, .. } => {
+                            encode_bf16_strided(
+                                encoder,
+                                kv,
+                                chunk,
+                                hidden_buf,
+                                qkv_buf,
+                                0,
+                                *out_features,
+                            )
+                            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                        }
+                        DrafterWeight::Fp8Blockwise { out_features, .. } => {
+                            encode_fp8_strided(
+                                encoder,
+                                kv,
+                                chunk,
+                                hidden_buf,
+                                qkv_buf,
+                                0,
+                                *out_features,
+                            )
+                            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                        }
+                        DrafterWeight::Q4Affine {
+                            packed,
+                            scales,
+                            biases,
+                            out_features,
+                            in_features,
+                            ..
+                        } => {
+                            let mshape =
+                                metal::nn::MmaMatmulShape::new(chunk, *out_features, *in_features)?;
+                            metal::nn::encode_q4_matmul_mma(
+                                encoder, mshape, hidden_buf, packed, scales, biases, qkv_buf,
+                            )?;
+                        }
+                        DrafterWeight::Norm { .. }
+                        | DrafterWeight::ConvKernel { .. }
+                        | DrafterWeight::Projection { .. } => {
+                            return Err(metal::nn::GpuError::Encode(
+                                "unexpected non-linear DrafterWeight for kv_fused".to_owned(),
+                            ));
+                        }
+                    }
+                    (0, attention.kv_dim, 2 * attention.kv_dim)
+                } else {
+                    match &layer.k_proj {
+                        DrafterWeight::Bf16 { .. } => {
+                            encode_bf16_strided(
+                                encoder,
+                                &layer.k_proj,
+                                chunk,
+                                hidden_buf,
+                                qkv_buf,
+                                kv_offset,
+                                qkv_stride,
+                            )
+                            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                        }
+                        DrafterWeight::Fp8Blockwise { .. } => {
+                            encode_fp8_strided(
+                                encoder,
+                                &layer.k_proj,
+                                chunk,
+                                hidden_buf,
+                                qkv_buf,
+                                kv_offset,
+                                qkv_stride,
+                            )
+                            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                        }
+                        DrafterWeight::Q4Affine { .. }
+                        | DrafterWeight::Norm { .. }
+                        | DrafterWeight::ConvKernel { .. }
+                        | DrafterWeight::Projection { .. } => {
+                            return Err(metal::nn::GpuError::Encode(
+                                "unsupported DrafterWeight variant for unfused k_proj".to_owned(),
+                            ));
+                        }
+                    }
+                    match &layer.v_proj {
+                        DrafterWeight::Bf16 { .. } => {
+                            encode_bf16_strided(
+                                encoder,
+                                &layer.v_proj,
+                                chunk,
+                                hidden_buf,
+                                qkv_buf,
+                                kv_offset + attention.kv_dim,
+                                qkv_stride,
+                            )
+                            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                        }
+                        DrafterWeight::Fp8Blockwise { .. } => {
+                            encode_fp8_strided(
+                                encoder,
+                                &layer.v_proj,
+                                chunk,
+                                hidden_buf,
+                                qkv_buf,
+                                kv_offset + attention.kv_dim,
+                                qkv_stride,
+                            )
+                            .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                        }
+                        DrafterWeight::Q4Affine { .. }
+                        | DrafterWeight::Norm { .. }
+                        | DrafterWeight::ConvKernel { .. }
+                        | DrafterWeight::Projection { .. } => {
+                            return Err(metal::nn::GpuError::Encode(
+                                "unsupported DrafterWeight variant for unfused v_proj".to_owned(),
+                            ));
+                        }
+                    }
+                    (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
+                };
+
+                encode_draft_context_kv_ring_bf16(
+                    encoder,
+                    shape,
+                    layer
+                        .k_norm
+                        .norm_buffer()
+                        .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?,
+                    &cos_view,
+                    &sin_view,
+                    qkv_buf,
+                    &lane.context.keys[index],
+                    &lane.context.values[index],
+                    k_off,
+                    v_off,
+                    stride,
+                    ring_slot_base,
+                )
+                .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+            }
+            lane.context.committed = lane.context.committed.saturating_add(chunk as u64);
+            done += chunk;
+        }
+        #[cfg(test)]
+        {
+            self.single_graph_prefill_commit_count += 1;
+        }
+        Ok(())
+    }
+
+    fn drain_pending_commit_fence(&mut self) -> Result<(), GenerationError> {
+        if let Some(fence) = self.pending_commit_fence.take() {
+            fence
+                .wait()
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn flush_pending_lanes(
         &mut self,
         model: &Qwen4Model,
         lanes: &mut [&mut Qwen4SpecLane],
     ) -> Result<(), GenerationError> {
+        self.drain_pending_commit_fence()?;
         let block_size = self.drafter.config().block_size.max(1);
         let mut pending: Vec<(usize, PendingQwen4Commit)> = Vec::new();
         for (idx, lane) in lanes.iter_mut().enumerate() {
@@ -4401,9 +5267,18 @@ impl Qwen4Speculator {
                 c.rows,
                 c.rotary_base,
             );
-            let fin = enc.finish();
             res.map_err(|e| GenerationError::Device(e.to_string()))?;
-            fin.map_err(|e| GenerationError::Device(e.to_string()))?;
+            // Commit asynchronously onto the shared serial Metal queue so the next
+            // target forward executes strictly after this drafter commit without a
+            // standalone host-sync stall between them.
+            let deferred = enc
+                .finish_deferred()
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+            self.pending_commit_fence = Some(deferred);
+            #[cfg(test)]
+            {
+                self.deferred_commit_count += 1;
+            }
             return Ok(());
         }
 
@@ -4574,6 +5449,7 @@ impl Qwen4Speculator {
             self.flush_pending_lanes(model, &mut slice)?;
             return Ok((Vec::new(), Vec::new()));
         }
+        self.drain_pending_commit_fence()?;
         let vocab_size = self.drafter.geometry().vocab_size;
         let mut block_tokens = vec![self.mask_token_id; block_size];
         block_tokens[0] = anchor;
@@ -4709,6 +5585,7 @@ impl Qwen4Speculator {
             self.flush_pending_lanes(model, &mut slice)?;
             return Ok(None);
         }
+        self.drain_pending_commit_fence()?;
         let vocab_size = self.drafter.geometry().vocab_size;
         let mut block_tokens = vec![self.mask_token_id; block_size];
         block_tokens[0] = anchor;
@@ -4799,6 +5676,7 @@ impl Qwen4Speculator {
         if requests.is_empty() || block_size <= 1 {
             return Ok(vec![(Vec::new(), Vec::new()); requests.len()]);
         }
+        self.drain_pending_commit_fence()?;
         let _ = self.ensure_batch_scratch(model.device(), requests.len())?;
         let mask_id = self.mask_token_id;
         let lane_tokens: Vec<Vec<u32>> = requests
@@ -4940,6 +5818,7 @@ impl Qwen4Speculator {
         if requests.is_empty() || block_size <= 1 {
             return Ok(out);
         }
+        self.drain_pending_commit_fence()?;
         let _ = self.ensure_batch_scratch(model.device(), requests.len())?;
         let mask_id = self.mask_token_id;
         let lane_tokens: Vec<Vec<u32>> = requests
@@ -5214,6 +6093,7 @@ pub(crate) struct Qwen4Resident {
     free_spec_lanes: Vec<Qwen4SpecLane>,
     free_gpu_samplers: Vec<sampling::Sampler>,
     speculator: Option<Qwen4Speculator>,
+    prefill_state_capture: Option<Qwen4GpuStateCapture>,
     cached_state_format: CachedStateFormat,
     prefix_cache: Option<Mutex<Qwen4PrefixCache<Qwen4CachedCheckpoint>>>,
     /// Small handoff cache (`<= 4` text-only prompts) between `prefix_affinity`
@@ -5246,6 +6126,12 @@ pub(crate) struct Qwen4Resident {
     spec_1sync_steps: usize,
     #[cfg(test)]
     spec_2sync_steps: usize,
+    #[cfg(test)]
+    spec_split_pipeline_flushes: usize,
+    #[cfg(test)]
+    single_graph_prefill_chunks: usize,
+    #[cfg(test)]
+    gpu_state_capture_checkpoints: usize,
 }
 
 pub(crate) fn load_qwen4_with_pressure_and_options(
@@ -5615,7 +6501,20 @@ pub(crate) fn load_qwen4_resident(
             .device()
             .start_gpu_keepalive()
             .map_err(|err| EngineError::Device(err.to_string()))?;
+        let _ = model
+            .enable_residency_heartbeat()
+            .map_err(|err| EngineError::Device(err.to_string()))?;
     }
+
+    let prefill_state_capture = if prefix_cache.is_some() {
+        Some(
+            model
+                .allocate_gpu_state_capture()
+                .map_err(|err| EngineError::Device(err.to_string()))?,
+        )
+    } else {
+        None
+    };
 
     let mut resident = Qwen4Resident {
         tokenizer,
@@ -5625,6 +6524,7 @@ pub(crate) fn load_qwen4_resident(
         free_spec_lanes,
         free_gpu_samplers,
         speculator,
+        prefill_state_capture,
         cached_state_format: options.cached_state_format,
         prefix_cache,
         rendered_prompt_cache: Mutex::new(VecDeque::with_capacity(4)),
@@ -5651,6 +6551,12 @@ pub(crate) fn load_qwen4_resident(
         spec_1sync_steps: 0,
         #[cfg(test)]
         spec_2sync_steps: 0,
+        #[cfg(test)]
+        spec_split_pipeline_flushes: 0,
+        #[cfg(test)]
+        single_graph_prefill_chunks: 0,
+        #[cfg(test)]
+        gpu_state_capture_checkpoints: 0,
     };
     if qwen4_cfg.text.num_hidden_layers >= 16 {
         resident.warmup_speculative_pipelines();
@@ -5947,6 +6853,7 @@ impl Qwen4Resident {
             if session.has_pending_speculative_state() {
                 session.discard_pending_speculative_state();
             }
+            session.release_non_resident_pages();
             self.free_sessions.push(session);
         }
     }
@@ -5988,6 +6895,7 @@ impl Qwen4Resident {
     }
 
     fn recycle_prefill(&mut self, pre: PrefillingQwen4Job) {
+        self.model.cancel_ple_chunk_readahead();
         self.recycle_session(pre.session);
         self.recycle_gpu_sampler(pre.gpu_sampler);
         self.recycle_spec_lane(pre.spec_lane);
@@ -6014,14 +6922,17 @@ impl Qwen4Resident {
         if !has_any {
             return Ok(());
         }
-        // Flush any queued tree compaction (including `external_capture` slots)
-        // before drafter commits read captured target hidden states.
-        for lane in active_lanes.iter_mut() {
-            if lane.session.has_pending_speculative_state() {
-                self.model
-                    .flush_speculative_state(&mut lane.session)
-                    .map_err(map_qwen4_error)?;
-            }
+        // Batch-flush any queued tree compaction (including `external_capture` slots)
+        // in one Metal command buffer before drafter commits read captured target states.
+        let mut dirty_sessions: Vec<&mut Qwen4Session> = active_lanes
+            .iter_mut()
+            .filter(|l| l.session.has_pending_speculative_state())
+            .map(|l| &mut l.session)
+            .collect();
+        if !dirty_sessions.is_empty() {
+            self.model
+                .flush_speculative_sessions(&mut dirty_sessions)
+                .map_err(map_qwen4_error)?;
         }
         let mut refs: Vec<&mut Qwen4SpecLane> = active_lanes
             .iter_mut()
@@ -6375,7 +7286,11 @@ impl Qwen4Resident {
         }
     }
 
-    fn record_reached_checkpoints(&self, pre: &mut PrefillingQwen4Job) {
+    fn record_reached_checkpoints(
+        &mut self,
+        pre: &mut PrefillingQwen4Job,
+        used_gpu_state_capture: bool,
+    ) {
         if pre.multimodal.is_some() {
             return;
         }
@@ -6404,10 +7319,26 @@ impl Qwen4Resident {
                     continue;
                 }
                 let chunk_ids = compute_chunk_prefix_ids(ns_hash, &pre.prompt_tokens[..depth]);
-                if let Ok(snap) = pre
-                    .session
-                    .snapshot_chunked(&chunk_ids, &pre.base_full_chunks)
-                {
+                let snap_res = if used_gpu_state_capture {
+                    if let Some(gpu_cap) = self.prefill_state_capture.as_ref() {
+                        #[cfg(test)]
+                        {
+                            self.gpu_state_capture_checkpoints += 1;
+                        }
+                        pre.session.snapshot_chunked_from_gpu_capture(
+                            gpu_cap,
+                            &chunk_ids,
+                            &pre.base_full_chunks,
+                        )
+                    } else {
+                        pre.session
+                            .snapshot_chunked(&chunk_ids, &pre.base_full_chunks)
+                    }
+                } else {
+                    pre.session
+                        .snapshot_chunked(&chunk_ids, &pre.base_full_chunks)
+                };
+                if let Ok(snap) = snap_res {
                     pre.session.record_resident_chunks(&chunk_ids);
                     pre.base_full_chunks = snap.full_chunks.clone();
                     let ckpt = Qwen4CachedCheckpoint::from_parts(
@@ -6422,6 +7353,37 @@ impl Qwen4Resident {
                 }
             }
         }
+    }
+
+    fn plan_next_prefill_chunk_end(
+        &self,
+        pre: &PrefillingQwen4Job,
+        next_cursor: usize,
+        has_active_decode: bool,
+    ) -> usize {
+        let prompt_len = pre.prompt_tokens.len();
+        if next_cursor >= prompt_len {
+            return prompt_len;
+        }
+        let next_max_chunk = plan_contended_prefill_chunk_rows(
+            &self.prefill_tracker,
+            next_cursor,
+            prompt_len,
+            None,
+            None,
+            QWEN4_MIN_CONTENDED_CHUNK_ROWS,
+            PREFILL_COLD_CHUNK_ROWS,
+            has_active_decode,
+        )
+        .max(1);
+        let mut next_end = prompt_len.min(next_cursor + next_max_chunk);
+        for &depth in pre.checkpoint_depths.iter().skip(pre.checkpoint_idx) {
+            if depth > next_cursor && depth < next_end {
+                next_end = depth;
+                break;
+            }
+        }
+        next_end
     }
 
     fn step_prefill_slot(
@@ -6523,13 +7485,82 @@ impl Qwen4Resident {
             })
         };
 
-        let logits = match self.model.forward_prefill_last(
-            &mut pre.session,
-            slice,
-            chunk_positions,
-            vision_inj,
-        ) {
-            Ok(logits) => logits,
+        // Schedule cross-chunk async PLE read-ahead for chunk `k + 1` before
+        // submitting chunk `k` so NVMe reader threads overlap with chunk `k` GPU execution.
+        if !is_final_chunk {
+            let next_end = self.plan_next_prefill_chunk_end(&pre, target_end, has_active_decode);
+            self.model
+                .schedule_next_chunk_ple_readahead(&pre.prompt_tokens[target_end..next_end]);
+        } else {
+            self.model.cancel_ple_chunk_readahead();
+        }
+
+        // Fold DFlash2 prefill context commits into the single target prefill
+        // command graph whenever eligible, eliminating the second CB + sync stall.
+        let fold_spec_in_graph = if need_spec_capture {
+            if let (Some(spec), Some(sl)) = (&mut self.speculator, &mut pre.spec_lane) {
+                match spec.prepare_prefill_commit_in_graph(
+                    self.model.device(),
+                    sl,
+                    chunk_rows,
+                    kv_before as u64,
+                ) {
+                    Ok(ready) => ready,
+                    Err(err) => {
+                        let events = Arc::clone(&pre.job.events);
+                        pre.job.fail(err);
+                        intake.forget_job(&events);
+                        self.recycle_prefill(pre);
+                        return None;
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let hits_checkpoint = pre.multimodal.is_none()
+            && self.prefix_cache.is_some()
+            && self.prefill_state_capture.is_some()
+            && pre
+                .checkpoint_depths
+                .get(pre.checkpoint_idx)
+                .is_some_and(|&depth| depth == target_end);
+
+        let logits_opt = {
+            let model = &mut self.model;
+            let speculator = self.speculator.as_mut();
+            let state_capture = hits_checkpoint
+                .then_some(self.prefill_state_capture.as_ref())
+                .flatten();
+            let spec_lane_opt = pre.spec_lane.as_mut();
+            model.forward_prefill_with_graph(
+                &mut pre.session,
+                slice,
+                chunk_positions,
+                vision_inj,
+                is_final_chunk,
+                state_capture,
+                |enc| {
+                    if fold_spec_in_graph {
+                        if let (Some(spec), Some(sl)) = (speculator, spec_lane_opt) {
+                            spec.encode_prefill_commit_in_graph(
+                                enc,
+                                sl,
+                                0,
+                                chunk_rows,
+                                kv_before as u64,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let logits_opt = match logits_opt {
+            Ok(logits_opt) => logits_opt,
             Err(err) => {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.fail(map_qwen4_error(err));
@@ -6538,6 +7569,10 @@ impl Qwen4Resident {
                 return None;
             }
         };
+        #[cfg(test)]
+        {
+            self.single_graph_prefill_chunks += 1;
+        }
 
         let defer_final_housekeeping = is_final_chunk
             && pre.max_tokens != Some(1)
@@ -6546,7 +7581,7 @@ impl Qwen4Resident {
                 .as_ref()
                 .is_none_or(|b| !b.has_pending_close());
 
-        if need_spec_capture && !defer_final_housekeeping {
+        if need_spec_capture && !fold_spec_in_graph && !defer_final_housekeeping {
             if let (Some(spec), Some(sl)) = (&self.speculator, &mut pre.spec_lane) {
                 if let Err(err) =
                     spec.commit_captured_for_lane(&self.model, sl, 0, chunk_rows, kv_before as u64)
@@ -6580,13 +7615,15 @@ impl Qwen4Resident {
 
         pre.cursor = target_end;
         if !defer_final_housekeeping {
-            self.record_reached_checkpoints(&mut pre);
+            self.record_reached_checkpoints(&mut pre, hits_checkpoint);
         }
 
         if !is_final_chunk {
             pre.last_progress_at = Instant::now();
             return Some(Err(pre));
         }
+
+        let logits = logits_opt.expect("final prefill chunk requested last logits");
 
         // Final chunk reached: handle immediate thinking_budget == 0 closure if active.
         let immediate_inject = pre
@@ -6639,13 +7676,59 @@ impl Qwen4Resident {
             } else {
                 None
             };
-            let inj_logits = match self.model.forward_prefill_last(
-                &mut pre.session,
-                &immediate_inject,
-                pos_opt,
-                None,
-            ) {
-                Ok(l) => l,
+            let fold_inj_spec = if need_spec_capture {
+                if let (Some(spec), Some(sl)) = (&mut self.speculator, &mut pre.spec_lane) {
+                    match spec.prepare_prefill_commit_in_graph(
+                        self.model.device(),
+                        sl,
+                        immediate_inject.len(),
+                        inject_before as u64,
+                    ) {
+                        Ok(ready) => ready,
+                        Err(err) => {
+                            let events = Arc::clone(&pre.job.events);
+                            pre.job.fail(err);
+                            intake.forget_job(&events);
+                            self.recycle_prefill(pre);
+                            return None;
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let inj_logits = {
+                let model = &mut self.model;
+                let speculator = self.speculator.as_mut();
+                let spec_lane_opt = pre.spec_lane.as_mut();
+                model.forward_prefill_with_graph(
+                    &mut pre.session,
+                    &immediate_inject,
+                    pos_opt,
+                    None,
+                    true,
+                    None,
+                    |enc| {
+                        if fold_inj_spec {
+                            if let (Some(spec), Some(sl)) = (speculator, spec_lane_opt) {
+                                spec.encode_prefill_commit_in_graph(
+                                    enc,
+                                    sl,
+                                    0,
+                                    immediate_inject.len(),
+                                    inject_before as u64,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+            };
+            let inj_logits = match inj_logits {
+                Ok(Some(l)) => l,
+                Ok(None) => unreachable!("immediate_inject requested last logits"),
                 Err(err) => {
                     let events = Arc::clone(&pre.job.events);
                     pre.job.fail(map_qwen4_error(err));
@@ -6654,7 +7737,7 @@ impl Qwen4Resident {
                     return None;
                 }
             };
-            if need_spec_capture {
+            if need_spec_capture && !fold_inj_spec {
                 if let (Some(spec), Some(sl)) = (&self.speculator, &mut pre.spec_lane) {
                     if let Err(err) = spec.commit_captured_for_lane(
                         &self.model,
@@ -6774,15 +7857,17 @@ impl Qwen4Resident {
                 token,
                 close_tokens,
             } => {
-                if need_spec_capture && defer_final_housekeeping {
+                if need_spec_capture && !fold_spec_in_graph && defer_final_housekeeping {
                     if let (Some(spec), Some(sl)) = (&self.speculator, &mut lane.spec_lane) {
-                        let _ = spec.commit_captured_for_lane(
-                            &self.model,
-                            sl,
-                            0,
-                            chunk_rows,
-                            kv_before as u64,
-                        );
+                        if sl.synced_len() == kv_before {
+                            let _ = spec.commit_captured_for_lane(
+                                &self.model,
+                                sl,
+                                0,
+                                chunk_rows,
+                                kv_before as u64,
+                            );
+                        }
                     }
                 }
                 self.complete_thinking_close(&mut lane, token, &close_tokens, intake)
@@ -6836,9 +7921,24 @@ impl Qwen4Resident {
                             }
                             let chunk_ids =
                                 compute_chunk_prefix_ids(ns_hash, &lane.token_history[..depth]);
-                            if let Ok(snap) =
+                            let snap_res = if hits_checkpoint {
+                                if let Some(gpu_cap) = self.prefill_state_capture.as_ref() {
+                                    #[cfg(test)]
+                                    {
+                                        self.gpu_state_capture_checkpoints += 1;
+                                    }
+                                    lane.session.snapshot_chunked_from_gpu_capture(
+                                        gpu_cap,
+                                        &chunk_ids,
+                                        &base_chunks,
+                                    )
+                                } else {
+                                    lane.session.snapshot_chunked(&chunk_ids, &base_chunks)
+                                }
+                            } else {
                                 lane.session.snapshot_chunked(&chunk_ids, &base_chunks)
-                            {
+                            };
+                            if let Ok(snap) = snap_res {
                                 lane.session.record_resident_chunks(&chunk_ids);
                                 base_chunks = snap.full_chunks.clone();
                                 let ckpt = Qwen4CachedCheckpoint::from_parts(
@@ -7006,7 +8106,7 @@ impl Qwen4Resident {
         for (idx, mut pre) in batch.into_iter().enumerate() {
             let prompt_len = pre.prompt_tokens.len();
             pre.cursor = prompt_len;
-            self.record_reached_checkpoints(&mut pre);
+            self.record_reached_checkpoints(&mut pre, false);
             let row_logits = &all_logits[idx * vocab_size..(idx + 1) * vocab_size];
             let first_token = match pre.sampler.sample(row_logits) {
                 Ok(tok) => tok,
@@ -7741,6 +8841,7 @@ impl Qwen4Resident {
             prepared_batch,
         ) = {
             let spec = self.speculator.as_mut().expect("checked above");
+            spec.drain_pending_commit_fence()?;
             spec.ensure_capture_rows(&mut self.model, total_rows)?;
             let ws = spec.ensure_draft_select_ws(self.model.device(), lane_count)?;
             ws.write_lane_descs(&descs)
@@ -7874,7 +8975,11 @@ impl Qwen4Resident {
                                     &spec.scratch.select_unary,
                                     &spec.scratch.select_pairs,
                                 ),
-                            )
+                            )?;
+                            // Commit the DFlash2 commit + draft + select command buffer
+                            // immediately so the GPU starts drafting while the CPU encodes
+                            // tree prep, n-gram hashing, and the 40-layer target verify graph.
+                            enc.flush_nonblocking()
                         } else {
                             let bs = spec.batch_scratch.as_mut().expect("allocated above");
                             let prep = prepared_batch.as_ref().expect("prepared batch");
@@ -7919,7 +9024,11 @@ impl Qwen4Resident {
                                     &bs.select_unary,
                                     &bs.select_pairs,
                                 ),
-                            )
+                            )?;
+                            // Commit the batched DFlash2 commit + draft + select command
+                            // buffer immediately so the GPU drafts in parallel with CPU
+                            // encoding of the 40-layer target verify graph.
+                            enc.flush_nonblocking()
                         }
                     },
                     |enc, logits_buf| {
@@ -8257,6 +9366,7 @@ impl Qwen4Resident {
         {
             self.decode_forward_count += 1;
             self.spec_1sync_steps += 1;
+            self.spec_split_pipeline_flushes += 1;
             if lane_count >= 2 {
                 self.speculative_batch_steps += 1;
             }
@@ -11817,6 +12927,10 @@ mod tests {
                 assert_eq!(txt, baseline[0].0, "c=1 1-sync greedy parity mismatch");
             }
             assert!(res_1sync.spec_1sync_steps > 0);
+            assert_eq!(
+                res_1sync.spec_split_pipeline_flushes,
+                res_1sync.spec_1sync_steps
+            );
             assert_eq!(res_1sync.spec_2sync_steps, 0);
 
             // c = 2 greedy
@@ -11839,6 +12953,10 @@ mod tests {
                 }
             }
             assert!(res_1sync.speculative_batch_steps > 0);
+            assert_eq!(
+                res_1sync.spec_split_pipeline_flushes,
+                res_1sync.spec_1sync_steps
+            );
             assert_eq!(res_1sync.spec_2sync_steps, 0);
 
             // c = 2 stochastic (`temperature = 0.6`, `top_k = 20`) stays 1-sync (`2sync == 0`).
@@ -12031,7 +13149,47 @@ mod tests {
                     .expect("1-sync with pending_commit.rows > block_size");
                 assert!(stepped);
                 assert_eq!(res_1sync.spec_1sync_steps, s1_before + 1);
+                assert_eq!(
+                    res_1sync.spec_split_pipeline_flushes,
+                    res_1sync.spec_1sync_steps
+                );
                 assert_eq!(res_1sync.spec_2sync_steps, s2_before);
+
+                // 5b. Verify `flush_active_spec_commits` uses non-blocking deferred commit
+                //     for small pending commits and drains cleanly before the next 1-sync step.
+                let deferred_before = res_1sync
+                    .speculator
+                    .as_ref()
+                    .expect("speculator")
+                    .deferred_commit_count;
+                let has_pending = lanes.iter().any(|l| {
+                    l.spec_lane
+                        .as_ref()
+                        .is_some_and(|sl| sl.pending_commit.is_some())
+                });
+                if has_pending {
+                    res_1sync
+                        .flush_active_spec_commits(&mut lanes)
+                        .expect("non-blocking flush_active_spec_commits");
+                    assert!(
+                        res_1sync
+                            .speculator
+                            .as_ref()
+                            .expect("speculator")
+                            .deferred_commit_count
+                            > deferred_before,
+                        "expected small single-lane flush_active_spec_commits to use deferred commit"
+                    );
+                    let stepped_after = res_1sync
+                        .try_step_speculative_lanes(&mut lanes, &mut intake)
+                        .expect("1-sync step immediately after deferred flush_active_spec_commits");
+                    assert!(stepped_after);
+                    assert_eq!(res_1sync.spec_1sync_steps, s1_before + 2);
+                    assert_eq!(
+                        res_1sync.spec_split_pipeline_flushes,
+                        res_1sync.spec_1sync_steps
+                    );
+                }
                 for l in lanes {
                     res_1sync.recycle_lane(l);
                 }
@@ -12178,6 +13336,231 @@ mod tests {
                 "right-censored saturated stretch must recover tail survival without starvation, got {:?}",
                 &recovered_surv[..7]
             );
+        }
+
+        #[test]
+        fn qwen4_p6_single_graph_prefill_capture_paged_kv_readahead_awake_and_residency() {
+            let dir = build_synthetic_qwen4_checkpoint_ex("p6_single_graph", 128, true);
+            let draft_dir = temp_dir("p6_single_graph_draft");
+            write_synthetic_qwen4_dflash2_drafter(&draft_dir, 128, 128, &[0, 1], 2300);
+
+            let pcfg = PrefixCacheConfig {
+                page_size: 8,
+                gdn_chunk: 1,
+                hot_bytes: 32 * 1024 * 1024,
+                ttl_ms: 60_000,
+                admission_session_bytes: 32 * 1024 * 1024,
+                admission_total_bytes: 64 * 1024 * 1024,
+                salt: "qwen4-p6".to_string(),
+                cold_dir: None,
+                cold_disk_quota: None,
+            };
+            let mut base_cfg = base_engine_config(Some(pcfg));
+            base_cfg.kv_format = metal::kv_pool::KvFormat::Int8;
+            base_cfg.gpu_keepalive = false;
+
+            let mut spec_cfg = base_cfg.clone();
+            spec_cfg.gpu_keepalive = true;
+            spec_cfg.speculative = Some(SpeculativeConfig::new(&draft_dir));
+
+            // Long multi-chunk prompt (> 64 tokens so prefix cache plans an intermediate
+            // checkpoint depth and forces chunk splitting + cross-chunk PLE read-ahead).
+            let prompt =
+                "p6_single_graph_prefill_prefix_0123456789_abcdefghijklmnopqrstuvwxyz_".repeat(3);
+
+            // 1. Baseline non-speculative greedy reference (and verify residency stays
+            //    dormant when `gpu_keepalive == false`).
+            let mut baseline_res = load_qwen4_resident(
+                &dir,
+                &base_cfg,
+                None,
+                Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                EngineOpenOptions::default(),
+            )
+            .unwrap();
+            assert!(!baseline_res.model.device().is_unattached_residency_active());
+            assert!(
+                matches!(
+                    baseline_res.model.host_step_gpu_mode(),
+                    metal::nn::host_step::HostStepGpuMode::Awake { .. }
+                ),
+                "Qwen4 PLE host steps must opt into HostStepGpuMode::Awake by default"
+            );
+            let (ref_txt, ref_out) = {
+                let mut req = GenerationRequest::from_prompt(prompt.as_str());
+                req.max_tokens = Some(16);
+                req.ignore_eos = true;
+                let (j, s) = test_job_pair(req);
+                baseline_res.run(j);
+                collect_stream(s)
+            };
+            assert_eq!(ref_out.generated_tokens, 16);
+
+            // 2. Speculative Qwen4 resident with `gpu_keepalive == true` (unattached
+            //    MTLResidencySet heartbeat active) + prefix cache checkpoints + DFlash2.
+            let mut res = load_qwen4_resident(
+                &dir,
+                &spec_cfg,
+                None,
+                Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                EngineOpenOptions::default(),
+            )
+            .unwrap();
+            if res.model.device().supports_residency_sets() {
+                assert!(
+                    res.model.device().is_unattached_residency_active(),
+                    "Qwen4 resident with gpu_keepalive must activate unattached MTLResidencySet"
+                );
+            }
+            assert!(matches!(
+                res.model.host_step_gpu_mode(),
+                metal::nn::host_step::HostStepGpuMode::Awake { .. }
+            ));
+
+            // Turn 1: cold multi-chunk prefill must fold target prefill + GPU state capture +
+            // DFlash2 prefill context commits into one command graph per chunk with exact parity.
+            let (t1_txt, t1_out) = {
+                let mut req = GenerationRequest::from_prompt(prompt.as_str());
+                req.max_tokens = Some(16);
+                req.ignore_eos = true;
+                let (j, s) = test_job_pair(req);
+                res.run(j);
+                collect_stream(s)
+            };
+            assert_eq!(t1_out.generated_tokens, ref_out.generated_tokens);
+            assert_eq!(
+                t1_txt, ref_txt,
+                "single-graph prefill + DFlash2 greedy parity mismatch"
+            );
+            assert!(
+                res.single_graph_prefill_chunks >= 1,
+                "expected single-graph prefill chunks"
+            );
+            assert!(
+                res.speculator
+                    .as_ref()
+                    .expect("speculator")
+                    .single_graph_prefill_commit_count
+                    >= 1,
+                "expected DFlash2 prefill context commit folded inside single target graph"
+            );
+            assert!(
+                res.gpu_state_capture_checkpoints >= 1,
+                "expected prefix checkpoint captured via GPU state capture"
+            );
+            // After request finishes and lane recycles, paged QSA pool must have released all pages.
+            let pool_after_t1 = res.model.qsa_kv_pool_stats();
+            assert_eq!(pool_after_t1.used_pages, 0);
+            assert!(pool_after_t1.free_pages >= 1);
+            assert!(
+                !res.model.has_active_ple_readahead(),
+                "no stale cross-chunk PLE read-ahead may remain after final chunk"
+            );
+
+            // Turn 2: prefix-cache continuation restores GPU-captured checkpoint + DFlash2 context
+            // and recycles pages from the shared QSA paged pool with exact greedy parity!
+            let turn2_prompt = format!("{prompt} follow_up_suffix");
+            let (ref2_txt, ref2_out) = {
+                let mut req = GenerationRequest::from_prompt(turn2_prompt.as_str());
+                req.max_tokens = Some(12);
+                req.ignore_eos = true;
+                let (j, s) = test_job_pair(req);
+                baseline_res.run(j);
+                collect_stream(s)
+            };
+            let (t2_txt, t2_out) = {
+                let mut req = GenerationRequest::from_prompt(turn2_prompt.as_str());
+                req.max_tokens = Some(12);
+                req.ignore_eos = true;
+                let (j, s) = test_job_pair(req);
+                res.run(j);
+                collect_stream(s)
+            };
+            assert_eq!(t2_out.generated_tokens, ref2_out.generated_tokens);
+            assert_eq!(
+                t2_txt, ref2_txt,
+                "prefix-cached turn 2 after GPU state capture + single-graph DFlash2 commit mismatch"
+            );
+            assert!(
+                t2_out.cached_tokens > 0,
+                "expected prefix-cache hit from GPU-captured checkpoint on turn 2"
+            );
+            let pool_after_t2 = res.model.qsa_kv_pool_stats();
+            assert_eq!(pool_after_t2.used_pages, 0);
+            assert!(
+                pool_after_t2.recycled_allocations >= 1,
+                "expected turn 2 to recycle freed QSA KV pages from turn 1"
+            );
+
+            // 3. Direct multi-chunk `forward_prefill_with_graph` + cross-chunk PLE read-ahead
+            //    cancellation check: chunk 0 schedules chunk 1 read-ahead, chunk 1 consumes it,
+            //    and explicit cancel clears any pending/active read-ahead cleanly.
+            {
+                let tokens = res.tokenizer.encode(prompt.as_str()).unwrap();
+                let split = tokens.len() / 2;
+                let mut sess_single = res.model.create_session(256).unwrap();
+                let mut sess_ref = res.model.create_session(256).unwrap();
+
+                let ref_logits = res
+                    .model
+                    .forward_prefill_last(&mut sess_ref, &tokens, None, None)
+                    .unwrap();
+
+                res.model
+                    .schedule_next_chunk_ple_readahead(&tokens[split..]);
+                let mid_logits = res
+                    .model
+                    .forward_prefill_with_graph(
+                        &mut sess_single,
+                        &tokens[..split],
+                        None,
+                        None,
+                        false,
+                        None,
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                assert!(
+                    mid_logits.is_none(),
+                    "intermediate chunk must skip lm_head and return None logits"
+                );
+                assert!(
+                    res.model.has_active_ple_readahead(),
+                    "chunk 0 must launch async PLE read-ahead for chunk 1"
+                );
+                let final_logits = res
+                    .model
+                    .forward_prefill_with_graph(
+                        &mut sess_single,
+                        &tokens[split..],
+                        None,
+                        None,
+                        true,
+                        None,
+                        |_| Ok(()),
+                    )
+                    .unwrap()
+                    .expect("final chunk must return logits");
+                assert!(!res.model.has_active_ple_readahead());
+                assert_eq!(final_logits.len(), ref_logits.len());
+                let max_diff = final_logits
+                    .iter()
+                    .zip(ref_logits.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-3,
+                    "single-graph chunked prefill with PLE read-ahead diverged from reference: max_diff={max_diff}"
+                );
+
+                // Cancel check on abort path.
+                res.model.schedule_next_chunk_ple_readahead(&tokens[..4]);
+                res.model.cancel_ple_chunk_readahead();
+                assert!(!res.model.has_active_ple_readahead());
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
         }
     }
 }
