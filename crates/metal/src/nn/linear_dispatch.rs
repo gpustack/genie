@@ -62,23 +62,41 @@ use super::quant_tensor::{
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M128_KERNEL, PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M128_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_F16A_M128_KERNEL, PLANAR_SIBLING_MATMUL_TENSOR_F16A_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
     Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
-    Q6_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
     Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL, Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
-    Q6_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL, Q6_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL,
-    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL,
-    Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL,
-    Q6_REPACK_PLANAR_G64_KERNEL, Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL,
-    Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL, Q8_MATMUL_TENSOR_W8A8_KERNEL,
-    Q8_MATMUL_TENSOR_W8A8_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
-    Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL,
-    Q8_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL,
-    Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL,
-    Q8_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL, Q6_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL, Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL, Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL, Q6_REPACK_PLANAR_G64_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL, Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_KERNEL, Q8_MATMUL_TENSOR_W8A8_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL, Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL, Q8_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL, Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL,
     Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL,
     Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL, Q8_REPACK_PLANAR_G64_KERNEL,
 };
@@ -306,6 +324,7 @@ pub enum LinearBackend {
     Q6Mma,
     Q6TensorM64,
     Q6Tensor,
+    Q6PlanarTensorM16,
     Q6PlanarTensorM64,
     Q6PlanarTensor,
     Q6PlanarTensorW6A8M64,
@@ -317,6 +336,7 @@ pub enum LinearBackend {
     Q8Tensor,
     Q8TensorW8A8M64,
     Q8TensorW8A8,
+    Q8PlanarTensorM16,
     Q8PlanarTensorM64,
     Q8PlanarTensor,
     Q8PlanarTensorW8A8M64,
@@ -543,6 +563,24 @@ const K_Q6_TENSOR_M64: &[&str] = &[
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
 ];
 const K_Q6_TENSOR: &[&str] = &[
     F32_TO_F16_KERNEL,
@@ -594,6 +632,24 @@ const K_Q6_TENSOR: &[&str] = &[
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
 ];
 
 const K_Q8_ROW: &[&str] = &[Q8_ROW_KERNEL];
@@ -644,6 +700,24 @@ const K_Q8_TENSOR_M64: &[&str] = &[
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
 ];
 const K_Q8_TENSOR: &[&str] = &[
     F32_TO_F16_KERNEL,
@@ -683,6 +757,24 @@ const K_Q8_TENSOR: &[&str] = &[
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
 ];
 const K_Q8_W8A8_M64: &[&str] = &[
     F32_TO_I8_G64_KERNEL,
@@ -3930,7 +4022,9 @@ fn encode_linear_q6_planar_typed(
     let in_features = params.in_features;
     let bf16_out = params.output_format == OutputFormat::Bf16;
     let can_planar_w6a8 = supports_q6_planar_w6a8(encoder, tier, bf16_out);
-    let backend = if rows <= 64 {
+    let backend = if rows <= 32 {
+        LinearBackend::Q6PlanarTensorM16
+    } else if rows <= 64 {
         LinearBackend::Q6PlanarTensorM64
     } else {
         LinearBackend::Q6PlanarTensor
@@ -4453,7 +4547,9 @@ fn encode_linear_q8_planar_typed(
     let in_features = params.in_features;
     let bf16_out = params.output_format == OutputFormat::Bf16;
     let can_planar_w8a8 = supports_q8_planar_w8a8(encoder, tier, bf16_out);
-    let planar_backend = if rows <= 64 {
+    let planar_backend = if rows <= 32 {
+        LinearBackend::Q8PlanarTensorM16
+    } else if rows <= 64 {
         LinearBackend::Q8PlanarTensorM64
     } else {
         LinearBackend::Q8PlanarTensor
@@ -7220,7 +7316,9 @@ mod tests {
             .unwrap();
             assert_eq!(
                 b_q6,
-                if m <= 64 {
+                if m <= 32 {
+                    LinearBackend::Q6PlanarTensorM16
+                } else if m <= 64 {
                     LinearBackend::Q6PlanarTensorM64
                 } else {
                     LinearBackend::Q6PlanarTensor
@@ -7238,7 +7336,9 @@ mod tests {
             .unwrap();
             assert_eq!(
                 b_q8p,
-                if m <= 64 {
+                if m <= 32 {
+                    LinearBackend::Q8PlanarTensorM16
+                } else if m <= 64 {
                     LinearBackend::Q8PlanarTensorM64
                 } else {
                     LinearBackend::Q8PlanarTensor
@@ -8244,6 +8344,564 @@ mod tests {
                 (base_gdn_ms - fused_gdn_bf16_ms) / base_gdn_ms * 100.0,
                 (base_gdn_ms - fused_gdn_w6a8_ms) / base_gdn_ms * 100.0,
             );
+        }
+    }
+
+    #[test]
+    fn planar_m16_q6_q8_and_siblings_parity() {
+        use crate::nn::quant_tensor::{
+            encode_planar_siblings_bf16a_m16_typed, encode_planar_siblings_f16a_m16_typed,
+            encode_q6_planar_matmul_bf16a_m16_typed, encode_q6_planar_matmul_f16a_m16_typed,
+            encode_q8_planar_matmul_bf16a_m16_typed, encode_q8_planar_matmul_f16a_m16_typed,
+            repack_q6_to_planar, repack_q8_to_planar, PlanarM16Schedule, PlanarSiblingLeg,
+            PlanarSiblingWeight,
+        };
+        use crate::nn::{encode_f32_to_bf16_into, encode_f32_to_f16_into};
+
+        let probe = Device::open(&[]).expect("open Metal device");
+        let tier = HardwareTier::from_device(&probe);
+        if tier != HardwareTier::TensorOps {
+            return;
+        }
+        drop(probe);
+
+        let kernels = required_linear_kernels(
+            &[WeightFormat::Q6G64, WeightFormat::Q8G64, WeightFormat::Bf16],
+            tier,
+            false,
+        );
+        let device = Device::open(&kernels).expect("compile planar M16 pipelines");
+
+        let k = 256usize;
+        let n_q6 = 96usize;
+        let n_q8 = 64usize;
+        let n_bf16 = 32usize;
+        let max_m = 32usize;
+
+        let x_f32: Vec<f32> = (0..max_m * k)
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let make_q6 = |n: usize, seed: usize| {
+            let packed_words = n * (k / 64) * 12;
+            let packed: Vec<u32> = (0..packed_words)
+                .map(|i| (i.wrapping_mul(2654435761) ^ seed) as u32)
+                .collect();
+            let sb_len = n * (k / 64);
+            let scales: Vec<u16> = (0..sb_len)
+                .map(|i| (((0.01 + ((i + seed) % 7) as f32 * 0.002).to_bits()) >> 16) as u16)
+                .collect();
+            let biases: Vec<u16> = (0..sb_len)
+                .map(|i| (((-0.3 + ((i + seed) % 5) as f32 * 0.05).to_bits()) >> 16) as u16)
+                .collect();
+            let p_bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let s_bytes: Vec<u8> = scales.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = biases.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let pb = device.buffer_from_bytes(&p_bytes).unwrap();
+            let sb = device.buffer_from_bytes(&s_bytes).unwrap();
+            let bb = device.buffer_from_bytes(&b_bytes).unwrap();
+            let pl = repack_q6_to_planar(&device, n, k, 64, &pb, &sb, &bb).unwrap();
+            (pb, sb, bb, pl)
+        };
+        let make_q8 = |n: usize, seed: usize| {
+            let packed_words = n * (k / 64) * 16;
+            let packed: Vec<u32> = (0..packed_words)
+                .map(|i| (i.wrapping_mul(2246822519) ^ seed) as u32)
+                .collect();
+            let sb_len = n * (k / 64);
+            let scales: Vec<u16> = (0..sb_len)
+                .map(|i| (((0.004 + ((i + seed) % 7) as f32 * 0.001).to_bits()) >> 16) as u16)
+                .collect();
+            let biases: Vec<u16> = (0..sb_len)
+                .map(|i| (((-0.4 + ((i + seed) % 5) as f32 * 0.04).to_bits()) >> 16) as u16)
+                .collect();
+            let p_bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let s_bytes: Vec<u8> = scales.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = biases.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let pb = device.buffer_from_bytes(&p_bytes).unwrap();
+            let sb = device.buffer_from_bytes(&s_bytes).unwrap();
+            let bb = device.buffer_from_bytes(&b_bytes).unwrap();
+            let pl = repack_q8_to_planar(&device, n, k, 64, &pb, &sb, &bb).unwrap();
+            (pb, sb, bb, pl)
+        };
+
+        let (q6_p, q6_s, q6_b, q6_pl) = make_q6(n_q6, 17);
+        let (q8_p, q8_s, q8_b, q8_pl) = make_q8(n_q8, 31);
+        let bf16_w_u16: Vec<u16> = (0..n_bf16 * k)
+            .map(|i| (((((i * 13 + 7) % 61) as f32 - 30.0) * 0.015).to_bits() >> 16) as u16)
+            .collect();
+        let bf16_w_bytes: Vec<u8> = bf16_w_u16.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bf16_w = device.buffer_from_bytes(&bf16_w_bytes).unwrap();
+
+        let x_f32_bytes: Vec<u8> = x_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_f32_buf = device.buffer_from_bytes(&x_f32_bytes).unwrap();
+        let f16_scratch = device.buffer(64 * k * 2).unwrap();
+        let linear_scratch_act = device.buffer(64 * k * 2).unwrap();
+        let bf16_scratch = device.buffer(64 * k * 2).unwrap();
+        let row_sums_scratch = device.buffer(64 * (k / 64) * 4).unwrap();
+
+        for &m in &[2usize, 8, 16, 24, 32] {
+            let x_view = device.buffer_view(&x_f32_buf, 0, m * k * 4).unwrap();
+            let ref_q6 = device.buffer(m * n_q6 * 4).unwrap();
+            let ref_q8 = device.buffer(m * n_q8 * 4).unwrap();
+            let ref_bf16 = device.buffer(m * n_bf16 * 4).unwrap();
+
+            let enc = device.encode_plain().unwrap();
+            let raw_f16 = encode_f32_to_f16_into(&enc, &x_view, &f16_scratch, m, k).unwrap();
+            let raw_bf16 = encode_f32_to_bf16_into(&enc, &x_view, &bf16_scratch, m, k).unwrap();
+            let scratch = LinearScratch::new()
+                .with_activation(Some(&linear_scratch_act))
+                .with_skinny_row_sums(Some(&row_sums_scratch));
+            encode_linear_typed(
+                &enc,
+                LinearParams::f32_out(m, n_q6, k),
+                LinearInput::RawF16(raw_f16.clone()),
+                LinearWeight::Q6G64 {
+                    packed: &q6_p,
+                    scales: &q6_s,
+                    biases: &q6_b,
+                },
+                &ref_q6,
+                scratch,
+            )
+            .unwrap();
+            encode_linear_typed(
+                &enc,
+                LinearParams::f32_out(m, n_q8, k),
+                LinearInput::RawF16(raw_f16.clone()),
+                LinearWeight::Q8G64 {
+                    packed: &q8_p,
+                    scales: &q8_s,
+                    biases: &q8_b,
+                },
+                &ref_q8,
+                scratch,
+            )
+            .unwrap();
+            encode_linear_typed(
+                &enc,
+                LinearParams::f32_out(m, n_bf16, k),
+                LinearInput::F32(F32Act::new(x_view.clone(), m, k).unwrap()),
+                LinearWeight::Bf16 { weight: &bf16_w },
+                &ref_bf16,
+                scratch,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let want_q6 = ref_q6.read_f32().unwrap();
+            let want_q8 = ref_q8.read_f32().unwrap();
+            let want_bf16 = ref_bf16.read_f32().unwrap();
+
+            for sched in [
+                PlanarM16Schedule::Sk4M16,
+                PlanarM16Schedule::Sk8M16,
+                PlanarM16Schedule::Sk4R32,
+                PlanarM16Schedule::Sk8R32,
+            ] {
+                let out_q6 = device.buffer(m * n_q6 * 4).unwrap();
+                let out_q8 = device.buffer(m * n_q8 * 4).unwrap();
+                let sib_q6 = device.buffer(m * n_q6 * 4).unwrap();
+                let sib_q8 = device.buffer(m * n_q8 * 4).unwrap();
+                let sib_bf16 = device.buffer(m * n_bf16 * 4).unwrap();
+                let enc2 = device.encode_plain().unwrap();
+                encode_q6_planar_matmul_f16a_m16_typed(
+                    &enc2, &raw_f16, &q6_pl, &out_q6, n_q6, false, sched,
+                )
+                .unwrap();
+                encode_q8_planar_matmul_f16a_m16_typed(
+                    &enc2, &raw_f16, &q8_pl, &out_q8, n_q8, false, sched,
+                )
+                .unwrap();
+                encode_planar_siblings_f16a_m16_typed(
+                    &enc2,
+                    &raw_f16,
+                    &[
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::PlanarQ6(&q6_pl),
+                            &sib_q6,
+                        ),
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::PlanarQ8(&q8_pl),
+                            &sib_q8,
+                        ),
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::DenseBf16 {
+                                weight: &bf16_w,
+                                out_features: n_bf16,
+                                in_features: k,
+                            },
+                            &sib_bf16,
+                        ),
+                    ],
+                    false,
+                    sched,
+                )
+                .unwrap();
+                enc2.finish().unwrap();
+
+                let check = |label: &str, got: &[f32], want: &[f32], tol: f32| {
+                    let mut max_abs = 0.0f32;
+                    for (g, w) in got.iter().zip(want.iter()) {
+                        max_abs = max_abs.max((g - w).abs());
+                    }
+                    assert!(
+                        max_abs <= tol,
+                        "{label} M={m} sched={sched:?}: max_abs={max_abs} > {tol}"
+                    );
+                };
+                check(
+                    "q6_planar_f16a",
+                    &out_q6.read_f32().unwrap(),
+                    &want_q6,
+                    1e-3,
+                );
+                check(
+                    "q8_planar_f16a",
+                    &out_q8.read_f32().unwrap(),
+                    &want_q8,
+                    1e-3,
+                );
+                check("sib_q6_f16a", &sib_q6.read_f32().unwrap(), &want_q6, 1e-3);
+                check("sib_q8_f16a", &sib_q8.read_f32().unwrap(), &want_q8, 1e-3);
+                check(
+                    "sib_bf16_f16a",
+                    &sib_bf16.read_f32().unwrap(),
+                    &want_bf16,
+                    1e-2,
+                );
+            }
+
+            // Also check RawBf16Act M16 single + sibling parity.
+            let out_q6_b = device.buffer(m * n_q6 * 4).unwrap();
+            let out_q8_b = device.buffer(m * n_q8 * 4).unwrap();
+            let sib_q6_b = device.buffer(m * n_q6 * 4).unwrap();
+            let sib_q8_b = device.buffer(m * n_q8 * 4).unwrap();
+            let enc3 = device.encode_plain().unwrap();
+            encode_q6_planar_matmul_bf16a_m16_typed(
+                &enc3, &raw_bf16, &q6_pl, &out_q6_b, n_q6, false,
+            )
+            .unwrap();
+            encode_q8_planar_matmul_bf16a_m16_typed(
+                &enc3, &raw_bf16, &q8_pl, &out_q8_b, n_q8, false,
+            )
+            .unwrap();
+            encode_planar_siblings_bf16a_m16_typed(
+                &enc3,
+                &raw_bf16,
+                &[
+                    PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarQ6(&q6_pl), &sib_q6_b),
+                    PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarQ8(&q8_pl), &sib_q8_b),
+                ],
+                false,
+            )
+            .unwrap();
+            enc3.finish().unwrap();
+            for (g, w) in out_q6_b
+                .read_f32()
+                .unwrap()
+                .iter()
+                .zip(sib_q6_b.read_f32().unwrap().iter())
+            {
+                assert!((g - w).abs() <= 1e-5, "bf16a q6 single vs sibling mismatch");
+            }
+            for (g, w) in out_q8_b
+                .read_f32()
+                .unwrap()
+                .iter()
+                .zip(sib_q8_b.read_f32().unwrap().iter())
+            {
+                assert!((g - w).abs() <= 1e-5, "bf16a q8 single vs sibling mismatch");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "GPU microbenchmark; run with cargo test --release -p metal --lib bench_planar_m16_q6_q8_verify -- --ignored --nocapture"]
+    fn bench_planar_m16_q6_q8_verify() {
+        use crate::nn::activation::RawF16Act;
+        use crate::nn::quant_tensor::{
+            encode_planar_siblings_f16a_m16_typed, encode_q6_planar_matmul_f16a_m16_typed,
+            encode_q8_planar_matmul_f16a_m16_typed, repack_q6_to_planar, repack_q8_to_planar,
+            PlanarM16Schedule, PlanarQ6Weight, PlanarQ8Weight, PlanarSiblingLeg,
+            PlanarSiblingWeight,
+        };
+
+        let probe = Device::open(&[]).expect("open Metal device");
+        let tier = HardwareTier::from_device(&probe);
+        if tier != HardwareTier::TensorOps {
+            return;
+        }
+        drop(probe);
+
+        let kernels =
+            required_linear_kernels(&[WeightFormat::Q6G64, WeightFormat::Q8G64], tier, false);
+        let device = Device::open(&kernels).expect("compile planar M16 bench pipelines");
+
+        const RING_TARGET_BYTES: usize = 200_000_000;
+        let make_prng_bytes = |len: usize, seed: u64| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+            for chunk in out.chunks_mut(8) {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                let w = s.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+                chunk.copy_from_slice(&w[..chunk.len()]);
+            }
+            out
+        };
+        let make_bf16_scales = |count: usize| -> Vec<u8> {
+            let bits = (0.015625f32.to_bits() >> 16) as u16;
+            std::iter::repeat_n(bits, count)
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+        let time_median_us = |warmup: usize, samples: usize, f: &dyn Fn(&Encoder<'_>)| -> f64 {
+            for _ in 0..warmup {
+                let enc = device.encode_plain().unwrap();
+                f(&enc);
+                enc.finish().unwrap();
+            }
+            let mut us = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let enc = device.encode_plain().unwrap();
+                f(&enc);
+                let t = enc.finish_timed().unwrap();
+                us.push((t.gpu_end_seconds - t.gpu_start_seconds) * 1_000_000.0);
+            }
+            us.sort_by(|a, b| a.total_cmp(b));
+            us[samples / 2]
+        };
+
+        let max_k = 4096usize;
+        let x_f16_buf = device
+            .buffer_from_bytes(&make_prng_bytes(64 * max_k * 2, 1))
+            .unwrap();
+        let row_sums_scratch = device.buffer(64 * (max_k / 64) * 4).unwrap();
+        let scratch = LinearScratch::new()
+            .with_activation(Some(&x_f16_buf))
+            .with_skinny_row_sums(Some(&row_sums_scratch));
+
+        println!("\n=== MAX THREADS / TG (OCCUPANCY) ===");
+        for kname in [
+            Q6_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+            Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+            Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+            Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
+            Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+            Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+            Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+            Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+            Q8_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+            Q8_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+            Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+        ] {
+            println!(
+                "  {kname:<52} max_tg={:?}",
+                device.max_threads_per_threadgroup(kname)
+            );
+        }
+        println!("\n=== SINGLE Q6G64 / Q8G64 COLD-DRAM VERIFY BENCH (M5 Max) ===");
+        let shapes: &[(&str, bool, usize, usize)] = &[
+            ("Q6 6144x2048 (GDN qkv)", true, 6144, 2048),
+            ("Q6 4096x2048 (GDN z / QSA q)", true, 4096, 2048),
+            ("Q6 2048x4096 (GDN out / QSA o)", true, 2048, 4096),
+            ("Q6 2048x512  (shared down)", true, 2048, 512),
+            ("Q6 512x2048  (QSA k/v/idx_q)", true, 512, 2048),
+            ("Q6 32x2048   (GDN a/b)", true, 32, 2048),
+            ("Q8 4096x2048", false, 4096, 2048),
+            ("Q8 2048x4096", false, 2048, 4096),
+            ("Q8 512x2048", false, 512, 2048),
+            ("Q8 32x2048", false, 32, 2048),
+        ];
+
+        for &(label, is_q6, n, k) in shapes {
+            let weight_bytes = if is_q6 { n * (k / 64) * 12 * 4 } else { n * k };
+            let ring_len = (RING_TARGET_BYTES / weight_bytes.max(1)).clamp(6, 48);
+            let mut row_ring = Vec::with_capacity(ring_len);
+            let mut pl6_ring: Vec<PlanarQ6Weight> = Vec::new();
+            let mut pl8_ring: Vec<PlanarQ8Weight> = Vec::new();
+            for r in 0..ring_len {
+                let p = device
+                    .buffer_from_bytes(&make_prng_bytes(weight_bytes, (r + 1) as u64 * 17))
+                    .unwrap();
+                let s = device
+                    .buffer_from_bytes(&make_bf16_scales(n * (k / 64)))
+                    .unwrap();
+                let b = device
+                    .buffer_from_bytes(&make_bf16_scales(n * (k / 64)))
+                    .unwrap();
+                if is_q6 {
+                    pl6_ring.push(repack_q6_to_planar(&device, n, k, 64, &p, &s, &b).unwrap());
+                } else {
+                    pl8_ring.push(repack_q8_to_planar(&device, n, k, 64, &p, &s, &b).unwrap());
+                }
+                row_ring.push((p, s, b));
+            }
+            let out = device.buffer(64 * n * 4).unwrap();
+            for &m in &[2usize, 8, 16, 24, 32] {
+                let padded = q4_tensor_padded_rows(m);
+                let x_act = RawF16Act::new(
+                    device.buffer_view(&x_f16_buf, 0, padded * k * 2).unwrap(),
+                    m,
+                    padded,
+                    k,
+                )
+                .unwrap();
+                let base_us = time_median_us(2, 7, &|enc| {
+                    for (p, s, b) in &row_ring {
+                        let w = if is_q6 {
+                            LinearWeight::Q6G64 {
+                                packed: p,
+                                scales: s,
+                                biases: b,
+                            }
+                        } else {
+                            LinearWeight::Q8G64 {
+                                packed: p,
+                                scales: s,
+                                biases: b,
+                            }
+                        };
+                        encode_linear_typed(
+                            enc,
+                            LinearParams::f32_out(m, n, k),
+                            LinearInput::RawF16(x_act.clone()),
+                            w,
+                            &out,
+                            scratch,
+                        )
+                        .unwrap();
+                    }
+                }) / ring_len as f64;
+
+                let run_pl = |sched: PlanarM16Schedule| {
+                    time_median_us(2, 7, &|enc| {
+                        if is_q6 {
+                            for pl in &pl6_ring {
+                                encode_q6_planar_matmul_f16a_m16_typed(
+                                    enc, &x_act, pl, &out, n, false, sched,
+                                )
+                                .unwrap();
+                            }
+                        } else {
+                            for pl in &pl8_ring {
+                                encode_q8_planar_matmul_f16a_m16_typed(
+                                    enc, &x_act, pl, &out, n, false, sched,
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }) / ring_len as f64
+                };
+                let sk4_us = run_pl(PlanarM16Schedule::Sk4M16);
+                let sk8_us = run_pl(PlanarM16Schedule::Sk8M16);
+                let r32_us = run_pl(PlanarM16Schedule::Sk4R32);
+                let best = sk4_us.min(sk8_us).min(r32_us);
+                println!(
+                    "{label:<32} M={m:2} | row_major={base_us:6.2}us | sk4_m16={sk4_us:6.2}us | sk8_m16={sk8_us:6.2}us | sk4_r32={r32_us:6.2}us | best={:+.1}%",
+                    (best - base_us) / base_us * 100.0
+                );
+            }
+        }
+
+        println!("\n=== SIBLING-FUSED COLD-DRAM VERIFY BENCH (M5 Max) ===");
+        let sib_groups: &[(&str, usize, &[usize])] = &[
+            ("GDN qkv|z|a|b (Q6)", 2048, &[6144, 4096, 32, 32]),
+            ("QSA q|k|v|idx_k (Q6)", 2048, &[4096, 512, 512, 128]),
+        ];
+        for &(label, k, outs) in sib_groups {
+            let group_bytes: usize = outs.iter().map(|&n| n * (k / 64) * 12 * 4).sum();
+            let ring_len = (RING_TARGET_BYTES / group_bytes).clamp(4, 16);
+            let mut ring_row = Vec::with_capacity(ring_len);
+            let mut ring_pl = Vec::with_capacity(ring_len);
+            for r in 0..ring_len {
+                let mut rows_w = Vec::new();
+                let mut pls_w = Vec::new();
+                for (li, &n) in outs.iter().enumerate() {
+                    let wb = n * (k / 64) * 12 * 4;
+                    let p = device
+                        .buffer_from_bytes(&make_prng_bytes(wb, ((r * 8 + li + 1) as u64) * 29))
+                        .unwrap();
+                    let s = device
+                        .buffer_from_bytes(&make_bf16_scales(n * (k / 64)))
+                        .unwrap();
+                    let b = device
+                        .buffer_from_bytes(&make_bf16_scales(n * (k / 64)))
+                        .unwrap();
+                    pls_w.push(repack_q6_to_planar(&device, n, k, 64, &p, &s, &b).unwrap());
+                    rows_w.push((n, p, s, b));
+                }
+                ring_row.push(rows_w);
+                ring_pl.push(pls_w);
+            }
+            let out_bufs: Vec<Buffer> = outs
+                .iter()
+                .map(|&n| device.buffer(64 * n * 4).unwrap())
+                .collect();
+
+            for &m in &[2usize, 8, 16, 24, 32] {
+                let padded = q4_tensor_padded_rows(m);
+                let x_act = RawF16Act::new(
+                    device.buffer_view(&x_f16_buf, 0, padded * k * 2).unwrap(),
+                    m,
+                    padded,
+                    k,
+                )
+                .unwrap();
+                let base_conc_us = time_median_us(2, 7, &|enc| {
+                    for grp in &ring_row {
+                        enc.with_concurrent(|| {
+                            for (li, (n, p, s, b)) in grp.iter().enumerate() {
+                                encode_linear_typed(
+                                    enc,
+                                    LinearParams::f32_out(m, *n, k),
+                                    LinearInput::RawF16(x_act.clone()),
+                                    LinearWeight::Q6G64 {
+                                        packed: p,
+                                        scales: s,
+                                        biases: b,
+                                    },
+                                    &out_bufs[li],
+                                    scratch,
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                }) / ring_len as f64;
+
+                let run_sib = |sched: PlanarM16Schedule| {
+                    time_median_us(2, 7, &|enc| {
+                        for grp in &ring_pl {
+                            let legs: Vec<PlanarSiblingLeg<'_>> = grp
+                                .iter()
+                                .enumerate()
+                                .map(|(li, pl)| {
+                                    PlanarSiblingLeg::contiguous(
+                                        PlanarSiblingWeight::PlanarQ6(pl),
+                                        &out_bufs[li],
+                                    )
+                                })
+                                .collect();
+                            encode_planar_siblings_f16a_m16_typed(enc, &x_act, &legs, false, sched)
+                                .unwrap();
+                        }
+                    }) / ring_len as f64
+                };
+                let sk4_us = run_sib(PlanarM16Schedule::Sk4M16);
+                let sk8_us = run_sib(PlanarM16Schedule::Sk8M16);
+                let r32_us = run_sib(PlanarM16Schedule::Sk4R32);
+                let best = sk4_us.min(sk8_us).min(r32_us);
+                println!(
+                    "{label:<32} M={m:2} | row_conc={base_conc_us:6.2}us | sib_sk4={sk4_us:6.2}us | sib_sk8={sk8_us:6.2}us | sib_sk4r32={r32_us:6.2}us | best={:+.1}%",
+                    (best - base_conc_us) / base_conc_us * 100.0
+                );
+            }
         }
     }
 }

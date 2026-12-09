@@ -314,6 +314,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                                   device uint* verify_width                   [[buffer(8)]],
                                   device uchar* spec_meta                     [[buffer(9)]],
                                   constant uint4& dispatch_meta               [[buffer(10)]],
+                                  device float* verify_estimates              [[buffer(11)]],
                                   uint tg_id                                  [[threadgroup_position_in_grid]],
                                   uint lane                                   [[thread_index_in_threadgroup]]) {
     uint lanes = dispatch_meta.x;
@@ -331,6 +332,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
     threadgroup uint tg_raw_tokens[DST_MAX_WIDTH];
     threadgroup int tg_raw_parent[DST_MAX_WIDTH];
     threadgroup uint tg_raw_depths[DST_MAX_WIDTH];
+    threadgroup float tg_raw_estimates[DST_MAX_WIDTH];
     threadgroup uint tg_out_masks[DST_MAX_WIDTH];
     threadgroup uint tg_row_edge_offset[DST_MAX_WIDTH];
     threadgroup DstModeWork work;
@@ -358,6 +360,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
         uint w_lin = 1u;
         if (lane == 0u) {
             tg_raw_tokens[0] = desc.anchor;
+            tg_raw_estimates[0] = 1.0f;
         }
 
         device uchar* meta_base = spec_meta + ulong(tg_id) * DST_SPEC_META_STRIDE_BYTES;
@@ -379,6 +382,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
             uint prev_cand = 0u;
             uint max_draft_steps = min(max_nodes, slots);
             bool used_lookup = false;
+            float lin_est = 1.0f;
             if (max_nodes > 0u && slots > 0u && top_k > 0u) {
                 for (uint slot = 0u; slot < max_draft_steps; ++slot) {
                     uint u_base = slot * top_k_stride;
@@ -395,16 +399,17 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                         : -INFINITY;
                     float fin_s = (active && dst_is_finite(s)) ? s : -INFINITY;
 
+                    float max_val = simd_max(fin_s);
+                    float q = 0.0f;
+                    if (dst_is_finite(max_val)) {
+                        float e = (active && dst_is_finite(s)) ? exp(s - max_val) : 0.0f;
+                        float sum_e = simd_sum(e);
+                        q = (sum_e > 0.0f && dst_is_finite(sum_e)) ? (e / sum_e) : 0.0f;
+                    } else if (active) {
+                        q = 1.0f / float(top_k);
+                    }
+
                     if (slot == 0u && has_lookup) {
-                        float max_val = simd_max(fin_s);
-                        float q = 0.0f;
-                        if (dst_is_finite(max_val)) {
-                            float e = (active && dst_is_finite(s)) ? exp(s - max_val) : 0.0f;
-                            float sum_e = simd_sum(e);
-                            q = (sum_e > 0.0f && dst_is_finite(sum_e)) ? (e / sum_e) : 0.0f;
-                        } else if (active) {
-                            q = 1.0f / float(top_k);
-                        }
                         uint ltok0 = desc.lookup_tokens[0];
                         float step0_prob = simd_sum((active && orig_tok == ltok0) ? q : 0.0f);
                         bool match_ok = (desc.lookup_match_tokens >= 10u)
@@ -417,8 +422,15 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                             uint lcap = wide_ok
                                 ? min(max_nodes, lookup_len)
                                 : min(max_nodes, min(slots, lookup_len));
-                            if (lane < lcap) {
-                                tg_raw_tokens[1u + lane] = desc.lookup_tokens[lane];
+                            float l_est = 1.0f;
+                            for (uint ls = 0u; ls < lcap; ++ls) {
+                                float cr = dst_lookup_chain_rate_simd(
+                                    desc, lane_ids, ls, slots, top_k, top_k_stride, lane);
+                                l_est = min(l_est, l_est * cr);
+                                if (lane == 0u) {
+                                    tg_raw_tokens[1u + ls] = desc.lookup_tokens[ls];
+                                    tg_raw_estimates[1u + ls] = l_est;
+                                }
                             }
                             w_lin = 1u + lcap;
                             used_lookup = true;
@@ -434,8 +446,15 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                     uint best_k = simd_max((active && dst_is_finite(s)) ? skey : 0u);
                     uint win = ctz(dst_simd_ballot32(active && dst_is_finite(s) && skey == best_k));
                     uint chosen_tok = simd_broadcast(orig_tok, ushort(win));
+                    float chosen_q = simd_broadcast(q, ushort(win));
+                    uint cal_slot = min(slot, DST_CAL_POSITIONS - 1u);
+                    float raw_p = dst_cal_estimate(
+                        desc.calibration_slope, desc.calibration_intercepts[cal_slot], chosen_q);
+                    float dr = (chosen_q < 0.10f) ? min(raw_p, chosen_q * 1.2f) : raw_p;
+                    lin_est = min(lin_est, lin_est * clamp(dr, 0.0f, 1.0f));
                     if (lane == 0u) {
                         tg_raw_tokens[w_lin] = chosen_tok;
+                        tg_raw_estimates[w_lin] = lin_est;
                     }
                     w_lin += 1u;
                     prev_cand = win;
@@ -458,6 +477,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
             uint prev_cand = 0u;
             uint max_draft_steps = min(max_nodes, slots);
             uint emitted_edges = 0u;
+            float lin_est = 1.0f;
 
             if (max_nodes > 0u && slots > 0u && top_k > 0u) {
                 for (uint slot = 0u; slot < max_draft_steps; ++slot) {
@@ -578,6 +598,15 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                             uint lcap = wide_ok
                                 ? min(max_nodes, lookup_len)
                                 : min(max_nodes, min(slots, lookup_len));
+                            float l_est = 1.0f;
+                            for (uint ls = 0u; ls < lcap; ++ls) {
+                                float cr = dst_lookup_chain_rate_simd(
+                                    desc, lane_ids, ls, slots, top_k, top_k_stride, lane);
+                                l_est = min(l_est, l_est * cr);
+                                if (lane == 0u) {
+                                    tg_raw_estimates[1u + ls] = l_est;
+                                }
+                            }
                             if (lane < lcap) {
                                 uint ltok = desc.lookup_tokens[lane];
                                 tg_raw_tokens[1u + lane] = ltok;
@@ -605,9 +634,15 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                     }
                     uint chosen_tok = simd_broadcast(tok, ushort(pick));
                     uint chosen_cidx = simd_broadcast(cidx, ushort(pick));
+                    float chosen_p = simd_broadcast(pw, ushort(pick));
+                    uint cal_slot = min(slot, DST_CAL_POSITIONS - 1u);
+                    float est_c = dst_cal_estimate(
+                        desc.calibration_slope, desc.calibration_intercepts[cal_slot], chosen_p);
+                    lin_est = min(lin_est, lin_est * clamp(est_c, 0.0f, 1.0f));
 
                     if (lane == 0u) {
                         tg_raw_tokens[w_lin] = chosen_tok;
+                        tg_raw_estimates[w_lin] = lin_est;
                     }
                     if (emit_spec_meta) {
                         if (lane < n) {
@@ -643,11 +678,13 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                 verify_parent[out_base + lane] = int(lane) - 1;
                 verify_depths[out_base + lane] = lane;
                 verify_anc_masks[out_base + lane] = (1u << (lane + 1u)) - 1u;
+                verify_estimates[out_base + lane] = tg_raw_estimates[lane];
             } else {
                 verify_tokens[out_base + lane] = desc.anchor;
                 verify_parent[out_base + lane] = -1;
                 verify_depths[out_base + lane] = 0u;
                 verify_anc_masks[out_base + lane] = 0u;
+                verify_estimates[out_base + lane] = 0.0f;
             }
         }
         if (lane == 0u) {
@@ -699,22 +736,37 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
             uint out_base = tg_id * DST_MAX_WIDTH;
             uint lcap = min(max_nodes, lookup_len);
             uint w_wide = 1u + lcap;
+            if (lane == 0u) {
+                tg_raw_estimates[0] = 1.0f;
+            }
+            float l_est = 1.0f;
+            for (uint ls = 0u; ls < lcap; ++ls) {
+                float cr = dst_lookup_chain_rate_simd(
+                    desc, lane_ids, ls, slots, top_k, top_k_stride, lane);
+                l_est = min(l_est, l_est * cr);
+                if (lane == 0u) {
+                    tg_raw_estimates[1u + ls] = l_est;
+                }
+            }
             if (lane < DST_MAX_WIDTH) {
                 if (lane == 0u) {
                     verify_tokens[out_base] = desc.anchor;
                     verify_parent[out_base] = -1;
                     verify_depths[out_base] = 0u;
                     verify_anc_masks[out_base] = 1u;
+                    verify_estimates[out_base] = 1.0f;
                 } else if (lane < w_wide) {
                     verify_tokens[out_base + lane] = desc.lookup_tokens[lane - 1u];
                     verify_parent[out_base + lane] = int(lane) - 1;
                     verify_depths[out_base + lane] = lane;
                     verify_anc_masks[out_base + lane] = (1u << (lane + 1u)) - 1u;
+                    verify_estimates[out_base + lane] = tg_raw_estimates[lane];
                 } else {
                     verify_tokens[out_base + lane] = desc.anchor;
                     verify_parent[out_base + lane] = -1;
                     verify_depths[out_base + lane] = 0u;
                     verify_anc_masks[out_base + lane] = 0u;
+                    verify_estimates[out_base + lane] = 0.0f;
                 }
             }
             if (emit_spec_meta && lane < DST_MAX_WIDTH) {
@@ -758,11 +810,9 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
             }
             return;
         }
-        // Uncorroborated wide-lookup fallback: clamp back to the neural draft
-        // horizon (`<= slots`) so the calibrated tree does not bloat into wasted
-        // deep rows when a `4..9`-token suffix match fails step-0 corroboration.
-        max_nodes = min(max_nodes, max(slots, 1u));
-        max_width = 1u + max_nodes;
+        // Uncorroborated lookup falls straight through into the calibrated
+        // branched neural tree builder up to the caller's full `max_nodes <= 15`
+        // (`W <= 16`) without clamping down to `slots`.
     }
 
     // Register-resident raw tree arrays (lane `r` owns row `r` for `r < 16`).
@@ -1105,6 +1155,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
             tg_raw_tokens[lane] = r_token;
             tg_raw_parent[lane] = r_parent;
             tg_raw_depths[lane] = r_depth;
+            tg_raw_estimates[lane] = r_est;
         }
         if (lane == 0u) {
             uint spine_len = 0u;
@@ -1550,6 +1601,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
             tg_raw_tokens[lane] = r_token;
             tg_raw_parent[lane] = r_parent;
             tg_raw_depths[lane] = r_depth;
+            tg_raw_estimates[lane] = r_est;
         }
         if (lane == 0u) {
             if (cost_floor > 0.0f) {
@@ -1620,11 +1672,13 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
             verify_parent[out_base + lane] = (op < 0) ? -1 : int(old_to_new[op]);
             verify_depths[out_base + lane] = tg_raw_depths[oi];
             verify_anc_masks[out_base + lane] = tg_out_masks[lane];
+            verify_estimates[out_base + lane] = tg_raw_estimates[oi];
         } else {
             verify_tokens[out_base + lane] = desc.anchor;
             verify_parent[out_base + lane] = -1;
             verify_depths[out_base + lane] = 0u;
             verify_anc_masks[out_base + lane] = 0u;
+            verify_estimates[out_base + lane] = 0.0f;
         }
     }
     if (lane == 0u) {
@@ -1679,6 +1733,426 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                         meta_cand_probs[out_e * DST_MAX_SPEC_CANDS + lane] = stoch.edge_probs[eid][lane];
                     }
                 }
+            }
+        }
+    }
+}
+
+
+// =============================================================================
+// Cross-lane GPU pooled verify row allocator (`draft_select_tree_pool_rows`).
+// =============================================================================
+//
+// Consumes the per-lane canonicalized trees and calibrated acceptance estimates
+// emitted by `draft_select_tree_gpu`, globally maximizes
+//   sum_l expected_accepted_tokens_l / (step_cost_ms[total_rows] + kv_pass_ms)
+// across all active lanes within `[min_total_rows, max_total_rows]` and
+// `1 <= W_l <= lane_caps[l]`, compacts pruned lanes in-place (preserving valid
+// parent/depth/ancestor-mask invariants and lossless `SpecTreeRejectMeta`), and
+// optionally packs contiguous verify tokens + per-lane `(offset, width)` metadata.
+//
+// `verify_estimates` is strictly read-only so host readback after the round sync
+// still sees every lane's full un-pruned `W <= 16` calibrated tree estimates.
+
+constant uint DST_POOL_MAX_LANES = 8u;
+constant uint DST_POOL_MAX_TOTAL_ROWS = 32u;
+constant uint DST_POOL_FLAG_EMIT_SPEC_META = 1u;
+constant uint DST_POOL_FLAG_WRITE_PACKED = 2u;
+
+struct DraftSelectPoolParams {
+    uint lanes;
+    uint min_total_rows;
+    uint max_total_rows;
+    uint flags;
+    uint is_stochastic_mask;
+    float per_pass_ms_per_1k_kv;
+    float min_node_probability;
+    uint _pad0;
+    uint lane_caps[8];
+    uint lane_min_widths[8];
+    float lane_kv_1k[8];
+    float step_cost_ms[33];
+    uint _pad1[3];
+};
+
+static_assert(sizeof(DraftSelectPoolParams) == 272,
+              "DraftSelectPoolParams must be 272 bytes");
+
+inline float dst_pool_eval_cost(constant DraftSelectPoolParams& params,
+                                uint total_rows,
+                                float kv_passes_1k) {
+    uint idx = min(total_rows, DST_POOL_MAX_TOTAL_ROWS);
+    float base_c = params.step_cost_ms[idx];
+    if (!(base_c > 0.0f) || !dst_is_finite(base_c)) {
+        base_c = float(max(total_rows, 1u));
+    }
+    float kv_c = (params.per_pass_ms_per_1k_kv > 0.0f && dst_is_finite(params.per_pass_ms_per_1k_kv))
+        ? (params.per_pass_ms_per_1k_kv * max(kv_passes_1k, 0.0f))
+        : 0.0f;
+    return max(base_c + kv_c, 1.0e-6f);
+}
+
+// Single-threadgroup (`32` threads = 1 simdgroup) cross-lane pooled row selector.
+kernel void draft_select_tree_pool_rows(device uint* verify_tokens                  [[buffer(0)]],
+                                        device int* verify_parent                   [[buffer(1)]],
+                                        device uint* verify_depths                  [[buffer(2)]],
+                                        device uint* verify_anc_masks               [[buffer(3)]],
+                                        device uint* verify_width                   [[buffer(4)]],
+                                        device const float* verify_estimates        [[buffer(5)]],
+                                        device uchar* spec_meta                     [[buffer(6)]],
+                                        device uint* packed_tokens                  [[buffer(7)]],
+                                        device uint* packed_lane_meta               [[buffer(8)]],
+                                        constant DraftSelectPoolParams& params      [[buffer(9)]],
+                                        uint lane                                   [[thread_index_in_threadgroup]]) {
+    if (lane >= DST_TG_THREADS) {
+        return;
+    }
+    uint lanes = min(params.lanes, DST_POOL_MAX_LANES);
+    if (lanes == 0u) {
+        return;
+    }
+
+    bool emit_spec_meta = (params.flags & DST_POOL_FLAG_EMIT_SPEC_META) != 0u;
+    bool write_packed = (params.flags & DST_POOL_FLAG_WRITE_PACKED) != 0u;
+
+    threadgroup uint raw_w[DST_POOL_MAX_LANES];
+    threadgroup uint avail_w[DST_POOL_MAX_LANES];
+    threadgroup uint best_w[DST_POOL_MAX_LANES];
+    threadgroup uint ranked_row[DST_POOL_MAX_LANES][DST_MAX_NODES];
+    threadgroup float ranked_est[DST_POOL_MAX_LANES][DST_MAX_NODES];
+    threadgroup uint lane_off[DST_POOL_MAX_LANES + 1u];
+
+    threadgroup uint new_order[DST_MAX_WIDTH];
+    threadgroup uint old_to_new[DST_MAX_WIDTH];
+    threadgroup uint new_tokens[DST_MAX_WIDTH];
+    threadgroup int new_parent[DST_MAX_WIDTH];
+    threadgroup uint new_depths[DST_MAX_WIDTH];
+    threadgroup uint new_anc_masks[DST_MAX_WIDTH];
+    threadgroup uint4 old_row_meta[DST_MAX_WIDTH];
+    threadgroup uint2 old_edge_meta[DST_MAX_WIDTH];
+    threadgroup ulong old_row_steps[DST_MAX_WIDTH];
+    threadgroup uint4 new_row_meta[DST_MAX_WIDTH];
+    threadgroup uint2 new_edge_meta[DST_MAX_WIDTH];
+    threadgroup ulong new_row_steps[DST_MAX_WIDTH];
+
+    // Step 1: For each lane, rank non-root nodes `1..avail_w[l]` descending by
+    // `(estimate DESC, depth ASC, canonical_row ASC)`. Because `est[parent] >= est[child]`
+    // and `depth[parent] < depth[child]` in every `draft_select_tree_gpu` tree, every
+    // prefix `0..k` plus root `0` is guaranteed to be a connected valid subtree and to
+    // keep a contiguous prefix of every stochastic parent's without-replacement edges.
+    for (uint l = 0u; l < lanes; ++l) {
+        uint rw = clamp(verify_width[l], 1u, DST_MAX_WIDTH);
+        uint cap_w = clamp(params.lane_caps[l], 1u, DST_MAX_WIDTH);
+        uint aw = max(1u, min(rw, cap_w));
+        if (lane == 0u) {
+            raw_w[l] = rw;
+            avail_w[l] = aw;
+        }
+        uint base = l * DST_MAX_WIDTH;
+        bool active = (lane >= 1u && lane < aw);
+        float est_v = active ? verify_estimates[base + lane] : -INFINITY;
+        if (active && (!dst_is_finite(est_v) || est_v < 0.0f)) {
+            est_v = 0.0f;
+        }
+        uint my_ek = active ? dst_float_total_key(est_v) : 0u;
+        uint my_dep = active ? verify_depths[base + lane] : 0xFFFFFFFFu;
+        uint rank = 0u;
+        for (uint other = 1u; other < aw; ++other) {
+            uint o_ek = simd_broadcast(my_ek, ushort(other));
+            uint o_dep = simd_broadcast(my_dep, ushort(other));
+            if (active && other != lane) {
+                bool o_better = (o_ek > my_ek)
+                    || (o_ek == my_ek && (o_dep < my_dep || (o_dep == my_dep && other < lane)));
+                if (o_better) {
+                    rank += 1u;
+                }
+            }
+        }
+        if (active && rank < DST_MAX_NODES) {
+            ranked_row[l][rank] = lane;
+            ranked_est[l][rank] = est_v;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 2: Cross-lane global best-first marginal yield optimization.
+    if (lane == 0u) {
+        uint min_tot = clamp(params.min_total_rows, lanes, DST_POOL_MAX_TOTAL_ROWS);
+        uint max_tot = clamp(params.max_total_rows, min_tot, DST_POOL_MAX_TOTAL_ROWS);
+        float min_prob = (params.min_node_probability > 0.0f && dst_is_finite(params.min_node_probability))
+            ? params.min_node_probability
+            : 0.0f;
+
+        uint cur_w[DST_POOL_MAX_LANES];
+        uint cur_total = 0u;
+        for (uint l = 0u; l < lanes; ++l) {
+            uint mw = max(1u, min(params.lane_min_widths[l], avail_w[l]));
+            cur_w[l] = mw;
+            cur_total += mw;
+        }
+        while (cur_total > max_tot) {
+            uint trim_l = DST_POOL_MAX_LANES;
+            uint max_w_l = 1u;
+            for (uint l = 0u; l < lanes; ++l) {
+                if (cur_w[l] > max_w_l) {
+                    max_w_l = cur_w[l];
+                    trim_l = l;
+                }
+            }
+            if (trim_l >= lanes) {
+                break;
+            }
+            cur_w[trim_l] -= 1u;
+            cur_total -= 1u;
+        }
+
+        float cur_expected = 0.0f;
+        float cur_kv_passes = 0.0f;
+        for (uint l = 0u; l < lanes; ++l) {
+            cur_expected += 1.0f;
+            for (uint j = 0u; j + 1u < cur_w[l]; ++j) {
+                cur_expected += ranked_est[l][j];
+            }
+            uint passes = (cur_w[l] + 7u) / 8u;
+            cur_kv_passes += float(passes) * max(params.lane_kv_1k[l], 0.0f);
+        }
+
+        bool has_best = false;
+        float best_yield = -1.0f;
+        uint best_total = cur_total;
+        for (uint l = 0u; l < lanes; ++l) {
+            best_w[l] = cur_w[l];
+        }
+        if (cur_total >= min_tot) {
+            has_best = true;
+            best_yield = cur_expected / dst_pool_eval_cost(params, cur_total, cur_kv_passes);
+            best_total = cur_total;
+        }
+
+        while (cur_total < max_tot) {
+            uint win_l = DST_POOL_MAX_LANES;
+            float win_gain = -1.0f;
+            for (uint l = 0u; l < lanes; ++l) {
+                if (cur_w[l] < avail_w[l]) {
+                    float g = ranked_est[l][cur_w[l] - 1u];
+                    if (g > win_gain) {
+                        win_gain = g;
+                        win_l = l;
+                    }
+                }
+            }
+            if (win_l >= lanes) {
+                break;
+            }
+            if (cur_total >= min_tot && win_gain < min_prob) {
+                break;
+            }
+            uint prev_w = cur_w[win_l];
+            uint next_w = prev_w + 1u;
+            cur_w[win_l] = next_w;
+            cur_total += 1u;
+            cur_expected += win_gain;
+            uint prev_passes = (prev_w + 7u) / 8u;
+            uint next_passes = (next_w + 7u) / 8u;
+            if (next_passes > prev_passes) {
+                cur_kv_passes += float(next_passes - prev_passes) * max(params.lane_kv_1k[win_l], 0.0f);
+            }
+            if (cur_total >= min_tot) {
+                float y = cur_expected / dst_pool_eval_cost(params, cur_total, cur_kv_passes);
+                if (!has_best || y > best_yield) {
+                    has_best = true;
+                    best_yield = y;
+                    best_total = cur_total;
+                    for (uint l = 0u; l < lanes; ++l) {
+                        best_w[l] = cur_w[l];
+                    }
+                }
+            }
+        }
+        if (!has_best) {
+            best_total = cur_total;
+            for (uint l = 0u; l < lanes; ++l) {
+                best_w[l] = cur_w[l];
+            }
+        }
+        lane_off[0] = 0u;
+        for (uint l = 0u; l < lanes; ++l) {
+            lane_off[l + 1u] = lane_off[l] + best_w[l];
+        }
+        (void)best_total;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 3: Per-lane in-place tree compaction & `SpecTreeRejectMeta` remapping.
+    for (uint l = 0u; l < lanes; ++l) {
+        uint old_w = raw_w[l];
+        uint new_w = best_w[l];
+        uint base = l * DST_MAX_WIDTH;
+        uint anchor = verify_tokens[base];
+
+        if (new_w < old_w) {
+            if (lane == 0u) {
+                uint keep_mask = 1u;
+                for (uint j = 0u; j + 1u < new_w; ++j) {
+                    keep_mask |= (1u << ranked_row[l][j]);
+                }
+                uint cnt = 0u;
+                for (uint oi = 0u; oi < old_w; ++oi) {
+                    if ((keep_mask & (1u << oi)) != 0u) {
+                        new_order[cnt] = oi;
+                        old_to_new[oi] = cnt;
+                        cnt += 1u;
+                    } else {
+                        old_to_new[oi] = DST_MAX_WIDTH;
+                    }
+                }
+                for (uint ni = 0u; ni < new_w; ++ni) {
+                    uint oi = new_order[ni];
+                    new_tokens[ni] = verify_tokens[base + oi];
+                    int op = verify_parent[base + oi];
+                    if (op < 0 || oi == 0u) {
+                        new_parent[ni] = -1;
+                        new_depths[ni] = 0u;
+                        new_anc_masks[ni] = 1u << ni;
+                    } else {
+                        uint np = old_to_new[uint(op)];
+                        new_parent[ni] = int(np);
+                        new_depths[ni] = new_depths[np] + 1u;
+                        new_anc_masks[ni] = new_anc_masks[np] | (1u << ni);
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (lane < DST_MAX_WIDTH) {
+                if (lane < new_w) {
+                    verify_tokens[base + lane] = new_tokens[lane];
+                    verify_parent[base + lane] = new_parent[lane];
+                    verify_depths[base + lane] = new_depths[lane];
+                    verify_anc_masks[base + lane] = new_anc_masks[lane];
+                } else {
+                    verify_tokens[base + lane] = anchor;
+                    verify_parent[base + lane] = -1;
+                    verify_depths[base + lane] = 0u;
+                    verify_anc_masks[base + lane] = 0u;
+                }
+            }
+            if (lane == 0u) {
+                verify_width[l] = new_w;
+            }
+
+            if (emit_spec_meta) {
+                device uchar* meta_base = spec_meta + ulong(l) * DST_SPEC_META_STRIDE_BYTES;
+                device uint* meta_cand_ids =
+                    reinterpret_cast<device uint*>(meta_base + DST_SPEC_META_CAND_IDS_OFF);
+                device float* meta_cand_probs =
+                    reinterpret_cast<device float*>(meta_base + DST_SPEC_META_CAND_PROBS_OFF);
+                device uint2* meta_edge_meta =
+                    reinterpret_cast<device uint2*>(meta_base + DST_SPEC_META_EDGE_META_OFF);
+                device uint4* meta_row_meta =
+                    reinterpret_cast<device uint4*>(meta_base + DST_SPEC_META_ROW_META_OFF);
+                device ulong* meta_row_steps =
+                    reinterpret_cast<device ulong*>(meta_base + DST_SPEC_META_ROW_STEPS_OFF);
+
+                if (lane < DST_MAX_WIDTH) {
+                    old_row_meta[lane] = meta_row_meta[lane];
+                    old_edge_meta[lane] = meta_edge_meta[lane];
+                    old_row_steps[lane] = meta_row_steps[lane];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                bool is_stoch = ((params.is_stochastic_mask >> l) & 1u) != 0u;
+                if (is_stoch) {
+                    uint edge_cursor = 0u;
+                    for (uint ni = 0u; ni < new_w; ++ni) {
+                        uint oi = new_order[ni];
+                        uint4 rm = old_row_meta[oi];
+                        uint n_cands = min(rm.x, DST_MAX_SPEC_CANDS);
+                        uint n_ch = rm.y;
+                        uint old_e0 = rm.z;
+                        uint row_e0 = edge_cursor;
+                        uint kept_ch = 0u;
+
+                        if (n_ch > 0u && n_cands > 0u) {
+                            // `ni <= oi` always holds in strictly ascending compaction, so
+                            // disjoint row copies never overwrite unread source rows.
+                            if (ni != oi && lane < n_cands) {
+                                meta_cand_ids[ni * DST_MAX_SPEC_CANDS + lane] =
+                                    meta_cand_ids[oi * DST_MAX_SPEC_CANDS + lane];
+                            }
+                            for (uint j = 0u; j < n_ch; ++j) {
+                                uint old_e = old_e0 + j;
+                                if (old_e >= DST_MAX_WIDTH) {
+                                    break;
+                                }
+                                uint2 em = old_edge_meta[old_e];
+                                uint mapped_child = (em.x < old_w) ? old_to_new[em.x] : DST_MAX_WIDTH;
+                                if (mapped_child < new_w && edge_cursor < DST_MAX_WIDTH) {
+                                    if (edge_cursor != old_e && lane < n_cands) {
+                                        meta_cand_probs[edge_cursor * DST_MAX_SPEC_CANDS + lane] =
+                                            meta_cand_probs[old_e * DST_MAX_SPEC_CANDS + lane];
+                                    }
+                                    if (lane == 0u) {
+                                        new_edge_meta[edge_cursor] = uint2(mapped_child, em.y);
+                                    }
+                                    edge_cursor += 1u;
+                                    kept_ch += 1u;
+                                }
+                            }
+                        }
+                        if (lane == 0u) {
+                            new_row_meta[ni] = uint4(
+                                (kept_ch > 0u) ? n_cands : 0u,
+                                kept_ch,
+                                row_e0,
+                                new_depths[ni]);
+                            new_row_steps[ni] = old_row_steps[oi];
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if (lane < DST_MAX_WIDTH) {
+                        if (lane < new_w) {
+                            meta_row_meta[lane] = new_row_meta[lane];
+                            meta_row_steps[lane] = new_row_steps[lane];
+                        } else {
+                            meta_row_meta[lane] = uint4(0u, 0u, 0u, 0u);
+                            meta_row_steps[lane] = old_row_steps[0];
+                        }
+                        if (lane < edge_cursor) {
+                            meta_edge_meta[lane] = new_edge_meta[lane];
+                        }
+                    }
+                } else if (lane < DST_MAX_WIDTH) {
+                    if (lane < new_w) {
+                        uint oi = new_order[lane];
+                        meta_row_meta[lane] = uint4(0u, 0u, 0u, new_depths[lane]);
+                        meta_row_steps[lane] = old_row_steps[oi];
+                    } else {
+                        meta_row_meta[lane] = uint4(0u, 0u, 0u, 0u);
+                        meta_row_steps[lane] = old_row_steps[0];
+                    }
+                }
+            }
+        } else if (lane == 0u) {
+            verify_width[l] = new_w;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Step 4: Optionally write packed cross-lane contiguous verify tokens & lane metadata.
+    if (write_packed) {
+        if (lane < lanes) {
+            packed_lane_meta[lane * 2u] = lane_off[lane];
+            packed_lane_meta[lane * 2u + 1u] = best_w[lane];
+        }
+        if (lane == 0u) {
+            packed_lane_meta[lanes * 2u] = lane_off[lanes];
+        }
+        for (uint l = 0u; l < lanes; ++l) {
+            uint w_l = best_w[l];
+            uint off_l = lane_off[l];
+            if (lane < w_l && (off_l + lane) < DST_POOL_MAX_TOTAL_ROWS) {
+                packed_tokens[off_l + lane] = verify_tokens[l * DST_MAX_WIDTH + lane];
             }
         }
     }

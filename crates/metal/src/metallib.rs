@@ -345,6 +345,33 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "planar_gate_up_swiglu_tensor_bf16a_bf16_m64",
     "planar_gate_up_swiglu_tensor_f16a_m64",
     "planar_gate_up_swiglu_tensor_f16a_bf16_m64",
+    "q6_planar_matmul_tensor_f16a_sk4_r8",
+    "q6_planar_matmul_tensor_f16a_sk8_r8",
+    "q6_planar_matmul_tensor_f16a_sk4_m16",
+    "q6_planar_matmul_tensor_f16a_sk8_m16",
+    "q6_planar_matmul_tensor_f16a_sk4_r32",
+    "q6_planar_matmul_tensor_f16a_sk8_r32",
+    "q6_planar_matmul_tensor_f16a_bf16_sk8_m16",
+    "q6_planar_matmul_tensor_bf16a_sk8_m16",
+    "q6_planar_matmul_tensor_bf16a_bf16_sk8_m16",
+    "q8_planar_matmul_tensor_f16a_sk4_r8",
+    "q8_planar_matmul_tensor_f16a_sk8_r8",
+    "q8_planar_matmul_tensor_f16a_sk4_m16",
+    "q8_planar_matmul_tensor_f16a_sk8_m16",
+    "q8_planar_matmul_tensor_f16a_sk4_r32",
+    "q8_planar_matmul_tensor_f16a_sk8_r32",
+    "q8_planar_matmul_tensor_f16a_bf16_sk8_m16",
+    "q8_planar_matmul_tensor_bf16a_sk8_m16",
+    "q8_planar_matmul_tensor_bf16a_bf16_sk8_m16",
+    "planar_sibling_matmul_tensor_f16a_sk4_r8",
+    "planar_sibling_matmul_tensor_f16a_sk8_r8",
+    "planar_sibling_matmul_tensor_f16a_sk4_m16",
+    "planar_sibling_matmul_tensor_f16a_sk8_m16",
+    "planar_sibling_matmul_tensor_f16a_sk4_r32",
+    "planar_sibling_matmul_tensor_f16a_sk8_r32",
+    "planar_sibling_matmul_tensor_f16a_bf16_sk8_m16",
+    "planar_sibling_matmul_tensor_bf16a_sk8_m16",
+    "planar_sibling_matmul_tensor_bf16a_bf16_sk8_m16",
     "swiglu_f32_to_i8_g64",
     "swiglu_bf16_to_i8_g64",
     "mul_sigmoid_to_i8_g64",
@@ -1002,7 +1029,8 @@ pub const BLOCK_SPARSE_TENSOR_KERNEL_STEM: &str = "nn_block_sparse_tensor";
 pub const DRAFT_SELECT_TREE_KERNEL_STEM: &str = "nn_draft_select_tree";
 
 /// The MSL functions committed unconditionally in `nn_draft_select_tree.metal`.
-pub const DRAFT_SELECT_TREE_KERNEL_FUNCTIONS: &[&str] = &["draft_select_tree_gpu"];
+pub const DRAFT_SELECT_TREE_KERNEL_FUNCTIONS: &[&str] =
+    &["draft_select_tree_gpu", "draft_select_tree_pool_rows"];
 
 /// The file stem whose sidecar declares the Apple10+ Metal 4 Split-KV paged
 /// INT8 relative-position attention and GPU tree topology packing kernels

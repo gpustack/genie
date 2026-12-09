@@ -631,13 +631,25 @@ inline void block_topk_bitonic_sort_u32(
 // `query_ends`: `[tokens]` `i32` (`query_offset + t + 1`)
 //
 // Grid: `(tokens, 1, 1)`, threadgroup: `(256, 1, 1)` (8 simdgroups).
-kernel void block_indexer_topk_i32(
-    device const float* scores [[buffer(0)]],
-    device int* block_indices [[buffer(1)]],
-    device int* query_ends [[buffer(2)]],
-    constant BlockIndexerTopkParams& p [[buffer(3)]],
-    uint t [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+inline void block_indexer_topk_i32_core(
+    device const float* scores,
+    device int* block_indices,
+    device int* query_ends,
+    BlockIndexerTopkParams p,
+    uint score_stride,
+    uint topk_stride,
+    uint t,
+    uint tid,
+    threadgroup atomic_uint* hist11,
+    threadgroup atomic_uint* hist11_alt,
+    threadgroup uint* surv,
+    threadgroup uint* out_buf,
+    threadgroup atomic_uint* hist7,
+    threadgroup atomic_uint& surv_count,
+    threadgroup atomic_uint& out_count,
+    threadgroup int* red_a,
+    threadgroup int* red_b,
+    threadgroup uint* s_meta) {
     if (t >= p.tokens) {
         return;
     }
@@ -648,7 +660,7 @@ kernel void block_indexer_topk_i32(
     }
 
     const uint complete = query_end / p.block_size;
-    device int* dst = block_indices + ulong(t) * ulong(p.topk_blocks);
+    device int* dst = block_indices + ulong(t) * ulong(topk_stride);
 
     // Dense fast path: when all complete blocks fit in `topk_blocks` (or caller
     // proved the entire batch is dense via `BLOCK_TOPK_FLAG_DENSE_ONLY`).
@@ -667,19 +679,8 @@ kernel void block_indexer_topk_i32(
         return;
     }
 
-    threadgroup atomic_uint hist11[2048];
-    threadgroup atomic_uint hist11_alt[2048];
-    threadgroup uint surv[2048];
-    threadgroup uint out_buf[1024];
-    threadgroup atomic_uint hist7[128];
-    threadgroup atomic_uint surv_count;
-    threadgroup atomic_uint out_count;
-    threadgroup int red_a[8];
-    threadgroup int red_b[8];
-    threadgroup uint s_meta[3]; // [0]=chosen_bucket, [1]=above_count, [2]=bucket_count
-
     device const uint* sc_bits =
-        reinterpret_cast<device const uint*>(scores + ulong(t) * ulong(p.num_blocks));
+        reinterpret_cast<device const uint*>(scores + ulong(t) * ulong(score_stride));
 
     const uint per = (avail + 255u) / 256u;
     const uint g0 = tid * per;
@@ -1228,6 +1229,89 @@ kernel void block_indexer_topk_i32(
             break;
         }
     }
+}
+
+kernel void block_indexer_topk_i32(
+    device const float* scores [[buffer(0)]],
+    device int* block_indices [[buffer(1)]],
+    device int* query_ends [[buffer(2)]],
+    constant BlockIndexerTopkParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist11[2048];
+    threadgroup atomic_uint hist11_alt[2048];
+    threadgroup uint surv[2048];
+    threadgroup uint out_buf[1024];
+    threadgroup atomic_uint hist7[128];
+    threadgroup atomic_uint surv_count;
+    threadgroup atomic_uint out_count;
+    threadgroup int red_a[8];
+    threadgroup int red_b[8];
+    threadgroup uint s_meta[3];
+    block_indexer_topk_i32_core(
+        scores, block_indices, query_ends, p, p.num_blocks, p.topk_blocks, t, tid,
+        hist11, hist11_alt, surv, out_buf, hist7, surv_count, out_count, red_a, red_b, s_meta);
+}
+
+struct BlockIndexerTopkLaneDesc {
+    uint row_offset;
+    uint tokens;
+    uint num_blocks;
+    uint topk_blocks;
+    uint query_offset;
+    uint flags;
+};
+
+struct BlockIndexerTopkBatched8Params {
+    uint num_lanes;
+    uint block_size;
+    uint score_stride;
+    uint topk_stride;
+    BlockIndexerTopkLaneDesc lanes[8];
+};
+
+// Multi-lane (up to 8 concurrent lanes) GPU top-K causal block selection.
+// Grid: `(max_lane_tokens, num_lanes, 1)`, threadgroup: `(256, 1, 1)`.
+kernel void block_indexer_topk_batched8(
+    device const float* scores [[buffer(0)]],
+    device int* block_indices [[buffer(1)]],
+    device int* query_ends [[buffer(2)]],
+    constant BlockIndexerTopkBatched8Params& bp [[buffer(3)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist11[2048];
+    threadgroup atomic_uint hist11_alt[2048];
+    threadgroup uint surv[2048];
+    threadgroup uint out_buf[1024];
+    threadgroup atomic_uint hist7[128];
+    threadgroup atomic_uint surv_count;
+    threadgroup atomic_uint out_count;
+    threadgroup int red_a[8];
+    threadgroup int red_b[8];
+    threadgroup uint s_meta[3];
+
+    const uint lane = tg_pos.y;
+    const uint t = tg_pos.x;
+    if (lane >= bp.num_lanes || lane >= 8u) {
+        return;
+    }
+    const BlockIndexerTopkLaneDesc ld = bp.lanes[lane];
+    if (t >= ld.tokens) {
+        return;
+    }
+    BlockIndexerTopkParams lp;
+    lp.tokens = ld.tokens;
+    lp.num_blocks = ld.num_blocks;
+    lp.topk_blocks = ld.topk_blocks;
+    lp.block_size = bp.block_size;
+    lp.query_offset = ld.query_offset;
+    lp.flags = ld.flags;
+    block_indexer_topk_i32_core(
+        scores + ulong(ld.row_offset) * ulong(bp.score_stride),
+        block_indices + ulong(ld.row_offset) * ulong(bp.topk_stride),
+        query_ends + ulong(ld.row_offset),
+        lp, bp.score_stride, bp.topk_stride, t, tid,
+        hist11, hist11_alt, surv, out_buf, hist7, surv_count, out_count, red_a, red_b, s_meta);
 }
 
 // ============================================================================
@@ -1924,15 +2008,15 @@ kernel void block_sparse_gqa_tree_buf_split_int8(
 // Warp-parallel Split-KV online-softmax combine (`splits <= 128`) for
 // `block_sparse_gqa_split_*` and `block_sparse_gqa_tensor_*`.
 // Grid: `(num_q_heads, tokens, 1)`, threadgroup: `(32, 1, 1)`.
-kernel void block_sparse_gqa_split_combine(
-    device const float* partial [[buffer(0)]],
-    device const float* meta [[buffer(1)]],
-    device float* out [[buffer(2)]],
-    constant BlockSparseGqaCombineParams& p [[buffer(3)]],
-    uint2 tg_pos [[threadgroup_position_in_grid]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-    const uint q_head = tg_pos.x;
-    const uint t = tg_pos.y;
+inline void block_sparse_gqa_split_combine_core(
+    device const float* partial,
+    device const float* meta,
+    device float* out,
+    BlockSparseGqaCombineParams p,
+    uint q_head,
+    uint t,
+    uint simd_lid,
+    threadgroup float* sh_w) {
     if (q_head >= p.num_q_heads || t >= p.tokens || p.splits == 0u || p.splits > BLOCK_SPARSE_MAX_SPLITS) {
         return;
     }
@@ -1979,7 +2063,6 @@ kernel void block_sparse_gqa_split_combine(
     }
     const float global_max = simd_max(local_max);
 
-    threadgroup float sh_w[BLOCK_SPARSE_MAX_SPLITS];
     float local_sum = 0.0f;
     {
         const uint sp0 = simd_lid;
@@ -2055,6 +2138,62 @@ kernel void block_sparse_gqa_split_combine(
         }
         out[out_base + ulong(d)] = acc * inv_sum;
     }
+}
+
+kernel void block_sparse_gqa_split_combine(
+    device const float* partial [[buffer(0)]],
+    device const float* meta [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant BlockSparseGqaCombineParams& p [[buffer(3)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    threadgroup float sh_w[BLOCK_SPARSE_MAX_SPLITS];
+    block_sparse_gqa_split_combine_core(partial, meta, out, p, tg_pos.x, tg_pos.y, simd_lid, sh_w);
+}
+
+struct BlockSparseGqaCombineLaneDesc {
+    uint row_offset;
+    uint tokens;
+    uint partial_slot_base;
+    uint _pad0;
+};
+
+struct BlockSparseGqaCombineBatched8Params {
+    uint num_lanes;
+    uint num_q_heads;
+    uint head_dim;
+    uint splits;
+    BlockSparseGqaCombineLaneDesc lanes[8];
+};
+
+// Multi-lane (up to 8 concurrent lanes) Split-KV combine reduction.
+// Grid: `(num_q_heads, max_lane_tokens, num_lanes)`, threadgroup: `(32, 1, 1)`.
+kernel void block_sparse_gqa_split_combine_batched8(
+    device const float* partial [[buffer(0)]],
+    device const float* meta [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant BlockSparseGqaCombineBatched8Params& bp [[buffer(3)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    threadgroup float sh_w[BLOCK_SPARSE_MAX_SPLITS];
+    const uint lane = tg_pos.z;
+    if (lane >= bp.num_lanes || lane >= 8u) {
+        return;
+    }
+    const BlockSparseGqaCombineLaneDesc ld = bp.lanes[lane];
+    if (tg_pos.y >= ld.tokens) {
+        return;
+    }
+    BlockSparseGqaCombineParams lp;
+    lp.tokens = ld.tokens;
+    lp.num_q_heads = bp.num_q_heads;
+    lp.head_dim = bp.head_dim;
+    lp.splits = bp.splits;
+    block_sparse_gqa_split_combine_core(
+        partial + ulong(ld.partial_slot_base) * ulong(bp.head_dim),
+        meta + ulong(ld.partial_slot_base) * 2ul,
+        out + ulong(ld.row_offset) * ulong(bp.num_q_heads) * ulong(bp.head_dim),
+        lp, tg_pos.x, tg_pos.y, simd_lid, sh_w);
 }
 
 // Block-sparse causal GQA attention in FP32 over selected fixed-size blocks
@@ -7234,4 +7373,313 @@ kernel void mul_sigmoid_to_bf16(
         return;
     }
     out_bf16[out_idx] = gated_hc_f32_to_bf16_rne(x[out_idx] / (1.0f + exp(-gate[out_idx])));
+}
+
+// ============================================================================
+// Batched Phase-0 Speculative Tree Compaction Kernels
+// (`capture_compact_tree_rows_batched8`, `gdn_compact_tree_pending_batched30`,
+//  `qsa_compact_tree_kv_batched10`)
+// ============================================================================
+
+struct TreeCompactPathDesc {
+    uint accepted_count;
+    uint path[16];
+};
+
+struct CaptureCompactTreeLaneDesc {
+    uint row_offset;
+    uint accepted_count;
+    uint path[16];
+};
+
+struct CaptureCompactTreeBatched8Params {
+    uint num_slots;
+    uint num_lanes;
+    uint hidden_size;
+    uint _pad0;
+    CaptureCompactTreeLaneDesc lanes[8];
+};
+
+// In-place batched compaction of up to 8 capture-slot buffers across up to 8 lanes
+// for strictly increasing `path[i] >= i` (`i = 0..accepted_count`). Eliminates
+// `num_slots * num_lanes * 2` sequential gather+copy dispatches and intermediate
+// scratch copies in a single Phase-0 launch.
+// Grid: `(ceil_div(ceil_div(hidden_size, 4), 256), num_slots, num_lanes)`, TG: `(256, 1, 1)`.
+kernel void capture_compact_tree_rows_batched8(
+    device float* slot0 [[buffer(0)]],
+    device float* slot1 [[buffer(1)]],
+    device float* slot2 [[buffer(2)]],
+    device float* slot3 [[buffer(3)]],
+    device float* slot4 [[buffer(4)]],
+    device float* slot5 [[buffer(5)]],
+    device float* slot6 [[buffer(6)]],
+    device float* slot7 [[buffer(7)]],
+    constant CaptureCompactTreeBatched8Params& p [[buffer(8)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint slot_idx = tgpig.y;
+    const uint lane = tgpig.z;
+    if (slot_idx >= p.num_slots || slot_idx >= 8u || lane >= p.num_lanes || lane >= 8u) {
+        return;
+    }
+    const CaptureCompactTreeLaneDesc ld = p.lanes[lane];
+    const uint count = min(ld.accepted_count, 16u);
+    const uint col = (tgpig.x * 256u + tid) * 4u;
+    if (count == 0u || col >= p.hidden_size) {
+        return;
+    }
+    device float* buf = (slot_idx == 0u) ? slot0
+        : (slot_idx == 1u) ? slot1
+        : (slot_idx == 2u) ? slot2
+        : (slot_idx == 3u) ? slot3
+        : (slot_idx == 4u) ? slot4
+        : (slot_idx == 5u) ? slot5
+        : (slot_idx == 6u) ? slot6
+        : slot7;
+    const uint h = p.hidden_size;
+    const bool vec4_ok = ((h & 3u) == 0u) && (col + 3u < h);
+    for (uint dst_row = 0u; dst_row < count; ++dst_row) {
+        const uint src_node = ld.path[dst_row];
+        if (src_node != dst_row) {
+            const ulong src_off = ulong(ld.row_offset + src_node) * ulong(h) + ulong(col);
+            const ulong dst_off = ulong(ld.row_offset + dst_row) * ulong(h) + ulong(col);
+            if (vec4_ok) {
+                *reinterpret_cast<device float4*>(buf + dst_off) =
+                    *reinterpret_cast<device const float4*>(buf + src_off);
+            } else {
+                for (uint j = 0u; j < 4u && col + j < h; ++j) {
+                    buf[dst_off + j] = buf[src_off + j];
+                }
+            }
+        }
+    }
+}
+
+struct GdnCompactTreeSlabEntry {
+    uint cap_rows;
+    uint cur_slot;
+    uint path_idx;
+    uint _pad0;
+};
+
+struct GdnCompactTreePendingBatched30Params {
+    uint num_slabs;
+    uint conv_dim;
+    uint v_heads;
+    uint num_paths;
+    GdnCompactTreeSlabEntry entries[30];
+    TreeCompactPathDesc paths[8];
+};
+
+inline void gdn_compact_quad_in_place(
+    device float* base,
+    uint src_row,
+    uint dst_row,
+    uint col,
+    uint stride) {
+    if (col >= stride) {
+        return;
+    }
+    const ulong src_off = ulong(src_row) * ulong(stride) + ulong(col);
+    const ulong dst_off = ulong(dst_row) * ulong(stride) + ulong(col);
+    if (((stride & 3u) == 0u) && (col + 3u < stride)) {
+        *reinterpret_cast<device float4*>(base + dst_off) =
+            *reinterpret_cast<device const float4*>(base + src_off);
+    } else {
+        for (uint j = 0u; j < 4u && col + j < stride; ++j) {
+            base[dst_off + j] = base[src_off + j];
+        }
+    }
+}
+
+// Batched in-place compaction of up to 30 GDN deferred pending slabs (`[slot0, slot1]`,
+// each `[qkv, conv, g, beta]`) in 1 dispatch across layers and/or lanes.
+// Grid: `(ceil_div(ceil_div(max(conv_dim, v_heads), 4), 256), num_slabs, 1)`, TG: `(256, 1, 1)`.
+kernel void gdn_compact_tree_pending_batched30(
+    device float* s0 [[buffer(0)]],
+    device float* s1 [[buffer(1)]],
+    device float* s2 [[buffer(2)]],
+    device float* s3 [[buffer(3)]],
+    device float* s4 [[buffer(4)]],
+    device float* s5 [[buffer(5)]],
+    device float* s6 [[buffer(6)]],
+    device float* s7 [[buffer(7)]],
+    device float* s8 [[buffer(8)]],
+    device float* s9 [[buffer(9)]],
+    device float* s10 [[buffer(10)]],
+    device float* s11 [[buffer(11)]],
+    device float* s12 [[buffer(12)]],
+    device float* s13 [[buffer(13)]],
+    device float* s14 [[buffer(14)]],
+    device float* s15 [[buffer(15)]],
+    device float* s16 [[buffer(16)]],
+    device float* s17 [[buffer(17)]],
+    device float* s18 [[buffer(18)]],
+    device float* s19 [[buffer(19)]],
+    device float* s20 [[buffer(20)]],
+    device float* s21 [[buffer(21)]],
+    device float* s22 [[buffer(22)]],
+    device float* s23 [[buffer(23)]],
+    device float* s24 [[buffer(24)]],
+    device float* s25 [[buffer(25)]],
+    device float* s26 [[buffer(26)]],
+    device float* s27 [[buffer(27)]],
+    device float* s28 [[buffer(28)]],
+    device float* s29 [[buffer(29)]],
+    constant GdnCompactTreePendingBatched30Params& p [[buffer(30)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint idx = tgpig.y;
+    if (idx >= p.num_slabs || idx >= 30u) {
+        return;
+    }
+    const uint col = (tgpig.x * 256u + tid) * 4u;
+    const uint max_stride = max(p.conv_dim, p.v_heads);
+    if (col >= max_stride) {
+        return;
+    }
+    const GdnCompactTreeSlabEntry ent = p.entries[idx];
+    if (ent.path_idx >= p.num_paths || ent.path_idx >= 8u) {
+        return;
+    }
+    const TreeCompactPathDesc pd = p.paths[ent.path_idx];
+    const uint count = min(pd.accepted_count, 16u);
+    if (count == 0u) {
+        return;
+    }
+    device float* slab = (idx < 15u)
+        ? ((idx < 8u)
+            ? ((idx < 4u)
+                ? ((idx < 2u) ? ((idx == 0u) ? s0 : s1) : ((idx == 2u) ? s2 : s3))
+                : ((idx < 6u) ? ((idx == 4u) ? s4 : s5) : ((idx == 6u) ? s6 : s7)))
+            : ((idx < 12u)
+                ? ((idx < 10u) ? ((idx == 8u) ? s8 : s9) : ((idx == 10u) ? s10 : s11))
+                : ((idx < 14u) ? ((idx == 12u) ? s12 : s13) : s14)))
+        : ((idx < 23u)
+            ? ((idx < 19u)
+                ? ((idx < 17u) ? ((idx == 15u) ? s15 : s16) : ((idx == 17u) ? s17 : s18))
+                : ((idx < 21u) ? ((idx == 19u) ? s19 : s20) : ((idx == 21u) ? s21 : s22)))
+            : ((idx < 27u)
+                ? ((idx < 25u) ? ((idx == 23u) ? s23 : s24) : ((idx == 25u) ? s25 : s26))
+                : ((idx < 29u) ? ((idx == 27u) ? s27 : s28) : s29)));
+
+    const ulong conv_elems = ulong(ent.cap_rows) * ulong(p.conv_dim);
+    const ulong gate_elems = ulong(ent.cap_rows) * ulong(p.v_heads);
+    const ulong slot_elems = 2ul * conv_elems + 2ul * gate_elems;
+    device float* slot_base = slab + ulong(ent.cur_slot) * slot_elems;
+    device float* qkv = slot_base;
+    device float* conv = slot_base + conv_elems;
+    device float* g_buf = slot_base + 2ul * conv_elems;
+    device float* beta_buf = slot_base + 2ul * conv_elems + gate_elems;
+
+    for (uint dst_row = 0u; dst_row < count; ++dst_row) {
+        const uint src_row = pd.path[dst_row];
+        if (src_row != dst_row) {
+            gdn_compact_quad_in_place(qkv, src_row, dst_row, col, p.conv_dim);
+            gdn_compact_quad_in_place(conv, src_row, dst_row, col, p.conv_dim);
+            gdn_compact_quad_in_place(g_buf, src_row, dst_row, col, p.v_heads);
+            gdn_compact_quad_in_place(beta_buf, src_row, dst_row, col, p.v_heads);
+        }
+    }
+}
+
+struct QsaCompactTreeKvEntry {
+    uint old_len;
+    uint kv_row_words;
+    uint idx_row_words;
+    uint path_idx;
+};
+
+struct QsaCompactTreeKvBatched10Params {
+    uint num_entries;
+    uint num_paths;
+    uint _pad0;
+    uint _pad1;
+    QsaCompactTreeKvEntry entries[10];
+    TreeCompactPathDesc paths[8];
+};
+
+// Batched in-place compaction of up to 10 QSA layers' `(k_cache, v_cache, idx_raw_keys)`
+// in a single Phase-0 launch for strictly increasing `path[i] >= i`.
+// Grid: `(ceil_div(max_row_words, 256), num_entries, 1)`, TG: `(256, 1, 1)`.
+kernel void qsa_compact_tree_kv_batched10(
+    device uint* k0 [[buffer(0)]],
+    device uint* k1 [[buffer(1)]],
+    device uint* k2 [[buffer(2)]],
+    device uint* k3 [[buffer(3)]],
+    device uint* k4 [[buffer(4)]],
+    device uint* k5 [[buffer(5)]],
+    device uint* k6 [[buffer(6)]],
+    device uint* k7 [[buffer(7)]],
+    device uint* k8 [[buffer(8)]],
+    device uint* k9 [[buffer(9)]],
+    device uint* v0 [[buffer(10)]],
+    device uint* v1 [[buffer(11)]],
+    device uint* v2 [[buffer(12)]],
+    device uint* v3 [[buffer(13)]],
+    device uint* v4 [[buffer(14)]],
+    device uint* v5 [[buffer(15)]],
+    device uint* v6 [[buffer(16)]],
+    device uint* v7 [[buffer(17)]],
+    device uint* v8 [[buffer(18)]],
+    device uint* v9 [[buffer(19)]],
+    device uint* idx0 [[buffer(20)]],
+    device uint* idx1 [[buffer(21)]],
+    device uint* idx2 [[buffer(22)]],
+    device uint* idx3 [[buffer(23)]],
+    device uint* idx4 [[buffer(24)]],
+    device uint* idx5 [[buffer(25)]],
+    device uint* idx6 [[buffer(26)]],
+    device uint* idx7 [[buffer(27)]],
+    device uint* idx8 [[buffer(28)]],
+    device uint* idx9 [[buffer(29)]],
+    constant QsaCompactTreeKvBatched10Params& p [[buffer(30)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint idx = tgpig.y;
+    if (idx >= p.num_entries || idx >= 10u) {
+        return;
+    }
+    const QsaCompactTreeKvEntry ent = p.entries[idx];
+    if (ent.path_idx >= p.num_paths || ent.path_idx >= 8u) {
+        return;
+    }
+    const TreeCompactPathDesc pd = p.paths[ent.path_idx];
+    const uint count = min(pd.accepted_count, 16u);
+    const uint gid = tgpig.x * 256u + tid;
+    if (count == 0u || (gid >= ent.kv_row_words && gid >= ent.idx_row_words)) {
+        return;
+    }
+
+    device uint* k_cache = (idx < 5u)
+        ? ((idx < 2u) ? ((idx == 0u) ? k0 : k1) : ((idx < 4u) ? ((idx == 2u) ? k2 : k3) : k4))
+        : ((idx < 7u) ? ((idx == 5u) ? k5 : k6) : ((idx < 9u) ? ((idx == 7u) ? k7 : k8) : k9));
+    device uint* v_cache = (idx < 5u)
+        ? ((idx < 2u) ? ((idx == 0u) ? v0 : v1) : ((idx < 4u) ? ((idx == 2u) ? v2 : v3) : v4))
+        : ((idx < 7u) ? ((idx == 5u) ? v5 : v6) : ((idx < 9u) ? ((idx == 7u) ? v7 : v8) : v9));
+    device uint* idx_raw_keys = (idx < 5u)
+        ? ((idx < 2u) ? ((idx == 0u) ? idx0 : idx1) : ((idx < 4u) ? ((idx == 2u) ? idx2 : idx3) : idx4))
+        : ((idx < 7u) ? ((idx == 5u) ? idx5 : idx6) : ((idx < 9u) ? ((idx == 7u) ? idx7 : idx8) : idx9));
+
+    if (gid < ent.kv_row_words) {
+        for (uint i = 0u; i < count; ++i) {
+            const uint src_node = pd.path[i];
+            if (src_node != i) {
+                const ulong src = ulong(ent.old_len + src_node) * ulong(ent.kv_row_words) + ulong(gid);
+                const ulong dst = ulong(ent.old_len + i) * ulong(ent.kv_row_words) + ulong(gid);
+                k_cache[dst] = k_cache[src];
+                v_cache[dst] = v_cache[src];
+            }
+        }
+    }
+    if (gid < ent.idx_row_words) {
+        for (uint i = 0u; i < count; ++i) {
+            const uint src_node = pd.path[i];
+            if (src_node != i) {
+                const ulong src = ulong(ent.old_len + src_node) * ulong(ent.idx_row_words) + ulong(gid);
+                const ulong dst = ulong(ent.old_len + i) * ulong(ent.idx_row_words) + ulong(gid);
+                idx_raw_keys[dst] = idx_raw_keys[src];
+            }
+        }
+    }
 }

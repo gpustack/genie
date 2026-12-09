@@ -12,13 +12,17 @@ use metal::nn::linear_dispatch::{
 use metal::nn::quant_tensor::{
     encode_bf16_to_i8_g64_typed, encode_f16_to_i8_g64_typed, encode_f32_to_i8_g64_typed,
     encode_planar_gate_up_swiglu_bf16a_typed, encode_planar_gate_up_swiglu_f16a_typed,
-    encode_planar_siblings_bf16a_typed, encode_planar_siblings_f16a_typed,
-    encode_q6_planar_matmul_bf16a_typed, encode_q6_planar_matmul_f16a_typed,
+    encode_planar_siblings_bf16a_m16_typed, encode_planar_siblings_bf16a_typed,
+    encode_planar_siblings_f16a_m16_typed, encode_planar_siblings_f16a_typed,
+    encode_q6_planar_matmul_bf16a_m16_typed, encode_q6_planar_matmul_bf16a_typed,
+    encode_q6_planar_matmul_f16a_m16_typed, encode_q6_planar_matmul_f16a_typed,
     encode_q6_planar_matmul_tensor_w6a8_typed, encode_q8_matmul_tensor_w8a8_typed,
-    encode_q8_planar_matmul_bf16a_typed, encode_q8_planar_matmul_f16a_typed,
+    encode_q8_planar_matmul_bf16a_m16_typed, encode_q8_planar_matmul_bf16a_typed,
+    encode_q8_planar_matmul_f16a_m16_typed, encode_q8_planar_matmul_f16a_typed,
     encode_q8_planar_matmul_tensor_w8a8_typed, repack_q6_planar_cpu, repack_q6_to_planar,
-    repack_q8_planar_cpu, repack_q8_to_planar, PlanarAffineWeight, PlanarQ6Weight, PlanarQ8Weight,
-    PlanarSiblingLeg, PlanarSiblingWeight, PLANAR_W8A8_TENSOR_KERNELS,
+    repack_q8_planar_cpu, repack_q8_to_planar, PlanarAffineWeight, PlanarM16Schedule,
+    PlanarQ6Weight, PlanarQ8Weight, PlanarSiblingLeg, PlanarSiblingWeight,
+    PLANAR_W8A8_TENSOR_KERNELS,
 };
 use metal::nn::{
     encode_f32_to_bf16_into, encode_f32_to_f16_into, w4a8_codes_bytes, w4a8_scales_bytes,
@@ -908,6 +912,222 @@ pub(super) fn verify_planar_q6_q8_w8a8(inject_perturbation: bool) -> Result<Suit
         worst_abs = worst_abs.max(a);
         worst_rel = worst_rel.max(r);
         cases += 1;
+    }
+
+    // 3b. Register-direct planar M16 / R8 Q6G64, Q8G64, and mixed sibling verify
+    //     across `rows in {2, 8, 16, 24, 32}` (both RawF16 and RawBf16, F32 and Bf16 out).
+    {
+        for &m in &[2usize, 8, 16, 24, 32] {
+            let ref6_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w6_f64, m, n, k);
+            let ref8_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w8_f64, m, n, k);
+            let ref_bf16_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w_bf16_f64, m, n_bf16, k);
+            let ref6_bf16 = cpu_matmul_f64(&x_bf16_f64[..m * k], &w6_f64, m, n, k);
+            let ref8_bf16 = cpu_matmul_f64(&x_bf16_f64[..m * k], &w8_f64, m, n, k);
+            let ref_bf16_bf16 = cpu_matmul_f64(&x_bf16_f64[..m * k], &w_bf16_f64, m, n_bf16, k);
+
+            let raw_f16 = RawF16Act::unpadded(
+                x_f16_buf
+                    .byte_slice(0, m * k * 2)
+                    .map_err(|e| gpu_err("m16 f16 slice", e))?,
+                m,
+                k,
+            )
+            .map_err(|e| gpu_err("m16 raw_f16", e))?;
+            let raw_bf16 = RawBf16Act::unpadded(
+                x_bf16_buf
+                    .byte_slice(0, m * k * 2)
+                    .map_err(|e| gpu_err("m16 bf16 slice", e))?,
+                m,
+                k,
+            )
+            .map_err(|e| gpu_err("m16 raw_bf16", e))?;
+
+            let scheds = if m <= 16 {
+                [PlanarM16Schedule::Sk4M16, PlanarM16Schedule::Sk8M16]
+            } else {
+                [PlanarM16Schedule::Sk4R32, PlanarM16Schedule::Sk8R32]
+            };
+
+            for sched in scheds {
+                for &bf16_out in &[false, true] {
+                    let elem_bytes = if bf16_out { 2 } else { 4 };
+                    let out_tol = if bf16_out { 1.8e-2 } else { TOL_ABS };
+                    let out_q6_f16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 out_q6_f16", e))?;
+                    let out_q8_f16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 out_q8_f16", e))?;
+                    let out_q6_bf16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 out_q6_bf16", e))?;
+                    let out_q8_bf16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 out_q8_bf16", e))?;
+                    let sib_q6_f16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 sib_q6_f16", e))?;
+                    let sib_q8_f16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 sib_q8_f16", e))?;
+                    let sib_bf16_f16 = device
+                        .buffer(m * n_bf16 * elem_bytes)
+                        .map_err(|e| gpu_err("m16 sib_bf16_f16", e))?;
+                    let sib_q6_bf16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 sib_q6_bf16", e))?;
+                    let sib_q8_bf16 = device
+                        .buffer(m * n * elem_bytes)
+                        .map_err(|e| gpu_err("m16 sib_q8_bf16", e))?;
+                    let sib_bf16_bf16 = device
+                        .buffer(m * n_bf16 * elem_bytes)
+                        .map_err(|e| gpu_err("m16 sib_bf16_bf16", e))?;
+
+                    let enc = device.encode().map_err(|e| gpu_err("m16 enc", e))?;
+                    encode_q6_planar_matmul_f16a_m16_typed(
+                        &enc,
+                        &raw_f16,
+                        &planar_q6,
+                        &out_q6_f16,
+                        n,
+                        bf16_out,
+                        sched,
+                    )
+                    .map_err(|e| gpu_err("q6_planar_f16a_m16", e))?;
+                    encode_q8_planar_matmul_f16a_m16_typed(
+                        &enc,
+                        &raw_f16,
+                        &planar_q8,
+                        &out_q8_f16,
+                        n,
+                        bf16_out,
+                        sched,
+                    )
+                    .map_err(|e| gpu_err("q8_planar_f16a_m16", e))?;
+                    encode_q6_planar_matmul_bf16a_m16_typed(
+                        &enc,
+                        &raw_bf16,
+                        &planar_q6,
+                        &out_q6_bf16,
+                        n,
+                        bf16_out,
+                    )
+                    .map_err(|e| gpu_err("q6_planar_bf16a_m16", e))?;
+                    encode_q8_planar_matmul_bf16a_m16_typed(
+                        &enc,
+                        &raw_bf16,
+                        &planar_q8,
+                        &out_q8_bf16,
+                        n,
+                        bf16_out,
+                    )
+                    .map_err(|e| gpu_err("q8_planar_bf16a_m16", e))?;
+                    let legs_f16 = [
+                        PlanarSiblingLeg {
+                            weight: PlanarSiblingWeight::PlanarQ6(&planar_q6),
+                            out: &sib_q6_f16,
+                            out_byte_offset: 0,
+                            out_stride: n,
+                        },
+                        PlanarSiblingLeg {
+                            weight: PlanarSiblingWeight::PlanarQ8(&planar_q8),
+                            out: &sib_q8_f16,
+                            out_byte_offset: 0,
+                            out_stride: n,
+                        },
+                        PlanarSiblingLeg {
+                            weight: PlanarSiblingWeight::DenseBf16 {
+                                weight: &bf16_leg_buf,
+                                out_features: n_bf16,
+                                in_features: k,
+                            },
+                            out: &sib_bf16_f16,
+                            out_byte_offset: 0,
+                            out_stride: n_bf16,
+                        },
+                    ];
+                    encode_planar_siblings_f16a_m16_typed(
+                        &enc, &raw_f16, &legs_f16, bf16_out, sched,
+                    )
+                    .map_err(|e| gpu_err("planar_siblings_f16a_m16", e))?;
+                    let legs_bf16 = [
+                        PlanarSiblingLeg {
+                            weight: PlanarSiblingWeight::PlanarQ6(&planar_q6),
+                            out: &sib_q6_bf16,
+                            out_byte_offset: 0,
+                            out_stride: n,
+                        },
+                        PlanarSiblingLeg {
+                            weight: PlanarSiblingWeight::PlanarQ8(&planar_q8),
+                            out: &sib_q8_bf16,
+                            out_byte_offset: 0,
+                            out_stride: n,
+                        },
+                        PlanarSiblingLeg {
+                            weight: PlanarSiblingWeight::DenseBf16 {
+                                weight: &bf16_leg_buf,
+                                out_features: n_bf16,
+                                in_features: k,
+                            },
+                            out: &sib_bf16_bf16,
+                            out_byte_offset: 0,
+                            out_stride: n_bf16,
+                        },
+                    ];
+                    encode_planar_siblings_bf16a_m16_typed(&enc, &raw_bf16, &legs_bf16, bf16_out)
+                        .map_err(|e| gpu_err("planar_siblings_bf16a_m16", e))?;
+                    enc.finish().map_err(|e| gpu_err("m16 finish", e))?;
+
+                    let read_out =
+                        |buf: &metal::nn::Buffer, count: usize| -> Result<Vec<f32>, String> {
+                            if bf16_out {
+                                read_bf16_as_f32(buf, count)
+                            } else {
+                                buf.read_f32().map_err(|e| gpu_err("m16 read_f32", e))
+                            }
+                        };
+                    let checks: [(&str, &metal::nn::Buffer, &[f32]); 10] = [
+                        ("q6_planar_f16a_m16", &out_q6_f16, &ref6_f16),
+                        ("q8_planar_f16a_m16", &out_q8_f16, &ref8_f16),
+                        ("q6_planar_bf16a_m16", &out_q6_bf16, &ref6_bf16),
+                        ("q8_planar_bf16a_m16", &out_q8_bf16, &ref8_bf16),
+                        ("sib_q6_f16a_m16", &sib_q6_f16, &ref6_f16),
+                        ("sib_q8_f16a_m16", &sib_q8_f16, &ref8_f16),
+                        ("sib_bf16_f16a_m16", &sib_bf16_f16, &ref_bf16_f16),
+                        ("sib_q6_bf16a_m16", &sib_q6_bf16, &ref6_bf16),
+                        ("sib_q8_bf16a_m16", &sib_q8_bf16, &ref8_bf16),
+                        ("sib_bf16_bf16a_m16", &sib_bf16_bf16, &ref_bf16_bf16),
+                    ];
+                    for (tag, buf, expected) in checks {
+                        let mut got = read_out(buf, expected.len())?;
+                        let label = format!("{tag}(M={m},sched={sched:?},bf16_out={bf16_out})");
+                        let (a, r) =
+                            check_parity(&label, expected, &mut got, out_tol, TOL_REL, false)?;
+                        worst_abs = worst_abs.max(a);
+                        worst_rel = worst_rel.max(r);
+                        cases += 1;
+                    }
+                    if m == 8 && matches!(sched, PlanarM16Schedule::Sk4M16) && !bf16_out {
+                        let mut pert = read_out(&sib_q6_f16, ref6_f16.len())?;
+                        if check_parity(
+                            "sib_q6_f16a_m16_neg_ctrl",
+                            &ref6_f16,
+                            &mut pert,
+                            out_tol,
+                            TOL_REL,
+                            true,
+                        )
+                        .is_ok()
+                        {
+                            return Err(
+                                "planar_siblings_f16a_m16 negative-control perturbation was not rejected"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 4. Negative host-wrapper vector-alignment rejection gates.

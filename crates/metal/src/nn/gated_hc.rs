@@ -49,6 +49,7 @@ pub const SCALAR_SIGMOID_GATE_ADD_KERNEL: &str = "scalar_sigmoid_gate_add_f32";
 pub const BLOCK_POOL_MEAN_KERNEL: &str = "block_pool_mean_f32";
 pub const BLOCK_INDEXER_SCORE_KERNEL: &str = "block_indexer_score_f32";
 pub const BLOCK_INDEXER_TOPK_KERNEL: &str = "block_indexer_topk_i32";
+pub const BLOCK_INDEXER_TOPK_BATCHED8_KERNEL: &str = "block_indexer_topk_batched8";
 pub const BLOCK_SPARSE_GQA_KERNEL: &str = "block_sparse_gqa_f32";
 pub const BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL: &str = "block_sparse_gqa_split_fp32";
 pub const BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL: &str = "block_sparse_gqa_split_bf16";
@@ -63,6 +64,8 @@ pub const BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL: &str =
 pub const BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL: &str =
     "block_sparse_gqa_tree_buf_split_int8";
 pub const BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL: &str = "block_sparse_gqa_split_combine";
+pub const BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL: &str =
+    "block_sparse_gqa_split_combine_batched8";
 pub const HC_SPLIT_SILU_INJECT_GATE_KERNEL: &str = "hc_split_silu_inject_gate_f32";
 pub const HC_GATED_MIX_VEC4_KERNEL: &str = "hc_gated_mix_vec4_f32";
 pub const HC_INJECT_SCALE_ADD_RMSNORM_KERNEL: &str = "hc_inject_scale_add_rmsnorm_f32";
@@ -87,6 +90,9 @@ pub const BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL: &str = "bf16_router_shared_ga
 pub const QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL: &str = "qsa_multirow_prep_bf16_batched4_f32";
 pub const QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL: &str = "qsa_multirow_prep_int8_batched4_f32";
 pub const QSA_COMPACT_TREE_KV_KERNEL: &str = "qsa_compact_tree_kv";
+pub const CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL: &str = "capture_compact_tree_rows_batched8";
+pub const GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL: &str = "gdn_compact_tree_pending_batched30";
+pub const QSA_COMPACT_TREE_KV_BATCHED10_KERNEL: &str = "qsa_compact_tree_kv_batched10";
 pub const GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL: &str = "gdn_deferred_prep_bf16_batched8_f32";
 pub const GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL: &str = "gdn_deferred_prep_f32_batched8_f32";
 pub const GDN_DEFERRED_PREP_TREE_BF16_KERNEL: &str = "gdn_deferred_prep_tree_bf16_f32";
@@ -106,11 +112,14 @@ pub const ROW_CACHE_SENTINEL_SLOT: u32 = u32::MAX;
 
 pub const BLOCK_INDEXER_SCORE_TENSOR_KERNEL: &str = "block_indexer_score_tensor_f32";
 pub const BLOCK_INDEXER_SCORE_BF16_KERNEL: &str = "block_indexer_score_bf16";
+pub const BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL: &str = "block_indexer_score_bf16_batched8";
 pub const BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL: &str = "block_indexer_score_tensor_bf16";
 pub const BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL: &str = "block_pool_rmsnorm_mrope_bf16";
 pub const BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL: &str = "block_indexer_q_rmsnorm_mrope_bf16";
 pub const BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL: &str =
     "block_indexer_q_f32_rmsnorm_mrope_bf16";
+pub const BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL: &str =
+    "block_indexer_q_f32_mrope_bf16_batched8";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL: &str = "block_sparse_gqa_tensor_hd256_bf16";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL: &str = "block_sparse_gqa_tensor_hd256_int8";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_R8_KERNEL: &str =
@@ -118,7 +127,9 @@ pub const BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_R8_KERNEL: &str =
 pub const BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_R8_KERNEL: &str =
     "block_sparse_gqa_tensor_hd256_int8_r8";
 pub const BLOCK_SPARSE_Q_BF16_R8_KERNEL: &str = "block_sparse_q_bf16_r8";
+pub const BLOCK_SPARSE_Q_BF16_R8_BATCHED8_KERNEL: &str = "block_sparse_q_bf16_r8_batched8";
 pub const BLOCK_SPARSE_TILE_LIST_R8_KERNEL: &str = "block_sparse_tile_list_r8";
+pub const BLOCK_SPARSE_TILE_LIST_R8_BATCHED8_KERNEL: &str = "block_sparse_tile_list_r8_batched8";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL: &str = "block_sparse_gqa_tensor_hd128_bf16";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL: &str = "block_sparse_gqa_tensor_hd128_int8";
 
@@ -161,6 +172,10 @@ pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL: &str =
     "block_sparse_gqa_tree_buf_tensor_hd256_bf16_r8";
 pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL: &str =
     "block_sparse_gqa_tree_buf_tensor_hd256_int8_r8";
+pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_BATCHED8_KERNEL: &str =
+    "block_sparse_gqa_tree_buf_tensor_hd256_bf16_r8_batched8";
+pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_BATCHED8_KERNEL: &str =
+    "block_sparse_gqa_tree_buf_tensor_hd256_int8_r8_batched8";
 pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_BF16_KERNEL: &str =
     "block_sparse_gqa_tree_buf_tensor_hd128_bf16";
 pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_INT8_KERNEL: &str =
@@ -180,6 +195,7 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     BLOCK_POOL_MEAN_KERNEL,
     BLOCK_INDEXER_SCORE_KERNEL,
     BLOCK_INDEXER_TOPK_KERNEL,
+    BLOCK_INDEXER_TOPK_BATCHED8_KERNEL,
     BLOCK_SPARSE_GQA_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
@@ -191,6 +207,7 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL,
     HC_SPLIT_SILU_INJECT_GATE_KERNEL,
     HC_GATED_MIX_VEC4_KERNEL,
     HC_INJECT_SCALE_ADD_RMSNORM_KERNEL,
@@ -215,6 +232,9 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
     QSA_COMPACT_TREE_KV_KERNEL,
+    CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL,
+    GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL,
+    QSA_COMPACT_TREE_KV_BATCHED10_KERNEL,
     GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
@@ -230,16 +250,20 @@ pub const GATED_HC_KERNELS: &[&str] = &[
 pub const BLOCK_SPARSE_TENSOR_KERNELS: &[&str] = &[
     BLOCK_INDEXER_SCORE_TENSOR_KERNEL,
     BLOCK_INDEXER_SCORE_BF16_KERNEL,
+    BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
     BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL,
     BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
     BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL,
     BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_R8_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_R8_KERNEL,
     BLOCK_SPARSE_Q_BF16_R8_KERNEL,
+    BLOCK_SPARSE_Q_BF16_R8_BATCHED8_KERNEL,
     BLOCK_SPARSE_TILE_LIST_R8_KERNEL,
+    BLOCK_SPARSE_TILE_LIST_R8_BATCHED8_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_TENSOR_HD256_BF16_KERNEL,
@@ -250,6 +274,8 @@ pub const BLOCK_SPARSE_TENSOR_KERNELS: &[&str] = &[
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_BATCHED8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_BATCHED8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_INT8_KERNEL,
 ];
@@ -7285,4 +7311,2952 @@ pub fn encode_tree_verify_prep_gpu(
     encoder.bind(5, dst_ple_conv_idx);
     encoder.set_bytes(6, &params);
     encoder.dispatch_threadgroups(TREE_VERIFY_PREP_GPU_KERNEL, 1, 1, SIMDGROUP_WIDTH)
+}
+
+/// Maximum concurrent lanes handled by multi-lane batched QSA verify kernels.
+pub const MAX_QSA_BATCHED_VERIFY_LANES: usize = 8;
+
+/// Maximum GDN pending slabs compacted in one `gdn_compact_tree_pending_batched30` launch.
+pub const MAX_GDN_COMPACT_BATCHED_SLABS: usize = 30;
+
+/// Maximum QSA layers compacted in one `qsa_compact_tree_kv_batched10` launch.
+pub const MAX_QSA_COMPACT_BATCHED_LAYERS: usize = 10;
+
+/// Per-lane descriptor for [`encode_block_indexer_q_f32_mrope_bf16_batched8`].
+pub struct BlockIndexerQPrepLane<'a> {
+    pub row_offset: usize,
+    pub tokens: usize,
+    pub pos_offset: usize,
+    pub positions: &'a Buffer,
+}
+
+/// Encode batched multi-lane (`<= 8` lanes) prenormed FP32 -> BF16 interleaved 3D MRoPE
+/// for block-indexer queries (`block_indexer_q_f32_mrope_bf16_batched8`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_indexer_q_f32_mrope_bf16_batched8(
+    encoder: &Encoder<'_>,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta_base: f32,
+    q_norm: &super::activation::F32Act,
+    mrope_selector: &Buffer,
+    q_out: &super::activation::RawBf16Act,
+    lanes: &[BlockIndexerQPrepLane<'_>],
+) -> Result<(), GpuError> {
+    if lanes.is_empty() || lanes.len() > MAX_QSA_BATCHED_VERIFY_LANES {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_q_f32_mrope_bf16_batched8 requires 1..={MAX_QSA_BATCHED_VERIFY_LANES} lanes, got {}",
+            lanes.len()
+        )));
+    }
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(
+            "block_indexer_q_f32_mrope_bf16_batched8 requires Apple10+ Metal 4 block_sparse_tensor support"
+                .to_owned(),
+        ));
+    }
+    if num_heads == 0
+        || head_dim == 0
+        || head_dim > 256
+        || rotary_dim > head_dim
+        || !rotary_dim.is_multiple_of(2)
+    {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_q_f32_mrope_bf16_batched8 invalid head geometry (num_heads={num_heads}, head_dim={head_dim}, rotary_dim={rotary_dim})"
+        )));
+    }
+    let expected_cols = num_heads * head_dim;
+    if q_norm.cols() != expected_cols || q_out.cols() != expected_cols {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_q_f32_mrope_bf16_batched8 col mismatch (q_norm={}, q_out={}, expected={expected_cols})",
+            q_norm.cols(),
+            q_out.cols()
+        )));
+    }
+    ensure_disjoint_buffers(
+        q_norm.buf(),
+        "block_indexer_q_f32_mrope_bf16_batched8.q_norm",
+        q_out.buf(),
+        "block_indexer_q_f32_mrope_bf16_batched8.q_out",
+    )?;
+    check_span_align(
+        q_norm.buf(),
+        4,
+        "block_indexer_q_f32_mrope_bf16_batched8.q_norm",
+    )?;
+    check_span_align(
+        q_out.buf(),
+        2,
+        "block_indexer_q_f32_mrope_bf16_batched8.q_out",
+    )?;
+    check_min_bytes(
+        mrope_selector,
+        rotary_dim / 2,
+        "block_indexer_q_f32_mrope_bf16_batched8.mrope_selector",
+    )?;
+
+    let mut params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 16];
+    params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(num_heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(rotary_dim as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&theta_base.to_le_bytes());
+
+    let mut max_tokens = 0usize;
+    for (i, lane) in lanes.iter().enumerate() {
+        let end_row = lane.row_offset.checked_add(lane.tokens).ok_or_else(|| {
+            GpuError::Encode("block_indexer_q_f32_mrope_bf16_batched8 row overflow".to_owned())
+        })?;
+        if end_row > q_norm.rows() || end_row > q_out.rows() {
+            return Err(GpuError::Encode(format!(
+                "block_indexer_q_f32_mrope_bf16_batched8 lane {i} rows [{}, {end_row}) out of bounds",
+                lane.row_offset
+            )));
+        }
+        if lane.tokens > 0 {
+            check_min_bytes(
+                lane.positions,
+                (lane.pos_offset + lane.tokens) * 3 * size_of::<i32>(),
+                "block_indexer_q_f32_mrope_bf16_batched8.positions",
+            )?;
+        }
+        max_tokens = max_tokens.max(lane.tokens);
+        let base = 24 + i * 16;
+        params[base..base + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+        params[base + 4..base + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+        params[base + 8..base + 12].copy_from_slice(&(lane.pos_offset as u32).to_le_bytes());
+    }
+    if max_tokens == 0 {
+        return Ok(());
+    }
+
+    encoder.bind(0, q_norm.buf());
+    encoder.bind(1, mrope_selector);
+    encoder.bind(2, q_out.buf());
+    for i in 0..MAX_QSA_BATCHED_VERIFY_LANES {
+        let pos_buf = lanes.get(i).map_or(lanes[0].positions, |l| l.positions);
+        encoder.bind(3 + i, pos_buf);
+    }
+    encoder.set_inline_bytes(11, &params);
+    let tg_threads = head_dim
+        .clamp(SIMDGROUP_WIDTH, 256)
+        .next_power_of_two()
+        .min(256);
+    encoder.dispatch_threadgroups_3d(
+        BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL,
+        num_heads,
+        max_tokens,
+        lanes.len(),
+        tg_threads,
+    )
+}
+
+/// Per-lane descriptor for [`encode_block_indexer_score_bf16_batched8`].
+pub struct BlockIndexerScoreBf16Lane<'a> {
+    pub row_offset: usize,
+    pub tokens: usize,
+    pub num_blocks: usize,
+    pub query_offset: usize,
+    pub pooled_k: &'a super::activation::RawBf16Act,
+}
+
+/// Encode batched multi-lane (`<= 8` lanes) BF16 block indexer scoring
+/// (`block_indexer_score_bf16_batched8`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_indexer_score_bf16_batched8(
+    encoder: &Encoder<'_>,
+    num_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    score_stride: usize,
+    q: &super::activation::RawBf16Act,
+    scores_out: &Buffer,
+    lanes: &[BlockIndexerScoreBf16Lane<'_>],
+) -> Result<(), GpuError> {
+    if lanes.is_empty() || lanes.len() > MAX_QSA_BATCHED_VERIFY_LANES {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_score_bf16_batched8 requires 1..={MAX_QSA_BATCHED_VERIFY_LANES} lanes, got {}",
+            lanes.len()
+        )));
+    }
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(
+            "block_indexer_score_bf16_batched8 requires Apple10+ Metal 4 block_sparse_tensor support"
+                .to_owned(),
+        ));
+    }
+    if num_heads == 0 || head_dim == 0 || block_size == 0 {
+        return Err(GpuError::Encode(
+            "block_indexer_score_bf16_batched8 invalid zero geometry".to_owned(),
+        ));
+    }
+    check_span_align(q.buf(), 16, "block_indexer_score_bf16_batched8.q")?;
+    check_span_align(scores_out, 4, "block_indexer_score_bf16_batched8.scores")?;
+    let expected_q_cols = num_heads * head_dim;
+    if q.cols() != expected_q_cols {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_score_bf16_batched8.q cols {} != {expected_q_cols}",
+            q.cols()
+        )));
+    }
+
+    let mut params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 16];
+    let inv_sqrt_dim = 1.0f32 / (head_dim as f32).sqrt();
+    params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(num_heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(block_size as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(score_stride as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&inv_sqrt_dim.to_le_bytes());
+
+    let mut max_tokens = 0usize;
+    let mut max_blocks = 0usize;
+    let mut max_end_row = 0usize;
+    for (i, lane) in lanes.iter().enumerate() {
+        if lane.num_blocks > score_stride {
+            return Err(GpuError::Encode(format!(
+                "block_indexer_score_bf16_batched8 lane {i} num_blocks ({}) > score_stride ({score_stride})",
+                lane.num_blocks
+            )));
+        }
+        let end_row = lane.row_offset + lane.tokens;
+        if end_row > q.rows() {
+            return Err(GpuError::Encode(format!(
+                "block_indexer_score_bf16_batched8 lane {i} rows [{}, {end_row}) exceed q.rows() {}",
+                lane.row_offset,
+                q.rows()
+            )));
+        }
+        check_span_align(
+            lane.pooled_k.buf(),
+            16,
+            "block_indexer_score_bf16_batched8.pooled_k",
+        )?;
+        if lane.num_blocks > 0
+            && (lane.pooled_k.rows() < lane.num_blocks || lane.pooled_k.cols() < head_dim)
+        {
+            return Err(GpuError::Encode(format!(
+                "block_indexer_score_bf16_batched8 lane {i} pooled_k shape [{} x {}] < [{} x {head_dim}]",
+                lane.pooled_k.rows(),
+                lane.pooled_k.cols(),
+                lane.num_blocks
+            )));
+        }
+        max_tokens = max_tokens.max(lane.tokens);
+        max_blocks = max_blocks.max(lane.num_blocks);
+        max_end_row = max_end_row.max(end_row);
+        let base = 24 + i * 16;
+        params[base..base + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+        params[base + 4..base + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+        params[base + 8..base + 12].copy_from_slice(&(lane.num_blocks as u32).to_le_bytes());
+        params[base + 12..base + 16].copy_from_slice(&(lane.query_offset as u32).to_le_bytes());
+    }
+    if max_tokens == 0 || max_blocks == 0 {
+        return Ok(());
+    }
+    check_min_bytes(
+        scores_out,
+        max_end_row * score_stride * size_of::<f32>(),
+        "block_indexer_score_bf16_batched8.scores",
+    )?;
+
+    encoder.bind(0, q.buf());
+    encoder.bind(1, scores_out);
+    for i in 0..MAX_QSA_BATCHED_VERIFY_LANES {
+        let pk_buf = lanes
+            .get(i)
+            .map_or(lanes[0].pooled_k.buf(), |l| l.pooled_k.buf());
+        encoder.bind(2 + i, pk_buf);
+    }
+    encoder.set_inline_bytes(10, &params);
+    encoder.dispatch_threadgroups_3d(
+        BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
+        max_blocks.div_ceil(4),
+        max_tokens,
+        lanes.len(),
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Per-lane descriptor for [`encode_block_indexer_topk_batched8`].
+#[derive(Debug, Clone, Copy)]
+pub struct BlockIndexerTopkLane {
+    pub row_offset: usize,
+    pub tokens: usize,
+    pub num_blocks: usize,
+    pub topk_blocks: usize,
+    pub query_offset: usize,
+    pub dense_only: bool,
+}
+
+/// Encode batched multi-lane (`<= 8` lanes) zero-sync GPU top-K causal block selection
+/// (`block_indexer_topk_batched8`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_indexer_topk_batched8(
+    encoder: &Encoder<'_>,
+    block_size: usize,
+    score_stride: usize,
+    topk_stride: usize,
+    scores: &Buffer,
+    block_indices_out: &Buffer,
+    query_ends_out: &Buffer,
+    lanes: &[BlockIndexerTopkLane],
+) -> Result<(), GpuError> {
+    if lanes.is_empty() || lanes.len() > MAX_QSA_BATCHED_VERIFY_LANES {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_topk_batched8 requires 1..={MAX_QSA_BATCHED_VERIFY_LANES} lanes, got {}",
+            lanes.len()
+        )));
+    }
+    if block_size == 0 || topk_stride == 0 {
+        return Err(GpuError::Encode(
+            "block_indexer_topk_batched8 requires non-zero block_size and topk_stride".to_owned(),
+        ));
+    }
+    let mut params = [0u8; 16 + MAX_QSA_BATCHED_VERIFY_LANES * 24];
+    params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(block_size as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(score_stride as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(topk_stride as u32).to_le_bytes());
+
+    let mut max_tokens = 0usize;
+    let mut max_end_row = 0usize;
+    let mut any_sparse = false;
+    for (i, lane) in lanes.iter().enumerate() {
+        if lane.topk_blocks == 0 || lane.topk_blocks > topk_stride {
+            return Err(GpuError::Encode(format!(
+                "block_indexer_topk_batched8 lane {i} invalid topk_blocks={} (stride={topk_stride})",
+                lane.topk_blocks
+            )));
+        }
+        if !lane.dense_only && lane.num_blocks > score_stride {
+            return Err(GpuError::Encode(format!(
+                "block_indexer_topk_batched8 lane {i} num_blocks={} > score_stride={score_stride}",
+                lane.num_blocks
+            )));
+        }
+        let end_row = lane.row_offset + lane.tokens;
+        max_tokens = max_tokens.max(lane.tokens);
+        max_end_row = max_end_row.max(end_row);
+        if !lane.dense_only && lane.num_blocks > 0 {
+            any_sparse = true;
+        }
+        let flags = if lane.dense_only { 1u32 } else { 0u32 };
+        let base = 16 + i * 24;
+        params[base..base + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+        params[base + 4..base + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+        params[base + 8..base + 12].copy_from_slice(&(lane.num_blocks as u32).to_le_bytes());
+        params[base + 12..base + 16].copy_from_slice(&(lane.topk_blocks as u32).to_le_bytes());
+        params[base + 16..base + 20].copy_from_slice(&(lane.query_offset as u32).to_le_bytes());
+        params[base + 20..base + 24].copy_from_slice(&flags.to_le_bytes());
+    }
+    if max_tokens == 0 {
+        return Ok(());
+    }
+    if any_sparse {
+        check_min_bytes(
+            scores,
+            max_end_row * score_stride * size_of::<f32>(),
+            "block_indexer_topk_batched8.scores",
+        )?;
+    }
+    check_min_bytes(
+        block_indices_out,
+        max_end_row * topk_stride * size_of::<i32>(),
+        "block_indexer_topk_batched8.block_indices",
+    )?;
+    check_min_bytes(
+        query_ends_out,
+        max_end_row * size_of::<i32>(),
+        "block_indexer_topk_batched8.query_ends",
+    )?;
+
+    encoder.bind(0, scores);
+    encoder.bind(1, block_indices_out);
+    encoder.bind(2, query_ends_out);
+    encoder.set_inline_bytes(3, &params);
+    encoder.dispatch_threadgroups(
+        BLOCK_INDEXER_TOPK_BATCHED8_KERNEL,
+        max_tokens,
+        lanes.len(),
+        256,
+    )
+}
+
+/// Per-lane descriptor for [`encode_block_sparse_gqa_tree_buf_tensor_r8_batched8`].
+pub struct BlockSparseTreeBufR8Lane<'a> {
+    pub row_offset: usize,
+    pub tokens: usize,
+    /// Prefix blocks to read from `block_indices` (`0` when `active_blocks == 0`).
+    pub topk_blocks: usize,
+    pub cache_len: usize,
+    pub tree_base: usize,
+    pub anc_mask_offset: usize,
+    pub k_cache: &'a Buffer,
+    pub v_cache: &'a Buffer,
+    pub anc_masks_buf: &'a Buffer,
+}
+
+/// Shared geometry for [`encode_block_sparse_gqa_tree_buf_tensor_r8_batched8`].
+#[derive(Debug, Clone, Copy)]
+pub struct BlockSparseTreeBufR8Batched8Config {
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub block_size: usize,
+    pub topk_stride: usize,
+    pub kv_format: KvFormat,
+    pub kv_row_bytes: usize,
+    pub kv_scales_offset: usize,
+    pub scale: f32,
+}
+
+/// Workspace byte offsets inside `partial` for
+/// [`encode_block_sparse_gqa_tree_buf_tensor_r8_batched8`].
+pub struct BlockSparseTreeR8Batched8Workspace {
+    pub total_split_slots: usize,
+    pub lane_partial_slot_bases: [usize; MAX_QSA_BATCHED_VERIFY_LANES],
+    pub lane_tile_q_elems: usize,
+    pub max_tiles_per_lane: usize,
+    pub list_stride: usize,
+    pub q_bf16_off: usize,
+    pub lists_off: usize,
+    pub counts_off: usize,
+    pub total_partial_bytes: usize,
+}
+
+/// Compute non-overlapping 16-byte-aligned workspace offsets inside `partial` for
+/// [`encode_block_sparse_gqa_tree_buf_tensor_r8_batched8`].
+pub fn block_sparse_tree_r8_batched8_workspace_layout(
+    cfg: BlockSparseTreeBufR8Batched8Config,
+    lanes: &[BlockSparseTreeBufR8Lane<'_>],
+    splits: usize,
+) -> BlockSparseTreeR8Batched8Workspace {
+    let gqa = cfg.num_q_heads / cfg.num_kv_heads.max(1);
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let kv_groups = cfg.num_kv_heads * q_groups;
+    let mut max_tiles_per_lane = 1usize;
+    let mut max_list_stride = 1usize;
+    let mut lane_partial_slot_bases = [0usize; MAX_QSA_BATCHED_VERIFY_LANES];
+    let mut total_split_slots = 0usize;
+    for (i, lane) in lanes.iter().enumerate() {
+        let tiles = lane
+            .tokens
+            .div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS)
+            .max(1);
+        max_tiles_per_lane = max_tiles_per_lane.max(tiles);
+        let tile_cap = lane
+            .topk_blocks
+            .saturating_mul(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS)
+            .saturating_add(16usize.div_ceil(cfg.block_size.max(1)))
+            .saturating_add(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
+        let cache_blocks = lane.cache_len.div_ceil(cfg.block_size.max(1));
+        max_list_stride = max_list_stride.max(tile_cap.min(cache_blocks).max(1));
+        lane_partial_slot_bases[i] = total_split_slots;
+        if splits > 1 {
+            total_split_slots += splits * lane.tokens * cfg.num_q_heads;
+        }
+    }
+    let partial_bytes = if splits > 1 {
+        block_sparse_split_partial_bytes(total_split_slots, cfg.head_dim)
+    } else {
+        0
+    };
+    let lane_tile_q_elems = max_tiles_per_lane * kv_groups * 64 * cfg.head_dim;
+    let q_bf16_off = partial_bytes.next_multiple_of(16);
+    let q_bf16_bytes = lanes.len() * lane_tile_q_elems * size_of::<u16>();
+    let lists_off = (q_bf16_off + q_bf16_bytes).next_multiple_of(16);
+    let lists_bytes = lanes.len() * max_tiles_per_lane * max_list_stride * size_of::<u32>();
+    let counts_off = (lists_off + lists_bytes).next_multiple_of(16);
+    let counts_bytes = lanes.len() * max_tiles_per_lane * size_of::<u32>();
+    let total_partial_bytes = (counts_off + counts_bytes).next_multiple_of(16);
+    BlockSparseTreeR8Batched8Workspace {
+        total_split_slots,
+        lane_partial_slot_bases,
+        lane_tile_q_elems,
+        max_tiles_per_lane,
+        list_stride: max_list_stride,
+        q_bf16_off,
+        lists_off,
+        counts_off,
+        total_partial_bytes,
+    }
+}
+
+/// Choose hardware-derived Split-KV count for multi-lane batched `r8` tree verify
+/// (`<= 8` lanes) fitting strictly within `partial` and `meta` scratch budgets.
+pub fn select_block_sparse_tree_r8_batched8_splits(
+    cfg: BlockSparseTreeBufR8Batched8Config,
+    lanes: &[BlockSparseTreeBufR8Lane<'_>],
+    partial_len: usize,
+    meta_len: usize,
+) -> usize {
+    if lanes.is_empty() {
+        return 1;
+    }
+    let gqa = cfg.num_q_heads / cfg.num_kv_heads.max(1);
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let kv_groups = cfg.num_kv_heads * q_groups;
+    let total_tiles: usize = lanes
+        .iter()
+        .map(|l| l.tokens.div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS).max(1))
+        .sum();
+    let max_active_keys: usize = lanes
+        .iter()
+        .map(|l| {
+            let topk_keys = l.topk_blocks.saturating_mul(cfg.block_size);
+            let tail_keys = l.tokens.saturating_add(cfg.block_size);
+            topk_keys.saturating_add(tail_keys).min(l.cache_len)
+        })
+        .max()
+        .unwrap_or(0);
+    let max_by_keys = (max_active_keys / BLOCK_SPARSE_TENSOR_R8_MIN_SPLIT_KEYS).max(1);
+    const APPLE10_MAX_CORES: usize = 40;
+    let target_tgs = APPLE10_MAX_CORES * BLOCK_SPARSE_TENSOR_R8_TGS_PER_CORE;
+    let base_tgs = (total_tiles * kv_groups).max(1);
+    let target_splits = target_tgs.div_ceil(base_tgs).max(1);
+    let mut splits = target_splits.min(max_by_keys).min(BLOCK_SPARSE_MAX_SPLITS);
+    while splits > 1 {
+        let ws = block_sparse_tree_r8_batched8_workspace_layout(cfg, lanes, splits);
+        let meta_need = block_sparse_split_meta_bytes(ws.total_split_slots);
+        if ws.total_partial_bytes <= partial_len && meta_need <= meta_len {
+            break;
+        }
+        splits -= 1;
+    }
+    splits.max(1)
+}
+
+/// Encode batched multi-lane (`<= 8` lanes) Apple10 Metal 4 TensorOps `r8` tree-masked
+/// block-sparse GQA (`q_bf16_r8_batched8` + `tile_list_r8_batched8` +
+/// `block_sparse_gqa_tree_buf_tensor_hd256_{bf16,int8}_r8_batched8` + optional
+/// `block_sparse_gqa_split_combine_batched8`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
+    encoder: &Encoder<'_>,
+    cfg: BlockSparseTreeBufR8Batched8Config,
+    lanes: &[BlockSparseTreeBufR8Lane<'_>],
+    q: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    splits: usize,
+) -> Result<(), GpuError> {
+    if lanes.is_empty() || lanes.len() > MAX_QSA_BATCHED_VERIFY_LANES {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tree_buf_tensor_r8_batched8 requires 1..={MAX_QSA_BATCHED_VERIFY_LANES} lanes, got {}",
+            lanes.len()
+        )));
+    }
+    if splits == 0 || splits > BLOCK_SPARSE_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tree_buf_tensor_r8_batched8 requires splits in 1..={BLOCK_SPARSE_MAX_SPLITS}, got {splits}"
+        )));
+    }
+    let kernel = match (cfg.head_dim, cfg.kv_format) {
+        (256, KvFormat::Bf16) => BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_BATCHED8_KERNEL,
+        (256, KvFormat::Int8) => BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_BATCHED8_KERNEL,
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "block_sparse_gqa_tree_buf_tensor_r8_batched8 requires head_dim=256 and Bf16/Int8 KV (got head_dim={}, kv_format={:?})",
+                cfg.head_dim, cfg.kv_format
+            )));
+        }
+    };
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(format!(
+            "{kernel} requires Apple10+ Metal 4 block_sparse_tensor support"
+        )));
+    }
+    if !cfg.kv_row_bytes.is_multiple_of(16)
+        || cfg.num_kv_heads == 0
+        || !cfg.num_q_heads.is_multiple_of(cfg.num_kv_heads)
+    {
+        return Err(GpuError::Encode(
+            "block_sparse_gqa_tree_buf_tensor_r8_batched8 invalid head or kv_row_bytes alignment"
+                .to_owned(),
+        ));
+    }
+    ensure_disjoint_buffers(q, "r8_batched8.q", out, "r8_batched8.out")?;
+    ensure_disjoint_buffers(q, "r8_batched8.q", partial, "r8_batched8.partial")?;
+    ensure_disjoint_buffers(out, "r8_batched8.out", partial, "r8_batched8.partial")?;
+    check_span_align(q, 16, "r8_batched8.q")?;
+    check_span_align(block_indices, 4, "r8_batched8.block_indices")?;
+    check_span_align(query_ends, 4, "r8_batched8.query_ends")?;
+    check_span_align(out, 16, "r8_batched8.out")?;
+    check_span_align(partial, 16, "r8_batched8.partial")?;
+    if splits > 1 {
+        check_span_align(meta, 8, "r8_batched8.meta")?;
+    }
+
+    let ws = block_sparse_tree_r8_batched8_workspace_layout(cfg, lanes, splits);
+    check_min_bytes(partial, ws.total_partial_bytes, "r8_batched8.partial")?;
+    if splits > 1 {
+        check_min_bytes(
+            meta,
+            block_sparse_split_meta_bytes(ws.total_split_slots),
+            "r8_batched8.meta",
+        )?;
+    }
+
+    let gqa = cfg.num_q_heads / cfg.num_kv_heads;
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let kv_groups = cfg.num_kv_heads * q_groups;
+
+    let mut max_end_row = 0usize;
+    let mut max_tokens = 0usize;
+    let mut any_topk = false;
+    for (i, lane) in lanes.iter().enumerate() {
+        if lane.tokens == 0 || lane.tokens > 16 {
+            return Err(GpuError::Encode(format!(
+                "r8_batched8 lane {i} requires 1..=16 tokens, got {}",
+                lane.tokens
+            )));
+        }
+        if lane.topk_blocks > cfg.topk_stride {
+            return Err(GpuError::Encode(format!(
+                "r8_batched8 lane {i} topk_blocks ({}) > topk_stride ({})",
+                lane.topk_blocks, cfg.topk_stride
+            )));
+        }
+        check_span_align(lane.k_cache, 16, "r8_batched8.k_cache")?;
+        check_span_align(lane.v_cache, 16, "r8_batched8.v_cache")?;
+        check_span_align(lane.anc_masks_buf, 4, "r8_batched8.anc_masks_buf")?;
+        check_min_bytes(
+            lane.k_cache,
+            lane.cache_len * cfg.kv_row_bytes,
+            "r8_batched8.k_cache",
+        )?;
+        check_min_bytes(
+            lane.v_cache,
+            lane.cache_len * cfg.kv_row_bytes,
+            "r8_batched8.v_cache",
+        )?;
+        check_min_bytes(
+            lane.anc_masks_buf,
+            (lane.anc_mask_offset + lane.tokens) * size_of::<u32>(),
+            "r8_batched8.anc_masks_buf",
+        )?;
+        max_end_row = max_end_row.max(lane.row_offset + lane.tokens);
+        max_tokens = max_tokens.max(lane.tokens);
+        if lane.topk_blocks > 0 {
+            any_topk = true;
+        }
+    }
+    let q_bytes = max_end_row * cfg.num_q_heads * cfg.head_dim * size_of::<f32>();
+    check_min_bytes(q, q_bytes, "r8_batched8.q")?;
+    check_min_bytes(out, q_bytes, "r8_batched8.out")?;
+    check_min_bytes(
+        query_ends,
+        max_end_row * size_of::<i32>(),
+        "r8_batched8.query_ends",
+    )?;
+    if any_topk {
+        check_min_bytes(
+            block_indices,
+            max_end_row * cfg.topk_stride * size_of::<i32>(),
+            "r8_batched8.block_indices",
+        )?;
+    }
+
+    // 1. Batched RNE BF16 query packing (`block_sparse_q_bf16_r8_batched8`).
+    let mut qpack_params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 8];
+    qpack_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+    qpack_params[4..8].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
+    qpack_params[8..12].copy_from_slice(&(cfg.num_kv_heads as u32).to_le_bytes());
+    qpack_params[12..16].copy_from_slice(&(cfg.head_dim as u32).to_le_bytes());
+    qpack_params[16..20].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    qpack_params[20..24].copy_from_slice(&(ws.lane_tile_q_elems as u32).to_le_bytes());
+    for (i, lane) in lanes.iter().enumerate() {
+        let b = 24 + i * 8;
+        qpack_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+        qpack_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+    }
+    encoder.bind(0, q);
+    encoder.bind_at(1, partial, ws.q_bf16_off);
+    encoder.set_inline_bytes(2, &qpack_params);
+    encoder.dispatch_threadgroups_3d(
+        BLOCK_SPARSE_Q_BF16_R8_BATCHED8_KERNEL,
+        kv_groups,
+        ws.max_tiles_per_lane,
+        lanes.len(),
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    // 2. Batched tile block-list union (`block_sparse_tile_list_r8_batched8`).
+    let mut list_params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 24];
+    list_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+    list_params[4..8].copy_from_slice(&(cfg.topk_stride as u32).to_le_bytes());
+    list_params[8..12].copy_from_slice(&(cfg.block_size as u32).to_le_bytes());
+    list_params[12..16].copy_from_slice(&(ws.list_stride as u32).to_le_bytes());
+    list_params[16..20].copy_from_slice(&(ws.max_tiles_per_lane as u32).to_le_bytes());
+    for (i, lane) in lanes.iter().enumerate() {
+        let tree_base_plus1 = u32::try_from(lane.tree_base)
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| GpuError::Encode("r8_batched8 tree_base overflow".to_owned()))?;
+        let b = 24 + i * 24;
+        list_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+        list_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+        list_params[b + 8..b + 12].copy_from_slice(&(lane.topk_blocks as u32).to_le_bytes());
+        list_params[b + 12..b + 16].copy_from_slice(&(lane.cache_len as u32).to_le_bytes());
+        list_params[b + 16..b + 20].copy_from_slice(&tree_base_plus1.to_le_bytes());
+    }
+    encoder.bind(0, block_indices);
+    encoder.bind(1, query_ends);
+    encoder.bind_at(2, partial, ws.lists_off);
+    encoder.bind_at(3, partial, ws.counts_off);
+    encoder.set_inline_bytes(4, &list_params);
+    encoder.dispatch_threadgroups(
+        BLOCK_SPARSE_TILE_LIST_R8_BATCHED8_KERNEL,
+        ws.max_tiles_per_lane,
+        lanes.len(),
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    // 3. Batched Metal 4 TensorOps `r8` tree-masked sparse GQA.
+    let dst_buf = if splits == 1 { out } else { partial };
+    let mut r8_params = [0u8; 56 + MAX_QSA_BATCHED_VERIFY_LANES * 24];
+    r8_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+    r8_params[4..8].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
+    r8_params[8..12].copy_from_slice(&(cfg.num_kv_heads as u32).to_le_bytes());
+    r8_params[12..16].copy_from_slice(&(cfg.head_dim as u32).to_le_bytes());
+    r8_params[16..20].copy_from_slice(&(cfg.block_size as u32).to_le_bytes());
+    r8_params[20..24].copy_from_slice(&(cfg.kv_row_bytes as u32).to_le_bytes());
+    r8_params[24..28].copy_from_slice(&(cfg.kv_scales_offset as u32).to_le_bytes());
+    r8_params[28..32].copy_from_slice(&(splits as u32).to_le_bytes());
+    r8_params[32..36].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    r8_params[36..40].copy_from_slice(&(ws.list_stride as u32).to_le_bytes());
+    r8_params[40..44].copy_from_slice(&(ws.max_tiles_per_lane as u32).to_le_bytes());
+    r8_params[44..48].copy_from_slice(&(ws.lane_tile_q_elems as u32).to_le_bytes());
+    r8_params[48..52].copy_from_slice(&cfg.scale.to_le_bytes());
+    for (i, lane) in lanes.iter().enumerate() {
+        let b = 56 + i * 24;
+        r8_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+        r8_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+        r8_params[b + 8..b + 12].copy_from_slice(&(lane.cache_len as u32).to_le_bytes());
+        r8_params[b + 12..b + 16].copy_from_slice(&(lane.tree_base as u32).to_le_bytes());
+        r8_params[b + 16..b + 20].copy_from_slice(&(lane.anc_mask_offset as u32).to_le_bytes());
+        r8_params[b + 20..b + 24]
+            .copy_from_slice(&(ws.lane_partial_slot_bases[i] as u32).to_le_bytes());
+    }
+    encoder.bind_at(0, partial, ws.q_bf16_off);
+    encoder.bind_at(1, partial, ws.lists_off);
+    encoder.bind_at(2, partial, ws.counts_off);
+    encoder.bind(3, query_ends);
+    encoder.bind(4, dst_buf);
+    encoder.bind(5, meta);
+    encoder.set_inline_bytes(6, &r8_params);
+    for i in 0..MAX_QSA_BATCHED_VERIFY_LANES {
+        let lane = lanes.get(i).unwrap_or(&lanes[0]);
+        encoder.bind(7 + i, lane.k_cache);
+        encoder.bind(15 + i, lane.v_cache);
+        encoder.bind(23 + i, lane.anc_masks_buf);
+    }
+    encoder.dispatch_threadgroups_3d(
+        kernel,
+        splits * kv_groups,
+        ws.max_tiles_per_lane,
+        lanes.len(),
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    // 4. Batched Split-KV combine (`block_sparse_gqa_split_combine_batched8`).
+    if splits > 1 {
+        let mut combine_params = [0u8; 16 + MAX_QSA_BATCHED_VERIFY_LANES * 16];
+        combine_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+        combine_params[4..8].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
+        combine_params[8..12].copy_from_slice(&(cfg.head_dim as u32).to_le_bytes());
+        combine_params[12..16].copy_from_slice(&(splits as u32).to_le_bytes());
+        for (i, lane) in lanes.iter().enumerate() {
+            let b = 16 + i * 16;
+            combine_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+            combine_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+            combine_params[b + 8..b + 12]
+                .copy_from_slice(&(ws.lane_partial_slot_bases[i] as u32).to_le_bytes());
+        }
+        encoder.bind(0, partial);
+        encoder.bind(1, meta);
+        encoder.bind(2, out);
+        encoder.set_inline_bytes(3, &combine_params);
+        encoder.dispatch_threadgroups_3d(
+            BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL,
+            cfg.num_q_heads,
+            max_tokens,
+            lanes.len(),
+            SIMDGROUP_WIDTH,
+        )?;
+    }
+    Ok(())
+}
+
+/// Per-lane descriptor for [`encode_capture_compact_tree_rows_batched8`].
+pub struct CaptureCompactTreeLane<'a> {
+    pub row_offset: usize,
+    pub path: &'a [usize],
+}
+
+fn validate_strictly_increasing_tree_path(label: &str, path: &[usize]) -> Result<(), GpuError> {
+    if path.is_empty() || path.len() > 16 {
+        return Err(GpuError::Encode(format!(
+            "{label} requires 1..=16 path entries, got {}",
+            path.len()
+        )));
+    }
+    let mut prev = None;
+    for (dst, &src) in path.iter().enumerate() {
+        if src < dst || prev.is_some_and(|p| src <= p) {
+            return Err(GpuError::Encode(format!(
+                "{label} requires strictly increasing path indices with src >= dst"
+            )));
+        }
+        prev = Some(src);
+    }
+    Ok(())
+}
+
+/// Encode batched in-place Phase-0 compaction of up to 8 capture-slot buffers across
+/// up to 8 lanes (`capture_compact_tree_rows_batched8`).
+pub fn encode_capture_compact_tree_rows_batched8(
+    encoder: &Encoder<'_>,
+    hidden_size: usize,
+    slots: &[&Buffer],
+    lanes: &[CaptureCompactTreeLane<'_>],
+) -> Result<(), GpuError> {
+    if slots.is_empty()
+        || slots.len() > 8
+        || lanes.is_empty()
+        || lanes.len() > 8
+        || hidden_size == 0
+    {
+        return Err(GpuError::Encode(format!(
+            "capture_compact_tree_rows_batched8 invalid args (slots={}, lanes={}, hidden_size={hidden_size})",
+            slots.len(),
+            lanes.len()
+        )));
+    }
+    let mut params = [0u8; 16 + 8 * 72];
+    params[0..4].copy_from_slice(&(slots.len() as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(hidden_size as u32).to_le_bytes());
+    let mut max_row_end = 0usize;
+    for (i, lane) in lanes.iter().enumerate() {
+        validate_strictly_increasing_tree_path("capture_compact_tree_rows_batched8", lane.path)?;
+        let max_src = lane.path.iter().copied().max().unwrap_or(0);
+        max_row_end = max_row_end.max(lane.row_offset + max_src + 1);
+        let b = 16 + i * 72;
+        params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
+        params[b + 4..b + 8].copy_from_slice(&(lane.path.len() as u32).to_le_bytes());
+        for (j, &node) in lane.path.iter().enumerate() {
+            let off = b + 8 + j * 4;
+            params[off..off + 4].copy_from_slice(&(node as u32).to_le_bytes());
+        }
+    }
+    let min_bytes = max_row_end * hidden_size * size_of::<f32>();
+    for (i, slot) in slots.iter().enumerate() {
+        check_span_align(slot, 4, "capture_compact_tree_rows_batched8.slot")?;
+        check_min_bytes(
+            slot,
+            min_bytes,
+            &format!("capture_compact_tree_rows_batched8.slot[{i}]"),
+        )?;
+    }
+    for i in 0..8 {
+        encoder.bind(i, slots.get(i).copied().unwrap_or(slots[0]));
+    }
+    encoder.set_inline_bytes(8, &params);
+    let groups_x = hidden_size.div_ceil(4).div_ceil(256);
+    encoder.dispatch_threadgroups_3d(
+        CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL,
+        groups_x,
+        slots.len(),
+        lanes.len(),
+        256,
+    )
+}
+
+/// Per-slab descriptor for [`encode_gdn_compact_tree_pending_batched30`].
+pub struct GdnCompactTreeSlabArg<'a> {
+    pub slab: &'a Buffer,
+    pub cap_rows: usize,
+    pub cur_slot: usize,
+    pub path_idx: usize,
+}
+
+/// Encode batched in-place Phase-0 compaction of up to 30 GDN deferred pending slabs
+/// (`gdn_compact_tree_pending_batched30`).
+pub fn encode_gdn_compact_tree_pending_batched30(
+    encoder: &Encoder<'_>,
+    conv_dim: usize,
+    v_heads: usize,
+    slabs: &[GdnCompactTreeSlabArg<'_>],
+    paths: &[&[usize]],
+) -> Result<(), GpuError> {
+    if slabs.is_empty()
+        || slabs.len() > MAX_GDN_COMPACT_BATCHED_SLABS
+        || paths.is_empty()
+        || paths.len() > 8
+        || (conv_dim == 0 && v_heads == 0)
+    {
+        return Err(GpuError::Encode(format!(
+            "gdn_compact_tree_pending_batched30 invalid args (slabs={}, paths={}, conv_dim={conv_dim}, v_heads={v_heads})",
+            slabs.len(),
+            paths.len()
+        )));
+    }
+    let mut params = [0u8; 16 + MAX_GDN_COMPACT_BATCHED_SLABS * 16 + 8 * 68];
+    params[0..4].copy_from_slice(&(slabs.len() as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(v_heads as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(paths.len() as u32).to_le_bytes());
+    for (pi, path) in paths.iter().enumerate() {
+        validate_strictly_increasing_tree_path("gdn_compact_tree_pending_batched30", path)?;
+        let b = 16 + MAX_GDN_COMPACT_BATCHED_SLABS * 16 + pi * 68;
+        params[b..b + 4].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        for (j, &node) in path.iter().enumerate() {
+            let off = b + 4 + j * 4;
+            params[off..off + 4].copy_from_slice(&(node as u32).to_le_bytes());
+        }
+    }
+    for (i, arg) in slabs.iter().enumerate() {
+        if arg.cur_slot > 1 || arg.path_idx >= paths.len() {
+            return Err(GpuError::Encode(format!(
+                "gdn_compact_tree_pending_batched30 slab {i} invalid cur_slot={} or path_idx={}",
+                arg.cur_slot, arg.path_idx
+            )));
+        }
+        let max_node = paths[arg.path_idx].iter().copied().max().unwrap_or(0);
+        if max_node >= arg.cap_rows {
+            return Err(GpuError::Encode(format!(
+                "gdn_compact_tree_pending_batched30 slab {i} max_node={max_node} >= cap_rows={}",
+                arg.cap_rows
+            )));
+        }
+        let need_bytes = gdn_deferred_slab_bytes(arg.cap_rows, conv_dim, v_heads);
+        check_span_align(arg.slab, 4, "gdn_compact_tree_pending_batched30.slab")?;
+        check_min_bytes(
+            arg.slab,
+            need_bytes,
+            "gdn_compact_tree_pending_batched30.slab",
+        )?;
+        let b = 16 + i * 16;
+        params[b..b + 4].copy_from_slice(&(arg.cap_rows as u32).to_le_bytes());
+        params[b + 4..b + 8].copy_from_slice(&(arg.cur_slot as u32).to_le_bytes());
+        params[b + 8..b + 12].copy_from_slice(&(arg.path_idx as u32).to_le_bytes());
+    }
+    for i in 0..MAX_GDN_COMPACT_BATCHED_SLABS {
+        let buf = slabs.get(i).map_or(slabs[0].slab, |s| s.slab);
+        encoder.bind(i, buf);
+    }
+    encoder.set_inline_bytes(30, &params);
+    let groups_x = conv_dim.max(v_heads).div_ceil(4).div_ceil(256);
+    encoder.dispatch_threadgroups(
+        GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL,
+        groups_x,
+        slabs.len(),
+        256,
+    )
+}
+
+/// Per-layer descriptor for [`encode_qsa_compact_tree_kv_batched10`].
+pub struct QsaCompactTreeKvLayerArg<'a> {
+    pub old_len: usize,
+    pub kv_row_bytes: usize,
+    pub idx_row_bytes: usize,
+    pub path_idx: usize,
+    pub k_cache: &'a Buffer,
+    pub v_cache: &'a Buffer,
+    pub idx_raw_keys: &'a Buffer,
+}
+
+/// Encode batched in-place Phase-0 compaction of up to 10 QSA layers' `(k, v, idx_raw_keys)`
+/// (`qsa_compact_tree_kv_batched10`).
+pub fn encode_qsa_compact_tree_kv_batched10(
+    encoder: &Encoder<'_>,
+    entries: &[QsaCompactTreeKvLayerArg<'_>],
+    paths: &[&[usize]],
+) -> Result<(), GpuError> {
+    if entries.is_empty()
+        || entries.len() > MAX_QSA_COMPACT_BATCHED_LAYERS
+        || paths.is_empty()
+        || paths.len() > 8
+    {
+        return Err(GpuError::Encode(format!(
+            "qsa_compact_tree_kv_batched10 invalid args (entries={}, paths={})",
+            entries.len(),
+            paths.len()
+        )));
+    }
+    let mut params = [0u8; 16 + MAX_QSA_COMPACT_BATCHED_LAYERS * 16 + 8 * 68];
+    params[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(paths.len() as u32).to_le_bytes());
+    for (pi, path) in paths.iter().enumerate() {
+        validate_strictly_increasing_tree_path("qsa_compact_tree_kv_batched10", path)?;
+        let b = 16 + MAX_QSA_COMPACT_BATCHED_LAYERS * 16 + pi * 68;
+        params[b..b + 4].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        for (j, &node) in path.iter().enumerate() {
+            let off = b + 4 + j * 4;
+            params[off..off + 4].copy_from_slice(&(node as u32).to_le_bytes());
+        }
+    }
+    let mut max_words = 0usize;
+    for (i, ent) in entries.iter().enumerate() {
+        if ent.path_idx >= paths.len()
+            || !ent.kv_row_bytes.is_multiple_of(4)
+            || !ent.idx_row_bytes.is_multiple_of(4)
+        {
+            return Err(GpuError::Encode(format!(
+                "qsa_compact_tree_kv_batched10 entry {i} invalid path_idx or row alignment"
+            )));
+        }
+        let max_node = paths[ent.path_idx].iter().copied().max().unwrap_or(0);
+        let req_rows = ent.old_len + max_node + 1;
+        check_span_align(ent.k_cache, 4, "qsa_compact_tree_kv_batched10.k_cache")?;
+        check_span_align(ent.v_cache, 4, "qsa_compact_tree_kv_batched10.v_cache")?;
+        check_span_align(
+            ent.idx_raw_keys,
+            4,
+            "qsa_compact_tree_kv_batched10.idx_raw_keys",
+        )?;
+        check_min_bytes(
+            ent.k_cache,
+            req_rows * ent.kv_row_bytes,
+            "qsa_compact_tree_kv_batched10.k_cache",
+        )?;
+        check_min_bytes(
+            ent.v_cache,
+            req_rows * ent.kv_row_bytes,
+            "qsa_compact_tree_kv_batched10.v_cache",
+        )?;
+        check_min_bytes(
+            ent.idx_raw_keys,
+            req_rows * ent.idx_row_bytes,
+            "qsa_compact_tree_kv_batched10.idx_raw_keys",
+        )?;
+        let kv_words = ent.kv_row_bytes / 4;
+        let idx_words = ent.idx_row_bytes / 4;
+        max_words = max_words.max(kv_words).max(idx_words);
+        let b = 16 + i * 16;
+        params[b..b + 4].copy_from_slice(&(ent.old_len as u32).to_le_bytes());
+        params[b + 4..b + 8].copy_from_slice(&(kv_words as u32).to_le_bytes());
+        params[b + 8..b + 12].copy_from_slice(&(idx_words as u32).to_le_bytes());
+        params[b + 12..b + 16].copy_from_slice(&(ent.path_idx as u32).to_le_bytes());
+    }
+    if max_words == 0 {
+        return Ok(());
+    }
+    for i in 0..MAX_QSA_COMPACT_BATCHED_LAYERS {
+        let ent = entries.get(i).unwrap_or(&entries[0]);
+        encoder.bind(i, ent.k_cache);
+        encoder.bind(10 + i, ent.v_cache);
+        encoder.bind(20 + i, ent.idx_raw_keys);
+    }
+    encoder.set_inline_bytes(30, &params);
+    let groups_x = max_words.div_ceil(256);
+    encoder.dispatch_threadgroups(
+        QSA_COMPACT_TREE_KV_BATCHED10_KERNEL,
+        groups_x,
+        entries.len(),
+        256,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::activation::{F32Act, RawBf16Act};
+    use crate::nn::state_codec::{
+        encode_state_codec_f32_to_bf16, encode_state_codec_quantize_i8_b32,
+        state_codec_i8_b32_scales_offset, StateCodecShape,
+    };
+    use crate::nn::{
+        encode_gdn_compact_tree_pending, encode_gdn_copy_f32, encode_gdn_gather_rows_f32, Device,
+    };
+    use std::time::Instant;
+
+    fn det_f32(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((x >> 33) as f32) / (u32::MAX as f32);
+                (u * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let rounding = 0x7fffu32 + ((bits >> 16) & 1);
+        (bits.wrapping_add(rounding) >> 16) as u16
+    }
+
+    fn write_i32_buf(dev: &Device, vals: &[i32]) -> Buffer {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.buffer_from_bytes(&bytes).unwrap()
+    }
+
+    fn write_u16_buf(dev: &Device, vals: &[u16]) -> Buffer {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.buffer_from_bytes(&bytes).unwrap()
+    }
+
+    fn write_u32_buf(dev: &Device, vals: &[u32]) -> Buffer {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.buffer_from_bytes(&bytes).unwrap()
+    }
+
+    fn write_f32_buf(dev: &Device, vals: &[f32]) -> Buffer {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.buffer_from_bytes(&bytes).unwrap()
+    }
+
+    fn read_i32_buf(buf: &Buffer, count: usize) -> Vec<i32> {
+        let bytes = buf.read_range(0, count * 4).unwrap();
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect()
+    }
+
+    fn open_gated_hc_device() -> Device {
+        let probe = Device::open(&[]).expect("open Metal device");
+        let mut names: Vec<&'static str> = Vec::new();
+        for &k in GATED_HC_KERNELS {
+            names.push(k);
+        }
+        if probe.supports_block_sparse_tensor() {
+            for &k in BLOCK_SPARSE_TENSOR_KERNELS {
+                names.push(k);
+            }
+        }
+        for &k in crate::nn::state_codec::STATE_CODEC_KERNELS {
+            names.push(k);
+        }
+        names.push("gdn_gather_rows_f32");
+        names.push("gdn_copy_f32");
+        names.push("gdn_compact_tree_pending");
+        names.sort_unstable();
+        names.dedup();
+        Device::open(&names).expect("open Metal device for gated_hc tests")
+    }
+
+    #[test]
+    fn batched8_qsa_verify_matches_single_lane_reference() {
+        let dev = open_gated_hc_device();
+        if !dev.supports_block_sparse_tensor() {
+            return;
+        }
+        let nq = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let kv_dim = nkv * hd;
+        let idx_heads = 4usize;
+        let idx_hd = 128usize;
+        let idx_q_cols = idx_heads * idx_hd;
+        let idx_rot = 64usize;
+        let block_size = 16usize;
+        let topk_blocks = 8usize;
+        let theta = 10_000_000.0f32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        // Lane 0: sparse (`old_len = 256 -> 16 blocks > topk=8`, `tokens = 8`)
+        // Lane 1: dense (`old_len = 96 -> 6 blocks <= topk=8`, `tokens = 5`)
+        let lane_tokens = [8usize, 5usize];
+        let lane_old_lens = [256usize, 96usize];
+        let lane_active_blocks = [lane_old_lens[0] / block_size, lane_old_lens[1] / block_size];
+        let lane_sparse = [
+            lane_active_blocks[0] > topk_blocks,
+            lane_active_blocks[1] > topk_blocks,
+        ];
+        let total_rows = lane_tokens[0] + lane_tokens[1];
+        let max_ctx = 320usize;
+        let max_blocks = max_ctx / block_size;
+        let score_stride = lane_active_blocks[0].max(lane_active_blocks[1]);
+
+        let mut selector_host = [0i32; 32];
+        for (i, s) in selector_host.iter_mut().enumerate() {
+            *s = (i % 3) as i32;
+        }
+        let selector_buf = write_i32_buf(&dev, &selector_host);
+
+        let q_idx_norm_host = det_f32(total_rows * idx_q_cols, 11, 0.5);
+        let q_idx_norm_buf = write_f32_buf(&dev, &q_idx_norm_host);
+        let q_idx_norm_act = F32Act::new(q_idx_norm_buf.clone(), total_rows, idx_q_cols).unwrap();
+
+        let q_attn_host = det_f32(total_rows * nq * hd, 22, 0.25);
+        let q_attn_buf = write_f32_buf(&dev, &q_attn_host);
+
+        let anc0_buf = write_u32_buf(
+            &dev,
+            &[
+                0b0000_0001,
+                0b0000_0011,
+                0b0000_0111,
+                0b0000_1011,
+                0b0001_0001,
+                0b0011_0001,
+                0b0111_0001,
+                0b1011_0001,
+            ],
+        );
+        let anc1_buf = write_u32_buf(
+            &dev,
+            &[
+                0b0000_0001,
+                0b0000_0011,
+                0b0000_0101,
+                0b0000_1101,
+                0b0001_0011,
+            ],
+        );
+
+        let mut pos_bufs = Vec::new();
+        let mut pooled_bufs = Vec::new();
+        let mut k_f32_host = Vec::new();
+        let mut v_f32_host = Vec::new();
+        for lane in 0..2 {
+            let mut pos = vec![0i32; max_ctx * 3];
+            for r in 0..max_ctx {
+                pos[r * 3] = (r + lane * 17) as i32;
+                pos[r * 3 + 1] = (r + lane * 17) as i32;
+                pos[r * 3 + 2] = (r + lane * 17) as i32;
+            }
+            pos_bufs.push(write_i32_buf(&dev, &pos));
+
+            let pk_f32 = det_f32(max_blocks * idx_hd, 100 + lane as u64, 0.5);
+            let pk_bf16: Vec<u16> = pk_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+            pooled_bufs.push(write_u16_buf(&dev, &pk_bf16));
+
+            k_f32_host.push(det_f32(
+                (lane_old_lens[lane] + lane_tokens[lane]) * kv_dim,
+                200 + lane as u64,
+                0.3,
+            ));
+            v_f32_host.push(det_f32(
+                (lane_old_lens[lane] + lane_tokens[lane]) * kv_dim,
+                300 + lane as u64,
+                0.3,
+            ));
+        }
+
+        for kv_format in [KvFormat::Bf16, KvFormat::Int8] {
+            let (kv_row_bytes, kv_scales_offset) = match kv_format {
+                KvFormat::Bf16 => (kv_dim * 2, 0usize),
+                KvFormat::Int8 => (
+                    kv_dim + (kv_dim / 32) * 4,
+                    state_codec_i8_b32_scales_offset(kv_dim),
+                ),
+                KvFormat::Fp32 => unreachable!(),
+            };
+
+            let mut k_caches = Vec::new();
+            let mut v_caches = Vec::new();
+            for lane in 0..2 {
+                let rows = lane_old_lens[lane] + lane_tokens[lane];
+                let kf_buf = write_f32_buf(&dev, &k_f32_host[lane]);
+                let vf_buf = write_f32_buf(&dev, &v_f32_host[lane]);
+                let kc = dev.buffer(rows * kv_row_bytes).unwrap();
+                let vc = dev.buffer(rows * kv_row_bytes).unwrap();
+                let enc = dev.encode_plain().unwrap();
+                match kv_format {
+                    KvFormat::Bf16 => {
+                        let s = StateCodecShape::packed_bf16(rows, kv_dim).unwrap();
+                        encode_state_codec_f32_to_bf16(&enc, s, &kf_buf, 0, &kc, 0).unwrap();
+                        encode_state_codec_f32_to_bf16(&enc, s, &vf_buf, 0, &vc, 0).unwrap();
+                    }
+                    KvFormat::Int8 => {
+                        let s = StateCodecShape {
+                            layers: rows,
+                            elements_per_layer: kv_dim,
+                            state_layer_bytes: kv_dim * 4,
+                            encoded_layer_bytes: kv_row_bytes,
+                        };
+                        encode_state_codec_quantize_i8_b32(&enc, s, &kf_buf, 0, &kc, 0).unwrap();
+                        encode_state_codec_quantize_i8_b32(&enc, s, &vf_buf, 0, &vc, 0).unwrap();
+                    }
+                    KvFormat::Fp32 => unreachable!(),
+                }
+                enc.finish().unwrap();
+                k_caches.push(kc);
+                v_caches.push(vc);
+            }
+
+            let q_idx_rot_batched_buf = dev.buffer(total_rows * idx_q_cols * 2).unwrap();
+            let q_idx_rot_batched =
+                RawBf16Act::unpadded(q_idx_rot_batched_buf.clone(), total_rows, idx_q_cols)
+                    .unwrap();
+            let scores_batched = dev.buffer(total_rows * score_stride * 4).unwrap();
+            let topk_batched = dev.buffer(total_rows * topk_blocks * 4).unwrap();
+            let qends_batched = dev.buffer(total_rows * 4).unwrap();
+            let out_batched = dev.buffer(total_rows * nq * hd * 4).unwrap();
+
+            let cfg = BlockSparseTreeBufR8Batched8Config {
+                num_q_heads: nq,
+                num_kv_heads: nkv,
+                head_dim: hd,
+                block_size,
+                topk_stride: topk_blocks,
+                kv_format,
+                kv_row_bytes,
+                kv_scales_offset,
+                scale,
+            };
+            let attn_lanes = [
+                BlockSparseTreeBufR8Lane {
+                    row_offset: 0,
+                    tokens: lane_tokens[0],
+                    topk_blocks: if lane_sparse[0] {
+                        topk_blocks
+                    } else {
+                        lane_active_blocks[0]
+                    },
+                    cache_len: lane_old_lens[0] + lane_tokens[0],
+                    tree_base: lane_old_lens[0],
+                    anc_mask_offset: 0,
+                    k_cache: &k_caches[0],
+                    v_cache: &v_caches[0],
+                    anc_masks_buf: &anc0_buf,
+                },
+                BlockSparseTreeBufR8Lane {
+                    row_offset: lane_tokens[0],
+                    tokens: lane_tokens[1],
+                    topk_blocks: if lane_sparse[1] {
+                        topk_blocks
+                    } else {
+                        lane_active_blocks[1]
+                    },
+                    cache_len: lane_old_lens[1] + lane_tokens[1],
+                    tree_base: lane_old_lens[1],
+                    anc_mask_offset: 0,
+                    k_cache: &k_caches[1],
+                    v_cache: &v_caches[1],
+                    anc_masks_buf: &anc1_buf,
+                },
+            ];
+            let partial_cap = 8 * 1024 * 1024usize;
+            let meta_cap = 512 * 1024usize;
+            let partial_batched = dev.buffer(partial_cap).unwrap();
+            let meta_batched = dev.buffer(meta_cap).unwrap();
+            let splits = select_block_sparse_tree_r8_batched8_splits(
+                cfg,
+                &attn_lanes,
+                partial_cap,
+                meta_cap,
+            );
+            assert!(splits >= 1);
+
+            {
+                let enc = dev.encode_plain().unwrap();
+                encode_block_indexer_q_f32_mrope_bf16_batched8(
+                    &enc,
+                    idx_heads,
+                    idx_hd,
+                    idx_rot,
+                    theta,
+                    &q_idx_norm_act,
+                    &selector_buf,
+                    &q_idx_rot_batched,
+                    &[
+                        BlockIndexerQPrepLane {
+                            row_offset: 0,
+                            tokens: lane_tokens[0],
+                            pos_offset: lane_old_lens[0],
+                            positions: &pos_bufs[0],
+                        },
+                        BlockIndexerQPrepLane {
+                            row_offset: lane_tokens[0],
+                            tokens: lane_tokens[1],
+                            pos_offset: lane_old_lens[1],
+                            positions: &pos_bufs[1],
+                        },
+                    ],
+                )
+                .unwrap();
+                let pooled_acts: Vec<RawBf16Act> = pooled_bufs
+                    .iter()
+                    .map(|b| RawBf16Act::unpadded(b.clone(), max_blocks, idx_hd).unwrap())
+                    .collect();
+                encode_block_indexer_score_bf16_batched8(
+                    &enc,
+                    idx_heads,
+                    idx_hd,
+                    block_size,
+                    score_stride,
+                    &q_idx_rot_batched,
+                    &scores_batched,
+                    &[
+                        BlockIndexerScoreBf16Lane {
+                            row_offset: 0,
+                            tokens: lane_tokens[0],
+                            num_blocks: lane_active_blocks[0],
+                            query_offset: lane_old_lens[0],
+                            pooled_k: &pooled_acts[0],
+                        },
+                        BlockIndexerScoreBf16Lane {
+                            row_offset: lane_tokens[0],
+                            tokens: lane_tokens[1],
+                            num_blocks: 0,
+                            query_offset: lane_old_lens[1],
+                            pooled_k: &pooled_acts[1],
+                        },
+                    ],
+                )
+                .unwrap();
+                encode_block_indexer_topk_batched8(
+                    &enc,
+                    block_size,
+                    score_stride,
+                    topk_blocks,
+                    &scores_batched,
+                    &topk_batched,
+                    &qends_batched,
+                    &[
+                        BlockIndexerTopkLane {
+                            row_offset: 0,
+                            tokens: lane_tokens[0],
+                            num_blocks: lane_active_blocks[0],
+                            topk_blocks,
+                            query_offset: lane_old_lens[0],
+                            dense_only: false,
+                        },
+                        BlockIndexerTopkLane {
+                            row_offset: lane_tokens[0],
+                            tokens: lane_tokens[1],
+                            num_blocks: 0,
+                            topk_blocks: lane_active_blocks[1],
+                            query_offset: lane_old_lens[1],
+                            dense_only: true,
+                        },
+                    ],
+                )
+                .unwrap();
+                encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
+                    &enc,
+                    cfg,
+                    &attn_lanes,
+                    &q_attn_buf,
+                    &topk_batched,
+                    &qends_batched,
+                    &out_batched,
+                    &partial_batched,
+                    &meta_batched,
+                    splits,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+            }
+
+            let out_batched_host = out_batched.read_f32().unwrap();
+            let qends_batched_host = read_i32_buf(&qends_batched, total_rows);
+            let topk_batched_host = read_i32_buf(&topk_batched, total_rows * topk_blocks);
+
+            let row_offsets = [0usize, lane_tokens[0]];
+            let ancs = [&anc0_buf, &anc1_buf];
+            for lane in 0..2 {
+                let rows = lane_tokens[lane];
+                let old_len = lane_old_lens[lane];
+                let active_blocks = lane_active_blocks[lane];
+                let eff_topk = if lane_sparse[lane] {
+                    topk_blocks
+                } else {
+                    active_blocks
+                };
+
+                let q_norm_lane = dev
+                    .buffer_view(
+                        &q_idx_norm_buf,
+                        row_offsets[lane] * idx_q_cols * 4,
+                        rows * idx_q_cols * 4,
+                    )
+                    .unwrap();
+                let q_rot_ref_buf = dev.buffer(rows * idx_q_cols * 2).unwrap();
+                let scores_ref = dev.buffer(rows * active_blocks.max(1) * 4).unwrap();
+                let topk_ref = dev.buffer(rows * eff_topk * 4).unwrap();
+                let qends_ref = dev.buffer(rows * 4).unwrap();
+                let q_attn_lane = dev
+                    .buffer_view(
+                        &q_attn_buf,
+                        row_offsets[lane] * nq * hd * 4,
+                        rows * nq * hd * 4,
+                    )
+                    .unwrap();
+                let out_ref = dev.buffer(rows * nq * hd * 4).unwrap();
+                let partial_ref = dev.buffer(partial_cap).unwrap();
+                let meta_ref = dev.buffer(meta_cap).unwrap();
+
+                let enc = dev.encode_plain().unwrap();
+                if lane_sparse[lane] {
+                    let q_norm_act = F32Act::new(q_norm_lane, rows, idx_q_cols).unwrap();
+                    let q_rot_act =
+                        RawBf16Act::unpadded(q_rot_ref_buf.clone(), rows, idx_q_cols).unwrap();
+                    encode_block_indexer_q_f32_mrope_bf16_batched8(
+                        &enc,
+                        idx_heads,
+                        idx_hd,
+                        idx_rot,
+                        theta,
+                        &q_norm_act,
+                        &selector_buf,
+                        &q_rot_act,
+                        &[BlockIndexerQPrepLane {
+                            row_offset: 0,
+                            tokens: rows,
+                            pos_offset: old_len,
+                            positions: &pos_bufs[lane],
+                        }],
+                    )
+                    .unwrap();
+                    let pooled_act =
+                        RawBf16Act::unpadded(pooled_bufs[lane].clone(), max_blocks, idx_hd)
+                            .unwrap();
+                    let score_shape = BlockIndexerScoreShape::new(
+                        rows,
+                        idx_heads,
+                        idx_hd,
+                        active_blocks,
+                        block_size,
+                        old_len,
+                    )
+                    .unwrap();
+                    encode_block_indexer_score_bf16(
+                        &enc,
+                        score_shape,
+                        &q_rot_act,
+                        &pooled_act,
+                        &scores_ref,
+                    )
+                    .unwrap();
+                    let topk_shape = BlockIndexerTopkShape::new(
+                        rows,
+                        active_blocks,
+                        eff_topk,
+                        block_size,
+                        old_len,
+                        false,
+                    )
+                    .unwrap();
+                    encode_block_indexer_topk(&enc, topk_shape, &scores_ref, &topk_ref, &qends_ref)
+                        .unwrap();
+                } else {
+                    let topk_shape =
+                        BlockIndexerTopkShape::new(rows, 0, eff_topk, block_size, old_len, true)
+                            .unwrap();
+                    encode_block_indexer_topk(&enc, topk_shape, &scores_ref, &topk_ref, &qends_ref)
+                        .unwrap();
+                }
+
+                let direct_shape = BlockSparseGqaDirectShape::new(
+                    rows,
+                    nq,
+                    nkv,
+                    hd,
+                    eff_topk,
+                    block_size,
+                    old_len + rows,
+                    kv_format,
+                    kv_row_bytes,
+                    kv_scales_offset,
+                    scale,
+                )
+                .unwrap();
+                let ref_splits =
+                    plan_block_sparse_splits_r8(direct_shape, BLOCK_SPARSE_MAX_SPLITS).0;
+                encode_block_sparse_gqa_tree_buf_tensor_r8(
+                    &enc,
+                    direct_shape,
+                    old_len,
+                    ancs[lane],
+                    0,
+                    &q_attn_lane,
+                    &k_caches[lane],
+                    &v_caches[lane],
+                    &topk_ref,
+                    &qends_ref,
+                    &out_ref,
+                    &partial_ref,
+                    &meta_ref,
+                    ref_splits,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let qends_ref_host = read_i32_buf(&qends_ref, rows);
+                assert_eq!(
+                    &qends_batched_host[row_offsets[lane]..row_offsets[lane] + rows],
+                    &qends_ref_host[..],
+                    "lane {lane} query_ends mismatch"
+                );
+                let topk_ref_host = read_i32_buf(&topk_ref, rows * eff_topk);
+                for r in 0..rows {
+                    let b_row = &topk_batched_host[(row_offsets[lane] + r) * topk_blocks
+                        ..(row_offsets[lane] + r) * topk_blocks + eff_topk];
+                    let r_row = &topk_ref_host[r * eff_topk..(r + 1) * eff_topk];
+                    assert_eq!(b_row, r_row, "lane {lane} row {r} topk mismatch");
+                }
+                let out_ref_host = out_ref.read_f32().unwrap();
+                let out_b_slice = &out_batched_host
+                    [row_offsets[lane] * nq * hd..(row_offsets[lane] + rows) * nq * hd];
+                let mut max_abs = 0.0f32;
+                for (&a, &b) in out_b_slice.iter().zip(out_ref_host.iter()) {
+                    assert!(a.is_finite() && b.is_finite());
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                assert!(
+                    max_abs <= 1e-3,
+                    "kv_format={kv_format:?} lane={lane} max_abs={max_abs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batched_phase0_tree_compaction_matches_single_lane_reference() {
+        let dev = open_gated_hc_device();
+        let path0: &[usize] = &[0, 2, 4, 6];
+        let path1: &[usize] = &[0, 1, 3, 5, 7];
+        let paths: [&[usize]; 2] = [path0, path1];
+
+        let hidden = 2048usize;
+        let max_rows = 24usize;
+        let cap_offs = [0usize, 10usize];
+        let mut cap_slots_batched = Vec::new();
+        let mut cap_slots_ref = Vec::new();
+        for s in 0..5 {
+            let init = det_f32(max_rows * hidden, 10 + s as u64, 1.0);
+            cap_slots_batched.push(write_f32_buf(&dev, &init));
+            cap_slots_ref.push(write_f32_buf(&dev, &init));
+        }
+        let slot_refs: Vec<&Buffer> = cap_slots_batched.iter().collect();
+        let cap_lanes = [
+            CaptureCompactTreeLane {
+                row_offset: cap_offs[0],
+                path: path0,
+            },
+            CaptureCompactTreeLane {
+                row_offset: cap_offs[1],
+                path: path1,
+            },
+        ];
+        {
+            let enc = dev.encode_plain().unwrap();
+            encode_capture_compact_tree_rows_batched8(&enc, hidden, &slot_refs, &cap_lanes)
+                .unwrap();
+            enc.finish().unwrap();
+        }
+        let tmp_cap = dev.buffer(8 * hidden * 4).unwrap();
+        for (lane, path) in paths.iter().enumerate() {
+            let path_i32: Vec<i32> = path.iter().map(|&x| x as i32).collect();
+            let pbuf = write_i32_buf(&dev, &path_i32);
+            let max_node = path.iter().copied().max().unwrap();
+            let row_bytes = hidden * 4;
+            let enc = dev.encode_plain().unwrap();
+            for slot in &cap_slots_ref {
+                let src = dev
+                    .buffer_view(slot, cap_offs[lane] * row_bytes, (max_node + 1) * row_bytes)
+                    .unwrap();
+                let dst = dev
+                    .buffer_view(slot, cap_offs[lane] * row_bytes, path.len() * row_bytes)
+                    .unwrap();
+                encode_gdn_gather_rows_f32(&enc, &src, &tmp_cap, &pbuf, path.len(), hidden)
+                    .unwrap();
+                encode_gdn_copy_f32(&enc, &tmp_cap, &dst, path.len() * hidden).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        for s in 0..5 {
+            assert_eq!(
+                cap_slots_batched[s].read_f32().unwrap(),
+                cap_slots_ref[s].read_f32().unwrap(),
+                "capture slot {s} mismatch"
+            );
+        }
+
+        let conv_dim = 6144usize;
+        let hv = 32usize;
+        let cap_rows = 16usize;
+        let conv_elems = cap_rows * conv_dim;
+        let gate_elems = cap_rows * hv;
+        let slot_elems = 2 * conv_elems + 2 * gate_elems;
+        let mut gdn_slabs_batched = Vec::new();
+        let mut gdn_slabs_ref = Vec::new();
+        let slab_active_slot = [0usize, 1usize, 1usize, 0usize];
+        let slab_path_idx = [0usize, 0usize, 1usize, 1usize];
+        for i in 0..4 {
+            let init = det_f32(2 * slot_elems, 50 + i as u64, 1.0);
+            gdn_slabs_batched.push(write_f32_buf(&dev, &init));
+            gdn_slabs_ref.push(write_f32_buf(&dev, &init));
+        }
+        let gdn_args: Vec<GdnCompactTreeSlabArg<'_>> = (0..4)
+            .map(|i| GdnCompactTreeSlabArg {
+                slab: &gdn_slabs_batched[i],
+                cap_rows,
+                cur_slot: slab_active_slot[i],
+                path_idx: slab_path_idx[i],
+            })
+            .collect();
+        {
+            let enc = dev.encode_plain().unwrap();
+            encode_gdn_compact_tree_pending_batched30(&enc, conv_dim, hv, &gdn_args, &paths)
+                .unwrap();
+            enc.finish().unwrap();
+        }
+        for i in 0..4 {
+            let path = paths[slab_path_idx[i]];
+            let path_i32: Vec<i32> = path.iter().map(|&x| x as i32).collect();
+            let pbuf = write_i32_buf(&dev, &path_i32);
+            let base = slab_active_slot[i] * slot_elems * 4;
+            let qkv = dev
+                .buffer_view(&gdn_slabs_ref[i], base, conv_elems * 4)
+                .unwrap();
+            let conv = dev
+                .buffer_view(&gdn_slabs_ref[i], base + conv_elems * 4, conv_elems * 4)
+                .unwrap();
+            let g = dev
+                .buffer_view(&gdn_slabs_ref[i], base + 2 * conv_elems * 4, gate_elems * 4)
+                .unwrap();
+            let beta = dev
+                .buffer_view(
+                    &gdn_slabs_ref[i],
+                    base + (2 * conv_elems + gate_elems) * 4,
+                    gate_elems * 4,
+                )
+                .unwrap();
+            let enc = dev.encode_plain().unwrap();
+            encode_gdn_compact_tree_pending(
+                &enc,
+                &qkv,
+                &qkv,
+                &conv,
+                &conv,
+                &g,
+                &g,
+                &beta,
+                &beta,
+                &pbuf,
+                path.len(),
+                conv_dim,
+                hv,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert_eq!(
+                gdn_slabs_batched[i].read_f32().unwrap(),
+                gdn_slabs_ref[i].read_f32().unwrap(),
+                "gdn slab {i} mismatch"
+            );
+        }
+
+        let old_lens = [32usize, 32usize, 48usize, 48usize];
+        let kv_row_bytes_arr = [576usize, 576usize, 1024usize, 1024usize];
+        let idx_row_bytes = 256usize;
+        let qsa_rows = 64usize;
+        let mut qsa_k_b = Vec::new();
+        let mut qsa_v_b = Vec::new();
+        let mut qsa_i_b = Vec::new();
+        let mut qsa_k_r = Vec::new();
+        let mut qsa_v_r = Vec::new();
+        let mut qsa_i_r = Vec::new();
+        for (i, &kv_rb) in kv_row_bytes_arr.iter().enumerate() {
+            let kw = qsa_rows * (kv_rb / 4);
+            let iw = qsa_rows * (idx_row_bytes / 4);
+            let kh: Vec<u32> = (0..kw).map(|x| (x as u32) ^ (i as u32 * 997)).collect();
+            let vh: Vec<u32> = (0..kw)
+                .map(|x| (x as u32).wrapping_add(12345 + i as u32))
+                .collect();
+            let ih: Vec<u32> = (0..iw)
+                .map(|x| (x as u32).wrapping_mul(31 + i as u32))
+                .collect();
+            qsa_k_b.push(write_u32_buf(&dev, &kh));
+            qsa_k_r.push(write_u32_buf(&dev, &kh));
+            qsa_v_b.push(write_u32_buf(&dev, &vh));
+            qsa_v_r.push(write_u32_buf(&dev, &vh));
+            qsa_i_b.push(write_u32_buf(&dev, &ih));
+            qsa_i_r.push(write_u32_buf(&dev, &ih));
+        }
+        let qsa_args: Vec<QsaCompactTreeKvLayerArg<'_>> = (0..4)
+            .map(|i| QsaCompactTreeKvLayerArg {
+                old_len: old_lens[i],
+                kv_row_bytes: kv_row_bytes_arr[i],
+                idx_row_bytes,
+                path_idx: slab_path_idx[i],
+                k_cache: &qsa_k_b[i],
+                v_cache: &qsa_v_b[i],
+                idx_raw_keys: &qsa_i_b[i],
+            })
+            .collect();
+        {
+            let enc = dev.encode_plain().unwrap();
+            encode_qsa_compact_tree_kv_batched10(&enc, &qsa_args, &paths).unwrap();
+            enc.finish().unwrap();
+        }
+        for i in 0..4 {
+            let enc = dev.encode_plain().unwrap();
+            encode_qsa_compact_tree_kv(
+                &enc,
+                old_lens[i],
+                paths[slab_path_idx[i]],
+                kv_row_bytes_arr[i],
+                idx_row_bytes,
+                &qsa_k_r[i],
+                &qsa_v_r[i],
+                &qsa_i_r[i],
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert_eq!(
+                qsa_k_b[i].read_u32().unwrap(),
+                qsa_k_r[i].read_u32().unwrap(),
+                "qsa k {i}"
+            );
+            assert_eq!(
+                qsa_v_b[i].read_u32().unwrap(),
+                qsa_v_r[i].read_u32().unwrap(),
+                "qsa v {i}"
+            );
+            assert_eq!(
+                qsa_i_b[i].read_u32().unwrap(),
+                qsa_i_r[i].read_u32().unwrap(),
+                "qsa idx {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched8_qsa_and_phase0_asymmetric_pooled_w16_parity() {
+        let dev = open_gated_hc_device();
+        if !dev.supports_block_sparse_tensor() {
+            return;
+        }
+        let nq = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let kv_dim = nkv * hd;
+        let idx_heads = 4usize;
+        let idx_hd = 128usize;
+        let idx_q_cols = idx_heads * idx_hd;
+        let idx_rot = 64usize;
+        let block_size = 16usize;
+        let topk_blocks = 8usize;
+        let theta = 10_000_000.0f32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let mut selector_host = [0i32; 32];
+        for (i, s) in selector_host.iter_mut().enumerate() {
+            *s = (i % 3) as i32;
+        }
+        let selector_buf = write_i32_buf(&dev, &selector_host);
+
+        // Build deterministic valid tree ancestor masks for up to 16 nodes:
+        // node 0 is root, nodes 1..15 branch across depths 1..7 with ancestor < node.
+        let build_tree_anc_masks = |w: usize, alt: bool| -> Vec<u32> {
+            let parents: [i32; 16] = if !alt {
+                [-1, 0, 1, 2, 0, 4, 5, 1, 7, 2, 9, 4, 11, 6, 8, 10]
+            } else {
+                [-1, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            };
+            let mut masks = vec![0u32; w];
+            for i in 0..w {
+                let mut m = 1u32 << i;
+                let mut cur = parents[i];
+                while cur >= 0 {
+                    m |= 1u32 << (cur as u32);
+                    cur = parents[cur as usize];
+                }
+                masks[i] = m;
+            }
+            masks
+        };
+
+        // Verify all pooled asymmetric `(W_0, W_1)` pairs exercising `W > 8` (`tile_idx = 1`),
+        // `W = 1` degenerate companion lane, and full `M32` (`16 + 16 = 32`).
+        for &(lane_tokens, lane_old_lens) in &[
+            ([12usize, 4usize], [256usize, 96usize]),
+            ([15usize, 1usize], [256usize, 64usize]),
+            ([16usize, 16usize], [256usize, 272usize]),
+        ] {
+            let lane_active_blocks = [lane_old_lens[0] / block_size, lane_old_lens[1] / block_size];
+            let lane_sparse = [
+                lane_active_blocks[0] > topk_blocks,
+                lane_active_blocks[1] > topk_blocks,
+            ];
+            let total_rows = lane_tokens[0] + lane_tokens[1];
+            let max_ctx = 320usize;
+            let max_blocks = max_ctx / block_size;
+            let score_stride = lane_active_blocks[0].max(lane_active_blocks[1]);
+
+            let q_idx_norm_host = det_f32(total_rows * idx_q_cols, 41 + total_rows as u64, 0.5);
+            let q_idx_norm_buf = write_f32_buf(&dev, &q_idx_norm_host);
+            let q_idx_norm_act =
+                F32Act::new(q_idx_norm_buf.clone(), total_rows, idx_q_cols).unwrap();
+            let q_attn_host = det_f32(total_rows * nq * hd, 73 + total_rows as u64, 0.25);
+            let q_attn_buf = write_f32_buf(&dev, &q_attn_host);
+
+            // Pack both lanes' ancestor masks into one shared buffer at `i * 16` stride,
+            // matching `forward_speculative_lanes_1sync_tree_with`'s `DRAFT_SELECT_MAX_WIDTH` layout.
+            let mut shared_anc = vec![0u32; 32];
+            let m0 = build_tree_anc_masks(lane_tokens[0], false);
+            let m1 = build_tree_anc_masks(lane_tokens[1], true);
+            shared_anc[..lane_tokens[0]].copy_from_slice(&m0);
+            shared_anc[16..16 + lane_tokens[1]].copy_from_slice(&m1);
+            let shared_anc_buf = write_u32_buf(&dev, &shared_anc);
+
+            let mut pos_bufs = Vec::new();
+            let mut pooled_bufs = Vec::new();
+            let mut k_f32_host = Vec::new();
+            let mut v_f32_host = Vec::new();
+            for lane in 0..2 {
+                let mut pos = vec![0i32; max_ctx * 3];
+                for r in 0..max_ctx {
+                    let p = (r + lane * 13) as i32;
+                    pos[r * 3] = p;
+                    pos[r * 3 + 1] = p;
+                    pos[r * 3 + 2] = p;
+                }
+                pos_bufs.push(write_i32_buf(&dev, &pos));
+
+                let pk_f32 = det_f32(max_blocks * idx_hd, 140 + lane as u64, 0.5);
+                let pk_bf16: Vec<u16> = pk_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+                pooled_bufs.push(write_u16_buf(&dev, &pk_bf16));
+
+                let rows = lane_old_lens[lane] + lane_tokens[lane];
+                k_f32_host.push(det_f32(rows * kv_dim, 240 + lane as u64, 0.3));
+                v_f32_host.push(det_f32(rows * kv_dim, 340 + lane as u64, 0.3));
+            }
+
+            for kv_format in [KvFormat::Bf16, KvFormat::Int8] {
+                let (kv_row_bytes, kv_scales_offset) = match kv_format {
+                    KvFormat::Bf16 => (kv_dim * 2, 0usize),
+                    KvFormat::Int8 => (
+                        kv_dim + (kv_dim / 32) * 4,
+                        state_codec_i8_b32_scales_offset(kv_dim),
+                    ),
+                    KvFormat::Fp32 => unreachable!(),
+                };
+
+                let mut k_caches = Vec::new();
+                let mut v_caches = Vec::new();
+                for lane in 0..2 {
+                    let rows = lane_old_lens[lane] + lane_tokens[lane];
+                    let kf_buf = write_f32_buf(&dev, &k_f32_host[lane]);
+                    let vf_buf = write_f32_buf(&dev, &v_f32_host[lane]);
+                    let kc = dev.buffer(rows * kv_row_bytes).unwrap();
+                    let vc = dev.buffer(rows * kv_row_bytes).unwrap();
+                    let enc = dev.encode_plain().unwrap();
+                    match kv_format {
+                        KvFormat::Bf16 => {
+                            let s = StateCodecShape::packed_bf16(rows, kv_dim).unwrap();
+                            encode_state_codec_f32_to_bf16(&enc, s, &kf_buf, 0, &kc, 0).unwrap();
+                            encode_state_codec_f32_to_bf16(&enc, s, &vf_buf, 0, &vc, 0).unwrap();
+                        }
+                        KvFormat::Int8 => {
+                            let s = StateCodecShape {
+                                layers: rows,
+                                elements_per_layer: kv_dim,
+                                state_layer_bytes: kv_dim * 4,
+                                encoded_layer_bytes: kv_row_bytes,
+                            };
+                            encode_state_codec_quantize_i8_b32(&enc, s, &kf_buf, 0, &kc, 0)
+                                .unwrap();
+                            encode_state_codec_quantize_i8_b32(&enc, s, &vf_buf, 0, &vc, 0)
+                                .unwrap();
+                        }
+                        KvFormat::Fp32 => unreachable!(),
+                    }
+                    enc.finish().unwrap();
+                    k_caches.push(kc);
+                    v_caches.push(vc);
+                }
+
+                let q_idx_rot_batched_buf = dev.buffer(total_rows * idx_q_cols * 2).unwrap();
+                let q_idx_rot_batched =
+                    RawBf16Act::unpadded(q_idx_rot_batched_buf.clone(), total_rows, idx_q_cols)
+                        .unwrap();
+                let scores_batched = dev.buffer(total_rows * score_stride * 4).unwrap();
+                let topk_batched = dev.buffer(total_rows * topk_blocks * 4).unwrap();
+                let qends_batched = dev.buffer(total_rows * 4).unwrap();
+                let out_batched = dev.buffer(total_rows * nq * hd * 4).unwrap();
+
+                let cfg = BlockSparseTreeBufR8Batched8Config {
+                    num_q_heads: nq,
+                    num_kv_heads: nkv,
+                    head_dim: hd,
+                    block_size,
+                    topk_stride: topk_blocks,
+                    kv_format,
+                    kv_row_bytes,
+                    kv_scales_offset,
+                    scale,
+                };
+                let attn_lanes = [
+                    BlockSparseTreeBufR8Lane {
+                        row_offset: 0,
+                        tokens: lane_tokens[0],
+                        topk_blocks: if lane_sparse[0] {
+                            topk_blocks
+                        } else {
+                            lane_active_blocks[0]
+                        },
+                        cache_len: lane_old_lens[0] + lane_tokens[0],
+                        tree_base: lane_old_lens[0],
+                        anc_mask_offset: 0,
+                        k_cache: &k_caches[0],
+                        v_cache: &v_caches[0],
+                        anc_masks_buf: &shared_anc_buf,
+                    },
+                    BlockSparseTreeBufR8Lane {
+                        row_offset: lane_tokens[0],
+                        tokens: lane_tokens[1],
+                        topk_blocks: if lane_sparse[1] {
+                            topk_blocks
+                        } else {
+                            lane_active_blocks[1]
+                        },
+                        cache_len: lane_old_lens[1] + lane_tokens[1],
+                        tree_base: lane_old_lens[1],
+                        anc_mask_offset: 16,
+                        k_cache: &k_caches[1],
+                        v_cache: &v_caches[1],
+                        anc_masks_buf: &shared_anc_buf,
+                    },
+                ];
+                let partial_cap = 16 * 1024 * 1024usize;
+                let meta_cap = 512 * 1024usize;
+                let partial_batched = dev.buffer(partial_cap).unwrap();
+                let meta_batched = dev.buffer(meta_cap).unwrap();
+                let splits = select_block_sparse_tree_r8_batched8_splits(
+                    cfg,
+                    &attn_lanes,
+                    partial_cap,
+                    meta_cap,
+                );
+                assert!(splits >= 1);
+
+                {
+                    let enc = dev.encode_plain().unwrap();
+                    encode_block_indexer_q_f32_mrope_bf16_batched8(
+                        &enc,
+                        idx_heads,
+                        idx_hd,
+                        idx_rot,
+                        theta,
+                        &q_idx_norm_act,
+                        &selector_buf,
+                        &q_idx_rot_batched,
+                        &[
+                            BlockIndexerQPrepLane {
+                                row_offset: 0,
+                                tokens: lane_tokens[0],
+                                pos_offset: lane_old_lens[0],
+                                positions: &pos_bufs[0],
+                            },
+                            BlockIndexerQPrepLane {
+                                row_offset: lane_tokens[0],
+                                tokens: lane_tokens[1],
+                                pos_offset: lane_old_lens[1],
+                                positions: &pos_bufs[1],
+                            },
+                        ],
+                    )
+                    .unwrap();
+                    let pooled_acts: Vec<RawBf16Act> = pooled_bufs
+                        .iter()
+                        .map(|b| RawBf16Act::unpadded(b.clone(), max_blocks, idx_hd).unwrap())
+                        .collect();
+                    encode_block_indexer_score_bf16_batched8(
+                        &enc,
+                        idx_heads,
+                        idx_hd,
+                        block_size,
+                        score_stride,
+                        &q_idx_rot_batched,
+                        &scores_batched,
+                        &[
+                            BlockIndexerScoreBf16Lane {
+                                row_offset: 0,
+                                tokens: lane_tokens[0],
+                                num_blocks: if lane_sparse[0] {
+                                    lane_active_blocks[0]
+                                } else {
+                                    0
+                                },
+                                query_offset: lane_old_lens[0],
+                                pooled_k: &pooled_acts[0],
+                            },
+                            BlockIndexerScoreBf16Lane {
+                                row_offset: lane_tokens[0],
+                                tokens: lane_tokens[1],
+                                num_blocks: if lane_sparse[1] {
+                                    lane_active_blocks[1]
+                                } else {
+                                    0
+                                },
+                                query_offset: lane_old_lens[1],
+                                pooled_k: &pooled_acts[1],
+                            },
+                        ],
+                    )
+                    .unwrap();
+                    encode_block_indexer_topk_batched8(
+                        &enc,
+                        block_size,
+                        score_stride,
+                        topk_blocks,
+                        &scores_batched,
+                        &topk_batched,
+                        &qends_batched,
+                        &[
+                            BlockIndexerTopkLane {
+                                row_offset: 0,
+                                tokens: lane_tokens[0],
+                                num_blocks: if lane_sparse[0] {
+                                    lane_active_blocks[0]
+                                } else {
+                                    0
+                                },
+                                topk_blocks: if lane_sparse[0] {
+                                    topk_blocks
+                                } else {
+                                    lane_active_blocks[0].max(1)
+                                },
+                                query_offset: lane_old_lens[0],
+                                dense_only: !lane_sparse[0],
+                            },
+                            BlockIndexerTopkLane {
+                                row_offset: lane_tokens[0],
+                                tokens: lane_tokens[1],
+                                num_blocks: if lane_sparse[1] {
+                                    lane_active_blocks[1]
+                                } else {
+                                    0
+                                },
+                                topk_blocks: if lane_sparse[1] {
+                                    topk_blocks
+                                } else {
+                                    lane_active_blocks[1].max(1)
+                                },
+                                query_offset: lane_old_lens[1],
+                                dense_only: !lane_sparse[1],
+                            },
+                        ],
+                    )
+                    .unwrap();
+                    encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
+                        &enc,
+                        cfg,
+                        &attn_lanes,
+                        &q_attn_buf,
+                        &topk_batched,
+                        &qends_batched,
+                        &out_batched,
+                        &partial_batched,
+                        &meta_batched,
+                        splits,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                }
+
+                let out_batched_host = out_batched.read_f32().unwrap();
+                let row_offsets = [0usize, lane_tokens[0]];
+                let anc_offsets = [0usize, 16usize];
+                for lane in 0..2 {
+                    let rows = lane_tokens[lane];
+                    let old_len = lane_old_lens[lane];
+                    let active_blocks = lane_active_blocks[lane];
+                    let eff_topk = if lane_sparse[lane] {
+                        topk_blocks
+                    } else {
+                        active_blocks
+                    };
+                    let q_norm_lane = dev
+                        .buffer_view(
+                            &q_idx_norm_buf,
+                            row_offsets[lane] * idx_q_cols * 4,
+                            rows * idx_q_cols * 4,
+                        )
+                        .unwrap();
+                    let q_rot_ref_buf = dev.buffer(rows * idx_q_cols * 2).unwrap();
+                    let scores_ref = dev.buffer(rows * active_blocks.max(1) * 4).unwrap();
+                    let topk_ref = dev.buffer(rows * eff_topk.max(1) * 4).unwrap();
+                    let qends_ref = dev.buffer(rows * 4).unwrap();
+                    let q_attn_lane = dev
+                        .buffer_view(
+                            &q_attn_buf,
+                            row_offsets[lane] * nq * hd * 4,
+                            rows * nq * hd * 4,
+                        )
+                        .unwrap();
+                    let out_ref = dev.buffer(rows * nq * hd * 4).unwrap();
+                    let partial_ref = dev.buffer(partial_cap).unwrap();
+                    let meta_ref = dev.buffer(meta_cap).unwrap();
+
+                    let enc = dev.encode_plain().unwrap();
+                    if lane_sparse[lane] {
+                        let q_norm_act = F32Act::new(q_norm_lane, rows, idx_q_cols).unwrap();
+                        let q_rot_act =
+                            RawBf16Act::unpadded(q_rot_ref_buf.clone(), rows, idx_q_cols).unwrap();
+                        encode_block_indexer_q_f32_mrope_bf16_batched8(
+                            &enc,
+                            idx_heads,
+                            idx_hd,
+                            idx_rot,
+                            theta,
+                            &q_norm_act,
+                            &selector_buf,
+                            &q_rot_act,
+                            &[BlockIndexerQPrepLane {
+                                row_offset: 0,
+                                tokens: rows,
+                                pos_offset: old_len,
+                                positions: &pos_bufs[lane],
+                            }],
+                        )
+                        .unwrap();
+                        let pooled_act =
+                            RawBf16Act::unpadded(pooled_bufs[lane].clone(), max_blocks, idx_hd)
+                                .unwrap();
+                        let score_shape = BlockIndexerScoreShape::new(
+                            rows,
+                            idx_heads,
+                            idx_hd,
+                            active_blocks,
+                            block_size,
+                            old_len,
+                        )
+                        .unwrap();
+                        encode_block_indexer_score_bf16(
+                            &enc,
+                            score_shape,
+                            &q_rot_act,
+                            &pooled_act,
+                            &scores_ref,
+                        )
+                        .unwrap();
+                        let topk_shape = BlockIndexerTopkShape::new(
+                            rows,
+                            active_blocks,
+                            eff_topk,
+                            block_size,
+                            old_len,
+                            false,
+                        )
+                        .unwrap();
+                        encode_block_indexer_topk(
+                            &enc,
+                            topk_shape,
+                            &scores_ref,
+                            &topk_ref,
+                            &qends_ref,
+                        )
+                        .unwrap();
+                    } else {
+                        let topk_shape = BlockIndexerTopkShape::new(
+                            rows,
+                            0,
+                            eff_topk.max(1),
+                            block_size,
+                            old_len,
+                            true,
+                        )
+                        .unwrap();
+                        encode_block_indexer_topk(
+                            &enc,
+                            topk_shape,
+                            &scores_ref,
+                            &topk_ref,
+                            &qends_ref,
+                        )
+                        .unwrap();
+                    }
+                    let direct_shape = BlockSparseGqaDirectShape::new(
+                        rows,
+                        nq,
+                        nkv,
+                        hd,
+                        eff_topk,
+                        block_size,
+                        old_len + rows,
+                        kv_format,
+                        kv_row_bytes,
+                        kv_scales_offset,
+                        scale,
+                    )
+                    .unwrap();
+                    let ref_splits =
+                        plan_block_sparse_splits_r8(direct_shape, BLOCK_SPARSE_MAX_SPLITS).0;
+                    encode_block_sparse_gqa_tree_buf_tensor_r8(
+                        &enc,
+                        direct_shape,
+                        old_len,
+                        &shared_anc_buf,
+                        anc_offsets[lane],
+                        &q_attn_lane,
+                        &k_caches[lane],
+                        &v_caches[lane],
+                        &topk_ref,
+                        &qends_ref,
+                        &out_ref,
+                        &partial_ref,
+                        &meta_ref,
+                        ref_splits,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+
+                    let out_ref_host = out_ref.read_f32().unwrap();
+                    let out_b_slice = &out_batched_host
+                        [row_offsets[lane] * nq * hd..(row_offsets[lane] + rows) * nq * hd];
+                    let mut max_abs = 0.0f32;
+                    for (&a, &b) in out_b_slice.iter().zip(out_ref_host.iter()) {
+                        assert!(a.is_finite() && b.is_finite());
+                        max_abs = max_abs.max((a - b).abs());
+                    }
+                    assert!(
+                        max_abs <= 1e-3,
+                        "widths={lane_tokens:?} kv_format={kv_format:?} lane={lane} max_abs={max_abs}"
+                    );
+                }
+            }
+        }
+
+        // Verify batched Phase-0 tree compaction on asymmetric W<=16 paths reaching node 15.
+        let path_w15: &[usize] = &[0, 2, 5, 9, 12, 14];
+        let path_w16: &[usize] = &[0, 1, 4, 8, 11, 13, 15];
+        let paths: [&[usize]; 2] = [path_w15, path_w16];
+        let hidden = 512usize;
+        let max_rows = 32usize;
+        let cap_offs = [0usize, 16usize];
+        let init_cap = det_f32(max_rows * hidden, 901, 1.0);
+        let cap_batched = write_f32_buf(&dev, &init_cap);
+        let cap_ref = write_f32_buf(&dev, &init_cap);
+        {
+            let enc = dev.encode_plain().unwrap();
+            encode_capture_compact_tree_rows_batched8(
+                &enc,
+                hidden,
+                &[&cap_batched],
+                &[
+                    CaptureCompactTreeLane {
+                        row_offset: cap_offs[0],
+                        path: path_w15,
+                    },
+                    CaptureCompactTreeLane {
+                        row_offset: cap_offs[1],
+                        path: path_w16,
+                    },
+                ],
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        }
+        let tmp_cap = dev.buffer(16 * hidden * 4).unwrap();
+        for (lane, path) in paths.iter().enumerate() {
+            let path_i32: Vec<i32> = path.iter().map(|&x| x as i32).collect();
+            let pbuf = write_i32_buf(&dev, &path_i32);
+            let max_node = path.iter().copied().max().unwrap();
+            let row_bytes = hidden * 4;
+            let enc = dev.encode_plain().unwrap();
+            let src = dev
+                .buffer_view(
+                    &cap_ref,
+                    cap_offs[lane] * row_bytes,
+                    (max_node + 1) * row_bytes,
+                )
+                .unwrap();
+            let dst = dev
+                .buffer_view(&cap_ref, cap_offs[lane] * row_bytes, path.len() * row_bytes)
+                .unwrap();
+            encode_gdn_gather_rows_f32(&enc, &src, &tmp_cap, &pbuf, path.len(), hidden).unwrap();
+            encode_gdn_copy_f32(&enc, &tmp_cap, &dst, path.len() * hidden).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(cap_batched.read_f32().unwrap(), cap_ref.read_f32().unwrap());
+
+        let old_lens = [32usize, 48usize];
+        let kv_rb = 576usize;
+        let idx_rb = 256usize;
+        let qsa_rows = 80usize;
+        let mut qk_b = Vec::new();
+        let mut qv_b = Vec::new();
+        let mut qi_b = Vec::new();
+        let mut qk_r = Vec::new();
+        let mut qv_r = Vec::new();
+        let mut qi_r = Vec::new();
+        for i in 0..2 {
+            let kw = qsa_rows * (kv_rb / 4);
+            let iw = qsa_rows * (idx_rb / 4);
+            let kh: Vec<u32> = (0..kw).map(|x| (x as u32) ^ (i as u32 * 733)).collect();
+            let vh: Vec<u32> = (0..kw)
+                .map(|x| (x as u32).wrapping_add(77 + i as u32))
+                .collect();
+            let ih: Vec<u32> = (0..iw)
+                .map(|x| (x as u32).wrapping_mul(17 + i as u32))
+                .collect();
+            qk_b.push(write_u32_buf(&dev, &kh));
+            qk_r.push(write_u32_buf(&dev, &kh));
+            qv_b.push(write_u32_buf(&dev, &vh));
+            qv_r.push(write_u32_buf(&dev, &vh));
+            qi_b.push(write_u32_buf(&dev, &ih));
+            qi_r.push(write_u32_buf(&dev, &ih));
+        }
+        let qsa_args: Vec<QsaCompactTreeKvLayerArg<'_>> = (0..2)
+            .map(|i| QsaCompactTreeKvLayerArg {
+                old_len: old_lens[i],
+                kv_row_bytes: kv_rb,
+                idx_row_bytes: idx_rb,
+                path_idx: i,
+                k_cache: &qk_b[i],
+                v_cache: &qv_b[i],
+                idx_raw_keys: &qi_b[i],
+            })
+            .collect();
+        {
+            let enc = dev.encode_plain().unwrap();
+            encode_qsa_compact_tree_kv_batched10(&enc, &qsa_args, &paths).unwrap();
+            enc.finish().unwrap();
+        }
+        for i in 0..2 {
+            let enc = dev.encode_plain().unwrap();
+            encode_qsa_compact_tree_kv(
+                &enc,
+                old_lens[i],
+                paths[i],
+                kv_rb,
+                idx_rb,
+                &qk_r[i],
+                &qv_r[i],
+                &qi_r[i],
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert_eq!(qk_b[i].read_u32().unwrap(), qk_r[i].read_u32().unwrap());
+            assert_eq!(qv_b[i].read_u32().unwrap(), qv_r[i].read_u32().unwrap());
+            assert_eq!(qi_b[i].read_u32().unwrap(), qi_r[i].read_u32().unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_batched8_qsa_and_phase0_compaction_m5_max() {
+        let dev = open_gated_hc_device();
+        if !dev.supports_block_sparse_tensor() {
+            return;
+        }
+        let n_layers = 10usize;
+        let n_lanes = 2usize;
+        let nq = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let kv_dim = nkv * hd;
+        let idx_heads = 4usize;
+        let idx_hd = 128usize;
+        let idx_q_cols = idx_heads * idx_hd;
+        let block_size = 16usize;
+        let topk_blocks = 512usize;
+        let kv_len = 32768usize;
+        let active_blocks = kv_len / block_size;
+        let tokens = 8usize;
+        let total_rows = tokens * n_lanes;
+        let kv_row_bytes = kv_dim + (kv_dim / 32) * 4;
+        let kv_scales_offset = state_codec_i8_b32_scales_offset(kv_dim);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let selector_buf = write_i32_buf(&dev, &[0; 32]);
+        let q_idx_norm_buf = dev.buffer(total_rows * idx_q_cols * 4).unwrap();
+        let q_idx_norm_act = F32Act::new(q_idx_norm_buf.clone(), total_rows, idx_q_cols).unwrap();
+        let q_idx_rot_buf = dev.buffer(total_rows * idx_q_cols * 2).unwrap();
+        let q_idx_rot_act =
+            RawBf16Act::unpadded(q_idx_rot_buf.clone(), total_rows, idx_q_cols).unwrap();
+        let q_attn_buf = dev.buffer(total_rows * nq * hd * 4).unwrap();
+        let scores_buf = dev.buffer(total_rows * active_blocks * 4).unwrap();
+        let topk_buf = dev.buffer(total_rows * topk_blocks * 4).unwrap();
+        let qends_buf = dev.buffer(total_rows * 4).unwrap();
+        let out_buf = dev.buffer(total_rows * nq * hd * 4).unwrap();
+        let partial_cap = 32 * 1024 * 1024usize;
+        let meta_cap = 512 * 1024usize;
+        let partial_buf = dev.buffer(partial_cap).unwrap();
+        let meta_buf = dev.buffer(meta_cap).unwrap();
+
+        let mut pos_bufs = Vec::new();
+        let mut anc_bufs = Vec::new();
+        for _ in 0..n_lanes {
+            pos_bufs.push(dev.buffer((kv_len + tokens) * 12).unwrap());
+            anc_bufs.push(write_u32_buf(&dev, &[1, 3, 7, 11, 17, 49, 113, 177]));
+        }
+        let mut k_caches = Vec::new();
+        let mut v_caches = Vec::new();
+        let mut pooled_caches = Vec::new();
+        for _ in 0..(n_layers * n_lanes) {
+            k_caches.push(dev.buffer((kv_len + tokens) * kv_row_bytes).unwrap());
+            v_caches.push(dev.buffer((kv_len + tokens) * kv_row_bytes).unwrap());
+            pooled_caches.push(dev.buffer(active_blocks * idx_hd * 2).unwrap());
+        }
+
+        let cfg = BlockSparseTreeBufR8Batched8Config {
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            block_size,
+            topk_stride: topk_blocks,
+            kv_format: KvFormat::Int8,
+            kv_row_bytes,
+            kv_scales_offset,
+            scale,
+        };
+        let direct_shape = BlockSparseGqaDirectShape::new(
+            tokens,
+            nq,
+            nkv,
+            hd,
+            topk_blocks,
+            block_size,
+            kv_len + tokens,
+            KvFormat::Int8,
+            kv_row_bytes,
+            kv_scales_offset,
+            scale,
+        )
+        .unwrap();
+        let serial_splits = plan_block_sparse_splits_r8(direct_shape, BLOCK_SPARSE_MAX_SPLITS).0;
+        let sample_lanes = [
+            BlockSparseTreeBufR8Lane {
+                row_offset: 0,
+                tokens,
+                topk_blocks,
+                cache_len: kv_len + tokens,
+                tree_base: kv_len,
+                anc_mask_offset: 0,
+                k_cache: &k_caches[0],
+                v_cache: &v_caches[0],
+                anc_masks_buf: &anc_bufs[0],
+            },
+            BlockSparseTreeBufR8Lane {
+                row_offset: tokens,
+                tokens,
+                topk_blocks,
+                cache_len: kv_len + tokens,
+                tree_base: kv_len,
+                anc_mask_offset: 0,
+                k_cache: &k_caches[1],
+                v_cache: &v_caches[1],
+                anc_masks_buf: &anc_bufs[1],
+            },
+        ];
+        let batched_splits =
+            select_block_sparse_tree_r8_batched8_splits(cfg, &sample_lanes, partial_cap, meta_cap);
+
+        let warmup = 3;
+        let iters = 10;
+        let mut serial_times = Vec::new();
+        for it in 0..(warmup + iters) {
+            let t0 = Instant::now();
+            let enc = dev.encode_plain().unwrap();
+            for l in 0..n_layers {
+                for lane in 0..n_lanes {
+                    let idx = l * n_lanes + lane;
+                    let qn = dev
+                        .buffer_view(
+                            &q_idx_norm_buf,
+                            lane * tokens * idx_q_cols * 4,
+                            tokens * idx_q_cols * 4,
+                        )
+                        .unwrap();
+                    let qn_act = F32Act::new(qn, tokens, idx_q_cols).unwrap();
+                    let qr =
+                        RawBf16Act::unpadded(q_idx_rot_buf.clone(), tokens, idx_q_cols).unwrap();
+                    encode_block_indexer_q_f32_mrope_bf16_batched8(
+                        &enc,
+                        idx_heads,
+                        idx_hd,
+                        64,
+                        10_000_000.0,
+                        &qn_act,
+                        &selector_buf,
+                        &qr,
+                        &[BlockIndexerQPrepLane {
+                            row_offset: 0,
+                            tokens,
+                            pos_offset: kv_len,
+                            positions: &pos_bufs[lane],
+                        }],
+                    )
+                    .unwrap();
+                    let pk =
+                        RawBf16Act::unpadded(pooled_caches[idx].clone(), active_blocks, idx_hd)
+                            .unwrap();
+                    encode_block_indexer_score_bf16(
+                        &enc,
+                        BlockIndexerScoreShape::new(
+                            tokens,
+                            idx_heads,
+                            idx_hd,
+                            active_blocks,
+                            block_size,
+                            kv_len,
+                        )
+                        .unwrap(),
+                        &qr,
+                        &pk,
+                        &scores_buf,
+                    )
+                    .unwrap();
+                    encode_block_indexer_topk(
+                        &enc,
+                        BlockIndexerTopkShape::new(
+                            tokens,
+                            active_blocks,
+                            topk_blocks,
+                            block_size,
+                            kv_len,
+                            false,
+                        )
+                        .unwrap(),
+                        &scores_buf,
+                        &topk_buf,
+                        &qends_buf,
+                    )
+                    .unwrap();
+                    let qa = dev
+                        .buffer_view(
+                            &q_attn_buf,
+                            lane * tokens * nq * hd * 4,
+                            tokens * nq * hd * 4,
+                        )
+                        .unwrap();
+                    let oa = dev
+                        .buffer_view(&out_buf, lane * tokens * nq * hd * 4, tokens * nq * hd * 4)
+                        .unwrap();
+                    encode_block_sparse_gqa_tree_buf_tensor_r8(
+                        &enc,
+                        direct_shape,
+                        kv_len,
+                        &anc_bufs[lane],
+                        0,
+                        &qa,
+                        &k_caches[idx],
+                        &v_caches[idx],
+                        &topk_buf,
+                        &qends_buf,
+                        &oa,
+                        &partial_buf,
+                        &meta_buf,
+                        serial_splits,
+                    )
+                    .unwrap();
+                }
+            }
+            enc.finish().unwrap();
+            if it >= warmup {
+                serial_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+
+        let mut batched_times = Vec::new();
+        for it in 0..(warmup + iters) {
+            let t0 = Instant::now();
+            let enc = dev.encode_plain().unwrap();
+            for l in 0..n_layers {
+                let i0 = l * n_lanes;
+                let i1 = i0 + 1;
+                encode_block_indexer_q_f32_mrope_bf16_batched8(
+                    &enc,
+                    idx_heads,
+                    idx_hd,
+                    64,
+                    10_000_000.0,
+                    &q_idx_norm_act,
+                    &selector_buf,
+                    &q_idx_rot_act,
+                    &[
+                        BlockIndexerQPrepLane {
+                            row_offset: 0,
+                            tokens,
+                            pos_offset: kv_len,
+                            positions: &pos_bufs[0],
+                        },
+                        BlockIndexerQPrepLane {
+                            row_offset: tokens,
+                            tokens,
+                            pos_offset: kv_len,
+                            positions: &pos_bufs[1],
+                        },
+                    ],
+                )
+                .unwrap();
+                let pk0 =
+                    RawBf16Act::unpadded(pooled_caches[i0].clone(), active_blocks, idx_hd).unwrap();
+                let pk1 =
+                    RawBf16Act::unpadded(pooled_caches[i1].clone(), active_blocks, idx_hd).unwrap();
+                encode_block_indexer_score_bf16_batched8(
+                    &enc,
+                    idx_heads,
+                    idx_hd,
+                    block_size,
+                    active_blocks,
+                    &q_idx_rot_act,
+                    &scores_buf,
+                    &[
+                        BlockIndexerScoreBf16Lane {
+                            row_offset: 0,
+                            tokens,
+                            num_blocks: active_blocks,
+                            query_offset: kv_len,
+                            pooled_k: &pk0,
+                        },
+                        BlockIndexerScoreBf16Lane {
+                            row_offset: tokens,
+                            tokens,
+                            num_blocks: active_blocks,
+                            query_offset: kv_len,
+                            pooled_k: &pk1,
+                        },
+                    ],
+                )
+                .unwrap();
+                encode_block_indexer_topk_batched8(
+                    &enc,
+                    block_size,
+                    active_blocks,
+                    topk_blocks,
+                    &scores_buf,
+                    &topk_buf,
+                    &qends_buf,
+                    &[
+                        BlockIndexerTopkLane {
+                            row_offset: 0,
+                            tokens,
+                            num_blocks: active_blocks,
+                            topk_blocks,
+                            query_offset: kv_len,
+                            dense_only: false,
+                        },
+                        BlockIndexerTopkLane {
+                            row_offset: tokens,
+                            tokens,
+                            num_blocks: active_blocks,
+                            topk_blocks,
+                            query_offset: kv_len,
+                            dense_only: false,
+                        },
+                    ],
+                )
+                .unwrap();
+                let lanes = [
+                    BlockSparseTreeBufR8Lane {
+                        row_offset: 0,
+                        tokens,
+                        topk_blocks,
+                        cache_len: kv_len + tokens,
+                        tree_base: kv_len,
+                        anc_mask_offset: 0,
+                        k_cache: &k_caches[i0],
+                        v_cache: &v_caches[i0],
+                        anc_masks_buf: &anc_bufs[0],
+                    },
+                    BlockSparseTreeBufR8Lane {
+                        row_offset: tokens,
+                        tokens,
+                        topk_blocks,
+                        cache_len: kv_len + tokens,
+                        tree_base: kv_len,
+                        anc_mask_offset: 0,
+                        k_cache: &k_caches[i1],
+                        v_cache: &v_caches[i1],
+                        anc_masks_buf: &anc_bufs[1],
+                    },
+                ];
+                encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
+                    &enc,
+                    cfg,
+                    &lanes,
+                    &q_attn_buf,
+                    &topk_buf,
+                    &qends_buf,
+                    &out_buf,
+                    &partial_buf,
+                    &meta_buf,
+                    batched_splits,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+            if it >= warmup {
+                batched_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        serial_times.sort_by(|a, b| a.total_cmp(b));
+        batched_times.sort_by(|a, b| a.total_cmp(b));
+        let s_med = serial_times[serial_times.len() / 2];
+        let b_med = batched_times[batched_times.len() / 2];
+        eprintln!(
+            "[QSA 10L c=2 W=8 32K Int8] serial(splits={serial_splits}): {s_med:.3} ms | batched8(splits={batched_splits}): {b_med:.3} ms | delta: {:.1}%",
+            (b_med - s_med) / s_med * 100.0
+        );
+
+        let hidden = 2048usize;
+        let conv_dim = 6144usize;
+        let hv = 32usize;
+        let cap_rows = 16usize;
+        let conv_elems = cap_rows * conv_dim;
+        let gate_elems = cap_rows * hv;
+        let slot_elems = 2 * conv_elems + 2 * gate_elems;
+        let path0: &[usize] = &[0, 2, 4, 6];
+        let path1: &[usize] = &[0, 1, 3, 5];
+        let paths: [&[usize]; 2] = [path0, path1];
+
+        let p0_buf = write_i32_buf(&dev, &[0, 2, 4, 6]);
+        let p1_buf = write_i32_buf(&dev, &[0, 1, 3, 5]);
+        let cap_slots: Vec<Buffer> = (0..5)
+            .map(|_| dev.buffer(32 * hidden * 4).unwrap())
+            .collect();
+        let cap_tmp = dev.buffer(16 * hidden * 4).unwrap();
+        let gdn_slabs: Vec<Buffer> = (0..60)
+            .map(|_| dev.buffer(2 * slot_elems * 4).unwrap())
+            .collect();
+        let qsa_idx_caches: Vec<Buffer> = (0..20)
+            .map(|_| dev.buffer((kv_len + tokens) * idx_hd * 2).unwrap())
+            .collect();
+
+        let mut p0_serial = Vec::new();
+        for it in 0..(warmup + iters) {
+            let t0 = Instant::now();
+            let enc = dev.encode_plain().unwrap();
+            for lane in 0..2 {
+                let pbuf = if lane == 0 { &p0_buf } else { &p1_buf };
+                let path = paths[lane];
+                let cap_off = lane * 16;
+                for slot in &cap_slots {
+                    let src = dev
+                        .buffer_view(slot, cap_off * hidden * 4, 8 * hidden * 4)
+                        .unwrap();
+                    let dst = dev
+                        .buffer_view(slot, cap_off * hidden * 4, path.len() * hidden * 4)
+                        .unwrap();
+                    encode_gdn_gather_rows_f32(&enc, &src, &cap_tmp, pbuf, path.len(), hidden)
+                        .unwrap();
+                    encode_gdn_copy_f32(&enc, &cap_tmp, &dst, path.len() * hidden).unwrap();
+                }
+                for l in 0..30 {
+                    let slab = &gdn_slabs[lane * 30 + l];
+                    let qkv = dev.buffer_view(slab, 0, conv_elems * 4).unwrap();
+                    let conv = dev
+                        .buffer_view(slab, conv_elems * 4, conv_elems * 4)
+                        .unwrap();
+                    let g = dev
+                        .buffer_view(slab, 2 * conv_elems * 4, gate_elems * 4)
+                        .unwrap();
+                    let beta = dev
+                        .buffer_view(slab, (2 * conv_elems + gate_elems) * 4, gate_elems * 4)
+                        .unwrap();
+                    encode_gdn_compact_tree_pending(
+                        &enc,
+                        &qkv,
+                        &qkv,
+                        &conv,
+                        &conv,
+                        &g,
+                        &g,
+                        &beta,
+                        &beta,
+                        pbuf,
+                        path.len(),
+                        conv_dim,
+                        hv,
+                    )
+                    .unwrap();
+                }
+                for l in 0..10 {
+                    let idx = l * 2 + lane;
+                    encode_qsa_compact_tree_kv(
+                        &enc,
+                        kv_len,
+                        path,
+                        kv_row_bytes,
+                        idx_hd * 2,
+                        &k_caches[idx],
+                        &v_caches[idx],
+                        &qsa_idx_caches[idx],
+                    )
+                    .unwrap();
+                }
+            }
+            enc.finish().unwrap();
+            if it >= warmup {
+                p0_serial.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+
+        let cap_slot_refs: Vec<&Buffer> = cap_slots.iter().collect();
+        let cap_lanes = [
+            CaptureCompactTreeLane {
+                row_offset: 0,
+                path: path0,
+            },
+            CaptureCompactTreeLane {
+                row_offset: 16,
+                path: path1,
+            },
+        ];
+        let gdn_args: Vec<GdnCompactTreeSlabArg<'_>> = (0..60)
+            .map(|i| GdnCompactTreeSlabArg {
+                slab: &gdn_slabs[i],
+                cap_rows,
+                cur_slot: 0,
+                path_idx: i / 30,
+            })
+            .collect();
+        let qsa_args: Vec<QsaCompactTreeKvLayerArg<'_>> = (0..20)
+            .map(|i| QsaCompactTreeKvLayerArg {
+                old_len: kv_len,
+                kv_row_bytes,
+                idx_row_bytes: idx_hd * 2,
+                path_idx: i % 2,
+                k_cache: &k_caches[i],
+                v_cache: &v_caches[i],
+                idx_raw_keys: &qsa_idx_caches[i],
+            })
+            .collect();
+
+        let mut p0_batched = Vec::new();
+        for it in 0..(warmup + iters) {
+            let t0 = Instant::now();
+            let enc = dev.encode_plain().unwrap();
+            enc.with_concurrent(|| -> Result<(), GpuError> {
+                encode_capture_compact_tree_rows_batched8(
+                    &enc,
+                    hidden,
+                    &cap_slot_refs,
+                    &cap_lanes,
+                )?;
+                for chunk in gdn_args.chunks(MAX_GDN_COMPACT_BATCHED_SLABS) {
+                    encode_gdn_compact_tree_pending_batched30(&enc, conv_dim, hv, chunk, &paths)?;
+                }
+                for chunk in qsa_args.chunks(MAX_QSA_COMPACT_BATCHED_LAYERS) {
+                    encode_qsa_compact_tree_kv_batched10(&enc, chunk, &paths)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            enc.finish().unwrap();
+            if it >= warmup {
+                p0_batched.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        p0_serial.sort_by(|a, b| a.total_cmp(b));
+        p0_batched.sort_by(|a, b| a.total_cmp(b));
+        let p0_s = p0_serial[p0_serial.len() / 2];
+        let p0_b = p0_batched[p0_batched.len() / 2];
+        eprintln!(
+            "[Phase-0 Compaction c=2 (5 cap + 30L GDN + 10L QSA)] serial: {p0_s:.1} us | batched+concurrent: {p0_b:.1} us | delta: {:.1}%",
+            (p0_b - p0_s) / p0_s * 100.0
+        );
+    }
 }

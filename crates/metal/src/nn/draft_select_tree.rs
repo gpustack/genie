@@ -16,8 +16,27 @@ pub const DRAFT_SELECT_TREE_KERNEL_STEM: &str = "nn_draft_select_tree";
 /// MSL entry point compiled from `nn_draft_select_tree.metal`.
 pub const DRAFT_SELECT_TREE_KERNEL: &str = "draft_select_tree_gpu";
 
+/// Cross-lane pooled verify row budget & tree compaction entry point in `nn_draft_select_tree.metal`.
+pub const DRAFT_SELECT_TREE_POOL_ROWS_KERNEL: &str = "draft_select_tree_pool_rows";
+
 /// Every MSL entry point compiled from `nn_draft_select_tree.metal`.
-pub const DRAFT_SELECT_TREE_KERNELS: &[&str] = &[DRAFT_SELECT_TREE_KERNEL];
+pub const DRAFT_SELECT_TREE_KERNELS: &[&str] =
+    &[DRAFT_SELECT_TREE_KERNEL, DRAFT_SELECT_TREE_POOL_ROWS_KERNEL];
+
+/// Maximum concurrent lanes supported by `draft_select_tree_pool_rows`.
+pub const DRAFT_SELECT_POOL_MAX_LANES: usize = 8;
+
+/// Maximum pooled verify rows supported by `draft_select_tree_pool_rows`.
+pub const DRAFT_SELECT_POOL_MAX_TOTAL_ROWS: usize = 32;
+
+/// Serialized byte size of [`DraftSelectPoolParams`] (exact 272 bytes).
+pub const DRAFT_SELECT_POOL_PARAMS_BYTES: usize = 272;
+
+/// Pool flag bit 0 (`1`): compact and remap `SpecTreeRejectMeta` in-place when pruning.
+pub const DRAFT_SELECT_POOL_FLAG_EMIT_SPEC_META: u32 = 1;
+
+/// Pool flag bit 1 (`2`): write packed contiguous verify tokens and `(offset, width)` metadata.
+pub const DRAFT_SELECT_POOL_FLAG_WRITE_PACKED: u32 = 2;
 
 /// Maximum tree width (`1` root anchor + up to `15` drafted nodes).
 pub const DRAFT_SELECT_MAX_WIDTH: usize = 16;
@@ -531,10 +550,164 @@ pub struct DraftSelectTreeBuffers<'a> {
     pub verify_depths: &'a Buffer,
     pub verify_anc_masks: &'a Buffer,
     pub verify_width: &'a Buffer,
+    pub verify_estimates: &'a Buffer,
     pub spec_meta: &'a Buffer,
 }
 
-/// Reusable GPU output and descriptor staging workspace for `draft_select_tree_gpu`.
+/// Host-staged parameters for [`encode_draft_select_tree_pool_rows`] (exact 272 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DraftSelectPoolParams {
+    pub lanes: u32,
+    pub min_total_rows: u32,
+    pub max_total_rows: u32,
+    pub flags: u32,
+    pub is_stochastic_mask: u32,
+    pub per_pass_ms_per_1k_kv: f32,
+    pub min_node_probability: f32,
+    pub lane_caps: [u32; DRAFT_SELECT_POOL_MAX_LANES],
+    pub lane_min_widths: [u32; DRAFT_SELECT_POOL_MAX_LANES],
+    pub lane_kv_1k: [f32; DRAFT_SELECT_POOL_MAX_LANES],
+    pub step_cost_ms: [f32; DRAFT_SELECT_POOL_MAX_TOTAL_ROWS + 1],
+}
+
+impl DraftSelectPoolParams {
+    /// Construct pooled row-budget parameters from hardware-measured `step_cost_ms`
+    /// (`len >= 1`, indexed by `total_rows`), per-lane width caps, and KV lengths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        lanes: usize,
+        min_total_rows: usize,
+        max_total_rows: usize,
+        lane_caps: &[usize],
+        lane_min_widths: &[usize],
+        lane_kv_tokens: &[usize],
+        step_cost_ms: &[f32],
+        per_pass_ms_per_1k_kv: f32,
+        min_node_probability: f32,
+        is_stochastic_mask: u32,
+        emit_spec_meta: bool,
+        write_packed: bool,
+    ) -> Result<Self, GpuError> {
+        if lanes == 0 || lanes > DRAFT_SELECT_POOL_MAX_LANES {
+            return Err(GpuError::Encode(format!(
+                "draft_select_tree_pool_rows requires 1..={DRAFT_SELECT_POOL_MAX_LANES} lanes, got {lanes}"
+            )));
+        }
+        if max_total_rows < lanes || max_total_rows > DRAFT_SELECT_POOL_MAX_TOTAL_ROWS {
+            return Err(GpuError::Encode(format!(
+                "draft_select_tree_pool_rows max_total_rows {max_total_rows} must be in {lanes}..={DRAFT_SELECT_POOL_MAX_TOTAL_ROWS}"
+            )));
+        }
+        let clamped_min = min_total_rows.clamp(lanes, max_total_rows);
+        let mut caps_arr = [1u32; DRAFT_SELECT_POOL_MAX_LANES];
+        let mut mins_arr = [1u32; DRAFT_SELECT_POOL_MAX_LANES];
+        let mut kv_arr = [0.0f32; DRAFT_SELECT_POOL_MAX_LANES];
+        for i in 0..lanes {
+            let cap = lane_caps
+                .get(i)
+                .copied()
+                .unwrap_or(DRAFT_SELECT_MAX_WIDTH)
+                .clamp(1, DRAFT_SELECT_MAX_WIDTH);
+            let min_w = lane_min_widths.get(i).copied().unwrap_or(1).clamp(1, cap);
+            caps_arr[i] = cap as u32;
+            mins_arr[i] = min_w as u32;
+            kv_arr[i] = lane_kv_tokens.get(i).copied().unwrap_or(0) as f32 / 1_000.0;
+        }
+        let mut cost_arr = [0.0f32; DRAFT_SELECT_POOL_MAX_TOTAL_ROWS + 1];
+        for (r, dst) in cost_arr.iter_mut().enumerate() {
+            let v = step_cost_ms.get(r).copied().unwrap_or(0.0);
+            *dst = if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                r.max(1) as f32
+            };
+        }
+        let mut flags = 0u32;
+        if emit_spec_meta {
+            flags |= DRAFT_SELECT_POOL_FLAG_EMIT_SPEC_META;
+        }
+        if write_packed {
+            flags |= DRAFT_SELECT_POOL_FLAG_WRITE_PACKED;
+        }
+        Ok(Self {
+            lanes: lanes as u32,
+            min_total_rows: clamped_min as u32,
+            max_total_rows: max_total_rows as u32,
+            flags,
+            is_stochastic_mask,
+            per_pass_ms_per_1k_kv: if per_pass_ms_per_1k_kv.is_finite()
+                && per_pass_ms_per_1k_kv > 0.0
+            {
+                per_pass_ms_per_1k_kv
+            } else {
+                0.0
+            },
+            min_node_probability: if min_node_probability.is_finite() && min_node_probability > 0.0
+            {
+                min_node_probability
+            } else {
+                0.0
+            },
+            lane_caps: caps_arr,
+            lane_min_widths: mins_arr,
+            lane_kv_1k: kv_arr,
+            step_cost_ms: cost_arr,
+        })
+    }
+
+    /// Serialize into the exact 272-byte MSL `DraftSelectPoolParams` layout.
+    pub fn to_bytes(&self) -> [u8; DRAFT_SELECT_POOL_PARAMS_BYTES] {
+        let mut out = [0u8; DRAFT_SELECT_POOL_PARAMS_BYTES];
+        let mut off = 0usize;
+        let mut push = |bytes: &[u8]| {
+            out[off..off + bytes.len()].copy_from_slice(bytes);
+            off += bytes.len();
+        };
+        push(&self.lanes.to_le_bytes());
+        push(&self.min_total_rows.to_le_bytes());
+        push(&self.max_total_rows.to_le_bytes());
+        push(&self.flags.to_le_bytes());
+        push(&self.is_stochastic_mask.to_le_bytes());
+        push(&self.per_pass_ms_per_1k_kv.to_le_bytes());
+        push(&self.min_node_probability.to_le_bytes());
+        push(&0u32.to_le_bytes());
+        for v in self.lane_caps {
+            push(&v.to_le_bytes());
+        }
+        for v in self.lane_min_widths {
+            push(&v.to_le_bytes());
+        }
+        for v in self.lane_kv_1k {
+            push(&v.to_le_bytes());
+        }
+        for v in self.step_cost_ms {
+            push(&v.to_le_bytes());
+        }
+        for _ in 0..3 {
+            push(&0u32.to_le_bytes());
+        }
+        debug_assert_eq!(off, DRAFT_SELECT_POOL_PARAMS_BYTES);
+        out
+    }
+}
+
+/// Borrowed buffers for [`encode_draft_select_tree_pool_rows`].
+#[derive(Clone, Copy)]
+pub struct DraftSelectPoolBuffers<'a> {
+    pub verify_tokens: &'a Buffer,
+    pub verify_parent: &'a Buffer,
+    pub verify_depths: &'a Buffer,
+    pub verify_anc_masks: &'a Buffer,
+    pub verify_width: &'a Buffer,
+    pub verify_estimates: &'a Buffer,
+    pub spec_meta: &'a Buffer,
+    pub packed_tokens: &'a Buffer,
+    pub packed_lane_meta: &'a Buffer,
+    pub pool_params: &'a Buffer,
+}
+
+/// Reusable GPU output and descriptor staging workspace for `draft_select_tree_gpu`
+/// and `draft_select_tree_pool_rows`.
 pub struct DraftSelectTreeWorkspace {
     pub max_lanes: usize,
     pub lane_descs: Buffer,
@@ -543,7 +716,11 @@ pub struct DraftSelectTreeWorkspace {
     pub verify_depths: Buffer,
     pub verify_anc_masks: Buffer,
     pub verify_width: Buffer,
+    pub verify_estimates: Buffer,
     pub spec_meta: Buffer,
+    pub packed_tokens: Buffer,
+    pub packed_lane_meta: Buffer,
+    pub pool_params: Buffer,
 }
 
 impl DraftSelectTreeWorkspace {
@@ -554,6 +731,7 @@ impl DraftSelectTreeWorkspace {
                 "DraftSelectTreeWorkspace requires max_lanes >= 1".to_owned(),
             ));
         }
+        let packed_meta_elems = max_lanes.max(DRAFT_SELECT_POOL_MAX_LANES) * 2 + 1;
         Ok(Self {
             max_lanes,
             lane_descs: device.buffer(max_lanes * DRAFT_SELECT_LANE_DESC_BYTES)?,
@@ -563,7 +741,12 @@ impl DraftSelectTreeWorkspace {
             verify_anc_masks: device
                 .buffer(max_lanes * DRAFT_SELECT_MAX_WIDTH * size_of::<u32>())?,
             verify_width: device.buffer(max_lanes * size_of::<u32>())?,
+            verify_estimates: device
+                .buffer(max_lanes * DRAFT_SELECT_MAX_WIDTH * size_of::<f32>())?,
             spec_meta: device.buffer(max_lanes * SPEC_TREE_REJECT_META_BYTES)?,
+            packed_tokens: device.buffer(DRAFT_SELECT_POOL_MAX_TOTAL_ROWS * size_of::<u32>())?,
+            packed_lane_meta: device.buffer(packed_meta_elems * size_of::<u32>())?,
+            pool_params: device.buffer(DRAFT_SELECT_POOL_PARAMS_BYTES)?,
         })
     }
 
@@ -578,6 +761,11 @@ impl DraftSelectTreeWorkspace {
         }
         let bytes = encode_lane_descs(descs);
         self.lane_descs.write_range(0, &bytes)
+    }
+
+    /// Stage cross-lane pooling parameters into the device buffer before encoding.
+    pub fn write_pool_params(&mut self, params: &DraftSelectPoolParams) -> Result<(), GpuError> {
+        self.pool_params.write_range(0, &params.to_bytes())
     }
 
     /// Build a [`DraftSelectTreeBuffers`] bundle paired with selector score buffers.
@@ -597,7 +785,24 @@ impl DraftSelectTreeWorkspace {
             verify_depths: &self.verify_depths,
             verify_anc_masks: &self.verify_anc_masks,
             verify_width: &self.verify_width,
+            verify_estimates: &self.verify_estimates,
             spec_meta: &self.spec_meta,
+        }
+    }
+
+    /// Build a [`DraftSelectPoolBuffers`] bundle for [`encode_draft_select_tree_pool_rows`].
+    pub fn pool_buffers(&self) -> DraftSelectPoolBuffers<'_> {
+        DraftSelectPoolBuffers {
+            verify_tokens: &self.verify_tokens,
+            verify_parent: &self.verify_parent,
+            verify_depths: &self.verify_depths,
+            verify_anc_masks: &self.verify_anc_masks,
+            verify_width: &self.verify_width,
+            verify_estimates: &self.verify_estimates,
+            spec_meta: &self.spec_meta,
+            packed_tokens: &self.packed_tokens,
+            packed_lane_meta: &self.packed_lane_meta,
+            pool_params: &self.pool_params,
         }
     }
 }
@@ -661,6 +866,11 @@ pub fn encode_draft_select_tree(
         valid.lanes * size_of::<u32>(),
         "verify_width",
     )?;
+    check_min_bytes(
+        buffers.verify_estimates,
+        tree_elems * size_of::<f32>(),
+        "verify_estimates",
+    )?;
     if valid.emit_spec_meta {
         check_min_bytes(
             buffers.spec_meta,
@@ -688,9 +898,98 @@ pub fn encode_draft_select_tree(
             u32::from(valid.emit_spec_meta),
         ],
     );
+    encoder.bind(11, buffers.verify_estimates);
     encoder.dispatch_threadgroups(
         DRAFT_SELECT_TREE_KERNEL,
         valid.lanes,
+        1,
+        DRAFT_SELECT_TG_THREADS,
+    )
+}
+
+/// Encode `draft_select_tree_pool_rows` (`1` threadgroup of `32` threads) onto a
+/// caller-owned compute encoder with zero CPU readback.
+pub fn encode_draft_select_tree_pool_rows(
+    encoder: &Encoder<'_>,
+    params: &DraftSelectPoolParams,
+    buffers: DraftSelectPoolBuffers<'_>,
+) -> Result<(), GpuError> {
+    let lanes = params.lanes as usize;
+    if lanes == 0 || lanes > DRAFT_SELECT_POOL_MAX_LANES {
+        return Err(GpuError::Encode(format!(
+            "draft_select_tree_pool_rows requires 1..={DRAFT_SELECT_POOL_MAX_LANES} lanes, got {lanes}"
+        )));
+    }
+    let tree_elems = lanes * DRAFT_SELECT_MAX_WIDTH;
+    check_min_bytes(
+        buffers.verify_tokens,
+        tree_elems * size_of::<u32>(),
+        "verify_tokens",
+    )?;
+    check_min_bytes(
+        buffers.verify_parent,
+        tree_elems * size_of::<i32>(),
+        "verify_parent",
+    )?;
+    check_min_bytes(
+        buffers.verify_depths,
+        tree_elems * size_of::<u32>(),
+        "verify_depths",
+    )?;
+    check_min_bytes(
+        buffers.verify_anc_masks,
+        tree_elems * size_of::<u32>(),
+        "verify_anc_masks",
+    )?;
+    check_min_bytes(
+        buffers.verify_width,
+        lanes * size_of::<u32>(),
+        "verify_width",
+    )?;
+    check_min_bytes(
+        buffers.verify_estimates,
+        tree_elems * size_of::<f32>(),
+        "verify_estimates",
+    )?;
+    if (params.flags & DRAFT_SELECT_POOL_FLAG_EMIT_SPEC_META) != 0 {
+        check_min_bytes(
+            buffers.spec_meta,
+            lanes * SPEC_TREE_REJECT_META_BYTES,
+            "spec_meta",
+        )?;
+    }
+    if (params.flags & DRAFT_SELECT_POOL_FLAG_WRITE_PACKED) != 0 {
+        check_min_bytes(
+            buffers.packed_tokens,
+            (params.max_total_rows as usize) * size_of::<u32>(),
+            "packed_tokens",
+        )?;
+        check_min_bytes(
+            buffers.packed_lane_meta,
+            (lanes * 2 + 1) * size_of::<u32>(),
+            "packed_lane_meta",
+        )?;
+    }
+
+    check_min_bytes(
+        buffers.pool_params,
+        DRAFT_SELECT_POOL_PARAMS_BYTES,
+        "pool_params",
+    )?;
+
+    encoder.bind(0, buffers.verify_tokens);
+    encoder.bind(1, buffers.verify_parent);
+    encoder.bind(2, buffers.verify_depths);
+    encoder.bind(3, buffers.verify_anc_masks);
+    encoder.bind(4, buffers.verify_width);
+    encoder.bind(5, buffers.verify_estimates);
+    encoder.bind(6, buffers.spec_meta);
+    encoder.bind(7, buffers.packed_tokens);
+    encoder.bind(8, buffers.packed_lane_meta);
+    encoder.bind(9, buffers.pool_params);
+    encoder.dispatch_threadgroups(
+        DRAFT_SELECT_TREE_POOL_ROWS_KERNEL,
+        1,
         1,
         DRAFT_SELECT_TG_THREADS,
     )
@@ -2880,5 +3179,583 @@ mod tests {
         assert!(DraftSelectTreeShape::new(1, DRAFT_SELECT_MAX_POSITIONS + 1, 16, true).is_err());
         assert!(DraftSelectTreeShape::new(1, 7, DRAFT_SELECT_MAX_TOP_K + 1, true).is_err());
         assert!(SpecTreeRejectMeta::from_bytes(&[0u8; 16]).is_err());
+        assert!(DraftSelectPoolParams::new(
+            0,
+            1,
+            16,
+            &[16],
+            &[1],
+            &[0],
+            &[15.0; 17],
+            0.0,
+            0.0,
+            0,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(DraftSelectPoolParams::new(
+            2,
+            2,
+            DRAFT_SELECT_POOL_MAX_TOTAL_ROWS + 1,
+            &[16, 16],
+            &[1, 1],
+            &[0, 0],
+            &[15.0; 33],
+            0.0,
+            0.0,
+            0,
+            false,
+            false,
+        )
+        .is_err());
+        let valid_pool = DraftSelectPoolParams::new(
+            2,
+            16,
+            16,
+            &[16, 16],
+            &[1, 1],
+            &[64_000, 64_000],
+            &[18.0; 33],
+            0.05,
+            0.03,
+            0b10,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(valid_pool.to_bytes().len(), DRAFT_SELECT_POOL_PARAMS_BYTES);
+    }
+
+    #[test]
+    fn gpu_branched_neural_tree_w16_matches_cpu_greedy_and_stochastic_without_lookup() {
+        let device = Device::open(DRAFT_SELECT_TREE_KERNELS).expect("open Metal device");
+        let lanes = 4usize;
+        let slots = 7usize;
+        let top_k = 16usize;
+
+        let mut ids = vec![0u32; lanes * slots * top_k];
+        let mut unary = vec![0.0f32; lanes * slots * top_k];
+        let mut pairs = vec![0.0f32; lanes * slots * top_k * top_k];
+
+        // Moderate-entropy logits where top-2/top-3 candidates compete at each of the
+        // 7 DFlash2 slots so a 16-node branched tree forms without any suffix lookup.
+        for lane in 0..lanes {
+            for s in 0..slots {
+                let base = (lane * slots + s) * top_k;
+                for c in 0..top_k {
+                    ids[base + c] = 2_000 + (lane as u32) * 512 + (s as u32) * 32 + c as u32;
+                    let spread = if s % 2 == 0 { 0.42 } else { 0.55 };
+                    unary[base + c] = 3.2 - (c as f32) * spread;
+                }
+                for p in 0..top_k {
+                    let pbase = ((lane * slots + s) * top_k + p) * top_k;
+                    for c in 0..top_k {
+                        pairs[pbase + c] = if (p + c) % 3 == 0 { 0.18 } else { -0.05 };
+                    }
+                }
+            }
+        }
+
+        // Lane 0: greedy W=16 neural tree, no lookup
+        // Lane 1: stochastic (T=0.6, top_p=0.95, top_k=20) W=16 neural tree, no lookup
+        // Lane 2: greedy W=16 neural tree with uncorroborated lookup + ALLOW_WIDE_LOOKUP
+        //         (must STILL expand to W=16 branched neural tree instead of clamping to slots=7!)
+        // Lane 3: stochastic W=16 neural tree with uncorroborated lookup + ALLOW_WIDE_LOOKUP
+        let uncorroborated_lookup = [99_901u32; 15];
+        let zero_rates = [[0.0f32; 4]; 6];
+        let descs = vec![
+            DraftSelectTreeLaneDesc::greedy(
+                101,
+                15,
+                slots,
+                top_k,
+                DEFAULT_GREEDY_SLOPE,
+                DEFAULT_GREEDY_INTERCEPTS,
+            ),
+            DraftSelectTreeLaneDesc::stochastic(
+                102,
+                15,
+                slots,
+                top_k,
+                0.6,
+                20,
+                0.95,
+                0.0,
+                0xBEEF_1234,
+                42,
+                DEFAULT_SAMPLED_SLOPE,
+                DEFAULT_SAMPLED_INTERCEPTS,
+            ),
+            DraftSelectTreeLaneDesc::greedy(
+                103,
+                15,
+                slots,
+                top_k,
+                DEFAULT_GREEDY_SLOPE,
+                DEFAULT_GREEDY_INTERCEPTS,
+            )
+            .with_linear_chain(false, true)
+            .with_lookup(5, &uncorroborated_lookup, zero_rates),
+            DraftSelectTreeLaneDesc::stochastic(
+                104,
+                15,
+                slots,
+                top_k,
+                0.6,
+                20,
+                0.95,
+                0.0,
+                0xCAFE_5678,
+                77,
+                DEFAULT_SAMPLED_SLOPE,
+                DEFAULT_SAMPLED_INTERCEPTS,
+            )
+            .with_linear_chain(false, true)
+            .with_lookup(5, &uncorroborated_lookup, zero_rates),
+        ];
+
+        let ids_buf = device
+            .buffer_from_bytes(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        let unary_buf = device
+            .buffer_from_bytes(
+                &unary
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let pairs_buf = device
+            .buffer_from_bytes(
+                &pairs
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        let mut ws = DraftSelectTreeWorkspace::new(&device, lanes).unwrap();
+        ws.write_lane_descs(&descs).unwrap();
+        let shape = DraftSelectTreeShape::new(lanes, slots, top_k, true).unwrap();
+        let enc = device.encode().unwrap();
+        encode_draft_select_tree(&enc, shape, ws.buffers(&ids_buf, &unary_buf, &pairs_buf))
+            .unwrap();
+        enc.finish().unwrap();
+
+        let widths: Vec<u32> = ws
+            .verify_width
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let tokens: Vec<u32> = ws
+            .verify_tokens
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let parents: Vec<i32> = ws
+            .verify_parent
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let depths: Vec<u32> = ws
+            .verify_depths
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let masks: Vec<u32> = ws
+            .verify_anc_masks
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let estimates: Vec<f32> = ws
+            .verify_estimates
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let meta_bytes = ws.spec_meta.read_bytes();
+
+        for (lane, desc) in descs.iter().enumerate() {
+            let id_off = lane * slots * top_k;
+            let pair_off = id_off * top_k;
+            let is_stoch = desc.temperature > 0.0;
+            let expected = if is_stoch {
+                cpu_reference_stochastic(
+                    desc,
+                    &ids[id_off..id_off + slots * top_k],
+                    &unary[id_off..id_off + slots * top_k],
+                    &pairs[pair_off..pair_off + slots * top_k * top_k],
+                )
+            } else {
+                cpu_reference_greedy(
+                    desc,
+                    &ids[id_off..id_off + slots * top_k],
+                    &unary[id_off..id_off + slots * top_k],
+                    &pairs[pair_off..pair_off + slots * top_k * top_k],
+                )
+            };
+
+            let w = widths[lane] as usize;
+            assert_eq!(
+                w, 16,
+                "lane {lane} must expand full W=16 branched neural tree without lookup, got {w}"
+            );
+            assert_eq!(w, expected.tokens.len(), "lane {lane} width vs CPU ref");
+
+            let base = lane * DRAFT_SELECT_MAX_WIDTH;
+            let got_toks = &tokens[base..base + w];
+            let got_par = &parents[base..base + w];
+            let got_dep = &depths[base..base + w];
+            let got_mask = &masks[base..base + w];
+            let got_est = &estimates[base..base + w];
+
+            assert_eq!(got_toks, expected.tokens.as_slice(), "lane {lane} tokens");
+            assert_eq!(got_par, expected.parent.as_slice(), "lane {lane} parents");
+            assert_eq!(got_dep, expected.depths.as_slice(), "lane {lane} depths");
+            assert_eq!(
+                got_mask,
+                expected.anc_masks.as_slice(),
+                "lane {lane} anc_masks"
+            );
+
+            // Structural invariants: genuine branching (`max_depth <= slots = 7`, `w = 16`),
+            // valid ancestor masks, zero duplicate `(parent, token)` siblings, parent est >= child est.
+            let max_depth = got_dep.iter().copied().max().unwrap_or(0) as usize;
+            assert!(
+                max_depth <= slots,
+                "lane {lane} branched neural tree max_depth {max_depth} exceeds slots {slots}"
+            );
+            assert!((got_est[0] - 1.0).abs() < 1e-6);
+            let mut seen_edges = std::collections::BTreeSet::new();
+            for r in 1..w {
+                let p = got_par[r];
+                assert!(p >= 0 && (p as usize) < r, "lane {lane} row {r} parent {p}");
+                let pu = p as usize;
+                assert_eq!(got_dep[r], got_dep[pu] + 1);
+                assert_eq!(got_mask[r], got_mask[pu] | (1u32 << r));
+                assert!(
+                    seen_edges.insert((pu, got_toks[r])),
+                    "lane {lane} duplicate sibling edge ({pu}, {})",
+                    got_toks[r]
+                );
+                assert!(
+                    got_est[r].is_finite() && got_est[r] >= 0.0 && got_est[r] <= got_est[pu] + 1e-6,
+                    "lane {lane} row {r} estimate {} > parent estimate {}",
+                    got_est[r],
+                    got_est[pu]
+                );
+            }
+
+            if is_stoch {
+                let meta = SpecTreeRejectMeta::from_bytes(
+                    &meta_bytes[SpecTreeRejectMeta::lane_byte_offset(lane)
+                        ..SpecTreeRejectMeta::lane_byte_offset(lane) + SPEC_TREE_REJECT_META_BYTES],
+                )
+                .unwrap();
+                for (r, &expected_dep) in got_dep.iter().enumerate().take(w) {
+                    let [n_cands, n_ch, e_off, dep] = meta.row_meta[r];
+                    assert_eq!(dep, expected_dep);
+                    assert_eq!(meta.row_steps[r], desc.step_base + u64::from(dep));
+                    for j in 0..(n_ch as usize) {
+                        let e = e_off as usize + j;
+                        let child_row = meta.edge_meta[e][0] as usize;
+                        let cand_slot = meta.edge_meta[e][1] as usize;
+                        assert!(child_row < w && got_par[child_row] == r as i32);
+                        assert_eq!(meta.cand_ids[r][cand_slot], got_toks[child_row]);
+                        let psum: f32 = meta.cand_probs[e][..(n_cands as usize)].iter().sum();
+                        assert!((psum - 1.0).abs() <= 1e-4);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_draft_select_tree_pool_rows_allocates_asymmetric_m16_tile_and_compacts_spec_meta() {
+        let device = Device::open(DRAFT_SELECT_TREE_KERNELS).expect("open Metal device");
+        let lanes = 2usize;
+        let slots = 7usize;
+        let top_k = 16usize;
+
+        let mut ids = vec![0u32; lanes * slots * top_k];
+        let mut unary = vec![0.0f32; lanes * slots * top_k];
+        let pairs = vec![0.0f32; lanes * slots * top_k * top_k];
+
+        // Lane 0: high-confidence branched neural tree (strong top-2/top-3 candidates).
+        for s in 0..slots {
+            let base = s * top_k;
+            ids[base] = 3_000 + (s as u32) * 32;
+            unary[base] = 4.5;
+            ids[base + 1] = 3_001 + (s as u32) * 32;
+            unary[base + 1] = 3.8;
+            for c in 2..top_k {
+                ids[base + c] = 3_000 + (s as u32) * 32 + c as u32;
+                unary[base + c] = -2.0 - (c as f32) * 0.25;
+            }
+        }
+        // Lane 1: low-confidence high-entropy logits (flat distribution over 16 candidates).
+        for s in 0..slots {
+            let base = (slots + s) * top_k;
+            for c in 0..top_k {
+                ids[base + c] = 6_000 + (s as u32) * 32 + c as u32;
+                unary[base + c] = 0.08 - (c as f32) * 0.01;
+            }
+        }
+
+        let descs = vec![
+            DraftSelectTreeLaneDesc::stochastic(
+                501,
+                15,
+                slots,
+                top_k,
+                0.6,
+                20,
+                0.95,
+                0.0,
+                0x1111_2222,
+                10,
+                DEFAULT_SAMPLED_SLOPE,
+                DEFAULT_SAMPLED_INTERCEPTS,
+            )
+            .with_deterministic_estimates(true),
+            DraftSelectTreeLaneDesc::stochastic(
+                502,
+                15,
+                slots,
+                top_k,
+                0.6,
+                20,
+                0.95,
+                0.0,
+                0x3333_4444,
+                20,
+                DEFAULT_SAMPLED_SLOPE,
+                DEFAULT_SAMPLED_INTERCEPTS,
+            )
+            .with_deterministic_estimates(true),
+        ];
+
+        let ids_buf = device
+            .buffer_from_bytes(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        let unary_buf = device
+            .buffer_from_bytes(
+                &unary
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let pairs_buf = device
+            .buffer_from_bytes(
+                &pairs
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        // Hardware-measured Apple M5 Max c=2 step costs (M16 tile ~17.99 ms, M32 cliff >22 ms).
+        let mut step_cost_ms = [0.0f32; DRAFT_SELECT_POOL_MAX_TOTAL_ROWS + 1];
+        for (r, slot) in step_cost_ms.iter_mut().enumerate() {
+            *slot = if r <= 4 {
+                14.0
+            } else if r <= 8 {
+                15.04
+            } else if r <= 16 {
+                15.04 + (17.99 - 15.04) * ((r - 8) as f32 / 8.0)
+            } else {
+                17.99 + 0.55 * ((r - 16) as f32)
+            };
+        }
+
+        // Run fixed-tile M16 pooled split (`min_total_rows = 16, max_total_rows = 16`)
+        // in ONE command buffer directly after `draft_select_tree_gpu`.
+        let pool_params = DraftSelectPoolParams::new(
+            lanes,
+            16,
+            16,
+            &[16, 16],
+            &[1, 1],
+            &[4_096, 4_096],
+            &step_cost_ms,
+            0.0,
+            0.0,
+            0b11,
+            true,
+            true,
+        )
+        .unwrap();
+
+        let mut ws = DraftSelectTreeWorkspace::new(&device, lanes).unwrap();
+        ws.write_lane_descs(&descs).unwrap();
+        ws.write_pool_params(&pool_params).unwrap();
+        let shape = DraftSelectTreeShape::new(lanes, slots, top_k, true).unwrap();
+        let enc = device.encode().unwrap();
+        encode_draft_select_tree(&enc, shape, ws.buffers(&ids_buf, &unary_buf, &pairs_buf))
+            .unwrap();
+        encode_draft_select_tree_pool_rows(&enc, &pool_params, ws.pool_buffers()).unwrap();
+        enc.finish().unwrap();
+
+        let widths: Vec<u32> = ws
+            .verify_width
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let tokens: Vec<u32> = ws
+            .verify_tokens
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let parents: Vec<i32> = ws
+            .verify_parent
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let depths: Vec<u32> = ws
+            .verify_depths
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let masks: Vec<u32> = ws
+            .verify_anc_masks
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let raw_estimates: Vec<f32> = ws
+            .verify_estimates
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let packed_tokens: Vec<u32> = ws
+            .packed_tokens
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let packed_meta: Vec<u32> = ws
+            .packed_lane_meta
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let meta_bytes = ws.spec_meta.read_bytes();
+
+        let w0 = widths[0] as usize;
+        let w1 = widths[1] as usize;
+        assert_eq!(w0 + w1, 16, "fixed M16 tile must sum to 16 rows");
+        assert!(
+            w0 > 8 && w1 < 8,
+            "high-confidence Lane 0 ({w0}) must take > 8 rows and low-confidence Lane 1 ({w1}) < 8 rows"
+        );
+        assert_eq!(packed_meta[0], 0);
+        assert_eq!(packed_meta[1], w0 as u32);
+        assert_eq!(packed_meta[2], w0 as u32);
+        assert_eq!(packed_meta[3], w1 as u32);
+        assert_eq!(packed_meta[4], 16);
+
+        // Verify un-pruned `verify_estimates` is preserved read-only across all 16 nodes per lane,
+        // and that pooled `(w0, w1)` beats static `(8, 8)` in expected tokens/ms!
+        let mut sorted0 = raw_estimates[1..16].to_vec();
+        let mut sorted1 = raw_estimates[17..32].to_vec();
+        sorted0.sort_by(|a, b| b.total_cmp(a));
+        sorted1.sort_by(|a, b| b.total_cmp(a));
+        let pooled_expected: f32 =
+            2.0 + sorted0[..(w0 - 1)].iter().sum::<f32>() + sorted1[..(w1 - 1)].iter().sum::<f32>();
+        let static_expected: f32 =
+            2.0 + sorted0[..7].iter().sum::<f32>() + sorted1[..7].iter().sum::<f32>();
+        let pooled_tok_per_ms = pooled_expected / step_cost_ms[16];
+        let static_tok_per_ms = static_expected / step_cost_ms[16];
+        assert!(
+            pooled_tok_per_ms > static_tok_per_ms,
+            "pooled ({w0},{w1}) yield {pooled_tok_per_ms:.4} tok/ms must strictly exceed static (8,8) {static_tok_per_ms:.4} tok/ms"
+        );
+
+        // Verify compacted tree structure, packed tokens, and lossless remapped `SpecTreeRejectMeta`.
+        for lane in 0..lanes {
+            let w = widths[lane] as usize;
+            let base = lane * DRAFT_SELECT_MAX_WIDTH;
+            let p_off = packed_meta[lane * 2] as usize;
+            assert_eq!(&packed_tokens[p_off..p_off + w], &tokens[base..base + w]);
+            assert_eq!(parents[base], -1);
+            assert_eq!(depths[base], 0);
+            assert_eq!(masks[base], 1);
+            for r in 1..w {
+                let p = parents[base + r];
+                assert!(p >= 0 && (p as usize) < r);
+                assert_eq!(depths[base + r], depths[base + p as usize] + 1);
+                assert_eq!(masks[base + r], masks[base + p as usize] | (1u32 << r));
+            }
+            let meta = SpecTreeRejectMeta::from_bytes(
+                &meta_bytes[SpecTreeRejectMeta::lane_byte_offset(lane)
+                    ..SpecTreeRejectMeta::lane_byte_offset(lane) + SPEC_TREE_REJECT_META_BYTES],
+            )
+            .unwrap();
+            let mut total_edges = 0usize;
+            for r in 0..w {
+                let [n_cands, n_ch, e_off, dep] = meta.row_meta[r];
+                assert_eq!(dep, depths[base + r]);
+                assert_eq!(meta.row_steps[r], descs[lane].step_base + u64::from(dep));
+                total_edges += n_ch as usize;
+                for j in 0..(n_ch as usize) {
+                    let e = e_off as usize + j;
+                    let child_row = meta.edge_meta[e][0] as usize;
+                    let cand_slot = meta.edge_meta[e][1] as usize;
+                    assert!(
+                        child_row < w && parents[base + child_row] == r as i32,
+                        "lane {lane} row {r} edge {e} child_row {child_row} invalid for w={w}"
+                    );
+                    assert_eq!(meta.cand_ids[r][cand_slot], tokens[base + child_row]);
+                    let psum: f32 = meta.cand_probs[e][..(n_cands as usize)].iter().sum();
+                    assert!((psum - 1.0).abs() <= 1e-4);
+                }
+            }
+            assert_eq!(
+                total_edges,
+                w - 1,
+                "lane {lane} compacted tree of width {w} must have exactly {} edges",
+                w - 1
+            );
+        }
     }
 }

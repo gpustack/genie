@@ -914,14 +914,16 @@ struct BlockSparseTileListR8TgMem {
     uint simd_counts[8u];                                    //     32 B
 };
 
-kernel void block_sparse_tile_list_r8(
-    device const int* block_indices [[buffer(0)]],
-    device const int* query_ends [[buffer(1)]],
-    device uint* tile_lists [[buffer(2)]],
-    device uint* tile_counts [[buffer(3)]],
-    constant BlockSparseTileListR8Params& p [[buffer(4)]],
-    uint tile_idx [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+inline void block_sparse_tile_list_r8_core(
+    device const int* block_indices,
+    device const int* query_ends,
+    device uint* tile_lists,
+    device uint* tile_counts,
+    BlockSparseTileListR8Params p,
+    uint topk_stride,
+    uint tile_idx,
+    uint tid,
+    threadgroup BlockSparseTileListR8TgMem& tg) {
     static_assert(sizeof(BlockSparseTileListR8TgMem) <= 32768u,
                   "block_sparse_tile_list_r8 TG SRAM must stay <= 32,768 B on Apple10");
 
@@ -930,7 +932,6 @@ kernel void block_sparse_tile_list_r8(
         return;
     }
 
-    threadgroup BlockSparseTileListR8TgMem tg;
     const uint r_valid = min(BS_R8_TILE_ROWS, p.tokens - t_base);
     const uint sg = tid >> 5u;   // 0..7
     const uint lane = tid & 31u; // 0..31
@@ -995,7 +996,7 @@ kernel void block_sparse_tile_list_r8(
         if (sg < r_valid) {
             const uint row_bit = 1u << sg;
             const int ve_r = tg.valid_ends[sg];
-            device const int* row_blks = block_indices + ulong(t_base + sg) * ulong(p.topk_blocks);
+            device const int* row_blks = block_indices + ulong(t_base + sg) * ulong(topk_stride);
             for (uint slot = lane; slot < p.topk_blocks; slot += 32u) {
                 const int b = row_blks[slot];
                 if (b >= 0 && uint(b) >= pass_b0 && uint(b) < pass_b1
@@ -1102,6 +1103,19 @@ kernel void block_sparse_tile_list_r8(
     }
 }
 
+kernel void block_sparse_tile_list_r8(
+    device const int* block_indices [[buffer(0)]],
+    device const int* query_ends [[buffer(1)]],
+    device uint* tile_lists [[buffer(2)]],
+    device uint* tile_counts [[buffer(3)]],
+    constant BlockSparseTileListR8Params& p [[buffer(4)]],
+    uint tile_idx [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup BlockSparseTileListR8TgMem tg;
+    block_sparse_tile_list_r8_core(
+        block_indices, query_ends, tile_lists, tile_counts, p, p.topk_blocks, tile_idx, tid, tg);
+}
+
 struct BlockSparseGqaR8Params {
     uint tokens;
     uint num_q_heads;
@@ -1146,7 +1160,7 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
     device const int* query_ends,
     device float* out_or_partial,
     device float* meta,
-    constant BlockSparseGqaR8Params& p,
+    BlockSparseGqaR8Params p,
     uint tree_base,
     uint anc_mask_offset,
     device const uint* anc_masks_buf,
@@ -2080,3 +2094,455 @@ kernel void block_indexer_score_tensor_bf16(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Multi-Lane (`<= 8` lanes) Batched QSA Verify Kernels
+// (`block_indexer_q_f32_mrope_bf16_batched8`, `block_indexer_score_bf16_batched8`,
+//  `block_sparse_q_bf16_r8_batched8`, `block_sparse_tile_list_r8_batched8`,
+//  `block_sparse_gqa_tree_buf_tensor_hd256_{bf16,int8}_r8_batched8`)
+// ---------------------------------------------------------------------------
+
+struct BlockIndexerQPrepLaneDesc {
+    uint row_offset;
+    uint tokens;
+    uint pos_offset;
+    uint _pad0;
+};
+
+struct BlockIndexerQPrepBatched8Params {
+    uint num_lanes;
+    uint num_heads;
+    uint head_dim;
+    uint rotary_dim;
+    float theta_base;
+    uint _pad0;
+    BlockIndexerQPrepLaneDesc lanes[8];
+};
+
+// Multi-lane (up to 8 lanes) prenormed FP32 -> BF16 interleaved 3D MRoPE for
+// block-indexer queries. Grid: `(num_heads, max_lane_tokens, num_lanes)`, TG: `(64, 1, 1)`.
+kernel void block_indexer_q_f32_mrope_bf16_batched8(
+    device const float* q_in [[buffer(0)]],
+    device const uchar* selector [[buffer(1)]],
+    device bfloat* q_out [[buffer(2)]],
+    device const int* pos0 [[buffer(3)]],
+    device const int* pos1 [[buffer(4)]],
+    device const int* pos2 [[buffer(5)]],
+    device const int* pos3 [[buffer(6)]],
+    device const int* pos4 [[buffer(7)]],
+    device const int* pos5 [[buffer(8)]],
+    device const int* pos6 [[buffer(9)]],
+    device const int* pos7 [[buffer(10)]],
+    constant BlockIndexerQPrepBatched8Params& bp [[buffer(11)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_dim [[threads_per_threadgroup]]) {
+    const uint lane = group.z;
+    const uint h = group.x;
+    const uint t = group.y;
+    if (lane >= bp.num_lanes || lane >= 8u || h >= bp.num_heads
+        || bp.head_dim == 0u || bp.head_dim > BS_IDX_MAX_HEAD_DIM) {
+        return;
+    }
+    const BlockIndexerQPrepLaneDesc ld = bp.lanes[lane];
+    if (t >= ld.tokens) {
+        return;
+    }
+    device const int* positions = (lane < 4u)
+        ? ((lane < 2u) ? ((lane == 0u) ? pos0 : pos1) : ((lane == 2u) ? pos2 : pos3))
+        : ((lane < 6u) ? ((lane == 4u) ? pos4 : pos5) : ((lane == 6u) ? pos6 : pos7));
+
+    threadgroup float smem_val[BS_IDX_MAX_HEAD_DIM];
+    const uint tg_size = tg_dim.x;
+    const ulong head_base =
+        (ulong(ld.row_offset + t) * ulong(bp.num_heads) + ulong(h)) * ulong(bp.head_dim);
+    for (uint d = tid; d < bp.head_dim; d += tg_size) {
+        smem_val[d] = q_in[head_base + ulong(d)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint rot_half = bp.rotary_dim >> 1u;
+    const ulong pos_row = ulong(ld.pos_offset + t) * 3ul;
+    device bfloat* dst = q_out + head_base;
+    for (uint d = tid; d < bp.head_dim; d += tg_size) {
+        if (d < rot_half) {
+            const uint axis = uint(selector[d]);
+            const float coord = float(positions[pos_row + ulong(axis)]);
+            const float freq = coord * pow(bp.theta_base, -2.0f * float(d) / float(bp.rotary_dim));
+            const float c = cos(freq);
+            const float s = sin(freq);
+            const float x0 = smem_val[d];
+            const float x1 = smem_val[d + rot_half];
+            dst[d] = bs_f32_to_bf16_rne(x0 * c - x1 * s);
+            dst[d + rot_half] = bs_f32_to_bf16_rne(x0 * s + x1 * c);
+        } else if (d >= bp.rotary_dim) {
+            dst[d] = bs_f32_to_bf16_rne(smem_val[d]);
+        }
+    }
+}
+
+struct BlockIndexerScoreLaneDesc {
+    uint row_offset;
+    uint tokens;
+    uint num_blocks;
+    uint query_offset;
+};
+
+struct BlockIndexerScoreBatched8Params {
+    uint num_lanes;
+    uint num_heads;
+    uint head_dim;
+    uint block_size;
+    uint score_stride;
+    float inv_sqrt_dim;
+    BlockIndexerScoreLaneDesc lanes[8];
+};
+
+// Multi-lane (up to 8 lanes) BF16 block indexer scorer (`1` simdgroup scores up to
+// `4` consecutive blocks per lane, matching `block_indexer_score_bf16` bit-for-bit).
+// Grid: `(ceil_div(max_lane_blocks, 4), max_lane_tokens, num_lanes)`, TG: `(32, 1, 1)`.
+kernel void block_indexer_score_bf16_batched8(
+    device const bfloat* q [[buffer(0)]],
+    device float* scores [[buffer(1)]],
+    device const bfloat* pk0 [[buffer(2)]],
+    device const bfloat* pk1 [[buffer(3)]],
+    device const bfloat* pk2 [[buffer(4)]],
+    device const bfloat* pk3 [[buffer(5)]],
+    device const bfloat* pk4 [[buffer(6)]],
+    device const bfloat* pk5 [[buffer(7)]],
+    device const bfloat* pk6 [[buffer(8)]],
+    device const bfloat* pk7 [[buffer(9)]],
+    constant BlockIndexerScoreBatched8Params& bp [[buffer(10)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    const uint lane = tg_pos.z;
+    const uint b0 = tg_pos.x * 4u;
+    const uint t = tg_pos.y;
+    if (lane >= bp.num_lanes || lane >= 8u) {
+        return;
+    }
+    const BlockIndexerScoreLaneDesc ld = bp.lanes[lane];
+    if (b0 >= ld.num_blocks || t >= ld.tokens) {
+        return;
+    }
+    device const bfloat* pooled_k = (lane < 4u)
+        ? ((lane < 2u) ? ((lane == 0u) ? pk0 : pk1) : ((lane == 2u) ? pk2 : pk3))
+        : ((lane < 6u) ? ((lane == 4u) ? pk4 : pk5) : ((lane == 6u) ? pk6 : pk7));
+
+    const uint query_end = ld.query_offset + t + 1u;
+    const uint complete_blocks = query_end / bp.block_size;
+    const uint b_end = min(b0 + 4u, ld.num_blocks);
+    device float* score_row = scores + ulong(ld.row_offset + t) * ulong(bp.score_stride);
+
+    if (bp.num_heads == 4u && bp.head_dim == 128u) {
+        const ulong q_t_base = ulong(ld.row_offset + t) * 512ul;
+        const float4 q0 = float4(*reinterpret_cast<device const bfloat4*>(q + q_t_base + ulong(simd_lid) * 4ul));
+        const float4 q1 = float4(*reinterpret_cast<device const bfloat4*>(q + q_t_base + 128ul + ulong(simd_lid) * 4ul));
+        const float4 q2 = float4(*reinterpret_cast<device const bfloat4*>(q + q_t_base + 256ul + ulong(simd_lid) * 4ul));
+        const float4 q3 = float4(*reinterpret_cast<device const bfloat4*>(q + q_t_base + 384ul + ulong(simd_lid) * 4ul));
+        for (uint b = b0; b < b_end; ++b) {
+            if (b >= complete_blocks) {
+                if (simd_lid == 0u) {
+                    score_row[b] = -INFINITY;
+                }
+                continue;
+            }
+            const float4 kv = float4(*reinterpret_cast<device const bfloat4*>(
+                pooled_k + ulong(b) * 128ul + ulong(simd_lid) * 4ul));
+            const float d0 = simd_sum(dot(q0, kv));
+            const float d1 = simd_sum(dot(q1, kv));
+            const float d2 = simd_sum(dot(q2, kv));
+            const float d3 = simd_sum(dot(q3, kv));
+            if (simd_lid == 0u) {
+                float total = 0.0f;
+                if (d0 > 0.0f) total += d0;
+                if (d1 > 0.0f) total += d1;
+                if (d2 > 0.0f) total += d2;
+                if (d3 > 0.0f) total += d3;
+                score_row[b] = total * bp.inv_sqrt_dim;
+            }
+        }
+        return;
+    }
+
+    for (uint b = b0; b < b_end; ++b) {
+        if (b >= complete_blocks) {
+            if (simd_lid == 0u) {
+                score_row[b] = -INFINITY;
+            }
+            continue;
+        }
+        device const bfloat* k_row = pooled_k + ulong(b) * ulong(bp.head_dim);
+        float total_score = 0.0f;
+        for (uint h = 0u; h < bp.num_heads; ++h) {
+            device const bfloat* q_row =
+                q + (ulong(ld.row_offset + t) * ulong(bp.num_heads) + ulong(h)) * ulong(bp.head_dim);
+            float dsum = 0.0f;
+            for (uint d = simd_lid; d < bp.head_dim; d += 32u) {
+                dsum = fma(float(q_row[d]), float(k_row[d]), dsum);
+            }
+            dsum = simd_sum(dsum);
+            if (dsum > 0.0f) {
+                total_score += dsum;
+            }
+        }
+        if (simd_lid == 0u) {
+            score_row[b] = total_score * bp.inv_sqrt_dim;
+        }
+    }
+}
+
+struct BlockSparseQPackR8LaneDesc {
+    uint row_offset;
+    uint tokens;
+};
+
+struct BlockSparseQPackR8Batched8Params {
+    uint num_lanes;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint q_groups;
+    uint lane_tile_q_elems;
+    BlockSparseQPackR8LaneDesc lanes[8];
+};
+
+// Multi-lane (up to 8 lanes) RNE BF16 query packing for `r8` block-sparse GQA.
+// Grid: `(kv_groups, max_tiles, num_lanes)`, TG: `(256, 1, 1)`.
+kernel void block_sparse_q_bf16_r8_batched8(
+    device const float* q [[buffer(0)]],
+    device bfloat* tile_q [[buffer(1)]],
+    constant BlockSparseQPackR8Batched8Params& bp [[buffer(2)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = group.z;
+    const uint kv_groups = bp.num_kv_heads * bp.q_groups;
+    const uint tile_idx = group.y;
+    if (lane >= bp.num_lanes || lane >= 8u || group.x >= kv_groups || bp.head_dim != 256u) {
+        return;
+    }
+    const BlockSparseQPackR8LaneDesc ld = bp.lanes[lane];
+    const uint t_base = tile_idx * BS_R8_TILE_ROWS;
+    if (t_base >= ld.tokens) {
+        return;
+    }
+    const uint kv_head = group.x / bp.q_groups;
+    const uint qg = group.x % bp.q_groups;
+    const uint gqa = bp.num_q_heads / bp.num_kv_heads;
+    const uint q_head_base = kv_head * gqa + qg * BS_R8_GQA_GROUP;
+    const uint q_valid = min(BS_R8_GQA_GROUP, (kv_head + 1u) * gqa - q_head_base);
+    const uint r_valid = min(BS_R8_TILE_ROWS, ld.tokens - t_base);
+
+    const uint m = tid >> 2u;          // 0..63
+    const uint d0 = (tid & 3u) * 64u;  // 0, 64, 128, 192
+    const uint r_tok = m >> 3u;
+    const uint qh_l = m & 7u;
+
+    device bfloat* dst_tile = tile_q
+        + ulong(lane) * ulong(bp.lane_tile_q_elems)
+        + ulong(tile_idx * kv_groups + group.x) * (64ul * 256ul);
+    device bfloat4* dst4 = reinterpret_cast<device bfloat4*>(dst_tile + m * 256u + d0);
+    if (r_tok < r_valid && qh_l < q_valid) {
+        device const float4* src4 = reinterpret_cast<device const float4*>(
+            q + ((ulong(ld.row_offset + t_base + r_tok) * ulong(bp.num_q_heads)
+                + ulong(q_head_base + qh_l)) * 256ul + ulong(d0)));
+        #pragma unroll
+        for (uint u = 0u; u < 16u; ++u) {
+            dst4[u] = bfloat4(src4[u]);
+        }
+    } else {
+        #pragma unroll
+        for (uint u = 0u; u < 16u; ++u) {
+            dst4[u] = bfloat4(bfloat(0.0f));
+        }
+    }
+}
+
+struct BlockSparseTileListR8LaneDesc {
+    uint row_offset;
+    uint tokens;
+    uint topk_blocks;
+    uint cache_len;
+    uint tree_base_plus1;
+    uint _pad0;
+};
+
+struct BlockSparseTileListR8Batched8Params {
+    uint num_lanes;
+    uint topk_stride;
+    uint block_size;
+    uint list_stride;
+    uint max_tiles_per_lane;
+    uint _pad0;
+    BlockSparseTileListR8LaneDesc lanes[8];
+};
+
+// Multi-lane (up to 8 lanes) `r8` block-list union for speculative tree / causal verify.
+// Grid: `(max_tiles_per_lane, num_lanes, 1)`, TG: `(256, 1, 1)`.
+kernel void block_sparse_tile_list_r8_batched8(
+    device const int* block_indices [[buffer(0)]],
+    device const int* query_ends [[buffer(1)]],
+    device uint* tile_lists [[buffer(2)]],
+    device uint* tile_counts [[buffer(3)]],
+    constant BlockSparseTileListR8Batched8Params& bp [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup BlockSparseTileListR8TgMem tg;
+    const uint lane = tg_pos.y;
+    const uint tile_idx = tg_pos.x;
+    if (lane >= bp.num_lanes || lane >= 8u || tile_idx >= bp.max_tiles_per_lane) {
+        return;
+    }
+    const BlockSparseTileListR8LaneDesc ld = bp.lanes[lane];
+    BlockSparseTileListR8Params lp;
+    lp.tokens = ld.tokens;
+    lp.topk_blocks = ld.topk_blocks;
+    lp.block_size = bp.block_size;
+    lp.cache_len = ld.cache_len;
+    lp.list_stride = bp.list_stride;
+    lp.tree_base_plus1 = ld.tree_base_plus1;
+    block_sparse_tile_list_r8_core(
+        block_indices + ulong(ld.row_offset) * ulong(bp.topk_stride),
+        query_ends + ulong(ld.row_offset),
+        tile_lists + ulong(lane * bp.max_tiles_per_lane) * ulong(bp.list_stride),
+        tile_counts + ulong(lane * bp.max_tiles_per_lane),
+        lp, bp.topk_stride, tile_idx, tid, tg);
+}
+
+struct BlockSparseGqaTreeBufR8LaneDesc {
+    uint row_offset;
+    uint tokens;
+    uint cache_len;
+    uint tree_base;
+    uint anc_mask_offset;
+    uint partial_slot_base;
+};
+
+struct BlockSparseGqaTreeBufR8Batched8Params {
+    uint num_lanes;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint block_size;
+    uint kv_row_bytes;
+    uint kv_scales_offset;
+    uint splits;
+    uint q_groups;
+    uint list_stride;
+    uint max_tiles_per_lane;
+    uint lane_tile_q_elems;
+    float scale;
+    uint _pad0;
+    BlockSparseGqaTreeBufR8LaneDesc lanes[8];
+};
+
+using BlockSparseTreeBufTensorR8Batched8Fn = void(
+    device const bfloat*,
+    device const uint*,
+    device const uint*,
+    device const int*,
+    device float*,
+    device float*,
+    constant BlockSparseGqaTreeBufR8Batched8Params&,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device const uint*, device const uint*, device const uint*, device const uint*,
+    device const uint*, device const uint*, device const uint*, device const uint*,
+    uint3,
+    uint);
+
+// Multi-lane (up to 8 lanes) Metal 4 TensorOps `r8` tree-masked block-sparse GQA (`HD = 256`).
+// Grid: `(splits * kv_groups, max_tiles_per_lane, num_lanes)`, TG: `(256, 1, 1)`.
+template <uint FMT>
+kernel void block_sparse_gqa_tree_buf_tensor_hd256_r8_batched8_impl(
+    device const bfloat* tile_q_all [[buffer(0)]],
+    device const uint* tile_lists_all [[buffer(1)]],
+    device const uint* tile_counts_all [[buffer(2)]],
+    device const int* query_ends_all [[buffer(3)]],
+    device float* out_or_partial_all [[buffer(4)]],
+    device float* meta_all [[buffer(5)]],
+    constant BlockSparseGqaTreeBufR8Batched8Params& bp [[buffer(6)]],
+    device const uchar* k0 [[buffer(7)]],
+    device const uchar* k1 [[buffer(8)]],
+    device const uchar* k2 [[buffer(9)]],
+    device const uchar* k3 [[buffer(10)]],
+    device const uchar* k4 [[buffer(11)]],
+    device const uchar* k5 [[buffer(12)]],
+    device const uchar* k6 [[buffer(13)]],
+    device const uchar* k7 [[buffer(14)]],
+    device const uchar* v0 [[buffer(15)]],
+    device const uchar* v1 [[buffer(16)]],
+    device const uchar* v2 [[buffer(17)]],
+    device const uchar* v3 [[buffer(18)]],
+    device const uchar* v4 [[buffer(19)]],
+    device const uchar* v5 [[buffer(20)]],
+    device const uchar* v6 [[buffer(21)]],
+    device const uchar* v7 [[buffer(22)]],
+    device const uint* anc0 [[buffer(23)]],
+    device const uint* anc1 [[buffer(24)]],
+    device const uint* anc2 [[buffer(25)]],
+    device const uint* anc3 [[buffer(26)]],
+    device const uint* anc4 [[buffer(27)]],
+    device const uint* anc5 [[buffer(28)]],
+    device const uint* anc6 [[buffer(29)]],
+    device const uint* anc7 [[buffer(30)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup BlockSparseTensorR8TgMem tg_mem;
+    const uint lane = group.z;
+    if (lane >= bp.num_lanes || lane >= 8u) {
+        return;
+    }
+    const BlockSparseGqaTreeBufR8LaneDesc ld = bp.lanes[lane];
+    if (group.y * BS_R8_TILE_ROWS >= ld.tokens) {
+        return;
+    }
+    device const uchar* k_cache = (lane < 4u)
+        ? ((lane < 2u) ? ((lane == 0u) ? k0 : k1) : ((lane == 2u) ? k2 : k3))
+        : ((lane < 6u) ? ((lane == 4u) ? k4 : k5) : ((lane == 6u) ? k6 : k7));
+    device const uchar* v_cache = (lane < 4u)
+        ? ((lane < 2u) ? ((lane == 0u) ? v0 : v1) : ((lane == 2u) ? v2 : v3))
+        : ((lane < 6u) ? ((lane == 4u) ? v4 : v5) : ((lane == 6u) ? v6 : v7));
+    device const uint* anc_masks_buf = (lane < 4u)
+        ? ((lane < 2u) ? ((lane == 0u) ? anc0 : anc1) : ((lane == 2u) ? anc2 : anc3))
+        : ((lane < 6u) ? ((lane == 4u) ? anc4 : anc5) : ((lane == 6u) ? anc6 : anc7));
+
+    BlockSparseGqaR8Params lp;
+    lp.tokens = ld.tokens;
+    lp.num_q_heads = bp.num_q_heads;
+    lp.num_kv_heads = bp.num_kv_heads;
+    lp.head_dim = bp.head_dim;
+    lp.block_size = bp.block_size;
+    lp.cache_len = ld.cache_len;
+    lp.kv_row_bytes = bp.kv_row_bytes;
+    lp.kv_scales_offset = bp.kv_scales_offset;
+    lp.splits = bp.splits;
+    lp.q_groups = bp.q_groups;
+    lp.list_stride = bp.list_stride;
+    lp.scale = bp.scale;
+
+    device const bfloat* tile_q = tile_q_all + ulong(lane) * ulong(bp.lane_tile_q_elems);
+    device const uint* tile_lists =
+        tile_lists_all + ulong(lane * bp.max_tiles_per_lane) * ulong(bp.list_stride);
+    device const uint* tile_counts = tile_counts_all + ulong(lane * bp.max_tiles_per_lane);
+    device const int* query_ends = query_ends_all + ulong(ld.row_offset);
+    device float* dst_buf = (bp.splits <= 1u)
+        ? (out_or_partial_all + ulong(ld.row_offset) * ulong(bp.num_q_heads) * 256ul)
+        : (out_or_partial_all + ulong(ld.partial_slot_base) * 256ul);
+    device float* meta_buf = meta_all + ulong(ld.partial_slot_base) * 2ul;
+
+    block_sparse_gqa_tensor_hd256_r8_core<FMT, true>(
+        tile_q, k_cache, v_cache, tile_lists, tile_counts, query_ends,
+        dst_buf, meta_buf, lp, ld.tree_base, ld.anc_mask_offset,
+        anc_masks_buf, tg_mem, uint2(group.x, group.y), tid);
+}
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd256_bf16_r8_batched8")]]
+kernel BlockSparseTreeBufTensorR8Batched8Fn
+    block_sparse_gqa_tree_buf_tensor_hd256_r8_batched8_impl<BS_TENSOR_FMT_BF16>;
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd256_int8_r8_batched8")]]
+kernel BlockSparseTreeBufTensorR8Batched8Fn
+    block_sparse_gqa_tree_buf_tensor_hd256_r8_batched8_impl<BS_TENSOR_FMT_INT8>;

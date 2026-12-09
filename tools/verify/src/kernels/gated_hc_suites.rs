@@ -8,35 +8,45 @@ use metal::kv_pool::KvFormat;
 use metal::nn::gated_hc::{
     block_sparse_r8_partial_bytes, block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
     block_sparse_tree_r8_partial_bytes, encode_bf16_router_shared_gate_f16x,
-    encode_block_indexer_q_f32_rmsnorm_mrope_bf16, encode_block_indexer_q_rmsnorm_mrope_bf16,
-    encode_block_indexer_score, encode_block_indexer_score_bf16, encode_block_indexer_topk,
-    encode_block_pool_mean, encode_block_pool_rmsnorm_mrope_bf16, encode_block_sparse_gqa,
-    encode_block_sparse_gqa_direct, encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor,
+    encode_block_indexer_q_f32_mrope_bf16_batched8, encode_block_indexer_q_f32_rmsnorm_mrope_bf16,
+    encode_block_indexer_q_rmsnorm_mrope_bf16, encode_block_indexer_score,
+    encode_block_indexer_score_bf16, encode_block_indexer_score_bf16_batched8,
+    encode_block_indexer_topk, encode_block_indexer_topk_batched8, encode_block_pool_mean,
+    encode_block_pool_rmsnorm_mrope_bf16, encode_block_sparse_gqa, encode_block_sparse_gqa_direct,
+    encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor,
     encode_block_sparse_gqa_tensor_r8, encode_block_sparse_gqa_tree_buf_direct,
-    encode_block_sparse_gqa_tree_buf_tensor_r8, encode_block_sparse_gqa_tree_direct,
-    encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul,
+    encode_block_sparse_gqa_tree_buf_tensor_r8,
+    encode_block_sparse_gqa_tree_buf_tensor_r8_batched8, encode_block_sparse_gqa_tree_direct,
+    encode_capture_compact_tree_rows_batched8, encode_dilated_conv1d_silu_add,
+    encode_gated_broadcast_mul, encode_gdn_compact_tree_pending_batched30,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_tree_f32_batched8,
     encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
     encode_grouped_rmsnorm, encode_hc_gated_mix, encode_hc_inject_gate, encode_hc_inject_scale_add,
-    encode_hc_silu_scale, encode_ngram_hash_splitmix64_u32,
-    encode_qsa_multirow_prep_bf16_batched4_f32, encode_row_cache_gather_q4g64_f32,
-    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
-    required_gated_hc_kernels, BlockIndexerQPrepShape, BlockIndexerScoreShape,
-    BlockIndexerTopkShape, BlockPoolMeanShape, BlockPoolRmsNormMropeShape,
-    BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
-    GdnDeferredLaneArg, GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape,
-    NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape, QsaMultirowLaneArg,
+    encode_hc_silu_scale, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_qsa_compact_tree_kv_batched10, encode_qsa_multirow_prep_bf16_batched4_f32,
+    encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu,
+    gdn_deferred_slab_bytes, plan_block_sparse_splits_r8, required_gated_hc_kernels,
+    select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerQPrepShape,
+    BlockIndexerScoreBf16Lane, BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape,
+    BlockPoolMeanShape, BlockPoolRmsNormMropeShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
+    BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane, CaptureCompactTreeLane,
+    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDeferredLaneArg,
+    GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc,
+    NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
     RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
-    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
-    ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL, BLOCK_SPARSE_MAX_SPLITS,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
 use metal::nn::state_codec::{
     encode_state_codec_f32_to_bf16, encode_state_codec_quantize_i8_b32,
     state_codec_i8_b32_layer_bytes, state_codec_i8_b32_scales_offset, StateCodecShape,
     STATE_CODEC_KERNELS,
 };
-use metal::nn::{build_interleaved_mrope_selector, Buffer, F32Act, RawBf16Act};
+use metal::nn::{
+    build_interleaved_mrope_selector, encode_gdn_compact_tree_pending, encode_gdn_copy_f32,
+    encode_gdn_gather_rows_f32, Buffer, F32Act, RawBf16Act,
+};
 
 use super::{
     bf16_bits, check_parity, f32_bytes, gpu_err, open_device, prng_f32, u16_bytes, SuiteOutcome,
@@ -119,6 +129,9 @@ pub(super) fn verify_gated_hc_block_sparse(
 
     let mut kernels = required_gated_hc_kernels();
     kernels.extend_from_slice(STATE_CODEC_KERNELS);
+    kernels.push("gdn_gather_rows_f32");
+    kernels.push("gdn_copy_f32");
+    kernels.push("gdn_compact_tree_pending");
     let device = open_device(&kernels)?;
 
     let mut cases = 0usize;
@@ -3082,6 +3095,830 @@ pub(super) fn verify_gated_hc_block_sparse(
                 ));
             }
             cases += 4;
+        }
+    }
+
+    // 12. Multi-lane batched QSA verify (`block_indexer_q_f32_mrope_bf16_batched8` +
+    //     `block_indexer_score_bf16_batched8` + `block_indexer_topk_batched8` +
+    //     `block_sparse_gqa_tree_buf_tensor_hd256_{bf16,int8}_r8_batched8`) vs single-lane
+    //     reference (`lanes = 2`, heterogeneous sparse+dense KV lengths & tree masks).
+    if device.supports_block_sparse_tensor() {
+        let nq = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let kv_dim = nkv * hd;
+        let idx_heads = 4usize;
+        let idx_hd = 128usize;
+        let idx_q_cols = idx_heads * idx_hd;
+        let idx_rot = 64usize;
+        let block_size = 16usize;
+        let topk_blocks = 8usize;
+        let theta = 10_000_000.0f32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let lane_tokens = [8usize, 5usize];
+        let lane_old_lens = [256usize, 96usize];
+        let lane_active_blocks = [lane_old_lens[0] / block_size, lane_old_lens[1] / block_size];
+        let lane_sparse = [
+            lane_active_blocks[0] > topk_blocks,
+            lane_active_blocks[1] > topk_blocks,
+        ];
+        let total_rows = lane_tokens[0] + lane_tokens[1];
+        let max_ctx = 320usize;
+        let max_blocks = max_ctx / block_size;
+        let score_stride = lane_active_blocks[0].max(lane_active_blocks[1]);
+
+        let selector_bytes = build_interleaved_mrope_selector([11, 11, 10], idx_rot)
+            .map_err(|e| gpu_err("batched8.selector_build", e))?;
+        let selector_buf = device
+            .buffer_from_bytes(&selector_bytes)
+            .map_err(|e| gpu_err("batched8.selector", e))?;
+        let q_idx_norm_host = prng_f32(total_rows * idx_q_cols, 0xB801_0001, 0.5);
+        let q_idx_norm_buf = device
+            .buffer_from_bytes(&f32_bytes(&q_idx_norm_host))
+            .map_err(|e| gpu_err("batched8.q_idx_norm", e))?;
+        let q_idx_norm_act = F32Act::new(q_idx_norm_buf.clone(), total_rows, idx_q_cols)
+            .map_err(|e| gpu_err("batched8.q_idx_norm_act", e))?;
+        let q_attn_host = prng_f32(total_rows * nq * hd, 0xB801_0002, 0.25);
+        let q_attn_buf = device
+            .buffer_from_bytes(&f32_bytes(&q_attn_host))
+            .map_err(|e| gpu_err("batched8.q_attn", e))?;
+        let anc0_vals: Vec<u8> = [
+            0b0000_0001u32,
+            0b0000_0011,
+            0b0000_0111,
+            0b0000_1011,
+            0b0001_0001,
+            0b0011_0001,
+            0b0111_0001,
+            0b1011_0001,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        let anc1_vals: Vec<u8> = [
+            0b0000_0001u32,
+            0b0000_0011,
+            0b0000_0101,
+            0b0000_1101,
+            0b0001_0011,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        let anc0_buf = device
+            .buffer_from_bytes(&anc0_vals)
+            .map_err(|e| gpu_err("batched8.anc0", e))?;
+        let anc1_buf = device
+            .buffer_from_bytes(&anc1_vals)
+            .map_err(|e| gpu_err("batched8.anc1", e))?;
+
+        let mut pos_bufs = Vec::new();
+        let mut pooled_acts = Vec::new();
+        let mut k_f32_host = Vec::new();
+        let mut v_f32_host = Vec::new();
+        for lane in 0..2 {
+            let mut pos = vec![0i32; max_ctx * 3];
+            for r in 0..max_ctx {
+                let p = (r + lane * 17) as i32;
+                pos[r * 3] = p;
+                pos[r * 3 + 1] = p;
+                pos[r * 3 + 2] = p;
+            }
+            pos_bufs.push(
+                device
+                    .buffer_from_bytes(&i32_bytes(&pos))
+                    .map_err(|e| gpu_err("batched8.pos", e))?,
+            );
+            let pk_u16: Vec<u16> = prng_f32(max_blocks * idx_hd, 0xB802 + lane as u64, 0.5)
+                .into_iter()
+                .map(bf16_rne_bits)
+                .collect();
+            let pk_buf = device
+                .buffer_from_bytes(&u16_bytes(&pk_u16))
+                .map_err(|e| gpu_err("batched8.pk", e))?;
+            pooled_acts.push(
+                RawBf16Act::unpadded(pk_buf, max_blocks, idx_hd)
+                    .map_err(|e| gpu_err("batched8.pk_act", e))?,
+            );
+            k_f32_host.push(prng_f32(
+                (lane_old_lens[lane] + lane_tokens[lane]) * kv_dim,
+                0xB803 + lane as u64,
+                0.3,
+            ));
+            v_f32_host.push(prng_f32(
+                (lane_old_lens[lane] + lane_tokens[lane]) * kv_dim,
+                0xB804 + lane as u64,
+                0.3,
+            ));
+        }
+
+        let partial_cap = 8 * 1024 * 1024usize;
+        let meta_cap = 512 * 1024usize;
+        let row_offsets = [0usize, lane_tokens[0]];
+        let ancs = [&anc0_buf, &anc1_buf];
+
+        for kv_format in [KvFormat::Bf16, KvFormat::Int8] {
+            let (kv_row_bytes, kv_scales_offset) = match kv_format {
+                KvFormat::Bf16 => (kv_dim * 2, 0usize),
+                KvFormat::Int8 => (
+                    state_codec_i8_b32_layer_bytes(kv_dim),
+                    state_codec_i8_b32_scales_offset(kv_dim),
+                ),
+                KvFormat::Fp32 => unreachable!(),
+            };
+            let mut k_caches = Vec::new();
+            let mut v_caches = Vec::new();
+            for lane in 0..2 {
+                let rows = lane_old_lens[lane] + lane_tokens[lane];
+                let kf_buf = device
+                    .buffer_from_bytes(&f32_bytes(&k_f32_host[lane]))
+                    .map_err(|e| gpu_err("batched8.kf", e))?;
+                let vf_buf = device
+                    .buffer_from_bytes(&f32_bytes(&v_f32_host[lane]))
+                    .map_err(|e| gpu_err("batched8.vf", e))?;
+                let kc = device
+                    .buffer(rows * kv_row_bytes)
+                    .map_err(|e| gpu_err("batched8.kc", e))?;
+                let vc = device
+                    .buffer(rows * kv_row_bytes)
+                    .map_err(|e| gpu_err("batched8.vc", e))?;
+                let enc = device.encode().map_err(|e| gpu_err("batched8.kv_enc", e))?;
+                match kv_format {
+                    KvFormat::Bf16 => {
+                        let s = StateCodecShape::packed_bf16(rows, kv_dim)
+                            .map_err(|e| gpu_err("batched8.bf16_shape", e))?;
+                        encode_state_codec_f32_to_bf16(&enc, s, &kf_buf, 0, &kc, 0)
+                            .map_err(|e| gpu_err("batched8.k_bf16", e))?;
+                        encode_state_codec_f32_to_bf16(&enc, s, &vf_buf, 0, &vc, 0)
+                            .map_err(|e| gpu_err("batched8.v_bf16", e))?;
+                    }
+                    KvFormat::Int8 => {
+                        let s = StateCodecShape {
+                            layers: rows,
+                            elements_per_layer: kv_dim,
+                            state_layer_bytes: kv_dim * 4,
+                            encoded_layer_bytes: kv_row_bytes,
+                        };
+                        encode_state_codec_quantize_i8_b32(&enc, s, &kf_buf, 0, &kc, 0)
+                            .map_err(|e| gpu_err("batched8.k_i8", e))?;
+                        encode_state_codec_quantize_i8_b32(&enc, s, &vf_buf, 0, &vc, 0)
+                            .map_err(|e| gpu_err("batched8.v_i8", e))?;
+                    }
+                    KvFormat::Fp32 => unreachable!(),
+                }
+                enc.finish().map_err(|e| gpu_err("batched8.kv_fin", e))?;
+                k_caches.push(kc);
+                v_caches.push(vc);
+            }
+
+            let q_rot_b = device
+                .buffer(total_rows * idx_q_cols * 2)
+                .map_err(|e| gpu_err("batched8.q_rot", e))?;
+            let q_rot_act = RawBf16Act::unpadded(q_rot_b, total_rows, idx_q_cols)
+                .map_err(|e| gpu_err("batched8.q_rot_act", e))?;
+            let scores_b = device
+                .buffer(total_rows * score_stride * 4)
+                .map_err(|e| gpu_err("batched8.scores", e))?;
+            let topk_b = device
+                .buffer(total_rows * topk_blocks * 4)
+                .map_err(|e| gpu_err("batched8.topk", e))?;
+            let qends_b = device
+                .buffer(total_rows * 4)
+                .map_err(|e| gpu_err("batched8.qends", e))?;
+            let out_b = device
+                .buffer(total_rows * nq * hd * 4)
+                .map_err(|e| gpu_err("batched8.out", e))?;
+            let partial_b = device
+                .buffer(partial_cap)
+                .map_err(|e| gpu_err("batched8.partial", e))?;
+            let meta_b = device
+                .buffer(meta_cap)
+                .map_err(|e| gpu_err("batched8.meta", e))?;
+
+            let cfg = BlockSparseTreeBufR8Batched8Config {
+                num_q_heads: nq,
+                num_kv_heads: nkv,
+                head_dim: hd,
+                block_size,
+                topk_stride: topk_blocks,
+                kv_format,
+                kv_row_bytes,
+                kv_scales_offset,
+                scale,
+            };
+            let attn_lanes = [
+                BlockSparseTreeBufR8Lane {
+                    row_offset: 0,
+                    tokens: lane_tokens[0],
+                    topk_blocks: if lane_sparse[0] {
+                        topk_blocks
+                    } else {
+                        lane_active_blocks[0]
+                    },
+                    cache_len: lane_old_lens[0] + lane_tokens[0],
+                    tree_base: lane_old_lens[0],
+                    anc_mask_offset: 0,
+                    k_cache: &k_caches[0],
+                    v_cache: &v_caches[0],
+                    anc_masks_buf: &anc0_buf,
+                },
+                BlockSparseTreeBufR8Lane {
+                    row_offset: lane_tokens[0],
+                    tokens: lane_tokens[1],
+                    topk_blocks: if lane_sparse[1] {
+                        topk_blocks
+                    } else {
+                        lane_active_blocks[1]
+                    },
+                    cache_len: lane_old_lens[1] + lane_tokens[1],
+                    tree_base: lane_old_lens[1],
+                    anc_mask_offset: 0,
+                    k_cache: &k_caches[1],
+                    v_cache: &v_caches[1],
+                    anc_masks_buf: &anc1_buf,
+                },
+            ];
+            let splits = select_block_sparse_tree_r8_batched8_splits(
+                cfg,
+                &attn_lanes,
+                partial_cap,
+                meta_cap,
+            );
+            let enc = device.encode().map_err(|e| gpu_err("batched8.enc", e))?;
+            encode_block_indexer_q_f32_mrope_bf16_batched8(
+                &enc,
+                idx_heads,
+                idx_hd,
+                idx_rot,
+                theta,
+                &q_idx_norm_act,
+                &selector_buf,
+                &q_rot_act,
+                &[
+                    BlockIndexerQPrepLane {
+                        row_offset: 0,
+                        tokens: lane_tokens[0],
+                        pos_offset: lane_old_lens[0],
+                        positions: &pos_bufs[0],
+                    },
+                    BlockIndexerQPrepLane {
+                        row_offset: lane_tokens[0],
+                        tokens: lane_tokens[1],
+                        pos_offset: lane_old_lens[1],
+                        positions: &pos_bufs[1],
+                    },
+                ],
+            )
+            .map_err(|e| gpu_err("batched8.q_prep", e))?;
+            encode_block_indexer_score_bf16_batched8(
+                &enc,
+                idx_heads,
+                idx_hd,
+                block_size,
+                score_stride,
+                &q_rot_act,
+                &scores_b,
+                &[
+                    BlockIndexerScoreBf16Lane {
+                        row_offset: 0,
+                        tokens: lane_tokens[0],
+                        num_blocks: lane_active_blocks[0],
+                        query_offset: lane_old_lens[0],
+                        pooled_k: &pooled_acts[0],
+                    },
+                    BlockIndexerScoreBf16Lane {
+                        row_offset: lane_tokens[0],
+                        tokens: lane_tokens[1],
+                        num_blocks: 0,
+                        query_offset: lane_old_lens[1],
+                        pooled_k: &pooled_acts[1],
+                    },
+                ],
+            )
+            .map_err(|e| gpu_err("batched8.score", e))?;
+            encode_block_indexer_topk_batched8(
+                &enc,
+                block_size,
+                score_stride,
+                topk_blocks,
+                &scores_b,
+                &topk_b,
+                &qends_b,
+                &[
+                    BlockIndexerTopkLane {
+                        row_offset: 0,
+                        tokens: lane_tokens[0],
+                        num_blocks: lane_active_blocks[0],
+                        topk_blocks,
+                        query_offset: lane_old_lens[0],
+                        dense_only: false,
+                    },
+                    BlockIndexerTopkLane {
+                        row_offset: lane_tokens[0],
+                        tokens: lane_tokens[1],
+                        num_blocks: 0,
+                        topk_blocks: lane_active_blocks[1],
+                        query_offset: lane_old_lens[1],
+                        dense_only: true,
+                    },
+                ],
+            )
+            .map_err(|e| gpu_err("batched8.topk", e))?;
+            encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
+                &enc,
+                cfg,
+                &attn_lanes,
+                &q_attn_buf,
+                &topk_b,
+                &qends_b,
+                &out_b,
+                &partial_b,
+                &meta_b,
+                splits,
+            )
+            .map_err(|e| gpu_err("batched8.attn", e))?;
+            enc.finish().map_err(|e| gpu_err("batched8.fin", e))?;
+
+            let out_b_host = read_f32_vec(&out_b, total_rows * nq * hd)?;
+            for lane in 0..2 {
+                let rows = lane_tokens[lane];
+                let old_len = lane_old_lens[lane];
+                let active_blocks = lane_active_blocks[lane];
+                let eff_topk = if lane_sparse[lane] {
+                    topk_blocks
+                } else {
+                    active_blocks
+                };
+                let qn_lane = device
+                    .buffer_view(
+                        &q_idx_norm_buf,
+                        row_offsets[lane] * idx_q_cols * 4,
+                        rows * idx_q_cols * 4,
+                    )
+                    .map_err(|e| gpu_err("batched8.ref_qn", e))?;
+                let qr_ref = device
+                    .buffer(rows * idx_q_cols * 2)
+                    .map_err(|e| gpu_err("batched8.ref_qr", e))?;
+                let sc_ref = device
+                    .buffer(rows * active_blocks.max(1) * 4)
+                    .map_err(|e| gpu_err("batched8.ref_sc", e))?;
+                let tk_ref = device
+                    .buffer(rows * eff_topk * 4)
+                    .map_err(|e| gpu_err("batched8.ref_tk", e))?;
+                let qe_ref = device
+                    .buffer(rows * 4)
+                    .map_err(|e| gpu_err("batched8.ref_qe", e))?;
+                let qa_lane = device
+                    .buffer_view(
+                        &q_attn_buf,
+                        row_offsets[lane] * nq * hd * 4,
+                        rows * nq * hd * 4,
+                    )
+                    .map_err(|e| gpu_err("batched8.ref_qa", e))?;
+                let out_ref = device
+                    .buffer(rows * nq * hd * 4)
+                    .map_err(|e| gpu_err("batched8.ref_out", e))?;
+                let p_ref = device
+                    .buffer(partial_cap)
+                    .map_err(|e| gpu_err("batched8.ref_p", e))?;
+                let m_ref = device
+                    .buffer(meta_cap)
+                    .map_err(|e| gpu_err("batched8.ref_m", e))?;
+
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("batched8.ref_enc", e))?;
+                if lane_sparse[lane] {
+                    let qn_act = F32Act::new(qn_lane, rows, idx_q_cols)
+                        .map_err(|e| gpu_err("batched8.ref_qn_act", e))?;
+                    let qr_act = RawBf16Act::unpadded(qr_ref, rows, idx_q_cols)
+                        .map_err(|e| gpu_err("batched8.ref_qr_act", e))?;
+                    encode_block_indexer_q_f32_mrope_bf16_batched8(
+                        &enc,
+                        idx_heads,
+                        idx_hd,
+                        idx_rot,
+                        theta,
+                        &qn_act,
+                        &selector_buf,
+                        &qr_act,
+                        &[BlockIndexerQPrepLane {
+                            row_offset: 0,
+                            tokens: rows,
+                            pos_offset: old_len,
+                            positions: &pos_bufs[lane],
+                        }],
+                    )
+                    .map_err(|e| gpu_err("batched8.ref_qprep", e))?;
+                    encode_block_indexer_score_bf16(
+                        &enc,
+                        BlockIndexerScoreShape::new(
+                            rows,
+                            idx_heads,
+                            idx_hd,
+                            active_blocks,
+                            block_size,
+                            old_len,
+                        )
+                        .map_err(|e| gpu_err("batched8.ref_sc_shape", e))?,
+                        &qr_act,
+                        &pooled_acts[lane],
+                        &sc_ref,
+                    )
+                    .map_err(|e| gpu_err("batched8.ref_score", e))?;
+                    encode_block_indexer_topk(
+                        &enc,
+                        BlockIndexerTopkShape::new(
+                            rows,
+                            active_blocks,
+                            eff_topk,
+                            block_size,
+                            old_len,
+                            false,
+                        )
+                        .map_err(|e| gpu_err("batched8.ref_tk_shape", e))?,
+                        &sc_ref,
+                        &tk_ref,
+                        &qe_ref,
+                    )
+                    .map_err(|e| gpu_err("batched8.ref_topk", e))?;
+                } else {
+                    encode_block_indexer_topk(
+                        &enc,
+                        BlockIndexerTopkShape::new(rows, 0, eff_topk, block_size, old_len, true)
+                            .map_err(|e| gpu_err("batched8.ref_tk_d_shape", e))?,
+                        &sc_ref,
+                        &tk_ref,
+                        &qe_ref,
+                    )
+                    .map_err(|e| gpu_err("batched8.ref_topk_d", e))?;
+                }
+                let direct_shape = BlockSparseGqaDirectShape::new(
+                    rows,
+                    nq,
+                    nkv,
+                    hd,
+                    eff_topk,
+                    block_size,
+                    old_len + rows,
+                    kv_format,
+                    kv_row_bytes,
+                    kv_scales_offset,
+                    scale,
+                )
+                .map_err(|e| gpu_err("batched8.ref_dir_shape", e))?;
+                let ref_splits =
+                    plan_block_sparse_splits_r8(direct_shape, BLOCK_SPARSE_MAX_SPLITS).0;
+                encode_block_sparse_gqa_tree_buf_tensor_r8(
+                    &enc,
+                    direct_shape,
+                    old_len,
+                    ancs[lane],
+                    0,
+                    &qa_lane,
+                    &k_caches[lane],
+                    &v_caches[lane],
+                    &tk_ref,
+                    &qe_ref,
+                    &out_ref,
+                    &p_ref,
+                    &m_ref,
+                    ref_splits,
+                )
+                .map_err(|e| gpu_err("batched8.ref_attn", e))?;
+                enc.finish().map_err(|e| gpu_err("batched8.ref_fin", e))?;
+
+                let ref_out = read_f32_vec(&out_ref, rows * nq * hd)?;
+                let mut got_lane = out_b_host
+                    [row_offsets[lane] * nq * hd..(row_offsets[lane] + rows) * nq * hd]
+                    .to_vec();
+                let label = format!("qsa_verify_batched8({kv_format:?},lane={lane})");
+                let (a, r) = check_parity(&label, &ref_out, &mut got_lane, 1.0e-3, 1.0e-3, false)?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                let mut pert = got_lane;
+                if check_parity(&label, &ref_out, &mut pert, 1.0e-3, 1.0e-3, true).is_ok() {
+                    return Err(format!(
+                        "{label} negative-control perturbation was not rejected"
+                    ));
+                }
+                cases += 1;
+            }
+        }
+    }
+
+    // 13. Batched Phase-0 tree compaction (`capture_compact_tree_rows_batched8`,
+    //     `gdn_compact_tree_pending_batched30`, `qsa_compact_tree_kv_batched10`)
+    //     vs single-lane reference (bit-exact + negative-control).
+    {
+        let path0: &[usize] = &[0, 2, 4, 6];
+        let path1: &[usize] = &[0, 1, 3, 5, 7];
+        let paths: [&[usize]; 2] = [path0, path1];
+
+        let hidden = 512usize;
+        let cap_rows_total = 20usize;
+        let cap_offs = [0usize, 10usize];
+        let mut cap_b = Vec::new();
+        let mut cap_r = Vec::new();
+        for s in 0..3 {
+            let init = prng_f32(cap_rows_total * hidden, 0xC001 + s as u64, 1.0);
+            cap_b.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&init))
+                    .map_err(|e| gpu_err("p0.cap_b", e))?,
+            );
+            cap_r.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&init))
+                    .map_err(|e| gpu_err("p0.cap_r", e))?,
+            );
+        }
+        let slot_refs: Vec<&Buffer> = cap_b.iter().collect();
+        let enc = device.encode().map_err(|e| gpu_err("p0.cap_enc", e))?;
+        encode_capture_compact_tree_rows_batched8(
+            &enc,
+            hidden,
+            &slot_refs,
+            &[
+                CaptureCompactTreeLane {
+                    row_offset: cap_offs[0],
+                    path: path0,
+                },
+                CaptureCompactTreeLane {
+                    row_offset: cap_offs[1],
+                    path: path1,
+                },
+            ],
+        )
+        .map_err(|e| gpu_err("p0.cap_batched", e))?;
+        enc.finish().map_err(|e| gpu_err("p0.cap_fin", e))?;
+
+        let tmp_cap = device
+            .buffer(8 * hidden * 4)
+            .map_err(|e| gpu_err("p0.tmp_cap", e))?;
+        for (lane, path) in paths.iter().enumerate() {
+            let p_i32: Vec<i32> = path.iter().map(|&x| x as i32).collect();
+            let pbuf = device
+                .buffer_from_bytes(&i32_bytes(&p_i32))
+                .map_err(|e| gpu_err("p0.pbuf", e))?;
+            let max_node = path.iter().copied().max().unwrap_or(0);
+            let row_bytes = hidden * 4;
+            let enc = device.encode().map_err(|e| gpu_err("p0.cap_ref_enc", e))?;
+            for slot in &cap_r {
+                let src = device
+                    .buffer_view(slot, cap_offs[lane] * row_bytes, (max_node + 1) * row_bytes)
+                    .map_err(|e| gpu_err("p0.cap_src", e))?;
+                let dst = device
+                    .buffer_view(slot, cap_offs[lane] * row_bytes, path.len() * row_bytes)
+                    .map_err(|e| gpu_err("p0.cap_dst", e))?;
+                encode_gdn_gather_rows_f32(&enc, &src, &tmp_cap, &pbuf, path.len(), hidden)
+                    .map_err(|e| gpu_err("p0.cap_gather", e))?;
+                encode_gdn_copy_f32(&enc, &tmp_cap, &dst, path.len() * hidden)
+                    .map_err(|e| gpu_err("p0.cap_copy", e))?;
+            }
+            enc.finish().map_err(|e| gpu_err("p0.cap_ref_fin", e))?;
+        }
+        for s in 0..3 {
+            let expected = read_f32_vec(&cap_r[s], cap_rows_total * hidden)?;
+            let mut got = read_f32_vec(&cap_b[s], cap_rows_total * hidden)?;
+            let (a, r) = check_parity(
+                "capture_compact_tree_rows_batched8",
+                &expected,
+                &mut got,
+                0.0,
+                0.0,
+                false,
+            )?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            if s == 0 {
+                let mut pert = got;
+                if check_parity(
+                    "capture_compact_tree_rows_batched8",
+                    &expected,
+                    &mut pert,
+                    1.0e-5,
+                    1.0e-5,
+                    true,
+                )
+                .is_ok()
+                {
+                    return Err(
+                        "capture_compact_tree_rows_batched8 negative-control was not rejected"
+                            .into(),
+                    );
+                }
+            }
+            cases += 1;
+        }
+
+        let conv_dim = 512usize;
+        let hv = 16usize;
+        let cap_rows = 16usize;
+        let conv_elems = cap_rows * conv_dim;
+        let gate_elems = cap_rows * hv;
+        let slot_elems = 2 * conv_elems + 2 * gate_elems;
+        let mut gdn_b = Vec::new();
+        let mut gdn_r = Vec::new();
+        let cur_slots = [0usize, 1usize];
+        for i in 0..2 {
+            let init = prng_f32(2 * slot_elems, 0xC010 + i as u64, 1.0);
+            gdn_b.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&init))
+                    .map_err(|e| gpu_err("p0.gdn_b", e))?,
+            );
+            gdn_r.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&init))
+                    .map_err(|e| gpu_err("p0.gdn_r", e))?,
+            );
+        }
+        let gdn_args = [
+            GdnCompactTreeSlabArg {
+                slab: &gdn_b[0],
+                cap_rows,
+                cur_slot: cur_slots[0],
+                path_idx: 0,
+            },
+            GdnCompactTreeSlabArg {
+                slab: &gdn_b[1],
+                cap_rows,
+                cur_slot: cur_slots[1],
+                path_idx: 1,
+            },
+        ];
+        let enc = device.encode().map_err(|e| gpu_err("p0.gdn_enc", e))?;
+        encode_gdn_compact_tree_pending_batched30(&enc, conv_dim, hv, &gdn_args, &paths)
+            .map_err(|e| gpu_err("p0.gdn_batched", e))?;
+        enc.finish().map_err(|e| gpu_err("p0.gdn_fin", e))?;
+        for i in 0..2 {
+            let path = paths[i];
+            let p_i32: Vec<i32> = path.iter().map(|&x| x as i32).collect();
+            let pbuf = device
+                .buffer_from_bytes(&i32_bytes(&p_i32))
+                .map_err(|e| gpu_err("p0.gdn_pbuf", e))?;
+            let base = cur_slots[i] * slot_elems * 4;
+            let qkv = device
+                .buffer_view(&gdn_r[i], base, conv_elems * 4)
+                .map_err(|e| gpu_err("p0.gdn_qkv", e))?;
+            let conv = device
+                .buffer_view(&gdn_r[i], base + conv_elems * 4, conv_elems * 4)
+                .map_err(|e| gpu_err("p0.gdn_conv", e))?;
+            let g = device
+                .buffer_view(&gdn_r[i], base + 2 * conv_elems * 4, gate_elems * 4)
+                .map_err(|e| gpu_err("p0.gdn_g", e))?;
+            let beta = device
+                .buffer_view(
+                    &gdn_r[i],
+                    base + (2 * conv_elems + gate_elems) * 4,
+                    gate_elems * 4,
+                )
+                .map_err(|e| gpu_err("p0.gdn_beta", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("p0.gdn_ref_enc", e))?;
+            encode_gdn_compact_tree_pending(
+                &enc,
+                &qkv,
+                &qkv,
+                &conv,
+                &conv,
+                &g,
+                &g,
+                &beta,
+                &beta,
+                &pbuf,
+                path.len(),
+                conv_dim,
+                hv,
+            )
+            .map_err(|e| gpu_err("p0.gdn_ref", e))?;
+            enc.finish().map_err(|e| gpu_err("p0.gdn_ref_fin", e))?;
+            let expected = read_f32_vec(&gdn_r[i], 2 * slot_elems)?;
+            let mut got = read_f32_vec(&gdn_b[i], 2 * slot_elems)?;
+            let (a, r) = check_parity(
+                "gdn_compact_tree_pending_batched30",
+                &expected,
+                &mut got,
+                0.0,
+                0.0,
+                false,
+            )?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
+        }
+
+        let old_lens = [32usize, 48usize];
+        let kv_row_bytes = 576usize;
+        let idx_row_bytes = 256usize;
+        let qsa_rows = 64usize;
+        let mut qk_b = Vec::new();
+        let mut qv_b = Vec::new();
+        let mut qi_b = Vec::new();
+        let mut qk_r = Vec::new();
+        let mut qv_r = Vec::new();
+        let mut qi_r = Vec::new();
+        for i in 0..2 {
+            let kf = prng_f32(qsa_rows * (kv_row_bytes / 4), 0xC020 + i as u64, 1.0);
+            let vf = prng_f32(qsa_rows * (kv_row_bytes / 4), 0xC030 + i as u64, 1.0);
+            let idf = prng_f32(qsa_rows * (idx_row_bytes / 4), 0xC040 + i as u64, 1.0);
+            qk_b.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&kf))
+                    .map_err(|e| gpu_err("p0.qkb", e))?,
+            );
+            qk_r.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&kf))
+                    .map_err(|e| gpu_err("p0.qkr", e))?,
+            );
+            qv_b.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&vf))
+                    .map_err(|e| gpu_err("p0.qvb", e))?,
+            );
+            qv_r.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&vf))
+                    .map_err(|e| gpu_err("p0.qvr", e))?,
+            );
+            qi_b.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&idf))
+                    .map_err(|e| gpu_err("p0.qib", e))?,
+            );
+            qi_r.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&idf))
+                    .map_err(|e| gpu_err("p0.qir", e))?,
+            );
+        }
+        let qsa_args = [
+            QsaCompactTreeKvLayerArg {
+                old_len: old_lens[0],
+                kv_row_bytes,
+                idx_row_bytes,
+                path_idx: 0,
+                k_cache: &qk_b[0],
+                v_cache: &qv_b[0],
+                idx_raw_keys: &qi_b[0],
+            },
+            QsaCompactTreeKvLayerArg {
+                old_len: old_lens[1],
+                kv_row_bytes,
+                idx_row_bytes,
+                path_idx: 1,
+                k_cache: &qk_b[1],
+                v_cache: &qv_b[1],
+                idx_raw_keys: &qi_b[1],
+            },
+        ];
+        let enc = device.encode().map_err(|e| gpu_err("p0.qsa_enc", e))?;
+        encode_qsa_compact_tree_kv_batched10(&enc, &qsa_args, &paths)
+            .map_err(|e| gpu_err("p0.qsa_batched", e))?;
+        enc.finish().map_err(|e| gpu_err("p0.qsa_fin", e))?;
+        for i in 0..2 {
+            let enc = device.encode().map_err(|e| gpu_err("p0.qsa_ref_enc", e))?;
+            encode_qsa_compact_tree_kv(
+                &enc,
+                old_lens[i],
+                paths[i],
+                kv_row_bytes,
+                idx_row_bytes,
+                &qk_r[i],
+                &qv_r[i],
+                &qi_r[i],
+            )
+            .map_err(|e| gpu_err("p0.qsa_ref", e))?;
+            enc.finish().map_err(|e| gpu_err("p0.qsa_ref_fin", e))?;
+            for (tag, got_b, ref_b, count) in [
+                (
+                    "qsa_compact_k_batched10",
+                    &qk_b[i],
+                    &qk_r[i],
+                    qsa_rows * (kv_row_bytes / 4),
+                ),
+                (
+                    "qsa_compact_v_batched10",
+                    &qv_b[i],
+                    &qv_r[i],
+                    qsa_rows * (kv_row_bytes / 4),
+                ),
+                (
+                    "qsa_compact_idx_batched10",
+                    &qi_b[i],
+                    &qi_r[i],
+                    qsa_rows * (idx_row_bytes / 4),
+                ),
+            ] {
+                let expected = read_f32_vec(ref_b, count)?;
+                let mut got = read_f32_vec(got_b, count)?;
+                let (a, r) = check_parity(tag, &expected, &mut got, 0.0, 0.0, false)?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
         }
     }
 
