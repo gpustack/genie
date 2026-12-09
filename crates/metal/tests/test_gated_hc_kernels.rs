@@ -4763,6 +4763,8 @@ fn q8_hc_splitk_and_q6_gate_up_swiglu_and_gdn_f32_batched8_parity_and_negative_c
             (1usize, 512usize, 1024usize),
             (14, 130, 1024),
             (16, 512, 2048),
+            (24, 512, 1024),
+            (32, 512, 2048),
         ] {
             let x = det_vec(m * k, 4401 + m as u64);
             let x_b = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
@@ -4822,10 +4824,10 @@ fn q8_hc_splitk_and_q6_gate_up_swiglu_and_gdn_f32_batched8_parity_and_negative_c
             let ub_b = device.buffer_from_bytes(&u16_bytes(&ub)).unwrap();
             let out_f16_b = device.buffer(m * n * 2).unwrap();
 
-            // Negative control: rows > 16 rejected.
+            // Negative control: rows > 32 rejected.
             let enc_bad = device.encode().unwrap();
             assert!(encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16(
-                &enc_bad, 17, n, k, &x_f16_b, &gp_b, &gs_b, &gb_b, &up_b, &us_b, &ub_b, &out_f16_b
+                &enc_bad, 33, n, k, &x_f16_b, &gp_b, &gs_b, &gb_b, &up_b, &us_b, &ub_b, &out_f16_b
             )
             .is_err());
             drop(enc_bad);
@@ -5779,12 +5781,12 @@ fn templated_q4568_small_m_typed_kernels_and_linear_dispatch_parity_and_nan_tail
             }
         }
 
-        // Negative controls: `rows = 17` and unaligned `in_features = 96` rejected.
-        let act17 = RawF16Act::unpadded(device.buffer(17 * 128 * 2).unwrap(), 17, 128).unwrap();
+        // Negative controls: `rows = 33` and unaligned `in_features = 96` rejected.
+        let act33 = RawF16Act::unpadded(device.buffer(33 * 128 * 2).unwrap(), 33, 128).unwrap();
         let act_k96 = RawF16Act::unpadded(device.buffer(4 * 96 * 2).unwrap(), 4, 96).unwrap();
         let dummy = device.buffer(64 * 128 * 4).unwrap();
         let enc_bad = device.encode().unwrap();
-        for bad_act in [&act17, &act_k96] {
+        for bad_act in [&act33, &act_k96] {
             let res = match bits {
                 4 => encode_q4_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
                     &enc_bad, 128, bad_act, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy,
@@ -6135,4 +6137,444 @@ fn affine_g64_small_m_host_wrappers_reject_misaligned_views() {
         "expected 16-byte up_packed alignment error, got {err:?}"
     );
     drop(enc);
+}
+
+#[test]
+#[ignore]
+fn bench_batched_tree_gdn_and_r8_tree_qsa_apple10() {
+    use metal::nn::gated_hc::{
+        block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
+        block_sparse_tree_r8_partial_bytes, encode_block_sparse_gqa_tree_buf_direct,
+        encode_block_sparse_gqa_tree_direct, encode_gdn_deferred_prep_tree_f32_batched8,
+        encode_gdn_step_tree_wy_deferred_batched8, gdn_deferred_slab_bytes,
+        required_gated_hc_kernels, BlockSparseGqaDirectShape, GdnDeferredLaneArg,
+        GdnDeferredTreeLaneArg,
+    };
+    use metal::nn::loop_ops::{encode_copy_f32, COPY_F32_KERNEL, COPY_VEC4_F32_KERNEL};
+    use metal::nn::state_codec::{
+        state_codec_i8_b32_layer_bytes, state_codec_i8_b32_scales_offset, STATE_CODEC_KERNELS,
+    };
+    use metal::nn::{
+        encode_conv1d_silu_tree_deferred, encode_gdn_step_tree_deferred,
+        encode_normalize_qk_warp_any_rows, GdnTreeDeferredShape, GDN_TREE_KERNELS,
+        NORMALIZE_QK_WARP_KERNEL,
+    };
+    use std::time::Instant;
+
+    let mut kernels = required_gated_hc_kernels();
+    kernels.extend_from_slice(GDN_TREE_KERNELS);
+    kernels.extend_from_slice(STATE_CODEC_KERNELS);
+    for k in [
+        "gdn_gates",
+        "normalize_qk",
+        NORMALIZE_QK_WARP_KERNEL,
+        COPY_F32_KERNEL,
+        COPY_VEC4_F32_KERNEL,
+    ] {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
+    let device = Device::open(&kernels).expect("open Metal device");
+
+    // 1. 30-layer c=2 (2 x 8 tree rows) GDN tree verify: old SLOW PATH vs batched tree WY.
+    {
+        let layers = 30usize;
+        let hk = 16usize;
+        let hv = 32usize;
+        let dk = 128usize;
+        let dv = 128usize;
+        let key_total = hk * dk;
+        let val_total = hv * dv;
+        let conv_dim = 2 * key_total + val_total;
+        let rows_per_lane = 8usize;
+        let total_rows = 2 * rows_per_lane;
+        let cap_rows = 16usize;
+        let slab_bytes = gdn_deferred_slab_bytes(cap_rows, conv_dim, hv);
+        let state_bytes = hv * dv * dk * 4;
+
+        let qkv = device.buffer(total_rows * conv_dim * 4).unwrap();
+        let a_b = device.buffer(total_rows * hv * 4).unwrap();
+        let b_b = device.buffer(total_rows * hv * 4).unwrap();
+        let cw = device.buffer(conv_dim * 4 * 2).unwrap();
+        let alog = device.buffer(hv * 4).unwrap();
+        let dt = device.buffer(hv * 4).unwrap();
+        let conv_out = device.buffer(total_rows * conv_dim * 4).unwrap();
+        let g_buf = device.buffer(total_rows * hv * 4).unwrap();
+        let beta_buf = device.buffer(total_rows * hv * 4).unwrap();
+        let delta_out = device.buffer(total_rows * val_total * 4).unwrap();
+
+        let parents: [i32; 8] = [-1, 0, 1, 0, 3, 2, 4, 5];
+        let conv_idx: Vec<i32> = (0..8).flat_map(|i| [0i32, 1, 2, 3 + i]).collect();
+        let par_b = device.buffer_from_bytes(&i32_bytes(&parents)).unwrap();
+        let cidx_b = device.buffer_from_bytes(&i32_bytes(&conv_idx)).unwrap();
+
+        // Distinct per-layer states for both lanes so SLC is realistic across 30 layers.
+        let cs0: Vec<Buffer> = (0..layers)
+            .map(|_| device.buffer(3 * conv_dim * 4).unwrap())
+            .collect();
+        let cs1: Vec<Buffer> = (0..layers)
+            .map(|_| device.buffer(3 * conv_dim * 4).unwrap())
+            .collect();
+        let st0: Vec<Buffer> = (0..layers)
+            .map(|_| device.buffer(state_bytes).unwrap())
+            .collect();
+        let st1: Vec<Buffer> = (0..layers)
+            .map(|_| device.buffer(state_bytes).unwrap())
+            .collect();
+        let sl0: Vec<Buffer> = (0..layers)
+            .map(|_| device.buffer(slab_bytes).unwrap())
+            .collect();
+        let sl1: Vec<Buffer> = (0..layers)
+            .map(|_| device.buffer(slab_bytes).unwrap())
+            .collect();
+
+        let slot_bytes = slab_bytes / 2;
+        let run_old = || {
+            let enc = device.encode().unwrap();
+            for l in 0..layers {
+                enc.bind(0, &a_b);
+                enc.bind(1, &b_b);
+                enc.bind(2, &alog);
+                enc.bind(3, &dt);
+                enc.bind(4, &g_buf);
+                enc.bind(5, &beta_buf);
+                enc.set_u32x2(6, [total_rows as u32, hv as u32]);
+                enc.dispatch("gdn_gates", total_rows * hv, 1, 1).unwrap();
+                for (lane, (cs, st, sl)) in
+                    [(&cs0[l], &st0[l], &sl0[l]), (&cs1[l], &st1[l], &sl1[l])]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let roff = lane * rows_per_lane;
+                    let qkv_src = qkv
+                        .byte_slice(roff * conv_dim * 4, rows_per_lane * conv_dim * 4)
+                        .unwrap();
+                    let conv_v = conv_out
+                        .byte_slice(roff * conv_dim * 4, rows_per_lane * conv_dim * 4)
+                        .unwrap();
+                    let g_v = g_buf
+                        .byte_slice(roff * hv * 4, rows_per_lane * hv * 4)
+                        .unwrap();
+                    let beta_v = beta_buf
+                        .byte_slice(roff * hv * 4, rows_per_lane * hv * 4)
+                        .unwrap();
+                    let d_v = delta_out
+                        .byte_slice(roff * val_total * 4, rows_per_lane * val_total * 4)
+                        .unwrap();
+                    let pq_cur = sl.byte_slice(0, cap_rows * conv_dim * 4).unwrap();
+                    let pc_cur = sl
+                        .byte_slice(cap_rows * conv_dim * 4, cap_rows * conv_dim * 4)
+                        .unwrap();
+                    let pg_cur = sl
+                        .byte_slice(2 * cap_rows * conv_dim * 4, cap_rows * hv * 4)
+                        .unwrap();
+                    let pb_cur = sl
+                        .byte_slice(
+                            2 * cap_rows * conv_dim * 4 + cap_rows * hv * 4,
+                            cap_rows * hv * 4,
+                        )
+                        .unwrap();
+                    let pq_nxt = sl
+                        .byte_slice(slot_bytes, rows_per_lane * conv_dim * 4)
+                        .unwrap();
+                    let pc_nxt = sl
+                        .byte_slice(
+                            slot_bytes + cap_rows * conv_dim * 4,
+                            rows_per_lane * conv_dim * 4,
+                        )
+                        .unwrap();
+                    let pg_nxt = sl
+                        .byte_slice(
+                            slot_bytes + 2 * cap_rows * conv_dim * 4,
+                            rows_per_lane * hv * 4,
+                        )
+                        .unwrap();
+                    let pb_nxt = sl
+                        .byte_slice(
+                            slot_bytes + 2 * cap_rows * conv_dim * 4 + cap_rows * hv * 4,
+                            rows_per_lane * hv * 4,
+                        )
+                        .unwrap();
+                    encode_copy_f32(&enc, &qkv_src, &pq_nxt, rows_per_lane * conv_dim).unwrap();
+                    encode_conv1d_silu_tree_deferred(
+                        &enc,
+                        3,
+                        rows_per_lane,
+                        conv_dim,
+                        &pq_cur,
+                        &qkv_src,
+                        &cw,
+                        &cidx_b,
+                        &conv_v,
+                        cs,
+                    )
+                    .unwrap();
+                    if !encode_normalize_qk_warp_any_rows(
+                        &enc,
+                        &conv_v,
+                        rows_per_lane,
+                        hk,
+                        dk,
+                        conv_dim,
+                        key_total,
+                    )
+                    .unwrap()
+                    {
+                        enc.bind(0, &conv_v);
+                        enc.bind_at(1, &conv_v, key_total * 4);
+                        enc.set_u32x4(
+                            2,
+                            [rows_per_lane as u32, hk as u32, dk as u32, conv_dim as u32],
+                        );
+                        enc.set_f32x2(3, [(dk as f32).powf(-0.5), 1e-6]);
+                        enc.dispatch("normalize_qk", rows_per_lane, hk, 1).unwrap();
+                    }
+                    encode_copy_f32(&enc, &conv_v, &pc_nxt, rows_per_lane * conv_dim).unwrap();
+                    encode_copy_f32(&enc, &g_v, &pg_nxt, rows_per_lane * hv).unwrap();
+                    encode_copy_f32(&enc, &beta_v, &pb_nxt, rows_per_lane * hv).unwrap();
+                    let ts = GdnTreeDeferredShape::new(3, rows_per_lane, hv, dv, dk, hk, key_total)
+                        .unwrap();
+                    encode_gdn_step_tree_deferred(
+                        &enc, ts, &pc_cur, &pg_cur, &pb_cur, &conv_v, &g_v, &beta_v, &par_b, st,
+                        &d_v,
+                    )
+                    .unwrap();
+                }
+            }
+            enc.finish().unwrap();
+        };
+
+        let run_new = || {
+            let enc = device.encode().unwrap();
+            for l in 0..layers {
+                let lanes = [
+                    GdnDeferredTreeLaneArg {
+                        lane: GdnDeferredLaneArg {
+                            row_offset: 0,
+                            tokens: rows_per_lane,
+                            pending_tokens: 3,
+                            cap_rows,
+                            cur_slot: 0,
+                            conv_state: &cs0[l],
+                            recurrent_state: &st0[l],
+                            pending_slab: &sl0[l],
+                        },
+                        conv_idx: Some(&cidx_b),
+                        parents: Some(&par_b),
+                    },
+                    GdnDeferredTreeLaneArg {
+                        lane: GdnDeferredLaneArg {
+                            row_offset: rows_per_lane,
+                            tokens: rows_per_lane,
+                            pending_tokens: 3,
+                            cap_rows,
+                            cur_slot: 0,
+                            conv_state: &cs1[l],
+                            recurrent_state: &st1[l],
+                            pending_slab: &sl1[l],
+                        },
+                        conv_idx: Some(&cidx_b),
+                        parents: Some(&par_b),
+                    },
+                ];
+                encode_gdn_deferred_prep_tree_f32_batched8(
+                    &enc, &lanes, total_rows, conv_dim, hv, hk, dk, &qkv, &a_b, &b_b, &cw, &alog,
+                    &dt,
+                )
+                .unwrap();
+                encode_gdn_step_tree_wy_deferred_batched8(
+                    &enc, &lanes, total_rows, hv, dv, dk, hk, &delta_out,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+        };
+
+        for _ in 0..5 {
+            run_old();
+            run_new();
+        }
+        let iters = 20;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            run_old();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            run_new();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        eprintln!(
+            "[BENCH 30L c=2 GDN Tree Verify (2x8 rows)] old_slow={old_ms:.3} ms (450 dispatches) | batched_tree_wy={new_ms:.3} ms (60 dispatches) | speedup={:.2}x",
+            old_ms / new_ms
+        );
+    }
+
+    // 2. 10-layer c=2 (2 distinct lanes x 8 tree rows, topk=512, Int8 & BF16) QSA tree verify:
+    //    M_tok=1 vs r8 tile-union (plus cold-DRAM 64K distinct-lane KV and phase breakdown).
+    {
+        let layers = 10usize;
+        let nq = 16usize;
+        let nkv = 2usize;
+        let hd = 256usize;
+        let kv_dim = nkv * hd;
+        let bs = 4usize;
+        let topk = 512usize;
+        let tokens = 8usize;
+        let tree_base = 32_760usize;
+        let cache_len = tree_base + tokens;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let masks: [u32; 8] = [
+            0b1, 0b11, 0b101, 0b1011, 0b10101, 0b101011, 0b1000011, 0b10010101,
+        ];
+        let masks_bytes: Vec<u8> = masks.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let q = device.buffer(tokens * nq * hd * 4).unwrap();
+        let out = device.buffer(tokens * nq * hd * 4).unwrap();
+        let mut blks = Vec::with_capacity(tokens * topk);
+        // 94% shared prefix blocks across the 8 tree tokens (realistic DFlash2 tree overlap:
+        // ~480 shared + 32 divergent * 8 = ~736 unioned blocks).
+        for t in 0..tokens {
+            for s in 0..topk {
+                let b = if s < 480 { s * 15 } else { s * 15 + t };
+                blks.push(b as i32);
+            }
+        }
+        let blk_b = device.buffer_from_bytes(&i32_bytes(&blks)).unwrap();
+        let qe_b = device
+            .buffer_from_bytes(&i32_bytes(&vec![cache_len as i32; tokens]))
+            .unwrap();
+        let mask_b = device.buffer_from_bytes(&masks_bytes).unwrap();
+
+        let bf16_rb = kv_dim * 2;
+        let i8_sc = state_codec_i8_b32_scales_offset(kv_dim);
+        let i8_rb = state_codec_i8_b32_layer_bytes(kv_dim).next_multiple_of(16);
+        // 2 distinct lanes x 10 layers = 20 distinct KV caches (> 48 MiB SLC -> realistic DRAM traffic).
+        let k_bf16: Vec<Buffer> = (0..layers * 2)
+            .map(|_| device.buffer(cache_len * bf16_rb).unwrap())
+            .collect();
+        let v_bf16: Vec<Buffer> = (0..layers * 2)
+            .map(|_| device.buffer(cache_len * bf16_rb).unwrap())
+            .collect();
+        let k_i8: Vec<Buffer> = (0..layers * 2)
+            .map(|_| device.buffer(cache_len * i8_rb).unwrap())
+            .collect();
+        let v_i8: Vec<Buffer> = (0..layers * 2)
+            .map(|_| device.buffer(cache_len * i8_rb).unwrap())
+            .collect();
+
+        let max_slots = 128 * nq * 16;
+        let meta = device
+            .buffer(block_sparse_split_meta_bytes(max_slots))
+            .unwrap();
+
+        for (fmt, row_b, sc_off, kbs, vbs) in [
+            (KvFormat::Int8, i8_rb, i8_sc, &k_i8, &v_i8),
+            (KvFormat::Bf16, bf16_rb, 0usize, &k_bf16, &v_bf16),
+        ] {
+            let shape = BlockSparseGqaDirectShape::new(
+                tokens, nq, nkv, hd, topk, bs, cache_len, fmt, row_b, sc_off, scale,
+            )
+            .unwrap();
+            let partial_bytes = block_sparse_tree_r8_partial_bytes(shape, 16)
+                .max(block_sparse_split_partial_bytes(max_slots, hd));
+            let partial = device.buffer(partial_bytes).unwrap();
+
+            let run_m1 = || {
+                let enc = device.encode().unwrap();
+                for idx in 0..layers * 2 {
+                    encode_block_sparse_gqa_tree_direct(
+                        &enc, shape, tree_base, &masks, &q, &kbs[idx], &vbs[idx], &blk_b, &qe_b,
+                        &out, &partial, &meta, max_slots,
+                    )
+                    .unwrap();
+                }
+                enc.finish().unwrap();
+            };
+            let run_r8_splits = |forced_splits: Option<usize>| {
+                let enc = device.encode().unwrap();
+                for idx in 0..layers * 2 {
+                    if let Some(s) = forced_splits {
+                        metal::nn::gated_hc::encode_block_sparse_gqa_tree_buf_tensor_r8(
+                            &enc, shape, tree_base, &mask_b, 0, &q, &kbs[idx], &vbs[idx], &blk_b,
+                            &qe_b, &out, &partial, &meta, s,
+                        )
+                        .unwrap();
+                    } else {
+                        encode_block_sparse_gqa_tree_buf_direct(
+                            &enc, shape, tree_base, &mask_b, 0, &q, &kbs[idx], &vbs[idx], &blk_b,
+                            &qe_b, &out, &partial, &meta, max_slots,
+                        )
+                        .unwrap();
+                    }
+                }
+                enc.finish().unwrap();
+            };
+            // Measure pre-pass only (q_bf16_r8 + tile_list_r8) across 20 calls:
+            let run_prepass = || {
+                let enc = device.encode().unwrap();
+                let (q_off, l_off, c_off, l_stride, _) =
+                    metal::nn::gated_hc::block_sparse_tree_r8_workspace_layout(shape, 16);
+                let mut qp = [0u8; 20];
+                qp[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
+                qp[4..8].copy_from_slice(&(nq as u32).to_le_bytes());
+                qp[8..12].copy_from_slice(&(nkv as u32).to_le_bytes());
+                qp[12..16].copy_from_slice(&(hd as u32).to_le_bytes());
+                qp[16..20].copy_from_slice(&1u32.to_le_bytes());
+                let mut lp = [0u8; 24];
+                lp[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
+                lp[4..8].copy_from_slice(&(topk as u32).to_le_bytes());
+                lp[8..12].copy_from_slice(&(bs as u32).to_le_bytes());
+                lp[12..16].copy_from_slice(&(cache_len as u32).to_le_bytes());
+                lp[16..20].copy_from_slice(&(l_stride as u32).to_le_bytes());
+                lp[20..24].copy_from_slice(&((tree_base + 1) as u32).to_le_bytes());
+                for _ in 0..layers * 2 {
+                    enc.bind(0, &q);
+                    enc.bind_at(1, &partial, q_off);
+                    enc.set_bytes(2, &qp);
+                    enc.dispatch_threadgroups("block_sparse_q_bf16_r8", nkv, 1, 256)
+                        .unwrap();
+                    enc.bind(0, &blk_b);
+                    enc.bind(1, &qe_b);
+                    enc.bind_at(2, &partial, l_off);
+                    enc.bind_at(3, &partial, c_off);
+                    enc.set_bytes(4, &lp);
+                    enc.dispatch_threadgroups("block_sparse_tile_list_r8", 1, 1, 256)
+                        .unwrap();
+                }
+                enc.finish().unwrap();
+            };
+            for _ in 0..3 {
+                run_m1();
+                run_r8_splits(None);
+                run_prepass();
+            }
+            let iters = 15;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                run_m1();
+            }
+            let m1_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                run_r8_splits(None);
+            }
+            let r8_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                run_prepass();
+            }
+            let pre_ms = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                run_r8_splits(Some(20));
+            }
+            let r8_s20_ms = t3.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            eprintln!(
+                "[BENCH 10L c=2 QSA Tree Verify ({fmt:?}, 2 distinct lanes x 8 rows, 32K KV, topk=512)] m1={m1_ms:.3} ms | r8(auto)={r8_ms:.3} ms | r8(s20)={r8_s20_ms:.3} ms | prepass(q+list)={pre_ms:.3} ms"
+            );
+        }
+    }
 }

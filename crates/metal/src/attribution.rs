@@ -813,6 +813,8 @@ impl KernelFamily {
             | "block_sparse_gqa_tree_tensor_hd128_int8"
             | "block_sparse_gqa_tree_buf_tensor_hd256_bf16"
             | "block_sparse_gqa_tree_buf_tensor_hd256_int8"
+            | "block_sparse_gqa_tree_buf_tensor_hd256_bf16_r8"
+            | "block_sparse_gqa_tree_buf_tensor_hd256_int8_r8"
             | "block_sparse_gqa_tree_buf_tensor_hd128_bf16"
             | "block_sparse_gqa_tree_buf_tensor_hd128_int8"
             | "vision_seg_attention"
@@ -948,7 +950,9 @@ impl KernelFamily {
             | "gdn_deferred_prep_bf16_batched8_f32"
             | "gdn_deferred_prep_f32_batched8_f32"
             | "gdn_deferred_prep_tree_bf16_f32"
+            | "gdn_deferred_prep_tree_f32_batched8"
             | "gdn_step_deferred_batched8_f32"
+            | "gdn_step_tree_wy_deferred_batched8"
             | "gdn_norm_sigmoid_f32"
             | "gdn_norm_sigmoid_to_f16"
             | "gdn_norm_sigmoid_to_bf16"
@@ -1984,6 +1988,8 @@ mod tests {
             "block_sparse_gqa_tensor_hd256_int8",
             "block_sparse_gqa_tensor_hd256_bf16_r8",
             "block_sparse_gqa_tensor_hd256_int8_r8",
+            "block_sparse_gqa_tree_buf_tensor_hd256_bf16_r8",
+            "block_sparse_gqa_tree_buf_tensor_hd256_int8_r8",
             "block_sparse_q_bf16_r8",
             "block_sparse_tile_list_r8",
             "block_sparse_gqa_tensor_hd128_bf16",
@@ -2023,6 +2029,8 @@ mod tests {
             "gdn_decode_prep_bf16_strided_f32",
             "gdn_decode_prep_bf16_batched8_f32",
             "gdn_step_batched8_r1_f32",
+            "gdn_deferred_prep_tree_f32_batched8",
+            "gdn_step_tree_wy_deferred_batched8",
             "gdn_norm_sigmoid_f32",
             "gdn_norm_sigmoid_to_bf16",
             "mul_sigmoid_to_bf16",

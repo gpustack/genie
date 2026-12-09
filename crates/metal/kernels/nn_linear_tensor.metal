@@ -3342,10 +3342,10 @@ kernel void affine_g64_matmul_sg_tensor_m16_sk8_part_kernel(
     }
 }
 
-/// Fused affine-g64 `gate + up + SwiGLU` -> contiguous row-major raw `half` (`rows in 1..=16`,
-/// `in_features % 64 == 0`). Each threadgroup covers `16` logical output channels (`BN = 32`
-/// columns of `matmul2d(16, 32, 16)`: cols `0..15` = `gate`, cols `16..31` = `up`) with `SK = 8`
-/// intra-TG Split-K (`256` threads, `16 KiB` TG SRAM).
+/// Fused affine-g64 `gate + up + SwiGLU` -> contiguous row-major raw `half` (`rows in 1..=32`,
+/// `in_features % 64 == 0`, tiled along `grid.y` in `BM = 16` row strips). Each threadgroup covers
+/// `16` logical output channels (`BN = 32` columns of `matmul2d(16, 32, 16)`: cols `0..15` = `gate`,
+/// cols `16..31` = `up`) with `SK = 8` intra-TG Split-K (`256` threads, `16 KiB` TG SRAM).
 template <uint BITS>
 kernel void affine_g64_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_kernel(
     device const half* x [[buffer(0)]],
@@ -3367,7 +3367,8 @@ kernel void affine_g64_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_kernel(
     const uint out_features = dims.y;
     const uint in_features = dims.z;
     const uint col_base = grid.x * 16u;
-    if (rows == 0u || rows > 16u || out_features == 0u || in_features == 0u || col_base >= out_features || sg >= 8u) {
+    const uint row_base = grid.y * 16u;
+    if (rows == 0u || row_base >= rows || out_features == 0u || in_features == 0u || col_base >= out_features || sg >= 8u) {
         return;
     }
 
@@ -3402,10 +3403,12 @@ kernel void affine_g64_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_kernel(
     device const ushort* s_lane_ptr = (is_up_lane ? up_scales : gate_scales) + sb_off;
     device const ushort* b_lane_ptr = (is_up_lane ? up_biases : gate_biases) + sb_off;
 
-    const bool has_r0 = (cy < rows);
-    const bool has_r1 = (cy + 8u < rows);
-    device const half* a_ptr0 = x + ulong(min(cy, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
-    device const half* a_ptr1 = x + ulong(min(cy + 8u, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
+    const bool has_r0 = (row_base + cy < rows);
+    const bool has_r1 = (row_base + cy + 8u < rows);
+    device const half* a_ptr0 =
+        x + ulong(min(row_base + cy, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
+    device const half* a_ptr1 =
+        x + ulong(min(row_base + cy + 8u, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
 
     using ct_a_t = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
     using ct_b_t = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
@@ -3444,9 +3447,10 @@ kernel void affine_g64_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_kernel(
 
     if (tid < 64u) {
         const uint r_out = tid >> 2u;
+        const uint r_global = row_base + r_out;
         const uint c_vec = tid & 3u;
         const uint c_out = col_base + c_vec * 4u;
-        if (r_out < rows && c_out < out_features) {
+        if (r_global < rows && c_out < out_features) {
             const uint idx_g = r_out * 8u + c_vec;
             const uint idx_u = idx_g + 4u;
             const float4 g4 =
@@ -3461,7 +3465,7 @@ kernel void affine_g64_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_kernel(
                     + (part4[6u * 128u + idx_u] + part4[7u * 128u + idx_u]));
             const float4 y4 = (g4 / (1.0f + exp(-g4))) * u4;
             const half4 h4 = half4(clamp(y4, -65504.0f, 65504.0f));
-            device half* dst = out_half + ulong(r_out) * ulong(out_features) + ulong(c_out);
+            device half* dst = out_half + ulong(r_global) * ulong(out_features) + ulong(c_out);
             if (((out_features & 3u) == 0u) && (c_out + 3u < out_features)) {
                 *reinterpret_cast<device half4*>(dst) = h4;
             } else {

@@ -8172,7 +8172,7 @@ fn encode_affine_g64_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_inner(
     out_half: &Buffer,
 ) -> Result<(), GpuError> {
     if rows == 0
-        || rows > 16
+        || rows > 32
         || out_features == 0
         || in_features == 0
         || !in_features.is_multiple_of(64)
@@ -8222,11 +8222,11 @@ fn encode_affine_g64_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_inner(
     encoder.bind(6, up_biases);
     encoder.bind(7, out_half);
     encoder.set_u32x4(8, [rows as u32, out_features as u32, in_features as u32, 0]);
-    encoder.dispatch_threadgroups(kernel, out_features.div_ceil(16), 1, 256)
+    encoder.dispatch_threadgroups(kernel, out_features.div_ceil(16), rows.div_ceil(16), 256)
 }
 
 /// Dispatch fused `Q6G64` `gate + up + SwiGLU` -> contiguous row-major raw FP16 (`half4`)
-/// (`q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16`, `rows in 1..=16`, `in_features % 64 == 0`).
+/// (`q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16`, `rows in 1..=32`, `in_features % 64 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16(
     encoder: &Encoder<'_>,

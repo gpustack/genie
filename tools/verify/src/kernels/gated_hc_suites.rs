@@ -7,14 +7,16 @@
 use metal::kv_pool::KvFormat;
 use metal::nn::gated_hc::{
     block_sparse_r8_partial_bytes, block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
-    encode_bf16_router_shared_gate_f16x, encode_block_indexer_q_f32_rmsnorm_mrope_bf16,
-    encode_block_indexer_q_rmsnorm_mrope_bf16, encode_block_indexer_score,
-    encode_block_indexer_score_bf16, encode_block_indexer_topk, encode_block_pool_mean,
-    encode_block_pool_rmsnorm_mrope_bf16, encode_block_sparse_gqa, encode_block_sparse_gqa_direct,
-    encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor,
+    block_sparse_tree_r8_partial_bytes, encode_bf16_router_shared_gate_f16x,
+    encode_block_indexer_q_f32_rmsnorm_mrope_bf16, encode_block_indexer_q_rmsnorm_mrope_bf16,
+    encode_block_indexer_score, encode_block_indexer_score_bf16, encode_block_indexer_topk,
+    encode_block_pool_mean, encode_block_pool_rmsnorm_mrope_bf16, encode_block_sparse_gqa,
+    encode_block_sparse_gqa_direct, encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor,
     encode_block_sparse_gqa_tensor_r8, encode_block_sparse_gqa_tree_buf_direct,
+    encode_block_sparse_gqa_tree_buf_tensor_r8, encode_block_sparse_gqa_tree_direct,
     encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul,
-    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_step_deferred_batched8,
+    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_tree_f32_batched8,
+    encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
     encode_grouped_rmsnorm, encode_hc_gated_mix, encode_hc_inject_gate, encode_hc_inject_scale_add,
     encode_hc_silu_scale, encode_ngram_hash_splitmix64_u32,
     encode_qsa_multirow_prep_bf16_batched4_f32, encode_row_cache_gather_q4g64_f32,
@@ -22,9 +24,11 @@ use metal::nn::gated_hc::{
     required_gated_hc_kernels, BlockIndexerQPrepShape, BlockIndexerScoreShape,
     BlockIndexerTopkShape, BlockPoolMeanShape, BlockPoolRmsNormMropeShape,
     BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
-    GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc, NgramHashShape,
-    QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype,
-    StridedUnaryScaleShape, TreeVerifyPrepShape, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+    GdnDeferredLaneArg, GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape,
+    NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape, QsaMultirowLaneArg,
+    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
     ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
 use metal::nn::state_codec::{
@@ -2410,6 +2414,323 @@ pub(super) fn verify_gated_hc_block_sparse(
             cases += 1;
         }
 
+        // 13a-tree. `block_sparse_gqa_tree_buf_tensor_hd256_{bf16,int8}_r8` vs `M_tok = 1`
+        //           tree reference across `tokens in {2, 5, 8, 16}` (aligned & unaligned
+        //           `tree_base`, branching ancestor bitmasks, `splits = 1` & Split-KV `splits = 4`,
+        //           plus auto-routing via `encode_block_sparse_gqa_tree_buf_direct` and negative
+        //           controls for misalignment / undersized partial / `tokens > 16`).
+        if device
+            .max_threads_per_threadgroup(BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL)
+            .is_some()
+            && device
+                .max_threads_per_threadgroup(BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL)
+                .is_some()
+        {
+            const ALL_TREE_MASKS: [u32; 16] = [
+                0b0000_0000_0000_0001, // 0: root
+                0b0000_0000_0000_0011, // 1: {0, 1}
+                0b0000_0000_0000_0101, // 2: {0, 2}
+                0b0000_0000_0000_1011, // 3: {0, 1, 3}
+                0b0000_0000_0001_0101, // 4: {0, 2, 4}
+                0b0000_0000_0010_1011, // 5: {0, 1, 3, 5}
+                0b0000_0000_0100_0011, // 6: {0, 1, 6}
+                0b0000_0000_1001_0101, // 7: {0, 2, 4, 7}
+                0b0000_0001_0010_1011, // 8: {0, 1, 3, 5, 8}
+                0b0000_0010_0000_0101, // 9: {0, 2, 9}
+                0b0000_0100_0100_0011, // 10: {0, 1, 6, 10}
+                0b0000_1001_0010_1011, // 11: {0, 1, 3, 5, 8, 11}
+                0b0001_0000_1001_0101, // 12: {0, 2, 4, 7, 12}
+                0b0010_0010_0000_0101, // 13: {0, 2, 9, 13}
+                0b0100_1001_0010_1011, // 14: {0, 1, 3, 5, 8, 11, 14}
+                0b1000_0000_0000_0001, // 15: {0, 15}
+            ];
+            let tr_nq = 16usize;
+            let tr_nkv = 2usize;
+            let tr_hd = 256usize;
+            let tr_kv_dim = tr_nkv * tr_hd;
+            let tr_bs = 4usize;
+            let tr_scale = 1.0f32 / (tr_hd as f32).sqrt();
+            let tr_bf16_rb = tr_kv_dim * 2;
+            let tr_i8_sc = state_codec_i8_b32_scales_offset(tr_kv_dim);
+            let tr_i8_rb = state_codec_i8_b32_layer_bytes(tr_kv_dim).next_multiple_of(16);
+
+            for &(tr_tokens, tr_base, tr_topk, tr_splits) in &[
+                (2usize, 22usize, 3usize, 1usize),
+                (5, 22, 4, 1),
+                (8, 26, 5, 1),
+                (16, 30, 6, 1),
+                (16, 502, 96, 4),
+            ] {
+                let tr_cache_len = tr_base + tr_tokens;
+                let complete_blks = tr_base / tr_bs;
+                let tr_q = prng_f32(
+                    tr_tokens * tr_nq * tr_hd,
+                    0xA413_7001 ^ (tr_tokens as u64) ^ ((tr_base as u64) << 8),
+                    0.9,
+                );
+                let tr_k_f32 = prng_f32(
+                    tr_cache_len * tr_kv_dim,
+                    0xA413_7002 ^ (tr_cache_len as u64),
+                    0.8,
+                );
+                let tr_v_f32 = prng_f32(
+                    tr_cache_len * tr_kv_dim,
+                    0xA413_7003 ^ (tr_cache_len as u64),
+                    0.8,
+                );
+                // Distinct per-row prefix selections with ~75% overlap and occasional `-1` pads.
+                let mut tr_blks = vec![-1i32; tr_tokens * tr_topk];
+                for t in 0..tr_tokens {
+                    let mut chosen = Vec::with_capacity(tr_topk);
+                    for s in 0..tr_topk {
+                        if tr_topk <= 6 && s + 1 == tr_topk && (t % 3 == 1) {
+                            chosen.push(-1i32);
+                        } else {
+                            let cand = if s % 4 == 0 {
+                                ((s * 3 + t) % complete_blks) as i32
+                            } else {
+                                (s % complete_blks) as i32
+                            };
+                            chosen.push(cand);
+                        }
+                    }
+                    // Deduplicate positive block IDs per query row to match top-k uniqueness.
+                    chosen.sort_unstable();
+                    let mut uniq: Vec<i32> = Vec::with_capacity(tr_topk);
+                    for b in chosen {
+                        if b >= 0 && uniq.last().copied() != Some(b) {
+                            uniq.push(b);
+                        }
+                    }
+                    for (slot, &b) in uniq.iter().take(tr_topk).enumerate() {
+                        tr_blks[t * tr_topk + slot] = b;
+                    }
+                }
+                let tr_qe = vec![tr_cache_len as i32; tr_tokens];
+                let anc_off = 4usize;
+                let mut masks_padded = vec![0u32; anc_off + tr_tokens];
+                masks_padded[anc_off..anc_off + tr_tokens]
+                    .copy_from_slice(&ALL_TREE_MASKS[..tr_tokens]);
+                let masks_bytes: Vec<u8> =
+                    masks_padded.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+                let q_b = device
+                    .buffer_from_bytes(&f32_bytes(&tr_q))
+                    .map_err(|e| gpu_err("tree_r8.q", e))?;
+                let kf_b = device
+                    .buffer_from_bytes(&f32_bytes(&tr_k_f32))
+                    .map_err(|e| gpu_err("tree_r8.kf", e))?;
+                let vf_b = device
+                    .buffer_from_bytes(&f32_bytes(&tr_v_f32))
+                    .map_err(|e| gpu_err("tree_r8.vf", e))?;
+                let blk_b = device
+                    .buffer_from_bytes(&i32_bytes(&tr_blks))
+                    .map_err(|e| gpu_err("tree_r8.blks", e))?;
+                let qe_b = device
+                    .buffer_from_bytes(&i32_bytes(&tr_qe))
+                    .map_err(|e| gpu_err("tree_r8.qe", e))?;
+                let mask_b = device
+                    .buffer_from_bytes(&masks_bytes)
+                    .map_err(|e| gpu_err("tree_r8.masks", e))?;
+
+                let k_bf16 = device
+                    .buffer(tr_cache_len * tr_bf16_rb)
+                    .map_err(|e| gpu_err("tree_r8.k_bf16", e))?;
+                let v_bf16 = device
+                    .buffer(tr_cache_len * tr_bf16_rb)
+                    .map_err(|e| gpu_err("tree_r8.v_bf16", e))?;
+                let k_i8 = device
+                    .buffer(tr_cache_len * tr_i8_rb)
+                    .map_err(|e| gpu_err("tree_r8.k_i8", e))?;
+                let v_i8 = device
+                    .buffer(tr_cache_len * tr_i8_rb)
+                    .map_err(|e| gpu_err("tree_r8.v_i8", e))?;
+                let enc_q = device.encode().map_err(|e| gpu_err("tree_r8.enc_q", e))?;
+                let bf16_sh = StateCodecShape {
+                    layers: tr_cache_len,
+                    elements_per_layer: tr_kv_dim,
+                    state_layer_bytes: tr_kv_dim * 4,
+                    encoded_layer_bytes: tr_bf16_rb,
+                };
+                encode_state_codec_f32_to_bf16(&enc_q, bf16_sh, &kf_b, 0, &k_bf16, 0)
+                    .map_err(|e| gpu_err("tree_r8.q_k_bf16", e))?;
+                encode_state_codec_f32_to_bf16(&enc_q, bf16_sh, &vf_b, 0, &v_bf16, 0)
+                    .map_err(|e| gpu_err("tree_r8.q_v_bf16", e))?;
+                let i8_sh = StateCodecShape {
+                    layers: tr_cache_len,
+                    elements_per_layer: tr_kv_dim,
+                    state_layer_bytes: tr_kv_dim * 4,
+                    encoded_layer_bytes: tr_i8_rb,
+                };
+                encode_state_codec_quantize_i8_b32(&enc_q, i8_sh, &kf_b, 0, &k_i8, 0)
+                    .map_err(|e| gpu_err("tree_r8.q_k_i8", e))?;
+                encode_state_codec_quantize_i8_b32(&enc_q, i8_sh, &vf_b, 0, &v_i8, 0)
+                    .map_err(|e| gpu_err("tree_r8.q_v_i8", e))?;
+                enc_q.finish().map_err(|e| gpu_err("tree_r8.fin_q", e))?;
+
+                let out_m1 = device
+                    .buffer(tr_q.len() * 4)
+                    .map_err(|e| gpu_err("tree_r8.out_m1", e))?;
+                let out_r8 = device
+                    .buffer(tr_q.len() * 4)
+                    .map_err(|e| gpu_err("tree_r8.out_r8", e))?;
+                let out_direct = device
+                    .buffer(tr_q.len() * 4)
+                    .map_err(|e| gpu_err("tree_r8.out_direct", e))?;
+                let max_slots = (128 * tr_nq).max(tr_tokens * tr_nq * tr_splits.max(4));
+
+                for (fmt, row_b, sc_off, kb, vb) in [
+                    (KvFormat::Bf16, tr_bf16_rb, 0usize, &k_bf16, &v_bf16),
+                    (KvFormat::Int8, tr_i8_rb, tr_i8_sc, &k_i8, &v_i8),
+                ] {
+                    let shape = BlockSparseGqaDirectShape::new(
+                        tr_tokens,
+                        tr_nq,
+                        tr_nkv,
+                        tr_hd,
+                        tr_topk,
+                        tr_bs,
+                        tr_cache_len,
+                        fmt,
+                        row_b,
+                        sc_off,
+                        tr_scale,
+                    )
+                    .map_err(|e| gpu_err("tree_r8.shape", e))?;
+                    let part_bytes = block_sparse_tree_r8_partial_bytes(shape, tr_splits.max(4))
+                        .max(block_sparse_split_partial_bytes(max_slots, tr_hd));
+                    let part_b = device
+                        .buffer(part_bytes)
+                        .map_err(|e| gpu_err("tree_r8.partial", e))?;
+                    let meta_b = device
+                        .buffer(block_sparse_split_meta_bytes(max_slots))
+                        .map_err(|e| gpu_err("tree_r8.meta", e))?;
+
+                    let enc = device.encode().map_err(|e| gpu_err("tree_r8.enc", e))?;
+                    // Reference: M_tok = 1 tree kernel (`encode_block_sparse_gqa_tree_direct`).
+                    encode_block_sparse_gqa_tree_direct(
+                        &enc,
+                        shape,
+                        tr_base,
+                        &ALL_TREE_MASKS[..tr_tokens],
+                        &q_b,
+                        kb,
+                        vb,
+                        &blk_b,
+                        &qe_b,
+                        &out_m1,
+                        &part_b,
+                        &meta_b,
+                        max_slots,
+                    )
+                    .map_err(|e| gpu_err("tree_r8.m1_ref", e))?;
+                    // Explicit r8 tree-buf kernel.
+                    encode_block_sparse_gqa_tree_buf_tensor_r8(
+                        &enc, shape, tr_base, &mask_b, anc_off, &q_b, kb, vb, &blk_b, &qe_b,
+                        &out_r8, &part_b, &meta_b, tr_splits,
+                    )
+                    .map_err(|e| gpu_err("tree_r8.r8", e))?;
+                    // Auto-routed `encode_block_sparse_gqa_tree_buf_direct` (hits r8).
+                    encode_block_sparse_gqa_tree_buf_direct(
+                        &enc,
+                        shape,
+                        tr_base,
+                        &mask_b,
+                        anc_off,
+                        &q_b,
+                        kb,
+                        vb,
+                        &blk_b,
+                        &qe_b,
+                        &out_direct,
+                        &part_b,
+                        &meta_b,
+                        max_slots,
+                    )
+                    .map_err(|e| gpu_err("tree_r8.direct", e))?;
+                    enc.finish().map_err(|e| gpu_err("tree_r8.finish", e))?;
+
+                    // Per-row masking equivalence to `M_tok = 1` (`BN = 32` vs `BN = 16` step-max
+                    // BF16 `P` rounding differs by at most ~1 BF16 ULP * P * |V|, within 1e-3).
+                    let m1_tol = 1.0e-3;
+                    let ref_m1 = read_f32_vec(&out_m1, tr_q.len())?;
+                    let mut got_r8 = read_f32_vec(&out_r8, tr_q.len())?;
+                    let (a1, r1) = check_parity(
+                        &format!("tree_buf_r8({fmt:?},t={tr_tokens},s={tr_splits})"),
+                        &ref_m1,
+                        &mut got_r8,
+                        m1_tol,
+                        m1_tol,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(a1);
+                    worst_rel = worst_rel.max(r1);
+                    cases += 1;
+
+                    let mut got_direct = read_f32_vec(&out_direct, tr_q.len())?;
+                    let (a2, r2) = check_parity(
+                        &format!("tree_buf_direct_r8({fmt:?},t={tr_tokens},s={tr_splits})"),
+                        &ref_m1,
+                        &mut got_direct,
+                        m1_tol,
+                        m1_tol,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(a2);
+                    worst_rel = worst_rel.max(r2);
+                    cases += 1;
+
+                    let mut perturbed = got_r8;
+                    if check_parity(
+                        &format!("tree_buf_r8_neg({fmt:?},t={tr_tokens},s={tr_splits})"),
+                        &ref_m1,
+                        &mut perturbed,
+                        m1_tol,
+                        m1_tol,
+                        true,
+                    )
+                    .is_ok()
+                    {
+                        return Err(format!(
+                            "tree_buf_r8({fmt:?},t={tr_tokens},s={tr_splits}) negative-control perturbation was not rejected"
+                        ));
+                    }
+
+                    // Negative controls on the smallest case: reject misaligned k_cache,
+                    // undersized partial, and `tokens > 16`.
+                    if tr_tokens == 2 && fmt == KvFormat::Int8 {
+                        let bad_k = kb
+                            .byte_slice(4, kb.len() - 4)
+                            .map_err(|e| gpu_err("tree_r8.bad_k", e))?;
+                        let tiny_p = device
+                            .buffer(64)
+                            .map_err(|e| gpu_err("tree_r8.tiny_p", e))?;
+                        let enc_bad = device.encode().map_err(|e| gpu_err("tree_r8.enc_bad", e))?;
+                        if encode_block_sparse_gqa_tree_buf_tensor_r8(
+                            &enc_bad, shape, tr_base, &mask_b, anc_off, &q_b, &bad_k, vb, &blk_b,
+                            &qe_b, &out_r8, &part_b, &meta_b, 1,
+                        )
+                        .is_ok()
+                        {
+                            return Err(
+                                "tree_buf_tensor_r8 accepted 4-byte misaligned k_cache".to_owned()
+                            );
+                        }
+                        if encode_block_sparse_gqa_tree_buf_tensor_r8(
+                            &enc_bad, shape, tr_base, &mask_b, anc_off, &q_b, kb, vb, &blk_b,
+                            &qe_b, &out_r8, &tiny_p, &meta_b, 1,
+                        )
+                        .is_ok()
+                        {
+                            return Err("tree_buf_tensor_r8 accepted undersized partial workspace"
+                                .to_owned());
+                        }
+                        drop(enc_bad);
+                    }
+                }
+            }
+        }
+
         // 13b. BF16 block indexer (`block_pool_rmsnorm_mrope_bf16`,
         //      `block_indexer_q_rmsnorm_mrope_bf16`, `block_indexer_q_f32_rmsnorm_mrope_bf16`,
         //      `block_indexer_score_bf16`, `block_indexer_score_tensor_bf16`), including
@@ -3110,14 +3431,25 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
         Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
         Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
     };
-    use metal::nn::{encode_f32_to_f16, q4_tensor_padded_rows};
+    use metal::nn::{
+        encode_conv1d_silu_deferred, encode_conv1d_silu_tree_deferred, encode_f32_to_f16,
+        encode_gdn_step_deferred, encode_gdn_step_tree_deferred, encode_normalize_qk_warp_any_rows,
+        q4_tensor_padded_rows, GdnDeferredShape, GdnTreeDeferredShape, GDN_TREE_KERNELS,
+        NORMALIZE_QK_WARP_KERNEL,
+    };
 
     const TOL_ABS: f32 = 8e-3;
     const TOL_REL: f32 = 8e-3;
 
     let mut kernels = required_gated_hc_kernels();
+    kernels.extend_from_slice(GDN_TREE_KERNELS);
     for k in [
         "f32_to_f16",
+        "gdn_gates",
+        "conv1d_silu_deferred",
+        "gdn_step_deferred",
+        "normalize_qk",
+        NORMALIZE_QK_WARP_KERNEL,
         Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
         HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
         Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
@@ -3349,6 +3681,607 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
             worst_abs = worst_abs.max(ag);
             worst_rel = worst_rel.max(rg);
             cases += 1;
+        }
+    }
+
+    // 2b. `gdn_deferred_prep_tree_f32_batched8` + `gdn_step_tree_wy_deferred_batched8`
+    //     vs single-lane tree/chain reference (`gdn_gates` + `conv1d_silu_tree_deferred` +
+    //     `normalize_qk_warp` + `gdn_step_tree_deferred`) across:
+    //     - `c = 1` single branching tree with pending commit (`pending = 3, tokens = 7`),
+    //     - `c = 2` concurrent trees with mixed accepted/rewound states (`pending = 4, tokens = 8`
+    //       + `pending = 0, tokens = 12` covering both `HalfTree = true` and `HalfTree = false`),
+    //     - `c = 2` mixed tree lane + linear-chain lane (`conv_idx = None, parents = None`),
+    //     plus pre-dispatch negative-control rejection checks.
+    {
+        let build_tree_conv_idx = |parents: &[i32]| -> Vec<i32> {
+            let mut out = Vec::with_capacity(parents.len() * 4);
+            for i in 0..parents.len() {
+                let mut chain = [0i32; 4];
+                let mut cur = i as i32;
+                let mut depth = 0usize;
+                let mut seq = [-1i32; 4];
+                while depth < 4 && cur >= 0 {
+                    seq[depth] = cur;
+                    depth += 1;
+                    cur = if cur == 0 { -1 } else { parents[cur as usize] };
+                }
+                // `seq[0]` is newest (`i`), `seq[depth - 1]` is oldest in tree.
+                // Older taps before tree root map to conv_state slots `2, 1, 0` (newest->oldest).
+                for (k, slot) in chain.iter_mut().enumerate() {
+                    let ago = 3 - k; // 3 -> oldest tap, 0 -> newest (current node)
+                    if ago < depth {
+                        *slot = 3 + seq[ago];
+                    } else {
+                        let state_ago = ago - depth; // 0 -> s2 (idx 2), 1 -> s1 (idx 1), 2 -> s0 (idx 0)
+                        *slot = 2 - (state_ago as i32);
+                    }
+                }
+                out.extend_from_slice(&chain);
+            }
+            out
+        };
+
+        let hk = 2usize;
+        let hv = 4usize;
+        let dk = 128usize;
+        let dv = 128usize;
+        let key_total = hk * dk;
+        let val_total = hv * dv;
+        let conv_dim = 2 * key_total + val_total;
+        let cap_rows = 16usize;
+        let slab_floats = gdn_deferred_slab_bytes(cap_rows, conv_dim, hv) / 4;
+        let slot_floats = slab_floats / 2;
+        let state_floats = hv * dv * dk;
+
+        struct LaneSpec<'a> {
+            tokens: usize,
+            pending: usize,
+            cur_slot: usize,
+            parents: Option<&'a [i32]>,
+        }
+        let tree7: [i32; 7] = [-1, 0, 1, 0, 3, 1, 5];
+        let tree8: [i32; 8] = [-1, 0, 1, 0, 3, 2, 4, 5];
+        let tree12: [i32; 12] = [-1, 0, 1, 2, 0, 4, 5, 1, 7, 3, 6, 8];
+        let tree6: [i32; 6] = [-1, 0, 1, 0, 2, 4];
+
+        let scenarios: [(&str, &[LaneSpec<'_>]); 3] = [
+            (
+                "c1_tree",
+                &[LaneSpec {
+                    tokens: 7,
+                    pending: 3,
+                    cur_slot: 0,
+                    parents: Some(&tree7),
+                }],
+            ),
+            (
+                "c2_accepted_and_rewound_trees",
+                &[
+                    LaneSpec {
+                        tokens: 8,
+                        pending: 4,
+                        cur_slot: 0,
+                        parents: Some(&tree8),
+                    },
+                    LaneSpec {
+                        tokens: 12,
+                        pending: 0,
+                        cur_slot: 1,
+                        parents: Some(&tree12),
+                    },
+                ],
+            ),
+            (
+                "c2_mixed_tree_and_chain",
+                &[
+                    LaneSpec {
+                        tokens: 6,
+                        pending: 2,
+                        cur_slot: 1,
+                        parents: Some(&tree6),
+                    },
+                    LaneSpec {
+                        tokens: 5,
+                        pending: 3,
+                        cur_slot: 0,
+                        parents: None,
+                    },
+                ],
+            ),
+        ];
+
+        let cw_bf16: Vec<u16> = prng_f32(conv_dim * 4, 0x92B1, 0.4)
+            .into_iter()
+            .map(bf16_rne_bits)
+            .collect();
+        let a_log = prng_f32(hv, 0x92B2, 0.4);
+        let dt_bias = prng_f32(hv, 0x92B3, 0.4);
+        let cw_b = device
+            .buffer_from_bytes(&u16_bytes(&cw_bf16))
+            .map_err(|e| gpu_err("gdn_tree_b8.cw", e))?;
+        let alog_b = device
+            .buffer_from_bytes(&f32_bytes(&a_log))
+            .map_err(|e| gpu_err("gdn_tree_b8.alog", e))?;
+        let dt_b = device
+            .buffer_from_bytes(&f32_bytes(&dt_bias))
+            .map_err(|e| gpu_err("gdn_tree_b8.dt", e))?;
+
+        for (s_idx, (sc_name, specs)) in scenarios.iter().enumerate() {
+            let total_rows: usize = specs.iter().map(|s| s.tokens).sum();
+            let qkv_raw = prng_f32(total_rows * conv_dim, 0x92C0 + s_idx as u64, 0.6);
+            let a_raw = prng_f32(total_rows * hv, 0x92D0 + s_idx as u64, 0.5);
+            let b_raw = prng_f32(total_rows * hv, 0x92E0 + s_idx as u64, 0.5);
+            let qkv_b = device
+                .buffer_from_bytes(&f32_bytes(&qkv_raw))
+                .map_err(|e| gpu_err("gdn_tree_b8.qkv", e))?;
+            let a_b = device
+                .buffer_from_bytes(&f32_bytes(&a_raw))
+                .map_err(|e| gpu_err("gdn_tree_b8.a", e))?;
+            let b_b = device
+                .buffer_from_bytes(&f32_bytes(&b_raw))
+                .map_err(|e| gpu_err("gdn_tree_b8.b", e))?;
+
+            let ref_g_all = device
+                .buffer(total_rows * hv * 4)
+                .map_err(|e| gpu_err("gdn_tree_b8.ref_g", e))?;
+            let ref_beta_all = device
+                .buffer(total_rows * hv * 4)
+                .map_err(|e| gpu_err("gdn_tree_b8.ref_beta", e))?;
+            let ref_conv_all = device
+                .buffer(total_rows * conv_dim * 4)
+                .map_err(|e| gpu_err("gdn_tree_b8.ref_conv", e))?;
+            let ref_out = device
+                .buffer(total_rows * val_total * 4)
+                .map_err(|e| gpu_err("gdn_tree_b8.ref_out", e))?;
+            let got_out = device
+                .buffer(total_rows * val_total * 4)
+                .map_err(|e| gpu_err("gdn_tree_b8.got_out", e))?;
+
+            let mut cs_ref = Vec::with_capacity(specs.len());
+            let mut cs_got = Vec::with_capacity(specs.len());
+            let mut st_ref = Vec::with_capacity(specs.len());
+            let mut st_got = Vec::with_capacity(specs.len());
+            let mut slab_got = Vec::with_capacity(specs.len());
+            let mut p_conv_ref = Vec::with_capacity(specs.len());
+            let mut p_qkv_ref = Vec::with_capacity(specs.len());
+            let mut p_g_ref = Vec::with_capacity(specs.len());
+            let mut p_beta_ref = Vec::with_capacity(specs.len());
+            let mut cidx_bufs: Vec<Option<Buffer>> = Vec::with_capacity(specs.len());
+            let mut par_bufs: Vec<Option<Buffer>> = Vec::with_capacity(specs.len());
+
+            for (l_idx, sp) in specs.iter().enumerate() {
+                let seed = 0x92F0 + ((s_idx as u64) << 4) + l_idx as u64;
+                let init_cs = prng_f32(3 * conv_dim, seed + 1, 0.5);
+                let init_st = prng_f32(state_floats, seed + 2, 0.2);
+                let mut init_slab = vec![0.0f32; slab_floats];
+                // Fill cur_slot with valid pending qkv / conv / g / beta.
+                let cur_base = sp.cur_slot * slot_floats;
+                let pq = prng_f32(cap_rows * conv_dim, seed + 3, 0.5);
+                let pc = prng_f32(cap_rows * conv_dim, seed + 4, 0.25);
+                let pg: Vec<f32> = prng_f32(cap_rows * hv, seed + 5, 0.3)
+                    .into_iter()
+                    .map(|v| 0.5 + 0.4 * v)
+                    .collect();
+                let pb: Vec<f32> = prng_f32(cap_rows * hv, seed + 6, 0.3)
+                    .into_iter()
+                    .map(|v| 0.3 + 0.2 * v)
+                    .collect();
+                let qkv_off = cur_base;
+                let conv_off = qkv_off + cap_rows * conv_dim;
+                let g_off = conv_off + cap_rows * conv_dim;
+                let beta_off = g_off + cap_rows * hv;
+                init_slab[qkv_off..qkv_off + pq.len()].copy_from_slice(&pq);
+                init_slab[conv_off..conv_off + pc.len()].copy_from_slice(&pc);
+                init_slab[g_off..g_off + pg.len()].copy_from_slice(&pg);
+                init_slab[beta_off..beta_off + pb.len()].copy_from_slice(&pb);
+
+                cs_ref.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&init_cs))
+                        .map_err(|e| gpu_err("gdn_tree_b8.cs_ref", e))?,
+                );
+                cs_got.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&init_cs))
+                        .map_err(|e| gpu_err("gdn_tree_b8.cs_got", e))?,
+                );
+                st_ref.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&init_st))
+                        .map_err(|e| gpu_err("gdn_tree_b8.st_ref", e))?,
+                );
+                st_got.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&init_st))
+                        .map_err(|e| gpu_err("gdn_tree_b8.st_got", e))?,
+                );
+                slab_got.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&init_slab))
+                        .map_err(|e| gpu_err("gdn_tree_b8.slab_got", e))?,
+                );
+                p_qkv_ref.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&pq))
+                        .map_err(|e| gpu_err("gdn_tree_b8.pq", e))?,
+                );
+                p_conv_ref.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&pc))
+                        .map_err(|e| gpu_err("gdn_tree_b8.pc", e))?,
+                );
+                p_g_ref.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&pg))
+                        .map_err(|e| gpu_err("gdn_tree_b8.pg", e))?,
+                );
+                p_beta_ref.push(
+                    device
+                        .buffer_from_bytes(&f32_bytes(&pb))
+                        .map_err(|e| gpu_err("gdn_tree_b8.pb", e))?,
+                );
+                if let Some(parents) = sp.parents {
+                    let cidx = build_tree_conv_idx(parents);
+                    cidx_bufs.push(Some(
+                        device
+                            .buffer_from_bytes(&i32_bytes(&cidx))
+                            .map_err(|e| gpu_err("gdn_tree_b8.cidx", e))?,
+                    ));
+                    par_bufs.push(Some(
+                        device
+                            .buffer_from_bytes(&i32_bytes(parents))
+                            .map_err(|e| gpu_err("gdn_tree_b8.par", e))?,
+                    ));
+                } else {
+                    cidx_bufs.push(None);
+                    par_bufs.push(None);
+                }
+            }
+
+            // Reference pass: single-lane `gdn_gates` + `conv1d_silu_{tree_,}deferred` +
+            // `normalize_qk_warp_any_rows` + `gdn_step_{tree_,}deferred`.
+            let enc = device.encode().map_err(|e| gpu_err("gdn_tree_b8.enc", e))?;
+            enc.bind(0, &a_b);
+            enc.bind(1, &b_b);
+            enc.bind(2, &alog_b);
+            enc.bind(3, &dt_b);
+            enc.bind(4, &ref_g_all);
+            enc.bind(5, &ref_beta_all);
+            enc.set_u32x2(6, [total_rows as u32, hv as u32]);
+            enc.dispatch("gdn_gates", total_rows * hv, 1, 1)
+                .map_err(|e| gpu_err("gdn_tree_b8.gates", e))?;
+
+            let mut row_off = 0usize;
+            for (l_idx, sp) in specs.iter().enumerate() {
+                let qkv_v = qkv_b
+                    .byte_slice(row_off * conv_dim * 4, sp.tokens * conv_dim * 4)
+                    .map_err(|e| gpu_err("gdn_tree_b8.qkv_v", e))?;
+                let conv_v = ref_conv_all
+                    .byte_slice(row_off * conv_dim * 4, sp.tokens * conv_dim * 4)
+                    .map_err(|e| gpu_err("gdn_tree_b8.conv_v", e))?;
+                let g_v = ref_g_all
+                    .byte_slice(row_off * hv * 4, sp.tokens * hv * 4)
+                    .map_err(|e| gpu_err("gdn_tree_b8.g_v", e))?;
+                let beta_v = ref_beta_all
+                    .byte_slice(row_off * hv * 4, sp.tokens * hv * 4)
+                    .map_err(|e| gpu_err("gdn_tree_b8.beta_v", e))?;
+                let out_v = ref_out
+                    .byte_slice(row_off * val_total * 4, sp.tokens * val_total * 4)
+                    .map_err(|e| gpu_err("gdn_tree_b8.out_v", e))?;
+
+                if let (Some(cidx_b), Some(par_b)) = (&cidx_bufs[l_idx], &par_bufs[l_idx]) {
+                    encode_conv1d_silu_tree_deferred(
+                        &enc,
+                        sp.pending,
+                        sp.tokens,
+                        conv_dim,
+                        &p_qkv_ref[l_idx],
+                        &qkv_v,
+                        &cw_b,
+                        cidx_b,
+                        &conv_v,
+                        &cs_ref[l_idx],
+                    )
+                    .map_err(|e| gpu_err("gdn_tree_b8.ref_conv_tree", e))?;
+                    if !encode_normalize_qk_warp_any_rows(
+                        &enc, &conv_v, sp.tokens, hk, dk, conv_dim, key_total,
+                    )
+                    .map_err(|e| gpu_err("gdn_tree_b8.ref_norm", e))?
+                    {
+                        enc.bind(0, &conv_v);
+                        enc.bind_at(1, &conv_v, key_total * 4);
+                        enc.set_u32x4(2, [sp.tokens as u32, hk as u32, dk as u32, conv_dim as u32]);
+                        enc.set_f32x2(3, [(dk as f32).powf(-0.5), 1e-6]);
+                        enc.dispatch("normalize_qk", sp.tokens, hk, 1)
+                            .map_err(|e| gpu_err("gdn_tree_b8.ref_norm_fallback", e))?;
+                    }
+                    let tshape =
+                        GdnTreeDeferredShape::new(sp.pending, sp.tokens, hv, dv, dk, hk, key_total)
+                            .map_err(|e| gpu_err("gdn_tree_b8.tshape", e))?;
+                    encode_gdn_step_tree_deferred(
+                        &enc,
+                        tshape,
+                        &p_conv_ref[l_idx],
+                        &p_g_ref[l_idx],
+                        &p_beta_ref[l_idx],
+                        &conv_v,
+                        &g_v,
+                        &beta_v,
+                        par_b,
+                        &st_ref[l_idx],
+                        &out_v,
+                    )
+                    .map_err(|e| gpu_err("gdn_tree_b8.ref_step_tree", e))?;
+                } else {
+                    encode_conv1d_silu_deferred(
+                        &enc,
+                        sp.pending,
+                        sp.tokens,
+                        conv_dim,
+                        &p_qkv_ref[l_idx],
+                        &qkv_v,
+                        &cw_b,
+                        &conv_v,
+                        &cs_ref[l_idx],
+                    )
+                    .map_err(|e| gpu_err("gdn_tree_b8.ref_conv_chain", e))?;
+                    if !encode_normalize_qk_warp_any_rows(
+                        &enc, &conv_v, sp.tokens, hk, dk, conv_dim, key_total,
+                    )
+                    .map_err(|e| gpu_err("gdn_tree_b8.ref_norm_chain", e))?
+                    {
+                        enc.bind(0, &conv_v);
+                        enc.bind_at(1, &conv_v, key_total * 4);
+                        enc.set_u32x4(2, [sp.tokens as u32, hk as u32, dk as u32, conv_dim as u32]);
+                        enc.set_f32x2(3, [(dk as f32).powf(-0.5), 1e-6]);
+                        enc.dispatch("normalize_qk", sp.tokens, hk, 1)
+                            .map_err(|e| gpu_err("gdn_tree_b8.ref_norm_chain_fallback", e))?;
+                    }
+                    let dshape =
+                        GdnDeferredShape::new(sp.pending, sp.tokens, hv, dv, dk, hk, key_total)
+                            .map_err(|e| gpu_err("gdn_tree_b8.dshape", e))?;
+                    encode_gdn_step_deferred(
+                        &enc,
+                        dshape,
+                        &p_conv_ref[l_idx],
+                        &p_g_ref[l_idx],
+                        &p_beta_ref[l_idx],
+                        &conv_v,
+                        &g_v,
+                        &beta_v,
+                        &st_ref[l_idx],
+                        &out_v,
+                    )
+                    .map_err(|e| gpu_err("gdn_tree_b8.ref_step_chain", e))?;
+                }
+                row_off += sp.tokens;
+            }
+
+            // Batched fused tree GDN pass (`gdn_deferred_prep_tree_f32_batched8` +
+            // `gdn_step_tree_wy_deferred_batched8`, 2 dispatches total for all lanes).
+            let mut tree_lanes = Vec::with_capacity(specs.len());
+            let mut r_off = 0usize;
+            for (l_idx, sp) in specs.iter().enumerate() {
+                tree_lanes.push(GdnDeferredTreeLaneArg {
+                    lane: GdnDeferredLaneArg {
+                        row_offset: r_off,
+                        tokens: sp.tokens,
+                        pending_tokens: sp.pending,
+                        cap_rows,
+                        cur_slot: sp.cur_slot,
+                        conv_state: &cs_got[l_idx],
+                        recurrent_state: &st_got[l_idx],
+                        pending_slab: &slab_got[l_idx],
+                    },
+                    conv_idx: cidx_bufs[l_idx].as_ref(),
+                    parents: par_bufs[l_idx].as_ref(),
+                });
+                r_off += sp.tokens;
+            }
+            encode_gdn_deferred_prep_tree_f32_batched8(
+                &enc,
+                &tree_lanes,
+                total_rows,
+                conv_dim,
+                hv,
+                hk,
+                dk,
+                &qkv_b,
+                &a_b,
+                &b_b,
+                &cw_b,
+                &alog_b,
+                &dt_b,
+            )
+            .map_err(|e| gpu_err("gdn_deferred_prep_tree_f32_batched8", e))?;
+            encode_gdn_step_tree_wy_deferred_batched8(
+                &enc,
+                &tree_lanes,
+                total_rows,
+                hv,
+                dv,
+                dk,
+                hk,
+                &got_out,
+            )
+            .map_err(|e| gpu_err("gdn_step_tree_wy_deferred_batched8", e))?;
+            enc.finish().map_err(|e| gpu_err("gdn_tree_b8.finish", e))?;
+
+            let ref_out_v = read_f32_vec(&ref_out, total_rows * val_total)?;
+            let mut got_out_v = read_f32_vec(&got_out, total_rows * val_total)?;
+            let (ao, ro) = check_parity(
+                &format!("gdn_tree_b8.{sc_name}.out"),
+                &ref_out_v,
+                &mut got_out_v,
+                1.0e-4,
+                1.0e-4,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ao);
+            worst_rel = worst_rel.max(ro);
+            cases += 1;
+
+            let mut perturbed_out = got_out_v;
+            if check_parity(
+                &format!("gdn_tree_b8.{sc_name}.out_neg"),
+                &ref_out_v,
+                &mut perturbed_out,
+                1.0e-4,
+                1.0e-4,
+                true,
+            )
+            .is_ok()
+            {
+                return Err(format!(
+                    "gdn_tree_b8.{sc_name}.out negative-control perturbation was not rejected"
+                ));
+            }
+
+            let ref_conv_v = read_f32_vec(&ref_conv_all, total_rows * conv_dim)?;
+            let ref_g_v = read_f32_vec(&ref_g_all, total_rows * hv)?;
+            let ref_beta_v = read_f32_vec(&ref_beta_all, total_rows * hv)?;
+            let mut r_chk = 0usize;
+            for (l_idx, sp) in specs.iter().enumerate() {
+                let cs_r = read_f32_vec(&cs_ref[l_idx], 3 * conv_dim)?;
+                let mut cs_g = read_f32_vec(&cs_got[l_idx], 3 * conv_dim)?;
+                let (ac, rc) = check_parity(
+                    &format!("gdn_tree_b8.{sc_name}.cs{l_idx}"),
+                    &cs_r,
+                    &mut cs_g,
+                    1.0e-5,
+                    1.0e-5,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(ac);
+                worst_rel = worst_rel.max(rc);
+                cases += 1;
+
+                let st_r = read_f32_vec(&st_ref[l_idx], state_floats)?;
+                let mut st_g = read_f32_vec(&st_got[l_idx], state_floats)?;
+                let (as_, rs) = check_parity(
+                    &format!("gdn_tree_b8.{sc_name}.st{l_idx}"),
+                    &st_r,
+                    &mut st_g,
+                    1.0e-4,
+                    1.0e-4,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(as_);
+                worst_rel = worst_rel.max(rs);
+                cases += 1;
+
+                // Verify `nxt_slot` slab sections (`qkv`, `conv`, `g`, `beta`).
+                let slab_v = read_f32_vec(&slab_got[l_idx], slab_floats)?;
+                let nxt_base = (sp.cur_slot ^ 1) * slot_floats;
+                let mut got_qkv = slab_v[nxt_base..nxt_base + sp.tokens * conv_dim].to_vec();
+                let (aq, rq) = check_parity(
+                    &format!("gdn_tree_b8.{sc_name}.slab_qkv{l_idx}"),
+                    &qkv_raw[r_chk * conv_dim..(r_chk + sp.tokens) * conv_dim],
+                    &mut got_qkv,
+                    1.0e-6,
+                    1.0e-6,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(aq);
+                worst_rel = worst_rel.max(rq);
+                cases += 1;
+
+                let conv_off = nxt_base + cap_rows * conv_dim;
+                let mut got_conv = slab_v[conv_off..conv_off + sp.tokens * conv_dim].to_vec();
+                let (av, rv) = check_parity(
+                    &format!("gdn_tree_b8.{sc_name}.slab_conv{l_idx}"),
+                    &ref_conv_v[r_chk * conv_dim..(r_chk + sp.tokens) * conv_dim],
+                    &mut got_conv,
+                    1.0e-4,
+                    1.0e-4,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(av);
+                worst_rel = worst_rel.max(rv);
+                cases += 1;
+
+                let g_off = conv_off + cap_rows * conv_dim;
+                let mut got_g = slab_v[g_off..g_off + sp.tokens * hv].to_vec();
+                let (ag_, rg_) = check_parity(
+                    &format!("gdn_tree_b8.{sc_name}.slab_g{l_idx}"),
+                    &ref_g_v[r_chk * hv..(r_chk + sp.tokens) * hv],
+                    &mut got_g,
+                    1.0e-5,
+                    1.0e-5,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(ag_);
+                worst_rel = worst_rel.max(rg_);
+                cases += 1;
+
+                let beta_off = g_off + cap_rows * hv;
+                let mut got_beta = slab_v[beta_off..beta_off + sp.tokens * hv].to_vec();
+                let (ab, rb) = check_parity(
+                    &format!("gdn_tree_b8.{sc_name}.slab_beta{l_idx}"),
+                    &ref_beta_v[r_chk * hv..(r_chk + sp.tokens) * hv],
+                    &mut got_beta,
+                    1.0e-5,
+                    1.0e-5,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(ab);
+                worst_rel = worst_rel.max(rb);
+                cases += 1;
+                r_chk += sp.tokens;
+            }
+
+            // Negative controls on the `c = 2` scenario: reject misaligned `qkv_f32` and
+            // overlapping row slices in `encode_gdn_step_tree_wy_deferred_batched8`.
+            if s_idx == 1 {
+                let bad_qkv = qkv_b
+                    .byte_slice(4, qkv_b.len() - 4)
+                    .map_err(|e| gpu_err("gdn_tree_b8.bad_qkv", e))?;
+                let enc_bad = device
+                    .encode()
+                    .map_err(|e| gpu_err("gdn_tree_b8.enc_bad", e))?;
+                if encode_gdn_deferred_prep_tree_f32_batched8(
+                    &enc_bad,
+                    &tree_lanes,
+                    total_rows,
+                    conv_dim,
+                    hv,
+                    hk,
+                    dk,
+                    &bad_qkv,
+                    &a_b,
+                    &b_b,
+                    &cw_b,
+                    &alog_b,
+                    &dt_b,
+                )
+                .is_ok()
+                {
+                    return Err(
+                        "gdn_deferred_prep_tree_f32_batched8 accepted misaligned qkv_f32"
+                            .to_owned(),
+                    );
+                }
+                let mut overlap_lanes = tree_lanes.clone();
+                overlap_lanes[1].lane.row_offset = 0;
+                if encode_gdn_step_tree_wy_deferred_batched8(
+                    &enc_bad,
+                    &overlap_lanes,
+                    total_rows,
+                    hv,
+                    dv,
+                    dk,
+                    hk,
+                    &got_out,
+                )
+                .is_ok()
+                {
+                    return Err(
+                        "gdn_step_tree_wy_deferred_batched8 accepted overlapping lane row slices"
+                            .to_owned(),
+                    );
+                }
+                drop(enc_bad);
+            }
         }
     }
 
@@ -3690,11 +4623,13 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
             cases += 1;
         }
 
-        // 3c. `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` (aligned & unaligned N).
+        // 3c. `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` (aligned & unaligned N, `M <= 32`).
         for &(m, n, k) in &[
             (1usize, 512usize, 1024usize),
             (14, 130, 1024),
             (16, 512, 2048),
+            (24, 512, 1024),
+            (32, 512, 2048),
         ] {
             let x = prng_f32(m * k, 0x9501 + m as u64, 0.5);
             let groups = k / 64;

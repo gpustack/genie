@@ -903,7 +903,8 @@ struct BlockSparseTileListR8Params {
     uint block_size;
     uint cache_len;
     uint list_stride;
-    uint _pad;
+    // 0 -> causal single-tail-block mode; >0 -> tree mode with `tree_base = tree_base_plus1 - 1`.
+    uint tree_base_plus1;
 };
 
 struct BlockSparseTileListR8TgMem {
@@ -933,13 +934,17 @@ kernel void block_sparse_tile_list_r8(
     const uint r_valid = min(BS_R8_TILE_ROWS, p.tokens - t_base);
     const uint sg = tid >> 5u;   // 0..7
     const uint lane = tid & 31u; // 0..31
+    const bool is_tree = (p.tree_base_plus1 != 0u);
+    const uint tree_base = is_tree ? (p.tree_base_plus1 - 1u) : 0u;
 
     if (tid < BS_R8_TILE_ROWS) {
         if (tid < r_valid) {
             const int qe = query_ends[t_base + tid];
             const int ve = max(0, min(qe, int(p.cache_len)));
             const int bs_i = int(p.block_size);
-            const int tail_start = (max(0, qe) / bs_i) * bs_i;
+            const int tail_start = is_tree
+                ? ((int(tree_base) / bs_i) * bs_i)
+                : ((max(0, qe) / bs_i) * bs_i);
             tg.valid_ends[tid] = ve;
             tg.tail_blks[tid] = (ve > tail_start) ? (tail_start / bs_i) : -1;
         } else {
@@ -1002,7 +1007,21 @@ kernel void block_sparse_tile_list_r8(
                         memory_order_relaxed);
                 }
             }
-            if (lane == 0u) {
+            if (is_tree) {
+                const int tb_begin = tg.tail_blks[sg];
+                if (tb_begin >= 0) {
+                    const uint tb_end = (uint(ve_r) + p.block_size - 1u) / p.block_size;
+                    for (uint tb = uint(tb_begin) + lane; tb < tb_end; tb += 32u) {
+                        if (tb >= pass_b0 && tb < pass_b1) {
+                            const uint rel = tb - pass_b0;
+                            atomic_fetch_or_explicit(
+                                &tg.win_mask[rel >> 2u],
+                                row_bit << ((rel & 3u) * 8u),
+                                memory_order_relaxed);
+                        }
+                    }
+                }
+            } else if (lane == 0u) {
                 const int tb = tg.tail_blks[sg];
                 if (tb >= 0 && uint(tb) >= pass_b0 && uint(tb) < pass_b1) {
                     const uint rel = uint(tb) - pass_b0;
@@ -1062,7 +1081,8 @@ kernel void block_sparse_tile_list_r8(
                         const uint bid = b4 + (SUB); \
                         const bool unm = bs_is_4 && ((MV) == full_row_mask) \
                             && (int((bid << 2u) + 3u) < min_ve) \
-                            && (((bid << 2u) + 3u) < p.cache_len); \
+                            && (((bid << 2u) + 3u) < p.cache_len) \
+                            && (!is_tree || (((bid << 2u) + 3u) < tree_base)); \
                         dst_list[out_idx++] = (bid << 9u) \
                             | (unm ? BS_R8_ENTRY_UNMASKED_BIT : 0u) | (MV); \
                     }
@@ -1097,17 +1117,26 @@ struct BlockSparseGqaR8Params {
     float scale;
 };
 
+struct BlockSparseGqaTreeBufR8Params {
+    BlockSparseGqaR8Params base;
+    uint tree_base;
+    uint anc_mask_offset;
+    uint _pad0;
+    uint _pad1;
+};
+
 struct BlockSparseTensorR8TgMem {
     alignas(16) bfloat kv_tile[BS_R8_BN * 256u]; // 16,384 B: 32 keys x 256 bfloat (K or V)
     alignas(16) float scores[64u * BS_R8_BN];    //  8,192 B: 64 x 32 FP32 QK^T scores
     alignas(16) bfloat smem_p[64u * BS_R8_BN];   //  4,096 B: 64 x 32 BF16 probabilities
     float row_meta[64u];                         //    256 B: per-row rescale / inv_sum
     int valid_ends[BS_R8_TILE_ROWS];             //     32 B: per-row clamped query_end
+    uint anc_masks[BS_R8_TILE_ROWS];             //     32 B: per-row tree ancestor bitmasks
     atomic_uint any_rescale;                     //      4 B
     uint _pad[7u];                               //     28 B
 };
 
-template <uint FMT>
+template <uint FMT, bool IS_TREE>
 static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_r8_core(
     device const bfloat* tile_q_all,
     device const uchar* k_cache,
@@ -1118,6 +1147,9 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
     device float* out_or_partial,
     device float* meta,
     constant BlockSparseGqaR8Params& p,
+    uint tree_base,
+    uint anc_mask_offset,
+    device const uint* anc_masks_buf,
     threadgroup BlockSparseTensorR8TgMem& tg_mem,
     uint2 group,
     uint tid) {
@@ -1189,6 +1221,11 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
         tg_mem.valid_ends[tid] = (tid < r_valid)
             ? max(0, min(query_ends[t_base + tid], int(p.cache_len)))
             : 0;
+        if constexpr (IS_TREE) {
+            tg_mem.anc_masks[tid] = (tid < r_valid && (t_base + tid) < 16u)
+                ? anc_masks_buf[anc_mask_offset + t_base + tid]
+                : 0u;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1223,6 +1260,7 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
     const uint sm_qhl = sm_row & 7u;
     const bool my_qval = (sm_rtok < r_valid) && (sm_qhl < q_valid);
     const int sm_ve = tg_mem.valid_ends[sm_rtok];
+    const uint sm_anc = IS_TREE ? tg_mem.anc_masks[sm_rtok] : 0u;
     float running_max = -INFINITY;
     float running_sum = 0.0f;
 
@@ -1296,12 +1334,28 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
                 if (bs_is_4) {
                     if (((ent_a >> sm_rtok) & 1u) != 0u) {
                         const int kp_b = int((ent_a >> 9u) << 2u);
-                        if (kp_b + 3 < sm_ve) {
-                            s_a = raw_a;
+                        if constexpr (!IS_TREE) {
+                            if (kp_b + 3 < sm_ve) {
+                                s_a = raw_a;
+                            } else {
+                                if (kp_b + 0 < sm_ve) s_a.x = raw_a.x;
+                                if (kp_b + 1 < sm_ve) s_a.y = raw_a.y;
+                                if (kp_b + 2 < sm_ve) s_a.z = raw_a.z;
+                            }
                         } else {
-                            if (kp_b + 0 < sm_ve) s_a.x = raw_a.x;
-                            if (kp_b + 1 < sm_ve) s_a.y = raw_a.y;
-                            if (kp_b + 2 < sm_ve) s_a.z = raw_a.z;
+                            if (kp_b + 3 < sm_ve && kp_b + 3 < int(tree_base)) {
+                                s_a = raw_a;
+                            } else {
+                                #define NN_BS_TREE_KEY_OK(KP) \
+                                    ((KP) < sm_ve && ((KP) < int(tree_base) \
+                                        || (uint((KP) - int(tree_base)) < 16u \
+                                            && (((sm_anc >> uint((KP) - int(tree_base))) & 1u) != 0u))))
+                                if (NN_BS_TREE_KEY_OK(kp_b + 0)) s_a.x = raw_a.x;
+                                if (NN_BS_TREE_KEY_OK(kp_b + 1)) s_a.y = raw_a.y;
+                                if (NN_BS_TREE_KEY_OK(kp_b + 2)) s_a.z = raw_a.z;
+                                if (NN_BS_TREE_KEY_OK(kp_b + 3)) s_a.w = raw_a.w;
+                                #undef NN_BS_TREE_KEY_OK
+                            }
                         }
                     }
                 } else {
@@ -1311,7 +1365,15 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
                         if (k0 < total_keys) {
                             const uint e0 = tile_list[k0 / p.block_size];
                             const int kp0 = int((e0 >> 9u) * p.block_size + (k0 % p.block_size));
-                            if (((e0 >> sm_rtok) & 1u) != 0u && kp0 < sm_ve) s_a[j] = raw_a[j];
+                            if (((e0 >> sm_rtok) & 1u) != 0u && kp0 < sm_ve) {
+                                if constexpr (!IS_TREE) {
+                                    s_a[j] = raw_a[j];
+                                } else if (kp0 < int(tree_base)
+                                           || (uint(kp0 - int(tree_base)) < 16u
+                                               && (((sm_anc >> uint(kp0 - int(tree_base))) & 1u) != 0u))) {
+                                    s_a[j] = raw_a[j];
+                                }
+                            }
                         }
                     }
                 }
@@ -1323,12 +1385,28 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
                 if (bs_is_4) {
                     if (((ent_b >> sm_rtok) & 1u) != 0u) {
                         const int kp_b = int((ent_b >> 9u) << 2u);
-                        if (kp_b + 3 < sm_ve) {
-                            s_b = raw_b;
+                        if constexpr (!IS_TREE) {
+                            if (kp_b + 3 < sm_ve) {
+                                s_b = raw_b;
+                            } else {
+                                if (kp_b + 0 < sm_ve) s_b.x = raw_b.x;
+                                if (kp_b + 1 < sm_ve) s_b.y = raw_b.y;
+                                if (kp_b + 2 < sm_ve) s_b.z = raw_b.z;
+                            }
                         } else {
-                            if (kp_b + 0 < sm_ve) s_b.x = raw_b.x;
-                            if (kp_b + 1 < sm_ve) s_b.y = raw_b.y;
-                            if (kp_b + 2 < sm_ve) s_b.z = raw_b.z;
+                            if (kp_b + 3 < sm_ve && kp_b + 3 < int(tree_base)) {
+                                s_b = raw_b;
+                            } else {
+                                #define NN_BS_TREE_KEY_OK(KP) \
+                                    ((KP) < sm_ve && ((KP) < int(tree_base) \
+                                        || (uint((KP) - int(tree_base)) < 16u \
+                                            && (((sm_anc >> uint((KP) - int(tree_base))) & 1u) != 0u))))
+                                if (NN_BS_TREE_KEY_OK(kp_b + 0)) s_b.x = raw_b.x;
+                                if (NN_BS_TREE_KEY_OK(kp_b + 1)) s_b.y = raw_b.y;
+                                if (NN_BS_TREE_KEY_OK(kp_b + 2)) s_b.z = raw_b.z;
+                                if (NN_BS_TREE_KEY_OK(kp_b + 3)) s_b.w = raw_b.w;
+                                #undef NN_BS_TREE_KEY_OK
+                            }
                         }
                     }
                 } else {
@@ -1338,7 +1416,15 @@ static inline __attribute__((always_inline)) void block_sparse_gqa_tensor_hd256_
                         if (k0 < total_keys) {
                             const uint e0 = tile_list[k0 / p.block_size];
                             const int kp0 = int((e0 >> 9u) * p.block_size + (k0 % p.block_size));
-                            if (((e0 >> sm_rtok) & 1u) != 0u && kp0 < sm_ve) s_b[j] = raw_b[j];
+                            if (((e0 >> sm_rtok) & 1u) != 0u && kp0 < sm_ve) {
+                                if constexpr (!IS_TREE) {
+                                    s_b[j] = raw_b[j];
+                                } else if (kp0 < int(tree_base)
+                                           || (uint(kp0 - int(tree_base)) < 16u
+                                               && (((sm_anc >> uint(kp0 - int(tree_base))) & 1u) != 0u))) {
+                                    s_b[j] = raw_b[j];
+                                }
+                            }
                         }
                     }
                 }
@@ -1510,9 +1596,9 @@ kernel void block_sparse_gqa_tensor_hd256_r8_impl(
     uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup BlockSparseTensorR8TgMem tg_mem;
-    block_sparse_gqa_tensor_hd256_r8_core<FMT>(
+    block_sparse_gqa_tensor_hd256_r8_core<FMT, false>(
         tile_q, k_cache, v_cache, tile_lists, tile_counts, query_ends,
-        out_or_partial, meta, p, tg_mem, group, tid);
+        out_or_partial, meta, p, 0u, 0u, nullptr, tg_mem, group, tid);
 }
 
 template [[host_name("block_sparse_gqa_tensor_hd256_bf16_r8")]]
@@ -1520,6 +1606,49 @@ kernel BlockSparseTensorR8Fn block_sparse_gqa_tensor_hd256_r8_impl<BS_TENSOR_FMT
 
 template [[host_name("block_sparse_gqa_tensor_hd256_int8_r8")]]
 kernel BlockSparseTensorR8Fn block_sparse_gqa_tensor_hd256_r8_impl<BS_TENSOR_FMT_INT8>;
+
+using BlockSparseTreeBufTensorR8Fn = void(
+    device const bfloat*,
+    device const uchar*,
+    device const uchar*,
+    device const uint*,
+    device const uint*,
+    device const int*,
+    device float*,
+    device float*,
+    constant BlockSparseGqaTreeBufR8Params&,
+    device const uint*,
+    uint2,
+    uint);
+
+template <uint FMT>
+kernel void block_sparse_gqa_tree_buf_tensor_hd256_r8_impl(
+    device const bfloat* tile_q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const uint* tile_lists [[buffer(3)]],
+    device const uint* tile_counts [[buffer(4)]],
+    device const int* query_ends [[buffer(5)]],
+    device float* out_or_partial [[buffer(6)]],
+    device float* meta [[buffer(7)]],
+    constant BlockSparseGqaTreeBufR8Params& tp [[buffer(8)]],
+    device const uint* anc_masks_buf [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup BlockSparseTensorR8TgMem tg_mem;
+    block_sparse_gqa_tensor_hd256_r8_core<FMT, true>(
+        tile_q, k_cache, v_cache, tile_lists, tile_counts, query_ends,
+        out_or_partial, meta, tp.base, tp.tree_base, tp.anc_mask_offset,
+        anc_masks_buf, tg_mem, group, tid);
+}
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd256_bf16_r8")]]
+kernel BlockSparseTreeBufTensorR8Fn
+    block_sparse_gqa_tree_buf_tensor_hd256_r8_impl<BS_TENSOR_FMT_BF16>;
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd256_int8_r8")]]
+kernel BlockSparseTreeBufTensorR8Fn
+    block_sparse_gqa_tree_buf_tensor_hd256_r8_impl<BS_TENSOR_FMT_INT8>;
 
 // ---------------------------------------------------------------------------
 // BF16 Block Indexer Pooling + RMSNorm + Interleaved 3D MRoPE & Scoring

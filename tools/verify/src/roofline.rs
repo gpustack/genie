@@ -18,13 +18,17 @@ use metal::bench::probe::{
 use metal::identity::sha256_hex;
 use metal::metallib::{KERNEL_METALLIB, TENSOR_METALLIB};
 use metal::nn::moe::encode_q8_matmul_sg_tensor_m16_sk8_part_typed;
+use metal::nn::quant_tensor::{
+    encode_q6_repack_planar_g64, encode_q8_repack_planar_g64, planar_q6_layout, planar_q8_layout,
+    PlanarQ6Weight, PlanarQ8Weight,
+};
 use metal::nn::{
     encode_hc_split_silu_inject_to_f16_splitk_into, encode_linear_typed, encode_q4_matmul_row,
     encode_q4_matmul_scalar, encode_q5_matmul_row, encode_q6_matmul_row, encode_q8_matmul_row,
     q4_decode_pair_kernel, q4_tensor_padded_rows, required_linear_kernels, skinny_row_sums_bytes,
-    Buffer, Device, Encoder, F32Act, GpuError, HardwareTier, LinearInput, LinearParams,
-    LinearScratch, LinearWeight, RawBf16Act, RawF16Act, WeightFormat,
-    HC_SPLIT_SILU_INJECT_TO_F16_KERNEL,
+    w4a8_codes_bytes, w4a8_scales_bytes, Buffer, Device, Encoder, F32Act, GpuError, HardwareTier,
+    LinearInput, LinearParams, LinearScratch, LinearWeight, OutputFormat, RawBf16Act, RawF16Act,
+    WeightFormat, HC_SPLIT_SILU_INJECT_TO_F16_KERNEL,
 };
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +105,12 @@ pub const ROOFLINE_PROBES: &[&str] = &[
     "q8_g64_r8",
     "q8_g64_m16",
     "q8_g64_m512",
+    "q6_g64_planar_m32",
+    "q6_g64_planar_m64",
+    "q6_g64_planar_m512",
+    "q8_g64_planar_m32",
+    "q8_g64_planar_m64",
+    "q8_g64_planar_m512",
     "q8_g64_hc_m16_sk8_part_r14",
 ];
 
@@ -164,6 +174,40 @@ struct AffineRingSlot {
     packed: Buffer,
     scales: Buffer,
     biases: Buffer,
+}
+
+enum PlanarRingSlot {
+    Q6(PlanarQ6Weight),
+    Q8(PlanarQ8Weight),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanarProbeFormat {
+    Q6G64,
+    Q8G64,
+}
+
+impl PlanarProbeFormat {
+    const fn bits(self) -> usize {
+        match self {
+            Self::Q6G64 => 6,
+            Self::Q8G64 => 8,
+        }
+    }
+
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Q6G64 => "q6_g64_planar",
+            Self::Q8G64 => "q8_g64_planar",
+        }
+    }
+
+    fn slot_bytes(self, out_features: usize, in_features: usize) -> Result<usize, RooflineError> {
+        match self {
+            Self::Q6G64 => Ok(planar_q6_layout(out_features, in_features)?.total_bytes),
+            Self::Q8G64 => Ok(planar_q8_layout(out_features, in_features)?.total_bytes),
+        }
+    }
 }
 
 /// Geometry of a narrow 2D Split-K Hyper-Connection down-projection + fused SiLU-inject consumer.
@@ -353,6 +397,63 @@ pub fn derive_linear_roof_and_floor(
     (roof_gb_s, floor_gb_s)
 }
 
+/// Derive `(roof_gb_s, floor_gb_s)` for a 64-col planar `Q6G64`/`Q8G64` probe
+/// (`RawBf16Act` -> `OutputFormat::Bf16`) from live `(b_meas_gb_s, t_meas_tflops)`
+/// and exact planar tile (`BM = 64` for `rows <= 64`, `BN = 64`) & traffic geometry.
+pub fn derive_planar_linear_roof_and_floor(
+    bits: usize,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    uses_int8_staging: bool,
+    b_meas_gb_s: f64,
+    t_meas_tflops: f64,
+) -> (f64, f64) {
+    let weight_bytes = match bits {
+        6 => planar_q6_layout(out_features, in_features)
+            .map(|l| l.total_bytes)
+            .unwrap_or_else(|_| affine_g64_weight_bytes(6, out_features, in_features)),
+        8 => planar_q8_layout(out_features, in_features)
+            .map(|l| l.total_bytes)
+            .unwrap_or_else(|_| affine_g64_weight_bytes(8, out_features, in_features)),
+        other => affine_g64_weight_bytes(other, out_features, in_features),
+    };
+    let tile_bm = if rows <= 64 { 64usize } else { 128usize };
+    let active_bm_span = rows.div_ceil(tile_bm) * tile_bm;
+    let w_bytes_per_elem = weight_bytes as f64 / (out_features * in_features) as f64;
+    let compute_ceiling_gb_s =
+        (t_meas_tflops * 1000.0) * w_bytes_per_elem / (2.0 * active_bm_span as f64);
+    let roof_gb_s = b_meas_gb_s.min(compute_ceiling_gb_s);
+
+    if rows >= 64 {
+        return (
+            roof_gb_s,
+            COMPUTE_BOUND_PREFILL_UTILIZATION_FLOOR * roof_gb_s,
+        );
+    }
+
+    let tile_bn = 64usize;
+    let tile_row_fill = rows as f64 / active_bm_span as f64;
+    let tile_col_fill = out_features as f64 / (out_features.div_ceil(tile_bn) * tile_bn) as f64;
+
+    let x_bf16_bytes = rows * in_features * size_of::<u16>();
+    let out_bf16_bytes = rows * out_features * size_of::<u16>();
+    let stage_bytes = if uses_int8_staging {
+        2 * (w4a8_codes_bytes(rows, in_features) + w4a8_scales_bytes(rows, in_features))
+    } else {
+        0
+    };
+    let non_weight_bytes = x_bf16_bytes + out_bf16_bytes + stage_bytes;
+    let weight_traffic_share = weight_bytes as f64 / (weight_bytes + non_weight_bytes) as f64;
+
+    let floor_gb_s = MEMORY_BOUND_UTILIZATION_FLOOR
+        * tile_row_fill
+        * tile_col_fill
+        * weight_traffic_share
+        * roof_gb_s;
+    (roof_gb_s, floor_gb_s)
+}
+
 /// Derive `(roof_gb_s, floor_gb_s)` for narrow Split-K `q8_matmul_sg_tensor_m16_sk8_part`
 /// paired with `hc_split_silu_inject_to_f16`.
 pub fn derive_narrow_hc_splitk_roof_and_floor(
@@ -497,6 +598,95 @@ fn allocate_affine_ring(
         encoder.bind(0, &slot.packed);
         encoder.set_u32(1, seed_base.wrapping_add(idx as u32));
         encoder.dispatch_1d(FILL_KERNEL, packed_bytes / size_of::<u32>())?;
+    }
+    let _ = encoder.finish_timed()?;
+    Ok(ring)
+}
+
+fn allocate_planar_ring(
+    device: &Device,
+    format: PlanarProbeFormat,
+    out_features: usize,
+    in_features: usize,
+    ring_slots: usize,
+    seed_base: u32,
+) -> Result<Vec<PlanarRingSlot>, RooflineError> {
+    let bits = format.bits();
+    let groups = in_features / 64;
+    let packed_bytes = out_features * groups * (bits * 8);
+    let param_elems = out_features * groups;
+    let scale_bf16 = (0.015f32.to_bits() >> 16) as u16;
+    let bias_bf16 = ((-0.12f32).to_bits() >> 16) as u16;
+
+    let mut scale_bytes = Vec::with_capacity(param_elems * size_of::<u16>());
+    let mut bias_bytes = Vec::with_capacity(param_elems * size_of::<u16>());
+    for _ in 0..param_elems {
+        scale_bytes.extend_from_slice(&scale_bf16.to_le_bytes());
+        bias_bytes.extend_from_slice(&bias_bf16.to_le_bytes());
+    }
+    let src_packed = device.buffer(packed_bytes)?;
+    let src_scales = device.buffer_from_bytes(&scale_bytes)?;
+    let src_biases = device.buffer_from_bytes(&bias_bytes)?;
+
+    let mut ring = Vec::with_capacity(ring_slots);
+    for _ in 0..ring_slots {
+        let slot = match format {
+            PlanarProbeFormat::Q6G64 => {
+                let layout = planar_q6_layout(out_features, in_features)?;
+                let storage = device.buffer_private(layout.total_bytes)?;
+                PlanarRingSlot::Q6(PlanarQ6Weight::new(
+                    storage,
+                    layout.lo_offset,
+                    layout.hi_offset,
+                    layout.meta_offset,
+                    out_features,
+                    in_features,
+                )?)
+            }
+            PlanarProbeFormat::Q8G64 => {
+                let layout = planar_q8_layout(out_features, in_features)?;
+                let storage = device.buffer_private(layout.total_bytes)?;
+                PlanarRingSlot::Q8(PlanarQ8Weight::new(
+                    storage,
+                    layout.plane_offset,
+                    layout.meta_offset,
+                    out_features,
+                    in_features,
+                )?)
+            }
+        };
+        ring.push(slot);
+    }
+
+    // Fill and repack every private planar weight slot with distinct incompressible 32-bit
+    // source words in one attribution-free command buffer.
+    let encoder = device.encode_plain()?;
+    for (idx, slot) in ring.iter().enumerate() {
+        encoder.bind(0, &src_packed);
+        encoder.set_u32(1, seed_base.wrapping_add(idx as u32));
+        encoder.dispatch_1d(FILL_KERNEL, packed_bytes / size_of::<u32>())?;
+        match slot {
+            PlanarRingSlot::Q6(w) => encode_q6_repack_planar_g64(
+                &encoder,
+                out_features,
+                in_features,
+                64,
+                &src_packed,
+                &src_scales,
+                &src_biases,
+                w,
+            )?,
+            PlanarRingSlot::Q8(w) => encode_q8_repack_planar_g64(
+                &encoder,
+                out_features,
+                in_features,
+                64,
+                &src_packed,
+                &src_scales,
+                &src_biases,
+                w,
+            )?,
+        }
     }
     let _ = encoder.finish_timed()?;
     Ok(ring)
@@ -903,6 +1093,158 @@ fn run_format_linear_probes(
     Ok(())
 }
 
+fn run_planar_linear_probes(
+    ctx: &ProbeContext<'_>,
+    format: PlanarProbeFormat,
+    seed_base: u32,
+    results: &mut Vec<RooflineProbeResult>,
+) -> Result<(), RooflineError> {
+    const SHAPES: &[(usize, &str, bool)] = &[
+        (32usize, "m32", false),
+        (64usize, "m64", true),
+        (512usize, "m512", true),
+    ];
+    let prefix = format.prefix();
+    if ctx.tier != HardwareTier::TensorOps || !ctx.device.supports_w4a8_mxu() {
+        for &(_, suffix, _) in SHAPES {
+            results.push(skipped_probe_result(&format!("{prefix}_{suffix}")));
+        }
+        return Ok(());
+    }
+
+    let slot_bytes = format.slot_bytes(LINEAR_PROBE_OUT_FEATURES, LINEAR_PROBE_IN_FEATURES)?;
+    let (ring_slots, ring_dispatches) =
+        plan_cold_ring_slots(slot_bytes, ctx.working_set_bytes, MIN_BATCH_DISPATCHES)?;
+    let ring = allocate_planar_ring(
+        ctx.device,
+        format,
+        LINEAR_PROBE_OUT_FEATURES,
+        LINEAR_PROBE_IN_FEATURES,
+        ring_slots,
+        seed_base,
+    )?;
+
+    let max_rows = 512usize;
+    let max_padded_rows = max_rows.div_ceil(64) * 64;
+    let bf16_val = (0.015f32.to_bits() >> 16) as u16;
+    let x_bf16_full = fill_u16_pattern_buffer(
+        ctx.device,
+        max_padded_rows * LINEAR_PROBE_IN_FEATURES,
+        bf16_val,
+    )?;
+    let out_bf16_full = ctx
+        .device
+        .buffer(max_rows * LINEAR_PROBE_OUT_FEATURES * size_of::<u16>())?;
+    let w4a8_codes = ctx
+        .device
+        .buffer(w4a8_codes_bytes(max_rows, LINEAR_PROBE_IN_FEATURES))?;
+    let w4a8_scales = ctx
+        .device
+        .buffer(w4a8_scales_bytes(max_rows, LINEAR_PROBE_IN_FEATURES))?;
+
+    for &(rows, suffix, prefer_w4a8) in SHAPES {
+        let probe_name = format!("{prefix}_{suffix}");
+        let padded_rows = rows.div_ceil(64) * 64;
+        let x_bf16_view =
+            x_bf16_full.byte_slice(0, padded_rows * LINEAR_PROBE_IN_FEATURES * size_of::<u16>())?;
+        let x_bf16_act = RawBf16Act::new(
+            x_bf16_view.clone(),
+            rows,
+            padded_rows,
+            LINEAR_PROBE_IN_FEATURES,
+        )?;
+        let out_bf16_view =
+            out_bf16_full.byte_slice(0, rows * LINEAR_PROBE_OUT_FEATURES * size_of::<u16>())?;
+        let dispatches_per_cb = if rows == 512 {
+            MIN_BATCH_DISPATCHES
+        } else {
+            ring_dispatches
+        };
+        let scratch = if prefer_w4a8 {
+            LinearScratch::new()
+                .with_w4a8_codes(Some(&w4a8_codes))
+                .with_mxu_or_w4a8_scales(Some(&w4a8_scales))
+        } else {
+            LinearScratch::new()
+        };
+
+        let per_dispatch_seconds = measure_best_gpu_seconds_per_dispatch(
+            ctx.device,
+            dispatches_per_cb,
+            WARMUP_COMMAND_BUFFERS,
+            TIMED_COMMAND_BUFFERS,
+            |encoder, cursor| {
+                let slot = &ring[cursor % ring.len()];
+                let weight = match slot {
+                    PlanarRingSlot::Q6(w) => LinearWeight::Q6G64Planar(w),
+                    PlanarRingSlot::Q8(w) => LinearWeight::Q8G64Planar(w),
+                };
+                if ctx.negative_control && rows == 64 {
+                    // SLOW PATH (--negative-control planar perturbation): 1-row planar tile
+                    // repeated 64 times (loses all BM=64 row reuse).
+                    let x_one =
+                        RawBf16Act::new(x_bf16_view.clone(), 1, 64, LINEAR_PROBE_IN_FEATURES)?;
+                    let out_row_bytes = LINEAR_PROBE_OUT_FEATURES * size_of::<u16>();
+                    for r in 0..rows {
+                        let out_row = out_bf16_view.byte_slice(r * out_row_bytes, out_row_bytes)?;
+                        let _ = encode_linear_typed(
+                            encoder,
+                            LinearParams {
+                                rows: 1,
+                                out_features: LINEAR_PROBE_OUT_FEATURES,
+                                in_features: LINEAR_PROBE_IN_FEATURES,
+                                output_format: OutputFormat::Bf16,
+                                prefer_w4a8: false,
+                            },
+                            LinearInput::RawBf16(x_one.clone()),
+                            weight,
+                            &out_row,
+                            LinearScratch::new(),
+                        )?;
+                    }
+                    return Ok(());
+                }
+                let _ = encode_linear_typed(
+                    encoder,
+                    LinearParams {
+                        rows,
+                        out_features: LINEAR_PROBE_OUT_FEATURES,
+                        in_features: LINEAR_PROBE_IN_FEATURES,
+                        output_format: OutputFormat::Bf16,
+                        prefer_w4a8,
+                    },
+                    LinearInput::RawBf16(x_bf16_act.clone()),
+                    weight,
+                    &out_bf16_view,
+                    scratch,
+                )?;
+                Ok(())
+            },
+        )?;
+
+        let achieved_gb_s = (slot_bytes as f64 / per_dispatch_seconds) / 1.0e9;
+        let elapsed_us = per_dispatch_seconds * 1.0e6;
+        let (roof_gb_s, floor_gb_s) = derive_planar_linear_roof_and_floor(
+            format.bits(),
+            rows,
+            LINEAR_PROBE_OUT_FEATURES,
+            LINEAR_PROBE_IN_FEATURES,
+            prefer_w4a8 && rows > 32,
+            ctx.b_meas_gb_s,
+            ctx.t_meas_tflops,
+        );
+        results.push(evaluate_probe_outcome(
+            &probe_name,
+            achieved_gb_s,
+            floor_gb_s,
+            roof_gb_s,
+            ctx.b_meas_gb_s,
+            elapsed_us,
+        ));
+    }
+    Ok(())
+}
+
 fn run_narrow_hc_splitk_probe(
     device: &Device,
     tier: HardwareTier,
@@ -1010,7 +1352,7 @@ pub fn run_roofline(negative_control: bool) -> Result<RooflineReport, RooflineEr
             WeightFormat::Bf16,
         ],
         tier,
-        false,
+        tier == HardwareTier::TensorOps,
     );
     for extra in [
         FILL_KERNEL,
@@ -1043,7 +1385,7 @@ pub fn run_roofline(negative_control: bool) -> Result<RooflineReport, RooflineEr
         t_meas_tflops,
         negative_control,
     };
-    let mut results = Vec::with_capacity(17);
+    let mut results = Vec::with_capacity(ROOFLINE_PROBES.len());
     for (format, prefix, seed_base) in [
         (WeightFormat::Q4G64, "q4_g64", 0x2000u32),
         (WeightFormat::Q5G64, "q5_g64", 0x3000u32),
@@ -1051,6 +1393,12 @@ pub fn run_roofline(negative_control: bool) -> Result<RooflineReport, RooflineEr
         (WeightFormat::Q8G64, "q8_g64", 0x5000u32),
     ] {
         run_format_linear_probes(&ctx, format, prefix, seed_base, &mut results)?;
+    }
+    for (format, seed_base) in [
+        (PlanarProbeFormat::Q6G64, 0x6000u32),
+        (PlanarProbeFormat::Q8G64, 0x7000u32),
+    ] {
+        run_planar_linear_probes(&ctx, format, seed_base, &mut results)?;
     }
 
     results.push(run_narrow_hc_splitk_probe(
@@ -1205,6 +1553,23 @@ mod tests {
         );
         assert!((roof_hc - 540.0).abs() < 1e-6);
         assert!(floor_hc > 100.0 && floor_hc < 220.0);
+
+        // Planar Q6/Q8 probes use exact planar byte layout and BM=64 tile compute/fill at M=32,
+        // and transition cleanly to compute-bound prefill at M=64 and M=512.
+        let (roof_p6_32, floor_p6_32) =
+            derive_planar_linear_roof_and_floor(6, 32, 4096, 2048, false, 540.0, 60.0);
+        let (roof_p8_32, floor_p8_32) =
+            derive_planar_linear_roof_and_floor(8, 32, 4096, 2048, false, 540.0, 60.0);
+        assert!(roof_p6_32 < 540.0 && roof_p8_32 > roof_p6_32 && roof_p8_32 < 540.0);
+        assert!(floor_p6_32 > 75.0 && floor_p6_32 < 120.0);
+        assert!(floor_p8_32 > floor_p6_32 && floor_p8_32 < 150.0);
+
+        let (roof_p6_512, floor_p6_512) =
+            derive_planar_linear_roof_and_floor(6, 512, 4096, 2048, true, 540.0, 60.0);
+        let (roof_p8_512, floor_p8_512) =
+            derive_planar_linear_roof_and_floor(8, 512, 4096, 2048, true, 540.0, 60.0);
+        assert!(roof_p6_512 < 540.0 && roof_p8_512 > roof_p6_512);
+        assert!(floor_p6_512 > 15.0 && floor_p8_512 > floor_p6_512);
     }
 
     #[test]

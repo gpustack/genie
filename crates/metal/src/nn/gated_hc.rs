@@ -90,7 +90,9 @@ pub const QSA_COMPACT_TREE_KV_KERNEL: &str = "qsa_compact_tree_kv";
 pub const GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL: &str = "gdn_deferred_prep_bf16_batched8_f32";
 pub const GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL: &str = "gdn_deferred_prep_f32_batched8_f32";
 pub const GDN_DEFERRED_PREP_TREE_BF16_KERNEL: &str = "gdn_deferred_prep_tree_bf16_f32";
+pub const GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL: &str = "gdn_deferred_prep_tree_f32_batched8";
 pub const GDN_STEP_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_deferred_batched8_f32";
+pub const GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_tree_wy_deferred_batched8";
 pub const NGRAM_HASH_SPLITMIX64_U32_KERNEL: &str = "ngram_hash_splitmix64_u32";
 pub const ROW_CACHE_GATHER_Q4G64_F32_KERNEL: &str = "row_cache_gather_q4g64_f32";
 pub const TREE_VERIFY_PREP_GPU_KERNEL: &str = "tree_verify_prep_gpu";
@@ -155,6 +157,10 @@ pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_KERNEL: &str =
     "block_sparse_gqa_tree_buf_tensor_hd256_bf16";
 pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_KERNEL: &str =
     "block_sparse_gqa_tree_buf_tensor_hd256_int8";
+pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL: &str =
+    "block_sparse_gqa_tree_buf_tensor_hd256_bf16_r8";
+pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL: &str =
+    "block_sparse_gqa_tree_buf_tensor_hd256_int8_r8";
 pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_BF16_KERNEL: &str =
     "block_sparse_gqa_tree_buf_tensor_hd128_bf16";
 pub const BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_INT8_KERNEL: &str =
@@ -212,7 +218,9 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
+    GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL,
     GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+    GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
     NGRAM_HASH_SPLITMIX64_U32_KERNEL,
     ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
     TREE_VERIFY_PREP_GPU_KERNEL,
@@ -240,6 +248,8 @@ pub const BLOCK_SPARSE_TENSOR_KERNELS: &[&str] = &[
     BLOCK_SPARSE_GQA_TREE_TENSOR_HD128_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_INT8_KERNEL,
 ];
@@ -1012,6 +1022,55 @@ pub fn block_sparse_r8_workspace_layout(
 /// for a given [`BlockSparseGqaDirectShape`] and `splits` count.
 pub fn block_sparse_r8_partial_bytes(shape: BlockSparseGqaDirectShape, splits: usize) -> usize {
     block_sparse_r8_workspace_layout(shape, splits).4
+}
+
+/// Sub-buffer byte offsets `(q_bf16_off, lists_off, counts_off, list_stride, total_bytes)`
+/// inside `partial` for [`encode_block_sparse_gqa_tree_buf_tensor_r8`].
+///
+/// Reserves enough tile-list capacity for `8 * topk_blocks` selected prefix blocks plus
+/// all blocks spanning the `[tree_base .. tree_base + 16)` speculative tree tail (`>= 1`
+/// block size, zero union overflow).
+pub fn block_sparse_tree_r8_workspace_layout(
+    shape: BlockSparseGqaDirectShape,
+    splits: usize,
+) -> (usize, usize, usize, usize, usize) {
+    let split_partials_bytes = if splits <= 1 {
+        0
+    } else {
+        block_sparse_split_partial_bytes(splits * shape.tokens * shape.num_q_heads, shape.head_dim)
+            .next_multiple_of(16)
+    };
+    let num_tiles = shape.tokens.div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let fused_m = BLOCK_SPARSE_TENSOR_R8_TILE_ROWS * BLOCK_SPARSE_TENSOR_R8_GQA_GROUP;
+
+    let q_bf16_off = split_partials_bytes;
+    let q_bf16_bytes =
+        (num_tiles * shape.num_kv_heads * q_groups * fused_m * shape.head_dim * size_of::<u16>())
+            .next_multiple_of(16);
+
+    let lists_off = q_bf16_off + q_bf16_bytes;
+    let tail_slack =
+        (16usize.div_ceil(shape.block_size.max(1)) + 1).max(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
+    let list_stride = BLOCK_SPARSE_TENSOR_R8_TILE_ROWS * shape.topk_blocks + tail_slack;
+    let lists_bytes = (num_tiles * list_stride * size_of::<u32>()).next_multiple_of(16);
+
+    let counts_off = lists_off + lists_bytes;
+    let counts_bytes = (num_tiles * size_of::<u32>()).next_multiple_of(16);
+
+    let total_bytes = counts_off + counts_bytes;
+    (q_bf16_off, lists_off, counts_off, list_stride, total_bytes)
+}
+
+/// Minimum `partial` buffer byte capacity required by
+/// [`encode_block_sparse_gqa_tree_buf_tensor_r8`] for a given
+/// [`BlockSparseGqaDirectShape`] and `splits` count.
+pub fn block_sparse_tree_r8_partial_bytes(
+    shape: BlockSparseGqaDirectShape,
+    splits: usize,
+) -> usize {
+    block_sparse_tree_r8_workspace_layout(shape, splits).4
 }
 
 /// Minimum partial-output buffer size in bytes for Split-KV block-sparse GQA.
@@ -3956,7 +4015,7 @@ impl QsaDecodePrepShape {
 }
 
 /// Encode up to 4 concurrent single-token (`rows == 1`) `KvFormat::Bf16` QSA decode prep lanes
-/// (`mrope_q` + `mrope_k -> bf16` + `v -> bf16` + `idx_k` copy) in one 2D dispatch.
+/// (`mrope_q` + `mrope_k -> bf16` + `v -> bf16` + `idx_k` FP32 copy) in one 2D dispatch.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_qsa_decode_prep_bf16_batched4_f32(
     encoder: &Encoder<'_>,
@@ -3974,6 +4033,47 @@ pub fn encode_qsa_decode_prep_bf16_batched4_f32(
     k_caches: &[&Buffer],
     v_caches: &[&Buffer],
     idx_raw_caches: &[&Buffer],
+) -> Result<(), GpuError> {
+    encode_qsa_decode_prep_bf16_batched4_with_idx_format(
+        encoder,
+        shape,
+        row_indices,
+        old_lens,
+        positions_xyz,
+        total_rows,
+        q_normed,
+        k_normed,
+        v_raw,
+        idx_k_raw,
+        selector,
+        q_rot,
+        k_caches,
+        v_caches,
+        idx_raw_caches,
+        false,
+    )
+}
+
+/// Like [`encode_qsa_decode_prep_bf16_batched4_f32`], optionally storing raw
+/// indexer keys in BF16 (`idx_bf16 = true`, 2 B/elem) instead of FP32 (`4 B/elem`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_decode_prep_bf16_batched4_with_idx_format(
+    encoder: &Encoder<'_>,
+    shape: QsaDecodePrepShape,
+    row_indices: &[usize],
+    old_lens: &[usize],
+    positions_xyz: &[[i32; 3]],
+    total_rows: usize,
+    q_normed: &Buffer,
+    k_normed: &Buffer,
+    v_raw: &Buffer,
+    idx_k_raw: &Buffer,
+    selector: &Buffer,
+    q_rot: &Buffer,
+    k_caches: &[&Buffer],
+    v_caches: &[&Buffer],
+    idx_raw_caches: &[&Buffer],
+    idx_bf16: bool,
 ) -> Result<(), GpuError> {
     let num_lanes = row_indices.len();
     if num_lanes == 0
@@ -4033,12 +4133,18 @@ pub fn encode_qsa_decode_prep_bf16_batched4_f32(
     )?;
     check_min_bytes(selector, shape.rotary_dim / 2, "qsa_decode_prep.selector")?;
 
+    let idx_elem_bytes = if idx_bf16 {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    };
+    let idx_align = if idx_bf16 { 8 } else { 16 };
     for lane in 0..num_lanes {
         let min_rows = old_lens[lane] + 1;
         let kv_bytes = min_rows * kv_dim * size_of::<u16>();
-        let idx_bytes = min_rows * shape.idx_head_dim * size_of::<f32>();
+        let idx_bytes = min_rows * shape.idx_head_dim * idx_elem_bytes;
         if !v_caches[lane].span.start().is_multiple_of(8)
-            || !idx_raw_caches[lane].span.start().is_multiple_of(16)
+            || !idx_raw_caches[lane].span.start().is_multiple_of(idx_align)
         {
             return Err(GpuError::Encode(
                 "qsa_decode_prep_bf16_batched4_f32 requires aligned v_cache and idx_raw_cache"
@@ -4054,7 +4160,7 @@ pub fn encode_qsa_decode_prep_bf16_batched4_f32(
         )?;
     }
 
-    let mut params = [0u8; 108];
+    let mut params = [0u8; 112];
     params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
     params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
     params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
@@ -4075,6 +4181,7 @@ pub fn encode_qsa_decode_prep_bf16_batched4_f32(
         params[p_off + 4..p_off + 8].copy_from_slice(&pos[1].to_le_bytes());
         params[p_off + 8..p_off + 12].copy_from_slice(&pos[2].to_le_bytes());
     }
+    params[108..112].copy_from_slice(&u32::from(idx_bf16).to_le_bytes());
 
     encoder.bind(0, q_normed);
     encoder.bind(1, k_normed);
@@ -4903,7 +5010,7 @@ pub struct QsaMultirowLaneArg<'a> {
 }
 
 /// Encode up to 4 concurrent multi-row (`rows >= 1`) `KvFormat::Bf16` QSA prep lanes
-/// (`mrope_q` + `mrope_k -> bf16` + `v -> bf16` + `idx_k` copy) in one 2D dispatch.
+/// (`mrope_q` + `mrope_k -> bf16` + `v -> bf16` + `idx_k` FP32 copy) in one 2D dispatch.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
     encoder: &Encoder<'_>,
@@ -4916,6 +5023,28 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
     idx_k_raw: &Buffer,
     selector: &Buffer,
     q_rot: &Buffer,
+) -> Result<(), GpuError> {
+    encode_qsa_multirow_prep_bf16_batched4_with_idx_format(
+        encoder, shape, lanes, total_rows, q_normed, k_normed, v_raw, idx_k_raw, selector, q_rot,
+        false,
+    )
+}
+
+/// Like [`encode_qsa_multirow_prep_bf16_batched4_f32`], optionally storing raw
+/// indexer keys in BF16 (`idx_bf16 = true`, 2 B/elem) instead of FP32 (`4 B/elem`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_multirow_prep_bf16_batched4_with_idx_format(
+    encoder: &Encoder<'_>,
+    shape: QsaDecodePrepShape,
+    lanes: &[QsaMultirowLaneArg<'_>],
+    total_rows: usize,
+    q_normed: &Buffer,
+    k_normed: &Buffer,
+    v_raw: &Buffer,
+    idx_k_raw: &Buffer,
+    selector: &Buffer,
+    q_rot: &Buffer,
+    idx_bf16: bool,
 ) -> Result<(), GpuError> {
     let num_lanes = lanes.len();
     if num_lanes == 0 || num_lanes > MAX_QSA_BATCHED_DECODE_LANES || total_rows == 0 {
@@ -4960,6 +5089,12 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
     )?;
     check_min_bytes(selector, shape.rotary_dim / 2, "qsa_multirow_prep.selector")?;
 
+    let idx_elem_bytes = if idx_bf16 {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    };
+    let idx_align = if idx_bf16 { 8 } else { 16 };
     let mut max_lane_rows = 0usize;
     for (i, lane) in lanes.iter().enumerate() {
         if lane.rows == 0 || lane.row_offset.saturating_add(lane.rows) > total_rows {
@@ -4980,7 +5115,7 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
             }
         }
         if !lane.v_cache.span.start().is_multiple_of(8)
-            || !lane.idx_raw_cache.span.start().is_multiple_of(16)
+            || !lane.idx_raw_cache.span.start().is_multiple_of(idx_align)
         {
             return Err(GpuError::Encode(
                 "qsa_multirow_prep_bf16_batched4_f32 requires aligned v_cache and idx_raw_cache"
@@ -4998,13 +5133,13 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
         check_min_bytes(lane.v_cache, kv_bytes, "qsa_multirow_prep.v_cache")?;
         check_min_bytes(
             lane.idx_raw_cache,
-            end_pos * shape.idx_head_dim * size_of::<f32>(),
+            end_pos * shape.idx_head_dim * idx_elem_bytes,
             "qsa_multirow_prep.idx_raw_cache",
         )?;
         max_lane_rows = max_lane_rows.max(lane.rows);
     }
 
-    let mut params = [0u8; 80];
+    let mut params = [0u8; 84];
     params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
     params[4..8].copy_from_slice(&(max_lane_rows as u32).to_le_bytes());
     params[8..12].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
@@ -5022,6 +5157,7 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
         params[rw_off..rw_off + 4].copy_from_slice(&(l.rows as u32).to_le_bytes());
         params[ol_off..ol_off + 4].copy_from_slice(&(l.old_len as u32).to_le_bytes());
     }
+    params[80..84].copy_from_slice(&u32::from(idx_bf16).to_le_bytes());
 
     encoder.bind(0, q_normed);
     encoder.bind(1, k_normed);
@@ -5052,7 +5188,7 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
 }
 
 /// Encode up to 4 concurrent multi-row (`rows >= 1`) `KvFormat::Int8` QSA prep lanes
-/// (`mrope_q` + `mrope_k -> block-32 INT8` + `v -> block-32 INT8` + `idx_k` copy) in one 2D dispatch.
+/// (`mrope_q` + `mrope_k -> block-32 INT8` + `v -> block-32 INT8` + `idx_k` FP32 copy) in one 2D dispatch.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_qsa_multirow_prep_int8_batched4_f32(
     encoder: &Encoder<'_>,
@@ -5067,6 +5203,41 @@ pub fn encode_qsa_multirow_prep_int8_batched4_f32(
     idx_k_raw: &Buffer,
     selector: &Buffer,
     q_rot: &Buffer,
+) -> Result<(), GpuError> {
+    encode_qsa_multirow_prep_int8_batched4_with_idx_format(
+        encoder,
+        shape,
+        kv_row_bytes,
+        kv_scales_offset,
+        lanes,
+        total_rows,
+        q_normed,
+        k_normed,
+        v_raw,
+        idx_k_raw,
+        selector,
+        q_rot,
+        false,
+    )
+}
+
+/// Like [`encode_qsa_multirow_prep_int8_batched4_f32`], optionally storing raw
+/// indexer keys in BF16 (`idx_bf16 = true`, 2 B/elem) instead of FP32 (`4 B/elem`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_multirow_prep_int8_batched4_with_idx_format(
+    encoder: &Encoder<'_>,
+    shape: QsaDecodePrepShape,
+    kv_row_bytes: usize,
+    kv_scales_offset: usize,
+    lanes: &[QsaMultirowLaneArg<'_>],
+    total_rows: usize,
+    q_normed: &Buffer,
+    k_normed: &Buffer,
+    v_raw: &Buffer,
+    idx_k_raw: &Buffer,
+    selector: &Buffer,
+    q_rot: &Buffer,
+    idx_bf16: bool,
 ) -> Result<(), GpuError> {
     let num_lanes = lanes.len();
     if num_lanes == 0 || num_lanes > MAX_QSA_BATCHED_DECODE_LANES || total_rows == 0 {
@@ -5130,6 +5301,12 @@ pub fn encode_qsa_multirow_prep_int8_batched4_f32(
         "qsa_multirow_prep_int8.selector",
     )?;
 
+    let idx_elem_bytes = if idx_bf16 {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    };
+    let idx_align = if idx_bf16 { 8 } else { 16 };
     let mut max_lane_rows = 0usize;
     for (i, lane) in lanes.iter().enumerate() {
         if lane.rows == 0 || lane.row_offset.saturating_add(lane.rows) > total_rows {
@@ -5151,7 +5328,7 @@ pub fn encode_qsa_multirow_prep_int8_batched4_f32(
         }
         if !lane.k_cache.span.start().is_multiple_of(2)
             || !lane.v_cache.span.start().is_multiple_of(2)
-            || !lane.idx_raw_cache.span.start().is_multiple_of(16)
+            || !lane.idx_raw_cache.span.start().is_multiple_of(idx_align)
         {
             return Err(GpuError::Encode(
                 "qsa_multirow_prep_int8_batched4_f32 requires aligned k_cache, v_cache, and idx_raw_cache"
@@ -5169,13 +5346,13 @@ pub fn encode_qsa_multirow_prep_int8_batched4_f32(
         check_min_bytes(lane.v_cache, kv_bytes, "qsa_multirow_prep_int8.v_cache")?;
         check_min_bytes(
             lane.idx_raw_cache,
-            end_pos * shape.idx_head_dim * size_of::<f32>(),
+            end_pos * shape.idx_head_dim * idx_elem_bytes,
             "qsa_multirow_prep_int8.idx_raw_cache",
         )?;
         max_lane_rows = max_lane_rows.max(lane.rows);
     }
 
-    let mut params = [0u8; 88];
+    let mut params = [0u8; 92];
     params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
     params[4..8].copy_from_slice(&(max_lane_rows as u32).to_le_bytes());
     params[8..12].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
@@ -5193,6 +5370,7 @@ pub fn encode_qsa_multirow_prep_int8_batched4_f32(
         params[base + 4..base + 8].copy_from_slice(&(l.rows as u32).to_le_bytes());
         params[base + 8..base + 12].copy_from_slice(&(l.old_len as u32).to_le_bytes());
     }
+    params[88..92].copy_from_slice(&u32::from(idx_bf16).to_le_bytes());
 
     encoder.bind(0, q_normed);
     encoder.bind(1, k_normed);
@@ -5764,6 +5942,339 @@ pub fn encode_gdn_step_deferred_batched8(
     }
 }
 
+/// Per-lane descriptors for batched tree-or-chain speculative GDN deferred prep
+/// and WY recurrence ([`encode_gdn_deferred_prep_tree_f32_batched8`],
+/// [`encode_gdn_step_tree_wy_deferred_batched8`]).
+#[derive(Clone, Copy)]
+pub struct GdnDeferredTreeLaneArg<'a> {
+    pub lane: GdnDeferredLaneArg<'a>,
+    /// Optional `[tokens, 4]` `i32` tree conv1d gather indices (`None` for linear chain).
+    pub conv_idx: Option<&'a Buffer>,
+    /// Optional `[tokens]` `i32` topological parent indices (`None` for linear chain).
+    pub parents: Option<&'a Buffer>,
+}
+
+/// Encode up to 8 concurrent speculative-verify GDN deferred prep lanes (mixed tree and
+/// linear-chain, `tokens <= 16`) reading separate contiguous FP32 `qkv`, `a`, `b` buffers
+/// directly into per-lane ping-pong `pending_slab` buffers for
+/// [`encode_gdn_step_tree_wy_deferred_batched8`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_deferred_prep_tree_f32_batched8(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDeferredTreeLaneArg<'_>],
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    k_head_dim: usize,
+    qkv_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = lanes.len();
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || conv_dim == 0
+        || !conv_dim.is_multiple_of(4)
+        || v_heads == 0
+        || (k_heads > 0 && (k_head_dim != 128 || 2 * k_heads * k_head_dim > conv_dim))
+    {
+        return Err(GpuError::Encode(
+            "gdn_deferred_prep_tree_f32_batched8 invalid shape or lane count".to_owned(),
+        ));
+    }
+    if !qkv_f32.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "gdn_deferred_prep_tree_f32_batched8 requires 16-byte aligned qkv_f32".to_owned(),
+        ));
+    }
+    if !conv_weight_bf16.span.start().is_multiple_of(8) {
+        return Err(GpuError::Encode(
+            "gdn_deferred_prep_tree_f32_batched8 requires 8-byte aligned conv_weight".to_owned(),
+        ));
+    }
+    if total_rows > 0 {
+        check_min_bytes(
+            qkv_f32,
+            total_rows * conv_dim * size_of::<f32>(),
+            "gdn_deferred_prep_tree_f32_b8.qkv_f32",
+        )?;
+        check_min_bytes(
+            a_f32,
+            total_rows * v_heads * size_of::<f32>(),
+            "gdn_deferred_prep_tree_f32_b8.a_f32",
+        )?;
+        check_min_bytes(
+            b_f32,
+            total_rows * v_heads * size_of::<f32>(),
+            "gdn_deferred_prep_tree_f32_b8.b_f32",
+        )?;
+    }
+    check_min_bytes(
+        conv_weight_bf16,
+        conv_dim * 4 * size_of::<u16>(),
+        "gdn_deferred_prep_tree_f32_b8.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        v_heads * size_of::<f32>(),
+        "gdn_deferred_prep_tree_f32_b8.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        v_heads * size_of::<f32>(),
+        "gdn_deferred_prep_tree_f32_b8.dt_bias",
+    )?;
+
+    let mut cur_slot_mask = 0u32;
+    let mut tree_lane_mask = 0u32;
+    for (i, entry) in lanes.iter().enumerate() {
+        let l = entry.lane;
+        if l.tokens > 16
+            || l.row_offset > 0xFFFF
+            || l.pending_tokens > 0xFF
+            || l.cur_slot > 1
+            || l.cap_rows < l.tokens.max(l.pending_tokens).max(1)
+            || !l.cap_rows.is_multiple_of(4)
+            || l.row_offset.saturating_add(l.tokens) > total_rows
+        {
+            return Err(GpuError::Encode(
+                "gdn_deferred_prep_tree_f32_batched8 invalid lane slice parameters".to_owned(),
+            ));
+        }
+        if !l.conv_state.span.start().is_multiple_of(16)
+            || !l.pending_slab.span.start().is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "gdn_deferred_prep_tree_f32_batched8 requires 16-byte aligned conv_state and pending_slab"
+                    .to_owned(),
+            ));
+        }
+        check_min_bytes(
+            l.conv_state,
+            3 * conv_dim * size_of::<f32>(),
+            "gdn_deferred_prep_tree_f32_b8.conv_state",
+        )?;
+        check_min_bytes(
+            l.pending_slab,
+            gdn_deferred_slab_bytes(l.cap_rows, conv_dim, v_heads),
+            "gdn_deferred_prep_tree_f32_b8.pending_slab",
+        )?;
+        if let Some(conv_idx) = entry.conv_idx {
+            if !conv_idx.span.start().is_multiple_of(4) {
+                return Err(GpuError::Encode(
+                    "gdn_deferred_prep_tree_f32_batched8 requires 4-byte aligned conv_idx"
+                        .to_owned(),
+                ));
+            }
+            if l.tokens > 0 {
+                check_min_bytes(
+                    conv_idx,
+                    l.tokens * 4 * size_of::<i32>(),
+                    "gdn_deferred_prep_tree_f32_b8.conv_idx",
+                )?;
+            }
+            tree_lane_mask |= 1u32 << i;
+        }
+        if l.cur_slot == 1 {
+            cur_slot_mask |= 1u32 << i;
+        }
+    }
+
+    let mut params = [0u8; 88];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&tree_lane_mask.to_le_bytes());
+    params[12..16].copy_from_slice(&(v_heads as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(k_heads as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let entry = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        let l = entry.lane;
+        let pack =
+            (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
+        let p_off = 24 + slot * 4;
+        let c_off = 56 + slot * 4;
+        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
+        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+    }
+
+    encoder.bind(0, qkv_f32);
+    encoder.bind(1, a_f32);
+    encoder.bind(2, b_f32);
+    encoder.bind(3, conv_weight_bf16);
+    encoder.bind(4, a_log);
+    encoder.bind(5, dt_bias);
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let entry = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        encoder.bind(6 + slot, entry.lane.conv_state);
+        encoder.bind(14 + slot, entry.lane.pending_slab);
+        encoder.bind(22 + slot, entry.conv_idx.unwrap_or(entry.lane.conv_state));
+    }
+    encoder.set_bytes(30, &params);
+
+    let conv_groups = (conv_dim / 4).div_ceil(128);
+    let gate_groups = v_heads.div_ceil(128);
+    encoder.dispatch_threadgroups(
+        GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL,
+        conv_groups + gate_groups,
+        num_lanes,
+        128,
+    )
+}
+
+/// Encode up to 8 concurrent speculative-verify WY deferred gated delta recurrence lanes
+/// (mixed tree and linear-chain, `tokens <= 16`) over per-lane contiguous ping-pong slabs
+/// in one 3D dispatch `(value_heads, value_dim / 32, num_lanes)` (`160` threads/TG).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_step_tree_wy_deferred_batched8(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDeferredTreeLaneArg<'_>],
+    total_rows: usize,
+    value_heads: usize,
+    value_dim: usize,
+    key_dim: usize,
+    key_heads: usize,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = lanes.len();
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || value_heads == 0
+        || value_dim == 0
+        || !value_dim.is_multiple_of(32)
+        || key_dim != 128
+        || key_heads == 0
+        || !value_heads.is_multiple_of(key_heads)
+    {
+        return Err(GpuError::Encode(
+            "gdn_step_tree_wy_deferred_batched8 invalid head/dim geometry or lane count".to_owned(),
+        ));
+    }
+    let key_total = key_heads * key_dim;
+    let value_total = value_heads * value_dim;
+    let conv_dim = 2 * key_total + value_total;
+    if total_rows > 0 {
+        check_min_bytes(
+            out,
+            total_rows * value_total * size_of::<f32>(),
+            "gdn_step_tree_wy_deferred_b8.out",
+        )?;
+    }
+    if !out.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "gdn_step_tree_wy_deferred_batched8 requires 16-byte aligned out".to_owned(),
+        ));
+    }
+
+    let min_state_bytes = value_heads * value_dim * key_dim * size_of::<f32>();
+    let mut cur_slot_mask = 0u32;
+    let mut tree_lane_mask = 0u32;
+    for (i, entry) in lanes.iter().enumerate() {
+        let l = entry.lane;
+        if l.tokens > 16
+            || l.row_offset > 0xFFFF
+            || l.pending_tokens > 0xFF
+            || l.cur_slot > 1
+            || l.cap_rows < l.tokens.max(l.pending_tokens).max(1)
+            || !l.cap_rows.is_multiple_of(4)
+            || l.row_offset.saturating_add(l.tokens) > total_rows
+        {
+            return Err(GpuError::Encode(
+                "gdn_step_tree_wy_deferred_batched8 invalid lane slice parameters".to_owned(),
+            ));
+        }
+        for prev in &lanes[..i] {
+            let p = prev.lane;
+            let a0 = p.row_offset;
+            let a1 = p.row_offset + p.tokens;
+            let b0 = l.row_offset;
+            let b1 = l.row_offset + l.tokens;
+            if l.tokens > 0 && p.tokens > 0 && a0 < b1 && b0 < a1 {
+                return Err(GpuError::Encode(
+                    "gdn_step_tree_wy_deferred_batched8 requires non-overlapping lane row slices"
+                        .to_owned(),
+                ));
+            }
+        }
+        if !l.recurrent_state.span.start().is_multiple_of(16)
+            || !l.pending_slab.span.start().is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "gdn_step_tree_wy_deferred_batched8 requires 16-byte aligned state and pending_slab"
+                    .to_owned(),
+            ));
+        }
+        check_min_bytes(
+            l.recurrent_state,
+            min_state_bytes,
+            "gdn_step_tree_wy_deferred_b8.state",
+        )?;
+        check_min_bytes(
+            l.pending_slab,
+            gdn_deferred_slab_bytes(l.cap_rows, conv_dim, value_heads),
+            "gdn_step_tree_wy_deferred_b8.pending_slab",
+        )?;
+        if let Some(parents) = entry.parents {
+            if !parents.span.start().is_multiple_of(4) {
+                return Err(GpuError::Encode(
+                    "gdn_step_tree_wy_deferred_batched8 requires 4-byte aligned parents".to_owned(),
+                ));
+            }
+            if l.tokens > 0 {
+                check_min_bytes(
+                    parents,
+                    l.tokens * size_of::<i32>(),
+                    "gdn_step_tree_wy_deferred_b8.parents",
+                )?;
+            }
+            tree_lane_mask |= 1u32 << i;
+        }
+        if l.cur_slot == 1 {
+            cur_slot_mask |= 1u32 << i;
+        }
+    }
+
+    let mut params = [0u8; 96];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(value_heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(value_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(key_dim as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(key_heads as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&(key_total as u32).to_le_bytes());
+    params[24..28].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    params[28..32].copy_from_slice(&tree_lane_mask.to_le_bytes());
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let entry = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        let l = entry.lane;
+        let pack =
+            (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
+        let p_off = 32 + slot * 4;
+        let c_off = 64 + slot * 4;
+        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
+        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+    }
+
+    encoder.bind(0, out);
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let entry = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        encoder.bind(1 + slot, entry.lane.recurrent_state);
+        encoder.bind(9 + slot, entry.lane.pending_slab);
+        encoder.bind(17 + slot, entry.parents.unwrap_or(entry.lane.pending_slab));
+    }
+    encoder.set_bytes(25, &params);
+    encoder.dispatch_threadgroups_3d(
+        GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
+        value_heads,
+        value_dim / 32,
+        num_lanes,
+        160,
+    )
+}
+
 /// Like [`encode_hc_gated_mix_to_f16_g64`], reading `up_gate_bf16` from packed
 /// `BF16` (`u16`) to halve `up` projection write + read DRAM traffic on prefill.
 #[allow(clippy::too_many_arguments)]
@@ -6212,6 +6723,260 @@ pub fn encode_row_cache_gather_q4g64_f32(
     )
 }
 
+/// Encode Apple10+ Metal 4 8-row tile-union `mpp::tensor_ops::matmul2d`
+/// speculative-tree block-sparse GQA
+/// (`block_sparse_gqa_tree_buf_tensor_hd256_{bf16,int8}_r8`) with optional
+/// Split-KV combine.
+///
+/// Unions top-k selected prefix blocks + speculative tree tail blocks across up
+/// to `8` query rows per tile, loads each unioned KV block once, and masks both
+/// non-selected prefix blocks and per-row `anc_masks_buf` bits on
+/// `[tree_base .. tree_base + 16)` inside FP32 online softmax.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_sparse_gqa_tree_buf_tensor_r8(
+    encoder: &Encoder<'_>,
+    shape: BlockSparseGqaDirectShape,
+    tree_base: usize,
+    anc_masks_buf: &Buffer,
+    anc_mask_offset: usize,
+    q: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    splits: usize,
+) -> Result<(), GpuError> {
+    if shape.tokens == 0 || shape.tokens > 16 {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tree_buf_tensor_r8 requires 1..=16 tokens, got {}",
+            shape.tokens
+        )));
+    }
+    if splits == 0 || splits > BLOCK_SPARSE_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tree_buf_tensor_r8 requires splits in 1..={BLOCK_SPARSE_MAX_SPLITS}, got {splits}"
+        )));
+    }
+    let tree_base_plus1 = u32::try_from(tree_base)
+        .ok()
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| {
+            GpuError::Encode("block_sparse_gqa_tree_buf_tensor_r8 tree_base overflow".to_owned())
+        })?;
+    let kernel = match (shape.head_dim, shape.kv_format) {
+        (256, KvFormat::Bf16) => BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
+        (256, KvFormat::Int8) => BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL,
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "block_sparse_gqa_tree_buf_tensor_r8 requires head_dim=256 and Bf16/Int8 KV (got head_dim={}, kv_format={:?})",
+                shape.head_dim, shape.kv_format
+            )));
+        }
+    };
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(format!(
+            "{kernel} requires Apple10+ Metal 4 block_sparse_tensor support"
+        )));
+    }
+    ensure_disjoint_buffers(
+        q,
+        "block_sparse_gqa_tree_buf_tensor_r8.q",
+        out,
+        "block_sparse_gqa_tree_buf_tensor_r8.out",
+    )?;
+    ensure_disjoint_buffers(
+        q,
+        "block_sparse_gqa_tree_buf_tensor_r8.q",
+        partial,
+        "block_sparse_gqa_tree_buf_tensor_r8.partial",
+    )?;
+    ensure_disjoint_buffers(
+        out,
+        "block_sparse_gqa_tree_buf_tensor_r8.out",
+        partial,
+        "block_sparse_gqa_tree_buf_tensor_r8.partial",
+    )?;
+    if !shape.kv_row_bytes.is_multiple_of(16) {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tree_buf_tensor_r8 requires 16-byte aligned kv_row_bytes, got {}",
+            shape.kv_row_bytes
+        )));
+    }
+    check_span_align(q, 16, "block_sparse_gqa_tree_buf_tensor_r8.q")?;
+    check_span_align(k_cache, 16, "block_sparse_gqa_tree_buf_tensor_r8.k_cache")?;
+    check_span_align(v_cache, 16, "block_sparse_gqa_tree_buf_tensor_r8.v_cache")?;
+    check_span_align(
+        block_indices,
+        4,
+        "block_sparse_gqa_tree_buf_tensor_r8.block_indices",
+    )?;
+    check_span_align(
+        query_ends,
+        4,
+        "block_sparse_gqa_tree_buf_tensor_r8.query_ends",
+    )?;
+    check_span_align(
+        anc_masks_buf,
+        4,
+        "block_sparse_gqa_tree_buf_tensor_r8.anc_masks_buf",
+    )?;
+    check_span_align(out, 16, "block_sparse_gqa_tree_buf_tensor_r8.out")?;
+    check_span_align(partial, 16, "block_sparse_gqa_tree_buf_tensor_r8.partial")?;
+    if splits > 1 {
+        check_span_align(meta, 8, "block_sparse_gqa_tree_buf_tensor_r8.meta")?;
+    }
+
+    let (q_bf16_off, lists_off, counts_off, list_stride, total_partial_bytes) =
+        block_sparse_tree_r8_workspace_layout(shape, splits);
+
+    let q_bytes = shape.tokens * shape.num_q_heads * shape.head_dim * size_of::<f32>();
+    let kv_bytes = shape.cache_len * shape.kv_row_bytes;
+    let blk_bytes = shape.tokens * shape.topk_blocks * size_of::<i32>();
+    let qe_bytes = shape.tokens * size_of::<i32>();
+    let mask_bytes = (anc_mask_offset + shape.tokens) * size_of::<u32>();
+    check_min_bytes(q, q_bytes, "block_sparse_gqa_tree_buf_tensor_r8.q")?;
+    check_min_bytes(
+        k_cache,
+        kv_bytes,
+        "block_sparse_gqa_tree_buf_tensor_r8.k_cache",
+    )?;
+    check_min_bytes(
+        v_cache,
+        kv_bytes,
+        "block_sparse_gqa_tree_buf_tensor_r8.v_cache",
+    )?;
+    if blk_bytes > 0 {
+        check_min_bytes(
+            block_indices,
+            blk_bytes,
+            "block_sparse_gqa_tree_buf_tensor_r8.block_indices",
+        )?;
+    }
+    check_min_bytes(
+        query_ends,
+        qe_bytes,
+        "block_sparse_gqa_tree_buf_tensor_r8.query_ends",
+    )?;
+    check_min_bytes(
+        anc_masks_buf,
+        mask_bytes,
+        "block_sparse_gqa_tree_buf_tensor_r8.anc_masks_buf",
+    )?;
+    check_min_bytes(out, q_bytes, "block_sparse_gqa_tree_buf_tensor_r8.out")?;
+    check_min_bytes(
+        partial,
+        total_partial_bytes,
+        "block_sparse_gqa_tree_buf_tensor_r8.partial",
+    )?;
+    if splits > 1 {
+        let split_slots = splits * shape.tokens * shape.num_q_heads;
+        check_min_bytes(
+            meta,
+            block_sparse_split_meta_bytes(split_slots),
+            "block_sparse_gqa_tree_buf_tensor_r8.meta",
+        )?;
+    }
+
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let num_tiles = shape.tokens.div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
+    let kv_groups = shape.num_kv_heads * q_groups;
+
+    // 1. Pack FP32 `q` into tile-contiguous RNE BF16 `[num_tiles, kv_groups, 64, 256]`.
+    let mut qpack_params = [0u8; 20];
+    qpack_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    qpack_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
+    qpack_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
+    qpack_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
+    qpack_params[16..20].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    encoder.bind(0, q);
+    encoder.bind_at(1, partial, q_bf16_off);
+    encoder.set_bytes(2, &qpack_params);
+    encoder.dispatch_threadgroups(
+        BLOCK_SPARSE_Q_BF16_R8_KERNEL,
+        kv_groups,
+        num_tiles,
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    // 2. Union top-k prefix blocks + speculative tree tail blocks per 8-row tile.
+    let mut list_params = [0u8; 24];
+    list_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    list_params[4..8].copy_from_slice(&(shape.topk_blocks as u32).to_le_bytes());
+    list_params[8..12].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
+    list_params[12..16].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
+    list_params[16..20].copy_from_slice(&(list_stride as u32).to_le_bytes());
+    list_params[20..24].copy_from_slice(&tree_base_plus1.to_le_bytes());
+    encoder.bind(0, block_indices);
+    encoder.bind(1, query_ends);
+    encoder.bind_at(2, partial, lists_off);
+    encoder.bind_at(3, partial, counts_off);
+    encoder.set_bytes(4, &list_params);
+    encoder.dispatch_threadgroups(
+        BLOCK_SPARSE_TILE_LIST_R8_KERNEL,
+        num_tiles,
+        1,
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    // 3. Execute `execution_simdgroups<8>` `64 x 32 x 256` tree-masked sparse GQA.
+    let dst_buf = if splits == 1 { out } else { partial };
+    let mut r8_params = [0u8; 64];
+    r8_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    r8_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
+    r8_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
+    r8_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
+    r8_params[16..20].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
+    r8_params[20..24].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
+    r8_params[24..28].copy_from_slice(&(shape.kv_row_bytes as u32).to_le_bytes());
+    r8_params[28..32].copy_from_slice(&(shape.kv_scales_offset as u32).to_le_bytes());
+    r8_params[32..36].copy_from_slice(&(splits as u32).to_le_bytes());
+    r8_params[36..40].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    r8_params[40..44].copy_from_slice(&(list_stride as u32).to_le_bytes());
+    r8_params[44..48].copy_from_slice(&shape.scale.to_le_bytes());
+    r8_params[48..52].copy_from_slice(&(tree_base as u32).to_le_bytes());
+    r8_params[52..56].copy_from_slice(&(anc_mask_offset as u32).to_le_bytes());
+
+    encoder.bind_at(0, partial, q_bf16_off);
+    encoder.bind(1, k_cache);
+    encoder.bind(2, v_cache);
+    encoder.bind_at(3, partial, lists_off);
+    encoder.bind_at(4, partial, counts_off);
+    encoder.bind(5, query_ends);
+    encoder.bind(6, dst_buf);
+    encoder.bind(7, meta);
+    encoder.set_bytes(8, &r8_params);
+    encoder.bind(9, anc_masks_buf);
+    encoder.dispatch_threadgroups(
+        kernel,
+        splits * kv_groups,
+        num_tiles,
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    if splits > 1 {
+        let mut combine_params = [0u8; 16];
+        combine_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+        combine_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
+        combine_params[8..12].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
+        combine_params[12..16].copy_from_slice(&(splits as u32).to_le_bytes());
+        encoder.bind(0, partial);
+        encoder.bind(1, meta);
+        encoder.bind(2, out);
+        encoder.set_bytes(3, &combine_params);
+        encoder.dispatch_threadgroups(
+            BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
+            shape.num_q_heads,
+            shape.tokens,
+            SIMDGROUP_WIDTH,
+        )?;
+    }
+    Ok(())
+}
+
 /// GPU-buffer ancestor-mask variant of [`encode_block_sparse_gqa_tree_direct`]
 /// reading `anc_masks_buf[anc_mask_offset..anc_mask_offset + shape.tokens]`
 /// directly on GPU for `1-sync` speculative tree verification.
@@ -6260,6 +7025,95 @@ pub fn encode_block_sparse_gqa_tree_buf_direct(
     )?;
 
     let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let qh_slots = shape.tokens * shape.num_q_heads;
+    let max_splits = max_split_slots.checked_div(qh_slots).unwrap_or(1).max(1);
+
+    // 8-row tile-union `r8` Metal 4 TensorOps tree verify (`tokens >= 2`, `HD = 256`,
+    // `Bf16`/`Int8`): unions prefix KV blocks across up to `8` tree query rows so Int8/BF16
+    // KV is read & dequantized once per tile instead of `M_tok` times.
+    let r8_kernel = match (shape.head_dim, shape.kv_format) {
+        (256, KvFormat::Bf16) => Some(BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL),
+        (256, KvFormat::Int8) => Some(BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL),
+        _ => None,
+    };
+    if shape.tokens >= 2
+        && gqa >= 4
+        && encoder.supports_block_sparse_tensor()
+        && shape.kv_row_bytes.is_multiple_of(16)
+        && u32::try_from(tree_base)
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .is_some()
+        && r8_kernel.is_some_and(|k| {
+            let dev = encoder.device();
+            dev.max_threads_per_threadgroup(k)
+                .is_some_and(|m| m >= BLOCK_SPARSE_TENSOR_R8_TG_THREADS)
+                && dev
+                    .max_threads_per_threadgroup(BLOCK_SPARSE_Q_BF16_R8_KERNEL)
+                    .is_some_and(|m| m >= BLOCK_SPARSE_TENSOR_R8_TG_THREADS)
+                && dev
+                    .max_threads_per_threadgroup(BLOCK_SPARSE_TILE_LIST_R8_KERNEL)
+                    .is_some_and(|m| m >= BLOCK_SPARSE_TENSOR_R8_TG_THREADS)
+        })
+    {
+        let r8_aligned = ensure_disjoint_buffers(q, "q", out, "out").is_ok()
+            && ensure_disjoint_buffers(q, "q", partial, "partial").is_ok()
+            && ensure_disjoint_buffers(out, "out", partial, "partial").is_ok()
+            && q.span.start().is_multiple_of(16)
+            && k_cache.span.start().is_multiple_of(16)
+            && v_cache.span.start().is_multiple_of(16)
+            && block_indices.span.start().is_multiple_of(4)
+            && query_ends.span.start().is_multiple_of(4)
+            && anc_masks_buf.span.start().is_multiple_of(4)
+            && out.span.start().is_multiple_of(16)
+            && partial.span.start().is_multiple_of(16);
+        let r8_ws_only = block_sparse_tree_r8_partial_bytes(shape, 1);
+        if r8_aligned && partial.len() >= r8_ws_only {
+            let per_split_bytes = block_sparse_split_partial_bytes(qh_slots, shape.head_dim)
+                .next_multiple_of(16)
+                .max(1);
+            let max_splits_by_partial = if partial.len() > r8_ws_only {
+                ((partial.len() - r8_ws_only) / per_split_bytes).max(1)
+            } else {
+                1
+            };
+            let max_splits_by_meta = if meta.span.start().is_multiple_of(8) {
+                let per_split_meta = block_sparse_split_meta_bytes(qh_slots).max(1);
+                (meta.len() / per_split_meta).max(1)
+            } else {
+                1
+            };
+            let eff_max_splits = max_splits
+                .min(max_splits_by_partial)
+                .min(max_splits_by_meta)
+                .max(1);
+            let (mut splits, _) = plan_block_sparse_splits_r8(shape, eff_max_splits);
+            if splits > 1
+                && (block_sparse_tree_r8_partial_bytes(shape, splits) > partial.len()
+                    || !meta.span.start().is_multiple_of(8)
+                    || meta.len() < block_sparse_split_meta_bytes(splits * qh_slots))
+            {
+                splits = 1;
+            }
+            return encode_block_sparse_gqa_tree_buf_tensor_r8(
+                encoder,
+                shape,
+                tree_base,
+                anc_masks_buf,
+                anc_mask_offset,
+                q,
+                k_cache,
+                v_cache,
+                block_indices,
+                query_ends,
+                out,
+                partial,
+                meta,
+                splits,
+            );
+        }
+    }
+
     let tensor_kernel = match (shape.head_dim, shape.kv_format) {
         (256, KvFormat::Bf16) => Some(BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_KERNEL),
         (256, KvFormat::Int8) => Some(BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_KERNEL),
@@ -6268,6 +7122,9 @@ pub fn encode_block_sparse_gqa_tree_buf_direct(
         _ => None,
     };
     let use_tensor = gqa >= 4
+        && shape.kv_row_bytes.is_multiple_of(16)
+        && k_cache.span.start().is_multiple_of(16)
+        && v_cache.span.start().is_multiple_of(16)
         && tensor_kernel.is_some_and(|k| {
             encoder
                 .device()
@@ -6276,8 +7133,6 @@ pub fn encode_block_sparse_gqa_tree_buf_direct(
         })
         && encoder.supports_block_sparse_tensor();
 
-    let qh_slots = shape.tokens * shape.num_q_heads;
-    let max_splits = max_split_slots.checked_div(qh_slots).unwrap_or(1).max(1);
     let (splits, blocks_per_split) =
         plan_block_sparse_splits(shape, if use_tensor { 16 } else { 8 }, max_splits);
 
