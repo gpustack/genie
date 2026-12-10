@@ -31,9 +31,10 @@
 //!   prefill/decode amortization + batch-fill + aging score, and up to
 //!   `max_concurrency` queued requests are cohort-admitted together into Genie's
 //!   L2 continuous-batching engine.
-//! - **Keep-one-alive**: Idle-timeout reaping only sleeps secondary loaded models
-//!   when more than one model is resident; the single most-recently-active model
-//!   stays warm unless explicitly detached or displaced by another waking model.
+//! - **Idle sleep**: Idle-timeout reaping sleeps any idle loaded model once its
+//!   `idle_timeout` (default `10m`, or `off`) elapses with zero active or queued
+//!   requests, releasing Metal memory (and spilling live prefix leaves to SSD
+//!   cold tier) until the next matching request wakes it on demand.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
@@ -62,15 +63,15 @@ pub const CONTROL_SOCKET_ENV: &str = "GENIE_CONTROL_SOCKET";
 /// Environment variable overriding the persistent attached-model registry JSON path.
 pub const MODEL_REGISTRY_ENV: &str = "GENIE_REGISTRY";
 
-/// Environment variable setting the default secondary-model idle timeout (e.g. `10m`, `off`).
+/// Environment variable setting the default idle sleep timeout (e.g. `10m`, `off`).
 pub const IDLE_TIMEOUT_ENV: &str = "GENIE_IDLE_TIMEOUT";
 
 /// Environment variable limiting how many models may reside in Metal memory simultaneously
 /// (`1` by default, or `auto` for UMA-budgeted co-residency).
 pub const MAX_LOADED_MODELS_ENV: &str = "GENIE_MAX_LOADED_MODELS";
 
-/// Default idle timeout for secondary loaded models when more than one model is resident.
-pub const DEFAULT_SECONDARY_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Default idle sleep timeout for loaded models with no active or queued requests.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Hard fairness ceiling on a single busy resident epoch before draining for waiting cold queues.
 pub const DEFAULT_MAX_EPOCH_WINDOW: Duration = Duration::from_secs(60);
@@ -1206,13 +1207,13 @@ impl ModelManager {
         })
     }
 
-    /// Evict secondary idle loaded models whose `idle_timeout` has elapsed.
+    /// Evict any idle loaded models whose `idle_timeout` has elapsed.
     ///
-    /// Enforces the **keep-one-alive** invariant: when at most one model is loaded,
-    /// it is never evicted by idle timeout. When multiple models are loaded, an
-    /// actively running model or the single most-recently-active loaded model is
-    /// always protected.
-    pub fn reap_idle_secondary_models(self: &Arc<Self>, now: Instant) -> usize {
+    /// Models with in-flight leases, queued waiters, or `idle_timeout == None`
+    /// (`--idle-timeout off`) are never evicted. All other loaded models sleep
+    /// in oldest-idle-first order once their `idle_timeout` elapses, freeing
+    /// Metal memory until the next request wakes them on demand.
+    pub fn reap_idle_models(self: &Arc<Self>, now: Instant) -> usize {
         let mut evicted_count = 0usize;
         loop {
             let victim = {
@@ -1220,30 +1221,14 @@ impl ModelManager {
                 if guard.shutting_down || guard.transition_in_flight.is_some() {
                     break;
                 }
-                let loaded_names: Vec<(String, bool, Option<Instant>)> = guard
-                    .slots
-                    .iter()
-                    .filter(|(_, s)| s.phase == ResidencyPhase::Loaded)
-                    .map(|(k, s)| (k.clone(), s.active_requests() > 0, s.last_active_at))
-                    .collect();
-                // Keep-one-alive: never idle-evict when <= 1 model is loaded.
-                if loaded_names.len() <= 1 {
-                    break;
-                }
-                // Protect actively running models first, then the most-recently-active loaded model.
-                let protected_name = loaded_names
-                    .iter()
-                    .max_by_key(|(_, is_active, ts)| (*is_active, *ts))
-                    .map(|(name, _, _)| name.clone());
 
                 let candidate_name = guard
                     .slots
                     .iter()
-                    .filter(|(name, s)| {
+                    .filter(|(_, s)| {
                         s.phase == ResidencyPhase::Loaded
                             && !s.pending_removal
                             && s.is_idle_and_empty()
-                            && Some((*name).clone()) != protected_name
                             && s.idle_timeout.is_some_and(|timeout| {
                                 s.last_active_at
                                     .is_some_and(|ts| now.saturating_duration_since(ts) >= timeout)
@@ -1293,7 +1278,7 @@ impl ModelManager {
             metal::log_info!(
                 metal::log::LogDomain::Scheduler,
                 model = vname,
-                "put idle secondary model to sleep"
+                "put idle model to sleep"
             );
             evicted_count += 1;
         }
@@ -2994,7 +2979,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_one_alive_sleeps_only_secondary_idle_models() {
+    fn idle_timeout_sleeps_all_idle_models_and_protects_active_or_disabled() {
         let loader = Arc::new(MockLoader::new(Duration::ZERO));
         loader.set_uma("m1", 10);
         loader.set_uma("m2", 10);
@@ -3023,13 +3008,13 @@ mod tests {
             .unwrap();
         }
 
-        // Wake m1 first, then m2 (both fit in UMA simultaneously: 10 + 10 <= 48).
+        // Wake m1 (idle) and m2 (hold an active lease).
         drop(mgr.acquire_model("m1", est(64, 32), no_cancel()).unwrap());
         std::thread::sleep(Duration::from_millis(5));
-        drop(mgr.acquire_model("m2", est(64, 32), no_cancel()).unwrap());
+        let active_m2 = mgr.acquire_model("m2", est(64, 32), no_cancel()).unwrap();
 
-        // Advance past idle_timeout: m1 sleeps, while most-recent m2 stays alive!
-        let evicted = mgr.reap_idle_secondary_models(Instant::now() + Duration::from_secs(60));
+        // Advance past idle_timeout: idle m1 sleeps, while actively leased m2 stays loaded.
+        let evicted = mgr.reap_idle_models(Instant::now() + Duration::from_secs(60));
         assert_eq!(evicted, 1);
         let status = SharedModelManager(Arc::clone(&mgr)).status();
         assert_eq!(
@@ -3051,10 +3036,48 @@ mod tests {
             "loaded"
         );
 
-        // Even far into the future, the sole active model m2 stays alive.
-        let evicted_again =
-            mgr.reap_idle_secondary_models(Instant::now() + Duration::from_secs(3600));
-        assert_eq!(evicted_again, 0);
+        // Once m2's lease finishes and idle_timeout elapses, even the sole remaining model sleeps.
+        drop(active_m2);
+        let evicted_last = mgr.reap_idle_models(Instant::now() + Duration::from_secs(60));
+        assert_eq!(evicted_last, 1);
+        let status = SharedModelManager(Arc::clone(&mgr)).status();
+        assert!(
+            status.models.iter().all(|m| m.state == "sleeping"),
+            "all idle models should sleep once idle_timeout elapses"
+        );
+        assert!(
+            status.models.iter().all(|m| m.estimated_uma_bytes == 0),
+            "sleeping models must release estimated UMA footprint"
+        );
+
+        // Reaping again while all models are sleeping is a no-op.
+        assert_eq!(
+            mgr.reap_idle_models(Instant::now() + Duration::from_secs(3600)),
+            0
+        );
+
+        // A slept model wakes cleanly on demand when the next request arrives.
+        drop(mgr.acquire_model("m2", est(64, 32), no_cancel()).unwrap());
+        let status = SharedModelManager(Arc::clone(&mgr)).status();
+        assert_eq!(
+            status
+                .models
+                .iter()
+                .find(|m| m.served_model_name == "m2")
+                .unwrap()
+                .state,
+            "loaded"
+        );
+
+        // `--idle-timeout off` (`None`) keeps a model resident indefinitely.
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard.slots.get_mut("m2").unwrap().idle_timeout = None;
+        }
+        assert_eq!(
+            mgr.reap_idle_models(Instant::now() + Duration::from_secs(3600)),
+            0
+        );
     }
 
     #[test]

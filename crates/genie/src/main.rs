@@ -151,9 +151,8 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
   --registry         persistent JSON file storing attached model specs
                      (default: ~/.cache/genie/attached-models.json; env:
                      GENIE_REGISTRY)
-  --idle-timeout     sleep secondary idle models after this duration (e.g. 10m,
-                     300s, off; default: 10m; env: GENIE_IDLE_TIMEOUT). The
-                     single most-recently-active model is always kept alive.
+  --idle-timeout     sleep any idle loaded model after this duration (e.g. 10m,
+                     300s, off; default: 10m; env: GENIE_IDLE_TIMEOUT)
   --max-loaded-models
                      maximum models resident in Metal memory at once (`1` by
                      default, or `auto` for UMA-budgeted co-residency; env:
@@ -322,7 +321,7 @@ genie attach --served-model-name <name>
   --preload                   download (if needed) and load into Metal memory
                               immediately instead of waiting for the first request
   --replace                   overwrite an existing model with the same name
-  --idle-timeout <dur|off>    override secondary-model idle sleep timeout
+  --idle-timeout <dur|off>    override per-model idle sleep timeout
   --control-socket <path>     override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
@@ -5797,7 +5796,7 @@ async fn serve_async(options: ServeOptions, startup_model_args: Vec<String>) -> 
                 _ = interval.tick() => {
                     let mgr = Arc::clone(&reaper_manager);
                     let _ = tokio::task::spawn_blocking(move || {
-                        mgr.reap_idle_secondary_models(std::time::Instant::now());
+                        mgr.reap_idle_models(std::time::Instant::now());
                     })
                     .await;
                 }
@@ -6129,8 +6128,7 @@ fn parse_serve_with_env(
         .unwrap_or_else(|| PathBuf::from(".cache/genie"));
     let control_socket = control_socket.unwrap_or_else(|| cache_root.join("control.sock"));
     let registry_path = registry_path.unwrap_or_else(|| cache_root.join("attached-models.json"));
-    let idle_timeout =
-        idle_timeout_override.unwrap_or(Some(registry::DEFAULT_SECONDARY_IDLE_TIMEOUT));
+    let idle_timeout = idle_timeout_override.unwrap_or(Some(registry::DEFAULT_IDLE_TIMEOUT));
     match speculative_sources.resolve(
         "--speculative",
         "--speculative-hf",
