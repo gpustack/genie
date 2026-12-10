@@ -20,8 +20,8 @@ use crate::engine::{
 };
 use crate::error::ApiError;
 use crate::protocol::{
-    integer_u32, parse_image_url, require_tools, sampling_number, string_field, AssistantMessage,
-    CompletionStop, ResolvedToolChoice,
+    base64_decode, base64_encode, integer_u32, parse_image_url, require_tools, sampling_number,
+    string_field, AssistantMessage, CompletionStop, ResolvedToolChoice,
 };
 use crate::thinking::{
     merge_non_conflicting_usize, parse_optional_bool, parse_optional_non_negative_usize,
@@ -236,6 +236,33 @@ pub fn parse_responses_request_for_format(
             ));
         }
     }
+    if let Some(include) = object.get("include") {
+        match include {
+            Value::Null => {}
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        return Err(ApiError::invalid_value(
+                            format!("include[{idx}]"),
+                            "must be a string".into(),
+                        ));
+                    };
+                    if s.is_empty() {
+                        return Err(ApiError::invalid_value(
+                            format!("include[{idx}]"),
+                            "must not be empty".into(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(ApiError::invalid_value(
+                    "include",
+                    "'include' must be an array of strings".into(),
+                ));
+            }
+        }
+    }
 
     Ok(ResponsesRequest {
         model,
@@ -401,7 +428,7 @@ fn parse_input_items(items: &[Value]) -> Result<Vec<Message>, ApiError> {
                 });
             }
             "reasoning" => {
-                let text = extract_reasoning_text(obj);
+                let text = extract_reasoning_text(obj, index)?;
                 if let Some(text) = text {
                     if let Some(prev) = out.last_mut().filter(|m| m.role == Role::Assistant) {
                         match &mut prev.reasoning_content {
@@ -539,7 +566,54 @@ fn parse_input_items(items: &[Value]) -> Result<Vec<Message>, ApiError> {
     Ok(out)
 }
 
-fn extract_reasoning_text(obj: &serde_json::Map<String, Value>) -> Option<String> {
+const ENCRYPTED_REASONING_PREFIX: &[u8] = b"genie:reasoning:v1:";
+
+/// Encode raw reasoning text into a self-contained, opaque Base64
+/// `encrypted_content` token for stateless `/v1/responses` multi-turn
+/// round-trips (clients such as Codex, WorkBuddy, and OpenAI SDKs echo
+/// `type: "reasoning"` items across `store: false` turns only when
+/// `encrypted_content` is present).
+fn encode_encrypted_reasoning(reasoning: &str) -> String {
+    let mut payload = Vec::with_capacity(ENCRYPTED_REASONING_PREFIX.len() + reasoning.len());
+    payload.extend_from_slice(ENCRYPTED_REASONING_PREFIX);
+    payload.extend_from_slice(reasoning.as_bytes());
+    base64_encode(&payload)
+}
+
+/// Decode a Genie-issued `encrypted_content` token back into exact UTF-8
+/// reasoning text. Foreign opaque blobs (e.g. from OpenAI or another provider
+/// in a migrated session) return `None` cleanly so the caller can fall back to
+/// `content`/`summary` or skip them without failing the request.
+fn decode_encrypted_reasoning(token: &str) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    let raw = base64_decode(token).ok()?;
+    let body = raw.strip_prefix(ENCRYPTED_REASONING_PREFIX)?;
+    let text = String::from_utf8(body.to_vec()).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_reasoning_text(
+    obj: &serde_json::Map<String, Value>,
+    index: usize,
+) -> Result<Option<String>, ApiError> {
+    if let Some(enc) = obj.get("encrypted_content") {
+        match enc {
+            Value::Null => {}
+            Value::String(token) => {
+                if let Some(decoded) = decode_encrypted_reasoning(token) {
+                    return Ok(Some(decoded));
+                }
+            }
+            _ => {
+                return Err(ApiError::invalid_value(
+                    format!("input[{index}].encrypted_content"),
+                    "must be a string".into(),
+                ));
+            }
+        }
+    }
     let mut buf = String::new();
     for key in ["content", "summary"] {
         if let Some(Value::Array(items)) = obj.get(key) {
@@ -554,11 +628,11 @@ fn extract_reasoning_text(obj: &serde_json::Map<String, Value>) -> Option<String
                 }
             }
             if !buf.is_empty() {
-                return Some(buf);
+                return Ok(Some(buf));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn parse_item_content(value: &Value, index: usize, role: Role) -> Result<Content, ApiError> {
@@ -1034,6 +1108,7 @@ pub fn response_json_with_namespaces(
                 "status": "completed",
                 "summary": [{"type": "summary_text", "text": reasoning}],
                 "content": [{"type": "reasoning_text", "text": reasoning}],
+                "encrypted_content": encode_encrypted_reasoning(reasoning),
             }));
         }
     }
@@ -1200,6 +1275,7 @@ impl ResponsesSseState {
                     "status": "completed",
                     "summary": [{"type": "summary_text", "text": text}],
                     "content": [{"type": "reasoning_text", "text": text}],
+                    "encrypted_content": encode_encrypted_reasoning(&text),
                 });
                 self.emit(
                     "response.output_item.done",
@@ -1814,5 +1890,145 @@ mod tests {
             .iter()
             .skip(1)
             .all(|msg| msg.role != Role::System));
+    }
+
+    #[test]
+    fn responses_roundtrips_reasoning_encrypted_content_in_json_and_sse() {
+        let limits = Limits::default();
+        let original_reasoning = "先检查 bumpFx 声明，再决定用 bumpFx.length = 0。\nLine 2 ✓";
+
+        // 1. Non-streaming JSON output emits `encrypted_content`.
+        let body = response_json(
+            "resp_enc",
+            1,
+            "m",
+            &AssistantMessage {
+                content: String::new(),
+                reasoning_content: Some(original_reasoning.to_string()),
+                tool_calls: vec![json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "Edit",
+                        "arguments": "{\"file_path\":\"mario.html\"}"
+                    }
+                })],
+            },
+            CompletionStop::Length,
+            &Usage::default(),
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let reasoning_item = &parsed["output"][0];
+        assert_eq!(reasoning_item["type"], "reasoning");
+        let enc_token = reasoning_item["encrypted_content"]
+            .as_str()
+            .expect("non-streaming reasoning item must include encrypted_content");
+        assert!(!enc_token.is_empty());
+
+        // 2. Stateless client (e.g. WorkBuddy / Codex / OpenAI SDK) sends back
+        // `include: ["reasoning.encrypted_content"]` and echoes the reasoning item
+        // with `encrypted_content` and empty `summary: []` before `function_call`.
+        let next_turn = json!({
+            "model": "m",
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "input": [
+                {"type": "message", "role": "user", "content": "build mario"},
+                {
+                    "id": reasoning_item["id"],
+                    "type": "reasoning",
+                    "summary": [],
+                    "encrypted_content": enc_token
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "Edit",
+                    "arguments": "{\"file_path\":\"mario.html\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "ok"
+                }
+            ]
+        });
+        let req = parse_responses_request(next_turn.to_string().as_bytes(), "m", &limits).unwrap();
+        assert_eq!(req.messages.len(), 3);
+        assert_eq!(req.messages[1].role, Role::Assistant);
+        assert_eq!(
+            req.messages[1].reasoning_content.as_deref(),
+            Some(original_reasoning)
+        );
+        assert_eq!(req.messages[1].tool_calls.len(), 1);
+        assert_eq!(req.messages[2].role, Role::Tool);
+
+        // 3. Streaming SSE emits the exact same `encrypted_content` on `output_item.done`.
+        let mut sse = ResponsesSseState::new("resp_sse".into(), 1, "m".into());
+        let mut events = VecDeque::new();
+        let mut ended = false;
+        sse.on_item(StreamItem::Role, &mut events, &mut ended);
+        sse.on_item(
+            StreamItem::Reasoning("先检查 bumpFx 声明，".into()),
+            &mut events,
+            &mut ended,
+        );
+        sse.on_item(
+            StreamItem::Reasoning("再决定用 bumpFx.length = 0。\nLine 2 ✓".into()),
+            &mut events,
+            &mut ended,
+        );
+        sse.on_item(
+            StreamItem::ToolCall(json!({
+                "id": "call_2",
+                "function": {"name": "Edit", "arguments": "{}"}
+            })),
+            &mut events,
+            &mut ended,
+        );
+        assert_eq!(sse.completed_items[0]["type"], "reasoning");
+        assert_eq!(sse.completed_items[0]["encrypted_content"], enc_token);
+
+        // 4. Foreign opaque `encrypted_content` degrades gracefully: falls back to
+        // `summary` when present, or skips cleanly without 400 when empty.
+        let foreign_req = parse_responses_request(
+            br#"{
+                "model": "m",
+                "input": [
+                    {"type": "message", "role": "user", "content": "hi"},
+                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "fallback"}], "encrypted_content": "gAAAAABforeign_blob"},
+                    {"type": "message", "role": "assistant", "content": "ok"},
+                    {"type": "reasoning", "summary": [], "encrypted_content": "gAAAAABopaque_only"},
+                    {"type": "message", "role": "user", "content": "next"}
+                ]
+            }"#,
+            "m",
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            foreign_req.messages[1].reasoning_content.as_deref(),
+            Some("fallback")
+        );
+        assert_eq!(foreign_req.messages.len(), 3);
+
+        // 5. Invalid `include` or non-string `encrypted_content` returns 400.
+        let bad_include = parse_responses_request(
+            br#"{"model":"m","input":"hi","include":"reasoning.encrypted_content"}"#,
+            "m",
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(bad_include.status, 400);
+        assert_eq!(bad_include.param.as_deref(), Some("include"));
+
+        let bad_enc = parse_responses_request(
+            br#"{"model":"m","input":[{"type":"reasoning","encrypted_content":123}]}"#,
+            "m",
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(bad_enc.status, 400);
+        assert_eq!(bad_enc.param.as_deref(), Some("input[0].encrypted_content"));
     }
 }

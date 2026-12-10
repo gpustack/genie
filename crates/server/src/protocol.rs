@@ -1066,16 +1066,53 @@ fn parse_frame_sequence_frames(
 /// or two leftover bytes. Whitespace is ignored. The "no new
 /// dependency" rule (R2 owns) keeps this inline rather than pulling
 /// the `base64` crate.
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 const BASE64_DECODE_TABLE: [u8; 256] = {
     let mut table = [0xFFu8; 256];
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut index = 0;
-    while index < alphabet.len() {
-        table[alphabet[index] as usize] = index as u8;
+    while index < BASE64_ALPHABET.len() {
+        table[BASE64_ALPHABET[index] as usize] = index as u8;
         index += 1;
     }
     table
 };
+
+/// Standard RFC 4648 Base64 encoder (with `=` padding), matching [`base64_decode`].
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
 
 pub(crate) fn base64_decode(payload: &str) -> Result<Vec<u8>, String> {
     let mut bits: u32 = 0;

@@ -324,9 +324,9 @@ Native Anthropic Messages protocol support for coding agents such as Claude Code
 
 Stateless OpenAI Responses endpoint compatible with Codex CLI and OpenAI Responses SDKs:
 
-- Accepts `model`, `instructions`, `input` (string or structured items: `message`, `function_call`, `function_call_output`, `reasoning`), flat `tools`, `tool_choice`, `max_output_tokens`, `temperature`, `top_p`, `reasoning` (`effort`, `budget_tokens`), `thinking_budget`, `preserve_thinking`, and `stream`.
+- Accepts `model`, `instructions`, `input` (string or structured items: `message`, `function_call`, `function_call_output`, `reasoning` including `encrypted_content`), `include` (e.g. `["reasoning.encrypted_content"]`), flat `tools`, `tool_choice`, `max_output_tokens`, `temperature`, `top_p`, `reasoning` (`effort`, `budget_tokens`), `thinking_budget`, `preserve_thinking`, and `stream`.
 - Rejects stateful `previous_response_id` explicitly with `400 unsupported_parameter`.
-- Supports both JSON `response` objects and SSE streaming events (`response.created`, `response.output_item.*`, `response.output_text.delta`, `response.function_call_arguments.*`, `response.completed`), with `usage` carrying `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, and `total_tokens`.
+- Supports both JSON `response` objects and SSE streaming events (`response.created`, `response.output_item.*`, `response.output_text.delta`, `response.reasoning_text.*`, `response.function_call_arguments.*`, `response.completed`), emitting `encrypted_content` on `type: "reasoning"` items so stateless clients preserve multi-turn chain-of-thought across tool calls, with `usage` carrying `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, and `total_tokens`.
 
 ### Error Codes
 
