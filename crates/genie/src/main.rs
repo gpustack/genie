@@ -18,6 +18,7 @@ mod hub;
 mod launchd;
 mod models;
 mod oslog;
+mod planner;
 mod registry;
 mod status;
 
@@ -41,6 +42,7 @@ const TOP_LEVEL_USAGE: &str = "\
 Usage: genie <command> [options]
 
 Commands:
+  plan       Inspect host UMA and recommend optimal model runtime config
   generate   Run a single text or multimodal completion
   serve      Serve OpenAI and Anthropic HTTP APIs (supports empty boot)
   start      Install and start Genie as a background macOS LaunchAgent
@@ -454,8 +456,50 @@ genie cache rm (<id|model>... | --all) [-y|--yes]
                                    (env: GENIE_CONTROL_SOCKET)
 ";
 
+const PLAN_USAGE: &str = "\
+genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-or-hf-repo>)
+           [--context <n|auto>] [--kv-format <bf16|int8|fp32>]
+           [--activation-format <bf16|int8|auto|fp32>]
+           [--cached-state-format <exact|int8>] [--concurrency <n>]
+           [--speculative <dir> | --speculative-hf <repo> | --no-speculative]
+           [--no-prefix-cache] [--no-expert-streaming] [--json]
+
+  Inspect this Mac's unified memory and GPU architecture alongside a local
+  model directory or remote Hugging Face repository (fetching only lightweight
+  config.json and safetensors headers — no weights are downloaded), then print:
+  - Safe UMA budget reserving >= 35% of total memory for macOS and other apps
+  - Model weight footprint (GPU-resident vs disk-backed PLE/Engrams)
+  - Recommended runtime configuration (context, KV/activation/state formats,
+    concurrency) and rationale
+  - Max configurable context matrix across BF16 KV and INT8 KV for c=1,2,4,8
+  - Ready-to-run `genie attach` and `genie start` commands
+
+  Any explicitly supplied option acts as a hard constraint so you can preview
+  exact UMA headroom and achievable context under your preferred overrides.
+
+  --model <dir>               local model directory
+  --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
+  --context <n|auto>          pin a target context window (default: model max,
+                              capped at 256k)
+  --kv-format <fmt>           pin KV cache precision (`bf16`, `int8`, `fp32`)
+  --activation-format <fmt>   pin prefill activation precision (`bf16`, `int8`,
+                              `auto`, `fp32`)
+  --cached-state-format <fmt> pin GDN prefix-cache snapshot format (`exact`, `int8`)
+  --concurrency <n>           pin concurrent active request lanes (>= 1)
+  --speculative <dir>         include an external local drafter in the UMA budget
+  --speculative-hf <repo>     include a remote HF drafter (metadata only)
+  --no-speculative            exclude bundled `<model>/speculator/` from budget
+  --no-prefix-cache           plan without hot prefix-cache residency
+  --no-expert-streaming       plan with all MoE routed experts resident in UMA
+  --speculative-lookup-window <n|k>
+                              trailing suffix-lookup window (default: 128k; 0 disables)
+  --no-speculative-lookup     plan with suffix lookup disabled
+  --json                      emit machine-readable JSON instead of the report
+";
+
 fn subcommand_usage(name: &str) -> Option<&'static str> {
     match name {
+        "plan" => Some(PLAN_USAGE),
         "generate" => Some(GENERATE_USAGE),
         "serve" => Some(SERVE_USAGE),
         "start" => Some(START_USAGE),
@@ -1582,6 +1626,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if first == "--version" || first == "-V" {
         println!("{}", version_report());
         return Ok(());
+    }
+    if first == "plan" {
+        return plan_command(&arguments[1..]);
     }
     if first == "serve" {
         return serve_command(&arguments[1..]);
@@ -4316,10 +4363,14 @@ struct ServeOptions {
     max_loaded_models: registry::MaxLoadedModels,
     context: Option<usize>,
     kv_format: KvFormat,
+    kv_format_explicit: bool,
     activation_format: engine::ActivationFormat,
+    activation_format_explicit: bool,
     cached_state_format: engine::CachedStateFormat,
+    cached_state_format_explicit: bool,
     kv_pool_bytes: Option<u64>,
     concurrency: usize,
+    concurrency_explicit: bool,
     log_level: oslog::LogLevel,
     ignore_model_generation_config: bool,
     overrides: engine::SamplingOverrides,
@@ -4387,6 +4438,268 @@ fn parse_control_socket_arg(arguments: &[String], index: usize) -> Result<PathBu
         return Err("--control-socket must not be empty".to_string());
     }
     Ok(PathBuf::from(trimmed))
+}
+
+#[derive(Debug)]
+struct PlanOptions {
+    model: ModelSource,
+    drafter: Option<ModelSource>,
+    speculative_disabled: bool,
+    context: Option<usize>,
+    kv_format: Option<KvFormat>,
+    activation_format: Option<engine::ActivationFormat>,
+    cached_state_format: Option<engine::CachedStateFormat>,
+    concurrency: Option<usize>,
+    prefix_cache_enabled: bool,
+    disable_expert_streaming: bool,
+    lookup_window: Option<usize>,
+    json: bool,
+}
+
+fn parse_plan_cli(arguments: &[String]) -> Result<PlanOptions, String> {
+    let mut model_sources = ExclusiveSource::default();
+    let mut drafter_sources = ExclusiveSource::default();
+    let mut positional_model: Option<String> = None;
+    let mut speculative_disabled = false;
+    let mut context: Option<usize> = None;
+    let mut kv_format: Option<KvFormat> = None;
+    let mut activation_format: Option<engine::ActivationFormat> = None;
+    let mut cached_state_format: Option<engine::CachedStateFormat> = None;
+    let mut concurrency: Option<usize> = None;
+    let mut prefix_cache_enabled = true;
+    let mut disable_expert_streaming = false;
+    let mut lookup_window: Option<usize> = None;
+    let mut json = false;
+
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let flag = arguments[index].as_str();
+        let value = || {
+            arguments
+                .get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--model" => {
+                model_sources.set_local(PathBuf::from(value()?), true);
+                index += 2;
+            }
+            "--model-hf" => {
+                model_sources.set_hf(value()?, true);
+                index += 2;
+            }
+            "--speculative" | "--draft-model" => {
+                drafter_sources.set_local(PathBuf::from(value()?), true);
+                index += 2;
+            }
+            "--speculative-hf" => {
+                drafter_sources.set_hf(value()?, true);
+                index += 2;
+            }
+            "--no-speculative" => {
+                speculative_disabled = true;
+                index += 1;
+            }
+            "--context" => {
+                context = parse_context_arg(&value()?)?;
+                index += 2;
+            }
+            "--kv-format" => {
+                kv_format = Some(
+                    value()?
+                        .parse::<KvFormat>()
+                        .map_err(|error| format!("--kv-format: {error}"))?,
+                );
+                index += 2;
+            }
+            "--activation-format" => {
+                activation_format = Some(
+                    value()?
+                        .parse::<engine::ActivationFormat>()
+                        .map_err(|error| format!("--activation-format: {error}"))?,
+                );
+                index += 2;
+            }
+            "--cached-state-format" => {
+                cached_state_format = Some(
+                    value()?
+                        .parse::<engine::CachedStateFormat>()
+                        .map_err(|error| format!("--cached-state-format: {error}"))?,
+                );
+                index += 2;
+            }
+            "--concurrency" => {
+                let parsed = value()?
+                    .parse::<usize>()
+                    .map_err(|_| "--concurrency needs a number".to_string())?;
+                if parsed == 0 {
+                    return Err("--concurrency must be at least 1 (got 0)".to_string());
+                }
+                concurrency = Some(parsed);
+                index += 2;
+            }
+            "--no-prefix-cache" => {
+                prefix_cache_enabled = false;
+                index += 1;
+            }
+            "--no-expert-streaming" => {
+                disable_expert_streaming = true;
+                index += 1;
+            }
+            "--speculative-lookup-window" => {
+                lookup_window = Some(parse_lookup_window_arg(
+                    flag,
+                    arguments.get(index + 1).map(String::as_str),
+                )?);
+                index += 2;
+            }
+            "--no-speculative-lookup" => {
+                lookup_window = Some(0);
+                index += 1;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other if !other.starts_with('-') && positional_model.is_none() => {
+                positional_model = Some(other.to_string());
+                index += 1;
+            }
+            other => return Err(format!("unknown option '{other}'\n\n{PLAN_USAGE}")),
+        }
+    }
+
+    if let Some(pos) = positional_model {
+        let path = PathBuf::from(&pos);
+        if path.is_dir() {
+            model_sources.set_local(path, true);
+        } else if pos.contains('/') {
+            model_sources.set_hf(pos, true);
+        } else {
+            return Err(format!(
+                "'{pos}' is neither an existing local directory nor a Hugging Face repo (`owner/repo`)"
+            ));
+        }
+    }
+
+    let Some(model) =
+        model_sources.resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
+    else {
+        return Err(format!(
+            "either --model <dir> or --model-hf <owner/repo> is required\n\n{PLAN_USAGE}"
+        ));
+    };
+
+    let drafter = drafter_sources.resolve(
+        "--speculative",
+        "--speculative-hf",
+        "GENIE_SPECULATIVE",
+        "GENIE_SPECULATIVE_HF",
+    )?;
+    if speculative_disabled && drafter.is_some() {
+        return Err(
+            "--no-speculative cannot be combined with --speculative or --speculative-hf"
+                .to_string(),
+        );
+    }
+    if context == Some(0) {
+        return Err("--context must be at least 1".to_string());
+    }
+
+    Ok(PlanOptions {
+        model,
+        drafter,
+        speculative_disabled,
+        context,
+        kv_format,
+        activation_format,
+        cached_state_format,
+        concurrency,
+        prefix_cache_enabled,
+        disable_expert_streaming,
+        lookup_window,
+        json,
+    })
+}
+
+fn plan_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{PLAN_USAGE}");
+        return Ok(());
+    }
+    let options = parse_plan_cli(arguments)?;
+    let expert_residency = resolve_expert_residency_policy(
+        options.disable_expert_streaming,
+        env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
+    )?;
+
+    let host = planner::HostProfile::probe_current();
+    let profile = match &options.model {
+        ModelSource::LocalDir(dir) => planner::ModelProfile::from_local_dir(dir)?,
+        ModelSource::HfRepo(spec) => planner::ModelProfile::from_hf_spec(spec)?,
+    };
+
+    let external_drafter_bytes = match &options.drafter {
+        Some(ModelSource::LocalDir(dir)) => {
+            if !dir.is_dir() {
+                return Err(format!(
+                    "speculative drafter directory '{}' does not exist",
+                    dir.display()
+                ));
+            }
+            directory_weight_bytes(dir)
+        }
+        Some(ModelSource::HfRepo(spec)) => {
+            if let Some(cached) = hub::resolve_cached_hf_snapshot(spec) {
+                directory_weight_bytes(&cached)
+            } else {
+                hub::fetch_remote_repo_weight_bytes_blocking(spec).map_err(|err| err.to_string())?
+            }
+        }
+        None => 0,
+    };
+
+    let has_drafter = !options.speculative_disabled
+        && (external_drafter_bytes > 0 || profile.bundled_speculator_bytes > 0);
+    let lookup_window_tokens =
+        options
+            .lookup_window
+            .unwrap_or(if has_drafter { 0 } else { 131_072 });
+
+    let constraints = planner::PlannerConstraints {
+        context: options.context,
+        kv_format: options.kv_format,
+        activation_format: options.activation_format,
+        cached_state_format: options.cached_state_format,
+        concurrency: options.concurrency,
+        prefix_cache_enabled: options.prefix_cache_enabled,
+        speculative_disabled: options.speculative_disabled,
+        external_drafter_bytes,
+        lookup_window_tokens,
+        expert_residency,
+        mode: planner::PlannerMode::Serve,
+    };
+    let plan = planner::plan_runtime(&host, &profile, &constraints);
+    let mut source_parts = vec![match &options.model {
+        ModelSource::LocalDir(dir) => format!("--model {}", dir.display()),
+        ModelSource::HfRepo(spec) => format!("--model-hf {spec}"),
+    }];
+    match &options.drafter {
+        Some(ModelSource::LocalDir(dir)) => {
+            source_parts.push(format!("--speculative {}", dir.display()))
+        }
+        Some(ModelSource::HfRepo(spec)) => source_parts.push(format!("--speculative-hf {spec}")),
+        None if options.speculative_disabled => source_parts.push("--no-speculative".to_string()),
+        None => {}
+    }
+    let cli_source_flags = source_parts.join(" ");
+    if options.json {
+        println!("{}", planner::format_plan_json(&plan));
+    } else {
+        print!("{}", planner::format_plan_report(&plan, &cli_source_flags));
+    }
+    Ok(())
 }
 
 fn serve_command(arguments: &[String]) -> Result<(), String> {
@@ -5465,7 +5778,7 @@ fn read_local_config_context_hint(directory: &Path) -> Option<usize> {
         })
         .and_then(|v| usize::try_from(v).ok())
         .filter(|&v| v > 0)?;
-    Some(max_pos.clamp(AUTO_CONTEXT_ALIGN, AUTO_CONTEXT_CAP))
+    Some(max_pos.clamp(AUTO_CONTEXT_ALIGN, planner::DEFAULT_TARGET_CONTEXT))
 }
 
 type HfSnapshotCacheKey = (String, Option<String>, Option<String>);
@@ -5530,23 +5843,90 @@ impl registry::ModelLoader for RealModelLoader {
         validate_model_serve_options(&options, &env_lookup, true)?;
         let model = options.model.as_ref().expect("validated model exists");
 
-        let (output_format, default_context) = match model {
-            ModelSource::LocalDir(dir) => (
-                detect_model_output_format(dir),
-                options
-                    .context
-                    .or_else(|| read_local_config_context_hint(dir))
-                    .or(Some(AUTO_CONTEXT_CAP)),
-            ),
-            ModelSource::HfRepo(_) => (
-                server::parsers::OutputFormat::QwenXml,
-                options.context.or(Some(AUTO_CONTEXT_CAP)),
-            ),
+        let plan_for_local_dir = |dir: &Path| -> Option<(usize, usize)> {
+            let profile = planner::ModelProfile::from_local_dir(dir).ok()?;
+            let host = planner::HostProfile::probe_current();
+            let resolved_drafter = options.speculative.resolve_drafter(dir);
+            let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
+            let external_drafter_bytes = match drafter_dir {
+                Some(d) if !d.starts_with(dir) => directory_weight_bytes(d),
+                _ => 0,
+            };
+            let lookup_window_tokens = options
+                .speculative
+                .effective_lookup_window(drafter_dir.is_some());
+            let expert_residency = resolve_expert_residency_policy(
+                options.disable_expert_streaming,
+                env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
+            )
+            .unwrap_or(inkling2::ExpertResidencyPolicy::Auto);
+            let constraints = planner::PlannerConstraints {
+                context: options.context,
+                kv_format: options.kv_format_explicit.then_some(options.kv_format),
+                activation_format: options
+                    .activation_format_explicit
+                    .then_some(options.activation_format),
+                cached_state_format: options
+                    .cached_state_format_explicit
+                    .then_some(options.cached_state_format),
+                concurrency: options.concurrency_explicit.then_some(options.concurrency),
+                prefix_cache_enabled: !options.prefix_cache.disabled,
+                speculative_disabled: options.speculative.disabled,
+                external_drafter_bytes,
+                lookup_window_tokens,
+                expert_residency,
+                mode: planner::PlannerMode::Serve,
+            };
+            let plan = planner::plan_runtime(&host, &profile, &constraints);
+            Some((plan.context, plan.concurrency))
+        };
+
+        let (output_format, default_context, max_concurrency) = match model {
+            ModelSource::LocalDir(dir) => {
+                let planned = plan_for_local_dir(dir);
+                (
+                    detect_model_output_format(dir),
+                    options
+                        .context
+                        .or_else(|| planned.map(|(ctx, _)| ctx))
+                        .or_else(|| read_local_config_context_hint(dir))
+                        .or(Some(planner::DEFAULT_TARGET_CONTEXT)),
+                    if options.concurrency_explicit {
+                        options.concurrency
+                    } else {
+                        planned.map_or(options.concurrency, |(_, c)| c)
+                    },
+                )
+            }
+            ModelSource::HfRepo(spec) => {
+                if let Some(cached_dir) = hub::resolve_cached_hf_snapshot(spec) {
+                    let planned = plan_for_local_dir(&cached_dir);
+                    (
+                        detect_model_output_format(&cached_dir),
+                        options
+                            .context
+                            .or_else(|| planned.map(|(ctx, _)| ctx))
+                            .or_else(|| read_local_config_context_hint(&cached_dir))
+                            .or(Some(planner::DEFAULT_TARGET_CONTEXT)),
+                        if options.concurrency_explicit {
+                            options.concurrency
+                        } else {
+                            planned.map_or(options.concurrency, |(_, c)| c)
+                        },
+                    )
+                } else {
+                    (
+                        server::parsers::OutputFormat::QwenXml,
+                        options.context.or(Some(planner::DEFAULT_TARGET_CONTEXT)),
+                        options.concurrency,
+                    )
+                }
+            }
         };
         Ok(registry::ValidatedModelSpec {
             source_label: format_model_source_label(model),
             default_context,
-            max_concurrency: options.concurrency,
+            max_concurrency,
             output_format,
             idle_timeout_override: options.idle_timeout_override,
         })
@@ -5624,17 +6004,77 @@ impl registry::ModelLoader for RealModelLoader {
             .speculative
             .effective_lookup_window(drafter_dir.is_some());
         let prefix_cache_enabled = !options.prefix_cache.disabled;
-        let (context, recommended_prefix_budget, estimated_uma_bytes) = resolve_context_and_uma(
-            options.context,
-            &model_dir,
-            drafter_dir,
-            options.kv_format,
-            options.concurrency,
-            prefix_cache_enabled,
-            AutoContextMode::Serve,
-            expert_residency,
-            lookup_window_tokens,
-        )?;
+        let (context, recommended_prefix_budget, estimated_uma_bytes) = if let Ok(profile) =
+            planner::ModelProfile::from_local_dir(&model_dir)
+        {
+            let host = planner::HostProfile::probe_current();
+            let external_drafter_bytes = match drafter_dir {
+                Some(dir) if !dir.starts_with(&model_dir) => directory_weight_bytes(dir),
+                _ => 0,
+            };
+            let constraints = planner::PlannerConstraints {
+                context: options.context,
+                kv_format: options.kv_format_explicit.then_some(options.kv_format),
+                activation_format: options
+                    .activation_format_explicit
+                    .then_some(options.activation_format),
+                cached_state_format: options
+                    .cached_state_format_explicit
+                    .then_some(options.cached_state_format),
+                concurrency: options.concurrency_explicit.then_some(options.concurrency),
+                prefix_cache_enabled,
+                speculative_disabled: options.speculative.disabled,
+                external_drafter_bytes,
+                lookup_window_tokens,
+                expert_residency,
+                mode: planner::PlannerMode::Serve,
+            };
+            let plan = planner::plan_runtime(&host, &profile, &constraints);
+            if !options.kv_format_explicit {
+                options.kv_format = plan.kv_format;
+            }
+            if !options.activation_format_explicit {
+                options.activation_format = plan.activation_format;
+            }
+            if !options.cached_state_format_explicit {
+                options.cached_state_format = plan.cached_state_format;
+            }
+            if !options.concurrency_explicit {
+                options.concurrency = plan.concurrency;
+            }
+            metal::log_info!(
+                    metal::log::LogDomain::Engine,
+                    "runtime plan: context={} kv={} act={} state={} concurrency={} peak_uma={:.2}G safe_budget={:.2}G os_headroom={:.2}G",
+                    plan.context,
+                    plan.kv_format,
+                    plan.activation_format,
+                    plan.cached_state_format,
+                    plan.concurrency,
+                    plan.estimated_peak_uma_bytes as f64 / GIB as f64,
+                    host.safe_budget_bytes() as f64 / GIB as f64,
+                    plan.remaining_system_uma_bytes as f64 / GIB as f64,
+                );
+            if let Some(warning) = &plan.warning {
+                metal::log_warn!(metal::log::LogDomain::Engine, "{warning}");
+            }
+            (
+                plan.context,
+                Some(plan.prefix_cache_budget_bytes),
+                plan.estimated_peak_uma_bytes,
+            )
+        } else {
+            resolve_context_and_uma(
+                options.context,
+                &model_dir,
+                drafter_dir,
+                options.kv_format,
+                options.concurrency,
+                prefix_cache_enabled,
+                AutoContextMode::Serve,
+                expert_residency,
+                lookup_window_tokens,
+            )?
+        };
         let output_format = detect_model_output_format(&model_dir);
         let max_concurrency = options.concurrency;
 
@@ -5873,10 +6313,14 @@ fn parse_serve_with_env(
     let mut max_loaded_models = registry::MaxLoadedModels::default();
     let mut context: Option<usize> = None;
     let mut kv_format = KvFormat::Bf16;
+    let mut kv_format_explicit = false;
     let mut activation_format = engine::ActivationFormat::default();
+    let mut activation_format_explicit = false;
     let mut cached_state_format: Option<engine::CachedStateFormat> = None;
+    let mut cached_state_format_explicit = false;
     let mut kv_pool_bytes = None;
     let mut concurrency = engine::GROUP_LIMIT;
+    let mut concurrency_explicit = false;
     let mut log_level = oslog::LogLevel::Info;
     let mut ignore_model_generation_config = false;
     let mut prefix_cache = PrefixCacheFlags {
@@ -6036,12 +6480,14 @@ fn parse_serve_with_env(
                 kv_format = value()?
                     .parse::<KvFormat>()
                     .map_err(|error| format!("--kv-format: {error}"))?;
+                kv_format_explicit = true;
                 index += 2;
             }
             "--activation-format" => {
                 activation_format = value()?
                     .parse::<engine::ActivationFormat>()
                     .map_err(|error| format!("--activation-format: {error}"))?;
+                activation_format_explicit = true;
                 index += 2;
             }
             "--cached-state-format" => {
@@ -6050,6 +6496,7 @@ fn parse_serve_with_env(
                         .parse::<engine::CachedStateFormat>()
                         .map_err(|error| format!("--cached-state-format: {error}"))?,
                 );
+                cached_state_format_explicit = true;
                 index += 2;
             }
             "--kv-pool-bytes" => {
@@ -6061,6 +6508,7 @@ fn parse_serve_with_env(
             }
             "--concurrency" => {
                 concurrency = integer("--concurrency")?;
+                concurrency_explicit = true;
                 index += 2;
             }
             "--no-generation-config" => {
@@ -6175,10 +6623,14 @@ fn parse_serve_with_env(
         max_loaded_models,
         context,
         kv_format,
+        kv_format_explicit,
         activation_format,
+        activation_format_explicit,
         cached_state_format,
+        cached_state_format_explicit,
         kv_pool_bytes,
         concurrency,
+        concurrency_explicit,
         log_level,
         ignore_model_generation_config,
         overrides,
@@ -9997,6 +10449,7 @@ mod tests {
     fn all_usage_text() -> String {
         [
             TOP_LEVEL_USAGE,
+            PLAN_USAGE,
             GENERATE_USAGE,
             SERVE_USAGE,
             START_USAGE,
@@ -10018,8 +10471,8 @@ mod tests {
     #[test]
     fn top_level_help_lists_only_subcommands_and_subcommand_help_is_scoped() {
         for sub in [
-            "generate", "serve", "start", "attach", "detach", "stop", "ps", "logs", "model",
-            "cache",
+            "plan", "generate", "serve", "start", "attach", "detach", "stop", "ps", "logs",
+            "model", "cache",
         ] {
             assert!(
                 TOP_LEVEL_USAGE.contains(sub),
@@ -10281,6 +10734,7 @@ mod tests {
         assert!(parse_detach_cli(&[], |_| None).is_err());
 
         // `stop`, `ps`, `attach`, and `detach` accept `--help`.
+        assert!(run(&["plan".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["stop".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["ps".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["start".to_string(), "--help".to_string()]).is_ok());
@@ -10288,5 +10742,91 @@ mod tests {
         assert!(run(&["detach".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["stop".to_string(), "--unknown".to_string()]).is_err());
         assert!(run(&["ps".to_string(), "--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parse_plan_cli_supports_hf_positional_overrides_and_rejects_conflicts() {
+        let hf = parse_plan_cli(&arguments(&[
+            "--model-hf",
+            "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+            "--context",
+            "131072",
+            "--kv-format",
+            "int8",
+            "--concurrency",
+            "2",
+            "--json",
+        ]))
+        .expect("valid plan CLI");
+        assert!(matches!(hf.model, ModelSource::HfRepo(_)));
+        assert_eq!(hf.context, Some(131_072));
+        assert_eq!(hf.kv_format, Some(KvFormat::Int8));
+        assert_eq!(hf.concurrency, Some(2));
+        assert!(hf.json);
+
+        let pos = parse_plan_cli(&arguments(&[
+            "gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic",
+        ]))
+        .expect("positional HF repo");
+        assert!(matches!(pos.model, ModelSource::HfRepo(_)));
+        assert!(!pos.json);
+
+        assert!(parse_plan_cli(&arguments(&[])).is_err());
+        assert!(parse_plan_cli(&arguments(&[
+            "--model-hf",
+            "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+            "--concurrency",
+            "0",
+        ]))
+        .is_err());
+        assert!(parse_plan_cli(&arguments(&[
+            "--model-hf",
+            "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+            "--no-speculative",
+            "--speculative-hf",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn serve_options_tracks_explicit_versus_auto_knobs() {
+        let auto = parse_serve(&arguments(&[
+            "--model-hf",
+            "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+        ]))
+        .expect("auto serve flags");
+        assert!(!auto.kv_format_explicit);
+        assert!(!auto.activation_format_explicit);
+        assert!(!auto.cached_state_format_explicit);
+        assert!(!auto.concurrency_explicit);
+
+        let explicit = parse_serve_with_env(
+            &arguments(&[
+                "--model-hf",
+                "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                "--kv-format",
+                "int8",
+                "--concurrency",
+                "4",
+            ]),
+            |k| match k {
+                "GENIE_ACTIVATION_FORMAT" => Some("auto".to_string()),
+                "GENIE_CACHED_STATE_FORMAT" => Some("exact".to_string()),
+                _ => None,
+            },
+        )
+        .expect("explicit CLI + env flags");
+        assert!(explicit.kv_format_explicit);
+        assert!(explicit.activation_format_explicit);
+        assert!(explicit.cached_state_format_explicit);
+        assert!(explicit.concurrency_explicit);
+        assert_eq!(explicit.kv_format, KvFormat::Int8);
+        assert_eq!(explicit.activation_format, engine::ActivationFormat::Auto);
+        assert_eq!(
+            explicit.cached_state_format,
+            engine::CachedStateFormat::Exact
+        );
+        assert_eq!(explicit.concurrency, 4);
     }
 }

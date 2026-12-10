@@ -22,7 +22,7 @@ See the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md),
 ## Highlights
 
 - **On-demand multi-model serving**: Boot empty with `0 B` GPU memory, `genie attach` multiple checkpoints with per-model flags, and let Genie wake, queue, and serialize Metal switches automatically by request `model` name.
-- **Zero-config Apple Silicon tuning**: Auto-sizes `--context` from UMA headroom, enables NVMe expert streaming when sparse-MoE weights exceed working memory, activates the UMA + SSD radix prefix cache (`8 GiB` per-model SSD default), and auto-loads bundled `speculator/` or `dfly/` drafters.
+- **Zero-config Apple Silicon tuning & `genie plan`**: Preview optimal settings and the achievable context matrix for any local or remote Hugging Face model without downloading weights (`genie plan --model-hf <repo>`). When flags are omitted, `serve` / `start` / `attach` automatically solve `--context`, `--kv-format`, `--activation-format`, `--cached-state-format`, `--concurrency`, and MoE NVMe expert streaming while reserving `>= 35%` of UMA for macOS and desktop apps.
 - **Native Metal 4 & multi-lane speculation**: Chip-routed M1–M5 kernels (Metal 4 `BF16` / `W4A8` TensorOps, absorbed MLA & DSA sparse attention, grouped MoE GEMV/GEMM) paired with Roofline-scaled DFlash2 / DFly2 speculative verification at lossless greedy parity.
 - **Direct MLX & dynamic checkpoint support**: Serves `mlx-community` affine group-64 checkpoints (`Q4G64`–`Q8G64`, `BF16`) and Genie dynamic checkpoints ([`tools/convert/`](./tools/convert/)) out of the box.
 - **Hardware-verified kernels**: Explicit, wildcard-free dispatch tables (`crates/metal/src/nn/linear_dispatch.rs`) verified on Apple Silicon via `make verify` against CPU references and negative controls.
@@ -60,18 +60,24 @@ npm install -g @gpustack/genie
 # or: pnpm add -g @gpustack/genie
 ```
 
-### Start (Background) & Multi-Model Wake
+### Start or Serve & Multi-Model Wake
+
+Both `genie start` (background macOS LaunchAgent, auto-starts on login) and `genie serve` (foreground process) bind `0.0.0.0:8000` by default and support empty boot with on-demand multi-model wake via `genie attach` / `genie detach`:
 
 ```sh
-# Start empty in the background (0 GPU memory at boot; auto-starts on login):
+# 1. Start empty in the background (or run `genie serve --port 8000` in the foreground):
 genie start --port 8000
 
-# Attach models for on-demand wake (persisted across restarts; add --preload to load immediately):
+# 2. (Optional) Preview recommended config & max context before downloading weights:
+genie plan --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
+
+# 3. Attach models for on-demand wake (auto-tuned for your Mac's UMA; add --preload to load now):
 genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
 genie attach --served-model-name inkling2 --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic
 
-# Or start directly with a single preloaded model (served under model name "genie"):
-# genie start --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
+# Or launch a single checkpoint directly (served under model name "genie"):
+# genie serve --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
+# genie serve --model /path/to/checkpoint
 
 genie ps -w                              # live CPU/GPU/UMA/SSD dashboard + attached models
 genie logs -f                            # stream logs and download progress
@@ -80,35 +86,6 @@ genie cache ls                           # list SSD prefix caches (`genie cache 
 genie detach --served-model-name inkling2 # unload & detach one model (or `genie detach --all`)
 genie stop                               # stop the background service
 ```
-
-```text
-Genie 0.3.0 (4b2db690)  •  Apple M5 Max (40c GPU, 64.00G UMA)  [22:37:45]
-──────────────────────────────────────────────────────────────────────────────────────────────────
-  CPU  [                    0.0%]  genie 0.2%  load 3.87 3.21 2.49
-  GPU  [||||||||||||||||| 100.0%]  rend 30%  tile 8%
-  MEM  [|||||||||          52.2%]  33.43G/64.00G  (GPU 33.43G, RSS 1.42G)
-  SSD  [||||||||||||       68.5%]  1.24T/1.81T  (cache 4.57G, 19 entries, 277 chunks)
-
-  PID    MODE        AUTO  STATE    CPU%    RSS  TIME+  ENDPOINT      MODEL
-  32872  foreground  no    running  0.2%  1.42G  02:15  0.0.0.0:8000  2 attached (1 loaded)
-
-  ATTACHED MODEL  STATE     REQ     CTX     UMA  IDLE  SOURCE
-  inkling2        loaded      1  131072  32.68G   11s  hf:gpustack/Inkling-2-Mini-MLX-4bit-dynamic
-  qwen4           sleeping    0  131072       -   44s  hf:gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
-
-──────────────────────────────────────────────────────────────────────────────────────────────────
-  Cold cache: ~/.cache/genie/prefix-cache  •  Tip: `genie ps -w` for live refresh
-```
-
-### Serve (Foreground)
-
-```sh
-genie serve                                                           # empty boot for `genie attach`
-genie serve --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic        # single HF checkpoint
-genie serve --model /path/to/checkpoint                               # local checkpoint directory
-```
-
-Binds `0.0.0.0:8000` by default, auto-sizes `--context` from UMA headroom, enables the UMA + SSD radix prefix cache, and auto-loads bundled `speculator/` or `dfly/` drafters.
 
 ### Generate
 
@@ -124,21 +101,21 @@ genie generate \
 
 ### Configuration
 
-- **Memory & context**: Minimum **16 GiB UMA**. For coding agents, **96K–128K** context with `--kv-format int8` avoids frequent compaction.
-- **Concurrency & multi-model residency**: `--concurrency` defaults to `8`; lowering it to `1`–`2` on 16–64 GiB Macs frees per-slot buffers for longer context and larger prefix caches. `--max-loaded-models` defaults to `1` (set `2` or `auto` on high-UMA Macs for co-residency).
+- **Automatic UMA-aware planning (`genie plan`)**: Minimum **16 GiB UMA**. When `--context`, `--kv-format`, `--activation-format`, `--cached-state-format`, or `--concurrency` are omitted on `start` / `serve` / `attach`, Genie automatically solves them for your Mac while reserving `>= 35%` of total UMA for macOS and desktop apps—preferring `bf16` KV at up to `256K` context when headroom permits, and stepping down concurrency or KV/state precision (`int8`) when UMA is tight. Run `genie plan --model-hf <repo>` to preview the recommended config and `BF16` vs `INT8` max context matrix before downloading weights.
+- **Multi-model residency & idle sleep**: `--max-loaded-models` defaults to `1` (set `2` or `auto` on high-UMA Macs for co-residency). Idle loaded models sleep after `--idle-timeout` (default `10m`, or `off`) and wake on demand.
 - **Automatic NVMe MoE streaming**: Engages automatically when sparse-MoE weights exceed UMA (`GENIE_EXPERT_CACHE_BYTES` pins a smaller pool; `--no-expert-streaming` forces full residency).
 
-#### Recommended Coding-Agent Presets
+#### Recommended Checkpoints by Mac UMA
 
-| Mac UMA | Recommended Checkpoint | Key Per-Model Flags |
+| Mac UMA | Recommended Checkpoint | Notes |
 | --- | --- | --- |
-| **16 GiB** (min) | `mlx-community/Inkling-2-Mini-4bit` + `incoai/Inkling-2-Mini-DFlash2` | `GENIE_EXPERT_CACHE_BYTES=4g --kv-format int8 --context 96k --concurrency 1` |
-| **24–32 GiB** | `gpustack/Inkling-2-Mini-MLX-4bit-dynamic` (or `Qwen3.8-27B-4bit` at `96k`, `c=1`) | `--kv-format int8 --context 128k --concurrency 2` |
-| **48–64 GiB** | `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic` (or `Qwen3.8-27B-4bit` / streamed `Hy4-flash`) | `--kv-format int8 --context 128k --concurrency 2` |
-| **96–128 GiB** | `mlx-community/Qwen3.8-27B-8bit` + `DFlash2` (or `inferencerlabs/Hy4-flash-MLX-Q4s` at `128k`) | `--kv-format int8 --context 256k --concurrency 4` |
-| **192–512 GiB** | `inferencerlabs/Hy4-flash-MLX-Q4s` (full resident) | `--kv-format int8 --context 256k --concurrency 4` |
+| **16 GiB** (min) | `mlx-community/Inkling-2-Mini-4bit` + `incoai/Inkling-2-Mini-DFlash2` | Auto-plans NVMe expert streaming + `int8` KV (`GENIE_EXPERT_CACHE_BYTES=4g` optional) |
+| **24–32 GiB** | `gpustack/Inkling-2-Mini-MLX-4bit-dynamic` or `Qwen3.8-27B-4bit` | Auto-steps down KV/concurrency to maximize coding context |
+| **48–64 GiB** | `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic` or `Qwen3.8-27B-Coder390-MLX-5bit-dynamic` | `Qwen4` fits `256K` in `bf16` with `>= 26 GiB` OS headroom; `Qwen3.8-27B` auto-plans `198K` in `int8` |
+| **96–128 GiB** | `mlx-community/Qwen3.8-27B-8bit` + `DFlash2` or `inferencerlabs/Hy4-flash-MLX-Q4s` | Full `256K` headroom and streamed `Hy4-flash` |
+| **192–512 GiB** | `inferencerlabs/Hy4-flash-MLX-Q4s` (full resident) | Full resident `Hy4-flash` + high concurrency / co-residency |
 
-Pass any preset's flags directly to `genie attach` (or `genie start` for single-model mode), e.g.:
+Any explicitly passed CLI flag or `GENIE_*` environment variable overrides the planner, e.g.:
 
 ```sh
 genie attach --served-model-name qwen4 \

@@ -32,6 +32,24 @@ genie <subcommand> --help
 
 `--version` (`-V`) prints the binary version, git short SHA, and SHA-256 digests of every embedded Metal kernel library without opening a GPU device. `genie --help` (`-h`) lists available subcommands, and `genie <subcommand> --help` prints detailed flags for that subcommand.
 
+## Hardware-Aware Runtime Planning (`genie plan`)
+
+Before downloading or launching a model, inspect what configuration fits your Mac's Unified Memory (UMA) without downloading any weight files:
+
+```sh
+# Preview recommended config & max context matrix for a remote HF repo (metadata only, zero weight download):
+genie plan --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
+genie plan gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic
+
+# Preview with explicit constraints or machine-readable JSON output:
+genie plan --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic --kv-format int8 --concurrency 4
+genie plan --model-hf gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic --json
+```
+
+- **Zero-download remote inspection**: For uncached `--model-hf` specs, `genie plan` fetches only `config.json`, file sizes, and tiny `.safetensors` headers over HTTP byte-range requests (separating GPU-resident weights from disk-backed PLE/Engram tables or streamable MoE routed experts).
+- **Strict OS headroom reserve**: The planner budgets against `min(working_set, 75% × total_UMA) − max(10% × total_UMA, 2 GiB) − 512 MiB` so macOS and other desktop apps always keep `>= 35%` of total UMA free.
+- **Automatic runtime planning on `serve` / `start` / `attach`**: Whenever `--context`, `--kv-format`, `--activation-format`, `--cached-state-format`, or `--concurrency` are omitted, Genie automatically solves them for the host Mac—preferring `bf16` KV + `bf16` activations + `exact` cached GDN state at the model's target context (up to `256K`), and stepping down concurrency or KV/state precision only when UMA is tight. Any explicitly passed CLI flag or `GENIE_*` environment variable is strictly honored as a hard constraint.
+
 ## Local Models, Prefix Caches & Live Status (`genie model` / `cache` / `ps`)
 
 ```sh

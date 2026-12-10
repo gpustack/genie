@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hf_hub::progress::{DownloadEvent, FileStatus, ProgressEvent, ProgressHandler};
+use hf_hub::repository::RepoTreeEntry;
 use hf_hub::HFClient;
 
 /// Standard Hugging Face environment variable for offline cache-only resolution.
@@ -947,6 +948,392 @@ pub fn download_hf_specs_blocking(
         .build()
         .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
     runtime.block_on(download_hf_specs_async(model_spec, drafter_spec))
+}
+
+/// One file entry inside a remote Hugging Face repository with its exact byte size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRepoFile {
+    /// Path relative to the target root (`subdir` stripped when `spec.subdir()` is set).
+    pub path: String,
+    /// Exact file size in bytes (preferring LFS payload size when LFS-backed).
+    pub size_bytes: u64,
+}
+
+/// Lightweight metadata fetched from a remote Hugging Face repository without
+/// downloading any model weights.
+#[derive(Debug, Clone)]
+pub struct RemoteModelMetadata {
+    pub spec: HfRepoSpec,
+    pub config_json: String,
+    pub index_json: Option<String>,
+    pub files: Vec<RemoteRepoFile>,
+    /// Optional parsed safetensors JSON headers (fetched via small HTTP byte-range
+    /// requests only for shards needed to separate disk-backed PLE/engrams or
+    /// MoE routed experts from resident GPU weights).
+    pub safetensors_headers: HashMap<String, serde_json::Value>,
+}
+
+/// Check if a Hugging Face repo spec already has a complete snapshot directory
+/// on local disk (`config.json` + at least one `.safetensors` file).
+pub fn resolve_cached_hf_snapshot(spec: &HfRepoSpec) -> Option<PathBuf> {
+    let hub_dir = resolve_hf_hub_cache_dir()?;
+    let repo_dir = hub_dir.join(format!("models--{}--{}", spec.owner(), spec.repo_name()));
+    let snapshots_dir = repo_dir.join("snapshots");
+    if !snapshots_dir.is_dir() {
+        return None;
+    }
+
+    let rev = spec.revision().unwrap_or("main");
+    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    let ref_file = repo_dir.join("refs").join(rev);
+    if let Ok(commit) = std::fs::read_to_string(&ref_file) {
+        let trimmed = commit.trim();
+        if !trimmed.is_empty() {
+            candidate_roots.push(snapshots_dir.join(trimmed));
+        }
+    }
+    // Direct commit SHA revision (not under refs/).
+    candidate_roots.push(snapshots_dir.join(rev));
+
+    for root in candidate_roots {
+        let resolved = match spec.subdir() {
+            Some(subdir) => root.join(subdir),
+            None => root,
+        };
+        if resolved.join("config.json").is_file() && dir_has_safetensors(&resolved) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn dir_has_safetensors(dir: &PathBuf) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .path()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+    })
+}
+
+fn strip_repo_subdir<'a>(repo_path: &'a str, subdir: Option<&str>) -> Option<&'a str> {
+    match subdir {
+        Some(sub) => {
+            let trimmed = sub.trim_matches('/');
+            let rest = repo_path.strip_prefix(trimmed)?;
+            rest.strip_prefix('/')
+        }
+        None => Some(repo_path),
+    }
+}
+
+fn join_repo_path(subdir: Option<&str>, rel_path: &str) -> String {
+    match subdir {
+        Some(sub) => format!(
+            "{}/{}",
+            sub.trim_matches('/'),
+            rel_path.trim_start_matches('/')
+        ),
+        None => rel_path.trim_start_matches('/').to_string(),
+    }
+}
+
+/// Maximum safetensors JSON header size fetched via HTTP Range for remote
+/// metadata inspection (`32 MiB`, far above real shard headers of 50–500 KiB).
+const MAX_REMOTE_SAFETENSORS_HEADER_BYTES: u64 = 32 * 1024 * 1024;
+
+async fn fetch_remote_safetensors_header(
+    repo: &hf_hub::repository::HFRepository<hf_hub::repository::RepoTypeModel>,
+    repo_path: &str,
+    revision: Option<&str>,
+) -> Option<serde_json::Value> {
+    let prefix = repo
+        .download_file_to_bytes()
+        .filename(repo_path)
+        .maybe_revision(revision.map(str::to_string))
+        .range(0..8)
+        .send()
+        .await
+        .ok()?;
+    if prefix.len() < 8 {
+        return None;
+    }
+    let header_len = u64::from_le_bytes(prefix[..8].try_into().ok()?);
+    if header_len == 0 || header_len > MAX_REMOTE_SAFETENSORS_HEADER_BYTES {
+        return None;
+    }
+    let header_bytes = repo
+        .download_file_to_bytes()
+        .filename(repo_path)
+        .maybe_revision(revision.map(str::to_string))
+        .range(8..(8 + header_len))
+        .send()
+        .await
+        .ok()?;
+    serde_json::from_slice::<serde_json::Value>(&header_bytes).ok()
+}
+
+/// Fetch lightweight repository metadata (`config.json`, exact `.safetensors`
+/// sizes, and optional shard JSON headers for disk-backed PLE/expert splitting)
+/// without downloading any weight blobs.
+pub async fn fetch_remote_repo_metadata_async(
+    spec: &HfRepoSpec,
+) -> Result<RemoteModelMetadata, HfDownloadError> {
+    let label = spec.to_string();
+    let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
+    let repo = client.model(spec.owner(), spec.repo_name());
+    let revision = spec.revision();
+
+    let info = repo
+        .info()
+        .maybe_revision(revision.map(str::to_string))
+        .send()
+        .await
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: label.clone(),
+            detail: format!("failed to query HF repository metadata: {err}"),
+        })?;
+
+    let siblings = info.siblings.unwrap_or_default();
+    let mut scoped_repo_paths: Vec<(String, String)> = Vec::new();
+    for sibling in siblings {
+        if let Some(rel) = strip_repo_subdir(&sibling.rfilename, spec.subdir()) {
+            scoped_repo_paths.push((sibling.rfilename.clone(), rel.to_string()));
+        }
+    }
+    if scoped_repo_paths.is_empty() {
+        return match spec.subdir() {
+            Some(subdir) => Err(HfDownloadError::EmptySubdir {
+                spec: label,
+                subdir: subdir.to_string(),
+            }),
+            None => Err(HfDownloadError::DownloadFailed {
+                spec: label,
+                detail: "repository contains no files".to_string(),
+            }),
+        };
+    }
+
+    let config_repo_path = join_repo_path(spec.subdir(), "config.json");
+    let config_bytes = repo
+        .download_file_to_bytes()
+        .filename(&config_repo_path)
+        .maybe_revision(revision.map(str::to_string))
+        .send()
+        .await
+        .map_err(|err| HfDownloadError::DownloadFailed {
+            spec: label.clone(),
+            detail: format!("failed to fetch {config_repo_path}: {err}"),
+        })?;
+    let config_json = String::from_utf8(config_bytes.to_vec()).map_err(|err| {
+        HfDownloadError::DownloadFailed {
+            spec: label.clone(),
+            detail: format!("{config_repo_path} is not valid UTF-8: {err}"),
+        }
+    })?;
+
+    // Query exact byte sizes for all `.safetensors` files (including LFS payload sizes).
+    let safetensors_repo_paths: Vec<String> = scoped_repo_paths
+        .iter()
+        .filter(|(_, rel)| rel.ends_with(".safetensors"))
+        .map(|(full, _)| full.clone())
+        .collect();
+    let mut size_by_repo_path: HashMap<String, u64> = HashMap::new();
+    for chunk in safetensors_repo_paths.chunks(64) {
+        let entries = repo
+            .get_paths_info()
+            .paths(chunk.to_vec())
+            .maybe_revision(revision.map(str::to_string))
+            .send()
+            .await
+            .map_err(|err| HfDownloadError::DownloadFailed {
+                spec: label.clone(),
+                detail: format!("failed to fetch file sizes: {err}"),
+            })?;
+        for entry in entries {
+            if let RepoTreeEntry::File {
+                path, size, lfs, ..
+            } = entry
+            {
+                let effective = lfs.map_or(size, |meta| meta.size.unwrap_or(0).max(size));
+                size_by_repo_path.insert(path, effective);
+            }
+        }
+    }
+
+    let files: Vec<RemoteRepoFile> = scoped_repo_paths
+        .iter()
+        .map(|(full, rel)| RemoteRepoFile {
+            path: rel.clone(),
+            size_bytes: size_by_repo_path.get(full).copied().unwrap_or(0),
+        })
+        .collect();
+
+    let has_index = files
+        .iter()
+        .any(|f| f.path == "model.safetensors.index.json");
+    let index_json = if has_index {
+        let idx_repo_path = join_repo_path(spec.subdir(), "model.safetensors.index.json");
+        repo.download_file_to_bytes()
+            .filename(&idx_repo_path)
+            .maybe_revision(revision.map(str::to_string))
+            .send()
+            .await
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+    } else {
+        None
+    };
+
+    // For architectures with disk-backed PLE tables (`qwen4_moe`) or streamable
+    // MoE routed experts (`inkling2_loop`), fetch ONLY the small safetensors JSON
+    // headers of relevant shards via HTTP Range so GPU-resident vs disk-backed
+    // byte counts are exact without downloading any tensor data.
+    let mut safetensors_headers: HashMap<String, serde_json::Value> = HashMap::new();
+    let parsed_cfg = serde_json::from_str::<serde_json::Value>(&config_json).ok();
+    let model_type = parsed_cfg
+        .as_ref()
+        .and_then(|v| v.get("model_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let needs_ple_headers = model_type == "qwen4_moe";
+    let needs_expert_headers = model_type == "inkling2_loop";
+
+    if needs_ple_headers || needs_expert_headers {
+        let mut target_shards: HashSet<String> = HashSet::new();
+        if let Some(ref idx_raw) = index_json {
+            if let Ok(idx_val) = serde_json::from_str::<serde_json::Value>(idx_raw) {
+                if let Some(weight_map) = idx_val.get("weight_map").and_then(|v| v.as_object()) {
+                    for (tensor_name, shard_val) in weight_map {
+                        let Some(shard) = shard_val.as_str() else {
+                            continue;
+                        };
+                        let match_ple = needs_ple_headers
+                            && (tensor_name.contains("ple_embedding")
+                                || tensor_name.contains("ngram_embedding"));
+                        let match_expert = needs_expert_headers
+                            && (tensor_name.contains(".experts.")
+                                || tensor_name.contains("switch_mlp"));
+                        if match_ple || match_expert {
+                            target_shards.insert(shard.to_string());
+                        }
+                    }
+                }
+            }
+        } else {
+            // Single-shard checkpoint (`model.safetensors`).
+            for f in &files {
+                if !f.path.contains('/') && f.path.ends_with(".safetensors") {
+                    target_shards.insert(f.path.clone());
+                }
+            }
+        }
+        let mut sorted_shards: Vec<String> = target_shards.into_iter().collect();
+        sorted_shards.sort();
+        for shard in sorted_shards {
+            let shard_repo_path = join_repo_path(spec.subdir(), &shard);
+            if let Some(hdr) =
+                fetch_remote_safetensors_header(&repo, &shard_repo_path, revision).await
+            {
+                safetensors_headers.insert(shard, hdr);
+            }
+        }
+    }
+
+    Ok(RemoteModelMetadata {
+        spec: spec.clone(),
+        config_json,
+        index_json,
+        files,
+        safetensors_headers,
+    })
+}
+
+/// Synchronous wrapper around [`fetch_remote_repo_metadata_async`].
+pub fn fetch_remote_repo_metadata_blocking(
+    spec: &HfRepoSpec,
+) -> Result<RemoteModelMetadata, HfDownloadError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
+    runtime.block_on(fetch_remote_repo_metadata_async(spec))
+}
+
+/// Fetch only the total `.safetensors` byte size of a remote HF repository
+/// (e.g., an external DFlash2 speculator) without downloading any weights.
+pub fn fetch_remote_repo_weight_bytes_blocking(spec: &HfRepoSpec) -> Result<u64, HfDownloadError> {
+    if let Some(cached_dir) = resolve_cached_hf_snapshot(spec) {
+        let mut total = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&cached_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+                {
+                    if let Ok(meta) = entry.metadata() {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        return Ok(total);
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| HfDownloadError::RuntimeInit(err.to_string()))?;
+    runtime.block_on(async {
+        let label = spec.to_string();
+        let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
+        let repo = client.model(spec.owner(), spec.repo_name());
+        let revision = spec.revision();
+        let info = repo
+            .info()
+            .maybe_revision(revision.map(str::to_string))
+            .send()
+            .await
+            .map_err(|err| HfDownloadError::DownloadFailed {
+                spec: label.clone(),
+                detail: format!("failed to query HF repository metadata: {err}"),
+            })?;
+        let paths: Vec<String> = info
+            .siblings
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| {
+                let rel = strip_repo_subdir(&s.rfilename, spec.subdir())?;
+                rel.ends_with(".safetensors").then_some(s.rfilename)
+            })
+            .collect();
+        let mut total = 0u64;
+        for chunk in paths.chunks(64) {
+            let entries = repo
+                .get_paths_info()
+                .paths(chunk.to_vec())
+                .maybe_revision(revision.map(str::to_string))
+                .send()
+                .await
+                .map_err(|err| HfDownloadError::DownloadFailed {
+                    spec: label.clone(),
+                    detail: format!("failed to fetch file sizes: {err}"),
+                })?;
+            for entry in entries {
+                if let RepoTreeEntry::File { size, lfs, .. } = entry {
+                    total =
+                        total.saturating_add(lfs.map_or(size, |m| m.size.unwrap_or(0).max(size)));
+                }
+            }
+        }
+        Ok(total)
+    })
 }
 
 #[cfg(test)]
