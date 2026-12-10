@@ -56,8 +56,8 @@ See [docs/bench.md](./docs/bench.md#benchmark-results) for per-model text, prefi
 Requires an Apple Silicon Mac (macOS 14.0+ compatible, macOS 26.0+ recommended) and Node.js 18+:
 
 ```sh
-npm install -g --ignore-scripts @gpustack/genie
-# or: pnpm add -g --ignore-scripts @gpustack/genie
+npm install -g @gpustack/genie
+# or: pnpm add -g @gpustack/genie
 ```
 
 ### Start (Background) & Multi-Model Wake
