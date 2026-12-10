@@ -263,6 +263,42 @@ def ensure_genie(config: BenchConfig, model: ModelSpec) -> Path:
     return mlx_dir
 
 
+def ensure_kapitsa_mlx(config: BenchConfig, model: ModelSpec) -> Path:
+    """Download or reuse a Kapitsa-specific MLX checkpoint (`model.kapitsa_repo`)."""
+
+    dest = config.paths.model_format_dir("kapitsa", model.key)
+    if is_mlx_ready(dest):
+        print(f"[models] reuse cached Kapitsa MLX model: {dest}")
+        return dest
+    repo = model.kapitsa_repo or model.mlx_repo
+    if not repo:
+        if config.dry_run:
+            return dest
+        raise RuntimeError(
+            f"No upstream kapitsa_repo or mlx_repo configured for {model.key}; "
+            f"pass --model-dir kapitsa=/path/to/{model.key}."
+        )
+    for snap in _hf_snapshot_candidates(repo):
+        if is_mlx_ready(snap):
+            linked = _link_hf_snapshot(dest, snap, dry_run=config.dry_run)
+            print(f"[models] reuse cached Kapitsa MLX model from HF Hub cache: {linked}")
+            return linked
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        raise RuntimeError(
+            "Neither `hf` nor `huggingface-cli` was found on PATH. "
+            "Install huggingface_hub or pass --model-dir kapitsa=/path/to/mlx-model."
+        )
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run([*cli, repo, "--local-dir", str(dest)], dry_run=config.dry_run)
+    if not config.dry_run:
+        if not is_mlx_ready(dest):
+            raise RuntimeError(f"Kapitsa MLX download completed but required files are missing in {dest}")
+        _write_marker(dest, {"format": "kapitsa", "repo": repo})
+    return dest
+
+
 def ensure_uzu(config: BenchConfig, model: ModelSpec, uzu_bin: Path | None = None) -> Path | None:
     dest = config.paths.model_format_dir("uzu", model.key)
     if is_uzu_ready(dest):
@@ -606,6 +642,11 @@ def prepare_models(
             path = memo_by_fmt.get("mlx") or ensure_mlx(config, active_model)
             memo_by_fmt["mlx"] = path
             print(f"[models] splash using shared MLX VLM directory for vision: {path}")
+            resolved[engine] = path
+            continue
+
+        if engine == "kapitsa" and active_model.kapitsa_repo:
+            path = ensure_kapitsa_mlx(config, active_model)
             resolved[engine] = path
             continue
 

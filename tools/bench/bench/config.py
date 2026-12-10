@@ -10,10 +10,11 @@ import subprocess
 
 
 DEFAULT_BENCH_HOME = Path.home() / ".cache" / "genie-bench"
-ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark", "uzu", "splash", "strata", "omlx")
+ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark", "uzu", "splash", "strata", "omlx", "kapitsa")
 STRATA_PRESETS = ("default", "m5-exact", "m5-fast")
 OMLX_KV_FORMATS = ("bf16", "affine8", "affine4", "turboquant")
 OMLX_SPEC_METHODS = ("dflash2", "mtp")
+KAPITSA_PROFILES = ("precise", "fast")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
@@ -54,6 +55,9 @@ class ProfileSpec:
     omlx_kv_format: str | None = None
     omlx_ane_prefill: bool = False
     omlx_a8_prefill: bool = False
+    kapitsa_profile: str | None = None
+    kapitsa_kv_int8: bool = False
+    kapitsa_disk_cache: str = "8G"
     strata_preset: str = "default"
     mlx_dspark_kv_bits: int | None = None
 
@@ -79,6 +83,8 @@ PROFILE_SPECS: dict[str, ProfileSpec] = {
         splash_disable_ane_on_gdn=True,
         omlx_kv_format="bf16",
         strata_preset="m5-exact",
+        kapitsa_profile="precise",
+        kapitsa_kv_int8=False,
     ),
     "splash": ProfileSpec(
         name="splash",
@@ -94,6 +100,8 @@ PROFILE_SPECS: dict[str, ProfileSpec] = {
         omlx_a8_prefill=True,
         strata_preset="m5-fast",
         mlx_dspark_kv_bits=8,
+        kapitsa_profile="fast",
+        kapitsa_kv_int8=True,
     ),
     "uzu": ProfileSpec(
         name="uzu",
@@ -153,6 +161,8 @@ def resolve_bench_profile(
         "omlx_a8_prefill": spec.omlx_a8_prefill,
         "strata_preset": spec.strata_preset,
         "mlx_dspark_kv_bits": spec.mlx_dspark_kv_bits,
+        "kapitsa_profile": spec.kapitsa_profile,
+        "kapitsa_kv_int8": spec.kapitsa_kv_int8,
     }
     if is_agentx:
         resolved.update(
@@ -191,6 +201,8 @@ class ModelSpec:
     uzu_model_id: str = ""
     # Optional Splash direct model selector (defaults to local GGUF path)
     splash_model: str = ""
+    # Optional Kapitsa-specific HF MLX repo (when Kapitsa requires an unfolded layout distinct from `mlx_repo`)
+    kapitsa_repo: str = ""
     # Optional Strata proprietary `.strata` pack repository and filenames
     strata_repo: str = ""
     strata_file: str = ""
@@ -380,6 +392,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             ("splash", "splash does not support minicpm5_moe architecture"),
             ("strata", "strata does not support minicpm5_moe architecture"),
             ("omlx", "omlx relies on mlx-lm which does not support minicpm5_moe"),
+            ("kapitsa", "kapitsa does not support minicpm5_moe architecture"),
         ),
     ),
     "qwen4-35b-a3b": ModelSpec(
@@ -392,6 +405,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         base_repo="Qwen/Qwen4-35B-A3B",
         uzu_model_id="",
         splash_model="unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+        kapitsa_repo="nace-ai/Qwen4-35B-A3B-MLX-4bit",
         dflash2_bf16_repo="RadixArk/Qwen4-35B-A3B-Dflash2",
         unsupported_engines=(
             ("uzu", "uzu does not support qwen4_moe architecture"),
@@ -507,6 +521,16 @@ ENGINE_REPOS: dict[str, EngineRepo] = {
         default_concurrency="8 (--max-concurrent-requests 8)",
         vision_support="native",
     ),
+    "kapitsa": EngineRepo(
+        name="kapitsa",
+        repo_url="https://github.com/nace-ai/kapitsa.git",
+        model_format="mlx",
+        dflash2_mode="toggleable",
+        draft_format="bf16",
+        kv_cache_default="fp16/fp16 (NI_KV_I8=1 for int8)",
+        default_concurrency="4 (--slots auto)",
+        vision_support="native",
+    ),
 }
 
 
@@ -581,6 +605,9 @@ class BenchConfig:
     omlx_ssd_cache: bool = False
     omlx_ane_prefill: bool = False
     omlx_a8_prefill: bool = False
+    kapitsa_profile: str | None = None
+    kapitsa_kv_int8: bool = False
+    kapitsa_disk_cache: str = "8G"
     genie_activation_format: str | None = None
     genie_kv_format: str | None = None
     genie_cached_state_format: str | None = None
@@ -639,6 +666,9 @@ class BenchConfig:
         omlx_ssd_cache: bool = False,
         omlx_ane_prefill: bool = False,
         omlx_a8_prefill: bool = False,
+        kapitsa_profile: str | None = None,
+        kapitsa_kv_int8: bool = False,
+        kapitsa_disk_cache: str = "8G",
         genie_activation_format: str | None = None,
         genie_kv_format: str | None = None,
         genie_cached_state_format: str | None = None,
@@ -716,6 +746,10 @@ class BenchConfig:
             raise ValueError(
                 f"invalid omlx_spec_method {omlx_spec_method!r}; expected one of {OMLX_SPEC_METHODS}"
             )
+        if kapitsa_profile is not None and kapitsa_profile not in KAPITSA_PROFILES:
+            raise ValueError(
+                f"invalid kapitsa_profile {kapitsa_profile!r}; expected one of {KAPITSA_PROFILES}"
+            )
         if agentx_duration_s < 1:
             raise ValueError(f"agentx_duration_s must be >= 1, got {agentx_duration_s!r}")
         if agentx_concurrency < 1:
@@ -772,6 +806,9 @@ class BenchConfig:
         self.omlx_ssd_cache = bool(omlx_ssd_cache)
         self.omlx_ane_prefill = bool(omlx_ane_prefill)
         self.omlx_a8_prefill = bool(omlx_a8_prefill)
+        self.kapitsa_profile = kapitsa_profile
+        self.kapitsa_kv_int8 = bool(kapitsa_kv_int8)
+        self.kapitsa_disk_cache = str(kapitsa_disk_cache)
         self.genie_activation_format = genie_activation_format
         self.genie_kv_format = genie_kv_format
         self.genie_cached_state_format = genie_cached_state_format

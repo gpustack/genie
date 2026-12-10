@@ -392,6 +392,44 @@ def build_mlxvlm(config: BenchConfig) -> BuiltEngine:
     )
 
 
+def build_kapitsa(config: BenchConfig) -> BuiltEngine:
+    dest = config.paths.engine_dir("kapitsa")
+    if "kapitsa" in config.engine_bins:
+        exe = config.engine_bins["kapitsa"].expanduser().resolve()
+        src = exe.parent.parent if exe.parent.name == "build" else dest
+        return BuiltEngine("kapitsa", exe, src, _git_head(src), _probe_version([str(exe), "--version"], config.dry_run))
+
+    _sync_git_repo(
+        "kapitsa",
+        ENGINE_REPOS["kapitsa"].repo_url,
+        dest,
+        config.update_engines,
+        config.engine_pins.get("kapitsa"),
+        config.dry_run,
+    )
+    build_dir = dest / "build"
+    exe = build_dir / "kapitsa"
+    if not config.skip_build or not exe.is_file():
+        jobs = str(os.cpu_count() or 8)
+        _run(
+            ["cmake", "-S", str(dest), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"],
+            cwd=dest,
+            dry_run=config.dry_run,
+        )
+        _run(
+            ["cmake", "--build", str(build_dir), "--target", "kapitsa", "-j", jobs],
+            cwd=dest,
+            dry_run=config.dry_run,
+        )
+    return BuiltEngine(
+        name="kapitsa",
+        executable=exe,
+        source_dir=dest,
+        git_sha=_git_head(dest),
+        version_text=_probe_version([str(exe), "--version"], config.dry_run),
+    )
+
+
 BUILDERS = {
     "genie": build_genie,
     "llama.cpp": build_llamacpp,
@@ -402,6 +440,7 @@ BUILDERS = {
     "splash": build_splash,
     "strata": build_strata,
     "omlx": build_omlx,
+    "kapitsa": build_kapitsa,
 }
 
 

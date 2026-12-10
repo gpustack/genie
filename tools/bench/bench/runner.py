@@ -204,9 +204,13 @@ def plan_arms(
                 continue
 
         if cap == "toggleable":
+            kapitsa_uses_mtp = engine == "kapitsa" and model.key == "qwen4-35b-a3b"
             if engine == "omlx" and config.omlx_spec_method == "mtp":
                 spec_label = "mtp"
                 spec_pretty = "Lightning MTP"
+            elif kapitsa_uses_mtp:
+                spec_label = "mtp"
+                spec_pretty = "MTP"
             else:
                 spec_label = model.speculator_label or "dflash2"
                 spec_pretty = "DFly2" if spec_label == "dfly2" else "DFlash2"
@@ -234,6 +238,7 @@ def plan_arms(
                     dpath is not None
                     or engine == "strata"
                     or (engine == "omlx" and config.omlx_spec_method == "mtp")
+                    or kapitsa_uses_mtp
                 ):
                     arms.append(
                         BenchArm(
@@ -242,7 +247,9 @@ def plan_arms(
                             display_name=f"{engine}+{spec_label}",
                             dflash2=True,
                             model_path=mpath,
-                            draft_path=None if (engine == "omlx" and config.omlx_spec_method == "mtp") else dpath,
+                            draft_path=None
+                            if ((engine == "omlx" and config.omlx_spec_method == "mtp") or kapitsa_uses_mtp)
+                            else dpath,
                         )
                     )
                 else:
@@ -476,6 +483,7 @@ def server_command(
     omlx_ssd_dir: Path | None = None,
     splash_cache_dir: Path | None = None,
     dspark_cache_dir: Path | None = None,
+    kapitsa_home_dir: Path | None = None,
 ) -> tuple[list[str], str, dict[str, str]]:
     """Build the OpenAI HTTP server launch command, served model ID, and env overrides."""
 
@@ -777,6 +785,51 @@ def server_command(
             cmd.append("--no-cache")
         return cmd, active_model.key, {"OMLX_BASE_PATH": str(base_dir)}
 
+    if name == "kapitsa":
+        home_dir = kapitsa_home_dir or (config.paths.home / "kapitsa-home" / active_model.key)
+        cmd = [
+            exe,
+            "serve",
+            "--model",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--private",
+            "--local",
+            "--idle-unload",
+            "0",
+            "--model-id",
+            active_model.key,
+            "--context",
+            str(config.context_length),
+        ]
+        if config.align_concurrency:
+            max_conc = max(1, min(_effective_max_concurrency(config), 16))
+            cmd.extend(["--slots", str(max_conc)])
+        if dflash2 and draft_path is not None:
+            cmd.extend(["--dflash", str(draft_path)])
+        elif dflash2:
+            # Models with built-in MTP heads (e.g. Qwen4) reject external block drafters;
+            # pass `--dflash none` without `--spec 0` so Kapitsa uses its built-in MTP head.
+            cmd.extend(["--dflash", "none"])
+        else:
+            cmd.extend(["--dflash", "none", "--spec", "0"])
+        if config.kapitsa_profile is not None:
+            cmd.extend(["--profile", config.kapitsa_profile])
+        if prefix_cache and "agentx" in config.suites:
+            cmd.extend(["--disk-cache", config.kapitsa_disk_cache])
+        else:
+            cmd.extend(["--disk-cache", "0"])
+        env_overrides: dict[str, str] = {
+            "KAPITSA_HOME": str(home_dir),
+            "KAPITSA_NO_PROMPT": "1",
+        }
+        if config.kapitsa_kv_int8:
+            env_overrides["NI_KV_I8"] = "1"
+        return cmd, active_model.key, env_overrides
+
     raise ValueError(f"unsupported engine: {name}")
 
 
@@ -970,6 +1023,34 @@ def describe_arm_alignment(
             "prefix_cache": pc_desc,
             "concurrency": conc,
             "flags": _compact_server_flags(cmd),
+        }
+
+    if engine_name == "kapitsa":
+        prof = config.kapitsa_profile or ("fast" if is_inkling2 else "precise")
+        kv = "int8 (NI_KV_I8=1)" if config.kapitsa_kv_int8 else "fp16"
+        conc = str(max(1, min(max_conc, 16))) if config.align_concurrency else "default (4)"
+        pc_desc = (
+            f"on (slot RAM + SSD {config.kapitsa_disk_cache})"
+            if (prefix_cache and "agentx" in config.suites)
+            else ("on (slot RAM)" if prefix_cache else "off (disk 0)")
+        )
+        if config.kapitsa_profile is None and not config.kapitsa_kv_int8:
+            basis = f"factory ({prof} / {kv} KV)"
+        else:
+            basis = f"custom ({prof} / {kv} KV)"
+        flags = _compact_server_flags(cmd)
+        if config.kapitsa_kv_int8:
+            flags = f"NI_KV_I8=1 {flags}"
+        return {
+            "config_basis": basis,
+            "kv_format": kv,
+            "state_format": "fp32 live / exact cached" if not is_sparse_moe else "n/a",
+            "activation_format": "fast (Metal 4)" if prof == "fast" else "bf16",
+            "verify_rows": "KFlash tree",
+            "ane": "auto (dense M1/M2/M4)" if not is_sparse_moe else "off (sparse-MoE)",
+            "prefix_cache": pc_desc,
+            "concurrency": conc,
+            "flags": flags,
         }
 
     repo = ENGINE_REPOS.get(engine_name)
@@ -1391,6 +1472,11 @@ def benchmark_engine(
     omlx_base_dir: Path | None = None
     omlx_models_dir: Path | None = None
     omlx_ssd_dir: Path | None = None
+    kapitsa_home_dir: Path | None = None
+    if engine.name == "kapitsa":
+        arm_slug = f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
+        kapitsa_home_dir = log_dir / f"kapitsa-home-{arm_slug}"
+        kapitsa_home_dir.mkdir(parents=True, exist_ok=True)
     if engine.name == "omlx":
         arm_slug = f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
         omlx_base_dir = log_dir / f"omlx-base-{arm_slug}"
@@ -1427,6 +1513,7 @@ def benchmark_engine(
         omlx_ssd_dir=omlx_ssd_dir,
         splash_cache_dir=splash_cache_dir,
         dspark_cache_dir=dspark_cache_dir,
+        kapitsa_home_dir=kapitsa_home_dir,
     )
     alignment = describe_arm_alignment(
         engine.name, active_model.key, cmd, config, need_prefix_cache
@@ -1446,7 +1533,7 @@ def benchmark_engine(
             advertised = wait_server_ready(port, proc, config.ready_timeout_s)
             model_id = advertised or default_model_id
 
-            include_usage = engine.name in ("mlx-lm", "mlx-vlm", "mlx-dspark", "splash", "omlx")
+            include_usage = engine.name in ("mlx-lm", "mlx-vlm", "mlx-dspark", "splash", "omlx", "kapitsa")
             use_cache_salt = (engine.name == "splash") and (not need_prefix_cache)
 
             def _next_salt() -> str | None:
@@ -1947,7 +2034,7 @@ def benchmark_engine(
             print(f"[bench] ERROR ({active_model.key}) {active_arm.display_name}: {error_reason}")
         finally:
             _stop_server(proc)
-            for cache_dir in (cold_cache_dir, omlx_ssd_dir, splash_cache_dir, dspark_cache_dir):
+            for cache_dir in (cold_cache_dir, omlx_ssd_dir, splash_cache_dir, dspark_cache_dir, kapitsa_home_dir):
                 if cache_dir is not None and cache_dir.is_dir():
                     total_bytes = sum(
                         p.stat().st_size for p in cache_dir.rglob("*") if p.is_file()

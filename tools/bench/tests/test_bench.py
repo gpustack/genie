@@ -358,6 +358,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "uzu": uzu_plain,
                 "splash": root / "model.gguf",
                 "omlx": root / "mlx",
+                "kapitsa": root / "mlx",
             }
             draft_paths_q38 = {
                 "genie": root / "draft-fp8",
@@ -368,6 +369,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "uzu": None,
                 "splash": root / "draft-bf16",
                 "omlx": root / "draft-bf16",
+                "kapitsa": root / "draft-bf16",
             }
 
             # 1. speculative_mode == "off"
@@ -385,6 +387,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("splash+dflash2", "dflash2 (always-on)", True, None),
                     ("strata", "baseline", False, "strata-inkling only supports Inkling-2-Mini (.strata)"),
                     ("omlx", "baseline", False, None),
+                    ("kapitsa", "baseline", False, None),
                 ],
             )
             # uzu with <model>/speculator/ detected even under "off"
@@ -409,6 +412,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("splash+dflash2", "dflash2 (always-on)", True, False),
                     ("strata", "baseline", False, True),
                     ("omlx+dflash2", "dflash2", True, False),
+                    ("kapitsa+dflash2", "dflash2", True, False),
                 ],
             )
             mlx_arm_on = next(a for a in arms_on if a.engine == "mlx-lm")
@@ -433,6 +437,8 @@ class BenchSuiteTests(unittest.TestCase):
                     "strata",
                     "omlx",
                     "omlx+dflash2",
+                    "kapitsa",
+                    "kapitsa+dflash2",
                 ],
             )
 
@@ -1718,6 +1724,8 @@ class BenchSuiteTests(unittest.TestCase):
                     "strata+dflash2",
                     "omlx",
                     "omlx+dflash2",
+                    "kapitsa",
+                    "kapitsa+dflash2",
                 ],
             )
             self.assertIsNone(by_name["omlx"].skip_reason)
@@ -2515,6 +2523,161 @@ class BenchSuiteTests(unittest.TestCase):
             self.assertIn("--profile native", agentx_section)
             self.assertNotIn("--profile factory", repro)
             self.assertNotIn("--genie-kv-format int8 --genie-activation-format bf16", agentx_section)
+
+    def test_kapitsa_engine_model_command_alignment_and_agentx_profiles(self) -> None:
+        self.assertEqual(ENGINE_REPOS["kapitsa"].model_format, "mlx")
+        self.assertEqual(ENGINE_REPOS["kapitsa"].dflash2_mode, "toggleable")
+        self.assertEqual(ENGINE_REPOS["kapitsa"].draft_format, "bf16")
+        qwen4 = MODEL_CATALOG["qwen4-35b-a3b"]
+        self.assertEqual(qwen4.kapitsa_repo, "nace-ai/Qwen4-35B-A3B-MLX-4bit")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root / "bench-home", repo_root=root)
+
+            # Genie profile aligns kapitsa to precise + fp16 KV; splash profile selects fast + NI_KV_I8=1.
+            cfg_genie = parse_config([
+                "--home",
+                str(paths.home),
+                "--model",
+                "qwen4-35b-a3b",
+                "--engines",
+                "kapitsa",
+                "--speculative-mode",
+                "on",
+                "--agentx",
+                "--suites",
+                "agentx",
+                "--profile",
+                "genie",
+                "--context",
+                "131072",
+                "--agentx-concurrency",
+                "2",
+                "--dry-run",
+            ])
+            self.assertEqual(cfg_genie.kapitsa_profile, "precise")
+            self.assertFalse(cfg_genie.kapitsa_kv_int8)
+            with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(root / "empty-hf")}):
+                resolved = prepare_models(cfg_genie, model=qwen4)
+            self.assertEqual(resolved["kapitsa"], cfg_genie.paths.model_format_dir("kapitsa", "qwen4-35b-a3b"))
+
+            eng = BuiltEngine("kapitsa", root / "kapitsa" / "build" / "kapitsa", root / "kapitsa", "c3e5420f", "kapitsa 0.2.45 (c3e5420f)")
+            model_dir = root / "qwen4-nace"
+            draft_dir = root / "qwen4-df2"
+            home_dir = root / "kapitsa-home"
+            cmd_g, served_g, env_g = server_command(
+                eng,
+                model_dir,
+                8125,
+                cfg_genie,
+                prefix_cache=True,
+                model=qwen4,
+                draft_path=draft_dir,
+                dflash2=True,
+                kapitsa_home_dir=home_dir,
+            )
+            self.assertEqual(served_g, "qwen4-35b-a3b")
+            self.assertIn("--private", cmd_g)
+            self.assertIn("--local", cmd_g)
+            self.assertIn("--idle-unload", cmd_g)
+            self.assertIn("--slots", cmd_g)
+            self.assertIn("--dflash", cmd_g)
+            self.assertIn(str(draft_dir), cmd_g)
+            self.assertIn("--profile", cmd_g)
+            self.assertIn("precise", cmd_g)
+            self.assertIn("--disk-cache", cmd_g)
+            self.assertEqual(env_g["KAPITSA_HOME"], str(home_dir))
+            self.assertEqual(env_g["KAPITSA_NO_PROMPT"], "1")
+            self.assertNotIn("NI_KV_I8", env_g)
+
+            # On Qwen4, Kapitsa rejects block drafters and uses its built-in MTP head (`dflash2=True, draft_path=None`).
+            cmd_mtp, _, _ = server_command(
+                eng,
+                model_dir,
+                8125,
+                cfg_genie,
+                prefix_cache=True,
+                model=qwen4,
+                draft_path=None,
+                dflash2=True,
+                kapitsa_home_dir=home_dir,
+            )
+            self.assertIn("--dflash", cmd_mtp)
+            self.assertIn("none", cmd_mtp)
+            self.assertNotIn("--spec", cmd_mtp)
+
+            # Baseline (dflash2=False) disables both dflash and MTP speculation.
+            cmd_base, _, _ = server_command(
+                eng,
+                model_dir,
+                8125,
+                cfg_genie,
+                prefix_cache=False,
+                model=qwen4,
+                draft_path=None,
+                dflash2=False,
+                kapitsa_home_dir=home_dir,
+            )
+            self.assertIn("--dflash", cmd_base)
+            self.assertIn("none", cmd_base)
+            self.assertIn("--spec", cmd_base)
+            self.assertIn("0", cmd_base)
+            self.assertIn("--disk-cache", cmd_base)
+
+            # Splash profile selects fast + NI_KV_I8=1.
+            cfg_splash = parse_config([
+                "--home",
+                str(paths.home),
+                "--model",
+                "qwen4-35b-a3b",
+                "--engines",
+                "kapitsa",
+                "--speculative-mode",
+                "on",
+                "--agentx",
+                "--suites",
+                "agentx",
+                "--profile",
+                "splash",
+                "--context",
+                "131072",
+                "--agentx-concurrency",
+                "2",
+            ])
+            self.assertEqual(cfg_splash.kapitsa_profile, "fast")
+            self.assertTrue(cfg_splash.kapitsa_kv_int8)
+            cmd_s, _, env_s = server_command(
+                eng,
+                model_dir,
+                8126,
+                cfg_splash,
+                prefix_cache=True,
+                model=qwen4,
+                draft_path=draft_dir,
+                dflash2=True,
+                kapitsa_home_dir=home_dir,
+            )
+            self.assertIn("fast", cmd_s)
+            self.assertEqual(env_s.get("NI_KV_I8"), "1")
+            align_s = describe_arm_alignment("kapitsa", qwen4.key, cmd_s, cfg_splash, prefix_cache=True)
+            self.assertIn("int8", align_s["kv_format"])
+            self.assertIn("NI_KV_I8=1", align_s["flags"])
+
+            # Conflicting --kapitsa-profile with --profile splash fails fast.
+            with self.assertRaises(SystemExit):
+                parse_config([
+                    "--home",
+                    str(paths.home),
+                    "--model",
+                    "qwen4-35b-a3b",
+                    "--engines",
+                    "kapitsa",
+                    "--profile",
+                    "splash",
+                    "--kapitsa-profile",
+                    "precise",
+                ])
 
 
 if __name__ == "__main__":

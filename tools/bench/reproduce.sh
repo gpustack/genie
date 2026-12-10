@@ -265,4 +265,20 @@ if [[ "${RUN_AGENTX}" == "1" ]]; then
   ${BENCH} --model inkling-2-mini --engines mlx-dspark --speculative-mode on \
     --model-dir "mlx-dspark=${INKLING_MLX}" --draft-dir "mlx-dspark=${INKLING_DF2_BF16}" \
     --profile native "${AGENTX_FLAGS[@]}"
+
+  # Qwen4-35B-A3B: genie vs splash (RUN_SPLASH=1) vs kapitsa (RUN_KAPITSA=1)
+  ${BENCH} --model qwen4-35b-a3b --engines genie --speculative-mode on \
+    --profile splash "${AGENTX_FLAGS[@]}"
+  ${BENCH} --model qwen4-35b-a3b --engines genie --speculative-mode on \
+    --profile genie "${AGENTX_FLAGS[@]}"
+  if [[ "${RUN_SPLASH}" == "1" ]]; then
+    ${BENCH} --model qwen4-35b-a3b --engines splash --speculative-mode on \
+      --profile splash "${AGENTX_FLAGS[@]}"
+    ${BENCH} --model qwen4-35b-a3b --engines splash --speculative-mode on \
+      --profile genie "${AGENTX_FLAGS[@]}"
+  fi
+  if [[ "${RUN_KAPITSA:-0}" == "1" ]]; then
+    ${BENCH} --model qwen4-35b-a3b --engines kapitsa --speculative-mode on \
+      --profile native "${AGENTX_FLAGS[@]}"
+  fi
 fi

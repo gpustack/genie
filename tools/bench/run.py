@@ -29,6 +29,7 @@ from bench.config import (
     GENIE_ACTIVATION_FORMATS,
     GENIE_CACHED_STATE_FORMATS,
     GENIE_KV_FORMATS,
+    KAPITSA_PROFILES,
     MODEL_CATALOG,
     OMLX_KV_FORMATS,
     OMLX_SPEC_METHODS,
@@ -287,6 +288,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opt into oMLX a8_prefill_enabled=true in model_settings.json.",
     )
     parser.add_argument(
+        "--kapitsa-profile",
+        default=None,
+        choices=KAPITSA_PROFILES,
+        help="Optional --profile forwarded to kapitsa serve (precise or fast).",
+    )
+    parser.add_argument(
+        "--kapitsa-kv-int8",
+        action="store_true",
+        help="Set NI_KV_I8=1 when launching kapitsa serve (int8 KV cache).",
+    )
+    parser.add_argument(
+        "--kapitsa-disk-cache",
+        default="8G",
+        help="SSD prefix cache quota forwarded to kapitsa serve --disk-cache under AgentX (default: 8G).",
+    )
+    parser.add_argument(
         "--profile",
         default=None,
         choices=BENCH_PROFILES,
@@ -452,6 +469,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
     omlx_kv_format = args.omlx_kv_format
     omlx_ane_prefill = args.omlx_ane_prefill
     omlx_a8_prefill = args.omlx_a8_prefill
+    kapitsa_profile = args.kapitsa_profile
+    kapitsa_kv_int8 = args.kapitsa_kv_int8
+    kapitsa_disk_cache = args.kapitsa_disk_cache
     strata_preset = args.strata_preset
     mlx_dspark_kv_bits = args.mlx_dspark_kv_bits
     prefix_cache_mode = args.prefix_cache
@@ -472,6 +492,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
             ("--genie-cached-state-format", genie_cached_state_format, "genie_cached_state_format"),
             ("--omlx-kv-format", omlx_kv_format, "omlx_kv_format"),
             ("--mlx-dspark-kv-bits", mlx_dspark_kv_bits, "mlx_dspark_kv_bits"),
+            ("--kapitsa-profile", kapitsa_profile, "kapitsa_profile"),
         ):
             expected = prof[prof_key]
             if expected is not None and cur_val is not None and cur_val != expected:
@@ -519,6 +540,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         strata_preset = str(prof["strata_preset"])
         if prof["mlx_dspark_kv_bits"] is not None:
             mlx_dspark_kv_bits = int(prof["mlx_dspark_kv_bits"])  # type: ignore[arg-type]
+        if prof["kapitsa_profile"] is not None:
+            kapitsa_profile = str(prof["kapitsa_profile"])
+        kapitsa_kv_int8 = kapitsa_kv_int8 or bool(prof["kapitsa_kv_int8"])
         if "agentx" in suites:
             if prefix_cache_mode == "auto":
                 prefix_cache_mode = str(prof["prefix_cache_mode"])
@@ -569,6 +593,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         omlx_ssd_cache_quota=args.omlx_ssd_cache_quota,
         omlx_ane_prefill=omlx_ane_prefill,
         omlx_a8_prefill=omlx_a8_prefill,
+        kapitsa_profile=kapitsa_profile,
+        kapitsa_kv_int8=kapitsa_kv_int8,
+        kapitsa_disk_cache=kapitsa_disk_cache,
         genie_activation_format=genie_activation_format,
         genie_kv_format=genie_kv_format,
         genie_cached_state_format=genie_cached_state_format,

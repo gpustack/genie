@@ -1,6 +1,6 @@
 # Cross-Engine Benchmark Suite (`tools/bench`)
 
-One-command local benchmark harness comparing **`genie`**, **`omlx`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, **`splash`**, and **`strata`** — including **baseline vs `+dflash2` speculative decoding**, **multi-turn prefix reuse**, **multimodal vision**, and **AgentX long-horizon coding replay** — on Apple Silicon. See [docs/bench.md](../../docs/bench.md) for full option details and run [`./tools/bench/reproduce.sh`](./reproduce.sh) to reproduce every table and SVG row locally.
+One-command local benchmark harness comparing **`genie`**, **`kapitsa`**, **`omlx`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, **`splash`**, and **`strata`** — including **baseline vs `+dflash2` speculative decoding**, **multi-turn prefix reuse**, **multimodal vision**, and **AgentX long-horizon coding replay** — on Apple Silicon. See [docs/bench.md](../../docs/bench.md) for full option details and run [`./tools/bench/reproduce.sh`](./reproduce.sh) to reproduce every table and SVG row locally.
 
 ## Unified Cache Layout
 
