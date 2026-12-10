@@ -15,19 +15,20 @@ use metal::nn::gated_hc::{
     encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul,
     encode_gdn_decode_prep_bf16_batched8_f32, encode_gdn_decode_prep_bf16_strided_f32,
     encode_gdn_decode_prep_f32, encode_gdn_norm_sigmoid_f32, encode_gdn_step_batched8_r1_f32,
-    encode_grouped_rmsnorm, encode_hc_down_inject_q4_g64_r1, encode_hc_gated_mix,
-    encode_hc_gated_mix_bf16_to_f16_g64, encode_hc_gated_mix_to_f16_g64, encode_hc_inject_gate,
-    encode_hc_inject_scale_add, encode_hc_inject_scale_add_bf16_rows,
+    encode_grouped_rmsnorm, encode_hc_down_inject_q4_g64_r1, encode_hc_down_inject_q8_g64_r1,
+    encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64, encode_hc_gated_mix_to_f16_g64,
+    encode_hc_inject_gate, encode_hc_inject_scale_add, encode_hc_inject_scale_add_bf16_rows,
     encode_hc_inject_scale_add_rmsnorm, encode_hc_inject_scale_add_rmsnorm_bf16_rows,
     encode_hc_inject_scale_add_rmsnorm_f16_g64, encode_hc_mxu_g64_r1, encode_hc_silu_scale,
     encode_hc_split_silu_inject_gate, encode_hc_split_silu_inject_to_f16_g64,
     encode_hc_split_silu_inject_to_f16_g64_splitk, encode_hc_up_gated_mix_q4_g64_r1,
-    encode_ngram_hash_splitmix64_u32, encode_qsa_decode_prep_bf16_batched4_f32,
-    encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, hc_mxu_r1_part_bytes,
-    required_gated_hc_kernels, BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape,
-    BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
-    GdnDecodePrepShape, GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape,
-    HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, NgramHashLaneDesc, NgramHashShape,
+    encode_hc_up_gated_mix_q8_g64_r1, encode_ngram_hash_splitmix64_u32,
+    encode_qsa_decode_prep_bf16_batched4_f32, encode_row_cache_gather_q4g64_f32,
+    encode_scalar_sigmoid_gate_add, hc_mxu_r1_part_bytes, required_gated_hc_kernels,
+    BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape,
+    BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape, GdnDecodePrepShape,
+    GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape, HcSplitSiluInjectShape,
+    HcUpGatedMixQ4Shape, HcUpGatedMixQ8Shape, NgramHashLaneDesc, NgramHashShape,
     QsaDecodePrepShape, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
     NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
@@ -6576,5 +6577,248 @@ fn bench_batched_tree_gdn_and_r8_tree_qsa_apple10() {
                 "[BENCH 10L c=2 QSA Tree Verify ({fmt:?}, 2 distinct lanes x 8 rows, 32K KV, topk=512)] m1={m1_ms:.3} ms | r8(auto)={r8_ms:.3} ms | r8(s20)={r8_s20_ms:.3} ms | prepass(q+list)={pre_ms:.3} ms"
             );
         }
+    }
+}
+
+#[test]
+fn test_hc_q8_g64_r1_fused_kernels() {
+    let device = match Device::open(&required_gated_hc_kernels()) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+
+    let pack_q8_bytes = |codes: &[u8]| -> Vec<u8> { codes.to_vec() };
+
+    let run_down_case = |lowrank: usize,
+                         inject_rows: usize,
+                         in_features: usize,
+                         separate_bf16: bool,
+                         seed: u64| {
+        let total_out = lowrank + inject_rows;
+        let q8_rows = if separate_bf16 { lowrank } else { total_out };
+        let groups = in_features / 64;
+        let inv_scale = 0.25f32;
+        let normed_x = det_vec(in_features, seed);
+        let codes: Vec<u8> = (0..q8_rows * in_features)
+            .map(|i| ((i.wrapping_mul(37 + seed as usize).wrapping_add(11)) & 0xFF) as u8)
+            .collect();
+        let scales_u16: Vec<u16> = det_vec(q8_rows * groups, seed + 1)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.002 * v.abs() + 0.0005))
+            .collect();
+        let biases_u16: Vec<u16> = det_vec(q8_rows * groups, seed + 2)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.01 * v))
+            .collect();
+        let inj_bf16_u16: Vec<u16> = if separate_bf16 {
+            det_vec(inject_rows * in_features, seed + 3)
+                .into_iter()
+                .map(|v| f32_to_bf16(0.05 * v))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut cpu_down = vec![0.0f32; lowrank];
+        let mut cpu_inj = vec![0.0f32; inject_rows];
+        for r in 0..total_out {
+            let mut dot = 0.0f64;
+            if separate_bf16 && r >= lowrank {
+                let ir = r - lowrank;
+                for k in 0..in_features {
+                    let wv = bf16_to_f64(inj_bf16_u16[ir * in_features + k]);
+                    dot += wv * (normed_x[k] as f64);
+                }
+            } else {
+                for g in 0..groups {
+                    let sc = bf16_to_f64(scales_u16[r * groups + g]);
+                    let bi = bf16_to_f64(biases_u16[r * groups + g]);
+                    for j in 0..64 {
+                        let q = f64::from(codes[r * in_features + g * 64 + j]);
+                        dot += (q * sc + bi) * (normed_x[g * 64 + j] as f64);
+                    }
+                }
+            }
+            let v = dot * (inv_scale as f64);
+            if r < lowrank {
+                cpu_down[r] = (v / (1.0 + (-v).exp())) as f32;
+            } else {
+                cpu_inj[r - lowrank] = (2.0 / (1.0 + (-v).exp())) as f32;
+            }
+        }
+
+        let s_bytes: Vec<u8> = scales_u16.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = biases_u16.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let inj_w_buf = separate_bf16.then(|| {
+            let bytes: Vec<u8> = inj_bf16_u16.iter().flat_map(|w| w.to_le_bytes()).collect();
+            device.buffer_from_bytes(&bytes).unwrap()
+        });
+
+        let nx_b = device.buffer_from_bytes(&f32_bytes(&normed_x)).unwrap();
+        let wp_b = device.buffer_from_bytes(&pack_q8_bytes(&codes)).unwrap();
+        let ws_b = device.buffer_from_bytes(&s_bytes).unwrap();
+        let wb_b = device.buffer_from_bytes(&b_bytes).unwrap();
+        let down_b = device.buffer(lowrank * 4).unwrap();
+        let inj_b = (inject_rows > 0).then(|| device.buffer(inject_rows * 4).unwrap());
+
+        let enc = device.encode().unwrap();
+        encode_hc_down_inject_q8_g64_r1(
+            &enc,
+            lowrank,
+            inject_rows,
+            in_features,
+            inv_scale,
+            &nx_b,
+            &wp_b,
+            &ws_b,
+            &wb_b,
+            inj_w_buf.as_ref(),
+            &down_b,
+            inj_b.as_ref(),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got_down = read_f32(&down_b, lowrank);
+        let down_diff = max_abs_diff(&got_down, &cpu_down);
+        assert!(
+            down_diff < 5e-4,
+            "hc_down_inject_q8_g64_r1(L={lowrank},I={inject_rows},K={in_features},sep={separate_bf16}).down max_abs={down_diff}"
+        );
+        if let Some(ib) = inj_b {
+            let got_inj = read_f32(&ib, inject_rows);
+            let inj_diff = max_abs_diff(&got_inj, &cpu_inj);
+            assert!(
+                inj_diff < 5e-4,
+                "hc_down_inject_q8_g64_r1(L={lowrank},I={inject_rows},K={in_features},sep={separate_bf16}).inject max_abs={inj_diff}"
+            );
+        }
+    };
+
+    // Folded (`total_groups >= 4`), Separate aligned (`lowrank % 4 == 0`),
+    // Separate mixed-TG boundary (`lowrank = 5`), MixOnly (`inject_rows = 0`),
+    // and small `< 4` groups fallback (`in_features = 128`).
+    run_down_case(64, 4, 2048, false, 9501);
+    run_down_case(64, 4, 2048, true, 9511);
+    run_down_case(5, 4, 512, true, 9521);
+    run_down_case(64, 0, 1024, false, 9531);
+    run_down_case(7, 4, 128, true, 9541);
+    run_down_case(7, 4, 128, false, 9551);
+
+    // Negative controls for `encode_hc_down_inject_q8_g64_r1`.
+    {
+        let nx_b = device.buffer(256 * 4).unwrap();
+        let wp_b = device.buffer(64 * 256).unwrap();
+        let ws_b = device.buffer(64 * 4 * 2).unwrap();
+        let wb_b = device.buffer(64 * 4 * 2).unwrap();
+        let down_b = device.buffer(64 * 4).unwrap();
+        let unaligned_nx = device.buffer_view(&nx_b, 4, 255 * 4).unwrap();
+        let enc = device.encode().unwrap();
+        assert!(encode_hc_down_inject_q8_g64_r1(
+            &enc,
+            64,
+            0,
+            256,
+            0.25,
+            &unaligned_nx,
+            &wp_b,
+            &ws_b,
+            &wb_b,
+            None,
+            &down_b,
+            None,
+        )
+        .is_err());
+        assert!(encode_hc_down_inject_q8_g64_r1(
+            &enc,
+            64,
+            0,
+            256,
+            0.25,
+            &nx_b,
+            &wp_b,
+            &ws_b,
+            &wb_b,
+            Some(&ws_b),
+            &down_b,
+            None,
+        )
+        .is_err());
+        assert!(encode_hc_down_inject_q8_g64_r1(
+            &enc, 64, 4, 256, 0.25, &nx_b, &wp_b, &ws_b, &wb_b, None, &down_b, None,
+        )
+        .is_err());
+    }
+
+    // `hc_up_gated_mix_q8_g64_r1_f32`: test both `num_streams == 4` fast path and `num_streams == 3` general path.
+    for &(num_streams, hidden, lowrank, seed) in
+        &[(4usize, 513usize, 64usize, 9601u64), (3, 129, 128, 9611)]
+    {
+        let out_rows = num_streams * hidden;
+        let groups = lowrank / 64;
+        let down_act = det_vec(lowrank, seed);
+        let normed = det_vec(out_rows, seed + 1);
+        let codes: Vec<u8> = (0..out_rows * lowrank)
+            .map(|i| ((i.wrapping_mul(53 + seed as usize).wrapping_add(7)) & 0xFF) as u8)
+            .collect();
+        let scales_u16: Vec<u16> = det_vec(out_rows * groups, seed + 2)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.002 * v.abs() + 0.0005))
+            .collect();
+        let biases_u16: Vec<u16> = det_vec(out_rows * groups, seed + 3)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.01 * v))
+            .collect();
+
+        let mut cpu_out = vec![0.0f32; hidden];
+        let inv_streams = 1.0f64 / (num_streams as f64);
+        for (d, slot) in cpu_out.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for s in 0..num_streams {
+                let row = s * hidden + d;
+                let mut dot = 0.0f64;
+                for g in 0..groups {
+                    let sc = bf16_to_f64(scales_u16[row * groups + g]);
+                    let bi = bf16_to_f64(biases_u16[row * groups + g]);
+                    for j in 0..64 {
+                        let q = f64::from(codes[row * lowrank + g * 64 + j]);
+                        dot += (q * sc + bi) * (down_act[g * 64 + j] as f64);
+                    }
+                }
+                let gate = 1.0 / (1.0 + (-dot).exp());
+                acc += gate * (normed[row] as f64);
+            }
+            *slot = (acc * inv_streams) as f32;
+        }
+
+        let s_bytes: Vec<u8> = scales_u16.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = biases_u16.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let da_b = device.buffer_from_bytes(&f32_bytes(&down_act)).unwrap();
+        let nm_b = device.buffer_from_bytes(&f32_bytes(&normed)).unwrap();
+        let wp_b = device.buffer_from_bytes(&pack_q8_bytes(&codes)).unwrap();
+        let ws_b = device.buffer_from_bytes(&s_bytes).unwrap();
+        let wb_b = device.buffer_from_bytes(&b_bytes).unwrap();
+        let out_b = device.buffer(hidden * 4).unwrap();
+
+        let enc = device.encode().unwrap();
+        encode_hc_up_gated_mix_q8_g64_r1(
+            &enc,
+            HcUpGatedMixQ8Shape::new(num_streams, hidden, lowrank).unwrap(),
+            &da_b,
+            &nm_b,
+            &wp_b,
+            &ws_b,
+            &wb_b,
+            &out_b,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got = read_f32(&out_b, hidden);
+        let diff = max_abs_diff(&got, &cpu_out);
+        assert!(
+            diff < 5e-4,
+            "hc_up_gated_mix_q8_g64_r1(S={num_streams},H={hidden},L={lowrank}) max_abs={diff}"
+        );
     }
 }

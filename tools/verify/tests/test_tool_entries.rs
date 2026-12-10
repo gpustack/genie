@@ -35,12 +35,12 @@ fn help_prints_usage_and_exits_zero() {
 }
 
 #[test]
-fn the_kernels_list_prints_all_twenty_six_suites() {
+fn the_kernels_list_prints_all_suites() {
     let (status, stdout, stderr) = run(&["kernels", "--list"]);
     assert_eq!(status, Some(0), "kernels --list failed: {stderr}");
     let suites: Value = serde_json::from_str(&stdout).expect("the list is JSON");
     let suites = suites.as_array().expect("the list is an array");
-    assert_eq!(suites.len(), 26);
+    assert_eq!(suites.len(), 31);
     let names: Vec<&str> = suites
         .iter()
         .map(|s| s.as_str().expect("suite name is string"))
@@ -65,13 +65,18 @@ fn the_kernels_list_prints_all_twenty_six_suites() {
         "dsa_indexer",
         "ihc_engram",
         "gated_hc_block_sparse",
+        "q6_q8_small_m_and_gdn_f32",
+        "ngram_row_cache",
         "moe_e512_clamped",
         "mxu_w4a8_w4a16",
         "int8_split_tree_attn_gdn",
         "q6_r8_and_attn_res",
         "relpos_split_t16",
         "draft_select_tree",
-        "ngram_row_cache",
+        "affine_g64_small_m_matrix",
+        "planar_q6_q8_w8a8",
+        "hc_bf16_pipeline",
+        "bf16_splitk",
     ] {
         assert!(names.contains(&expected), "missing suite {expected}");
     }
@@ -96,7 +101,7 @@ fn the_kernels_entry_passes_on_real_gpu() {
     let suites_skipped = report["suites_skipped"]
         .as_u64()
         .expect("suites_skipped is u64");
-    assert_eq!(suites_run + suites_skipped, 26);
+    assert_eq!(suites_run + suites_skipped, 31);
 }
 
 #[test]

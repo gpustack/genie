@@ -437,6 +437,8 @@ impl KernelFamily {
             | "q4_gemv_mxu_hw_g64_add"
             | "hc_up_gated_mix_q4_g64_r1_f32"
             | "hc_down_inject_q4_g64_r1_f32"
+            | "hc_up_gated_mix_q8_g64_r1_f32"
+            | "hc_down_inject_q8_g64_r1_f32"
             | "hc_down_inject_q4_mxu_part_g64_r1_f32"
             | "hc_up_gated_mix_q4_mxu_g64_r1_f32"
             | "hc_up_gated_mix_w4a16_mxu_m16"
@@ -710,6 +712,8 @@ impl KernelFamily {
             | "bf16_tile_matmul_partial"
             | "bf16_tile_matmul_reduce"
             | "bf16_matmul_mma"
+            | "bf16_matmul_splitk_partial"
+            | "bf16_matmul_splitk_reduce"
             | "f8e4m3_block_matmul"
             | "bf16_matmul"
             | "dflash_q4g32_fwht_matmul"
@@ -2083,6 +2087,8 @@ mod tests {
         for kernel in [
             "hc_down_inject_q4_g64_r1_f32",
             "hc_up_gated_mix_q4_g64_r1_f32",
+            "hc_down_inject_q8_g64_r1_f32",
+            "hc_up_gated_mix_q8_g64_r1_f32",
             "hc_down_inject_q4_mxu_part_g64_r1_f32",
             "hc_up_gated_mix_q4_mxu_g64_r1_f32",
             "hc_up_gated_mix_w4a16_mxu_m16",

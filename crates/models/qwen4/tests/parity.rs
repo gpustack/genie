@@ -410,6 +410,17 @@ fn build_synthetic_checkpoint_with_options(
     )
 }
 
+#[derive(Default, Clone, Copy)]
+struct SyntheticMlpOverrides {
+    num_experts: Option<usize>,
+    num_experts_per_tok: Option<usize>,
+    moe_intermediate_size: Option<usize>,
+    shared_expert_intermediate_size: Option<usize>,
+    routed_expert_mode: Option<LinearWeightMode>,
+    router_and_shared_gate_mode: Option<LinearWeightMode>,
+    separate_hc_bf16_inject: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_synthetic_checkpoint_full(
     tag: &str,
@@ -423,6 +434,37 @@ fn build_synthetic_checkpoint_full(
     ple_layer_ids: &[usize],
     ple_embed_dim: usize,
     ple_quantized_q4g64: bool,
+) -> SyntheticFixture {
+    build_synthetic_checkpoint_inner(
+        tag,
+        mode,
+        moe_kind,
+        folded_hc,
+        with_vision,
+        data_base_mod16,
+        tensor_align,
+        mlx_one_centered,
+        ple_layer_ids,
+        ple_embed_dim,
+        ple_quantized_q4g64,
+        SyntheticMlpOverrides::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_checkpoint_inner(
+    tag: &str,
+    mode: LinearWeightMode,
+    moe_kind: MoeStorageKind,
+    folded_hc: bool,
+    with_vision: bool,
+    data_base_mod16: usize,
+    tensor_align: usize,
+    mlx_one_centered: bool,
+    ple_layer_ids: &[usize],
+    ple_embed_dim: usize,
+    ple_quantized_q4g64: bool,
+    mlp_overrides: SyntheticMlpOverrides,
 ) -> SyntheticFixture {
     let dir = TempDir::new(tag);
 
@@ -516,6 +558,18 @@ fn build_synthetic_checkpoint_full(
     }
     cfg_obj["text_config"]["ple_layer_ids"] = json!(ple_layer_ids);
     cfg_obj["text_config"]["ple_embed_dim"] = json!(ple_embed_dim);
+    if let Some(num_experts) = mlp_overrides.num_experts {
+        cfg_obj["text_config"]["num_experts"] = json!(num_experts);
+    }
+    if let Some(top_k) = mlp_overrides.num_experts_per_tok {
+        cfg_obj["text_config"]["num_experts_per_tok"] = json!(top_k);
+    }
+    if let Some(moe_inter) = mlp_overrides.moe_intermediate_size {
+        cfg_obj["text_config"]["moe_intermediate_size"] = json!(moe_inter);
+    }
+    if let Some(shared_inter) = mlp_overrides.shared_expert_intermediate_size {
+        cfg_obj["text_config"]["shared_expert_intermediate_size"] = json!(shared_inter);
+    }
     if !vision_json.is_null() {
         cfg_obj["vision_config"] = vision_json;
     }
@@ -731,8 +785,17 @@ fn build_synthetic_checkpoint_full(
             None
         };
 
-        // Attention HC (mix folded/separate across layers or force folded).
-        let use_folded_attn = folded_hc || (layer_idx % 2 == 1);
+        // Attention HC (mix folded/separate across layers or force folded/separate).
+        let use_folded_attn = if mlp_overrides.separate_hc_bf16_inject {
+            false
+        } else {
+            folded_hc || (layer_idx % 2 == 1)
+        };
+        let hc_inject_mode = if mlp_overrides.separate_hc_bf16_inject {
+            LinearWeightMode::Bf16
+        } else {
+            mode
+        };
         let attn_hc = push_hc(
             &mut sb,
             &format!("{lp}.attn_hyper_connection"),
@@ -743,6 +806,7 @@ fn build_synthetic_checkpoint_full(
             base + 10,
             use_folded_attn,
             mode,
+            hc_inject_mode,
             mlx_one_centered,
         );
 
@@ -923,6 +987,7 @@ fn build_synthetic_checkpoint_full(
             base + 40,
             folded_hc,
             mode,
+            hc_inject_mode,
             mlx_one_centered,
         );
 
@@ -931,13 +996,23 @@ fn build_synthetic_checkpoint_full(
         let e = text.num_experts;
         let inter = text.moe_intermediate_size;
         let shared_inter = text.shared_expert_intermediate_size;
+        let expert_mode = mlp_overrides.routed_expert_mode.unwrap_or(mode);
 
-        // Keep router logits cleanly separated in BF16 so top-k selection cannot flip on tiny FP32 ties.
-        let router_gate = sb.push_bf16(
-            &format!("{mp}.gate.weight"),
-            vec![e, h],
-            &det_vec(e * h, base + 50, 0.25),
-        );
+        // Keep router logits cleanly separated in BF16 unless overridden to test Q8G64 router.
+        let router_gate = match mlp_overrides.router_and_shared_gate_mode {
+            Some(rg_mode) => sb.push_linear(
+                &format!("{mp}.gate"),
+                e,
+                h,
+                &det_vec(e * h, base + 50, 0.25),
+                rg_mode,
+            ),
+            None => sb.push_bf16(
+                &format!("{mp}.gate.weight"),
+                vec![e, h],
+                &det_vec(e * h, base + 50, 0.25),
+            ),
+        };
 
         let gate_raw = det_vec(e * inter * h, base + 51, 0.06);
         let up_raw = det_vec(e * inter * h, base + 52, 0.06);
@@ -951,7 +1026,7 @@ fn build_synthetic_checkpoint_full(
                     inter,
                     h,
                     &gate_raw,
-                    mode,
+                    expert_mode,
                 );
                 let u = sb.push_stacked_linear(
                     &format!("{mp}.switch_mlp.up_proj"),
@@ -959,7 +1034,7 @@ fn build_synthetic_checkpoint_full(
                     inter,
                     h,
                     &up_raw,
-                    mode,
+                    expert_mode,
                 );
                 let d = sb.push_stacked_linear(
                     &format!("{mp}.switch_mlp.down_proj"),
@@ -967,7 +1042,7 @@ fn build_synthetic_checkpoint_full(
                     h,
                     inter,
                     &down_raw,
-                    mode,
+                    expert_mode,
                 );
                 (g, u, d)
             }
@@ -983,7 +1058,7 @@ fn build_synthetic_checkpoint_full(
                     2 * inter,
                     h,
                     &fused_raw,
-                    mode,
+                    expert_mode,
                 );
                 let mut g = Vec::with_capacity(e * inter * h);
                 let mut u = Vec::with_capacity(e * inter * h);
@@ -998,7 +1073,7 @@ fn build_synthetic_checkpoint_full(
                     h,
                     inter,
                     &down_raw,
-                    mode,
+                    expert_mode,
                 );
                 (g, u, d)
             }
@@ -1034,11 +1109,20 @@ fn build_synthetic_checkpoint_full(
             &det_vec(h * shared_inter, base + 56, 0.06),
             mode,
         );
-        let shared_expert_gate = sb.push_bf16(
-            &format!("{mp}.shared_expert_gate.weight"),
-            vec![1, h],
-            &det_vec(h, base + 57, 0.15),
-        );
+        let shared_expert_gate = match mlp_overrides.router_and_shared_gate_mode {
+            Some(sg_mode) => sb.push_linear(
+                &format!("{mp}.shared_expert_gate"),
+                1,
+                h,
+                &det_vec(h, base + 57, 0.15),
+                sg_mode,
+            ),
+            None => sb.push_bf16(
+                &format!("{mp}.shared_expert_gate.weight"),
+                vec![1, h],
+                &det_vec(h, base + 57, 0.15),
+            ),
+        };
 
         layers.push(Qwen4LayerCpuWeights {
             ple,
@@ -1252,6 +1336,7 @@ fn push_hc(
     seed: u64,
     folded: bool,
     mode: LinearWeightMode,
+    inject_mode: LinearWeightMode,
     mlx_one_centered: bool,
 ) -> HcCpuWeights {
     let hc_hidden = hc_count * hidden_size;
@@ -1302,7 +1387,7 @@ fn push_hc(
             hc_count,
             hc_hidden,
             &det_vec(hc_count * hc_hidden, seed + 4, 0.06),
-            mode,
+            inject_mode,
         );
         HcCpuLayout::Separate { down, inject }
     };
@@ -3449,5 +3534,146 @@ fn bf16_indexer_prefill_decode_and_snapshot_round_trip_parity() {
             cos_cpu >= 0.9995 && argmax_cpu,
             "{phase}: BF16 GPU vs FP32 CPU diverged: cos={cos_cpu}, max_diff={diff_cpu}, argmax={argmax_cpu}"
         );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn q8g64_mlp_quad_r1_and_fused_shared_overlap_parity_vs_cpu() {
+    // End-to-end Wave 1 Qwen4 MLP parity with:
+    // - `num_experts = 128` (`use_only_m16` active on `tokens in 2..=32`)
+    // - `router_gate`, `shared_gate_proj`, `shared_up_proj`, `shared_down_proj`, and
+    //   `shared_expert_gate` all `Q8G64`
+    // - routed experts (`switch_mlp.{gate,up,down}_proj`) all `Q4G64`
+    // - `Separate { down: Q8G64, inject: Bf16 }` + `up: Q8G64` hyper-connections
+    // Covers BOTH:
+    // - `r = 1` decode: `encode_model_linear_siblings_raw_f16` -> `q8_matmul_row_quad` (4 Q8 legs)
+    // - `r in {2, 8, 16, 24}`: `fused_q68_shared_overlap`
+    //   (`q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` + `shared_down_proj` Q8 planar & row-major)
+    let q8_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q8,
+        group_size: 64,
+    };
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+    let fixture = build_synthetic_checkpoint_inner(
+        "wave1_q8_mlp_q4_moe_128e",
+        q8_mode,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+        0,
+        16,
+        false,
+        &[],
+        128,
+        false,
+        SyntheticMlpOverrides {
+            num_experts: Some(128),
+            num_experts_per_tok: Some(4),
+            moe_intermediate_size: Some(64),
+            shared_expert_intermediate_size: Some(64),
+            routed_expert_mode: Some(q4_mode),
+            router_and_shared_gate_mode: Some(q8_mode),
+            separate_hc_bf16_inject: true,
+        },
+    );
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Auto)
+            .with_load_vision(false),
+    )
+    .expect("open Wave 1 Q8G64-MLP + Q4G64-MoE Qwen4Model");
+
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let probe = metal::nn::Device::open(&[]).expect("open probe device");
+    let is_tensor_ops =
+        metal::nn::HardwareTier::from_device(&probe) == metal::nn::HardwareTier::TensorOps;
+    drop(probe);
+
+    for &tokens in &[1usize, 2, 8, 16, 24] {
+        let prompt: Vec<u32> = (0..tokens).map(|i| ((i * 11 + 3) % vocab) as u32).collect();
+        let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+        let cpu_logits = fixture
+            .cpu_model
+            .forward(&prompt, None, &mut cpu_cache)
+            .unwrap();
+
+        let mut sess = model.create_session(64).unwrap();
+        let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
+        let setting = metal::attribution::Setting {
+            instrument: instrument.clone(),
+            split: metal::attribution::Split::Off,
+            wait_each: false,
+        };
+        let gpu_logits = metal::attribution::with_setting(setting, || {
+            if tokens == 1 {
+                model.forward_decode(&mut sess, prompt[0], None).unwrap()
+            } else {
+                model
+                    .forward_prefill(&mut sess, &prompt, None, None)
+                    .unwrap()
+            }
+        });
+        let forwards = instrument.take_forwards();
+        let mut total_dispatches: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for fwd in &forwards {
+            for (k, &v) in &fwd.kernel_dispatches {
+                *total_dispatches.entry(k.clone()).or_insert(0) += v;
+            }
+        }
+        if tokens == 1 {
+            // 4 layers: 4 attention quads (3 GDN + 1 QSA) + 4 MLP quads
+            // (`router_gate`, `shared_gate_proj`, `shared_up_proj`, `shared_expert_gate`) = 8.
+            assert!(
+                total_dispatches
+                    .get("q8_matmul_row_quad")
+                    .copied()
+                    .unwrap_or(0)
+                    >= 8,
+                "tokens=1 must dispatch q8_matmul_row_quad for all 4 attention + 4 MLP layers: {total_dispatches:?}"
+            );
+        } else if is_tensor_ops {
+            // 4 layers: each layer hits `fused_q68_shared_overlap` -> Q8 fused gate+up+SwiGLU.
+            assert_eq!(
+                total_dispatches
+                    .get(metal::nn::moe::Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL)
+                    .copied()
+                    .unwrap_or(0),
+                4,
+                "tokens={tokens} must dispatch Q8 fused shared gate+up+SwiGLU in all 4 layers: {total_dispatches:?}"
+            );
+        }
+
+        let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+        let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+        assert!(
+            cos >= 0.9995 && argmax_ok,
+            "Q8G64 MLP + Q4G64 128-expert MoE parity failed at tokens={tokens}: cos={cos}, max_diff={max_diff}, argmax_ok={argmax_ok}"
+        );
+
+        // Follow every multi-token prefill with `r = 1` decode steps to verify
+        // `q8_matmul_row_quad` on populated state as well.
+        if tokens == 8 {
+            for (step, &tok) in [7u32, 19, 43].iter().enumerate() {
+                let cpu_step = fixture
+                    .cpu_model
+                    .forward(&[tok], None, &mut cpu_cache)
+                    .unwrap();
+                let gpu_step = model.forward_decode(&mut sess, tok, None).unwrap();
+                let step_cos = min_row_cosine(&cpu_step, &gpu_step, vocab);
+                let (step_diff, step_ok) = compare_logits(&cpu_step, &gpu_step, vocab);
+                assert!(
+                    step_cos >= 0.9995 && step_ok,
+                    "Q8G64 MLP r=1 decode step {step} after prefill failed: cos={step_cos}, max_diff={step_diff}, argmax_ok={step_ok}"
+                );
+            }
+        }
     }
 }

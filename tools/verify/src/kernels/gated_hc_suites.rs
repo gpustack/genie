@@ -21,8 +21,9 @@ use metal::nn::gated_hc::{
     encode_gated_broadcast_mul, encode_gdn_compact_tree_pending_batched30,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_tree_f32_batched8,
     encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
-    encode_grouped_rmsnorm, encode_hc_gated_mix, encode_hc_inject_gate, encode_hc_inject_scale_add,
-    encode_hc_silu_scale, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_grouped_rmsnorm, encode_hc_down_inject_q8_g64_r1, encode_hc_gated_mix,
+    encode_hc_inject_gate, encode_hc_inject_scale_add, encode_hc_silu_scale,
+    encode_hc_up_gated_mix_q8_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_compact_tree_kv_batched10, encode_qsa_multirow_prep_bf16_batched4_f32,
     encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu,
     gdn_deferred_slab_bytes, plan_block_sparse_splits_r8, required_gated_hc_kernels,
@@ -31,10 +32,10 @@ use metal::nn::gated_hc::{
     BlockPoolMeanShape, BlockPoolRmsNormMropeShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
     BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane, CaptureCompactTreeLane,
     DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDeferredLaneArg,
-    GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc,
-    NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
-    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
-    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
+    GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcUpGatedMixQ8Shape,
+    NgramHashLaneDesc, NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape,
+    QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
+    TreeVerifyPrepShape, BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL, BLOCK_SPARSE_MAX_SPLITS,
     NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
@@ -3919,6 +3920,176 @@ pub(super) fn verify_gated_hc_block_sparse(
                 worst_rel = worst_rel.max(r);
                 cases += 1;
             }
+        }
+    }
+
+    // Fused single-token (`r = 1`) Q8G64 HC kernels:
+    // `hc_down_inject_q8_g64_r1_f32` (Separate Q8 + BF16 inject, Folded Q8, MixOnly Q8)
+    // and `hc_up_gated_mix_q8_g64_r1_f32` against FP64 reference.
+    {
+        let num_streams = 4usize;
+        let hidden = 128usize;
+        let lowrank = 64usize;
+        let in_f = num_streams * hidden;
+        let inv_scale = 1.0f32 / (num_streams as f32);
+        let groups_in = in_f / 64;
+        let groups_lr = lowrank / 64;
+        let normed = prng_f32(in_f, 9701, 0.5);
+        let normed_b = device
+            .buffer_from_bytes(&f32_bytes(&normed))
+            .map_err(|e| gpu_err("q8_r1.normed", e))?;
+
+        struct Q8Fixture {
+            codes: Vec<u8>,
+            scales: Vec<u16>,
+            biases: Vec<u16>,
+            packed_buf: Buffer,
+            scales_buf: Buffer,
+            biases_buf: Buffer,
+        }
+        let make_q8_bufs = |rows: usize, cols: usize, seed: u64| -> Result<Q8Fixture, String> {
+            let groups = cols / 64;
+            let codes: Vec<u8> = (0..rows * cols)
+                .map(|i| ((i.wrapping_mul(37 + seed as usize).wrapping_add(13)) & 0xFF) as u8)
+                .collect();
+            let scales: Vec<u16> = prng_f32(rows * groups, seed + 1, 0.002)
+                .into_iter()
+                .map(|v| bf16_bits(v.abs() + 0.0004))
+                .collect();
+            let biases: Vec<u16> = prng_f32(rows * groups, seed + 2, 0.015)
+                .into_iter()
+                .map(bf16_bits)
+                .collect();
+            let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = biases.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let packed_buf = device
+                .buffer_from_bytes(&codes)
+                .map_err(|e| gpu_err("q8_r1.packed", e))?;
+            let scales_buf = device
+                .buffer_from_bytes(&s_bytes)
+                .map_err(|e| gpu_err("q8_r1.scales", e))?;
+            let biases_buf = device
+                .buffer_from_bytes(&b_bytes)
+                .map_err(|e| gpu_err("q8_r1.biases", e))?;
+            Ok(Q8Fixture {
+                codes,
+                scales,
+                biases,
+                packed_buf,
+                scales_buf,
+                biases_buf,
+            })
+        };
+
+        let down_fix = make_q8_bufs(lowrank, in_f, 9710)?;
+        let inj_bf16: Vec<u16> = prng_f32(num_streams * in_f, 9720, 0.05)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let inj_bf16_bytes: Vec<u8> = inj_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let inj_bf16_b = device
+            .buffer_from_bytes(&inj_bf16_bytes)
+            .map_err(|e| gpu_err("q8_r1.inj_bf16", e))?;
+        let up_fix = make_q8_bufs(in_f, lowrank, 9730)?;
+
+        let down_out_b = device
+            .buffer(lowrank * 4)
+            .map_err(|e| gpu_err("q8_r1.down_out", e))?;
+        let inj_out_b = device
+            .buffer(num_streams * 4)
+            .map_err(|e| gpu_err("q8_r1.inj_out", e))?;
+        let mixed_out_b = device
+            .buffer(hidden * 4)
+            .map_err(|e| gpu_err("q8_r1.mixed_out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("q8_r1.enc", e))?;
+        encode_hc_down_inject_q8_g64_r1(
+            &enc,
+            lowrank,
+            num_streams,
+            in_f,
+            inv_scale,
+            &normed_b,
+            &down_fix.packed_buf,
+            &down_fix.scales_buf,
+            &down_fix.biases_buf,
+            Some(&inj_bf16_b),
+            &down_out_b,
+            Some(&inj_out_b),
+        )
+        .map_err(|e| gpu_err("hc_down_inject_q8_g64_r1", e))?;
+        encode_hc_up_gated_mix_q8_g64_r1(
+            &enc,
+            HcUpGatedMixQ8Shape::new(num_streams, hidden, lowrank)
+                .map_err(|e| gpu_err("q8_r1.up_shape", e))?,
+            &down_out_b,
+            &normed_b,
+            &up_fix.packed_buf,
+            &up_fix.scales_buf,
+            &up_fix.biases_buf,
+            &mixed_out_b,
+        )
+        .map_err(|e| gpu_err("hc_up_gated_mix_q8_g64_r1", e))?;
+        enc.finish().map_err(|e| gpu_err("q8_r1.fin", e))?;
+
+        let mut want_down = vec![0.0f32; lowrank];
+        for (r, slot) in want_down.iter_mut().enumerate() {
+            let mut dot = 0.0f64;
+            for g in 0..groups_in {
+                let sc = f32::from_bits(u32::from(down_fix.scales[r * groups_in + g]) << 16) as f64;
+                let bi = f32::from_bits(u32::from(down_fix.biases[r * groups_in + g]) << 16) as f64;
+                for j in 0..64 {
+                    let q = f64::from(down_fix.codes[r * in_f + g * 64 + j]);
+                    dot += (q * sc + bi) * (normed[g * 64 + j] as f64);
+                }
+            }
+            let v = dot * (inv_scale as f64);
+            *slot = (v / (1.0 + (-v).exp())) as f32;
+        }
+        let mut want_inj = vec![0.0f32; num_streams];
+        for (s, slot) in want_inj.iter_mut().enumerate() {
+            let mut dot = 0.0f64;
+            for (k, &x_val) in normed.iter().enumerate() {
+                let wv = f32::from_bits(u32::from(inj_bf16[s * in_f + k]) << 16) as f64;
+                dot += wv * (x_val as f64);
+            }
+            let v = dot * (inv_scale as f64);
+            *slot = (2.0 / (1.0 + (-v).exp())) as f32;
+        }
+        let mut want_mixed = vec![0.0f32; hidden];
+        for (d, slot) in want_mixed.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for s in 0..num_streams {
+                let row = s * hidden + d;
+                let mut dot = 0.0f64;
+                for g in 0..groups_lr {
+                    let sc =
+                        f32::from_bits(u32::from(up_fix.scales[row * groups_lr + g]) << 16) as f64;
+                    let bi =
+                        f32::from_bits(u32::from(up_fix.biases[row * groups_lr + g]) << 16) as f64;
+                    for j in 0..64 {
+                        let q = f64::from(up_fix.codes[row * lowrank + g * 64 + j]);
+                        dot += (q * sc + bi) * (want_down[g * 64 + j] as f64);
+                    }
+                }
+                let gate = 1.0 / (1.0 + (-dot).exp());
+                acc += gate * (normed[row] as f64);
+            }
+            *slot = (acc * (inv_scale as f64)) as f32;
+        }
+
+        let mut got_down = read_f32_vec(&down_out_b, lowrank)?;
+        let mut got_inj = read_f32_vec(&inj_out_b, num_streams)?;
+        let mut got_mixed = read_f32_vec(&mixed_out_b, hidden)?;
+        for (tag, want, got) in [
+            ("hc_down_inject_q8_g64_r1.down", &want_down, &mut got_down),
+            ("hc_down_inject_q8_g64_r1.inject", &want_inj, &mut got_inj),
+            ("hc_up_gated_mix_q8_g64_r1", &want_mixed, &mut got_mixed),
+        ] {
+            let (a, r) = check_parity(tag, want, got, TOL_ABS, TOL_REL, false)?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
         }
     }
 

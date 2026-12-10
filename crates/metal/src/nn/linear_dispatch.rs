@@ -102,14 +102,14 @@ use super::quant_tensor::{
 };
 use super::relpos_prefill::{MOE_GATHER_X_HALF_KERNEL, Q5_TENSOR_KERNEL, Q5_TENSOR_M64_KERNEL};
 use super::{
-    encode_bf16_matmul_mma, encode_bf16_matmul_tensor_strided, encode_embed_gather_bf16,
-    encode_embed_gather_q4, encode_embed_gather_q5, encode_embed_gather_q6, encode_embed_gather_q8,
-    encode_fwht32_in_f32, encode_fwht32_in_to_f16, encode_fwht32_in_to_f16_rowsums,
-    encode_fwht32_in_to_i8_g64, encode_fwht32_in_to_tensor_f16, encode_fwht32_out_f32,
-    encode_mma_f32_to_f16, encode_q4_matmul_mma, encode_q4_matmul_mma_half,
-    encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16_bf16_out,
-    encode_q4_matmul_rows, encode_q4_matmul_scalar, encode_q4_matmul_skinny_f16,
-    encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_f16_bf16_out,
+    bf16_matmul_splitk_partials_bytes, encode_bf16_matmul_mma, encode_bf16_matmul_splitk,
+    encode_bf16_matmul_tensor_strided, encode_embed_gather_bf16, encode_embed_gather_q4,
+    encode_embed_gather_q5, encode_embed_gather_q6, encode_embed_gather_q8, encode_fwht32_in_f32,
+    encode_fwht32_in_to_f16, encode_fwht32_in_to_f16_rowsums, encode_fwht32_in_to_i8_g64,
+    encode_fwht32_in_to_tensor_f16, encode_fwht32_out_f32, encode_mma_f32_to_f16,
+    encode_q4_matmul_mma, encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide,
+    encode_q4_matmul_mma_half_wide_f16_bf16_out, encode_q4_matmul_rows, encode_q4_matmul_scalar,
+    encode_q4_matmul_skinny_f16, encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_f16_bf16_out,
     encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_bf16_out,
     encode_q4_matmul_tensor_w4a8_i8, encode_q4_matmul_tensor_w4a8_i8_bf16_out,
     encode_q5_matmul_mma, encode_q5_matmul_row, encode_q5_matmul_skinny, encode_q6_matmul_mma,
@@ -117,20 +117,20 @@ use super::{
     encode_q8_matmul_skinny, q4_tensor_padded_rows, skinny_padded_rows, skinny_row_sums_bytes,
     w4a8_codes_bytes, w4a8_scales_bytes, Bf16TileShape, Buffer, Device, Encoder, GpuError,
     HalfMmaMatmulShape, MmaMatmulShape, Range, TensorMatmulShape, BF16_BFLOAT_MMA_KERNEL,
-    BF16_MMA_KERNEL, BF16_TENSOR_KERNEL, BF16_TO_I8_G64_KERNEL, EMBED_GATHER_BF16_KERNEL,
-    EMBED_GATHER_Q4_KERNEL, EMBED_GATHER_Q5_KERNEL, EMBED_GATHER_Q6_KERNEL, EMBED_GATHER_Q8_KERNEL,
-    F32_TO_BF16_KERNEL, F32_TO_F16_KERNEL, F32_TO_I8_G64_KERNEL, FWHT32_IN_F32_KERNEL,
-    FWHT32_IN_TO_F16_KERNEL, FWHT32_IN_TO_F16_ROWSUMS_KERNEL, FWHT32_IN_TO_I8_G64_KERNEL,
-    FWHT32_OUT_F32_KERNEL, MMA_F32_TO_F16_KERNEL, Q4_GROUP, Q4_HALF_MMA_KERNEL,
-    Q4_HALF_MMA_OUT_PER_GROUP, Q4_HALF_MMA_WIDE_BF16_KERNEL, Q4_HALF_MMA_WIDE_KERNEL,
-    Q4_MMA_KERNEL, Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_ROW_WIDTH, Q4_SCALAR_KERNEL,
-    Q4_TENSOR_BF16_KERNEL, Q4_TENSOR_BF16_M32_KERNEL, Q4_TENSOR_BF16_M64_KERNEL, Q4_TENSOR_KERNEL,
-    Q4_TENSOR_M32_KERNEL, Q4_TENSOR_M64_KERNEL, Q4_TENSOR_W4A8_BF16_KERNEL,
-    Q4_TENSOR_W4A8_BF16_M64_KERNEL, Q4_TENSOR_W4A8_KERNEL, Q4_TENSOR_W4A8_M32_KERNEL,
-    Q4_TENSOR_W4A8_M64_KERNEL, Q5_MMA_KERNEL, Q5_ROW_KERNEL, Q5_SKINNY_KERNEL, Q6_MMA_KERNEL,
-    Q6_ROW_KERNEL, Q6_SKINNY_KERNEL, Q6_TENSOR_KERNEL, Q6_TENSOR_M64_KERNEL, Q8_MMA_KERNEL,
-    Q8_ROW_KERNEL, Q8_SKINNY_KERNEL, Q8_TENSOR_KERNEL, Q8_TENSOR_M64_KERNEL,
-    SKINNY_F32_TO_F16_ROWSUMS_KERNEL,
+    BF16_MMA_KERNEL, BF16_SPLITK_PARTIAL_KERNEL, BF16_SPLITK_REDUCE_KERNEL, BF16_TENSOR_KERNEL,
+    BF16_TO_I8_G64_KERNEL, EMBED_GATHER_BF16_KERNEL, EMBED_GATHER_Q4_KERNEL,
+    EMBED_GATHER_Q5_KERNEL, EMBED_GATHER_Q6_KERNEL, EMBED_GATHER_Q8_KERNEL, F32_TO_BF16_KERNEL,
+    F32_TO_F16_KERNEL, F32_TO_I8_G64_KERNEL, FWHT32_IN_F32_KERNEL, FWHT32_IN_TO_F16_KERNEL,
+    FWHT32_IN_TO_F16_ROWSUMS_KERNEL, FWHT32_IN_TO_I8_G64_KERNEL, FWHT32_OUT_F32_KERNEL,
+    MMA_F32_TO_F16_KERNEL, Q4_GROUP, Q4_HALF_MMA_KERNEL, Q4_HALF_MMA_OUT_PER_GROUP,
+    Q4_HALF_MMA_WIDE_BF16_KERNEL, Q4_HALF_MMA_WIDE_KERNEL, Q4_MMA_KERNEL, Q4_ROW_GROUP_KERNEL,
+    Q4_ROW_KERNEL, Q4_ROW_WIDTH, Q4_SCALAR_KERNEL, Q4_TENSOR_BF16_KERNEL,
+    Q4_TENSOR_BF16_M32_KERNEL, Q4_TENSOR_BF16_M64_KERNEL, Q4_TENSOR_KERNEL, Q4_TENSOR_M32_KERNEL,
+    Q4_TENSOR_M64_KERNEL, Q4_TENSOR_W4A8_BF16_KERNEL, Q4_TENSOR_W4A8_BF16_M64_KERNEL,
+    Q4_TENSOR_W4A8_KERNEL, Q4_TENSOR_W4A8_M32_KERNEL, Q4_TENSOR_W4A8_M64_KERNEL, Q5_MMA_KERNEL,
+    Q5_ROW_KERNEL, Q5_SKINNY_KERNEL, Q6_MMA_KERNEL, Q6_ROW_KERNEL, Q6_SKINNY_KERNEL,
+    Q6_TENSOR_KERNEL, Q6_TENSOR_M64_KERNEL, Q8_MMA_KERNEL, Q8_ROW_KERNEL, Q8_SKINNY_KERNEL,
+    Q8_TENSOR_KERNEL, Q8_TENSOR_M64_KERNEL, SKINNY_F32_TO_F16_ROWSUMS_KERNEL,
 };
 
 /// Unquantized FP32 embedding gather kernel (`nn_core.metal`).
@@ -813,9 +813,23 @@ const K_Q8_W8A8: &[&str] = &[
     Q8_REPACK_PLANAR_G64_KERNEL,
 ];
 
-const K_BF16_ROW: &[&str] = &[BF16_KERNEL];
-const K_BF16_BFLOAT_MMA: &[&str] = &[BF16_KERNEL, BF16_BFLOAT_MMA_KERNEL];
-const K_BF16_MMA: &[&str] = &[BF16_MMA_KERNEL, BF16_KERNEL];
+const K_BF16_ROW: &[&str] = &[
+    BF16_KERNEL,
+    BF16_SPLITK_PARTIAL_KERNEL,
+    BF16_SPLITK_REDUCE_KERNEL,
+];
+const K_BF16_BFLOAT_MMA: &[&str] = &[
+    BF16_KERNEL,
+    BF16_BFLOAT_MMA_KERNEL,
+    BF16_SPLITK_PARTIAL_KERNEL,
+    BF16_SPLITK_REDUCE_KERNEL,
+];
+const K_BF16_MMA: &[&str] = &[
+    BF16_MMA_KERNEL,
+    BF16_KERNEL,
+    BF16_SPLITK_PARTIAL_KERNEL,
+    BF16_SPLITK_REDUCE_KERNEL,
+];
 const K_BF16_TENSOR: &[&str] = &[
     F32_TO_BF16_KERNEL,
     F32_TO_F16_KERNEL,
@@ -824,6 +838,8 @@ const K_BF16_TENSOR: &[&str] = &[
     super::BF16_F16A_TENSOR_M64_KERNEL,
     super::BF16_F16A_TENSOR_SK4_M16_KERNEL,
     BF16_KERNEL,
+    BF16_SPLITK_PARTIAL_KERNEL,
+    BF16_SPLITK_REDUCE_KERNEL,
 ];
 
 const K_FP8_BLOCK: &[&str] = &[FP8_KERNEL];
@@ -5187,6 +5203,33 @@ fn encode_linear_bf16_typed(
         LinearInput::MxuF16G64(_) => unreachable!("rejected above"),
         LinearInput::F32(f32_act) => {
             let x = f32_act.buf();
+            if rows <= 32
+                && out_features <= 32
+                && in_features >= 1024
+                && in_features.is_multiple_of(4)
+                && encoder.supports_bf16_splitk()
+                && x.span_offset().is_multiple_of(16)
+                && (x.gpu_address() as usize).is_multiple_of(16)
+                && weight.span_offset().is_multiple_of(8)
+                && (weight.gpu_address() as usize).is_multiple_of(8)
+            {
+                let partials_bytes =
+                    bf16_matmul_splitk_partials_bytes(rows, out_features, in_features);
+                if let Some(partials_buf) = activation_view(encoder, scratch, partials_bytes)? {
+                    encode_bf16_matmul_splitk(
+                        encoder,
+                        rows,
+                        out_features,
+                        in_features,
+                        x,
+                        weight,
+                        &partials_buf,
+                        out,
+                        out_features,
+                    )?;
+                    return Ok(LinearBackend::Bf16Row);
+                }
+            }
             match target {
                 LinearBackend::Bf16Tensor => {
                     let padded_rows = rows.div_ceil(64) * 64;

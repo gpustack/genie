@@ -114,19 +114,19 @@ pub use gated_hc::{
     encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16,
     encode_gdn_norm_sigmoid_to_f16_into, encode_gdn_step_batched8_r1_f32,
     encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
-    encode_grouped_rmsnorm, encode_hc_down_inject_q4_g64_r1, encode_hc_gated_mix,
-    encode_hc_gated_mix_bf16_to_f16_g64, encode_hc_gated_mix_bf16_to_f16_g64_into,
-    encode_hc_gated_mix_to_f16_g64, encode_hc_gated_mix_to_f16_g64_into, encode_hc_inject_gate,
-    encode_hc_inject_scale_add, encode_hc_inject_scale_add_bf16_rows,
-    encode_hc_inject_scale_add_rmsnorm, encode_hc_inject_scale_add_rmsnorm_bf16_rows,
-    encode_hc_inject_scale_add_rmsnorm_f16, encode_hc_inject_scale_add_rmsnorm_f16_g64,
-    encode_hc_inject_scale_add_rmsnorm_f16_g64_into, encode_hc_inject_scale_add_rmsnorm_f16_into,
-    encode_hc_mxu_g64_r1, encode_hc_silu_scale, encode_hc_split_silu_inject_gate,
-    encode_hc_split_silu_inject_to_f16_g64, encode_hc_split_silu_inject_to_f16_g64_into,
-    encode_hc_split_silu_inject_to_f16_g64_splitk,
+    encode_grouped_rmsnorm, encode_hc_down_inject_q4_g64_r1, encode_hc_down_inject_q8_g64_r1,
+    encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64,
+    encode_hc_gated_mix_bf16_to_f16_g64_into, encode_hc_gated_mix_to_f16_g64,
+    encode_hc_gated_mix_to_f16_g64_into, encode_hc_inject_gate, encode_hc_inject_scale_add,
+    encode_hc_inject_scale_add_bf16_rows, encode_hc_inject_scale_add_rmsnorm,
+    encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16,
+    encode_hc_inject_scale_add_rmsnorm_f16_g64, encode_hc_inject_scale_add_rmsnorm_f16_g64_into,
+    encode_hc_inject_scale_add_rmsnorm_f16_into, encode_hc_mxu_g64_r1, encode_hc_silu_scale,
+    encode_hc_split_silu_inject_gate, encode_hc_split_silu_inject_to_f16_g64,
+    encode_hc_split_silu_inject_to_f16_g64_into, encode_hc_split_silu_inject_to_f16_g64_splitk,
     encode_hc_split_silu_inject_to_f16_g64_splitk_into, encode_hc_split_silu_inject_to_f16_splitk,
     encode_hc_split_silu_inject_to_f16_splitk_into, encode_hc_up_gated_mix_q4_g64_r1,
-    encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_hc_up_gated_mix_q8_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_compact_tree_kv_batched10, encode_qsa_decode_prep_bf16_batched4_f32,
     encode_qsa_decode_prep_bf16_batched4_with_idx_format,
     encode_qsa_multirow_prep_bf16_batched4_f32,
@@ -141,22 +141,23 @@ pub use gated_hc::{
     BlockSparseTreeBufR8Lane, BlockSparseTreeR8Batched8Workspace, CaptureCompactTreeLane,
     DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodePrepShape,
     GdnDeferredLaneArg, GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape,
-    HcInjectRmsNormShape, HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, NgramHashLaneDesc,
-    NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
-    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
-    BF16_ROUTER_SHARED_GATE_F16X_KERNEL, BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
-    BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
-    BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
-    BLOCK_INDEXER_SCORE_BF16_KERNEL, BLOCK_INDEXER_SCORE_KERNEL,
-    BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL, BLOCK_INDEXER_SCORE_TENSOR_KERNEL,
-    BLOCK_INDEXER_TOPK_BATCHED8_KERNEL, BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL,
-    BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL, BLOCK_SPARSE_GQA_KERNEL,
-    BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL, BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL,
-    BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL, BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
-    BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
-    BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
-    BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL,
-    BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_FP32_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL,
+    HcInjectRmsNormShape, HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, HcUpGatedMixQ8Shape,
+    NgramHashLaneDesc, NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape,
+    QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
+    TreeVerifyPrepShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+    BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL, BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL,
+    BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_SCORE_BF16_KERNEL,
+    BLOCK_INDEXER_SCORE_KERNEL, BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL,
+    BLOCK_INDEXER_SCORE_TENSOR_KERNEL, BLOCK_INDEXER_TOPK_BATCHED8_KERNEL,
+    BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL, BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_KERNEL, BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL, BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL, BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_FP32_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_KERNEL,
@@ -180,13 +181,14 @@ pub use gated_hc::{
     GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL, GDN_NORM_SIGMOID_KERNEL,
     GDN_NORM_SIGMOID_TO_F16_KERNEL, GDN_STEP_BATCHED8_R1_KERNEL, GDN_STEP_DEFERRED_BATCHED8_KERNEL,
     GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL, GROUPED_RMSNORM_KERNEL,
-    HC_DOWN_INJECT_Q4_G64_R1_KERNEL, HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL, HC_GATED_MIX_KERNEL,
-    HC_GATED_MIX_TO_F16_G64_KERNEL, HC_GATED_MIX_VEC4_KERNEL, HC_INJECT_GATE_KERNEL,
-    HC_INJECT_SCALE_ADD_KERNEL, HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
-    HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL, HC_INJECT_SCALE_ADD_RMSNORM_KERNEL,
-    HC_SILU_SCALE_KERNEL, HC_SPLIT_SILU_INJECT_GATE_KERNEL, HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL,
-    HC_SPLIT_SILU_INJECT_TO_F16_KERNEL, HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
-    HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL, MAX_BLOCK_SPARSE_HEAD_DIM, MAX_DILATED_CONV_STATE_LEN,
+    HC_DOWN_INJECT_Q4_G64_R1_KERNEL, HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL,
+    HC_DOWN_INJECT_Q8_G64_R1_KERNEL, HC_GATED_MIX_KERNEL, HC_GATED_MIX_TO_F16_G64_KERNEL,
+    HC_GATED_MIX_VEC4_KERNEL, HC_INJECT_GATE_KERNEL, HC_INJECT_SCALE_ADD_KERNEL,
+    HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL, HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL,
+    HC_INJECT_SCALE_ADD_RMSNORM_KERNEL, HC_SILU_SCALE_KERNEL, HC_SPLIT_SILU_INJECT_GATE_KERNEL,
+    HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL, HC_SPLIT_SILU_INJECT_TO_F16_KERNEL,
+    HC_UP_GATED_MIX_Q4_G64_R1_KERNEL, HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL,
+    HC_UP_GATED_MIX_Q8_G64_R1_KERNEL, MAX_BLOCK_SPARSE_HEAD_DIM, MAX_DILATED_CONV_STATE_LEN,
     MAX_GDN_BATCHED_DECODE_LANES, MAX_GDN_COMPACT_BATCHED_SLABS, MAX_QSA_BATCHED_DECODE_LANES,
     MAX_QSA_BATCHED_VERIFY_LANES, MAX_QSA_COMPACT_BATCHED_LAYERS, NGRAM_HASH_MAX_HEADS,
     NGRAM_HASH_MAX_SIZE, NGRAM_HASH_SPLITMIX64_U32_KERNEL, QSA_COMPACT_TREE_KV_BATCHED10_KERNEL,
@@ -1183,6 +1185,8 @@ impl Device {
         {
             for &name in &[
                 BF16_MMA_KERNEL,
+                BF16_SPLITK_PARTIAL_KERNEL,
+                BF16_SPLITK_REDUCE_KERNEL,
                 BF16_TENSOR_KERNEL,
                 BF16_TENSOR_M32_KERNEL,
                 BF16_TENSOR_BIAS_BF16_KERNEL,
@@ -1817,6 +1821,19 @@ impl Device {
             pso.thread_execution_width() == SIMDGROUP_WIDTH
                 && pso.max_total_threads_per_threadgroup() >= BF16_MMA_LANES
         })
+    }
+
+    /// Whether this device compiled the two-pass Split-K BF16 projection
+    /// (`bf16_matmul_splitk_partial` + `bf16_matmul_splitk_reduce`) with full
+    /// 4-simdgroup capacity.
+    pub fn supports_bf16_splitk(&self) -> bool {
+        self.pipelines
+            .get(BF16_SPLITK_PARTIAL_KERNEL)
+            .is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup() >= BF16_SPLITK_LANES
+            })
+            && self.pipelines.contains_key(BF16_SPLITK_REDUCE_KERNEL)
     }
 
     /// Whether this device compiled the Apple10 Metal 4 W4A8 (`int8 x int8 -> int32`)
@@ -3182,6 +3199,11 @@ impl Encoder<'_> {
     /// Whether this device compiled the many-row `simdgroup_matrix` BF16 matmul.
     pub fn supports_bf16_mma(&self) -> bool {
         self.device.supports_bf16_mma()
+    }
+
+    /// Whether this device compiled the two-pass Split-K BF16 matmul.
+    pub fn supports_bf16_splitk(&self) -> bool {
+        self.device.supports_bf16_splitk()
     }
 
     /// Whether this device compiled the `q5_matmul_skinny` (`M = 2..=8`) HMMA pipeline.
@@ -16011,6 +16033,202 @@ pub const BF16_MMA_KERNEL: &str = "bf16_matmul_mma";
 
 /// Threads per threadgroup for [`BF16_MMA_KERNEL`] (four 32-lane simdgroups).
 pub const BF16_MMA_LANES: usize = 4 * SIMDGROUP_WIDTH;
+
+/// Split-K narrow-N, wide-K BF16 projection partial kernel (`nn_bf16.metal`).
+pub const BF16_SPLITK_PARTIAL_KERNEL: &str = "bf16_matmul_splitk_partial";
+
+/// Split-K narrow-N, wide-K BF16 projection reduction kernel (`nn_bf16.metal`).
+pub const BF16_SPLITK_REDUCE_KERNEL: &str = "bf16_matmul_splitk_reduce";
+
+/// Kernel list for the two-pass Split-K BF16 projection (`nn_bf16.metal`).
+pub const BF16_SPLITK_KERNELS: &[&str] = &[BF16_SPLITK_PARTIAL_KERNEL, BF16_SPLITK_REDUCE_KERNEL];
+
+/// Threads per threadgroup for [`BF16_SPLITK_PARTIAL_KERNEL`] (four 32-lane simdgroups).
+pub const BF16_SPLITK_LANES: usize = 4 * SIMDGROUP_WIDTH;
+
+/// Compute the Split-K partition count for `in_features` in
+/// [`encode_bf16_matmul_splitk`].
+///
+/// Returns `64` when `in_features >= 4096`, `32` when `in_features >= 1024`,
+/// and `16` otherwise, capped at `ceil((in_features / 4) / 32).max(1)` so no
+/// empty splits waste threadgroups.
+pub fn bf16_matmul_splitk_splits(in_features: usize) -> usize {
+    let target = if in_features >= 4096 {
+        64
+    } else if in_features >= 1024 {
+        32
+    } else {
+        16
+    };
+    let max_useful = (in_features / 4).div_ceil(SIMDGROUP_WIDTH).max(1);
+    target.min(max_useful)
+}
+
+/// Scratch byte capacity required for [`encode_bf16_matmul_splitk`] partials
+/// (`[rows, out_features, k_splits]` FP32).
+pub fn bf16_matmul_splitk_partials_bytes(
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+) -> usize {
+    let k_splits = bf16_matmul_splitk_splits(in_features);
+    k_splits * rows * out_features * size_of::<f32>()
+}
+
+/// Bind and dispatch the two-pass zero-barrier Split-K BF16 linear projection
+/// (`bf16_matmul_splitk_partial` + `bf16_matmul_splitk_reduce`) for
+/// `out[r, n] = sum_k x[r, k] * bf16(weight[n, k])`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_matmul_splitk(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x: &Buffer,
+    weight: &Buffer,
+    partials: &Buffer,
+    out: &Buffer,
+    out_stride: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_splitk dimensions must be non-zero (got rows={rows}, out_features={out_features}, in_features={in_features})"
+        )));
+    }
+    if !in_features.is_multiple_of(4) {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_splitk requires in_features % 4 == 0 (got {in_features})"
+        )));
+    }
+    if out_stride < out_features {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_splitk requires out_stride ({out_stride}) >= out_features ({out_features})"
+        )));
+    }
+
+    let check_align = |buf: &Buffer, align: usize, label: &str| -> Result<(), GpuError> {
+        if !buf.span_offset().is_multiple_of(align)
+            || !(buf.gpu_address() as usize).is_multiple_of(align)
+        {
+            return Err(GpuError::Encode(format!(
+                "bf16_matmul_splitk {label} must be {align}B-aligned (span_offset={}, gpu_address={:#x})",
+                buf.span_offset(),
+                buf.gpu_address()
+            )));
+        }
+        Ok(())
+    };
+    check_align(x, 16, "x")?;
+    check_align(weight, 8, "weight")?;
+    check_align(partials, 4, "partials")?;
+    check_align(out, 4, "out")?;
+
+    let k_splits = bf16_matmul_splitk_splits(in_features);
+    let rows_u32 = u32::try_from(rows)
+        .map_err(|_| GpuError::Encode(format!("bf16_matmul_splitk rows overflow u32: {rows}")))?;
+    let out_u32 = u32::try_from(out_features).map_err(|_| {
+        GpuError::Encode(format!(
+            "bf16_matmul_splitk out_features overflow u32: {out_features}"
+        ))
+    })?;
+    let in_u32 = u32::try_from(in_features).map_err(|_| {
+        GpuError::Encode(format!(
+            "bf16_matmul_splitk in_features overflow u32: {in_features}"
+        ))
+    })?;
+    let k_splits_u32 = u32::try_from(k_splits).map_err(|_| {
+        GpuError::Encode(format!(
+            "bf16_matmul_splitk k_splits overflow u32: {k_splits}"
+        ))
+    })?;
+    let out_stride_u32 = u32::try_from(out_stride).map_err(|_| {
+        GpuError::Encode(format!(
+            "bf16_matmul_splitk out_stride overflow u32: {out_stride}"
+        ))
+    })?;
+    let total = rows.checked_mul(out_features).ok_or_else(|| {
+        GpuError::Encode("bf16_matmul_splitk rows * out_features overflow".into())
+    })?;
+    let _total_u32 = u32::try_from(total).map_err(|_| {
+        GpuError::Encode(format!(
+            "bf16_matmul_splitk rows * out_features overflow u32: {total}"
+        ))
+    })?;
+
+    let x_bytes = rows
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("bf16_matmul_splitk x byte size overflow".into()))?;
+    let w_bytes = out_features
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("bf16_matmul_splitk weight byte size overflow".into()))?;
+    let partials_bytes = k_splits
+        .checked_mul(total)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("bf16_matmul_splitk partials byte size overflow".into()))?;
+    let out_bytes = (rows - 1)
+        .checked_mul(out_stride)
+        .and_then(|n| n.checked_add(out_features))
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("bf16_matmul_splitk out byte size overflow".into()))?;
+
+    let check_len = |buf: &Buffer, needed: usize, label: &str| -> Result<(), GpuError> {
+        if buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "bf16_matmul_splitk {label} buffer holds {} bytes, need at least {needed}",
+                buf.len()
+            )));
+        }
+        Ok(())
+    };
+    check_len(x, x_bytes, "x")?;
+    check_len(weight, w_bytes, "weight")?;
+    check_len(partials, partials_bytes, "partials")?;
+    check_len(out, out_bytes, "out")?;
+
+    ensure_disjoint_buffers(
+        partials,
+        "bf16_matmul_splitk partials",
+        x,
+        "bf16_matmul_splitk x",
+    )?;
+    ensure_disjoint_buffers(
+        partials,
+        "bf16_matmul_splitk partials",
+        weight,
+        "bf16_matmul_splitk weight",
+    )?;
+    ensure_disjoint_buffers(
+        partials,
+        "bf16_matmul_splitk partials",
+        out,
+        "bf16_matmul_splitk out",
+    )?;
+
+    encoder.bind(0, x);
+    encoder.bind(1, weight);
+    encoder.bind(2, partials);
+    encoder.set_u32x4(3, [rows_u32, out_u32, in_u32, k_splits_u32]);
+    encoder.dispatch_threadgroups_3d(
+        BF16_SPLITK_PARTIAL_KERNEL,
+        k_splits,
+        out_features.div_ceil(4),
+        rows.div_ceil(8),
+        BF16_SPLITK_LANES,
+    )?;
+
+    encoder.bind(0, partials);
+    encoder.bind(1, out);
+    encoder.set_u32x4(2, [rows_u32, out_u32, k_splits_u32, out_stride_u32]);
+    encoder.dispatch_threadgroups(
+        BF16_SPLITK_REDUCE_KERNEL,
+        total.div_ceil(4),
+        1,
+        BF16_SPLITK_LANES,
+    )?;
+    Ok(())
+}
 
 /// Minimum row count routed to [`BF16_TENSOR_KERNEL`] / [`BF16_MMA_KERNEL`]
 /// inside [`encode_bf16_tile_matmul`].

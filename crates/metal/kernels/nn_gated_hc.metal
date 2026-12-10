@@ -2502,6 +2502,14 @@ struct HcDownInjectQ4Params {
     float inv_scale;
 };
 
+struct HcDownInjectQ8Params {
+    uint lowrank;
+    uint inject_rows;
+    uint in_features;
+    float inv_scale;
+    uint inject_is_bf16;
+};
+
 struct HcDownInjectMxuPartParams {
     uint out_features;
     uint in_features;
@@ -2781,6 +2789,20 @@ inline float gated_hc_bf16_to_f32(ushort bits) {
     return as_type<float>(uint(bits) << 16u);
 }
 
+inline float gated_hc_q8_dot8(uint2 words, float4 lo, float4 hi) {
+    const float4 q0 = float4(as_type<uchar4>(words.x));
+    const float4 q1 = float4(as_type<uchar4>(words.y));
+    const float4 prod = fma(q1, hi, q0 * lo);
+    return (prod.x + prod.y) + (prod.z + prod.w);
+}
+
+inline float gated_hc_bf16_dot8(ushort4 w0_bits, ushort4 w1_bits, float4 lo, float4 hi) {
+    const float4 w0 = as_type<float4>(uint4(w0_bits) << 16u);
+    const float4 w1 = as_type<float4>(uint4(w1_bits) << 16u);
+    const float4 prod = fma(w1, hi, w0 * lo);
+    return (prod.x + prod.y) + (prod.z + prod.w);
+}
+
 // Single-token (`M = 1`) fused Q4G64 `input_mix_up [num_streams * hidden_size, lowrank]`
 // + `hc_gated_mix` (`num_streams <= 8`, `lowrank % 64 == 0`, 0 B SRAM, 0 barriers):
 // 1 simdgroup evaluates all `num_streams` gate rows `(s * hidden_size + d)` for column `d`
@@ -2858,6 +2880,100 @@ kernel void hc_up_gated_mix_q4_g64_r1_f32(
             const float4 sx4 = a0 + a1;
             const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
             tot = fma(gated_hc_q4_dot8(packed[row * packed_stride + w_off], a0, a1, 0.0f),
+                      gated_hc_bf16_to_f32(scales[row * group_stride + g_off]),
+                      fma(sum_x, gated_hc_bf16_to_f32(biases[row * group_stride + g_off]), tot));
+        }
+        const float up_s = simd_sum(tot);
+        if (lane == 0u) {
+            const float g = 1.0f / (1.0f + exp(-up_s));
+            acc_mix = fma(g, normed[row], acc_mix);
+        }
+    }
+    if (lane == 0u) {
+        out[d] = acc_mix * p.inv_num_streams;
+    }
+}
+
+// Single-token (`M = 1`) fused Q8G64 `input_mix_up [num_streams * hidden_size, lowrank]`
+// + `hc_gated_mix` (`num_streams <= 8`, `lowrank % 64 == 0`, 0 B SRAM, 0 barriers):
+// 1 simdgroup evaluates all `num_streams` gate rows `(s * hidden_size + d)` for column `d`
+// sharing `down_act [lowrank]` in registers, and writes `mixed[d]` directly.
+// Grid: `(ceil_div(hidden_size, 4), 1, 1)`, threadgroup: `(128, 1, 1)`.
+kernel void hc_up_gated_mix_q8_g64_r1_f32(
+    device const float* down_act [[buffer(0)]],
+    device const float* normed [[buffer(1)]],
+    device const uint* packed [[buffer(2)]],
+    device const ushort* scales [[buffer(3)]],
+    device const ushort* biases [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant HcUpGatedMixQ4Params& p [[buffer(6)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint d = tg_idx * 4u + uint(sg);
+    if (d >= p.hidden_size || p.lowrank == 0u || (p.lowrank & 63u) != 0u || p.num_streams == 0u || p.num_streams > 8u) {
+        return;
+    }
+
+    const ulong packed_stride = ulong(p.lowrank >> 2u);
+    const ulong group_stride = ulong(p.lowrank >> 6u);
+    const uint chunks8 = p.lowrank >> 3u;
+
+    if (p.num_streams == 4u) {
+        const ulong r0 = ulong(d);
+        const ulong r1 = ulong(p.hidden_size) + r0;
+        const ulong r2 = ulong(2u * p.hidden_size) + r0;
+        const ulong r3 = ulong(3u * p.hidden_size) + r0;
+        device const uint2* w0 = reinterpret_cast<device const uint2*>(packed + r0 * packed_stride);
+        device const uint2* w1 = reinterpret_cast<device const uint2*>(packed + r1 * packed_stride);
+        device const uint2* w2 = reinterpret_cast<device const uint2*>(packed + r2 * packed_stride);
+        device const uint2* w3 = reinterpret_cast<device const uint2*>(packed + r3 * packed_stride);
+        float4 total = float4(0.0f);
+        for (uint c8 = uint(lane); c8 < chunks8; c8 += 32u) {
+            const ulong g_off = ulong(c8 >> 3u);
+            device const float* x_ptr = down_act + ulong(c8 * 8u);
+            const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+            const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+            const float4 sx4 = a0 + a1;
+            const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+
+            total.x = fma(gated_hc_q8_dot8(w0[c8], a0, a1),
+                          gated_hc_bf16_to_f32(scales[r0 * group_stride + g_off]),
+                          fma(sum_x, gated_hc_bf16_to_f32(biases[r0 * group_stride + g_off]), total.x));
+            total.y = fma(gated_hc_q8_dot8(w1[c8], a0, a1),
+                          gated_hc_bf16_to_f32(scales[r1 * group_stride + g_off]),
+                          fma(sum_x, gated_hc_bf16_to_f32(biases[r1 * group_stride + g_off]), total.y));
+            total.z = fma(gated_hc_q8_dot8(w2[c8], a0, a1),
+                          gated_hc_bf16_to_f32(scales[r2 * group_stride + g_off]),
+                          fma(sum_x, gated_hc_bf16_to_f32(biases[r2 * group_stride + g_off]), total.z));
+            total.w = fma(gated_hc_q8_dot8(w3[c8], a0, a1),
+                          gated_hc_bf16_to_f32(scales[r3 * group_stride + g_off]),
+                          fma(sum_x, gated_hc_bf16_to_f32(biases[r3 * group_stride + g_off]), total.w));
+        }
+        const float4 up4 = simd_sum(total);
+        if (lane == 0u) {
+            const float4 g4 = 1.0f / (1.0f + exp(-up4));
+            const float acc = fma(g4.x, normed[r0],
+                              fma(g4.y, normed[r1],
+                              fma(g4.z, normed[r2], g4.w * normed[r3])));
+            out[d] = acc * p.inv_num_streams;
+        }
+        return;
+    }
+
+    float acc_mix = 0.0f;
+    for (uint s = 0u; s < p.num_streams; ++s) {
+        const ulong row = ulong(s) * ulong(p.hidden_size) + ulong(d);
+        device const uint2* w_row = reinterpret_cast<device const uint2*>(packed + row * packed_stride);
+        float tot = 0.0f;
+        for (uint c8 = uint(lane); c8 < chunks8; c8 += 32u) {
+            const ulong g_off = ulong(c8 >> 3u);
+            device const float* x_ptr = down_act + ulong(c8 * 8u);
+            const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+            const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+            const float4 sx4 = a0 + a1;
+            const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            tot = fma(gated_hc_q8_dot8(w_row[c8], a0, a1),
                       gated_hc_bf16_to_f32(scales[row * group_stride + g_off]),
                       fma(sum_x, gated_hc_bf16_to_f32(biases[row * group_stride + g_off]), tot));
         }
@@ -3172,6 +3288,198 @@ kernel void hc_down_inject_q4_g64_r1_f32(
         tot = fma(gated_hc_q4_dot8(w_row[c8], a0, a1, 0.0f),
                   gated_hc_bf16_to_f32(s_row[g_off]),
                   fma(sum_x, gated_hc_bf16_to_f32(b_row[g_off]), tot));
+    }
+    const float dot = simd_sum(tot);
+    if (lane == 0u) {
+        const float v = dot * p.inv_scale;
+        if (row < p.lowrank) {
+            down_out[row] = v / (1.0f + exp(-v));
+        } else {
+            inject_out[row - p.lowrank] = 2.0f / (1.0f + exp(-v));
+        }
+    }
+}
+
+// Single-token (`M = 1`) 4-row register-shared x `SK = 4` Q8G64 GEMV + SiLU + inject gate:
+// Supports `Folded` (`inject_is_bf16 == 0`, Q8G64 rows `[0..lowrank + inject_rows)`),
+// `Separate` (`inject_is_bf16 != 0`, Q8G64 down rows `[0..lowrank)` + BF16 inject rows
+// `[0..inject_rows)` from `inject_bf16`), and `MixOnly` (`inject_rows == 0`).
+// Grid: `(ceil_div(lowrank + inject_rows, 4), 1, 1)`, threadgroup: `(128, 1, 1)`.
+kernel void hc_down_inject_q8_g64_r1_f32(
+    device const float* normed [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]],
+    device const ushort* biases [[buffer(3)]],
+    device const ushort* inject_bf16 [[buffer(4)]],
+    device float* down_out [[buffer(5)]],
+    device float* inject_out [[buffer(6)]],
+    constant HcDownInjectQ8Params& p [[buffer(7)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint total_out = p.lowrank + p.inject_rows;
+    const uint r0 = tg_idx * 4u;
+    if (r0 >= total_out || p.lowrank == 0u || p.in_features == 0u || (p.in_features & 63u) != 0u) {
+        return;
+    }
+
+    const ulong packed_stride = ulong(p.in_features >> 2u);
+    const ulong group_stride = ulong(p.in_features >> 6u);
+    const uint total_groups = p.in_features >> 6u;
+
+    if (total_groups >= 4u) {
+        threadgroup float4 sg_tot[4];
+        const uint g_per_sg = (total_groups + 3u) >> 2u;
+        const uint g_start = min(uint(sg) * g_per_sg, total_groups);
+        const uint g_end = min(g_start + g_per_sg, total_groups);
+        const uint c8_start = g_start * 8u;
+        const uint c8_end = g_end * 8u;
+
+        float4 tot = float4(0.0f);
+        if (p.inject_is_bf16 == 0u || p.inject_rows == 0u || r0 + 3u < p.lowrank) {
+            const uint q8_rows = (p.inject_is_bf16 != 0u) ? p.lowrank : total_out;
+            const uint r1 = min(r0 + 1u, q8_rows - 1u);
+            const uint r2 = min(r0 + 2u, q8_rows - 1u);
+            const uint r3 = min(r0 + 3u, q8_rows - 1u);
+            device const uint2* w0 = reinterpret_cast<device const uint2*>(packed + ulong(r0) * packed_stride);
+            device const uint2* w1 = reinterpret_cast<device const uint2*>(packed + ulong(r1) * packed_stride);
+            device const uint2* w2 = reinterpret_cast<device const uint2*>(packed + ulong(r2) * packed_stride);
+            device const uint2* w3 = reinterpret_cast<device const uint2*>(packed + ulong(r3) * packed_stride);
+            device const ushort* s0 = scales + ulong(r0) * group_stride;
+            device const ushort* s1 = scales + ulong(r1) * group_stride;
+            device const ushort* s2 = scales + ulong(r2) * group_stride;
+            device const ushort* s3 = scales + ulong(r3) * group_stride;
+            device const ushort* b0 = biases + ulong(r0) * group_stride;
+            device const ushort* b1 = biases + ulong(r1) * group_stride;
+            device const ushort* b2 = biases + ulong(r2) * group_stride;
+            device const ushort* b3 = biases + ulong(r3) * group_stride;
+
+            for (uint c8 = c8_start + uint(lane); c8 < c8_end; c8 += 32u) {
+                const uint g_off = c8 >> 3u;
+                device const float* x_ptr = normed + ulong(c8 * 8u);
+                const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+                const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+                const float4 sx4 = a0 + a1;
+                const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+
+                tot.x = fma(gated_hc_q8_dot8(w0[c8], a0, a1),
+                            gated_hc_bf16_to_f32(s0[g_off]),
+                            fma(sum_x, gated_hc_bf16_to_f32(b0[g_off]), tot.x));
+                tot.y = fma(gated_hc_q8_dot8(w1[c8], a0, a1),
+                            gated_hc_bf16_to_f32(s1[g_off]),
+                            fma(sum_x, gated_hc_bf16_to_f32(b1[g_off]), tot.y));
+                tot.z = fma(gated_hc_q8_dot8(w2[c8], a0, a1),
+                            gated_hc_bf16_to_f32(s2[g_off]),
+                            fma(sum_x, gated_hc_bf16_to_f32(b2[g_off]), tot.z));
+                tot.w = fma(gated_hc_q8_dot8(w3[c8], a0, a1),
+                            gated_hc_bf16_to_f32(s3[g_off]),
+                            fma(sum_x, gated_hc_bf16_to_f32(b3[g_off]), tot.w));
+            }
+        } else if (r0 >= p.lowrank) {
+            const uint i0 = r0 - p.lowrank;
+            const uint i1 = min(i0 + 1u, p.inject_rows - 1u);
+            const uint i2 = min(i0 + 2u, p.inject_rows - 1u);
+            const uint i3 = min(i0 + 3u, p.inject_rows - 1u);
+            device const ushort4* w0 = reinterpret_cast<device const ushort4*>(
+                inject_bf16 + ulong(i0) * ulong(p.in_features));
+            device const ushort4* w1 = reinterpret_cast<device const ushort4*>(
+                inject_bf16 + ulong(i1) * ulong(p.in_features));
+            device const ushort4* w2 = reinterpret_cast<device const ushort4*>(
+                inject_bf16 + ulong(i2) * ulong(p.in_features));
+            device const ushort4* w3 = reinterpret_cast<device const ushort4*>(
+                inject_bf16 + ulong(i3) * ulong(p.in_features));
+
+            for (uint c8 = c8_start + uint(lane); c8 < c8_end; c8 += 32u) {
+                device const float* x_ptr = normed + ulong(c8 * 8u);
+                const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+                const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+                const uint u4_0 = c8 * 2u;
+                const uint u4_1 = u4_0 + 1u;
+                tot.x += gated_hc_bf16_dot8(w0[u4_0], w0[u4_1], a0, a1);
+                tot.y += gated_hc_bf16_dot8(w1[u4_0], w1[u4_1], a0, a1);
+                tot.z += gated_hc_bf16_dot8(w2[u4_0], w2[u4_1], a0, a1);
+                tot.w += gated_hc_bf16_dot8(w3[u4_0], w3[u4_1], a0, a1);
+            }
+        } else {
+            for (uint c8 = c8_start + uint(lane); c8 < c8_end; c8 += 32u) {
+                const uint g_off = c8 >> 3u;
+                device const float* x_ptr = normed + ulong(c8 * 8u);
+                const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+                const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+                const float4 sx4 = a0 + a1;
+                const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+                const uint u4_0 = c8 * 2u;
+                const uint u4_1 = u4_0 + 1u;
+                #pragma unroll
+                for (uint k = 0u; k < 4u; ++k) {
+                    const uint rk = r0 + k;
+                    if (rk < p.lowrank) {
+                        device const uint2* wk = reinterpret_cast<device const uint2*>(
+                            packed + ulong(rk) * packed_stride);
+                        const float sc = gated_hc_bf16_to_f32(scales[ulong(rk) * group_stride + g_off]);
+                        const float bi = gated_hc_bf16_to_f32(biases[ulong(rk) * group_stride + g_off]);
+                        tot[k] = fma(gated_hc_q8_dot8(wk[c8], a0, a1), sc, fma(sum_x, bi, tot[k]));
+                    } else if (rk < total_out) {
+                        device const ushort4* wk = reinterpret_cast<device const ushort4*>(
+                            inject_bf16 + ulong(rk - p.lowrank) * ulong(p.in_features));
+                        tot[k] += gated_hc_bf16_dot8(wk[u4_0], wk[u4_1], a0, a1);
+                    }
+                }
+            }
+        }
+        tot = simd_sum(tot);
+        if (lane == 0u) {
+            sg_tot[sg] = tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane < 4u) {
+            const uint row = r0 + uint(lane);
+            if (row < total_out) {
+                const float4 sum4 = (sg_tot[0] + sg_tot[1]) + (sg_tot[2] + sg_tot[3]);
+                const float dot = sum4[lane];
+                const float v = dot * p.inv_scale;
+                if (row < p.lowrank) {
+                    down_out[row] = v / (1.0f + exp(-v));
+                } else {
+                    inject_out[row - p.lowrank] = 2.0f / (1.0f + exp(-v));
+                }
+            }
+        }
+        return;
+    }
+
+    const uint row = r0 + uint(sg);
+    if (row >= total_out) {
+        return;
+    }
+    const uint chunks8 = p.in_features >> 3u;
+    float tot = 0.0f;
+    if (p.inject_is_bf16 != 0u && row >= p.lowrank) {
+        device const ushort4* w_bf16 = reinterpret_cast<device const ushort4*>(
+            inject_bf16 + ulong(row - p.lowrank) * ulong(p.in_features));
+        for (uint c8 = uint(lane); c8 < chunks8; c8 += 32u) {
+            device const float* x_ptr = normed + ulong(c8 * 8u);
+            const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+            const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+            const uint u4_0 = c8 * 2u;
+            tot += gated_hc_bf16_dot8(w_bf16[u4_0], w_bf16[u4_0 + 1u], a0, a1);
+        }
+    } else {
+        device const uint2* w_row = reinterpret_cast<device const uint2*>(
+            packed + ulong(row) * packed_stride);
+        device const ushort* s_row = scales + ulong(row) * group_stride;
+        device const ushort* b_row = biases + ulong(row) * group_stride;
+        for (uint c8 = uint(lane); c8 < chunks8; c8 += 32u) {
+            const uint g_off = c8 >> 3u;
+            device const float* x_ptr = normed + ulong(c8 * 8u);
+            const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+            const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+            const float4 sx4 = a0 + a1;
+            const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            tot = fma(gated_hc_q8_dot8(w_row[c8], a0, a1),
+                      gated_hc_bf16_to_f32(s_row[g_off]),
+                      fma(sum_x, gated_hc_bf16_to_f32(b_row[g_off]), tot));
+        }
     }
     const float dot = simd_sum(tot);
     if (lane == 0u) {

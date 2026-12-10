@@ -78,10 +78,12 @@ use metal::nn::moe::{
     encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue,
     encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
-    encode_q6_matmul_tensor_f16_fast_typed, encode_q8_matmul_tensor_f16_fast_typed,
-    MoeCombineEpilogue, MoeSharedQ4Weights, MoeW13Weights, COPY_BF16_VEC4_KERNEL,
-    EXTRA_SMALL_M_KERNELS, MAX_MOE_TILED_R8_INDIRECT_TOKENS,
+    encode_q6_matmul_tensor_f16_fast_typed,
+    encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
+    encode_q8_matmul_tensor_f16_fast_typed, MoeCombineEpilogue, MoeSharedQ4Weights, MoeW13Weights,
+    COPY_BF16_VEC4_KERNEL, EXTRA_SMALL_M_KERNELS, MAX_MOE_TILED_R8_INDIRECT_TOKENS,
     Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+    Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
 };
 use metal::nn::quant_tensor::{
     encode_bf16_to_i8_g64_typed, encode_planar_gate_up_swiglu_bf16a_typed,
@@ -13822,26 +13824,39 @@ impl Qwen4Model {
         let use_only_m16 = (2..=63).contains(&total_rows)
             && num_experts >= 128
             && self.scratch.moe_tensor_scratch.is_some();
-        let fused_q6_shared_overlap = use_only_m16
-            && (2..=32).contains(&total_rows)
-            && h.is_multiple_of(64)
-            && shared_inter.is_multiple_of(64)
-            && enc.supports_q6_tensor_matmul()
+        let has_q6_gate_up_swiglu = enc.supports_q6_tensor_matmul()
             && self
                 .device
                 .max_threads_per_threadgroup(
                     Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
                 )
-                .is_some()
+                .is_some();
+        let has_q8_gate_up_swiglu = enc.supports_q8_tensor_matmul()
+            && self
+                .device
+                .max_threads_per_threadgroup(
+                    Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+                )
+                .is_some();
+        let fused_q68_shared_overlap = use_only_m16
+            && (2..=32).contains(&total_rows)
+            && h.is_multiple_of(64)
+            && shared_inter.is_multiple_of(64)
             && matches!(
                 (&moe.shared_gate_proj, &moe.shared_up_proj, &moe.shared_down_proj),
                 (
                     GpuLinearWeight::AffineG64(g),
                     GpuLinearWeight::AffineG64(u),
                     GpuLinearWeight::AffineG64(d),
-                ) if g.bits == QuantBits::Q6
-                    && u.bits == QuantBits::Q6
-                    && matches!(d.bits, QuantBits::Q6 | QuantBits::Q8)
+                ) if ((g.bits == QuantBits::Q6 && u.bits == QuantBits::Q6 && has_q6_gate_up_swiglu)
+                    || (g.bits == QuantBits::Q8
+                        && u.bits == QuantBits::Q8
+                        && has_q8_gate_up_swiglu))
+                    && match d.bits {
+                        QuantBits::Q6 => enc.supports_q6_tensor_matmul(),
+                        QuantBits::Q8 => enc.supports_q8_tensor_matmul(),
+                        _ => false,
+                    }
                     && g.out_features == shared_inter
                     && u.out_features == shared_inter
                     && g.in_features == h
@@ -13854,11 +13869,11 @@ impl Qwen4Model {
             && self.scratch.hc_scratch.linear_activation.len()
                 >= total_rows * shared_inter * size_of::<u16>();
 
-        if fused_q6_shared_overlap {
+        if fused_q68_shared_overlap {
             // Critical-path schedule:
             // 1. Run only `router_gate` + `shared_expert_gate` concurrently (~10 us) so
             //    `moe_route_topk_plan` starts immediately without waiting on shared MLP.
-            // 2. Overlap fused `Q6G64` `shared_{gate,up}+SwiGLU -> raw FP16` (32 TGs) with
+            // 2. Overlap fused `Q6G64`/`Q8G64` `shared_{gate,up}+SwiGLU -> raw FP16` (32 TGs) with
             //    single-TG `moe_route_topk_plan` (~16.5 us) via `alongside_route_plan`.
             // 3. Overlap `shared_down_proj` (reading raw FP16 directly) with routed MoE `w13`
             //    via `alongside_w13`.
@@ -13899,18 +13914,33 @@ impl Qwen4Model {
             };
             let shared_f16_slot: RefCell<Option<RawF16Act>> = RefCell::new(None);
             let mut run_shared_gate_up_swiglu = |e: &Encoder<'_>| {
-                let act = encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
-                    e,
-                    shared_inter,
-                    &x_raw_f16,
-                    &gate_aff.weight,
-                    &gate_aff.scales,
-                    &gate_aff.biases,
-                    &up_aff.weight,
-                    &up_aff.scales,
-                    &up_aff.biases,
-                    &self.scratch.hc_scratch.linear_activation,
-                )?;
+                let act = match gate_aff.bits {
+                    QuantBits::Q6 => encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
+                        e,
+                        shared_inter,
+                        &x_raw_f16,
+                        &gate_aff.weight,
+                        &gate_aff.scales,
+                        &gate_aff.biases,
+                        &up_aff.weight,
+                        &up_aff.scales,
+                        &up_aff.biases,
+                        &self.scratch.hc_scratch.linear_activation,
+                    )?,
+                    QuantBits::Q8 => encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
+                        e,
+                        shared_inter,
+                        &x_raw_f16,
+                        &gate_aff.weight,
+                        &gate_aff.scales,
+                        &gate_aff.biases,
+                        &up_aff.weight,
+                        &up_aff.scales,
+                        &up_aff.biases,
+                        &self.scratch.hc_scratch.linear_activation,
+                    )?,
+                    _ => unreachable!(),
+                };
                 *shared_f16_slot.borrow_mut() = Some(act);
                 Ok(())
             };
@@ -14028,10 +14058,10 @@ impl Qwen4Model {
 
         // SLOW PATH (non-fused general MoE + unfused shared expert): runs `router_gate`,
         // `shared_gate`, `shared_up`, and `shared_expert_gate` upfront before `moe_route_topk_plan`
-        // and falls back to separate `swiglu_mul` + `shared_down_proj`. On `rows in 2..=16` with
-        // `Q6G64` shared expert weights, `fused_q6_shared_overlap` above must handle the layer by
-        // overlapping `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` with `moe_route_topk_plan`
-        // and `shared_down_proj` with routed `w13`.
+        // and falls back to separate `swiglu_mul` + `shared_down_proj`. On `rows in 2..=32` with
+        // `Q6G64`/`Q8G64` shared expert weights, `fused_q68_shared_overlap` above must handle the
+        // layer by overlapping `q{6,8}_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` with
+        // `moe_route_topk_plan` and `shared_down_proj` with routed `w13`.
         let mut fused_planar_shared = false;
         let raw_f16_act = if total_rows > 16
             && h.is_multiple_of(64)
@@ -14745,6 +14775,11 @@ impl Qwen4Model {
         mxu_act: Option<MxuF16G64Act>,
         raw_f16_act: Option<RawF16Act>,
     ) -> Result<Option<RawF16Act>, Qwen4ModelError> {
+        if rows == 1 {
+            let _ =
+                self.encode_model_linear_siblings_ext(enc, 1, input, legs, prefer_w4a8, mxu_act)?;
+            return Ok(None);
+        }
         let weight_in = |w: &GpuLinearWeight| match w {
             GpuLinearWeight::Bf16 { in_features, .. } => *in_features,
             GpuLinearWeight::AffineG64(a) => a.in_features,
@@ -16664,6 +16699,8 @@ mod tests {
             "q8_matmul_skinny_pair",
             "q8_matmul_skinny_triple",
             "q8_matmul_skinny_quad",
+            "bf16_matmul_splitk_partial",
+            "bf16_matmul_splitk_reduce",
             "moe_route_topk_f32",
             "state_codec_encode_f32_to_bf16",
             "state_codec_quantize_f32_to_i8_b32",
@@ -16671,6 +16708,19 @@ mod tests {
             assert!(
                 kernels.contains(&expected),
                 "missing required kernel {expected}"
+            );
+        }
+
+        let tensor_kernels = required_qwen4_kernels(HardwareTier::TensorOps, false, false);
+        for expected in [
+            "bf16_matmul_splitk_partial",
+            "bf16_matmul_splitk_reduce",
+            Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+            Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        ] {
+            assert!(
+                tensor_kernels.contains(&expected),
+                "missing TensorOps required kernel {expected}"
             );
         }
     }

@@ -83,6 +83,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "affine_g64_small_m_matrix",
     "planar_q6_q8_w8a8",
     "hc_bf16_pipeline",
+    "bf16_splitk",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -223,6 +224,7 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         }
         "planar_q6_q8_w8a8" => planar_w8a8_suites::verify_planar_q6_q8_w8a8(inject_perturbation),
         "hc_bf16_pipeline" => hc_bf16_suites::verify_hc_bf16_pipeline(inject_perturbation),
+        "bf16_splitk" => verify_bf16_splitk(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -4029,6 +4031,150 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
     })
 }
 
+fn verify_bf16_splitk(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    use metal::nn::{
+        bf16_matmul_splitk_partials_bytes, encode_bf16_matmul_splitk, encode_linear_typed,
+        required_linear_kernels, F32Act, HardwareTier, LinearBackend, LinearInput, LinearParams,
+        LinearScratch, LinearWeight, WeightFormat,
+    };
+
+    const TOL_ABS: f32 = 1.0e-3;
+    const TOL_REL: f32 = 1.0e-3;
+
+    let probe = open_device(&[])?;
+    let tier = HardwareTier::from_device(&probe);
+    drop(probe);
+    let kernels = required_linear_kernels(&[WeightFormat::Bf16], tier, false);
+    let device = open_device(&kernels)?;
+    if !device.supports_bf16_splitk() {
+        return Ok(SuiteOutcome::Skipped {
+            tol_abs: TOL_ABS,
+            tol_rel: TOL_REL,
+        });
+    }
+
+    let cases_spec: &[(usize, usize, usize, usize)] = &[
+        (1, 4, 8192, 4),
+        (8, 4, 8192, 4),
+        (16, 4, 8192, 4),
+        (5, 7, 1028, 16),
+        (24, 32, 2048, 32),
+    ];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    let mut cases = 0usize;
+
+    for (idx, &(rows, out_f, in_f, out_stride)) in cases_spec.iter().enumerate() {
+        let x = prng_f32(rows * in_f, 8800 + idx as u64, 0.5);
+        let w: Vec<u16> = prng_f32(out_f * in_f, 8900 + idx as u64, 0.5)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x))
+            .map_err(|e| gpu_err("bf16_splitk x", e))?;
+        let w_buf = device
+            .buffer_from_bytes(&u16_bytes(&w))
+            .map_err(|e| gpu_err("bf16_splitk w", e))?;
+        let partials_buf = device
+            .buffer(bf16_matmul_splitk_partials_bytes(rows, out_f, in_f))
+            .map_err(|e| gpu_err("bf16_splitk partials", e))?;
+        let out_buf = device
+            .buffer(rows * out_stride * 4)
+            .map_err(|e| gpu_err("bf16_splitk out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+        encode_bf16_matmul_splitk(
+            &enc,
+            rows,
+            out_f,
+            in_f,
+            &x_buf,
+            &w_buf,
+            &partials_buf,
+            &out_buf,
+            out_stride,
+        )
+        .map_err(|e| gpu_err("encode_bf16_matmul_splitk", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut want = Vec::with_capacity(rows * out_f);
+        for r in 0..rows {
+            for n in 0..out_f {
+                let mut acc = 0.0f64;
+                for k in 0..in_f {
+                    let wv = f32::from_bits(u32::from(w[n * in_f + k]) << 16) as f64;
+                    acc += (x[r * in_f + k] as f64) * wv;
+                }
+                want.push(acc as f32);
+            }
+        }
+        let raw_got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
+        let mut got = Vec::with_capacity(rows * out_f);
+        for r in 0..rows {
+            got.extend_from_slice(&raw_got[r * out_stride..r * out_stride + out_f]);
+        }
+        let (a, r) = check_parity(
+            &format!("bf16_splitk(r={rows},n={out_f},k={in_f},stride={out_stride})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && cases == 0,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 1;
+
+        // Also verify unified linear dispatch routes narrow-N wide-K BF16 cleanly.
+        if out_stride == out_f && rows == 8 && out_f == 4 {
+            let out_lin = device
+                .buffer(rows * out_f * 4)
+                .map_err(|e| gpu_err("bf16_splitk lin out", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("encode lin", e))?;
+            let backend = encode_linear_typed(
+                &enc,
+                LinearParams::f32_out(rows, out_f, in_f),
+                LinearInput::F32(
+                    F32Act::new(x_buf.clone(), rows, in_f).map_err(|e| gpu_err("F32Act", e))?,
+                ),
+                LinearWeight::Bf16 { weight: &w_buf },
+                &out_lin,
+                LinearScratch::new().with_activation(Some(&partials_buf)),
+            )
+            .map_err(|e| gpu_err("encode_linear_typed bf16_splitk", e))?;
+            enc.finish().map_err(|e| gpu_err("finish lin", e))?;
+            if backend != LinearBackend::Bf16Row {
+                return Err(format!(
+                    "expected LinearBackend::Bf16Row for narrow-N BF16 splitk, got {backend:?}"
+                ));
+            }
+            let mut got_lin = out_lin.read_f32().map_err(|e| gpu_err("read lin", e))?;
+            let (al, rl) = check_parity(
+                "bf16_splitk(encode_linear_typed)",
+                &want,
+                &mut got_lin,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(al);
+            worst_rel = worst_rel.max(rl);
+            cases += 1;
+        }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
 #[cfg(test)]
 mod w4a8_verify_tests {
     use super::*;
@@ -4204,6 +4350,18 @@ mod w4a8_verify_tests {
         assert!(
             gated_hc_suites::verify_affine_g64_small_m_matrix(true).is_err(),
             "negative control 1-bit-shifted Q5 bitstream on affine_g64_small_m_matrix must be rejected"
+        );
+    }
+
+    #[test]
+    fn bf16_splitk_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            verify_bf16_splitk(false).is_ok(),
+            "clean bf16_splitk suite must pass parity checks"
+        );
+        assert!(
+            verify_bf16_splitk(true).is_err(),
+            "negative control perturbation on bf16_splitk suite must be rejected"
         );
     }
 }

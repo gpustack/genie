@@ -559,6 +559,8 @@ pub const BF16_KERNEL_FUNCTIONS: &[&str] = &[
     "bf16_tile_matmul_partial",
     "bf16_tile_matmul_reduce",
     "bf16_matmul_mma",
+    "bf16_matmul_splitk_partial",
+    "bf16_matmul_splitk_reduce",
 ];
 
 /// The linear projection MSL functions committed unconditionally in `dflash.metal`.

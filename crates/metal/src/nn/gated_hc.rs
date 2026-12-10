@@ -71,6 +71,8 @@ pub const HC_GATED_MIX_VEC4_KERNEL: &str = "hc_gated_mix_vec4_f32";
 pub const HC_INJECT_SCALE_ADD_RMSNORM_KERNEL: &str = "hc_inject_scale_add_rmsnorm_f32";
 pub const HC_UP_GATED_MIX_Q4_G64_R1_KERNEL: &str = "hc_up_gated_mix_q4_g64_r1_f32";
 pub const HC_DOWN_INJECT_Q4_G64_R1_KERNEL: &str = "hc_down_inject_q4_g64_r1_f32";
+pub const HC_UP_GATED_MIX_Q8_G64_R1_KERNEL: &str = "hc_up_gated_mix_q8_g64_r1_f32";
+pub const HC_DOWN_INJECT_Q8_G64_R1_KERNEL: &str = "hc_down_inject_q8_g64_r1_f32";
 pub const HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL: &str = "hc_down_inject_q4_mxu_part_g64_r1_f32";
 pub const HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL: &str = "hc_up_gated_mix_q4_mxu_g64_r1_f32";
 pub const HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL: &str = "hc_inject_scale_add_rmsnorm_f16_g64";
@@ -213,6 +215,8 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     HC_INJECT_SCALE_ADD_RMSNORM_KERNEL,
     HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
     HC_DOWN_INJECT_Q4_G64_R1_KERNEL,
+    HC_UP_GATED_MIX_Q8_G64_R1_KERNEL,
+    HC_DOWN_INJECT_Q8_G64_R1_KERNEL,
     HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL,
     HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL,
     HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
@@ -3061,6 +3065,82 @@ pub fn encode_hc_up_gated_mix_q4_g64_r1(
     )
 }
 
+/// Shape descriptor for [`encode_hc_up_gated_mix_q8_g64_r1`].
+pub type HcUpGatedMixQ8Shape = HcUpGatedMixQ4Shape;
+
+/// Encode single-token (`M = 1`) fused Q8G64 `input_mix_up` + `hc_gated_mix`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_gated_mix_q8_g64_r1(
+    encoder: &Encoder<'_>,
+    shape: HcUpGatedMixQ8Shape,
+    down_act: &Buffer,
+    normed: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if !down_act.span.start().is_multiple_of(16)
+        || !(down_act.gpu_address() as usize).is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "hc_up_gated_mix_q8_g64_r1 requires 16-byte aligned down_act".to_owned(),
+        ));
+    }
+    if !packed.span.start().is_multiple_of(8) || !(packed.gpu_address() as usize).is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "hc_up_gated_mix_q8_g64_r1 requires 8-byte aligned packed weights".to_owned(),
+        ));
+    }
+    let out_rows = shape.num_streams * shape.hidden_size;
+    check_min_bytes(
+        down_act,
+        shape.lowrank * size_of::<f32>(),
+        "hc_up_gated_mix_q8.down_act",
+    )?;
+    check_min_bytes(
+        normed,
+        out_rows * size_of::<f32>(),
+        "hc_up_gated_mix_q8.normed",
+    )?;
+    check_min_bytes(
+        packed,
+        out_rows * (shape.lowrank / 4) * size_of::<u32>(),
+        "hc_up_gated_mix_q8.packed",
+    )?;
+    check_min_bytes(
+        scales,
+        out_rows * (shape.lowrank / 64) * size_of::<u16>(),
+        "hc_up_gated_mix_q8.scales",
+    )?;
+    check_min_bytes(
+        biases,
+        out_rows * (shape.lowrank / 64) * size_of::<u16>(),
+        "hc_up_gated_mix_q8.biases",
+    )?;
+    check_min_bytes(
+        out,
+        shape.hidden_size * size_of::<f32>(),
+        "hc_up_gated_mix_q8.out",
+    )?;
+
+    let params = shape.to_bytes();
+    encoder.bind(0, down_act);
+    encoder.bind(1, normed);
+    encoder.bind(2, packed);
+    encoder.bind(3, scales);
+    encoder.bind(4, biases);
+    encoder.bind(5, out);
+    encoder.set_bytes(6, &params);
+    encoder.dispatch_threadgroups(
+        HC_UP_GATED_MIX_Q8_G64_R1_KERNEL,
+        shape.hidden_size.div_ceil(4),
+        1,
+        128,
+    )
+}
+
 /// Shape descriptor for [`encode_gdn_decode_prep_f32`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GdnDecodePrepShape {
@@ -3481,6 +3561,130 @@ pub fn encode_hc_down_inject_q4_g64_r1(
     encoder.set_bytes(6, &params);
     encoder.dispatch_threadgroups(
         HC_DOWN_INJECT_Q4_G64_R1_KERNEL,
+        total_out.div_ceil(4),
+        1,
+        128,
+    )
+}
+
+/// Encode single-token (`M = 1`) 4-row register-shared x `SK = 4` Q8G64 `down_and_inject`
+/// (`Folded`), Q8G64 `down` + BF16 `inject` (`Separate` when `inject_bf16.is_some()`),
+/// or `MixOnly` `down` (`inject_rows == 0`) GEMV + SiLU + `2 * sigmoid` gates.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_down_inject_q8_g64_r1(
+    encoder: &Encoder<'_>,
+    lowrank: usize,
+    inject_rows: usize,
+    in_features: usize,
+    inv_scale: f32,
+    normed: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    inject_bf16: Option<&Buffer>,
+    down_out: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if lowrank == 0 || in_features == 0 || !in_features.is_multiple_of(64) || !inv_scale.is_finite()
+    {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q8_g64_r1 requires lowrank > 0, 64-aligned in_features, and finite inv_scale"
+                .to_owned(),
+        ));
+    }
+    if !normed.span.start().is_multiple_of(16)
+        || !(normed.gpu_address() as usize).is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q8_g64_r1 requires 16-byte aligned normed buffer".to_owned(),
+        ));
+    }
+    if !packed.span.start().is_multiple_of(8) || !(packed.gpu_address() as usize).is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q8_g64_r1 requires 8-byte aligned packed weights".to_owned(),
+        ));
+    }
+    if inject_rows > 0 && inject_out.is_none() {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q8_g64_r1 requires inject_out when inject_rows > 0".to_owned(),
+        ));
+    }
+    if inject_rows == 0 && inject_bf16.is_some() {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q8_g64_r1 cannot bind inject_bf16 when inject_rows == 0".to_owned(),
+        ));
+    }
+    let total_out = lowrank + inject_rows;
+    let q8_rows = if inject_bf16.is_some() {
+        lowrank
+    } else {
+        total_out
+    };
+    let groups = in_features / 64;
+    check_min_bytes(
+        normed,
+        in_features * size_of::<f32>(),
+        "hc_down_inject_q8.normed",
+    )?;
+    check_min_bytes(
+        packed,
+        q8_rows * (in_features / 4) * size_of::<u32>(),
+        "hc_down_inject_q8.packed",
+    )?;
+    check_min_bytes(
+        scales,
+        q8_rows * groups * size_of::<u16>(),
+        "hc_down_inject_q8.scales",
+    )?;
+    check_min_bytes(
+        biases,
+        q8_rows * groups * size_of::<u16>(),
+        "hc_down_inject_q8.biases",
+    )?;
+    if let Some(inj_w) = inject_bf16 {
+        if !inj_w.span.start().is_multiple_of(8)
+            || !(inj_w.gpu_address() as usize).is_multiple_of(8)
+        {
+            return Err(GpuError::Encode(
+                "hc_down_inject_q8_g64_r1 requires 8-byte aligned inject_bf16 buffer".to_owned(),
+            ));
+        }
+        check_min_bytes(
+            inj_w,
+            inject_rows * in_features * size_of::<u16>(),
+            "hc_down_inject_q8.inject_bf16",
+        )?;
+    }
+    check_min_bytes(
+        down_out,
+        lowrank * size_of::<f32>(),
+        "hc_down_inject_q8.down_out",
+    )?;
+    if let Some(inj) = inject_out {
+        check_min_bytes(
+            inj,
+            inject_rows * size_of::<f32>(),
+            "hc_down_inject_q8.inject_out",
+        )?;
+    }
+
+    let mut params = [0u8; 20];
+    params[0..4].copy_from_slice(&(lowrank as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(inject_rows as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(in_features as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&inv_scale.to_le_bytes());
+    params[16..20].copy_from_slice(&u32::from(inject_bf16.is_some()).to_le_bytes());
+    encoder.bind(0, normed);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, inject_bf16.unwrap_or(scales));
+    encoder.bind(5, down_out);
+    encoder.bind(6, inject_out.unwrap_or(down_out));
+    encoder.set_bytes(7, &params);
+    encoder.dispatch_threadgroups(
+        HC_DOWN_INJECT_Q8_G64_R1_KERNEL,
         total_out.div_ceil(4),
         1,
         128,

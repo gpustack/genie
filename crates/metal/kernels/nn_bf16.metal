@@ -383,3 +383,151 @@ kernel void bf16_matmul_mma(device const float* x [[buffer(0)]],       // [rows,
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Split-K narrow-N, wide-K BF16 linear projection (`bf16_matmul_splitk_*`)
+// ---------------------------------------------------------------------------
+//
+// Zero-barrier, zero-SRAM two-pass Split-K kernel for narrow-N, wide-K BF16
+// projections (`rows <= 32, out_features <= 32, in_features >= 1024, in_features % 4 == 0`).
+// Partitions `in_features / 4` quads across `k_splits` threadgroups so narrow-N
+// projections saturate Apple Silicon GPU cores instead of stalling on 1 core.
+// Each simdgroup (32 lanes) owns 1 output feature `n` and up to 8 rows (`r0..r0+tile_rows`),
+// loading each `ushort4` weight quad once and reusing it across all `tile_rows` rows.
+
+inline float4 bf16_splitk_unpack4(ushort4 wb) {
+    return float4(bf16_tile_to_f32(wb.x),
+                  bf16_tile_to_f32(wb.y),
+                  bf16_tile_to_f32(wb.z),
+                  bf16_tile_to_f32(wb.w));
+}
+
+inline float bf16_splitk_dot4(float4 v, float4 w, float acc) {
+    return fma(v.x, w.x, fma(v.y, w.y, fma(v.z, w.z, fma(v.w, w.w, acc))));
+}
+
+template <uint TILE_ROWS>
+inline void bf16_splitk_accum_tile(const device float4* xvec0,
+                                   const device ushort4* wvec,
+                                   device float* partials,
+                                   ulong q_stride,
+                                   uint q_start,
+                                   uint q_end,
+                                   uint l,
+                                   ulong partial_base,
+                                   ulong partial_row_stride) {
+    float acc[TILE_ROWS];
+    #pragma unroll
+    for (uint t = 0u; t < TILE_ROWS; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (uint q = q_start + l; q < q_end; q += 32u) {
+        const float4 w = bf16_splitk_unpack4(wvec[q]);
+        #pragma unroll
+        for (uint t = 0u; t < TILE_ROWS; ++t) {
+            const float4 v = xvec0[ulong(t) * q_stride + ulong(q)];
+            acc[t] = bf16_splitk_dot4(v, w, acc[t]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < TILE_ROWS; ++t) {
+        const float s = simd_sum(acc[t]);
+        if (l == 0u) {
+            partials[partial_base + ulong(t) * partial_row_stride] = s;
+        }
+    }
+}
+
+kernel void bf16_matmul_splitk_partial(device const float* x [[buffer(0)]],        // [rows, in_features]
+                                       device const ushort* weight [[buffer(1)]],  // [out_features, in_features]
+                                       device float* partials [[buffer(2)]],       // [rows, out_features, k_splits]
+                                       constant uint4& dims [[buffer(3)]],         // (rows, out_features, in_features, k_splits)
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_threadgroup]]) {
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint k_splits = dims.w;
+
+    const uint sg = lane / 32u;
+    const uint l = lane % 32u;
+    const uint split = group.x;
+    const uint n = group.y * 4u + sg;
+    const uint r0 = group.z * 8u;
+    if (n >= out_features || r0 >= rows || split >= k_splits || k_splits == 0u) {
+        return;
+    }
+
+    const uint quads = in_features >> 2u;
+    const uint q_per = (quads + k_splits - 1u) / k_splits;
+    const uint q_start = split * q_per;
+    const uint q_end = (q_start < quads) ? min(q_start + q_per, quads) : q_start;
+
+    const device ushort4* wvec =
+        reinterpret_cast<const device ushort4*>(weight + ulong(n) * ulong(in_features));
+    const device float4* xvec0 =
+        reinterpret_cast<const device float4*>(x + ulong(r0) * ulong(in_features));
+    const ulong q_stride = ulong(quads);
+    const ulong partial_row_stride = ulong(out_features) * ulong(k_splits);
+    const ulong partial_base =
+        (ulong(r0) * ulong(out_features) + ulong(n)) * ulong(k_splits) + ulong(split);
+    const uint tile_rows = min(rows - r0, 8u);
+
+    switch (tile_rows) {
+        case 1u:
+            bf16_splitk_accum_tile<1u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+        case 2u:
+            bf16_splitk_accum_tile<2u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+        case 3u:
+            bf16_splitk_accum_tile<3u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+        case 4u:
+            bf16_splitk_accum_tile<4u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+        case 5u:
+            bf16_splitk_accum_tile<5u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+        case 6u:
+            bf16_splitk_accum_tile<6u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+        case 7u:
+            bf16_splitk_accum_tile<7u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+        default:
+            bf16_splitk_accum_tile<8u>(xvec0, wvec, partials, q_stride, q_start, q_end, l, partial_base, partial_row_stride);
+            break;
+    }
+}
+
+// Coalesced 1-simdgroup-per-output-element reduction over `[rows, out_features, k_splits]`.
+// Grid: `(ceil_div(rows * out_features, 4), 1, 1)`, threadgroup: `(128, 1, 1)`.
+kernel void bf16_matmul_splitk_reduce(device const float* partials [[buffer(0)]], // [rows, out_features, k_splits]
+                                      device float* out [[buffer(1)]],            // [rows, out_stride]
+                                      constant uint4& dims [[buffer(2)]],         // (rows, out_features, k_splits, out_stride)
+                                      uint tg_idx [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort l [[thread_index_in_simdgroup]]) {
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint k_splits = dims.z;
+    const uint out_stride = dims.w;
+    const uint total = rows * out_features;
+    const uint elem = tg_idx * 4u + uint(sg);
+    if (elem >= total || out_features == 0u) {
+        return;
+    }
+
+    const uint r = elem / out_features;
+    const uint n = elem - r * out_features;
+    const ulong base = ulong(elem) * ulong(k_splits);
+    float acc = 0.0f;
+    for (uint s = uint(l); s < k_splits; s += 32u) {
+        acc += partials[base + ulong(s)];
+    }
+    const float sum = simd_sum(acc);
+    if (l == 0u) {
+        out[ulong(r) * ulong(out_stride) + ulong(n)] = sum;
+    }
+}
