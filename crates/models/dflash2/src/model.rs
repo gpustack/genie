@@ -83,23 +83,38 @@ use metal::dflash::{
     ConvBuffers, ConvShape, DflashError, DraftAttentionShape, Fp8Shape, SelectGeometry,
     SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
 };
-use metal::nn::moe::{encode_copy_bf16_unpadded, COPY_BF16_VEC4_KERNEL};
+use metal::nn::moe::{
+    encode_copy_bf16_unpadded, encode_q4_matmul_tensor_f16_fast_typed, COPY_BF16_VEC4_KERNEL,
+    Q4_MATMUL_SG_TENSOR_SK4_M16_KERNEL, Q4_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL, Q4_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+    Q4_MATMUL_SG_TENSOR_SK8_M16_KERNEL, Q4_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
+    Q5_MATMUL_SG_TENSOR_SK4_M16_KERNEL, Q5_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    Q5_MATMUL_SG_TENSOR_SK4_R32_KERNEL, Q5_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_M16_KERNEL, Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL, Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+    Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL, Q8_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    Q8_MATMUL_SG_TENSOR_SK4_R32_KERNEL, Q8_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+};
 use metal::nn::{
-    encode_bf16_matmul_tensor_strided, encode_f32_to_bf16_into, encode_f32_to_f16_g64_into,
-    encode_f32_to_f16_into, encode_f32_to_i8_g64_into, encode_mma_f32_to_f16,
-    encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16,
-    encode_q4_matmul_row, encode_q4_matmul_rows, encode_q4_matmul_scalar, encode_q4_matmul_skinny,
-    encode_q4_matmul_skinny_f16, encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor,
-    encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
+    encode_bf16_f16a_matmul_tensor_f16, encode_bf16_matmul_tensor_strided, encode_f32_to_bf16_into,
+    encode_f32_to_f16_g64_into, encode_f32_to_f16_into, encode_f32_to_i8_g64_into,
+    encode_mma_f32_to_f16, encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide,
+    encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row, encode_q4_matmul_rows,
+    encode_q4_matmul_scalar, encode_q4_matmul_skinny, encode_q4_matmul_skinny_f16,
+    encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor, encode_q4_matmul_tensor_f16,
+    encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
     encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q4_matmul_w4a16_mxu,
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_wide,
     encode_skinny_f32_to_f16_rowsums_into, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
     encode_swiglu_f32_to_f16_rowsums, q4_row_consolidated, q4_row_serves, q4_tensor_padded_rows,
     q4_wide_serves, repack_q4_slices_to_mxu, skinny_padded_rows, skinny_row_sums_bytes,
     w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer, Device, Encoder, F32Act,
-    GpuError, HalfMmaMatmulShape, MxuEpilogue, MxuF16G64Act, MxuGroupSize, MxuQ4Weight, RawF16Act,
-    SkinnyF16Act, TensorMatmulShape, W4A8Int8Act, W4A8_MAX_EXACT_OUT_FEATURES,
-    W4A8_MIN_IN_FEATURES,
+    GpuError, HalfMmaMatmulShape, HardwareTier, MxuEpilogue, MxuF16G64Act, MxuGroupSize,
+    MxuQ4Weight, RawBf16Act, RawF16Act, SkinnyF16Act, TensorMatmulShape, W4A8Int8Act, WeightFormat,
+    BF16_F16A_TENSOR_KERNEL, BF16_F16A_TENSOR_M64_KERNEL, BF16_F16A_TENSOR_SK4_M16_KERNEL,
+    BF16_F16A_TENSOR_SK4_N32_M16_KERNEL, BF16_F16A_TENSOR_SK4_R8_KERNEL,
+    BF16_F16A_TENSOR_SK8_N32_M16_KERNEL, BF16_F16A_TENSOR_SK8_R8_KERNEL, F32_TO_BF16_KERNEL,
+    F32_TO_F16_KERNEL, W4A8_MAX_EXACT_OUT_FEATURES, W4A8_MIN_IN_FEATURES,
 };
 
 use crate::config::{DflashConfig, SelectorSoftcapMode};
@@ -120,6 +135,13 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "bf16_matmul",
     BF16_MMA_M16_KERNEL,
     "bf16_matmul_tensor",
+    BF16_F16A_TENSOR_KERNEL,
+    BF16_F16A_TENSOR_M64_KERNEL,
+    BF16_F16A_TENSOR_SK4_M16_KERNEL,
+    BF16_F16A_TENSOR_SK4_R8_KERNEL,
+    BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+    BF16_F16A_TENSOR_SK8_R8_KERNEL,
+    BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
     "dflash_conv_stage",
     "dflash_conv_stage_residual",
     "dflash_draft_norm",
@@ -190,6 +212,10 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "q4_matmul_tensor",
     "q4_matmul_tensor_m64",
     "q4_matmul_tensor_m32",
+    Q4_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+    Q4_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+    Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+    Q4_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     "f32_to_i8_g64",
     "swiglu_bf16_to_i8_g64",
     "q4_matmul_tensor_w4a8",
@@ -204,8 +230,14 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
 /// active draft-vocabulary subset projection.
 pub const QWEN_DRAFT_VOCAB_FULL: usize = 248_320;
 
-/// Leading contiguous vocabulary rows `[0..148_288)` (Latin, code, and CJK;
-/// exact multiple of 64).
+/// Tier-1 narrow leading vocabulary rows `[0..95_744)` (Latin, ASCII, code;
+/// exact multiple of 64; combined with `[248_000..248_320)` = `96,064` rows,
+/// `38.7%` of `248,320`).
+pub const QWEN_NARROW_DRAFT_VOCAB_LEADING: usize = 95_744;
+
+/// Tier-2 leading contiguous vocabulary rows `[0..148_288)` (Latin, code, and
+/// CJK; exact multiple of 64; combined with `[248_000..248_320)` = `148,608`
+/// rows, `59.8%` of `248,320`).
 pub const QWEN_DRAFT_VOCAB_LEADING: usize = 148_288;
 
 /// Start of the trailing 320-token block `[248_000..248_320)` holding Qwen chat,
@@ -213,7 +245,7 @@ pub const QWEN_DRAFT_VOCAB_LEADING: usize = 148_288;
 pub const QWEN_DRAFT_VOCAB_TRAILING_START: usize = 248_000;
 
 /// Trailing token window (`anchor` plus `63` preceding context tokens) checked
-/// before projecting only the `148,608`-row (`59.8%`) active draft subset.
+/// before projecting an active draft vocabulary subset.
 pub const QWEN_DRAFT_VOCAB_WINDOW: usize = 64;
 
 /// Environment override (`GENIE_DFLASH_FULL_VOCAB=1`) forcing full-vocabulary
@@ -234,8 +266,17 @@ fn dflash_full_vocab_forced() -> bool {
 /// Minimum row count where Apple10 Metal 4 W4A8 (`m64`) beats zero-SRAM FP16 `m32`.
 const DRAFTER_W4A8_MIN_ROWS: usize = 33;
 
-/// Whether `token` lies inside the Qwen `148,608`-row active draft vocabulary
-/// `[0..148_288) U [248_000..248_320)`.
+/// Whether `token` lies inside the Tier-1 Qwen narrow `96,064`-row active draft
+/// vocabulary `[0..95_744) U [248_000..248_320)`.
+#[inline]
+pub fn is_in_qwen_narrow_draft_subset(token: u32) -> bool {
+    let t = token as usize;
+    t < QWEN_NARROW_DRAFT_VOCAB_LEADING
+        || (QWEN_DRAFT_VOCAB_TRAILING_START..QWEN_DRAFT_VOCAB_FULL).contains(&t)
+}
+
+/// Whether `token` lies inside the Tier-2 Qwen `148,608`-row active draft
+/// vocabulary `[0..148_288) U [248_000..248_320)`.
 #[inline]
 pub fn is_in_qwen_draft_subset(token: u32) -> bool {
     let t = token as usize;
@@ -243,31 +284,72 @@ pub fn is_in_qwen_draft_subset(token: u32) -> bool {
         || (QWEN_DRAFT_VOCAB_TRAILING_START..QWEN_DRAFT_VOCAB_FULL).contains(&t)
 }
 
-/// Check whether `anchor` and the trailing `QWEN_DRAFT_VOCAB_WINDOW - 1` (`63`)
-/// tokens of `(prompt || generated)` all lie within the Qwen active draft subset.
-pub fn qwen_draft_subset_holds_window(anchor: u32, prompt: &[u32], generated: &[u32]) -> bool {
-    if !is_in_qwen_draft_subset(anchor) {
-        return false;
+/// Choose the tightest Qwen active draft-vocabulary leading row count covering
+/// `anchor` and the trailing `QWEN_DRAFT_VOCAB_WINDOW - 1` (`63`) tokens of
+/// `(prompt || generated)`:
+/// - `Some(QWEN_NARROW_DRAFT_VOCAB_LEADING)` (`95_744`, Tier 1: Latin/code + special tokens)
+/// - `Some(QWEN_DRAFT_VOCAB_LEADING)` (`148_288`, Tier 2: adds CJK)
+/// - `None` (Tier 3: full `248,320` vocabulary fallback)
+pub fn qwen_draft_vocab_leading_for_window(
+    anchor: u32,
+    prompt: &[u32],
+    generated: &[u32],
+) -> Option<usize> {
+    let mut narrow_ok = true;
+    let mut check = |token: u32| -> bool {
+        if !is_in_qwen_draft_subset(token) {
+            return false;
+        }
+        if narrow_ok && !is_in_qwen_narrow_draft_subset(token) {
+            narrow_ok = false;
+        }
+        true
+    };
+    if !check(anchor) {
+        return None;
     }
     let need = QWEN_DRAFT_VOCAB_WINDOW - 1;
     let gen_take = generated.len().min(need);
-    if !generated[generated.len() - gen_take..]
-        .iter()
-        .all(|&t| is_in_qwen_draft_subset(t))
-    {
-        return false;
+    for &t in &generated[generated.len() - gen_take..] {
+        if !check(t) {
+            return None;
+        }
     }
     let rem = need - gen_take;
     if rem > 0 {
         let p_take = prompt.len().min(rem);
-        if !prompt[prompt.len() - p_take..]
-            .iter()
-            .all(|&t| is_in_qwen_draft_subset(t))
-        {
-            return false;
+        for &t in &prompt[prompt.len() - p_take..] {
+            if !check(t) {
+                return None;
+            }
         }
     }
-    true
+    Some(if narrow_ok {
+        QWEN_NARROW_DRAFT_VOCAB_LEADING
+    } else {
+        QWEN_DRAFT_VOCAB_LEADING
+    })
+}
+
+/// Merge per-lane Qwen draft-vocabulary leading widths into one batch-wide
+/// leading width: `None` if any lane requires full vocabulary (or the iterator
+/// is empty), otherwise the widest leading width across all lanes (`95_744`
+/// when all lanes are Tier 1 narrow, `148_288` when any lane needs Tier 2 CJK).
+pub fn merge_qwen_draft_vocab_leading(
+    per_lane: impl IntoIterator<Item = Option<usize>>,
+) -> Option<usize> {
+    let mut merged = 0usize;
+    for item in per_lane {
+        let lead = item?;
+        merged = merged.max(lead);
+    }
+    (merged > 0).then_some(merged)
+}
+
+/// Check whether `anchor` and the trailing `QWEN_DRAFT_VOCAB_WINDOW - 1` (`63`)
+/// tokens of `(prompt || generated)` all lie within the Qwen active draft subset.
+pub fn qwen_draft_subset_holds_window(anchor: u32, prompt: &[u32], generated: &[u32]) -> bool {
+    qwen_draft_vocab_leading_for_window(anchor, prompt, generated).is_some()
 }
 
 /// The lanes the few-row path and the drafter's projections agree on.
@@ -816,6 +898,22 @@ impl<'a> TargetVocabulary<'a> {
         }
     }
 
+    fn metal_linear_head(
+        &self,
+    ) -> Option<(
+        metal::nn::LinearWeight<'a>,
+        metal::nn::LinearScratch<'a>,
+        usize,
+    )> {
+        match self.inner {
+            TargetVocabInner::Metal(m) => match m.head {
+                MetalVocabHead::Linear(head) => Some((head, m.linear_scratch, m.hidden_size)),
+                MetalVocabHead::MxuQ4(_) => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The device both models share.
     pub fn device(&self) -> &'a Device {
         match self.inner {
@@ -1174,6 +1272,425 @@ fn encode_mxu_q4_head_pair(
         metal::nn::MxuEpilogue::F32,
     )?;
     Ok(())
+}
+
+fn q4_sg_tensor_available_for_rows(encoder: &Encoder<'_>, rows: usize) -> bool {
+    let dev = encoder.device();
+    if rows <= 8 {
+        dev.max_threads_per_threadgroup(Q4_MATMUL_SG_TENSOR_SK4_R8_KERNEL)
+            .is_some()
+    } else if rows <= 16 {
+        dev.max_threads_per_threadgroup(Q4_MATMUL_SG_TENSOR_SK4_M16_KERNEL)
+            .is_some()
+    } else if rows <= 32 {
+        dev.max_threads_per_threadgroup(Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL)
+            .is_some()
+            || dev
+                .max_threads_per_threadgroup(Q4_MATMUL_SG_TENSOR_SK4_M32_KERNEL)
+                .is_some()
+    } else {
+        false
+    }
+}
+
+fn can_run_small_m_sg_tensor_for_rows(
+    encoder: &Encoder<'_>,
+    tier: HardwareTier,
+    rows: usize,
+    sk4_r8: &str,
+    sk4_m16: &str,
+    sk4_r32: &str,
+    sk4_m32: &str,
+) -> bool {
+    if tier != HardwareTier::TensorOps {
+        return false;
+    }
+    let dev = encoder.device();
+    if rows <= 8 && dev.max_threads_per_threadgroup(sk4_r8).is_some() {
+        return true;
+    }
+    if rows <= 16 && dev.max_threads_per_threadgroup(sk4_m16).is_some() {
+        return true;
+    }
+    rows <= 32
+        && (dev.max_threads_per_threadgroup(sk4_r32).is_some()
+            || dev.max_threads_per_threadgroup(sk4_m32).is_some())
+}
+
+fn can_stage_raw_f16_for_affine(encoder: &Encoder<'_>, format: WeightFormat, rows: usize) -> bool {
+    if rows < 2
+        || encoder
+            .device()
+            .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+            .is_none()
+    {
+        return false;
+    }
+    let tier = HardwareTier::from_device(encoder.device());
+    match format {
+        WeightFormat::Q4G64 => {
+            encoder.supports_tensor_matmul()
+                || can_run_small_m_sg_tensor_for_rows(
+                    encoder,
+                    tier,
+                    rows,
+                    Q4_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+                    Q4_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+                    Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+                    Q4_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+                )
+        }
+        WeightFormat::Q5G64 => {
+            encoder.supports_q5_tensor_matmul()
+                || can_run_small_m_sg_tensor_for_rows(
+                    encoder,
+                    tier,
+                    rows,
+                    Q5_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+                    Q5_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+                    Q5_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+                    Q5_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+                )
+        }
+        WeightFormat::Q6G64 => {
+            encoder.supports_q6_tensor_matmul()
+                || can_run_small_m_sg_tensor_for_rows(
+                    encoder,
+                    tier,
+                    rows,
+                    Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+                    Q6_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+                    Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+                    Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+                )
+        }
+        WeightFormat::Q8G64 => {
+            encoder.supports_q8_tensor_matmul()
+                || can_run_small_m_sg_tensor_for_rows(
+                    encoder,
+                    tier,
+                    rows,
+                    Q8_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+                    Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+                    Q8_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+                    Q8_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Zero-copy two-range vocabulary subset projection over any row-major
+/// [`metal::nn::LinearWeight`] (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, or `Bf16`).
+///
+/// Validates Metal alignment (`16 B` for packed/BF16 weights and output slice
+/// offsets, `4 B` for per-group scales/biases) and buffer bounds before slicing,
+/// returning `Ok(false)` on any unsupported format, unaligned offset, or
+/// insufficient buffer capacity so the caller falls back cleanly to full-vocab
+/// projection.
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_linear_head_subset(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    input: &Buffer,
+    head: metal::nn::LinearWeight<'_>,
+    subset: SelectVocabSubset,
+    out: &Buffer,
+    linear_scratch: metal::nn::LinearScratch<'_>,
+    workspace: &Buffer,
+) -> Result<bool, DrafterError> {
+    let lead_rows = subset.leading_cols;
+    let trail_start = subset.trailing_start;
+    let trail_rows = subset.trailing_cols;
+    if rows == 0 || in_features == 0 || lead_rows == 0 || trail_rows == 0 || trail_start < lead_rows
+    {
+        return Ok(false);
+    }
+    let Some(lead_bytes) = rows.checked_mul(lead_rows).and_then(|n| n.checked_mul(4)) else {
+        return Ok(false);
+    };
+    let Some(trail_bytes) = rows.checked_mul(trail_rows).and_then(|n| n.checked_mul(4)) else {
+        return Ok(false);
+    };
+    let Some(total_out_bytes) = lead_bytes.checked_add(trail_bytes) else {
+        return Ok(false);
+    };
+    if !lead_bytes.is_multiple_of(16)
+        || !((out.gpu_address() as usize) + lead_bytes).is_multiple_of(16)
+        || out.len() < total_out_bytes
+    {
+        return Ok(false);
+    }
+
+    let device = encoder.device();
+    let scratch = if linear_scratch.activation.is_some() {
+        linear_scratch
+    } else {
+        linear_scratch.with_activation(Some(workspace))
+    };
+
+    match head {
+        metal::nn::LinearWeight::Q4G64 {
+            packed,
+            scales,
+            biases,
+        }
+        | metal::nn::LinearWeight::Q5G64 {
+            packed,
+            scales,
+            biases,
+        }
+        | metal::nn::LinearWeight::Q6G64 {
+            packed,
+            scales,
+            biases,
+        }
+        | metal::nn::LinearWeight::Q8G64 {
+            packed,
+            scales,
+            biases,
+        } => {
+            if !in_features.is_multiple_of(metal::nn::Q4_GROUP) {
+                return Ok(false);
+            }
+            let format = head.format();
+            let bits = match format {
+                WeightFormat::Q4G64 => 4usize,
+                WeightFormat::Q5G64 => 5usize,
+                WeightFormat::Q6G64 => 6usize,
+                WeightFormat::Q8G64 => 8usize,
+                _ => return Ok(false),
+            };
+            let groups = in_features / metal::nn::Q4_GROUP;
+            let Some(packed_row_bytes) = groups.checked_mul(bits * 8) else {
+                return Ok(false);
+            };
+            let Some(meta_row_bytes) = groups.checked_mul(2) else {
+                return Ok(false);
+            };
+            let (
+                Some(lead_packed_bytes),
+                Some(lead_meta_bytes),
+                Some(trail_packed_off),
+                Some(trail_packed_bytes),
+                Some(trail_meta_off),
+                Some(trail_meta_bytes),
+            ) = (
+                lead_rows.checked_mul(packed_row_bytes),
+                lead_rows.checked_mul(meta_row_bytes),
+                trail_start.checked_mul(packed_row_bytes),
+                trail_rows.checked_mul(packed_row_bytes),
+                trail_start.checked_mul(meta_row_bytes),
+                trail_rows.checked_mul(meta_row_bytes),
+            )
+            else {
+                return Ok(false);
+            };
+            let (Some(trail_packed_end), Some(trail_meta_end)) = (
+                trail_packed_off.checked_add(trail_packed_bytes),
+                trail_meta_off.checked_add(trail_meta_bytes),
+            ) else {
+                return Ok(false);
+            };
+            if !trail_packed_off.is_multiple_of(16)
+                || !((packed.gpu_address() as usize) + trail_packed_off).is_multiple_of(16)
+                || !trail_meta_off.is_multiple_of(4)
+                || !((scales.gpu_address() as usize) + trail_meta_off).is_multiple_of(4)
+                || !((biases.gpu_address() as usize) + trail_meta_off).is_multiple_of(4)
+                || packed.len() < trail_packed_end
+                || scales.len() < trail_meta_end
+                || biases.len() < trail_meta_end
+            {
+                return Ok(false);
+            }
+
+            let lead_p = packed.byte_slice(0, lead_packed_bytes)?;
+            let lead_s = scales.byte_slice(0, lead_meta_bytes)?;
+            let lead_b = biases.byte_slice(0, lead_meta_bytes)?;
+            let trail_p = packed.byte_slice(trail_packed_off, trail_packed_bytes)?;
+            let trail_s = scales.byte_slice(trail_meta_off, trail_meta_bytes)?;
+            let trail_b = biases.byte_slice(trail_meta_off, trail_meta_bytes)?;
+            let out_lead = device.buffer_view(out, 0, lead_bytes)?;
+            let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
+
+            fn make_affine_linear_weight<'a>(
+                format: WeightFormat,
+                packed: &'a Buffer,
+                scales: &'a Buffer,
+                biases: &'a Buffer,
+            ) -> metal::nn::LinearWeight<'a> {
+                match format {
+                    WeightFormat::Q4G64 => metal::nn::LinearWeight::Q4G64 {
+                        packed,
+                        scales,
+                        biases,
+                    },
+                    WeightFormat::Q5G64 => metal::nn::LinearWeight::Q5G64 {
+                        packed,
+                        scales,
+                        biases,
+                    },
+                    WeightFormat::Q6G64 => metal::nn::LinearWeight::Q6G64 {
+                        packed,
+                        scales,
+                        biases,
+                    },
+                    WeightFormat::Q8G64 => metal::nn::LinearWeight::Q8G64 {
+                        packed,
+                        scales,
+                        biases,
+                    },
+                    _ => unreachable!("matched affine G64 format"),
+                }
+            }
+            let lead_w = make_affine_linear_weight(format, &lead_p, &lead_s, &lead_b);
+            let trail_w = make_affine_linear_weight(format, &trail_p, &trail_s, &trail_b);
+
+            if can_stage_raw_f16_for_affine(encoder, format, rows) {
+                let padded_rows = q4_tensor_padded_rows(rows);
+                let needed_half = padded_rows * in_features * size_of::<u16>();
+                let act_buf = linear_scratch
+                    .activation
+                    .filter(|b| b.len() >= needed_half)
+                    .or_else(|| (workspace.len() >= needed_half).then_some(workspace));
+                if let Some(act_buf) = act_buf {
+                    let x_half = device.buffer_view(act_buf, 0, needed_half)?;
+                    let f16_lead =
+                        encode_f32_to_f16_into(encoder, input, &x_half, rows, in_features)?;
+                    let f16_trail = RawF16Act::new(x_half, rows, padded_rows, in_features)?;
+                    metal::nn::encode_linear_typed(
+                        encoder,
+                        metal::nn::LinearParams::f32_out(rows, lead_rows, in_features),
+                        f16_lead.into(),
+                        lead_w,
+                        &out_lead,
+                        scratch,
+                    )?;
+                    metal::nn::encode_linear_typed(
+                        encoder,
+                        metal::nn::LinearParams::f32_out(rows, trail_rows, in_features),
+                        f16_trail.into(),
+                        trail_w,
+                        &out_trail,
+                        scratch,
+                    )?;
+                    return Ok(true);
+                }
+            }
+
+            let f32_lead = F32Act::new(input.clone(), rows, in_features)?;
+            let f32_trail = F32Act::new(input.clone(), rows, in_features)?;
+            metal::nn::encode_linear_typed(
+                encoder,
+                metal::nn::LinearParams::f32_out(rows, lead_rows, in_features),
+                f32_lead.into(),
+                lead_w,
+                &out_lead,
+                scratch,
+            )?;
+            metal::nn::encode_linear_typed(
+                encoder,
+                metal::nn::LinearParams::f32_out(rows, trail_rows, in_features),
+                f32_trail.into(),
+                trail_w,
+                &out_trail,
+                scratch,
+            )?;
+            Ok(true)
+        }
+        metal::nn::LinearWeight::Bf16 { weight } => {
+            let Some(row_bytes) = in_features.checked_mul(size_of::<u16>()) else {
+                return Ok(false);
+            };
+            let (Some(lead_w_bytes), Some(trail_w_off), Some(trail_w_bytes)) = (
+                lead_rows.checked_mul(row_bytes),
+                trail_start.checked_mul(row_bytes),
+                trail_rows.checked_mul(row_bytes),
+            ) else {
+                return Ok(false);
+            };
+            let Some(trail_w_end) = trail_w_off.checked_add(trail_w_bytes) else {
+                return Ok(false);
+            };
+            if !trail_w_off.is_multiple_of(16)
+                || !((weight.gpu_address() as usize) + trail_w_off).is_multiple_of(16)
+                || weight.len() < trail_w_end
+            {
+                return Ok(false);
+            }
+
+            let lead_w_buf = weight.byte_slice(0, lead_w_bytes)?;
+            let trail_w_buf = weight.byte_slice(trail_w_off, trail_w_bytes)?;
+            let out_lead = device.buffer_view(out, 0, lead_bytes)?;
+            let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
+            let lead_w = metal::nn::LinearWeight::Bf16 {
+                weight: &lead_w_buf,
+            };
+            let trail_w = metal::nn::LinearWeight::Bf16 {
+                weight: &trail_w_buf,
+            };
+
+            if rows >= 2
+                && encoder.supports_bf16_tensor_matmul()
+                && in_features.is_multiple_of(16)
+                && device
+                    .max_threads_per_threadgroup(F32_TO_BF16_KERNEL)
+                    .is_some()
+            {
+                let padded_rows = rows.div_ceil(64) * 64;
+                let needed_bf16 = padded_rows * in_features * size_of::<u16>();
+                let act_buf = linear_scratch
+                    .activation
+                    .filter(|b| b.len() >= needed_bf16)
+                    .or_else(|| (workspace.len() >= needed_bf16).then_some(workspace));
+                if let Some(act_buf) = act_buf {
+                    let x_bf16 = device.buffer_view(act_buf, 0, needed_bf16)?;
+                    let bf16_lead =
+                        encode_f32_to_bf16_into(encoder, input, &x_bf16, rows, in_features)?;
+                    let bf16_trail = RawBf16Act::new(x_bf16, rows, padded_rows, in_features)?;
+                    metal::nn::encode_linear_typed(
+                        encoder,
+                        metal::nn::LinearParams::f32_out(rows, lead_rows, in_features),
+                        bf16_lead.into(),
+                        lead_w,
+                        &out_lead,
+                        scratch,
+                    )?;
+                    metal::nn::encode_linear_typed(
+                        encoder,
+                        metal::nn::LinearParams::f32_out(rows, trail_rows, in_features),
+                        bf16_trail.into(),
+                        trail_w,
+                        &out_trail,
+                        scratch,
+                    )?;
+                    return Ok(true);
+                }
+            }
+
+            let f32_lead = F32Act::new(input.clone(), rows, in_features)?;
+            let f32_trail = F32Act::new(input.clone(), rows, in_features)?;
+            metal::nn::encode_linear_typed(
+                encoder,
+                metal::nn::LinearParams::f32_out(rows, lead_rows, in_features),
+                f32_lead.into(),
+                lead_w,
+                &out_lead,
+                scratch,
+            )?;
+            metal::nn::encode_linear_typed(
+                encoder,
+                metal::nn::LinearParams::f32_out(rows, trail_rows, in_features),
+                f32_trail.into(),
+                trail_w,
+                &out_trail,
+                scratch,
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// The drafter's weights, uploaded once and held for the model's life.
@@ -2746,7 +3263,8 @@ pub struct Drafter {
     batched_commit_scratch: std::sync::Mutex<Option<BatchedCommitScratch>>,
     rope_inv_freq: Vec<f32>,
     active_vocab_size: AtomicUsize,
-    allow_vocab_subset: AtomicBool,
+    requested_subset_leading: AtomicUsize,
+    batch_subset_leading: AtomicUsize,
     active_subset_leading: AtomicUsize,
     last_walk_gate_bits: AtomicU32,
     last_walk_cumulative: AtomicBool,
@@ -2799,7 +3317,8 @@ impl Drafter {
                 batched_commit_scratch: std::sync::Mutex::new(None),
                 rope_inv_freq,
                 active_vocab_size: AtomicUsize::new(vocab_size),
-                allow_vocab_subset: AtomicBool::new(false),
+                requested_subset_leading: AtomicUsize::new(0),
+                batch_subset_leading: AtomicUsize::new(0),
                 active_subset_leading: AtomicUsize::new(0),
                 last_walk_gate_bits: AtomicU32::new(WalkGate::OFF.threshold_bits()),
                 last_walk_cumulative: AtomicBool::new(false),
@@ -2839,7 +3358,8 @@ impl Drafter {
             batched_commit_scratch: std::sync::Mutex::new(None),
             rope_inv_freq,
             active_vocab_size: AtomicUsize::new(vocab_size),
-            allow_vocab_subset: AtomicBool::new(false),
+            requested_subset_leading: AtomicUsize::new(0),
+            batch_subset_leading: AtomicUsize::new(0),
             active_subset_leading: AtomicUsize::new(0),
             last_walk_gate_bits: AtomicU32::new(WalkGate::OFF.threshold_bits()),
             last_walk_cumulative: AtomicBool::new(false),
@@ -2851,10 +3371,30 @@ impl Drafter {
         self.uzu.is_some()
     }
 
-    /// Enable or disable active draft-vocabulary subset projection for the next
-    /// single-stream [`Self::forward`] call.
+    /// Enable or disable Tier-2 (`148,608`-row) active draft-vocabulary subset
+    /// projection for the next single-stream [`Self::forward`] call.
     pub fn set_allow_vocab_subset(&self, allow: bool) {
-        self.allow_vocab_subset.store(allow, Ordering::Relaxed);
+        self.set_vocab_subset_leading(allow.then_some(QWEN_DRAFT_VOCAB_LEADING));
+    }
+
+    /// Configure the requested leading vocabulary row count for the next
+    /// single-stream [`Self::forward`] call:
+    /// - `Some(QWEN_NARROW_DRAFT_VOCAB_LEADING)` (`95_744`, Tier 1: Latin/code + special tokens),
+    /// - `Some(QWEN_DRAFT_VOCAB_LEADING)` (`148_288`, Tier 2: adds CJK), or
+    /// - `None` (Tier 3: full vocabulary).
+    pub fn set_vocab_subset_leading(&self, leading_cols: Option<usize>) {
+        self.requested_subset_leading
+            .store(leading_cols.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Configure the leading vocabulary row count for the immediately following
+    /// batched drafter forward when all lanes have `allow_vocab_subset == true`.
+    ///
+    /// Consumed once by the next batched forward so narrow Tier-1 requests never
+    /// leak across calls.
+    pub fn set_next_batch_vocab_subset_leading(&self, leading_cols: Option<usize>) {
+        self.batch_subset_leading
+            .store(leading_cols.unwrap_or(0), Ordering::Relaxed);
     }
 
     /// The checkpoint's configuration.
@@ -4544,18 +5084,40 @@ impl Drafter {
                         ..
                     } if chunk > 16 && in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
                         if supports_tensor {
-                            let mshape =
-                                TensorMatmulShape::new(chunk, *out_features, *in_features)?;
-                            encode_q4_matmul_tensor(
-                                &encoder,
-                                mshape,
-                                capture_buf,
-                                x_half_buf,
-                                packed,
-                                scales,
-                                biases,
-                                committed_buf,
-                            )?;
+                            if (9..=32).contains(&chunk)
+                                && *in_features >= 512
+                                && q4_sg_tensor_available_for_rows(&encoder, chunk)
+                            {
+                                let f16_act = encode_f32_to_f16_into(
+                                    &encoder,
+                                    capture_buf,
+                                    x_half_buf,
+                                    chunk,
+                                    *in_features,
+                                )?;
+                                encode_q4_matmul_tensor_f16_fast_typed(
+                                    &encoder,
+                                    *out_features,
+                                    &f16_act,
+                                    packed,
+                                    scales,
+                                    biases,
+                                    committed_buf,
+                                )?;
+                            } else {
+                                let mshape =
+                                    TensorMatmulShape::new(chunk, *out_features, *in_features)?;
+                                encode_q4_matmul_tensor(
+                                    &encoder,
+                                    mshape,
+                                    capture_buf,
+                                    x_half_buf,
+                                    packed,
+                                    scales,
+                                    biases,
+                                    committed_buf,
+                                )?;
+                            }
                         } else if supports_wide_mma {
                             let mshape =
                                 HalfMmaMatmulShape::new(chunk, *out_features, *in_features)?;
@@ -4681,12 +5243,28 @@ impl Drafter {
                         else {
                             unreachable!("checked all_kv_q4");
                         };
-                        let mshape = TensorMatmulShape::new(chunk, *out_features, *in_features)?;
-                        let x_f16 =
-                            f16_act.require_zero_padded_rows(q4_tensor_padded_rows(chunk))?;
-                        encode_q4_matmul_tensor_f16(
-                            &encoder, mshape, x_f16, packed, scales, biases, qkv_buf,
-                        )?;
+                        if (9..=32).contains(&chunk)
+                            && *in_features >= 512
+                            && q4_sg_tensor_available_for_rows(&encoder, chunk)
+                        {
+                            encode_q4_matmul_tensor_f16_fast_typed(
+                                &encoder,
+                                *out_features,
+                                f16_act,
+                                packed,
+                                scales,
+                                biases,
+                                qkv_buf,
+                            )?;
+                        } else {
+                            let mshape =
+                                TensorMatmulShape::new(chunk, *out_features, *in_features)?;
+                            let x_f16 =
+                                f16_act.require_zero_padded_rows(q4_tensor_padded_rows(chunk))?;
+                            encode_q4_matmul_tensor_f16(
+                                &encoder, mshape, x_f16, packed, scales, biases, qkv_buf,
+                            )?;
+                        }
                         (0, attention.kv_dim, 2 * attention.kv_dim)
                     } else if let Some(ref wide_act) = kv_wide_f16_act {
                         let Some(DrafterWeight::Q4Affine {
@@ -5200,20 +5778,27 @@ impl Drafter {
             });
         }
         self.active_vocab_size.store(head_out, Ordering::Relaxed);
-        let allow_subset = self.allow_vocab_subset.load(Ordering::Relaxed)
-            && self.geometry.block_size > 2
-            && rows >= 2;
-        if let Some(sub) = self.try_encode_vocabulary_q4_fast(
+        let requested_leading = match self.requested_subset_leading.load(Ordering::Relaxed) {
+            lead if lead > 0 && self.geometry.block_size > 2 && rows >= 2 => Some(lead),
+            _ => None,
+        };
+        if let Some(sub) = self.try_encode_vocabulary_fast(
             encoder,
             vocabulary,
             input,
             out,
             partial,
             rows,
-            allow_subset,
+            requested_leading,
         )? {
-            self.active_subset_leading
-                .store(sub.leading_cols, Ordering::Relaxed);
+            self.active_subset_leading.store(
+                if sub.trailing_cols > 0 {
+                    sub.leading_cols
+                } else {
+                    0
+                },
+                Ordering::Relaxed,
+            );
             return Ok(());
         }
         self.active_subset_leading.store(0, Ordering::Relaxed);
@@ -5221,7 +5806,7 @@ impl Drafter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_encode_vocabulary_q4_fast(
+    fn try_encode_vocabulary_fast(
         &self,
         encoder: &Encoder<'_>,
         vocabulary: &TargetVocabulary<'_>,
@@ -5229,30 +5814,43 @@ impl Drafter {
         out: &Buffer,
         workspace: &Buffer,
         rows: usize,
-        want_subset: bool,
+        requested_subset_leading: Option<usize>,
     ) -> Result<Option<SelectVocabSubset>, DrafterError> {
-        if let Some((mxu, scratch, in_features)) = vocabulary.mxu_q4_head() {
-            if in_features == self.geometry.hidden
-                && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+        let head_out = vocabulary.head_vocab_size();
+        let subset = requested_subset_leading.and_then(|lead_rows| {
+            if !dflash_full_vocab_forced()
+                && self.geometry.vocab_size == QWEN_DRAFT_VOCAB_FULL
+                && head_out == QWEN_DRAFT_VOCAB_FULL
+                && self.config.final_logit_softcapping.is_none()
+                && lead_rows > 0
+                && lead_rows <= QWEN_DRAFT_VOCAB_TRAILING_START
+                && lead_rows.is_multiple_of(metal::nn::Q4_GROUP)
             {
-                let head_out = vocabulary.head_vocab_size();
-                let can_subset = want_subset
-                    && !dflash_full_vocab_forced()
-                    && self.geometry.vocab_size == QWEN_DRAFT_VOCAB_FULL
-                    && head_out == QWEN_DRAFT_VOCAB_FULL
-                    && self.config.final_logit_softcapping.is_none();
-                if can_subset {
-                    let device = encoder.device();
-                    let lead_rows = QWEN_DRAFT_VOCAB_LEADING;
-                    let trail_start = QWEN_DRAFT_VOCAB_TRAILING_START;
-                    let trail_rows = QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START;
-                    let lead_bytes = rows * lead_rows * 4;
-                    let trail_bytes = rows * trail_rows * 4;
-                    if out.len() >= lead_bytes + trail_bytes {
+                Some(SelectVocabSubset {
+                    leading_cols: lead_rows,
+                    trailing_start: QWEN_DRAFT_VOCAB_TRAILING_START,
+                    trailing_cols: QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START,
+                })
+            } else {
+                None
+            }
+        });
+
+        let device = encoder.device();
+
+        if let Some((mxu, scratch, in_features)) = vocabulary.mxu_q4_head() {
+            if let Some(sub) = subset {
+                if in_features == self.geometry.hidden
+                    && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+                {
+                    let lead_bytes = rows * sub.leading_cols * 4;
+                    let trail_bytes = rows * sub.trailing_cols * 4;
+                    if lead_bytes.is_multiple_of(16) && out.len() >= lead_bytes + trail_bytes {
                         let out_lead = device.buffer_view(out, 0, lead_bytes)?;
                         let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
-                        let lead_mxu = mxu.slice_out_rows(device, 0, lead_rows)?;
-                        let trail_mxu = mxu.slice_out_rows(device, trail_start, trail_rows)?;
+                        let lead_mxu = mxu.slice_out_rows(device, 0, sub.leading_cols)?;
+                        let trail_mxu =
+                            mxu.slice_out_rows(device, sub.trailing_start, sub.trailing_cols)?;
                         encode_mxu_q4_head_pair(
                             encoder,
                             device,
@@ -5266,191 +5864,235 @@ impl Drafter {
                             scratch,
                             workspace,
                         )?;
+                        return Ok(Some(sub));
+                    }
+                }
+            }
+        }
+
+        if let Some((packed, scales, biases, in_features)) = vocabulary.q4_direct_head_buffers() {
+            if in_features == self.geometry.hidden
+                && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+            {
+                let max_skinny_rows = if encoder.supports_tensor_matmul() {
+                    metal::nn::Q4_ROW_MAX_TOKENS
+                } else {
+                    metal::nn::Q4_SKINNY_MAX_ROWS
+                };
+
+                if let Some(sub) = subset {
+                    let lead_rows = sub.leading_cols;
+                    let trail_start = sub.trailing_start;
+                    let trail_rows = sub.trailing_cols;
+                    let packed_row = (in_features / 8) * 4;
+                    let aux_row = (in_features / metal::nn::Q4_GROUP) * 2;
+                    let trail_packed_off = trail_start * packed_row;
+                    let trail_aux_off = trail_start * aux_row;
+                    let lead_bytes = rows * lead_rows * 4;
+                    let trail_bytes = rows * trail_rows * 4;
+
+                    let aligned_and_in_bounds = lead_bytes.is_multiple_of(16)
+                        && out.len() >= lead_bytes + trail_bytes
+                        && trail_packed_off.is_multiple_of(16)
+                        && ((packed.gpu_address() as usize) + trail_packed_off).is_multiple_of(16)
+                        && trail_aux_off.is_multiple_of(4)
+                        && ((scales.gpu_address() as usize) + trail_aux_off).is_multiple_of(4)
+                        && ((biases.gpu_address() as usize) + trail_aux_off).is_multiple_of(4)
+                        && packed.len() >= trail_packed_off + trail_rows * packed_row
+                        && scales.len() >= trail_aux_off + trail_rows * aux_row
+                        && biases.len() >= trail_aux_off + trail_rows * aux_row;
+
+                    if aligned_and_in_bounds {
+                        let lead_p = packed.byte_slice(0, lead_rows * packed_row)?;
+                        let lead_s = scales.byte_slice(0, lead_rows * aux_row)?;
+                        let lead_b = biases.byte_slice(0, lead_rows * aux_row)?;
+                        let trail_p =
+                            packed.byte_slice(trail_packed_off, trail_rows * packed_row)?;
+                        let trail_s = scales.byte_slice(trail_aux_off, trail_rows * aux_row)?;
+                        let trail_b = biases.byte_slice(trail_aux_off, trail_rows * aux_row)?;
+                        let out_lead = device.buffer_view(out, 0, lead_bytes)?;
+                        let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
+
+                        if rows >= DRAFTER_W4A8_MIN_ROWS
+                            && encoder.supports_w4a8_tensor_matmul()
+                            && in_features >= W4A8_MIN_IN_FEATURES
+                        {
+                            if let Some(w4a8_views) =
+                                w4a8_scratch_views(device, workspace, rows, in_features)
+                            {
+                                let s_lead = TensorMatmulShape::new(rows, lead_rows, in_features)?;
+                                let s_trail =
+                                    TensorMatmulShape::new(rows, trail_rows, in_features)?;
+                                let w4a8 = encode_f32_to_i8_g64_into(
+                                    encoder,
+                                    rows,
+                                    in_features,
+                                    input,
+                                    w4a8_views.codes(),
+                                    w4a8_views.scales(),
+                                )?;
+                                encode_q4_matmul_tensor_w4a8_i8(
+                                    encoder,
+                                    s_lead,
+                                    w4a8.codes(),
+                                    w4a8.scales(),
+                                    &lead_p,
+                                    &lead_s,
+                                    &lead_b,
+                                    &out_lead,
+                                )?;
+                                encode_q4_matmul_tensor_w4a8_i8(
+                                    encoder,
+                                    s_trail,
+                                    w4a8.codes(),
+                                    w4a8.scales(),
+                                    &trail_p,
+                                    &trail_s,
+                                    &trail_b,
+                                    &out_trail,
+                                )?;
+                                return Ok(Some(sub));
+                            }
+                        }
+
+                        if rows > max_skinny_rows && encoder.supports_tensor_matmul() {
+                            let padded_rows = q4_tensor_padded_rows(rows);
+                            let need_half = padded_rows * in_features * 2;
+                            if workspace.len() >= need_half {
+                                let x_half = device.buffer_view(workspace, 0, need_half)?;
+                                let f16_act = encode_f32_to_f16_into(
+                                    encoder,
+                                    input,
+                                    &x_half,
+                                    rows,
+                                    in_features,
+                                )?;
+                                if (9..=32).contains(&rows)
+                                    && in_features >= 512
+                                    && q4_sg_tensor_available_for_rows(encoder, rows)
+                                {
+                                    encode_q4_matmul_tensor_f16_fast_typed(
+                                        encoder, lead_rows, &f16_act, &lead_p, &lead_s, &lead_b,
+                                        &out_lead,
+                                    )?;
+                                    encode_q4_matmul_tensor_f16_fast_typed(
+                                        encoder, trail_rows, &f16_act, &trail_p, &trail_s,
+                                        &trail_b, &out_trail,
+                                    )?;
+                                } else {
+                                    let s_lead =
+                                        TensorMatmulShape::new(rows, lead_rows, in_features)?;
+                                    let s_trail =
+                                        TensorMatmulShape::new(rows, trail_rows, in_features)?;
+                                    let x_f16 = f16_act.require_zero_padded_rows(padded_rows)?;
+                                    encode_q4_matmul_tensor_f16(
+                                        encoder, s_lead, x_f16, &lead_p, &lead_s, &lead_b,
+                                        &out_lead,
+                                    )?;
+                                    encode_q4_matmul_tensor_f16(
+                                        encoder, s_trail, x_f16, &trail_p, &trail_s, &trail_b,
+                                        &out_trail,
+                                    )?;
+                                }
+                                return Ok(Some(sub));
+                            }
+                        }
+
+                        if (metal::nn::Q4_SKINNY_MIN_ROWS..=max_skinny_rows).contains(&rows)
+                            && device.supports_skinny_qmm()
+                            && in_features >= metal::nn::Q4_ROW_WIDTH
+                        {
+                            if let Some(skinny_views) =
+                                skinny_f16_scratch_views(device, workspace, rows, in_features)
+                            {
+                                let skinny = encode_skinny_f32_to_f16_rowsums_into(
+                                    encoder,
+                                    rows,
+                                    in_features,
+                                    input,
+                                    skinny_views.half(),
+                                    skinny_views.row_sums(),
+                                )?;
+                                encode_q4_matmul_skinny_f16(
+                                    encoder,
+                                    rows,
+                                    lead_rows,
+                                    in_features,
+                                    skinny.half(),
+                                    skinny.row_sums(),
+                                    &lead_p,
+                                    &lead_s,
+                                    &lead_b,
+                                    &out_lead,
+                                )?;
+                                encode_q4_matmul_skinny_f16(
+                                    encoder,
+                                    rows,
+                                    trail_rows,
+                                    in_features,
+                                    skinny.half(),
+                                    skinny.row_sums(),
+                                    &trail_p,
+                                    &trail_s,
+                                    &trail_b,
+                                    &out_trail,
+                                )?;
+                                return Ok(Some(sub));
+                            }
+                        }
+                    }
+                }
+
+                // Full-vocabulary W4A8 fast path for `rows >= 33` on Apple10 when subset is inactive.
+                if rows >= DRAFTER_W4A8_MIN_ROWS
+                    && encoder.supports_w4a8_tensor_matmul()
+                    && head_out > W4A8_MAX_EXACT_OUT_FEATURES
+                    && in_features >= W4A8_MIN_IN_FEATURES
+                {
+                    if let Some(w4a8_views) =
+                        w4a8_scratch_views(device, workspace, rows, in_features)
+                    {
+                        let shape = TensorMatmulShape::new(rows, head_out, in_features)?;
+                        encode_q4_matmul_tensor_w4a8(
+                            encoder,
+                            shape,
+                            input,
+                            w4a8_views.codes(),
+                            w4a8_views.scales(),
+                            packed,
+                            scales,
+                            biases,
+                            out,
+                        )?;
                         return Ok(Some(SelectVocabSubset {
-                            leading_cols: lead_rows,
-                            trailing_start: trail_start,
-                            trailing_cols: trail_rows,
+                            leading_cols: head_out,
+                            trailing_start: 0,
+                            trailing_cols: 0,
                         }));
                     }
                 }
             }
         }
 
-        let Some((packed, scales, biases, in_features)) = vocabulary.q4_direct_head_buffers()
-        else {
-            return Ok(None);
-        };
-        if in_features != self.geometry.hidden || !in_features.is_multiple_of(metal::nn::Q4_GROUP) {
-            return Ok(None);
-        }
-        let head_out = vocabulary.head_vocab_size();
-        let can_subset = want_subset
-            && !dflash_full_vocab_forced()
-            && self.geometry.vocab_size == QWEN_DRAFT_VOCAB_FULL
-            && head_out == QWEN_DRAFT_VOCAB_FULL
-            && self.config.final_logit_softcapping.is_none();
-
-        let device = encoder.device();
-        let max_skinny_rows = if encoder.supports_tensor_matmul() {
-            metal::nn::Q4_ROW_MAX_TOKENS
-        } else {
-            metal::nn::Q4_SKINNY_MAX_ROWS
-        };
-
-        if can_subset {
-            let lead_rows = QWEN_DRAFT_VOCAB_LEADING;
-            let trail_start = QWEN_DRAFT_VOCAB_TRAILING_START;
-            let trail_rows = QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START;
-            let packed_row = (in_features / 8) * 4;
-            let aux_row = (in_features / metal::nn::Q4_GROUP) * 2;
-
-            let lead_p = packed.byte_slice(0, lead_rows * packed_row)?;
-            let lead_s = scales.byte_slice(0, lead_rows * aux_row)?;
-            let lead_b = biases.byte_slice(0, lead_rows * aux_row)?;
-            let trail_p = packed.byte_slice(trail_start * packed_row, trail_rows * packed_row)?;
-            let trail_s = scales.byte_slice(trail_start * aux_row, trail_rows * aux_row)?;
-            let trail_b = biases.byte_slice(trail_start * aux_row, trail_rows * aux_row)?;
-
-            let lead_bytes = rows * lead_rows * 4;
-            let trail_bytes = rows * trail_rows * 4;
-            if out.len() < lead_bytes + trail_bytes {
-                return Ok(None);
-            }
-            let out_lead = device.buffer_view(out, 0, lead_bytes)?;
-            let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
-            let subset = SelectVocabSubset {
-                leading_cols: lead_rows,
-                trailing_start: trail_start,
-                trailing_cols: trail_rows,
-            };
-
-            if rows >= DRAFTER_W4A8_MIN_ROWS
-                && encoder.supports_w4a8_tensor_matmul()
-                && in_features >= W4A8_MIN_IN_FEATURES
-            {
-                if let Some(w4a8_views) = w4a8_scratch_views(device, workspace, rows, in_features) {
-                    let s_lead = TensorMatmulShape::new(rows, lead_rows, in_features)?;
-                    let s_trail = TensorMatmulShape::new(rows, trail_rows, in_features)?;
-                    let w4a8 = encode_f32_to_i8_g64_into(
+        // Generic `LinearWeight` (`Q8G64` / `Q6G64` / `Q5G64` / `Q4G64` / `Bf16`)
+        // two-range subset projection via zero-copy `Buffer::byte_slice` + `encode_linear_typed`.
+        if let Some(sub) = subset {
+            if let Some((head, linear_scratch, in_features)) = vocabulary.metal_linear_head() {
+                if in_features == self.geometry.hidden
+                    && encode_metal_linear_head_subset(
                         encoder,
                         rows,
                         in_features,
                         input,
-                        w4a8_views.codes(),
-                        w4a8_views.scales(),
-                    )?;
-                    encode_q4_matmul_tensor_w4a8_i8(
-                        encoder,
-                        s_lead,
-                        w4a8.codes(),
-                        w4a8.scales(),
-                        &lead_p,
-                        &lead_s,
-                        &lead_b,
-                        &out_lead,
-                    )?;
-                    encode_q4_matmul_tensor_w4a8_i8(
-                        encoder,
-                        s_trail,
-                        w4a8.codes(),
-                        w4a8.scales(),
-                        &trail_p,
-                        &trail_s,
-                        &trail_b,
-                        &out_trail,
-                    )?;
-                    return Ok(Some(subset));
-                }
-            }
-
-            if rows > max_skinny_rows && encoder.supports_tensor_matmul() {
-                let padded_rows = q4_tensor_padded_rows(rows);
-                let need_half = padded_rows * in_features * 2;
-                if workspace.len() >= need_half {
-                    let x_half = device.buffer_view(workspace, 0, need_half)?;
-                    let s_lead = TensorMatmulShape::new(rows, lead_rows, in_features)?;
-                    let s_trail = TensorMatmulShape::new(rows, trail_rows, in_features)?;
-                    let f16_act =
-                        encode_f32_to_f16_into(encoder, input, &x_half, rows, in_features)?;
-                    let x_f16 = f16_act.require_zero_padded_rows(padded_rows)?;
-                    encode_q4_matmul_tensor_f16(
-                        encoder, s_lead, x_f16, &lead_p, &lead_s, &lead_b, &out_lead,
-                    )?;
-                    encode_q4_matmul_tensor_f16(
-                        encoder, s_trail, x_f16, &trail_p, &trail_s, &trail_b, &out_trail,
-                    )?;
-                    return Ok(Some(subset));
-                }
-            }
-
-            if (metal::nn::Q4_SKINNY_MIN_ROWS..=max_skinny_rows).contains(&rows)
-                && device.supports_skinny_qmm()
-                && in_features >= metal::nn::Q4_ROW_WIDTH
-            {
-                if let Some(skinny_views) =
-                    skinny_f16_scratch_views(device, workspace, rows, in_features)
+                        head,
+                        sub,
+                        out,
+                        linear_scratch,
+                        workspace,
+                    )?
                 {
-                    let skinny = encode_skinny_f32_to_f16_rowsums_into(
-                        encoder,
-                        rows,
-                        in_features,
-                        input,
-                        skinny_views.half(),
-                        skinny_views.row_sums(),
-                    )?;
-                    encode_q4_matmul_skinny_f16(
-                        encoder,
-                        rows,
-                        lead_rows,
-                        in_features,
-                        skinny.half(),
-                        skinny.row_sums(),
-                        &lead_p,
-                        &lead_s,
-                        &lead_b,
-                        &out_lead,
-                    )?;
-                    encode_q4_matmul_skinny_f16(
-                        encoder,
-                        rows,
-                        trail_rows,
-                        in_features,
-                        skinny.half(),
-                        skinny.row_sums(),
-                        &trail_p,
-                        &trail_s,
-                        &trail_b,
-                        &out_trail,
-                    )?;
-                    return Ok(Some(subset));
+                    return Ok(Some(sub));
                 }
-            }
-        }
-
-        // Full-vocabulary W4A8 fast path for `rows >= 33` on Apple10 when subset is inactive.
-        if rows >= DRAFTER_W4A8_MIN_ROWS
-            && encoder.supports_w4a8_tensor_matmul()
-            && head_out > W4A8_MAX_EXACT_OUT_FEATURES
-            && in_features >= W4A8_MIN_IN_FEATURES
-        {
-            if let Some(w4a8_views) = w4a8_scratch_views(device, workspace, rows, in_features) {
-                let shape = TensorMatmulShape::new(rows, head_out, in_features)?;
-                encode_q4_matmul_tensor_w4a8(
-                    encoder,
-                    shape,
-                    input,
-                    w4a8_views.codes(),
-                    w4a8_views.scales(),
-                    packed,
-                    scales,
-                    biases,
-                    out,
-                )?;
-                return Ok(Some(SelectVocabSubset {
-                    leading_cols: head_out,
-                    trailing_start: 0,
-                    trailing_cols: 0,
-                }));
             }
         }
 
@@ -5478,7 +6120,10 @@ impl Drafter {
         let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
         let edge_geometry = self.select_geometry()?;
         let subset_lead = self.active_subset_leading.load(Ordering::Relaxed);
-        if subset_lead == QWEN_DRAFT_VOCAB_LEADING && self.geometry.block_size > 2 {
+        if subset_lead > 0
+            && subset_lead <= QWEN_DRAFT_VOCAB_TRAILING_START
+            && self.geometry.block_size > 2
+        {
             let positions = self.selector.positions;
             let trail_rows = QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START;
             let lead_bytes = positions * subset_lead * 4;
@@ -7611,7 +8256,16 @@ impl Drafter {
             &batch.final_hidden,
             &batch.committed,
         )?;
-        let want_subset = lanes.iter().all(|l| l.allow_vocab_subset);
+        let override_lead = self.batch_subset_leading.swap(0, Ordering::Relaxed);
+        let requested_leading = if lanes.iter().all(|l| l.allow_vocab_subset) {
+            Some(if override_lead > 0 {
+                override_lead
+            } else {
+                QWEN_DRAFT_VOCAB_LEADING
+            })
+        } else {
+            None
+        };
         let head_in = vocabulary.head_in_features();
         if head_in != hidden {
             return Err(DrafterError::UnexpectedShape {
@@ -7630,14 +8284,14 @@ impl Drafter {
         }
         self.active_vocab_size.store(head_out, Ordering::Relaxed);
         let vocab_rows = num_lanes * active_slots;
-        if let Some(sub) = self.try_encode_vocabulary_q4_fast(
+        if let Some(sub) = self.try_encode_vocabulary_fast(
             encoder,
             vocabulary,
             &batch.committed,
             &batch.logits,
             &batch.workspace,
             vocab_rows,
-            want_subset,
+            requested_leading,
         )? {
             return Ok(Some(sub));
         }
@@ -7877,21 +8531,52 @@ impl Drafter {
                 let xh_mid = encoder
                     .device()
                     .buffer_view(&batch.workspace, 0, need_mid)?;
-                let g_shape = TensorMatmulShape::new(rows, *gout, *gin)?;
-                let u_shape = TensorMatmulShape::new(rows, *uout, *uin)?;
-                let d_shape = TensorMatmulShape::new(rows, *dout, *din)?;
                 let f16_in = encode_f32_to_f16_into(encoder, &batch.convolved, &xh_in, rows, *gin)?;
-                let x_in = f16_in.require_zero_padded_rows(padded_rows)?;
-                encode_q4_matmul_tensor_f16(
-                    encoder,
-                    g_shape,
-                    x_in,
-                    gp,
-                    gs,
-                    gb,
-                    &batch.intermediate,
-                )?;
-                encode_q4_matmul_tensor_f16(encoder, u_shape, x_in, up, us, ub, &batch.projected)?;
+                let use_sg_in = (9..=32).contains(&rows)
+                    && *gin >= 512
+                    && q4_sg_tensor_available_for_rows(encoder, rows);
+                if use_sg_in {
+                    encode_q4_matmul_tensor_f16_fast_typed(
+                        encoder,
+                        *gout,
+                        &f16_in,
+                        gp,
+                        gs,
+                        gb,
+                        &batch.intermediate,
+                    )?;
+                    encode_q4_matmul_tensor_f16_fast_typed(
+                        encoder,
+                        *uout,
+                        &f16_in,
+                        up,
+                        us,
+                        ub,
+                        &batch.projected,
+                    )?;
+                } else {
+                    let g_shape = TensorMatmulShape::new(rows, *gout, *gin)?;
+                    let u_shape = TensorMatmulShape::new(rows, *uout, *uin)?;
+                    let x_in = f16_in.require_zero_padded_rows(padded_rows)?;
+                    encode_q4_matmul_tensor_f16(
+                        encoder,
+                        g_shape,
+                        x_in,
+                        gp,
+                        gs,
+                        gb,
+                        &batch.intermediate,
+                    )?;
+                    encode_q4_matmul_tensor_f16(
+                        encoder,
+                        u_shape,
+                        x_in,
+                        up,
+                        us,
+                        ub,
+                        &batch.projected,
+                    )?;
+                }
                 let f16_mid = RawF16Act::new(xh_mid, rows, padded_rows, *din)?;
                 encode_swiglu_f32_to_f16(
                     encoder,
@@ -7902,8 +8587,32 @@ impl Drafter {
                     &batch.projected,
                     f16_mid.buf(),
                 )?;
-                let x_mid = f16_mid.require_zero_padded_rows(padded_rows)?;
-                encode_q4_matmul_tensor_f16(encoder, d_shape, x_mid, dp, ds, db, &batch.projected)?;
+                if (9..=32).contains(&rows)
+                    && *din >= 512
+                    && q4_sg_tensor_available_for_rows(encoder, rows)
+                {
+                    encode_q4_matmul_tensor_f16_fast_typed(
+                        encoder,
+                        *dout,
+                        &f16_mid,
+                        dp,
+                        ds,
+                        db,
+                        &batch.projected,
+                    )?;
+                } else {
+                    let d_shape = TensorMatmulShape::new(rows, *dout, *din)?;
+                    let x_mid = f16_mid.require_zero_padded_rows(padded_rows)?;
+                    encode_q4_matmul_tensor_f16(
+                        encoder,
+                        d_shape,
+                        x_mid,
+                        dp,
+                        ds,
+                        db,
+                        &batch.projected,
+                    )?;
+                }
                 return Ok(true);
             }
         }
@@ -8018,6 +8727,35 @@ impl Drafter {
                 //   64x64 `bf16_matmul_tensor` tile waste and `f32_to_bf16` staging.
                 if rows <= 16 {
                     return self.encode_projection(encoder, weight, rows, input, out);
+                }
+                // At `c = 4` (`rows = 17..=32`), route through `bf16_f16a_matmul_tensor`
+                // (`sk8_n32_r32` / `sk4_n32_r32` / `sk8_n32_m16`) instead of 64-row padded
+                // `bf16_matmul_tensor`.
+                if (17..=32).contains(&rows)
+                    && encoder.device().supports_bf16_f16a_tensor_matmul()
+                    && in_features.is_multiple_of(16)
+                    && encoder
+                        .device()
+                        .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                        .is_some()
+                {
+                    let padded_rows = q4_tensor_padded_rows(rows);
+                    let needed_half = padded_rows * (*in_features) * size_of::<u16>();
+                    if workspace.len() >= needed_half {
+                        let x_half = encoder.device().buffer_view(workspace, 0, needed_half)?;
+                        let f16_act =
+                            encode_f32_to_f16_into(encoder, input, &x_half, rows, *in_features)?;
+                        encode_bf16_f16a_matmul_tensor_f16(
+                            encoder,
+                            rows,
+                            *out_features,
+                            *in_features,
+                            f16_act.buf(),
+                            bits,
+                            out,
+                        )?;
+                        return Ok(());
+                    }
                 }
                 let f32_input = F32Act::new(input.clone(), rows, *in_features)?;
                 metal::nn::encode_linear_typed(
@@ -9201,6 +9939,484 @@ mod tests {
     }
 
     #[test]
+    fn qwen_draft_vocab_two_tier_selection_enforces_narrow_cjk_special_and_window() {
+        // Boundary tokens across all three tiers.
+        assert!(is_in_qwen_narrow_draft_subset(0));
+        assert!(is_in_qwen_narrow_draft_subset(95_743));
+        assert!(!is_in_qwen_narrow_draft_subset(95_744));
+        assert!(!is_in_qwen_narrow_draft_subset(148_287));
+        assert!(!is_in_qwen_narrow_draft_subset(247_999));
+        assert!(is_in_qwen_narrow_draft_subset(248_000));
+        assert!(is_in_qwen_narrow_draft_subset(248_044));
+        assert!(is_in_qwen_narrow_draft_subset(248_070));
+        assert!(is_in_qwen_narrow_draft_subset(248_319));
+        assert!(!is_in_qwen_narrow_draft_subset(248_320));
+
+        // Pure Latin/code tokens -> Tier 1 narrow (95,744 + 320 = 96,064).
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(42, &[1, 2, 95_743], &[100, 500]),
+            Some(QWEN_NARROW_DRAFT_VOCAB_LEADING)
+        );
+
+        // Special control tokens >= 248,000 stay in Tier 1 narrow (95,744).
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(
+                248_044,
+                &[10, 248_000, 95_743],
+                &[248_070, 248_319]
+            ),
+            Some(QWEN_NARROW_DRAFT_VOCAB_LEADING)
+        );
+
+        // Any CJK token in [95,744..148,288) widens to Tier 2 (148,288).
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(95_744, &[1, 2, 3], &[4, 5]),
+            Some(QWEN_DRAFT_VOCAB_LEADING)
+        );
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(42, &[1, 148_287], &[248_000]),
+            Some(QWEN_DRAFT_VOCAB_LEADING)
+        );
+
+        // Out-of-range token [148,288..248,000) falls back to full vocab (None).
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(148_288, &[1, 2, 3], &[]),
+            None
+        );
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(42, &[1, 247_999], &[95_744]),
+            None
+        );
+
+        // CJK token strictly older than the trailing 63 committed tokens drops back to Tier 1.
+        let mut cjk_old = vec![10u32; 70];
+        cjk_old[70 - 64] = 120_000;
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(5, &cjk_old, &[]),
+            Some(QWEN_NARROW_DRAFT_VOCAB_LEADING)
+        );
+        // CJK token inside the trailing 63 committed tokens stays Tier 2.
+        let mut cjk_recent = vec![10u32; 70];
+        cjk_recent[70 - 63] = 120_000;
+        assert_eq!(
+            qwen_draft_vocab_leading_for_window(5, &cjk_recent, &[]),
+            Some(QWEN_DRAFT_VOCAB_LEADING)
+        );
+
+        // Multi-lane batch merge takes the widest needed tier or None if any lane needs full vocab.
+        assert_eq!(
+            merge_qwen_draft_vocab_leading([
+                Some(QWEN_NARROW_DRAFT_VOCAB_LEADING),
+                Some(QWEN_NARROW_DRAFT_VOCAB_LEADING),
+            ]),
+            Some(QWEN_NARROW_DRAFT_VOCAB_LEADING)
+        );
+        assert_eq!(
+            merge_qwen_draft_vocab_leading([
+                Some(QWEN_NARROW_DRAFT_VOCAB_LEADING),
+                Some(QWEN_DRAFT_VOCAB_LEADING),
+            ]),
+            Some(QWEN_DRAFT_VOCAB_LEADING)
+        );
+        assert_eq!(
+            merge_qwen_draft_vocab_leading([Some(QWEN_NARROW_DRAFT_VOCAB_LEADING), None]),
+            None
+        );
+        assert_eq!(merge_qwen_draft_vocab_leading([]), None);
+    }
+
+    #[test]
+    fn metal_linear_head_subset_rejects_unaligned_and_out_of_bounds_slices() {
+        let Ok(device) = Device::open(&[]) else {
+            return;
+        };
+        let rows = 4usize;
+        let in_features = 64usize; // 1 group -> meta_row_bytes = 2
+        let vocab = 128usize;
+        let input = device.buffer(rows * in_features * 4).unwrap();
+        let out = device.buffer(rows * vocab * 4).unwrap();
+        let workspace = device.buffer(4096).unwrap();
+
+        let packed_q8 = device.buffer(vocab * 64).unwrap();
+        let scales = device.buffer(vocab * 2).unwrap();
+        let biases = device.buffer(vocab * 2).unwrap();
+        let head_q8 = metal::nn::LinearWeight::Q8G64 {
+            packed: &packed_q8,
+            scales: &scales,
+            biases: &biases,
+        };
+        let bf16_buf = device.buffer(vocab * 4 * 2).unwrap();
+        let head_bf16_narrow = metal::nn::LinearWeight::Bf16 { weight: &bf16_buf };
+
+        let enc = device.encode().unwrap();
+        // Unaligned scales/biases offset: trail_start = 65 -> 65 * 2 = 130 (not 4-byte aligned).
+        let unaligned_meta = encode_metal_linear_head_subset(
+            &enc,
+            rows,
+            in_features,
+            &input,
+            head_q8,
+            SelectVocabSubset {
+                leading_cols: 64,
+                trailing_start: 65,
+                trailing_cols: 4,
+            },
+            &out,
+            metal::nn::LinearScratch::new(),
+            &workspace,
+        )
+        .unwrap();
+        assert!(
+            !unaligned_meta,
+            "unaligned scales/biases offset must fall back"
+        );
+
+        // Out-of-bounds trailing range: 96 + 64 = 160 > vocab (128).
+        let oob = encode_metal_linear_head_subset(
+            &enc,
+            rows,
+            in_features,
+            &input,
+            head_q8,
+            SelectVocabSubset {
+                leading_cols: 64,
+                trailing_start: 96,
+                trailing_cols: 64,
+            },
+            &out,
+            metal::nn::LinearScratch::new(),
+            &workspace,
+        )
+        .unwrap();
+        assert!(!oob, "out-of-bounds slice must fall back cleanly");
+
+        // Unaligned BF16 trailing offset: in_features = 4 (8 B/row), trail_start = 65 -> 520 B (not 16 B aligned).
+        let unaligned_bf16 = encode_metal_linear_head_subset(
+            &enc,
+            rows,
+            4,
+            &input,
+            head_bf16_narrow,
+            SelectVocabSubset {
+                leading_cols: 64,
+                trailing_start: 65,
+                trailing_cols: 4,
+            },
+            &out,
+            metal::nn::LinearScratch::new(),
+            &workspace,
+        )
+        .unwrap();
+        assert!(
+            !unaligned_bf16,
+            "unaligned BF16 weight offset must fall back"
+        );
+        enc.finish().unwrap();
+    }
+
+    #[test]
+    fn metal_linear_head_subset_matches_full_vocab_and_selector_all_formats() {
+        const TOLERANCE_ABS: f32 = 1.0e-3;
+        let Ok(probe) = Device::open(&[]) else {
+            return;
+        };
+        let tier = HardwareTier::from_device(&probe);
+        let mut kernels = metal::nn::required_linear_kernels(
+            &[
+                WeightFormat::Q4G64,
+                WeightFormat::Q5G64,
+                WeightFormat::Q6G64,
+                WeightFormat::Q8G64,
+                WeightFormat::Bf16,
+            ],
+            tier,
+            false,
+        );
+        for extra in [
+            "dflash_select_candidates",
+            F32_TO_F16_KERNEL,
+            F32_TO_BF16_KERNEL,
+        ] {
+            if !kernels.contains(&extra) {
+                kernels.push(extra);
+            }
+        }
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+
+        let vocab_size = 512usize;
+        let in_features = 128usize;
+        let lead_rows = 256usize;
+        let trail_start = 448usize;
+        let trail_rows = 64usize;
+        let subset = SelectVocabSubset {
+            leading_cols: lead_rows,
+            trailing_start: trail_start,
+            trailing_cols: trail_rows,
+        };
+
+        fn f32_to_f16_bits(x: f32) -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let frac = bits & 0x007f_ffff;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | ((frac >> 13) as u16)
+            }
+        }
+
+        fn f32_to_bf16_bits(x: f32) -> u16 {
+            let bits = x.to_bits();
+            ((bits.wrapping_add(0x7FFF + ((bits >> 16) & 1))) >> 16) as u16
+        }
+
+        // Build deterministic bit-packed affine G64 weights for any bit width in {4, 5, 6, 8}.
+        let make_affine_g64 = |bits: usize| -> (Buffer, Buffer, Buffer) {
+            let groups = in_features / metal::nn::Q4_GROUP;
+            let packed_row_bytes = groups * bits * 8;
+            let meta_row_bytes = groups * 2;
+            let max_q = (1u32 << bits) - 1;
+            let mut packed = vec![0u8; vocab_size * packed_row_bytes];
+            let mut scales = vec![0u8; vocab_size * meta_row_bytes];
+            let mut biases = vec![0u8; vocab_size * meta_row_bytes];
+
+            for n in 0..vocab_size {
+                for g in 0..groups {
+                    // Plant distinct high-positive rows in both leading (n=77) and trailing (n=477)
+                    // ranges so selector argmax exercises both leading and remapped trailing IDs.
+                    let (scale_f, bias_f) = if n == 77 {
+                        (0.08f32, 0.25f32)
+                    } else if n == 477 {
+                        (0.08f32, -0.25f32)
+                    } else {
+                        let s = 0.015 + (((n * 17 + g * 7) % 11) as f32) * 0.002;
+                        let b = ((((n * 13 + g * 5) % 19) as f32) - 9.0) * 0.01;
+                        (s, b)
+                    };
+                    let meta_off = n * meta_row_bytes + g * 2;
+                    scales[meta_off..meta_off + 2]
+                        .copy_from_slice(&f32_to_f16_bits(scale_f).to_le_bytes());
+                    biases[meta_off..meta_off + 2]
+                        .copy_from_slice(&f32_to_f16_bits(bias_f).to_le_bytes());
+
+                    let grp_base = n * packed_row_bytes + g * bits * 8;
+                    for i in 0..metal::nn::Q4_GROUP {
+                        let q: u32 = if n == 77 {
+                            max_q
+                        } else if n == 477 {
+                            0
+                        } else {
+                            ((n * 31 + g * 19 + i * 7 + bits * 3) as u32) & max_q
+                        };
+                        let bit_pos = i * bits;
+                        let byte_idx = grp_base + (bit_pos / 8);
+                        let bit_off = bit_pos % 8;
+                        let shifted = (q as u16) << bit_off;
+                        packed[byte_idx] |= (shifted & 0xff) as u8;
+                        if bit_off + bits > 8 {
+                            packed[byte_idx + 1] |= ((shifted >> 8) & 0xff) as u8;
+                        }
+                    }
+                }
+            }
+            (
+                device.buffer_from_bytes(&packed).unwrap(),
+                device.buffer_from_bytes(&scales).unwrap(),
+                device.buffer_from_bytes(&biases).unwrap(),
+            )
+        };
+
+        let (q4_p, q4_s, q4_b) = make_affine_g64(4);
+        let (q5_p, q5_s, q5_b) = make_affine_g64(5);
+        let (q6_p, q6_s, q6_b) = make_affine_g64(6);
+        let (q8_p, q8_s, q8_b) = make_affine_g64(8);
+        let bf16_bytes: Vec<u8> = (0..vocab_size)
+            .flat_map(|n| {
+                (0..in_features).flat_map(move |k| {
+                    let v = if n == 77 {
+                        0.45f32
+                    } else if n == 477 {
+                        -0.45f32
+                    } else {
+                        ((((n * 29 + k * 13 + 3) % 71) as f32) - 35.0) * 0.008
+                    };
+                    f32_to_bf16_bits(v).to_le_bytes()
+                })
+            })
+            .collect();
+        let bf16_w = device.buffer_from_bytes(&bf16_bytes).unwrap();
+
+        let heads: [(&str, metal::nn::LinearWeight<'_>); 5] = [
+            (
+                "Q4G64",
+                metal::nn::LinearWeight::Q4G64 {
+                    packed: &q4_p,
+                    scales: &q4_s,
+                    biases: &q4_b,
+                },
+            ),
+            (
+                "Q5G64",
+                metal::nn::LinearWeight::Q5G64 {
+                    packed: &q5_p,
+                    scales: &q5_s,
+                    biases: &q5_b,
+                },
+            ),
+            (
+                "Q6G64",
+                metal::nn::LinearWeight::Q6G64 {
+                    packed: &q6_p,
+                    scales: &q6_s,
+                    biases: &q6_b,
+                },
+            ),
+            (
+                "Q8G64",
+                metal::nn::LinearWeight::Q8G64 {
+                    packed: &q8_p,
+                    scales: &q8_s,
+                    biases: &q8_b,
+                },
+            ),
+            ("Bf16", metal::nn::LinearWeight::Bf16 { weight: &bf16_w }),
+        ];
+
+        for &rows in &[7usize, 28usize] {
+            // Even rows have positive activations (picking n=77 in leading range),
+            // odd rows have negative activations (picking n=477 in trailing range).
+            let x_host: Vec<f32> = (0..rows)
+                .flat_map(|r| {
+                    let sign = if r % 2 == 0 { 1.0f32 } else { -1.0f32 };
+                    (0..in_features)
+                        .map(move |k| sign * (0.20 + (((r * 11 + k * 7) % 17) as f32) * 0.015))
+                })
+                .collect();
+            let x_bytes: Vec<u8> = x_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let x_buf = device.buffer_from_bytes(&x_bytes).unwrap();
+
+            let act_bytes = (rows.div_ceil(64) * 64) * in_features * 2;
+            let row_sums_bytes = skinny_row_sums_bytes(in_features).max(256);
+            let act_scratch = device.buffer(act_bytes.max(4096)).unwrap();
+            let row_sums_scratch = device.buffer(row_sums_bytes).unwrap();
+            let workspace = device.buffer(act_bytes.max(4096)).unwrap();
+            let linear_scratch = metal::nn::LinearScratch::new()
+                .with_activation(Some(&act_scratch))
+                .with_skinny_row_sums(Some(&row_sums_scratch));
+
+            let full_out = device.buffer(rows * vocab_size * 4).unwrap();
+            let sub_out = device.buffer(rows * (lead_rows + trail_rows) * 4).unwrap();
+            let sel_geom = SelectGeometry::new(rows, 4, 32, vocab_size).unwrap();
+            let sel_ids = device.buffer(sel_geom.ids_bytes()).unwrap();
+            let sel_unary = device.buffer(sel_geom.unary_bytes()).unwrap();
+
+            for (label, head) in heads {
+                let enc = device.encode().unwrap();
+                let f32_in = F32Act::new(x_buf.clone(), rows, in_features).unwrap();
+                metal::nn::encode_linear_typed(
+                    &enc,
+                    metal::nn::LinearParams::f32_out(rows, vocab_size, in_features),
+                    f32_in.into(),
+                    head,
+                    &full_out,
+                    linear_scratch,
+                )
+                .unwrap();
+                let ran_subset = encode_metal_linear_head_subset(
+                    &enc,
+                    rows,
+                    in_features,
+                    &x_buf,
+                    head,
+                    subset,
+                    &sub_out,
+                    linear_scratch,
+                    &workspace,
+                )
+                .unwrap();
+                assert!(
+                    ran_subset,
+                    "{label} rows={rows}: expected encode_metal_linear_head_subset to execute"
+                );
+                let lead_bytes = rows * lead_rows * 4;
+                let trail_bytes = rows * trail_rows * 4;
+                let logits_lead = device.buffer_view(&sub_out, 0, lead_bytes).unwrap();
+                let logits_tail = device
+                    .buffer_view(&sub_out, lead_bytes, trail_bytes)
+                    .unwrap();
+                encode_select_candidates_subset(
+                    &enc,
+                    sel_geom,
+                    Some(subset),
+                    &logits_lead,
+                    &logits_tail,
+                    &sel_ids,
+                    &sel_unary,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let full = full_out.read_f32().unwrap();
+                let sub = sub_out.read_f32().unwrap();
+                let ids = sel_ids.read_u32().unwrap();
+                let unary = sel_unary.read_f32().unwrap();
+
+                let mut max_abs = 0.0f32;
+                let sub_lead_slice = &sub[..rows * lead_rows];
+                let sub_trail_slice = &sub[rows * lead_rows..rows * (lead_rows + trail_rows)];
+                for r in 0..rows {
+                    for c in 0..lead_rows {
+                        let diff =
+                            (sub_lead_slice[r * lead_rows + c] - full[r * vocab_size + c]).abs();
+                        max_abs = max_abs.max(diff);
+                    }
+                    for c in 0..trail_rows {
+                        let diff = (sub_trail_slice[r * trail_rows + c]
+                            - full[r * vocab_size + trail_start + c])
+                            .abs();
+                        max_abs = max_abs.max(diff);
+                    }
+
+                    // Reference argmax over [0..lead_rows) U [trail_start..trail_start + trail_rows).
+                    let mut best_id = 0usize;
+                    let mut best_val = f32::NEG_INFINITY;
+                    for c in (0..lead_rows).chain(trail_start..trail_start + trail_rows) {
+                        let v = full[r * vocab_size + c];
+                        if v > best_val {
+                            best_val = v;
+                            best_id = c;
+                        }
+                    }
+                    let got_id = ids[r * sel_geom.candidates] as usize;
+                    let got_val = unary[r * sel_geom.candidates];
+                    let expected_planted = if r % 2 == 0 { 77 } else { 477 };
+                    assert_eq!(
+                        best_id, expected_planted,
+                        "{label} rows={rows} r={r}: reference fixture should select planted token {expected_planted}, got {best_id}"
+                    );
+                    assert_eq!(
+                        got_id, best_id,
+                        "{label} rows={rows} r={r}: selector top-1 argmax mismatch (got {got_id}, want {best_id})"
+                    );
+                    assert!(
+                        (got_val - best_val).abs() <= TOLERANCE_ABS,
+                        "{label} rows={rows} r={r}: selector top-1 logit mismatch (got {got_val}, want {best_val})"
+                    );
+                }
+                assert!(
+                    max_abs <= TOLERANCE_ABS,
+                    "{label} rows={rows}: max_abs={max_abs} exceeds tolerance {TOLERANCE_ABS}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn standalone_drafter_kernels_register_c2_m16_and_context_kv_pair() {
         assert!(
             STANDALONE_DRAFTER_KERNELS.contains(&BF16_MMA_M16_KERNEL),
@@ -9213,6 +10429,14 @@ mod tests {
         assert!(
             STANDALONE_DRAFTER_KERNELS.contains(&COPY_BF16_VEC4_KERNEL),
             "STANDALONE_DRAFTER_KERNELS must register {COPY_BF16_VEC4_KERNEL}"
+        );
+        assert!(
+            STANDALONE_DRAFTER_KERNELS.contains(&Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL),
+            "STANDALONE_DRAFTER_KERNELS must register {Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL}"
+        );
+        assert!(
+            STANDALONE_DRAFTER_KERNELS.contains(&BF16_F16A_TENSOR_KERNEL),
+            "STANDALONE_DRAFTER_KERNELS must register {BF16_F16A_TENSOR_KERNEL}"
         );
     }
 

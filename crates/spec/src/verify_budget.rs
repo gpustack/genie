@@ -410,7 +410,8 @@ impl VerifyCostRegime {
     /// targets reflecting steeper unique-active-expert DRAM scaling
     /// (`E_active(N) = 256 * (1 - (1 - 8/256)^N)` -> `~57` experts at `N = 8`,
     /// `~102` at `N = 16`, `~137` at `N = 24`), `m16` tile cliff past `16` rows,
-    /// and W4A8 grouped GEMM amortization past `32` rows.
+    /// and W4A8 grouped GEMM amortization past `128` rows (matching the
+    /// `total_rows >= 128` hardware MoE dispatch boundary).
     pub const fn moe_256_top8_tensor(use_w4a8: bool) -> Self {
         Self::SparseMoe {
             num_experts: 256,
@@ -418,7 +419,7 @@ impl VerifyCostRegime {
             moe_weight_share: 0.42,
             register_gemv_cap: 1,
             indirect_gemv_cap: 1,
-            w4a8_cutoff: if use_w4a8 { Some(32) } else { None },
+            w4a8_cutoff: if use_w4a8 { Some(128) } else { None },
         }
     }
 
@@ -485,37 +486,43 @@ impl VerifyCostRegime {
                         // `E_active(N) = 256 * (1 - (1 - 8/256)^N)` grows steeper than
                         // 128-expert MoE (`~57` at `N=8`, `~102` at `N=16`, `~137` at `N=24`),
                         // with a sharp `> 16` `m16`/router/`lm_head` cliff and smooth
-                        // incremental W4A8 amortization above `r = 32` (strictly monotonic).
+                        // incremental W4A8 amortization above `w4a8_cutoff` (`128` rows,
+                        // strictly monotonic).
                         let active_ratio = ((active_experts / k) - 1.0).max(0.0);
                         if r <= 8 {
                             return (1.12 + 0.088 * active_ratio + 0.020 * ((r - 2) as f32))
                                 .max(1.0);
                         }
-                        let expert_term = if w4a8_active && r > 32 {
-                            let active_32 = e * (1.0 - inactive_one.powi(32));
-                            let ratio_32 = ((active_32 / k) - 1.0).max(0.0);
-                            0.095 * ratio_32 + 0.055 * (active_ratio - ratio_32).max(0.0)
+                        let w4a8_cut = w4a8_cutoff.unwrap_or(usize::MAX);
+                        let expert_term = if w4a8_active && r > w4a8_cut {
+                            let active_cut = e * (1.0 - inactive_one.powi(w4a8_cut as i32));
+                            let ratio_cut = ((active_cut / k) - 1.0).max(0.0);
+                            0.095 * ratio_cut + 0.055 * (active_ratio - ratio_cut).max(0.0)
                         } else {
                             0.095 * active_ratio
                         };
                         let in_tile_rows = r.min(16).saturating_sub(9) as f32;
                         let mid_rows = r.min(32).saturating_sub(16) as f32;
-                        let tail_rows = r.saturating_sub(32) as f32;
-                        let tail_slope = if w4a8_active { 0.020 } else { 0.040 };
+                        let pre_w4a8_tail = r.min(w4a8_cut).saturating_sub(32) as f32;
+                        let w4a8_tail = r.saturating_sub(w4a8_cut.max(32)) as f32;
                         let mut t_cost = 1.30
                             + expert_term
                             + 0.020 * in_tile_rows
                             + 0.024 * mid_rows
-                            + tail_slope * tail_rows;
+                            + 0.040 * pre_w4a8_tail
+                            + 0.020 * w4a8_tail;
                         if r > 16 {
                             t_cost += 0.16;
                         }
                         if r > 32 {
-                            t_cost += if w4a8_active { 0.020 } else { 0.050 };
+                            t_cost += if w4a8_cut <= 32 { 0.020 } else { 0.050 };
                         }
                         if r > 48 {
-                            t_cost += (if w4a8_active { 0.025 } else { 0.035 })
-                                + (if w4a8_active { 0.008 } else { 0.012 }) * ((r - 48) as f32);
+                            let pre_w4a8_hi = r.min(w4a8_cut).saturating_sub(48) as f32;
+                            let w4a8_hi = r.saturating_sub(w4a8_cut.max(48)) as f32;
+                            t_cost += (if w4a8_cut <= 48 { 0.025 } else { 0.035 })
+                                + 0.012 * pre_w4a8_hi
+                                + 0.008 * w4a8_hi;
                         }
                         return t_cost.max(1.0);
                     }
@@ -621,7 +628,7 @@ impl VerifyCostRegime {
                         let extra_rows = r.saturating_sub(16) as f32;
                         let b8_slope = if num_experts >= 256 { 0.022 } else { 0.072 };
                         if num_experts == 256 && top_k == 8 {
-                            let tail_rows = r.saturating_sub(32) as f32;
+                            let w4a8_cut = w4a8_cutoff.unwrap_or(usize::MAX);
                             let mid_extra = r.min(32).saturating_sub(16) as f32;
                             let mut c = entry + b8_slope * b8_rows + 0.028 * wide_rows;
                             if r > 8 {
@@ -631,7 +638,9 @@ impl VerifyCostRegime {
                                 c += 0.16 + 0.055 * mid_extra;
                             }
                             if r > 32 {
-                                c += (if w4a8_active { 0.042 } else { 0.068 }) * tail_rows;
+                                let pre_w4a8_tail = r.min(w4a8_cut).saturating_sub(32) as f32;
+                                let w4a8_tail = r.saturating_sub(w4a8_cut.max(32)) as f32;
+                                c += 0.068 * pre_w4a8_tail + 0.042 * w4a8_tail;
                             }
                             return c.max(base);
                         }
@@ -2235,10 +2244,25 @@ mod tests {
         assert!((active(16) - 101.97).abs() < 0.1);
         assert!((active(24) - 136.53).abs() < 0.1);
 
+        assert!(matches!(
+            e256_w4a8,
+            VerifyCostRegime::SparseMoe {
+                w4a8_cutoff: Some(128),
+                ..
+            }
+        ));
+        assert!(matches!(
+            e256_bf16,
+            VerifyCostRegime::SparseMoe {
+                w4a8_cutoff: None,
+                ..
+            }
+        ));
+
         for regime in [e256_bf16, e256_w4a8] {
             assert!((regime.relative_verify_cost(1) - 1.0).abs() < 1e-5);
             let mut prev = regime.relative_verify_cost(1);
-            for r in 2..=64 {
+            for r in 2..=256 {
                 let c = regime.relative_verify_cost(r);
                 assert!(
                     c.is_finite() && c >= prev,
@@ -2248,7 +2272,7 @@ mod tests {
             }
             for lanes in [1usize, 2, 4, 8] {
                 let mut prev_l = regime.relative_verify_cost_for_lanes(lanes, lanes);
-                for r in (lanes + 1)..=(lanes * 8).max(36) {
+                for r in (lanes + 1)..=(lanes * 8).max(160) {
                     let c = regime.relative_verify_cost_for_lanes(lanes, r);
                     assert!(
                         c.is_finite() && c >= prev_l,
@@ -2268,11 +2292,22 @@ mod tests {
                 e128_bf16.relative_verify_cost(r)
             );
         }
-        // W4A8 amortizes large-batch verify (`r > 32`) cleanly without non-monotonic dips.
-        for r in [33usize, 48, 64] {
+        // Below the real `total_rows >= 128` hardware W4A8 MoE dispatch boundary,
+        // `e256_w4a8` must match `e256_bf16`; above `128`, W4A8 amortizes cleanly
+        // without non-monotonic dips.
+        for r in [8usize, 16, 32, 48, 64, 128] {
+            assert!(
+                (e256_w4a8.relative_verify_cost(r) - e256_bf16.relative_verify_cost(r)).abs()
+                    < 1e-5,
+                "W4A8 cost at r={r} ({}) must match BF16 ({}) below cutoff 128",
+                e256_w4a8.relative_verify_cost(r),
+                e256_bf16.relative_verify_cost(r)
+            );
+        }
+        for r in [129usize, 160, 192, 256] {
             assert!(
                 e256_w4a8.relative_verify_cost(r) < e256_bf16.relative_verify_cost(r),
-                "W4A8 cost at r={r} ({}) must be below BF16 ({})",
+                "W4A8 cost at r={r} ({}) must be below BF16 ({}) above cutoff 128",
                 e256_w4a8.relative_verify_cost(r),
                 e256_bf16.relative_verify_cost(r)
             );

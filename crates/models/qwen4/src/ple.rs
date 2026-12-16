@@ -27,11 +27,14 @@ use std::thread::JoinHandle;
 
 use sha2::{Digest, Sha256};
 
+use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format};
 use metal::nn::{
-    encode_dilated_conv1d_silu_add, encode_dilated_conv1d_silu_add_tree,
-    encode_gated_broadcast_mul, encode_grouped_rmsnorm, w4a8_scales_bytes, Buffer, Device,
+    encode_bf16_f16a_matmul_tensor_f16, encode_dilated_conv1d_silu_add,
+    encode_dilated_conv1d_silu_add_tree, encode_f32_to_f16_into, encode_gated_broadcast_mul,
+    encode_grouped_rmsnorm, q4_tensor_padded_rows, w4a8_scales_bytes, Buffer, Device,
     DilatedConvShape, Encoder, GatedBroadcastMulShape, GpuError, GroupedRmsNormShape,
-    HostBufferMutView, HostBufferView, RowCacheGatherQ4G64Shape, RowCacheScaleDtype,
+    HostBufferMutView, HostBufferView, RowCacheScaleDtype, BF16_F16A_TENSOR_SK4_M16_KERNEL,
+    BF16_F16A_TENSOR_SK4_R8_KERNEL, F32_TO_F16_KERNEL,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -733,10 +736,102 @@ pub trait PleTableSource {
 
     fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError>;
 
+    /// Return `Some(format)` when this source serves uniform affine `G64` rows
+    /// (`Q4`, `Q5`, `Q6`, or `Q8` with `group_size == 64` and `BF16` or `F16`
+    /// scales/biases) suitable for single-`pread` packing and GPU raw row-cache gather.
+    fn uniform_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
+        self.uniform_q4g64_scale_dtype()
+            .map(RowCacheAffineG64Format::q4)
+    }
+
     /// Return `Some(scale_dtype)` when this source serves uniform `Q4G64` rows
     /// (`BF16` or `F16` scales/biases) suitable for GPU raw row-cache gather.
     fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
         None
+    }
+
+    /// Read raw affine `G64` packed payload bytes and interleaved
+    /// `(scale_u16, bias_u16)` metadata (`(row_width / 64) * 4` bytes) without
+    /// CPU dequantization.
+    fn read_lookup_raw_affine_g64(
+        &self,
+        lookup: PleHeadLookup,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        if self.uniform_q4g64_scale_dtype().is_some() {
+            return self.read_lookup_raw_q4g64(lookup, dst_packed, dst_meta);
+        }
+        Err(PleError::InvalidState(
+            "PLE source does not support raw affine G64 reads".to_owned(),
+        ))
+    }
+
+    /// Read raw affine `G64` bytes by flat global row index `0..row_count()`.
+    fn read_flat_row_raw_affine_g64(
+        &self,
+        flat_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.read_lookup_raw_affine_g64(
+            PleHeadLookup {
+                head_idx: 0,
+                local_row: flat_row,
+                global_row: flat_row,
+            },
+            dst_packed,
+            dst_meta,
+        )
+    }
+
+    /// Bulk-read `count` consecutive global flat affine `G64` rows starting at
+    /// `row_start` into contiguous `[packed | interleaved_meta]` records.
+    /// Defaults to row-by-row for synthetic test sources; `PleMmapTable`
+    /// overrides with sequential bulk I/O.
+    fn read_flat_rows_interleaved_affine_g64(
+        &self,
+        row_start: usize,
+        count: usize,
+        dst_interleaved: &mut [u8],
+        _scratch_w: &mut Vec<u8>,
+        _scratch_s: &mut Vec<u8>,
+        _scratch_b: &mut Vec<u8>,
+    ) -> Result<(), PleError> {
+        let format = self.uniform_affine_g64_format().ok_or_else(|| {
+            PleError::InvalidState("PLE source is not uniform affine G64".to_owned())
+        })?;
+        let packed_row_bytes = format.packed_bytes_per_row(self.row_width());
+        let meta_row_bytes = format.meta_bytes_per_row(self.row_width());
+        let row_stride = packed_row_bytes + meta_row_bytes;
+        for local in 0..count {
+            let dst = &mut dst_interleaved[local * row_stride..(local + 1) * row_stride];
+            let (dst_p, dst_m) = dst.split_at_mut(packed_row_bytes);
+            self.read_flat_row_raw_affine_g64(row_start + local, dst_p, dst_m)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this source supports issuing the 3 raw affine `G64` tensors
+    /// (`weight`, `scales`, `biases`) as independent parallel `pread` work items.
+    fn supports_split_raw_affine_g64_parts(&self) -> bool {
+        self.supports_split_raw_q4g64_parts()
+    }
+
+    /// Read one raw affine `G64` component (`part`: `0` = packed weights,
+    /// `1` = scales, `2` = biases) without CPU dequantization.
+    fn read_lookup_raw_affine_g64_part(
+        &self,
+        lookup: PleHeadLookup,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), PleError> {
+        if self.uniform_q4g64_scale_dtype().is_some() {
+            return self.read_lookup_raw_q4g64_part(lookup, part, dst);
+        }
+        Err(PleError::InvalidState(
+            "PLE source does not support split raw affine G64 part reads".to_owned(),
+        ))
     }
 
     /// Read raw `Q4G64` packed nibbles (`row_width / 2` bytes) and interleaved
@@ -835,8 +930,90 @@ impl PleTableSource for PleMmapTable {
         Ok(())
     }
 
+    fn uniform_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
+        PleMmapTable::uniform_affine_g64_format(self)
+    }
+
     fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
         PleMmapTable::uniform_q4g64_scale_dtype(self)
+    }
+
+    fn read_lookup_raw_affine_g64(
+        &self,
+        lookup: PleHeadLookup,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        match self.layout() {
+            PleMmapLayout::PerHead { .. } => {
+                self.read_head_row_raw_affine_g64(
+                    lookup.head_idx,
+                    lookup.local_row,
+                    dst_packed,
+                    dst_meta,
+                )?;
+            }
+            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
+                self.read_row_raw_affine_g64(lookup.global_row, dst_packed, dst_meta)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_flat_row_raw_affine_g64(
+        &self,
+        flat_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.read_row_raw_affine_g64(flat_row, dst_packed, dst_meta)?;
+        Ok(())
+    }
+
+    fn read_flat_rows_interleaved_affine_g64(
+        &self,
+        row_start: usize,
+        count: usize,
+        dst_interleaved: &mut [u8],
+        scratch_w: &mut Vec<u8>,
+        scratch_s: &mut Vec<u8>,
+        scratch_b: &mut Vec<u8>,
+    ) -> Result<(), PleError> {
+        self.read_rows_range_interleaved_affine_g64(
+            row_start,
+            count,
+            dst_interleaved,
+            scratch_w,
+            scratch_s,
+            scratch_b,
+        )?;
+        Ok(())
+    }
+
+    fn supports_split_raw_affine_g64_parts(&self) -> bool {
+        PleMmapTable::is_uniform_affine_g64(self)
+    }
+
+    fn read_lookup_raw_affine_g64_part(
+        &self,
+        lookup: PleHeadLookup,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), PleError> {
+        match self.layout() {
+            PleMmapLayout::PerHead { .. } => {
+                self.read_head_row_raw_affine_g64_part(
+                    lookup.head_idx,
+                    lookup.local_row,
+                    part,
+                    dst,
+                )?;
+            }
+            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
+                self.read_row_raw_affine_g64_part(lookup.global_row, part, dst)?;
+            }
+        }
+        Ok(())
     }
 
     fn read_lookup_raw_q4g64(
@@ -914,7 +1091,7 @@ impl PleTableSource for PleMmapTable {
 }
 
 #[inline]
-fn interleave_q4g64_meta(scales: &[u8], biases: &[u8], dst: &mut [u8]) {
+fn interleave_affine_g64_meta(scales: &[u8], biases: &[u8], dst: &mut [u8]) {
     let groups = scales.len() / 2;
     for g in 0..groups {
         dst[g * 4..g * 4 + 2].copy_from_slice(&scales[g * 2..g * 2 + 2]);
@@ -1020,22 +1197,48 @@ fn decode_scale_dtype(raw: u32) -> Option<RowCacheScaleDtype> {
     }
 }
 
+fn encode_affine_g64_format(format: RowCacheAffineG64Format) -> u32 {
+    let scale_tag = encode_scale_dtype(format.scale_dtype);
+    match format.bits {
+        // Preserve v1 Q4G64 binary compatibility (`0` = Bf16, `1` = F16) so
+        // existing on-disk Q4G64 `ple-rows.bin` caches remain valid without rebuild.
+        RowCacheAffineBits::Q4 => scale_tag,
+        RowCacheAffineBits::Q5 | RowCacheAffineBits::Q6 | RowCacheAffineBits::Q8 => {
+            (u32::from(format.bits.bits()) << 8) | scale_tag
+        }
+    }
+}
+
+fn decode_affine_g64_format(raw: u32) -> Option<RowCacheAffineG64Format> {
+    let scale_dtype = decode_scale_dtype(raw & 0xFF)?;
+    let bits = match raw >> 8 {
+        0 => RowCacheAffineBits::Q4,
+        5 => RowCacheAffineBits::Q5,
+        6 => RowCacheAffineBits::Q6,
+        8 => RowCacheAffineBits::Q8,
+        _ => return None,
+    };
+    Some(RowCacheAffineG64Format::new(bits, scale_dtype))
+}
+
 /// Validated on-disk single-`pread` packed PLE row cache (`ple-rows.bin`).
 ///
 /// Binary layout:
 /// - Bytes `0..128`: fixed little-endian header (`magic`, `version`, `layer_idx`,
-///   `scale_dtype`, `row_width`, `packed_row_bytes`, `meta_row_bytes`,
+///   `format_tag`, `row_width`, `packed_row_bytes`, `meta_row_bytes`,
 ///   `row_stride`, `weights_key_len`, `row_count`, `payload_bytes`, `reserved`,
-///   `weights_key[64]`).
+///   `weights_key[64]`). For `Q4G64`, `format_tag` stays `0` (`Bf16`) or `1`
+///   (`F16`) for full v1 cache compatibility; for `Q5/Q6/Q8`, `format_tag` is
+///   `(bits << 8) | scale_tag`.
 /// - Bytes `128..`: `row_count` contiguous rows of `row_stride = packed_row_bytes
-///   + meta_row_bytes` bytes (`[packed_nibbles | interleaved_(scale, bias)]`),
+///   + meta_row_bytes` bytes (`[packed_weights | interleaved_(scale, bias)]`),
 ///   collapsing 3 separate `F_NOCACHE` `pread` syscalls per cold miss into 1.
 #[derive(Debug)]
 pub struct PlePackedRowFile {
     file: File,
     path: PathBuf,
     layer_idx: usize,
-    scale_dtype: RowCacheScaleDtype,
+    format: RowCacheAffineG64Format,
     row_count: usize,
     row_width: usize,
     packed_row_bytes: usize,
@@ -1045,7 +1248,8 @@ pub struct PlePackedRowFile {
 }
 
 impl PlePackedRowFile {
-    /// Open and strictly validate an existing packed `ple-rows.bin` file.
+    /// Open and strictly validate an existing packed `ple-rows.bin` file for a
+    /// `Q4G64` table (`RowCacheAffineBits::Q4`).
     pub fn open_validated(
         path: &Path,
         expected_weights_key: &str,
@@ -1054,12 +1258,32 @@ impl PlePackedRowFile {
         expected_row_count: usize,
         expected_row_width: usize,
     ) -> Result<Self, PleError> {
+        Self::open_validated_affine(
+            path,
+            expected_weights_key,
+            expected_layer_idx,
+            RowCacheAffineG64Format::q4(expected_scale_dtype),
+            expected_row_count,
+            expected_row_width,
+        )
+    }
+
+    /// Open and strictly validate an existing packed `ple-rows.bin` file for
+    /// any uniform affine `G64` format (`Q4/Q5/Q6/Q8`, `Bf16/F16` scales).
+    pub fn open_validated_affine(
+        path: &Path,
+        expected_weights_key: &str,
+        expected_layer_idx: usize,
+        expected_format: RowCacheAffineG64Format,
+        expected_row_count: usize,
+        expected_row_width: usize,
+    ) -> Result<Self, PleError> {
         let norm_key = normalize_weights_key(expected_weights_key).ok_or_else(|| {
             PleError::InvalidState("empty weights_key for packed PLE rows".to_owned())
         })?;
         if expected_row_width == 0 || !expected_row_width.is_multiple_of(64) {
             return Err(PleError::InvalidShape {
-                context: "PlePackedRowFile::open_validated",
+                context: "PlePackedRowFile::open_validated_affine",
                 detail: format!(
                     "row_width ({expected_row_width}) must be a positive multiple of 64"
                 ),
@@ -1115,21 +1339,21 @@ impl PlePackedRowFile {
                 "packed PLE layer_idx mismatch: expected {expected_layer_idx}, got {layer_idx}"
             )));
         }
-        let raw_dtype = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
-        let scale_dtype = decode_scale_dtype(raw_dtype).ok_or_else(|| {
-            PleError::InvalidState(format!("invalid packed PLE scale_dtype tag {raw_dtype}"))
+        let raw_format = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let format = decode_affine_g64_format(raw_format).ok_or_else(|| {
+            PleError::InvalidState(format!("invalid packed PLE format tag {raw_format:#x}"))
         })?;
-        if scale_dtype != expected_scale_dtype {
+        if format != expected_format {
             return Err(PleError::InvalidState(format!(
-                "packed PLE scale_dtype mismatch: expected {expected_scale_dtype:?}, got {scale_dtype:?}"
+                "packed PLE format mismatch: expected {expected_format:?}, got {format:?}"
             )));
         }
         let row_width = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
         let packed_row_bytes = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
         let meta_row_bytes = u32::from_le_bytes(hdr[28..32].try_into().unwrap()) as usize;
         let row_stride = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
-        let expected_packed = RowCacheGatherQ4G64Shape::packed_bytes_per_row(expected_row_width);
-        let expected_meta = RowCacheGatherQ4G64Shape::meta_bytes_per_row(expected_row_width);
+        let expected_packed = expected_format.packed_bytes_per_row(expected_row_width);
+        let expected_meta = expected_format.meta_bytes_per_row(expected_row_width);
         let expected_stride = expected_packed + expected_meta;
         if row_width != expected_row_width
             || packed_row_bytes != expected_packed
@@ -1190,7 +1414,7 @@ impl PlePackedRowFile {
             file,
             path: path.to_path_buf(),
             layer_idx,
-            scale_dtype,
+            format,
             row_count,
             row_width,
             packed_row_bytes,
@@ -1201,8 +1425,8 @@ impl PlePackedRowFile {
     }
 
     /// Build `path` atomically (write unique sibling temp file + `fs::rename`)
-    /// from any uniform `Q4G64` [`PleTableSource`] and return the validated
-    /// `F_NOCACHE` reader handle.
+    /// from any uniform affine `G64` (`Q4/Q5/Q6/Q8`, `Bf16/F16`) [`PleTableSource`]
+    /// and return the validated `F_NOCACHE` reader handle.
     pub fn build_atomic_from_source<S: PleTableSource + Send + Sync>(
         path: &Path,
         source: &S,
@@ -1212,8 +1436,10 @@ impl PlePackedRowFile {
         let norm_key = normalize_weights_key(weights_key).ok_or_else(|| {
             PleError::InvalidState("empty weights_key for packed PLE rows".to_owned())
         })?;
-        let scale_dtype = source.uniform_q4g64_scale_dtype().ok_or_else(|| {
-            PleError::InvalidState("source is not uniform Q4G64 for packed PLE rows".to_owned())
+        let format = source.uniform_affine_g64_format().ok_or_else(|| {
+            PleError::InvalidState(
+                "source is not uniform affine G64 for packed PLE rows".to_owned(),
+            )
         })?;
         let row_count = source.row_count().ok_or_else(|| {
             PleError::InvalidState(
@@ -1221,8 +1447,8 @@ impl PlePackedRowFile {
             )
         })?;
         let row_width = source.row_width();
-        let packed_row_bytes = RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width);
-        let meta_row_bytes = RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width);
+        let packed_row_bytes = format.packed_bytes_per_row(row_width);
+        let meta_row_bytes = format.meta_bytes_per_row(row_width);
         let row_stride = packed_row_bytes + meta_row_bytes;
         let payload_bytes = (row_count as u64)
             .checked_mul(row_stride as u64)
@@ -1267,7 +1493,7 @@ impl PlePackedRowFile {
             hdr[0..8].copy_from_slice(&PLE_PACKED_ROWS_MAGIC);
             hdr[8..12].copy_from_slice(&PLE_PACKED_ROWS_VERSION.to_le_bytes());
             hdr[12..16].copy_from_slice(&(layer_idx as u32).to_le_bytes());
-            hdr[16..20].copy_from_slice(&encode_scale_dtype(scale_dtype).to_le_bytes());
+            hdr[16..20].copy_from_slice(&encode_affine_g64_format(format).to_le_bytes());
             hdr[20..24].copy_from_slice(&(row_width as u32).to_le_bytes());
             hdr[24..28].copy_from_slice(&(packed_row_bytes as u32).to_le_bytes());
             hdr[28..32].copy_from_slice(&(meta_row_bytes as u32).to_le_bytes());
@@ -1293,7 +1519,7 @@ impl PlePackedRowFile {
             while row_start < row_count {
                 let batch_len = (row_count - row_start).min(BATCH_ROWS);
                 let slice = &mut batch_buf[..batch_len * row_stride];
-                source.read_flat_rows_interleaved_q4g64(
+                source.read_flat_rows_interleaved_affine_g64(
                     row_start,
                     batch_len,
                     slice,
@@ -1346,18 +1572,11 @@ impl PlePackedRowFile {
             return Err(err);
         }
 
-        Self::open_validated(
-            path,
-            weights_key,
-            layer_idx,
-            scale_dtype,
-            row_count,
-            row_width,
-        )
+        Self::open_validated_affine(path, weights_key, layer_idx, format, row_count, row_width)
     }
 
     /// Read one contiguous `(packed, interleaved_meta)` row in a single `pread` syscall.
-    pub fn read_row_raw_q4g64(
+    pub fn read_row_raw_affine_g64(
         &self,
         global_row: usize,
         dst_packed: &mut [u8],
@@ -1365,7 +1584,7 @@ impl PlePackedRowFile {
     ) -> Result<(), PleError> {
         if global_row >= self.row_count {
             return Err(PleError::InvalidShape {
-                context: "PlePackedRowFile::read_row_raw_q4g64",
+                context: "PlePackedRowFile::read_row_raw_affine_g64",
                 detail: format!(
                     "global_row {global_row} out of bounds (row_count = {})",
                     self.row_count
@@ -1374,7 +1593,7 @@ impl PlePackedRowFile {
         }
         if dst_packed.len() != self.packed_row_bytes || dst_meta.len() != self.meta_row_bytes {
             return Err(PleError::InvalidShape {
-                context: "PlePackedRowFile::read_row_raw_q4g64",
+                context: "PlePackedRowFile::read_row_raw_affine_g64",
                 detail: format!(
                     "expected packed={}B meta={}B, got packed={}B meta={}B",
                     self.packed_row_bytes,
@@ -1387,7 +1606,7 @@ impl PlePackedRowFile {
         let offset = (PLE_PACKED_ROWS_HEADER_BYTES as u64)
             .checked_add((global_row as u64).saturating_mul(self.row_stride as u64))
             .ok_or_else(|| PleError::InvalidShape {
-                context: "PlePackedRowFile::read_row_raw_q4g64",
+                context: "PlePackedRowFile::read_row_raw_affine_g64",
                 detail: "packed row file offset overflow".to_owned(),
             })?;
         let mut stack_buf = [0u8; 256];
@@ -1408,6 +1627,21 @@ impl PlePackedRowFile {
         dst_packed.copy_from_slice(&row_buf[..self.packed_row_bytes]);
         dst_meta.copy_from_slice(&row_buf[self.packed_row_bytes..self.row_stride]);
         Ok(())
+    }
+
+    /// Compatibility wrapper reading one contiguous raw `Q4G64` row in a single `pread`.
+    pub fn read_row_raw_q4g64(
+        &self,
+        global_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.read_row_raw_affine_g64(global_row, dst_packed, dst_meta)
+    }
+
+    /// Affine `G64` format encoded in this packed row file.
+    pub const fn format(&self) -> RowCacheAffineG64Format {
+        self.format
     }
 
     /// Path of the backing packed row file.
@@ -1436,10 +1670,11 @@ impl PlePackedRowFile {
     }
 }
 
-/// [`PleTableSource`] adapter that serves uniform `Q4G64` PLE rows via a
-/// single contiguous `F_NOCACHE` `pread` from `ple-rows.bin` when available,
-/// falling back seamlessly to the underlying 3-read source if the cache
-/// directory is read-only, unavailable, or the table is non-`Q4G64`.
+/// [`PleTableSource`] adapter that serves uniform affine `G64` (`Q4/Q5/Q6/Q8`,
+/// `BF16`/`F16` scales) PLE rows via a single contiguous `F_NOCACHE` `pread`
+/// from `ple-rows.bin` when available, falling back seamlessly to the underlying
+/// 3-read source if the cache directory is read-only, unavailable, or the table
+/// is not uniform affine `G64`.
 #[derive(Debug)]
 pub struct PackedPleTable<S: PleTableSource> {
     inner: S,
@@ -1481,20 +1716,20 @@ impl<S: PleTableSource> PackedPleTable<S> {
 impl<S: PleTableSource + Send + Sync> PackedPleTable<S> {
     /// Open and validate `path`, atomically rebuilding it from `inner` if missing,
     /// corrupted, or mismatched. Falls back cleanly to `inner` if the cache
-    /// directory is read-only or unavailable, or if `inner` is not uniform `Q4G64`.
+    /// directory is read-only or unavailable, or if `inner` is not uniform affine `G64`.
     pub fn open_or_build(inner: S, path: &Path, weights_key: &str, layer_idx: usize) -> Self {
-        let Some(scale_dtype) = inner.uniform_q4g64_scale_dtype() else {
+        let Some(format) = inner.uniform_affine_g64_format() else {
             return Self::uncached(inner);
         };
         let Some(row_count) = inner.row_count() else {
             return Self::uncached(inner);
         };
         let row_width = inner.row_width();
-        if let Ok(validated) = PlePackedRowFile::open_validated(
+        if let Ok(validated) = PlePackedRowFile::open_validated_affine(
             path,
             weights_key,
             layer_idx,
-            scale_dtype,
+            format,
             row_count,
             row_width,
         ) {
@@ -1568,15 +1803,65 @@ impl<S: PleTableSource> PleTableSource for PackedPleTable<S> {
                 m_heap = vec![0u8; packed.meta_row_bytes];
                 &mut m_heap
             };
-            packed.read_row_raw_q4g64(lookup.global_row, p_dst, m_dst)?;
-            dequant_raw_q4g64_to_f32(p_dst, m_dst, packed.scale_dtype, dst);
+            packed.read_row_raw_affine_g64(lookup.global_row, p_dst, m_dst)?;
+            dequant_raw_affine_g64_to_f32(p_dst, m_dst, packed.format, dst);
             return Ok(());
         }
         self.inner.read_lookup_f32(lookup, dst)
     }
 
+    fn uniform_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
+        self.inner.uniform_affine_g64_format()
+    }
+
     fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
         self.inner.uniform_q4g64_scale_dtype()
+    }
+
+    fn read_lookup_raw_affine_g64(
+        &self,
+        lookup: PleHeadLookup,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        if let Some(packed) = &self.packed {
+            return packed.read_row_raw_affine_g64(lookup.global_row, dst_packed, dst_meta);
+        }
+        self.inner
+            .read_lookup_raw_affine_g64(lookup, dst_packed, dst_meta)
+    }
+
+    fn read_flat_row_raw_affine_g64(
+        &self,
+        flat_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        if let Some(packed) = &self.packed {
+            return packed.read_row_raw_affine_g64(flat_row, dst_packed, dst_meta);
+        }
+        self.inner
+            .read_flat_row_raw_affine_g64(flat_row, dst_packed, dst_meta)
+    }
+
+    fn supports_split_raw_affine_g64_parts(&self) -> bool {
+        if self.packed.is_some() {
+            // Single-pread packed layout reads (weight, scales, biases) in one
+            // contiguous syscall; disable legacy 3-part split dispatch.
+            false
+        } else {
+            self.inner.supports_split_raw_affine_g64_parts()
+        }
+    }
+
+    fn read_lookup_raw_affine_g64_part(
+        &self,
+        lookup: PleHeadLookup,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.inner
+            .read_lookup_raw_affine_g64_part(lookup, part, dst)
     }
 
     fn read_lookup_raw_q4g64(
@@ -1607,8 +1892,6 @@ impl<S: PleTableSource> PleTableSource for PackedPleTable<S> {
 
     fn supports_split_raw_q4g64_parts(&self) -> bool {
         if self.packed.is_some() {
-            // Single-pread packed layout reads (weight, scales, biases) in one
-            // contiguous syscall; disable legacy 3-part split dispatch.
             false
         } else {
             self.inner.supports_split_raw_q4g64_parts()
@@ -1683,14 +1966,14 @@ impl PleTableSource for InMemoryPleTable {
 
 trait ErasedPleSource: Send + Sync {
     fn read_erased_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError>;
-    fn read_erased_raw_q4g64(
+    fn read_erased_raw_affine_g64(
         &self,
         lookup: PleHeadLookup,
         dst_packed: &mut [u8],
         dst_meta: &mut [u8],
     ) -> Result<(), PleError>;
-    fn supports_split_raw_q4g64_parts(&self) -> bool;
-    fn read_erased_raw_q4g64_part(
+    fn supports_split_raw_affine_g64_parts(&self) -> bool;
+    fn read_erased_raw_affine_g64_part(
         &self,
         lookup: PleHeadLookup,
         part: u8,
@@ -1703,26 +1986,26 @@ impl<S: PleTableSource + Send + Sync> ErasedPleSource for S {
         self.read_lookup_f32(lookup, dst)
     }
 
-    fn read_erased_raw_q4g64(
+    fn read_erased_raw_affine_g64(
         &self,
         lookup: PleHeadLookup,
         dst_packed: &mut [u8],
         dst_meta: &mut [u8],
     ) -> Result<(), PleError> {
-        self.read_lookup_raw_q4g64(lookup, dst_packed, dst_meta)
+        self.read_lookup_raw_affine_g64(lookup, dst_packed, dst_meta)
     }
 
-    fn supports_split_raw_q4g64_parts(&self) -> bool {
-        PleTableSource::supports_split_raw_q4g64_parts(self)
+    fn supports_split_raw_affine_g64_parts(&self) -> bool {
+        PleTableSource::supports_split_raw_affine_g64_parts(self)
     }
 
-    fn read_erased_raw_q4g64_part(
+    fn read_erased_raw_affine_g64_part(
         &self,
         lookup: PleHeadLookup,
         part: u8,
         dst: &mut [u8],
     ) -> Result<(), PleError> {
-        self.read_lookup_raw_q4g64_part(lookup, part, dst)
+        self.read_lookup_raw_affine_g64_part(lookup, part, dst)
     }
 }
 
@@ -1731,13 +2014,13 @@ enum PlePreadStaging {
         width: usize,
         buf: Vec<f32>,
     },
-    RawQ4G64 {
+    RawAffineG64 {
         packed_row_bytes: usize,
         meta_row_bytes: usize,
         packed: Vec<u8>,
         meta: Vec<u8>,
     },
-    RawQ4G64Split {
+    RawAffineG64Split {
         packed_row_bytes: usize,
         sb_row_bytes: usize,
         packed: Vec<u8>,
@@ -1749,8 +2032,8 @@ enum PlePreadStaging {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlePreadMode {
     F32,
-    RawQ4G64Whole,
-    RawQ4G64SplitParts,
+    RawAffineG64Whole,
+    RawAffineG64SplitParts,
 }
 
 const PLE_ROW_ALL_PARTS_DONE: u8 = 0b111;
@@ -1765,6 +2048,8 @@ struct PlePreadStagingState {
 struct PlePreadJob {
     source: Arc<dyn ErasedPleSource>,
     width: usize,
+    packed_row_bytes: usize,
+    meta_row_bytes: usize,
     mode: PlePreadMode,
     work_count: usize,
     misses: Vec<PleHeadLookup>,
@@ -1788,6 +2073,8 @@ impl PlePreadJob {
         Arc::new(Self {
             source,
             width,
+            packed_row_bytes: 0,
+            meta_row_bytes: 0,
             mode: PlePreadMode::F32,
             work_count: count,
             misses,
@@ -1807,25 +2094,28 @@ impl PlePreadJob {
         })
     }
 
-    fn new_raw_q4g64(
+    fn new_raw_affine_g64(
         source: Arc<dyn ErasedPleSource>,
         width: usize,
+        format: RowCacheAffineG64Format,
         misses: Vec<PleHeadLookup>,
     ) -> Arc<Self> {
         let count = misses.len();
-        let packed_row_bytes = RowCacheGatherQ4G64Shape::packed_bytes_per_row(width);
-        let meta_row_bytes = RowCacheGatherQ4G64Shape::meta_bytes_per_row(width);
-        if source.supports_split_raw_q4g64_parts() && count > 0 {
+        let packed_row_bytes = format.packed_bytes_per_row(width);
+        let meta_row_bytes = format.meta_bytes_per_row(width);
+        if source.supports_split_raw_affine_g64_parts() && count > 0 {
             let sb_row_bytes = meta_row_bytes / 2;
             let work_count = count * 3;
             Arc::new(Self {
                 source,
                 width,
-                mode: PlePreadMode::RawQ4G64SplitParts,
+                packed_row_bytes,
+                meta_row_bytes,
+                mode: PlePreadMode::RawAffineG64SplitParts,
                 work_count,
                 misses,
                 staging: Mutex::new(PlePreadStagingState {
-                    data: PlePreadStaging::RawQ4G64Split {
+                    data: PlePreadStaging::RawAffineG64Split {
                         packed_row_bytes,
                         sb_row_bytes,
                         packed: vec![0u8; count * packed_row_bytes],
@@ -1845,11 +2135,13 @@ impl PlePreadJob {
             Arc::new(Self {
                 source,
                 width,
-                mode: PlePreadMode::RawQ4G64Whole,
+                packed_row_bytes,
+                meta_row_bytes,
+                mode: PlePreadMode::RawAffineG64Whole,
                 work_count: count,
                 misses,
                 staging: Mutex::new(PlePreadStagingState {
-                    data: PlePreadStaging::RawQ4G64 {
+                    data: PlePreadStaging::RawAffineG64 {
                         packed_row_bytes,
                         meta_row_bytes,
                         packed: vec![0u8; count * packed_row_bytes],
@@ -1882,13 +2174,13 @@ impl PlePreadJob {
 
     fn execute_index(&self, work_id: usize) {
         let res = match self.mode {
-            PlePreadMode::RawQ4G64SplitParts => {
+            PlePreadMode::RawAffineG64SplitParts => {
                 let idx = work_id / 3;
                 let part = (work_id % 3) as u8;
                 let part_len = if part == 0 {
-                    RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.width)
+                    self.packed_row_bytes
                 } else {
-                    RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.width) / 2
+                    self.meta_row_bytes / 2
                 };
                 let mut stack_buf = [0u8; 256];
                 let mut heap_buf;
@@ -1899,13 +2191,13 @@ impl PlePreadJob {
                     &mut heap_buf
                 };
                 self.source
-                    .read_erased_raw_q4g64_part(self.misses[idx], part, dst)
+                    .read_erased_raw_affine_g64_part(self.misses[idx], part, dst)
                     .map(|()| {
                         let mut st = self
                             .staging
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let PlePreadStaging::RawQ4G64Split {
+                        if let PlePreadStaging::RawAffineG64Split {
                             packed_row_bytes,
                             sb_row_bytes,
                             packed,
@@ -1925,10 +2217,10 @@ impl PlePreadJob {
                         }
                     })
             }
-            PlePreadMode::RawQ4G64Whole => {
+            PlePreadMode::RawAffineG64Whole => {
                 let idx = work_id;
-                let packed_len = RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.width);
-                let meta_len = RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.width);
+                let packed_len = self.packed_row_bytes;
+                let meta_len = self.meta_row_bytes;
                 let mut p_stack = [0u8; 256];
                 let mut m_stack = [0u8; 64];
                 let (mut p_heap, mut m_heap);
@@ -1945,13 +2237,13 @@ impl PlePreadJob {
                     &mut m_heap
                 };
                 self.source
-                    .read_erased_raw_q4g64(self.misses[idx], p_dst, m_dst)
+                    .read_erased_raw_affine_g64(self.misses[idx], p_dst, m_dst)
                     .map(|()| {
                         let mut st = self
                             .staging
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let PlePreadStaging::RawQ4G64 {
+                        if let PlePreadStaging::RawAffineG64 {
                             packed_row_bytes,
                             meta_row_bytes,
                             packed,
@@ -2181,13 +2473,16 @@ impl PlePreadPool {
         self.submit_job(PlePreadJob::new_f32(source, width, misses))
     }
 
-    fn submit_raw_q4g64(
+    fn submit_raw_affine_g64(
         &self,
         source: Arc<dyn ErasedPleSource>,
         width: usize,
+        format: RowCacheAffineG64Format,
         misses: Vec<PleHeadLookup>,
     ) -> Arc<PlePreadJob> {
-        self.submit_job(PlePreadJob::new_raw_q4g64(source, width, misses))
+        self.submit_job(PlePreadJob::new_raw_affine_g64(
+            source, width, format, misses,
+        ))
     }
 }
 
@@ -2336,82 +2631,125 @@ fn f16_bits_to_f32(h: u16) -> f32 {
 }
 
 #[inline]
-fn dequant_raw_q4g64_to_f32(
+fn read_u32_le(bytes: &[u8], byte_off: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[byte_off],
+        bytes[byte_off + 1],
+        bytes[byte_off + 2],
+        bytes[byte_off + 3],
+    ])
+}
+
+#[inline]
+fn dequant_raw_affine_g64_to_f32(
     packed: &[u8],
     meta: &[u8],
-    scale_dtype: RowCacheScaleDtype,
+    format: RowCacheAffineG64Format,
     dst: &mut [f32],
 ) {
     let groups = dst.len() / 64;
     for g in 0..groups {
         let s_bits = u16::from_le_bytes([meta[g * 4], meta[g * 4 + 1]]);
         let b_bits = u16::from_le_bytes([meta[g * 4 + 2], meta[g * 4 + 3]]);
-        let (scale, bias) = match scale_dtype {
+        let (scale, bias) = match format.scale_dtype {
             RowCacheScaleDtype::Bf16 => (bf16_bits_to_f32(s_bits), bf16_bits_to_f32(b_bits)),
             RowCacheScaleDtype::F16 => (f16_bits_to_f32(s_bits), f16_bits_to_f32(b_bits)),
         };
         let base_col = g * 64;
-        for w in 0..8 {
-            let word_off = (g * 8 + w) * 4;
-            let word = u32::from_le_bytes([
-                packed[word_off],
-                packed[word_off + 1],
-                packed[word_off + 2],
-                packed[word_off + 3],
-            ]);
-            let col0 = base_col + w * 8;
-            for n in 0..8 {
-                let q = ((word >> (n * 4)) & 0xF) as f32;
-                dst[col0 + n] = q.mul_add(scale, bias);
+        match format.bits {
+            RowCacheAffineBits::Q4 => {
+                let gp_off = g * 32;
+                for w in 0..8 {
+                    let word = read_u32_le(packed, gp_off + w * 4);
+                    let col0 = base_col + w * 8;
+                    for n in 0..8 {
+                        let q = ((word >> (n * 4)) & 0xF) as f32;
+                        dst[col0 + n] = q.mul_add(scale, bias);
+                    }
+                }
+            }
+            RowCacheAffineBits::Q5 => {
+                let gp_off = g * 40;
+                for c4 in 0..16 {
+                    let bit0 = c4 * 20;
+                    let w_idx = bit0 >> 5;
+                    let sh = bit0 & 31;
+                    let w0 = read_u32_le(packed, gp_off + w_idx * 4);
+                    let w1 = if sh > 12 {
+                        read_u32_le(packed, gp_off + (w_idx + 1) * 4)
+                    } else {
+                        0
+                    };
+                    let bits64 = (u64::from(w0) | (u64::from(w1) << 32)) >> sh;
+                    let lo20 = bits64 as u32;
+                    let col0 = base_col + c4 * 4;
+                    dst[col0] = ((lo20 & 0x1F) as f32).mul_add(scale, bias);
+                    dst[col0 + 1] = (((lo20 >> 5) & 0x1F) as f32).mul_add(scale, bias);
+                    dst[col0 + 2] = (((lo20 >> 10) & 0x1F) as f32).mul_add(scale, bias);
+                    dst[col0 + 3] = (((lo20 >> 15) & 0x1F) as f32).mul_add(scale, bias);
+                }
+            }
+            RowCacheAffineBits::Q6 => {
+                let gp_off = g * 48;
+                for c4 in 0..16 {
+                    let bit0 = c4 * 24;
+                    let w_idx = bit0 >> 5;
+                    let sh = bit0 & 31;
+                    let w0 = read_u32_le(packed, gp_off + w_idx * 4);
+                    let w1 = if sh > 8 {
+                        read_u32_le(packed, gp_off + (w_idx + 1) * 4)
+                    } else {
+                        0
+                    };
+                    let bits64 = (u64::from(w0) | (u64::from(w1) << 32)) >> sh;
+                    let lo24 = bits64 as u32;
+                    let col0 = base_col + c4 * 4;
+                    dst[col0] = ((lo24 & 0x3F) as f32).mul_add(scale, bias);
+                    dst[col0 + 1] = (((lo24 >> 6) & 0x3F) as f32).mul_add(scale, bias);
+                    dst[col0 + 2] = (((lo24 >> 12) & 0x3F) as f32).mul_add(scale, bias);
+                    dst[col0 + 3] = (((lo24 >> 18) & 0x3F) as f32).mul_add(scale, bias);
+                }
+            }
+            RowCacheAffineBits::Q8 => {
+                let gp_off = g * 64;
+                for i in 0..64 {
+                    dst[base_col + i] = (packed[gp_off + i] as f32).mul_add(scale, bias);
+                }
             }
         }
     }
 }
 
 #[inline]
-fn dequant_raw_q4g64_to_le_bytes(
+fn dequant_raw_affine_g64_to_le_bytes(
     packed: &[u8],
     meta: &[u8],
-    scale_dtype: RowCacheScaleDtype,
+    format: RowCacheAffineG64Format,
     row_width: usize,
     out_slice: &mut [u8],
 ) {
-    let groups = row_width / 64;
-    for g in 0..groups {
-        let s_bits = u16::from_le_bytes([meta[g * 4], meta[g * 4 + 1]]);
-        let b_bits = u16::from_le_bytes([meta[g * 4 + 2], meta[g * 4 + 3]]);
-        let (scale, bias) = match scale_dtype {
-            RowCacheScaleDtype::Bf16 => (bf16_bits_to_f32(s_bits), bf16_bits_to_f32(b_bits)),
-            RowCacheScaleDtype::F16 => (f16_bits_to_f32(s_bits), f16_bits_to_f32(b_bits)),
-        };
-        let base_col = g * 64;
-        for w in 0..8 {
-            let word_off = (g * 8 + w) * 4;
-            let word = u32::from_le_bytes([
-                packed[word_off],
-                packed[word_off + 1],
-                packed[word_off + 2],
-                packed[word_off + 3],
-            ]);
-            let col0 = base_col + w * 8;
-            for n in 0..8 {
-                let q = ((word >> (n * 4)) & 0xF) as f32;
-                let v = q.mul_add(scale, bias);
-                let byte_off = (col0 + n) * 4;
-                out_slice[byte_off..byte_off + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
+    let mut stack_f32 = [0.0f32; 256];
+    let mut heap_f32;
+    let buf: &mut [f32] = if row_width <= stack_f32.len() {
+        &mut stack_f32[..row_width]
+    } else {
+        heap_f32 = vec![0.0f32; row_width];
+        &mut heap_f32
+    };
+    dequant_raw_affine_g64_to_f32(packed, meta, format, buf);
+    for (c, &v) in buf.iter().enumerate() {
+        out_slice[c * 4..(c + 1) * 4].copy_from_slice(&v.to_le_bytes());
     }
 }
 
-/// Main-thread holder for the 2-buffer SoA `StorageModeShared` raw `Q4G64` Metal
-/// slab backing a [`PleRowCache`].
+/// Main-thread holder for the 2-buffer SoA `StorageModeShared` raw affine `G64`
+/// (`Q4/Q5/Q6/Q8`, `BF16/F16` scales) Metal slab backing a [`PleRowCache`].
 ///
 /// Always grown strictly on the main thread via [`PleRowCache::ensure_headroom`]
 /// before CB1 binds the buffers; starts with `0 B` upfront.
 pub struct PleGpuSlab {
     row_width: usize,
-    scale_dtype: RowCacheScaleDtype,
+    format: RowCacheAffineG64Format,
     allocated_slots: usize,
     packed: Option<Buffer>,
     meta: Option<Buffer>,
@@ -2421,7 +2759,7 @@ impl fmt::Debug for PleGpuSlab {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PleGpuSlab")
             .field("row_width", &self.row_width)
-            .field("scale_dtype", &self.scale_dtype)
+            .field("format", &self.format)
             .field("allocated_slots", &self.allocated_slots)
             .field("total_bytes", &self.total_bytes())
             .finish()
@@ -2429,11 +2767,17 @@ impl fmt::Debug for PleGpuSlab {
 }
 
 impl PleGpuSlab {
-    /// Create an empty (`0 B` upfront) 2-buffer SoA GPU slab descriptor.
+    /// Create an empty (`0 B` upfront) 2-buffer SoA `Q4G64` GPU slab descriptor.
     pub const fn new(row_width: usize, scale_dtype: RowCacheScaleDtype) -> Self {
+        Self::new_affine(row_width, RowCacheAffineG64Format::q4(scale_dtype))
+    }
+
+    /// Create an empty (`0 B` upfront) 2-buffer SoA affine `G64` (`Q4/Q5/Q6/Q8`)
+    /// GPU slab descriptor.
+    pub const fn new_affine(row_width: usize, format: RowCacheAffineG64Format) -> Self {
         Self {
             row_width,
-            scale_dtype,
+            format,
             allocated_slots: 0,
             packed: None,
             meta: None,
@@ -2445,12 +2789,17 @@ impl PleGpuSlab {
         self.allocated_slots
     }
 
-    /// Scale/bias dtype (`BF16` or `F16`) stored in `meta`.
-    pub const fn scale_dtype(&self) -> RowCacheScaleDtype {
-        self.scale_dtype
+    /// Affine `G64` format (`Q4/Q5/Q6/Q8`, `BF16` or `F16` scales) stored in this slab.
+    pub const fn format(&self) -> RowCacheAffineG64Format {
+        self.format
     }
 
-    /// Packed nibble buffer (`allocated_slots * (row_width / 2)` bytes).
+    /// Scale/bias dtype (`BF16` or `F16`) stored in `meta`.
+    pub const fn scale_dtype(&self) -> RowCacheScaleDtype {
+        self.format.scale_dtype
+    }
+
+    /// Packed quantized payload buffer (`allocated_slots * format.packed_bytes_per_row(row_width)` bytes).
     pub fn packed(&self) -> Option<&Buffer> {
         self.packed.as_ref()
     }
@@ -2460,12 +2809,9 @@ impl PleGpuSlab {
         self.meta.as_ref()
     }
 
-    /// Total currently allocated GPU slab bytes (`0` before first growth; `144.0 MiB`
-    /// ceiling at `2,097,152` rows x `128` dim).
+    /// Total currently allocated GPU slab bytes (`0` before first growth).
     pub const fn total_bytes(&self) -> usize {
-        self.allocated_slots
-            * (RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.row_width)
-                + RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.row_width))
+        self.allocated_slots * self.format.row_stride_bytes(self.row_width)
     }
 }
 
@@ -2535,8 +2881,8 @@ fn prefault_u16_slice(slice: &mut [u16], start_elem: usize) {
 enum PleRowSlab {
     Fp32(Vec<f32>),
     Bf16(Vec<u16>),
-    GpuQ4G64 {
-        scale_dtype: RowCacheScaleDtype,
+    GpuAffineG64 {
+        format: RowCacheAffineG64Format,
         packed_row_bytes: usize,
         meta_row_bytes: usize,
         allocated_slots: usize,
@@ -2546,8 +2892,15 @@ enum PleRowSlab {
 }
 
 impl PleRowSlab {
-    fn is_gpu_q4g64(&self) -> bool {
-        matches!(self, Self::GpuQ4G64 { .. })
+    fn is_gpu_affine_g64(&self) -> bool {
+        matches!(self, Self::GpuAffineG64 { .. })
+    }
+
+    fn gpu_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
+        match self {
+            Self::GpuAffineG64 { format, .. } => Some(*format),
+            _ => None,
+        }
     }
 
     fn prefaulted_slots(&self, row_width: usize) -> usize {
@@ -2557,7 +2910,7 @@ impl PleRowSlab {
         match self {
             Self::Fp32(buf) => buf.len() / row_width,
             Self::Bf16(buf) => buf.len() / row_width,
-            Self::GpuQ4G64 {
+            Self::GpuAffineG64 {
                 allocated_slots, ..
             } => *allocated_slots,
         }
@@ -2597,7 +2950,7 @@ impl PleRowSlab {
                 buf.resize(new_elems, 0);
                 prefault_u16_slice(buf, old_elems);
             }
-            Self::GpuQ4G64 { .. } => {}
+            Self::GpuAffineG64 { .. } => {}
         }
     }
 
@@ -2610,17 +2963,17 @@ impl PleRowSlab {
                     *dst = f32_to_bf16_bits(v);
                 }
             }
-            Self::GpuQ4G64 { .. } => {}
+            Self::GpuAffineG64 { .. } => {}
         }
     }
 
-    fn write_raw_q4g64_slot(
+    fn write_raw_affine_g64_slot(
         &mut self,
         slot: usize,
         packed_row: &[u8],
         meta_row: &[u8],
     ) -> Result<(), PleError> {
-        let Self::GpuQ4G64 {
+        let Self::GpuAffineG64 {
             packed_row_bytes,
             meta_row_bytes,
             allocated_slots,
@@ -2630,20 +2983,20 @@ impl PleRowSlab {
         } = self
         else {
             return Err(PleError::InvalidState(
-                "write_raw_q4g64_slot called on non-Q4G64 slab".to_owned(),
+                "write_raw_affine_g64_slot called on non-affine-G64 slab".to_owned(),
             ));
         };
         if slot >= *allocated_slots {
             return Err(PleError::InvalidState(format!(
-                "PLE Q4G64 slot {slot} exceeds allocated_slots {}",
+                "PLE affine G64 slot {slot} exceeds allocated_slots {}",
                 *allocated_slots
             )));
         }
         let p_view = packed.as_mut().ok_or_else(|| {
-            PleError::InvalidState("PLE Q4G64 slab packed view not allocated".to_owned())
+            PleError::InvalidState("PLE affine G64 slab packed view not allocated".to_owned())
         })?;
         let m_view = meta.as_mut().ok_or_else(|| {
-            PleError::InvalidState("PLE Q4G64 slab meta view not allocated".to_owned())
+            PleError::InvalidState("PLE affine G64 slab meta view not allocated".to_owned())
         })?;
         p_view.write_bytes_at(slot * *packed_row_bytes, packed_row)?;
         m_view.write_bytes_at(slot * *meta_row_bytes, meta_row)?;
@@ -2662,8 +3015,8 @@ impl PleRowSlab {
                     *out = bf16_bits_to_f32(b);
                 }
             }
-            Self::GpuQ4G64 {
-                scale_dtype,
+            Self::GpuAffineG64 {
+                format,
                 packed_row_bytes,
                 meta_row_bytes,
                 packed,
@@ -2673,10 +3026,10 @@ impl PleRowSlab {
                 if let (Some(p_view), Some(m_view)) = (packed.as_ref(), meta.as_ref()) {
                     let p_off = slot * *packed_row_bytes;
                     let m_off = slot * *meta_row_bytes;
-                    dequant_raw_q4g64_to_f32(
+                    dequant_raw_affine_g64_to_f32(
                         &p_view.as_slice()[p_off..p_off + *packed_row_bytes],
                         &m_view.as_slice()[m_off..m_off + *meta_row_bytes],
-                        *scale_dtype,
+                        *format,
                         dst,
                     );
                 }
@@ -2699,8 +3052,8 @@ impl PleRowSlab {
                     out_slice[c * 4..(c + 1) * 4].copy_from_slice(&bits.to_le_bytes());
                 }
             }
-            Self::GpuQ4G64 {
-                scale_dtype,
+            Self::GpuAffineG64 {
+                format,
                 packed_row_bytes,
                 meta_row_bytes,
                 packed,
@@ -2710,10 +3063,10 @@ impl PleRowSlab {
                 if let (Some(p_view), Some(m_view)) = (packed.as_ref(), meta.as_ref()) {
                     let p_off = slot * *packed_row_bytes;
                     let m_off = slot * *meta_row_bytes;
-                    dequant_raw_q4g64_to_le_bytes(
+                    dequant_raw_affine_g64_to_le_bytes(
                         &p_view.as_slice()[p_off..p_off + *packed_row_bytes],
                         &m_view.as_slice()[m_off..m_off + *meta_row_bytes],
-                        *scale_dtype,
+                        *format,
                         row_width,
                         out_slice,
                     );
@@ -2724,9 +3077,8 @@ impl PleRowSlab {
 }
 
 /// Bounded row cache over any [`PleTableSource`], backed either by a 2-buffer SoA
-/// `StorageModeShared` raw `Q4G64` GPU slab (`144.0 MiB` ceiling at `2,097,152`
-/// rows x `128` dim, `0 B` upfront) or a lazy flat `FP32`/`BF16` host slab with
-/// epoch-pinned 1-bit CLOCK replacement.
+/// `StorageModeShared` raw affine `G64` (`Q4/Q5/Q6/Q8`) GPU slab (`0 B` upfront)
+/// or a lazy flat `FP32`/`BF16` host slab with epoch-pinned 1-bit CLOCK replacement.
 #[derive(Debug)]
 pub struct PleRowCache<S: PleTableSource> {
     source: Arc<S>,
@@ -2757,20 +3109,43 @@ impl<S: PleTableSource> PleRowCache<S> {
         Self::with_slab(source, max_rows, PleRowSlab::Bf16(Vec::new()))
     }
 
-    /// Wrap `source` with a 2-buffer SoA raw `Q4G64` GPU-readable cache when
-    /// `source.uniform_q4g64_scale_dtype()` is `Some(_)`, falling back cleanly
-    /// to compact `BF16` host caching for float / non-`Q4G64` tables.
-    pub fn new_raw_q4g64_or_bf16(source: S, max_rows: usize) -> Self {
+    /// Wrap `source` with a 2-buffer SoA raw affine `G64` (`Q4/Q5/Q6/Q8`, `BF16`
+    /// or `F16` scales) GPU-readable cache when `source.uniform_affine_g64_format()`
+    /// is `Some(_)`, falling back cleanly to compact `BF16` host caching for float
+    /// or non-`G64` tables.
+    pub fn new_raw_affine_g64_or_bf16(source: S, max_rows: usize) -> Self {
         let row_width = source.row_width();
-        let slab = match source.uniform_q4g64_scale_dtype() {
-            Some(scale_dtype) => PleRowSlab::GpuQ4G64 {
-                scale_dtype,
-                packed_row_bytes: RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width),
-                meta_row_bytes: RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width),
+        let slab = match source.uniform_affine_g64_format() {
+            Some(format) => PleRowSlab::GpuAffineG64 {
+                format,
+                packed_row_bytes: format.packed_bytes_per_row(row_width),
+                meta_row_bytes: format.meta_bytes_per_row(row_width),
                 allocated_slots: 0,
                 packed: None,
                 meta: None,
             },
+            None => PleRowSlab::Bf16(Vec::new()),
+        };
+        Self::with_slab(source, max_rows, slab)
+    }
+
+    /// Wrap `source` with a 2-buffer SoA raw `Q4G64` GPU-readable cache when
+    /// `source.uniform_q4g64_scale_dtype()` is `Some(_)`, falling back cleanly
+    /// to compact `BF16` host caching for non-`Q4G64` tables.
+    pub fn new_raw_q4g64_or_bf16(source: S, max_rows: usize) -> Self {
+        let row_width = source.row_width();
+        let slab = match source.uniform_q4g64_scale_dtype() {
+            Some(scale_dtype) => {
+                let format = RowCacheAffineG64Format::q4(scale_dtype);
+                PleRowSlab::GpuAffineG64 {
+                    format,
+                    packed_row_bytes: format.packed_bytes_per_row(row_width),
+                    meta_row_bytes: format.meta_bytes_per_row(row_width),
+                    allocated_slots: 0,
+                    packed: None,
+                    meta: None,
+                }
+            }
             None => PleRowSlab::Bf16(Vec::new()),
         };
         Self::with_slab(source, max_rows, slab)
@@ -2796,15 +3171,28 @@ impl<S: PleTableSource> PleRowCache<S> {
         }
     }
 
-    /// Whether this cache is backed by the 2-buffer SoA raw `Q4G64` GPU slab.
+    /// Whether this cache is backed by the 2-buffer SoA raw affine `G64` GPU slab.
+    pub fn is_gpu_affine_g64(&self) -> bool {
+        self.slab.is_gpu_affine_g64()
+    }
+
+    /// Format of the 2-buffer SoA raw affine `G64` GPU slab when active.
+    pub fn gpu_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
+        self.slab.gpu_affine_g64_format()
+    }
+
+    /// Whether this cache is backed by a `Q4G64` 2-buffer SoA GPU slab.
     pub fn is_gpu_q4g64(&self) -> bool {
-        self.slab.is_gpu_q4g64()
+        matches!(
+            self.slab.gpu_affine_g64_format(),
+            Some(fmt) if fmt.bits == RowCacheAffineBits::Q4
+        )
     }
 
     /// Number of currently allocated GPU slab slots (`0` for non-GPU slabs or before first growth).
     pub fn allocated_gpu_slots(&self) -> usize {
         match &self.slab {
-            PleRowSlab::GpuQ4G64 {
+            PleRowSlab::GpuAffineG64 {
                 allocated_slots, ..
             } => *allocated_slots,
             _ => 0,
@@ -2819,7 +3207,7 @@ impl<S: PleTableSource> PleRowCache<S> {
     /// Pre-fault bounded host RAM LRU slab pages off the hot path for `Fp32`/`Bf16`
     /// slabs so cold PLE misses avoid kernel page-fault storms during prefill.
     pub fn prefault_slab_headroom(&mut self, max_new_rows: usize) {
-        if self.max_rows == 0 || max_new_rows == 0 || self.slab.is_gpu_q4g64() {
+        if self.max_rows == 0 || max_new_rows == 0 || self.slab.is_gpu_affine_g64() {
             return;
         }
         let needed = self
@@ -2865,8 +3253,8 @@ impl<S: PleTableSource> PleRowCache<S> {
         self.round_epoch
     }
 
-    /// Geometrically grow the 2-buffer SoA `StorageModeShared` raw `Q4G64` GPU slab
-    /// strictly on the main thread **before** CB1 binds the buffers.
+    /// Geometrically grow the 2-buffer SoA `StorageModeShared` raw affine `G64`
+    /// GPU slab strictly on the main thread **before** CB1 binds the buffers.
     ///
     /// Guarantees room for up to `max_new_rows` new cached insertions plus, whenever
     /// `max_rows < max_new_rows` (including `max_rows == 0`), a dedicated non-cached
@@ -2878,8 +3266,8 @@ impl<S: PleTableSource> PleRowCache<S> {
         gpu_slab: &mut PleGpuSlab,
         max_new_rows: usize,
     ) -> Result<(), PleError> {
-        let PleRowSlab::GpuQ4G64 {
-            scale_dtype,
+        let PleRowSlab::GpuAffineG64 {
+            format,
             packed_row_bytes,
             meta_row_bytes,
             allocated_slots,
@@ -2949,7 +3337,7 @@ impl<S: PleTableSource> PleRowCache<S> {
         prefault_byte_slice(new_meta_view.as_mut_slice(), copy_m);
 
         gpu_slab.row_width = self.row_width;
-        gpu_slab.scale_dtype = *scale_dtype;
+        gpu_slab.format = *format;
         gpu_slab.allocated_slots = new_slots;
         gpu_slab.packed = Some(new_packed);
         gpu_slab.meta = Some(new_meta);
@@ -3015,7 +3403,7 @@ impl<S: PleTableSource> PleRowCache<S> {
     }
 
     fn insert_cached_row_f32(&mut self, key: u64, row: &[f32]) {
-        if self.max_rows == 0 || row.len() != self.row_width || self.slab.is_gpu_q4g64() {
+        if self.max_rows == 0 || row.len() != self.row_width || self.slab.is_gpu_affine_g64() {
             return;
         }
         let existed = self.entries.contains_key(&key);
@@ -3032,7 +3420,7 @@ impl<S: PleTableSource> PleRowCache<S> {
         self.slab.write_row_f32(slot, self.row_width, row);
     }
 
-    fn insert_cached_row_raw_q4g64(
+    fn insert_cached_row_raw_affine_g64(
         &mut self,
         key: u64,
         packed_row: &[u8],
@@ -3043,7 +3431,7 @@ impl<S: PleTableSource> PleRowCache<S> {
         let allocated_slots = self.allocated_gpu_slots();
         if allocated_slots == 0 {
             return Err(PleError::InvalidState(
-                "PleRowCache::ensure_headroom must be called before staging raw Q4G64 rows"
+                "PleRowCache::ensure_headroom must be called before staging raw affine G64 rows"
                     .to_owned(),
             ));
         }
@@ -3055,7 +3443,8 @@ impl<S: PleTableSource> PleRowCache<S> {
                 s
             }
         };
-        self.slab.write_raw_q4g64_slot(slot, packed_row, meta_row)?;
+        self.slab
+            .write_raw_affine_g64_slot(slot, packed_row, meta_row)?;
         Ok(slot)
     }
 
@@ -3079,7 +3468,10 @@ impl<S: PleTableSource> PleRowCache<S> {
         }
         let width = self.row_width;
         let mut out = vec![0.0f32; lookups.len() * width];
-        let is_q4_ready = self.slab.is_gpu_q4g64() && self.allocated_gpu_slots() > 0;
+        let affine_ready = self
+            .slab
+            .gpu_affine_g64_format()
+            .filter(|_| self.allocated_gpu_slots() > 0);
         let epoch = self.bump_round_epoch();
         let mut overflow_cursor = 0usize;
         for (idx, &lookup) in lookups.iter().enumerate() {
@@ -3095,19 +3487,17 @@ impl<S: PleTableSource> PleRowCache<S> {
                     continue;
                 }
             }
-            if is_q4_ready {
-                let p_len = RowCacheGatherQ4G64Shape::packed_bytes_per_row(width);
-                let m_len = RowCacheGatherQ4G64Shape::meta_bytes_per_row(width);
+            if let Some(format) = affine_ready {
+                let p_len = format.packed_bytes_per_row(width);
+                let m_len = format.meta_bytes_per_row(width);
                 let mut p_row = vec![0u8; p_len];
                 let mut m_row = vec![0u8; m_len];
                 self.source
-                    .read_lookup_raw_q4g64(lookup, &mut p_row, &mut m_row)?;
+                    .read_lookup_raw_affine_g64(lookup, &mut p_row, &mut m_row)?;
                 self.misses += 1;
-                if let PleRowSlab::GpuQ4G64 { scale_dtype, .. } = self.slab {
-                    dequant_raw_q4g64_to_f32(&p_row, &m_row, scale_dtype, dst);
-                }
+                dequant_raw_affine_g64_to_f32(&p_row, &m_row, format, dst);
                 if self.max_rows > 0 && self.slot_keys.len() < self.allocated_gpu_slots() {
-                    let _ = self.insert_cached_row_raw_q4g64(
+                    let _ = self.insert_cached_row_raw_affine_g64(
                         key,
                         &p_row,
                         &m_row,
@@ -3131,8 +3521,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
     /// Resolve GPU-hashed `(local_row, global_row)` pairs read from `hashed_rows`
     /// (`num_lookups * 8` bytes, ordered `[tok0_head0, ..., tok0_head{H-1}, ...]`)
     /// into GPU slab `slot_ids_out` (`num_lookups * 4` bytes), fetching cold misses
-    /// in parallel via the flat-staged `pread` pool and writing raw `Q4G64` bytes
-    /// into the pre-allocated 2-buffer SoA GPU slab.
+    /// in parallel via the flat-staged `pread` pool and writing raw affine `G64`
+    /// bytes into the pre-allocated 2-buffer SoA GPU slab.
     ///
     /// Safe to invoke inside a [`metal::nn::HostStepRunner`] closure (`#![forbid(unsafe_code)]`).
     pub fn stage_hashed_rows_into_gpu_slots(
@@ -3182,17 +3572,17 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
     }
 
     /// Resolve `lookups` into GPU slab `slot_ids_out` (`lookups.len() * 4` bytes)
-    /// using epoch-pinned CLOCK + deadlock-free overflow slots on raw `Q4G64` slabs.
+    /// using epoch-pinned CLOCK + deadlock-free overflow slots on raw affine `G64` slabs.
     pub fn stage_lookups_into_gpu_slots(
         &mut self,
         lookups: &[PleHeadLookup],
         slot_ids_out: &mut HostBufferMutView,
     ) -> Result<(), PleError> {
-        if !self.slab.is_gpu_q4g64() {
+        let Some(format) = self.slab.gpu_affine_g64_format() else {
             return Err(PleError::InvalidState(
-                "stage_lookups_into_gpu_slots requires a raw Q4G64 PleRowCache".to_owned(),
+                "stage_lookups_into_gpu_slots requires a raw affine G64 PleRowCache".to_owned(),
             ));
-        }
+        };
         let need_slot_bytes = lookups.len() * size_of::<u32>();
         if slot_ids_out.len() < need_slot_bytes {
             return Err(PleError::InvalidShape {
@@ -3239,14 +3629,17 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
             lookup_plan.push(Err(miss_idx));
         }
 
-        // Pass 2: fetch unique misses in parallel into flat pre-allocated raw Q4G64 staging.
+        // Pass 2: fetch unique misses in parallel into flat pre-allocated raw affine G64 staging.
         let mut miss_slots: Vec<u32> = Vec::with_capacity(unique_misses.len());
         if !unique_misses.is_empty() {
             let erased: Arc<dyn ErasedPleSource> =
                 Arc::clone(&self.source) as Arc<dyn ErasedPleSource>;
-            let job = self
-                .pread_pool
-                .submit_raw_q4g64(erased, self.row_width, unique_misses);
+            let job = self.pread_pool.submit_raw_affine_g64(
+                erased,
+                self.row_width,
+                format,
+                unique_misses,
+            );
             job.wait_completed();
             if let Some(err) = job
                 .first_err
@@ -3263,7 +3656,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut overflow_cursor = 0usize;
             match &staging.data {
-                PlePreadStaging::RawQ4G64 {
+                PlePreadStaging::RawAffineG64 {
                     packed_row_bytes,
                     meta_row_bytes,
                     packed,
@@ -3273,7 +3666,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                         let p_slice =
                             &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
                         let m_slice = &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
-                        let slot = self.insert_cached_row_raw_q4g64(
+                        let slot = self.insert_cached_row_raw_affine_g64(
                             key,
                             p_slice,
                             m_slice,
@@ -3283,7 +3676,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                         miss_slots.push(slot as u32);
                     }
                 }
-                PlePreadStaging::RawQ4G64Split {
+                PlePreadStaging::RawAffineG64Split {
                     packed_row_bytes,
                     sb_row_bytes,
                     packed,
@@ -3304,8 +3697,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                             &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
                         let s_slice = &scales[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
                         let b_slice = &biases[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
-                        interleave_q4g64_meta(s_slice, b_slice, m_buf);
-                        let slot = self.insert_cached_row_raw_q4g64(
+                        interleave_affine_g64_meta(s_slice, b_slice, m_buf);
+                        let slot = self.insert_cached_row_raw_affine_g64(
                             key,
                             p_slice,
                             m_buf,
@@ -3317,7 +3710,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                 }
                 PlePreadStaging::F32 { .. } => {
                     return Err(PleError::InvalidState(
-                        "unexpected non-Q4G64 pread staging".to_owned(),
+                        "unexpected non-affine-G64 pread staging".to_owned(),
                     ));
                 }
             }
@@ -3402,10 +3795,10 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         } else {
             let erased: Arc<dyn ErasedPleSource> =
                 Arc::clone(&self.source) as Arc<dyn ErasedPleSource>;
-            if self.slab.is_gpu_q4g64() {
+            if let Some(format) = self.slab.gpu_affine_g64_format() {
                 Some(
                     self.pread_pool
-                        .submit_raw_q4g64(erased, width, unique_misses),
+                        .submit_raw_affine_g64(erased, width, format, unique_misses),
                 )
             } else {
                 Some(self.pread_pool.submit_f32(erased, width, unique_misses))
@@ -3509,7 +3902,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     harvested += 1;
                 }
             }
-            PlePreadStaging::RawQ4G64 {
+            PlePreadStaging::RawAffineG64 {
                 packed_row_bytes,
                 meta_row_bytes,
                 packed,
@@ -3534,7 +3927,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     let p_slice =
                         &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
                     let m_slice = &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
-                    let _ = self.insert_cached_row_raw_q4g64(
+                    let _ = self.insert_cached_row_raw_affine_g64(
                         key,
                         p_slice,
                         m_slice,
@@ -3544,7 +3937,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     harvested += 1;
                 }
             }
-            PlePreadStaging::RawQ4G64Split {
+            PlePreadStaging::RawAffineG64Split {
                 packed_row_bytes,
                 sb_row_bytes,
                 packed,
@@ -3580,8 +3973,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                         &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
                     let s_slice = &scales[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
                     let b_slice = &biases[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
-                    interleave_q4g64_meta(s_slice, b_slice, m_buf);
-                    let _ = self.insert_cached_row_raw_q4g64(
+                    interleave_affine_g64_meta(s_slice, b_slice, m_buf);
+                    let _ = self.insert_cached_row_raw_affine_g64(
                         key,
                         p_slice,
                         m_buf,
@@ -3670,16 +4063,16 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                         }
                     }
                 }
-                PlePreadStaging::RawQ4G64 {
+                PlePreadStaging::RawAffineG64 {
                     packed_row_bytes,
                     meta_row_bytes,
                     packed,
                     meta,
                 } => {
-                    let scale_dtype = match self.slab {
-                        PleRowSlab::GpuQ4G64 { scale_dtype, .. } => scale_dtype,
-                        _ => RowCacheScaleDtype::Bf16,
-                    };
+                    let format = self
+                        .slab
+                        .gpu_affine_g64_format()
+                        .unwrap_or_else(|| RowCacheAffineG64Format::q4(RowCacheScaleDtype::Bf16));
                     for (slot_idx, slot) in ticket.slots.iter().copied().enumerate() {
                         let out_slice =
                             &mut dst_bytes[slot_idx * row_bytes..(slot_idx + 1) * row_bytes];
@@ -3701,10 +4094,10 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                                     ..(miss_idx + 1) * *packed_row_bytes];
                                 let m_slice = &meta
                                     [miss_idx * *meta_row_bytes..(miss_idx + 1) * *meta_row_bytes];
-                                dequant_raw_q4g64_to_le_bytes(
+                                dequant_raw_affine_g64_to_le_bytes(
                                     p_slice,
                                     m_slice,
-                                    scale_dtype,
+                                    format,
                                     ticket.width,
                                     out_slice,
                                 );
@@ -3728,7 +4121,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                                 &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
                             let m_slice =
                                 &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
-                            let _ = self.insert_cached_row_raw_q4g64(
+                            let _ = self.insert_cached_row_raw_affine_g64(
                                 key,
                                 p_slice,
                                 m_slice,
@@ -3738,17 +4131,17 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                         }
                     }
                 }
-                PlePreadStaging::RawQ4G64Split {
+                PlePreadStaging::RawAffineG64Split {
                     packed_row_bytes,
                     sb_row_bytes,
                     packed,
                     scales,
                     biases,
                 } => {
-                    let scale_dtype = match self.slab {
-                        PleRowSlab::GpuQ4G64 { scale_dtype, .. } => scale_dtype,
-                        _ => RowCacheScaleDtype::Bf16,
-                    };
+                    let format = self
+                        .slab
+                        .gpu_affine_g64_format()
+                        .unwrap_or_else(|| RowCacheAffineG64Format::q4(RowCacheScaleDtype::Bf16));
                     let meta_row_bytes = *sb_row_bytes * 2;
                     let mut m_stack = [0u8; 64];
                     let mut m_heap;
@@ -3781,11 +4174,11 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                                     [miss_idx * *sb_row_bytes..(miss_idx + 1) * *sb_row_bytes];
                                 let b_slice = &biases
                                     [miss_idx * *sb_row_bytes..(miss_idx + 1) * *sb_row_bytes];
-                                interleave_q4g64_meta(s_slice, b_slice, m_buf);
-                                dequant_raw_q4g64_to_le_bytes(
+                                interleave_affine_g64_meta(s_slice, b_slice, m_buf);
+                                dequant_raw_affine_g64_to_le_bytes(
                                     p_slice,
                                     m_buf,
-                                    scale_dtype,
+                                    format,
                                     ticket.width,
                                     out_slice,
                                 );
@@ -3811,8 +4204,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                                 &scales[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
                             let b_slice =
                                 &biases[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
-                            interleave_q4g64_meta(s_slice, b_slice, m_buf);
-                            let _ = self.insert_cached_row_raw_q4g64(
+                            interleave_affine_g64_meta(s_slice, b_slice, m_buf);
+                            let _ = self.insert_cached_row_raw_affine_g64(
                                 key,
                                 p_slice,
                                 m_buf,
@@ -3877,7 +4270,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     self.insert_cached_row_f32(key, src);
                 }
             }
-            PlePreadStaging::RawQ4G64 {
+            PlePreadStaging::RawAffineG64 {
                 packed_row_bytes,
                 meta_row_bytes,
                 packed,
@@ -3900,7 +4293,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     let p_slice =
                         &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
                     let m_slice = &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
-                    let _ = self.insert_cached_row_raw_q4g64(
+                    let _ = self.insert_cached_row_raw_affine_g64(
                         key,
                         p_slice,
                         m_slice,
@@ -3909,7 +4302,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     );
                 }
             }
-            PlePreadStaging::RawQ4G64Split {
+            PlePreadStaging::RawAffineG64Split {
                 packed_row_bytes,
                 sb_row_bytes,
                 packed,
@@ -3943,8 +4336,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                         &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
                     let s_slice = &scales[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
                     let b_slice = &biases[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
-                    interleave_q4g64_meta(s_slice, b_slice, m_buf);
-                    let _ = self.insert_cached_row_raw_q4g64(
+                    interleave_affine_g64_meta(s_slice, b_slice, m_buf);
+                    let _ = self.insert_cached_row_raw_affine_g64(
                         key,
                         p_slice,
                         m_buf,
@@ -4311,6 +4704,91 @@ impl PleGpuScratch {
     }
 }
 
+fn encode_ple_key_value_pair(
+    encoder: &Encoder<'_>,
+    weights: &PleGpuWeights,
+    tokens: usize,
+    ple_embeddings: &Buffer,
+    scratch: &PleGpuScratch,
+) -> Result<(), PleError> {
+    if (2..=32).contains(&tokens)
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_R8_KERNEL)
+            .is_some()
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_M16_KERNEL)
+            .is_some()
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+            .is_some()
+    {
+        if let (
+            GpuLinearWeight::Bf16 {
+                out_features: key_out,
+                in_features: key_in,
+                weight: key_w,
+            },
+            GpuLinearWeight::Bf16 {
+                out_features: val_out,
+                in_features: val_in,
+                weight: val_w,
+            },
+        ) = (&weights.key_proj, &weights.value_proj)
+        {
+            if *key_in == *val_in
+                && *key_in >= 512
+                && scratch.linear_activation.len()
+                    >= q4_tensor_padded_rows(tokens) * *key_in * size_of::<u16>()
+            {
+                let x_raw_f16 = encode_f32_to_f16_into(
+                    encoder,
+                    ple_embeddings,
+                    &scratch.linear_activation,
+                    tokens,
+                    *key_in,
+                )?;
+                encoder.with_concurrent(|| {
+                    encode_bf16_f16a_matmul_tensor_f16(
+                        encoder,
+                        tokens,
+                        *key_out,
+                        *key_in,
+                        x_raw_f16.buf(),
+                        key_w,
+                        &scratch.keys_raw,
+                    )?;
+                    encode_bf16_f16a_matmul_tensor_f16(
+                        encoder,
+                        tokens,
+                        *val_out,
+                        *val_in,
+                        x_raw_f16.buf(),
+                        val_w,
+                        &scratch.values,
+                    )
+                })?;
+                return Ok(());
+            }
+        }
+    }
+
+    encode_gpu_linear_pair(
+        encoder,
+        tokens,
+        ple_embeddings,
+        &weights.key_proj,
+        &scratch.keys_raw,
+        &weights.value_proj,
+        &scratch.values,
+        Some(&scratch.linear_activation),
+        Some(&scratch.linear_row_sums),
+    )?;
+    Ok(())
+}
+
 /// Encode the complete PLE residual block onto `encoder`, updating `conv_state`
 /// in place. `hyper_out` may alias `hyper_in`.
 #[allow(clippy::too_many_arguments)]
@@ -4324,20 +4802,7 @@ pub fn encode_ple_residual_gpu(
     hyper_out: &Buffer,
     scratch: &PleGpuScratch,
 ) -> Result<(), PleError> {
-    let act_scratch = Some(&scratch.linear_activation);
-    let rs_scratch = Some(&scratch.linear_row_sums);
-
-    encode_gpu_linear_pair(
-        encoder,
-        tokens,
-        ple_embeddings,
-        &weights.key_proj,
-        &scratch.keys_raw,
-        &weights.value_proj,
-        &scratch.values,
-        act_scratch,
-        rs_scratch,
-    )?;
+    encode_ple_key_value_pair(encoder, weights, tokens, ple_embeddings, scratch)?;
 
     let norm_shape = GroupedRmsNormShape::new(
         tokens,
@@ -4413,20 +4878,7 @@ pub fn encode_ple_residual_tree_gpu(
     hyper_out: &Buffer,
     scratch: &PleGpuScratch,
 ) -> Result<(), PleError> {
-    let act_scratch = Some(&scratch.linear_activation);
-    let rs_scratch = Some(&scratch.linear_row_sums);
-
-    encode_gpu_linear_pair(
-        encoder,
-        tokens,
-        ple_embeddings,
-        &weights.key_proj,
-        &scratch.keys_raw,
-        &weights.value_proj,
-        &scratch.values,
-        act_scratch,
-        rs_scratch,
-    )?;
+    encode_ple_key_value_pair(encoder, weights, tokens, ple_embeddings, scratch)?;
 
     let norm_shape = GroupedRmsNormShape::new(
         tokens,
@@ -5120,8 +5572,9 @@ mod tests {
     impl SyntheticQ4G64PleTable {
         fn new(row_count: usize, row_width: usize, scale_dtype: RowCacheScaleDtype) -> Self {
             assert!(row_width.is_multiple_of(64));
-            let p_row = RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width);
-            let m_row = RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width);
+            let fmt = RowCacheAffineG64Format::q4(scale_dtype);
+            let p_row = fmt.packed_bytes_per_row(row_width);
+            let m_row = fmt.meta_bytes_per_row(row_width);
             let groups = row_width / 64;
             let mut packed = vec![0u8; row_count * p_row];
             let mut meta = vec![0u8; row_count * m_row];
@@ -5181,13 +5634,14 @@ mod tests {
         }
 
         fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
-            let p_row = RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.row_width);
-            let m_row = RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.row_width);
+            let fmt = RowCacheAffineG64Format::q4(self.scale_dtype);
+            let p_row = fmt.packed_bytes_per_row(self.row_width);
+            let m_row = fmt.meta_bytes_per_row(self.row_width);
             let r = lookup.global_row % self.row_count;
-            dequant_raw_q4g64_to_f32(
+            dequant_raw_affine_g64_to_f32(
                 &self.packed[r * p_row..(r + 1) * p_row],
                 &self.meta[r * m_row..(r + 1) * m_row],
-                self.scale_dtype,
+                fmt,
                 dst,
             );
             Ok(())
@@ -5203,8 +5657,9 @@ mod tests {
             dst_packed: &mut [u8],
             dst_meta: &mut [u8],
         ) -> Result<(), PleError> {
-            let p_row = RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.row_width);
-            let m_row = RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.row_width);
+            let fmt = RowCacheAffineG64Format::q4(self.scale_dtype);
+            let p_row = fmt.packed_bytes_per_row(self.row_width);
+            let m_row = fmt.meta_bytes_per_row(self.row_width);
             let r = lookup.global_row % self.row_count;
             dst_packed.copy_from_slice(&self.packed[r * p_row..(r + 1) * p_row]);
             dst_meta.copy_from_slice(&self.meta[r * m_row..(r + 1) * m_row]);
@@ -5447,8 +5902,9 @@ mod tests {
             ));
             assert_eq!(packed_table.packed_path(), Some(packed_path.as_path()));
 
-            let p_len = RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width);
-            let m_len = RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width);
+            let fmt = RowCacheAffineG64Format::q4(scale_dtype);
+            let p_len = fmt.packed_bytes_per_row(row_width);
+            let m_len = fmt.meta_bytes_per_row(row_width);
             let expected_file_len =
                 (PLE_PACKED_ROWS_HEADER_BYTES + row_count * (p_len + m_len)) as u64;
             assert_eq!(fs::metadata(&packed_path).unwrap().len(), expected_file_len);
@@ -5730,8 +6186,9 @@ mod tests {
         let blocked_path = blocker_file.join("ple-rows.bin");
         let fallback = PackedPleTable::open_or_build(source.clone(), &blocked_path, key, 1);
         assert!(!fallback.is_packed_active());
-        let mut p_fb = vec![0u8; RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width)];
-        let mut m_fb = vec![0u8; RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width)];
+        let q4_fmt = RowCacheAffineG64Format::q4(RowCacheScaleDtype::Bf16);
+        let mut p_fb = vec![0u8; q4_fmt.packed_bytes_per_row(row_width)];
+        let mut m_fb = vec![0u8; q4_fmt.meta_bytes_per_row(row_width)];
         let mut p_ref = vec![0u8; p_fb.len()];
         let mut m_ref = vec![0u8; m_fb.len()];
         let lk = PleHeadLookup {
@@ -5981,5 +6438,621 @@ mod tests {
             prev_misses,
             "re-running original chunk must hit harvested PLE cache rows"
         );
+    }
+
+    #[derive(Debug, Clone)]
+    struct SyntheticAffineG64PleTable {
+        row_count: usize,
+        row_width: usize,
+        format: RowCacheAffineG64Format,
+        packed: Vec<u8>,
+        meta: Vec<u8>,
+    }
+
+    impl SyntheticAffineG64PleTable {
+        fn new(row_count: usize, row_width: usize, format: RowCacheAffineG64Format) -> Self {
+            assert!(row_width.is_multiple_of(64));
+            let p_row = format.packed_bytes_per_row(row_width);
+            let m_row = format.meta_bytes_per_row(row_width);
+            let groups = row_width / 64;
+            let mut packed = vec![0u8; row_count * p_row];
+            let mut meta = vec![0u8; row_count * m_row];
+            let bit_seed = u32::from(format.bits.bits()).wrapping_mul(0x0101_0101);
+            for r in 0..row_count {
+                for w in 0..(p_row / 4) {
+                    let word = ((r as u32).wrapping_mul(0x9E37_79B1))
+                        .wrapping_add((w as u32).wrapping_mul(0x1357_9BDF))
+                        ^ (0x5A5A_3C3C ^ bit_seed);
+                    let off = r * p_row + w * 4;
+                    packed[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                for g in 0..groups {
+                    // Use non-power-of-two finite scales and biases to exercise full mantissa precision.
+                    let sc = 0.0175f32 * (((r * groups + g) % 17 + 1) as f32);
+                    let bi = -0.375f32 + 0.071f32 * (((r + g * 3) % 11) as f32);
+                    let (sb, bb) = match format.scale_dtype {
+                        RowCacheScaleDtype::Bf16 => (f32_to_bf16_bits(sc), f32_to_bf16_bits(bi)),
+                        RowCacheScaleDtype::F16 => {
+                            (f32_to_f16_bits_test(sc), f32_to_f16_bits_test(bi))
+                        }
+                    };
+                    let m_off = r * m_row + g * 4;
+                    meta[m_off..m_off + 2].copy_from_slice(&sb.to_le_bytes());
+                    meta[m_off + 2..m_off + 4].copy_from_slice(&bb.to_le_bytes());
+                }
+            }
+            Self {
+                row_count,
+                row_width,
+                format,
+                packed,
+                meta,
+            }
+        }
+
+        fn to_in_memory_table(&self) -> InMemoryPleTable {
+            let p_row = self.format.packed_bytes_per_row(self.row_width);
+            let m_row = self.format.meta_bytes_per_row(self.row_width);
+            let mut rows = vec![0.0f32; self.row_count * self.row_width];
+            for r in 0..self.row_count {
+                dequant_raw_affine_g64_to_f32(
+                    &self.packed[r * p_row..(r + 1) * p_row],
+                    &self.meta[r * m_row..(r + 1) * m_row],
+                    self.format,
+                    &mut rows[r * self.row_width..(r + 1) * self.row_width],
+                );
+            }
+            InMemoryPleTable::new(self.row_count, self.row_width, rows).unwrap()
+        }
+    }
+
+    impl PleTableSource for SyntheticAffineG64PleTable {
+        fn row_width(&self) -> usize {
+            self.row_width
+        }
+
+        fn row_count(&self) -> Option<usize> {
+            Some(self.row_count)
+        }
+
+        fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
+            let p_row = self.format.packed_bytes_per_row(self.row_width);
+            let m_row = self.format.meta_bytes_per_row(self.row_width);
+            let r = lookup.global_row % self.row_count;
+            dequant_raw_affine_g64_to_f32(
+                &self.packed[r * p_row..(r + 1) * p_row],
+                &self.meta[r * m_row..(r + 1) * m_row],
+                self.format,
+                dst,
+            );
+            Ok(())
+        }
+
+        fn uniform_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
+            Some(self.format)
+        }
+
+        fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
+            (self.format.bits == RowCacheAffineBits::Q4).then_some(self.format.scale_dtype)
+        }
+
+        fn read_lookup_raw_affine_g64(
+            &self,
+            lookup: PleHeadLookup,
+            dst_packed: &mut [u8],
+            dst_meta: &mut [u8],
+        ) -> Result<(), PleError> {
+            let p_row = self.format.packed_bytes_per_row(self.row_width);
+            let m_row = self.format.meta_bytes_per_row(self.row_width);
+            let r = lookup.global_row % self.row_count;
+            dst_packed.copy_from_slice(&self.packed[r * p_row..(r + 1) * p_row]);
+            dst_meta.copy_from_slice(&self.meta[r * m_row..(r + 1) * m_row]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn legacy_v1_q4g64_packed_header_opens_without_rebuild() {
+        let dir = temp_dir("packed-v1-q4-compat");
+        let row_width = 128usize;
+        let row_count = 16usize;
+        let layer_idx = 1usize;
+        let key = "fedcba9876543210fedcba9876543210";
+
+        for &(scale_dtype, raw_v1_tag) in &[
+            (RowCacheScaleDtype::Bf16, 0u32),
+            (RowCacheScaleDtype::F16, 1u32),
+        ] {
+            let fmt = RowCacheAffineG64Format::q4(scale_dtype);
+            let p_len = fmt.packed_bytes_per_row(row_width);
+            let m_len = fmt.meta_bytes_per_row(row_width);
+            let stride = p_len + m_len;
+            let payload_bytes = (row_count * stride) as u64;
+
+            // Hand-craft a verbatim legacy v1 Q4G64 `ple-rows.bin` where `hdr[16..20]`
+            // holds raw `0` (`Bf16`) or `1` (`F16`) and the payload contains a distinct
+            // sentinel pattern that differs from `source` so any unintended rebuild is caught.
+            let mut v1_file = vec![0u8; PLE_PACKED_ROWS_HEADER_BYTES + payload_bytes as usize];
+            v1_file[0..8].copy_from_slice(&PLE_PACKED_ROWS_MAGIC);
+            v1_file[8..12].copy_from_slice(&PLE_PACKED_ROWS_VERSION.to_le_bytes());
+            v1_file[12..16].copy_from_slice(&(layer_idx as u32).to_le_bytes());
+            v1_file[16..20].copy_from_slice(&raw_v1_tag.to_le_bytes());
+            v1_file[20..24].copy_from_slice(&(row_width as u32).to_le_bytes());
+            v1_file[24..28].copy_from_slice(&(p_len as u32).to_le_bytes());
+            v1_file[28..32].copy_from_slice(&(m_len as u32).to_le_bytes());
+            v1_file[32..36].copy_from_slice(&(stride as u32).to_le_bytes());
+            v1_file[36..40].copy_from_slice(&(key.len() as u32).to_le_bytes());
+            v1_file[40..48].copy_from_slice(&(row_count as u64).to_le_bytes());
+            v1_file[48..56].copy_from_slice(&payload_bytes.to_le_bytes());
+            v1_file[56..64].copy_from_slice(&0u64.to_le_bytes());
+            v1_file[64..64 + key.len()].copy_from_slice(key.as_bytes());
+            for (i, b) in v1_file[PLE_PACKED_ROWS_HEADER_BYTES..]
+                .iter_mut()
+                .enumerate()
+            {
+                *b = ((i * 7 + 3) & 0xFF) as u8;
+            }
+
+            let packed_path = dir.join(format!("v1-{scale_dtype:?}")).join("ple-rows.bin");
+            fs::create_dir_all(packed_path.parent().unwrap()).unwrap();
+            fs::write(&packed_path, &v1_file).unwrap();
+
+            let source = SyntheticQ4G64PleTable::new(row_count, row_width, scale_dtype);
+            let opened = PackedPleTable::open_or_build(source, &packed_path, key, layer_idx);
+            assert!(opened.is_packed_active());
+            assert_eq!(
+                fs::read(&packed_path).unwrap(),
+                v1_file,
+                "existing v1 Q4G64 cache file must open directly without rebuilding"
+            );
+
+            let mut got_p = vec![0u8; p_len];
+            let mut got_m = vec![0u8; m_len];
+            opened
+                .read_lookup_raw_affine_g64(
+                    PleHeadLookup {
+                        head_idx: 0,
+                        local_row: 3,
+                        global_row: 3,
+                    },
+                    &mut got_p,
+                    &mut got_m,
+                )
+                .unwrap();
+            let row_off = PLE_PACKED_ROWS_HEADER_BYTES + 3 * stride;
+            assert_eq!(&got_p[..], &v1_file[row_off..row_off + p_len]);
+            assert_eq!(&got_m[..], &v1_file[row_off + p_len..row_off + stride]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_affine_g64_q5_q6_q8_build_reopen_reject_and_bit_exact_parity() {
+        let dir = temp_dir("packed-affine-g64");
+        let row_width = 128usize;
+        let row_count = 48usize;
+        let layer_idx = 1usize;
+
+        for &bits in &[
+            RowCacheAffineBits::Q5,
+            RowCacheAffineBits::Q6,
+            RowCacheAffineBits::Q8,
+        ] {
+            for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+                let format = RowCacheAffineG64Format::new(bits, scale_dtype);
+                let synth = SyntheticAffineG64PleTable::new(row_count, row_width, format);
+                let in_mem = synth.to_in_memory_table();
+                let key = format!("affine-{bits:?}-{scale_dtype:?}");
+                let packed_path = dir
+                    .join(format!("{bits:?}-{scale_dtype:?}"))
+                    .join("ple-rows.bin");
+
+                // 1. Build and validate header fields including `(bits << 8) | scale_tag`.
+                let packed =
+                    PackedPleTable::open_or_build(synth.clone(), &packed_path, &key, layer_idx);
+                assert!(packed.is_packed_active());
+                assert!(!PleTableSource::supports_split_raw_affine_g64_parts(
+                    &packed
+                ));
+                let file_bytes = fs::read(&packed_path).unwrap();
+                let p_len = format.packed_bytes_per_row(row_width);
+                let m_len = format.meta_bytes_per_row(row_width);
+                let stride = p_len + m_len;
+                assert_eq!(
+                    file_bytes.len(),
+                    PLE_PACKED_ROWS_HEADER_BYTES + row_count * stride
+                );
+                let raw_tag = u32::from_le_bytes(file_bytes[16..20].try_into().unwrap());
+                let expected_scale_tag = match scale_dtype {
+                    RowCacheScaleDtype::Bf16 => 0u32,
+                    RowCacheScaleDtype::F16 => 1u32,
+                };
+                assert_eq!(raw_tag, (u32::from(bits.bits()) << 8) | expected_scale_tag);
+
+                // 2. Match `InMemoryPleTable` to exact 0.0 ULP (`f32::to_bits()`) and raw bytes.
+                let mut got_p = vec![0u8; p_len];
+                let mut got_m = vec![0u8; m_len];
+                let mut ref_p = vec![0u8; p_len];
+                let mut ref_m = vec![0u8; m_len];
+                let mut got_f32 = vec![0.0f32; row_width];
+                let mut ref_f32 = vec![0.0f32; row_width];
+                for r in 0..row_count {
+                    let lk = PleHeadLookup {
+                        head_idx: r % 4,
+                        local_row: r,
+                        global_row: r,
+                    };
+                    synth
+                        .read_lookup_raw_affine_g64(lk, &mut ref_p, &mut ref_m)
+                        .unwrap();
+                    packed
+                        .read_lookup_raw_affine_g64(lk, &mut got_p, &mut got_m)
+                        .unwrap();
+                    assert_eq!(got_p, ref_p);
+                    assert_eq!(got_m, ref_m);
+
+                    in_mem.read_lookup_f32(lk, &mut ref_f32).unwrap();
+                    packed.read_lookup_f32(lk, &mut got_f32).unwrap();
+                    for c in 0..row_width {
+                        assert_eq!(
+                            got_f32[c].to_bits(),
+                            ref_f32[c].to_bits(),
+                            "0.0 ULP mismatch for {format:?} row={r} col={c}: got={} ref={}",
+                            got_f32[c],
+                            ref_f32[c]
+                        );
+                    }
+                }
+                assert_eq!(packed.packed_pread_count(), (row_count * 2) as u64);
+
+                // 3. Reopen warm cache without rebuilding.
+                drop(packed);
+                let reopened =
+                    PackedPleTable::open_or_build(synth.clone(), &packed_path, &key, layer_idx);
+                assert!(reopened.is_packed_active());
+                assert_eq!(reopened.packed_pread_count(), 0);
+                drop(reopened);
+
+                // 4. Reject mismatched bits, scale_dtype, invalid header tags, bad stride, truncation.
+                let wrong_bits = match bits {
+                    RowCacheAffineBits::Q5 => RowCacheAffineBits::Q6,
+                    RowCacheAffineBits::Q6 => RowCacheAffineBits::Q8,
+                    RowCacheAffineBits::Q8 => RowCacheAffineBits::Q5,
+                    RowCacheAffineBits::Q4 => RowCacheAffineBits::Q5,
+                };
+                assert!(PlePackedRowFile::open_validated_affine(
+                    &packed_path,
+                    &key,
+                    layer_idx,
+                    RowCacheAffineG64Format::new(wrong_bits, scale_dtype),
+                    row_count,
+                    row_width,
+                )
+                .is_err());
+                let wrong_scale = match scale_dtype {
+                    RowCacheScaleDtype::Bf16 => RowCacheScaleDtype::F16,
+                    RowCacheScaleDtype::F16 => RowCacheScaleDtype::Bf16,
+                };
+                assert!(PlePackedRowFile::open_validated_affine(
+                    &packed_path,
+                    &key,
+                    layer_idx,
+                    RowCacheAffineG64Format::new(bits, wrong_scale),
+                    row_count,
+                    row_width,
+                )
+                .is_err());
+
+                // Corrupted invalid bits tag (7 << 8) and non-canonical (4 << 8) must fail.
+                for &bad_tag in &[
+                    (7u32 << 8) | expected_scale_tag,
+                    (4u32 << 8) | expected_scale_tag,
+                    (u32::from(bits.bits()) << 8) | 2u32,
+                ] {
+                    let mut bad = file_bytes.clone();
+                    bad[16..20].copy_from_slice(&bad_tag.to_le_bytes());
+                    fs::write(&packed_path, &bad).unwrap();
+                    assert!(PlePackedRowFile::open_validated_affine(
+                        &packed_path,
+                        &key,
+                        layer_idx,
+                        format,
+                        row_count,
+                        row_width,
+                    )
+                    .is_err());
+                }
+
+                // Corrupted packed_row_bytes / truncated payload must fail and rebuild cleanly.
+                let mut bad_stride = file_bytes.clone();
+                bad_stride[24..28].copy_from_slice(&((p_len + 4) as u32).to_le_bytes());
+                fs::write(&packed_path, &bad_stride).unwrap();
+                assert!(PlePackedRowFile::open_validated_affine(
+                    &packed_path,
+                    &key,
+                    layer_idx,
+                    format,
+                    row_count,
+                    row_width,
+                )
+                .is_err());
+
+                fs::write(&packed_path, &file_bytes[..file_bytes.len() - 5]).unwrap();
+                assert!(PlePackedRowFile::open_validated_affine(
+                    &packed_path,
+                    &key,
+                    layer_idx,
+                    format,
+                    row_count,
+                    row_width,
+                )
+                .is_err());
+                let rebuilt =
+                    PackedPleTable::open_or_build(synth.clone(), &packed_path, &key, layer_idx);
+                assert!(rebuilt.is_packed_active());
+                assert_eq!(fs::read(&packed_path).unwrap(), file_bytes);
+
+                // 5. Real safetensors 3-read `PleMmapTable` vs 1-pread `PackedPleTable` (0.0 ULP exact!).
+                let model_dir = dir.join(format!("safetensors-{bits:?}-{scale_dtype:?}"));
+                fs::create_dir_all(&model_dir).unwrap();
+                let bits_num = bits.bits();
+                let cfg_json = format!(
+                    r#"{{
+                        "architectures": ["Qwen4MoeForConditionalGeneration"],
+                        "model_type": "qwen4_moe",
+                        "quantization": {{ "group_size": 64, "bits": {bits_num} }},
+                        "text_config": {{
+                            "model_type": "qwen4_moe_text",
+                            "hidden_size": 32,
+                            "num_hidden_layers": 4,
+                            "num_attention_heads": 4,
+                            "num_key_value_heads": 2,
+                            "head_dim": 16,
+                            "vocab_size": 128,
+                            "max_position_embeddings": 256,
+                            "rms_norm_eps": 1e-6,
+                            "full_attention_interval": 4,
+                            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                            "linear_num_key_heads": 2,
+                            "linear_num_value_heads": 4,
+                            "linear_key_head_dim": 16,
+                            "linear_value_head_dim": 16,
+                            "linear_conv_kernel_dim": 4,
+                            "indexer_n_heads": 2,
+                            "indexer_kv_heads": 1,
+                            "indexer_head_dim": 16,
+                            "indexer_budget": 8,
+                            "indexer_compress_ratio": 4,
+                            "num_experts": 4,
+                            "num_experts_per_tok": 2,
+                            "moe_intermediate_size": 32,
+                            "shared_expert_intermediate_size": 32,
+                            "norm_topk_prob": true,
+                            "hc_count": 4,
+                            "hc_lowrank": 16,
+                            "ple_layer_ids": [2],
+                            "ple_embed_dim": 256,
+                            "ple_conv_kernel_size": 4,
+                            "ngram_size": 3,
+                            "heads_per_ngram": 1,
+                            "ngram_vocab_size_base": 11,
+                            "make_ngram_vocab_size_divisible_by": 4,
+                            "split_ngram_parts": 1,
+                            "seed": 42,
+                            "output_gate_type": "sigmoid",
+                            "eos_token_id": [15],
+                            "rope_parameters": {{
+                                "rope_theta": 10000000.0,
+                                "partial_rotary_factor": 0.5,
+                                "mrope_section": [2, 1, 1],
+                                "mrope_interleaved": true
+                            }}
+                        }}
+                    }}"#
+                );
+                fs::write(model_dir.join("config.json"), &cfg_json).unwrap();
+                let cfg = Qwen4Config::from_json_str(&cfg_json).unwrap();
+                let spec = PleHashSpec::from_config(&cfg.text, 1).unwrap();
+                assert_eq!(spec.ple_head_dim, 128);
+                let st_rows = spec.padded_vocab_size;
+                let st_synth = SyntheticAffineG64PleTable::new(st_rows, 128, format);
+                let groups = 128 / 64;
+                let words_per_row = format.packed_bytes_per_row(128) / 4;
+                let mut scales_bytes = Vec::with_capacity(st_rows * groups * 2);
+                let mut biases_bytes = Vec::with_capacity(st_rows * groups * 2);
+                for r in 0..st_rows {
+                    for g in 0..groups {
+                        let off = r * (groups * 4) + g * 4;
+                        scales_bytes.extend_from_slice(&st_synth.meta[off..off + 2]);
+                        biases_bytes.extend_from_slice(&st_synth.meta[off + 2..off + 4]);
+                    }
+                }
+                let st_dtype = match scale_dtype {
+                    RowCacheScaleDtype::Bf16 => "BF16",
+                    RowCacheScaleDtype::F16 => "F16",
+                };
+                write_safetensors(
+                    &model_dir.join("model.safetensors"),
+                    &[
+                        (
+                            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+                            "U32",
+                            vec![st_rows, words_per_row],
+                            st_synth.packed.clone(),
+                        ),
+                        (
+                            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.scales",
+                            st_dtype,
+                            vec![st_rows, groups],
+                            scales_bytes,
+                        ),
+                        (
+                            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.biases",
+                            st_dtype,
+                            vec![st_rows, groups],
+                            biases_bytes,
+                        ),
+                    ],
+                );
+                let weights = Qwen4Weights::open(&model_dir).unwrap();
+                let legacy_mmap = weights.open_ple_table(1).unwrap();
+                assert_eq!(legacy_mmap.uniform_affine_g64_format(), Some(format));
+                assert_eq!(legacy_mmap.uniform_q4g64_scale_dtype(), None);
+                assert!(PleTableSource::supports_split_raw_affine_g64_parts(
+                    &legacy_mmap
+                ));
+
+                let mmap_cache_path = dir
+                    .join("weights-cache")
+                    .join(format!("{bits:?}-{scale_dtype:?}"))
+                    .join("ple-rows.bin");
+                let packed_mmap = PackedPleTable::open_or_build(
+                    weights.open_ple_table(1).unwrap(),
+                    &mmap_cache_path,
+                    weights.weight_identity(),
+                    1,
+                );
+                assert!(packed_mmap.is_packed_active());
+                assert!(!PleTableSource::supports_split_raw_affine_g64_parts(
+                    &packed_mmap
+                ));
+
+                let mut ctx = vec![spec.eos_token_id; spec.context_len()];
+                let lookups = spec.hash_tokens(&[3, 7, 15, 9, 11, 2], &mut ctx).unwrap();
+                let mut legacy_cache = PleRowCache::new(legacy_mmap, 0);
+                let mut packed_cache = PleRowCache::new(packed_mmap, 0);
+                let legacy_emb = legacy_cache
+                    .gather_embeddings(6, spec.ngram_heads, &lookups)
+                    .unwrap();
+                let packed_emb = packed_cache
+                    .gather_embeddings(6, spec.ngram_heads, &lookups)
+                    .unwrap();
+                assert_eq!(packed_emb.len(), legacy_emb.len());
+                for (i, (&got_v, &exp_v)) in packed_emb.iter().zip(legacy_emb.iter()).enumerate() {
+                    assert_eq!(
+                        got_v.to_bits(),
+                        exp_v.to_bits(),
+                        "safetensors 3-read vs 1-pread 0.0 ULP mismatch ({format:?}) idx={i}: got={got_v} exp={exp_v}"
+                    );
+                }
+                assert_eq!(
+                    packed_cache.source().packed_pread_count(),
+                    lookups.len() as u64
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ple_row_cache_raw_affine_g64_zero_upfront_and_fallback() {
+        let float_table = InMemoryPleTable::new(8, 128, vec![0.5f32; 8 * 128]).unwrap();
+        let float_cache = PleRowCache::new_raw_affine_g64_or_bf16(float_table, 64);
+        assert!(!float_cache.is_gpu_affine_g64());
+        assert_eq!(float_cache.gpu_affine_g64_format(), None);
+
+        for &bits in &[
+            RowCacheAffineBits::Q4,
+            RowCacheAffineBits::Q5,
+            RowCacheAffineBits::Q6,
+            RowCacheAffineBits::Q8,
+        ] {
+            let fmt = RowCacheAffineG64Format::new(bits, RowCacheScaleDtype::Bf16);
+            let table = SyntheticAffineG64PleTable::new(32, 128, fmt);
+            let cache = PleRowCache::new_raw_affine_g64_or_bf16(table, DEFAULT_PLE_CACHE_ROWS);
+            assert!(cache.is_gpu_affine_g64());
+            assert_eq!(cache.gpu_affine_g64_format(), Some(fmt));
+            assert_eq!(cache.is_gpu_q4g64(), bits == RowCacheAffineBits::Q4);
+            assert_eq!(cache.allocated_gpu_slots(), 0);
+            let slab = PleGpuSlab::new_affine(128, fmt);
+            assert_eq!(slab.format(), fmt);
+            assert_eq!(slab.scale_dtype(), RowCacheScaleDtype::Bf16);
+            assert_eq!(slab.total_bytes(), 0);
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn ple_row_cache_gpu_affine_g64_q5_q6_q8_parity() {
+        use metal::nn::gated_hc::{
+            encode_row_cache_gather_affine_g64_f32, RowCacheGatherAffineG64Shape,
+            ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+        };
+
+        let device = Device::open(&[
+            ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+            ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
+        ])
+        .expect("open Metal device");
+
+        for &bits in &[
+            RowCacheAffineBits::Q5,
+            RowCacheAffineBits::Q6,
+            RowCacheAffineBits::Q8,
+        ] {
+            for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+                for &row_width in &[128usize, 192usize] {
+                    let format = RowCacheAffineG64Format::new(bits, scale_dtype);
+                    let table = SyntheticAffineG64PleTable::new(48, row_width, format);
+                    let mut cache = PleRowCache::new_raw_affine_g64_or_bf16(table.clone(), 4);
+                    let mut gpu_slab = PleGpuSlab::new_affine(row_width, format);
+                    let lookups: Vec<PleHeadLookup> = (0..12)
+                        .map(|i| PleHeadLookup {
+                            head_idx: i % 4,
+                            local_row: i + 7,
+                            global_row: i + 7,
+                        })
+                        .collect();
+                    cache
+                        .ensure_headroom(&device, &mut gpu_slab, lookups.len())
+                        .unwrap();
+                    assert_eq!(
+                        gpu_slab.total_bytes(),
+                        gpu_slab.allocated_slots() * format.row_stride_bytes(row_width)
+                    );
+
+                    let slot_buf = device.buffer(lookups.len() * 4).unwrap();
+                    let mut slot_view = HostBufferMutView::whole(&slot_buf);
+                    cache
+                        .stage_lookups_into_gpu_slots(&lookups, &mut slot_view)
+                        .unwrap();
+
+                    let out_buf = device.buffer(lookups.len() * row_width * 4).unwrap();
+                    let shape = RowCacheGatherAffineG64Shape::new(
+                        lookups.len(),
+                        row_width,
+                        gpu_slab.allocated_slots(),
+                        format,
+                    )
+                    .unwrap();
+                    let enc = device.encode().unwrap();
+                    encode_row_cache_gather_affine_g64_f32(
+                        &enc,
+                        shape,
+                        &slot_buf,
+                        gpu_slab.packed().unwrap(),
+                        gpu_slab.meta().unwrap(),
+                        &out_buf,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+
+                    let got = out_buf.read_f32().unwrap();
+                    for (idx, &lk) in lookups.iter().enumerate() {
+                        let mut expected = vec![0.0f32; row_width];
+                        table.read_lookup_f32(lk, &mut expected).unwrap();
+                        for c in 0..row_width {
+                            assert_eq!(
+                                got[idx * row_width + c].to_bits(),
+                                expected[c].to_bits(),
+                                "GPU gather 0.0 ULP mismatch format={format:?} w={row_width} idx={idx} col={c}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -31,6 +31,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 pub use blocks::NormWeightCentering;
+use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format, RowCacheScaleDtype};
 use metal::nn::linear_dispatch::{HardwareTier, LinearWeight};
 use metal::nn::quant_tensor::{
     planar_q6_layout, planar_q8_layout, repack_q6_planar_cpu, repack_q6_to_planar,
@@ -1095,37 +1096,60 @@ impl PleMmapTable {
         self.disk_bytes
     }
 
-    /// Return `Some(scale_dtype)` when every segment in this table is `Q4G64` with
-    /// uniform `BF16` or `F16` scales/biases and a `64`-aligned `row_width`.
-    pub fn uniform_q4g64_scale_dtype(&self) -> Option<metal::nn::RowCacheScaleDtype> {
+    /// Return `Some(format)` when every segment in this table is uniform affine
+    /// `G64` (`Q4`, `Q5`, `Q6`, or `Q8` with `group_size == 64` and `BF16` or
+    /// `F16` scales/biases) and `row_width` is a positive multiple of `64`.
+    pub fn uniform_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
         if self.segments.is_empty() || self.row_width == 0 || !self.row_width.is_multiple_of(64) {
             return None;
         }
-        let mut expected: Option<metal::nn::RowCacheScaleDtype> = None;
+        let mut expected: Option<RowCacheAffineG64Format> = None;
         for seg in &self.segments {
             if seg.row_width != self.row_width || seg.scales.is_none() || seg.biases.is_none() {
                 return None;
             }
-            let dtype = match seg.format {
+            let fmt = match seg.format {
                 PleRowFormat::Affine {
-                    bits: QuantBits::Q4,
+                    bits,
                     group_size: 64,
-                    scale_dtype: Dtype::Bf16,
-                } => metal::nn::RowCacheScaleDtype::Bf16,
-                PleRowFormat::Affine {
-                    bits: QuantBits::Q4,
-                    group_size: 64,
-                    scale_dtype: Dtype::F16,
-                } => metal::nn::RowCacheScaleDtype::F16,
+                    scale_dtype,
+                } => {
+                    let affine_bits = match bits {
+                        QuantBits::Q4 => RowCacheAffineBits::Q4,
+                        QuantBits::Q5 => RowCacheAffineBits::Q5,
+                        QuantBits::Q6 => RowCacheAffineBits::Q6,
+                        QuantBits::Q8 => RowCacheAffineBits::Q8,
+                    };
+                    let affine_scale = match scale_dtype {
+                        Dtype::Bf16 => RowCacheScaleDtype::Bf16,
+                        Dtype::F16 => RowCacheScaleDtype::F16,
+                        _ => return None,
+                    };
+                    RowCacheAffineG64Format::new(affine_bits, affine_scale)
+                }
                 _ => return None,
             };
             match expected {
-                None => expected = Some(dtype),
-                Some(prev) if prev == dtype => {}
+                None => expected = Some(fmt),
+                Some(prev) if prev == fmt => {}
                 Some(_) => return None,
             }
         }
         expected
+    }
+
+    /// Whether every segment in this table is uniform affine `G64`
+    /// (`Q4/Q5/Q6/Q8`, `BF16` or `F16` scales/biases).
+    pub fn is_uniform_affine_g64(&self) -> bool {
+        self.uniform_affine_g64_format().is_some()
+    }
+
+    /// Return `Some(scale_dtype)` when every segment in this table is `Q4G64` with
+    /// uniform `BF16` or `F16` scales/biases and a `64`-aligned `row_width`.
+    pub fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
+        self.uniform_affine_g64_format()
+            .filter(|fmt| fmt.bits == RowCacheAffineBits::Q4)
+            .map(|fmt| fmt.scale_dtype)
     }
 
     /// Whether every segment in this table is uniform `Q4G64` (`BF16` or `F16` scales/biases).
@@ -1133,11 +1157,12 @@ impl PleMmapTable {
         self.uniform_q4g64_scale_dtype().is_some()
     }
 
-    /// Read a contiguous range of `count` global flat `Q4G64` rows starting at
-    /// `row_start` directly into interleaved `[packed | (s0,b0,s1,b1,...)]` records
-    /// using bulk sequential segment reads (`3` syscalls per segment chunk instead
-    /// of `3 * count` per-row `pread`s).
-    pub fn read_rows_range_interleaved_q4g64(
+    /// Read a contiguous range of `count` global flat affine `G64`
+    /// (`Q4/Q5/Q6/Q8`, `BF16/F16` scales) rows starting at `row_start` directly
+    /// into interleaved `[packed | (s0,b0,s1,b1,...)]` records using bulk
+    /// sequential segment reads (`3` syscalls per segment chunk instead of
+    /// `3 * count` per-row `pread`s).
+    pub fn read_rows_range_interleaved_affine_g64(
         &self,
         row_start: usize,
         count: usize,
@@ -1146,9 +1171,17 @@ impl PleMmapTable {
         scratch_s: &mut Vec<u8>,
         scratch_b: &mut Vec<u8>,
     ) -> Result<(), Qwen4WeightError> {
-        let w_row_bytes = self.row_width / 2;
+        let format =
+            self.uniform_affine_g64_format()
+                .ok_or_else(|| Qwen4WeightError::UnsupportedQuant {
+                    name: format!("ple.layer{}.range", self.layer_idx),
+                    reason:
+                        "read_rows_range_interleaved_affine_g64 requires uniform Q4/Q5/Q6/Q8 G64 BF16/F16"
+                            .to_owned(),
+                })?;
+        let w_row_bytes = format.packed_bytes_per_row(self.row_width);
         let groups = self.row_width / 64;
-        let m_row_bytes = groups * 4;
+        let m_row_bytes = format.meta_bytes_per_row(self.row_width);
         let row_stride = w_row_bytes + m_row_bytes;
         if count == 0 {
             return Ok(());
@@ -1197,15 +1230,16 @@ impl PleMmapTable {
                 })?;
             let scale_dtype = match seg.format {
                 PleRowFormat::Affine {
-                    bits: QuantBits::Q4,
+                    bits,
                     group_size: 64,
                     scale_dtype: d @ (Dtype::Bf16 | Dtype::F16),
-                } => d,
+                } if bits.bits() == u32::from(format.bits.bits()) => d,
                 other => {
                     return Err(Qwen4WeightError::UnsupportedQuant {
                         name: seg.weight.name.clone(),
                         reason: format!(
-                            "read_rows_range_interleaved_q4g64 requires Q4G64 BF16/F16, got {other:?}"
+                            "read_rows_range_interleaved_affine_g64 expected {:?} G64 BF16/F16, got {other:?}",
+                            format.bits
                         ),
                     });
                 }
@@ -1251,24 +1285,46 @@ impl PleMmapTable {
         Ok(())
     }
 
-    /// Read raw `Q4G64` packed nibbles (`row_width / 2` bytes) and interleaved
+    /// Read a contiguous range of `count` global flat `Q4G64` rows starting at
+    /// `row_start` directly into interleaved `[packed | (s0,b0,s1,b1,...)]` records
+    /// using bulk sequential segment reads.
+    pub fn read_rows_range_interleaved_q4g64(
+        &self,
+        row_start: usize,
+        count: usize,
+        dst_interleaved: &mut [u8],
+        scratch_w: &mut Vec<u8>,
+        scratch_s: &mut Vec<u8>,
+        scratch_b: &mut Vec<u8>,
+    ) -> Result<(), Qwen4WeightError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if !self.is_uniform_q4g64() {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: format!("ple.layer{}.range", self.layer_idx),
+                reason: "read_rows_range_interleaved_q4g64 requires Q4G64 BF16/F16".to_owned(),
+            });
+        }
+        self.read_rows_range_interleaved_affine_g64(
+            row_start,
+            count,
+            dst_interleaved,
+            scratch_w,
+            scratch_s,
+            scratch_b,
+        )
+    }
+
+    /// Read raw affine `G64` packed payload bytes and interleaved
     /// `(scale_u16, bias_u16)` metadata (`(row_width / 64) * 4` bytes) for global
     /// flat `row_idx` without CPU dequantization.
-    pub fn read_row_raw_q4g64(
+    pub fn read_row_raw_affine_g64(
         &self,
         row_idx: usize,
         dst_packed: &mut [u8],
         dst_meta: &mut [u8],
     ) -> Result<(), Qwen4WeightError> {
-        let want_packed = self.row_width / 2;
-        let want_meta = (self.row_width / 64) * 4;
-        if dst_packed.len() != want_packed || dst_meta.len() != want_meta {
-            return Err(Qwen4WeightError::ShapeMismatch {
-                name: format!("ple.layer{}.raw_q4g64", self.layer_idx),
-                expected: format!("packed={want_packed}B meta={want_meta}B"),
-                actual: vec![dst_packed.len(), dst_meta.len()],
-            });
-        }
         if row_idx >= self.row_count {
             return Err(Qwen4WeightError::ShapeMismatch {
                 name: format!("ple.layer{}.row_idx", self.layer_idx),
@@ -1296,7 +1352,165 @@ impl PleMmapTable {
                 ),
                 actual: vec![row_idx],
             })?;
-        self.read_segment_row_raw_q4g64(seg, local_row, dst_packed, dst_meta)
+        self.read_segment_row_raw_affine_g64(seg, local_row, dst_packed, dst_meta)
+    }
+
+    /// Read raw affine `G64` packed payload bytes and interleaved
+    /// `(scale_u16, bias_u16)` metadata directly for `(head_idx, local_row)`
+    /// without CPU dequantization.
+    pub fn read_head_row_raw_affine_g64(
+        &self,
+        head_idx: usize,
+        local_row: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        match self.layout {
+            PleMmapLayout::PerHead { head_count } => {
+                if head_idx >= head_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head_idx", self.layer_idx),
+                        expected: format!("< {head_count}"),
+                        actual: vec![head_idx],
+                    });
+                }
+                let seg = &self.segments[head_idx];
+                if local_row >= seg.row_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head{head_idx}.local_row", self.layer_idx),
+                        expected: format!("< {}", seg.row_count),
+                        actual: vec![local_row],
+                    });
+                }
+                self.read_segment_row_raw_affine_g64(seg, local_row, dst_packed, dst_meta)
+            }
+            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
+                let offset = self
+                    .ngram_heads_offsets
+                    .as_ref()
+                    .and_then(|offs| offs.get(head_idx))
+                    .copied()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                        name: format!(
+                            "ple.layer{}.ngram_heads_offsets[{head_idx}]",
+                            self.layer_idx
+                        ),
+                    })?;
+                self.read_row_raw_affine_g64(offset + local_row, dst_packed, dst_meta)
+            }
+        }
+    }
+
+    /// Read a single raw affine `G64` component (`part`: `0` = packed weights,
+    /// `1` = scales, `2` = biases) for global flat `row_idx` in one `pread` syscall.
+    pub fn read_row_raw_affine_g64_part(
+        &self,
+        row_idx: usize,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        if row_idx >= self.row_count {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.row_idx", self.layer_idx),
+                expected: format!("< {}", self.row_count),
+                actual: vec![row_idx],
+            });
+        }
+        let seg_idx = match self
+            .segments
+            .binary_search_by_key(&row_idx, |seg| seg.row_start)
+        {
+            Ok(idx) => idx,
+            Err(next) => next.saturating_sub(1),
+        };
+        let seg = &self.segments[seg_idx];
+        let local_row = row_idx
+            .checked_sub(seg.row_start)
+            .filter(|&r| r < seg.row_count)
+            .ok_or_else(|| Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.segment", self.layer_idx),
+                expected: format!(
+                    "row_idx in {}..{}",
+                    seg.row_start,
+                    seg.row_start + seg.row_count
+                ),
+                actual: vec![row_idx],
+            })?;
+        self.read_segment_row_raw_affine_g64_part(seg, local_row, part, dst)
+    }
+
+    /// Read a single raw affine `G64` component (`part`: `0` = packed weights,
+    /// `1` = scales, `2` = biases) for `(head_idx, local_row)` in one `pread` syscall.
+    pub fn read_head_row_raw_affine_g64_part(
+        &self,
+        head_idx: usize,
+        local_row: usize,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        match self.layout {
+            PleMmapLayout::PerHead { head_count } => {
+                if head_idx >= head_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head_idx", self.layer_idx),
+                        expected: format!("< {head_count}"),
+                        actual: vec![head_idx],
+                    });
+                }
+                let seg = &self.segments[head_idx];
+                if local_row >= seg.row_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head{head_idx}.local_row", self.layer_idx),
+                        expected: format!("< {}", seg.row_count),
+                        actual: vec![local_row],
+                    });
+                }
+                self.read_segment_row_raw_affine_g64_part(seg, local_row, part, dst)
+            }
+            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
+                let offset = self
+                    .ngram_heads_offsets
+                    .as_ref()
+                    .and_then(|offs| offs.get(head_idx))
+                    .copied()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                        name: format!(
+                            "ple.layer{}.ngram_heads_offsets[{head_idx}]",
+                            self.layer_idx
+                        ),
+                    })?;
+                self.read_row_raw_affine_g64_part(offset + local_row, part, dst)
+            }
+        }
+    }
+
+    /// Read raw `Q4G64` packed nibbles (`row_width / 2` bytes) and interleaved
+    /// `(scale_u16, bias_u16)` metadata (`(row_width / 64) * 4` bytes) for global
+    /// flat `row_idx` without CPU dequantization.
+    pub fn read_row_raw_q4g64(
+        &self,
+        row_idx: usize,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        let want_packed = self.row_width / 2;
+        let want_meta = (self.row_width / 64) * 4;
+        if dst_packed.len() != want_packed || dst_meta.len() != want_meta {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.raw_q4g64", self.layer_idx),
+                expected: format!("packed={want_packed}B meta={want_meta}B"),
+                actual: vec![dst_packed.len(), dst_meta.len()],
+            });
+        }
+        if !self.is_uniform_q4g64() {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: format!("ple.layer{}.raw_q4g64", self.layer_idx),
+                reason: "read_row_raw_q4g64 requires Q4G64 BF16/F16".to_owned(),
+            });
+        }
+        self.read_row_raw_affine_g64(row_idx, dst_packed, dst_meta)
     }
 
     /// Read raw `Q4G64` packed nibbles and interleaved `(scale_u16, bias_u16)` metadata
@@ -1317,41 +1531,13 @@ impl PleMmapTable {
                 actual: vec![dst_packed.len(), dst_meta.len()],
             });
         }
-        match self.layout {
-            PleMmapLayout::PerHead { head_count } => {
-                if head_idx >= head_count {
-                    return Err(Qwen4WeightError::ShapeMismatch {
-                        name: format!("ple.layer{}.head_idx", self.layer_idx),
-                        expected: format!("< {head_count}"),
-                        actual: vec![head_idx],
-                    });
-                }
-                let seg = &self.segments[head_idx];
-                if local_row >= seg.row_count {
-                    return Err(Qwen4WeightError::ShapeMismatch {
-                        name: format!("ple.layer{}.head{head_idx}.local_row", self.layer_idx),
-                        expected: format!("< {}", seg.row_count),
-                        actual: vec![local_row],
-                    });
-                }
-                self.read_segment_row_raw_q4g64(seg, local_row, dst_packed, dst_meta)
-            }
-            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
-                let offset = self
-                    .ngram_heads_offsets
-                    .as_ref()
-                    .and_then(|offs| offs.get(head_idx))
-                    .copied()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| Qwen4WeightError::MissingTensor {
-                        name: format!(
-                            "ple.layer{}.ngram_heads_offsets[{head_idx}]",
-                            self.layer_idx
-                        ),
-                    })?;
-                self.read_row_raw_q4g64(offset + local_row, dst_packed, dst_meta)
-            }
+        if !self.is_uniform_q4g64() {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: format!("ple.layer{}.head{head_idx}.raw_q4g64", self.layer_idx),
+                reason: "read_head_row_raw_q4g64 requires Q4G64 BF16/F16".to_owned(),
+            });
         }
+        self.read_head_row_raw_affine_g64(head_idx, local_row, dst_packed, dst_meta)
     }
 
     /// Read a single raw `Q4G64` component (`part`: `0` = packed nibbles, `1` = scales,
@@ -1362,34 +1548,13 @@ impl PleMmapTable {
         part: u8,
         dst: &mut [u8],
     ) -> Result<(), Qwen4WeightError> {
-        if row_idx >= self.row_count {
-            return Err(Qwen4WeightError::ShapeMismatch {
-                name: format!("ple.layer{}.row_idx", self.layer_idx),
-                expected: format!("< {}", self.row_count),
-                actual: vec![row_idx],
+        if !self.is_uniform_q4g64() {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: format!("ple.layer{}.raw_q4g64_part", self.layer_idx),
+                reason: "read_row_raw_q4g64_part requires Q4G64 BF16/F16".to_owned(),
             });
         }
-        let seg_idx = match self
-            .segments
-            .binary_search_by_key(&row_idx, |seg| seg.row_start)
-        {
-            Ok(idx) => idx,
-            Err(next) => next.saturating_sub(1),
-        };
-        let seg = &self.segments[seg_idx];
-        let local_row = row_idx
-            .checked_sub(seg.row_start)
-            .filter(|&r| r < seg.row_count)
-            .ok_or_else(|| Qwen4WeightError::ShapeMismatch {
-                name: format!("ple.layer{}.segment", self.layer_idx),
-                expected: format!(
-                    "row_idx in {}..{}",
-                    seg.row_start,
-                    seg.row_start + seg.row_count
-                ),
-                actual: vec![row_idx],
-            })?;
-        self.read_segment_row_raw_q4g64_part(seg, local_row, part, dst)
+        self.read_row_raw_affine_g64_part(row_idx, part, dst)
     }
 
     /// Read a single raw `Q4G64` component (`part`: `0` = packed nibbles, `1` = scales,
@@ -1401,61 +1566,33 @@ impl PleMmapTable {
         part: u8,
         dst: &mut [u8],
     ) -> Result<(), Qwen4WeightError> {
-        match self.layout {
-            PleMmapLayout::PerHead { head_count } => {
-                if head_idx >= head_count {
-                    return Err(Qwen4WeightError::ShapeMismatch {
-                        name: format!("ple.layer{}.head_idx", self.layer_idx),
-                        expected: format!("< {head_count}"),
-                        actual: vec![head_idx],
-                    });
-                }
-                let seg = &self.segments[head_idx];
-                if local_row >= seg.row_count {
-                    return Err(Qwen4WeightError::ShapeMismatch {
-                        name: format!("ple.layer{}.head{head_idx}.local_row", self.layer_idx),
-                        expected: format!("< {}", seg.row_count),
-                        actual: vec![local_row],
-                    });
-                }
-                self.read_segment_row_raw_q4g64_part(seg, local_row, part, dst)
-            }
-            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
-                let offset = self
-                    .ngram_heads_offsets
-                    .as_ref()
-                    .and_then(|offs| offs.get(head_idx))
-                    .copied()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| Qwen4WeightError::MissingTensor {
-                        name: format!(
-                            "ple.layer{}.ngram_heads_offsets[{head_idx}]",
-                            self.layer_idx
-                        ),
-                    })?;
-                self.read_row_raw_q4g64_part(offset + local_row, part, dst)
-            }
+        if !self.is_uniform_q4g64() {
+            return Err(Qwen4WeightError::UnsupportedQuant {
+                name: format!("ple.layer{}.head{head_idx}.raw_q4g64_part", self.layer_idx),
+                reason: "read_head_row_raw_q4g64_part requires Q4G64 BF16/F16".to_owned(),
+            });
         }
+        self.read_head_row_raw_affine_g64_part(head_idx, local_row, part, dst)
     }
 
-    fn read_segment_row_raw_q4g64_part(
+    fn read_segment_row_raw_affine_g64_part(
         &self,
         seg: &PleTableSegment,
         local_row: usize,
         part: u8,
         dst: &mut [u8],
     ) -> Result<(), Qwen4WeightError> {
-        let scale_dtype = match seg.format {
+        let (bits, scale_dtype) = match seg.format {
             PleRowFormat::Affine {
-                bits: QuantBits::Q4,
+                bits,
                 group_size: 64,
                 scale_dtype: d @ (Dtype::Bf16 | Dtype::F16),
-            } => d,
+            } => (bits, d),
             other => {
                 return Err(Qwen4WeightError::UnsupportedQuant {
                     name: seg.weight.name.clone(),
                     reason: format!(
-                        "read_row_raw_q4g64_part requires Q4G64 BF16/F16, got {other:?}"
+                        "read_row_raw_affine_g64_part requires Q4/Q5/Q6/Q8 G64 BF16/F16, got {other:?}"
                     ),
                 });
             }
@@ -1464,10 +1601,10 @@ impl PleMmapTable {
         let sb_row_bytes = groups * scale_dtype.width();
         match part {
             0 => {
-                let w_row_bytes = seg.row_width / 2;
+                let w_row_bytes = bits.packed_words(seg.row_width) * 4;
                 if dst.len() != w_row_bytes {
                     return Err(Qwen4WeightError::ShapeMismatch {
-                        name: format!("ple.layer{}.raw_q4g64.packed", self.layer_idx),
+                        name: format!("ple.layer{}.raw_affine_g64.packed", self.layer_idx),
                         expected: format!("{w_row_bytes}B"),
                         actual: vec![dst.len()],
                     });
@@ -1483,7 +1620,7 @@ impl PleMmapTable {
                         })?;
                 if dst.len() != sb_row_bytes {
                     return Err(Qwen4WeightError::ShapeMismatch {
-                        name: format!("ple.layer{}.raw_q4g64.scales", self.layer_idx),
+                        name: format!("ple.layer{}.raw_affine_g64.scales", self.layer_idx),
                         expected: format!("{sb_row_bytes}B"),
                         actual: vec![dst.len()],
                     });
@@ -1499,7 +1636,7 @@ impl PleMmapTable {
                         })?;
                 if dst.len() != sb_row_bytes {
                     return Err(Qwen4WeightError::ShapeMismatch {
-                        name: format!("ple.layer{}.raw_q4g64.biases", self.layer_idx),
+                        name: format!("ple.layer{}.raw_affine_g64.biases", self.layer_idx),
                         expected: format!("{sb_row_bytes}B"),
                         actual: vec![dst.len()],
                     });
@@ -1507,33 +1644,45 @@ impl PleMmapTable {
                 self.read_ple_span(b_meta, local_row * sb_row_bytes, sb_row_bytes, dst)
             }
             other => Err(Qwen4WeightError::ShapeMismatch {
-                name: format!("ple.layer{}.raw_q4g64.part", self.layer_idx),
+                name: format!("ple.layer{}.raw_affine_g64.part", self.layer_idx),
                 expected: "0..=2".to_owned(),
                 actual: vec![other as usize],
             }),
         }
     }
 
-    fn read_segment_row_raw_q4g64(
+    fn read_segment_row_raw_affine_g64(
         &self,
         seg: &PleTableSegment,
         local_row: usize,
         dst_packed: &mut [u8],
         dst_meta: &mut [u8],
     ) -> Result<(), Qwen4WeightError> {
-        let scale_dtype = match seg.format {
+        let (bits, scale_dtype) = match seg.format {
             PleRowFormat::Affine {
-                bits: QuantBits::Q4,
+                bits,
                 group_size: 64,
                 scale_dtype: d @ (Dtype::Bf16 | Dtype::F16),
-            } => d,
+            } => (bits, d),
             other => {
                 return Err(Qwen4WeightError::UnsupportedQuant {
                     name: seg.weight.name.clone(),
-                    reason: format!("read_row_raw_q4g64 requires Q4G64 BF16/F16, got {other:?}"),
+                    reason: format!(
+                        "read_row_raw_affine_g64 requires Q4/Q5/Q6/Q8 G64 BF16/F16, got {other:?}"
+                    ),
                 });
             }
         };
+        let w_row_bytes = bits.packed_words(seg.row_width) * 4;
+        let groups = seg.row_width / 64;
+        let want_meta = groups * 4;
+        if dst_packed.len() != w_row_bytes || dst_meta.len() != want_meta {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.raw_affine_g64", self.layer_idx),
+                expected: format!("packed={w_row_bytes}B meta={want_meta}B"),
+                actual: vec![dst_packed.len(), dst_meta.len()],
+            });
+        }
         let s_meta = seg
             .scales
             .as_ref()
@@ -1546,8 +1695,6 @@ impl PleMmapTable {
             .ok_or_else(|| Qwen4WeightError::MissingTensor {
                 name: format!("{}.biases", seg.weight.name),
             })?;
-        let w_row_bytes = seg.row_width / 2;
-        let groups = seg.row_width / 64;
         let m_row_bytes = groups * scale_dtype.width();
         let mut s_stack = [0u8; 64];
         let mut b_stack = [0u8; 64];

@@ -420,6 +420,8 @@ struct SyntheticMlpOverrides {
     router_and_shared_gate_mode: Option<LinearWeightMode>,
     shared_expert_gate_mode: Option<LinearWeightMode>,
     separate_hc_bf16_inject: bool,
+    ple_affine_bits: Option<QuantBits>,
+    bf16_trunk_large_geometry: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -571,6 +573,17 @@ fn build_synthetic_checkpoint_inner(
     if let Some(shared_inter) = mlp_overrides.shared_expert_intermediate_size {
         cfg_obj["text_config"]["shared_expert_intermediate_size"] = json!(shared_inter);
     }
+    if mlp_overrides.bf16_trunk_large_geometry {
+        cfg_obj["text_config"]["hidden_size"] = json!(512);
+        cfg_obj["text_config"]["num_attention_heads"] = json!(8);
+        cfg_obj["text_config"]["num_key_value_heads"] = json!(2);
+        cfg_obj["text_config"]["head_dim"] = json!(64);
+        cfg_obj["text_config"]["linear_num_key_heads"] = json!(4);
+        cfg_obj["text_config"]["linear_num_value_heads"] = json!(8);
+        cfg_obj["text_config"]["linear_key_head_dim"] = json!(128);
+        cfg_obj["text_config"]["linear_value_head_dim"] = json!(128);
+        cfg_obj["text_config"]["hc_lowrank"] = json!(128);
+    }
     if !vision_json.is_null() {
         cfg_obj["vision_config"] = vision_json;
     }
@@ -666,9 +679,12 @@ fn build_synthetic_checkpoint_inner(
                 base + 1,
                 0.2,
             );
-            let table_dq = if ple_quantized_q4g64 {
-                let q4_mode = LinearWeightMode::Affine {
-                    bits: QuantBits::Q4,
+            let ple_quant_bits = mlp_overrides
+                .ple_affine_bits
+                .or(ple_quantized_q4g64.then_some(QuantBits::Q4));
+            let table_dq = if let Some(bits) = ple_quant_bits {
+                let ple_mode = LinearWeightMode::Affine {
+                    bits,
                     group_size: 64,
                 };
                 if mlx_one_centered {
@@ -684,7 +700,7 @@ fn build_synthetic_checkpoint_inner(
                             rows,
                             hash_spec.ple_head_dim,
                             slice,
-                            q4_mode,
+                            ple_mode,
                         );
                         flat_dq[start * hash_spec.ple_head_dim
                             ..(start + rows) * hash_spec.ple_head_dim]
@@ -697,7 +713,7 @@ fn build_synthetic_checkpoint_inner(
                         hash_spec.padded_vocab_size,
                         hash_spec.ple_head_dim,
                         &table_raw,
-                        q4_mode,
+                        ple_mode,
                     )
                 }
             } else if mlx_one_centered {
@@ -3583,6 +3599,7 @@ fn q8g64_mlp_quad_r1_and_fused_shared_overlap_parity_vs_cpu() {
             router_and_shared_gate_mode: Some(q8_mode),
             shared_expert_gate_mode: None,
             separate_hc_bf16_inject: true,
+            ..SyntheticMlpOverrides::default()
         },
     );
 
@@ -3848,6 +3865,7 @@ fn fused_router_and_quantized_shared_expert_gate_q5_q6_q8_gpu_parity_vs_cpu() {
                 router_and_shared_gate_mode: None,
                 shared_expert_gate_mode: Some(sg_mode),
                 separate_hc_bf16_inject: false,
+                ..SyntheticMlpOverrides::default()
             },
         );
 
@@ -3937,5 +3955,362 @@ fn fused_router_and_quantized_shared_expert_gate_q5_q6_q8_gpu_parity_vs_cpu() {
                 bits.bits()
             );
         }
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn speculative_1sync_q5g64_and_q8g64_ple_matches_2sync_and_plain_decode_greedy_parity() {
+    // Reference: 2-sync speculative verify and sequential plain decode on identical sessions.
+    // Tolerance: 1-sync vs 2-sync max_diff <= 1e-4, 1-sync vs plain decode cos >= 0.9995,
+    // and 100.0% exact greedy argmax parity across Q5G64 and Q8G64 PLE tables.
+    use metal::nn::encode_gdn_copy_f32;
+    use qwen4::model::{Qwen4Spec1SyncLane, Qwen4SpecLaneInput};
+
+    let argmax = |row: &[f32]| -> usize {
+        row.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(idx, _)| idx)
+            .unwrap()
+    };
+
+    for ple_bits in [QuantBits::Q5, QuantBits::Q8] {
+        let tag = format!("spec_1sync_ple_q{}", ple_bits.bits());
+        let fixture = build_synthetic_checkpoint_inner(
+            &tag,
+            LinearWeightMode::Affine {
+                bits: ple_bits,
+                group_size: 64,
+            },
+            MoeStorageKind::SwitchMlp,
+            false,
+            false,
+            0,
+            64,
+            true,
+            &[2],
+            512,
+            false,
+            SyntheticMlpOverrides {
+                ple_affine_bits: Some(ple_bits),
+                ..SyntheticMlpOverrides::default()
+            },
+        );
+
+        let mut model = Qwen4Model::open_with_kernels(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default().with_load_vision(false),
+            &["gdn_copy_f32"],
+        )
+        .unwrap_or_else(|e| panic!("open Qwen4Model with Q{}G64 PLE: {e}", ple_bits.bits()));
+        assert!(model.host_step_enabled());
+        assert!(
+            model.can_use_1sync_ple_gpu_gather(),
+            "uniform Q{}G64 PLE fixture must enable 1-sync GPU gather",
+            ple_bits.bits()
+        );
+
+        let vocab = model.text_config().vocab_size;
+        let stride = 16usize;
+
+        for lane_count in [1usize, 2] {
+            let mut sess_1sync: Vec<_> = (0..lane_count)
+                .map(|_| model.create_session(64).unwrap())
+                .collect();
+            let mut sess_2sync: Vec<_> = (0..lane_count)
+                .map(|_| model.create_session(64).unwrap())
+                .collect();
+            let mut sess_ref: Vec<_> = (0..lane_count)
+                .map(|_| model.create_session(64).unwrap())
+                .collect();
+
+            for l in 0..lane_count {
+                let prompt = [
+                    (3 + l * 7) as u32,
+                    (11 + l * 5) as u32,
+                    (19 + l * 3) as u32,
+                    (27 + l * 2) as u32,
+                ];
+                model
+                    .forward_prefill(&mut sess_1sync[l], &prompt, None, None)
+                    .unwrap();
+                model
+                    .forward_prefill(&mut sess_2sync[l], &prompt, None, None)
+                    .unwrap();
+                model
+                    .forward_prefill(&mut sess_ref[l], &prompt, None, None)
+                    .unwrap();
+            }
+
+            let rounds: [Vec<(&[u32], usize)>; 3] = [
+                vec![(&[5, 9, 13, 17][..], 4), (&[6, 15, 22, 29][..], 2)],
+                vec![(&[17, 5, 9, 13][..], 2), (&[15, 31, 33, 35][..], 4)],
+                vec![(&[9, 55, 60, 65][..], 4), (&[35, 70, 75, 80][..], 1)],
+            ];
+
+            let mut gpu_tokens = model.device().buffer(lane_count * stride * 4).unwrap();
+            let captured_logits = model.device().buffer(lane_count * 4 * vocab * 4).unwrap();
+
+            for (round_idx, round_all) in rounds.iter().enumerate() {
+                let round = &round_all[..lane_count];
+                let total_rows: usize = round.iter().map(|(toks, _)| toks.len()).sum();
+
+                let mut strided = vec![0u32; lane_count * stride];
+                for (l, &(toks, _)) in round.iter().enumerate() {
+                    strided[l * stride..l * stride + toks.len()].copy_from_slice(toks);
+                }
+                let strided_bytes: Vec<u8> = strided.iter().flat_map(|t| t.to_le_bytes()).collect();
+                gpu_tokens.write_range(0, &strided_bytes).unwrap();
+
+                {
+                    let mut sync_lanes: Vec<Qwen4Spec1SyncLane<'_>> = sess_1sync
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(l, session)| Qwen4Spec1SyncLane {
+                            session,
+                            token_offset: l * stride,
+                            width: round[l].0.len(),
+                        })
+                        .collect();
+                    model
+                        .forward_speculative_lanes_1sync_tree_with(
+                            &mut sync_lanes,
+                            &gpu_tokens,
+                            None,
+                            |_model, _enc| Ok(()),
+                            |enc, logits_buf| {
+                                encode_gdn_copy_f32(
+                                    enc,
+                                    logits_buf,
+                                    &captured_logits,
+                                    total_rows * vocab,
+                                )
+                            },
+                        )
+                        .expect("1-sync tree speculative forward");
+                }
+                let logits_1sync = captured_logits.read_f32().unwrap();
+
+                let logits_2sync = {
+                    let mut inputs: Vec<Qwen4SpecLaneInput<'_>> = sess_2sync
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(l, session)| Qwen4SpecLaneInput {
+                            session,
+                            token_ids: round[l].0,
+                            positions: None,
+                            tree: None,
+                        })
+                        .collect();
+                    model.forward_speculative_lanes(&mut inputs).unwrap()
+                };
+
+                for (l, &(toks, keep)) in round.iter().enumerate() {
+                    model
+                        .finish_speculative_lane_with_tokens(&mut sess_1sync[l], &toks[..keep])
+                        .unwrap();
+                    model
+                        .finish_speculative_lane(&mut sess_2sync[l], keep)
+                        .unwrap();
+                }
+
+                let mut row_off = 0usize;
+                for (l, &(toks, keep)) in round.iter().enumerate() {
+                    for (r, &tok) in toks[..keep].iter().enumerate() {
+                        let ref_row = model.forward_decode(&mut sess_ref[l], tok, None).unwrap();
+                        let row_1 = &logits_1sync[(row_off + r) * vocab..(row_off + r + 1) * vocab];
+                        let row_2 = &logits_2sync[(row_off + r) * vocab..(row_off + r + 1) * vocab];
+                        let max_diff_12 = row_1
+                            .iter()
+                            .zip(row_2.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        let cos_ref = min_row_cosine(&ref_row, row_1, vocab);
+                        assert!(
+                            max_diff_12 <= 1e-4,
+                            "Q{}G64 c={lane_count} round {round_idx} lane {l} row {r}: 1-sync vs 2-sync max_diff={max_diff_12}",
+                            ple_bits.bits()
+                        );
+                        assert!(
+                            cos_ref >= 0.9995,
+                            "Q{}G64 c={lane_count} round {round_idx} lane {l} row {r}: 1-sync vs decode cos={cos_ref}",
+                            ple_bits.bits()
+                        );
+                        assert_eq!(
+                            argmax(row_1),
+                            argmax(row_2),
+                            "Q{}G64 greedy argmax mismatch vs 2-sync at round {round_idx} lane {l} row {r}",
+                            ple_bits.bits()
+                        );
+                        assert_eq!(
+                            argmax(row_1),
+                            argmax(&ref_row),
+                            "Q{}G64 greedy argmax mismatch vs plain decode at round {round_idx} lane {l} row {r}",
+                            ple_bits.bits()
+                        );
+                    }
+                    row_off += toks.len();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
+    // Reference: Qwen4CpuModel FP32 oracle built from exact dequantized weights in the
+    // `4bit-dynamic-trunk` weight layout (BF16 GDN/QSA/MoE-shared/PLE-key-value trunk +
+    // Q4G64 routed experts + Q4G64 PLE table).
+    // Tolerance: min row cosine >= 0.9995 and 100.0% exact greedy argmax parity at M=1 and M=8.
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+    let fixture = build_synthetic_checkpoint_inner(
+        "bf16_trunk_q4_routed",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+        0,
+        64,
+        true,
+        &[2],
+        512,
+        false,
+        SyntheticMlpOverrides {
+            num_experts: Some(128),
+            num_experts_per_tok: Some(4),
+            moe_intermediate_size: Some(128),
+            shared_expert_intermediate_size: Some(128),
+            routed_expert_mode: Some(q4_mode),
+            router_and_shared_gate_mode: None,
+            shared_expert_gate_mode: None,
+            separate_hc_bf16_inject: false,
+            ple_affine_bits: Some(QuantBits::Q4),
+            bf16_trunk_large_geometry: true,
+        },
+    );
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Auto)
+            .with_load_vision(false),
+    )
+    .expect("open BF16-trunk + Q4G64-routed Qwen4Model");
+    assert!(model.can_use_1sync_ple_gpu_gather());
+
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let is_tensor_ops =
+        metal::nn::HardwareTier::from_device(model.device()) == metal::nn::HardwareTier::TensorOps;
+
+    for &tokens in &[1usize, 8] {
+        let prompt: Vec<u32> = (0..tokens).map(|i| ((i * 11 + 3) % vocab) as u32).collect();
+        let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+        let cpu_logits = fixture
+            .cpu_model
+            .forward(&prompt, None, &mut cpu_cache)
+            .unwrap();
+
+        let mut sess = model.create_session(64).unwrap();
+        let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
+        let setting = metal::attribution::Setting {
+            instrument: instrument.clone(),
+            split: metal::attribution::Split::Off,
+            wait_each: false,
+        };
+        let gpu_logits = metal::attribution::with_setting(setting, || {
+            if tokens == 1 {
+                model.forward_decode(&mut sess, prompt[0], None).unwrap()
+            } else {
+                model
+                    .forward_prefill(&mut sess, &prompt, None, None)
+                    .unwrap()
+            }
+        });
+
+        let forwards = instrument.take_forwards();
+        let mut dispatches: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for fwd in &forwards {
+            for (k, &v) in &fwd.kernel_dispatches {
+                *dispatches.entry(k.clone()).or_insert(0) += v;
+            }
+        }
+        if tokens == 1 {
+            assert!(
+                dispatches
+                    .get(metal::nn::BF16_ROW_QUAD_KERNEL)
+                    .copied()
+                    .unwrap_or(0)
+                    >= 4,
+                "M=1 BF16 trunk must fuse sibling quads via bf16_matmul_row_quad: {dispatches:?}"
+            );
+            assert!(
+                dispatches
+                    .get(metal::nn::BF16_ROW_PAIR_KERNEL)
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1,
+                "M=1 BF16 PLE must fuse key/value pair via bf16_matmul_row_pair: {dispatches:?}"
+            );
+        } else if is_tensor_ops {
+            let small_m_tensor = dispatches
+                .get(metal::nn::BF16_F16A_TENSOR_SK4_M16_KERNEL)
+                .copied()
+                .unwrap_or(0)
+                + dispatches
+                    .get(metal::nn::BF16_F16A_TENSOR_SK4_R8_KERNEL)
+                    .copied()
+                    .unwrap_or(0)
+                + dispatches
+                    .get(metal::nn::BF16_F16A_TENSOR_SK8_R8_KERNEL)
+                    .copied()
+                    .unwrap_or(0);
+            assert!(
+                small_m_tensor >= 6
+                    && dispatches
+                        .get(metal::nn::BF16_F16A_TENSOR_SK8_R8_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 1,
+                "M=8 Apple10 BF16 trunk (GDN out_proj, QSA o_proj, PLE key/value) must dispatch small-M bf16_f16a tensor kernels (sk4_m16 for N<=512, sk{{4,8}}_r8 for N>512): {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches
+                    .get(metal::nn::GDN_NORM_SIGMOID_TO_F16_KERNEL)
+                    .copied()
+                    .unwrap_or(0),
+                3,
+                "M=8 Apple10 BF16 GDN out_proj must use gdn_norm_sigmoid_to_f16 in all 3 GDN layers: {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches
+                    .get(metal::nn::MUL_SIGMOID_TO_F16_KERNEL)
+                    .copied()
+                    .unwrap_or(0),
+                1,
+                "M=8 Apple10 BF16 QSA o_proj must use mul_sigmoid_to_f16: {dispatches:?}"
+            );
+            assert_eq!(
+                dispatches
+                    .get(metal::nn::BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL)
+                    .copied()
+                    .unwrap_or(0),
+                4,
+                "M=8 Apple10 BF16 MoE must dispatch fused_bf16_shared_overlap in all 4 layers: {dispatches:?}"
+            );
+        }
+
+        let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+        let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+        assert!(
+            cos >= 0.9995 && argmax_ok,
+            "BF16-trunk + Q4G64-routed parity failed at M={tokens}: cos={cos}, max_diff={max_diff}, argmax_ok={argmax_ok}"
+        );
     }
 }
