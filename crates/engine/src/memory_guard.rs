@@ -64,75 +64,18 @@ pub const WARN_DEFICIT_SHED_FRACTION: f64 = 0.25;
 /// eviction when `cache.live_bytes() <= cache.hot_bytes()`.
 pub const DEFAULT_WARN_AVAILABLE_MEMORY_FLOOR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Sentinel stored in [`MacOsMemoryPressure::cached_available_bytes`] when no
-/// OS available-memory reading has been observed.
+/// Sentinel stored in test mock sources when no OS available-memory reading is present.
+#[cfg(test)]
 const UNKNOWN_AVAILABLE_BYTES: u64 = u64::MAX;
 
-/// Parse the 6-line stdout of
-/// `/usr/sbin/sysctl -n hw.pagesize vm.page_free_count vm.page_speculative_count
-/// vm.page_purgeable_count vm.page_purgeable_wired_count vm.page_pageable_external_count`
-/// into an estimated reclaimable/available unified memory byte count.
-fn parse_macos_available_memory_output(
-    stdout: &str,
-    total_memory_bytes: Option<u64>,
-) -> Option<u64> {
-    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
-    let page_size: u64 = lines.next()?.parse().ok()?;
-    if page_size == 0 {
-        return None;
-    }
-    let free_pages: u64 = lines.next()?.parse().ok()?;
-    let speculative_pages: u64 = lines.next()?.parse().ok()?;
-    let purgeable_pages: u64 = lines.next()?.parse().ok()?;
-    let purgeable_wired_pages: u64 = lines.next()?.parse().ok()?;
-    let external_pages: u64 = lines.next()?.parse().ok()?;
-    let reclaimable_purgeable = purgeable_pages.saturating_sub(purgeable_wired_pages);
-    let available = free_pages
-        .saturating_add(speculative_pages)
-        .saturating_add(reclaimable_purgeable)
-        .saturating_add(external_pages)
-        .saturating_mul(page_size);
-    Some(match total_memory_bytes {
-        Some(total) => available.min(total),
-        None => available,
-    })
-}
-
 /// Estimate immediately free and reclaimable unified memory on macOS via
-/// `/usr/sbin/sysctl` (safe, zero-`unsafe`, matching [`metal::os::os_build`])
-/// reading `hw.pagesize` and the kernel's VM page counters
-/// (`free + speculative + non-wired purgeable + clean file-backed external`),
-/// clamped to `hw.memsize`.
+/// in-process `sysctlbyname` calls in [`metal::os::available_memory_bytes`]
+/// (`hw.pagesize` and VM page counters, clamped to `hw.memsize`).
 ///
-/// Invoked only when macOS reports `MemoryPressureLevel::Warn` (never on
-/// `Normal` hot decode ticks). Darwin's `<os/proc.h>` marks
-/// `os_proc_available_memory()` as `API_UNAVAILABLE(macos)` (returning `0` for
-/// non-app CLI binaries), so macOS UMA headroom is read from VM page counters.
-#[cfg(target_os = "macos")]
+/// Zero subprocess `fork`/`exec` overhead; invoked lazily on `Warn` edges or
+/// re-arm checks (never on `Normal` hot decode ticks).
 pub fn macos_available_memory_bytes() -> Option<u64> {
-    let output = std::process::Command::new(metal::os::SYSCTL_PATH)
-        .arg("-n")
-        .args([
-            "hw.pagesize",
-            "vm.page_free_count",
-            "vm.page_speculative_count",
-            "vm.page_purgeable_count",
-            "vm.page_purgeable_wired_count",
-            "vm.page_pageable_external_count",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = std::str::from_utf8(&output.stdout).ok()?;
-    parse_macos_available_memory_output(stdout, metal::os::total_memory_bytes())
-}
-
-/// Non-macOS fallback for [`macos_available_memory_bytes`].
-#[cfg(not(target_os = "macos"))]
-pub fn macos_available_memory_bytes() -> Option<u64> {
-    None
+    metal::os::available_memory_bytes()
 }
 
 /// macOS VM pressure level reported by `kern.memorystatus_vm_pressure_level`.
@@ -194,7 +137,6 @@ pub struct MacOsMemoryPressure {
     epoch: OnceLock<Instant>,
     last_poll_ms: AtomicU64,
     cached_level: AtomicU8,
-    cached_available_bytes: AtomicU64,
     poll_interval_ms: u64,
 }
 
@@ -211,7 +153,6 @@ impl MacOsMemoryPressure {
             epoch: OnceLock::new(),
             last_poll_ms: AtomicU64::new(0),
             cached_level: AtomicU8::new(MemoryPressureLevel::Normal.as_u8()),
-            cached_available_bytes: AtomicU64::new(UNKNOWN_AVAILABLE_BYTES),
             poll_interval_ms: u64::try_from(poll_interval.as_millis())
                 .unwrap_or(u64::MAX)
                 .max(1),
@@ -242,14 +183,6 @@ impl MemoryPressureSource for MacOsMemoryPressure {
                 MemoryPressureLevel::Normal,
                 MemoryPressureLevel::from_macos_raw,
             );
-            // Only query available UMA page counts on `Warn` so `Normal` ticks
-            // incur zero subprocess overhead.
-            let avail = if level == MemoryPressureLevel::Warn {
-                macos_available_memory_bytes().unwrap_or(UNKNOWN_AVAILABLE_BYTES)
-            } else {
-                UNKNOWN_AVAILABLE_BYTES
-            };
-            self.cached_available_bytes.store(avail, Ordering::Release);
             self.cached_level.store(level.as_u8(), Ordering::Release);
             return level;
         }
@@ -257,16 +190,19 @@ impl MemoryPressureSource for MacOsMemoryPressure {
     }
 
     fn available_memory_bytes(&self) -> Option<u64> {
-        let cached = self.cached_available_bytes.load(Ordering::Acquire);
-        if cached != UNKNOWN_AVAILABLE_BYTES {
-            return Some(cached);
-        }
-        let fresh = macos_available_memory_bytes();
-        if let Some(bytes) = fresh {
-            self.cached_available_bytes.store(bytes, Ordering::Release);
-        }
-        fresh
+        macos_available_memory_bytes()
     }
+}
+
+/// Snapshot of a resident's hot prefix-cache occupancy passed to
+/// [`MemoryGuard::should_shed`] by residents that own a custom hot cache
+/// outside [`PrefixCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotCacheStats {
+    /// Live host-RAM bytes currently retained by the hot prefix cache.
+    pub live_bytes: u64,
+    /// Configured hot-RAM byte budget of the prefix cache.
+    pub hot_bytes: u64,
 }
 
 /// Outcome of enforcing memory-pressure policy on the prefix cache.
@@ -358,9 +294,9 @@ impl MemoryGuard {
         self.last_warn_shed_at.is_some()
     }
 
-    /// Check pressure and shed unpinned prefix-cache entries when rising into
-    /// `Warn` / `Critical` or after the re-arm cooldown under sustained pressure.
-    pub fn enforce(&mut self, mut prefix: Option<&mut PrefixCache>) -> Option<ShedAction> {
+    /// Decide whether a rising edge or re-armed cooldown requires evaluating
+    /// a pressure shed right now (before inspecting cache statistics).
+    fn pending_shed_level(&mut self) -> Option<MemoryPressureLevel> {
         let current = self.source.level();
         if current == MemoryPressureLevel::Normal {
             self.last_acted = MemoryPressureLevel::Normal;
@@ -371,7 +307,7 @@ impl MemoryGuard {
         // macOS `kern.memorystatus_vm_pressure_level` frequently flickers
         // `Normal <-> Warn` every few seconds on busy desktops. Preserve
         // `last_warn_shed_at` across `Normal` dips so `Warn` always respects
-        // `warn_rearm_interval` instead of re-firing a 50% wipe on each flicker.
+        // `warn_rearm_interval` instead of re-firing a trim on each flicker.
         if current == MemoryPressureLevel::Warn
             && self
                 .last_warn_shed_at
@@ -382,8 +318,6 @@ impl MemoryGuard {
         }
 
         let rising = current > self.last_acted;
-        // Each level re-arms on its own cooldown: sustained `Warn` waits a
-        // minute between trims, sustained `Critical` waits five seconds.
         let interval = match current {
             MemoryPressureLevel::Warn => self.warn_rearm_interval,
             MemoryPressureLevel::Critical => self.rearm_interval,
@@ -401,19 +335,20 @@ impl MemoryGuard {
         if !rising && !rearmed {
             return None;
         }
+        Some(current)
+    }
 
-        if let Some(cache) = prefix.as_deref_mut() {
-            let _ = cache.evict_fraction(0.0);
+    /// Evaluate the `Warn` UMA-headroom and live-floor guards against `stats`.
+    /// Returns `true` if `Warn` should skip eviction (updating cooldown timestamps).
+    fn warn_guards_allow_skip(
+        &mut self,
+        current: MemoryPressureLevel,
+        stats: Option<HotCacheStats>,
+    ) -> bool {
+        if current != MemoryPressureLevel::Warn {
+            return false;
         }
-
-        // On host-global `Warn` (never `Critical`), skip destructive hot KV
-        // eviction when the cache is already within its configured `hot_bytes`
-        // budget AND the system still has ample reclaimable UMA headroom
-        // (`>= warn_available_memory_floor_bytes`).
-        let warn_uma_headroom_ok = current == MemoryPressureLevel::Warn
-            && prefix
-                .as_ref()
-                .is_some_and(|cache| cache.live_bytes() <= cache.hot_bytes())
+        let warn_uma_headroom_ok = stats.is_some_and(|s| s.live_bytes <= s.hot_bytes)
             && self
                 .source
                 .available_memory_bytes()
@@ -423,22 +358,57 @@ impl MemoryGuard {
             self.last_acted = current;
             self.last_shed_at = Some(now);
             self.last_warn_shed_at = Some(now);
-            return None;
+            return true;
         }
-
-        // Respect `WARN_LIVE_FLOOR_FRACTION` whenever `live_bytes <= hot_bytes`
-        // (including on rising `Warn` edges, without bypassing the floor).
-        // `Critical` remains unconditional and always bypasses the floor.
-        let warn_floor_held = current == MemoryPressureLevel::Warn
-            && prefix.as_ref().is_some_and(|cache| {
-                let floor = (cache.hot_bytes() as f64 * WARN_LIVE_FLOOR_FRACTION) as u64;
-                cache.live_bytes() <= cache.hot_bytes() && cache.live_bytes() <= floor
-            });
+        let warn_floor_held = stats.is_some_and(|s| {
+            let floor = (s.hot_bytes as f64 * WARN_LIVE_FLOOR_FRACTION) as u64;
+            s.live_bytes <= s.hot_bytes && s.live_bytes <= floor
+        });
         if warn_floor_held {
             let now = Instant::now();
             self.last_acted = current;
             self.last_shed_at = Some(now);
             self.last_warn_shed_at = Some(now);
+            return true;
+        }
+        false
+    }
+
+    /// Check pressure and decide whether the caller should shed hot prefix-cache
+    /// entries, honoring the same `warn_uma_headroom_ok` and `warn_floor_held`
+    /// protections as [`Self::enforce`].
+    ///
+    /// Residents that own a custom hot prefix cache (such as `Qwen4Resident`)
+    /// pass `Some(HotCacheStats { live_bytes, hot_bytes })` and execute their
+    /// own eviction when `Some(level)` is returned.
+    pub fn should_shed(&mut self, stats: Option<HotCacheStats>) -> Option<MemoryPressureLevel> {
+        let current = self.pending_shed_level()?;
+        if self.warn_guards_allow_skip(current, stats) {
+            return None;
+        }
+        let now = Instant::now();
+        self.last_acted = current;
+        self.last_shed_at = Some(now);
+        if current == MemoryPressureLevel::Warn {
+            self.last_warn_shed_at = Some(now);
+        }
+        Some(current)
+    }
+
+    /// Check pressure and shed unpinned prefix-cache entries when rising into
+    /// `Warn` / `Critical` or after the re-arm cooldown under sustained pressure.
+    pub fn enforce(&mut self, mut prefix: Option<&mut PrefixCache>) -> Option<ShedAction> {
+        let current = self.pending_shed_level()?;
+
+        if let Some(cache) = prefix.as_deref_mut() {
+            let _ = cache.evict_fraction(0.0);
+        }
+
+        let stats = prefix.as_ref().map(|cache| HotCacheStats {
+            live_bytes: cache.live_bytes(),
+            hot_bytes: cache.hot_bytes(),
+        });
+        if self.warn_guards_allow_skip(current, stats) {
             return None;
         }
 
@@ -1048,40 +1018,87 @@ mod tests {
     }
 
     #[test]
-    fn parse_macos_available_memory_output_parses_vm_page_counts_and_rejects_malformed() {
-        let sample = "16384\n2000000\n50000\n30000\n10000\n400000\n";
-        // (2_000_000 + 50_000 + (30_000 - 10_000) + 400_000) * 16_384 = 2_470_000 * 16_384
-        let expected = 2_470_000u64 * 16_384;
+    fn should_shed_honors_warn_uma_headroom_and_live_floor_while_critical_stays_unconditional() {
+        let gib = 1024 * 1024 * 1024u64;
+        let src = Arc::new(UmaTestSource::new(
+            MemoryPressureLevel::Normal,
+            Some(16 * gib),
+        ));
+        let mut guard = MemoryGuard::new(src.clone())
+            .with_warn_rearm_interval(Duration::from_millis(25))
+            .with_warn_available_memory_floor_bytes(4 * gib);
+
+        let stats_within_budget = Some(HotCacheStats {
+            live_bytes: 5 * gib,
+            hot_bytes: 7 * gib,
+        });
+        assert_eq!(guard.should_shed(stats_within_budget), None);
+
+        // Host-global `Warn` with 16 GiB available UMA (>= 4 GiB) and live <= hot: skip!
+        src.set_level(MemoryPressureLevel::Warn);
         assert_eq!(
-            parse_macos_available_memory_output(sample, Some(64 * 1024 * 1024 * 1024)),
-            Some(expected)
+            guard.should_shed(stats_within_budget),
+            None,
+            "Warn with ample UMA headroom and live <= hot must skip shed"
         );
-        // Clamped to total physical memory if counts exceed total.
+
+        // Available UMA drops below 4 GiB (1 GiB): still throttled inside cooldown.
+        src.set_available(Some(gib));
+        assert_eq!(guard.should_shed(stats_within_budget), None);
+
+        // After cooldown elapses: below UMA floor AND above 25% live floor -> shed Warn!
+        std::thread::sleep(Duration::from_millis(35));
         assert_eq!(
-            parse_macos_available_memory_output(sample, Some(1024 * 1024)),
-            Some(1024 * 1024)
+            guard.should_shed(stats_within_budget),
+            Some(MemoryPressureLevel::Warn)
         );
-        // Negative controls: zero page size, truncated lines, non-numeric text.
+
+        // Once live bytes drop at/below 25% of hot_bytes (`1.75 GiB`), `Warn` holds floor.
+        let stats_at_floor = Some(HotCacheStats {
+            live_bytes: gib,
+            hot_bytes: 7 * gib,
+        });
+        std::thread::sleep(Duration::from_millis(35));
         assert_eq!(
-            parse_macos_available_memory_output("0\n1\n2\n3\n4\n5\n", None),
-            None
+            guard.should_shed(stats_at_floor),
+            None,
+            "Warn must hold the 25% live floor when live_bytes <= hot_bytes"
         );
+
+        // Negative control: if live_bytes > hot_bytes even with ample UMA headroom,
+        // Warn must shed back into budget.
+        src.set_available(Some(16 * gib));
+        std::thread::sleep(Duration::from_millis(35));
         assert_eq!(
-            parse_macos_available_memory_output("16384\n100\n", None),
-            None
+            guard.should_shed(Some(HotCacheStats {
+                live_bytes: 8 * gib,
+                hot_bytes: 7 * gib,
+            })),
+            Some(MemoryPressureLevel::Warn)
         );
+
+        // Negative control: `Critical` bypasses both UMA headroom and live floor.
+        src.set_level(MemoryPressureLevel::Critical);
         assert_eq!(
-            parse_macos_available_memory_output("16384\nnot-a-number\n0\n0\n0\n0\n", None),
-            None
+            guard.should_shed(stats_at_floor),
+            Some(MemoryPressureLevel::Critical)
         );
+    }
+
+    #[test]
+    fn macos_available_memory_bytes_uses_in_process_sysctlbyname() {
         #[cfg(target_os = "macos")]
         {
             let avail = macos_available_memory_bytes()
-                .expect("sysctl VM page counts must succeed on macOS");
+                .expect("in-process VM sysctlbyname must succeed on macOS");
             assert!(
                 avail > 0,
                 "expected positive available UMA bytes, got {avail}"
             );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(macos_available_memory_bytes(), None);
         }
     }
 }
