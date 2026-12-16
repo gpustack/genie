@@ -1081,6 +1081,7 @@ pub struct PleMmapTable {
     row_width: usize,
     disk_bytes: u64,
     segments: Vec<PleTableSegment>,
+    uniform_affine_g64_format: Option<RowCacheAffineG64Format>,
     /// Uncached (`F_NOCACHE`) shard file handles indexed by `shard_index` so
     /// random PLE row lookups bypass the OS page cache and allow multi-gigabyte
     /// PLE safetensors shards to unmap completely after model load.
@@ -1121,16 +1122,16 @@ impl PleMmapTable {
         self.disk_bytes
     }
 
-    /// Return `Some(format)` when every segment in this table is uniform affine
-    /// `G64` (`Q4`, `Q5`, `Q6`, or `Q8` with `group_size == 64` and `BF16` or
-    /// `F16` scales/biases) and `row_width` is a positive multiple of `64`.
-    pub fn uniform_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
-        if self.segments.is_empty() || self.row_width == 0 || !self.row_width.is_multiple_of(64) {
+    fn compute_uniform_affine_g64_format(
+        row_width: usize,
+        segments: &[PleTableSegment],
+    ) -> Option<RowCacheAffineG64Format> {
+        if segments.is_empty() || row_width == 0 || !row_width.is_multiple_of(64) {
             return None;
         }
         let mut expected: Option<RowCacheAffineG64Format> = None;
-        for seg in &self.segments {
-            if seg.row_width != self.row_width || seg.scales.is_none() || seg.biases.is_none() {
+        for seg in segments {
+            if seg.row_width != row_width || seg.scales.is_none() || seg.biases.is_none() {
                 return None;
             }
             let fmt = match seg.format {
@@ -1161,6 +1162,13 @@ impl PleMmapTable {
             }
         }
         expected
+    }
+
+    /// Return `Some(format)` when every segment in this table is uniform affine
+    /// `G64` (`Q4`, `Q5`, `Q6`, or `Q8` with `group_size == 64` and `BF16` or
+    /// `F16` scales/biases) and `row_width` is a positive multiple of `64`.
+    pub const fn uniform_affine_g64_format(&self) -> Option<RowCacheAffineG64Format> {
+        self.uniform_affine_g64_format
     }
 
     /// Whether every segment in this table is uniform affine `G64`
@@ -2465,55 +2473,6 @@ impl<'a> Qwen4UploadContext<'a> {
         Ok(GpuPlanarOrAffineWeight::Planar(planar))
     }
 
-    /// Repack an already-uploaded row-major `BF16` weight buffer into 64-column planar layout
-    /// (`PlanarBf16Weight`) and immediately release the source `weight` buffer before returning,
-    /// or return `GpuPlanarOrAffineWeight::Bf16` unmodified when non-TensorOps, ineligible, or
-    /// when `budget` forbids transient scratch.
-    pub fn repack_bf16_to_planar_releasing_source(
-        &self,
-        out_features: usize,
-        in_features: usize,
-        weight: Buffer,
-        budget: &mut PlanarRepackBudget,
-    ) -> Result<GpuPlanarOrAffineWeight, Qwen4WeightError> {
-        if !self.supports_planar_tensor_ops()
-            || out_features < 32
-            || !in_features.is_multiple_of(QUANT_GROUP_64)
-        {
-            return Ok(GpuPlanarOrAffineWeight::Bf16 {
-                out_features,
-                in_features,
-                weight,
-            });
-        }
-        let planar_bytes = planar_bf16_layout(out_features, in_features)?.total_bytes;
-        let released_source_bytes = weight.len();
-        if !budget.try_reserve_owned_gpu_repack(self.device, planar_bytes, released_source_bytes) {
-            return Ok(GpuPlanarOrAffineWeight::Bf16 {
-                out_features,
-                in_features,
-                weight,
-            });
-        }
-        let planar = if self
-            .device
-            .max_threads_per_threadgroup(BF16_REPACK_PLANAR_G64_KERNEL)
-            .is_some()
-        {
-            let p = repack_bf16_to_planar(self.device, out_features, in_features, &weight)?;
-            drop(weight);
-            p
-        } else {
-            let raw = weight.read_range(0, weight.len())?;
-            drop(weight);
-            let (layout, bytes) = repack_bf16_planar_cpu(out_features, in_features, &raw)?;
-            drop(raw);
-            let storage = self.upload_bytes(&bytes)?;
-            PlanarBf16Weight::new(storage, layout.plane_offset, out_features, in_features)?
-        };
-        Ok(GpuPlanarOrAffineWeight::PlanarBf16(planar))
-    }
-
     /// Stream-load and repack a single linear projection into 64-column planar layout
     /// (`Q6`/`Q8`, supporting both `G64` and direct `G128 -> G64` in one pass, plus `BF16`
     /// when `in_features % 64 == 0 && out_features >= 32`) while releasing any temporary source
@@ -3604,6 +3563,10 @@ impl Qwen4Weights {
                 }
                 if !sharded_segments.is_empty() {
                     let disk_bytes = sum_segment_bytes(&sharded_segments);
+                    let uniform_affine_g64_format = PleMmapTable::compute_uniform_affine_g64_format(
+                        row_width,
+                        &sharded_segments,
+                    );
                     let (nocache_files, shards) =
                         open_ple_sources(&self.shard_paths, &self.shards, &sharded_segments);
                     return Ok(PleMmapTable {
@@ -3615,6 +3578,7 @@ impl Qwen4Weights {
                         row_width,
                         disk_bytes,
                         segments: sharded_segments,
+                        uniform_affine_g64_format,
                         nocache_files,
                         shards,
                         layer_multipliers,
@@ -3648,6 +3612,8 @@ impl Qwen4Weights {
                 head_segments.push(seg);
             }
             let disk_bytes = sum_segment_bytes(&head_segments);
+            let uniform_affine_g64_format =
+                PleMmapTable::compute_uniform_affine_g64_format(row_width, &head_segments);
             let (nocache_files, shards) =
                 open_ple_sources(&self.shard_paths, &self.shards, &head_segments);
             return Ok(PleMmapTable {
@@ -3659,6 +3625,7 @@ impl Qwen4Weights {
                 row_width,
                 disk_bytes,
                 segments: head_segments,
+                uniform_affine_g64_format,
                 nocache_files,
                 shards,
                 layer_multipliers,
@@ -3675,6 +3642,8 @@ impl Qwen4Weights {
             let row_count = seg.row_count;
             let segments = vec![seg];
             let disk_bytes = sum_segment_bytes(&segments);
+            let uniform_affine_g64_format =
+                PleMmapTable::compute_uniform_affine_g64_format(row_width, &segments);
             let (nocache_files, shards) =
                 open_ple_sources(&self.shard_paths, &self.shards, &segments);
             return Ok(PleMmapTable {
@@ -3684,6 +3653,7 @@ impl Qwen4Weights {
                 row_width,
                 disk_bytes,
                 segments,
+                uniform_affine_g64_format,
                 nocache_files,
                 shards,
                 layer_multipliers,

@@ -7228,12 +7228,8 @@ impl Qwen4Model {
         let cb1_ticket = encoder.commit_async()?;
         let tail_result = after_commit_tail(self);
         let cb1_wait = cb1_ticket.wait_idle();
-        if let Some(ticket) = host_step_ticket {
-            ticket.finish()?;
-        }
+        let host_step_result = host_step_ticket.map(|ticket| ticket.finish()).transpose();
         cb1_wait?;
-        let tail_value = tail_result?;
-
         for &layer_idx in &fused_gdn_conv_flip_layers {
             for spec in &lane_specs {
                 if let LayerSessionState::Gdn(gdn) = &mut sess_refs[spec.lane_idx].layers[layer_idx]
@@ -7242,6 +7238,9 @@ impl Qwen4Model {
                 }
             }
         }
+        host_step_result?;
+        let tail_value = tail_result?;
+
         for (spec, sess) in lane_specs.iter().zip(sess_refs) {
             sess.spec_inflight_rows = spec.rows;
         }

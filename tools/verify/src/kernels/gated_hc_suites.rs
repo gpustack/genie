@@ -4376,35 +4376,30 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
         }
         let do_inject = inject;
         inject = false;
-        if do_inject {
-            let mut perturbed = got.clone();
-            if check_parity(
-                &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
-                &reference,
-                &mut perturbed,
-                TOL_ABS,
-                TOL_REL,
-                true,
-            )
-            .is_ok()
-            {
-                return Ok(SuiteOutcome::Passed {
-                    cases,
-                    max_abs: worst_abs,
-                    max_rel: worst_rel,
-                    tol_abs: TOL_ABS,
-                    tol_rel: TOL_REL,
-                });
-            }
-        }
         let (ag, rg) = check_parity(
             &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
             &reference,
             &mut got,
             TOL_ABS,
             TOL_REL,
-            false,
+            do_inject,
         )?;
+        let mut perturbed = got;
+        if check_parity(
+            &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
+            &reference,
+            &mut perturbed,
+            TOL_ABS,
+            TOL_REL,
+            true,
+        )
+        .is_ok()
+        {
+            return Err(
+                "row_cache_gather_q4g64_f32 negative-control perturbation was not rejected"
+                    .to_owned(),
+            );
+        }
         worst_abs = worst_abs.max(ag);
         worst_rel = worst_rel.max(rg);
         cases += 1;
@@ -7392,7 +7387,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
 
         // Run 3-kernel reference and 1-kernel fused path.
         let enc = device.encode().map_err(|e| gpu_err("gdn_fused.enc", e))?;
-        if cfg.use_tree_kernel {
+        let eff_schedule = if cfg.use_tree_kernel {
             let ref_lanes: Vec<GdnDeferredTreeLaneArg<'_>> = (0..num_lanes)
                 .map(|l| GdnDeferredTreeLaneArg {
                     lane: GdnDeferredLaneArg {
@@ -7499,6 +7494,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
                 &fused_out_half,
             )
             .map_err(|e| gpu_err("gdn_fused.fused_tree", e))?;
+            eff_schedule
         } else {
             let ref_lanes: Vec<GdnDeferredLaneArg<'_>> = (0..num_lanes)
                 .map(|l| GdnDeferredLaneArg {
@@ -7598,14 +7594,26 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
                 &fused_out_half,
             )
             .map_err(|e| gpu_err("gdn_fused.fused_lin", e))?;
-        }
+            eff_schedule
+        };
         enc.finish().map_err(|e| gpu_err("gdn_fused.finish", e))?;
+
+        let eff_tag = match eff_schedule {
+            GdnDecodeWarpSchedule::Sg8 => "sg8",
+            GdnDecodeWarpSchedule::Sg16 => "sg16",
+            GdnDecodeWarpSchedule::Auto => "auto",
+        };
+        let case_label = if eff_schedule == cfg.schedule {
+            cfg.name.to_owned()
+        } else {
+            format!("{}(eff={eff_tag})", cfg.name)
+        };
 
         // 1. Compare final `half4` output (`RawF16Act`).
         let ref_out = read_f16_as_f32_vec(&ref_out_half, total_rows * val_dim)?;
         let mut fused_out = read_f16_as_f32_vec(&fused_out_half, total_rows * val_dim)?;
         let (ma, mr) = check_parity(
-            &format!("{}:out_half", cfg.name),
+            &format!("{case_label}:out_half"),
             &ref_out,
             &mut fused_out,
             TOL_ABS,
@@ -7626,7 +7634,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
             let fused_conv =
                 &mut fused_conv_all[nxt_conv_slot * conv_elems..(nxt_conv_slot + 1) * conv_elems];
             let (ca, cr) = check_parity(
-                &format!("{}:lane{l}:conv_state", cfg.name),
+                &format!("{case_label}:lane{l}:conv_state"),
                 &ref_conv,
                 fused_conv,
                 TOL_ABS,
@@ -7639,7 +7647,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
             let ref_rec = read_f32_vec(&ref_rec_bufs[l], rec_elems)?;
             let mut fused_rec = read_f32_vec(&fused_rec_bufs[l], rec_elems)?;
             let (ra, rr) = check_parity(
-                &format!("{}:lane{l}:recurrent_state", cfg.name),
+                &format!("{case_label}:lane{l}:recurrent_state"),
                 &ref_rec,
                 &mut fused_rec,
                 TOL_ABS,
@@ -7656,7 +7664,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
             let tok = cfg.tokens[l];
             let qkv_len = tok * conv_dim;
             let (qa, qr) = check_parity(
-                &format!("{}:lane{l}:nxt_qkv", cfg.name),
+                &format!("{case_label}:lane{l}:nxt_qkv"),
                 &ref_slab[base..base + qkv_len],
                 &mut fused_slab[base..base + qkv_len],
                 TOL_ABS,
@@ -7668,7 +7676,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
 
             let c_base = base + cap_rows * conv_dim;
             let (xa, xr) = check_parity(
-                &format!("{}:lane{l}:nxt_conv", cfg.name),
+                &format!("{case_label}:lane{l}:nxt_conv"),
                 &ref_slab[c_base..c_base + qkv_len],
                 &mut fused_slab[c_base..c_base + qkv_len],
                 TOL_ABS,
@@ -7682,7 +7690,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
             let b_base = g_base + cap_rows * cfg.v_heads;
             let g_len = tok * cfg.v_heads;
             let (ga, gr) = check_parity(
-                &format!("{}:lane{l}:nxt_g", cfg.name),
+                &format!("{case_label}:lane{l}:nxt_g"),
                 &ref_slab[g_base..g_base + g_len],
                 &mut fused_slab[g_base..g_base + g_len],
                 TOL_ABS,
@@ -7692,7 +7700,7 @@ pub(super) fn verify_gdn_decode_fused_sg8_sg16(
             worst_abs = worst_abs.max(ga);
             worst_rel = worst_rel.max(gr);
             let (ba, br) = check_parity(
-                &format!("{}:lane{l}:nxt_beta", cfg.name),
+                &format!("{case_label}:lane{l}:nxt_beta"),
                 &ref_slab[b_base..b_base + g_len],
                 &mut fused_slab[b_base..b_base + g_len],
                 TOL_ABS,

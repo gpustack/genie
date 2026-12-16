@@ -692,6 +692,11 @@ impl Buffer {
         &self.inner
     }
 
+    /// Raw `MTLBuffer` pointer identity for `use_resource` deduplication.
+    pub(crate) fn raw_ptr(&self) -> usize {
+        Retained::as_ptr(&self.inner) as usize
+    }
+
     /// The byte length exposed by this buffer.
     pub fn len(&self) -> usize {
         self.span.len()
@@ -2724,7 +2729,7 @@ impl Device {
             closed: RefCell::new(Vec::new()),
             setting,
             arguments: RefCell::new(BTreeMap::new()),
-            used_resources: RefCell::new(Vec::new()),
+            used_resources: RefCell::new(BTreeMap::new()),
             commit_call_seconds: Cell::new(0.0),
             wait_seconds: Cell::new(0.0),
             host_step_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2758,7 +2763,7 @@ impl Device {
             closed: RefCell::new(Vec::new()),
             setting: None,
             arguments: RefCell::new(BTreeMap::new()),
-            used_resources: RefCell::new(Vec::new()),
+            used_resources: RefCell::new(BTreeMap::new()),
             commit_call_seconds: Cell::new(0.0),
             wait_seconds: Cell::new(0.0),
             host_step_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2928,8 +2933,9 @@ pub struct Encoder<'a> {
     /// ordinary run pays nothing for it.
     arguments: RefCell<BTreeMap<usize, Argument>>,
     /// Indirectly referenced buffers declared via `use_resource`, replayed
-    /// into rotated encoders under split attribution.
-    used_resources: RefCell<Vec<(Buffer, MTLResourceUsage)>>,
+    /// into rotated encoders under split attribution (deduplicated by `MTLBuffer`
+    /// pointer identity, upgrading `Read` to `Read | Write`).
+    used_resources: RefCell<BTreeMap<usize, (Buffer, MTLResourceUsage)>>,
     /// The host's time in the commit calls, in seconds.
     commit_call_seconds: Cell<f64>,
     /// The host's time waiting for the device, in seconds.
@@ -3863,7 +3869,7 @@ impl Encoder<'_> {
             }
         }
         let used = self.used_resources.borrow();
-        for (buffer, usage) in used.iter() {
+        for (buffer, usage) in used.values() {
             let resource: &ProtocolObject<dyn MTLResource> =
                 ProtocolObject::from_ref(&*buffer.inner);
             open.encoder.use_resource(resource, *usage);
@@ -3888,9 +3894,16 @@ impl Encoder<'_> {
             .as_ref()
             .is_some_and(|setting| setting.split.is_split())
         {
-            self.used_resources
-                .borrow_mut()
-                .push((buffer.clone(), usage));
+            let mut used = self.used_resources.borrow_mut();
+            match used.entry(buffer.raw_ptr()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((buffer.clone(), usage));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (_, existing_usage) = entry.get_mut();
+                    *existing_usage |= usage;
+                }
+            }
         }
         let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*buffer.inner);
         self.open().encoder.use_resource(resource, usage);
@@ -4011,6 +4024,7 @@ impl Encoder<'_> {
             buffer
         };
         self.commit(&closed.command);
+        self.used_resources.borrow_mut().clear();
         self.closed.borrow_mut().push(ClosedBuffer {
             family: closed.family.unwrap_or(KernelFamily::Other),
             kernel: None,
@@ -4075,6 +4089,7 @@ impl Encoder<'_> {
             buffer
         };
         self.commit(&closed.command);
+        self.used_resources.borrow_mut().clear();
         self.closed.borrow_mut().push(ClosedBuffer {
             family: closed.family.unwrap_or(KernelFamily::Other),
             kernel: None,
@@ -4252,6 +4267,7 @@ impl Encoder<'_> {
         if let Some(setting) = &self.setting {
             setting.instrument.record_encoded();
         }
+        self.used_resources.borrow_mut().clear();
         buffers
     }
 
@@ -4387,15 +4403,16 @@ impl std::fmt::Debug for DeferredCommit {
 }
 
 impl DeferredCommit {
-    /// Whether the final committed command buffer has already finished executing
-    /// on the GPU without blocking.
+    /// Whether all committed command buffers have finished executing
+    /// successfully on the GPU without blocking.
     pub fn is_completed(&self) -> bool {
-        self.commands.last().is_none_or(|command| {
-            matches!(
-                command.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            )
-        })
+        self.commands
+            .iter()
+            .all(|command| Self::status_counts_as_completed(command.status()))
+    }
+
+    const fn status_counts_as_completed(status: MTLCommandBufferStatus) -> bool {
+        matches!(status, MTLCommandBufferStatus::Completed)
     }
 
     /// Wait until all committed command buffers settle on the GPU, checking for
@@ -22255,6 +22272,93 @@ mod affine_q6_q8_binding_tests {
                 max_rel <= 2e-3,
                 "bf16_f16a({m}x{n}x{k}) via {expected_kernel} max_rel={max_rel:.4e} > 2e-3"
             );
+        }
+    }
+
+    #[test]
+    fn deferred_commit_is_completed_requires_completed_status() {
+        assert!(DeferredCommit::status_counts_as_completed(
+            MTLCommandBufferStatus::Completed
+        ));
+        for non_completed in [
+            MTLCommandBufferStatus::NotEnqueued,
+            MTLCommandBufferStatus::Enqueued,
+            MTLCommandBufferStatus::Committed,
+            MTLCommandBufferStatus::Scheduled,
+            MTLCommandBufferStatus::Error,
+        ] {
+            assert!(
+                !DeferredCommit::status_counts_as_completed(non_completed),
+                "{non_completed:?} must not count as completed"
+            );
+        }
+        let empty = DeferredCommit {
+            commands: Vec::new(),
+        };
+        assert!(empty.is_completed());
+        empty.wait().expect("empty deferred commit succeeds");
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn deferred_commit_and_used_resources_dedup_and_clear_on_device() {
+        let device = Device::open(&[]).expect("open Metal device");
+
+        let uncommitted = device.queue.command_buffer().expect("command buffer");
+        let pending = DeferredCommit {
+            commands: vec![uncommitted.clone()],
+        };
+        assert!(!pending.is_completed());
+
+        let completed_enc = device.encode_plain().expect("plain encoder");
+        let completed = completed_enc.finish_deferred().expect("finish_deferred");
+        let completed_cb = completed.commands[0].clone();
+        completed.wait().expect("wait completed cb");
+
+        let all_done = DeferredCommit {
+            commands: vec![completed_cb.clone()],
+        };
+        assert!(all_done.is_completed());
+        all_done.wait().expect("completed chain succeeds");
+
+        let mixed = DeferredCommit {
+            commands: vec![completed_cb, uncommitted],
+        };
+        assert!(!mixed.is_completed());
+
+        // Under split attribution, repeated `use_resource_*` calls on the same
+        // underlying `MTLBuffer` (or views of it) deduplicate and upgrade `Read` -> `Read | Write`,
+        // then clear when the encoder finishes.
+        let instrument = Arc::new(crate::attribution::Instrument::new());
+        let setting = crate::attribution::Setting {
+            instrument,
+            split: crate::attribution::Split::Kernel,
+            wait_each: false,
+        };
+        let buf = device.buffer(64).expect("buffer");
+        let alias = buf.byte_slice(16, 32).expect("byte_slice alias");
+        let finished_cb = crate::attribution::with_setting(setting, || {
+            let enc = device.encode().expect("split encoder");
+            enc.use_resource_read(&buf);
+            enc.use_resource_read(&alias);
+            assert_eq!(enc.used_resources.borrow().len(), 1);
+            assert_eq!(
+                enc.used_resources.borrow().get(&buf.raw_ptr()).unwrap().1,
+                MTLResourceUsage::Read
+            );
+            enc.use_resource_read_write(&alias);
+            assert_eq!(enc.used_resources.borrow().len(), 1);
+            assert_eq!(
+                enc.used_resources.borrow().get(&buf.raw_ptr()).unwrap().1,
+                MTLResourceUsage::Read | MTLResourceUsage::Write
+            );
+            let buffers = enc.close_buffers();
+            assert!(enc.used_resources.borrow().is_empty());
+            buffers
+        });
+        for b in finished_cb {
+            b.command.commit();
+            b.command.wait_until_completed();
         }
     }
 }

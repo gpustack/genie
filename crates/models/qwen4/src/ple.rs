@@ -804,6 +804,34 @@ pub trait PleTableSource {
         let packed_row_bytes = format.packed_bytes_per_row(self.row_width());
         let meta_row_bytes = format.meta_bytes_per_row(self.row_width());
         let row_stride = packed_row_bytes + meta_row_bytes;
+        if let Some(total_rows) = self.row_count() {
+            if row_start
+                .checked_add(count)
+                .is_none_or(|end| end > total_rows)
+            {
+                return Err(PleError::InvalidShape {
+                    context: "PleTableSource::read_flat_rows_interleaved_affine_g64",
+                    detail: format!(
+                        "row range {row_start}..+{count} exceeds row_count {total_rows}"
+                    ),
+                });
+            }
+        }
+        let needed_bytes = count
+            .checked_mul(row_stride)
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "PleTableSource::read_flat_rows_interleaved_affine_g64",
+                detail: format!("byte span overflow for count={count}, row_stride={row_stride}"),
+            })?;
+        if dst_interleaved.len() < needed_bytes {
+            return Err(PleError::InvalidShape {
+                context: "PleTableSource::read_flat_rows_interleaved_affine_g64",
+                detail: format!(
+                    "dst_interleaved length {} < required {needed_bytes}",
+                    dst_interleaved.len()
+                ),
+            });
+        }
         for local in 0..count {
             let dst = &mut dst_interleaved[local * row_stride..(local + 1) * row_stride];
             let (dst_p, dst_m) = dst.split_at_mut(packed_row_bytes);
@@ -4743,6 +4771,42 @@ fn encode_ple_key_value_pair(
                 && scratch.linear_activation.len()
                     >= q4_tensor_padded_rows(tokens) * *key_in * size_of::<u16>()
             {
+                let need_keys_bytes = tokens
+                    .checked_mul(*key_out)
+                    .and_then(|n| n.checked_mul(size_of::<f32>()))
+                    .ok_or_else(|| PleError::InvalidShape {
+                        context: "encode_ple_key_value_pair",
+                        detail: format!(
+                            "keys_raw byte size overflow (tokens={tokens}, key_out={key_out})"
+                        ),
+                    })?;
+                if scratch.keys_raw.len() < need_keys_bytes {
+                    return Err(PleError::InvalidShape {
+                        context: "encode_ple_key_value_pair",
+                        detail: format!(
+                            "scratch.keys_raw len {} < required {need_keys_bytes}",
+                            scratch.keys_raw.len()
+                        ),
+                    });
+                }
+                let need_values_bytes = tokens
+                    .checked_mul(*val_out)
+                    .and_then(|n| n.checked_mul(size_of::<f32>()))
+                    .ok_or_else(|| PleError::InvalidShape {
+                        context: "encode_ple_key_value_pair",
+                        detail: format!(
+                            "values byte size overflow (tokens={tokens}, val_out={val_out})"
+                        ),
+                    })?;
+                if scratch.values.len() < need_values_bytes {
+                    return Err(PleError::InvalidShape {
+                        context: "encode_ple_key_value_pair",
+                        detail: format!(
+                            "scratch.values len {} < required {need_values_bytes}",
+                            scratch.values.len()
+                        ),
+                    });
+                }
                 let x_raw_f16 = encode_f32_to_f16_into(
                     encoder,
                     ple_embeddings,
@@ -7199,5 +7263,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn read_flat_rows_interleaved_affine_g64_rejects_short_dst_and_oob_rows() {
+        let fmt = RowCacheAffineG64Format::new(RowCacheAffineBits::Q5, RowCacheScaleDtype::Bf16);
+        let table = SyntheticAffineG64PleTable::new(8, 128, fmt);
+        let row_stride = fmt.row_stride_bytes(128);
+        let (mut sw, mut ss, mut sb) = (Vec::new(), Vec::new(), Vec::new());
+
+        let mut short_dst = vec![0u8; 2 * row_stride - 1];
+        assert!(matches!(
+            table.read_flat_rows_interleaved_affine_g64(
+                0,
+                2,
+                &mut short_dst,
+                &mut sw,
+                &mut ss,
+                &mut sb
+            ),
+            Err(PleError::InvalidShape { .. })
+        ));
+
+        let mut oob_dst = vec![0u8; 3 * row_stride];
+        assert!(matches!(
+            table.read_flat_rows_interleaved_affine_g64(
+                6,
+                3,
+                &mut oob_dst,
+                &mut sw,
+                &mut ss,
+                &mut sb
+            ),
+            Err(PleError::InvalidShape { .. })
+        ));
+
+        let mut ok_dst = vec![0u8; 2 * row_stride];
+        table
+            .read_flat_rows_interleaved_affine_g64(6, 2, &mut ok_dst, &mut sw, &mut ss, &mut sb)
+            .unwrap();
     }
 }

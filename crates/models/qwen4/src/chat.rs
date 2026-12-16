@@ -735,14 +735,15 @@ impl Qwen4Tokenizer {
                     NormalizerKind::Nfc => std::borrow::Cow::Owned(text.nfc().collect()),
                     NormalizerKind::None => std::borrow::Cow::Borrowed(text),
                 };
+                let mut piece_buf = String::new();
                 for piece in self.split.find_iter(normalized.as_ref()) {
                     let piece = piece
                         .map_err(|err| ChatError::Regex(format!("regex split failed: {err}")))?;
                     let raw = piece.as_str().as_bytes();
                     if *ignore_merges {
-                        let whole: String =
-                            raw.iter().map(|&b| byte_to_char[usize::from(b)]).collect();
-                        if let Some(&id) = vocab.get(&whole) {
+                        piece_buf.clear();
+                        piece_buf.extend(raw.iter().map(|&b| byte_to_char[usize::from(b)]));
+                        if let Some(&id) = vocab.get(&piece_buf) {
                             out.push(id);
                             continue;
                         }
@@ -884,7 +885,7 @@ fn load_tiktoken_metadata_from_dir(dir: &Path) -> Result<TiktokenMetadata, ChatE
                 JsonValue::Null => {}
                 JsonValue::String(pat) => {
                     if pat.is_empty() {
-                        return Err(ChatError::Regex(
+                        return Err(ChatError::TokenizerFormat(
                             "tokenizer_config.json pretokenize_regex must not be empty".to_owned(),
                         ));
                     }
@@ -2316,7 +2317,7 @@ mod tests {
             Err(ChatError::Regex(_))
         ));
 
-        // 4. Empty regex returns Err(ChatError::Regex).
+        // 4. Empty regex returns Err(ChatError::TokenizerFormat).
         let dir_empty = temp_dir("tik-empty-regex");
         fs::write(dir_empty.join("tiktoken.model"), &tik_doc).unwrap();
         fs::write(
@@ -2326,7 +2327,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Qwen4Tokenizer::open_dir(&dir_empty),
-            Err(ChatError::Regex(_))
+            Err(ChatError::TokenizerFormat(_))
         ));
 
         // 5. Non-string pretokenize_regex returns Err(ChatError::TokenizerFormat).

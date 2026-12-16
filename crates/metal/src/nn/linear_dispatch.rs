@@ -3568,6 +3568,9 @@ fn try_encode_q8_skinny_f16_from_f32(
     if !x0_bytes.is_multiple_of(16) || !out0_bytes.is_multiple_of(4) {
         return Ok(false);
     }
+    // Both halves slice from offset 0 of `scratch` (`half`, `sums`, `partials`); this relies
+    // on serial execution within a single `MTLComputeCommandEncoder` (not concurrent
+    // dispatch) so the second half only reads/writes after the first half settles.
     let Some((half0, sums0, partials0)) =
         skinny_views_with_partials(encoder, scratch, first_rows, out_features, in_features)?
     else {

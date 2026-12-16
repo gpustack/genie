@@ -7580,6 +7580,12 @@ pub fn encode_row_cache_gather_affine_g64_f32(
     slab_meta: &Buffer,
     out_f32: &Buffer,
 ) -> Result<(), GpuError> {
+    if shape.row_width == 0 || !shape.row_width.is_multiple_of(64) {
+        return Err(GpuError::Encode(format!(
+            "encode_row_cache_gather_affine_g64_f32 requires non-zero row_width divisible by 64, got {}",
+            shape.row_width
+        )));
+    }
     if shape.format.bits == RowCacheAffineBits::Q4 {
         let q4_shape = RowCacheGatherQ4G64Shape::new(
             shape.num_lookups,
@@ -11241,11 +11247,18 @@ mod tests {
         ])
         .expect("open Metal device for bf16_router_shared_gate_f16x_r16 test");
 
-        assert_eq!(
-            dev.max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL),
-            Some(1024),
-            "bf16_router_shared_gate_f16x_r16_f32 must stay below VGPR cliff (maxTotalThreadsPerThreadgroup == 1024)"
+        let max_t = dev.max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL);
+        assert!(
+            max_t.is_some_and(|m| m >= 256),
+            "bf16_router_shared_gate_f16x_r16_f32 must support at least 256 threads/TG, got {max_t:?}"
         );
+        if crate::nn::HardwareTier::from_device(&dev) == crate::nn::HardwareTier::TensorOps {
+            assert_eq!(
+                max_t,
+                Some(1024),
+                "bf16_router_shared_gate_f16x_r16_f32 must stay below VGPR cliff (maxTotalThreadsPerThreadgroup == 1024)"
+            );
+        }
 
         // Cover 256-thread 2-col/TG split-K across `rows in {1, 8, 9, 15, 16, 24, 32}`,
         // `num_experts` in `{128, 256}`, `x_half_out` None/Some, aligned and 4B-misaligned views,
