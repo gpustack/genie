@@ -19,8 +19,8 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use unicode_normalization::UnicodeNormalization;
 
 /// Standard Qwen byte-level BPE pre-tokenization pattern used when loading
-/// `tiktoken.model` checkpoints.
-pub const DEFAULT_QWEN_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// `tiktoken.model` checkpoints (includes Unicode combining marks `\p{M}`).
+pub const DEFAULT_QWEN_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Built-in Qwen4 Jinja chat template supporting `reasoning_effort`
 /// (`off`, `low`, `high`, `xhigh`), `enable_thinking`, `preserve_thinking`,
@@ -364,6 +364,7 @@ enum TokenizerBackend {
         byte_to_char: Box<[char; 256]>,
         char_to_byte: HashMap<char, u8>,
         normalizer: NormalizerKind,
+        ignore_merges: bool,
     },
     Tiktoken {
         encoder: HashMap<Vec<u8>, u32>,
@@ -426,8 +427,14 @@ impl Qwen4Tokenizer {
                 path: tiktoken_path.display().to_string(),
                 source,
             })?;
-            let specials = load_special_tokens_from_dir(dir)?;
-            return Self::from_tiktoken_str(&raw, &specials);
+            let meta = load_tiktoken_metadata_from_dir(dir)?;
+            return Self::from_tiktoken_str_with_pattern(
+                &raw,
+                &meta.special_tokens,
+                meta.split_pattern
+                    .as_deref()
+                    .unwrap_or(DEFAULT_QWEN_SPLIT_PATTERN),
+            );
         }
 
         Err(ChatError::TokenizerFormat(format!(
@@ -454,6 +461,8 @@ impl Qwen4Tokenizer {
             kind: String,
             vocab: HashMap<String, u32>,
             merges: Vec<JsonValue>,
+            #[serde(default)]
+            ignore_merges: bool,
         }
         #[derive(Deserialize)]
         struct AddedTokenEntry {
@@ -540,6 +549,7 @@ impl Qwen4Tokenizer {
                 byte_to_char,
                 char_to_byte,
                 normalizer,
+                ignore_merges: parsed.model.ignore_merges,
             },
             split,
             special_to_id,
@@ -554,6 +564,14 @@ impl Qwen4Tokenizer {
     pub fn from_tiktoken_str(
         document: &str,
         special_tokens: &[(String, u32)],
+    ) -> Result<Self, ChatError> {
+        Self::from_tiktoken_str_with_pattern(document, special_tokens, DEFAULT_QWEN_SPLIT_PATTERN)
+    }
+
+    fn from_tiktoken_str_with_pattern(
+        document: &str,
+        special_tokens: &[(String, u32)],
+        split_pattern: &str,
     ) -> Result<Self, ChatError> {
         let mut encoder = HashMap::new();
         let mut max_id = 0usize;
@@ -615,7 +633,7 @@ impl Qwen4Tokenizer {
             id_to_special.insert(*id, lit.clone());
         }
 
-        let split = Regex::new(DEFAULT_QWEN_SPLIT_PATTERN).map_err(|err| {
+        let split = Regex::new(split_pattern).map_err(|err| {
             ChatError::Regex(format!("failed to compile tiktoken split regex: {err}"))
         })?;
         let (special_scan, special_starts) = build_special_scan(&special_to_id);
@@ -710,6 +728,7 @@ impl Qwen4Tokenizer {
                 ranks,
                 byte_to_char,
                 normalizer,
+                ignore_merges,
                 ..
             } => {
                 let normalized: std::borrow::Cow<'_, str> = match normalizer {
@@ -719,9 +738,16 @@ impl Qwen4Tokenizer {
                 for piece in self.split.find_iter(normalized.as_ref()) {
                     let piece = piece
                         .map_err(|err| ChatError::Regex(format!("regex split failed: {err}")))?;
-                    let mut word: Vec<String> = piece
-                        .as_str()
-                        .as_bytes()
+                    let raw = piece.as_str().as_bytes();
+                    if *ignore_merges {
+                        let whole: String =
+                            raw.iter().map(|&b| byte_to_char[usize::from(b)]).collect();
+                        if let Some(&id) = vocab.get(&whole) {
+                            out.push(id);
+                            continue;
+                        }
+                    }
+                    let mut word: Vec<String> = raw
                         .iter()
                         .map(|&b| byte_to_char[usize::from(b)].to_string())
                         .collect();
@@ -808,8 +834,14 @@ impl Qwen4Tokenizer {
     }
 }
 
-fn load_special_tokens_from_dir(dir: &Path) -> Result<Vec<(String, u32)>, ChatError> {
+struct TiktokenMetadata {
+    special_tokens: Vec<(String, u32)>,
+    split_pattern: Option<String>,
+}
+
+fn load_tiktoken_metadata_from_dir(dir: &Path) -> Result<TiktokenMetadata, ChatError> {
     let mut map: BTreeMap<u32, String> = BTreeMap::new();
+    let mut split_pattern: Option<String> = None;
 
     let added_path = dir.join("added_tokens.json");
     if added_path.is_file() {
@@ -847,9 +879,30 @@ fn load_special_tokens_from_dir(dir: &Path) -> Result<Vec<(String, u32)>, ChatEr
                 }
             }
         }
+        if let Some(raw_pattern) = value.get("pretokenize_regex") {
+            match raw_pattern {
+                JsonValue::Null => {}
+                JsonValue::String(pat) => {
+                    if pat.is_empty() {
+                        return Err(ChatError::Regex(
+                            "tokenizer_config.json pretokenize_regex must not be empty".to_owned(),
+                        ));
+                    }
+                    split_pattern = Some(pat.clone());
+                }
+                _ => {
+                    return Err(ChatError::TokenizerFormat(
+                        "tokenizer_config.json pretokenize_regex must be a string".to_owned(),
+                    ));
+                }
+            }
+        }
     }
 
-    Ok(map.into_iter().map(|(id, tok)| (tok, id)).collect())
+    Ok(TiktokenMetadata {
+        special_tokens: map.into_iter().map(|(id, tok)| (tok, id)).collect(),
+        split_pattern,
+    })
 }
 
 fn extract_split_pattern(pre_tokenizer: Option<&JsonValue>) -> Option<String> {
@@ -2025,5 +2078,274 @@ mod tests {
                 StreamEvent::Content("\nDone.".to_owned()),
             ]
         );
+    }
+
+    fn bytes_to_bpe_piece(bytes: &[u8], byte_to_char: &[char; 256]) -> String {
+        bytes
+            .iter()
+            .map(|&b| byte_to_char[usize::from(b)])
+            .collect()
+    }
+
+    #[test]
+    fn tokenizer_json_ignore_merges_matches_tiktoken_on_unmerged_cjk_phrases() {
+        let (byte_to_char, _) = build_byte_level_tables();
+        let phrase_3 = "大数据"; // 3 CJK chars (9 UTF-8 bytes)
+        let phrase_4 = "人工智能"; // 4 CJK chars (12 UTF-8 bytes)
+
+        // Build tiktoken.model with 256 byte tokens, two unmerged multi-char CJK
+        // phrases (300, 301), and a standard 2-piece merge chain for "hello".
+        let mut tik_lines = Vec::new();
+        for b in 0u8..=255 {
+            tik_lines.push(format!("{} {b}", encode_base64(&[b])));
+        }
+        tik_lines.push(format!("{} 256", encode_base64(b"he")));
+        tik_lines.push(format!("{} 257", encode_base64(b"hel")));
+        tik_lines.push(format!("{} 258", encode_base64(b"hell")));
+        tik_lines.push(format!("{} 259", encode_base64(b"hello")));
+        tik_lines.push(format!("{} 300", encode_base64(phrase_3.as_bytes())));
+        tik_lines.push(format!("{} 301", encode_base64(phrase_4.as_bytes())));
+        let tik = Qwen4Tokenizer::from_tiktoken_str(&tik_lines.join("\n"), &[]).unwrap();
+
+        let build_json = |ignore_merges: Option<bool>| -> String {
+            let mut vocab = JsonMap::new();
+            for b in 0u8..=255 {
+                vocab.insert(
+                    byte_to_char[usize::from(b)].to_string(),
+                    json!(u32::from(b)),
+                );
+            }
+            vocab.insert("he".to_owned(), json!(256));
+            vocab.insert("hel".to_owned(), json!(257));
+            vocab.insert("hell".to_owned(), json!(258));
+            vocab.insert("hello".to_owned(), json!(259));
+            vocab.insert(
+                bytes_to_bpe_piece(phrase_3.as_bytes(), &byte_to_char),
+                json!(300),
+            );
+            vocab.insert(
+                bytes_to_bpe_piece(phrase_4.as_bytes(), &byte_to_char),
+                json!(301),
+            );
+
+            let mut model = JsonMap::new();
+            model.insert("type".to_owned(), json!("BPE"));
+            model.insert("vocab".to_owned(), JsonValue::Object(vocab));
+            model.insert(
+                "merges".to_owned(),
+                json!([["h", "e"], ["he", "l"], ["hel", "l"], ["hell", "o"]]),
+            );
+            if let Some(flag) = ignore_merges {
+                model.insert("ignore_merges".to_owned(), json!(flag));
+            }
+            json!({
+                "version": "1.0",
+                "normalizer": null,
+                "pre_tokenizer": {
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {
+                            "type": "Split",
+                            "pattern": { "Regex": DEFAULT_QWEN_SPLIT_PATTERN },
+                            "behavior": "Isolated",
+                            "invert": false
+                        },
+                        {
+                            "type": "ByteLevel",
+                            "add_prefix_space": false,
+                            "trim_offsets": false,
+                            "use_regex": false
+                        }
+                    ]
+                },
+                "model": JsonValue::Object(model)
+            })
+            .to_string()
+        };
+
+        let json_ignore = Qwen4Tokenizer::from_tokenizer_json(&build_json(Some(true))).unwrap();
+        let json_false = Qwen4Tokenizer::from_tokenizer_json(&build_json(Some(false))).unwrap();
+        let json_default = Qwen4Tokenizer::from_tokenizer_json(&build_json(None)).unwrap();
+
+        // Unmerged CJK phrases match Tiktoken bit-for-bit when ignore_merges=true.
+        for sample in [phrase_3, phrase_4, "大数据 人工智能 hello world"] {
+            assert_eq!(
+                json_ignore.encode(sample).unwrap(),
+                tik.encode(sample).unwrap(),
+                "ignore_merges=true must match Tiktoken on {sample:?}"
+            );
+            assert_eq!(
+                json_ignore
+                    .decode(&json_ignore.encode(sample).unwrap())
+                    .unwrap(),
+                sample
+            );
+        }
+        assert_eq!(json_ignore.encode(phrase_3).unwrap(), vec![300]);
+        assert_eq!(json_ignore.encode(phrase_4).unwrap(), vec![301]);
+        // Non-vocab piece still falls through to normal BPE merges when ignore_merges=true.
+        assert_eq!(json_ignore.encode("hello").unwrap(), vec![259]);
+        assert_eq!(
+            json_ignore.encode("hellx").unwrap(),
+            vec![258, u32::from(b'x')]
+        );
+
+        // With ignore_merges=false or omitted, unmerged phrases do NOT short-circuit to 300/301.
+        assert_ne!(json_false.encode(phrase_3).unwrap(), vec![300]);
+        assert_eq!(
+            json_false.encode(phrase_3).unwrap().len(),
+            phrase_3.len(),
+            "ignore_merges=false must fall through to byte-level merges"
+        );
+        assert_eq!(
+            json_default.encode(phrase_3).unwrap(),
+            json_false.encode(phrase_3).unwrap(),
+            "omitted ignore_merges must default to false"
+        );
+    }
+
+    #[test]
+    fn default_split_pattern_attaches_combining_marks_and_preserves_ascii_splitting() {
+        let (byte_to_char, _) = build_byte_level_tables();
+        let combining = "e\u{0301}"; // 'e' + COMBINING ACUTE ACCENT (U+0301)
+
+        let mut tik_lines = Vec::new();
+        for b in 0u8..=255 {
+            tik_lines.push(format!("{} {b}", encode_base64(&[b])));
+        }
+        tik_lines.push(format!("{} 260", encode_base64(combining.as_bytes())));
+        let tik = Qwen4Tokenizer::from_tiktoken_str(&tik_lines.join("\n"), &[]).unwrap();
+
+        let mut vocab = JsonMap::new();
+        for b in 0u8..=255 {
+            vocab.insert(
+                byte_to_char[usize::from(b)].to_string(),
+                json!(u32::from(b)),
+            );
+        }
+        vocab.insert(
+            bytes_to_bpe_piece(combining.as_bytes(), &byte_to_char),
+            json!(260),
+        );
+        let tok_json = Qwen4Tokenizer::from_tokenizer_json(
+            &json!({
+                "version": "1.0",
+                "normalizer": null,
+                "pre_tokenizer": {
+                    "type": "Split",
+                    "pattern": { "Regex": DEFAULT_QWEN_SPLIT_PATTERN },
+                    "behavior": "Isolated"
+                },
+                "model": {
+                    "type": "BPE",
+                    "ignore_merges": true,
+                    "vocab": vocab,
+                    "merges": []
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Combining mark stays attached to its base letter in a single pre-token piece.
+        assert_eq!(tik.encode(combining).unwrap(), vec![260]);
+        assert_eq!(tok_json.encode(combining).unwrap(), vec![260]);
+
+        // Verify splitting directly on combining marks, contractions, digits, code, and spaces.
+        let re = Regex::new(DEFAULT_QWEN_SPLIT_PATTERN).unwrap();
+        let split = |s: &str| -> Vec<String> {
+            re.find_iter(s)
+                .map(|m| m.unwrap().as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(split("cafe\u{0301}"), vec!["cafe\u{0301}"]);
+        assert_eq!(split(" e\u{0301}!"), vec![" e\u{0301}", "!"]);
+        assert_eq!(
+            split("don't 42\n  x"),
+            vec!["don", "'t", " ", "4", "2", "\n", " ", " x"]
+        );
+    }
+
+    #[test]
+    fn open_dir_tiktoken_honors_pretokenize_regex_and_rejects_invalid() {
+        let mut tik_lines = Vec::new();
+        for b in 0u8..=255 {
+            tik_lines.push(format!("{} {b}", encode_base64(&[b])));
+        }
+        tik_lines.push(format!("{} 260", encode_base64(b"123")));
+        let tik_doc = tik_lines.join("\n");
+
+        // 1. Custom pretokenize_regex grouping digits keeps "123" as a single piece -> [260].
+        let dir_custom = temp_dir("tik-custom-regex");
+        fs::write(dir_custom.join("tiktoken.model"), &tik_doc).unwrap();
+        fs::write(
+            dir_custom.join("tokenizer_config.json"),
+            json!({
+                "pretokenize_regex": r"\p{N}+|\p{L}+|\s+"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tok_custom = Qwen4Tokenizer::open_dir(&dir_custom).unwrap();
+        assert_eq!(tok_custom.encode("123").unwrap(), vec![260]);
+
+        // 2. Null pretokenize_regex falls back to DEFAULT_QWEN_SPLIT_PATTERN (single-digit \p{N}).
+        let dir_null = temp_dir("tik-null-regex");
+        fs::write(dir_null.join("tiktoken.model"), &tik_doc).unwrap();
+        fs::write(
+            dir_null.join("tokenizer_config.json"),
+            json!({ "pretokenize_regex": null }).to_string(),
+        )
+        .unwrap();
+        let tok_null = Qwen4Tokenizer::open_dir(&dir_null).unwrap();
+        assert_eq!(
+            tok_null.encode("123").unwrap(),
+            vec![u32::from(b'1'), u32::from(b'2'), u32::from(b'3')]
+        );
+
+        // 3. Invalid regex returns Err(ChatError::Regex) without panicking.
+        let dir_bad = temp_dir("tik-bad-regex");
+        fs::write(dir_bad.join("tiktoken.model"), &tik_doc).unwrap();
+        fs::write(
+            dir_bad.join("tokenizer_config.json"),
+            json!({ "pretokenize_regex": "[unclosed" }).to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            Qwen4Tokenizer::open_dir(&dir_bad),
+            Err(ChatError::Regex(_))
+        ));
+
+        // 4. Empty regex returns Err(ChatError::Regex).
+        let dir_empty = temp_dir("tik-empty-regex");
+        fs::write(dir_empty.join("tiktoken.model"), &tik_doc).unwrap();
+        fs::write(
+            dir_empty.join("tokenizer_config.json"),
+            json!({ "pretokenize_regex": "" }).to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            Qwen4Tokenizer::open_dir(&dir_empty),
+            Err(ChatError::Regex(_))
+        ));
+
+        // 5. Non-string pretokenize_regex returns Err(ChatError::TokenizerFormat).
+        let dir_type = temp_dir("tik-type-regex");
+        fs::write(dir_type.join("tiktoken.model"), &tik_doc).unwrap();
+        fs::write(
+            dir_type.join("tokenizer_config.json"),
+            json!({ "pretokenize_regex": 42 }).to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            Qwen4Tokenizer::open_dir(&dir_type),
+            Err(ChatError::TokenizerFormat(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir_custom);
+        let _ = fs::remove_dir_all(&dir_null);
+        let _ = fs::remove_dir_all(&dir_bad);
+        let _ = fs::remove_dir_all(&dir_empty);
+        let _ = fs::remove_dir_all(&dir_type);
     }
 }

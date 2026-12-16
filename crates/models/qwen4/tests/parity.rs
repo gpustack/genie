@@ -418,6 +418,7 @@ struct SyntheticMlpOverrides {
     shared_expert_intermediate_size: Option<usize>,
     routed_expert_mode: Option<LinearWeightMode>,
     router_and_shared_gate_mode: Option<LinearWeightMode>,
+    shared_expert_gate_mode: Option<LinearWeightMode>,
     separate_hc_bf16_inject: bool,
 }
 
@@ -1109,7 +1110,10 @@ fn build_synthetic_checkpoint_inner(
             &det_vec(h * shared_inter, base + 56, 0.06),
             mode,
         );
-        let shared_expert_gate = match mlp_overrides.router_and_shared_gate_mode {
+        let shared_expert_gate = match mlp_overrides
+            .shared_expert_gate_mode
+            .or(mlp_overrides.router_and_shared_gate_mode)
+        {
             Some(sg_mode) => sb.push_linear(
                 &format!("{mp}.shared_expert_gate"),
                 1,
@@ -3577,6 +3581,7 @@ fn q8g64_mlp_quad_r1_and_fused_shared_overlap_parity_vs_cpu() {
             shared_expert_intermediate_size: Some(64),
             routed_expert_mode: Some(q4_mode),
             router_and_shared_gate_mode: Some(q8_mode),
+            shared_expert_gate_mode: None,
             separate_hc_bf16_inject: true,
         },
     );
@@ -3674,6 +3679,263 @@ fn q8g64_mlp_quad_r1_and_fused_shared_overlap_parity_vs_cpu() {
                     "Q8G64 MLP r=1 decode step {step} after prefill failed: cos={step_cos}, max_diff={step_diff}, argmax_ok={step_ok}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn tokenizer_parity_ignore_merges_combining_marks_and_pretokenize_regex() {
+    use qwen4::chat::{Qwen4Tokenizer, DEFAULT_QWEN_SPLIT_PATTERN};
+
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    let mut is_direct = [false; 256];
+    for slot in &mut is_direct[33..=126] {
+        *slot = true;
+    }
+    for slot in &mut is_direct[161..=172] {
+        *slot = true;
+    }
+    for slot in &mut is_direct[174..=255] {
+        *slot = true;
+    }
+    let mut byte_to_char = ['\0'; 256];
+    let mut extra = 0u32;
+    for b in 0usize..256 {
+        byte_to_char[b] = if is_direct[b] {
+            char::from_u32(b as u32).unwrap()
+        } else {
+            let c = char::from_u32(256 + extra).unwrap();
+            extra += 1;
+            c
+        };
+    }
+    let to_bpe = |bytes: &[u8]| -> String {
+        bytes
+            .iter()
+            .map(|&b| byte_to_char[usize::from(b)])
+            .collect()
+    };
+
+    let cjk = "网络安全"; // 4 CJK chars, 12 UTF-8 bytes, no 2-piece merge chain.
+    let accent = "e\u{0301}";
+
+    let mut tik_lines = Vec::new();
+    for b in 0u8..=255 {
+        tik_lines.push(format!("{} {b}", encode_b64(&[b])));
+    }
+    tik_lines.push(format!("{} 300", encode_b64(cjk.as_bytes())));
+    tik_lines.push(format!("{} 301", encode_b64(accent.as_bytes())));
+    let tik_dir = TempDir::new("tok_parity_tik");
+    fs::write(tik_dir.path().join("tiktoken.model"), tik_lines.join("\n")).unwrap();
+    fs::write(
+        tik_dir.path().join("tokenizer_config.json"),
+        json!({ "pretokenize_regex": DEFAULT_QWEN_SPLIT_PATTERN }).to_string(),
+    )
+    .unwrap();
+    let tok_tik = Qwen4Tokenizer::open_dir(tik_dir.path()).unwrap();
+
+    let mut vocab = Map::new();
+    for b in 0u8..=255 {
+        vocab.insert(byte_to_char[usize::from(b)].to_string(), json!(b as u32));
+    }
+    vocab.insert(to_bpe(cjk.as_bytes()), json!(300));
+    vocab.insert(to_bpe(accent.as_bytes()), json!(301));
+    let json_dir = TempDir::new("tok_parity_json");
+    fs::write(
+        json_dir.path().join("tokenizer.json"),
+        json!({
+            "version": "1.0",
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": DEFAULT_QWEN_SPLIT_PATTERN },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": vocab,
+                "merges": []
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok_json = Qwen4Tokenizer::open_dir(json_dir.path()).unwrap();
+
+    for sample in [cjk, accent, "网络安全 e\u{0301}"] {
+        let tik_ids = tok_tik.encode(sample).unwrap();
+        let json_ids = tok_json.encode(sample).unwrap();
+        assert_eq!(
+            json_ids, tik_ids,
+            "TokenizerJson(ignore_merges=true) must match Tiktoken bit-for-bit on {sample:?}"
+        );
+    }
+    assert_eq!(tok_tik.encode(cjk).unwrap(), vec![300]);
+    assert_eq!(tok_tik.encode(accent).unwrap(), vec![301]);
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn fused_router_and_quantized_shared_expert_gate_q5_q6_q8_gpu_parity_vs_cpu() {
+    // Reference: Qwen4CpuModel FP32 oracle built from exact dequantized weights.
+    // Tolerance: min row cosine >= 0.9995 and exact argmax parity across Q5/Q6/Q8
+    // `shared_expert_gate` fused with BF16 `router_gate` at load time.
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+
+    for bits in [QuantBits::Q5, QuantBits::Q6, QuantBits::Q8] {
+        let sg_mode = LinearWeightMode::Affine {
+            bits,
+            group_size: 64,
+        };
+        let tag = format!("fused_shared_gate_q{}", bits.bits());
+        let fixture = build_synthetic_checkpoint_inner(
+            &tag,
+            q4_mode,
+            MoeStorageKind::SwitchMlp,
+            false,
+            false,
+            0,
+            16,
+            false,
+            &[],
+            128,
+            false,
+            SyntheticMlpOverrides {
+                num_experts: Some(128),
+                num_experts_per_tok: Some(4),
+                moe_intermediate_size: Some(64),
+                shared_expert_intermediate_size: Some(64),
+                routed_expert_mode: Some(q4_mode),
+                router_and_shared_gate_mode: None,
+                shared_expert_gate_mode: Some(sg_mode),
+                separate_hc_bf16_inject: false,
+            },
+        );
+
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(KvFormat::Fp32)
+                .with_activation_format(ActivationFormat::Auto)
+                .with_load_vision(false),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "open fused Q{} shared_expert_gate model: {err}",
+                bits.bits()
+            )
+        });
+
+        let vocab = fixture.cpu_model.config.vocab_size;
+
+        for &tokens in &[1usize, 4] {
+            let prompt: Vec<u32> = (0..tokens).map(|i| ((i * 13 + 5) % vocab) as u32).collect();
+            let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+            let cpu_logits = fixture
+                .cpu_model
+                .forward(&prompt, None, &mut cpu_cache)
+                .unwrap();
+
+            let mut sess = model.create_session(64).unwrap();
+            let instrument = std::sync::Arc::new(metal::attribution::Instrument::new());
+            let setting = metal::attribution::Setting {
+                instrument: instrument.clone(),
+                split: metal::attribution::Split::Off,
+                wait_each: false,
+            };
+            let gpu_logits = metal::attribution::with_setting(setting, || {
+                if tokens == 1 {
+                    model.forward_decode(&mut sess, prompt[0], None).unwrap()
+                } else {
+                    model
+                        .forward_prefill(&mut sess, &prompt, None, None)
+                        .unwrap()
+                }
+            });
+            let forwards = instrument.take_forwards();
+            let mut total_dispatches: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for fwd in &forwards {
+                for (k, &v) in &fwd.kernel_dispatches {
+                    *total_dispatches.entry(k.clone()).or_insert(0) += v;
+                }
+            }
+            if tokens == 4 {
+                let fused_dispatches = total_dispatches
+                    .get(metal::nn::gated_hc::BF16_ROUTER_SHARED_GATE_F16X_KERNEL)
+                    .copied()
+                    .unwrap_or(0)
+                    + total_dispatches
+                        .get(metal::nn::gated_hc::BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL)
+                        .copied()
+                        .unwrap_or(0);
+                assert_eq!(
+                    fused_dispatches,
+                    4,
+                    "Q{} shared_expert_gate must fuse with BF16 router_gate and dispatch fused router+shared kernel in all 4 layers: {total_dispatches:?}",
+                    bits.bits()
+                );
+                let prefix = format!("q{}_", bits.bits());
+                let unfused_q_dispatches: usize = total_dispatches
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .map(|(_, &v)| v)
+                    .sum();
+                assert_eq!(
+                    unfused_q_dispatches,
+                    0,
+                    "Q{} shared_expert_gate must not fall back to unfused {}* dispatch: {total_dispatches:?}",
+                    bits.bits(),
+                    prefix
+                );
+            }
+
+            let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+            let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+            assert!(
+                cos >= 0.9995 && argmax_ok,
+                "fused Q{} shared_expert_gate parity failed at tokens={tokens}: cos={cos}, max_diff={max_diff}, argmax_ok={argmax_ok}",
+                bits.bits()
+            );
         }
     }
 }

@@ -162,10 +162,11 @@ use crate::qsa::{
 };
 use crate::vision::{required_vision_kernels, Qwen4VisionError, Qwen4VisionTower, VisionGrid};
 use crate::weights::{
-    bf16_to_f32, cast_metadata_to_bf16, expand_g128_metadata_to_g64_bf16, f32_to_bf16_rne, Dtype,
-    GpuAffineWeight, GpuLinearWeight, HcSlotKind, LinearFormat, LoadedLinearBytes, MoeExpertLayout,
-    PlanarRepackBudget, PleMmapTable, QuantBits, Qwen4UploadContext, Qwen4WeightError,
-    Qwen4Weights, StackedLinearSpec, SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
+    bf16_to_f32, cast_metadata_to_bf16, dequantize_affine_row_f32,
+    expand_g128_metadata_to_g64_bf16, f32_to_bf16_rne, Dtype, GpuAffineWeight, GpuLinearWeight,
+    HcSlotKind, LinearFormat, LoadedLinearBytes, MoeExpertLayout, PlanarRepackBudget, PleMmapTable,
+    QuantBits, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights, StackedLinearSpec,
+    SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
 };
 
 // ---------------------------------------------------------------------------
@@ -16224,10 +16225,6 @@ fn load_moe_layer(
     })
 }
 
-fn bf16_le_to_f32(lo: u8, hi: u8) -> f32 {
-    f32::from_bits(u32::from(u16::from_le_bytes([lo, hi])) << 16)
-}
-
 fn try_build_router_and_shared_gate_bf16(
     device: &Device,
     router_gate: &mut GpuLinearWeight,
@@ -16254,27 +16251,37 @@ fn try_build_router_and_shared_gate_bf16(
             weight,
         } if *in_features == h => weight.read_range(0, h * size_of::<u16>())?,
         GpuLinearWeight::AffineG64(aff)
-            if aff.bits == QuantBits::Q4
-                && aff.out_features == 1
+            if aff.out_features == 1
                 && aff.in_features == h
-                && h.is_multiple_of(QUANT_GROUP_64) =>
+                && aff.group_size > 0
+                && h > 0
+                && h.is_multiple_of(aff.group_size)
+                && h.is_multiple_of(32) =>
         {
-            let groups = h / QUANT_GROUP_64;
-            let w_raw = aff.weight.read_range(0, (h / 8) * size_of::<u32>())?;
-            let s_raw = aff.scales.read_range(0, groups * size_of::<u16>())?;
-            let b_raw = aff.biases.read_range(0, groups * size_of::<u16>())?;
-            let mut vals = Vec::with_capacity(h);
-            for g in 0..groups {
-                let scale = bf16_le_to_f32(s_raw[2 * g], s_raw[2 * g + 1]);
-                let bias = bf16_le_to_f32(b_raw[2 * g], b_raw[2 * g + 1]);
-                for w_idx in 0..8 {
-                    let off = (g * 8 + w_idx) * 4;
-                    let word = u32::from_le_bytes(w_raw[off..off + 4].try_into().unwrap());
-                    for nib in 0..8 {
-                        let q = ((word >> (nib * 4)) & 0xF) as f32;
-                        vals.push(scale.mul_add(q, bias));
-                    }
-                }
+            let packed_bytes = aff.bits.packed_words(h) * size_of::<u32>();
+            let meta_bytes = (h / aff.group_size) * size_of::<u16>();
+            if aff.weight.len() < packed_bytes
+                || aff.scales.len() < meta_bytes
+                || aff.biases.len() < meta_bytes
+            {
+                return Ok(None);
+            }
+            let w_raw = aff.weight.read_range(0, packed_bytes)?;
+            let s_raw = aff.scales.read_range(0, meta_bytes)?;
+            let b_raw = aff.biases.read_range(0, meta_bytes)?;
+            let mut vals = vec![0.0f32; h];
+            if dequantize_affine_row_f32(
+                &w_raw,
+                &s_raw,
+                &b_raw,
+                aff.bits,
+                aff.group_size,
+                Dtype::Bf16,
+                &mut vals,
+            )
+            .is_err()
+            {
+                return Ok(None);
             }
             f32_slice_to_bf16_le_bytes(&vals)
         }
@@ -17529,6 +17536,160 @@ mod tests {
             let (delta_snap, delta_i8) = gpu_cap.materialize_chunked(&meta_delta).unwrap();
             assert_eq!(delta_snap, ref_snap);
             assert_eq!(delta_i8.as_deref(), Some(ref_i8.as_slice()));
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn router_and_shared_gate_bf16_fuses_q4_q5_q6_q8_and_matches_fp64_reference() {
+        // Reference: independent FP64 CPU affine dequantization `q * scale + bias`
+        // rounded to BF16 (tolerance: exact BF16 bit match, max_abs_err <= 1e-6 vs
+        // BF16-rounded FP64 reference).
+        const TOLERANCE_ABS: f64 = 1e-6;
+        let device = Device::open(&[]).expect("open Metal device");
+        let num_experts = 8usize;
+        let h = 128usize;
+
+        let router_vals: Vec<f32> = (0..num_experts * h)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let router_bf16_bytes = f32_slice_to_bf16_le_bytes(&router_vals);
+
+        for bits in [QuantBits::Q4, QuantBits::Q5, QuantBits::Q6, QuantBits::Q8] {
+            for group_size in [32usize, 64, 128] {
+                let b = bits.bits() as usize;
+                let q_max = (1u32 << b) - 1;
+                let groups = h / group_size;
+                let words_per_row = bits.packed_words(h);
+
+                let mut packed_words = vec![0u32; words_per_row];
+                let mut scales_bytes = Vec::with_capacity(groups * 2);
+                let mut biases_bytes = Vec::with_capacity(groups * 2);
+                let mut ref_bf16_bits = Vec::with_capacity(h);
+
+                for g in 0..groups {
+                    let s_bf16 = f32_to_bf16_rne(0.03125 + (g as f32) * 0.0175);
+                    let b_bf16 = f32_to_bf16_rne(-0.75 + (g as f32) * 0.21);
+                    scales_bytes.extend_from_slice(&s_bf16.to_le_bytes());
+                    biases_bytes.extend_from_slice(&b_bf16.to_le_bytes());
+                    let scale_f64 = f64::from(bf16_to_f32(s_bf16));
+                    let bias_f64 = f64::from(bf16_to_f32(b_bf16));
+
+                    for i in 0..group_size {
+                        let col = g * group_size + i;
+                        let q = (col as u32 * 7 + g as u32 * 3 + b as u32) % (q_max + 1);
+                        let bit_pos = col * b;
+                        let word_idx = bit_pos >> 5;
+                        let bit_off = bit_pos & 31;
+                        packed_words[word_idx] |= q << bit_off;
+                        if bit_off + b > 32 {
+                            packed_words[word_idx + 1] |= q >> (32 - bit_off);
+                        }
+                        let ref_f64 = f64::from(q) * scale_f64 + bias_f64;
+                        ref_bf16_bits.push(f32_to_bf16_rne(ref_f64 as f32));
+                    }
+                }
+
+                let packed_bytes = u32_slice_to_le_bytes(&packed_words);
+                let mut router_gate = GpuLinearWeight::Bf16 {
+                    out_features: num_experts,
+                    in_features: h,
+                    weight: device.buffer_from_bytes(&router_bf16_bytes).unwrap(),
+                };
+                let shared_gate = GpuLinearWeight::AffineG64(GpuAffineWeight {
+                    bits,
+                    group_size,
+                    out_features: 1,
+                    in_features: h,
+                    weight: device.buffer_from_bytes(&packed_bytes).unwrap(),
+                    scales: device.buffer_from_bytes(&scales_bytes).unwrap(),
+                    biases: device.buffer_from_bytes(&biases_bytes).unwrap(),
+                    expanded_from_g128: false,
+                });
+
+                let combined =
+                    try_build_router_and_shared_gate_bf16(&device, &mut router_gate, &shared_gate)
+                        .expect("try_build_router_and_shared_gate_bf16 should succeed")
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "expected fused router+shared buffer for bits={bits:?} group_size={group_size}"
+                            )
+                        });
+
+                let expected_total_bytes = (num_experts + 1) * h * size_of::<u16>();
+                let got_all = combined.read_range(0, expected_total_bytes).unwrap();
+                assert_eq!(
+                    &got_all[..router_bf16_bytes.len()],
+                    router_bf16_bytes.as_slice(),
+                    "router rows must remain bit-exact for bits={bits:?} group_size={group_size}"
+                );
+                let got_shared = &got_all[router_bf16_bytes.len()..];
+                for col in 0..h {
+                    let got_bits =
+                        u16::from_le_bytes([got_shared[2 * col], got_shared[2 * col + 1]]);
+                    let exp_bits = ref_bf16_bits[col];
+                    let err =
+                        (f64::from(bf16_to_f32(got_bits)) - f64::from(bf16_to_f32(exp_bits))).abs();
+                    assert!(
+                        got_bits == exp_bits && err <= TOLERANCE_ABS,
+                        "mismatch at bits={bits:?} group_size={group_size} col={col}: got=0x{got_bits:04x} exp=0x{exp_bits:04x} err={err}"
+                    );
+                }
+
+                // Router gate handle was rebound to a view of the combined buffer.
+                match &router_gate {
+                    GpuLinearWeight::Bf16 {
+                        out_features,
+                        in_features,
+                        weight,
+                    } => {
+                        assert_eq!((*out_features, *in_features), (num_experts, h));
+                        assert_eq!(
+                            weight.read_range(0, router_bf16_bytes.len()).unwrap(),
+                            router_bf16_bytes
+                        );
+                    }
+                    other => panic!("expected Bf16 router_gate view, got {other:?}"),
+                }
+            }
+        }
+
+        // Negative controls: unsupported layouts must fail open to Ok(None) without panicking.
+        let make_router = || GpuLinearWeight::Bf16 {
+            out_features: num_experts,
+            in_features: h,
+            weight: device.buffer_from_bytes(&router_bf16_bytes).unwrap(),
+        };
+        for (label, bad_group_size, bad_out, bad_in, trunc_weight) in [
+            ("zero_group_size", 0usize, 1usize, h, false),
+            ("indivisible_group_size", 48, 1, h, false),
+            ("multi_row_shared_gate", 64, 2, h, false),
+            ("mismatched_in_features", 64, 1, h - 64, false),
+            ("truncated_weight_buffer", 64, 1, h, true),
+        ] {
+            let mut router_gate = make_router();
+            let w_len = if trunc_weight {
+                4
+            } else {
+                QuantBits::Q5.packed_words(bad_in) * size_of::<u32>() * bad_out
+            };
+            let groups = bad_in.checked_div(bad_group_size).unwrap_or(1).max(1);
+            let bad_shared = GpuLinearWeight::AffineG64(GpuAffineWeight {
+                bits: QuantBits::Q5,
+                group_size: bad_group_size,
+                out_features: bad_out,
+                in_features: bad_in,
+                weight: device.buffer(w_len.max(4)).unwrap(),
+                scales: device.buffer(groups * bad_out * size_of::<u16>()).unwrap(),
+                biases: device.buffer(groups * bad_out * size_of::<u16>()).unwrap(),
+                expanded_from_g128: false,
+            });
+            let res = try_build_router_and_shared_gate_bf16(&device, &mut router_gate, &bad_shared)
+                .unwrap_or_else(|err| panic!("{label}: expected Ok(None), got Err({err})"));
+            assert!(
+                res.is_none(),
+                "{label}: expected Ok(None) for unsupported layout"
+            );
         }
     }
 }

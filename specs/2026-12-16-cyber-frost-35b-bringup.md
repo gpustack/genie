@@ -282,7 +282,7 @@ Wave 1 (`T1`, `T2`, `T3`, `T4`) has strictly disjoint `Owns:` scopes and `Blocke
       Acceptance: `speculator/` -> safe relative `config.json:speculative_config.model` -> `dflash2/` -> `hy4_flash` `dfly/` precedence with non-empty `.safetensors` checks is unified across `main.rs` (`generate`, `serve`, `RealModelLoader`), `models.rs`, and `planner.rs` (local and remote metadata); CLI help text documents both `<model>/speculator/` and `<model>/dflash2/`; unit tests prove precedence, `../` traversal rejection, empty-dir fallthrough, `--no-speculative`, and `754 MiB` planner byte accounting.
       Verify: `cargo test -p genie && cargo clippy -p genie --all-targets -- -D warnings`
 
-- [ ] **T2 · Qwen4 tokenizer `ignore_merges`/`\p{M}` parity & `Q5/Q6/Q8` `shared_expert_gate` fusion**
+- [x] **T2 · Qwen4 tokenizer `ignore_merges`/`\p{M}` parity & `Q5/Q6/Q8` `shared_expert_gate` fusion**
       Blocked by: None
       Owns: `crates/models/qwen4/src/{chat,model}.rs`, `crates/models/qwen4/tests/**`
       Gate: review
