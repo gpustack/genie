@@ -769,6 +769,7 @@ def _check_quantization(
                                     "but .scales/.biases exist",
                                 )
                             )
+                            continue
                         w_key = f"{base}{PACKED_SUFFIX}"
                         w_info = all_tensors.get(w_key)
                         if w_info is None:

@@ -192,6 +192,7 @@ def build_profile(
     drafter: dict | None = None,
     mtp: dict | None = None,
     preserve_sensitive: str | None = None,
+    method: str | None = None,
 ) -> dict:
     """Build the CF-13 profile from the configuration and the index."""
     metadata = _metadata_of(index)
@@ -208,7 +209,7 @@ def build_profile(
         classification = classification_from_index(index)
 
     adapter = resolve_model_adapter(config)
-    return adapter.build_profile(
+    profile = adapter.build_profile(
         config,
         metadata,
         weight_map,
@@ -220,6 +221,9 @@ def build_profile(
         mtp=mtp,
         preserve_sensitive=preserve_sensitive,
     )
+    if method is not None:
+        profile["method"] = method
+    return profile
 
 
 __all__ = [

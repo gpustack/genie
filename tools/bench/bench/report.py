@@ -527,49 +527,57 @@ def compute_eval_paired_comparisons(results: list[dict]) -> list[dict]:
         if len(arm_rows) < 2:
             continue
 
-        # Prefer genie baseline, then any baseline, then first arm as reference.
-        ref_idx = 0
-        for idx, (row, _) in enumerate(arm_rows):
-            if row.get("engine") == "genie" and row.get("variant", "baseline") == "baseline":
-                ref_idx = idx
-                break
-        else:
-            for idx, (row, _) in enumerate(arm_rows):
-                if row.get("variant", "baseline") == "baseline":
+        grouped_arms: dict[Any, list[tuple[dict, dict[str, bool]]]] = {}
+        for row, graded_map in arm_rows:
+            grouped_arms.setdefault(row.get("model"), []).append((row, graded_map))
+
+        for model_arms in grouped_arms.values():
+            if len(model_arms) < 2:
+                continue
+
+            # Prefer genie baseline, then any baseline, then first arm as reference.
+            ref_idx = 0
+            for idx, (row, _) in enumerate(model_arms):
+                if row.get("engine") == "genie" and row.get("variant", "baseline") == "baseline":
                     ref_idx = idx
                     break
+            else:
+                for idx, (row, _) in enumerate(model_arms):
+                    if row.get("variant", "baseline") == "baseline":
+                        ref_idx = idx
+                        break
 
-        ref_row, ref_map = arm_rows[ref_idx]
-        ref_label = _row_label(ref_row)
-        if ref_row.get("model"):
-            ref_label = f"{ref_row['model']}:{ref_label}"
+            ref_row, ref_map = model_arms[ref_idx]
+            ref_label = _row_label(ref_row)
+            if ref_row.get("model"):
+                ref_label = f"{ref_row['model']}:{ref_label}"
 
-        for idx, (other_row, other_map) in enumerate(arm_rows):
-            if idx == ref_idx:
-                continue
-            shared_ids = sorted(set(ref_map) & set(other_map))
-            shared_count = len(shared_ids)
-            if shared_count == 0:
-                continue
-            ref_passed = sum(1 for iid in shared_ids if ref_map[iid])
-            arm_passed = sum(1 for iid in shared_ids if other_map[iid])
-            ref_acc_pct = round(100.0 * ref_passed / shared_count, 2)
-            arm_acc_pct = round(100.0 * arm_passed / shared_count, 2)
-            delta_pp = round(100.0 * (arm_passed - ref_passed) / shared_count, 2)
-            arm_label = _row_label(other_row)
-            if other_row.get("model"):
-                arm_label = f"{other_row['model']}:{arm_label}"
-            comparisons.append({
-                "suite": suite,
-                "ref_label": ref_label,
-                "arm_label": arm_label,
-                "shared_count": shared_count,
-                "ref_passed": ref_passed,
-                "arm_passed": arm_passed,
-                "ref_acc_pct": ref_acc_pct,
-                "arm_acc_pct": arm_acc_pct,
-                "delta_pp": delta_pp,
-            })
+            for idx, (other_row, other_map) in enumerate(model_arms):
+                if idx == ref_idx:
+                    continue
+                shared_ids = sorted(set(ref_map) & set(other_map))
+                shared_count = len(shared_ids)
+                if shared_count == 0:
+                    continue
+                ref_passed = sum(1 for iid in shared_ids if ref_map[iid])
+                arm_passed = sum(1 for iid in shared_ids if other_map[iid])
+                ref_acc_pct = round(100.0 * ref_passed / shared_count, 2)
+                arm_acc_pct = round(100.0 * arm_passed / shared_count, 2)
+                delta_pp = round(100.0 * (arm_passed - ref_passed) / shared_count, 2)
+                arm_label = _row_label(other_row)
+                if other_row.get("model"):
+                    arm_label = f"{other_row['model']}:{arm_label}"
+                comparisons.append({
+                    "suite": suite,
+                    "ref_label": ref_label,
+                    "arm_label": arm_label,
+                    "shared_count": shared_count,
+                    "ref_passed": ref_passed,
+                    "arm_passed": arm_passed,
+                    "ref_acc_pct": ref_acc_pct,
+                    "arm_acc_pct": arm_acc_pct,
+                    "delta_pp": delta_pp,
+                })
     return comparisons
 
 

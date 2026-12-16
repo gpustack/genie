@@ -909,6 +909,8 @@ def _send_eval_request(
         if cancel_event.is_set():
             raise InterruptedError("canceled at deadline")
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=config.request_timeout_s)
+        registered = False
+        succeeded = False
         try:
             conn.connect()
             with conns_lock:
@@ -923,10 +925,9 @@ def _send_eval_request(
                             sock.close()
                         except OSError:
                             pass
-                    conn.close()
-                    conn = None
                     raise InterruptedError("canceled at deadline")
                 active_conns.add(conn)
+                registered = True
             conn.request(
                 "POST",
                 "/v1/chat/completions",
@@ -934,30 +935,30 @@ def _send_eval_request(
                 headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
             )
             resp = conn.getresponse()
+            succeeded = True
             break
         except InterruptedError:
             raise
         except (BrokenPipeError, ConnectionResetError, ConnectionRefusedError, http.client.RemoteDisconnected):
-            with conns_lock:
-                if conn is not None:
-                    active_conns.discard(conn)
-            if conn is not None:
-                conn.close()
-                conn = None
             if cancel_event.is_set():
                 raise InterruptedError("canceled at deadline")
             if attempt == 3:
                 raise
             time.sleep(0.02 * (attempt + 1))
-        except OSError:
-            with conns_lock:
-                if conn is not None:
-                    active_conns.discard(conn)
-            if conn is not None:
-                conn.close()
+        except (OSError, http.client.HTTPException) as exc:
             if cancel_event.is_set():
-                raise InterruptedError("canceled at deadline")
+                raise InterruptedError("canceled at deadline") from exc
             raise
+        finally:
+            if not succeeded:
+                if registered:
+                    with conns_lock:
+                        active_conns.discard(conn)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                conn = None
 
     assert conn is not None and resp is not None
     try:
@@ -1014,7 +1015,7 @@ def _send_eval_request(
         if cancel_event.is_set():
             raise InterruptedError("canceled at deadline")
         return "".join(reasoning_parts), "".join(content_parts), (finish_reason or "unknown")
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         if cancel_event.is_set():
             raise InterruptedError("canceled at deadline") from exc
         raise

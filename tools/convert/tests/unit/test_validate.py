@@ -191,12 +191,12 @@ class ShardValidationTest(unittest.TestCase):
                 ),
                 f"expected config.json false-override .scales/.biases rejection, got: {findings}",
             )
-            self.assertTrue(
+            self.assertFalse(
                 any(
-                    f.key == f"{target_mod}.weight" and "U32" in f.detail and "BF16" in f.detail
+                    f.key == f"{target_mod}.weight" and "has dtype" in f.detail
                     for f in findings
                 ),
-                f"expected config.json false-override non-BF16 (U32) rejection, got: {findings}",
+                f"did not expect duplicate dtype finding when .scales/.biases exist: {findings}",
             )
 
             # Case 2: module marked false in both config.json and index.json with stray .scales only.

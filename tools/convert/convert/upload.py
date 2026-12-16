@@ -521,35 +521,41 @@ def _prepare_model_card_for_upload(out: Path, repo_id: str) -> None:
     index_path = out / "index.json"
     profile_path = out / "profile.json"
     config_path = out / "config.json"
-    index_doc = (
-        json.loads(index_path.read_text(encoding="utf-8"))
-        if index_path.is_file()
-        else {}
-    )
-    profile_doc = (
-        json.loads(profile_path.read_text(encoding="utf-8"))
-        if profile_path.is_file()
-        else {}
-    )
-    config_doc = (
-        json.loads(config_path.read_text(encoding="utf-8"))
-        if config_path.is_file()
-        else {}
-    )
-    meta = index_doc.get("metadata", {}) if isinstance(index_doc, dict) else {}
+
+    def _load_optional_json(path: Path):
+        if not path.is_file():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise UploadError(f"{path.name} is unreadable: {exc}") from None
+
+    index_doc = _load_optional_json(index_path)
+    profile_doc = _load_optional_json(profile_path)
+    config_doc = _load_optional_json(config_path)
+    raw_meta = index_doc.get("metadata", {}) if isinstance(index_doc, dict) else {}
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
     quant = meta.get("quantization") if isinstance(meta.get("quantization"), dict) else {}
     source_shards = meta.get("source_shards")
     shard_count = len(source_shards) if isinstance(source_shards, dict) else None
+    method = (
+        profile_doc.get("method")
+        if isinstance(profile_doc, dict) and isinstance(profile_doc.get("method"), str) and profile_doc.get("method")
+        else "rtn"
+    )
+    preserve_sensitive = (
+        profile_doc.get("preserve_sensitive")
+        if isinstance(profile_doc, dict)
+        else None
+    )
+    if preserve_sensitive is None:
+        preserve_sensitive = meta.get("preserve_sensitive")
     ensure_model_card(
         out,
         source_label=out.name,
         quantization=quant,
-        method="rtn",
-        preserve_sensitive=(
-            profile_doc.get("preserve_sensitive")
-            if isinstance(profile_doc, dict)
-            else meta.get("preserve_sensitive")
-        ),
+        method=method,
+        preserve_sensitive=preserve_sensitive,
         speculator=(
             profile_doc.get("speculator") or profile_doc.get("drafter")
             if isinstance(profile_doc, dict)

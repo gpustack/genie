@@ -26,6 +26,7 @@ from bench.config import (
     DEFAULT_AGENTX_DATASET,
     DEFAULT_AGENTX_DURATION_S,
     DEFAULT_EVAL_CONCURRENCY,
+    DEFAULT_EVAL_CONTEXT_LENGTH,
     DEFAULT_EVAL_DRAIN_TIMEOUT_S,
     DEFAULT_EVAL_SEED,
     DEFAULT_TEXT_SUITES,
@@ -209,7 +210,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            f"Server context capacity (default: 8192, or {DEFAULT_AGENTX_CONTEXT_LENGTH} when agentx suite is active)."
+            f"Server context capacity (default: 8192, {DEFAULT_AGENTX_CONTEXT_LENGTH} when agentx suite is active, "
+            f"or {DEFAULT_EVAL_CONTEXT_LENGTH} when an eval suite runs at high/xhigh reasoning effort)."
         ),
     )
     parser.add_argument("--no-update", action="store_true", help="Do not git-pull existing engine checkouts.")

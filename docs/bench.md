@@ -166,14 +166,14 @@ python3 tools/bench/run.py \
 | `--engine-bin <engine>=<path>` | none | Use an existing executable for an engine (repeatable) |
 | `--pin <engine>=<ref>` | none | Pin an engine repository to a specific commit or tag (repeatable) |
 | `--eval-duration <secs>` | `0` (full dataset) | Wall-clock budget per dataset eval suite (`seceval`, `humaneval`, `math500`, `aime2024`) |
-| `--eval-drain-timeout <secs>` | `60` | Seconds to drain in-flight eval requests after `--eval-duration` expires before cancelling stragglers |
+| `--eval-drain-timeout <secs>` | `120` | Seconds to drain in-flight eval requests after `--eval-duration` expires before cancelling stragglers |
 | `--eval-max-items <n>` | none | Optional cap on deterministically shuffled items per dataset eval suite |
 | `--eval-concurrency <n>` | `4` | Concurrent in-flight requests during dataset eval suites |
 | `--eval-reasoning-effort <lvl>` | none | Reasoning effort (`off`/`none`/`low`/`medium`/`high`/`xhigh`; `high`/`xhigh` auto-raise context and `max_tokens` to `32768`) |
 | `--eval-temperature <f>` / `--eval-top-p` / `--eval-top-k` | `0.0` / none / none | Sampling controls for dataset eval suites |
 | `--eval-seed <n>` | `42` | Deterministic seed for dataset shuffling and sampling |
 | `--eval-max-tokens <n>` | auto (`32768` under `high`/`xhigh`) | Max output tokens per eval request |
-| `--eval-dataset-dir <dir>` | `$BENCH_HOME/datasets` | Optional local directory of dataset files for offline runs |
+| `--eval-dataset-dir <dir>` | none (`None`) | Optional local directory of dataset files for offline runs (automatically caches verified datasets under `$BENCH_HOME/datasets/<suite>/`) |
 
 ## Measured Metrics
 
@@ -181,7 +181,7 @@ python3 tools/bench/run.py \
 - **Steady-State Decode & DFlash2 Speedup** (`decode`): median post-TTFT decode throughput (`(tokens - 1) / (eof - ttft)`) at `temperature = 0`, plus automatic `DFlash2 Speedup` (`decode_dflash2 / decode_baseline`, formatted as `N.NN× (+P.P%)`) and TTFT delta (`ms`) for toggleable engines.
 - **Cached TTFT** (`cached`): replay TTFT (`ms`) on a repeated prompt prefix with prefix caching enabled.
 - **Concurrent Aggregate Decode** (`concurrent`): aggregate output `tok/s` across `N` simultaneous streaming clients.
-- **Generic Accuracy & Anti-Collapse Eval Suites** (`seceval`, `humaneval`, `math500`, `aime2024`): commit-pinned, SHA-256-verified datasets (`XuanwuAI/SecEval`, `openai/human-eval` in a macOS `sandbox-exec` + `ulimit` subprocess, `HuggingFaceH4/MATH-500`, `QwenLM/Qwen2.5-Math` AIME24 — see [tools/bench/README.md](../tools/bench/README.md) for exact commit SHAs) reporting accuracy, `repetition_collapse_count`, `truncated_thinking_count`, `empty_answer_count`, and paired `item_id` intersection `Delta pp` across arms.
+- **Generic Accuracy & Anti-Collapse Eval Suites** (`seceval`, `humaneval`, `math500`, `aime2024`): commit-pinned, SHA-256-verified datasets (`XuanwuAI/SecEval`, `openai/human-eval` in a macOS `sandbox-exec` + `ulimit` subprocess, `HuggingFaceH4/MATH-500`, `QwenLM/Qwen2.5-Math` AIME24 — see [tools/bench/README.md](../tools/bench/README.md) for exact commit SHAs) reporting accuracy, `eval_<suite>_repetition_collapse`, `eval_<suite>_truncated_thinking`, `eval_<suite>_empty_answer`, and paired `item_id` intersection `Delta pp` across arms.
 - **Guardrails**: peak resident memory (`Peak RSS GiB`) and greedy prefix agreement against the same model's `genie` baseline.
 
 ## Benchmark Results

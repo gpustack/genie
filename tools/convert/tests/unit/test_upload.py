@@ -640,6 +640,87 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
         self.assertEqual(code2, 1)
         self.assertIn("--speculator-source-repo requires", err2.getvalue())
 
+    def test_speculator_source_repo_does_not_clobber_bundle_drafter_source(self):
+        spec_dir = _build_speculator_dir(self.tmp / "spec_primary")
+        drafter_dir = _build_speculator_dir(self.tmp / "Local-DFlash2-Drafter")
+        out = self.tmp / "out_both_spec_and_drafter"
+        convert_model(
+            self.source,
+            out,
+            preset="q4-dynamic",
+            speculator=spec_dir,
+            bundle_drafter=drafter_dir,
+            speculator_source_repo="org/Primary-Speculator",
+            quantize_backend="stdlib",
+        )
+        profile = json.loads((out / "profile.json").read_text(encoding="utf-8"))
+        index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(profile["speculator"]["source"], "org/Primary-Speculator")
+        self.assertEqual(profile["drafter"]["source"], "Local-DFlash2-Drafter")
+        self.assertEqual(index["metadata"]["drafter"]["source"], "Local-DFlash2-Drafter")
+
+    def test_prepare_model_card_raises_upload_error_on_malformed_json(self):
+        from convert.convert.upload import _prepare_model_card_for_upload
+
+        out = self.tmp / "out_malformed_profile"
+        convert_model(self.source, out, preset="q4", quantize_backend="stdlib")
+        (out / "README.md").unlink()
+        (out / "profile.json").write_text("{not valid json", encoding="utf-8")
+
+        with self.assertRaises(UploadError) as caught:
+            _prepare_model_card_for_upload(out, "org/model-q4")
+        self.assertIn("profile.json is unreadable", str(caught.exception))
+
+        fake_hub = mock.MagicMock()
+        with mock.patch("convert.convert.upload.importlib.import_module", return_value=fake_hub):
+            with self.assertRaises(UploadError) as caught_upload:
+                upload_model_dir(out, "org/model-q4", token="hf_secret_123")
+        self.assertIn("profile.json is unreadable", str(caught_upload.exception))
+        fake_hub.HfApi.assert_not_called()
+
+    def test_awq_method_and_preserve_sensitive_fallback_in_model_card(self):
+        from convert.convert.awq import AwqPlan
+        from convert.convert.upload import _prepare_model_card_for_upload
+
+        out = self.tmp / "out_awq_card"
+        norm_key = "model.language_model.layers.0.input_layernorm.weight"
+        proj_key = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+        scales = tuple(2.0 if i < 8 else 0.8 for i in range(64))
+        plan = AwqPlan(
+            norm_scales={norm_key: scales},
+            weight_scales={proj_key: scales},
+            summary={"groups_calibrated": 1, "mean_alpha": 0.5},
+        )
+        convert_model(
+            self.source,
+            out,
+            preset="q4-dynamic",
+            method="awq",
+            awq_plan=plan,
+            preserve_sensitive="gates",
+            quantize_backend="stdlib",
+        )
+        profile_path = out / "profile.json"
+        profile_doc = json.loads(profile_path.read_text(encoding="utf-8"))
+        self.assertEqual(profile_doc["method"], "awq")
+
+        # Legacy/partial profile_doc dict missing preserve_sensitive falls back to index.json metadata.
+        del profile_doc["preserve_sensitive"]
+        profile_path.write_text(json.dumps(profile_doc), encoding="utf-8")
+        (out / "README.md").unlink()
+        _prepare_model_card_for_upload(out, "org/model-awq")
+        card = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("awq", card.lower())
+        self.assertNotIn("**Method:** `rtn`", card)
+        self.assertIn("gates", card)
+
+        # profile_doc == null (None) also falls back cleanly to index.json metadata and default method.
+        profile_path.write_text("null", encoding="utf-8")
+        (out / "README.md").unlink()
+        _prepare_model_card_for_upload(out, "org/model-awq")
+        card_null = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("gates", card_null)
+
 
 if __name__ == "__main__":
     unittest.main()

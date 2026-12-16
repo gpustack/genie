@@ -1314,6 +1314,9 @@ class Qwen4ConverterTest(unittest.TestCase):
         self.assertIn("reasoning_effort", DEFAULT_QWEN4_CHAT_TEMPLATE)
         self.assertNotIn("{% generation", DEFAULT_QWEN4_CHAT_TEMPLATE)
         self.assertNotIn("{%- generation", DEFAULT_QWEN4_CHAT_TEMPLATE)
+        self.assertIn("Reasoning effort is set to ", DEFAULT_QWEN4_CHAT_TEMPLATE)
+        self.assertIn(r"<|im_start|>assistant\n", DEFAULT_QWEN4_CHAT_TEMPLATE)
+        self.assertIn("<think>", DEFAULT_QWEN4_CHAT_TEMPLATE)
 
         try:
             import jinja2
@@ -1321,9 +1324,6 @@ class Qwen4ConverterTest(unittest.TestCase):
             jinja2 = None
 
         if jinja2 is None:
-            self.assertIn("Reasoning effort is set to ", DEFAULT_QWEN4_CHAT_TEMPLATE)
-            self.assertIn("<|im_start|>assistant\n", DEFAULT_QWEN4_CHAT_TEMPLATE)
-            self.assertIn("<think>", DEFAULT_QWEN4_CHAT_TEMPLATE)
             return
 
         env = jinja2.Environment()

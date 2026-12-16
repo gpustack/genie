@@ -2282,6 +2282,7 @@ def convert_model(
         drafter_meta["source"] = (
             validated_speculator_source_repo
             if validated_speculator_source_repo is not None
+            and resolved_speculator is None
             else resolved_drafter[1]
         )
 
@@ -2354,6 +2355,7 @@ def convert_model(
         drafter=drafter_meta,
         mtp=mtp_meta,
         preserve_sensitive=preserve_sensitive,
+        method=method,
     )
     (out / PROFILE_NAME).write_text(
         json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"

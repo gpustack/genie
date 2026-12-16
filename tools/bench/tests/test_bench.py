@@ -3471,6 +3471,98 @@ class BenchSuiteTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_eval_paired_comparisons_grouped_per_model_and_http_exception_cleanup(self) -> None:
+        from bench.eval_suite import _send_eval_request
+        from bench.report import compute_eval_paired_comparisons
+
+        rows = [
+            {
+                "model": "model-a",
+                "engine": "genie",
+                "variant": "baseline",
+                "eval_items": {
+                    "math500": [
+                        {"item_id": "1", "status": "graded", "passed": True},
+                        {"item_id": "2", "status": "graded", "passed": False},
+                    ]
+                },
+            },
+            {
+                "model": "model-a",
+                "engine": "genie",
+                "display_name": "genie+dflash2",
+                "variant": "dflash2",
+                "eval_items": {
+                    "math500": [
+                        {"item_id": "1", "status": "graded", "passed": True},
+                        {"item_id": "2", "status": "graded", "passed": True},
+                    ]
+                },
+            },
+            {
+                "model": "model-b",
+                "engine": "genie",
+                "variant": "baseline",
+                "eval_items": {
+                    "math500": [
+                        {"item_id": "1", "status": "graded", "passed": False},
+                        {"item_id": "2", "status": "graded", "passed": False},
+                    ]
+                },
+            },
+            {
+                "model": "model-b",
+                "engine": "omlx",
+                "variant": "baseline",
+                "eval_items": {
+                    "math500": [
+                        {"item_id": "1", "status": "graded", "passed": True},
+                        {"item_id": "2", "status": "graded", "passed": False},
+                    ]
+                },
+            },
+        ]
+        comps = compute_eval_paired_comparisons(rows)
+        self.assertEqual(len(comps), 2)
+        self.assertEqual(comps[0]["ref_label"], "model-a:genie")
+        self.assertEqual(comps[0]["arm_label"], "model-a:genie+dflash2")
+        self.assertAlmostEqual(comps[0]["delta_pp"], 50.0, places=2)
+        self.assertEqual(comps[1]["ref_label"], "model-b:genie")
+        self.assertEqual(comps[1]["arm_label"], "model-b:omlx")
+        self.assertAlmostEqual(comps[1]["delta_pp"], 50.0, places=2)
+
+        # BadStatusLine / CannotSendRequest must clean up active_conns and close conn.
+        import http.client
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = BenchConfig(paths=BenchPaths(home=root, repo_root=root), model=MODEL_CATALOG["qwen3.8-27b"])
+            for exc_factory in (
+                lambda: http.client.BadStatusLine("HTTP/1.1 bad"),
+                lambda: http.client.CannotSendRequest("Request-sent"),
+            ):
+                fake_conn = mock.MagicMock()
+                fake_conn.getresponse.side_effect = exc_factory()
+                active_conns: set = set()
+                conns_lock = threading.Lock()
+                cancel_event = threading.Event()
+                with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+                    with self.assertRaises(http.client.HTTPException):
+                        _send_eval_request(
+                            port=12345,
+                            model_id="test",
+                            prompt="1+1",
+                            config=cfg,
+                            include_usage=False,
+                            cache_salt=None,
+                            active_conns=active_conns,
+                            conns_lock=conns_lock,
+                            cancel_event=cancel_event,
+                        )
+                self.assertEqual(active_conns, set())
+                fake_conn.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
