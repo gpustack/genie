@@ -1797,6 +1797,8 @@ def convert_model(
     calibration_cache_dir: Path | str | None = None,
     speculator: Path | str | None = None,
     bundle_drafter: Path | str | None = None,
+    source_repo: str | None = None,
+    speculator_source_repo: str | None = None,
     keep_mtp: bool | None = None,
     upload_repo: str | None = None,
     hf_token: str | None = None,
@@ -1840,6 +1842,22 @@ def convert_model(
     validated_upload_repo = (
         validate_repo_id(upload_repo) if upload_repo is not None else None
     )
+    validated_source_repo = (
+        validate_repo_id(source_repo) if source_repo is not None else None
+    )
+    validated_speculator_source_repo = (
+        validate_repo_id(speculator_source_repo)
+        if speculator_source_repo is not None
+        else None
+    )
+    if (
+        validated_speculator_source_repo is not None
+        and speculator is None
+        and bundle_drafter is None
+    ):
+        raise DriveError(
+            "--speculator-source-repo requires --speculator or --bundle-drafter"
+        )
     if upload_collection is not None and validated_upload_repo is None:
         raise UploadError(
             "--upload-collection requires --upload-repo to be specified"
@@ -1857,9 +1875,13 @@ def convert_model(
     resolved_token = resolve_hf_token(hf_token)
     source = resolve_source_dir(source_dir, token=resolved_token)
     source_label = (
-        source_dir.strip()
-        if isinstance(source_dir, str) and _looks_like_hf_repo(source_dir.strip())
-        else source.name
+        validated_source_repo
+        if validated_source_repo is not None
+        else (
+            source_dir.strip()
+            if isinstance(source_dir, str) and _looks_like_hf_repo(source_dir.strip())
+            else source.name
+        )
     )
     config = load_config(source / "config.json")
     adapter = resolve_model_adapter(config)
@@ -2247,13 +2269,21 @@ def convert_model(
     speculator_meta: dict | None = None
     if resolved_speculator is not None:
         speculator_meta = bundle_speculator(resolved_speculator[0], out)
-        # Preserve original HF repo ID label if speculator was a repo ID.
-        speculator_meta["source"] = resolved_speculator[1]
+        # Preserve original HF repo ID label if explicitly provided or speculator was a repo ID.
+        speculator_meta["source"] = (
+            validated_speculator_source_repo
+            if validated_speculator_source_repo is not None
+            else resolved_speculator[1]
+        )
 
     drafter_meta: dict | None = None
     if resolved_drafter is not None:
         drafter_meta = bundle_drafter_dir(resolved_drafter[0], out)
-        drafter_meta["source"] = resolved_drafter[1]
+        drafter_meta["source"] = (
+            validated_speculator_source_repo
+            if validated_speculator_source_repo is not None
+            else resolved_drafter[1]
+        )
 
     records = tuple(
         ShardRecord(

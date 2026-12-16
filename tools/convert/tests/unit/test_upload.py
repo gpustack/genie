@@ -580,6 +580,66 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
         # Short strings are not falsely scrubbed.
         self.assertEqual(redact_token("prefix hf_short123 ok", None), "prefix hf_short123 ok")
 
+    def test_source_repo_and_speculator_source_repo_populate_base_model_links(self):
+        spec_dir = _build_speculator_dir(self.tmp / "spec_local")
+        out = self.tmp / "out_local_with_source_repo"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(
+                [
+                    "convert",
+                    "--source",
+                    str(self.source),
+                    "--out",
+                    str(out),
+                    "--preset",
+                    "q4-dynamic",
+                    "--speculator",
+                    str(spec_dir),
+                    "--source-repo",
+                    "Blackfrost-AI/Cyber-Frost-35B",
+                    "--speculator-source-repo",
+                    "Blackfrost-AI/Cyber-Frost-35B-DFlash2",
+                ]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        card = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("base_model:\n  - Blackfrost-AI/Cyber-Frost-35B\n  - Blackfrost-AI/Cyber-Frost-35B-DFlash2", card)
+        self.assertIn("base_model_relation: quantized", card)
+        self.assertIn(
+            "[Blackfrost-AI/Cyber-Frost-35B](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B)",
+            card,
+        )
+        self.assertIn(
+            "[Blackfrost-AI/Cyber-Frost-35B-DFlash2](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B-DFlash2)",
+            card,
+        )
+        profile = json.loads((out / "profile.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            profile["speculator"]["source"], "Blackfrost-AI/Cyber-Frost-35B-DFlash2"
+        )
+
+        # --speculator-source-repo without --speculator / --bundle-drafter is refused.
+        out_bad = self.tmp / "out_bad_spec_source"
+        err2 = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err2):
+            code2 = main(
+                [
+                    "convert",
+                    "--source",
+                    str(self.source),
+                    "--out",
+                    str(out_bad),
+                    "--preset",
+                    "q4",
+                    "--speculator-source-repo",
+                    "Blackfrost-AI/Cyber-Frost-35B-DFlash2",
+                ]
+            )
+        self.assertEqual(code2, 1)
+        self.assertIn("--speculator-source-repo requires", err2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

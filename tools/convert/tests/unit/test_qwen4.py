@@ -53,6 +53,7 @@ from convert.convert.profile import (
 )
 from convert.convert.quantize import dequantize_block_stdlib, f32_to_bf16_u16
 from convert.convert.models.qwen4 import (
+    DEFAULT_QWEN4_CHAT_TEMPLATE,
     QWEN4_ARCHITECTURE,
     QWEN4_CRATE_PATH,
     QWEN4_TEXT_MODEL_TYPE,
@@ -1174,6 +1175,188 @@ class Qwen4ConverterTest(unittest.TestCase):
                             q_cfg["model.layers.2.self_attn.q_proj"],
                             {"bits": 6, "group_size": 64},
                         )
+
+    def test_tiktoken_only_qwen4_writes_default_chat_template_fallback(self):
+        import base64
+
+        tiktoken_lines = [
+            f"{base64.b64encode(bytes([b])).decode('ascii')} {b}"
+            for b in range(256)
+        ]
+
+        for case in ("absent", "empty"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_fallback")
+                (src / "tokenizer.json").unlink()
+                if case == "absent":
+                    (src / "chat_template.jinja").unlink()
+                else:
+                    (src / "chat_template.jinja").write_text("   \n", encoding="utf-8")
+
+                (src / "tiktoken.model").write_text(
+                    "\n".join(tiktoken_lines) + "\n", encoding="utf-8"
+                )
+                tok_cfg = {
+                    "tokenizer_class": "Qwen4Tokenizer",
+                    "auto_map": {
+                        "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]
+                    },
+                }
+                if case == "empty":
+                    tok_cfg["chat_template"] = "  "
+                (src / "tokenizer_config.json").write_text(
+                    json.dumps(tok_cfg, indent=2), encoding="utf-8"
+                )
+
+                out = tmp_path / "out_fallback"
+                summary = convert_model(
+                    src, out, preset="q4-dynamic", quantize_backend="stdlib"
+                )
+                self.assertEqual(validate_output(out), ())
+                self.assertIn("tokenizer.json", summary["runtime_files"])
+                self.assertIn("chat_template.jinja", summary["runtime_files"])
+
+                jinja_path = out / "chat_template.jinja"
+                self.assertTrue(jinja_path.is_file())
+                jinja_text = jinja_path.read_text(encoding="utf-8")
+                self.assertEqual(jinja_text, DEFAULT_QWEN4_CHAT_TEMPLATE + "\n")
+                self.assertIn("reasoning_effort", jinja_text)
+                self.assertNotIn("{% generation", jinja_text)
+                self.assertNotIn("{%- generation", jinja_text)
+
+                out_tok_cfg = json.loads(
+                    (out / "tokenizer_config.json").read_text(encoding="utf-8")
+                )
+                self.assertNotIn("auto_map", out_tok_cfg)
+                self.assertNotIn("chat_template", out_tok_cfg)
+                self.assertEqual(out_tok_cfg["tokenizer_class"], "TokenizersBackend")
+
+    def test_tiktoken_only_qwen4_preserves_existing_chat_template(self):
+        import base64
+
+        tiktoken_lines = [
+            f"{base64.b64encode(bytes([b])).decode('ascii')} {b}"
+            for b in range(256)
+        ]
+
+        # 1. Existing non-empty chat_template.jinja is preserved (not overwritten).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_jinja")
+            (src / "tokenizer.json").unlink()
+            (src / "tiktoken.model").write_text(
+                "\n".join(tiktoken_lines) + "\n", encoding="utf-8"
+            )
+            (src / "chat_template.jinja").write_text(
+                "{%- generation -%}{{ custom_tpl }}{% endgeneration %}",
+                encoding="utf-8",
+            )
+            (src / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "tokenizer_class": "Qwen4Tokenizer",
+                        "auto_map": {
+                            "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            out = tmp_path / "out_jinja"
+            convert_model(src, out, preset="q4-dynamic", quantize_backend="stdlib")
+            self.assertEqual(validate_output(out), ())
+            jinja_text = (out / "chat_template.jinja").read_text(encoding="utf-8")
+            self.assertEqual(jinja_text, "{{ custom_tpl }}")
+            self.assertNotEqual(jinja_text, DEFAULT_QWEN4_CHAT_TEMPLATE + "\n")
+            out_tok_cfg = json.loads(
+                (out / "tokenizer_config.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("auto_map", out_tok_cfg)
+
+        # 2. Existing non-empty tokenizer_config.json["chat_template"] is preserved.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_cfg_tpl")
+            (src / "tokenizer.json").unlink()
+            (src / "chat_template.jinja").unlink()
+            (src / "tiktoken.model").write_text(
+                "\n".join(tiktoken_lines) + "\n", encoding="utf-8"
+            )
+            (src / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "tokenizer_class": "Qwen4Tokenizer",
+                        "auto_map": {
+                            "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]
+                        },
+                        "chat_template": "{%- generation -%}{{ cfg_tpl }}{% endgeneration %}",
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            out = tmp_path / "out_cfg_tpl"
+            convert_model(src, out, preset="q4-dynamic", quantize_backend="stdlib")
+            self.assertEqual(validate_output(out), ())
+            jinja_text = (out / "chat_template.jinja").read_text(encoding="utf-8")
+            self.assertEqual(jinja_text, "{{ cfg_tpl }}")
+            out_tok_cfg = json.loads(
+                (out / "tokenizer_config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(out_tok_cfg["chat_template"], "{{ cfg_tpl }}")
+            self.assertNotIn("auto_map", out_tok_cfg)
+
+    def test_default_qwen4_chat_template_renders_xhigh_reasoning_effort(self):
+        self.assertIn("reasoning_effort", DEFAULT_QWEN4_CHAT_TEMPLATE)
+        self.assertNotIn("{% generation", DEFAULT_QWEN4_CHAT_TEMPLATE)
+        self.assertNotIn("{%- generation", DEFAULT_QWEN4_CHAT_TEMPLATE)
+
+        try:
+            import jinja2
+        except ImportError:
+            jinja2 = None
+
+        if jinja2 is None:
+            self.assertIn("Reasoning effort is set to ", DEFAULT_QWEN4_CHAT_TEMPLATE)
+            self.assertIn("<|im_start|>assistant\n", DEFAULT_QWEN4_CHAT_TEMPLATE)
+            self.assertIn("<think>", DEFAULT_QWEN4_CHAT_TEMPLATE)
+            return
+
+        env = jinja2.Environment()
+
+        def _raise_exception(message: str) -> None:
+            raise jinja2.TemplateRuntimeError(message)
+
+        env.globals["raise_exception"] = _raise_exception
+        template = env.from_string(DEFAULT_QWEN4_CHAT_TEMPLATE)
+
+        rendered = template.render(
+            messages=[{"role": "user", "content": "What is 2+2?"}],
+            reasoning_effort="xhigh",
+            add_generation_prompt=True,
+        )
+        self.assertEqual(
+            rendered,
+            "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n"
+            "<|im_start|>user\nWhat is 2+2?<|im_end|>\n"
+            "<|im_start|>assistant\n<think>",
+        )
+
+        rendered_off = template.render(
+            messages=[{"role": "user", "content": "What is 2+2?"}],
+            reasoning_effort="off",
+            add_generation_prompt=True,
+        )
+        self.assertEqual(
+            rendered_off,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+            "<|im_start|>user\nWhat is 2+2?<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>",
+        )
 
 
 if __name__ == "__main__":

@@ -132,6 +132,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional DFlash2 drafter directory or Hugging Face repo ID to bundle into <out>/dflash2/",
     )
     convert.add_argument(
+        "--source-repo",
+        default=None,
+        metavar="OWNER/NAME",
+        help="optional upstream Hugging Face repo ID recorded in README.md base_model metadata when converting from a local directory",
+    )
+    convert.add_argument(
+        "--speculator-source-repo",
+        default=None,
+        metavar="OWNER/NAME",
+        help="optional upstream Hugging Face repo ID for the bundled speculator/drafter recorded in README.md and profile.json",
+    )
+    convert.add_argument(
         "--no-mtp",
         action="store_true",
         default=False,
@@ -295,6 +307,8 @@ def _convert(args) -> int:
             calibration_cache_dir=args.calibration_cache_dir,
             speculator=args.speculator,
             bundle_drafter=args.bundle_drafter,
+            source_repo=args.source_repo,
+            speculator_source_repo=args.speculator_source_repo,
             keep_mtp=False if args.no_mtp else None,
             upload_repo=args.upload_repo,
             hf_token=args.hf_token,
