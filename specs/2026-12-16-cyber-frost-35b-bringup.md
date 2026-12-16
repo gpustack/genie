@@ -289,7 +289,7 @@ Wave 1 (`T1`, `T2`, `T3`, `T4`) has strictly disjoint `Owns:` scopes and `Blocke
       Acceptance: `Qwen4Tokenizer::from_tokenizer_json` parses and honors `model.ignore_merges` (whole-piece `vocab` lookup before `bpe_merge_strings`), `DEFAULT_QWEN_SPLIT_PATTERN` includes `\p{M}`, and `Qwen4Tokenizer::open_dir` honors `tokenizer_config.json:pretokenize_regex` for `tiktoken.model`; `try_build_router_and_shared_gate_bf16` fuses `Q5/Q6/Q8` `[1, H]` `shared_expert_gate` at load time; unit and GPU parity tests prove bit-exact token parity on unmerged CJK phrases and combining marks plus FP64 CPU-vs-GPU parity for fused `Q5/Q6/Q8` `shared_expert_gate`.
       Verify: `cargo test -p qwen4 && cargo clippy -p qwen4 --all-targets -- -D warnings`
 
-- [ ] **T3 · `tools/convert` `--preserve-sensitive`, `tiktoken.model` -> `tokenizer.json` synthesis, `README.md`, & `upload` CLI**
+- [x] **T3 · `tools/convert` `--preserve-sensitive`, `tiktoken.model` -> `tokenizer.json` synthesis, `README.md`, & `upload` CLI**
       Blocked by: None
       Owns: `tools/convert/**`
       Gate: review

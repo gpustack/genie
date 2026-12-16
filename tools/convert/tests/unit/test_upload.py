@@ -18,6 +18,7 @@ from convert.convert.drive import convert_model
 from convert.convert.upload import (
     UploadError,
     ensure_model_card,
+    redact_token,
     render_model_card,
     resolve_hf_token,
     upload_model_dir,
@@ -457,6 +458,127 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
         self.assertEqual(args.hf_token, "tok")
         self.assertTrue(args.upload_private)
         self.assertEqual(args.upload_commit_message, "msg")
+
+    def test_convert_always_emits_readme_without_upload_repo(self):
+        out = self.tmp / "out_local_readme"
+        convert_model(
+            self.source,
+            out,
+            preset="q4-dynamic",
+            preserve_sensitive="gates",
+            quantize_backend="stdlib",
+        )
+        readme = out / "README.md"
+        self.assertTrue(readme.is_file(), "convert_model must always emit README.md")
+        card = readme.read_text(encoding="utf-8")
+        self.assertIn("q4-dynamic", card)
+        self.assertIn("gates", card)
+        self.assertIn("genie serve --model <model-dir>", card)
+        self.assertNotIn(str(self.tmp), card)
+
+    def test_standalone_upload_subcommand_validates_updates_readme_and_uploads(self):
+        out = self.tmp / "out_standalone_upload"
+        convert_model(self.source, out, preset="q4-dynamic", quantize_backend="stdlib")
+        self.assertTrue((out / "README.md").is_file())
+        self.assertIn("--model <model-dir>", (out / "README.md").read_text(encoding="utf-8"))
+
+        secret = "hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+        fake_api = mock.MagicMock()
+        fake_resp = mock.MagicMock()
+        fake_resp.commit_url = "https://huggingface.co/gpustack/test-model/commit/deadbeef"
+        fake_api.upload_folder.return_value = fake_resp
+        fake_hub = mock.MagicMock()
+        fake_hub.HfApi.return_value = fake_api
+
+        real_import = __import__("importlib").import_module
+
+        def _fake_import(name):
+            if name == "huggingface_hub":
+                return fake_hub
+            return real_import(name)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("convert.convert.upload.importlib.import_module", side_effect=_fake_import),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(
+                [
+                    "upload",
+                    "--out",
+                    str(out),
+                    "--upload-repo",
+                    "gpustack/test-model",
+                    "--upload-collection",
+                    "gpustack/genie",
+                    "--private",
+                    "--hf-token",
+                    secret,
+                ]
+            )
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        fake_hub.HfApi.assert_called_once_with(token=secret)
+        fake_api.create_repo.assert_called_once_with(
+            repo_id="gpustack/test-model",
+            repo_type="model",
+            exist_ok=True,
+            private=True,
+        )
+        fake_api.upload_folder.assert_called_once()
+        fake_api.add_collection_item.assert_called_once_with(
+            collection_slug="gpustack/genie",
+            item_id="gpustack/test-model",
+            item_type="model",
+            exists_ok=True,
+        )
+        # Placeholder README.md was specialized to the target repo ID.
+        card = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("genie serve --model-hf gpustack/test-model", card)
+        self.assertNotIn(secret, card)
+        self.assertNotIn(secret, stdout.getvalue())
+        self.assertNotIn(secret, stderr.getvalue())
+
+        # Corrupt output is refused by standalone upload before touching Hub.
+        index_path = out / "index.json"
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+        doc["metadata"]["total_size"] = 1
+        index_path.write_text(json.dumps(doc), encoding="utf-8")
+        fake_hub.reset_mock()
+        err2 = io.StringIO()
+        with (
+            mock.patch("convert.convert.upload.importlib.import_module", side_effect=_fake_import),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err2),
+        ):
+            code2 = main(
+                [
+                    "upload",
+                    "--out",
+                    str(out),
+                    "--upload-repo",
+                    "gpustack/test-model",
+                ]
+            )
+        self.assertEqual(code2, 1)
+        self.assertIn("failed validation", err2.getvalue())
+        fake_hub.HfApi.assert_not_called()
+
+    def test_redact_token_scrubs_arbitrary_hf_token_substrings(self):
+        leaked = "401 Unauthorized for token hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456 on hub"
+        self.assertEqual(
+            redact_token(leaked, None),
+            "401 Unauthorized for token [REDACTED] on hub",
+        )
+        both = "explicit=custom_secret_val and env=hf_0123456789abcdef0123"
+        self.assertEqual(
+            redact_token(both, "custom_secret_val"),
+            "explicit=[REDACTED] and env=[REDACTED]",
+        )
+        # Short strings are not falsely scrubbed.
+        self.assertEqual(redact_token("prefix hf_short123 ok", None), "prefix hf_short123 ok")
 
 
 if __name__ == "__main__":

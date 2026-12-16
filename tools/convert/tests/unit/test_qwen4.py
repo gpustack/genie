@@ -700,6 +700,481 @@ class Qwen4ConverterTest(unittest.TestCase):
             self.assertEqual(out_tok_cfg["tokenizer_class"], "Qwen2Tokenizer")
             self.assertNotIn("auto_map", out_tok_cfg)
 
+    def test_tiktoken_only_qwen4_synthesizes_hf_tokenizer_and_copies_scripts(self):
+        import base64
+        import re
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_tiktoken")
+            (src / "tokenizer.json").unlink()
+            (src / "chat_template.jinja").unlink()
+
+            # Build a synthetic tiktoken.model with:
+            # - all 256 single bytes (ranks 0..255)
+            # - standard 2-piece merges (ASCII, spaces, indentation, UTF-8 combining mark)
+            # - a multi-piece unmerged CJK phrase ("中华人民共和国") whose intermediate
+            #   binary splits do not exist at lower rank -> requires ignore_merges=True.
+            entries: list[tuple[bytes, int]] = [(bytes([b]), b) for b in range(256)]
+            next_rank = 256
+            extra_tokens = [
+                b"  ",
+                b"    ",
+                b"de",
+                b"def",
+                b" f",
+                b"oo",
+                b" foo",
+                b"re",
+                b"tu",
+                b"rn",
+                b"retu",
+                b"return",
+                b"ca",
+                b"fe",
+                b"cafe",
+                b"\xcc\x81",  # UTF-8 for combining acute accent U+0301
+                b"e\xcc\x81",  # e + combining acute accent
+                b"cafe\xcc\x81",
+                # Multi-piece unmerged CJK phrase (7 chars = 21 bytes, no intermediate merges).
+                "中华人民共和国".encode("utf-8"),
+                # Partial 2-byte UTF-8 + 3rd byte merge for another CJK word ("中" + "国").
+                "中".encode("utf-8")[:2],
+                "中".encode("utf-8"),
+                "国".encode("utf-8")[:2],
+                "国".encode("utf-8"),
+                "中国".encode("utf-8"),
+            ]
+            for tok_bytes in extra_tokens:
+                entries.append((tok_bytes, next_rank))
+                next_rank += 1
+
+            tiktoken_lines = [
+                f"{base64.b64encode(raw).decode('ascii')} {rank}"
+                for raw, rank in entries
+            ]
+            (src / "tiktoken.model").write_text(
+                "\n".join(tiktoken_lines) + "\n", encoding="utf-8"
+            )
+
+            pretokenize_regex = (
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|"
+                r"\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+            )
+            raw_template = (
+                "{%- for m in messages -%}"
+                "{%- if m.role == 'assistant' -%}"
+                "{%- generation -%}{{ m.content }}{% endgeneration %}"
+                "{%- else -%}"
+                "{{- m.content -}}"
+                "{%- endif -%}"
+                "{%- endfor -%}"
+            )
+            tok_cfg = {
+                "tokenizer_class": "Qwen4Tokenizer",
+                "auto_map": {
+                    "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]
+                },
+                "pretokenize_regex": pretokenize_regex,
+                "chat_template": raw_template,
+                "added_tokens_decoder": {
+                    str(next_rank): {
+                        "content": "<|endoftext|>",
+                        "lstrip": False,
+                        "normalized": False,
+                        "rstrip": False,
+                        "single_word": False,
+                        "special": True,
+                    },
+                    str(next_rank + 1): {
+                        "content": "<|im_start|>",
+                        "lstrip": False,
+                        "normalized": False,
+                        "rstrip": False,
+                        "single_word": False,
+                        "special": True,
+                    },
+                    str(next_rank + 2): {
+                        "content": "<think>",
+                        "lstrip": False,
+                        "normalized": False,
+                        "rstrip": False,
+                        "single_word": False,
+                        "special": True,
+                    },
+                    str(next_rank + 3): {
+                        "content": "<tool_call>",
+                        "lstrip": False,
+                        "normalized": False,
+                        "rstrip": False,
+                        "single_word": False,
+                        "special": True,
+                    },
+                    str(next_rank + 4): {
+                        "content": "<|audio_pad|>",
+                        "lstrip": False,
+                        "normalized": False,
+                        "rstrip": False,
+                        "single_word": False,
+                        "special": True,
+                    },
+                },
+            }
+            (src / "tokenizer_config.json").write_text(
+                json.dumps(tok_cfg, indent=2), encoding="utf-8"
+            )
+
+            py_scripts = (
+                "tokenization_qwen4.py",
+                "encoding_qwen4.py",
+                "processing_qwen4.py",
+                "qwen4_detector.py",
+            )
+            for script_name in py_scripts:
+                (src / script_name).write_text(f"# {script_name}\n", encoding="utf-8")
+
+            out = tmp_path / "out_synth"
+            summary = convert_model(
+                src, out, preset="q4-dynamic", quantize_backend="stdlib"
+            )
+            self.assertEqual(validate_output(out), ())
+
+            # Verify tiktoken.model + all 4 Python scripts are preserved in <out>.
+            self.assertTrue((out / "tiktoken.model").is_file())
+            for script_name in py_scripts:
+                self.assertTrue((out / script_name).is_file(), f"missing {script_name}")
+            self.assertIn("tokenizer.json", summary["runtime_files"])
+            self.assertIn("chat_template.jinja", summary["runtime_files"])
+
+            # Verify tokenizer_config.json has auto_map stripped & TokenizersBackend set.
+            out_tok_cfg = json.loads(
+                (out / "tokenizer_config.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("auto_map", out_tok_cfg)
+            self.assertEqual(out_tok_cfg["tokenizer_class"], "TokenizersBackend")
+
+            # Verify chat_template.jinja exists with {% generation %} tags stripped.
+            jinja_text = (out / "chat_template.jinja").read_text(encoding="utf-8")
+            self.assertNotIn("generation", jinja_text)
+            self.assertIn("{{ m.content }}", jinja_text)
+
+            # Verify whitespace-trimming semantics on {%- generation -%} tags.
+            from convert.convert.models.qwen4 import (
+                _bytes_to_unicode,
+                _reconstruct_bpe_merges,
+                strip_jinja_generation_tags,
+            )
+
+            self.assertEqual(
+                strip_jinja_generation_tags("A  {%- generation -%}  B"),
+                "AB",
+            )
+            self.assertEqual(
+                strip_jinja_generation_tags("A  {% generation %}  B"),
+                "A    B",
+            )
+
+            # Regression test: non-monotone BPE rank where a binary sub-piece has
+            # higher rank than the merged token (matches 31 real Qwen4 merges such
+            # as "人力资源" rank 99655 -> "人力" 108583 + "资源" 96852).
+            nm_entries = [(bytes([b]), b) for b in range(256)]
+            p_a = "人".encode("utf-8")
+            p_b = "力".encode("utf-8")
+            p_c = "资".encode("utf-8")
+            p_d = "源".encode("utf-8")
+            # Ensure multi-byte UTF-8 chars themselves build cleanly from 2-byte prefixes
+            nm_entries.append((p_a[:2], 256))
+            nm_entries.append((p_a, 257))
+            nm_entries.append((p_b[:2], 258))
+            nm_entries.append((p_b, 259))
+            nm_entries.append((p_c[:2], 260))
+            nm_entries.append((p_c, 261))
+            nm_entries.append((p_d[:2], 262))
+            nm_entries.append((p_d, 263))
+            nm_entries.append((p_c + p_d, 300))          # "资源" rank 300
+            nm_entries.append((p_a + p_b + p_c + p_d, 350))  # "人力资源" rank 350 (< 400!)
+            nm_entries.append((p_a + p_b, 400))          # "人力" rank 400 (> 350!)
+            nm_entries.sort(key=lambda item: item[1])
+            b2u_tuple = _bytes_to_unicode()
+            nm_merges = _reconstruct_bpe_merges(nm_entries, b2u_tuple)
+            left_bl = "".join(b2u_tuple[b] for b in (p_a + p_b))
+            right_bl = "".join(b2u_tuple[b] for b in (p_c + p_d))
+            self.assertIn([left_bl, right_bl], nm_merges)
+
+            # Verify synthesized tokenizer.json structure.
+            tok_doc = json.loads((out / "tokenizer.json").read_text(encoding="utf-8"))
+            self.assertIsNone(tok_doc["normalizer"])
+            self.assertEqual(tok_doc["pre_tokenizer"]["type"], "Sequence")
+            pre_steps = tok_doc["pre_tokenizer"]["pretokenizers"]
+            self.assertEqual(len(pre_steps), 2)
+            self.assertEqual(pre_steps[0]["type"], "Split")
+            self.assertEqual(pre_steps[0]["pattern"], {"Regex": pretokenize_regex})
+            self.assertEqual(pre_steps[0]["behavior"], "Isolated")
+            self.assertIs(pre_steps[0]["invert"], False)
+            self.assertEqual(
+                pre_steps[1],
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": False,
+                    "use_regex": False,
+                },
+            )
+            self.assertEqual(tok_doc["post_processor"], pre_steps[1])
+            self.assertEqual(tok_doc["decoder"], pre_steps[1])
+
+            model_sec = tok_doc["model"]
+            self.assertEqual(model_sec["type"], "BPE")
+            self.assertIs(model_sec["ignore_merges"], True)
+            self.assertEqual(len(model_sec["vocab"]), len(entries))
+            self.assertEqual(len(tok_doc["added_tokens"]), 5)
+
+            # Build byte_to_unicode matching GPT-2 ByteLevel.
+            direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+            b2u: dict[int, str] = {}
+            extra_cp = 0
+            for b in range(256):
+                if b in direct:
+                    b2u[b] = chr(b)
+                else:
+                    b2u[b] = chr(256 + extra_cp)
+                    extra_cp += 1
+            u2b = {ch: b for b, ch in b2u.items()}
+
+            # Unmerged 7-char CJK phrase MUST be in vocab and MUST NOT be in merges.
+            cjk_phrase = "中华人民共和国"
+            cjk_b2u = "".join(b2u[b] for b in cjk_phrase.encode("utf-8"))
+            self.assertIn(cjk_b2u, model_sec["vocab"])
+            merged_products = {a + b for a, b in model_sec["merges"]}
+            self.assertNotIn(cjk_b2u, merged_products)
+
+            # Merges must be in strictly ascending rank order of their product token.
+            vocab = model_sec["vocab"]
+            merge_product_ranks = [vocab[a + b] for a, b in model_sec["merges"]]
+            self.assertEqual(merge_product_ranks, sorted(merge_product_ranks))
+
+            # Verify exact token-ID round-trip parity between Tiktoken BPE and
+            # synthesized tokenizer.json BPE (honoring ignore_merges=True).
+            tiktoken_enc = {raw: rank for raw, rank in entries}
+            special_map = {
+                t["content"]: t["id"] for t in tok_doc["added_tokens"]
+            }
+            id_to_special = {v: k for k, v in special_map.items()}
+            hf_ranks = {(a, b): idx for idx, (a, b) in enumerate(model_sec["merges"])}
+            hf_id_to_piece = {idx: piece for piece, idx in vocab.items()}
+
+            special_re = re.compile(
+                "|".join(re.escape(s) for s in sorted(special_map, key=len, reverse=True))
+            )
+
+            def _split_pieces(chunk: str) -> list[str]:
+                # Split on whitespace/word boundaries preserving combining marks (e\u0301).
+                return [
+                    m.group(0)
+                    for m in re.finditer(
+                        r"[^\s]+|\s+", chunk
+                    )
+                ]
+
+            def _encode_tiktoken(text: str) -> list[int]:
+                out_ids: list[int] = []
+                pos = 0
+                for m in special_re.finditer(text):
+                    if m.start() > pos:
+                        for piece in _split_pieces(text[pos : m.start()]):
+                            raw = piece.encode("utf-8")
+                            if raw in tiktoken_enc:
+                                out_ids.append(tiktoken_enc[raw])
+                            else:
+                                parts = [bytes([b]) for b in raw]
+                                while len(parts) >= 2:
+                                    best_i, best_r = None, None
+                                    for i in range(len(parts) - 1):
+                                        r = tiktoken_enc.get(parts[i] + parts[i + 1])
+                                        if r is not None and (best_r is None or r < best_r):
+                                            best_i, best_r = i, r
+                                    if best_i is None:
+                                        break
+                                    parts[best_i] = parts[best_i] + parts[best_i + 1]
+                                    del parts[best_i + 1]
+                                out_ids.extend(tiktoken_enc[p] for p in parts)
+                    out_ids.append(special_map[m.group(0)])
+                    pos = m.end()
+                if pos < len(text):
+                    for piece in _split_pieces(text[pos:]):
+                        raw = piece.encode("utf-8")
+                        if raw in tiktoken_enc:
+                            out_ids.append(tiktoken_enc[raw])
+                        else:
+                            parts = [bytes([b]) for b in raw]
+                            while len(parts) >= 2:
+                                best_i, best_r = None, None
+                                for i in range(len(parts) - 1):
+                                    r = tiktoken_enc.get(parts[i] + parts[i + 1])
+                                    if r is not None and (best_r is None or r < best_r):
+                                        best_i, best_r = i, r
+                                if best_i is None:
+                                    break
+                                parts[best_i] = parts[best_i] + parts[best_i + 1]
+                                del parts[best_i + 1]
+                            out_ids.extend(tiktoken_enc[p] for p in parts)
+                return out_ids
+
+            def _encode_hf_json(text: str) -> list[int]:
+                out_ids: list[int] = []
+                pos = 0
+                for m in special_re.finditer(text):
+                    if m.start() > pos:
+                        for piece in _split_pieces(text[pos : m.start()]):
+                            bl = "".join(b2u[b] for b in piece.encode("utf-8"))
+                            if model_sec["ignore_merges"] and bl in vocab:
+                                out_ids.append(vocab[bl])
+                            else:
+                                word = list(bl)
+                                while len(word) >= 2:
+                                    best_pair, best_r = None, None
+                                    for i in range(len(word) - 1):
+                                        pair = (word[i], word[i + 1])
+                                        r = hf_ranks.get(pair)
+                                        if r is not None and (best_r is None or r < best_r):
+                                            best_pair, best_r = pair, r
+                                    if best_pair is None:
+                                        break
+                                    a, b = best_pair
+                                    nxt: list[str] = []
+                                    i = 0
+                                    while i < len(word):
+                                        if i + 1 < len(word) and word[i] == a and word[i + 1] == b:
+                                            nxt.append(a + b)
+                                            i += 2
+                                        else:
+                                            nxt.append(word[i])
+                                            i += 1
+                                    word = nxt
+                                out_ids.extend(vocab[sym] for sym in word)
+                    out_ids.append(special_map[m.group(0)])
+                    pos = m.end()
+                if pos < len(text):
+                    for piece in _split_pieces(text[pos:]):
+                        bl = "".join(b2u[b] for b in piece.encode("utf-8"))
+                        if model_sec["ignore_merges"] and bl in vocab:
+                            out_ids.append(vocab[bl])
+                        else:
+                            word = list(bl)
+                            while len(word) >= 2:
+                                best_pair, best_r = None, None
+                                for i in range(len(word) - 1):
+                                    pair = (word[i], word[i + 1])
+                                    r = hf_ranks.get(pair)
+                                    if r is not None and (best_r is None or r < best_r):
+                                        best_pair, best_r = pair, r
+                                if best_pair is None:
+                                    break
+                                a, b = best_pair
+                                nxt = []
+                                i = 0
+                                while i < len(word):
+                                    if i + 1 < len(word) and word[i] == a and word[i + 1] == b:
+                                        nxt.append(a + b)
+                                        i += 2
+                                    else:
+                                        nxt.append(word[i])
+                                        i += 1
+                                word = nxt
+                            out_ids.extend(vocab[sym] for sym in word)
+                return out_ids
+
+            def _decode_hf_json(ids: list[int]) -> str:
+                buf = bytearray()
+                for tid in ids:
+                    if tid in id_to_special:
+                        buf.extend(id_to_special[tid].encode("utf-8"))
+                    else:
+                        buf.extend(u2b[ch] for ch in hf_id_to_piece[tid])
+                return buf.decode("utf-8")
+
+            test_cases = (
+                "    def foo():\n        return 1",
+                "<|im_start|>user\n<think>cafe\u0301</think><tool_call>foo</tool_call><|audio_pad|>",
+                "中华人民共和国 中国",
+                "cafe\u0301 e\u0301 return",
+            )
+            for sample in test_cases:
+                with self.subTest(sample=sample):
+                    tt_ids = _encode_tiktoken(sample)
+                    hf_ids = _encode_hf_json(sample)
+                    self.assertEqual(hf_ids, tt_ids)
+                    self.assertEqual(_decode_hf_json(hf_ids), sample)
+
+    def test_qwen4_preserve_sensitive_tiers_and_block_inject_false_alias_mirroring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_ps")
+
+            for tier in ("gates", "sensitive", "trunk", "non-expert"):
+                with self.subTest(tier=tier):
+                    out = tmp_path / f"out_{tier}"
+                    summary = convert_model(
+                        src,
+                        out,
+                        preset="q4-dynamic",
+                        preserve_sensitive=tier,
+                        quantize_backend="stdlib",
+                    )
+                    self.assertEqual(validate_output(out), ())
+                    self.assertEqual(summary.get("preserve_sensitive"), tier)
+
+                    cfg = json.loads((out / "config.json").read_text(encoding="utf-8"))
+                    q_cfg = cfg["quantization"]
+                    prof = json.loads((out / "profile.json").read_text(encoding="utf-8"))
+                    readme = (out / "README.md").read_text(encoding="utf-8")
+                    self.assertEqual(prof.get("preserve_sensitive"), tier)
+                    self.assertIn(tier, readme)
+
+                    # Gates always BF16 across all 4 tiers.
+                    self.assertIs(q_cfg["model.embed_tokens"], False)
+                    self.assertIs(q_cfg["model.layers.0.linear_attn.in_proj_a"], False)
+                    self.assertIs(q_cfg["model.layers.0.linear_attn.in_proj_b"], False)
+                    self.assertIs(q_cfg["model.layers.2.self_attn.indexer.index_qk_proj"], False)
+                    self.assertIs(q_cfg["model.layers.0.mlp.shared_expert_gate"], False)
+
+                    # Routed experts & PLE tables stay quantized (not false) in all tiers.
+                    self.assertNotIn("model.layers.0.mlp.switch_mlp.gate_proj", q_cfg)
+                    self.assertNotIn("model.layers.1.ple.ple_embedding.ngram_embedding.0", q_cfg)
+
+                    if tier in ("sensitive", "non-expert"):
+                        self.assertIs(q_cfg["lm_head"], False)
+                        self.assertIs(
+                            q_cfg["model.layers.0.attn_hyper_connection.input_mix_weight_down"],
+                            False,
+                        )
+                        self.assertIs(
+                            q_cfg["model.layers.0.attn_hyper_connection.block_inject_weight"],
+                            False,
+                        )
+                        self.assertIs(
+                            q_cfg["model.layers.0.mlp_hyper_connection.block_inject_weight"],
+                            False,
+                        )
+                    else:
+                        self.assertEqual(q_cfg["lm_head"], {"bits": 8, "group_size": 64})
+                        self.assertEqual(
+                            q_cfg["model.layers.0.attn_hyper_connection.block_inject_weight"],
+                            {"bits": 8, "group_size": 64},
+                        )
+
+                    if tier in ("trunk", "non-expert"):
+                        self.assertIs(q_cfg["model.layers.0.linear_attn.in_proj_qkv"], False)
+                        self.assertIs(q_cfg["model.layers.2.self_attn.q_proj"], False)
+                        self.assertIs(q_cfg["model.layers.0.mlp.shared_expert.gate_proj"], False)
+                        self.assertIs(q_cfg["model.layers.1.ple.key_proj"], False)
+                        self.assertIs(q_cfg["model.layers.1.ple.value_proj"], False)
+                    else:
+                        self.assertEqual(
+                            q_cfg["model.layers.2.self_attn.q_proj"],
+                            {"bits": 6, "group_size": 64},
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,6 +131,7 @@ def build_index(
     group_size: int | None = None,
     overrides: dict[str, dict[str, int] | bool] | None = None,
     drafter: dict | None = None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Return the index document covering every output file.
 
@@ -200,6 +201,8 @@ def build_index(
     }
     if drafter is not None:
         metadata["drafter"] = drafter
+    if preserve_sensitive is not None:
+        metadata["preserve_sensitive"] = preserve_sensitive
     return {
         "metadata": metadata,
         "weight_map": dict(sorted(weight_map.items())),

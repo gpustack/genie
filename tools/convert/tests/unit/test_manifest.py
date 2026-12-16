@@ -456,6 +456,7 @@ class LightLaneIsolationTest(unittest.TestCase):
             "collections",
             "math",
             "os",
+            "re",
             "urllib",
         }
         for module in sorted(self.PACKAGE_DIR.glob("*.py")):

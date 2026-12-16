@@ -614,10 +614,286 @@ class EndToEndMixedPrecisionConversionTest(unittest.TestCase):
                 preset="q4",
                 quantize_backend="stdlib",
             )
-        fake_hub.snapshot_download.assert_called_once_with(
+        fake_hub.snapshot_download.assert_any_call(
             repo_id="nerkyor/Qwen3.8-27B-Test"
         )
         self.assertEqual(validate_output(out), ())
+
+    def test_preserve_sensitive_matrix_across_all_adapters_and_precedence(self):
+        from convert.convert.drive import DriveError
+        from convert.convert.manifest import (
+            INKLING2_MANIFEST_PATH,
+            MINICPM5_MANIFEST_PATH,
+            PRESERVE_SENSITIVE_TIERS,
+            QWEN4_MANIFEST_PATH,
+        )
+
+        self.assertEqual(
+            PRESERVE_SENSITIVE_TIERS, ("gates", "sensitive", "trunk", "non-expert")
+        )
+
+        # CLI parser accepts --preserve-sensitive.
+        parser = build_parser()
+        parsed = parser.parse_args(
+            [
+                "convert",
+                "--source",
+                "org/model",
+                "--out",
+                "out_dir",
+                "--preset",
+                "q4-dynamic",
+                "--preserve-sensitive",
+                "gates",
+            ]
+        )
+        self.assertEqual(parsed.preserve_sensitive, "gates")
+
+        # 1. qwen3_5 (dense): gates, sensitive, trunk work; non-expert MUST be refused.
+        q35_manifest = load_manifest()
+        q35_keys = load_keys()
+        q35_base = classify_keys(q35_keys, q35_manifest)
+
+        # Default preset unchanged when preserve_sensitive is omitted.
+        q35_default = resolve_precision_plan(
+            q35_base, q35_manifest, preset="q4-dynamic", num_hidden_layers=64
+        )
+        self.assertEqual(
+            q35_default.bits_by_key["model.language_model.embed_tokens.weight"], 8
+        )
+        self.assertEqual(q35_default.bits_by_key["lm_head.weight"], 8)
+
+        q35_gates = resolve_precision_plan(
+            q35_base,
+            q35_manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="gates",
+            num_hidden_layers=64,
+        )
+        self.assertIs(q35_gates.overrides["model.language_model.embed_tokens"], False)
+        self.assertIs(
+            q35_gates.overrides["model.language_model.layers.0.linear_attn.in_proj_a"],
+            False,
+        )
+        self.assertIs(
+            q35_gates.overrides["model.language_model.layers.0.linear_attn.in_proj_b"],
+            False,
+        )
+        self.assertEqual(q35_gates.bits_by_key["lm_head.weight"], 8)
+
+        q35_sensitive = resolve_precision_plan(
+            q35_base,
+            q35_manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="sensitive",
+            num_hidden_layers=64,
+        )
+        self.assertIs(q35_sensitive.overrides["lm_head"], False)
+        self.assertEqual(
+            q35_sensitive.bits_by_key["model.language_model.layers.3.self_attn.q_proj.weight"],
+            6,
+        )
+
+        q35_trunk = resolve_precision_plan(
+            q35_base,
+            q35_manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="trunk",
+            num_hidden_layers=64,
+        )
+        self.assertIs(
+            q35_trunk.overrides["model.language_model.layers.3.self_attn.q_proj"], False
+        )
+        self.assertIs(
+            q35_trunk.overrides["model.language_model.layers.0.linear_attn.in_proj_qkv"],
+            False,
+        )
+        # Interior dense MLP stays quantized.
+        self.assertEqual(
+            q35_trunk.bits_by_key["model.language_model.layers.1.mlp.gate_proj.weight"], 4
+        )
+
+        # Dense qwen3_5 refuses non-expert in resolve_precision_plan, convert_model, and CLI.
+        with self.assertRaises(ManifestError):
+            resolve_precision_plan(
+                q35_base,
+                q35_manifest,
+                preset="q4-dynamic",
+                preserve_sensitive="non-expert",
+                num_hidden_layers=64,
+            )
+        refused_out = self.tmp / "out_q35_non_expert"
+        with self.assertRaises(DriveError):
+            convert_model(
+                self.source,
+                refused_out,
+                preset="q4-dynamic",
+                preserve_sensitive="non-expert",
+                quantize_backend="stdlib",
+            )
+        self.assertFalse(refused_out.exists())
+        cli_refused = self.tmp / "out_q35_cli_refused"
+        code = main(
+            [
+                "convert",
+                "--source",
+                str(self.source),
+                "--out",
+                str(cli_refused),
+                "--preset",
+                "q4-dynamic",
+                "--preserve-sensitive",
+                "non-expert",
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(cli_refused.exists())
+
+        # Precedence: preset < --preserve-sensitive < --rule.
+        q35_prec = resolve_precision_plan(
+            q35_base,
+            q35_manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="gates",
+            rules=("model.language_model.embed_tokens.weight:8",),
+            num_hidden_layers=64,
+        )
+        self.assertEqual(
+            q35_prec.bits_by_key["model.language_model.embed_tokens.weight"], 8
+        )
+        self.assertIs(
+            q35_prec.overrides["model.language_model.layers.0.linear_attn.in_proj_a"],
+            False,
+        )
+
+        # 2. inkling2 across all 4 tiers.
+        ink_manifest = load_manifest(INKLING2_MANIFEST_PATH)
+        ink_keys = (
+            "model.llm.embed.weight",
+            "model.llm.unembed.weight",
+            "model.llm.layers.0.attn.wq_du.weight",
+            "model.llm.layers.0.attn.gate_attn.weight",
+            "model.llm.layers.0.mlp.experts.w13_weight",
+            "model.llm.layers.0.mlp.experts.w2_weight",
+        )
+        ink_base = classify_keys(ink_keys, ink_manifest)
+        for tier, expect_bf16 in (
+            ("gates", {"model.llm.embed", "model.llm.layers.0.attn.gate_attn"}),
+            (
+                "sensitive",
+                {
+                    "model.llm.embed",
+                    "model.llm.unembed",
+                    "model.llm.layers.0.attn.gate_attn",
+                },
+            ),
+            (
+                "trunk",
+                {
+                    "model.llm.embed",
+                    "model.llm.layers.0.attn.wq_du",
+                    "model.llm.layers.0.attn.gate_attn",
+                },
+            ),
+            (
+                "non-expert",
+                {
+                    "model.llm.embed",
+                    "model.llm.unembed",
+                    "model.llm.layers.0.attn.wq_du",
+                    "model.llm.layers.0.attn.gate_attn",
+                },
+            ),
+        ):
+            with self.subTest(adapter="inkling2", tier=tier):
+                plan = resolve_precision_plan(
+                    ink_base, ink_manifest, preset="q4-dynamic", preserve_sensitive=tier
+                )
+                bf16_mods = {k for k, v in plan.overrides.items() if v is False}
+                self.assertEqual(bf16_mods, expect_bf16)
+                self.assertEqual(
+                    plan.bits_by_key["model.llm.layers.0.mlp.experts.w13_weight"], 4
+                )
+
+        # 3. minicpm5 across all 4 tiers (uniform q4 base so embed/lm_head changes are visible).
+        mc_manifest = load_manifest(MINICPM5_MANIFEST_PATH)
+        mc_keys = (
+            "model.embed_tokens.weight",
+            "lm_head.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.1.mlp.shared_experts.gate_proj.weight",
+            "model.layers.1.mlp.switch_mlp.gate_proj.weight",
+        )
+        mc_base = classify_keys(mc_keys, mc_manifest)
+        for tier, expect_bf16 in (
+            ("gates", {"model.embed_tokens"}),
+            ("sensitive", {"model.embed_tokens", "lm_head"}),
+            (
+                "trunk",
+                {
+                    "model.embed_tokens",
+                    "model.layers.0.self_attn.q_proj",
+                    "model.layers.0.mlp.gate_proj",
+                    "model.layers.1.mlp.shared_experts.gate_proj",
+                },
+            ),
+            (
+                "non-expert",
+                {
+                    "model.embed_tokens",
+                    "lm_head",
+                    "model.layers.0.self_attn.q_proj",
+                    "model.layers.0.mlp.gate_proj",
+                    "model.layers.1.mlp.shared_experts.gate_proj",
+                },
+            ),
+        ):
+            with self.subTest(adapter="minicpm5", tier=tier):
+                plan = resolve_precision_plan(
+                    mc_base, mc_manifest, preset="q4", preserve_sensitive=tier
+                )
+                bf16_mods = {k for k, v in plan.overrides.items() if v is False}
+                self.assertEqual(bf16_mods, expect_bf16)
+                self.assertEqual(
+                    plan.bits_by_key["model.layers.1.mlp.switch_mlp.gate_proj.weight"],
+                    4,
+                )
+
+        # 4. qwen4 manifest-level check across all 4 tiers + --rule override.
+        q4_manifest = load_manifest(QWEN4_MANIFEST_PATH)
+        q4_keys = (
+            "model.embed_tokens.weight",
+            "lm_head.weight",
+            "model.layers.0.linear_attn.in_proj_a.weight",
+            "model.layers.0.linear_attn.in_proj_b.weight",
+            "model.layers.0.linear_attn.in_proj_qkv.weight",
+            "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+            "model.layers.0.mlp.shared_expert_gate.weight",
+            "model.layers.0.mlp.shared_expert.gate_proj.weight",
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight",
+            "model.layers.1.ple.key_proj.weight",
+            "model.layers.1.ple.ple_embedding.ngram_embedding.0.weight",
+            "model.layers.2.self_attn.q_proj.weight",
+            "model.layers.2.self_attn.indexer.index_qk_proj.weight",
+        )
+        q4_base = classify_keys(q4_keys, q4_manifest)
+        q4_ne = resolve_precision_plan(
+            q4_base,
+            q4_manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="non-expert",
+            rules=("lm_head.weight:8",),
+        )
+        self.assertEqual(q4_ne.bits_by_key["lm_head.weight"], 8)
+        self.assertIs(q4_ne.overrides["model.layers.2.self_attn.q_proj"], False)
+        self.assertEqual(
+            q4_ne.bits_by_key["model.layers.0.mlp.switch_mlp.gate_proj.weight"], 4
+        )
+        self.assertEqual(
+            q4_ne.bits_by_key["model.layers.1.ple.ple_embedding.ngram_embedding.0.weight"],
+            4,
+        )
 
 
 if __name__ == "__main__":

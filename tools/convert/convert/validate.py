@@ -548,23 +548,24 @@ def _check_quantization(
             w_info = all_tensors.get(w_key)
             s_info = all_tensors.get(s_key)
             b_info = all_tensors.get(b_key)
+            ov = overrides.get(base)
+            if ov is False:
+                culprit = s_info or b_info or w_info
+                culprit_file = culprit[0] if culprit is not None else INDEX_NAME
+                findings.append(
+                    Finding(
+                        culprit_file,
+                        w_key,
+                        "override marks module unquantized (false) but .scales/.biases exist",
+                    )
+                )
+                continue
             if w_info is None or s_info is None or b_info is None:
                 findings.append(
                     Finding(
                         INDEX_NAME,
                         base,
                         "quantized module is missing one of .weight/.scales/.biases",
-                    )
-                )
-                continue
-
-            ov = overrides.get(base)
-            if ov is False:
-                findings.append(
-                    Finding(
-                        w_info[0],
-                        w_key,
-                        "override marks module unquantized (false) but .scales/.biases exist",
                     )
                 )
                 continue
@@ -731,6 +732,63 @@ def _check_quantization(
                     for k, v in cfg_quant.items()
                     if k not in ("mode", "bits", "group_size")
                 }
+                # Negative control: reject any module marked `false` in config.json
+                # (`quantization` or `quantization_config`) that still has
+                # `.scales`/`.biases` tensors or a non-BF16 weight dtype.
+                false_cfg_sources: list[tuple[str, dict]] = [("quantization", cfg_overrides)]
+                if isinstance(cfg, dict) and isinstance(cfg.get("quantization_config"), dict):
+                    false_cfg_sources.append(
+                        (
+                            "quantization_config",
+                            {
+                                k: v
+                                for k, v in cfg["quantization_config"].items()
+                                if k not in ("mode", "bits", "group_size")
+                            },
+                        )
+                    )
+                for cfg_section, section_overrides in false_cfg_sources:
+                    for base, spec in sorted(section_overrides.items()):
+                        if spec is not False:
+                            continue
+                        if base in quant_modules and overrides.get(base) is not False:
+                            w_key, s_key, b_key = quant_modules[base]
+                            culprit = (
+                                all_tensors.get(s_key)
+                                or all_tensors.get(b_key)
+                                or all_tensors.get(w_key)
+                            )
+                            culprit_file = (
+                                culprit[0] if culprit is not None else CONFIG_NAME
+                            )
+                            findings.append(
+                                Finding(
+                                    culprit_file,
+                                    w_key,
+                                    f"config.json {cfg_section} marks module unquantized (false) "
+                                    "but .scales/.biases exist",
+                                )
+                            )
+                        w_key = f"{base}{PACKED_SUFFIX}"
+                        w_info = all_tensors.get(w_key)
+                        if w_info is None:
+                            alt_key = f"{base}{UNDERSCORE_PACKED_SUFFIX}"
+                            if alt_key in all_tensors:
+                                w_key = alt_key
+                                w_info = all_tensors[alt_key]
+                        if (
+                            w_info is not None
+                            and w_info[1] != SCALES_DTYPE
+                            and overrides.get(base) is not False
+                        ):
+                            findings.append(
+                                Finding(
+                                    w_info[0],
+                                    w_key,
+                                    f"config.json {cfg_section} unquantized override (false) has dtype "
+                                    f"'{w_info[1]}', expected '{SCALES_DTYPE}'",
+                                )
+                            )
                 adapter = None
                 if isinstance(cfg, dict):
                     try:

@@ -7,6 +7,7 @@ from typing import Any
 
 from . import (
     CONVERT_ROOT,
+    PRESERVE_SENSITIVE_TIERS,
     ConfigError,
     ModelAdapter,
     PrecisionRule,
@@ -170,12 +171,11 @@ def validate_qwen3_5_config(document: dict) -> None:
             raise ConfigError(f"text_config.{field} is missing")
 
 
-def _boundary_and_gate_rules(bits: int | None) -> list[PrecisionRule]:
-    """Rules for embeddings, output head, and GDN decay/update gates."""
+def _gates_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for Qwen3.5 embeddings and GDN decay/update gates."""
     return [
         PrecisionRule("model.language_model.embed_tokens.weight", bits),
         PrecisionRule("model.embed_tokens.weight", bits),
-        PrecisionRule("lm_head.weight", bits),
         PrecisionRule(
             "model.language_model.layers.*.linear_attn.in_proj_a.weight", bits
         ),
@@ -184,6 +184,32 @@ def _boundary_and_gate_rules(bits: int | None) -> list[PrecisionRule]:
         ),
         PrecisionRule("model.layers.*.linear_attn.in_proj_a.weight", bits),
         PrecisionRule("model.layers.*.linear_attn.in_proj_b.weight", bits),
+    ]
+
+
+def _boundary_and_gate_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for embeddings, output head, and GDN decay/update gates."""
+    return [
+        *_gates_rules(bits),
+        PrecisionRule("lm_head.weight", bits),
+    ]
+
+
+def _linear_attention_trunk_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for linear-attention QKV/Z/out projections."""
+    return [
+        PrecisionRule(
+            "model.language_model.layers.*.linear_attn.in_proj_qkv.weight", bits
+        ),
+        PrecisionRule(
+            "model.language_model.layers.*.linear_attn.in_proj_z.weight", bits
+        ),
+        PrecisionRule(
+            "model.language_model.layers.*.linear_attn.out_proj.weight", bits
+        ),
+        PrecisionRule("model.layers.*.linear_attn.in_proj_qkv.weight", bits),
+        PrecisionRule("model.layers.*.linear_attn.in_proj_z.weight", bits),
+        PrecisionRule("model.layers.*.linear_attn.out_proj.weight", bits),
     ]
 
 
@@ -265,6 +291,32 @@ def build_dynamic_preset_rules(
 
     # `q8-dynamic`: near-lossless Q8G64 with unquantized BF16 embeddings, head, and GDN gates.
     return 8, tuple(_boundary_and_gate_rules(None))
+
+
+def build_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
+    """Return BF16 (`bits=None`) rules for a dense Qwen3.5 `--preserve-sensitive` tier."""
+    if tier == "gates":
+        return tuple(_gates_rules(None))
+    if tier == "sensitive":
+        return tuple(_boundary_and_gate_rules(None))
+    if tier == "trunk":
+        return tuple(
+            [
+                *_boundary_and_gate_rules(None),
+                *_attention_rules(None),
+                *_linear_attention_trunk_rules(None),
+            ]
+        )
+    if tier == "non-expert":
+        raise ValueError(
+            "--preserve-sensitive non-expert is refused on dense model 'qwen3_5' "
+            "because it has no routed experts and would emit zero quantized projections; "
+            "use one of: gates, sensitive, trunk"
+        )
+    raise ValueError(
+        f"unknown --preserve-sensitive tier '{tier}'; "
+        f"expected one of {', '.join(PRESERVE_SENSITIVE_TIERS)}"
+    )
 
 
 def _transform_targets(key: str, patterns: tuple[str, ...]) -> bool:
@@ -360,6 +412,7 @@ def build_qwen3_5_profile(
     speculator: dict | None,
     drafter: dict | None,
     mtp: dict | None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Build the CF-13 model profile for a `qwen3_5` / `qwen3_5_text` checkpoint."""
     text = text_config_of(config)
@@ -412,6 +465,7 @@ def build_qwen3_5_profile(
         speculator=speculator,
         drafter=drafter,
         mtp=mtp,
+        preserve_sensitive=preserve_sensitive,
     )
 
     if isinstance(vision, dict):
@@ -439,6 +493,7 @@ ADAPTER = ModelAdapter(
     quantized_classes=QUANTIZED_CLASSES,
     allows_manifest_exclude=False,
     build_dynamic_preset_rules=build_dynamic_preset_rules,
+    build_preserve_sensitive_rules=build_preserve_sensitive_rules,
     validate_config=validate_qwen3_5_config,
     build_profile=build_qwen3_5_profile,
     runtime_files_for_config=runtime_files_for_config,

@@ -6,6 +6,7 @@ from typing import Any
 
 from . import (
     CONVERT_ROOT,
+    PRESERVE_SENSITIVE_TIERS,
     ConfigError,
     ModelAdapter,
     PrecisionRule,
@@ -90,13 +91,28 @@ def validate_inkling2_config(document: dict) -> None:
             )
 
 
+def _embed_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for Inkling-2-Mini embeddings."""
+    return [
+        PrecisionRule("model.llm.embed.weight", bits),
+        PrecisionRule("model.llm.embed_tokens.weight", bits),
+    ]
+
+
 def _boundary_rules(bits: int | None) -> list[PrecisionRule]:
     """Rules for Inkling-2-Mini embeddings and output head."""
     return [
-        PrecisionRule("model.llm.embed.weight", bits),
+        *_embed_rules(bits),
         PrecisionRule("model.llm.unembed.weight", bits),
-        PrecisionRule("model.llm.embed_tokens.weight", bits),
         PrecisionRule("lm_head.weight", bits),
+    ]
+
+
+def _gates_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for Inkling-2-Mini embeddings and attention gate projections."""
+    return [
+        *_embed_rules(bits),
+        PrecisionRule("model.llm.layers.*.attn.gate_attn.weight", bits),
     ]
 
 
@@ -142,6 +158,27 @@ def build_dynamic_preset_rules(
     return 8, tuple(_boundary_rules(None))
 
 
+def build_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
+    """Return BF16 (`bits=None`) rules for an Inkling2 `--preserve-sensitive` tier."""
+    if tier == "gates":
+        return tuple(_gates_rules(None))
+    if tier == "sensitive":
+        return tuple(
+            [
+                *_boundary_rules(None),
+                PrecisionRule("model.llm.layers.*.attn.gate_attn.weight", None),
+            ]
+        )
+    if tier == "trunk":
+        return tuple([*_embed_rules(None), *_attention_rules(None)])
+    if tier == "non-expert":
+        return tuple([*_boundary_rules(None), *_attention_rules(None)])
+    raise ValueError(
+        f"unknown --preserve-sensitive tier '{tier}'; "
+        f"expected one of {', '.join(PRESERVE_SENSITIVE_TIERS)}"
+    )
+
+
 def build_inkling2_profile(
     config: dict,
     metadata: dict,
@@ -153,6 +190,7 @@ def build_inkling2_profile(
     speculator: dict | None,
     drafter: dict | None,
     mtp: dict | None = None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Build the model profile for an `inkling2_loop` checkpoint."""
     del mtp
@@ -203,6 +241,7 @@ def build_inkling2_profile(
         runtime_files=runtime_files,
         speculator=speculator,
         drafter=drafter,
+        preserve_sensitive=preserve_sensitive,
     )
 
     vision = config.get("vision_config")
@@ -221,6 +260,7 @@ ADAPTER = ModelAdapter(
     quantized_classes=INKLING2_QUANTIZED_CLASSES,
     allows_manifest_exclude=True,
     build_dynamic_preset_rules=build_dynamic_preset_rules,
+    build_preserve_sensitive_rules=build_preserve_sensitive_rules,
     validate_config=validate_inkling2_config,
     build_profile=build_inkling2_profile,
     runtime_files_for_config=runtime_files_for_config,

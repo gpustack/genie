@@ -33,7 +33,10 @@ Pure Python 3.11+ standard library only.
 
 from __future__ import annotations
 
+import base64
+import json
 import math
+import re
 import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -44,6 +47,7 @@ from ..quantize import bf16_u16_to_f32, f32_to_bf16_u16
 from ..reader import HeaderEntry, SourceHeader, read_payload, read_payload_range
 from . import (
     CONVERT_ROOT,
+    PRESERVE_SENSITIVE_TIERS,
     ConfigError,
     DiscoveredSources,
     ModelAdapter,
@@ -88,6 +92,11 @@ QWEN4_OPTIONAL_RUNTIME_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
     "chat_template.jinja",
+    "tiktoken.model",
+    "tokenization_qwen4.py",
+    "encoding_qwen4.py",
+    "processing_qwen4.py",
+    "qwen4_detector.py",
     "preprocessor_config.json",
     "processor_config.json",
     "video_preprocessor_config.json",
@@ -95,6 +104,15 @@ QWEN4_OPTIONAL_RUNTIME_FILES = (
     "added_tokens.json",
     "vocab.json",
     "merges.txt",
+)
+
+# Default Qwen4 pre-tokenization pattern including Unicode combining marks `\p{M}`.
+DEFAULT_QWEN4_PRETOKENIZE_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|"
+    r"\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_GENERATION_TAG_RE = re.compile(
+    r"(?P<ltrim>[ \t\r\n]*\{%-|(?:\{%))\s*(?:end)?generation\s*(?P<rtrim>-%\}[ \t\r\n]*|%\})"
 )
 
 # The 8 Qwen4 norm families stored as `w` for `(1 + w)` in raw HF / mlx-vlm
@@ -181,15 +199,22 @@ def validate_qwen4_config(document: dict) -> None:
     linear_and_full_layers(text)
 
 
-def _sensitive_rules(bits: int | None) -> list[PrecisionRule]:
-    """Rules for Qwen4 boundary layers, QSA block indexer, GDN gates, and shared gate."""
+def _gates_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for Qwen4 GDN gates, QSA block indexer, shared expert gate, and embeddings."""
     return [
         PrecisionRule("model.embed_tokens.weight", bits),
-        PrecisionRule("lm_head.weight", bits),
         PrecisionRule("model.layers.*.self_attn.indexer.index_qk_proj.weight", bits),
         PrecisionRule("model.layers.*.linear_attn.in_proj_a.weight", bits),
         PrecisionRule("model.layers.*.linear_attn.in_proj_b.weight", bits),
         PrecisionRule("model.layers.*.mlp.shared_expert_gate.weight", bits),
+    ]
+
+
+def _sensitive_rules(bits: int | None) -> list[PrecisionRule]:
+    """Rules for Qwen4 boundary layers, QSA block indexer, GDN gates, and shared gate."""
+    return [
+        *_gates_rules(bits),
+        PrecisionRule("lm_head.weight", bits),
     ]
 
 
@@ -266,6 +291,325 @@ def build_dynamic_preset_rules(
     return 8, tuple(_sensitive_rules(None))
 
 
+def build_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
+    """Return BF16 (`bits=None`) rules for a Qwen4 `--preserve-sensitive` tier."""
+    if tier == "gates":
+        return tuple(_gates_rules(None))
+    if tier == "sensitive":
+        return tuple([*_sensitive_rules(None), *_hyper_connection_rules(None)])
+    if tier == "trunk":
+        return tuple([*_gates_rules(None), *_trunk_rules(None)])
+    if tier == "non-expert":
+        return tuple(
+            [*_sensitive_rules(None), *_hyper_connection_rules(None), *_trunk_rules(None)]
+        )
+    raise ValueError(
+        f"unknown --preserve-sensitive tier '{tier}'; "
+        f"expected one of {', '.join(PRESERVE_SENSITIVE_TIERS)}"
+    )
+
+
+def strip_jinja_generation_tags(template: str) -> str:
+    """Remove HF `{% generation %}` / `{% endgeneration %}` extension tags for pure Jinja2."""
+    return _GENERATION_TAG_RE.sub("", template)
+
+
+def _bytes_to_unicode() -> tuple[str, ...]:
+    """Return the canonical 256-entry GPT-2 / Hugging Face ByteLevel unicode alphabet."""
+    direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    table = [""] * 256
+    extra = 0
+    for byte_val in range(256):
+        if byte_val in direct:
+            table[byte_val] = chr(byte_val)
+        else:
+            table[byte_val] = chr(256 + extra)
+            extra += 1
+    return tuple(table)
+
+
+def _parse_tiktoken_model(path: Path) -> list[tuple[bytes, int]]:
+    """Parse `<base64_token> <rank>` lines from a `tiktoken.model` file."""
+    entries: list[tuple[bytes, int]] = []
+    seen_bytes: set[bytes] = set()
+    seen_ranks: set[int] = set()
+    for lineno, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: expected '<base64> <rank>', got {raw_line!r}"
+            )
+        b64_token, rank_str = parts
+        try:
+            raw_bytes = base64.b64decode(b64_token, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: invalid base64 token: {exc}"
+            ) from None
+        try:
+            rank = int(rank_str)
+        except ValueError:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: invalid rank {rank_str!r}"
+            ) from None
+        if rank < 0:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: rank must be non-negative, got {rank}"
+            )
+        if raw_bytes in seen_bytes or rank in seen_ranks:
+            raise Qwen4ConvertError(
+                f"{path.name}:{lineno}: duplicate tiktoken entry for rank {rank}"
+            )
+        seen_bytes.add(raw_bytes)
+        seen_ranks.add(rank)
+        entries.append((raw_bytes, rank))
+    if not entries:
+        raise Qwen4ConvertError(f"{path.name} holds no BPE entries")
+    entries.sort(key=lambda item: item[1])
+    return entries
+
+
+def _reconstruct_bpe_merges(
+    entries: list[tuple[bytes, int]], byte_to_char: tuple[str, ...]
+) -> list[list[str]]:
+    """Reconstruct ascending-rank binary BPE merges from a sorted tiktoken table.
+
+    For each multi-byte token of rank `r`, runs greedy lower-rank Tiktoken BPE
+    using only ranks `< r`. Emits `[left, right]` only when lower-rank BPE
+    yields exact 2 pieces; tokens collapsing to `!= 2` pieces (such as unmerged
+    CJK phrases) are retained in `model.vocab` and handled via `ignore_merges`.
+    """
+    bytes_to_rank: dict[bytes, int] = {raw: rank for raw, rank in entries}
+    single_bytes = tuple(bytes([b]) for b in range(256))
+    bl_cache: dict[bytes, str] = {
+        single_bytes[b]: byte_to_char[b] for b in range(256)
+    }
+
+    def _to_bl(raw: bytes) -> str:
+        cached = bl_cache.get(raw)
+        if cached is not None:
+            return cached
+        rendered = "".join(byte_to_char[b] for b in raw)
+        bl_cache[raw] = rendered
+        return rendered
+
+    merges: list[list[str]] = []
+    for raw, rank in entries:
+        length = len(raw)
+        if length < 2:
+            continue
+        if length == 2:
+            left = single_bytes[raw[0]]
+            right = single_bytes[raw[1]]
+            if left in bytes_to_rank and right in bytes_to_rank:
+                merges.append([byte_to_char[raw[0]], byte_to_char[raw[1]]])
+            continue
+
+        parts = [single_bytes[b] for b in raw]
+        while len(parts) > 2:
+            best_idx = -1
+            best_rank: int | None = None
+            for idx in range(len(parts) - 1):
+                cand_rank = bytes_to_rank.get(parts[idx] + parts[idx + 1])
+                if cand_rank is not None and (best_rank is None or cand_rank < best_rank):
+                    best_rank = cand_rank
+                    best_idx = idx
+            if best_idx < 0:
+                break
+            parts[best_idx] = parts[best_idx] + parts[best_idx + 1]
+            del parts[best_idx + 1]
+
+        if (
+            len(parts) == 2
+            and parts[0] in bytes_to_rank
+            and parts[1] in bytes_to_rank
+        ):
+            merges.append([_to_bl(parts[0]), _to_bl(parts[1])])
+
+    return merges
+
+
+def synthesize_qwen4_tokenizer_json(
+    tiktoken_path: Path,
+    tokenizer_config: dict,
+    *,
+    added_tokens_path: Path | None = None,
+) -> dict:
+    """Synthesize a pure-stdlib Hugging Face `tokenizer.json` from `tiktoken.model`."""
+    entries = _parse_tiktoken_model(tiktoken_path)
+    byte_to_char = _bytes_to_unicode()
+
+    vocab: dict[str, int] = {
+        "".join(byte_to_char[b] for b in raw): rank for raw, rank in entries
+    }
+    merges = _reconstruct_bpe_merges(entries, byte_to_char)
+
+    added_by_id: dict[int, dict] = {}
+    if added_tokens_path is not None and added_tokens_path.is_file():
+        extra_added = json.loads(added_tokens_path.read_text(encoding="utf-8"))
+        if isinstance(extra_added, dict):
+            for content, tok_id in extra_added.items():
+                if isinstance(content, str) and isinstance(tok_id, int) and not isinstance(tok_id, bool):
+                    added_by_id[tok_id] = {
+                        "id": tok_id,
+                        "content": content,
+                        "single_word": False,
+                        "lstrip": False,
+                        "rstrip": False,
+                        "normalized": False,
+                        "special": True,
+                    }
+
+    raw_decoder = tokenizer_config.get("added_tokens_decoder")
+    if isinstance(raw_decoder, dict):
+        for id_str, entry in raw_decoder.items():
+            if not isinstance(entry, dict):
+                continue
+            content = entry.get("content")
+            if not isinstance(content, str):
+                continue
+            try:
+                tok_id = int(id_str)
+            except (TypeError, ValueError):
+                continue
+            added_by_id[tok_id] = {
+                "id": tok_id,
+                "content": content,
+                "single_word": bool(entry.get("single_word", False)),
+                "lstrip": bool(entry.get("lstrip", False)),
+                "rstrip": bool(entry.get("rstrip", False)),
+                "normalized": bool(entry.get("normalized", False)),
+                "special": bool(entry.get("special", True)),
+            }
+
+    added_tokens = [added_by_id[tid] for tid in sorted(added_by_id)]
+
+    split_regex = tokenizer_config.get("pretokenize_regex")
+    if not isinstance(split_regex, str) or not split_regex:
+        split_regex = DEFAULT_QWEN4_PRETOKENIZE_REGEX
+
+    byte_level = {
+        "type": "ByteLevel",
+        "add_prefix_space": False,
+        "trim_offsets": False,
+        "use_regex": False,
+    }
+    return {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added_tokens,
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": split_regex},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                dict(byte_level),
+            ],
+        },
+        "post_processor": dict(byte_level),
+        "decoder": dict(byte_level),
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": True,
+            "vocab": vocab,
+            "merges": merges,
+        },
+    }
+
+
+def postprocess_qwen4_runtime_files(
+    source: Path, out: Path, copied: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Synthesize HF `tokenizer.json` and pure-Jinja2 template for `tiktoken.model`-only Qwen4 sources."""
+    if (out / "tokenizer.json").is_file() or (source / "tokenizer-compat").is_dir():
+        return copied
+    tiktoken_path = source / "tiktoken.model"
+    tok_cfg_path = out / "tokenizer_config.json"
+    if not (tiktoken_path.is_file() and tok_cfg_path.is_file()):
+        return copied
+
+    tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(tok_cfg, dict):
+        raise Qwen4ConvertError("tokenizer_config.json must be a JSON object")
+
+    added_tokens_path = source / "added_tokens.json"
+    tokenizer_doc = synthesize_qwen4_tokenizer_json(
+        tiktoken_path,
+        tok_cfg,
+        added_tokens_path=added_tokens_path if added_tokens_path.is_file() else None,
+    )
+    (out / "tokenizer.json").write_text(
+        json.dumps(tokenizer_doc, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # Strip custom auto_map and switch to TokenizersBackend so MLX / HF loaders
+    # work without trust_remote_code=True.
+    updated_cfg = dict(tok_cfg)
+    updated_cfg.pop("auto_map", None)
+    updated_cfg["tokenizer_class"] = "TokenizersBackend"
+
+    template_text: str | None = None
+    raw_chat_template = updated_cfg.get("chat_template")
+    if isinstance(raw_chat_template, str):
+        cleaned = strip_jinja_generation_tags(raw_chat_template)
+        updated_cfg["chat_template"] = cleaned
+        template_text = cleaned
+    elif isinstance(raw_chat_template, list):
+        cleaned_list = []
+        for item in raw_chat_template:
+            if isinstance(item, dict) and isinstance(item.get("template"), str):
+                cleaned_item = dict(item)
+                cleaned_item["template"] = strip_jinja_generation_tags(
+                    item["template"]
+                )
+                cleaned_list.append(cleaned_item)
+                if template_text is None or item.get("name") == "default":
+                    template_text = cleaned_item["template"]
+            else:
+                cleaned_list.append(item)
+        updated_cfg["chat_template"] = cleaned_list
+
+    tok_cfg_path.write_text(
+        json.dumps(updated_cfg, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    emitted = list(copied)
+    if "tokenizer.json" not in emitted:
+        emitted.append("tokenizer.json")
+
+    jinja_path = out / "chat_template.jinja"
+    if jinja_path.is_file():
+        cleaned_jinja = strip_jinja_generation_tags(
+            jinja_path.read_text(encoding="utf-8")
+        )
+        jinja_path.write_text(cleaned_jinja, encoding="utf-8")
+    elif template_text:
+        jinja_path.write_text(template_text, encoding="utf-8")
+        if "chat_template.jinja" not in emitted:
+            emitted.append("chat_template.jinja")
+
+    return tuple(emitted)
+
+
 def build_qwen4_profile(
     config: dict,
     metadata: dict,
@@ -277,6 +621,7 @@ def build_qwen4_profile(
     speculator: dict | None,
     drafter: dict | None,
     mtp: dict | None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Build the model profile for a `qwen4_moe` / `qwen4_moe_text` checkpoint."""
     text = text_config_of(config)
@@ -313,6 +658,7 @@ def build_qwen4_profile(
         speculator=speculator,
         drafter=drafter,
         mtp=mtp,
+        preserve_sensitive=preserve_sensitive,
     )
     profile_doc["norm_weight_centering"] = "one_centered"
     vision = config.get("vision_config")
@@ -1180,9 +1526,11 @@ ADAPTER = ModelAdapter(
     quantized_classes=QWEN4_QUANTIZED_CLASSES,
     allows_manifest_exclude=True,
     build_dynamic_preset_rules=build_dynamic_preset_rules,
+    build_preserve_sensitive_rules=build_preserve_sensitive_rules,
     validate_config=validate_qwen4_config,
     build_profile=build_qwen4_profile,
     runtime_files_for_config=runtime_files_for_config,
+    postprocess_runtime_files=postprocess_qwen4_runtime_files,
     supports_hadamard=False,
     supports_awq=False,
     supports_mtp=False,

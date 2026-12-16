@@ -9,6 +9,7 @@ from typing import Any
 from ..reader import HeaderEntry, SourceHeader
 from . import (
     CONVERT_ROOT,
+    PRESERVE_SENSITIVE_TIERS,
     ConfigError,
     DiscoveredSources,
     ModelAdapter,
@@ -279,6 +280,24 @@ def build_dynamic_preset_rules(
     return 8, tuple(_boundary_rules(None))
 
 
+def build_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
+    """Return BF16 (`bits=None`) rules for a MiniCPM5 `--preserve-sensitive` tier."""
+    if tier == "gates":
+        return (PrecisionRule("model.embed_tokens.weight", None),)
+    if tier == "sensitive":
+        return tuple(_boundary_rules(None))
+    if tier == "trunk":
+        return tuple(
+            [PrecisionRule("model.embed_tokens.weight", None), *_promoted_rules(None)]
+        )
+    if tier == "non-expert":
+        return tuple([*_boundary_rules(None), *_promoted_rules(None)])
+    raise ValueError(
+        f"unknown --preserve-sensitive tier '{tier}'; "
+        f"expected one of {', '.join(PRESERVE_SENSITIVE_TIERS)}"
+    )
+
+
 def build_minicpm5_profile(
     config: dict,
     metadata: dict,
@@ -290,6 +309,7 @@ def build_minicpm5_profile(
     speculator: dict | None,
     drafter: dict | None,
     mtp: dict | None = None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Build the model profile for a `minicpm5_moe` checkpoint."""
     del mtp
@@ -328,6 +348,7 @@ def build_minicpm5_profile(
         runtime_files=runtime_files,
         speculator=speculator,
         drafter=drafter,
+        preserve_sensitive=preserve_sensitive,
     )
 
 
@@ -341,6 +362,7 @@ ADAPTER = ModelAdapter(
     quantized_classes=MINICPM5_QUANTIZED_CLASSES,
     allows_manifest_exclude=True,
     build_dynamic_preset_rules=build_dynamic_preset_rules,
+    build_preserve_sensitive_rules=build_preserve_sensitive_rules,
     validate_config=validate_minicpm5_config,
     build_profile=build_minicpm5_profile,
     runtime_files_for_config=runtime_files_for_config,

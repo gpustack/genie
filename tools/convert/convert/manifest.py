@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .models import (
+    PRESERVE_SENSITIVE_TIERS,
     ConfigError,
     PrecisionRule,
     QUANTIZED_CLASSES_BY_MODEL_TYPE,
@@ -103,6 +104,7 @@ class PrecisionPlan:
     bits_by_key: dict[str, int]
     overrides: dict[str, dict[str, int] | bool]
     preset: str | None = None
+    preserve_sensitive: str | None = None
 
     @property
     def is_mixed(self) -> bool:
@@ -318,6 +320,22 @@ def build_preset_rules(
     return adapter.build_dynamic_preset_rules(preset, num_hidden_layers)
 
 
+def build_preserve_sensitive_rules(
+    tier: str, *, model_type: str = "qwen3_5"
+) -> tuple[PrecisionRule, ...]:
+    """Return BF16 (`bits=None`) precision rules for `--preserve-sensitive <tier>`."""
+    if tier not in PRESERVE_SENSITIVE_TIERS:
+        raise ManifestError(
+            f"unknown --preserve-sensitive tier '{tier}'; "
+            f"expected one of {', '.join(PRESERVE_SENSITIVE_TIERS)}"
+        )
+    adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
+    try:
+        return adapter.build_preserve_sensitive_rules(tier)
+    except ValueError as exc:
+        raise ManifestError(str(exc)) from None
+
+
 def module_base_name(weight_key: str) -> str:
     """Return the module path without its trailing `.weight`/`.blocks` or `_weight`/`_blocks` suffix."""
     for suffix in (".weight", "_weight", ".blocks", "_blocks"):
@@ -341,15 +359,17 @@ def resolve_precision_plan(
     preset: str | None = None,
     bits: int | None = None,
     group_size: int | None = None,
+    preserve_sensitive: str | None = None,
     rules: Sequence[str | PrecisionRule] = (),
     num_hidden_layers: int | None = None,
     allow_mtp: bool = False,
 ) -> PrecisionPlan:
-    """Resolve per-tensor bit widths and overrides from manifest + preset + rules.
+    """Resolve per-tensor bit widths and overrides from manifest + preset + preserve-sensitive + rules.
 
-    Preset rules apply first, followed by explicit `--rule` arguments in order
-    so later rules override earlier ones. Vision (`model.visual.*`) keys can
-    never be quantized; `mtp.*` keys are guarded unless `allow_mtp=True`.
+    Precedence: preset rules < `--preserve-sensitive` rules < explicit `--rule`
+    arguments in order so later rules override earlier ones. Vision
+    (`model.visual.*`) keys can never be quantized; `mtp.*` keys are guarded
+    unless `allow_mtp=True`.
     """
     from .classify import Classification
 
@@ -370,6 +390,12 @@ def resolve_precision_plan(
         )
     else:
         base_bits = manifest.bits
+
+    preserve_sensitive_rules: tuple[PrecisionRule, ...] = ()
+    if preserve_sensitive is not None:
+        preserve_sensitive_rules = build_preserve_sensitive_rules(
+            preserve_sensitive, model_type=manifest.model_type
+        )
 
     if bits is not None:
         base_bits = bits
@@ -395,7 +421,7 @@ def resolve_precision_plan(
                 "vision or prediction tensors"
             )
 
-    all_rules = preset_rules + parsed_user_rules
+    all_rules = preset_rules + preserve_sensitive_rules + parsed_user_rules
 
     originally_quantized = set(classification.quantized)
     bits_by_key: dict[str, int] = {
@@ -464,6 +490,7 @@ def resolve_precision_plan(
         bits_by_key=bits_by_key,
         overrides=overrides,
         preset=preset,
+        preserve_sensitive=preserve_sensitive,
     )
 
 

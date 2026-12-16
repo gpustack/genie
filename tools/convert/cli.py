@@ -4,6 +4,7 @@ Subcommands:
 
     convert  --source <model dir|hf-repo> --out <output dir> [options]
     validate --out <output dir>
+    upload   --out <output dir> --upload-repo <owner/name> [options]
     profile  --config <config.json> --index <index.json> --out <profile.json>
     dwq
 
@@ -22,7 +23,7 @@ import sys
 from pathlib import Path
 
 from convert.convert.drive import INDEX_NAME, PROFILE_NAME, convert_model
-from convert.convert.manifest import PRESETS, SUPPORTED_BITS
+from convert.convert.manifest import PRESERVE_SENSITIVE_TIERS, PRESETS, SUPPORTED_BITS
 from convert.convert.validate import validate_output
 
 DWQ_UNSET_INPUTS = (
@@ -69,6 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="quantization group size (must be 64)",
+    )
+    convert.add_argument(
+        "--preserve-sensitive",
+        choices=PRESERVE_SENSITIVE_TIERS,
+        default=None,
+        help=(
+            "declarative BF16 preservation tier applied after preset rules and "
+            "before --rule overrides: gates, sensitive, trunk, or non-expert"
+        ),
     )
     convert.add_argument(
         "--rule",
@@ -159,6 +169,44 @@ def build_parser() -> argparse.ArgumentParser:
     validate = subparsers.add_parser("validate", help="validate a converted output")
     validate.add_argument("--out", required=True, help="converted output directory")
 
+    upload = subparsers.add_parser(
+        "upload",
+        help="validate and upload an already-converted output directory to Hugging Face Hub",
+    )
+    upload.add_argument("--out", required=True, help="converted output directory")
+    upload.add_argument(
+        "--upload-repo",
+        required=True,
+        metavar="OWNER/NAME",
+        help="target Hugging Face Hub model repo ID",
+    )
+    upload.add_argument(
+        "--upload-collection",
+        default=None,
+        metavar="OWNER/SLUG",
+        help="optional Hugging Face collection slug (e.g. gpustack/genie) to register the uploaded repo into",
+    )
+    upload.add_argument(
+        "--private",
+        "--upload-private",
+        dest="private",
+        action="store_true",
+        default=False,
+        help="create or target a private Hugging Face Hub repository",
+    )
+    upload.add_argument(
+        "--hf-token",
+        default=None,
+        help="optional Hugging Face token (falls back to HF_TOKEN, HUGGING_FACE_HUB_TOKEN, or cached login)",
+    )
+    upload.add_argument(
+        "--commit-message",
+        "--upload-commit-message",
+        dest="commit_message",
+        default=None,
+        help="optional commit message for Hugging Face Hub upload",
+    )
+
     profile = subparsers.add_parser("profile", help="build the model profile")
     profile.add_argument("--config", required=True, help="the model config.json")
     profile.add_argument("--index", required=True, help="the converted output index")
@@ -176,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
         return _convert(args)
     if args.command == "validate":
         return _validate(args)
+    if args.command == "upload":
+        return _upload(args)
     if args.command == "profile":
         return _profile(args)
     if args.command == "dwq":
@@ -209,6 +259,8 @@ def _convert(args) -> int:
     print(f"manifest : {manifest or 'auto'}", flush=True)
     if preset is not None:
         print(f"preset   : {preset}", flush=True)
+    if args.preserve_sensitive is not None:
+        print(f"preserve : {args.preserve_sensitive}", flush=True)
     print(f"method   : {args.method}", flush=True)
     if args.hadamard:
         print("hadamard : r1 (block_size=128)", flush=True)
@@ -233,6 +285,7 @@ def _convert(args) -> int:
             preset=preset,
             bits=args.bits,
             group_size=args.group_size,
+            preserve_sensitive=args.preserve_sensitive,
             rules=tuple(args.rule or ()),
             method=args.method,
             hadamard=args.hadamard,
@@ -281,6 +334,36 @@ def _validate(args) -> int:
         print(str(finding), file=sys.stderr, flush=True)
     print(f"{len(findings)} finding(s)", file=sys.stderr, flush=True)
     return 1
+
+
+def _upload(args) -> int:
+    from convert.convert.upload import (
+        redact_token,
+        resolve_hf_token,
+        upload_model_dir,
+    )
+
+    print(f"out      : {args.out}", flush=True)
+    print(f"upload   : {args.upload_repo}", flush=True)
+    if args.upload_collection is not None:
+        print(f"collection: {args.upload_collection}", flush=True)
+
+    resolved_token = resolve_hf_token(args.hf_token)
+    try:
+        result = upload_model_dir(
+            args.out,
+            args.upload_repo,
+            token=args.hf_token,
+            private=args.private,
+            commit_message=args.commit_message,
+            collection_slug=args.upload_collection,
+        )
+    except Exception as exc:  # noqa: BLE001 - a refusal is the command's product
+        detail = redact_token(str(exc), resolved_token)
+        print(f"upload refused: {detail}", file=sys.stderr, flush=True)
+        return 1
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
 
 
 def _profile(args) -> int:

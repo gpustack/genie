@@ -58,6 +58,7 @@ from .index import (
 from .layout import ShardLayout, TensorSpec, check_layout, plan_layout
 from .manifest import (
     MANIFEST_PATH,
+    PRESERVE_SENSITIVE_TIERS,
     Manifest,
     load as load_manifest,
     manifest_for_text_only,
@@ -1787,6 +1788,7 @@ def convert_model(
     preset: str | None = None,
     bits: int | None = None,
     group_size: int | None = None,
+    preserve_sensitive: str | None = None,
     rules: Sequence[str] = (),
     method: str = "rtn",
     calibration_data: str = "tulu3",
@@ -1811,6 +1813,14 @@ def convert_model(
         raise DriveError(
             f"unsupported quantization method '{method}'; expected one of "
             f"{', '.join(SUPPORTED_METHODS)}"
+        )
+    if (
+        preserve_sensitive is not None
+        and preserve_sensitive not in PRESERVE_SENSITIVE_TIERS
+    ):
+        raise DriveError(
+            f"unsupported --preserve-sensitive tier '{preserve_sensitive}'; "
+            f"expected one of {', '.join(PRESERVE_SENSITIVE_TIERS)}"
         )
 
     if hadamard and (speculator is not None or bundle_drafter is not None):
@@ -1865,6 +1875,11 @@ def convert_model(
             f"--method awq is not yet supported for {adapter.model_type} checkpoints; "
             "use --method rtn"
         )
+    if preserve_sensitive is not None:
+        try:
+            adapter.build_preserve_sensitive_rules(preserve_sensitive)
+        except ValueError as exc:
+            raise DriveError(str(exc)) from None
 
     resolved_manifest_path = (
         adapter.manifest_path if manifest_path is None else manifest_path
@@ -1996,6 +2011,7 @@ def convert_model(
         preset=preset,
         bits=bits,
         group_size=group_size,
+        preserve_sensitive=preserve_sensitive,
         rules=rules,
         num_hidden_layers=num_hidden_layers,
         allow_mtp=effective_keep_mtp,
@@ -2260,6 +2276,7 @@ def convert_model(
         group_size=precision_plan.group_size,
         overrides=precision_plan.overrides,
         drafter=drafter_meta,
+        preserve_sensitive=preserve_sensitive,
     )
     (out / INDEX_NAME).write_text(
         json.dumps(index_document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -2277,6 +2294,7 @@ def convert_model(
         required=required_files,
         optional=optional_files,
     )
+    copied = adapter.postprocess_runtime_files(source, out, copied)
     config_overrides = adapter.expand_config_overrides(precision_plan.overrides)
     write_mlx_config_quantization(
         out / "config.json",
@@ -2305,42 +2323,45 @@ def convert_model(
         speculator=speculator_meta,
         drafter=drafter_meta,
         mtp=mtp_meta,
+        preserve_sensitive=preserve_sensitive,
     )
     (out / PROFILE_NAME).write_text(
         json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
 
+    source_license, source_license_link = extract_source_license(source)
+    spec_license: str | None = None
+    spec_license_link: str | None = None
+    if resolved_speculator is not None:
+        spec_license, spec_license_link = extract_source_license(
+            resolved_speculator[0]
+        )
+    elif resolved_drafter is not None:
+        spec_license, spec_license_link = extract_source_license(
+            resolved_drafter[0]
+        )
+    is_vlm = isinstance(config.get("vision_config"), dict)
+    ensure_model_card(
+        out,
+        source_label=source_label,
+        quantization=index_document["metadata"]["quantization"],
+        method=method,
+        preset=preset,
+        preserve_sensitive=preserve_sensitive,
+        speculator=speculator_meta or drafter_meta,
+        repo_id=validated_upload_repo,
+        source_license=source_license,
+        source_license_link=source_license_link,
+        speculator_license=spec_license,
+        speculator_license_link=spec_license_link,
+        model_type=config.get("model_type"),
+        is_vlm=is_vlm,
+        total_size=account.emitted_total,
+        shard_count=len(results),
+    )
+
     upload_meta: dict | None = None
     if validated_upload_repo is not None:
-        source_license, source_license_link = extract_source_license(source)
-        spec_license: str | None = None
-        spec_license_link: str | None = None
-        if resolved_speculator is not None:
-            spec_license, spec_license_link = extract_source_license(
-                resolved_speculator[0]
-            )
-        elif resolved_drafter is not None:
-            spec_license, spec_license_link = extract_source_license(
-                resolved_drafter[0]
-            )
-        is_vlm = isinstance(config.get("vision_config"), dict)
-        ensure_model_card(
-            out,
-            source_label=source_label,
-            quantization=index_document["metadata"]["quantization"],
-            method=method,
-            preset=preset,
-            speculator=speculator_meta or drafter_meta,
-            repo_id=validated_upload_repo,
-            source_license=source_license,
-            source_license_link=source_license_link,
-            speculator_license=spec_license,
-            speculator_license_link=spec_license_link,
-            model_type=config.get("model_type"),
-            is_vlm=is_vlm,
-            total_size=account.emitted_total,
-            shard_count=len(results),
-        )
         commit_msg = (
             upload_commit_message
             if upload_commit_message
@@ -2394,6 +2415,8 @@ def convert_model(
         summary["drafter"] = drafter_meta
     if mtp_meta is not None:
         summary["mtp"] = mtp_meta
+    if preserve_sensitive is not None:
+        summary["preserve_sensitive"] = preserve_sensitive
     if upload_meta is not None:
         summary["upload"] = upload_meta
     return summary

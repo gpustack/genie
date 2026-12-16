@@ -191,6 +191,7 @@ def build_profile(
     speculator: dict | None = None,
     drafter: dict | None = None,
     mtp: dict | None = None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Build the CF-13 profile from the configuration and the index."""
     metadata = _metadata_of(index)
@@ -217,6 +218,7 @@ def build_profile(
         speculator=speculator,
         drafter=drafter,
         mtp=mtp,
+        preserve_sensitive=preserve_sensitive,
     )
 
 

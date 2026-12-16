@@ -163,6 +163,121 @@ class ShardValidationTest(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             self.assertIn("no index", findings[0].detail)
 
+    def test_false_override_rejects_scales_biases_or_non_bf16_weight_dtype(self):
+        from convert.convert.drive import convert_model
+        from convert.convert.reader import read_header, read_payload
+        from .test_mixed_precision import _build_mini_vlm_checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = _build_mini_vlm_checkpoint(tmp_path / "src")
+
+            # Case 1: config.json marks a quantized module as false while .scales/.biases still exist.
+            out_scales = tmp_path / "out_scales"
+            convert_model(src, out_scales, preset="q4-dynamic", quantize_backend="stdlib")
+            self.assertEqual(validate_output(out_scales), ())
+
+            cfg_path = out_scales / "config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            target_mod = "model.language_model.layers.0.linear_attn.in_proj_a"
+            cfg["quantization"][target_mod] = False
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            findings = validate_output(out_scales)
+            self.assertTrue(
+                any(
+                    target_mod in f.key and ".scales/.biases" in f.detail
+                    for f in findings
+                ),
+                f"expected config.json false-override .scales/.biases rejection, got: {findings}",
+            )
+            self.assertTrue(
+                any(
+                    f.key == f"{target_mod}.weight" and "U32" in f.detail and "BF16" in f.detail
+                    for f in findings
+                ),
+                f"expected config.json false-override non-BF16 (U32) rejection, got: {findings}",
+            )
+
+            # Case 2: module marked false in both config.json and index.json with stray .scales only.
+            out_stray = tmp_path / "out_stray"
+            convert_model(
+                src,
+                out_stray,
+                preset="q4-dynamic",
+                rules=(f"{target_mod}.weight:bf16",),
+                quantize_backend="stdlib",
+            )
+            self.assertEqual(validate_output(out_stray), ())
+
+            idx_doc = json.loads((out_stray / "index.json").read_text(encoding="utf-8"))
+            shard_name = idx_doc["weight_map"][f"{target_mod}.weight"]
+            shard_path = out_stray / shard_name
+            hdr = read_header(shard_path)
+            entries = [
+                (e.name, e.dtype, list(e.shape), read_payload(shard_path, hdr, e))
+                for e in hdr.entries
+            ]
+            # Inject a stray .scales tensor beside the BF16 weight.
+            entries.append((f"{target_mod}.scales", "BF16", [4, 1], b"\x00" * 8))
+            _write_raw_shard(shard_path, entries, pad_header_to_64=True)
+            idx_doc["weight_map"][f"{target_mod}.scales"] = shard_name
+            idx_doc["metadata"]["total_size"] += 8
+            (out_stray / "index.json").write_text(json.dumps(idx_doc, indent=2), encoding="utf-8")
+            st_idx = json.loads((out_stray / SAFETENSORS_INDEX_NAME).read_text(encoding="utf-8"))
+            st_idx["weight_map"][f"{target_mod}.scales"] = shard_name
+            st_idx["metadata"]["total_size"] += 8
+            (out_stray / SAFETENSORS_INDEX_NAME).write_text(json.dumps(st_idx, indent=2), encoding="utf-8")
+
+            findings_stray = validate_output(out_stray)
+            self.assertTrue(
+                any(
+                    target_mod in f.key and ".scales/.biases" in f.detail
+                    for f in findings_stray
+                ),
+                f"expected stray .scales rejection on false override, got: {findings_stray}",
+            )
+
+            # Case 3: module marked false has non-BF16 weight dtype (F32) in safetensors.
+            out_f32 = tmp_path / "out_f32"
+            convert_model(
+                src,
+                out_f32,
+                preset="q4-dynamic",
+                rules=(f"{target_mod}.weight:bf16",),
+                quantize_backend="stdlib",
+            )
+            idx_f32 = json.loads((out_f32 / "index.json").read_text(encoding="utf-8"))
+            shard_name3 = idx_f32["weight_map"][f"{target_mod}.weight"]
+            shard_path3 = out_f32 / shard_name3
+            hdr3 = read_header(shard_path3)
+            entries3 = []
+            delta = 0
+            for e in hdr3.entries:
+                payload = read_payload(shard_path3, hdr3, e)
+                if e.name == f"{target_mod}.weight":
+                    # Replace BF16 weight with F32 weight of same shape.
+                    f32_bytes = b"\x00" * (len(payload) * 2)
+                    delta = len(f32_bytes) - len(payload)
+                    entries3.append((e.name, "F32", list(e.shape), f32_bytes))
+                else:
+                    entries3.append((e.name, e.dtype, list(e.shape), payload))
+            _write_raw_shard(shard_path3, entries3, pad_header_to_64=True)
+            idx_f32["metadata"]["total_size"] += delta
+            (out_f32 / "index.json").write_text(json.dumps(idx_f32, indent=2), encoding="utf-8")
+            st_idx3 = json.loads((out_f32 / SAFETENSORS_INDEX_NAME).read_text(encoding="utf-8"))
+            st_idx3["metadata"]["total_size"] += delta
+            (out_f32 / SAFETENSORS_INDEX_NAME).write_text(json.dumps(st_idx3, indent=2), encoding="utf-8")
+
+            findings_f32 = validate_output(out_f32)
+            self.assertTrue(
+                any(
+                    f.key == f"{target_mod}.weight" and "F32" in f.detail and "BF16" in f.detail
+                    for f in findings_f32
+                ),
+                f"expected non-BF16 dtype rejection on false override, got: {findings_f32}",
+            )
+
 
 def _data_start(path: Path) -> int:
     (header_length,) = struct.unpack("<Q", path.read_bytes()[:8])

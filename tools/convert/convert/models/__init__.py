@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .qwen4 import VirtualTensorSpec
 
 CONVERT_ROOT = Path(__file__).resolve().parent.parent.parent
+PRESERVE_SENSITIVE_TIERS = ("gates", "sensitive", "trunk", "non-expert")
 
 
 class ConfigError(Exception):
@@ -87,6 +88,7 @@ def base_profile_doc(
     speculator: dict | None = None,
     drafter: dict | None = None,
     mtp: dict | None = None,
+    preserve_sensitive: str | None = None,
 ) -> dict:
     """Build the common CF-13 profile document envelope shared across architectures."""
     profile_doc: dict = {
@@ -122,6 +124,13 @@ def base_profile_doc(
         profile_doc["drafter"] = drafter
     if mtp is not None:
         profile_doc["mtp"] = mtp
+    effective_preserve = (
+        preserve_sensitive
+        if preserve_sensitive is not None
+        else metadata.get("preserve_sensitive")
+    )
+    if effective_preserve is not None:
+        profile_doc["preserve_sensitive"] = effective_preserve
     return profile_doc
 
 
@@ -151,6 +160,16 @@ def _no_tensor_findings(_all_tensors: dict) -> list[tuple[str, str, str]]:
     return []
 
 
+def _no_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
+    raise ValueError(f"--preserve-sensitive '{tier}' is not implemented for this model")
+
+
+def _identity_runtime_files(
+    _source: Path, _out: Path, copied: tuple[str, ...]
+) -> tuple[str, ...]:
+    return copied
+
+
 @dataclass(frozen=True)
 class ModelAdapter:
     """Architecture-specific converter contract registered in `MODEL_ADAPTERS`."""
@@ -171,6 +190,12 @@ class ModelAdapter:
     runtime_files_for_config: Callable[
         [dict], tuple[tuple[str, ...], tuple[str, ...]]
     ]
+    build_preserve_sensitive_rules: Callable[[str], tuple[PrecisionRule, ...]] = (
+        _no_preserve_sensitive_rules
+    )
+    postprocess_runtime_files: Callable[
+        [Path, Path, tuple[str, ...]], tuple[str, ...]
+    ] = _identity_runtime_files
     supports_hadamard: bool = False
     supports_awq: bool = False
     supports_mtp: bool = False
@@ -281,6 +306,7 @@ __all__ = [
     "MINICPM5",
     "MODEL_ADAPTERS",
     "ModelAdapter",
+    "PRESERVE_SENSITIVE_TIERS",
     "PrecisionRule",
     "ProfileError",
     "QUANTIZED_CLASSES_BY_MODEL_TYPE",
