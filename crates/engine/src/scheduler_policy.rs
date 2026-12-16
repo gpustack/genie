@@ -28,10 +28,18 @@ pub const DEFAULT_DECODE_SHARE: f64 = 0.5;
 /// and scheduling overhead while still amortizing KV scans when `ms/row` is fast.
 pub const DEFAULT_DECODE_GAP_TARGET_MS: f64 = 150.0;
 
-/// Target maximum contended prefill chunk duration (in ms) at long KV
-/// (`kv_tokens >= SHORT_KV_MAX_TOKENS`), derived from `3x` one `~21 ms`
-/// two-lane speculative verify cycle so amortized ITL stays `<= 7.0 ms`.
+/// Cold-start floor (in ms) for the contended prefill chunk duration at long KV
+/// (`kv_tokens >= SHORT_KV_MAX_TOKENS`) before decode rounds are observed.
+/// Once decode rounds are measured via [`PrefillLatencyTracker::observe_decode_round_ms`],
+/// the long-KV gap target scales dynamically as
+/// `LONG_KV_CONTENDED_DECODE_ROUND_MULTIPLIER * ewma_decode_round_ms`, clamped to
+/// `[floor_ms, decode_gap_target_ms]`.
 pub const LONG_KV_CONTENDED_DECODE_GAP_MS: f64 = 65.0;
+
+/// Target ratio of one long-KV contended prefill chunk to one measured decode round
+/// (`3.0x` decode round time keeps amortized ITL overhead bounded across Apple Silicon
+/// SKUs and weight precisions without pinning slower devices to the minimum row floor).
+pub const LONG_KV_CONTENDED_DECODE_ROUND_MULTIPLIER: f64 = 3.0;
 
 /// Upper bound on accumulated decode time debt (in ms) so outlier pauses never
 /// create unbounded decode bursts.
@@ -105,6 +113,7 @@ pub struct PrefillLatencyTracker {
     ewma_long_kv_ms_per_row: Option<f64>,
     ewma_long_kv_tokens: Option<f64>,
     ewma_kv_slope_ms_per_row_per_k: Option<f64>,
+    ewma_decode_round_ms: Option<f64>,
     decode_gap_target_ms: f64,
     long_kv_decode_gap_target_ms: Option<f64>,
     min_contended_rows: usize,
@@ -131,6 +140,7 @@ impl PrefillLatencyTracker {
             ewma_long_kv_ms_per_row: None,
             ewma_long_kv_tokens: None,
             ewma_kv_slope_ms_per_row_per_k: None,
+            ewma_decode_round_ms: None,
             decode_gap_target_ms: target,
             long_kv_decode_gap_target_ms: None,
             min_contended_rows: MIN_CONTENDED_CHUNK_ROWS,
@@ -168,10 +178,31 @@ impl PrefillLatencyTracker {
         self
     }
 
+    /// Record one completed decode round's wall-clock duration (in ms) so the
+    /// long-KV contended prefill gap target adapts to live hardware decode
+    /// cadence across Apple Silicon tiers and quantization precisions.
+    pub fn observe_decode_round_ms(&mut self, round_ms: f64) {
+        if !round_ms.is_finite() || round_ms <= 0.0 {
+            return;
+        }
+        self.ewma_decode_round_ms = Some(match self.ewma_decode_round_ms {
+            None => round_ms,
+            Some(prev) => EWMA_ALPHA_DOWN * round_ms + (1.0 - EWMA_ALPHA_DOWN) * prev,
+        });
+    }
+
     fn gap_target_for_kv(&self, kv_tokens: usize) -> f64 {
         if kv_tokens >= SHORT_KV_MAX_TOKENS {
-            self.long_kv_decode_gap_target_ms
-                .unwrap_or(self.decode_gap_target_ms)
+            let Some(floor_ms) = self.long_kv_decode_gap_target_ms else {
+                return self.decode_gap_target_ms;
+            };
+            let upper_ms = self.decode_gap_target_ms.max(floor_ms);
+            match self.ewma_decode_round_ms {
+                Some(round_ms) => {
+                    (round_ms * LONG_KV_CONTENDED_DECODE_ROUND_MULTIPLIER).clamp(floor_ms, upper_ms)
+                }
+                None => floor_ms,
+            }
         } else {
             self.decode_gap_target_ms
         }
@@ -1464,6 +1495,17 @@ mod tests {
                 &tracker, 70_016, 74_112, None, None, 256, 2_048, false
             ),
             2_048
+        );
+
+        // Hardware-sensed scaling: slower decode rounds (`45 ms` on wider/higher-bit SKUs)
+        // scale the long-KV gap target to `3 * 45 = 135 ms` (`135 / 0.35 = 385` -> 384 rows)
+        // instead of pinning slower hardware to the 256-row floor.
+        tracker.observe_decode_round_ms(45.0);
+        assert_eq!(
+            plan_contended_prefill_chunk_rows(
+                &tracker, 70_016, 74_112, None, None, 256, 2_048, true
+            ),
+            384
         );
     }
 }

@@ -5115,6 +5115,7 @@ impl Qwen4Model {
         // 5. Repack dense Q4G64 trunk projections into Apple10 MXU layout and eligible
         //    Q6G64/Q8G64 trunk projections into GPU-private 64-col planar layout in small
         //    8-layer batches so retired AffineG64 buffers free immediately (zero RSS spike).
+        let mut planar_allocated_bytes = 0u64;
         if device.supports_w4a8_mxu() && options.activation_format != ActivationFormat::Fp32 {
             let mut planar_budget = PlanarRepackBudget::from_device(&device);
             {
@@ -5175,6 +5176,7 @@ impl Qwen4Model {
                 enc.finish()?;
                 drop(retired);
             }
+            planar_allocated_bytes = planar_budget.allocated_extra_bytes();
         }
 
         // 6. Optional 27-layer ViT vision tower.
@@ -5209,7 +5211,9 @@ impl Qwen4Model {
             config,
             options,
             weight_identity: weights.weight_identity().to_owned(),
-            gpu_weight_bytes: weights.gpu_weight_bytes(),
+            gpu_weight_bytes: weights
+                .gpu_weight_bytes()
+                .saturating_add(planar_allocated_bytes),
             ple_disk_bytes: weights.ple_disk_bytes(),
             embed_tokens,
             layers,

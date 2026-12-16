@@ -5,10 +5,10 @@
 //! value that names a macOS build: `NSProcessInfo.operatingSystemVersion`
 //! carries only major, minor, and patch, and several builds share those three.
 //!
-//! The helper names one absolute path, passes one fixed argument, and reads
-//! only the child's output. It takes no caller-supplied program or argument
-//! list, so it cannot become a general command runner. Nothing here is
-//! `unsafe`, so reading the OS build adds no foreign function interface.
+//! The host OS build string uses one bounded helper process with one fixed
+//! absolute path and argument, while macOS memory-pressure, unified-memory,
+//! and thread-QoS queries call documented `sysctlbyname` / `pthread` FFI
+//! entry points in-process to avoid `fork`/`exec` overhead on hot paths.
 
 use std::process::{Command, ExitStatus, Output};
 
@@ -222,7 +222,7 @@ pub fn total_memory_bytes() -> Option<u64> {
 /// Read an unsigned 32-bit or 64-bit integer sysctl value in-process via
 /// `sysctlbyname`, avoiding child-process `fork`/`exec` overhead.
 #[cfg(target_os = "macos")]
-fn sysctl_uint(name: &[u8]) -> Option<u64> {
+fn sysctl_uint(name: &std::ffi::CStr) -> Option<u64> {
     use std::ffi::c_void;
     extern "C" {
         fn sysctlbyname(
@@ -235,11 +235,11 @@ fn sysctl_uint(name: &[u8]) -> Option<u64> {
     }
     let mut raw = [0u8; 8];
     let mut size: usize = raw.len();
-    // SAFETY: callers pass static NUL-terminated ASCII sysctl names; `raw` and
-    // `size` are valid writable stack locations for `sysctlbyname`.
+    // SAFETY: `name` is a valid NUL-terminated `CStr`; `raw` and `size` are
+    // valid writable stack locations matching `sysctlbyname`'s output contract.
     let rc = unsafe {
         sysctlbyname(
-            name.as_ptr().cast(),
+            name.as_ptr(),
             raw.as_mut_ptr().cast::<c_void>(),
             &mut size,
             std::ptr::null(),
@@ -294,12 +294,12 @@ fn compute_available_memory_bytes(
 /// multi-gigabyte Metal/IOGPU address spaces.
 #[cfg(target_os = "macos")]
 pub fn available_memory_bytes() -> Option<u64> {
-    let page_size = sysctl_uint(b"hw.pagesize\0")?;
-    let free_pages = sysctl_uint(b"vm.page_free_count\0")?;
-    let speculative_pages = sysctl_uint(b"vm.page_speculative_count\0")?;
-    let purgeable_pages = sysctl_uint(b"vm.page_purgeable_count\0")?;
-    let purgeable_wired_pages = sysctl_uint(b"vm.page_purgeable_wired_count\0")?;
-    let external_pages = sysctl_uint(b"vm.page_pageable_external_count\0")?;
+    let page_size = sysctl_uint(c"hw.pagesize")?;
+    let free_pages = sysctl_uint(c"vm.page_free_count")?;
+    let speculative_pages = sysctl_uint(c"vm.page_speculative_count")?;
+    let purgeable_pages = sysctl_uint(c"vm.page_purgeable_count")?;
+    let purgeable_wired_pages = sysctl_uint(c"vm.page_purgeable_wired_count")?;
+    let external_pages = sysctl_uint(c"vm.page_pageable_external_count")?;
     compute_available_memory_bytes(
         page_size,
         free_pages,

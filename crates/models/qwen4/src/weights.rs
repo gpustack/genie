@@ -498,6 +498,7 @@ pub const DEFAULT_PLANAR_UMA_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct PlanarRepackBudget {
     remaining_extra_bytes: u64,
+    allocated_extra_bytes: u64,
     reserve_bytes: u64,
     explicit_cap: bool,
     repacked_count: usize,
@@ -517,6 +518,7 @@ impl PlanarRepackBudget {
         let remaining_extra_bytes = device.uma_headroom_bytes().saturating_sub(reserve_bytes);
         Self {
             remaining_extra_bytes,
+            allocated_extra_bytes: 0,
             reserve_bytes,
             explicit_cap: false,
             repacked_count: 0,
@@ -529,6 +531,7 @@ impl PlanarRepackBudget {
     pub const fn with_max_extra_bytes(max_extra_bytes: u64) -> Self {
         Self {
             remaining_extra_bytes: max_extra_bytes,
+            allocated_extra_bytes: 0,
             reserve_bytes: 0,
             explicit_cap: true,
             repacked_count: 0,
@@ -539,6 +542,11 @@ impl PlanarRepackBudget {
     /// Remaining extra bytes available for net planar allocations.
     pub const fn remaining_extra_bytes(&self) -> u64 {
         self.remaining_extra_bytes
+    }
+
+    /// Net extra resident GPU bytes allocated by load-time planar repacking.
+    pub const fn allocated_extra_bytes(&self) -> u64 {
+        self.allocated_extra_bytes
     }
 
     /// Number of projections repacked into 64-col planar layout under this budget.
@@ -573,6 +581,7 @@ impl PlanarRepackBudget {
             return false;
         }
         self.remaining_extra_bytes = self.remaining_extra_bytes.saturating_sub(needed);
+        self.allocated_extra_bytes = self.allocated_extra_bytes.saturating_add(needed);
         self.repacked_count += 1;
         true
     }
@@ -594,6 +603,7 @@ impl PlanarRepackBudget {
         }
         let net_steady = planar_bytes.saturating_sub(released_source_bytes) as u64;
         self.remaining_extra_bytes = self.remaining_extra_bytes.saturating_sub(net_steady);
+        self.allocated_extra_bytes = self.allocated_extra_bytes.saturating_add(net_steady);
         self.repacked_count += 1;
         true
     }
@@ -613,6 +623,7 @@ impl PlanarRepackBudget {
             return false;
         }
         self.remaining_extra_bytes = self.remaining_extra_bytes.saturating_sub(net_extra);
+        self.allocated_extra_bytes = self.allocated_extra_bytes.saturating_add(net_extra);
         self.repacked_count += 1;
         true
     }

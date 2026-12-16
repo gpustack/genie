@@ -12958,6 +12958,7 @@ impl Qwen4Resident {
         let round_ms = round_elapsed.as_secs_f64() * 1_000.0;
         let round_us = round_elapsed.as_secs_f64() * 1_000_000.0;
         self.time_debt.record_decode_round(round_ms);
+        self.prefill_tracker.observe_decode_round_ms(round_ms);
 
         let mut used_lookup_flags = vec![false; lane_count];
         if let Some(spec) = &mut self.speculator {
@@ -13995,6 +13996,7 @@ impl Qwen4Resident {
         let round_ms = round_elapsed.as_secs_f64() * 1_000.0;
         let round_us = round_elapsed.as_secs_f64() * 1_000_000.0;
         self.time_debt.record_decode_round(round_ms);
+        self.prefill_tracker.observe_decode_round_ms(round_ms);
         if let Some(spec) = &mut self.speculator {
             let mut lookup_obs = Vec::new();
             for i in 0..lane_count {
@@ -14274,6 +14276,7 @@ impl Qwen4Resident {
         let decode_ms = round_elapsed.as_secs_f64() * 1_000.0;
         let decode_us = round_elapsed.as_secs_f64() * 1_000_000.0;
         self.time_debt.record_decode_round(decode_ms);
+        self.prefill_tracker.observe_decode_round_ms(decode_ms);
 
         let all_logits = match logits_result {
             Ok(l) => l,

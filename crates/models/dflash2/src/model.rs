@@ -7021,16 +7021,13 @@ pub type DraftAheadLaneReadback = DraftAheadLaneMeta;
 
 /// In-flight speculative `draft_ahead` command-buffer tail (`CB2`) state (`S6`).
 ///
-/// Tracks the committed `CB2` [`CommandTicket`], lane identities, pre-commit
-/// `snap_positions`, and GPU `meta_buf` so cycle `t + 1` can either continue
-/// directly into `lm_head + draft_select_tree` on `CB0` or cleanly synchronize
-/// and roll back `DrafterContext::committed` on stop-string truncation or lane
-/// set change.
+/// Tracks the committed `CB2` [`CommandTicket`], lane identities, and GPU
+/// `meta_buf` so cycle `t + 1` can either continue directly into
+/// `lm_head + draft_select_tree` on `CB0` or cleanly synchronize and roll back
+/// `DrafterContext::committed` on stop-string truncation or lane set change.
 #[derive(Debug)]
 pub struct DraftAheadState {
     lane_ids: Vec<u64>,
-    snap_positions: Vec<u64>,
-    sliding_window: u64,
     active_slots: usize,
     max_commit_rows: usize,
     meta_buf: Buffer,
@@ -7129,40 +7126,6 @@ impl DraftAheadState {
             }
         }
         Ok(true)
-    }
-
-    /// Settle `CB2` and advance (or safely roll back) each lane's
-    /// `DrafterContext::committed` to `snap_pos + host_kept_counts[l]`.
-    ///
-    /// Returns a per-lane flag vector where `true` indicates a rare ring
-    /// wrap-around overwrite (`host_kept < kept_gpu && snap_pos + kept_gpu > sliding_window`)
-    /// on a continuing lane that would require context rebuild; on normal
-    /// continuation (`host_kept == kept_gpu`) or non-wrapping rollback, every
-    /// entry is `false` and unaccepted ring slots lie strictly past `committed`.
-    pub fn apply_or_rollback_contexts(
-        &mut self,
-        contexts: &mut [&mut DrafterContext],
-        host_kept_counts: &[usize],
-    ) -> Result<Vec<bool>, DrafterError> {
-        if contexts.len() != self.lane_ids.len() || host_kept_counts.len() != self.lane_ids.len() {
-            return Err(DrafterError::UnexpectedShape {
-                name: "draft_ahead apply_or_rollback_contexts".to_owned(),
-                found: vec![contexts.len(), host_kept_counts.len()],
-                wanted: vec![self.lane_ids.len(), self.lane_ids.len()],
-            });
-        }
-        self.wait_idle()?;
-        let mut wrap_overwritten = Vec::with_capacity(self.lane_ids.len());
-        for (l, ctx) in contexts.iter_mut().enumerate() {
-            let meta = DraftAheadLaneMeta::read_from_buffer(&self.meta_buf, l)?;
-            let snap = self.snap_positions[l];
-            let host_kept = host_kept_counts[l] as u64;
-            let gpu_kept = meta.kept_count as u64;
-            ctx.committed = snap.saturating_add(host_kept);
-            wrap_overwritten
-                .push(host_kept < gpu_kept && snap.saturating_add(gpu_kept) > self.sliding_window);
-        }
-        Ok(wrap_overwritten)
     }
 }
 
@@ -7839,8 +7802,6 @@ impl Drafter {
         let active_slots = config.active_slots.clamp(1, self.selector.positions.max(1));
         Ok(DraftAheadState {
             lane_ids: lanes.iter().map(|l| l.lane_id).collect(),
-            snap_positions: lanes.iter().map(|l| l.snap_pos as u64).collect(),
-            sliding_window: self.geometry.sliding_window as u64,
             active_slots,
             max_commit_rows: config.max_commit_rows,
             meta_buf: batch.draft_ahead_meta.clone(),
