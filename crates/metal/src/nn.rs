@@ -4024,7 +4024,6 @@ impl Encoder<'_> {
             buffer
         };
         self.commit(&closed.command);
-        self.used_resources.borrow_mut().clear();
         self.closed.borrow_mut().push(ClosedBuffer {
             family: closed.family.unwrap_or(KernelFamily::Other),
             kernel: None,
@@ -4089,7 +4088,6 @@ impl Encoder<'_> {
             buffer
         };
         self.commit(&closed.command);
-        self.used_resources.borrow_mut().clear();
         self.closed.borrow_mut().push(ClosedBuffer {
             family: closed.family.unwrap_or(KernelFamily::Other),
             kernel: None,

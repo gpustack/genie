@@ -4384,21 +4384,25 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
             TOL_REL,
             do_inject,
         )?;
-        let mut perturbed = got;
-        if check_parity(
-            &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
-            &reference,
-            &mut perturbed,
-            TOL_ABS,
-            TOL_REL,
-            true,
-        )
-        .is_ok()
-        {
-            return Err(
-                "row_cache_gather_q4g64_f32 negative-control perturbation was not rejected"
-                    .to_owned(),
-            );
+        // In normal verify mode (`do_inject == false`), also run a clean self-check
+        // negative-control probe on a perturbed clone (never double-perturbing `got`).
+        if !do_inject {
+            let mut perturbed = got;
+            if check_parity(
+                &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
+                &reference,
+                &mut perturbed,
+                TOL_ABS,
+                TOL_REL,
+                true,
+            )
+            .is_ok()
+            {
+                return Err(
+                    "row_cache_gather_q4g64_f32 negative-control perturbation was not rejected"
+                        .to_owned(),
+                );
+            }
         }
         worst_abs = worst_abs.max(ag);
         worst_rel = worst_rel.max(rg);

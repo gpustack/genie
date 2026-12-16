@@ -4748,9 +4748,14 @@ mod tests {
                 let mixed_rel = max_rel_diff(&got_mixed, &cpu_mix.mixed);
                 let inj_abs = max_abs_diff(&got_inj, cpu_inj);
                 let inj_rel = max_rel_diff(&got_inj, cpu_inj);
+                let mixed_rel_tol = if (17..=32).contains(&tokens) {
+                    3.5e-2
+                } else {
+                    2e-2
+                };
                 assert!(
-                    mixed_abs < 1.5e-2 && mixed_rel < 5e-2,
-                    "Separate Q8G64+BF16 mixed parity failed at tokens={tokens} pre_staged={pre_staged}: max_abs={mixed_abs}, max_rel={mixed_rel}"
+                    mixed_abs < 1.5e-2 && mixed_rel < mixed_rel_tol,
+                    "Separate Q8G64+BF16 mixed parity failed at tokens={tokens} pre_staged={pre_staged}: max_abs={mixed_abs}, max_rel={mixed_rel} (tol={mixed_rel_tol})"
                 );
                 assert!(
                     inj_abs < 5e-3 && inj_rel < 1e-2,

@@ -8000,10 +8000,34 @@ impl Qwen4CkptPersistWorker {
                                 drafter_snap_fallback,
                                 shared_full_chunks,
                             } => {
-                                let res = slot.gpu_cap.materialize_chunked(&host_meta).and_then(
-                                    |(snap, gdn_i8)| {
+                                struct SlotReturnGuard<'a> {
+                                    slot: Option<Qwen4CaptureSlot>,
+                                    tx: &'a mpsc::Sender<Qwen4CaptureSlot>,
+                                }
+                                impl Drop for SlotReturnGuard<'_> {
+                                    fn drop(&mut self) {
+                                        if let Some(slot) = self.slot.take() {
+                                            let _ = self.tx.send(slot);
+                                        }
+                                    }
+                                }
+                                let mut slot_guard = SlotReturnGuard {
+                                    slot: Some(slot),
+                                    tx: &slot_return_tx,
+                                };
+                                let res = slot_guard
+                                    .slot
+                                    .as_ref()
+                                    .expect("slot present before return")
+                                    .gpu_cap
+                                    .materialize_chunked(&host_meta)
+                                    .and_then(|(snap, gdn_i8)| {
                                         let drafter_snap = if drafter_captured_on_gpu {
-                                            let Some(dcap) = slot.drafter_cap.as_ref() else {
+                                            let Some(dcap) = slot_guard
+                                                .slot
+                                                .as_ref()
+                                                .and_then(|s| s.drafter_cap.as_ref())
+                                            else {
                                                 return Err(Qwen4ModelError::InvalidSession(
                                                     "missing drafter GPU capture slot".to_owned(),
                                                 ));
@@ -8016,20 +8040,16 @@ impl Qwen4CkptPersistWorker {
                                             drafter_snap_fallback
                                         };
                                         Ok((snap, gdn_i8, drafter_snap))
-                                    },
-                                );
+                                    });
                                 match res {
                                     Ok((snap, gdn_i8, drafter_snap)) => Ok((
                                         snap,
                                         gdn_i8,
                                         drafter_snap,
-                                        Some(slot),
+                                        slot_guard.slot.take(),
                                         shared_full_chunks,
                                     )),
-                                    Err(_) => {
-                                        let _ = slot_return_tx.send(slot);
-                                        Err(())
-                                    }
+                                    Err(_) => Err(()),
                                 }
                             }
                         };

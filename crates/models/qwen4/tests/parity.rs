@@ -2449,6 +2449,28 @@ fn q8g64_fused_decode_and_batched_c2_parity_vs_cpu_reference() {
         false,
     );
 
+    // Read non-planar baseline and Q4 reference weight sizes sequentially before
+    // opening the active model so peak GPU memory never holds three resident models.
+    let q8_base_bytes = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open baseline Q8G64 Qwen4Model")
+    .resident_bytes()
+    .gpu_weight_bytes;
+    let q4_weight_bytes = Qwen4Model::open(
+        q4_fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open Q4G64 Qwen4Model")
+    .resident_bytes()
+    .gpu_weight_bytes;
     let mut model = Qwen4Model::open(
         fixture.dir.path(),
         Qwen4RuntimeOptions::default()
@@ -2456,22 +2478,6 @@ fn q8g64_fused_decode_and_batched_c2_parity_vs_cpu_reference() {
             .with_load_vision(false),
     )
     .expect("open Q8G64 Qwen4Model");
-    let q8_base_model = Qwen4Model::open(
-        fixture.dir.path(),
-        Qwen4RuntimeOptions::default()
-            .with_kv_format(KvFormat::Fp32)
-            .with_activation_format(ActivationFormat::Fp32)
-            .with_load_vision(false),
-    )
-    .expect("open baseline Q8G64 Qwen4Model");
-    let q4_model = Qwen4Model::open(
-        q4_fixture.dir.path(),
-        Qwen4RuntimeOptions::default()
-            .with_kv_format(KvFormat::Fp32)
-            .with_activation_format(ActivationFormat::Fp32)
-            .with_load_vision(false),
-    )
-    .expect("open Q4G64 Qwen4Model");
 
     // Verify zero multi-projection weight duplication on the raw loaded weights:
     // Q8G64 packed weights are 2x Q4G64 packed weights with identical BF16
@@ -2479,8 +2485,6 @@ fn q8g64_fused_decode_and_batched_c2_parity_vs_cpu_reference() {
     // Under default `Auto` on Apple10+, `model.resident_bytes().gpu_weight_bytes`
     // additionally includes the repacked GPU-private `PlanarQ8` buffers.
     let q8_weight_bytes = model.resident_bytes().gpu_weight_bytes;
-    let q8_base_bytes = q8_base_model.resident_bytes().gpu_weight_bytes;
-    let q4_weight_bytes = q4_model.resident_bytes().gpu_weight_bytes;
     assert!(
         q8_base_bytes > q4_weight_bytes && q8_base_bytes < q4_weight_bytes * 2,
         "Q8G64 base gpu_weight_bytes ({q8_base_bytes}) indicates unexpected duplication vs Q4G64 ({q4_weight_bytes})"
@@ -2493,8 +2497,6 @@ fn q8g64_fused_decode_and_batched_c2_parity_vs_cpu_reference() {
     } else {
         assert_eq!(q8_weight_bytes, q8_base_bytes);
     }
-    drop(q8_base_model);
-    drop(q4_model);
 
     let vocab = fixture.cpu_model.config.vocab_size;
 

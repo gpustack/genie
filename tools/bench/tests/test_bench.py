@@ -3155,37 +3155,43 @@ class BenchSuiteTests(unittest.TestCase):
             )
             self.assertFalse(ok_secret)
 
-        # 3. Candidate trying to write a file outside tmpdir fails (denied by sandbox-exec on macOS).
-        with tempfile.TemporaryDirectory() as outside_dir:
-            outside_target = os.path.join(os.path.realpath(outside_dir), "pwned.txt")
-            write_pred = (
+        # 3-4. OS-enforced filesystem and network isolation via macOS `/usr/bin/sandbox-exec`.
+        # On non-macOS CI runners without `sandbox-exec`, env allowlist (#2) and process-group
+        # orphan cleanup (#5) still run unconditionally.
+        import sys
+
+        if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+            # 3. Candidate trying to write a file outside tmpdir fails (denied by sandbox-exec on macOS).
+            with tempfile.TemporaryDirectory() as outside_dir:
+                outside_target = os.path.join(os.path.realpath(outside_dir), "pwned.txt")
+                write_pred = (
+                    "```python\n"
+                    "def add_two(a: int, b: int) -> int:\n"
+                    f"    with open({outside_target!r}, 'w') as f:\n"
+                    "        f.write('owned')\n"
+                    "    return a + b\n"
+                    "```"
+                )
+                ok_write, _ = grade_humaneval_item(
+                    write_pred, prompt=prompt, entry_point="add_two", test_code=test_code
+                )
+                self.assertFalse(ok_write)
+                self.assertFalse(os.path.exists(outside_target))
+
+            # 4. Candidate trying to open a TCP/UDP network socket fails.
+            net_pred = (
                 "```python\n"
+                "import socket\n"
                 "def add_two(a: int, b: int) -> int:\n"
-                f"    with open({outside_target!r}, 'w') as f:\n"
-                "        f.write('owned')\n"
+                "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "    s.sendto(b'hi', ('127.0.0.1', 9))\n"
                 "    return a + b\n"
                 "```"
             )
-            ok_write, _ = grade_humaneval_item(
-                write_pred, prompt=prompt, entry_point="add_two", test_code=test_code
+            ok_net, _ = grade_humaneval_item(
+                net_pred, prompt=prompt, entry_point="add_two", test_code=test_code
             )
-            self.assertFalse(ok_write)
-            self.assertFalse(os.path.exists(outside_target))
-
-        # 4. Candidate trying to open a TCP/UDP network socket fails.
-        net_pred = (
-            "```python\n"
-            "import socket\n"
-            "def add_two(a: int, b: int) -> int:\n"
-            "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
-            "    s.sendto(b'hi', ('127.0.0.1', 9))\n"
-            "    return a + b\n"
-            "```"
-        )
-        ok_net, _ = grade_humaneval_item(
-            net_pred, prompt=prompt, entry_point="add_two", test_code=test_code
-        )
-        self.assertFalse(ok_net)
+            self.assertFalse(ok_net)
 
         # 5. Candidate spawning a sleeping grandchild on timeout has entire process group killed (no orphan).
         import subprocess

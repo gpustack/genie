@@ -7230,6 +7230,9 @@ impl Qwen4Model {
         let cb1_wait = cb1_ticket.wait_idle();
         let host_step_result = host_step_ticket.map(|ticket| ticket.finish()).transpose();
         cb1_wait?;
+        // Once CB1 has executed on GPU, reconcile all CB1-coupled session state
+        // (`conv_slot` ping-pong + `spec_inflight_rows`) atomically before
+        // propagating any host-step or CB2 tail error.
         for &layer_idx in &fused_gdn_conv_flip_layers {
             for spec in &lane_specs {
                 if let LayerSessionState::Gdn(gdn) = &mut sess_refs[spec.lane_idx].layers[layer_idx]
@@ -7238,12 +7241,11 @@ impl Qwen4Model {
                 }
             }
         }
-        host_step_result?;
-        let tail_value = tail_result?;
-
         for (spec, sess) in lane_specs.iter().zip(sess_refs) {
             sess.spec_inflight_rows = spec.rows;
         }
+        host_step_result?;
+        let tail_value = tail_result?;
         Ok(tail_value)
     }
 
