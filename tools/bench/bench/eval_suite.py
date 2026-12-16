@@ -817,10 +817,17 @@ def grade_humaneval_item(
         nofile_limit = 256
         # Enforce hard+soft RLIMIT_* via /bin/sh ulimit instead of preexec_fn so Popen uses
         # thread-safe posix_spawn inside ThreadPoolExecutor and lowers hard limits irreversibly.
+        # Set soft (-S) before hard (-H) in separate calls because POSIX dash (Ubuntu /bin/sh)
+        # lets the last of -H/-S override the other when both flags are combined.
         ulimit_cmd = [
             "/bin/sh",
             "-c",
-            f'ulimit -H -S -t {cpu_limit} && ulimit -H -S -f {fsize_blocks} && ulimit -H -S -n {nofile_limit} && exec "$@"',
+            (
+                f"ulimit -S -t {cpu_limit} && ulimit -H -t {cpu_limit} && "
+                f"ulimit -S -f {fsize_blocks} && ulimit -H -f {fsize_blocks} && "
+                f"ulimit -S -n {nofile_limit} && ulimit -H -n {nofile_limit} && "
+                'exec "$@"'
+            ),
             "sh",
             sys.executable,
             "-I",
