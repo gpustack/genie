@@ -203,10 +203,11 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
                      skip the model's generation_config.json and use neutral
                      sampling defaults
 
-  Speculative decoding auto-loads `<model>/speculator/` when present (with a
-  `config.json`) unless `--no-speculative` is set, or uses an explicit
-  `--speculative <dir>`. If an auto-discovered speculator fails to load or
-  does not fit with headroom, Genie logs a warning and continues without it.
+  Speculative decoding auto-loads `<model>/speculator/` or `<model>/dflash2/`
+  when present (with `config.json` and non-empty `.safetensors` weights)
+  unless `--no-speculative` is set, or uses an explicit `--speculative <dir>`.
+  If an auto-discovered speculator fails to load or does not fit with headroom,
+  Genie logs a warning and continues without it.
 
   The drafter loads only when its resident set fits the device alongside the
   target with headroom to spare. When it does not fit, it is never loaded, the
@@ -220,7 +221,8 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
                               downloaded into the standard HF Hub cache (env:
                               GENIE_SPECULATIVE_HF; mutually exclusive with
                               --speculative and --no-speculative)
-  --no-speculative            disable `<model>/speculator/` auto-discovery
+  --no-speculative            disable `<model>/speculator/` and `<model>/dflash2/`
+                              auto-discovery
   --speculative-auto          let the policy decide within this session rather
                               than running on every request; the default without
                               this flag is on
@@ -488,7 +490,8 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
   --concurrency <n>           pin concurrent active request lanes (>= 1)
   --speculative <dir>         include an external local drafter in the UMA budget
   --speculative-hf <repo>     include a remote HF drafter (metadata only)
-  --no-speculative            exclude bundled `<model>/speculator/` from budget
+  --no-speculative            exclude bundled `<model>/speculator/` or `<model>/dflash2/`
+                              from budget
   --no-prefix-cache           plan without hot prefix-cache residency
   --no-expert-streaming       plan with all MoE routed experts resident in UMA
   --speculative-lookup-window <n|k>
@@ -3064,61 +3067,23 @@ impl PrefixCacheFlags {
     }
 }
 
-/// Default subdirectory inside `--model` probed for a bundled DFlash2 drafter.
-const MODEL_SPECULATOR_SUBDIR: &str = "speculator";
-
-/// Default subdirectory inside a `Hy4-flash` `--model` probed for a bundled `DFly2` drafter.
-const HY4_DFLY_SUBDIR: &str = "dfly";
-
-/// Parse a safe relative subdirectory from `config.json`'s `speculative_config.model`
-/// (rejecting absolute paths or `..` traversal components).
-fn read_speculative_subdir_from_config(model_dir: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let subdir = val.get("speculative_config")?.get("model")?.as_str()?;
-    let rel = Path::new(subdir);
-    if subdir.is_empty()
-        || rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return None;
-    }
-    let candidate = model_dir.join(rel);
-    let root_canon = std::fs::canonicalize(model_dir).ok()?;
-    let cand_canon = std::fs::canonicalize(&candidate).ok()?;
-    if !cand_canon.starts_with(&root_canon) {
-        return None;
-    }
-    Some(candidate)
-}
-
-/// Discover a bundled speculative drafter directory containing `config.json`.
+/// Discover a bundled speculative drafter directory containing `config.json` and
+/// non-empty `.safetensors` weights (or valid inline `Hy4-flash` `DFly2` weights).
 ///
 /// Precedence:
 /// 1. `<model>/speculator/` (Genie convention),
-/// 2. `<model>/<speculative_config.model>` when declared in `config.json`,
-/// 3. `<model>/dfly/` for `Hy4-flash` checkpoints.
+/// 2. `<model>/<speculative_config.model>` when declared in `config.json` as a safe relative subdir,
+/// 3. `<model>/dflash2/` (upstream bundled DFlash2 convention),
+/// 4. `<model>/dfly/` (or inline `DFly2` weights) for `Hy4-flash` checkpoints.
 fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
-    let spec_candidate = model_dir.join(MODEL_SPECULATOR_SUBDIR);
-    if spec_candidate.is_dir() && spec_candidate.join("config.json").is_file() {
-        return Some(spec_candidate);
-    }
-    if let Some(cfg_candidate) = read_speculative_subdir_from_config(model_dir) {
-        if cfg_candidate.is_dir() && cfg_candidate.join("config.json").is_file() {
-            return Some(cfg_candidate);
-        }
+    if let Some(found) = planner::discover_local_bundled_speculator(model_dir) {
+        return Some(found.dir);
     }
     if is_hy4_flash_model(model_dir) {
-        let dfly_candidate = model_dir.join(HY4_DFLY_SUBDIR);
-        if dfly_candidate.is_dir() && dfly_candidate.join("config.json").is_file() {
-            return Some(dfly_candidate);
-        }
         if let hy4_flash::Dfly2Discovery::Found { dir, .. } =
             hy4_flash::discover_dfly2_dir(model_dir)
         {
-            return Some(dir);
+            return (dir == model_dir || planner::has_valid_drafter_weights(&dir)).then_some(dir);
         }
     }
     None
@@ -4662,10 +4627,11 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
 
     let has_drafter = !options.speculative_disabled
         && (external_drafter_bytes > 0 || profile.bundled_speculator_bytes > 0);
-    let lookup_window_tokens =
-        options
-            .lookup_window
-            .unwrap_or(if has_drafter { 0 } else { 131_072 });
+    let lookup_window_tokens = options.lookup_window.unwrap_or(if has_drafter {
+        spec::DEFAULT_LOOKUP_WINDOW_TOKENS
+    } else {
+        0
+    });
 
     let constraints = planner::PlannerConstraints {
         context: options.context,
@@ -8778,10 +8744,15 @@ mod tests {
             .expect("resolves")
             .is_none());
 
-        // Adding `<model>/speculator/config.json` enables fail-open auto-discovery.
+        // Adding `<model>/speculator/config.json` + non-empty weights enables fail-open auto-discovery.
         std::fs::create_dir_all(model_dir.path().join("speculator")).expect("create speculator");
         std::fs::write(model_dir.path().join("speculator/config.json"), b"{}")
             .expect("write speculator config");
+        std::fs::write(
+            model_dir.path().join("speculator/model.safetensors"),
+            b"weights",
+        )
+        .expect("write speculator weights");
         let opts = parse_serve(&arguments(&["--model", model_dir.path().to_str().unwrap()]))
             .expect("parses");
         let cfg = opts
@@ -8844,6 +8815,11 @@ mod tests {
         std::fs::create_dir_all(model_dir.path().join("speculator")).expect("create speculator");
         std::fs::write(model_dir.path().join("speculator/config.json"), b"{}")
             .expect("write speculator config");
+        std::fs::write(
+            model_dir.path().join("speculator/model.safetensors"),
+            b"weights",
+        )
+        .expect("write speculator weights");
 
         // Default with auto-discovered `<model>/speculator/`: SAM suffix lookup defaults to 64K
         // while preserving `LookupWindow::default()` (8) for existing acceptance contracts.
@@ -9013,6 +8989,11 @@ mod tests {
         std::fs::create_dir_all(model_dir.path().join("speculator")).expect("create speculator");
         std::fs::write(model_dir.path().join("speculator/config.json"), b"{}")
             .expect("write speculator config");
+        std::fs::write(
+            model_dir.path().join("speculator/model.safetensors"),
+            b"weights",
+        )
+        .expect("write speculator weights");
 
         // Resolve lookup window from CLI flags for default (64K), explicit 128K, and disabled.
         let default_opts = parse_serve(&arguments(&[
@@ -10296,6 +10277,7 @@ mod tests {
             r#"{"model_type": "hy_v4_flash_dfly"}"#,
         )
         .unwrap();
+        std::fs::write(dir.join("dfly/model.safetensors"), b"weights").unwrap();
 
         let found = discover_model_speculator(&dir).expect("should auto-discover dfly/");
         assert_eq!(found, dir.join("dfly"));
@@ -10307,6 +10289,7 @@ mod tests {
             r#"{"model_type": "hy_v4_flash_dfly"}"#,
         )
         .unwrap();
+        std::fs::write(dir.join("custom_draft/model.safetensors"), b"weights").unwrap();
         std::fs::write(
             dir.join("config.json"),
             r#"{"model_type": "hy_v4_flash", "speculative_config": {"model": "custom_draft"}}"#,
@@ -10324,6 +10307,7 @@ mod tests {
             r#"{"model_type": "hy_v4_flash_dfly"}"#,
         )
         .unwrap();
+        std::fs::write(dir.join("speculator/model.safetensors"), b"weights").unwrap();
         assert_eq!(
             discover_model_speculator(&dir),
             Some(dir.join("speculator"))
@@ -10416,6 +10400,7 @@ mod tests {
             r#"{"architectures": ["DFlash2DraftModel"], "model_type": "qwen3"}"#,
         )
         .unwrap();
+        std::fs::write(dir.join("speculator/model.safetensors"), b"weights").unwrap();
 
         let auto_cfg = SpeculativeFlags::default()
             .into_config_for_model(&dir)
@@ -10444,6 +10429,168 @@ mod tests {
         assert!(off_cfg.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dflash2_bundled_speculator_discovery_precedence_traversal_empty_fallthrough_and_budget() {
+        assert!(SERVE_USAGE.contains("<model>/speculator/"));
+        assert!(SERVE_USAGE.contains("<model>/dflash2/"));
+        assert!(PLAN_USAGE.contains("<model>/speculator/"));
+        assert!(PLAN_USAGE.contains("<model>/dflash2/"));
+
+        let root = TempDir::new("dflash2-unified");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("config.json"), b"{}").unwrap();
+        std::fs::write(outside.join("model.safetensors"), b"weights").unwrap();
+
+        let dir = root.path().join("cyber-frost");
+        std::fs::create_dir_all(dir.join("dflash2")).unwrap();
+        std::fs::create_dir_all(dir.join("speculator")).unwrap();
+        std::fs::write(dir.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        let qwen4_cfg = |spec_model: Option<&str>| {
+            let mut val = serde_json::json!({
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_moe",
+                    "hidden_size": 2048,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 4,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "vocab_size": 248320,
+                    "max_position_embeddings": 1048576,
+                    "rms_norm_eps": 1e-6,
+                    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "qwen_sparse_attention"],
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128,
+                    "linear_conv_kernel_dim": 4,
+                    "num_experts": 16,
+                    "num_experts_per_tok": 4,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 512
+                }
+            });
+            if let Some(m) = spec_model {
+                val["speculative_config"] = serde_json::json!({ "model": m });
+            }
+            val.to_string()
+        };
+
+        // Empty/weightless `speculator/` (config.json only, no weights) + unsafe `../outside`
+        // must fall through to valid `dflash2/` (754 MiB).
+        std::fs::write(dir.join("config.json"), qwen4_cfg(Some("../outside"))).unwrap();
+        std::fs::write(dir.join("speculator/config.json"), b"{}").unwrap();
+        std::fs::write(
+            dir.join("dflash2/config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}"#,
+        )
+        .unwrap();
+        let dflash_weights = std::fs::File::create(dir.join("dflash2/model.safetensors")).unwrap();
+        dflash_weights.set_len(754 * MIB).unwrap();
+
+        assert_eq!(discover_model_speculator(&dir), Some(dir.join("dflash2")));
+
+        // `probe_auto_context_input` and `RealModelLoader` budget the 754 MiB `dflash2/` drafter.
+        let resolved_dir = discover_model_speculator(&dir);
+        let probed = probe_auto_context_input(
+            &dir,
+            resolved_dir.as_deref(),
+            KvFormat::Bf16,
+            1,
+            true,
+            AutoContextMode::Serve,
+            inkling2::ExpertResidencyPolicy::Auto,
+            spec::DEFAULT_LOOKUP_WINDOW_TOKENS,
+        )
+        .unwrap();
+        assert_eq!(probed.drafter_weight_bytes, 754 * MIB);
+
+        let loader = RealModelLoader::default();
+        let validated = <RealModelLoader as registry::ModelLoader>::validate(
+            &loader,
+            "cyber-frost",
+            &arguments(&["--model", dir.to_str().unwrap()]),
+        )
+        .expect("RealModelLoader::validate accepts bundled dflash2/");
+        assert!(validated.default_context.unwrap() > 0);
+
+        // `generate` and `serve` auto-discover `dflash2/` fail-open, and honor `--no-speculative` & `--draft-model`.
+        let gen_opts = parse(&arguments(&[
+            "--model",
+            dir.to_str().unwrap(),
+            "--prompt",
+            "hi",
+        ]))
+        .unwrap();
+        let gen_cfg = gen_opts
+            .speculative
+            .into_config_for_model(&dir)
+            .unwrap()
+            .expect("generate auto-discovers dflash2/");
+        assert_eq!(gen_cfg.drafter, dir.join("dflash2"));
+        assert!(gen_cfg.fail_open);
+
+        let no_spec_opts = parse_serve(&arguments(&[
+            "--model",
+            dir.to_str().unwrap(),
+            "--no-speculative",
+        ]))
+        .unwrap();
+        assert!(no_spec_opts
+            .speculative
+            .into_config_for_model(&dir)
+            .unwrap()
+            .is_none());
+
+        let draft_opts = parse_serve(&arguments(&[
+            "--model",
+            dir.to_str().unwrap(),
+            "--draft-model",
+            "/tmp/explicit-dflash2",
+        ]))
+        .unwrap();
+        let draft_cfg = draft_opts
+            .speculative
+            .into_config_for_model(&dir)
+            .unwrap()
+            .expect("explicit --draft-model overrides dflash2/");
+        assert_eq!(draft_cfg.drafter, PathBuf::from("/tmp/explicit-dflash2"));
+        assert!(!draft_cfg.fail_open);
+
+        // 0-byte `.safetensors` in `speculator/` also falls through to `dflash2/`.
+        std::fs::write(dir.join("speculator/model.safetensors"), b"").unwrap();
+        assert_eq!(discover_model_speculator(&dir), Some(dir.join("dflash2")));
+
+        // Absolute path in `speculative_config.model` is rejected too.
+        std::fs::write(
+            dir.join("config.json"),
+            qwen4_cfg(Some(outside.to_str().unwrap())),
+        )
+        .unwrap();
+        assert_eq!(discover_model_speculator(&dir), Some(dir.join("dflash2")));
+
+        // Valid relative `speculative_config.model` beats `dflash2/`.
+        std::fs::create_dir_all(dir.join("custom_draft")).unwrap();
+        std::fs::write(dir.join("custom_draft/config.json"), b"{}").unwrap();
+        std::fs::write(dir.join("custom_draft/model.safetensors"), b"weights").unwrap();
+        std::fs::write(dir.join("config.json"), qwen4_cfg(Some("custom_draft"))).unwrap();
+        assert_eq!(
+            discover_model_speculator(&dir),
+            Some(dir.join("custom_draft"))
+        );
+
+        // Non-empty `speculator/` beats both `speculative_config.model` and `dflash2/`.
+        std::fs::write(dir.join("speculator/model.safetensors"), b"weights").unwrap();
+        assert_eq!(
+            discover_model_speculator(&dir),
+            Some(dir.join("speculator"))
+        );
     }
 
     fn all_usage_text() -> String {

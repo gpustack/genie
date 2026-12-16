@@ -8,14 +8,29 @@
 //! downloading weight blobs).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use engine::{ActivationFormat, CachedStateFormat};
 use metal::identity::GpuFamily;
 use metal::kv_pool::KvFormat;
 use serde_json::{json, Value};
 
-use crate::hub::{self, HfRepoSpec, RemoteModelMetadata};
+use crate::hub::{self, HfRepoSpec, RemoteModelMetadata, RemoteRepoFile};
+
+/// Default subdirectory inside `--model` probed for a bundled DFlash2 drafter.
+pub(crate) const MODEL_SPECULATOR_SUBDIR: &str = "speculator";
+/// Upstream subdirectory inside `--model` probed for a bundled DFlash2 drafter.
+pub(crate) const MODEL_DFLASH2_SUBDIR: &str = "dflash2";
+/// Default subdirectory inside a `Hy4-flash` `--model` probed for a bundled `DFly2` drafter.
+pub(crate) const HY4_DFLY_SUBDIR: &str = "dfly";
+
+/// Discovered local bundled speculative drafter directory and its validated weight size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BundledSpeculator {
+    pub dir: PathBuf,
+    pub label: String,
+    pub bytes: u64,
+}
 
 /// 1 MiB in bytes.
 const MIB: u64 = 1024 * 1024;
@@ -378,8 +393,6 @@ impl ModelProfile {
             .and_then(parse_index_referenced_shards);
         let mut top_safetensors = 0u64;
         let mut engram_safetensors = 0u64;
-        let mut speculator_safetensors = 0u64;
-        let mut dfly_safetensors = 0u64;
         for f in &meta.files {
             if !f.path.ends_with(".safetensors") {
                 continue;
@@ -393,20 +406,11 @@ impl ModelProfile {
                 }
             } else if f.path.starts_with("engrams/") {
                 engram_safetensors = engram_safetensors.saturating_add(f.size_bytes);
-            } else if f.path.starts_with("speculator/") {
-                speculator_safetensors = speculator_safetensors.saturating_add(f.size_bytes);
-            } else if f.path.starts_with("dfly/") {
-                dfly_safetensors = dfly_safetensors.saturating_add(f.size_bytes);
             }
         }
 
-        let (bundled_spec_bytes, bundled_spec_label) = if speculator_safetensors > 0 {
-            (speculator_safetensors, Some("speculator/".to_string()))
-        } else if dfly_safetensors > 0 {
-            (dfly_safetensors, Some("dfly/".to_string()))
-        } else {
-            (0, None)
-        };
+        let (bundled_spec_bytes, bundled_spec_label) =
+            detect_remote_bundled_speculator(meta, &parsed, arch);
 
         let mut resident_weight_bytes = top_safetensors;
         let mut disk_backed_weight_bytes = 0u64;
@@ -1712,15 +1716,152 @@ fn local_safetensors_bytes(dir: &Path) -> u64 {
     total
 }
 
-fn detect_local_bundled_speculator(model_dir: &Path) -> (u64, Option<String>) {
-    for sub in ["speculator", "dfly"] {
-        let cand = model_dir.join(sub);
-        if cand.is_dir() && cand.join("config.json").is_file() {
-            let bytes = local_safetensors_bytes(&cand);
+/// Validate that `dir` is a directory containing `config.json` and at least one
+/// non-empty `.safetensors` file.
+pub(crate) fn has_valid_drafter_weights(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("config.json").is_file() && local_safetensors_bytes(dir) > 0
+}
+
+/// Extract and normalize a safe relative subdirectory from `config.json`'s
+/// `speculative_config.model`, rejecting empty strings, backslashes, absolute
+/// paths, `.`-only paths, and any `..` traversal components.
+fn read_safe_speculative_subdir_name(config: &Value) -> Option<String> {
+    let raw = config.get("speculative_config")?.get("model")?.as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn read_speculative_subdir_from_config(model_dir: &Path) -> Option<(PathBuf, String)> {
+    let raw = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let norm = read_safe_speculative_subdir_name(&val)?;
+    let candidate = model_dir.join(&norm);
+    let root_canon = std::fs::canonicalize(model_dir).ok()?;
+    let cand_canon = std::fs::canonicalize(&candidate).ok()?;
+    if cand_canon == root_canon || !cand_canon.starts_with(&root_canon) {
+        return None;
+    }
+    Some((candidate, format!("{norm}/")))
+}
+
+/// Discover a local bundled speculative drafter directory in strict precedence order:
+/// 1. `<model>/speculator/`
+/// 2. safe relative `config.json:speculative_config.model`
+/// 3. `<model>/dflash2/`
+/// 4. `<model>/dfly/` (for `hy_v4_flash`)
+///
+/// Every candidate requires `config.json` and at least one non-empty `.safetensors` file.
+pub(crate) fn discover_local_bundled_speculator(model_dir: &Path) -> Option<BundledSpeculator> {
+    let root_canon = std::fs::canonicalize(model_dir).ok()?;
+    let check_candidate = |dir: PathBuf, label: String| -> Option<BundledSpeculator> {
+        let cand_canon = std::fs::canonicalize(&dir).ok()?;
+        if cand_canon == root_canon || !cand_canon.starts_with(&root_canon) {
+            return None;
+        }
+        if cand_canon.is_dir() && cand_canon.join("config.json").is_file() {
+            let bytes = local_safetensors_bytes(&cand_canon);
             if bytes > 0 {
-                return (bytes, Some(format!("{sub}/")));
+                return Some(BundledSpeculator { dir, label, bytes });
             }
         }
+        None
+    };
+
+    if let Some(found) = check_candidate(
+        model_dir.join(MODEL_SPECULATOR_SUBDIR),
+        format!("{MODEL_SPECULATOR_SUBDIR}/"),
+    ) {
+        return Some(found);
+    }
+    if let Some((cfg_candidate, label)) = read_speculative_subdir_from_config(model_dir) {
+        if let Some(found) = check_candidate(cfg_candidate, label) {
+            return Some(found);
+        }
+    }
+    if let Some(found) = check_candidate(
+        model_dir.join(MODEL_DFLASH2_SUBDIR),
+        format!("{MODEL_DFLASH2_SUBDIR}/"),
+    ) {
+        return Some(found);
+    }
+    if engine::is_hy4_flash_directory(model_dir) {
+        return check_candidate(
+            model_dir.join(HY4_DFLY_SUBDIR),
+            format!("{HY4_DFLY_SUBDIR}/"),
+        );
+    }
+    None
+}
+
+fn detect_local_bundled_speculator(model_dir: &Path) -> (u64, Option<String>) {
+    match discover_local_bundled_speculator(model_dir) {
+        Some(found) => (found.bytes, Some(found.label)),
+        None => (0, None),
+    }
+}
+
+fn remote_subdir_safetensors_bytes(files: &[RemoteRepoFile], subdir: &str) -> Option<u64> {
+    let cfg_path = format!("{subdir}/config.json");
+    if !files.iter().any(|f| f.path == cfg_path) {
+        return None;
+    }
+    let prefix = format!("{subdir}/");
+    let total: u64 = files
+        .iter()
+        .filter(|f| {
+            f.path.strip_prefix(&prefix).is_some_and(|rest| {
+                !rest.contains('/') && rest.to_ascii_lowercase().ends_with(".safetensors")
+            })
+        })
+        .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes));
+    (total > 0).then_some(total)
+}
+
+fn detect_remote_bundled_speculator(
+    meta: &RemoteModelMetadata,
+    parsed_config: &Value,
+    arch: ModelArchitecture,
+) -> (u64, Option<String>) {
+    if let Some(bytes) = remote_subdir_safetensors_bytes(&meta.files, MODEL_SPECULATOR_SUBDIR) {
+        return (bytes, Some(format!("{MODEL_SPECULATOR_SUBDIR}/")));
+    }
+    if let Some(custom) = read_safe_speculative_subdir_name(parsed_config) {
+        if let Some(bytes) = remote_subdir_safetensors_bytes(&meta.files, &custom) {
+            return (bytes, Some(format!("{custom}/")));
+        }
+    }
+    if let Some(bytes) = remote_subdir_safetensors_bytes(&meta.files, MODEL_DFLASH2_SUBDIR) {
+        return (bytes, Some(format!("{MODEL_DFLASH2_SUBDIR}/")));
+    }
+    if arch == ModelArchitecture::Hy4Flash {
+        return remote_subdir_safetensors_bytes(&meta.files, HY4_DFLY_SUBDIR)
+            .map(|bytes| (bytes, Some(format!("{HY4_DFLY_SUBDIR}/"))))
+            .unwrap_or((0, None));
     }
     (0, None)
 }
@@ -1963,6 +2104,10 @@ mod tests {
                     size_bytes: 31 * GIB,
                 },
                 hub::RemoteRepoFile {
+                    path: "speculator/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
                     path: "speculator/model.safetensors".to_string(),
                     size_bytes: 750 * MIB,
                 },
@@ -2002,5 +2147,327 @@ mod tests {
         assert_eq!(js["recommended"]["context"], 262_144);
         assert_eq!(js["recommended"]["kv_format"], "bf16");
         assert_eq!(js["context_matrix"].as_array().unwrap().len(), 2);
+    }
+
+    fn qwen4_minimal_config(spec_model: Option<&str>) -> String {
+        let mut val = json!({
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe",
+                "hidden_size": 2048,
+                "intermediate_size": 512,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 248320,
+                "max_position_embeddings": 1048576,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "qwen_sparse_attention"],
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 16,
+                "num_experts_per_tok": 4,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512
+            }
+        });
+        if let Some(m) = spec_model {
+            val["speculative_config"] = json!({ "model": m });
+        }
+        val.to_string()
+    }
+
+    fn write_sparse_file(path: &Path, len: u64) {
+        let f = std::fs::File::create(path).expect("create sparse file");
+        f.set_len(len).expect("set sparse file len");
+    }
+
+    #[test]
+    fn local_bundled_speculator_enforces_precedence_and_non_empty_weights() {
+        let root = std::env::temp_dir().join(format!(
+            "genie-planner-dflash2-local-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Base qwen4_moe model with weightless/empty `speculator/` and valid `dflash2/` (754 MiB).
+        std::fs::write(root.join("config.json"), qwen4_minimal_config(None)).unwrap();
+        write_sparse_file(&root.join("model.safetensors"), 1024);
+
+        // 1. Corrupt/weightless `speculator/` (config.json only, and 0-byte .safetensors) must fall through to `dflash2/`.
+        std::fs::create_dir_all(root.join("speculator")).unwrap();
+        std::fs::write(root.join("speculator/config.json"), b"{}").unwrap();
+        write_sparse_file(&root.join("speculator/model.safetensors"), 0);
+
+        std::fs::create_dir_all(root.join("dflash2")).unwrap();
+        std::fs::write(root.join("dflash2/config.json"), b"{}").unwrap();
+        write_sparse_file(&root.join("dflash2/model.safetensors"), 754 * MIB);
+
+        // Also add `dfly/` to confirm `dflash2/` beats `dfly/` and `dfly/` is hy4-only.
+        std::fs::create_dir_all(root.join("dfly")).unwrap();
+        std::fs::write(root.join("dfly/config.json"), b"{}").unwrap();
+        write_sparse_file(&root.join("dfly/model.safetensors"), 128 * MIB);
+
+        let profile = ModelProfile::from_local_dir(&root).unwrap();
+        assert_eq!(profile.bundled_speculator_bytes, 754 * MIB);
+        assert_eq!(
+            profile.bundled_speculator_label.as_deref(),
+            Some("dflash2/")
+        );
+
+        // 2. Traversal / absolute paths in `speculative_config.model` are rejected and fall through to `dflash2/`.
+        let outside = root.join("outside_draft");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("config.json"), b"{}").unwrap();
+        write_sparse_file(&outside.join("model.safetensors"), 512 * MIB);
+        let model_sub = root.join("model_sub");
+        std::fs::create_dir_all(model_sub.join("dflash2")).unwrap();
+        std::fs::write(model_sub.join("dflash2/config.json"), b"{}").unwrap();
+        write_sparse_file(&model_sub.join("dflash2/model.safetensors"), 754 * MIB);
+        write_sparse_file(&model_sub.join("model.safetensors"), 1024);
+
+        for unsafe_path in [
+            "../outside_draft",
+            "sub/../../outside_draft",
+            outside.to_str().unwrap(),
+            ".",
+        ] {
+            std::fs::write(
+                model_sub.join("config.json"),
+                qwen4_minimal_config(Some(unsafe_path)),
+            )
+            .unwrap();
+            let p = ModelProfile::from_local_dir(&model_sub).unwrap();
+            assert_eq!(
+                p.bundled_speculator_label.as_deref(),
+                Some("dflash2/"),
+                "unsafe path {unsafe_path:?} must be rejected"
+            );
+            assert_eq!(p.bundled_speculator_bytes, 754 * MIB);
+        }
+
+        // 3. Safe relative `speculative_config.model` beats `dflash2/` when valid.
+        std::fs::create_dir_all(model_sub.join("custom_draft")).unwrap();
+        std::fs::write(model_sub.join("custom_draft/config.json"), b"{}").unwrap();
+        write_sparse_file(&model_sub.join("custom_draft/model.safetensors"), 600 * MIB);
+        std::fs::write(
+            model_sub.join("config.json"),
+            qwen4_minimal_config(Some("custom_draft")),
+        )
+        .unwrap();
+        let p_custom = ModelProfile::from_local_dir(&model_sub).unwrap();
+        assert_eq!(
+            p_custom.bundled_speculator_label.as_deref(),
+            Some("custom_draft/")
+        );
+        assert_eq!(p_custom.bundled_speculator_bytes, 600 * MIB);
+
+        // 4. Valid `speculator/` beats `speculative_config.model` and `dflash2/`.
+        std::fs::create_dir_all(model_sub.join("speculator")).unwrap();
+        std::fs::write(model_sub.join("speculator/config.json"), b"{}").unwrap();
+        write_sparse_file(&model_sub.join("speculator/model.safetensors"), 700 * MIB);
+        let p_spec = ModelProfile::from_local_dir(&model_sub).unwrap();
+        assert_eq!(
+            p_spec.bundled_speculator_label.as_deref(),
+            Some("speculator/")
+        );
+        assert_eq!(p_spec.bundled_speculator_bytes, 700 * MIB);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_metadata_mirrors_bundled_speculator_precedence_and_budgets_dflash2() {
+        let spec = hub::parse_hf_repo_spec("Blackfrost-AI/Cyber-Frost-35B").unwrap();
+
+        // 1. Remote `dflash2/` with `dflash2/config.json` + `754 MiB` weights, while weightless/configless
+        // `speculator/` and unsafe `../escape` in `speculative_config.model` are ignored.
+        let meta = RemoteModelMetadata {
+            spec: spec.clone(),
+            config_json: qwen4_minimal_config(Some("../escape")),
+            index_json: None,
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model-00001-of-00007.safetensors".to_string(),
+                    size_bytes: 31 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "speculator/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "speculator/model.safetensors".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "dflash2/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "dflash2/model.safetensors".to_string(),
+                    size_bytes: 754 * MIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "dfly/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "dfly/model.safetensors".to_string(),
+                    size_bytes: 200 * MIB,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let profile = ModelProfile::from_remote_metadata(&meta).unwrap();
+        assert_eq!(profile.bundled_speculator_bytes, 754 * MIB);
+        assert_eq!(
+            profile.bundled_speculator_label.as_deref(),
+            Some("dflash2/")
+        );
+
+        // 2. Missing `dflash2/config.json` rejects `dflash2/` even if `.safetensors` is present.
+        let no_cfg_meta = RemoteModelMetadata {
+            spec: spec.clone(),
+            config_json: qwen4_minimal_config(None),
+            index_json: None,
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model.safetensors".to_string(),
+                    size_bytes: 31 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "dflash2/model.safetensors".to_string(),
+                    size_bytes: 754 * MIB,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let no_cfg_profile = ModelProfile::from_remote_metadata(&no_cfg_meta).unwrap();
+        assert_eq!(no_cfg_profile.bundled_speculator_bytes, 0);
+        assert_eq!(no_cfg_profile.bundled_speculator_label, None);
+
+        // 3. Safe relative `speculative_config.model` beats `dflash2/`, and valid `speculator/` beats both.
+        let custom_meta = RemoteModelMetadata {
+            spec: spec.clone(),
+            config_json: qwen4_minimal_config(Some("./custom_draft/")),
+            index_json: None,
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model.safetensors".to_string(),
+                    size_bytes: 31 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "custom_draft/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "custom_draft/model.safetensors".to_string(),
+                    size_bytes: 600 * MIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "dflash2/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "dflash2/model.safetensors".to_string(),
+                    size_bytes: 754 * MIB,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let custom_profile = ModelProfile::from_remote_metadata(&custom_meta).unwrap();
+        assert_eq!(custom_profile.bundled_speculator_bytes, 600 * MIB);
+        assert_eq!(
+            custom_profile.bundled_speculator_label.as_deref(),
+            Some("custom_draft/")
+        );
+
+        let spec_meta = RemoteModelMetadata {
+            spec: spec.clone(),
+            config_json: qwen4_minimal_config(Some("custom_draft")),
+            index_json: None,
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model.safetensors".to_string(),
+                    size_bytes: 31 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "speculator/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "speculator/model.safetensors".to_string(),
+                    size_bytes: 750 * MIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "custom_draft/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "custom_draft/model.safetensors".to_string(),
+                    size_bytes: 600 * MIB,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let spec_profile = ModelProfile::from_remote_metadata(&spec_meta).unwrap();
+        assert_eq!(spec_profile.bundled_speculator_bytes, 750 * MIB);
+        assert_eq!(
+            spec_profile.bundled_speculator_label.as_deref(),
+            Some("speculator/")
+        );
+
+        // 4. Remote subdir ignores nested `.safetensors` files (matching local direct-child scan).
+        let nested_meta = RemoteModelMetadata {
+            spec,
+            config_json: qwen4_minimal_config(None),
+            index_json: None,
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model.safetensors".to_string(),
+                    size_bytes: 31 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "dflash2/config.json".to_string(),
+                    size_bytes: 0,
+                },
+                hub::RemoteRepoFile {
+                    path: "dflash2/nested/model.safetensors".to_string(),
+                    size_bytes: 754 * MIB,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let nested_profile = ModelProfile::from_remote_metadata(&nested_meta).unwrap();
+        assert_eq!(nested_profile.bundled_speculator_bytes, 0);
+        assert_eq!(nested_profile.bundled_speculator_label, None);
+
+        // 5. Local directory symlink `dflash2 -> ../outside` must be rejected (canonical containment).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let root =
+                std::env::temp_dir().join(format!("genie-planner-symlink-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let outside = root.join("outside");
+            let model_dir = root.join("model");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(outside.join("config.json"), b"{}").unwrap();
+            std::fs::write(outside.join("model.safetensors"), b"weights").unwrap();
+            std::fs::write(model_dir.join("config.json"), qwen4_minimal_config(None)).unwrap();
+            symlink(&outside, model_dir.join("dflash2")).unwrap();
+            assert_eq!(discover_local_bundled_speculator(&model_dir), None);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

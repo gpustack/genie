@@ -306,7 +306,13 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
             .and_then(|v| v.get("target_layer_ids"))
             .is_some();
 
-    let speculator = if model_dir.join("speculator").join("config.json").is_file() {
+    let has_bundled = crate::planner::discover_local_bundled_speculator(model_dir).is_some()
+        || (engine::is_hy4_flash_directory(model_dir)
+            && matches!(
+                hy4_flash::discover_dfly2_dir(model_dir),
+                hy4_flash::Dfly2Discovery::Found { .. }
+            ));
+    let speculator = if has_bundled {
         "bundled".to_string()
     } else if is_drafter {
         "drafter".to_string()
@@ -1688,6 +1694,13 @@ mod tests {
             r#"{"model_type":"dflash2"}"#,
         )
         .unwrap();
+        let spec_blob = blobs.join("specbeef");
+        fs::write(&spec_blob, vec![1u8; 4096]).unwrap();
+        symlink(
+            &spec_blob,
+            snap.join("speculator").join("model.safetensors"),
+        )
+        .unwrap();
         let blob_file = blobs.join("deadbeef");
         fs::write(&blob_file, vec![0u8; 2 * 1024 * 1024]).unwrap();
         symlink(&blob_file, snap.join("model.safetensors")).unwrap();
@@ -1937,5 +1950,62 @@ mod tests {
             confirm_model_removal(&[&entry], &mut std::io::Cursor::new(b"YES\n"), &mut out)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn list_local_models_detects_dflash2_and_skips_weightless_speculator() {
+        let root = temp_dir("dflash2-meta");
+        let genie_models = root.join("genie-models");
+
+        // 1. Model with weightless `speculator/` (0-byte safetensors) and no `dflash2/` -> `-`.
+        let weightless = genie_models.join("Blackfrost-AI").join("Weightless-Spec");
+        fs::create_dir_all(weightless.join("speculator")).unwrap();
+        fs::write(
+            weightless.join("config.json"),
+            r#"{"model_type":"qwen4_moe"}"#,
+        )
+        .unwrap();
+        fs::write(weightless.join("model.safetensors"), vec![1u8; 1024]).unwrap();
+        fs::write(
+            weightless.join("speculator").join("config.json"),
+            r#"{"model_type":"qwen3"}"#,
+        )
+        .unwrap();
+        fs::write(weightless.join("speculator").join("model.safetensors"), b"").unwrap();
+
+        // 2. Model with `dflash2/` containing config.json + non-empty weights -> `bundled`.
+        let with_dflash2 = genie_models.join("Blackfrost-AI").join("Cyber-Frost-35B");
+        fs::create_dir_all(with_dflash2.join("dflash2")).unwrap();
+        fs::write(
+            with_dflash2.join("config.json"),
+            r#"{"model_type":"qwen4_moe"}"#,
+        )
+        .unwrap();
+        fs::write(with_dflash2.join("model.safetensors"), vec![1u8; 2048]).unwrap();
+        fs::write(
+            with_dflash2.join("dflash2").join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            with_dflash2.join("dflash2").join("model.safetensors"),
+            vec![2u8; 4096],
+        )
+        .unwrap();
+
+        let entries = list_local_models_in(None, Some(&genie_models));
+        let wl = entries
+            .iter()
+            .find(|e| e.name == "Blackfrost-AI/Weightless-Spec")
+            .expect("weightless entry");
+        assert_eq!(wl.speculator, "-");
+
+        let cf = entries
+            .iter()
+            .find(|e| e.name == "Blackfrost-AI/Cyber-Frost-35B")
+            .expect("cyber-frost entry");
+        assert_eq!(cf.speculator, "bundled");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
