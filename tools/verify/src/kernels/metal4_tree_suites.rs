@@ -8,6 +8,14 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use metal::dflash::{
+    encode_capture_gather_indirect, encode_draft_ahead_prepare, encode_draft_attention_bf16,
+    encode_draft_attention_bf16_indirect, encode_draft_context_kv_ring_ahead,
+    encode_draft_context_kv_ring_bf16, DraftAheadLaneConfig, DraftAheadLaneMeta,
+    DraftAheadPrepareParams, DraftAttentionShape, CAPTURE_GATHER_INDIRECT_KERNEL,
+    CONTEXT_KV_KERNEL, CONTEXT_KV_RING_AHEAD_KERNEL, DRAFT_AHEAD_LANE_META_BYTES,
+    DRAFT_AHEAD_MAX_WIDTH, DRAFT_AHEAD_PREPARE_KERNEL, DRAFT_ATTENTION_KERNEL,
+};
 use metal::kv_pool::{
     encode_cache_write_v_paged, encode_rope_k_paged, KvFormat, KvPoolLayout, PAGED_KV_KERNELS,
 };
@@ -41,8 +49,8 @@ use metal::nn::relpos_attention_split::{
 use metal::nn::relpos_prefill::encode_relpos_paged_attention_tensor_gqa_split_t16_opt;
 use metal::nn::{
     encode_f32_to_f16, encode_f32_to_i8_g64, encode_gdn_step_tree_deferred, q4_tensor_padded_rows,
-    w4a8_codes_bytes, w4a8_scales_bytes, AttentionShape, GdnTreeDeferredShape, TensorMatmulShape,
-    F32_TO_F16_KERNEL, F32_TO_I8_G64_KERNEL, GDN_STEP_TREE_DEFERRED_KERNEL,
+    w4a8_codes_bytes, w4a8_scales_bytes, AttentionShape, Buffer, GdnTreeDeferredShape,
+    TensorMatmulShape, F32_TO_F16_KERNEL, F32_TO_I8_G64_KERNEL, GDN_STEP_TREE_DEFERRED_KERNEL,
     GDN_STEP_TREE_DEFERRED_W16_KERNEL, Q4_TENSOR_W4A8_KERNEL, Q4_TENSOR_W4A8_M32_KERNEL,
     Q4_TENSOR_W4A8_M64_KERNEL,
 };
@@ -2615,4 +2623,747 @@ fn verify_bf16_hd256_prefill_attn(
     }
 
     Ok((cases_run, worst_abs, worst_rel))
+}
+
+/// Verify speculative `draft_ahead` command-buffer tail kernels (`S6`):
+/// `dflash_draft_ahead_prepare`, `dflash_capture_gather_indirect`,
+/// `dflash_draft_context_kv_ring_ahead`, and indirect-shape
+/// `encode_draft_attention_bf16_indirect` across greedy linear, greedy branched
+/// tree (with ring wrap-around), stochastic tree rejection, EOS / `max_retained`
+/// / `NoCandidates` flags, and an EOS/mismatch negative control.
+pub(super) fn verify_dflash_draft_ahead_tree_and_linear(
+    inject_perturbation: bool,
+) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1e-4;
+    const TOL_REL: f32 = 1e-4;
+    const SPEC_TREE_ALL_REJECTED: u32 = 0xFFFF_FFFF;
+    const SPEC_TREE_NO_CANDIDATES: u32 = 0xFFFF_FFFE;
+    const SAMPLER_ROW_STRIDE_U32: usize = 64;
+
+    let kernels = [
+        DRAFT_AHEAD_PREPARE_KERNEL,
+        CAPTURE_GATHER_INDIRECT_KERNEL,
+        CONTEXT_KV_RING_AHEAD_KERNEL,
+        CONTEXT_KV_KERNEL,
+        DRAFT_ATTENTION_KERNEL,
+    ];
+    let device = open_device(&kernels)?;
+    let gpu_err = |e: metal::nn::GpuError| format!("gpu error: {e}");
+    let df_err = |ctx: &str, e: metal::dflash::DflashError| format!("{ctx}: {e}");
+
+    let num_lanes = 4usize;
+    let max_commit_rows = 8usize;
+    let block_size = 8usize;
+    let window = 64usize;
+    let qheads = 16usize;
+    let kheads = 4usize;
+    let head_dim = 128usize;
+    let pairs = head_dim / 2;
+    let hidden = 128usize;
+    let capture_layers = 3usize;
+    let vocab_size = 4096usize;
+    let mask_token_id = 4000u32;
+    let eos_ids = [2u32, 3u32];
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    // 4 lanes in one heterogeneous batch:
+    // - Lane 0: greedy linear chain (`width=8`, `snap_pos=12`), accepts 4 tokens -> `kept=4`, `next=777`
+    // - Lane 1: greedy branched tree (`width=8`, `snap_pos=62` -> wraps window=64!), accepts `0 -> 3 -> 5` -> `kept=3`, `next=888`
+    // - Lane 2: stochastic tree (`width=8`, `snap_pos=20`), `AcceptedChild(2)` -> `RejectedBonus(tok[4])` -> `RejectedBonus(999)` -> `kept=3`, `next=999`
+    // - Lane 3: greedy linear hitting EOS (`2`) at step 1 -> `kept=2`, `next=2`, `aborted=1`
+    let mut verify_tokens = vec![0u32; num_lanes * DRAFT_AHEAD_MAX_WIDTH];
+    let mut verify_parent = vec![-1i32; num_lanes * DRAFT_AHEAD_MAX_WIDTH];
+    let verify_width = vec![8u32; num_lanes];
+    let snap_positions = [12usize, 62, 20, 10];
+    let verify_row_offsets = [0usize, 8, 16, 24];
+
+    // Lane 0: linear `[100, 101, 102, 103, 104, 105, 106, 107]`
+    for r in 0..8 {
+        verify_tokens[r] = 100 + r as u32;
+        verify_parent[r] = r as i32 - 1;
+    }
+    // Lane 1: branched tree (0 -> 1 -> 2, 0 -> 3 -> 5 -> 6, 3 -> 4, 5 -> 7)
+    let l1_toks = [200u32, 201, 202, 203, 204, 205, 206, 207];
+    let l1_pars = [-1i32, 0, 1, 0, 3, 3, 5, 5];
+    verify_tokens[16..24].copy_from_slice(&l1_toks);
+    verify_parent[16..24].copy_from_slice(&l1_pars);
+    // Lane 2: stochastic branched tree (0 -> 1, 0 -> 2 -> 4 -> 6, 2 -> 3, 4 -> 5, 6 -> 7)
+    let l2_toks = [300u32, 301, 302, 303, 304, 305, 306, 307];
+    let l2_pars = [-1i32, 0, 0, 2, 2, 4, 4, 6];
+    verify_tokens[32..40].copy_from_slice(&l2_toks);
+    verify_parent[32..40].copy_from_slice(&l2_pars);
+    // Lane 3: linear `[400, 401, 402, ...]`
+    for r in 0..8 {
+        verify_tokens[48 + r] = 400 + r as u32;
+        verify_parent[48 + r] = r as i32 - 1;
+    }
+
+    let make_sampler_bufs = |chosen_vals: &[u32],
+                             valid_vals: &[u32],
+                             acc_vals: Option<&[u32]>|
+     -> Result<(Buffer, Buffer, Option<Buffer>), String> {
+        let mut c_words = vec![0u32; max_commit_rows * SAMPLER_ROW_STRIDE_U32];
+        let mut v_words = vec![0u32; max_commit_rows * SAMPLER_ROW_STRIDE_U32];
+        for r in 0..chosen_vals.len() {
+            c_words[r * SAMPLER_ROW_STRIDE_U32] = chosen_vals[r];
+            v_words[r * SAMPLER_ROW_STRIDE_U32] = valid_vals[r];
+        }
+        let c_buf = device
+            .buffer_from_bytes(&u32_bytes(&c_words))
+            .map_err(gpu_err)?;
+        let v_buf = device
+            .buffer_from_bytes(&u32_bytes(&v_words))
+            .map_err(gpu_err)?;
+        let a_buf = if let Some(av) = acc_vals {
+            let mut a_words =
+                vec![SPEC_TREE_ALL_REJECTED; max_commit_rows * SAMPLER_ROW_STRIDE_U32];
+            for r in 0..av.len() {
+                a_words[r * SAMPLER_ROW_STRIDE_U32] = av[r];
+            }
+            Some(
+                device
+                    .buffer_from_bytes(&u32_bytes(&a_words))
+                    .map_err(gpu_err)?,
+            )
+        } else {
+            None
+        };
+        Ok((c_buf, v_buf, a_buf))
+    };
+
+    // Lane 0 chosen: row0->101, row1->102, row2->103, row3->777 (bonus)
+    // Negative control: inject EOS (`2`) into row 1 on lane 0 so GPU aborts early while
+    // expected host trajectory expects `kept=4, next=777, aborted=0`.
+    let mut l0_chosen = [101u32, 102, 103, 777, 0, 0, 0, 0];
+    if inject_perturbation {
+        l0_chosen[1] = eos_ids[0];
+    }
+    let (l0_c, l0_v, _) = make_sampler_bufs(&l0_chosen, &[1; 8], None)?;
+    // Lane 1 chosen: row0->203 (child 3), row3->205 (child 5), row5->888 (bonus)
+    let (l1_c, l1_v, _) = make_sampler_bufs(&[203, 9, 9, 205, 9, 888, 9, 9], &[1; 8], None)?;
+    // Lane 2 stochastic: row0->AcceptedChild(2), row2->RejectedBonus(304 -> matches child 4!),
+    // row4->RejectedBonus(999 -> stop)
+    let (l2_c, l2_v, l2_a) = make_sampler_bufs(
+        &[0, 0, 304, 0, 999, 0, 0, 0],
+        &[1; 8],
+        Some(&[
+            2,
+            SPEC_TREE_ALL_REJECTED,
+            SPEC_TREE_ALL_REJECTED,
+            SPEC_TREE_ALL_REJECTED,
+            SPEC_TREE_ALL_REJECTED,
+            SPEC_TREE_ALL_REJECTED,
+            SPEC_TREE_ALL_REJECTED,
+            SPEC_TREE_ALL_REJECTED,
+        ]),
+    )?;
+    // Lane 3: row0->401 (child 1), row1->2 (EOS -> stop with kept=2, aborted=1)
+    let (l3_c, l3_v, _) = make_sampler_bufs(&[401, 2, 403, 404, 0, 0, 0, 0], &[1; 8], None)?;
+
+    let rope_inv_freq: Vec<f32> = (0..pairs)
+        .map(|p| 1_000_000.0f32.powf(-(2.0 * p as f32) / head_dim as f32))
+        .collect();
+
+    let vtok_buf = device
+        .buffer_from_bytes(&u32_bytes(&verify_tokens))
+        .map_err(gpu_err)?;
+    let vpar_bytes: Vec<u8> = verify_parent.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let vpar_buf = device.buffer_from_bytes(&vpar_bytes).map_err(gpu_err)?;
+    let vw_buf = device
+        .buffer_from_bytes(&u32_bytes(&verify_width))
+        .map_err(gpu_err)?;
+    let inv_freq_buf = device
+        .buffer_from_bytes(&f32_bytes(&rope_inv_freq))
+        .map_err(gpu_err)?;
+
+    let meta_buf = device
+        .buffer(num_lanes * DRAFT_AHEAD_LANE_META_BYTES)
+        .map_err(gpu_err)?;
+    let draft_tokens_buf = device.buffer(num_lanes * block_size * 4).map_err(gpu_err)?;
+    let commit_cos_buf = device
+        .buffer(num_lanes * max_commit_rows * pairs * 4)
+        .map_err(gpu_err)?;
+    let commit_sin_buf = device
+        .buffer(num_lanes * max_commit_rows * pairs * 4)
+        .map_err(gpu_err)?;
+    let draft_cos_buf = device
+        .buffer(num_lanes * block_size * pairs * 4)
+        .map_err(gpu_err)?;
+    let draft_sin_buf = device
+        .buffer(num_lanes * block_size * pairs * 4)
+        .map_err(gpu_err)?;
+
+    // Target capture slots (`3` layers x `[32, 128]`) for indirect gather parity.
+    let target_total_rows = 32usize;
+    let mut cap_slot_data = Vec::with_capacity(capture_layers);
+    let mut cap_slot_bufs = Vec::with_capacity(capture_layers);
+    for layer in 0..capture_layers {
+        let data = prng_f32(target_total_rows * hidden, 0xA600 + layer as u64, 0.5);
+        cap_slot_bufs.push(
+            device
+                .buffer_from_bytes(&f32_bytes(&data))
+                .map_err(gpu_err)?,
+        );
+        cap_slot_data.push(data);
+    }
+    let gather_out_buf = device
+        .buffer(num_lanes * max_commit_rows * capture_layers * hidden * 4)
+        .map_err(gpu_err)?;
+
+    // KV ring commit + indirect attention inputs.
+    let kv_dim = kheads * head_dim;
+    let qkv_width = 2 * kv_dim;
+    let qkv_data = prng_f32(num_lanes * max_commit_rows * qkv_width, 0xA610, 0.3);
+    let qkv_buf = device
+        .buffer_from_bytes(&f32_bytes(&qkv_data))
+        .map_err(gpu_err)?;
+    let key_norm_u16: Vec<u16> = prng_f32(head_dim, 0xA611, 0.15)
+        .into_iter()
+        .map(|v| bf16_bits(1.0 + v))
+        .collect();
+    let key_norm_buf = device
+        .buffer_from_bytes(&u16_bytes(&key_norm_u16))
+        .map_err(gpu_err)?;
+
+    let ring_elems = window * kheads * head_dim;
+    let mut ref_k_rings = Vec::with_capacity(num_lanes);
+    let mut ref_v_rings = Vec::with_capacity(num_lanes);
+    let mut ahead_k_rings = Vec::with_capacity(num_lanes);
+    let mut ahead_v_rings = Vec::with_capacity(num_lanes);
+    let mut q_bufs = Vec::with_capacity(num_lanes);
+    let mut bk_bufs = Vec::with_capacity(num_lanes);
+    let mut bv_bufs = Vec::with_capacity(num_lanes);
+    let mut ref_attn_outs = Vec::with_capacity(num_lanes);
+    let mut ahead_attn_outs = Vec::with_capacity(num_lanes);
+
+    for l in 0..num_lanes {
+        let init_k: Vec<u16> = prng_f32(ring_elems, 0xA620 + l as u64, 0.25)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let init_v: Vec<u16> = prng_f32(ring_elems, 0xA630 + l as u64, 0.25)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        ref_k_rings.push(
+            device
+                .buffer_from_bytes(&u16_bytes(&init_k))
+                .map_err(gpu_err)?,
+        );
+        ref_v_rings.push(
+            device
+                .buffer_from_bytes(&u16_bytes(&init_v))
+                .map_err(gpu_err)?,
+        );
+        ahead_k_rings.push(
+            device
+                .buffer_from_bytes(&u16_bytes(&init_k))
+                .map_err(gpu_err)?,
+        );
+        ahead_v_rings.push(
+            device
+                .buffer_from_bytes(&u16_bytes(&init_v))
+                .map_err(gpu_err)?,
+        );
+
+        let q_data = prng_f32(block_size * qheads * head_dim, 0xA640 + l as u64, 0.3);
+        let bk_data = prng_f32(block_size * kv_dim, 0xA650 + l as u64, 0.3);
+        let bv_data = prng_f32(block_size * kv_dim, 0xA660 + l as u64, 0.3);
+        q_bufs.push(
+            device
+                .buffer_from_bytes(&f32_bytes(&q_data))
+                .map_err(gpu_err)?,
+        );
+        bk_bufs.push(
+            device
+                .buffer_from_bytes(&f32_bytes(&bk_data))
+                .map_err(gpu_err)?,
+        );
+        bv_bufs.push(
+            device
+                .buffer_from_bytes(&f32_bytes(&bv_data))
+                .map_err(gpu_err)?,
+        );
+        ref_attn_outs.push(
+            device
+                .buffer(block_size * qheads * head_dim * 4)
+                .map_err(gpu_err)?,
+        );
+        ahead_attn_outs.push(
+            device
+                .buffer(block_size * qheads * head_dim * 4)
+                .map_err(gpu_err)?,
+        );
+    }
+
+    // Encode `draft_ahead` pipeline into an async tail CB (`commit_async` -> `wait_idle`).
+    let lane_cfgs = [
+        DraftAheadLaneConfig {
+            fixed_width: 8,
+            max_retained: 16,
+            snap_pos: snap_positions[0],
+            verify_row_offset: verify_row_offsets[0],
+            verify_token_offset: 0,
+            is_stochastic: false,
+            is_tree: false,
+            ignore_eos: false,
+            sampler_chosen: &l0_c,
+            sampler_valid: &l0_v,
+            sampler_accepted: None,
+        },
+        DraftAheadLaneConfig {
+            fixed_width: 8,
+            max_retained: 16,
+            snap_pos: snap_positions[1],
+            verify_row_offset: verify_row_offsets[1],
+            verify_token_offset: 16,
+            is_stochastic: false,
+            is_tree: true,
+            ignore_eos: false,
+            sampler_chosen: &l1_c,
+            sampler_valid: &l1_v,
+            sampler_accepted: None,
+        },
+        DraftAheadLaneConfig {
+            fixed_width: 8,
+            max_retained: 16,
+            snap_pos: snap_positions[2],
+            verify_row_offset: verify_row_offsets[2],
+            verify_token_offset: 32,
+            is_stochastic: true,
+            is_tree: true,
+            ignore_eos: false,
+            sampler_chosen: &l2_c,
+            sampler_valid: &l2_v,
+            sampler_accepted: l2_a.as_ref(),
+        },
+        DraftAheadLaneConfig {
+            fixed_width: 8,
+            max_retained: 16,
+            snap_pos: snap_positions[3],
+            verify_row_offset: verify_row_offsets[3],
+            verify_token_offset: 48,
+            is_stochastic: false,
+            is_tree: false,
+            ignore_eos: false,
+            sampler_chosen: &l3_c,
+            sampler_valid: &l3_v,
+            sampler_accepted: None,
+        },
+    ];
+
+    let enc = device.encode().map_err(gpu_err)?;
+    encode_draft_ahead_prepare(
+        &enc,
+        &lane_cfgs,
+        DraftAheadPrepareParams {
+            block_size,
+            max_commit_rows,
+            sliding_window: window,
+            kv_heads: kheads,
+            rope_pairs: pairs,
+            mask_token_id,
+            vocab_size,
+            eos_ids: &eos_ids,
+        },
+        &vtok_buf,
+        Some(&vpar_buf),
+        &vw_buf,
+        &inv_freq_buf,
+        &meta_buf,
+        &draft_tokens_buf,
+        &commit_cos_buf,
+        &commit_sin_buf,
+        &draft_cos_buf,
+        &draft_sin_buf,
+    )
+    .map_err(|e| df_err("prepare", e))?;
+
+    for (slot_idx, slot) in cap_slot_bufs.iter().enumerate() {
+        encode_capture_gather_indirect(
+            &enc,
+            num_lanes,
+            max_commit_rows,
+            hidden,
+            slot_idx * hidden,
+            capture_layers,
+            target_total_rows,
+            slot,
+            &gather_out_buf,
+            &meta_buf,
+        )
+        .map_err(|e| df_err("gather_indirect", e))?;
+    }
+
+    let ahead_k_refs: Vec<&Buffer> = ahead_k_rings.iter().collect();
+    let ahead_v_refs: Vec<&Buffer> = ahead_v_rings.iter().collect();
+    encode_draft_context_kv_ring_ahead(
+        &enc,
+        num_lanes,
+        max_commit_rows,
+        kheads,
+        head_dim,
+        0,
+        kv_dim,
+        qkv_width,
+        window,
+        &key_norm_buf,
+        &commit_cos_buf,
+        &commit_sin_buf,
+        &qkv_buf,
+        &meta_buf,
+        &ahead_k_refs,
+        &ahead_v_refs,
+    )
+    .map_err(|e| df_err("kv_ring_ahead", e))?;
+
+    for l in 0..num_lanes {
+        let lower_ctx = snap_positions[l].min(window);
+        let shape =
+            DraftAttentionShape::new(block_size, qheads, kheads, head_dim, window, lower_ctx)
+                .map_err(|e| df_err("attn_shape_indirect", e))?;
+        encode_draft_attention_bf16_indirect(
+            &enc,
+            shape,
+            &meta_buf,
+            l,
+            &q_bufs[l],
+            &ahead_k_rings[l],
+            &ahead_v_rings[l],
+            &bk_bufs[l],
+            &bv_bufs[l],
+            &ahead_attn_outs[l],
+        )
+        .map_err(|e| df_err("attn_indirect", e))?;
+    }
+
+    let ticket = enc.commit_async().map_err(gpu_err)?;
+    ticket.wait_idle().map_err(gpu_err)?;
+
+    // Expected ground-truth trajectories per lane.
+    let expected: [(usize, u32, u32, &[u32]); 4] = [
+        (4, 777, 0, &[0, 1, 2, 3]),
+        (3, 888, 0, &[8, 11, 13]),
+        (3, 999, 0, &[16, 18, 20]),
+        (2, 2, 1, &[24, 25]),
+    ];
+
+    // 1. Verify `DraftAheadLaneMeta`, `draft_tokens_out`, and RoPE tables.
+    let draft_toks = draft_tokens_buf.read_u32().map_err(gpu_err)?;
+    let got_commit_cos = commit_cos_buf.read_f32().map_err(gpu_err)?;
+    let got_commit_sin = commit_sin_buf.read_f32().map_err(gpu_err)?;
+    let got_draft_cos = draft_cos_buf.read_f32().map_err(gpu_err)?;
+    let got_draft_sin = draft_sin_buf.read_f32().map_err(gpu_err)?;
+
+    for (l, &(exp_kept, exp_anchor, exp_abort, exp_rows)) in expected.iter().enumerate() {
+        let meta = DraftAheadLaneMeta::read_from_buffer(&meta_buf, l)
+            .map_err(|e| df_err("read_meta", e))?;
+        let exp_cache_len = (snap_positions[l] + exp_kept) as u64;
+        let exp_ctx_rows = (snap_positions[l] + exp_kept).min(window);
+        if meta.kept_count != exp_kept
+            || meta.next_anchor_token != exp_anchor
+            || meta.aborted_or_eos != exp_abort
+            || meta.draft_cache_length != exp_cache_len
+            || meta.attn_shape_kheads != kheads
+            || meta.attn_shape_context_rows != exp_ctx_rows
+            || &meta.accepted_capture_rows[..exp_kept] != exp_rows
+        {
+            return Err(format!(
+                "draft_ahead lane {l} meta mismatch: got (kept={}, anchor={}, abort={}, cache={}, ctx={}, rows={:?}), expected (kept={exp_kept}, anchor={exp_anchor}, abort={exp_abort}, cache={exp_cache_len}, ctx={exp_ctx_rows}, rows={exp_rows:?})",
+                meta.kept_count,
+                meta.next_anchor_token,
+                meta.aborted_or_eos,
+                meta.draft_cache_length,
+                meta.attn_shape_context_rows,
+                &meta.accepted_capture_rows[..meta.kept_count.min(DRAFT_AHEAD_MAX_WIDTH)],
+            ));
+        }
+
+        // Check next-cycle input tokens `[exp_anchor, mask_id, ...]`.
+        for b in 0..block_size {
+            let want = if b == 0 { exp_anchor } else { mask_token_id };
+            let got = draft_toks[l * block_size + b];
+            if got != want {
+                return Err(format!(
+                    "draft_ahead lane {l} token[{b}] = {got}, expected {want}"
+                ));
+            }
+        }
+
+        // Check commit and draft RoPE tables.
+        let mut exp_ccos = Vec::with_capacity(max_commit_rows * pairs);
+        let mut exp_csin = Vec::with_capacity(max_commit_rows * pairs);
+        for d in 0..max_commit_rows {
+            let pos = (snap_positions[l] + d) as f32;
+            for &inv_f in &rope_inv_freq {
+                let (s, c) = (pos * inv_f).sin_cos();
+                exp_ccos.push(c);
+                exp_csin.push(s);
+            }
+        }
+        let c_off = l * max_commit_rows * pairs;
+        let mut got_cc = got_commit_cos[c_off..c_off + max_commit_rows * pairs].to_vec();
+        let mut got_cs = got_commit_sin[c_off..c_off + max_commit_rows * pairs].to_vec();
+        let (a1, r1) = check_parity(
+            &format!("draft_ahead:lane{l}:commit_cos"),
+            &exp_ccos,
+            &mut got_cc,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        let (a2, r2) = check_parity(
+            &format!("draft_ahead:lane{l}:commit_sin"),
+            &exp_csin,
+            &mut got_cs,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(a1).max(a2);
+        worst_rel = worst_rel.max(r1).max(r2);
+
+        let mut exp_dcos = Vec::with_capacity(block_size * pairs);
+        let mut exp_dsin = Vec::with_capacity(block_size * pairs);
+        for b in 0..block_size {
+            let pos = (snap_positions[l] + exp_kept + b) as f32;
+            for &inv_f in &rope_inv_freq {
+                let (s, c) = (pos * inv_f).sin_cos();
+                exp_dcos.push(c);
+                exp_dsin.push(s);
+            }
+        }
+        let d_off = l * block_size * pairs;
+        let mut got_dc = got_draft_cos[d_off..d_off + block_size * pairs].to_vec();
+        let mut got_ds = got_draft_sin[d_off..d_off + block_size * pairs].to_vec();
+        let (a3, r3) = check_parity(
+            &format!("draft_ahead:lane{l}:draft_cos"),
+            &exp_dcos,
+            &mut got_dc,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        let (a4, r4) = check_parity(
+            &format!("draft_ahead:lane{l}:draft_sin"),
+            &exp_dsin,
+            &mut got_ds,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(a3).max(a4);
+        worst_rel = worst_rel.max(r3).max(r4);
+        cases += 1;
+    }
+
+    // 2. Verify `dflash_capture_gather_indirect` (exact accepted rows + zeroed tail rows).
+    let mut got_gather = gather_out_buf.read_f32().map_err(gpu_err)?;
+    let dst_stride = capture_layers * hidden;
+    let mut exp_gather = vec![0.0f32; num_lanes * max_commit_rows * dst_stride];
+    for (l, &(exp_kept, _, _, exp_rows)) in expected.iter().enumerate() {
+        for (d, &src_row_u32) in exp_rows.iter().enumerate().take(exp_kept) {
+            let dst_row = l * max_commit_rows + d;
+            let src_row = src_row_u32 as usize;
+            for slot_idx in 0..capture_layers {
+                let src = &cap_slot_data[slot_idx][src_row * hidden..(src_row + 1) * hidden];
+                let dst = &mut exp_gather[dst_row * dst_stride + slot_idx * hidden
+                    ..dst_row * dst_stride + (slot_idx + 1) * hidden];
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+    let (ga, gr) = check_parity(
+        "draft_ahead:capture_gather_indirect",
+        &exp_gather,
+        &mut got_gather,
+        TOL_ABS,
+        TOL_REL,
+        false,
+    )?;
+    worst_abs = worst_abs.max(ga);
+    worst_rel = worst_rel.max(gr);
+    cases += 1;
+
+    // 3. Run host-driven reference KV ring commit + `encode_draft_attention_bf16` and compare
+    //    both ring contents (bit-for-bit!) and attention outputs (`< 1e-4`).
+    let ref_enc = device.encode().map_err(gpu_err)?;
+    for (l, &(exp_kept, _, _, _)) in expected.iter().enumerate() {
+        let qkv_view = device
+            .buffer_view(
+                &qkv_buf,
+                l * max_commit_rows * qkv_width * 4,
+                exp_kept * qkv_width * 4,
+            )
+            .map_err(gpu_err)?;
+        let cos_view = device
+            .buffer_view(
+                &commit_cos_buf,
+                l * max_commit_rows * pairs * 4,
+                exp_kept * pairs * 4,
+            )
+            .map_err(gpu_err)?;
+        let sin_view = device
+            .buffer_view(
+                &commit_sin_buf,
+                l * max_commit_rows * pairs * 4,
+                exp_kept * pairs * 4,
+            )
+            .map_err(gpu_err)?;
+        let commit_shape = DraftAttentionShape::new(
+            exp_kept,
+            qheads,
+            kheads,
+            head_dim,
+            window,
+            snap_positions[l].min(window),
+        )
+        .map_err(|e| df_err("ref_commit_shape", e))?;
+        encode_draft_context_kv_ring_bf16(
+            &ref_enc,
+            commit_shape,
+            &key_norm_buf,
+            &cos_view,
+            &sin_view,
+            &qkv_view,
+            &ref_k_rings[l],
+            &ref_v_rings[l],
+            0,
+            kv_dim,
+            qkv_width,
+            snap_positions[l] as u64,
+        )
+        .map_err(|e| df_err("ref_kv_ring", e))?;
+
+        let post_ctx = (snap_positions[l] + exp_kept).min(window);
+        let attn_shape =
+            DraftAttentionShape::new(block_size, qheads, kheads, head_dim, window, post_ctx)
+                .map_err(|e| df_err("ref_attn_shape", e))?;
+        encode_draft_attention_bf16(
+            &ref_enc,
+            attn_shape,
+            &q_bufs[l],
+            &ref_k_rings[l],
+            &ref_v_rings[l],
+            &bk_bufs[l],
+            &bv_bufs[l],
+            &ref_attn_outs[l],
+        )
+        .map_err(|e| df_err("ref_attn", e))?;
+    }
+    ref_enc.finish().map_err(gpu_err)?;
+
+    for l in 0..num_lanes {
+        if ref_k_rings[l].read_bytes() != ahead_k_rings[l].read_bytes() {
+            return Err(format!(
+                "draft_ahead lane {l}: BF16 key ring bytes diverge from host-driven reference"
+            ));
+        }
+        if ref_v_rings[l].read_bytes() != ahead_v_rings[l].read_bytes() {
+            return Err(format!(
+                "draft_ahead lane {l}: BF16 value ring bytes diverge from host-driven reference"
+            ));
+        }
+        let exp_attn = ref_attn_outs[l].read_f32().map_err(gpu_err)?;
+        let mut got_attn = ahead_attn_outs[l].read_f32().map_err(gpu_err)?;
+        let (aa, ar) = check_parity(
+            &format!("draft_ahead:lane{l}:indirect_attention"),
+            &exp_attn,
+            &mut got_attn,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(aa);
+        worst_rel = worst_rel.max(ar);
+        cases += 1;
+    }
+
+    // 4. Verify `max_retained` cap (`aborted_or_eos == 4`) and `NoCandidates` (`aborted_or_eos == 2`).
+    let (nc_c, nc_v, nc_a) =
+        make_sampler_bufs(&[0; 8], &[0; 8], Some(&[SPEC_TREE_NO_CANDIDATES; 8]))?;
+    let edge_cfgs = [
+        DraftAheadLaneConfig {
+            fixed_width: 8,
+            max_retained: 2,
+            snap_pos: 4,
+            verify_row_offset: 0,
+            verify_token_offset: 0,
+            is_stochastic: false,
+            is_tree: false,
+            ignore_eos: false,
+            sampler_chosen: &l0_c,
+            sampler_valid: &l0_v,
+            sampler_accepted: None,
+        },
+        DraftAheadLaneConfig {
+            fixed_width: 8,
+            max_retained: 8,
+            snap_pos: 4,
+            verify_row_offset: 8,
+            verify_token_offset: 32,
+            is_stochastic: true,
+            is_tree: true,
+            ignore_eos: false,
+            sampler_chosen: &nc_c,
+            sampler_valid: &nc_v,
+            sampler_accepted: nc_a.as_ref(),
+        },
+    ];
+    let enc2 = device.encode().map_err(gpu_err)?;
+    encode_draft_ahead_prepare(
+        &enc2,
+        &edge_cfgs,
+        DraftAheadPrepareParams {
+            block_size,
+            max_commit_rows,
+            sliding_window: window,
+            kv_heads: kheads,
+            rope_pairs: pairs,
+            mask_token_id,
+            vocab_size,
+            eos_ids: &eos_ids,
+        },
+        &vtok_buf,
+        Some(&vpar_buf),
+        &vw_buf,
+        &inv_freq_buf,
+        &meta_buf,
+        &draft_tokens_buf,
+        &commit_cos_buf,
+        &commit_sin_buf,
+        &draft_cos_buf,
+        &draft_sin_buf,
+    )
+    .map_err(|e| df_err("prepare_edge", e))?;
+    enc2.finish().map_err(gpu_err)?;
+
+    let m_cap = DraftAheadLaneMeta::read_from_buffer(&meta_buf, 0)
+        .map_err(|e| df_err("read_meta_cap", e))?;
+    if m_cap.kept_count != 2 || m_cap.aborted_or_eos != 4 {
+        return Err(format!(
+            "draft_ahead max_retained check failed: got kept={}, abort={}, expected kept=2, abort=4",
+            m_cap.kept_count, m_cap.aborted_or_eos
+        ));
+    }
+    let m_nc = DraftAheadLaneMeta::read_from_buffer(&meta_buf, 1)
+        .map_err(|e| df_err("read_meta_nc", e))?;
+    if (m_nc.aborted_or_eos & 2) == 0 {
+        return Err(format!(
+            "draft_ahead NoCandidates check failed: got abort={}, expected bit 1 set",
+            m_nc.aborted_or_eos
+        ));
+    }
+    cases += 2;
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
 }

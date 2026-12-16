@@ -219,9 +219,144 @@ pub fn total_memory_bytes() -> Option<u64> {
     None
 }
 
+/// Read an unsigned 32-bit or 64-bit integer sysctl value in-process via
+/// `sysctlbyname`, avoiding child-process `fork`/`exec` overhead.
+#[cfg(target_os = "macos")]
+fn sysctl_uint(name: &[u8]) -> Option<u64> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut raw = [0u8; 8];
+    let mut size: usize = raw.len();
+    // SAFETY: callers pass static NUL-terminated ASCII sysctl names; `raw` and
+    // `size` are valid writable stack locations for `sysctlbyname`.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr().cast(),
+            raw.as_mut_ptr().cast::<c_void>(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    match size {
+        4 => Some(u64::from(u32::from_ne_bytes([
+            raw[0], raw[1], raw[2], raw[3],
+        ]))),
+        8 => Some(u64::from_ne_bytes(raw)),
+        _ => None,
+    }
+}
+
+/// Combine macOS VM page counters into an estimated available/reclaimable
+/// unified memory byte count, clamped to `total_bytes` when provided.
+fn compute_available_memory_bytes(
+    page_size: u64,
+    free_pages: u64,
+    speculative_pages: u64,
+    purgeable_pages: u64,
+    purgeable_wired_pages: u64,
+    external_pages: u64,
+    total_bytes: Option<u64>,
+) -> Option<u64> {
+    if page_size == 0 {
+        return None;
+    }
+    let reclaimable_purgeable = purgeable_pages.saturating_sub(purgeable_wired_pages);
+    let available = free_pages
+        .saturating_add(speculative_pages)
+        .saturating_add(reclaimable_purgeable)
+        .saturating_add(external_pages)
+        .saturating_mul(page_size);
+    Some(match total_bytes {
+        Some(total) => available.min(total),
+        None => available,
+    })
+}
+
+/// Estimate immediately free and reclaimable unified memory in bytes on macOS
+/// via in-process `sysctlbyname` calls (`hw.pagesize`, `vm.page_free_count`,
+/// `vm.page_speculative_count`, `vm.page_purgeable_count`,
+/// `vm.page_purgeable_wired_count`, `vm.page_pageable_external_count`),
+/// clamped to `hw.memsize`.
+///
+/// Zero subprocess `fork`/`exec` overhead so memory-pressure checks never stall
+/// multi-gigabyte Metal/IOGPU address spaces.
+#[cfg(target_os = "macos")]
+pub fn available_memory_bytes() -> Option<u64> {
+    let page_size = sysctl_uint(b"hw.pagesize\0")?;
+    let free_pages = sysctl_uint(b"vm.page_free_count\0")?;
+    let speculative_pages = sysctl_uint(b"vm.page_speculative_count\0")?;
+    let purgeable_pages = sysctl_uint(b"vm.page_purgeable_count\0")?;
+    let purgeable_wired_pages = sysctl_uint(b"vm.page_purgeable_wired_count\0")?;
+    let external_pages = sysctl_uint(b"vm.page_pageable_external_count\0")?;
+    compute_available_memory_bytes(
+        page_size,
+        free_pages,
+        speculative_pages,
+        purgeable_pages,
+        purgeable_wired_pages,
+        external_pages,
+        total_memory_bytes(),
+    )
+}
+
+/// Non-macOS fallback for [`available_memory_bytes`].
+#[cfg(not(target_os = "macos"))]
+pub fn available_memory_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_available_memory_bytes_combines_counters_and_clamps_to_total() {
+        let expected = 2_470_000u64 * 16_384;
+        assert_eq!(
+            compute_available_memory_bytes(
+                16_384,
+                2_000_000,
+                50_000,
+                30_000,
+                10_000,
+                400_000,
+                Some(64 * 1024 * 1024 * 1024),
+            ),
+            Some(expected)
+        );
+        // Clamps to total physical memory when counters exceed it.
+        assert_eq!(
+            compute_available_memory_bytes(
+                16_384,
+                2_000_000,
+                50_000,
+                30_000,
+                10_000,
+                400_000,
+                Some(1024 * 1024),
+            ),
+            Some(1024 * 1024)
+        );
+        // Saturating subtraction when wired purgeable exceeds purgeable.
+        assert_eq!(
+            compute_available_memory_bytes(16_384, 100, 0, 10, 50, 20, None),
+            Some(120 * 16_384)
+        );
+        // Negative control: zero page size is rejected.
+        assert_eq!(compute_available_memory_bytes(0, 1, 2, 3, 4, 5, None), None);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -230,6 +365,21 @@ mod tests {
         assert!(
             bytes >= 1024 * 1024 * 1024,
             "expected at least 1 GiB physical memory, got {bytes}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn available_memory_bytes_returns_bounded_reclaimable_ram_on_macos() {
+        let total = total_memory_bytes().expect("hw.memsize must succeed on macOS");
+        let avail = available_memory_bytes().expect("in-process VM sysctlbyname must succeed");
+        assert!(
+            avail > 0,
+            "expected positive available UMA bytes, got {avail}"
+        );
+        assert!(
+            avail <= total,
+            "available UMA bytes ({avail}) must not exceed total physical memory ({total})"
         );
     }
 }

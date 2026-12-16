@@ -84,6 +84,8 @@ pub const KERNEL_SUITES: &[&str] = &[
     "planar_q6_q8_w8a8",
     "hc_bf16_pipeline",
     "bf16_splitk",
+    "gdn_decode_fused_sg8_sg16",
+    "dflash_draft_ahead",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -252,6 +254,12 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "planar_q6_q8_w8a8" => planar_w8a8_suites::verify_planar_q6_q8_w8a8(inject_perturbation),
         "hc_bf16_pipeline" => hc_bf16_suites::verify_hc_bf16_pipeline(inject_perturbation),
         "bf16_splitk" => verify_bf16_splitk(inject_perturbation),
+        "gdn_decode_fused_sg8_sg16" => {
+            gated_hc_suites::verify_gdn_decode_fused_sg8_sg16(inject_perturbation)
+        }
+        "dflash_draft_ahead" => {
+            metal4_tree_suites::verify_dflash_draft_ahead_tree_and_linear(inject_perturbation)
+        }
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

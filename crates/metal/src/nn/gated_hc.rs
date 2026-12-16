@@ -101,6 +101,14 @@ pub const GDN_DEFERRED_PREP_TREE_BF16_KERNEL: &str = "gdn_deferred_prep_tree_bf1
 pub const GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL: &str = "gdn_deferred_prep_tree_f32_batched8";
 pub const GDN_STEP_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_deferred_batched8_f32";
 pub const GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_tree_wy_deferred_batched8";
+pub const GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL: &str =
+    "gdn_decode_deferred_f32_batched8_sg8";
+pub const GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL: &str =
+    "gdn_decode_deferred_f32_batched8_sg16";
+pub const GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL: &str =
+    "gdn_decode_tree_wy_deferred_f32_batched8_sg8";
+pub const GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL: &str =
+    "gdn_decode_tree_wy_deferred_f32_batched8_sg16";
 pub const NGRAM_HASH_SPLITMIX64_U32_KERNEL: &str = "ngram_hash_splitmix64_u32";
 pub const ROW_CACHE_GATHER_Q4G64_F32_KERNEL: &str = "row_cache_gather_q4g64_f32";
 pub const ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL: &str = "row_cache_gather_affine_g64_f32";
@@ -246,6 +254,10 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL,
     GDN_STEP_DEFERRED_BATCHED8_KERNEL,
     GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
+    GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+    GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+    GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+    GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
     NGRAM_HASH_SPLITMIX64_U32_KERNEL,
     ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
     ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
@@ -6508,6 +6520,472 @@ pub fn encode_gdn_step_tree_wy_deferred_batched8(
         value_dim / 32,
         num_lanes,
         160,
+    )
+}
+
+/// Byte size of one double-buffered (`2` ping-pong slots x `3` carry taps x `conv_dim`)
+/// FP32 GDN `conv_state` slab consumed by the single-dispatch fused GDN decode kernels.
+pub const fn gdn_conv_state_slab_bytes(conv_dim: usize) -> usize {
+    2 * 3 * conv_dim * size_of::<f32>()
+}
+
+/// Warp schedule selector for single-dispatch TG-SRAM GDN decode (`S7b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdnDecodeWarpSchedule {
+    /// Select `_sg16` (`512` threads = `16` warps, `8` state rows/warp) when `lanes.len() == 1`
+    /// and the PSO supports `>= 512` threads/TG; select `_sg8` (`256` threads = `8` warps,
+    /// `16` state rows/warp) when `lanes.len() >= 2`.
+    Auto,
+    /// Force `_sg8` (`256` threads/TG).
+    Sg8,
+    /// Force `_sg16` (`512` threads/TG).
+    Sg16,
+}
+
+/// Per-lane descriptor for [`encode_gdn_decode_deferred_f32_batched8_into`].
+#[derive(Clone, Copy)]
+pub struct GdnDecodeDeferredLaneArg<'a> {
+    pub row_offset: usize,
+    pub tokens: usize,
+    pub pending_tokens: usize,
+    pub cap_rows: usize,
+    /// Active ping-pong slot (`0` or `1`) in `pending_slab`.
+    pub cur_slot: usize,
+    /// Active ping-pong slot (`0` or `1`) in double-buffered `conv_state_slab`.
+    pub cur_conv_slot: usize,
+    /// Contiguous 2-slot FP32 `conv_state` buffer (`gdn_conv_state_slab_bytes(conv_dim)`).
+    pub conv_state_slab: &'a Buffer,
+    /// FP32 `[value_heads, 128, 128]` recurrent state buffer.
+    pub recurrent_state: &'a Buffer,
+    /// Contiguous 2-slot FP32 pending slab (`gdn_deferred_slab_bytes(cap_rows, conv_dim, v_heads)`).
+    pub pending_slab: &'a Buffer,
+}
+
+/// Per-lane descriptor for [`encode_gdn_decode_tree_wy_deferred_f32_batched8_into`]
+/// (supports mixed tree and linear-chain lanes in one dispatch).
+#[derive(Clone, Copy)]
+pub struct GdnDecodeDeferredTreeLaneArg<'a> {
+    pub lane: GdnDecodeDeferredLaneArg<'a>,
+    /// Optional `[tokens, 4]` `i32` tree conv1d gather indices (`None` for linear chain).
+    pub conv_idx: Option<&'a Buffer>,
+    /// Optional `[tokens]` `i32` topological parent indices (`None` for linear chain).
+    pub parents: Option<&'a Buffer>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gdn_decode_deferred_batched8_common(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredTreeLaneArg<'_>],
+    is_tree_kernel: bool,
+    schedule: GdnDecodeWarpSchedule,
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    eps: f32,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let num_lanes = lanes.len();
+    let key_total = k_heads.checked_mul(128).ok_or_else(|| {
+        GpuError::Encode("gdn_decode_deferred_f32_batched8 key_total overflow".to_owned())
+    })?;
+    let val_total = v_heads.checked_mul(128).ok_or_else(|| {
+        GpuError::Encode("gdn_decode_deferred_f32_batched8 val_total overflow".to_owned())
+    })?;
+    let expected_conv_dim = 2usize
+        .checked_mul(key_total)
+        .and_then(|v| v.checked_add(val_total))
+        .ok_or_else(|| {
+            GpuError::Encode("gdn_decode_deferred_f32_batched8 conv_dim overflow".to_owned())
+        })?;
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || total_rows == 0
+        || total_rows > u16::MAX as usize
+        || k_heads == 0
+        || v_heads == 0
+        || !v_heads.is_multiple_of(k_heads)
+        || conv_dim != expected_conv_dim
+        || !conv_dim.is_multiple_of(4)
+        || !(eps.is_finite() && eps > 0.0)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_deferred_f32_batched8 invalid shape, eps, or lane count".to_owned(),
+        ));
+    }
+    if !qkv_f32.span.start().is_multiple_of(16)
+        || !(qkv_f32.gpu_address() as usize).is_multiple_of(16)
+        || !z_f32.span.start().is_multiple_of(16)
+        || !(z_f32.gpu_address() as usize).is_multiple_of(16)
+        || !norm_weight.span.start().is_multiple_of(16)
+        || !(norm_weight.gpu_address() as usize).is_multiple_of(16)
+        || !conv_weight_bf16.span.start().is_multiple_of(8)
+        || !(conv_weight_bf16.gpu_address() as usize).is_multiple_of(8)
+        || !out_half.span.start().is_multiple_of(8)
+        || !(out_half.gpu_address() as usize).is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_deferred_f32_batched8 requires aligned qkv/z/norm/conv_weight/out_half"
+                .to_owned(),
+        ));
+    }
+    check_min_bytes(
+        qkv_f32,
+        total_rows * conv_dim * size_of::<f32>(),
+        "gdn_decode_deferred.qkv_f32",
+    )?;
+    check_min_bytes(
+        z_f32,
+        total_rows * val_total * size_of::<f32>(),
+        "gdn_decode_deferred.z_f32",
+    )?;
+    check_min_bytes(
+        a_f32,
+        total_rows * v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.a_f32",
+    )?;
+    check_min_bytes(
+        b_f32,
+        total_rows * v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.b_f32",
+    )?;
+    check_min_bytes(
+        conv_weight_bf16,
+        conv_dim * 4 * size_of::<u16>(),
+        "gdn_decode_deferred.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        v_heads * size_of::<f32>(),
+        "gdn_decode_deferred.dt_bias",
+    )?;
+    check_min_bytes(
+        norm_weight,
+        128 * size_of::<f32>(),
+        "gdn_decode_deferred.norm_weight",
+    )?;
+    check_min_bytes(
+        out_half,
+        total_rows * val_total * size_of::<u16>(),
+        "gdn_decode_deferred.out_half",
+    )?;
+
+    let conv_slab_min = gdn_conv_state_slab_bytes(conv_dim);
+    let state_min = v_heads * 128 * 128 * size_of::<f32>();
+    let mut cur_slot_mask = 0u32;
+    let mut cur_conv_slot_mask = 0u32;
+    let mut tree_lane_mask = 0u32;
+    let mut spans: [(usize, usize); MAX_GDN_BATCHED_DECODE_LANES] =
+        [(0, 0); MAX_GDN_BATCHED_DECODE_LANES];
+
+    for (slot, entry) in lanes.iter().enumerate() {
+        let l = &entry.lane;
+        if l.tokens > 16
+            || l.cap_rows == 0
+            || l.tokens > l.cap_rows
+            || l.pending_tokens > l.cap_rows
+            || l.pending_tokens > u8::MAX as usize
+            || l.cur_slot > 1
+            || l.cur_conv_slot > 1
+            || l.row_offset
+                .checked_add(l.tokens)
+                .is_none_or(|end| end > total_rows)
+        {
+            return Err(GpuError::Encode(
+                "gdn_decode_deferred_f32_batched8 invalid lane slice parameters".to_owned(),
+            ));
+        }
+        let end = l.row_offset + l.tokens;
+        for &(prev_start, prev_end) in &spans[..slot] {
+            if l.row_offset < prev_end && prev_start < end {
+                return Err(GpuError::Encode(
+                    "gdn_decode_deferred_f32_batched8 requires non-overlapping lane row slices"
+                        .to_owned(),
+                ));
+            }
+        }
+        spans[slot] = (l.row_offset, end);
+
+        if !l.conv_state_slab.span.start().is_multiple_of(16)
+            || !(l.conv_state_slab.gpu_address() as usize).is_multiple_of(16)
+            || !l.recurrent_state.span.start().is_multiple_of(16)
+            || !(l.recurrent_state.gpu_address() as usize).is_multiple_of(16)
+            || !l.pending_slab.span.start().is_multiple_of(16)
+            || !(l.pending_slab.gpu_address() as usize).is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "gdn_decode_deferred_f32_batched8 requires 16-byte aligned state/conv/slab buffers"
+                    .to_owned(),
+            ));
+        }
+        check_min_bytes(
+            l.conv_state_slab,
+            conv_slab_min,
+            "gdn_decode_deferred.conv_state_slab",
+        )?;
+        check_min_bytes(
+            l.recurrent_state,
+            state_min,
+            "gdn_decode_deferred.recurrent_state",
+        )?;
+        check_min_bytes(
+            l.pending_slab,
+            gdn_deferred_slab_bytes(l.cap_rows, conv_dim, v_heads),
+            "gdn_decode_deferred.pending_slab",
+        )?;
+
+        match (entry.conv_idx, entry.parents) {
+            (Some(ci), Some(pa)) => {
+                if !is_tree_kernel {
+                    return Err(GpuError::Encode(
+                        "linear gdn_decode_deferred_f32_batched8 does not accept tree buffers"
+                            .to_owned(),
+                    ));
+                }
+                if !ci.span.start().is_multiple_of(4) || !pa.span.start().is_multiple_of(4) {
+                    return Err(GpuError::Encode(
+                        "gdn_decode_tree_wy_deferred requires 4-byte aligned conv_idx and parents"
+                            .to_owned(),
+                    ));
+                }
+                if l.tokens > 0 {
+                    check_min_bytes(
+                        ci,
+                        l.tokens * 4 * size_of::<i32>(),
+                        "gdn_decode_tree_wy_deferred.conv_idx",
+                    )?;
+                    check_min_bytes(
+                        pa,
+                        l.tokens * size_of::<i32>(),
+                        "gdn_decode_tree_wy_deferred.parents",
+                    )?;
+                }
+                tree_lane_mask |= 1u32 << slot;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(GpuError::Encode(
+                    "gdn_decode_tree_wy_deferred requires conv_idx and parents together".to_owned(),
+                ));
+            }
+        }
+        if l.cur_slot == 1 {
+            cur_slot_mask |= 1u32 << slot;
+        }
+        if l.cur_conv_slot == 1 {
+            cur_conv_slot_mask |= 1u32 << slot;
+        }
+    }
+
+    let (sg8_kernel, sg16_kernel) = if is_tree_kernel {
+        (
+            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+            GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+        )
+    } else {
+        (
+            GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL,
+            GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+        )
+    };
+    let (kernel, threads) = match schedule {
+        GdnDecodeWarpSchedule::Sg16 => {
+            let max_t = encoder
+                .device()
+                .max_threads_per_threadgroup(sg16_kernel)
+                .unwrap_or(0);
+            if max_t < 512 {
+                return Err(GpuError::Encode(format!(
+                    "{sg16_kernel} requires 512 threads/TG, but device maxTotalThreadsPerThreadgroup is {max_t}"
+                )));
+            }
+            (sg16_kernel, 512usize)
+        }
+        GdnDecodeWarpSchedule::Sg8 => (sg8_kernel, 256usize),
+        GdnDecodeWarpSchedule::Auto => {
+            if num_lanes == 1
+                && encoder
+                    .device()
+                    .max_threads_per_threadgroup(sg16_kernel)
+                    .is_some_and(|m| m >= 512)
+            {
+                (sg16_kernel, 512usize)
+            } else {
+                (sg8_kernel, 256usize)
+            }
+        }
+    };
+
+    // Pack 416-byte `GdnDecodeDeferredBatched8Params`.
+    let mut params = [0u8; 416];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(v_heads as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(k_heads as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    params[20..24].copy_from_slice(&cur_conv_slot_mask.to_le_bytes());
+    params[24..28].copy_from_slice(&tree_lane_mask.to_le_bytes());
+    params[28..32].copy_from_slice(&eps.to_le_bytes());
+
+    for (slot, entry) in lanes.iter().enumerate() {
+        let l = &entry.lane;
+        let pack =
+            (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
+        let lp_off = 32 + slot * 4;
+        let cr_off = 64 + slot * 4;
+        params[lp_off..lp_off + 4].copy_from_slice(&pack.to_le_bytes());
+        params[cr_off..cr_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+
+        let cs_off = 96 + slot * 8;
+        let st_off = 160 + slot * 8;
+        let sl_off = 224 + slot * 8;
+        let ci_off = 288 + slot * 8;
+        let pa_off = 352 + slot * 8;
+        params[cs_off..cs_off + 8].copy_from_slice(&l.conv_state_slab.gpu_address().to_le_bytes());
+        params[st_off..st_off + 8].copy_from_slice(&l.recurrent_state.gpu_address().to_le_bytes());
+        params[sl_off..sl_off + 8].copy_from_slice(&l.pending_slab.gpu_address().to_le_bytes());
+        if let Some(ci) = entry.conv_idx {
+            params[ci_off..ci_off + 8].copy_from_slice(&ci.gpu_address().to_le_bytes());
+            encoder.use_resource_read(ci);
+        }
+        if let Some(pa) = entry.parents {
+            params[pa_off..pa_off + 8].copy_from_slice(&pa.gpu_address().to_le_bytes());
+            encoder.use_resource_read(pa);
+        }
+        encoder.use_resource_read_write(l.conv_state_slab);
+        encoder.use_resource_read_write(l.recurrent_state);
+        encoder.use_resource_read_write(l.pending_slab);
+    }
+
+    let dst = super::activation::RawF16Act::unpadded(out_half.clone(), total_rows, val_total)?;
+    encoder.bind(0, qkv_f32);
+    encoder.bind(1, z_f32);
+    encoder.bind(2, a_f32);
+    encoder.bind(3, b_f32);
+    encoder.bind(4, conv_weight_bf16);
+    encoder.bind(5, a_log);
+    encoder.bind(6, dt_bias);
+    encoder.bind(7, norm_weight);
+    encoder.bind(8, out_half);
+    encoder.set_inline_bytes(9, &params);
+    encoder.dispatch_threadgroups(kernel, v_heads, num_lanes, threads)?;
+    Ok(dst)
+}
+
+/// Single-dispatch TG-SRAM fused linear GDN speculative decode (`S7b`) writing
+/// `half4` directly into `out_half` (`RawF16Act`) for `out_proj`.
+///
+/// Updates double-buffered `conv_state_slab` (`cur_conv_slot` -> `1 - cur_conv_slot`)
+/// so `key_repeat > 1` TGs execute race-free. Caller must flip `cur_conv_slot ^= 1`
+/// once the enclosing command buffer completes.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_deferred_f32_batched8_into(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredLaneArg<'_>],
+    schedule: GdnDecodeWarpSchedule,
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    eps: f32,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let mut wrapped: Vec<GdnDecodeDeferredTreeLaneArg<'_>> = Vec::with_capacity(lanes.len());
+    for &lane in lanes {
+        wrapped.push(GdnDecodeDeferredTreeLaneArg {
+            lane,
+            conv_idx: None,
+            parents: None,
+        });
+    }
+    encode_gdn_decode_deferred_batched8_common(
+        encoder,
+        &wrapped,
+        false,
+        schedule,
+        total_rows,
+        conv_dim,
+        v_heads,
+        k_heads,
+        eps,
+        qkv_f32,
+        z_f32,
+        a_f32,
+        b_f32,
+        conv_weight_bf16,
+        a_log,
+        dt_bias,
+        norm_weight,
+        out_half,
+    )
+}
+
+/// Single-dispatch TG-SRAM fused tree/mixed WY GDN speculative decode (`S7b`)
+/// writing `half4` directly into `out_half` (`RawF16Act`) for `out_proj`.
+///
+/// Solves `KK^T`, `QK^T`, and `T^{-1}` once per `(value_head, lane)` and updates
+/// double-buffered `conv_state_slab` (`cur_conv_slot` -> `1 - cur_conv_slot`).
+/// Caller must flip `cur_conv_slot ^= 1` once the enclosing command buffer completes.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_tree_wy_deferred_f32_batched8_into(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDecodeDeferredTreeLaneArg<'_>],
+    schedule: GdnDecodeWarpSchedule,
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    eps: f32,
+    qkv_f32: &Buffer,
+    z_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    encode_gdn_decode_deferred_batched8_common(
+        encoder,
+        lanes,
+        true,
+        schedule,
+        total_rows,
+        conv_dim,
+        v_heads,
+        k_heads,
+        eps,
+        qkv_f32,
+        z_f32,
+        a_f32,
+        b_f32,
+        conv_weight_bf16,
+        a_log,
+        dt_bias,
+        norm_weight,
+        out_half,
     )
 }
 

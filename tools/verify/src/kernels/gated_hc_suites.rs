@@ -19,20 +19,24 @@ use metal::nn::gated_hc::{
     encode_block_sparse_gqa_tree_buf_tensor_r8_batched8, encode_block_sparse_gqa_tree_direct,
     encode_capture_compact_tree_rows_batched8, encode_dilated_conv1d_silu_add,
     encode_gated_broadcast_mul, encode_gdn_compact_tree_pending_batched30,
-    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_tree_f32_batched8,
-    encode_gdn_step_deferred_batched8, encode_gdn_step_tree_wy_deferred_batched8,
-    encode_grouped_rmsnorm, encode_hc_down_inject_q8_g64_r1, encode_hc_gated_mix,
-    encode_hc_inject_gate, encode_hc_inject_scale_add, encode_hc_silu_scale,
-    encode_hc_up_gated_mix_q8_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_gdn_decode_deferred_f32_batched8_into,
+    encode_gdn_decode_tree_wy_deferred_f32_batched8_into, encode_gdn_deferred_prep_bf16_batched8,
+    encode_gdn_deferred_prep_f32_batched8, encode_gdn_deferred_prep_tree_f32_batched8,
+    encode_gdn_norm_sigmoid_to_f16_into, encode_gdn_step_deferred_batched8,
+    encode_gdn_step_tree_wy_deferred_batched8, encode_grouped_rmsnorm,
+    encode_hc_down_inject_q8_g64_r1, encode_hc_gated_mix, encode_hc_inject_gate,
+    encode_hc_inject_scale_add, encode_hc_silu_scale, encode_hc_up_gated_mix_q8_g64_r1,
+    encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_compact_tree_kv_batched10, encode_qsa_multirow_prep_bf16_batched4_f32,
     encode_row_cache_gather_affine_g64_f32, encode_row_cache_gather_q4g64_f32,
-    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
-    plan_block_sparse_splits_r8, required_gated_hc_kernels,
+    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_conv_state_slab_bytes,
+    gdn_deferred_slab_bytes, plan_block_sparse_splits_r8, required_gated_hc_kernels,
     select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerQPrepShape,
     BlockIndexerScoreBf16Lane, BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape,
     BlockPoolMeanShape, BlockPoolRmsNormMropeShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
     BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane, CaptureCompactTreeLane,
-    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDeferredLaneArg,
+    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodeDeferredLaneArg,
+    GdnDecodeDeferredTreeLaneArg, GdnDecodeWarpSchedule, GdnDeferredLaneArg,
     GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcUpGatedMixQ8Shape,
     NgramHashLaneDesc, NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape,
     QsaMultirowLaneArg, RowCacheAffineBits, RowCacheAffineG64Format, RowCacheGatherAffineG64Shape,
@@ -6989,6 +6993,721 @@ pub(super) fn verify_affine_g64_small_m_matrix(
                 }
             }
         }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+/// Build a deterministic branched speculative tree of width `tokens` (`1..=16`)
+/// together with its exact 4-tap `conv_idx` gather table (`[tokens, 4]`).
+fn build_verify_tree_parents_and_conv_idx(tokens: usize, seed: u64) -> (Vec<i32>, Vec<i32>) {
+    let mut parents = Vec::with_capacity(tokens);
+    for r in 0..tokens {
+        if r == 0 {
+            parents.push(-1);
+        } else if r <= 2 {
+            parents.push((r - 1) as i32);
+        } else if (r as u64 + seed).is_multiple_of(3) {
+            // Side branch from an ancestor strictly `< r - 1`.
+            parents.push(((r - 1) / 2) as i32);
+        } else {
+            parents.push((r - 1) as i32);
+        }
+    }
+    let mut conv_idx = Vec::with_capacity(tokens * 4);
+    for r in 0..tokens {
+        // Genie `gdn_deferred_prep_tree_tap4` convention:
+        // `0 -> s0, 1 -> s1, 2 -> s2, 3 + node -> current step row node`.
+        let mut chain = [0i32; 4];
+        chain[3] = 3 + r as i32;
+        let mut cur = parents[r];
+        let mut hist_slot = 2i32;
+        for tap in (0..3).rev() {
+            if cur >= 0 {
+                chain[tap] = 3 + cur;
+                cur = parents[cur as usize];
+            } else {
+                chain[tap] = hist_slot;
+                hist_slot -= 1;
+            }
+        }
+        conv_idx.extend_from_slice(&chain);
+    }
+    (parents, conv_idx)
+}
+
+/// Verify single-dispatch TG-SRAM fused GDN speculative decode (`S7b`):
+/// `gdn_decode_deferred_f32_batched8_sg{8,16}` and
+/// `gdn_decode_tree_wy_deferred_f32_batched8_sg{8,16}` against the shipped
+/// 3-kernel reference (`gdn_deferred_prep_{tree_,}f32_batched8` +
+/// `gdn_step_{tree_wy_,}deferred_batched8` + `gdn_norm_sigmoid_to_f16`).
+///
+/// Covers `tokens in {1, 5, 8, 16}`, `pending in {0, 3, 8}`, linear and branched
+/// tree topologies (including mixed batches), `num_lanes in {1, 2, 4, 8}`,
+/// double-buffered `conv_state` ping-pong (`key_repeat = 2`), both `_sg8` and
+/// `_sg16`, and a perturbed-decay negative control.
+pub(super) fn verify_gdn_decode_fused_sg8_sg16(
+    inject_perturbation: bool,
+) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1e-4;
+    const TOL_REL: f32 = 1e-4;
+
+    let kernels = required_gated_hc_kernels();
+    let device = open_device(&kernels)?;
+
+    let eps = 1e-6f32;
+    let dk = 128usize;
+    let dv = 128usize;
+    let cap_rows = 16usize;
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    // Matrix covering tokens in {1, 5, 8, 16}, pending in {0, 3, 8},
+    // lanes in {1, 2, 4, 8}, linear & branched tree, and both key_repeat=2
+    // geometries (compact 4v/2k and full Qwen4 32v/16k).
+    struct CaseCfg {
+        name: &'static str,
+        v_heads: usize,
+        k_heads: usize,
+        tokens: &'static [usize],
+        pending: &'static [usize],
+        is_tree: &'static [bool],
+        use_tree_kernel: bool,
+        schedule: GdnDecodeWarpSchedule,
+        cur_slot_init: usize,
+        cur_conv_slot_init: usize,
+        seed: u64,
+    }
+
+    let matrix = [
+        CaseCfg {
+            name: "linear_1lane_t1_p0_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[1],
+            pending: &[0],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B01,
+        },
+        CaseCfg {
+            name: "linear_1lane_t5_p3_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[5],
+            pending: &[3],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 1,
+            seed: 0x7B02,
+        },
+        CaseCfg {
+            name: "linear_1lane_t8_p8_sg8",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[8],
+            pending: &[8],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 1,
+            seed: 0x7B03,
+        },
+        CaseCfg {
+            name: "linear_1lane_t16_p3_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[16],
+            pending: &[3],
+            is_tree: &[false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 0,
+            seed: 0x7B04,
+        },
+        CaseCfg {
+            name: "linear_4lanes_mixed_tp_sg8",
+            v_heads: 8,
+            k_heads: 4,
+            tokens: &[1, 5, 8, 16],
+            pending: &[0, 3, 8, 3],
+            is_tree: &[false, false, false, false],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B05,
+        },
+        CaseCfg {
+            name: "linear_8lanes_sg8",
+            v_heads: 4,
+            k_heads: 2,
+            tokens: &[1, 5, 8, 16, 8, 5, 1, 16],
+            pending: &[0, 3, 8, 0, 3, 8, 3, 8],
+            is_tree: &[false; 8],
+            use_tree_kernel: false,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 1,
+            seed: 0x7B06,
+        },
+        CaseCfg {
+            name: "tree_1lane_t8_p0_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[8],
+            pending: &[0],
+            is_tree: &[true],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B11,
+        },
+        CaseCfg {
+            name: "tree_1lane_t16_p8_sg16",
+            v_heads: 32,
+            k_heads: 16,
+            tokens: &[16],
+            pending: &[8],
+            is_tree: &[true],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg16,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 1,
+            seed: 0x7B12,
+        },
+        CaseCfg {
+            name: "tree_2lanes_mixed_t5_t16_sg8",
+            v_heads: 16,
+            k_heads: 8,
+            tokens: &[5, 16],
+            pending: &[3, 0],
+            is_tree: &[true, false],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 1,
+            seed: 0x7B13,
+        },
+        CaseCfg {
+            name: "tree_4lanes_mixed_sg8",
+            v_heads: 8,
+            k_heads: 4,
+            tokens: &[1, 5, 8, 16],
+            pending: &[0, 3, 8, 3],
+            is_tree: &[false, true, true, true],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 1,
+            cur_conv_slot_init: 0,
+            seed: 0x7B14,
+        },
+        CaseCfg {
+            name: "tree_8lanes_mixed_sg8",
+            v_heads: 4,
+            k_heads: 2,
+            tokens: &[1, 5, 8, 16, 5, 8, 16, 1],
+            pending: &[0, 3, 8, 3, 8, 0, 8, 3],
+            is_tree: &[true, false, true, true, false, true, true, false],
+            use_tree_kernel: true,
+            schedule: GdnDecodeWarpSchedule::Sg8,
+            cur_slot_init: 0,
+            cur_conv_slot_init: 0,
+            seed: 0x7B15,
+        },
+    ];
+
+    for (case_idx, cfg) in matrix.iter().enumerate() {
+        let num_lanes = cfg.tokens.len();
+        let key_dim = cfg.k_heads * dk;
+        let val_dim = cfg.v_heads * dv;
+        let conv_dim = 2 * key_dim + val_dim;
+        let total_rows: usize = cfg.tokens.iter().sum();
+
+        // Inputs kept modest so FP16 output rounding is well within `< 1e-4`.
+        let qkv_data = prng_f32(total_rows * conv_dim, cfg.seed + 1, 0.20);
+        let z_data = prng_f32(total_rows * val_dim, cfg.seed + 2, 0.35);
+        let a_data = prng_f32(total_rows * cfg.v_heads, cfg.seed + 3, 0.25);
+        let b_data = prng_f32(total_rows * cfg.v_heads, cfg.seed + 4, 0.25);
+        let conv_w_f32 = prng_f32(conv_dim * 4, cfg.seed + 5, 0.18);
+        let conv_w_u16: Vec<u16> = conv_w_f32.iter().map(|&v| bf16_bits(v)).collect();
+        let a_log_data = prng_f32(cfg.v_heads, cfg.seed + 6, 0.15);
+        let dt_bias_data = prng_f32(cfg.v_heads, cfg.seed + 7, 0.15);
+        let norm_w_data: Vec<f32> = prng_f32(dv, cfg.seed + 8, 0.12)
+            .into_iter()
+            .map(|v| 0.25 + v)
+            .collect();
+
+        let qkv_buf = device
+            .buffer_from_bytes(&f32_bytes(&qkv_data))
+            .map_err(|e| gpu_err("gdn_fused.qkv", e))?;
+        let z_buf = device
+            .buffer_from_bytes(&f32_bytes(&z_data))
+            .map_err(|e| gpu_err("gdn_fused.z", e))?;
+        let a_buf = device
+            .buffer_from_bytes(&f32_bytes(&a_data))
+            .map_err(|e| gpu_err("gdn_fused.a", e))?;
+        let b_buf = device
+            .buffer_from_bytes(&f32_bytes(&b_data))
+            .map_err(|e| gpu_err("gdn_fused.b", e))?;
+        let conv_w_buf = device
+            .buffer_from_bytes(&u16_bytes(&conv_w_u16))
+            .map_err(|e| gpu_err("gdn_fused.conv_w", e))?;
+        let a_log_ref_buf = device
+            .buffer_from_bytes(&f32_bytes(&a_log_data))
+            .map_err(|e| gpu_err("gdn_fused.a_log_ref", e))?;
+        // Negative control: perturb `a_log` (decay) on the fused kernel for case 0.
+        let mut a_log_fused_data = a_log_data.clone();
+        if inject_perturbation && case_idx == 0 {
+            for v in &mut a_log_fused_data {
+                *v += 0.5;
+            }
+        }
+        let a_log_fused_buf = device
+            .buffer_from_bytes(&f32_bytes(&a_log_fused_data))
+            .map_err(|e| gpu_err("gdn_fused.a_log_fused", e))?;
+        let dt_bias_buf = device
+            .buffer_from_bytes(&f32_bytes(&dt_bias_data))
+            .map_err(|e| gpu_err("gdn_fused.dt_bias", e))?;
+        let norm_w_buf = device
+            .buffer_from_bytes(&f32_bytes(&norm_w_data))
+            .map_err(|e| gpu_err("gdn_fused.norm_w", e))?;
+
+        let conv_elems = 3 * conv_dim;
+        let rec_elems = cfg.v_heads * dv * dk;
+        let slab_floats = gdn_deferred_slab_bytes(cap_rows, conv_dim, cfg.v_heads) / 4;
+
+        let mut ref_conv_bufs = Vec::with_capacity(num_lanes);
+        let mut ref_rec_bufs = Vec::with_capacity(num_lanes);
+        let mut ref_slab_bufs = Vec::with_capacity(num_lanes);
+        let mut fused_conv_slabs = Vec::with_capacity(num_lanes);
+        let mut fused_rec_bufs = Vec::with_capacity(num_lanes);
+        let mut fused_slab_bufs = Vec::with_capacity(num_lanes);
+        let mut conv_idx_bufs: Vec<Option<Buffer>> = Vec::with_capacity(num_lanes);
+        let mut parent_bufs: Vec<Option<Buffer>> = Vec::with_capacity(num_lanes);
+        let mut row_offsets = Vec::with_capacity(num_lanes);
+        let mut row_cursor = 0usize;
+
+        for l in 0..num_lanes {
+            row_offsets.push(row_cursor);
+            row_cursor += cfg.tokens[l];
+            let lseed = cfg.seed + ((l as u64 + 1) << 8);
+            let conv_init = prng_f32(conv_elems, lseed + 11, 0.15);
+            let rec_init = prng_f32(rec_elems, lseed + 12, 0.08);
+            let mut slab_init = prng_f32(slab_floats, lseed + 13, 0.10);
+            // Keep pending `g` in (0.2, 0.9) and `beta` in (0.1, 0.8) so pending fold is realistic.
+            let slot_floats = cap_rows * (2 * conv_dim + 2 * cfg.v_heads);
+            let cur_slot = (cfg.cur_slot_init + l) & 1;
+            let base = cur_slot * slot_floats;
+            let g_off = base + 2 * cap_rows * conv_dim;
+            let b_off = g_off + cap_rows * cfg.v_heads;
+            for i in 0..(cap_rows * cfg.v_heads) {
+                slab_init[g_off + i] = 0.5 + slab_init[g_off + i].abs().min(0.4);
+                slab_init[b_off + i] = 0.3 + slab_init[b_off + i].abs().min(0.4);
+            }
+
+            ref_conv_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&conv_init))
+                    .map_err(|e| gpu_err("gdn_fused.ref_conv", e))?,
+            );
+            ref_rec_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&rec_init))
+                    .map_err(|e| gpu_err("gdn_fused.ref_rec", e))?,
+            );
+            ref_slab_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&slab_init))
+                    .map_err(|e| gpu_err("gdn_fused.ref_slab", e))?,
+            );
+
+            // Double-buffered conv_state slab with `conv_init` loaded into `cur_conv_slot`
+            // and opposite slot poisoned with distinct sentinels so any read-from-wrong-slot
+            // bug fails immediately.
+            let cur_conv_slot = (cfg.cur_conv_slot_init + l) & 1;
+            let mut conv_slab_init = vec![-7.75f32; 2 * conv_elems];
+            conv_slab_init[cur_conv_slot * conv_elems..(cur_conv_slot + 1) * conv_elems]
+                .copy_from_slice(&conv_init);
+            fused_conv_slabs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&conv_slab_init))
+                    .map_err(|e| gpu_err("gdn_fused.conv_slab", e))?,
+            );
+            fused_rec_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&rec_init))
+                    .map_err(|e| gpu_err("gdn_fused.rec", e))?,
+            );
+            fused_slab_bufs.push(
+                device
+                    .buffer_from_bytes(&f32_bytes(&slab_init))
+                    .map_err(|e| gpu_err("gdn_fused.slab", e))?,
+            );
+
+            if cfg.is_tree[l] {
+                let (parents, conv_idx) =
+                    build_verify_tree_parents_and_conv_idx(cfg.tokens[l], lseed);
+                conv_idx_bufs.push(Some(
+                    device
+                        .buffer_from_bytes(&i32_bytes(&conv_idx))
+                        .map_err(|e| gpu_err("gdn_fused.conv_idx", e))?,
+                ));
+                parent_bufs.push(Some(
+                    device
+                        .buffer_from_bytes(&i32_bytes(&parents))
+                        .map_err(|e| gpu_err("gdn_fused.parents", e))?,
+                ));
+            } else {
+                conv_idx_bufs.push(None);
+                parent_bufs.push(None);
+            }
+        }
+
+        let ref_delta_buf = device
+            .buffer(total_rows * val_dim * 4)
+            .map_err(|e| gpu_err("gdn_fused.ref_delta", e))?;
+        let ref_out_half = device
+            .buffer(total_rows * val_dim * 2)
+            .map_err(|e| gpu_err("gdn_fused.ref_out_half", e))?;
+        let fused_out_half = device
+            .buffer(total_rows * val_dim * 2)
+            .map_err(|e| gpu_err("gdn_fused.fused_out_half", e))?;
+
+        // Run 3-kernel reference and 1-kernel fused path.
+        let enc = device.encode().map_err(|e| gpu_err("gdn_fused.enc", e))?;
+        if cfg.use_tree_kernel {
+            let ref_lanes: Vec<GdnDeferredTreeLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDeferredTreeLaneArg {
+                    lane: GdnDeferredLaneArg {
+                        row_offset: row_offsets[l],
+                        tokens: cfg.tokens[l],
+                        pending_tokens: cfg.pending[l],
+                        cap_rows,
+                        cur_slot: (cfg.cur_slot_init + l) & 1,
+                        conv_state: &ref_conv_bufs[l],
+                        recurrent_state: &ref_rec_bufs[l],
+                        pending_slab: &ref_slab_bufs[l],
+                    },
+                    conv_idx: conv_idx_bufs[l].as_ref(),
+                    parents: parent_bufs[l].as_ref(),
+                })
+                .collect();
+            encode_gdn_deferred_prep_tree_f32_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                dk,
+                &qkv_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_ref_buf,
+                &dt_bias_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_prep_tree", e))?;
+            encode_gdn_step_tree_wy_deferred_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                dk,
+                cfg.k_heads,
+                &ref_delta_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_step_tree", e))?;
+            let _ = encode_gdn_norm_sigmoid_to_f16_into(
+                &enc,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                eps,
+                &ref_delta_buf,
+                &z_buf,
+                None,
+                &norm_w_buf,
+                &ref_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_norm", e))?;
+
+            let fused_lanes: Vec<GdnDecodeDeferredTreeLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDecodeDeferredTreeLaneArg {
+                    lane: GdnDecodeDeferredLaneArg {
+                        row_offset: row_offsets[l],
+                        tokens: cfg.tokens[l],
+                        pending_tokens: cfg.pending[l],
+                        cap_rows,
+                        cur_slot: (cfg.cur_slot_init + l) & 1,
+                        cur_conv_slot: (cfg.cur_conv_slot_init + l) & 1,
+                        conv_state_slab: &fused_conv_slabs[l],
+                        recurrent_state: &fused_rec_bufs[l],
+                        pending_slab: &fused_slab_bufs[l],
+                    },
+                    conv_idx: conv_idx_bufs[l].as_ref(),
+                    parents: parent_bufs[l].as_ref(),
+                })
+                .collect();
+            let eff_schedule = match cfg.schedule {
+                GdnDecodeWarpSchedule::Sg16
+                    if !device
+                        .max_threads_per_threadgroup(
+                            metal::nn::gated_hc::GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+                        )
+                        .is_some_and(|m| m >= 512) =>
+                {
+                    GdnDecodeWarpSchedule::Sg8
+                }
+                other => other,
+            };
+            let _ = encode_gdn_decode_tree_wy_deferred_f32_batched8_into(
+                &enc,
+                &fused_lanes,
+                eff_schedule,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                eps,
+                &qkv_buf,
+                &z_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_fused_buf,
+                &dt_bias_buf,
+                &norm_w_buf,
+                &fused_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.fused_tree", e))?;
+        } else {
+            let ref_lanes: Vec<GdnDeferredLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDeferredLaneArg {
+                    row_offset: row_offsets[l],
+                    tokens: cfg.tokens[l],
+                    pending_tokens: cfg.pending[l],
+                    cap_rows,
+                    cur_slot: (cfg.cur_slot_init + l) & 1,
+                    conv_state: &ref_conv_bufs[l],
+                    recurrent_state: &ref_rec_bufs[l],
+                    pending_slab: &ref_slab_bufs[l],
+                })
+                .collect();
+            encode_gdn_deferred_prep_f32_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                dk,
+                &qkv_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_ref_buf,
+                &dt_bias_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_prep_lin", e))?;
+            encode_gdn_step_deferred_batched8(
+                &enc,
+                &ref_lanes,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                dk,
+                cfg.k_heads,
+                &ref_delta_buf,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_step_lin", e))?;
+            let _ = encode_gdn_norm_sigmoid_to_f16_into(
+                &enc,
+                total_rows,
+                cfg.v_heads,
+                dv,
+                eps,
+                &ref_delta_buf,
+                &z_buf,
+                None,
+                &norm_w_buf,
+                &ref_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.ref_norm_lin", e))?;
+
+            let fused_lanes: Vec<GdnDecodeDeferredLaneArg<'_>> = (0..num_lanes)
+                .map(|l| GdnDecodeDeferredLaneArg {
+                    row_offset: row_offsets[l],
+                    tokens: cfg.tokens[l],
+                    pending_tokens: cfg.pending[l],
+                    cap_rows,
+                    cur_slot: (cfg.cur_slot_init + l) & 1,
+                    cur_conv_slot: (cfg.cur_conv_slot_init + l) & 1,
+                    conv_state_slab: &fused_conv_slabs[l],
+                    recurrent_state: &fused_rec_bufs[l],
+                    pending_slab: &fused_slab_bufs[l],
+                })
+                .collect();
+            let eff_schedule = match cfg.schedule {
+                GdnDecodeWarpSchedule::Sg16
+                    if !device
+                        .max_threads_per_threadgroup(
+                            metal::nn::gated_hc::GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+                        )
+                        .is_some_and(|m| m >= 512) =>
+                {
+                    GdnDecodeWarpSchedule::Sg8
+                }
+                other => other,
+            };
+            let _ = encode_gdn_decode_deferred_f32_batched8_into(
+                &enc,
+                &fused_lanes,
+                eff_schedule,
+                total_rows,
+                conv_dim,
+                cfg.v_heads,
+                cfg.k_heads,
+                eps,
+                &qkv_buf,
+                &z_buf,
+                &a_buf,
+                &b_buf,
+                &conv_w_buf,
+                &a_log_fused_buf,
+                &dt_bias_buf,
+                &norm_w_buf,
+                &fused_out_half,
+            )
+            .map_err(|e| gpu_err("gdn_fused.fused_lin", e))?;
+        }
+        enc.finish().map_err(|e| gpu_err("gdn_fused.finish", e))?;
+
+        // 1. Compare final `half4` output (`RawF16Act`).
+        let ref_out = read_f16_as_f32_vec(&ref_out_half, total_rows * val_dim)?;
+        let mut fused_out = read_f16_as_f32_vec(&fused_out_half, total_rows * val_dim)?;
+        let (ma, mr) = check_parity(
+            &format!("{}:out_half", cfg.name),
+            &ref_out,
+            &mut fused_out,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(ma);
+        worst_rel = worst_rel.max(mr);
+        cases += 1;
+
+        // 2. Compare committed `conv_state` (from `nxt_conv_slot`), committed `recurrent_state`,
+        //    and `nxt_slot` of `pending_slab` (`qkv`, `conv`, `g`, `beta`) for every lane.
+        let slot_floats = cap_rows * (2 * conv_dim + 2 * cfg.v_heads);
+        for l in 0..num_lanes {
+            let nxt_conv_slot = 1 - ((cfg.cur_conv_slot_init + l) & 1);
+            let ref_conv = read_f32_vec(&ref_conv_bufs[l], conv_elems)?;
+            let mut fused_conv_all = read_f32_vec(&fused_conv_slabs[l], 2 * conv_elems)?;
+            let fused_conv =
+                &mut fused_conv_all[nxt_conv_slot * conv_elems..(nxt_conv_slot + 1) * conv_elems];
+            let (ca, cr) = check_parity(
+                &format!("{}:lane{l}:conv_state", cfg.name),
+                &ref_conv,
+                fused_conv,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ca);
+            worst_rel = worst_rel.max(cr);
+
+            let ref_rec = read_f32_vec(&ref_rec_bufs[l], rec_elems)?;
+            let mut fused_rec = read_f32_vec(&fused_rec_bufs[l], rec_elems)?;
+            let (ra, rr) = check_parity(
+                &format!("{}:lane{l}:recurrent_state", cfg.name),
+                &ref_rec,
+                &mut fused_rec,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ra);
+            worst_rel = worst_rel.max(rr);
+
+            let nxt_slot = 1 - ((cfg.cur_slot_init + l) & 1);
+            let ref_slab = read_f32_vec(&ref_slab_bufs[l], 2 * slot_floats)?;
+            let mut fused_slab = read_f32_vec(&fused_slab_bufs[l], 2 * slot_floats)?;
+            let base = nxt_slot * slot_floats;
+            let tok = cfg.tokens[l];
+            let qkv_len = tok * conv_dim;
+            let (qa, qr) = check_parity(
+                &format!("{}:lane{l}:nxt_qkv", cfg.name),
+                &ref_slab[base..base + qkv_len],
+                &mut fused_slab[base..base + qkv_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(qa);
+            worst_rel = worst_rel.max(qr);
+
+            let c_base = base + cap_rows * conv_dim;
+            let (xa, xr) = check_parity(
+                &format!("{}:lane{l}:nxt_conv", cfg.name),
+                &ref_slab[c_base..c_base + qkv_len],
+                &mut fused_slab[c_base..c_base + qkv_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(xa);
+            worst_rel = worst_rel.max(xr);
+
+            let g_base = base + 2 * cap_rows * conv_dim;
+            let b_base = g_base + cap_rows * cfg.v_heads;
+            let g_len = tok * cfg.v_heads;
+            let (ga, gr) = check_parity(
+                &format!("{}:lane{l}:nxt_g", cfg.name),
+                &ref_slab[g_base..g_base + g_len],
+                &mut fused_slab[g_base..g_base + g_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ga);
+            worst_rel = worst_rel.max(gr);
+            let (ba, br) = check_parity(
+                &format!("{}:lane{l}:nxt_beta", cfg.name),
+                &ref_slab[b_base..b_base + g_len],
+                &mut fused_slab[b_base..b_base + g_len],
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ba);
+            worst_rel = worst_rel.max(br);
+            cases += 1;
+        }
+    }
+
+    // Verify `gdn_conv_state_slab_bytes` contract sanity.
+    if gdn_conv_state_slab_bytes(8192) != 2 * 3 * 8192 * 4 {
+        return Err("gdn_conv_state_slab_bytes mismatch".to_owned());
     }
 
     Ok(SuiteOutcome::Passed {

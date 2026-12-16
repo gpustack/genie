@@ -51,11 +51,12 @@ use super::moe::{
     Q8_MATMUL_SG_TENSOR_SK8_R8_KERNEL,
 };
 use super::quant_tensor::{
+    encode_bf16_planar_matmul_bf16a_typed, encode_bf16_planar_matmul_f16a_typed,
     encode_bf16_to_i8_g64_typed, encode_f16_to_i8_g64_typed, encode_f32_to_i8_g64_typed,
     encode_q6_planar_matmul_bf16a_typed, encode_q6_planar_matmul_f16a_typed,
     encode_q6_planar_matmul_tensor_w6a8_typed, encode_q8_matmul_tensor_w8a8_typed,
     encode_q8_planar_matmul_bf16a_typed, encode_q8_planar_matmul_f16a_typed,
-    encode_q8_planar_matmul_tensor_w8a8_typed, PlanarQ6Weight, PlanarQ8Weight,
+    encode_q8_planar_matmul_tensor_w8a8_typed, PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight,
     F16_TO_I8_G64_KERNEL, PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
@@ -3208,6 +3209,8 @@ pub enum LinearWeight<'a> {
     Bf16 {
         weight: &'a Buffer,
     },
+    /// 64-column planar-repacked `BF16` weight serving native `half/bfloat x bfloat` TensorOps.
+    Bf16Planar(&'a PlanarBf16Weight),
     Fp8E4M3 {
         weight: &'a Buffer,
         scales: &'a Buffer,
@@ -3233,7 +3236,7 @@ impl LinearWeight<'_> {
             Self::Q5G64 { .. } => WeightFormat::Q5G64,
             Self::Q6G64 { .. } | Self::Q6G64Planar(_) => WeightFormat::Q6G64,
             Self::Q8G64 { .. } | Self::Q8G64Planar(_) => WeightFormat::Q8G64,
-            Self::Bf16 { .. } => WeightFormat::Bf16,
+            Self::Bf16 { .. } | Self::Bf16Planar(_) => WeightFormat::Bf16,
             Self::Fp8E4M3 { .. } => WeightFormat::Fp8E4M3,
             Self::F32 { .. } => WeightFormat::F32,
             Self::Fwht32Q4G64 { .. } => WeightFormat::Fwht32Q4G64,
@@ -4132,6 +4135,10 @@ pub fn encode_linear_typed(
                 out,
                 scratch,
             )
+        }
+
+        LinearWeight::Bf16Planar(planar) => {
+            encode_linear_bf16_planar_typed(encoder, tier, params, input, planar, out, scratch)
         }
 
         LinearWeight::Fp8E4M3 {
@@ -5657,6 +5664,153 @@ fn encode_linear_bf16_typed(
     }
 }
 
+fn encode_linear_bf16_planar_typed(
+    encoder: &Encoder<'_>,
+    tier: HardwareTier,
+    params: LinearParams,
+    input: LinearInput,
+    planar: &PlanarBf16Weight,
+    out: &Buffer,
+    scratch: LinearScratch<'_>,
+) -> Result<LinearBackend, GpuError> {
+    if tier != HardwareTier::TensorOps {
+        return reject_incompatible_input(
+            WeightFormat::Bf16,
+            "Bf16Planar",
+            "planar BF16 requires Apple10 TensorOps",
+        );
+    }
+    if planar.out_features != params.out_features || planar.in_features != params.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_linear_typed(bf16_planar) weight shape ({}, {}) != params ({}, {})",
+            planar.out_features, planar.in_features, params.out_features, params.in_features
+        )));
+    }
+    let rows = params.rows;
+    let out_features = params.out_features;
+    let in_features = params.in_features;
+    let bf16_out = params.output_format == OutputFormat::Bf16;
+
+    match input {
+        LinearInput::RawF16(f16_act) => {
+            encode_bf16_planar_matmul_f16a_typed(
+                encoder,
+                &f16_act,
+                planar,
+                out,
+                out_features,
+                bf16_out,
+            )?;
+            Ok(LinearBackend::Bf16Tensor)
+        }
+        LinearInput::RawBf16(bf16_act) => {
+            encode_bf16_planar_matmul_bf16a_typed(
+                encoder,
+                &bf16_act,
+                planar,
+                out,
+                out_features,
+                bf16_out,
+            )?;
+            Ok(LinearBackend::Bf16Tensor)
+        }
+        LinearInput::F32(f32_act) => {
+            if rows <= 32
+                && encoder
+                    .device()
+                    .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                    .is_some()
+            {
+                let needed = q4_tensor_padded_rows(rows) * in_features * size_of::<u16>();
+                if let Some(act_buf) = activation_view(encoder, scratch, needed)? {
+                    let f16_act = encode_f32_to_f16_into(
+                        encoder,
+                        f32_act.buf(),
+                        &act_buf,
+                        rows,
+                        in_features,
+                    )?;
+                    encode_bf16_planar_matmul_f16a_typed(
+                        encoder,
+                        &f16_act,
+                        planar,
+                        out,
+                        out_features,
+                        bf16_out,
+                    )?;
+                    return Ok(LinearBackend::Bf16Tensor);
+                }
+            }
+            if encoder
+                .device()
+                .max_threads_per_threadgroup(F32_TO_BF16_KERNEL)
+                .is_some()
+            {
+                let needed = rows.div_ceil(64) * 64 * in_features * size_of::<u16>();
+                if let Some(act_buf) = activation_view(encoder, scratch, needed)? {
+                    let bf16_act = encode_f32_to_bf16_into(
+                        encoder,
+                        f32_act.buf(),
+                        &act_buf,
+                        rows,
+                        in_features,
+                    )?;
+                    encode_bf16_planar_matmul_bf16a_typed(
+                        encoder,
+                        &bf16_act,
+                        planar,
+                        out,
+                        out_features,
+                        bf16_out,
+                    )?;
+                    return Ok(LinearBackend::Bf16Tensor);
+                }
+            }
+            if encoder
+                .device()
+                .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                .is_some()
+            {
+                let needed = q4_tensor_padded_rows(rows) * in_features * size_of::<u16>();
+                if let Some(act_buf) = activation_view(encoder, scratch, needed)? {
+                    let f16_act = encode_f32_to_f16_into(
+                        encoder,
+                        f32_act.buf(),
+                        &act_buf,
+                        rows,
+                        in_features,
+                    )?;
+                    encode_bf16_planar_matmul_f16a_typed(
+                        encoder,
+                        &f16_act,
+                        planar,
+                        out,
+                        out_features,
+                        bf16_out,
+                    )?;
+                    return Ok(LinearBackend::Bf16Tensor);
+                }
+            }
+            reject_incompatible_input(
+                WeightFormat::Bf16,
+                "F32",
+                "Bf16Planar F32 requires LinearScratch.activation staging buffer",
+            )
+        }
+        LinearInput::SkinnyF16(_) => reject_incompatible_input(
+            WeightFormat::Bf16,
+            "SkinnyF16",
+            "Bf16Planar consumes RawF16Act, RawBf16Act, or F32Act",
+        ),
+        LinearInput::W4A8Int8(_) => reject_incompatible_input(
+            WeightFormat::Bf16,
+            "W4A8Int8",
+            "Bf16Planar consumes RawF16Act, RawBf16Act, or F32Act",
+        ),
+        LinearInput::MxuF16G64(_) => unreachable!("rejected above"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_linear_fwht32_q4_typed(
     encoder: &Encoder<'_>,
@@ -6609,6 +6763,33 @@ mod tests {
         for &fmt in &[WeightFormat::Bf16, WeightFormat::Fp8E4M3, WeightFormat::F32] {
             assert!(validate_linear_params(fmt, LinearParams::f32_out(4, 128, 96)).is_ok());
         }
+    }
+
+    #[test]
+    fn bf16_planar_linear_weight_format_and_shape_validation() {
+        let Ok(device) = Device::open(&[]) else {
+            return;
+        };
+        let layout = super::super::quant_tensor::planar_bf16_layout(64, 64).unwrap();
+        let storage = device.buffer(layout.total_bytes).unwrap();
+        let planar = PlanarBf16Weight::new(storage, 0, 64, 64).unwrap();
+        let lw = LinearWeight::Bf16Planar(&planar);
+        assert_eq!(lw.format(), WeightFormat::Bf16);
+
+        let enc = device.encode().unwrap();
+        let x_buf = device.buffer(4 * 64 * 2).unwrap();
+        let out_buf = device.buffer(4 * 64 * 4).unwrap();
+        let x_raw = super::super::activation::RawF16Act::unpadded(x_buf, 4, 64).unwrap();
+        // Shape mismatch must fail cleanly before pipeline lookup.
+        assert!(encode_linear_typed(
+            &enc,
+            LinearParams::f32_out(4, 32, 64),
+            LinearInput::RawF16(x_raw),
+            lw,
+            &out_buf,
+            LinearScratch::default(),
+        )
+        .is_err());
     }
 
     #[test]

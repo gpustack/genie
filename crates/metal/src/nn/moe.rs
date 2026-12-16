@@ -180,6 +180,8 @@ pub const Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL: &str = "q4_matmul_sg_tensor_sk4_r3
 pub const Q4_MATMUL_SG_TENSOR_SK8_R32_KERNEL: &str = "q4_matmul_sg_tensor_sk8_r32";
 /// Apple10 Metal 4 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q4G64` matmul (`rows <= 16`).
 pub const Q4_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL: &str = "q4_matmul_sg_tensor_m16_sk8_part";
+/// Apple10 Metal 4 single-read `BM = 32` 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q4G64` matmul (`17 <= rows <= 32`).
+pub const Q4_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL: &str = "q4_matmul_sg_tensor_r32_sk8_part";
 /// Apple10 Metal 4 fused `Q4G64` `gate + up + SwiGLU` -> raw FP16 (`rows <= 16`, `SK = 8`, `256` threads).
 pub const Q4_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL: &str =
     "q4_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16";
@@ -202,6 +204,8 @@ pub const Q5_MATMUL_SG_TENSOR_SK4_R32_KERNEL: &str = "q5_matmul_sg_tensor_sk4_r3
 pub const Q5_MATMUL_SG_TENSOR_SK8_R32_KERNEL: &str = "q5_matmul_sg_tensor_sk8_r32";
 /// Apple10 Metal 4 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q5G64` matmul (`rows <= 16`).
 pub const Q5_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL: &str = "q5_matmul_sg_tensor_m16_sk8_part";
+/// Apple10 Metal 4 single-read `BM = 32` 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q5G64` matmul (`17 <= rows <= 32`).
+pub const Q5_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL: &str = "q5_matmul_sg_tensor_r32_sk8_part";
 /// Apple10 Metal 4 fused `Q5G64` `gate + up + SwiGLU` -> raw FP16 (`rows <= 16`, `SK = 8`, `256` threads).
 pub const Q5_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL: &str =
     "q5_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16";
@@ -222,6 +226,8 @@ pub use super::relpos_attention_split::{
 };
 /// Apple10 Metal 4 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q6G64` matmul (`rows <= 16`).
 pub const Q6_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL: &str = "q6_matmul_sg_tensor_m16_sk8_part";
+/// Apple10 Metal 4 single-read `BM = 32` 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q6G64` matmul (`17 <= rows <= 32`).
+pub const Q6_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL: &str = "q6_matmul_sg_tensor_r32_sk8_part";
 /// Apple10 Metal 4 fused `Q6G64` `gate + up + SwiGLU` -> raw FP16 (`rows <= 16`, `SK = 8`, `256` threads).
 pub const Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL: &str =
     "q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16";
@@ -250,6 +256,8 @@ pub const Q8_MATMUL_SG_TENSOR_SK4_R32_KERNEL: &str = "q8_matmul_sg_tensor_sk4_r3
 pub const Q8_MATMUL_SG_TENSOR_SK8_R32_KERNEL: &str = "q8_matmul_sg_tensor_sk8_r32";
 /// Apple10 Metal 4 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q8G64` matmul (`rows <= 16`).
 pub const Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL: &str = "q8_matmul_sg_tensor_m16_sk8_part";
+/// Apple10 Metal 4 single-read `BM = 32` 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q8G64` matmul (`17 <= rows <= 32`).
+pub const Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL: &str = "q8_matmul_sg_tensor_r32_sk8_part";
 /// Apple10 Metal 4 fused `Q8G64` `gate + up + SwiGLU` -> raw FP16 (`rows <= 16`, `SK = 8`, `256` threads).
 pub const Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL: &str =
     "q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16";
@@ -315,6 +323,7 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     Q4_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
     Q4_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     Q4_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    Q4_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
     Q4_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     HC_UP_GATED_MIX_Q4_G64_M16_KERNEL,
     Q5_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
@@ -325,6 +334,7 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     Q5_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
     Q5_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     Q5_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    Q5_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
     Q5_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     HC_UP_GATED_MIX_Q5_G64_M16_KERNEL,
     Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
@@ -335,6 +345,7 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
     Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     Q6_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    Q6_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
     Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     HC_UP_GATED_MIX_Q6_G64_M16_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_M32_KERNEL,
@@ -348,6 +359,7 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     Q8_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
     Q8_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
     Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
     HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
@@ -8046,10 +8058,12 @@ pub fn encode_q8_matmul_tensor_f16_fast_typed(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_affine_g64_matmul_sg_tensor_m16_sk8_part_inner(
+fn encode_affine_g64_matmul_sg_tensor_sk8_part_inner(
     encoder: &Encoder<'_>,
     bits: usize,
     kernel: &'static str,
+    min_rows: usize,
+    max_rows: usize,
     rows: usize,
     out_features: usize,
     in_features: usize,
@@ -8060,8 +8074,8 @@ fn encode_affine_g64_matmul_sg_tensor_m16_sk8_part_inner(
     biases: &Buffer,
     out_partials: &Buffer,
 ) -> Result<(), GpuError> {
-    if rows == 0
-        || rows > 16
+    if rows < min_rows
+        || rows > max_rows
         || out_features == 0
         || in_features == 0
         || !in_features.is_multiple_of(64)
@@ -8119,6 +8133,72 @@ fn encode_affine_g64_matmul_sg_tensor_m16_sk8_part_inner(
     encoder.dispatch_threadgroups(kernel, out_features.div_ceil(32), 8, 128)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_affine_g64_matmul_sg_tensor_m16_sk8_part_inner(
+    encoder: &Encoder<'_>,
+    bits: usize,
+    kernel: &'static str,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    out_stride: usize,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    encode_affine_g64_matmul_sg_tensor_sk8_part_inner(
+        encoder,
+        bits,
+        kernel,
+        1,
+        16,
+        rows,
+        out_features,
+        in_features,
+        out_stride,
+        x_half,
+        packed,
+        scales,
+        biases,
+        out_partials,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_affine_g64_matmul_sg_tensor_r32_sk8_part_inner(
+    encoder: &Encoder<'_>,
+    bits: usize,
+    kernel: &'static str,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    out_stride: usize,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    encode_affine_g64_matmul_sg_tensor_sk8_part_inner(
+        encoder,
+        bits,
+        kernel,
+        17,
+        32,
+        rows,
+        out_features,
+        in_features,
+        out_stride,
+        x_half,
+        packed,
+        scales,
+        biases,
+        out_partials,
+    )
+}
+
 /// Dispatch 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q8G64` TensorOps matmul
 /// (`q8_matmul_sg_tensor_m16_sk8_part`) writing `[8, rows, out_stride]` FP32 partials.
 #[allow(clippy::too_many_arguments)]
@@ -8138,6 +8218,37 @@ pub fn encode_q8_matmul_sg_tensor_m16_sk8_part(
         encoder,
         8,
         Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        rows,
+        out_features,
+        in_features,
+        out_stride,
+        x_half,
+        packed,
+        scales,
+        biases,
+        out_partials,
+    )
+}
+
+/// Dispatch single-read `M = 17..=32` 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q8G64` TensorOps
+/// matmul (`q8_matmul_sg_tensor_r32_sk8_part`) writing `[8, rows, out_stride]` FP32 partials.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_sg_tensor_r32_sk8_part(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    out_stride: usize,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    encode_affine_g64_matmul_sg_tensor_r32_sk8_part_inner(
+        encoder,
+        8,
+        Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
         rows,
         out_features,
         in_features,
@@ -8634,6 +8745,119 @@ pub fn encode_q8_matmul_sg_tensor_m16_sk8_part_typed(
         encoder,
         8,
         Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        x_half.rows(),
+        out_features,
+        x_half.cols(),
+        out_stride,
+        x_half.buf(),
+        packed,
+        scales,
+        biases,
+        out_partials,
+    )
+}
+
+/// Typed [`super::activation::RawF16Act`] wrapper around `q4_matmul_sg_tensor_r32_sk8_part`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_matmul_sg_tensor_r32_sk8_part_typed(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    out_stride: usize,
+    x_half: &super::activation::RawF16Act,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    encode_affine_g64_matmul_sg_tensor_r32_sk8_part_inner(
+        encoder,
+        4,
+        Q4_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
+        x_half.rows(),
+        out_features,
+        x_half.cols(),
+        out_stride,
+        x_half.buf(),
+        packed,
+        scales,
+        biases,
+        out_partials,
+    )
+}
+
+/// Typed [`super::activation::RawF16Act`] wrapper around `q5_matmul_sg_tensor_r32_sk8_part`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q5_matmul_sg_tensor_r32_sk8_part_typed(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    out_stride: usize,
+    x_half: &super::activation::RawF16Act,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    encode_affine_g64_matmul_sg_tensor_r32_sk8_part_inner(
+        encoder,
+        5,
+        Q5_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
+        x_half.rows(),
+        out_features,
+        x_half.cols(),
+        out_stride,
+        x_half.buf(),
+        packed,
+        scales,
+        biases,
+        out_partials,
+    )
+}
+
+/// Typed [`super::activation::RawF16Act`] wrapper around `q6_matmul_sg_tensor_r32_sk8_part`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_matmul_sg_tensor_r32_sk8_part_typed(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    out_stride: usize,
+    x_half: &super::activation::RawF16Act,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    encode_affine_g64_matmul_sg_tensor_r32_sk8_part_inner(
+        encoder,
+        6,
+        Q6_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
+        x_half.rows(),
+        out_features,
+        x_half.cols(),
+        out_stride,
+        x_half.buf(),
+        packed,
+        scales,
+        biases,
+        out_partials,
+    )
+}
+
+/// Typed [`super::activation::RawF16Act`] wrapper around
+/// [`encode_q8_matmul_sg_tensor_r32_sk8_part`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_sg_tensor_r32_sk8_part_typed(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    out_stride: usize,
+    x_half: &super::activation::RawF16Act,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    encode_affine_g64_matmul_sg_tensor_r32_sk8_part_inner(
+        encoder,
+        8,
+        Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
         x_half.rows(),
         out_features,
         x_half.cols(),

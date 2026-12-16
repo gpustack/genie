@@ -7450,6 +7450,51 @@ pub const PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL: &str =
 pub const PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL: &str =
     "planar_gate_up_swiglu_tensor_f16a_bf16_m64";
 
+pub const BF16_REPACK_PLANAR_G64_KERNEL: &str = "bf16_repack_planar_g64";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_sk8_r8";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_sk8_m16";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_sk8_r32";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_sk4_r8";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_sk4_m16";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_sk4_r32";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_bf16_sk8_m16";
+pub const BF16_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL: &str =
+    "bf16_planar_matmul_tensor_bf16a_sk8_m16";
+pub const BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL: &str =
+    "bf16_planar_matmul_tensor_bf16a_bf16_sk8_m16";
+pub const BF16_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL: &str =
+    "bf16_planar_matmul_tensor_bf16a_m128";
+pub const BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL: &str =
+    "bf16_planar_matmul_tensor_bf16a_bf16_m128";
+pub const BF16_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL: &str = "bf16_planar_matmul_tensor_bf16a_m64";
+pub const BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL: &str =
+    "bf16_planar_matmul_tensor_bf16a_bf16_m64";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL: &str = "bf16_planar_matmul_tensor_f16a_m128";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_bf16_m128";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL: &str = "bf16_planar_matmul_tensor_f16a_m64";
+pub const BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL: &str =
+    "bf16_planar_matmul_tensor_f16a_bf16_m64";
+pub const BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL: &str =
+    "bf16_planar_sibling_matmul_tensor_f16a_sk4_r8";
+pub const BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL: &str =
+    "bf16_planar_sibling_matmul_tensor_f16a_sk4_m16";
+pub const BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL: &str =
+    "bf16_planar_sibling_matmul_tensor_f16a_sk4_r32";
+pub const BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL: &str =
+    "bf16_planar_sibling_matmul_tensor_f16a_sk8_r8";
+pub const BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL: &str =
+    "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_m16_to_f16";
+pub const BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL: &str =
+    "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_r32_to_f16";
+
 /// All Metal 4 planar `Q6G64`/`Q8G64`, `W8A8`, and sibling fusion kernels in `nn_linear_tensor.metal`.
 pub const PLANAR_W8A8_TENSOR_KERNELS: &[&str] = &[
     super::F32_TO_I8_G64_KERNEL,
@@ -7524,6 +7569,30 @@ pub const PLANAR_W8A8_TENSOR_KERNELS: &[&str] = &[
     PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
+    BF16_REPACK_PLANAR_G64_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
+    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL,
+    BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL,
 ];
 
 const fn align_up_checked(val: usize, align: usize) -> Option<usize> {
@@ -7842,11 +7911,131 @@ impl PlanarQ8Weight {
     }
 }
 
-/// Sum type over [`PlanarQ6Weight`] and [`PlanarQ8Weight`].
+/// Byte offsets and section sizes of a single-buffer [`PlanarBf16Weight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarBf16Layout {
+    pub out_features: usize,
+    pub in_features: usize,
+    pub n_tiles: usize,
+    pub sub_tiles: usize,
+    pub k_groups: usize,
+    pub plane_offset: usize,
+    pub plane_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// Compute the single-buffer layout for a 64-col (`2 x 32` sub-tile) planar `BF16` matrix.
+pub fn planar_bf16_layout(
+    out_features: usize,
+    in_features: usize,
+) -> Result<PlanarBf16Layout, GpuError> {
+    if out_features == 0 || in_features == 0 || !in_features.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "planar_bf16_layout requires non-zero out_features and {Q4_GROUP}-aligned in_features (got out={out_features}, in={in_features})"
+        )));
+    }
+    let n_tiles = out_features.div_ceil(PLANAR_TILE_COLS);
+    let sub_tiles = n_tiles
+        .checked_mul(2)
+        .ok_or_else(|| GpuError::Encode("planar_bf16_layout sub_tiles overflow".into()))?;
+    let k_groups = in_features / Q4_GROUP;
+    let sub_groups = sub_tiles
+        .checked_mul(k_groups)
+        .ok_or_else(|| GpuError::Encode("planar_bf16_layout sub_groups overflow".into()))?;
+    // plane: [sub_tiles, k_groups, 4 (step16), 2 (j_half), 32 (lane)] of uint4 (16 B) = 4096 B / sub-group
+    let plane_bytes = sub_groups
+        .checked_mul(4 * 2 * 32 * 16)
+        .ok_or_else(|| GpuError::Encode("planar_bf16_layout plane_bytes overflow".into()))?;
+    Ok(PlanarBf16Layout {
+        out_features,
+        in_features,
+        n_tiles,
+        sub_tiles,
+        k_groups,
+        plane_offset: 0,
+        plane_bytes,
+        total_bytes: plane_bytes,
+    })
+}
+
+/// Coalesced 64-column (`2 x 32`-col sub-tile) planar `BF16` GPU weight tensor
+/// serving native `half/bfloat x bfloat -> float/bfloat` Metal 4 TensorOps kernels.
+#[derive(Clone)]
+pub struct PlanarBf16Weight {
+    pub storage: Buffer,
+    pub plane_offset: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+impl std::fmt::Debug for PlanarBf16Weight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanarBf16Weight")
+            .field("out_features", &self.out_features)
+            .field("in_features", &self.in_features)
+            .field("storage_bytes", &self.storage.len())
+            .field("plane_offset", &self.plane_offset)
+            .finish()
+    }
+}
+
+impl PlanarBf16Weight {
+    /// Construct and validate a [`PlanarBf16Weight`] over `storage`.
+    pub fn new(
+        storage: Buffer,
+        plane_offset: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, GpuError> {
+        let w = Self {
+            storage,
+            plane_offset,
+            out_features,
+            in_features,
+        };
+        w.validate()?;
+        Ok(w)
+    }
+
+    /// Total GPU buffer bytes occupied by this planar tensor.
+    pub fn resident_bytes(&self) -> u64 {
+        self.storage.len() as u64
+    }
+
+    /// Validate section bounds and 16-byte `uint4` buffer-offset alignment.
+    pub fn validate(&self) -> Result<PlanarBf16Layout, GpuError> {
+        let layout = planar_bf16_layout(self.out_features, self.in_features)?;
+        let base = self.storage.span.start();
+        let plane_abs = base
+            .checked_add(self.plane_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarBf16Weight plane_offset overflow".into()))?;
+        if !plane_abs.is_multiple_of(16) {
+            return Err(GpuError::Encode(format!(
+                "PlanarBf16Weight vector alignment violation (base={base}, plane={})",
+                self.plane_offset
+            )));
+        }
+        let plane_end = self
+            .plane_offset
+            .checked_add(layout.plane_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarBf16Weight plane span overflow".into()))?;
+        if plane_end > self.storage.len() {
+            return Err(GpuError::Encode(format!(
+                "PlanarBf16Weight invalid section span plane=[{}..{plane_end}), len={}",
+                self.plane_offset,
+                self.storage.len()
+            )));
+        }
+        Ok(layout)
+    }
+}
+
+/// Sum type over [`PlanarQ6Weight`], [`PlanarQ8Weight`], and [`PlanarBf16Weight`].
 #[derive(Clone, Debug)]
 pub enum PlanarAffineWeight {
     Q6(PlanarQ6Weight),
     Q8(PlanarQ8Weight),
+    Bf16(PlanarBf16Weight),
 }
 
 impl PlanarAffineWeight {
@@ -7854,13 +8043,23 @@ impl PlanarAffineWeight {
         match self {
             Self::Q6(w) => (w.out_features, w.in_features),
             Self::Q8(w) => (w.out_features, w.in_features),
+            Self::Bf16(w) => (w.out_features, w.in_features),
         }
+    }
+
+    pub const fn out_features(&self) -> usize {
+        self.shape().0
+    }
+
+    pub const fn in_features(&self) -> usize {
+        self.shape().1
     }
 
     pub fn resident_bytes(&self) -> u64 {
         match self {
             Self::Q6(w) => w.resident_bytes(),
             Self::Q8(w) => w.resident_bytes(),
+            Self::Bf16(w) => w.resident_bytes(),
         }
     }
 }
@@ -8271,6 +8470,114 @@ pub fn repack_q8_to_planar(
         src_biases,
         &dst,
     )?;
+    enc.finish()?;
+    Ok(dst)
+}
+
+/// Fast CPU repacker for row-major `[out_features, in_features]` (`in_features % 64 == 0`) BF16
+/// weights into coalesced 64-col (`2 x 32` sub-tile) planar `BF16` layout.
+pub fn repack_bf16_planar_cpu(
+    out_features: usize,
+    in_features: usize,
+    src_bf16: &[u8],
+) -> Result<(PlanarBf16Layout, Vec<u8>), GpuError> {
+    let layout = planar_bf16_layout(out_features, in_features)?;
+    let req_bytes = out_features
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| GpuError::Encode("repack_bf16_planar_cpu size overflow".into()))?;
+    if src_bf16.len() < req_bytes {
+        return Err(GpuError::Encode(format!(
+            "repack_bf16_planar_cpu source buffer too small ({}/{req_bytes})",
+            src_bf16.len()
+        )));
+    }
+
+    let mut dst = vec![0u8; layout.total_bytes];
+    for sub_tile in 0..layout.sub_tiles {
+        for g in 0..layout.k_groups {
+            for step in 0..4usize {
+                for lane in 0..32usize {
+                    let qid = lane >> 2;
+                    let cx = (qid & 2) | (lane & 1);
+                    let cy = (qid & 4) | ((lane >> 1) & 3);
+                    let k_base = g * 64 + step * 16 + cx * 4;
+                    let dst_off = (((sub_tile * layout.k_groups + g) * 4 + step) * 64 + lane) * 16;
+
+                    for (q, chunk_off) in [0usize, 8, 16, 24].into_iter().enumerate() {
+                        let col = sub_tile * 32 + cy + chunk_off;
+                        if col < out_features {
+                            let src_off = (col * in_features + k_base) * 2;
+                            let j_half = q / 2;
+                            let out_pos = dst_off + j_half * (32 * 16) + (q % 2) * 8;
+                            dst[out_pos..out_pos + 8]
+                                .copy_from_slice(&src_bf16[src_off..src_off + 8]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((layout, dst))
+}
+
+/// Encode load-time GPU repacking of row-major `[out_features, in_features]` BF16 weights into
+/// a pre-allocated [`PlanarBf16Weight`] (`bf16_repack_planar_g64`).
+pub fn encode_bf16_repack_planar_g64(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    src_bf16: &Buffer,
+    dst: &PlanarBf16Weight,
+) -> Result<(), GpuError> {
+    if dst.out_features != out_features || dst.in_features != in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_repack_planar_g64 dst shape ({}, {}) != ({out_features}, {in_features})",
+            dst.out_features, dst.in_features
+        )));
+    }
+    let layout = dst.validate()?;
+    if !src_bf16.span.start().is_multiple_of(8) {
+        return Err(GpuError::Encode(
+            "encode_bf16_repack_planar_g64 source buffer alignment violation (requires 8B)".into(),
+        ));
+    }
+    let req_bytes = out_features
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| GpuError::Encode("encode_bf16_repack_planar_g64 size overflow".into()))?;
+    if src_bf16.len() < req_bytes {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_repack_planar_g64 source buffer too small ({}/{req_bytes})",
+            src_bf16.len()
+        )));
+    }
+    super::activation::ensure_disjoint_buffers(src_bf16, "src_bf16", &dst.storage, "dst_storage")?;
+
+    encoder.bind(0, src_bf16);
+    encoder.bind_at(1, &dst.storage, dst.plane_offset);
+    encoder.set_u32x4(2, [out_features as u32, in_features as u32, 0, 0]);
+    encoder.dispatch_threadgroups(
+        BF16_REPACK_PLANAR_G64_KERNEL,
+        layout.k_groups,
+        layout.sub_tiles,
+        128,
+    )?;
+    Ok(())
+}
+
+/// Allocate a single [`PlanarBf16Weight`] buffer and repack row-major `src_bf16` on GPU synchronously.
+pub fn repack_bf16_to_planar(
+    device: &Device,
+    out_features: usize,
+    in_features: usize,
+    src_bf16: &Buffer,
+) -> Result<PlanarBf16Weight, GpuError> {
+    let layout = planar_bf16_layout(out_features, in_features)?;
+    let storage = device.buffer(layout.total_bytes)?;
+    let dst = PlanarBf16Weight::new(storage, layout.plane_offset, out_features, in_features)?;
+    let enc = device.encode_plain()?;
+    encode_bf16_repack_planar_g64(&enc, out_features, in_features, src_bf16, &dst)?;
     enc.finish()?;
     Ok(dst)
 }
@@ -8994,6 +9301,7 @@ pub fn encode_q6_planar_matmul_tensor_w6a8_typed(
 pub enum PlanarSiblingWeight<'a> {
     PlanarQ6(&'a PlanarQ6Weight),
     PlanarQ8(&'a PlanarQ8Weight),
+    PlanarBf16(&'a PlanarBf16Weight),
     DenseBf16 {
         weight: &'a Buffer,
         out_features: usize,
@@ -9098,6 +9406,7 @@ fn prepare_planar_siblings<'a>(
     let first_w = match legs[0].weight {
         PlanarSiblingWeight::PlanarQ6(w) => (&w.storage, w.lo_offset),
         PlanarSiblingWeight::PlanarQ8(w) => (&w.storage, w.plane_offset),
+        PlanarSiblingWeight::PlanarBf16(w) => (&w.storage, w.plane_offset),
         PlanarSiblingWeight::DenseBf16 { weight, .. } => (weight, 0usize),
     };
     let mut w_binds = [first_w; 4];
@@ -9153,6 +9462,16 @@ fn prepare_planar_siblings<'a>(
                     0u32,
                     (meta_rel >> 4) as u32,
                 )
+            }
+            PlanarSiblingWeight::PlanarBf16(w) => {
+                if w.in_features != in_features {
+                    return Err(GpuError::Encode(format!(
+                        "encode_planar_siblings leg {i} PlanarBf16 in_features ({}) != {in_features}",
+                        w.in_features
+                    )));
+                }
+                w.validate()?;
+                (w.out_features, 3u32, &w.storage, w.plane_offset, 0u32, 0u32)
             }
             PlanarSiblingWeight::DenseBf16 {
                 weight,
@@ -9276,6 +9595,42 @@ pub fn encode_planar_siblings_bf16a_typed(
     Ok(kernel)
 }
 
+/// Select the small-M (`rows <= 32`) Metal 4 schedule and kernel name for an all-`PlanarBf16`
+/// sibling projection based on row count and `in_features`.
+///
+/// Selects `sk8_r8` for `rows <= 8 && in_features >= 1024` (`k_groups >= 16`, so all 8 simdgroups
+/// get >= 2 64-col K-groups for double-buffered latency hiding), and keeps `sk4_{r8,m16,r32}`
+/// elsewhere (avoiding 2-pass `HAS_UPPER_HALF` reduction overhead at `M = 16..32` and keeping
+/// `in_features < 1024` at >= 2 K-groups/simdgroup).
+pub fn bf16_planar_sibling_m16_schedule_and_kernel(
+    rows: usize,
+    in_features: usize,
+) -> (PlanarM16Schedule, &'static str) {
+    if rows <= 8 {
+        if in_features >= 1024 {
+            (
+                PlanarM16Schedule::Sk8M16,
+                BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+            )
+        } else {
+            (
+                PlanarM16Schedule::Sk4M16,
+                BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+            )
+        }
+    } else if rows <= 16 {
+        (
+            PlanarM16Schedule::Sk4M16,
+            BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+        )
+    } else {
+        (
+            PlanarM16Schedule::Sk4R32,
+            BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+        )
+    }
+}
+
 /// Encode fused multi-segment sibling projections (`q|k|v`, `qkv|z|ab`, `gate|up`) reading
 /// [`super::activation::RawF16Act`] once in a single kernel launch.
 pub fn encode_planar_siblings_f16a_typed(
@@ -9285,31 +9640,42 @@ pub fn encode_planar_siblings_f16a_typed(
     bf16_out: bool,
 ) -> Result<&'static str, GpuError> {
     if x.rows() <= 32 {
-        let total_sub_tiles: usize = legs
+        let all_planar_bf16 = legs
             .iter()
-            .map(|l| match l.weight {
-                PlanarSiblingWeight::PlanarQ6(w) => w.out_features.div_ceil(32),
-                PlanarSiblingWeight::PlanarQ8(w) => w.out_features.div_ceil(32),
-                PlanarSiblingWeight::DenseBf16 { out_features, .. } => out_features.div_ceil(32),
-            })
-            .sum();
-        let sched = if total_sub_tiles > 80 {
-            PlanarM16Schedule::Sk4M16
+            .all(|l| matches!(l.weight, PlanarSiblingWeight::PlanarBf16(_)));
+        let (sched, probe) = if all_planar_bf16 && !bf16_out {
+            bf16_planar_sibling_m16_schedule_and_kernel(x.rows(), x.cols())
         } else {
-            PlanarM16Schedule::Sk8M16
-        };
-        let probe = if bf16_out {
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL
-        } else if x.rows() <= 8 {
-            match sched {
-                PlanarM16Schedule::Sk4M16 => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
-                _ => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
-            }
-        } else {
-            match sched {
-                PlanarM16Schedule::Sk4M16 => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
-                _ => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
-            }
+            let total_sub_tiles: usize = legs
+                .iter()
+                .map(|l| match l.weight {
+                    PlanarSiblingWeight::PlanarQ6(w) => w.out_features.div_ceil(32),
+                    PlanarSiblingWeight::PlanarQ8(w) => w.out_features.div_ceil(32),
+                    PlanarSiblingWeight::PlanarBf16(w) => w.out_features.div_ceil(32),
+                    PlanarSiblingWeight::DenseBf16 { out_features, .. } => {
+                        out_features.div_ceil(32)
+                    }
+                })
+                .sum();
+            let sched = if total_sub_tiles > 80 {
+                PlanarM16Schedule::Sk4M16
+            } else {
+                PlanarM16Schedule::Sk8M16
+            };
+            let probe = if bf16_out {
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL
+            } else if x.rows() <= 8 {
+                match sched {
+                    PlanarM16Schedule::Sk4M16 => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                    _ => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+                }
+            } else {
+                match sched {
+                    PlanarM16Schedule::Sk4M16 => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+                    _ => PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+                }
+            };
+            (sched, probe)
         };
         if encoder.device.pipelines.contains_key(probe) {
             return encode_planar_siblings_f16a_m16_typed(encoder, x, legs, bf16_out, sched);
@@ -9695,42 +10061,201 @@ pub fn encode_planar_siblings_f16a_m16_typed(
         w_binds,
         out_binds,
     } = prepare_planar_siblings(x.buf(), x.rows(), x.cols(), legs, bf16_out, 32)?;
-    let (kernel, bm, threads) = match (schedule, bf16_out, x.rows() <= 8) {
-        (PlanarM16Schedule::Sk4M16, false, true) => (
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
-            16usize,
-            128usize,
-        ),
-        (PlanarM16Schedule::Sk4M16, false, false) => (
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
-            16usize,
-            128usize,
-        ),
-        (PlanarM16Schedule::Sk8M16, false, true) => (
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
-            16usize,
-            256usize,
-        ),
-        (PlanarM16Schedule::Sk8M16, false, false) => (
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
-            16usize,
-            256usize,
-        ),
-        (PlanarM16Schedule::Sk4R32, false, _) => (
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
-            32usize,
-            128usize,
-        ),
-        (PlanarM16Schedule::Sk8R32, false, _) => (
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
-            32usize,
-            256usize,
-        ),
-        (_, true, _) => (
-            PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
-            16usize,
-            256usize,
-        ),
+    let all_planar_bf16 = legs
+        .iter()
+        .all(|l| matches!(l.weight, PlanarSiblingWeight::PlanarBf16(_)));
+    let (kernel, bm, threads) = if all_planar_bf16 && !bf16_out {
+        match (schedule, x.rows() <= 8) {
+            (PlanarM16Schedule::Sk4M16, true)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL) =>
+            {
+                (
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                    16usize,
+                    128usize,
+                )
+            }
+            (PlanarM16Schedule::Sk4M16, false)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL) =>
+            {
+                (
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+                    16usize,
+                    128usize,
+                )
+            }
+            (PlanarM16Schedule::Sk4R32, _)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL) =>
+            {
+                (
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+                    32usize,
+                    128usize,
+                )
+            }
+            (PlanarM16Schedule::Sk8M16, true)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL) =>
+            {
+                (
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+                    16usize,
+                    256usize,
+                )
+            }
+            (PlanarM16Schedule::Sk8M16, true)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL) =>
+            {
+                (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+                    16usize,
+                    256usize,
+                )
+            }
+            (PlanarM16Schedule::Sk8M16, false)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL) =>
+            {
+                (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+                    16usize,
+                    256usize,
+                )
+            }
+            (PlanarM16Schedule::Sk8R32, _)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL) =>
+            {
+                (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+                    32usize,
+                    256usize,
+                )
+            }
+            (_, true)
+                if encoder
+                    .device
+                    .pipelines
+                    .contains_key(BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL) =>
+            {
+                (
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                    16usize,
+                    128usize,
+                )
+            }
+            _ if x.rows() <= 16
+                && encoder
+                    .device
+                    .pipelines
+                    .contains_key(BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL) =>
+            {
+                (
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+                    16usize,
+                    128usize,
+                )
+            }
+            _ if encoder
+                .device
+                .pipelines
+                .contains_key(BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL) =>
+            {
+                (
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+                    32usize,
+                    128usize,
+                )
+            }
+            _ => match (schedule, x.rows() <= 8) {
+                (PlanarM16Schedule::Sk4M16, true) => (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                    16usize,
+                    128usize,
+                ),
+                (PlanarM16Schedule::Sk4M16, false) => (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+                    16usize,
+                    128usize,
+                ),
+                (PlanarM16Schedule::Sk8M16, true) => (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+                    16usize,
+                    256usize,
+                ),
+                (PlanarM16Schedule::Sk8M16, false) => (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+                    16usize,
+                    256usize,
+                ),
+                (PlanarM16Schedule::Sk4R32, _) => (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+                    32usize,
+                    128usize,
+                ),
+                (PlanarM16Schedule::Sk8R32, _) => (
+                    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+                    32usize,
+                    256usize,
+                ),
+            },
+        }
+    } else {
+        match (schedule, bf16_out, x.rows() <= 8) {
+            (PlanarM16Schedule::Sk4M16, false, true) => (
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                16usize,
+                128usize,
+            ),
+            (PlanarM16Schedule::Sk4M16, false, false) => (
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+                16usize,
+                128usize,
+            ),
+            (PlanarM16Schedule::Sk8M16, false, true) => (
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+                16usize,
+                256usize,
+            ),
+            (PlanarM16Schedule::Sk8M16, false, false) => (
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+                16usize,
+                256usize,
+            ),
+            (PlanarM16Schedule::Sk4R32, false, _) => (
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+                32usize,
+                128usize,
+            ),
+            (PlanarM16Schedule::Sk8R32, false, _) => (
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+                32usize,
+                256usize,
+            ),
+            (_, true, _) => (
+                PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+                16usize,
+                256usize,
+            ),
+        }
     };
     encoder.bind(0, x.buf());
     for i in 0..4 {
@@ -9828,6 +10353,9 @@ fn unpack_planar_affine_desc(w: &PlanarAffineWeight) -> Result<PlanarAffineBindD
                 in_features: q8.in_features,
             })
         }
+        PlanarAffineWeight::Bf16(_) => Err(GpuError::Encode(
+            "encode_planar_gate_up_swiglu only supports PlanarQ6Weight and PlanarQ8Weight".into(),
+        )),
     }
 }
 
@@ -9951,6 +10479,419 @@ pub fn encode_planar_gate_up_swiglu_f16a_typed(
         (out, out_stride, bf16_out),
         kernel,
     )
+}
+
+/// Encode register-direct native `half x bfloat -> float/bfloat` planar `BF16` `M16`/`R32` verify
+/// matmul consuming [`super::activation::RawF16Act`].
+pub fn encode_bf16_planar_matmul_f16a_m16_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    weight: &PlanarBf16Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+    schedule: PlanarM16Schedule,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_matmul_f16a_m16_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_bf16_planar_matmul_f16a_m16_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_bf16_planar_matmul_f16a_m16_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", out, "out")?;
+
+    let (kernel, bm, threads) = match (schedule, bf16_out, rows <= 8) {
+        (PlanarM16Schedule::Sk4M16, false, true) => (
+            BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+            16usize,
+            128usize,
+        ),
+        (PlanarM16Schedule::Sk4M16, false, false) => (
+            BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+            16usize,
+            128usize,
+        ),
+        (PlanarM16Schedule::Sk8M16, false, true) => (
+            BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+            16usize,
+            256usize,
+        ),
+        (PlanarM16Schedule::Sk8M16, false, false) => (
+            BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
+            16usize,
+            256usize,
+        ),
+        (PlanarM16Schedule::Sk4R32, false, _) => (
+            BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+            32usize,
+            128usize,
+        ),
+        (PlanarM16Schedule::Sk8R32, false, _) => (
+            BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+            32usize,
+            256usize,
+        ),
+        (_, true, _) => (
+            BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+            16usize,
+            256usize,
+        ),
+    };
+    let sub_tiles = weight.out_features.div_ceil(32);
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind(2, out);
+    encoder.set_u32x4(
+        3,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, sub_tiles, rows.div_ceil(bm), threads)?;
+    Ok(kernel)
+}
+
+/// Encode planar `BF16` native `half x bfloat -> float/bfloat` matmul across all row regimes
+/// (`rows <= 32` via register-direct `sk{4,8}_{r8,m16,r32}`; `rows > 32` via `m64`/`m128`).
+pub fn encode_bf16_planar_matmul_f16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    weight: &PlanarBf16Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_matmul_f16a_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_bf16_planar_matmul_f16a_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    let layout = weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_bf16_planar_matmul_f16a_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", out, "out")?;
+
+    if rows <= 32 {
+        let sched = if rows > 16 {
+            if weight.out_features > 2560 {
+                PlanarM16Schedule::Sk4R32
+            } else {
+                PlanarM16Schedule::Sk8R32
+            }
+        } else if weight.out_features > 2560 {
+            PlanarM16Schedule::Sk4M16
+        } else {
+            PlanarM16Schedule::Sk8M16
+        };
+        let probe = match (sched, bf16_out, rows <= 8) {
+            (_, true, _) => BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_SK8_M16_KERNEL,
+            (PlanarM16Schedule::Sk4M16, false, true) => {
+                BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL
+            }
+            (PlanarM16Schedule::Sk4M16, false, false) => {
+                BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL
+            }
+            (PlanarM16Schedule::Sk8M16, false, true) => {
+                BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL
+            }
+            (PlanarM16Schedule::Sk8M16, false, false) => {
+                BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL
+            }
+            (PlanarM16Schedule::Sk4R32, false, _) => BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+            (PlanarM16Schedule::Sk8R32, false, _) => BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+        };
+        if encoder.device.pipelines.contains_key(probe) {
+            return encode_bf16_planar_matmul_f16a_m16_typed(
+                encoder, x, weight, out, stride, bf16_out, sched,
+            );
+        }
+    }
+
+    let (kernel, bm) = match (rows <= 64, bf16_out) {
+        (true, false) => (BF16_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL, 64usize),
+        (true, true) => (BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (BF16_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL, 128usize),
+        (false, true) => (BF16_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL, 128usize),
+    };
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind(2, out);
+    encoder.set_u32x4(
+        3,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
+    Ok(kernel)
+}
+
+/// Encode register-direct native `bfloat x bfloat -> float/bfloat` planar `BF16` `M16` verify
+/// matmul consuming [`super::activation::RawBf16Act`].
+pub fn encode_bf16_planar_matmul_bf16a_m16_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawBf16Act,
+    weight: &PlanarBf16Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_matmul_bf16a_m16_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_bf16_planar_matmul_bf16a_m16_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_bf16_planar_matmul_bf16a_m16_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_bf16", out, "out")?;
+
+    let kernel = if bf16_out {
+        BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL
+    } else {
+        BF16_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL
+    };
+    let sub_tiles = weight.out_features.div_ceil(32);
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind(2, out);
+    encoder.set_u32x4(
+        3,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, sub_tiles, rows.div_ceil(16), 256)?;
+    Ok(kernel)
+}
+
+/// Encode planar `BF16` native `bfloat x bfloat -> float/bfloat` matmul consuming [`super::activation::RawBf16Act`].
+pub fn encode_bf16_planar_matmul_bf16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawBf16Act,
+    weight: &PlanarBf16Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_matmul_bf16a_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_bf16_planar_matmul_bf16a_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    let layout = weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_bf16_planar_matmul_bf16a_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_bf16", out, "out")?;
+
+    if rows <= 32 {
+        let probe = if bf16_out {
+            BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL
+        } else {
+            BF16_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL
+        };
+        if encoder.device.pipelines.contains_key(probe) {
+            return encode_bf16_planar_matmul_bf16a_m16_typed(
+                encoder, x, weight, out, stride, bf16_out,
+            );
+        }
+    }
+
+    let (kernel, bm) = match (rows <= 64, bf16_out) {
+        (true, false) => (BF16_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL, 64usize),
+        (true, true) => (BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (BF16_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL, 128usize),
+        (false, true) => (BF16_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL, 128usize),
+    };
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind(2, out);
+    encoder.set_u32x4(
+        3,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
+    Ok(kernel)
+}
+
+/// Encode fused shared-expert `PlanarBf16` `gate + up + SwiGLU` + optional per-row scalar sigmoid
+/// gate -> contiguous row-major raw FP16 (`half4`) returning an unpadded [`super::activation::RawF16Act`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_planar_gate_up_swiglu_gated_f16a_into(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    gate: &PlanarBf16Weight,
+    up: &PlanarBf16Weight,
+    shared_scalar_gate: Option<&Buffer>,
+    out_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    let out_features = gate.out_features;
+    if rows == 0 || rows > 32 {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_gate_up_swiglu_gated_f16a_into requires rows in 1..=32, got {rows}"
+        )));
+    }
+    if gate.in_features != in_features
+        || up.in_features != in_features
+        || up.out_features != out_features
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_gate_up_swiglu_gated_f16a_into shape mismatch: x=({rows}, {in_features}), gate=({}, {}), up=({}, {})",
+            gate.out_features, gate.in_features, up.out_features, up.in_features
+        )));
+    }
+    gate.validate()?;
+    up.validate()?;
+    if !x.buf().span.start().is_multiple_of(8) {
+        return Err(GpuError::Encode(
+            "encode_bf16_planar_gate_up_swiglu_gated_f16a_into activation alignment violation (requires 8B)"
+                .into(),
+        ));
+    }
+    let out_align = if out_features.is_multiple_of(4) { 8 } else { 2 };
+    if !out_half.span.start().is_multiple_of(out_align) {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_gate_up_swiglu_gated_f16a_into out_half alignment violation (requires {out_align}B)"
+        )));
+    }
+    let dst = super::activation::RawF16Act::unpadded(out_half.clone(), rows, out_features)?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", out_half, "out_half")?;
+    let (gate_buf, flags) = if let Some(sg) = shared_scalar_gate {
+        if !sg.span.start().is_multiple_of(4) || sg.len() < rows * size_of::<f32>() {
+            return Err(GpuError::Encode(
+                "encode_bf16_planar_gate_up_swiglu_gated_f16a_into invalid shared_scalar_gate buffer"
+                    .into(),
+            ));
+        }
+        super::activation::ensure_disjoint_buffers(sg, "shared_scalar_gate", out_half, "out_half")?;
+        (sg, 1u32)
+    } else {
+        (x.buf(), 0u32)
+    };
+    let (kernel, bm) = if rows > 16 {
+        (
+            BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL,
+            32usize,
+        )
+    } else {
+        (
+            BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL,
+            16usize,
+        )
+    };
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &gate.storage, gate.plane_offset);
+    encoder.bind_at(2, &up.storage, up.plane_offset);
+    encoder.bind(3, gate_buf);
+    encoder.bind(4, out_half);
+    encoder.set_u32x4(
+        5,
+        [rows as u32, out_features as u32, in_features as u32, flags],
+    );
+    encoder.dispatch_threadgroups(kernel, out_features.div_ceil(16), rows.div_ceil(bm), 256)?;
+    Ok(dst)
 }
 
 #[cfg(test)]
@@ -17265,5 +18206,65 @@ mod tests {
                 total_kv >= DECODE_TENSOR_PAGED_SPLIT_MIN_KV
             );
         }
+    }
+
+    #[test]
+    fn planar_bf16_layout_and_cpu_repack_cover_unaligned_n_and_zero_padding() {
+        for &(out_f, in_f) in &[(32usize, 64usize), (196, 256), (256, 128)] {
+            let layout = planar_bf16_layout(out_f, in_f).unwrap();
+            assert_eq!(layout.n_tiles, out_f.div_ceil(64));
+            assert_eq!(layout.sub_tiles, layout.n_tiles * 2);
+            assert_eq!(layout.k_groups, in_f / 64);
+            assert_eq!(layout.total_bytes, layout.n_tiles * 64 * in_f * 2);
+
+            let src_u16: Vec<u16> = (0..out_f * in_f)
+                .map(|i| f32_to_bf16_bits(((i * 19 + 3) % 97) as f32 * 0.01 - 0.5))
+                .collect();
+            let src_bytes: Vec<u8> = src_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let (rep_layout, rep_bytes) = repack_bf16_planar_cpu(out_f, in_f, &src_bytes).unwrap();
+            assert_eq!(rep_layout, layout);
+            assert_eq!(rep_bytes.len(), layout.total_bytes);
+
+            // Spot-check exact `matmul2d(16, 32, 16)` lane mapping and zero-padding for col >= out_f.
+            for sub_tile in 0..layout.sub_tiles {
+                for g in 0..layout.k_groups {
+                    for step in 0..4usize {
+                        for lane in 0..32usize {
+                            let qid = lane >> 2;
+                            let cx = (qid & 2) | (lane & 1);
+                            let cy = (qid & 4) | ((lane >> 1) & 3);
+                            let dst_off =
+                                (((sub_tile * layout.k_groups + g) * 4 + step) * 64 + lane) * 16;
+                            for (q, col_off) in [0usize, 8, 16, 24].into_iter().enumerate() {
+                                let col = sub_tile * 32 + cy + col_off;
+                                let j_half = q / 2;
+                                let out_pos = dst_off + j_half * (32 * 16) + (q % 2) * 8;
+                                let got_slice = &rep_bytes[out_pos..out_pos + 8];
+                                if col < out_f {
+                                    let k_base = g * 64 + step * 16 + cx * 4;
+                                    let src_off = (col * in_f + k_base) * 2;
+                                    assert_eq!(
+                                        got_slice,
+                                        &src_bytes[src_off..src_off + 8],
+                                        "mismatch at sub_tile={sub_tile}, g={g}, step={step}, lane={lane}, col={col}"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        got_slice, &[0u8; 8],
+                                        "tail col={col} >= out_f={out_f} must zero-pad"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Negative controls: reject zero dimensions, non-64 in_features, and truncated buffers.
+        assert!(planar_bf16_layout(0, 64).is_err());
+        assert!(planar_bf16_layout(64, 0).is_err());
+        assert!(planar_bf16_layout(64, 96).is_err());
+        assert!(repack_bf16_planar_cpu(32, 64, &[0u8; 64]).is_err());
     }
 }

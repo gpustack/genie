@@ -2760,6 +2760,7 @@ kernel void dflash_select_edges(device const uint* ids [[buffer(0)]],           
                                 uint2 gid [[threadgroup_position_in_grid]],
                                 uint2 lane [[thread_position_in_threadgroup]],
                                 uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+    (void)unary;
     uint positions = dims.x;
     uint candidates = dims.y;
     uint rank = dims.z;
@@ -5008,6 +5009,468 @@ kernel void dflash_embed_q4_fwht32_rmsnorm_to_i8_g32(device const uint* packed [
             nv = dflash_fwht32_lane(nv, sl);
         }
         dflash_quantize_lane_g32(nv, row, hidden, storage_rows, g32, sl, codes, out_scales);
+    }
+}
+
+// =============================================================================
+// Speculative `draft_ahead` command-buffer tail continuation (`S6`)
+// =============================================================================
+
+constant uint DFLASH_DRAFT_AHEAD_MAX_LANES = 8u;
+constant uint DFLASH_DRAFT_AHEAD_MAX_WIDTH = 16u;
+constant uint DFLASH_DRAFT_AHEAD_MAX_EOS = 8u;
+constant uint DFLASH_SPEC_TREE_ALL_REJECTED = 0xFFFFFFFFu;
+constant uint DFLASH_SPEC_TREE_NO_CANDIDATES = 0xFFFFFFFEu;
+// `Sampler::batch_draw_output_buffer` uses a 256-byte (`64` uint) stride per row.
+constant uint DFLASH_SAMPLER_ROW_STRIDE_U32 = 64u;
+
+// Per-lane GPU-populated metadata written by `dflash_draft_ahead_prepare`.
+// Bytes `[16..24]` (`attn_shape_kheads, attn_shape_context_rows`) sit at a
+// 16-byte-aligned offset so `dflash_draft_attention` can bind them directly at
+// `[[buffer(7)]]` (`uint2(kheads, context_rows)`).
+struct DraftAheadLaneMeta {
+    uint kept_count;
+    uint next_anchor_token;
+    uint aborted_or_eos;
+    uint draft_cache_length;
+    uint attn_shape_kheads;
+    uint attn_shape_context_rows;
+    uint snap_pos;
+    uint ring_window;
+    uint accepted_capture_rows[DFLASH_DRAFT_AHEAD_MAX_WIDTH];
+    uint _reserved[8];
+};
+
+struct DflashDraftAheadPrepareParams {
+    uint num_lanes;
+    uint block_size;
+    uint max_commit_rows;
+    uint sliding_window;
+    uint kv_heads;
+    uint rope_pairs;
+    uint mask_token_id;
+    uint vocab_size;
+    uint eos_count;
+    uint is_stochastic_mask;
+    uint is_tree_mask;
+    uint ignore_eos_mask;
+    uint eos_ids[DFLASH_DRAFT_AHEAD_MAX_EOS];
+    uint fixed_width[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    uint max_retained[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    uint snap_pos[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    uint verify_row_offset[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    uint verify_token_offset[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    uint _pad[4];
+    device const uint* sampler_chosen[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    device const uint* sampler_valid[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    device const uint* sampler_accepted[DFLASH_DRAFT_AHEAD_MAX_LANES];
+};
+
+inline bool dflash_ahead_is_eos(
+    uint token,
+    bool ignore_eos,
+    uint eos_count,
+    constant uint* eos_ids) {
+    if (ignore_eos) {
+        return false;
+    }
+    const uint n = min(eos_count, DFLASH_DRAFT_AHEAD_MAX_EOS);
+    for (uint i = 0u; i < n; ++i) {
+        if (eos_ids[i] == token) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline uint dflash_ahead_find_child(
+    uint cur,
+    uint want,
+    uint width,
+    bool is_tree,
+    device const uint* lane_tokens,
+    device const int* lane_parents) {
+    for (uint c = cur + 1u; c < width; ++c) {
+        const int par = is_tree ? lane_parents[c] : (int(c) - 1);
+        if (par == int(cur) && lane_tokens[c] == want) {
+            return c;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+// One warp (`32` threads) per lane (`grid = (num_lanes, 1, 1)`).
+// Walks `verify_tokens`, `verify_parent`, `verify_width`, and the sampler's GPU
+// output buffers from root `0` to populate `DraftAheadLaneMeta`, next-cycle
+// `draft_tokens`, commit RoPE `(cos, sin)`, and next-cycle draft RoPE `(cos, sin)`.
+kernel void dflash_draft_ahead_prepare(
+    device const uint* verify_tokens [[buffer(0)]],
+    device const int* verify_parent [[buffer(1)]],
+    device const uint* verify_width [[buffer(2)]],
+    device const float* rope_inv_freq [[buffer(3)]],
+    device DraftAheadLaneMeta* meta_out [[buffer(4)]],
+    device uint* draft_tokens_out [[buffer(5)]],
+    device float* commit_rope_cos_out [[buffer(6)]],
+    device float* commit_rope_sin_out [[buffer(7)]],
+    device float* draft_rope_cos_out [[buffer(8)]],
+    device float* draft_rope_sin_out [[buffer(9)]],
+    constant DflashDraftAheadPrepareParams& p [[buffer(10)]],
+    uint lane [[threadgroup_position_in_grid]],
+    uint sl [[thread_index_in_threadgroup]]) {
+    if (lane >= p.num_lanes || lane >= DFLASH_DRAFT_AHEAD_MAX_LANES || sl >= 32u) {
+        return;
+    }
+
+    uint kept = 1u;
+    uint next_anchor = p.mask_token_id;
+    uint aborted = 0u;
+    const uint snap_pos = p.snap_pos[lane];
+    const uint verify_row_off = p.verify_row_offset[lane];
+
+    if (sl == 0u) {
+        const uint tok_off = p.verify_token_offset[lane];
+        device const uint* lane_tokens = verify_tokens + ulong(tok_off);
+        device const int* lane_parents = verify_parent + ulong(tok_off);
+        const uint fixed_w = clamp(p.fixed_width[lane], 1u, DFLASH_DRAFT_AHEAD_MAX_WIDTH);
+        const uint actual_w = clamp(verify_width[lane], 1u, fixed_w);
+        const uint max_ret = p.max_retained[lane];
+        const bool is_stoch = ((p.is_stochastic_mask >> lane) & 1u) != 0u;
+        const bool is_tree = ((p.is_tree_mask >> lane) & 1u) != 0u;
+        const bool ignore_eos = ((p.ignore_eos_mask >> lane) & 1u) != 0u;
+        device const uint* chosen_buf = p.sampler_chosen[lane];
+        device const uint* valid_buf = p.sampler_valid[lane];
+        device const uint* acc_buf = p.sampler_accepted[lane];
+
+        uint accepted_rows[DFLASH_DRAFT_AHEAD_MAX_WIDTH];
+        for (uint i = 0u; i < DFLASH_DRAFT_AHEAD_MAX_WIDTH; ++i) {
+            accepted_rows[i] = verify_row_off;
+        }
+        accepted_rows[0] = verify_row_off;
+        kept = 1u;
+        uint cur = 0u;
+
+        if (max_ret == 0u) {
+            aborted |= 4u;
+        } else {
+            for (uint step = 0u; step < actual_w; ++step) {
+                const ulong slot_off = ulong(cur) * ulong(DFLASH_SAMPLER_ROW_STRIDE_U32);
+                if (!is_stoch) {
+                    if (valid_buf[slot_off] == 0u) {
+                        aborted |= 2u;
+                        break;
+                    }
+                    const uint want = chosen_buf[slot_off];
+                    next_anchor = want;
+                    if (dflash_ahead_is_eos(want, ignore_eos, p.eos_count, p.eos_ids)) {
+                        aborted |= 1u;
+                        break;
+                    }
+                    if (kept >= max_ret) {
+                        aborted |= 4u;
+                        break;
+                    }
+                    const uint child =
+                        dflash_ahead_find_child(cur, want, actual_w, is_tree, lane_tokens, lane_parents);
+                    if (child != 0xFFFFFFFFu && kept < DFLASH_DRAFT_AHEAD_MAX_WIDTH) {
+                        accepted_rows[kept] = verify_row_off + child;
+                        kept += 1u;
+                        cur = child;
+                    } else {
+                        break;
+                    }
+                } else {
+                    const uint acc = acc_buf[slot_off];
+                    if (acc == DFLASH_SPEC_TREE_NO_CANDIDATES) {
+                        aborted |= 2u;
+                        break;
+                    } else if (acc == DFLASH_SPEC_TREE_ALL_REJECTED) {
+                        if (valid_buf[slot_off] == 0u) {
+                            aborted |= 2u;
+                            break;
+                        }
+                        const uint bonus = chosen_buf[slot_off];
+                        next_anchor = bonus;
+                        if (dflash_ahead_is_eos(bonus, ignore_eos, p.eos_count, p.eos_ids)) {
+                            aborted |= 1u;
+                            break;
+                        }
+                        if (kept >= max_ret) {
+                            aborted |= 4u;
+                            break;
+                        }
+                        const uint child =
+                            dflash_ahead_find_child(cur, bonus, actual_w, is_tree, lane_tokens, lane_parents);
+                        if (child != 0xFFFFFFFFu && kept < DFLASH_DRAFT_AHEAD_MAX_WIDTH) {
+                            accepted_rows[kept] = verify_row_off + child;
+                            kept += 1u;
+                            cur = child;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        const int par = is_tree ? lane_parents[acc] : (int(acc) - 1);
+                        if (acc <= cur || acc >= actual_w || par != int(cur)) {
+                            aborted |= 2u;
+                            break;
+                        }
+                        const uint tok = lane_tokens[acc];
+                        next_anchor = tok;
+                        if (dflash_ahead_is_eos(tok, ignore_eos, p.eos_count, p.eos_ids)) {
+                            aborted |= 1u;
+                            break;
+                        }
+                        if (kept >= max_ret) {
+                            aborted |= 4u;
+                            break;
+                        }
+                        if (kept < DFLASH_DRAFT_AHEAD_MAX_WIDTH) {
+                            accepted_rows[kept] = verify_row_off + acc;
+                            kept += 1u;
+                            cur = acc;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        const uint cache_len = snap_pos + kept;
+        const uint ctx_rows = min(cache_len, p.sliding_window);
+        device DraftAheadLaneMeta& dst = meta_out[lane];
+        dst.kept_count = kept;
+        dst.next_anchor_token = next_anchor;
+        dst.aborted_or_eos = aborted;
+        dst.draft_cache_length = cache_len;
+        dst.attn_shape_kheads = p.kv_heads;
+        dst.attn_shape_context_rows = ctx_rows;
+        dst.snap_pos = snap_pos;
+        dst.ring_window = p.sliding_window;
+        for (uint i = 0u; i < DFLASH_DRAFT_AHEAD_MAX_WIDTH; ++i) {
+            dst.accepted_capture_rows[i] = accepted_rows[i];
+        }
+        for (uint i = 0u; i < 8u; ++i) {
+            dst._reserved[i] = 0u;
+        }
+    }
+
+    kept = simd_broadcast_first(kept);
+    next_anchor = simd_broadcast_first(next_anchor);
+    aborted = simd_broadcast_first(aborted);
+
+    const uint safe_anchor =
+        ((aborted & 2u) == 0u && next_anchor < p.vocab_size) ? next_anchor : p.mask_token_id;
+    const uint block_size = p.block_size;
+    for (uint b = sl; b < block_size; b += 32u) {
+        draft_tokens_out[ulong(lane) * ulong(block_size) + ulong(b)] =
+            (b == 0u) ? safe_anchor : p.mask_token_id;
+    }
+
+    const uint pairs = p.rope_pairs;
+    const uint max_commit = p.max_commit_rows;
+    const ulong commit_base = ulong(lane) * ulong(max_commit) * ulong(pairs);
+    for (uint d = 0u; d < max_commit; ++d) {
+        const float pos = float(snap_pos + d);
+        const ulong row_base = commit_base + ulong(d) * ulong(pairs);
+        for (uint pair = sl; pair < pairs; pair += 32u) {
+            const float angle = pos * rope_inv_freq[pair];
+            commit_rope_cos_out[row_base + pair] = precise::cos(angle);
+            commit_rope_sin_out[row_base + pair] = precise::sin(angle);
+        }
+    }
+
+    const uint draft_pos_base = snap_pos + kept;
+    const ulong draft_base = ulong(lane) * ulong(block_size) * ulong(pairs);
+    for (uint b = 0u; b < block_size; ++b) {
+        const float pos = float(draft_pos_base + b);
+        const ulong row_base = draft_base + ulong(b) * ulong(pairs);
+        for (uint pair = sl; pair < pairs; pair += 32u) {
+            const float angle = pos * rope_inv_freq[pair];
+            draft_rope_cos_out[row_base + pair] = precise::cos(angle);
+            draft_rope_sin_out[row_base + pair] = precise::sin(angle);
+        }
+    }
+}
+
+// Indirectly gather accepted target hidden states for one captured layer using
+// `meta[lane].kept_count` and `meta[lane].accepted_capture_rows[0..kept_count]`.
+// Zero-fills unused tail rows `d >= kept_count` so downstream projections see clean
+// finite inputs.
+// Grid: `dispatch_threads(hidden / 4, num_lanes * max_commit_rows, 1)` (vec4).
+kernel void dflash_capture_gather_indirect(
+    device const float* slot [[buffer(0)]],
+    device float* capture [[buffer(1)]],
+    device const DraftAheadLaneMeta* meta [[buffer(2)]],
+    constant uint4& dims [[buffer(3)]],       // (num_lanes, max_commit_rows, hidden, column_offset)
+    constant uint2& stride_cfg [[buffer(4)]], // (dst_stride, target_max_rows)
+    uint2 pos [[thread_position_in_grid]]) {
+    const uint num_lanes = dims.x;
+    const uint max_commit = dims.y;
+    const uint hidden = dims.z;
+    const uint col_off = dims.w;
+    const uint dst_stride = stride_cfg.x;
+    const uint target_max_rows = stride_cfg.y;
+
+    const uint vec_cols = hidden >> 2u;
+    const uint vec_col = pos.x;
+    const uint dst_row = pos.y;
+    if (vec_col >= vec_cols || dst_row >= num_lanes * max_commit || max_commit == 0u) {
+        return;
+    }
+
+    const uint lane = dst_row / max_commit;
+    const uint d = dst_row % max_commit;
+    const uint kept = meta[lane].kept_count;
+    const uint col = vec_col * 4u;
+    device float4* dst_ptr =
+        reinterpret_cast<device float4*>(capture + ulong(dst_row) * ulong(dst_stride) + ulong(col_off + col));
+    if (d < kept && d < DFLASH_DRAFT_AHEAD_MAX_WIDTH) {
+        const uint src_row = meta[lane].accepted_capture_rows[d];
+        if (src_row < target_max_rows) {
+            *dst_ptr = *reinterpret_cast<device const float4*>(slot + ulong(src_row) * ulong(hidden) + ulong(col));
+            return;
+        }
+    }
+    *dst_ptr = float4(0.0f);
+}
+
+struct DflashContextKvRingAheadParams {
+    uint num_lanes;
+    uint max_commit_rows;
+    uint kheads;
+    uint head_dim;
+    uint pairs;
+    uint key_offset;
+    uint value_offset;
+    uint qkv_width;
+    device ushort* ring_keys[DFLASH_DRAFT_AHEAD_MAX_LANES];
+    device ushort* ring_values[DFLASH_DRAFT_AHEAD_MAX_LANES];
+};
+
+// Indirect multi-lane (`1..=8` lanes) context-commit key RMSNorm + `rotate_half`
+// RoPE + value copy directly into each lane's BF16 KV ring at `(snap_pos + d) % window`.
+// Rows with `d >= meta[lane].kept_count` are exact no-ops so unaccepted ring slots
+// are never touched.
+// Grid: `(num_lanes * max_commit_rows, kheads, 1)`, TG: `32` (`head_dim==128 && pairs==64`) or `128`.
+kernel void dflash_draft_context_kv_ring_ahead(
+    device const float* qkv [[buffer(0)]],
+    device const ushort* key_norm [[buffer(1)]],
+    device const float* rope_cosine [[buffer(2)]],
+    device const float* rope_sine [[buffer(3)]],
+    device const DraftAheadLaneMeta* meta [[buffer(4)]],
+    constant DflashContextKvRingAheadParams& p [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane_tid [[thread_index_in_threadgroup]]) {
+    const uint row = group.x;
+    const uint head = group.y;
+    const uint total_rows = p.num_lanes * p.max_commit_rows;
+    if (row >= total_rows || head >= p.kheads || p.max_commit_rows == 0u) {
+        return;
+    }
+
+    const uint lane = row / p.max_commit_rows;
+    const uint d = row % p.max_commit_rows;
+    if (lane >= DFLASH_DRAFT_AHEAD_MAX_LANES) {
+        return;
+    }
+    const uint kept = meta[lane].kept_count;
+    if (d >= kept) {
+        return;
+    }
+    const uint window = meta[lane].ring_window;
+    if (window == 0u) {
+        return;
+    }
+    const uint slot = (meta[lane].snap_pos + d) % window;
+    device ushort* rk = p.ring_keys[lane];
+    device ushort* rv = p.ring_values[lane];
+
+    device const float* source =
+        qkv + ulong(row) * ulong(p.qkv_width) + ulong(p.key_offset) + ulong(head) * ulong(p.head_dim);
+    device const float* value_source =
+        qkv + ulong(row) * ulong(p.qkv_width) + ulong(p.value_offset) + ulong(head) * ulong(p.head_dim);
+
+    // Zero-barrier 32-lane simdgroup fast path for `head_dim == 128, pairs == 64`.
+    if (p.head_dim == 128u && p.pairs == 64u
+        && ((p.key_offset & 3u) == 0u) && ((p.value_offset & 3u) == 0u) && ((p.qkv_width & 3u) == 0u)) {
+        if (lane_tid >= 32u) {
+            return;
+        }
+        const float4 v = reinterpret_cast<device const float4*>(source)[lane_tid];
+        const float partial = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w)));
+        const float inv = rsqrt(simd_sum(partial) * (1.0f / 128.0f) + DRAFT_NORM_EPSILON);
+        const ushort4 nw = reinterpret_cast<device const ushort4*>(key_norm)[lane_tid];
+        const float4 w = float4(
+            dflash_bf16_to_f32(nw.x),
+            dflash_bf16_to_f32(nw.y),
+            dflash_bf16_to_f32(nw.z),
+            dflash_bf16_to_f32(nw.w));
+        const float4 normed = (v * inv) * w;
+        const float4 partner = simd_shuffle_xor(normed, 16u);
+        const uint pair_vec = lane_tid & 15u;
+        const float4 c = reinterpret_cast<device const float4*>(rope_cosine + ulong(row) * 64ul)[pair_vec];
+        const float4 s = reinterpret_cast<device const float4*>(rope_sine + ulong(row) * 64ul)[pair_vec];
+        const float4 rotated = (lane_tid < 16u) ? (normed * c - partner * s) : (normed * c + partner * s);
+        const float4 val4 = reinterpret_cast<device const float4*>(value_source)[lane_tid];
+
+        const ulong dst_off = (ulong(slot) * ulong(p.kheads) + ulong(head)) * 128ul + ulong(lane_tid) * 4ul;
+        *reinterpret_cast<device ushort4*>(rk + dst_off) = ushort4(
+            dflash_f32_to_bf16_rne(rotated.x),
+            dflash_f32_to_bf16_rne(rotated.y),
+            dflash_f32_to_bf16_rne(rotated.z),
+            dflash_f32_to_bf16_rne(rotated.w));
+        *reinterpret_cast<device ushort4*>(rv + dst_off) = ushort4(
+            dflash_f32_to_bf16_rne(val4.x),
+            dflash_f32_to_bf16_rne(val4.y),
+            dflash_f32_to_bf16_rne(val4.z),
+            dflash_f32_to_bf16_rne(val4.w));
+        return;
+    }
+
+    // General `head_dim` fallback (`128` threads/TG).
+    float total = 0.0f;
+    for (uint i = lane_tid; i < p.head_dim; i += DRAFT_CONTEXT_THREADS) {
+        const float raw = source[i];
+        total = fma(raw, raw, total);
+    }
+    total = simd_sum(total);
+    threadgroup float totals[DRAFT_CONTEXT_THREADS / 32u];
+    if ((lane_tid & 31u) == 0u) {
+        totals[lane_tid >> 5u] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane_tid == 0u) {
+        float summed = 0.0f;
+        for (uint i = 0u; i < DRAFT_CONTEXT_THREADS / 32u; ++i) {
+            summed += totals[i];
+        }
+        totals[0] = summed;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inverse = rsqrt(totals[0] / float(p.head_dim) + DRAFT_NORM_EPSILON);
+    const ulong dst_base = (ulong(slot) * ulong(p.kheads) + ulong(head)) * ulong(p.head_dim);
+    for (uint i = lane_tid; i < p.head_dim; i += DRAFT_CONTEXT_THREADS) {
+        const float scale = dflash_bf16_to_f32(key_norm[i]);
+        const float raw = source[i];
+        float rotated;
+        if (i < p.pairs && (i + p.pairs) < p.head_dim) {
+            const float x0 = raw * inverse * scale;
+            const float x1 = source[i + p.pairs] * inverse * dflash_bf16_to_f32(key_norm[i + p.pairs]);
+            const float c = rope_cosine[ulong(row) * ulong(p.pairs) + i];
+            const float s = rope_sine[ulong(row) * ulong(p.pairs) + i];
+            rotated = x0 * c - x1 * s;
+        } else if (i >= p.pairs && (i - p.pairs) < p.pairs) {
+            const uint dp = i - p.pairs;
+            const float x0 = source[dp] * inverse * dflash_bf16_to_f32(key_norm[dp]);
+            const float x1 = raw * inverse * scale;
+            const float c = rope_cosine[ulong(row) * ulong(p.pairs) + dp];
+            const float s = rope_sine[ulong(row) * ulong(p.pairs) + dp];
+            rotated = x1 * c + x0 * s;
+        } else {
+            rotated = raw * inverse * scale;
+        }
+        rk[dst_base + i] = dflash_f32_to_bf16_rne(rotated);
+        rv[dst_base + i] = dflash_f32_to_bf16_rne(value_source[i]);
     }
 }
 

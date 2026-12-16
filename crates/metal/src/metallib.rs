@@ -230,6 +230,7 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "q4_matmul_sg_tensor_sk4_r32",
     "q4_matmul_sg_tensor_sk8_r32",
     "q4_matmul_sg_tensor_m16_sk8_part",
+    "q4_matmul_sg_tensor_r32_sk8_part",
     "q4_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16",
     "hc_up_gated_mix_q4_g64_m16",
     "attention_prefill_tensor_paged_bf16_d128_bq16",
@@ -244,6 +245,7 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "q5_matmul_sg_tensor_sk4_r32",
     "q5_matmul_sg_tensor_sk8_r32",
     "q5_matmul_sg_tensor_m16_sk8_part",
+    "q5_matmul_sg_tensor_r32_sk8_part",
     "q5_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16",
     "hc_up_gated_mix_q5_g64_m16",
     "q6_matmul_tensor",
@@ -258,6 +260,7 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "q6_matmul_sg_tensor_sk4_r32",
     "q6_matmul_sg_tensor_sk8_r32",
     "q6_matmul_sg_tensor_m16_sk8_part",
+    "q6_matmul_sg_tensor_r32_sk8_part",
     "q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16",
     "hc_up_gated_mix_q6_g64_m16",
     "q6_matmul_tensor_split5",
@@ -281,6 +284,7 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "q8_matmul_sg_tensor_sk4_r32",
     "q8_matmul_sg_tensor_sk8_r32",
     "q8_matmul_sg_tensor_m16_sk8_part",
+    "q8_matmul_sg_tensor_r32_sk8_part",
     "q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16",
     "hc_up_gated_mix_q8_g64_m16",
     "hc_up_gated_mix_q8_g64_r32",
@@ -294,6 +298,30 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "bf16_f16a_matmul_tensor_sk8_n32_m16",
     "bf16_f16a_matmul_tensor_sk8_n32_r32",
     "bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16",
+    "bf16_repack_planar_g64",
+    "bf16_planar_matmul_tensor_f16a_sk8_r8",
+    "bf16_planar_matmul_tensor_f16a_sk8_m16",
+    "bf16_planar_matmul_tensor_f16a_sk8_r32",
+    "bf16_planar_matmul_tensor_f16a_sk4_r8",
+    "bf16_planar_matmul_tensor_f16a_sk4_m16",
+    "bf16_planar_matmul_tensor_f16a_sk4_r32",
+    "bf16_planar_matmul_tensor_f16a_bf16_sk8_m16",
+    "bf16_planar_matmul_tensor_bf16a_sk8_m16",
+    "bf16_planar_matmul_tensor_bf16a_bf16_sk8_m16",
+    "bf16_planar_matmul_tensor_bf16a_m128",
+    "bf16_planar_matmul_tensor_bf16a_bf16_m128",
+    "bf16_planar_matmul_tensor_bf16a_m64",
+    "bf16_planar_matmul_tensor_bf16a_bf16_m64",
+    "bf16_planar_matmul_tensor_f16a_m128",
+    "bf16_planar_matmul_tensor_f16a_bf16_m128",
+    "bf16_planar_matmul_tensor_f16a_m64",
+    "bf16_planar_matmul_tensor_f16a_bf16_m64",
+    "bf16_planar_sibling_matmul_tensor_f16a_sk4_r8",
+    "bf16_planar_sibling_matmul_tensor_f16a_sk4_m16",
+    "bf16_planar_sibling_matmul_tensor_f16a_sk4_r32",
+    "bf16_planar_sibling_matmul_tensor_f16a_sk8_r8",
+    "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_m16_to_f16",
+    "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_r32_to_f16",
     "bf16_f32a_matmul_tensor_s16",
     "bf16_matmul_tensor",
     "bf16_matmul_tensor_m32",
@@ -580,7 +608,12 @@ pub const DFLASH_LINEAR_KERNEL_FUNCTIONS: &[&str] =
     &["f8e4m3_block_matmul", "bf16_matmul", "bf16_matmul_mma_m16"];
 
 /// Additional DFlash2 drafter ring-commit MSL functions committed in `dflash.metal`.
-pub const DFLASH_COMMIT_KERNEL_FUNCTIONS: &[&str] = &["dflash_draft_context_kv_ring_bf16_pair"];
+pub const DFLASH_COMMIT_KERNEL_FUNCTIONS: &[&str] = &[
+    "dflash_draft_context_kv_ring_bf16_pair",
+    "dflash_draft_ahead_prepare",
+    "dflash_capture_gather_indirect",
+    "dflash_draft_context_kv_ring_ahead",
+];
 
 /// The embedding gather MSL function committed in `nn_core.metal`.
 pub const CORE_EMBED_KERNEL_FUNCTIONS: &[&str] = &["embed"];

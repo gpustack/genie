@@ -9,7 +9,15 @@ use metal::nn::linear_dispatch::{
     encode_linear_typed, required_linear_kernels, HardwareTier, LinearParams, LinearScratch,
     LinearWeight, OutputFormat, WeightFormat,
 };
+use metal::nn::moe::{
+    encode_q4_matmul_sg_tensor_r32_sk8_part_typed, encode_q5_matmul_sg_tensor_r32_sk8_part_typed,
+    encode_q6_matmul_sg_tensor_r32_sk8_part_typed, encode_q8_matmul_sg_tensor_r32_sk8_part_typed,
+    EXTRA_SMALL_M_KERNELS,
+};
 use metal::nn::quant_tensor::{
+    bf16_planar_sibling_m16_schedule_and_kernel, encode_bf16_planar_gate_up_swiglu_gated_f16a_into,
+    encode_bf16_planar_matmul_bf16a_typed, encode_bf16_planar_matmul_f16a_m16_typed,
+    encode_bf16_planar_matmul_f16a_typed, encode_bf16_repack_planar_g64,
     encode_bf16_to_i8_g64_typed, encode_f16_to_i8_g64_typed, encode_f32_to_i8_g64_typed,
     encode_planar_gate_up_swiglu_bf16a_typed, encode_planar_gate_up_swiglu_f16a_typed,
     encode_planar_siblings_bf16a_m16_typed, encode_planar_siblings_bf16a_typed,
@@ -19,10 +27,13 @@ use metal::nn::quant_tensor::{
     encode_q6_planar_matmul_tensor_w6a8_typed, encode_q8_matmul_tensor_w8a8_typed,
     encode_q8_planar_matmul_bf16a_m16_typed, encode_q8_planar_matmul_bf16a_typed,
     encode_q8_planar_matmul_f16a_m16_typed, encode_q8_planar_matmul_f16a_typed,
-    encode_q8_planar_matmul_tensor_w8a8_typed, repack_q6_planar_cpu, repack_q6_to_planar,
-    repack_q8_planar_cpu, repack_q8_to_planar, PlanarAffineWeight, PlanarM16Schedule,
-    PlanarQ6Weight, PlanarQ8Weight, PlanarSiblingLeg, PlanarSiblingWeight,
-    PLANAR_W8A8_TENSOR_KERNELS,
+    encode_q8_planar_matmul_tensor_w8a8_typed, repack_bf16_planar_cpu, repack_bf16_to_planar,
+    repack_q6_planar_cpu, repack_q6_to_planar, repack_q8_planar_cpu, repack_q8_to_planar,
+    PlanarAffineWeight, PlanarBf16Weight, PlanarM16Schedule, PlanarQ6Weight, PlanarQ8Weight,
+    PlanarSiblingLeg, PlanarSiblingWeight, BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL, PLANAR_W8A8_TENSOR_KERNELS,
 };
 use metal::nn::{
     encode_f32_to_bf16_into, encode_f32_to_f16_into, w4a8_codes_bytes, w4a8_scales_bytes,
@@ -173,11 +184,22 @@ pub(super) fn verify_planar_q6_q8_w8a8(inject_perturbation: bool) -> Result<Suit
     }
 
     let mut kernels = required_linear_kernels(
-        &[WeightFormat::Q6G64, WeightFormat::Q8G64, WeightFormat::Bf16],
+        &[
+            WeightFormat::Q4G64,
+            WeightFormat::Q5G64,
+            WeightFormat::Q6G64,
+            WeightFormat::Q8G64,
+            WeightFormat::Bf16,
+        ],
         tier,
         true,
     );
     for &k in PLANAR_W8A8_TENSOR_KERNELS {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
+    for &k in EXTRA_SMALL_M_KERNELS {
         if !kernels.contains(&k) {
             kernels.push(k);
         }
@@ -1190,6 +1212,12 @@ pub(super) fn verify_planar_q6_q8_w8a8(inject_perturbation: bool) -> Result<Suit
         cases += 3;
     }
 
+    let (w4b_cases, w4b_abs, w4b_rel) =
+        verify_bf16_planar_and_r32_sk8_part(&device, inject_perturbation, TOL_ABS, TOL_REL)?;
+    cases += w4b_cases;
+    worst_abs = worst_abs.max(w4b_abs);
+    worst_rel = worst_rel.max(w4b_rel);
+
     Ok(SuiteOutcome::Passed {
         cases,
         max_abs: worst_abs,
@@ -1197,4 +1225,1112 @@ pub(super) fn verify_planar_q6_q8_w8a8(inject_perturbation: bool) -> Result<Suit
         tol_abs: TOL_ABS,
         tol_rel: TOL_REL,
     })
+}
+
+fn f32_to_f16_rne(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | if mant != 0 { 0x7E00 } else { 0x7C00 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x80_0000;
+        let shift = (14 - new_exp) as u32;
+        return sign | ((m >> shift) as u16);
+    }
+    let round = (mant >> 12) & 1;
+    let sticky = u32::from((mant & 0x0FFF) != 0);
+    let lsb = (mant >> 13) & 1;
+    let inc = u32::from(round != 0 && (sticky != 0 || lsb != 0));
+    sign | ((((new_exp as u32) << 10) | (mant >> 13)).wrapping_add(inc) as u16)
+}
+
+fn pack_q4_words(values: &[u8]) -> Vec<u32> {
+    assert!(values.len().is_multiple_of(8));
+    values
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| {
+            let mut word = 0u32;
+            for (i, &v) in c.iter().enumerate() {
+                word |= u32::from(v & 0x0F) << (i * 4);
+            }
+            word
+        })
+        .collect()
+}
+
+fn pack_q5_words(values: &[u8]) -> Vec<u32> {
+    assert!(values.len().is_multiple_of(64));
+    let mut words = Vec::with_capacity((values.len() / 64) * 10);
+    for grp in values.as_chunks::<64>().0 {
+        let mut g = [0u32; 10];
+        for (i, &v) in grp.iter().enumerate() {
+            let q = u32::from(v & 0x1F);
+            let bit = i * 5;
+            let w_idx = bit / 32;
+            let b_off = bit % 32;
+            g[w_idx] |= q << b_off;
+            if b_off + 5 > 32 {
+                g[w_idx + 1] |= q >> (32 - b_off);
+            }
+        }
+        words.extend_from_slice(&g);
+    }
+    words
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_bf16_planar_and_r32_sk8_part(
+    device: &metal::nn::Device,
+    inject_perturbation: bool,
+    tol_abs: f32,
+    tol_rel: f32,
+) -> Result<(usize, f32, f32), String> {
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    // 1. CPU vs GPU `bf16_repack_planar_g64` bit-exact parity across aligned & unaligned shapes.
+    for &(n_rep, k_rep) in &[(32usize, 64usize), (196, 256), (260, 128)] {
+        let w_u16: Vec<u16> = prng_f32(n_rep * k_rep, 9401 + n_rep as u64, 0.45)
+            .into_iter()
+            .map(f32_to_bf16_rne)
+            .collect();
+        let w_bytes = u16_bytes(&w_u16);
+        let (cpu_layout, cpu_bytes) = repack_bf16_planar_cpu(n_rep, k_rep, &w_bytes)
+            .map_err(|e| gpu_err("repack_bf16_planar_cpu", e))?;
+        let w_buf = device
+            .buffer_from_bytes(&w_bytes)
+            .map_err(|e| gpu_err("bf16 repack src", e))?;
+        let gpu_planar = repack_bf16_to_planar(device, n_rep, k_rep, &w_buf)
+            .map_err(|e| gpu_err("repack_bf16_to_planar", e))?;
+        let gpu_bytes = gpu_planar
+            .storage
+            .read_range(0, cpu_layout.total_bytes)
+            .map_err(|e| gpu_err("read gpu bf16 planar", e))?;
+        if gpu_bytes != cpu_bytes {
+            return Err(format!(
+                "bf16_repack_planar_g64 GPU vs CPU byte mismatch for ({n_rep}, {k_rep})"
+            ));
+        }
+        cases += 1;
+    }
+
+    // 2. Planar BF16 single-proj, 4-leg sibling (all-PlanarBf16 + mixed Q6/Q8/PlanarBf16), and
+    //    fused gate+up+SwiGLU+scalar-sigmoid across `M in {1, 7, 8, 9, 15, 16, 17, 25, 32, 64, 129}`,
+    //    unaligned `N`, and `0x7E00` / `0x7FC0` NaN-poisoned tail rows.
+    let k = 256usize;
+    let n_main = 196usize;
+    let n_leg1 = 67usize;
+    let n_leg2 = 35usize;
+    let n_leg3 = 32usize;
+    let max_m = 129usize;
+    let poison_rows = 192usize;
+
+    let x_raw = prng_f32(max_m * k, 9451, 0.75);
+    let mut x_f16_u16 = vec![0x7E00u16; poison_rows * k];
+    let mut x_bf16_u16 = vec![0x7FC0u16; poison_rows * k];
+    for i in 0..max_m * k {
+        x_f16_u16[i] = f32_to_f16_rne(x_raw[i]);
+        x_bf16_u16[i] = f32_to_bf16_rne(x_raw[i]);
+    }
+    let x_f16_f64: Vec<f64> = x_f16_u16[..max_m * k]
+        .iter()
+        .map(|&h| f64::from(f16_to_f32(h)))
+        .collect();
+    let x_bf16_f64: Vec<f64> = x_bf16_u16[..max_m * k]
+        .iter()
+        .map(|&b| f64::from(bf16_to_f32(b)))
+        .collect();
+
+    let x_f16_buf = device
+        .buffer_from_bytes(&u16_bytes(&x_f16_u16))
+        .map_err(|e| gpu_err("w4b x_f16_buf", e))?;
+    let x_bf16_buf = device
+        .buffer_from_bytes(&u16_bytes(&x_bf16_u16))
+        .map_err(|e| gpu_err("w4b x_bf16_buf", e))?;
+
+    let make_bf16_planar =
+        |out_f: usize, seed: u64| -> Result<(PlanarBf16Weight, Vec<f64>), String> {
+            let vals_u16: Vec<u16> = prng_f32(out_f * k, seed, 0.35)
+                .into_iter()
+                .map(f32_to_bf16_rne)
+                .collect();
+            let vals_f64: Vec<f64> = vals_u16
+                .iter()
+                .map(|&b| f64::from(bf16_to_f32(b)))
+                .collect();
+            let raw_buf = device
+                .buffer_from_bytes(&u16_bytes(&vals_u16))
+                .map_err(|e| gpu_err("w4b bf16 src", e))?;
+            let planar = repack_bf16_to_planar(device, out_f, k, &raw_buf)
+                .map_err(|e| gpu_err("w4b repack bf16", e))?;
+            Ok((planar, vals_f64))
+        };
+
+    let (pl_w0, w0_f64) = make_bf16_planar(n_main, 9501)?;
+    let (pl_w1, w1_f64) = make_bf16_planar(n_leg1, 9502)?;
+    let (pl_w2, w2_f64) = make_bf16_planar(n_leg2, 9503)?;
+    let (pl_w3, w3_f64) = make_bf16_planar(n_leg3, 9504)?;
+    let (pl_gate, gate_f64) = make_bf16_planar(n_main, 9505)?;
+    let (pl_up, up_f64) = make_bf16_planar(n_main, 9506)?;
+
+    // Also prepare Q6 and Q8 planar weights for mixed `FMT == 3u` sibling check.
+    let q6_codes: Vec<u8> = (0..n_leg1 * k)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(9)) & 0x3F) as u8)
+        .collect();
+    let s6_u16: Vec<u16> = prng_f32(n_leg1 * (k / 64), 9511, 0.02)
+        .into_iter()
+        .map(|v| f32_to_bf16_rne(v.abs() + 0.004))
+        .collect();
+    let b6_u16: Vec<u16> = prng_f32(n_leg1 * (k / 64), 9512, 0.12)
+        .into_iter()
+        .map(f32_to_bf16_rne)
+        .collect();
+    let mut w_q6_f64 = vec![0.0f64; n_leg1 * k];
+    for r in 0..n_leg1 {
+        for g in 0..(k / 64) {
+            let s = f64::from(bf16_to_f32(s6_u16[r * (k / 64) + g]));
+            let b = f64::from(bf16_to_f32(b6_u16[r * (k / 64) + g]));
+            for j in 0..64 {
+                w_q6_f64[r * k + g * 64 + j] = f64::from(q6_codes[r * k + g * 64 + j]) * s + b;
+            }
+        }
+    }
+    let pl_q6 = repack_q6_to_planar(
+        device,
+        n_leg1,
+        k,
+        64,
+        &device
+            .buffer_from_bytes(&u32_bytes(&pack_q6_words(&q6_codes)))
+            .map_err(|e| gpu_err("w4b q6 p", e))?,
+        &device
+            .buffer_from_bytes(&u16_bytes(&s6_u16))
+            .map_err(|e| gpu_err("w4b q6 s", e))?,
+        &device
+            .buffer_from_bytes(&u16_bytes(&b6_u16))
+            .map_err(|e| gpu_err("w4b q6 b", e))?,
+    )
+    .map_err(|e| gpu_err("w4b repack q6", e))?;
+
+    let scalar_logits = prng_f32(32, 9520, 1.5);
+    let scalar_gate_buf = device
+        .buffer_from_bytes(&f32_bytes(&scalar_logits))
+        .map_err(|e| gpu_err("w4b scalar_gate_buf", e))?;
+
+    for &m in &[1usize, 7, 8, 9, 15, 16, 17, 25, 32, 64, 129] {
+        let raw_f16 = RawF16Act::unpadded(
+            x_f16_buf
+                .byte_slice(0, m * k * 2)
+                .map_err(|e| gpu_err("w4b x_f16 slice", e))?,
+            m,
+            k,
+        )
+        .map_err(|e| gpu_err("w4b raw_f16", e))?;
+        let raw_bf16 = RawBf16Act::unpadded(
+            x_bf16_buf
+                .byte_slice(0, m * k * 2)
+                .map_err(|e| gpu_err("w4b x_bf16 slice", e))?,
+            m,
+            k,
+        )
+        .map_err(|e| gpu_err("w4b raw_bf16", e))?;
+
+        let ref0_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w0_f64, m, n_main, k);
+        let ref1_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w1_f64, m, n_leg1, k);
+        let ref2_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w2_f64, m, n_leg2, k);
+        let ref3_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w3_f64, m, n_leg3, k);
+        let ref_q6_f16 = cpu_matmul_f64(&x_f16_f64[..m * k], &w_q6_f64, m, n_leg1, k);
+
+        // 2a. Single-proj `encode_bf16_planar_matmul_f16a_typed` + `LinearWeight::Bf16Planar`.
+        let out_auto = device
+            .buffer(m * n_main * 4)
+            .map_err(|e| gpu_err("w4b out_auto", e))?;
+        let out_disp = device
+            .buffer(m * n_main * 4)
+            .map_err(|e| gpu_err("w4b out_disp", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("w4b enc single", e))?;
+        let _ =
+            encode_bf16_planar_matmul_f16a_typed(&enc, &raw_f16, &pl_w0, &out_auto, n_main, false)
+                .map_err(|e| gpu_err("bf16_planar_f16a_typed", e))?;
+        let _ = encode_linear_typed(
+            &enc,
+            LinearParams::f32_out(m, n_main, k),
+            LinearInput::RawF16(raw_f16.clone()),
+            LinearWeight::Bf16Planar(&pl_w0),
+            &out_disp,
+            LinearScratch::default(),
+        )
+        .map_err(|e| gpu_err("encode_linear_typed Bf16Planar", e))?;
+        enc.finish().map_err(|e| gpu_err("w4b single finish", e))?;
+
+        let mut got_auto = out_auto
+            .read_f32()
+            .map_err(|e| gpu_err("w4b read auto", e))?;
+        let mut got_disp = out_disp
+            .read_f32()
+            .map_err(|e| gpu_err("w4b read disp", e))?;
+        let (a, r) = check_parity(
+            &format!("bf16_planar_f16a_auto(M={m},N={n_main})"),
+            &ref0_f16,
+            &mut got_auto,
+            tol_abs,
+            tol_rel,
+            inject_perturbation && m == 17,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        let (a, r) = check_parity(
+            &format!("linear_dispatch_bf16_planar(M={m},N={n_main})"),
+            &ref0_f16,
+            &mut got_disp,
+            tol_abs,
+            tol_rel,
+            false,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 2;
+
+        // Exercise explicit small-M schedules (`Sk4M16`/`Sk8M16`/`Sk4R32`/`Sk8R32`) and fused
+        // gate+up+SwiGLU+scalar-sigmoid (`m16` and `r32`).
+        if m <= 32 {
+            let scheds = if m <= 16 {
+                [PlanarM16Schedule::Sk4M16, PlanarM16Schedule::Sk8M16]
+            } else {
+                [PlanarM16Schedule::Sk4R32, PlanarM16Schedule::Sk8R32]
+            };
+            for sched in scheds {
+                let out_m16 = device
+                    .buffer(m * n_main * 4)
+                    .map_err(|e| gpu_err("w4b out_m16", e))?;
+                let s0 = device
+                    .buffer(m * n_main * 4)
+                    .map_err(|e| gpu_err("w4b sib0", e))?;
+                let s1 = device
+                    .buffer(m * n_leg1 * 4)
+                    .map_err(|e| gpu_err("w4b sib1", e))?;
+                let s2 = device
+                    .buffer(m * n_leg2 * 4)
+                    .map_err(|e| gpu_err("w4b sib2", e))?;
+                let s3 = device
+                    .buffer(m * n_leg3 * 4)
+                    .map_err(|e| gpu_err("w4b sib3", e))?;
+                let mix0 = device
+                    .buffer(m * n_main * 4)
+                    .map_err(|e| gpu_err("w4b mix0", e))?;
+                let mix1 = device
+                    .buffer(m * n_leg1 * 4)
+                    .map_err(|e| gpu_err("w4b mix1", e))?;
+                let enc_m = device.encode().map_err(|e| gpu_err("w4b enc m16", e))?;
+                let _ = encode_bf16_planar_matmul_f16a_m16_typed(
+                    &enc_m, &raw_f16, &pl_w0, &out_m16, n_main, false, sched,
+                )
+                .map_err(|e| gpu_err("bf16_planar_f16a_m16", e))?;
+                let _ = encode_planar_siblings_f16a_m16_typed(
+                    &enc_m,
+                    &raw_f16,
+                    &[
+                        PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(&pl_w0), &s0),
+                        PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(&pl_w1), &s1),
+                        PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(&pl_w2), &s2),
+                        PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(&pl_w3), &s3),
+                    ],
+                    false,
+                    sched,
+                )
+                .map_err(|e| gpu_err("all_bf16_planar_sib", e))?;
+                let _ = encode_planar_siblings_f16a_m16_typed(
+                    &enc_m,
+                    &raw_f16,
+                    &[
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::PlanarBf16(&pl_w0),
+                            &mix0,
+                        ),
+                        PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarQ6(&pl_q6), &mix1),
+                    ],
+                    false,
+                    sched,
+                )
+                .map_err(|e| gpu_err("mixed_fmt3_planar_sib", e))?;
+                enc_m.finish().map_err(|e| gpu_err("w4b m16 finish", e))?;
+
+                let mut got_m16 = out_m16.read_f32().map_err(|e| gpu_err("w4b r m16", e))?;
+                let mut got_s0 = s0.read_f32().map_err(|e| gpu_err("w4b r s0", e))?;
+                let mut got_s1 = s1.read_f32().map_err(|e| gpu_err("w4b r s1", e))?;
+                let mut got_s2 = s2.read_f32().map_err(|e| gpu_err("w4b r s2", e))?;
+                let mut got_s3 = s3.read_f32().map_err(|e| gpu_err("w4b r s3", e))?;
+                let mut got_mix0 = mix0.read_f32().map_err(|e| gpu_err("w4b r mix0", e))?;
+                let mut got_mix1 = mix1.read_f32().map_err(|e| gpu_err("w4b r mix1", e))?;
+                for (tag, want, got) in [
+                    ("bf16_planar_m16", &ref0_f16, &mut got_m16),
+                    ("bf16_planar_sib4_leg0", &ref0_f16, &mut got_s0),
+                    ("bf16_planar_sib4_leg1", &ref1_f16, &mut got_s1),
+                    ("bf16_planar_sib4_leg2", &ref2_f16, &mut got_s2),
+                    ("bf16_planar_sib4_leg3", &ref3_f16, &mut got_s3),
+                    ("bf16_planar_mixed_fmt3_leg0", &ref0_f16, &mut got_mix0),
+                    ("bf16_planar_mixed_fmt3_leg1_q6", &ref_q6_f16, &mut got_mix1),
+                ] {
+                    let (a, r) = check_parity(
+                        &format!("{tag}(M={m},sched={sched:?})"),
+                        want,
+                        got,
+                        tol_abs,
+                        tol_rel,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(a);
+                    worst_rel = worst_rel.max(r);
+                    cases += 1;
+                }
+            }
+
+            for &with_gate in &[false, true] {
+                let out_gu = device
+                    .buffer(m * n_main * 2)
+                    .map_err(|e| gpu_err("w4b out_gu", e))?;
+                let enc_gu = device.encode().map_err(|e| gpu_err("w4b enc gu", e))?;
+                let _ = encode_bf16_planar_gate_up_swiglu_gated_f16a_into(
+                    &enc_gu,
+                    &raw_f16,
+                    &pl_gate,
+                    &pl_up,
+                    with_gate.then_some(&scalar_gate_buf),
+                    &out_gu,
+                )
+                .map_err(|e| gpu_err("bf16_planar_gate_up_swiglu_gated", e))?;
+                enc_gu.finish().map_err(|e| gpu_err("w4b gu finish", e))?;
+
+                let raw_gu = out_gu
+                    .read_range(0, m * n_main * 2)
+                    .map_err(|e| gpu_err("w4b read gu", e))?;
+                let mut got_gu: Vec<f32> = raw_gu
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+                    .collect();
+                let ref_g = cpu_matmul_f64(&x_f16_f64[..m * k], &gate_f64, m, n_main, k);
+                let ref_u = cpu_matmul_f64(&x_f16_f64[..m * k], &up_f64, m, n_main, k);
+                let mut want_gu = vec![0.0f32; m * n_main];
+                for r in 0..m {
+                    let sg = if with_gate {
+                        1.0 / (1.0 + (-f64::from(scalar_logits[r])).exp())
+                    } else {
+                        1.0
+                    };
+                    for c in 0..n_main {
+                        let gv = f64::from(ref_g[r * n_main + c]);
+                        let uv = f64::from(ref_u[r * n_main + c]);
+                        want_gu[r * n_main + c] = ((gv / (1.0 + (-gv).exp())) * uv * sg) as f32;
+                    }
+                }
+                let (a, r) = check_parity(
+                    &format!("bf16_planar_gate_up_swiglu_gated(M={m},gate={with_gate})"),
+                    &want_gu,
+                    &mut got_gu,
+                    1.8e-2,
+                    tol_rel,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
+        } else {
+            // `M in {64, 129}`: verify `m64`/`m128` native `bfloat` matmul & `FMT == 3u` sibling (`F32` & `Bf16` out).
+            for &bf16_out in &[false, true] {
+                let elem_bytes = if bf16_out { 2 } else { 4 };
+                let out_bf = device
+                    .buffer(m * n_main * elem_bytes)
+                    .map_err(|e| gpu_err("w4b out_bf", e))?;
+                let sib_bf0 = device
+                    .buffer(m * n_main * elem_bytes)
+                    .map_err(|e| gpu_err("w4b sib_bf0", e))?;
+                let sib_bf1 = device
+                    .buffer(m * n_leg1 * elem_bytes)
+                    .map_err(|e| gpu_err("w4b sib_bf1", e))?;
+                let enc_b = device.encode().map_err(|e| gpu_err("w4b enc bf16a", e))?;
+                let _ = encode_bf16_planar_matmul_bf16a_typed(
+                    &enc_b, &raw_bf16, &pl_w0, &out_bf, n_main, bf16_out,
+                )
+                .map_err(|e| gpu_err("bf16_planar_bf16a", e))?;
+                let _ = encode_planar_siblings_bf16a_typed(
+                    &enc_b,
+                    &raw_bf16,
+                    &[
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::PlanarBf16(&pl_w0),
+                            &sib_bf0,
+                        ),
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::PlanarQ6(&pl_q6),
+                            &sib_bf1,
+                        ),
+                    ],
+                    bf16_out,
+                )
+                .map_err(|e| gpu_err("sib_bf16a_fmt3", e))?;
+                enc_b.finish().map_err(|e| gpu_err("w4b bf16a finish", e))?;
+
+                let read_out = |b: &metal::nn::Buffer, count: usize| -> Result<Vec<f32>, String> {
+                    if bf16_out {
+                        read_bf16_as_f32(b, count)
+                    } else {
+                        b.read_f32().map_err(|e| gpu_err("w4b read_f32", e))
+                    }
+                };
+                let ref0_bf16 = cpu_matmul_f64(&x_bf16_f64[..m * k], &w0_f64, m, n_main, k);
+                let ref_q6_bf16 = cpu_matmul_f64(&x_bf16_f64[..m * k], &w_q6_f64, m, n_leg1, k);
+                let out_tol = if bf16_out { 1.8e-2 } else { tol_abs };
+                let mut got_single = read_out(&out_bf, m * n_main)?;
+                let mut got_sib0 = read_out(&sib_bf0, m * n_main)?;
+                let mut got_sib1 = read_out(&sib_bf1, m * n_leg1)?;
+                for (tag, want, got) in [
+                    ("bf16_planar_bf16a", &ref0_bf16, &mut got_single),
+                    ("bf16_planar_sib_bf16a_fmt3_leg0", &ref0_bf16, &mut got_sib0),
+                    (
+                        "bf16_planar_sib_bf16a_fmt3_leg1",
+                        &ref_q6_bf16,
+                        &mut got_sib1,
+                    ),
+                ] {
+                    let (a, r) = check_parity(
+                        &format!("{tag}(M={m},bf16_out={bf16_out})"),
+                        want,
+                        got,
+                        out_tol,
+                        tol_rel,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(a);
+                    worst_rel = worst_rel.max(r);
+                    cases += 1;
+                }
+            }
+        }
+    }
+
+    // 3. `M = 17..=32` single-read 2D Split-K `q{4,5,6,8}_matmul_sg_tensor_r32_sk8_part`
+    //    with unaligned `N = 35`, `out_stride = 40`, `K = 512`, and `0x7E00` NaN tail poisoning.
+    {
+        let n_part = 35usize;
+        let stride_part = 40usize;
+        let k_part = 512usize;
+        let groups_part = k_part / 64;
+        let xp_raw = prng_f32(32 * k_part, 9601, 0.4);
+        let mut xp_f16_u16 = vec![0x7E00u16; 48 * k_part];
+        for i in 0..32 * k_part {
+            xp_f16_u16[i] = f32_to_f16_rne(xp_raw[i]);
+        }
+        let xp_f16_f64: Vec<f64> = xp_f16_u16[..32 * k_part]
+            .iter()
+            .map(|&h| f64::from(f16_to_f32(h)))
+            .collect();
+        let xp_buf = device
+            .buffer_from_bytes(&u16_bytes(&xp_f16_u16))
+            .map_err(|e| gpu_err("r32_sk8_part xp_buf", e))?;
+
+        let s_p = prng_f32(n_part * groups_part, 9602, 0.02)
+            .into_iter()
+            .map(|v| f32_to_bf16_rne(v.abs() + 0.004))
+            .collect::<Vec<_>>();
+        let b_p = prng_f32(n_part * groups_part, 9603, 0.12)
+            .into_iter()
+            .map(f32_to_bf16_rne)
+            .collect::<Vec<_>>();
+        let sp_buf = device
+            .buffer_from_bytes(&u16_bytes(&s_p))
+            .map_err(|e| gpu_err("r32_sk8_part sp_buf", e))?;
+        let bp_buf = device
+            .buffer_from_bytes(&u16_bytes(&b_p))
+            .map_err(|e| gpu_err("r32_sk8_part bp_buf", e))?;
+
+        for bits in [4usize, 5, 6, 8] {
+            let max_q = (1usize << bits) - 1;
+            let codes: Vec<u8> = (0..n_part * k_part)
+                .map(|i| ((i.wrapping_mul(29 + bits).wrapping_add(7)) & max_q) as u8)
+                .collect();
+            let packed_words = match bits {
+                4 => pack_q4_words(&codes),
+                5 => pack_q5_words(&codes),
+                6 => pack_q6_words(&codes),
+                8 => pack_q8_words(&codes),
+                _ => unreachable!(),
+            };
+            let wp_buf = device
+                .buffer_from_bytes(&u32_bytes(&packed_words))
+                .map_err(|e| gpu_err("r32_sk8_part wp_buf", e))?;
+            let mut w_f64 = vec![0.0f64; n_part * k_part];
+            for r in 0..n_part {
+                for g in 0..groups_part {
+                    let s = f64::from(bf16_to_f32(s_p[r * groups_part + g]));
+                    let b = f64::from(bf16_to_f32(b_p[r * groups_part + g]));
+                    for j in 0..64 {
+                        w_f64[r * k_part + g * 64 + j] =
+                            f64::from(codes[r * k_part + g * 64 + j]) * s + b;
+                    }
+                }
+            }
+
+            for &m_part in &[17usize, 25, 32] {
+                let raw_part = RawF16Act::unpadded(
+                    xp_buf
+                        .byte_slice(0, m_part * k_part * 2)
+                        .map_err(|e| gpu_err("r32_sk8_part xp slice", e))?,
+                    m_part,
+                    k_part,
+                )
+                .map_err(|e| gpu_err("r32_sk8_part raw_part", e))?;
+                let part_buf = device
+                    .buffer(8 * m_part * stride_part * 4)
+                    .map_err(|e| gpu_err("r32_sk8_part part_buf", e))?;
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("r32_sk8_part enc", e))?;
+                match bits {
+                    4 => encode_q4_matmul_sg_tensor_r32_sk8_part_typed(
+                        &enc,
+                        n_part,
+                        stride_part,
+                        &raw_part,
+                        &wp_buf,
+                        &sp_buf,
+                        &bp_buf,
+                        &part_buf,
+                    ),
+                    5 => encode_q5_matmul_sg_tensor_r32_sk8_part_typed(
+                        &enc,
+                        n_part,
+                        stride_part,
+                        &raw_part,
+                        &wp_buf,
+                        &sp_buf,
+                        &bp_buf,
+                        &part_buf,
+                    ),
+                    6 => encode_q6_matmul_sg_tensor_r32_sk8_part_typed(
+                        &enc,
+                        n_part,
+                        stride_part,
+                        &raw_part,
+                        &wp_buf,
+                        &sp_buf,
+                        &bp_buf,
+                        &part_buf,
+                    ),
+                    8 => encode_q8_matmul_sg_tensor_r32_sk8_part_typed(
+                        &enc,
+                        n_part,
+                        stride_part,
+                        &raw_part,
+                        &wp_buf,
+                        &sp_buf,
+                        &bp_buf,
+                        &part_buf,
+                    ),
+                    _ => unreachable!(),
+                }
+                .map_err(|e| gpu_err("encode r32_sk8_part", e))?;
+                enc.finish()
+                    .map_err(|e| gpu_err("r32_sk8_part finish", e))?;
+
+                let partials = part_buf
+                    .read_f32()
+                    .map_err(|e| gpu_err("r32_sk8_part read", e))?;
+                let mut summed = vec![0.0f32; m_part * n_part];
+                for r in 0..m_part {
+                    for c in 0..n_part {
+                        let mut acc = 0.0f64;
+                        for ks in 0..8 {
+                            acc += f64::from(partials[(ks * m_part + r) * stride_part + c]);
+                        }
+                        summed[r * n_part + c] = acc as f32;
+                    }
+                }
+                let want = cpu_matmul_f64(
+                    &xp_f16_f64[..m_part * k_part],
+                    &w_f64,
+                    m_part,
+                    n_part,
+                    k_part,
+                );
+                let (a, r) = check_parity(
+                    &format!("q{bits}_matmul_sg_tensor_r32_sk8_part(M={m_part},N={n_part})"),
+                    &want,
+                    &mut summed,
+                    tol_abs,
+                    tol_rel,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
+        }
+
+        // Negative controls: reject `rows <= 16` / `rows > 32` for `r32_sk8_part`,
+        // misaligned `PlanarBf16Weight` / `RawF16Act`, and 1-ulp weight perturbation.
+        let mis_raw = device
+            .buffer(32 * k * 2 + 32)
+            .map_err(|e| gpu_err("w4b neg mis_raw", e))?;
+        let mis_f16 = RawF16Act::unpadded(
+            mis_raw
+                .byte_slice(2, 16 * k * 2)
+                .map_err(|e| gpu_err("w4b neg mis_f16", e))?,
+            16,
+            k,
+        )
+        .map_err(|e| gpu_err("w4b neg RawF16Act", e))?;
+        let out_neg = device
+            .buffer(32 * n_main * 4)
+            .map_err(|e| gpu_err("w4b neg out_neg", e))?;
+        let part_neg = device
+            .buffer(8 * 32 * stride_part * 4)
+            .map_err(|e| gpu_err("w4b neg part_neg", e))?;
+        let raw_16 = RawF16Act::unpadded(
+            xp_buf
+                .byte_slice(0, 16 * k_part * 2)
+                .map_err(|e| gpu_err("w4b neg raw_16 slice", e))?,
+            16,
+            k_part,
+        )
+        .map_err(|e| gpu_err("w4b neg raw_16", e))?;
+        let enc_neg = device.encode().map_err(|e| gpu_err("w4b neg enc", e))?;
+        if encode_bf16_repack_planar_g64(&enc_neg, 64, 64, &mis_f16.buf().clone(), &pl_w0).is_ok() {
+            return Err(
+                "encode_bf16_repack_planar_g64 accepted misaligned/mismatched inputs".into(),
+            );
+        }
+        if encode_bf16_planar_matmul_f16a_m16_typed(
+            &enc_neg,
+            &mis_f16,
+            &pl_w0,
+            &out_neg,
+            n_main,
+            false,
+            PlanarM16Schedule::Sk4M16,
+        )
+        .is_ok()
+        {
+            return Err(
+                "encode_bf16_planar_matmul_f16a_m16_typed accepted 2B-misaligned RawF16Act".into(),
+            );
+        }
+        if encode_bf16_planar_gate_up_swiglu_gated_f16a_into(
+            &enc_neg, &mis_f16, &pl_gate, &pl_up, None, &out_neg,
+        )
+        .is_ok()
+        {
+            return Err("encode_bf16_planar_gate_up_swiglu_gated_f16a_into accepted 2B-misaligned RawF16Act".into());
+        }
+        if encode_q8_matmul_sg_tensor_r32_sk8_part_typed(
+            &enc_neg,
+            n_part,
+            stride_part,
+            &raw_16,
+            &sp_buf,
+            &sp_buf,
+            &bp_buf,
+            &part_neg,
+        )
+        .is_ok()
+        {
+            return Err("encode_q8_matmul_sg_tensor_r32_sk8_part_typed accepted rows=16".into());
+        }
+        enc_neg.finish().map_err(|e| gpu_err("w4b neg finish", e))?;
+
+        // Negative control: 1-ulp BF16 weight perturbation across a row of 1.0f32 (0x3F80 -> 0x3F81)
+        // must fail parity against the unperturbed reference.
+        let m_pert = 8usize;
+        let ones_f16 = vec![f32_to_f16_rne(1.0); m_pert * k];
+        let ones_f16_buf = device
+            .buffer_from_bytes(&u16_bytes(&ones_f16))
+            .map_err(|e| gpu_err("w4b pert x_f16", e))?;
+        let ones_raw =
+            RawF16Act::unpadded(ones_f16_buf, m_pert, k).map_err(|e| gpu_err("w4b pert raw", e))?;
+        let unpert_u16 = vec![f32_to_bf16_rne(1.0); n_main * k];
+        let mut pert_u16 = unpert_u16.clone();
+        for v in pert_u16.iter_mut().take(k) {
+            *v = v.wrapping_add(1);
+        }
+        let pert_src = device
+            .buffer_from_bytes(&u16_bytes(&pert_u16))
+            .map_err(|e| gpu_err("w4b pert src", e))?;
+        let pert_planar = repack_bf16_to_planar(device, n_main, k, &pert_src)
+            .map_err(|e| gpu_err("w4b pert planar", e))?;
+        let pert_out = device
+            .buffer(m_pert * n_main * 4)
+            .map_err(|e| gpu_err("w4b pert out", e))?;
+        let enc_p = device.encode().map_err(|e| gpu_err("w4b pert enc", e))?;
+        let _ = encode_bf16_planar_matmul_f16a_m16_typed(
+            &enc_p,
+            &ones_raw,
+            &pert_planar,
+            &pert_out,
+            n_main,
+            false,
+            PlanarM16Schedule::Sk4M16,
+        )
+        .map_err(|e| gpu_err("w4b pert matmul", e))?;
+        enc_p.finish().map_err(|e| gpu_err("w4b pert finish", e))?;
+        let mut got_pert = pert_out
+            .read_f32()
+            .map_err(|e| gpu_err("w4b pert read", e))?;
+        let want_unpert = vec![k as f32; m_pert * n_main];
+        if check_parity(
+            "bf16_planar_1ulp_neg_ctrl",
+            &want_unpert,
+            &mut got_pert,
+            1.0e-3,
+            1.0e-3,
+            false,
+        )
+        .is_ok()
+        {
+            return Err(
+                "bf16_planar negative control failed: 1-ulp weight perturbation was not rejected"
+                    .into(),
+            );
+        }
+        cases += 5;
+    }
+
+    // 4. `bf16_planar_sibling_matmul_tensor_f16a_sk8_r8` FP64 parity + routing gate + negative control
+    //    at `K = 1024` (`k_groups = 16 >= 8`, >= 2 K-groups/simdgroup) vs `K = 512` (`k_groups = 8`).
+    {
+        if bf16_planar_sibling_m16_schedule_and_kernel(8, 1024)
+            != (
+                PlanarM16Schedule::Sk8M16,
+                BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+            )
+            || bf16_planar_sibling_m16_schedule_and_kernel(8, 512)
+                != (
+                    PlanarM16Schedule::Sk4M16,
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                )
+            || bf16_planar_sibling_m16_schedule_and_kernel(16, 1024)
+                != (
+                    PlanarM16Schedule::Sk4M16,
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+                )
+            || bf16_planar_sibling_m16_schedule_and_kernel(32, 1024)
+                != (
+                    PlanarM16Schedule::Sk4R32,
+                    BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+                )
+        {
+            return Err(
+                "bf16_planar_sibling_m16_schedule_and_kernel routing contract mismatch".into(),
+            );
+        }
+
+        let k_sk8 = 1024usize;
+        let k_sk4 = 512usize;
+        let leg_ns = [195usize, 67, 35, 33];
+        let max_m_sk8 = 25usize;
+        let poison_m_sk8 = 48usize;
+
+        let x_sk8_raw = prng_f32(max_m_sk8 * k_sk8, 9701, 0.55);
+        let mut x_sk8_u16 = vec![0x7E00u16; poison_m_sk8 * k_sk8];
+        for i in 0..max_m_sk8 * k_sk8 {
+            x_sk8_u16[i] = f32_to_f16_rne(x_sk8_raw[i]);
+        }
+        let x_sk8_f64: Vec<f64> = x_sk8_u16[..max_m_sk8 * k_sk8]
+            .iter()
+            .map(|&h| f64::from(f16_to_f32(h)))
+            .collect();
+        let x_sk8_buf = device
+            .buffer_from_bytes(&u16_bytes(&x_sk8_u16))
+            .map_err(|e| gpu_err("sib_sk8 x_buf", e))?;
+
+        let mut legs_sk8 = Vec::with_capacity(leg_ns.len());
+        let mut legs_sk8_f64 = Vec::with_capacity(leg_ns.len());
+        let mut legs_sk4_512 = Vec::with_capacity(leg_ns.len());
+        let mut legs_sk4_512_f64 = Vec::with_capacity(leg_ns.len());
+        for (li, &out_f) in leg_ns.iter().enumerate() {
+            let w_u16: Vec<u16> = prng_f32(out_f * k_sk8, 9710 + li as u64, 0.35)
+                .into_iter()
+                .map(f32_to_bf16_rne)
+                .collect();
+            let w_f64: Vec<f64> = w_u16.iter().map(|&b| f64::from(bf16_to_f32(b))).collect();
+            let src = device
+                .buffer_from_bytes(&u16_bytes(&w_u16))
+                .map_err(|e| gpu_err("sib_sk8 w_src", e))?;
+            let pl = repack_bf16_to_planar(device, out_f, k_sk8, &src)
+                .map_err(|e| gpu_err("sib_sk8 repack", e))?;
+            legs_sk8.push(pl);
+            legs_sk8_f64.push(w_f64);
+
+            let w512_u16: Vec<u16> = prng_f32(out_f * k_sk4, 9720 + li as u64, 0.35)
+                .into_iter()
+                .map(f32_to_bf16_rne)
+                .collect();
+            let w512_f64: Vec<f64> = w512_u16
+                .iter()
+                .map(|&b| f64::from(bf16_to_f32(b)))
+                .collect();
+            let src512 = device
+                .buffer_from_bytes(&u16_bytes(&w512_u16))
+                .map_err(|e| gpu_err("sib_sk4_512 w_src", e))?;
+            let pl512 = repack_bf16_to_planar(device, out_f, k_sk4, &src512)
+                .map_err(|e| gpu_err("sib_sk4_512 repack", e))?;
+            legs_sk4_512.push(pl512);
+            legs_sk4_512_f64.push(w512_f64);
+        }
+
+        let out_sk8_bufs: Vec<_> = leg_ns
+            .iter()
+            .map(|&out_f| {
+                device
+                    .buffer(max_m_sk8 * out_f * 4)
+                    .map_err(|e| gpu_err("sib_sk8 out", e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for &(m_case, expected_kernel) in &[
+            (1usize, BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL),
+            (7usize, BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL),
+            (8usize, BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL),
+            (
+                16usize,
+                BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+            ),
+            (
+                25usize,
+                BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
+            ),
+        ] {
+            let raw_case = RawF16Act::unpadded(
+                x_sk8_buf
+                    .byte_slice(0, m_case * k_sk8 * 2)
+                    .map_err(|e| gpu_err("sib_sk8 x slice", e))?,
+                m_case,
+                k_sk8,
+            )
+            .map_err(|e| gpu_err("sib_sk8 raw_case", e))?;
+            let leg_args: Vec<PlanarSiblingLeg<'_>> = legs_sk8
+                .iter()
+                .zip(out_sk8_bufs.iter())
+                .map(|(w, o)| PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(w), o))
+                .collect();
+            let enc = device.encode().map_err(|e| gpu_err("sib_sk8 enc", e))?;
+            let got_kernel = encode_planar_siblings_f16a_typed(&enc, &raw_case, &leg_args, false)
+                .map_err(|e| gpu_err("sib_sk8 encode", e))?;
+            enc.finish().map_err(|e| gpu_err("sib_sk8 finish", e))?;
+            if got_kernel != expected_kernel {
+                return Err(format!(
+                    "encode_planar_siblings_f16a_typed(M={m_case}, K={k_sk8}) dispatched {got_kernel}, expected {expected_kernel}"
+                ));
+            }
+            for (li, &out_f) in leg_ns.iter().enumerate() {
+                let want = cpu_matmul_f64(
+                    &x_sk8_f64[..m_case * k_sk8],
+                    &legs_sk8_f64[li],
+                    m_case,
+                    out_f,
+                    k_sk8,
+                );
+                let all_out = out_sk8_bufs[li]
+                    .read_f32()
+                    .map_err(|e| gpu_err("sib_sk8 read", e))?;
+                let mut got = all_out[..m_case * out_f].to_vec();
+                let (a, r) = check_parity(
+                    &format!("bf16_planar_sib_auto(M={m_case},K={k_sk8},leg={li})"),
+                    &want,
+                    &mut got,
+                    tol_abs,
+                    tol_rel,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
+        }
+
+        // Verify K = 512, M = 8 stays on `sk4_r8` and passes FP64 parity.
+        {
+            let m_512 = 8usize;
+            let raw_512 = RawF16Act::unpadded(
+                x_sk8_buf
+                    .byte_slice(0, m_512 * k_sk4 * 2)
+                    .map_err(|e| gpu_err("sib_512 x slice", e))?,
+                m_512,
+                k_sk4,
+            )
+            .map_err(|e| gpu_err("sib_512 raw", e))?;
+            let leg_args: Vec<PlanarSiblingLeg<'_>> = legs_sk4_512
+                .iter()
+                .zip(out_sk8_bufs.iter())
+                .map(|(w, o)| PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(w), o))
+                .collect();
+            let enc = device.encode().map_err(|e| gpu_err("sib_512 enc", e))?;
+            let got_kernel = encode_planar_siblings_f16a_typed(&enc, &raw_512, &leg_args, false)
+                .map_err(|e| gpu_err("sib_512 encode", e))?;
+            enc.finish().map_err(|e| gpu_err("sib_512 finish", e))?;
+            if got_kernel != BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL {
+                return Err(format!(
+                    "encode_planar_siblings_f16a_typed(M={m_512}, K={k_sk4}) dispatched {got_kernel}, expected {BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL}"
+                ));
+            }
+            for (li, &out_f) in leg_ns.iter().enumerate() {
+                let want = cpu_matmul_f64(
+                    &x_sk8_f64[..m_512 * k_sk4],
+                    &legs_sk4_512_f64[li],
+                    m_512,
+                    out_f,
+                    k_sk4,
+                );
+                let all_out = out_sk8_bufs[li]
+                    .read_f32()
+                    .map_err(|e| gpu_err("sib_512 read", e))?;
+                let mut got = all_out[..m_512 * out_f].to_vec();
+                let (a, r) = check_parity(
+                    &format!("bf16_planar_sib_512_sk4(M={m_512},leg={li})"),
+                    &want,
+                    &mut got,
+                    tol_abs,
+                    tol_rel,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
+        }
+
+        // Negative controls for `bf16_planar_sibling_matmul_tensor_f16a_sk8_r8`:
+        // (1) 2B-misaligned RawF16Act rejected, (2) 1-ulp BF16 weight perturbation rejected.
+        let mis_sk8_buf = device
+            .buffer(8 * k_sk8 * 2 + 32)
+            .map_err(|e| gpu_err("sib_sk8 neg mis_buf", e))?;
+        let mis_sk8_act = RawF16Act::unpadded(
+            mis_sk8_buf
+                .byte_slice(2, 8 * k_sk8 * 2)
+                .map_err(|e| gpu_err("sib_sk8 neg mis_slice", e))?,
+            8,
+            k_sk8,
+        )
+        .map_err(|e| gpu_err("sib_sk8 neg mis_act", e))?;
+        let mis_legs: Vec<PlanarSiblingLeg<'_>> = legs_sk8
+            .iter()
+            .zip(out_sk8_bufs.iter())
+            .map(|(w, o)| PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(w), o))
+            .collect();
+        let enc_mis = device.encode().map_err(|e| gpu_err("sib_sk8 enc_mis", e))?;
+        if encode_planar_siblings_f16a_m16_typed(
+            &enc_mis,
+            &mis_sk8_act,
+            &mis_legs,
+            false,
+            PlanarM16Schedule::Sk8M16,
+        )
+        .is_ok()
+        {
+            return Err(
+                "encode_planar_siblings_f16a_m16_typed(Sk8M16) accepted 2B-misaligned RawF16Act"
+                    .into(),
+            );
+        }
+        enc_mis
+            .finish()
+            .map_err(|e| gpu_err("sib_sk8 enc_mis finish", e))?;
+
+        let m_pert_sib = 8usize;
+        let ones_sk8_f16 = vec![f32_to_f16_rne(1.0); m_pert_sib * k_sk8];
+        let ones_sk8_buf = device
+            .buffer_from_bytes(&u16_bytes(&ones_sk8_f16))
+            .map_err(|e| gpu_err("sib_sk8 pert x", e))?;
+        let ones_sk8_raw = RawF16Act::unpadded(ones_sk8_buf, m_pert_sib, k_sk8)
+            .map_err(|e| gpu_err("sib_sk8 pert raw", e))?;
+        let ones_w_u16 = vec![f32_to_bf16_rne(1.0); leg_ns[0] * k_sk8];
+        let mut pert_leg1_u16 = vec![f32_to_bf16_rne(1.0); leg_ns[1] * k_sk8];
+        for v in pert_leg1_u16.iter_mut().take(k_sk8) {
+            *v = v.wrapping_add(1);
+        }
+        let pl_ones0 = repack_bf16_to_planar(
+            device,
+            leg_ns[0],
+            k_sk8,
+            &device
+                .buffer_from_bytes(&u16_bytes(&ones_w_u16))
+                .map_err(|e| gpu_err("sib_sk8 pert w0", e))?,
+        )
+        .map_err(|e| gpu_err("sib_sk8 pert rep0", e))?;
+        let pl_pert1 = repack_bf16_to_planar(
+            device,
+            leg_ns[1],
+            k_sk8,
+            &device
+                .buffer_from_bytes(&u16_bytes(&pert_leg1_u16))
+                .map_err(|e| gpu_err("sib_sk8 pert w1", e))?,
+        )
+        .map_err(|e| gpu_err("sib_sk8 pert rep1", e))?;
+        let pert_sib_legs = [
+            PlanarSiblingLeg::contiguous(
+                PlanarSiblingWeight::PlanarBf16(&pl_ones0),
+                &out_sk8_bufs[0],
+            ),
+            PlanarSiblingLeg::contiguous(
+                PlanarSiblingWeight::PlanarBf16(&pl_pert1),
+                &out_sk8_bufs[1],
+            ),
+        ];
+        let enc_p = device
+            .encode()
+            .map_err(|e| gpu_err("sib_sk8 pert enc", e))?;
+        let got_p_kern = encode_planar_siblings_f16a_m16_typed(
+            &enc_p,
+            &ones_sk8_raw,
+            &pert_sib_legs,
+            false,
+            PlanarM16Schedule::Sk8M16,
+        )
+        .map_err(|e| gpu_err("sib_sk8 pert dispatch", e))?;
+        enc_p
+            .finish()
+            .map_err(|e| gpu_err("sib_sk8 pert finish", e))?;
+        if got_p_kern != BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL {
+            return Err(format!(
+                "bf16_planar_sibling Sk8M16 perturbation test dispatched {got_p_kern}, expected {BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL}"
+            ));
+        }
+        let all_p1 = out_sk8_bufs[1]
+            .read_f32()
+            .map_err(|e| gpu_err("sib_sk8 pert read", e))?;
+        let mut got_p1 = all_p1[..m_pert_sib * leg_ns[1]].to_vec();
+        let want_p1 = vec![k_sk8 as f32; m_pert_sib * leg_ns[1]];
+        if check_parity(
+            "bf16_planar_sibling_sk8_r8_1ulp_neg_ctrl",
+            &want_p1,
+            &mut got_p1,
+            1.0e-3,
+            1.0e-3,
+            false,
+        )
+        .is_ok()
+        {
+            return Err(
+                "bf16_planar_sibling_sk8_r8 negative control failed: 1-ulp leg1 perturbation was not rejected"
+                    .into(),
+            );
+        }
+        cases += 3;
+    }
+
+    Ok((cases, worst_abs, worst_rel))
 }

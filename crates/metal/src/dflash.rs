@@ -82,6 +82,30 @@ pub const DRAFT_RING_WRITE_KERNEL: &str = "dflash_draft_ring_write";
 /// The kernel that lays one captured target layer into the drafter's capture row.
 pub const CAPTURE_GATHER_KERNEL: &str = "dflash_capture_gather";
 
+/// Speculative `draft_ahead` per-lane GPU trajectory walk + RoPE/token prep (`S6`).
+pub const DRAFT_AHEAD_PREPARE_KERNEL: &str = "dflash_draft_ahead_prepare";
+
+/// Speculative `draft_ahead` indirect capture gather using GPU-computed `accepted_capture_rows`.
+pub const CAPTURE_GATHER_INDIRECT_KERNEL: &str = "dflash_capture_gather_indirect";
+
+/// Speculative `draft_ahead` indirect multi-lane BF16 KV ring commit (`d >= kept_count` no-op).
+pub const CONTEXT_KV_RING_AHEAD_KERNEL: &str = "dflash_draft_context_kv_ring_ahead";
+
+/// Maximum concurrent lanes supported in one `draft_ahead` tail submission.
+pub const DRAFT_AHEAD_MAX_LANES: usize = 8;
+
+/// Maximum verify tree width per lane supported by `dflash_draft_ahead_prepare`.
+pub const DRAFT_AHEAD_MAX_WIDTH: usize = 16;
+
+/// Maximum EOS token IDs checked directly on GPU by `dflash_draft_ahead_prepare`.
+pub const DRAFT_AHEAD_MAX_EOS_IDS: usize = 8;
+
+/// Byte size of one `DraftAheadLaneMeta` record in the shared GPU metadata buffer.
+pub const DRAFT_AHEAD_LANE_META_BYTES: usize = 128;
+
+/// 16-byte-aligned byte offset of `uint2(kheads, context_rows)` inside `DraftAheadLaneMeta`.
+pub const DRAFT_AHEAD_META_ATTN_SHAPE_OFFSET: usize = 16;
+
 /// The kernel every RMS norm computes with, from the pinned ABI.
 ///
 /// It is a constant rather than a per-checkpoint field because the reference
@@ -1729,6 +1753,116 @@ pub fn encode_draft_attention_bf16(
     let causal_flag = if shape.causal { 4u32 } else { 0u32 };
     encoder.set_u32x2(7, [shape.kv_heads as u32, shape.context_rows as u32]);
     encoder.set_f32(8, shape.scale());
+    if shape.head_dim == 128 && repeat >= 4 && repeat.is_multiple_of(4) {
+        if shape.context_rows >= 512 && shape.rows >= 4 && (shape.causal || repeat >= 8) {
+            encoder.set_u32(9, 3u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                shape.rows,
+                shape.query_heads / 4,
+                256,
+            )?;
+        } else {
+            encoder.set_u32(9, 1u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                ceil_div(shape.rows, 2),
+                shape.query_heads / 4,
+                256,
+            )?;
+        }
+    } else {
+        encoder.set_u32(9, 2u32 | causal_flag);
+        encoder.dispatch_threadgroups(DRAFT_ATTENTION_KERNEL, shape.rows, shape.query_heads, 32)?;
+    }
+    Ok(())
+}
+
+/// Bind and dispatch `dflash_draft_attention` over a BF16 context ring reading
+/// `uint2(kv_heads, context_rows)` indirectly from `meta_buf` (`lane_idx * 128 + 16`),
+/// written earlier in the same command buffer by [`encode_draft_ahead_prepare`].
+///
+/// When `shape.context_rows >= shape.window` (ring already saturated at
+/// `sliding_window`), delegates directly to [`encode_draft_attention_bf16`] so
+/// Apple10 TensorOps Split-KV attention stays active.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_draft_attention_bf16_indirect(
+    encoder: &Encoder<'_>,
+    shape: DraftAttentionShape,
+    meta_buf: &Buffer,
+    lane_idx: usize,
+    query: &Buffer,
+    ring_keys: &Buffer,
+    ring_values: &Buffer,
+    block_keys: &Buffer,
+    block_values: &Buffer,
+    out: &Buffer,
+) -> Result<(), DflashError> {
+    if shape.context_rows >= shape.window {
+        return encode_draft_attention_bf16(
+            encoder,
+            shape,
+            query,
+            ring_keys,
+            ring_values,
+            block_keys,
+            block_values,
+            out,
+        );
+    }
+    require_fits(
+        "draft attention query",
+        shape.activation_bytes(shape.query_heads),
+        query,
+    )?;
+    require_fits(
+        "draft attention ring keys",
+        shape.ring_bf16_bytes(),
+        ring_keys,
+    )?;
+    require_fits(
+        "draft attention ring values",
+        shape.ring_bf16_bytes(),
+        ring_values,
+    )?;
+    require_fits(
+        "draft attention block keys",
+        shape.activation_bytes(shape.kv_heads),
+        block_keys,
+    )?;
+    require_fits(
+        "draft attention block values",
+        shape.activation_bytes(shape.kv_heads),
+        block_values,
+    )?;
+    require_fits(
+        "draft attention out",
+        shape.activation_bytes(shape.query_heads),
+        out,
+    )?;
+    let meta_needed = (lane_idx + 1) * DRAFT_AHEAD_LANE_META_BYTES;
+    require_fits("draft ahead meta", meta_needed, meta_buf)?;
+
+    encoder.bind(0, query);
+    encoder.bind(1, ring_keys);
+    encoder.bind(2, ring_values);
+    encoder.bind(3, block_keys);
+    encoder.bind(4, block_values);
+    encoder.bind(5, out);
+    encoder.set_u32x4(
+        6,
+        [
+            shape.rows as u32,
+            shape.query_heads as u32,
+            shape.head_dim as u32,
+            shape.window as u32,
+        ],
+    );
+    let shape_off = lane_idx * DRAFT_AHEAD_LANE_META_BYTES + DRAFT_AHEAD_META_ATTN_SHAPE_OFFSET;
+    encoder.bind_at(7, meta_buf, shape_off);
+    encoder.set_f32(8, shape.scale());
+    let repeat = shape.query_heads / shape.kv_heads;
+    let causal_flag = if shape.causal { 4u32 } else { 0u32 };
     if shape.head_dim == 128 && repeat >= 4 && repeat.is_multiple_of(4) {
         if shape.context_rows >= 512 && shape.rows >= 4 && (shape.causal || repeat >= 8) {
             encoder.set_u32(9, 3u32 | causal_flag);
@@ -3998,6 +4132,453 @@ pub fn encode_select_edges_batch(
         batch_lanes,
         SELECT_EDGE_LANES,
     )?;
+    Ok(())
+}
+
+/// Per-lane input descriptor for [`encode_draft_ahead_prepare`].
+#[derive(Clone, Copy)]
+pub struct DraftAheadLaneConfig<'a> {
+    pub fixed_width: usize,
+    pub max_retained: usize,
+    pub snap_pos: usize,
+    pub verify_row_offset: usize,
+    pub verify_token_offset: usize,
+    pub is_stochastic: bool,
+    pub is_tree: bool,
+    pub ignore_eos: bool,
+    /// `Sampler::batch_draw_output_buffer` (`256`-byte strided `u32`).
+    pub sampler_chosen: &'a Buffer,
+    /// `Sampler::batch_draw_valid_buffer` (`256`-byte strided `u32`).
+    pub sampler_valid: &'a Buffer,
+    /// `Sampler::spec_tree_output_buffers().0` (`256`-byte strided `u32`, `Some` when stochastic).
+    pub sampler_accepted: Option<&'a Buffer>,
+}
+
+/// Global geometry and EOS parameters for [`encode_draft_ahead_prepare`].
+#[derive(Clone, Copy)]
+pub struct DraftAheadPrepareParams<'a> {
+    pub block_size: usize,
+    pub max_commit_rows: usize,
+    pub sliding_window: usize,
+    pub kv_heads: usize,
+    pub rope_pairs: usize,
+    pub mask_token_id: u32,
+    pub vocab_size: usize,
+    pub eos_ids: &'a [u32],
+}
+
+/// Decoded per-lane metadata read back from `meta_out` after `dflash_draft_ahead_prepare`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftAheadLaneMeta {
+    pub kept_count: usize,
+    pub next_anchor_token: u32,
+    pub aborted_or_eos: u32,
+    pub draft_cache_length: u64,
+    pub attn_shape_kheads: usize,
+    pub attn_shape_context_rows: usize,
+    pub snap_pos: u64,
+    pub ring_window: usize,
+    pub accepted_capture_rows: [u32; DRAFT_AHEAD_MAX_WIDTH],
+}
+
+impl DraftAheadLaneMeta {
+    /// Decode one 128-byte lane record from `meta_buf` at `lane_idx`.
+    pub fn read_from_buffer(meta_buf: &Buffer, lane_idx: usize) -> Result<Self, DflashError> {
+        let offset = lane_idx.checked_mul(DRAFT_AHEAD_LANE_META_BYTES).ok_or(
+            DflashError::ShapeOverflow {
+                name: "draft_ahead_meta_offset",
+            },
+        )?;
+        require_fits(
+            "draft ahead meta",
+            offset + DRAFT_AHEAD_LANE_META_BYTES,
+            meta_buf,
+        )?;
+        let raw = meta_buf.read_range(offset, DRAFT_AHEAD_LANE_META_BYTES)?;
+        let word = |idx: usize| -> u32 {
+            let b = idx * 4;
+            u32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]])
+        };
+        let mut accepted_capture_rows = [0u32; DRAFT_AHEAD_MAX_WIDTH];
+        for (i, slot) in accepted_capture_rows.iter_mut().enumerate() {
+            *slot = word(8 + i);
+        }
+        Ok(Self {
+            kept_count: word(0) as usize,
+            next_anchor_token: word(1),
+            aborted_or_eos: word(2),
+            draft_cache_length: u64::from(word(3)),
+            attn_shape_kheads: word(4) as usize,
+            attn_shape_context_rows: word(5) as usize,
+            snap_pos: u64::from(word(6)),
+            ring_window: word(7) as usize,
+            accepted_capture_rows,
+        })
+    }
+}
+
+/// Encode `dflash_draft_ahead_prepare` (1 warp per lane) to walk target verify
+/// outcomes on GPU and populate `meta_out`, next-cycle `draft_tokens_out`,
+/// `commit_rope_{cos,sin}_out`, and `draft_rope_{cos,sin}_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_draft_ahead_prepare(
+    encoder: &Encoder<'_>,
+    lanes: &[DraftAheadLaneConfig<'_>],
+    params: DraftAheadPrepareParams<'_>,
+    verify_tokens: &Buffer,
+    verify_parent: Option<&Buffer>,
+    verify_width: &Buffer,
+    rope_inv_freq: &Buffer,
+    meta_out: &Buffer,
+    draft_tokens_out: &Buffer,
+    commit_rope_cos_out: &Buffer,
+    commit_rope_sin_out: &Buffer,
+    draft_rope_cos_out: &Buffer,
+    draft_rope_sin_out: &Buffer,
+) -> Result<(), DflashError> {
+    let num_lanes = lanes.len();
+    if num_lanes == 0 || num_lanes > DRAFT_AHEAD_MAX_LANES {
+        return Err(DflashError::Gpu(GpuError::Encode(format!(
+            "dflash_draft_ahead_prepare lane count {num_lanes} outside 1..={DRAFT_AHEAD_MAX_LANES}"
+        ))));
+    }
+    if params.block_size == 0
+        || params.max_commit_rows == 0
+        || params.max_commit_rows > DRAFT_AHEAD_MAX_WIDTH
+        || params.sliding_window == 0
+        || params.kv_heads == 0
+        || params.rope_pairs == 0
+        || params.vocab_size == 0
+    {
+        return Err(DflashError::Gpu(GpuError::Encode(
+            "dflash_draft_ahead_prepare requires positive geometry parameters".to_owned(),
+        )));
+    }
+    if params.eos_ids.len() > DRAFT_AHEAD_MAX_EOS_IDS {
+        return Err(DflashError::Gpu(GpuError::Encode(format!(
+            "dflash_draft_ahead_prepare supports at most {DRAFT_AHEAD_MAX_EOS_IDS} eos_ids, got {}",
+            params.eos_ids.len()
+        ))));
+    }
+
+    require_fits("draft ahead verify_width", num_lanes * 4, verify_width)?;
+    require_fits(
+        "draft ahead rope_inv_freq",
+        params.rope_pairs * 4,
+        rope_inv_freq,
+    )?;
+    require_fits(
+        "draft ahead meta_out",
+        num_lanes * DRAFT_AHEAD_LANE_META_BYTES,
+        meta_out,
+    )?;
+    require_fits(
+        "draft ahead draft_tokens_out",
+        num_lanes * params.block_size * 4,
+        draft_tokens_out,
+    )?;
+    let commit_rope_bytes = num_lanes * params.max_commit_rows * params.rope_pairs * 4;
+    let draft_rope_bytes = num_lanes * params.block_size * params.rope_pairs * 4;
+    require_fits(
+        "draft ahead commit_rope_cos_out",
+        commit_rope_bytes,
+        commit_rope_cos_out,
+    )?;
+    require_fits(
+        "draft ahead commit_rope_sin_out",
+        commit_rope_bytes,
+        commit_rope_sin_out,
+    )?;
+    require_fits(
+        "draft ahead draft_rope_cos_out",
+        draft_rope_bytes,
+        draft_rope_cos_out,
+    )?;
+    require_fits(
+        "draft ahead draft_rope_sin_out",
+        draft_rope_bytes,
+        draft_rope_sin_out,
+    )?;
+
+    let mut is_stochastic_mask = 0u32;
+    let mut is_tree_mask = 0u32;
+    let mut ignore_eos_mask = 0u32;
+    let mut buf = [0u8; 448];
+
+    let put_u32 = |dst: &mut [u8], byte_off: usize, val: u32| {
+        dst[byte_off..byte_off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let put_u64 = |dst: &mut [u8], byte_off: usize, val: u64| {
+        dst[byte_off..byte_off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+
+    for (i, lane) in lanes.iter().enumerate() {
+        if lane.fixed_width == 0 || lane.fixed_width > params.max_commit_rows {
+            return Err(DflashError::Gpu(GpuError::Encode(format!(
+                "dflash_draft_ahead_prepare lane {i} fixed_width {} outside 1..={}",
+                lane.fixed_width, params.max_commit_rows
+            ))));
+        }
+        let tok_end = (lane.verify_token_offset + lane.fixed_width) * 4;
+        require_fits("draft ahead verify_tokens", tok_end, verify_tokens)?;
+        if lane.is_tree {
+            let par = verify_parent.ok_or_else(|| {
+                DflashError::Gpu(GpuError::Encode(format!(
+                    "dflash_draft_ahead_prepare lane {i} is_tree=true requires verify_parent"
+                )))
+            })?;
+            require_fits("draft ahead verify_parent", tok_end, par)?;
+            is_tree_mask |= 1u32 << i;
+        }
+        let sampler_bytes = lane.fixed_width * 256;
+        require_fits(
+            "draft ahead sampler_chosen",
+            sampler_bytes,
+            lane.sampler_chosen,
+        )?;
+        require_fits(
+            "draft ahead sampler_valid",
+            sampler_bytes,
+            lane.sampler_valid,
+        )?;
+        if lane.is_stochastic {
+            let acc = lane.sampler_accepted.ok_or_else(|| {
+                DflashError::Gpu(GpuError::Encode(format!(
+                    "dflash_draft_ahead_prepare lane {i} is_stochastic=true requires sampler_accepted"
+                )))
+            })?;
+            require_fits("draft ahead sampler_accepted", sampler_bytes, acc)?;
+            is_stochastic_mask |= 1u32 << i;
+        }
+        if lane.ignore_eos {
+            ignore_eos_mask |= 1u32 << i;
+        }
+
+        put_u32(&mut buf, 80 + i * 4, lane.fixed_width as u32);
+        put_u32(&mut buf, 112 + i * 4, lane.max_retained as u32);
+        put_u32(&mut buf, 144 + i * 4, lane.snap_pos as u32);
+        put_u32(&mut buf, 176 + i * 4, lane.verify_row_offset as u32);
+        put_u32(&mut buf, 208 + i * 4, lane.verify_token_offset as u32);
+
+        put_u64(&mut buf, 256 + i * 8, lane.sampler_chosen.gpu_address());
+        put_u64(&mut buf, 320 + i * 8, lane.sampler_valid.gpu_address());
+        encoder.use_resource_read(lane.sampler_chosen);
+        encoder.use_resource_read(lane.sampler_valid);
+        if let Some(acc) = lane.sampler_accepted {
+            put_u64(&mut buf, 384 + i * 8, acc.gpu_address());
+            encoder.use_resource_read(acc);
+        }
+    }
+
+    put_u32(&mut buf, 0, num_lanes as u32);
+    put_u32(&mut buf, 4, params.block_size as u32);
+    put_u32(&mut buf, 8, params.max_commit_rows as u32);
+    put_u32(&mut buf, 12, params.sliding_window as u32);
+    put_u32(&mut buf, 16, params.kv_heads as u32);
+    put_u32(&mut buf, 20, params.rope_pairs as u32);
+    put_u32(&mut buf, 24, params.mask_token_id);
+    put_u32(&mut buf, 28, params.vocab_size as u32);
+    put_u32(&mut buf, 32, params.eos_ids.len() as u32);
+    put_u32(&mut buf, 36, is_stochastic_mask);
+    put_u32(&mut buf, 40, is_tree_mask);
+    put_u32(&mut buf, 44, ignore_eos_mask);
+    for (i, &eos) in params.eos_ids.iter().enumerate() {
+        put_u32(&mut buf, 48 + i * 4, eos);
+    }
+
+    encoder.bind(0, verify_tokens);
+    encoder.bind(1, verify_parent.unwrap_or(verify_tokens));
+    encoder.bind(2, verify_width);
+    encoder.bind(3, rope_inv_freq);
+    encoder.bind(4, meta_out);
+    encoder.bind(5, draft_tokens_out);
+    encoder.bind(6, commit_rope_cos_out);
+    encoder.bind(7, commit_rope_sin_out);
+    encoder.bind(8, draft_rope_cos_out);
+    encoder.bind(9, draft_rope_sin_out);
+    encoder.set_inline_bytes(10, &buf);
+    encoder.dispatch_threadgroups(DRAFT_AHEAD_PREPARE_KERNEL, num_lanes, 1, 32)?;
+    Ok(())
+}
+
+/// Indirectly gather accepted target hidden states for one captured layer into
+/// `[num_lanes * max_commit_rows, capture_layers * hidden]` using GPU-written
+/// `meta[lane].accepted_capture_rows[0..kept_count]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_capture_gather_indirect(
+    encoder: &Encoder<'_>,
+    num_lanes: usize,
+    max_commit_rows: usize,
+    hidden: usize,
+    column_offset: usize,
+    capture_layers: usize,
+    target_max_rows: usize,
+    slot: &Buffer,
+    capture: &Buffer,
+    meta: &Buffer,
+) -> Result<(), DflashError> {
+    if num_lanes == 0 || max_commit_rows == 0 || hidden == 0 || capture_layers == 0 {
+        return Err(DflashError::Zero {
+            field: "capture_gather_indirect dimensions",
+        });
+    }
+    require_multiple("capture_gather_indirect hidden", hidden, 4)?;
+    require_multiple("capture_gather_indirect column_offset", column_offset, 4)?;
+    let dst_stride = capture_layers
+        .checked_mul(hidden)
+        .ok_or(DflashError::ShapeOverflow {
+            name: "capture_gather_indirect dst_stride",
+        })?;
+    if column_offset + hidden > dst_stride {
+        return Err(DflashError::CaptureOffset {
+            column_offset,
+            hidden,
+            stride: dst_stride,
+        });
+    }
+    let total_dst_rows = num_lanes * max_commit_rows;
+    require_fits(
+        "capture_gather_indirect slot",
+        target_max_rows * hidden * 4,
+        slot,
+    )?;
+    require_fits(
+        "capture_gather_indirect capture",
+        total_dst_rows * dst_stride * 4,
+        capture,
+    )?;
+    require_fits(
+        "capture_gather_indirect meta",
+        num_lanes * DRAFT_AHEAD_LANE_META_BYTES,
+        meta,
+    )?;
+
+    encoder.bind(0, slot);
+    encoder.bind(1, capture);
+    encoder.bind(2, meta);
+    encoder.set_u32x4(
+        3,
+        [
+            num_lanes as u32,
+            max_commit_rows as u32,
+            hidden as u32,
+            column_offset as u32,
+        ],
+    );
+    encoder.set_u32x2(4, [dst_stride as u32, target_max_rows as u32]);
+    encoder.dispatch(
+        CAPTURE_GATHER_INDIRECT_KERNEL,
+        hidden / 4,
+        total_dst_rows,
+        1,
+    )?;
+    Ok(())
+}
+
+/// Indirectly normalize, RoPE-rotate, and write accepted context KV rows
+/// (`d < meta[lane].kept_count`) directly into `1..=8` lanes' BF16 KV rings at
+/// `(snap_pos + d) % window`. Rows `d >= kept_count` are exact no-ops.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_draft_context_kv_ring_ahead(
+    encoder: &Encoder<'_>,
+    num_lanes: usize,
+    max_commit_rows: usize,
+    kheads: usize,
+    head_dim: usize,
+    key_offset: usize,
+    value_offset: usize,
+    qkv_width: usize,
+    sliding_window: usize,
+    key_norm: &Buffer,
+    rope_cosine: &Buffer,
+    rope_sine: &Buffer,
+    qkv: &Buffer,
+    meta: &Buffer,
+    ring_keys: &[&Buffer],
+    ring_values: &[&Buffer],
+) -> Result<(), DflashError> {
+    if num_lanes == 0 || num_lanes > DRAFT_AHEAD_MAX_LANES {
+        return Err(DflashError::Gpu(GpuError::Encode(format!(
+            "dflash_draft_context_kv_ring_ahead lane count {num_lanes} outside 1..={DRAFT_AHEAD_MAX_LANES}"
+        ))));
+    }
+    if ring_keys.len() != num_lanes || ring_values.len() != num_lanes {
+        return Err(DflashError::Gpu(GpuError::Encode(
+            "dflash_draft_context_kv_ring_ahead ring slice count mismatch".to_owned(),
+        )));
+    }
+    if max_commit_rows == 0 || kheads == 0 || head_dim == 0 || !head_dim.is_multiple_of(2) {
+        return Err(DflashError::Zero {
+            field: "context_kv_ring_ahead geometry",
+        });
+    }
+    let pairs = head_dim / 2;
+    let total_rows = num_lanes * max_commit_rows;
+    let ring_bytes = sliding_window * kheads * head_dim * 2;
+    require_fits("context_kv_ring_ahead qkv", total_rows * qkv_width * 4, qkv)?;
+    require_fits("context_kv_ring_ahead key_norm", head_dim * 2, key_norm)?;
+    require_fits(
+        "context_kv_ring_ahead rope_cosine",
+        total_rows * pairs * 4,
+        rope_cosine,
+    )?;
+    require_fits(
+        "context_kv_ring_ahead rope_sine",
+        total_rows * pairs * 4,
+        rope_sine,
+    )?;
+    require_fits(
+        "context_kv_ring_ahead meta",
+        num_lanes * DRAFT_AHEAD_LANE_META_BYTES,
+        meta,
+    )?;
+
+    let mut params = [0u8; 160];
+    let put_u32 = |dst: &mut [u8], byte_off: usize, val: u32| {
+        dst[byte_off..byte_off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let put_u64 = |dst: &mut [u8], byte_off: usize, val: u64| {
+        dst[byte_off..byte_off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    put_u32(&mut params, 0, num_lanes as u32);
+    put_u32(&mut params, 4, max_commit_rows as u32);
+    put_u32(&mut params, 8, kheads as u32);
+    put_u32(&mut params, 12, head_dim as u32);
+    put_u32(&mut params, 16, pairs as u32);
+    put_u32(&mut params, 20, key_offset as u32);
+    put_u32(&mut params, 24, value_offset as u32);
+    put_u32(&mut params, 28, qkv_width as u32);
+    for i in 0..num_lanes {
+        require_fits("context_kv_ring_ahead ring_keys", ring_bytes, ring_keys[i])?;
+        require_fits(
+            "context_kv_ring_ahead ring_values",
+            ring_bytes,
+            ring_values[i],
+        )?;
+        put_u64(&mut params, 32 + i * 8, ring_keys[i].gpu_address());
+        put_u64(&mut params, 96 + i * 8, ring_values[i].gpu_address());
+        encoder.use_resource_read_write(ring_keys[i]);
+        encoder.use_resource_read_write(ring_values[i]);
+    }
+
+    let threads = if head_dim == 128
+        && pairs == 64
+        && key_offset.is_multiple_of(4)
+        && value_offset.is_multiple_of(4)
+        && qkv_width.is_multiple_of(4)
+    {
+        32
+    } else {
+        DRAFT_CONTEXT_THREADS
+    };
+
+    encoder.bind(0, qkv);
+    encoder.bind(1, key_norm);
+    encoder.bind(2, rope_cosine);
+    encoder.bind(3, rope_sine);
+    encoder.bind(4, meta);
+    encoder.set_inline_bytes(5, &params);
+    encoder.dispatch_threadgroups(CONTEXT_KV_RING_AHEAD_KERNEL, total_rows, kheads, threads)?;
     Ok(())
 }
 

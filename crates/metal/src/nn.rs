@@ -107,8 +107,9 @@ pub use gated_hc::{
     encode_block_sparse_gqa_tree_buf_tensor_r8_batched8, encode_block_sparse_gqa_tree_direct,
     encode_capture_compact_tree_rows_batched8, encode_dilated_conv1d_silu_add,
     encode_dilated_conv1d_silu_add_tree, encode_gated_broadcast_mul,
-    encode_gdn_compact_tree_pending_batched30, encode_gdn_decode_prep_bf16_batched8_f32,
-    encode_gdn_decode_prep_bf16_strided_f32, encode_gdn_decode_prep_f32,
+    encode_gdn_compact_tree_pending_batched30, encode_gdn_decode_deferred_f32_batched8_into,
+    encode_gdn_decode_prep_bf16_batched8_f32, encode_gdn_decode_prep_bf16_strided_f32,
+    encode_gdn_decode_prep_f32, encode_gdn_decode_tree_wy_deferred_f32_batched8_into,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_f32_batched8,
     encode_gdn_deferred_prep_tree_bf16, encode_gdn_deferred_prep_tree_f32_batched8,
     encode_gdn_norm_sigmoid_f32, encode_gdn_norm_sigmoid_to_f16,
@@ -134,13 +135,14 @@ pub use gated_hc::{
     encode_qsa_multirow_prep_int8_batched4_f32,
     encode_qsa_multirow_prep_int8_batched4_with_idx_format, encode_row_cache_gather_affine_g64_f32,
     encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu,
-    gdn_deferred_slab_bytes, hc_mxu_r1_part_bytes, plan_block_sparse_splits,
-    required_gated_hc_kernels, select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane,
-    BlockIndexerScoreBf16Lane, BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape,
-    BlockPoolMeanShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
-    BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane,
-    BlockSparseTreeR8Batched8Workspace, CaptureCompactTreeLane, DilatedConvShape,
-    GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodePrepShape, GdnDeferredLaneArg,
+    gdn_conv_state_slab_bytes, gdn_deferred_slab_bytes, hc_mxu_r1_part_bytes,
+    plan_block_sparse_splits, required_gated_hc_kernels,
+    select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerScoreBf16Lane,
+    BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape, BlockPoolMeanShape,
+    BlockSparseGqaDirectShape, BlockSparseGqaShape, BlockSparseTreeBufR8Batched8Config,
+    BlockSparseTreeBufR8Lane, BlockSparseTreeR8Batched8Workspace, CaptureCompactTreeLane,
+    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodeDeferredLaneArg,
+    GdnDecodeDeferredTreeLaneArg, GdnDecodePrepShape, GdnDecodeWarpSchedule, GdnDeferredLaneArg,
     GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape,
     HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, HcUpGatedMixQ8Shape, NgramHashLaneDesc,
     NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
@@ -176,8 +178,10 @@ pub use gated_hc::{
     CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL, DILATED_CONV1D_SILU_ADD_KERNEL,
     DILATED_CONV1D_SILU_ADD_TREE_KERNEL, GATED_BROADCAST_MUL_KERNEL, GATED_HC_KERNELS,
     GATED_HC_KERNEL_STEM, GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL,
+    GDN_DECODE_DEFERRED_F32_BATCHED8_SG16_KERNEL, GDN_DECODE_DEFERRED_F32_BATCHED8_SG8_KERNEL,
     GDN_DECODE_PREP_BF16_BATCHED8_KERNEL, GDN_DECODE_PREP_BF16_STRIDED_KERNEL,
-    GDN_DECODE_PREP_KERNEL, GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
+    GDN_DECODE_PREP_KERNEL, GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG16_KERNEL,
+    GDN_DECODE_TREE_WY_DEFERRED_F32_BATCHED8_SG8_KERNEL, GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL, GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
     GDN_DEFERRED_PREP_TREE_F32_BATCHED8_KERNEL, GDN_NORM_SIGMOID_KERNEL,
     GDN_NORM_SIGMOID_TO_F16_KERNEL, GDN_STEP_BATCHED8_R1_KERNEL, GDN_STEP_DEFERRED_BATCHED8_KERNEL,
@@ -398,7 +402,7 @@ use mtl::{
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePipelineState, MTLDevice, MTLDeviceExt, MTLDispatchType, MTLFunction,
     MTLFunctionConstantValues, MTLLibrary, MTLLibraryExt, MTLResource, MTLResourceOptions,
-    MTLSharedEvent, MTLSize, MTLStorageMode, MetalError,
+    MTLResourceUsage, MTLSharedEvent, MTLSize, MTLStorageMode, MetalError,
 };
 
 use crate::attribution::{self, KernelFamily, Setting};
@@ -2720,6 +2724,7 @@ impl Device {
             closed: RefCell::new(Vec::new()),
             setting,
             arguments: RefCell::new(BTreeMap::new()),
+            used_resources: RefCell::new(Vec::new()),
             commit_call_seconds: Cell::new(0.0),
             wait_seconds: Cell::new(0.0),
             host_step_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2753,6 +2758,7 @@ impl Device {
             closed: RefCell::new(Vec::new()),
             setting: None,
             arguments: RefCell::new(BTreeMap::new()),
+            used_resources: RefCell::new(Vec::new()),
             commit_call_seconds: Cell::new(0.0),
             wait_seconds: Cell::new(0.0),
             host_step_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2921,6 +2927,9 @@ pub struct Encoder<'a> {
     /// The table is kept only when the instrument asked for the split, so an
     /// ordinary run pays nothing for it.
     arguments: RefCell<BTreeMap<usize, Argument>>,
+    /// Indirectly referenced buffers declared via `use_resource`, replayed
+    /// into rotated encoders under split attribution.
+    used_resources: RefCell<Vec<(Buffer, MTLResourceUsage)>>,
     /// The host's time in the commit calls, in seconds.
     commit_call_seconds: Cell<f64>,
     /// The host's time waiting for the device, in seconds.
@@ -3853,6 +3862,38 @@ impl Encoder<'_> {
                 }
             }
         }
+        let used = self.used_resources.borrow();
+        for (buffer, usage) in used.iter() {
+            let resource: &ProtocolObject<dyn MTLResource> =
+                ProtocolObject::from_ref(&*buffer.inner);
+            open.encoder.use_resource(resource, *usage);
+        }
+    }
+
+    /// Declare an indirectly addressed buffer (passed via GPU address inside an
+    /// inline constant struct) as resident and hazard-tracked for reads.
+    pub fn use_resource_read(&self, buffer: &Buffer) {
+        self.use_resource_with_usage(buffer, MTLResourceUsage::Read);
+    }
+
+    /// Declare an indirectly addressed buffer (passed via GPU address inside an
+    /// inline constant struct) as resident and hazard-tracked for reads and writes.
+    pub fn use_resource_read_write(&self, buffer: &Buffer) {
+        self.use_resource_with_usage(buffer, MTLResourceUsage::Read | MTLResourceUsage::Write);
+    }
+
+    fn use_resource_with_usage(&self, buffer: &Buffer, usage: MTLResourceUsage) {
+        if self
+            .setting
+            .as_ref()
+            .is_some_and(|setting| setting.split.is_split())
+        {
+            self.used_resources
+                .borrow_mut()
+                .push((buffer.clone(), usage));
+        }
+        let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*buffer.inner);
+        self.open().encoder.use_resource(resource, usage);
     }
 
     /// Bind a `uint` argument.
@@ -4074,6 +4115,13 @@ impl Encoder<'_> {
         Ok(DeferredCommit {
             commands: buffers.into_iter().map(|buffer| buffer.command).collect(),
         })
+    }
+
+    /// End the encoder, commit it asynchronously without waiting, and return a
+    /// [`CommandTicket`] so the caller can overlap CPU work or enqueue a tail
+    /// command buffer before awaiting completion via [`CommandTicket::wait_idle`].
+    pub fn commit_async(self) -> Result<CommandTicket, GpuError> {
+        self.finish_deferred()
     }
 
     /// End the encoder, commit it, wait for the device, and report what the
@@ -4321,11 +4369,41 @@ impl Drop for Encoder<'_> {
 /// The ANE lane enqueues its evaluations between the commit and the wait, so
 /// the wait is a separate step the caller takes once every evaluation is in
 /// the service's hands.
+/// Handle for an asynchronously committed command buffer chain returned by
+/// [`Encoder::finish_deferred`] / [`Encoder::commit_async`].
+pub type CommandTicket = DeferredCommit;
+
 pub struct DeferredCommit {
     commands: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
+impl std::fmt::Debug for DeferredCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredCommit")
+            .field("command_buffers", &self.commands.len())
+            .field("completed", &self.is_completed())
+            .finish()
+    }
+}
+
 impl DeferredCommit {
+    /// Whether the final committed command buffer has already finished executing
+    /// on the GPU without blocking.
+    pub fn is_completed(&self) -> bool {
+        self.commands.last().is_none_or(|command| {
+            matches!(
+                command.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        })
+    }
+
+    /// Wait until all committed command buffers settle on the GPU, checking for
+    /// device errors. Alias for [`Self::wait`].
+    pub fn wait_idle(self) -> Result<(), GpuError> {
+        self.wait()
+    }
+
     /// Wait for the committed buffer(s) to complete, and check their status.
     pub fn wait(self) -> Result<(), GpuError> {
         let Some(last) = self.commands.last() else {
