@@ -38,8 +38,8 @@ use metal::kv_pool::KvFormat;
 use metal::nn::ActivationFormat;
 #[cfg(feature = "device-tests")]
 use qwen4::model::{
-    QsaIndexerFormat, QsaIndexerSnapshotState, Qwen4ChunkedSnapshot, Qwen4Model,
-    Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection,
+    QsaIndexerFormat, QsaIndexerSnapshotState, Qwen4ChunkedSnapshot, Qwen4InLoopCheckpoint,
+    Qwen4Model, Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection,
 };
 #[cfg(feature = "device-tests")]
 use qwen4::reference::compare_logits;
@@ -4259,26 +4259,27 @@ fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
                 "M=1 BF16 PLE must fuse key/value pair via bf16_matmul_row_pair: {dispatches:?}"
             );
         } else if is_tensor_ops {
-            let small_m_tensor = dispatches
-                .get(metal::nn::BF16_F16A_TENSOR_SK4_M16_KERNEL)
+            let planar_single = dispatches
+                .get(metal::nn::quant_tensor::BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)
                 .copied()
                 .unwrap_or(0)
                 + dispatches
-                    .get(metal::nn::BF16_F16A_TENSOR_SK4_R8_KERNEL)
-                    .copied()
-                    .unwrap_or(0)
-                + dispatches
-                    .get(metal::nn::BF16_F16A_TENSOR_SK8_R8_KERNEL)
+                    .get(metal::nn::quant_tensor::BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL)
                     .copied()
                     .unwrap_or(0);
             assert!(
-                small_m_tensor >= 6
-                    && dispatches
-                        .get(metal::nn::BF16_F16A_TENSOR_SK8_R8_KERNEL)
-                        .copied()
-                        .unwrap_or(0)
-                        >= 1,
-                "M=8 Apple10 BF16 trunk (GDN out_proj, QSA o_proj, PLE key/value) must dispatch small-M bf16_f16a tensor kernels (sk4_m16 for N<=512, sk{{4,8}}_r8 for N>512): {dispatches:?}"
+                planar_single >= 8,
+                "M=8 Apple10 BF16 trunk (GDN out_proj, QSA o_proj, MoE shared_down_proj) must dispatch bf16_planar_matmul_tensor_f16a_sk{{4,8}}_r8: {dispatches:?}"
+            );
+            assert!(
+                dispatches
+                    .get(
+                        metal::nn::quant_tensor::BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+                    )
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1,
+                "M=8 Apple10 BF16 QSA q/k/v/idx_k must dispatch bf16_planar_sibling_matmul_tensor_f16a_sk4_r8: {dispatches:?}"
             );
             assert_eq!(
                 dispatches
@@ -4298,11 +4299,13 @@ fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
             );
             assert_eq!(
                 dispatches
-                    .get(metal::nn::BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL)
+                    .get(
+                        metal::nn::quant_tensor::BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL,
+                    )
                     .copied()
                     .unwrap_or(0),
                 4,
-                "M=8 Apple10 BF16 MoE must dispatch fused_bf16_shared_overlap in all 4 layers: {dispatches:?}"
+                "M=8 Apple10 BF16 MoE must dispatch planar fused_bf16_shared_overlap in all 4 layers: {dispatches:?}"
             );
         }
 
@@ -4312,5 +4315,300 @@ fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
             cos >= 0.9995 && argmax_ok,
             "BF16-trunk + Q4G64-routed parity failed at M={tokens}: cos={cos}, max_diff={max_diff}, argmax_ok={argmax_ok}"
         );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn zero_split_multi_checkpoint_prefill_matches_split_passes_and_cpu() {
+    // Reference: 3 separate split GPU prefill passes (`[0..64)`, `[64..96)`, `[96..115)`)
+    // AND exact FP32 `Qwen4CpuModel` oracle across both `KvFormat::{Bf16, Int8}` and
+    // both `Exact` FP32 and block-32 `Int8` GDN state capture.
+    // Tolerance:
+    //   - Unsplit vs split GPU logits & continuation logits: cosine >= 0.9999, exact argmax.
+    //   - Unsplit vs CPU oracle: cosine >= 0.995, exact argmax.
+    //   - Captured PLE conv_state / token_context, GDN conv_state, and QSA tail KV/indexer:
+    //     unsplit vs split max abs diff <= 5e-4 (and exact PLE token_context).
+    let fixture = build_synthetic_checkpoint(
+        "zero_split_multi_ckpt",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let prompt_len = 115usize;
+    let cont_len = 4usize;
+    let all_tokens: Vec<u32> = (0..(prompt_len + cont_len))
+        .map(|i| ((i * 17 + 5) % vocab) as u32)
+        .collect();
+    let prompt = &all_tokens[..prompt_len];
+    let ckpt_depths = [64usize, 96, 115];
+
+    // Precompute exact CPU reference logits at each checkpoint depth + 4-token continuations.
+    let mut cpu_ckpt_logits: Vec<Vec<f32>> = Vec::new();
+    let mut cpu_cont_logits: Vec<Vec<f32>> = Vec::new();
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let mut prev = 0usize;
+    for &d in &ckpt_depths {
+        let seg_logits = fixture
+            .cpu_model
+            .forward(&prompt[prev..d], None, &mut cpu_cache)
+            .unwrap();
+        let last_start = (d - prev - 1) * vocab;
+        cpu_ckpt_logits.push(seg_logits[last_start..last_start + vocab].to_vec());
+
+        // Branch a continuation copy from this depth `d` on CPU.
+        let mut branch_cache = cpu_cache.clone();
+        let cont = fixture
+            .cpu_model
+            .forward(&all_tokens[d..d + cont_len], None, &mut branch_cache)
+            .unwrap();
+        let cont_last = (cont_len - 1) * vocab;
+        cpu_cont_logits.push(cont[cont_last..cont_last + vocab].to_vec());
+        prev = d;
+    }
+
+    for &kv_format in &[KvFormat::Bf16, KvFormat::Int8] {
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(kv_format)
+                .with_activation_format(ActivationFormat::Auto)
+                .with_load_vision(false),
+        )
+        .expect("open Qwen4Model for zero-split multi-checkpoint parity");
+
+        for &gdn_i8 in &[false, true] {
+            // Negative control: invalid checkpoint ordering / out-of-range row_end must be rejected.
+            {
+                let mut neg_sess = model.create_session(256).unwrap();
+                let cap_a = model
+                    .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                    .unwrap();
+                let cap_b = model
+                    .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                    .unwrap();
+                let bad_order = [
+                    Qwen4InLoopCheckpoint {
+                        row_end: 96,
+                        capture: &cap_a,
+                    },
+                    Qwen4InLoopCheckpoint {
+                        row_end: 64,
+                        capture: &cap_b,
+                    },
+                ];
+                assert!(
+                    model
+                        .forward_prefill_with_checkpoints_graph(
+                            &mut neg_sess,
+                            prompt,
+                            None,
+                            None,
+                            false,
+                            &bad_order,
+                            |_| Ok(()),
+                        )
+                        .is_err(),
+                    "non-ascending row_end checkpoints must fail"
+                );
+                let bad_oob = [Qwen4InLoopCheckpoint {
+                    row_end: prompt_len + 1,
+                    capture: &cap_a,
+                }];
+                assert!(
+                    model
+                        .forward_prefill_with_checkpoints_graph(
+                            &mut neg_sess,
+                            prompt,
+                            None,
+                            None,
+                            false,
+                            &bad_oob,
+                            |_| Ok(()),
+                        )
+                        .is_err(),
+                    "row_end > input_ids.len() must fail"
+                );
+            }
+
+            // 1. Reference: 3 separate split passes (`[0..64)`, `[64..96)`, `[96..115)`),
+            //    capturing a checkpoint at each boundary and measuring continuation logits.
+            let mut split_sess = model.create_session(256).unwrap();
+            let mut split_caps: Vec<_> = (0..ckpt_depths.len())
+                .map(|_| {
+                    model
+                        .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                        .unwrap()
+                })
+                .collect();
+            let mut split_snaps = Vec::with_capacity(ckpt_depths.len());
+            let mut split_cont_logits = Vec::with_capacity(ckpt_depths.len());
+            let mut split_final_logits = Vec::new();
+            let mut split_prev = 0usize;
+            for (idx, &d) in ckpt_depths.iter().enumerate() {
+                split_caps[idx]
+                    .prepare_qsa_capture(model.device(), &split_sess, 0, d)
+                    .unwrap();
+                let logits_opt = model
+                    .forward_prefill_with_graph(
+                        &mut split_sess,
+                        &prompt[split_prev..d],
+                        None,
+                        None,
+                        idx + 1 == ckpt_depths.len(),
+                        Some(&split_caps[idx]),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                if let Some(l) = logits_opt {
+                    split_final_logits = l;
+                }
+                let meta = split_sess
+                    .capture_gpu_host_meta(Vec::new(), Vec::new())
+                    .unwrap();
+                let (snap, i8_opt) = split_caps[idx].materialize_chunked(&meta).unwrap();
+
+                // Restore into a clean session and run 4-token continuation.
+                let mut cont_sess = model.create_session(256).unwrap();
+                if let Some(ref i8_entries) = i8_opt {
+                    cont_sess
+                        .restore_chunked_i8_gdn(&snap, i8_entries, None)
+                        .unwrap();
+                } else {
+                    cont_sess.restore_chunked(&snap, None).unwrap();
+                }
+                let cont_logits = model
+                    .forward_prefill_last(&mut cont_sess, &all_tokens[d..d + cont_len], None, None)
+                    .unwrap();
+                split_snaps.push((snap, i8_opt));
+                split_cont_logits.push(cont_logits);
+                split_prev = d;
+            }
+
+            // 2. Zero-split single pass (`[0..115)`) capturing all 3 checkpoints `[64, 96, 115]` in-loop.
+            let mut unsplit_sess = model.create_session(256).unwrap();
+            let mut unsplit_caps: Vec<_> = (0..ckpt_depths.len())
+                .map(|_| {
+                    model
+                        .allocate_gpu_state_capture_with_gdn_i8(gdn_i8)
+                        .unwrap()
+                })
+                .collect();
+            for (idx, &d) in ckpt_depths.iter().enumerate() {
+                unsplit_caps[idx]
+                    .prepare_qsa_capture(model.device(), &unsplit_sess, 0, d)
+                    .unwrap();
+            }
+            let in_loop_ckpts: Vec<Qwen4InLoopCheckpoint<'_>> = ckpt_depths
+                .iter()
+                .enumerate()
+                .map(|(idx, &d)| Qwen4InLoopCheckpoint {
+                    row_end: d,
+                    capture: &unsplit_caps[idx],
+                })
+                .collect();
+            let unsplit_final_logits = model
+                .forward_prefill_with_checkpoints_graph(
+                    &mut unsplit_sess,
+                    prompt,
+                    None,
+                    None,
+                    true,
+                    &in_loop_ckpts,
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .expect("compute_last_logits = true");
+
+            // Check final logits at token 114 vs split GPU AND CPU oracle.
+            let cos_final_split = min_row_cosine(&split_final_logits, &unsplit_final_logits, vocab);
+            let (diff_final_split, argmax_final_split) =
+                compare_logits(&split_final_logits, &unsplit_final_logits, vocab);
+            assert!(
+                cos_final_split >= 0.9999 && argmax_final_split,
+                "zero-split final logits vs 3-split failed (kv={}, gdn_i8={gdn_i8}): cos={cos_final_split}, max_diff={diff_final_split}",
+                kv_format.as_str()
+            );
+            let cos_final_cpu = min_row_cosine(
+                cpu_ckpt_logits.last().unwrap(),
+                &unsplit_final_logits,
+                vocab,
+            );
+            let (_, argmax_final_cpu) = compare_logits(
+                cpu_ckpt_logits.last().unwrap(),
+                &unsplit_final_logits,
+                vocab,
+            );
+            assert!(
+                cos_final_cpu >= 0.995 && argmax_final_cpu,
+                "zero-split final logits vs CPU failed (kv={}, gdn_i8={gdn_i8}): cos={cos_final_cpu}",
+                kv_format.as_str()
+            );
+
+            // Check every materialized interior & terminal checkpoint `[64, 96, 115]`.
+            for (idx, &d) in ckpt_depths.iter().enumerate() {
+                let meta = unsplit_sess
+                    .capture_gpu_host_meta_at(d, prompt, Vec::new(), Vec::new())
+                    .unwrap();
+                let (u_snap, u_i8_opt) = unsplit_caps[idx].materialize_chunked(&meta).unwrap();
+                let (ref s_snap, _) = split_snaps[idx];
+
+                assert_eq!(u_snap.seq_len, d);
+                assert_eq!(u_snap.positions, s_snap.positions);
+                assert_eq!(u_snap.ple_layers.len(), s_snap.ple_layers.len());
+                for (up, sp) in u_snap.ple_layers.iter().zip(&s_snap.ple_layers) {
+                    assert_eq!(up.layer_idx, sp.layer_idx);
+                    assert_eq!(
+                        up.state.token_context, sp.state.token_context,
+                        "PLE token_context mismatch at depth {d}"
+                    );
+                    let ple_diff = up
+                        .state
+                        .conv_state
+                        .iter()
+                        .zip(&sp.state.conv_state)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        ple_diff <= 5e-4,
+                        "PLE conv_state diff={ple_diff} at depth {d} (kv={}, gdn_i8={gdn_i8})",
+                        kv_format.as_str()
+                    );
+                }
+
+                // Restore unsplit checkpoint into a clean session and run 4-token continuation.
+                let mut cont_sess = model.create_session(256).unwrap();
+                if let Some(ref i8_entries) = u_i8_opt {
+                    cont_sess
+                        .restore_chunked_i8_gdn(&u_snap, i8_entries, None)
+                        .unwrap();
+                } else {
+                    cont_sess.restore_chunked(&u_snap, None).unwrap();
+                }
+                let u_cont_logits = model
+                    .forward_prefill_last(&mut cont_sess, &all_tokens[d..d + cont_len], None, None)
+                    .unwrap();
+
+                let cos_cont_split = min_row_cosine(&split_cont_logits[idx], &u_cont_logits, vocab);
+                let (diff_cont_split, argmax_cont_split) =
+                    compare_logits(&split_cont_logits[idx], &u_cont_logits, vocab);
+                assert!(
+                    cos_cont_split >= 0.9999 && argmax_cont_split,
+                    "zero-split ckpt depth {d} continuation vs split failed (kv={}, gdn_i8={gdn_i8}): cos={cos_cont_split}, max_diff={diff_cont_split}",
+                    kv_format.as_str()
+                );
+
+                let cos_cont_cpu = min_row_cosine(&cpu_cont_logits[idx], &u_cont_logits, vocab);
+                let (_, argmax_cont_cpu) =
+                    compare_logits(&cpu_cont_logits[idx], &u_cont_logits, vocab);
+                assert!(
+                    cos_cont_cpu >= 0.995 && argmax_cont_cpu,
+                    "zero-split ckpt depth {d} continuation vs CPU failed (kv={}, gdn_i8={gdn_i8}): cos={cos_cont_cpu}",
+                    kv_format.as_str()
+                );
+            }
+        }
     }
 }

@@ -305,11 +305,14 @@ pub const MAX_BATCH_ROWS: usize = BATCH_DRAW_CAPACITY;
 pub const MAX_SPEC_CANDS: usize = 32;
 /// Maximum total proposed child edges uploaded in one `encode_spec_tree_reject_rows` batch.
 pub const MAX_SPEC_TREE_EDGES: usize = BATCH_DRAW_CAPACITY * 4;
+/// Byte stride between per-row GPU draw / tree-outcome slots in [`Sampler`].
+pub const BATCH_DRAW_STRIDE_BYTES: usize = 256;
 const BATCH_DRAW_CAPACITY: usize = 32;
-const BATCH_DRAW_STRIDE_BYTES: usize = 256;
 const OUTPUT_SLOT_COUNT: usize = 2;
-const SPEC_TREE_ALL_REJECTED: u32 = 0xFFFF_FFFF;
-const SPEC_TREE_NO_CANDIDATES: u32 = 0xFFFF_FFFE;
+/// Sentinel written into `spec_accepted_batch` when all proposed children were rejected.
+pub const SPEC_TREE_ALL_REJECTED: u32 = 0xFFFF_FFFF;
+/// Sentinel written into `spec_accepted_batch` when no finite candidates survived filtering.
+pub const SPEC_TREE_NO_CANDIDATES: u32 = 0xFFFF_FFFE;
 
 /// One draft step's sparse proposal distribution `q` for lossless Leviathan
 /// speculative rejection sampling on the GPU.
@@ -760,6 +763,29 @@ impl Sampler {
         self.scratch.banned.write_u32(&mask)?;
         self.scratch.counts.write_u32(&self.history.counts)?;
         Ok(())
+    }
+
+    /// Borrow the 256-byte-strided GPU chosen-token output buffer populated by
+    /// [`Self::encode_draw_rows`] (and the bonus-token output of
+    /// [`Self::encode_spec_tree_reject_rows_from_gpu_meta`]).
+    pub fn batch_draw_output_buffer(&self) -> &Buffer {
+        &self.scratch.chosen_batch
+    }
+
+    /// Borrow the 256-byte-strided GPU validity-flag output buffer paired with
+    /// [`Self::batch_draw_output_buffer`].
+    pub fn batch_draw_valid_buffer(&self) -> &Buffer {
+        &self.scratch.valid_batch
+    }
+
+    /// Borrow the 256-byte-strided `(spec_accepted_batch, chosen_batch)` GPU
+    /// output buffers populated by [`Self::encode_spec_tree_reject_rows`] and
+    /// [`Self::encode_spec_tree_reject_rows_from_gpu_meta`].
+    pub fn spec_tree_output_buffers(&self) -> (&Buffer, &Buffer) {
+        (
+            &self.scratch.spec_accepted_batch,
+            &self.scratch.chosen_batch,
+        )
     }
 
     /// Add one token to the penalty history.

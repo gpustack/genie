@@ -34,9 +34,11 @@ pub use blocks::NormWeightCentering;
 use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format, RowCacheScaleDtype};
 use metal::nn::linear_dispatch::{HardwareTier, LinearWeight};
 use metal::nn::quant_tensor::{
-    planar_q6_layout, planar_q8_layout, repack_q6_planar_cpu, repack_q6_to_planar,
-    repack_q8_planar_cpu, repack_q8_to_planar, PlanarAffineWeight, PlanarQ6Weight, PlanarQ8Weight,
-    PlanarSiblingWeight, Q6_REPACK_PLANAR_G64_KERNEL, Q8_REPACK_PLANAR_G64_KERNEL,
+    planar_bf16_layout, planar_q6_layout, planar_q8_layout, repack_bf16_planar_cpu,
+    repack_bf16_to_planar, repack_q6_planar_cpu, repack_q6_to_planar, repack_q8_planar_cpu,
+    repack_q8_to_planar, PlanarAffineWeight, PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight,
+    PlanarSiblingWeight, BF16_REPACK_PLANAR_G64_KERNEL, Q6_REPACK_PLANAR_G64_KERNEL,
+    Q8_REPACK_PLANAR_G64_KERNEL,
 };
 use metal::nn::{Buffer, Device, GpuError, MxuQ4Weight};
 use serde::Deserialize;
@@ -616,7 +618,7 @@ impl PlanarRepackBudget {
     }
 }
 
-/// Metal GPU weight handle supporting load-time 64-column planar `Q6G64`/`Q8G64`
+/// Metal GPU weight handle supporting load-time 64-column planar `Q6G64`/`Q8G64`/`BF16`
 /// alongside zero-copy `AffineG64`, `BF16`, and Apple10 `MxuQ4`.
 pub enum GpuPlanarOrAffineWeight {
     Bf16 {
@@ -627,6 +629,7 @@ pub enum GpuPlanarOrAffineWeight {
     AffineG64(GpuAffineWeight),
     MxuQ4(MxuQ4Weight),
     Planar(PlanarAffineWeight),
+    PlanarBf16(PlanarBf16Weight),
 }
 
 impl GpuPlanarOrAffineWeight {
@@ -641,12 +644,13 @@ impl GpuPlanarOrAffineWeight {
             Self::AffineG64(aff) => (aff.out_features, aff.in_features),
             Self::MxuQ4(mxu) => (mxu.out_features, mxu.in_features),
             Self::Planar(p) => p.shape(),
+            Self::PlanarBf16(p) => (p.out_features, p.in_features),
         }
     }
 
-    /// Whether this projection was repacked into 64-column planar `Q6G64`/`Q8G64` layout.
+    /// Whether this projection was repacked into 64-column planar layout (`Q6G64`, `Q8G64`, or `BF16`).
     pub const fn is_planar(&self) -> bool {
-        matches!(self, Self::Planar(_))
+        matches!(self, Self::Planar(_) | Self::PlanarBf16(_))
     }
 
     /// Borrow as a unified [`LinearWeight`] for `encode_linear` / `encode_linear_typed`
@@ -678,16 +682,22 @@ impl GpuPlanarOrAffineWeight {
             }),
             Self::Planar(PlanarAffineWeight::Q6(w)) => Some(LinearWeight::Q6G64Planar(w)),
             Self::Planar(PlanarAffineWeight::Q8(w)) => Some(LinearWeight::Q8G64Planar(w)),
+            Self::Planar(PlanarAffineWeight::Bf16(w)) | Self::PlanarBf16(w) => {
+                Some(LinearWeight::Bf16Planar(w))
+            }
             Self::MxuQ4(_) => None,
         }
     }
 
     /// Borrow as a [`PlanarSiblingWeight`] for fused multi-segment sibling prefill
-    /// (`q|k|v`, `qkv|z|ab`, `gate|up`) when backed by `PlanarQ6`, `PlanarQ8`, or `Bf16`.
+    /// (`q|k|v`, `qkv|z|ab`, `gate|up`) when backed by `PlanarQ6`, `PlanarQ8`, `PlanarBf16`, or `Bf16`.
     pub fn as_planar_sibling_weight(&self) -> Option<PlanarSiblingWeight<'_>> {
         match self {
             Self::Planar(PlanarAffineWeight::Q6(w)) => Some(PlanarSiblingWeight::PlanarQ6(w)),
             Self::Planar(PlanarAffineWeight::Q8(w)) => Some(PlanarSiblingWeight::PlanarQ8(w)),
+            Self::Planar(PlanarAffineWeight::Bf16(w)) | Self::PlanarBf16(w) => {
+                Some(PlanarSiblingWeight::PlanarBf16(w))
+            }
             Self::Bf16 {
                 out_features,
                 in_features,
@@ -744,6 +754,10 @@ impl fmt::Debug for GpuPlanarOrAffineWeight {
                 .finish(),
             Self::Planar(p) => f
                 .debug_tuple("GpuPlanarOrAffineWeight::Planar")
+                .field(p)
+                .finish(),
+            Self::PlanarBf16(p) => f
+                .debug_tuple("GpuPlanarOrAffineWeight::PlanarBf16")
                 .field(p)
                 .finish(),
         }
@@ -2440,10 +2454,60 @@ impl<'a> Qwen4UploadContext<'a> {
         Ok(GpuPlanarOrAffineWeight::Planar(planar))
     }
 
+    /// Repack an already-uploaded row-major `BF16` weight buffer into 64-column planar layout
+    /// (`PlanarBf16Weight`) and immediately release the source `weight` buffer before returning,
+    /// or return `GpuPlanarOrAffineWeight::Bf16` unmodified when non-TensorOps, ineligible, or
+    /// when `budget` forbids transient scratch.
+    pub fn repack_bf16_to_planar_releasing_source(
+        &self,
+        out_features: usize,
+        in_features: usize,
+        weight: Buffer,
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<GpuPlanarOrAffineWeight, Qwen4WeightError> {
+        if !self.supports_planar_tensor_ops()
+            || out_features < 32
+            || !in_features.is_multiple_of(QUANT_GROUP_64)
+        {
+            return Ok(GpuPlanarOrAffineWeight::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            });
+        }
+        let planar_bytes = planar_bf16_layout(out_features, in_features)?.total_bytes;
+        let released_source_bytes = weight.len();
+        if !budget.try_reserve_owned_gpu_repack(self.device, planar_bytes, released_source_bytes) {
+            return Ok(GpuPlanarOrAffineWeight::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            });
+        }
+        let planar = if self
+            .device
+            .max_threads_per_threadgroup(BF16_REPACK_PLANAR_G64_KERNEL)
+            .is_some()
+        {
+            let p = repack_bf16_to_planar(self.device, out_features, in_features, &weight)?;
+            drop(weight);
+            p
+        } else {
+            let raw = weight.read_range(0, weight.len())?;
+            drop(weight);
+            let (layout, bytes) = repack_bf16_planar_cpu(out_features, in_features, &raw)?;
+            drop(raw);
+            let storage = self.upload_bytes(&bytes)?;
+            PlanarBf16Weight::new(storage, layout.plane_offset, out_features, in_features)?
+        };
+        Ok(GpuPlanarOrAffineWeight::PlanarBf16(planar))
+    }
+
     /// Stream-load and repack a single linear projection into 64-column planar layout
-    /// (`Q6`/`Q8`, supporting both `G64` and direct `G128 -> G64` in one pass) while
-    /// releasing any temporary source buffers immediately, or fall back cleanly to
-    /// zero-copy `AffineG64` when `budget` forbids extra UMA usage.
+    /// (`Q6`/`Q8`, supporting both `G64` and direct `G128 -> G64` in one pass, plus `BF16`
+    /// when `in_features % 64 == 0 && out_features >= 32`) while releasing any temporary source
+    /// buffers immediately, or fall back cleanly to zero-copy `AffineG64`/`Bf16` when `budget`
+    /// forbids extra UMA usage.
     pub fn upload_linear_planar_streaming(
         &self,
         spec: &LinearTensorSpec,
@@ -2455,6 +2519,49 @@ impl<'a> Qwen4UploadContext<'a> {
             scale_dtype,
         } = spec.format
         else {
+            if spec.format == LinearFormat::Bf16
+                && self.supports_planar_tensor_ops()
+                && spec.out_features >= 32
+                && spec.in_features.is_multiple_of(QUANT_GROUP_64)
+            {
+                let out_features = spec.out_features;
+                let in_features = spec.in_features;
+                let planar_bytes = planar_bf16_layout(out_features, in_features)?.total_bytes;
+                if self.tensor_is_zero_copy_view(&spec.weight, WEIGHT_BUFFER_ALIGNMENT) {
+                    if self
+                        .device
+                        .max_threads_per_threadgroup(BF16_REPACK_PLANAR_G64_KERNEL)
+                        .is_some()
+                        && budget.try_reserve_zero_copy_repack(self.device, planar_bytes)
+                    {
+                        let src_w = self.upload_raw(&spec.weight, WEIGHT_BUFFER_ALIGNMENT)?;
+                        let planar =
+                            repack_bf16_to_planar(self.device, out_features, in_features, &src_w)?;
+                        drop(src_w);
+                        return Ok(GpuPlanarOrAffineWeight::PlanarBf16(planar));
+                    }
+                    return Ok(self.upload_linear(spec)?.into());
+                }
+                let avoided_gpu_bytes = spec.weight.byte_len;
+                if budget.try_reserve_streaming_cpu_repack(
+                    self.device,
+                    planar_bytes,
+                    avoided_gpu_bytes,
+                ) {
+                    let raw = self.read_tensor_bytes(&spec.weight)?;
+                    let (layout, planar_raw) =
+                        repack_bf16_planar_cpu(out_features, in_features, &raw)?;
+                    drop(raw);
+                    let storage = self.upload_bytes(&planar_raw)?;
+                    drop(planar_raw);
+                    return Ok(GpuPlanarOrAffineWeight::PlanarBf16(PlanarBf16Weight::new(
+                        storage,
+                        layout.plane_offset,
+                        out_features,
+                        in_features,
+                    )?));
+                }
+            }
             return Ok(self.upload_linear(spec)?.into());
         };
         if !self.supports_planar_tensor_ops() || !matches!(bits, QuantBits::Q6 | QuantBits::Q8) {

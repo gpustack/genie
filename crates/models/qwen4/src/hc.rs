@@ -17,13 +17,15 @@ use std::fmt;
 
 use metal::nn::moe::{
     encode_hc_up_gated_mix_q8_g64_m16_typed, encode_hc_up_gated_mix_q8_g64_r32_typed,
-    encode_q8_matmul_sg_tensor_m16_sk8_part_typed, HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
-    HC_UP_GATED_MIX_Q8_G64_R32_KERNEL, Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    encode_q8_matmul_sg_tensor_m16_sk8_part_typed, encode_q8_matmul_sg_tensor_r32_sk8_part_typed,
+    HC_UP_GATED_MIX_Q8_G64_M16_KERNEL, HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
+    Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL, Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
 };
 use metal::nn::quant_tensor::{
-    encode_bf16_to_i8_g64_typed, encode_planar_siblings_bf16a_typed, encode_q6_repack_planar_g64,
-    encode_q8_repack_planar_g64, planar_q6_layout, planar_q8_layout, PlanarAffineWeight,
-    PlanarQ6Weight, PlanarQ8Weight, PlanarSiblingLeg, PlanarSiblingWeight,
+    encode_bf16_repack_planar_g64, encode_bf16_to_i8_g64_typed, encode_planar_siblings_bf16a_typed,
+    encode_q6_repack_planar_g64, encode_q8_repack_planar_g64, planar_bf16_layout, planar_q6_layout,
+    planar_q8_layout, PlanarAffineWeight, PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight,
+    PlanarSiblingLeg, PlanarSiblingWeight, BF16_REPACK_PLANAR_G64_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL, Q6_REPACK_PLANAR_G64_KERNEL,
     Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL, Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
     Q8_MATMUL_TENSOR_W8A8_KERNEL, Q8_REPACK_PLANAR_G64_KERNEL,
@@ -850,10 +852,10 @@ pub(crate) fn repack_linear_to_mxu_in_place(
     Ok(())
 }
 
-/// Repack a single `Q6G64` or `Q8G64` [`GpuLinearWeight`] into a GPU-private
+/// Repack a single `Q6G64`, `Q8G64`, or `BF16` [`GpuLinearWeight`] into a GPU-private
 /// (`StorageModePrivate`) 64-column planar [`PlanarAffineWeight`] inside a
 /// batched load-time encoder, respecting [`PlanarRepackBudget`] and leaving the
-/// original `AffineG64` view intact for `M <= 16` decode/verify kernels.
+/// original `AffineG64`/`Bf16` view intact for `M = 1` decode kernels.
 pub(crate) fn repack_affine_to_planar_private(
     device: &Device,
     encoder: &Encoder<'_>,
@@ -862,6 +864,12 @@ pub(crate) fn repack_affine_to_planar_private(
 ) -> Result<Option<PlanarAffineWeight>, GpuError> {
     if !device.supports_w4a8_mxu() {
         return Ok(None);
+    }
+    if matches!(weight, GpuLinearWeight::Bf16 { .. }) {
+        return Ok(
+            repack_bf16_to_planar_private(device, encoder, weight, budget)?
+                .map(PlanarAffineWeight::Bf16),
+        );
     }
     let GpuLinearWeight::AffineG64(aff) = weight else {
         return Ok(None);
@@ -943,6 +951,68 @@ pub(crate) fn repack_affine_to_planar_private(
     }
 }
 
+/// Repack a dense `BF16` [`GpuLinearWeight`] (`in_features % 64 == 0`, `out_features >= 32`)
+/// into a GPU-private (`StorageModePrivate`) 64-column planar [`PlanarBf16Weight`] inside a
+/// batched load-time encoder, respecting [`PlanarRepackBudget`].
+pub fn repack_bf16_to_planar_private(
+    device: &Device,
+    encoder: &Encoder<'_>,
+    weight: &GpuLinearWeight,
+    budget: &mut PlanarRepackBudget,
+) -> Result<Option<PlanarBf16Weight>, GpuError> {
+    if !device.supports_w4a8_mxu() {
+        return Ok(None);
+    }
+    let GpuLinearWeight::Bf16 {
+        out_features,
+        in_features,
+        weight: src_bf16,
+    } = weight
+    else {
+        return Ok(None);
+    };
+    if *out_features < 32
+        || !in_features.is_multiple_of(64)
+        || !src_bf16.gpu_address().is_multiple_of(8)
+        || device
+            .max_threads_per_threadgroup(BF16_REPACK_PLANAR_G64_KERNEL)
+            .is_none()
+    {
+        return Ok(None);
+    }
+    let layout = planar_bf16_layout(*out_features, *in_features)?;
+    if !budget.try_reserve_zero_copy_repack(device, layout.total_bytes) {
+        return Ok(None);
+    }
+    let storage = device.buffer_private(layout.total_bytes)?;
+    let dst = PlanarBf16Weight::new(storage, layout.plane_offset, *out_features, *in_features)?;
+    encode_bf16_repack_planar_g64(encoder, *out_features, *in_features, src_bf16, &dst)?;
+    Ok(Some(dst))
+}
+
+/// Borrow a dense `BF16` [`GpuLinearWeight`] + optional [`PlanarBf16Weight`] as a
+/// [`PlanarSiblingWeight`], preferring the 64-col planar representation when available.
+pub fn as_planar_bf16_sibling_weight<'a>(
+    weight: &'a GpuLinearWeight,
+    planar_bf16: Option<&'a PlanarBf16Weight>,
+) -> Option<PlanarSiblingWeight<'a>> {
+    if let Some(pl) = planar_bf16 {
+        return Some(PlanarSiblingWeight::PlanarBf16(pl));
+    }
+    match weight {
+        GpuLinearWeight::Bf16 {
+            out_features,
+            in_features,
+            weight,
+        } if in_features.is_multiple_of(64) => Some(PlanarSiblingWeight::DenseBf16 {
+            weight,
+            out_features: *out_features,
+            in_features: *in_features,
+        }),
+        _ => None,
+    }
+}
+
 /// Borrow a [`GpuLinearWeight`] + optional [`PlanarAffineWeight`] as a
 /// [`PlanarSiblingWeight`] for 1-launch fused sibling prefill (`q|k|v`,
 /// `qkv|z|b|a`, `gate|up`, `router|shared_gate`).
@@ -954,6 +1024,7 @@ pub(crate) fn as_planar_sibling_weight<'a>(
         return Some(match pl {
             PlanarAffineWeight::Q6(w) => PlanarSiblingWeight::PlanarQ6(w),
             PlanarAffineWeight::Q8(w) => PlanarSiblingWeight::PlanarQ8(w),
+            PlanarAffineWeight::Bf16(w) => PlanarSiblingWeight::PlanarBf16(w),
         });
     }
     match weight {
@@ -1390,7 +1461,7 @@ impl HcGpuScratch {
 
         let down_raw_bytes = (max_tokens * (hc_lowrank + hc_count) * size_of::<f32>())
             .max(hc_mxu_r1_part_bytes(hc_lowrank, hc_count))
-            .max(8 * max_tokens.min(16) * (hc_lowrank + hc_count) * size_of::<f32>());
+            .max(8 * max_tokens.min(32) * (hc_lowrank + hc_count) * size_of::<f32>());
 
         let normed_bytes = (max_tokens * hc_hidden * size_of::<f32>())
             .max(padded_rows * hc_hidden * size_of::<u16>());
@@ -1500,6 +1571,7 @@ fn encode_hc_bf16_linear(
         let linear_w = match pl {
             PlanarAffineWeight::Q6(w) => LinearWeight::Q6G64Planar(w),
             PlanarAffineWeight::Q8(w) => LinearWeight::Q8G64Planar(w),
+            PlanarAffineWeight::Bf16(w) => LinearWeight::Bf16Planar(w),
         };
         let params = LinearParams {
             rows,
@@ -2476,25 +2548,42 @@ pub fn encode_hc_mix_prefill_with_options(
         }
     }
 
-    // Fast Path 2b: Multi-token (`tokens in 2..=16`) Apple10 `Q8G64` 2D Split-K down +
-    // fused 4-stream `hc_up_gated_mix_q8_g64_m16` -> FP32 `mixed_out` + contiguous raw FP16.
-    if (2..=16).contains(&tokens)
+    // Fast Path 2b: Multi-token (`tokens in 2..=32`) Apple10 `Q8G64` 2D Split-K down +
+    // fused 4-stream `hc_up_gated_mix_q8_g64_{m16,r32}` -> FP32 `mixed_out` + contiguous raw FP16.
+    let is_r32_splitk = tokens > 16;
+    let down_part_ok = if is_r32_splitk {
+        encoder
+            .device()
+            .max_threads_per_threadgroup(Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL)
+            .is_some()
+    } else {
+        encoder
+            .device()
+            .max_threads_per_threadgroup(Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL)
+            .is_some()
+    };
+    let up_mix_ok = if is_r32_splitk {
+        encoder
+            .device()
+            .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_R32_KERNEL)
+            .is_some()
+    } else {
+        encoder
+            .device()
+            .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_M16_KERNEL)
+            .is_some()
+    };
+    if (2..=32).contains(&tokens)
         && weights.hc_count == 4
         && weights.hidden_size.is_multiple_of(64)
         && weights.hc_lowrank.is_multiple_of(64)
         && hc_hidden >= 2048
-        && encoder
-            .device()
-            .max_threads_per_threadgroup(Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL)
-            .is_some()
+        && down_part_ok
         && encoder
             .device()
             .max_threads_per_threadgroup(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL)
             .is_some()
-        && encoder
-            .device()
-            .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_M16_KERNEL)
-            .is_some()
+        && up_mix_ok
     {
         if let GpuLinearWeight::AffineG64(up_q8) = &weights.input_mix_up {
             if up_q8.bits == QuantBits::Q8 {
@@ -2571,16 +2660,29 @@ pub fn encode_hc_mix_prefill_with_options(
                                 hc_hidden,
                             )?,
                         };
-                        encode_q8_matmul_sg_tensor_m16_sk8_part_typed(
-                            encoder,
-                            down_q8.out_features,
-                            stride,
-                            &norm_raw,
-                            &down_q8.weight,
-                            &down_q8.scales,
-                            &down_q8.biases,
-                            &scratch.down_raw,
-                        )?;
+                        if is_r32_splitk {
+                            encode_q8_matmul_sg_tensor_r32_sk8_part_typed(
+                                encoder,
+                                down_q8.out_features,
+                                stride,
+                                &norm_raw,
+                                &down_q8.weight,
+                                &down_q8.scales,
+                                &down_q8.biases,
+                                &scratch.down_raw,
+                            )?;
+                        } else {
+                            encode_q8_matmul_sg_tensor_m16_sk8_part_typed(
+                                encoder,
+                                down_q8.out_features,
+                                stride,
+                                &norm_raw,
+                                &down_q8.weight,
+                                &down_q8.scales,
+                                &down_q8.biases,
+                                &scratch.down_raw,
+                            )?;
+                        }
                         let down_raw = encode_hc_split_silu_inject_to_f16_splitk_into(
                             encoder,
                             tokens,
@@ -2594,18 +2696,33 @@ pub fn encode_hc_mix_prefill_with_options(
                             inj_dst,
                         )?;
                         let mixed_half = mixed_f16_out.map(|(mh, _)| mh);
-                        let mixed_act = encode_hc_up_gated_mix_q8_g64_m16_typed(
-                            encoder,
-                            weights.hidden_size,
-                            inv_scale,
-                            &down_raw,
-                            &up_q8.weight,
-                            &up_q8.scales,
-                            &up_q8.biases,
-                            &scratch.normed,
-                            mixed_out,
-                            mixed_half,
-                        )?;
+                        let mixed_act = if is_r32_splitk {
+                            encode_hc_up_gated_mix_q8_g64_r32_typed(
+                                encoder,
+                                weights.hidden_size,
+                                inv_scale,
+                                &down_raw,
+                                &up_q8.weight,
+                                &up_q8.scales,
+                                &up_q8.biases,
+                                &scratch.normed,
+                                mixed_out,
+                                mixed_half,
+                            )?
+                        } else {
+                            encode_hc_up_gated_mix_q8_g64_m16_typed(
+                                encoder,
+                                weights.hidden_size,
+                                inv_scale,
+                                &down_raw,
+                                &up_q8.weight,
+                                &up_q8.scales,
+                                &up_q8.biases,
+                                &scratch.normed,
+                                mixed_out,
+                                mixed_half,
+                            )?
+                        };
                         if let Some((inject_w, inj_w, inj_out, inj_in, sep_inj_dst)) =
                             sep_bf16_inject
                         {
@@ -4502,6 +4619,16 @@ mod tests {
             && device
                 .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_M16_KERNEL)
                 .is_some();
+        let has_fast_2b_r32 = tier == HardwareTier::TensorOps
+            && device
+                .max_threads_per_threadgroup(Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL)
+                .is_some()
+            && device
+                .max_threads_per_threadgroup(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL)
+                .is_some()
+            && device
+                .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_R32_KERNEL)
+                .is_some();
         let has_fast_2c = tier == HardwareTier::TensorOps
             && device
                 .max_threads_per_threadgroup(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL)
@@ -4607,7 +4734,23 @@ mod tests {
                         );
                     }
                 }
-                if tokens > 16
+                if (17..=32).contains(&tokens) && has_fast_2b_r32 {
+                    assert!(
+                        matches!(staged_mixed, Some(StagedAct::RawF16(_))),
+                        "tokens={tokens} pre_staged={pre_staged} must hit Fast Path 2b (r32) and emit RawF16"
+                    );
+                    for expected in [
+                        Q8_MATMUL_SG_TENSOR_R32_SK8_PART_KERNEL,
+                        HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
+                        metal::nn::BF16_SPLITK_PARTIAL_KERNEL,
+                        metal::nn::BF16_SPLITK_REDUCE_KERNEL,
+                    ] {
+                        assert!(
+                            dispatches.get(expected).copied().unwrap_or(0) >= 1,
+                            "tokens={tokens} pre_staged={pre_staged} Fast Path 2b (r32) missing kernel {expected}: {dispatches:?}"
+                        );
+                    }
+                } else if tokens > 16
                     && (tokens <= 32 || tokens == q4_tensor_padded_rows(tokens))
                     && has_fast_2c
                 {

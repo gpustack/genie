@@ -73,15 +73,20 @@ impl PreparedBatchTreeScores {
 
 use metal::dflash::{
     encode_bf16_matmul_strided, encode_block_rows_gather, encode_capture_gather_at,
-    encode_conv_residual_stage, encode_conv_residual_stage_batched, encode_conv_stage,
-    encode_conv_stage_batched, encode_conv_stage_to_f16_rowsums, encode_draft_attention_bf16,
-    encode_draft_context_kv_ring_bf16, encode_draft_context_kv_ring_bf16_pair,
-    encode_draft_ring_write_bf16, encode_draft_split_qkv_rope, encode_fp8_block_matmul_strided,
-    encode_rmsnorm, encode_rmsnorm_to_f16_rowsums, encode_select_candidates,
-    encode_select_candidates_batch, encode_select_candidates_subset, encode_select_edges,
-    encode_select_edges_batch, encode_select_walk_configured, encode_swiglu, Bf16Shape,
-    ConvBuffers, ConvShape, DflashError, DraftAttentionShape, Fp8Shape, SelectGeometry,
-    SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
+    encode_capture_gather_indirect, encode_conv_residual_stage, encode_conv_residual_stage_batched,
+    encode_conv_stage, encode_conv_stage_batched, encode_conv_stage_to_f16_rowsums,
+    encode_draft_ahead_prepare, encode_draft_attention_bf16, encode_draft_attention_bf16_indirect,
+    encode_draft_context_kv_ring_ahead, encode_draft_context_kv_ring_bf16,
+    encode_draft_context_kv_ring_bf16_pair, encode_draft_ring_write_bf16,
+    encode_draft_split_qkv_rope, encode_fp8_block_matmul_strided, encode_rmsnorm,
+    encode_rmsnorm_to_f16_rowsums, encode_select_candidates, encode_select_candidates_batch,
+    encode_select_candidates_subset, encode_select_edges, encode_select_edges_batch,
+    encode_select_walk_configured, encode_swiglu, Bf16Shape, ConvBuffers, ConvShape, DflashError,
+    DraftAheadLaneConfig, DraftAheadLaneMeta, DraftAheadPrepareParams, DraftAttentionShape,
+    Fp8Shape, SelectGeometry, SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL,
+    CAPTURE_GATHER_INDIRECT_KERNEL, CONTEXT_KV_RING_AHEAD_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
+    DRAFT_AHEAD_LANE_META_BYTES, DRAFT_AHEAD_MAX_LANES, DRAFT_AHEAD_MAX_WIDTH,
+    DRAFT_AHEAD_PREPARE_KERNEL,
 };
 use metal::nn::moe::{
     encode_copy_bf16_unpadded, encode_q4_matmul_tensor_f16_fast_typed, COPY_BF16_VEC4_KERNEL,
@@ -108,8 +113,8 @@ use metal::nn::{
     encode_skinny_f32_to_f16_rowsums_into, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
     encode_swiglu_f32_to_f16_rowsums, q4_row_consolidated, q4_row_serves, q4_tensor_padded_rows,
     q4_wide_serves, repack_q4_slices_to_mxu, skinny_padded_rows, skinny_row_sums_bytes,
-    w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer, Device, Encoder, F32Act,
-    GpuError, HalfMmaMatmulShape, HardwareTier, MxuEpilogue, MxuF16G64Act, MxuGroupSize,
+    w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer, CommandTicket, Device, Encoder,
+    F32Act, GpuError, HalfMmaMatmulShape, HardwareTier, MxuEpilogue, MxuF16G64Act, MxuGroupSize,
     MxuQ4Weight, RawBf16Act, RawF16Act, SkinnyF16Act, TensorMatmulShape, W4A8Int8Act, WeightFormat,
     BF16_F16A_TENSOR_KERNEL, BF16_F16A_TENSOR_M64_KERNEL, BF16_F16A_TENSOR_SK4_M16_KERNEL,
     BF16_F16A_TENSOR_SK4_N32_M16_KERNEL, BF16_F16A_TENSOR_SK4_R8_KERNEL,
@@ -152,6 +157,9 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "dflash_draft_context_kv",
     CONTEXT_KV_RING_BF16_PAIR_KERNEL,
     "dflash_capture_gather",
+    DRAFT_AHEAD_PREPARE_KERNEL,
+    CAPTURE_GATHER_INDIRECT_KERNEL,
+    CONTEXT_KV_RING_AHEAD_KERNEL,
     "dflash_select_candidates",
     "dflash_select_edges",
     "dflash_select_walk",
@@ -3262,6 +3270,7 @@ pub struct Drafter {
     uzu: Option<Box<crate::uzu_speculator::UzuSpeculator>>,
     batched_commit_scratch: std::sync::Mutex<Option<BatchedCommitScratch>>,
     rope_inv_freq: Vec<f32>,
+    rope_inv_freq_buf: std::sync::Mutex<Option<Buffer>>,
     active_vocab_size: AtomicUsize,
     requested_subset_leading: AtomicUsize,
     batch_subset_leading: AtomicUsize,
@@ -3316,6 +3325,7 @@ impl Drafter {
                 uzu: Some(Box::new(uzu)),
                 batched_commit_scratch: std::sync::Mutex::new(None),
                 rope_inv_freq,
+                rope_inv_freq_buf: std::sync::Mutex::new(None),
                 active_vocab_size: AtomicUsize::new(vocab_size),
                 requested_subset_leading: AtomicUsize::new(0),
                 batch_subset_leading: AtomicUsize::new(0),
@@ -3357,6 +3367,7 @@ impl Drafter {
             uzu: None,
             batched_commit_scratch: std::sync::Mutex::new(None),
             rope_inv_freq,
+            rope_inv_freq_buf: std::sync::Mutex::new(None),
             active_vocab_size: AtomicUsize::new(vocab_size),
             requested_subset_leading: AtomicUsize::new(0),
             batch_subset_leading: AtomicUsize::new(0),
@@ -5041,6 +5052,17 @@ impl Drafter {
                     || (matches!(l.k_proj, DrafterWeight::Bf16 { .. })
                         && matches!(l.v_proj, DrafterWeight::Bf16 { .. }))
             });
+        let all_kv_bf16_fused = !all_kv_q4
+            && weights.layers.iter().all(|l| {
+                matches!(
+                    l.kv_fused,
+                    Some(DrafterWeight::Bf16 { in_features, .. }) if in_features.is_multiple_of(16)
+                )
+            });
+        let supports_bf16_f16a_tensor = device.supports_bf16_f16a_tensor_matmul()
+            && device
+                .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                .is_some();
 
         let encoder = device.encode()?;
         let outcome = (|| -> Result<(), DrafterError> {
@@ -5141,6 +5163,26 @@ impl Drafter {
                             )?;
                         }
                     }
+                    DrafterWeight::Bf16 { .. }
+                        if (9..=16).contains(&chunk) && supports_bf16_f16a_tensor =>
+                    {
+                        if !Self::encode_bf16_commit_projection_fast(
+                            &encoder,
+                            &weights.capture_projection,
+                            chunk,
+                            capture_buf,
+                            x_half_buf,
+                            committed_buf,
+                        )? {
+                            self.encode_projection(
+                                &encoder,
+                                &weights.capture_projection,
+                                chunk,
+                                capture_buf,
+                                committed_buf,
+                            )?;
+                        }
+                    }
                     DrafterWeight::Bf16 {
                         bits,
                         out_features,
@@ -5190,8 +5232,13 @@ impl Drafter {
                 // 3. Shared activation conversion across all drafter layers when eligible.
                 let kv_tensor_q4 = chunk > 16 && all_kv_q4 && supports_tensor;
                 let kv_wide_q4 = chunk > 16 && all_kv_q4 && supports_wide_mma;
+                let kv_tensor_bf16_f16a = (9..=16).contains(&chunk)
+                    && all_kv_bf16_fused
+                    && supports_bf16_f16a_tensor
+                    && x_half_buf.len()
+                        >= q4_tensor_padded_rows(chunk) * geometry.hidden * size_of::<u16>();
                 let kv_tensor_bf16 = chunk > 16 && all_kv_bf16 && supports_tensor;
-                let kv_tensor_f16_act = if kv_tensor_q4 {
+                let kv_tensor_f16_act = if kv_tensor_q4 || kv_tensor_bf16_f16a {
                     Some(encode_f32_to_f16_into(
                         &encoder,
                         hidden_buf,
@@ -5202,7 +5249,7 @@ impl Drafter {
                 } else {
                     None
                 };
-                let kv_wide_f16_act = if !kv_tensor_q4 && kv_wide_q4 {
+                let kv_wide_f16_act = if !kv_tensor_q4 && !kv_tensor_bf16_f16a && kv_wide_q4 {
                     encode_mma_f32_to_f16(
                         &encoder,
                         chunk,
@@ -5218,20 +5265,41 @@ impl Drafter {
                 } else {
                     None
                 };
-                let kv_tensor_bf16_act = if !kv_tensor_q4 && !kv_wide_q4 && kv_tensor_bf16 {
-                    Some(encode_f32_to_bf16_into(
-                        &encoder,
-                        hidden_buf,
-                        x_half_buf,
-                        chunk,
-                        geometry.hidden,
-                    )?)
-                } else {
-                    None
-                };
+                let kv_tensor_bf16_act =
+                    if !kv_tensor_q4 && !kv_tensor_bf16_f16a && !kv_wide_q4 && kv_tensor_bf16 {
+                        Some(encode_f32_to_bf16_into(
+                            &encoder,
+                            hidden_buf,
+                            x_half_buf,
+                            chunk,
+                            geometry.hidden,
+                        )?)
+                    } else {
+                        None
+                    };
 
                 for (index, layer) in weights.layers.iter().enumerate() {
-                    let (k_off, v_off, stride) = if let Some(ref f16_act) = kv_tensor_f16_act {
+                    let (k_off, v_off, stride) = if kv_tensor_bf16_f16a {
+                        let f16_act = kv_tensor_f16_act.as_ref().expect("converted above");
+                        let Some(DrafterWeight::Bf16 {
+                            bits,
+                            out_features,
+                            in_features,
+                        }) = layer.kv_fused.as_ref()
+                        else {
+                            unreachable!("checked all_kv_bf16_fused");
+                        };
+                        encode_bf16_f16a_matmul_tensor_f16(
+                            &encoder,
+                            chunk,
+                            *out_features,
+                            *in_features,
+                            f16_act.buf(),
+                            bits,
+                            qkv_buf,
+                        )?;
+                        (0, attention.kv_dim, 2 * attention.kv_dim)
+                    } else if let Some(ref f16_act) = kv_tensor_f16_act {
                         let Some(DrafterWeight::Q4Affine {
                             packed,
                             scales,
@@ -6747,6 +6815,8 @@ pub struct DrafterBatchScratch {
     pub select_tokens: Buffer,
     pub select_count: Buffer,
     pub select_confidence: Buffer,
+    /// Shared per-lane metadata written on GPU by `dflash_draft_ahead_prepare` (`8 x 128 B`).
+    pub draft_ahead_meta: Buffer,
 }
 
 impl fmt::Debug for DrafterBatchScratch {
@@ -6832,6 +6902,9 @@ impl DrafterBatchScratch {
             select_tokens: device.buffer(allocation(max_lanes * tokens_out_stride))?,
             select_count: device.buffer(allocation(max_lanes * count_stride))?,
             select_confidence: device.buffer(allocation(max_lanes * tokens_out_stride))?,
+            draft_ahead_meta: device.buffer(allocation(
+                DRAFT_AHEAD_MAX_LANES * DRAFT_AHEAD_LANE_META_BYTES,
+            ))?,
         })
     }
 
@@ -6844,6 +6917,26 @@ impl DrafterBatchScratch {
     ) -> Result<(), DrafterError> {
         if needed_lanes > self.max_lanes {
             *self = Self::new(device, geometry, selector, needed_lanes)?;
+        }
+        Ok(())
+    }
+
+    /// Ensure `batch` can hold both `needed_lanes` draft lanes and
+    /// `needed_lanes * max_commit_rows` indirect commit rows for `draft_ahead`.
+    pub fn ensure_draft_ahead_capacity(
+        &mut self,
+        device: &Device,
+        geometry: &DrafterGeometry,
+        selector: SelectorGeometry,
+        needed_lanes: usize,
+        max_commit_rows: usize,
+    ) -> Result<(), DrafterError> {
+        let block = geometry.block_size.max(1);
+        let commit_rows = needed_lanes.saturating_mul(max_commit_rows);
+        let rows_needed = commit_rows.max(needed_lanes.saturating_mul(block));
+        let lanes_for_rows = rows_needed.div_ceil(block).max(needed_lanes).max(2);
+        if needed_lanes > self.max_lanes || rows_needed > self.max_rows {
+            *self = Self::new(device, geometry, selector, lanes_for_rows)?;
         }
         Ok(())
     }
@@ -6879,6 +6972,197 @@ impl DrafterBatchScratch {
             + self.select_tokens.len()
             + self.select_count.len()
             + self.select_confidence.len()
+            + self.draft_ahead_meta.len()
+    }
+}
+
+/// Per-lane descriptor for speculative `draft_ahead` tail execution (`S6`).
+pub struct DraftAheadLaneInput<'a> {
+    /// Stable caller-assigned lane/request identifier checked by `matches_next_cycle`.
+    pub lane_id: u64,
+    /// Drafter context whose BF16 KV rings are updated indirectly for `d < kept_count`.
+    pub context: &'a DrafterContext,
+    /// Pre-commit ring position (`context.committed as usize` before cycle `t`'s accepted rows).
+    pub snap_pos: usize,
+    /// Row offset of this lane's verify block inside the target's `CapturePlan`.
+    pub verify_row_offset: usize,
+    /// Token/parent offset of this lane inside `verify_tokens` / `verify_parent`.
+    pub verify_token_offset: usize,
+    /// Maximum verify tree width encoded for this lane (`1..=16`).
+    pub fixed_width: usize,
+    /// Remaining emission budget (`max_tokens` / `max_context`) for this lane (`>= 1`).
+    pub max_retained: usize,
+    /// Whether cycle `t` used stochastic tree rejection (`true`) or greedy draws (`false`).
+    pub is_stochastic: bool,
+    /// Whether cycle `t` verified a branched tree (`true`) or linear chain (`false`).
+    pub is_tree: bool,
+    /// Whether EOS tokens are ignored for this lane.
+    pub ignore_eos: bool,
+    /// `Sampler::batch_draw_output_buffer` (`256`-byte strided `u32`).
+    pub sampler_chosen: &'a Buffer,
+    /// `Sampler::batch_draw_valid_buffer` (`256`-byte strided `u32`).
+    pub sampler_valid: &'a Buffer,
+    /// `Sampler::spec_tree_output_buffers().0` (`Some` when `is_stochastic`).
+    pub sampler_accepted: Option<&'a Buffer>,
+}
+
+/// Shared verify-buffer and EOS configuration for [`Drafter::encode_draft_ahead_layers_tail`].
+pub struct DraftAheadTailConfig<'a> {
+    pub verify_tokens: &'a Buffer,
+    pub verify_parent: Option<&'a Buffer>,
+    pub verify_width: &'a Buffer,
+    pub eos_ids: &'a [u32],
+    pub max_commit_rows: usize,
+    pub active_slots: usize,
+}
+
+/// Decoded per-lane readback from a settled [`DraftAheadState`].
+pub type DraftAheadLaneReadback = DraftAheadLaneMeta;
+
+/// In-flight speculative `draft_ahead` command-buffer tail (`CB2`) state (`S6`).
+///
+/// Tracks the committed `CB2` [`CommandTicket`], lane identities, pre-commit
+/// `snap_positions`, and GPU `meta_buf` so cycle `t + 1` can either continue
+/// directly into `lm_head + draft_select_tree` on `CB0` or cleanly synchronize
+/// and roll back `DrafterContext::committed` on stop-string truncation or lane
+/// set change.
+#[derive(Debug)]
+pub struct DraftAheadState {
+    lane_ids: Vec<u64>,
+    snap_positions: Vec<u64>,
+    sliding_window: u64,
+    active_slots: usize,
+    max_commit_rows: usize,
+    meta_buf: Buffer,
+    tail_ticket: Option<CommandTicket>,
+}
+
+impl DraftAheadState {
+    /// Stable lane IDs encoded into this tail submission.
+    pub fn lane_ids(&self) -> &[u64] {
+        &self.lane_ids
+    }
+
+    /// Proposal slots (`1..=selector.positions`) planned for cycle `t + 1`.
+    pub const fn active_slots(&self) -> usize {
+        self.active_slots
+    }
+
+    /// Maximum commit rows per lane encoded into `CB2`.
+    pub const fn max_commit_rows(&self) -> usize {
+        self.max_commit_rows
+    }
+
+    /// Whether `CB2` has already settled on the GPU without blocking.
+    pub fn is_completed(&self) -> bool {
+        self.tail_ticket
+            .as_ref()
+            .is_none_or(CommandTicket::is_completed)
+    }
+
+    /// Wait for `CB2` to finish executing on the GPU (no-op if already waited).
+    pub fn wait_idle(&mut self) -> Result<(), DrafterError> {
+        if let Some(ticket) = self.tail_ticket.take() {
+            ticket.wait_idle()?;
+        }
+        Ok(())
+    }
+
+    /// Read back the decoded GPU `DraftAheadLaneMeta` for `lane_idx` (call after
+    /// [`Self::wait_idle`] or once [`Self::is_completed`] is true).
+    pub fn read_lane_meta(&self, lane_idx: usize) -> Result<DraftAheadLaneReadback, DrafterError> {
+        if lane_idx >= self.lane_ids.len() {
+            return Err(DrafterError::UnexpectedShape {
+                name: "draft_ahead read_lane_meta index".to_owned(),
+                found: vec![lane_idx],
+                wanted: vec![self.lane_ids.len()],
+            });
+        }
+        Ok(DraftAheadLaneMeta::read_from_buffer(
+            &self.meta_buf,
+            lane_idx,
+        )?)
+    }
+
+    /// Zero-wait host-only eligibility check for cycle `t + 1` while `CB2` is
+    /// still executing on the GPU: returns `true` iff the active lane set and
+    /// order are identical and no lane hit EOS, `NoCandidates`, `max_retained`,
+    /// or a host stop-string truncation.
+    pub fn matches_next_cycle_host(
+        &self,
+        next_lane_ids: &[u64],
+        any_aborted_or_stopped: &[bool],
+    ) -> bool {
+        self.lane_ids == next_lane_ids
+            && any_aborted_or_stopped.len() == self.lane_ids.len()
+            && any_aborted_or_stopped.iter().all(|&b| !b)
+    }
+
+    /// Synchronized verification check that waits for `CB2` and confirms every
+    /// lane's GPU-computed `(kept_count, next_anchor_token, aborted_or_eos)`
+    /// matches the host's verified trajectory with zero stop-string truncation.
+    pub fn matches_next_cycle(
+        &mut self,
+        next_lane_ids: &[u64],
+        host_kept_counts: &[usize],
+        host_next_anchors: &[u32],
+        host_stop_truncated: &[bool],
+    ) -> Result<bool, DrafterError> {
+        if self.lane_ids != next_lane_ids
+            || host_kept_counts.len() != self.lane_ids.len()
+            || host_next_anchors.len() != self.lane_ids.len()
+            || host_stop_truncated.len() != self.lane_ids.len()
+        {
+            return Ok(false);
+        }
+        self.wait_idle()?;
+        for l in 0..self.lane_ids.len() {
+            if host_stop_truncated[l] {
+                return Ok(false);
+            }
+            let meta = DraftAheadLaneMeta::read_from_buffer(&self.meta_buf, l)?;
+            if meta.aborted_or_eos != 0
+                || meta.kept_count != host_kept_counts[l]
+                || meta.next_anchor_token != host_next_anchors[l]
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Settle `CB2` and advance (or safely roll back) each lane's
+    /// `DrafterContext::committed` to `snap_pos + host_kept_counts[l]`.
+    ///
+    /// Returns a per-lane flag vector where `true` indicates a rare ring
+    /// wrap-around overwrite (`host_kept < kept_gpu && snap_pos + kept_gpu > sliding_window`)
+    /// on a continuing lane that would require context rebuild; on normal
+    /// continuation (`host_kept == kept_gpu`) or non-wrapping rollback, every
+    /// entry is `false` and unaccepted ring slots lie strictly past `committed`.
+    pub fn apply_or_rollback_contexts(
+        &mut self,
+        contexts: &mut [&mut DrafterContext],
+        host_kept_counts: &[usize],
+    ) -> Result<Vec<bool>, DrafterError> {
+        if contexts.len() != self.lane_ids.len() || host_kept_counts.len() != self.lane_ids.len() {
+            return Err(DrafterError::UnexpectedShape {
+                name: "draft_ahead apply_or_rollback_contexts".to_owned(),
+                found: vec![contexts.len(), host_kept_counts.len()],
+                wanted: vec![self.lane_ids.len(), self.lane_ids.len()],
+            });
+        }
+        self.wait_idle()?;
+        let mut wrap_overwritten = Vec::with_capacity(self.lane_ids.len());
+        for (l, ctx) in contexts.iter_mut().enumerate() {
+            let meta = DraftAheadLaneMeta::read_from_buffer(&self.meta_buf, l)?;
+            let snap = self.snap_positions[l];
+            let host_kept = host_kept_counts[l] as u64;
+            let gpu_kept = meta.kept_count as u64;
+            ctx.committed = snap.saturating_add(host_kept);
+            wrap_overwritten
+                .push(host_kept < gpu_kept && snap.saturating_add(gpu_kept) > self.sliding_window);
+        }
+        Ok(wrap_overwritten)
     }
 }
 
@@ -7053,6 +7337,668 @@ impl Drafter {
             &weights.successor_codebook,
         )?;
         Ok(())
+    }
+
+    fn ensure_rope_inv_freq_buffer(&self, device: &Device) -> Result<Buffer, DrafterError> {
+        let mut guard = self
+            .rope_inv_freq_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = guard.as_ref() {
+            return Ok(buf.clone());
+        }
+        let bytes: Vec<u8> = self
+            .rope_inv_freq
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let buf = device.buffer_from_bytes(&bytes)?;
+        *guard = Some(buf.clone());
+        Ok(buf)
+    }
+
+    /// Encode Stage 1 of speculative `draft_ahead` (`S6`) into an open [`Encoder`]:
+    /// `dflash_draft_ahead_prepare` + indirect target capture gather + indirect
+    /// BF16 KV ring commit + all 5 DFlash2 transformer layers + `final_norm` +
+    /// `selector_projection`.
+    ///
+    /// Leaves normalized hidden states in `batch.final_hidden`, selector
+    /// embeddings in `batch.selector_hidden`, and next-cycle input tokens in
+    /// `batch.tokens`, ready for [`Self::encode_continue_draft_ahead_head_and_select`]
+    /// on cycle `t + 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_ahead_layers_into(
+        &self,
+        encoder: &Encoder<'_>,
+        batch: &DrafterBatchScratch,
+        plan: &qwen3_5::CapturePlan,
+        lanes: &[DraftAheadLaneInput<'_>],
+        config: &DraftAheadTailConfig<'_>,
+        vocabulary: &TargetVocabulary<'_>,
+    ) -> Result<(), DrafterError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 || num_lanes > DRAFT_AHEAD_MAX_LANES {
+            return Err(DrafterError::UnexpectedShape {
+                name: "encode_draft_ahead_layers_into lanes".to_owned(),
+                found: vec![num_lanes],
+                wanted: vec![1, DRAFT_AHEAD_MAX_LANES],
+            });
+        }
+        if config.max_commit_rows == 0 || config.max_commit_rows > DRAFT_AHEAD_MAX_WIDTH {
+            return Err(DrafterError::UnexpectedShape {
+                name: "encode_draft_ahead_layers_into max_commit_rows".to_owned(),
+                found: vec![config.max_commit_rows],
+                wanted: vec![1, DRAFT_AHEAD_MAX_WIDTH],
+            });
+        }
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let geometry = &self.geometry;
+        let block = geometry.block_size;
+        let hidden = geometry.hidden;
+        let split = &geometry.attention;
+        let qkv_stride = split.qkv_width();
+        let key_offset = split.query_dim;
+        let value_offset = split.query_dim + split.kv_dim;
+        let total_commit_rows = num_lanes * config.max_commit_rows;
+        let total_block_rows = num_lanes * block;
+        if num_lanes > batch.max_lanes
+            || total_commit_rows > batch.max_rows
+            || total_block_rows > batch.max_rows
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "encode_draft_ahead_layers_into batch capacity".to_owned(),
+                found: vec![batch.max_lanes, batch.max_rows],
+                wanted: vec![num_lanes, total_commit_rows.max(total_block_rows)],
+            });
+        }
+        if plan.layers() != geometry.target_layer_ids.as_slice() {
+            return Err(DrafterError::CaptureShape(format!(
+                "draft_ahead target captured layers {:?} != drafter layers {:?}",
+                plan.layers(),
+                geometry.target_layer_ids
+            )));
+        }
+        if plan.width() != hidden {
+            return Err(DrafterError::CaptureShape(format!(
+                "draft_ahead capture width {} != drafter hidden {hidden}",
+                plan.width()
+            )));
+        }
+        let embed_hidden = vocabulary.embed_hidden();
+        if hidden != embed_hidden {
+            return Err(DrafterError::CaptureShape(format!(
+                "draft_ahead hidden {hidden} != target embedding {embed_hidden}"
+            )));
+        }
+        for (l, lane) in lanes.iter().enumerate() {
+            if lane.context.keys.len() != geometry.layers
+                || lane.context.values.len() != geometry.layers
+            {
+                return Err(DrafterError::UnexpectedShape {
+                    name: format!("draft_ahead lane {l} context rings"),
+                    found: vec![lane.context.keys.len(), lane.context.values.len()],
+                    wanted: vec![geometry.layers, geometry.layers],
+                });
+            }
+        }
+
+        let device = vocabulary.device();
+        let rope_inv_freq_buf = self.ensure_rope_inv_freq_buffer(device)?;
+
+        // 1. GPU trajectory walk + next-cycle tokens + commit & draft RoPE tables.
+        let lane_cfgs: Vec<DraftAheadLaneConfig<'_>> = lanes
+            .iter()
+            .map(|l| DraftAheadLaneConfig {
+                fixed_width: l.fixed_width,
+                max_retained: l.max_retained,
+                snap_pos: l.snap_pos,
+                verify_row_offset: l.verify_row_offset,
+                verify_token_offset: l.verify_token_offset,
+                is_stochastic: l.is_stochastic,
+                is_tree: l.is_tree,
+                ignore_eos: l.ignore_eos,
+                sampler_chosen: l.sampler_chosen,
+                sampler_valid: l.sampler_valid,
+                sampler_accepted: l.sampler_accepted,
+            })
+            .collect();
+        encode_draft_ahead_prepare(
+            encoder,
+            &lane_cfgs,
+            DraftAheadPrepareParams {
+                block_size: block,
+                max_commit_rows: config.max_commit_rows,
+                sliding_window: geometry.sliding_window,
+                kv_heads: split.kv_heads,
+                rope_pairs: split.rope_pairs(),
+                mask_token_id: geometry.mask_token_id,
+                vocab_size: geometry.vocab_size,
+                eos_ids: config.eos_ids,
+            },
+            config.verify_tokens,
+            config.verify_parent,
+            config.verify_width,
+            &rope_inv_freq_buf,
+            &batch.draft_ahead_meta,
+            &batch.tokens,
+            &batch.commit_rope_cosine,
+            &batch.commit_rope_sine,
+            &batch.rope_cosine,
+            &batch.rope_sine,
+        )?;
+
+        // 2. Indirect capture gather -> capture_projection -> hidden_norm -> 5x indirect KV ring commit.
+        for (slot_idx, slot) in plan.slots().iter().enumerate() {
+            encode_capture_gather_indirect(
+                encoder,
+                num_lanes,
+                config.max_commit_rows,
+                hidden,
+                slot_idx * hidden,
+                geometry.capture_layers,
+                plan.rows(),
+                slot,
+                &batch.capture,
+                &batch.draft_ahead_meta,
+            )?;
+        }
+        self.encode_projection_batched(
+            encoder,
+            &weights.capture_projection,
+            total_commit_rows,
+            &batch.capture,
+            &batch.committed,
+            &batch.workspace,
+        )?;
+        encode_rmsnorm(
+            encoder,
+            weights.hidden_norm.norm_buffer()?,
+            &batch.committed,
+            &batch.hidden[0],
+            hidden,
+            total_commit_rows,
+        )?;
+
+        for (layer_idx, layer) in weights.layers.iter().enumerate() {
+            let (k_off, v_off, stride) = if let Some(kv) = layer.kv_fused.as_ref() {
+                self.encode_projection_batched(
+                    encoder,
+                    kv,
+                    total_commit_rows,
+                    &batch.hidden[0],
+                    &batch.qkv,
+                    &batch.workspace,
+                )?;
+                (0, split.kv_dim, 2 * split.kv_dim)
+            } else {
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.k_proj,
+                    total_commit_rows,
+                    &batch.hidden[0],
+                    &batch.qkv,
+                    key_offset,
+                    qkv_stride,
+                )?;
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.v_proj,
+                    total_commit_rows,
+                    &batch.hidden[0],
+                    &batch.qkv,
+                    value_offset,
+                    qkv_stride,
+                )?;
+                (key_offset, value_offset, qkv_stride)
+            };
+
+            let ring_keys: Vec<&Buffer> =
+                lanes.iter().map(|l| &l.context.keys[layer_idx]).collect();
+            let ring_values: Vec<&Buffer> =
+                lanes.iter().map(|l| &l.context.values[layer_idx]).collect();
+            encode_draft_context_kv_ring_ahead(
+                encoder,
+                num_lanes,
+                config.max_commit_rows,
+                split.kv_heads,
+                split.head_dim,
+                k_off,
+                v_off,
+                stride,
+                geometry.sliding_window,
+                layer.k_norm.norm_buffer()?,
+                &batch.commit_rope_cosine,
+                &batch.commit_rope_sine,
+                &batch.qkv,
+                &batch.draft_ahead_meta,
+                &ring_keys,
+                &ring_values,
+            )?;
+        }
+
+        // 3. Embed GPU-written next-cycle tokens + all DFlash2 layers + final_norm + selector_projection.
+        vocabulary.encode_embed(encoder, &batch.tokens, &batch.hidden[0], total_block_rows)?;
+
+        let total_shape = attention_shape(geometry, total_block_rows, 0)?;
+        let conv_s0 = ConvShape::checkpoint(total_block_rows, hidden, 0)?;
+        let conv_s1 = ConvShape::checkpoint(total_block_rows, hidden, 1)?;
+
+        for (index, layer) in weights.layers.iter().enumerate() {
+            let current = index & 1;
+            let next = current ^ 1;
+
+            self.encode_norm(
+                encoder,
+                &layer.input_norm,
+                total_block_rows,
+                &batch.hidden[current],
+                &batch.normalized,
+            )?;
+            self.encode_projection_batched(
+                encoder,
+                &layer.attention_conv_projection,
+                total_block_rows,
+                &batch.normalized,
+                &batch.dynamic,
+                &batch.workspace,
+            )?;
+            let attn_conv_base = layer.attention_conv_base.kernel()?;
+            encode_conv_stage_batched(
+                encoder,
+                conv_s0,
+                block,
+                ConvBuffers {
+                    input: &batch.normalized,
+                    base: attn_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.hidden[current],
+                    output: &batch.convolved,
+                },
+            )?;
+
+            if let Some(qkv) = layer.qkv_fused.as_ref() {
+                self.encode_projection_batched(
+                    encoder,
+                    qkv,
+                    total_block_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    &batch.workspace,
+                )?;
+            } else {
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.q_proj,
+                    total_block_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    0,
+                    qkv_stride,
+                )?;
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.k_proj,
+                    total_block_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    key_offset,
+                    qkv_stride,
+                )?;
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.v_proj,
+                    total_block_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    value_offset,
+                    qkv_stride,
+                )?;
+            }
+
+            encode_draft_split_qkv_rope(
+                encoder,
+                total_shape,
+                &batch.qkv,
+                layer.q_norm.norm_buffer()?,
+                layer.k_norm.norm_buffer()?,
+                &batch.rope_cosine,
+                &batch.rope_sine,
+                &batch.query,
+                &batch.block_keys,
+                &batch.block_values,
+                key_offset,
+                value_offset,
+            )?;
+
+            for (l, lane) in lanes.iter().enumerate() {
+                let off = l * block;
+                let lower_ctx = lane.snap_pos.min(geometry.sliding_window);
+                let lane_shape = attention_shape(geometry, block, lower_ctx)?;
+                let q_v = batch.query.f32_rows(off, block, split.query_dim)?;
+                let bk_v = batch.block_keys.f32_rows(off, block, split.kv_dim)?;
+                let bv_v = batch.block_values.f32_rows(off, block, split.kv_dim)?;
+                let out_v = batch.attention.f32_rows(off, block, split.query_dim)?;
+                encode_draft_attention_bf16_indirect(
+                    encoder,
+                    lane_shape,
+                    &batch.draft_ahead_meta,
+                    l,
+                    &q_v,
+                    &lane.context.keys[index],
+                    &lane.context.values[index],
+                    &bk_v,
+                    &bv_v,
+                    &out_v,
+                )?;
+            }
+
+            self.encode_projection_batched(
+                encoder,
+                &layer.o_proj,
+                total_block_rows,
+                &batch.attention,
+                &batch.projected,
+                &batch.workspace,
+            )?;
+            encode_conv_residual_stage_batched(
+                encoder,
+                conv_s1,
+                block,
+                ConvBuffers {
+                    input: &batch.projected,
+                    base: attn_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.hidden[current],
+                    output: &batch.residual,
+                },
+            )?;
+
+            self.encode_norm(
+                encoder,
+                &layer.post_attention_norm,
+                total_block_rows,
+                &batch.residual,
+                &batch.normalized,
+            )?;
+            self.encode_projection_batched(
+                encoder,
+                &layer.mlp_conv_projection,
+                total_block_rows,
+                &batch.normalized,
+                &batch.dynamic,
+                &batch.workspace,
+            )?;
+            let mlp_conv_base = layer.mlp_conv_base.kernel()?;
+            encode_conv_stage_batched(
+                encoder,
+                conv_s0,
+                block,
+                ConvBuffers {
+                    input: &batch.normalized,
+                    base: mlp_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.residual,
+                    output: &batch.convolved,
+                },
+            )?;
+
+            let mlp_fast =
+                self.try_encode_mlp_batched_q4(encoder, layer, total_block_rows, batch)?;
+            if !mlp_fast {
+                self.encode_projection_batched(
+                    encoder,
+                    &layer.gate_proj,
+                    total_block_rows,
+                    &batch.convolved,
+                    &batch.intermediate,
+                    &batch.workspace,
+                )?;
+                self.encode_projection_batched(
+                    encoder,
+                    &layer.up_proj,
+                    total_block_rows,
+                    &batch.convolved,
+                    &batch.projected,
+                    &batch.workspace,
+                )?;
+                encode_swiglu(
+                    encoder,
+                    &batch.intermediate,
+                    &batch.projected,
+                    &batch.convolved,
+                    geometry.intermediate,
+                    total_block_rows,
+                )?;
+                self.encode_projection_batched(
+                    encoder,
+                    &layer.down_proj,
+                    total_block_rows,
+                    &batch.convolved,
+                    &batch.projected,
+                    &batch.workspace,
+                )?;
+            }
+
+            encode_conv_residual_stage_batched(
+                encoder,
+                conv_s1,
+                block,
+                ConvBuffers {
+                    input: &batch.projected,
+                    base: mlp_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.residual,
+                    output: &batch.hidden[next],
+                },
+            )?;
+        }
+
+        let last = geometry.layers & 1;
+        self.encode_norm(
+            encoder,
+            &weights.final_norm,
+            total_block_rows,
+            &batch.hidden[last],
+            &batch.final_hidden,
+        )?;
+        self.encode_projection_batched(
+            encoder,
+            &weights.selector_projection,
+            total_block_rows,
+            &batch.final_hidden,
+            &batch.selector_hidden,
+            &batch.workspace,
+        )?;
+        Ok(())
+    }
+
+    /// Encode Stage 1 of speculative `draft_ahead` (`S6`) into a dedicated tail
+    /// command buffer (`CB2`) and commit it asynchronously WITHOUT waiting,
+    /// overlapping the 5 DFlash2 layers and KV ring commit with CPU verification
+    /// and SSE token streaming on cycle `t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_ahead_layers_tail(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: &qwen3_5::CapturePlan,
+        lanes: &[DraftAheadLaneInput<'_>],
+        config: &DraftAheadTailConfig<'_>,
+        vocabulary: &TargetVocabulary<'_>,
+    ) -> Result<DraftAheadState, DrafterError> {
+        let device = vocabulary.device();
+        batch.ensure_draft_ahead_capacity(
+            device,
+            &self.geometry,
+            self.selector,
+            lanes.len(),
+            config.max_commit_rows,
+        )?;
+        let encoder = device.encode()?;
+        self.encode_draft_ahead_layers_into(&encoder, batch, plan, lanes, config, vocabulary)?;
+        let ticket = encoder.commit_async()?;
+        let active_slots = config.active_slots.clamp(1, self.selector.positions.max(1));
+        Ok(DraftAheadState {
+            lane_ids: lanes.iter().map(|l| l.lane_id).collect(),
+            snap_positions: lanes.iter().map(|l| l.snap_pos as u64).collect(),
+            sliding_window: self.geometry.sliding_window as u64,
+            active_slots,
+            max_commit_rows: config.max_commit_rows,
+            meta_buf: batch.draft_ahead_meta.clone(),
+            tail_ticket: Some(ticket),
+        })
+    }
+
+    /// Encode Stage 2 of speculative `draft_ahead` (`S6`) onto cycle `t + 1`'s
+    /// `CB0`: skips KV commit and all 5 DFlash2 layers, encoding ONLY
+    /// `block_rows_gather` + `lm_head` (with optional 2-tier vocab subset
+    /// `subset_leading`) + `dflash_select_candidates` + `dflash_select_edges`.
+    ///
+    /// Caller then encodes `encode_draft_select_tree` (+ optional
+    /// `encode_draft_select_tree_pool_rows`) immediately afterward on `encoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_continue_draft_ahead_head_and_select(
+        &self,
+        encoder: &Encoder<'_>,
+        batch: &DrafterBatchScratch,
+        state: &DraftAheadState,
+        vocabulary: &TargetVocabulary<'_>,
+        subset_leading: Option<usize>,
+    ) -> Result<PreparedBatchTreeScores, DrafterError> {
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let geometry = &self.geometry;
+        let block = geometry.block_size;
+        let hidden = geometry.hidden;
+        let num_lanes = state.lane_ids.len();
+        if num_lanes == 0 || num_lanes > batch.max_lanes {
+            return Err(DrafterError::UnexpectedShape {
+                name: "encode_continue_draft_ahead_head_and_select lanes".to_owned(),
+                found: vec![num_lanes],
+                wanted: vec![1, batch.max_lanes],
+            });
+        }
+        let active_slots = state.active_slots.clamp(
+            1,
+            self.selector.positions.min(block.saturating_sub(1).max(1)),
+        );
+        let head_in = vocabulary.head_in_features();
+        if head_in != hidden {
+            return Err(DrafterError::UnexpectedShape {
+                name: "draft_ahead vocabulary head".to_owned(),
+                found: vec![head_in],
+                wanted: vec![hidden],
+            });
+        }
+        let head_out = vocabulary.head_vocab_size();
+        if head_out == 0 || head_out > geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "draft_ahead vocabulary head".to_owned(),
+                found: vec![head_out],
+                wanted: vec![geometry.vocab_size],
+            });
+        }
+        let select_geom = SelectGeometry::new(
+            active_slots,
+            self.selector.candidates,
+            self.selector.rank,
+            geometry.vocab_size,
+        )?;
+        let cand_geom = SelectGeometry::new(
+            active_slots,
+            self.selector.candidates,
+            self.selector.rank,
+            head_out,
+        )?;
+
+        encode_block_rows_gather(
+            encoder,
+            num_lanes,
+            block,
+            1,
+            active_slots,
+            hidden,
+            &batch.final_hidden,
+            &batch.committed,
+        )?;
+
+        self.active_vocab_size.store(head_out, Ordering::Relaxed);
+        let vocab_rows = num_lanes * active_slots;
+        let subset = if let Some(sub) = self.try_encode_vocabulary_fast(
+            encoder,
+            vocabulary,
+            &batch.committed,
+            &batch.logits,
+            &batch.workspace,
+            vocab_rows,
+            subset_leading,
+        )? {
+            Some(sub)
+        } else {
+            vocabulary.encode_head(
+                encoder,
+                vocab_rows,
+                &batch.committed,
+                &batch.workspace,
+                &batch.logits,
+            )?;
+            None
+        };
+
+        let device = vocabulary.device();
+        if let Some(sub) = subset.filter(|s| s.trailing_cols > 0) {
+            let lead_bytes = vocab_rows * sub.leading_cols * 4;
+            let trail_bytes = vocab_rows * sub.trailing_cols * 4;
+            let logits_lead = device.buffer_view(&batch.logits, 0, lead_bytes)?;
+            let logits_tail = device.buffer_view(&batch.logits, lead_bytes, trail_bytes)?;
+            encode_select_candidates_batch(
+                encoder,
+                select_geom,
+                num_lanes,
+                Some(sub),
+                &logits_lead,
+                &logits_tail,
+                &batch.select_ids,
+                batch.ids_stride / 4,
+                &batch.select_unary,
+                batch.unary_stride / 4,
+            )?;
+        } else {
+            encode_select_candidates_batch(
+                encoder,
+                cand_geom,
+                num_lanes,
+                None,
+                &batch.logits,
+                &batch.logits,
+                &batch.select_ids,
+                batch.ids_stride / 4,
+                &batch.select_unary,
+                batch.unary_stride / 4,
+            )?;
+        }
+        encode_select_edges_batch(
+            encoder,
+            select_geom,
+            num_lanes,
+            block,
+            &batch.select_ids,
+            batch.ids_stride / 4,
+            &batch.tokens,
+            &batch.select_unary,
+            batch.unary_stride / 4,
+            &batch.select_pairs,
+            batch.pairs_stride / 4,
+            &batch.selector_hidden,
+            &weights.predecessor_codebook,
+            &weights.successor_codebook,
+        )?;
+
+        Ok(PreparedBatchTreeScores {
+            num_lanes,
+            active_slots,
+            cand_geom,
+            select_geom,
+            total_commit_rows: 0,
+        })
     }
 
     /// Decode compact post-selector buffers directly from shared GPU memory
@@ -8719,43 +9665,19 @@ impl Drafter {
                 out_features,
                 in_features,
             } => {
-                // At small multi-lane batches (`rows <= 16`, e.g., `c = 2`, `block = 8`):
-                // - `rows <= 8` uses `bf16_matmul_bfloat_mma` / `bf16_matmul` (`BM = 8`),
-                // - `rows = 9..=16` routes via `encode_bf16_matmul_strided` to
-                //   `bf16_matmul_mma_m16` (`BM = 16`, `groups_y = 1`) so every BF16
-                //   drafter weight matrix is read strictly ONCE from DRAM while avoiding
-                //   64x64 `bf16_matmul_tensor` tile waste and `f32_to_bf16` staging.
+                // At `rows = 9..=32` (`c = 2..4` or 15-row cached TTFT commit), route
+                // through `bf16_f16a_matmul_tensor` (`sk8_n32_m16` / `sk8_n32_r32`)
+                // on Apple10+ TensorOps instead of `bf16_matmul_mma_m16` or 64-row
+                // padded `bf16_matmul_tensor`.
+                if (9..=32).contains(&rows)
+                    && Self::encode_bf16_commit_projection_fast(
+                        encoder, weight, rows, input, workspace, out,
+                    )?
+                {
+                    return Ok(());
+                }
                 if rows <= 16 {
                     return self.encode_projection(encoder, weight, rows, input, out);
-                }
-                // At `c = 4` (`rows = 17..=32`), route through `bf16_f16a_matmul_tensor`
-                // (`sk8_n32_r32` / `sk4_n32_r32` / `sk8_n32_m16`) instead of 64-row padded
-                // `bf16_matmul_tensor`.
-                if (17..=32).contains(&rows)
-                    && encoder.device().supports_bf16_f16a_tensor_matmul()
-                    && in_features.is_multiple_of(16)
-                    && encoder
-                        .device()
-                        .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
-                        .is_some()
-                {
-                    let padded_rows = q4_tensor_padded_rows(rows);
-                    let needed_half = padded_rows * (*in_features) * size_of::<u16>();
-                    if workspace.len() >= needed_half {
-                        let x_half = encoder.device().buffer_view(workspace, 0, needed_half)?;
-                        let f16_act =
-                            encode_f32_to_f16_into(encoder, input, &x_half, rows, *in_features)?;
-                        encode_bf16_f16a_matmul_tensor_f16(
-                            encoder,
-                            rows,
-                            *out_features,
-                            *in_features,
-                            f16_act.buf(),
-                            bits,
-                            out,
-                        )?;
-                        return Ok(());
-                    }
                 }
                 let f32_input = F32Act::new(input.clone(), rows, *in_features)?;
                 metal::nn::encode_linear_typed(
@@ -8770,6 +9692,59 @@ impl Drafter {
             }
             _ => self.encode_projection(encoder, weight, rows, input, out),
         }
+    }
+
+    /// Route `rows in 9..=32` `DrafterWeight::Bf16` projections on Apple10+
+    /// `supports_bf16_f16a_tensor_matmul()` devices through
+    /// `encode_f32_to_f16_into` + `encode_bf16_f16a_matmul_tensor_f16`
+    /// (`sk8_n32_m16` / `sk8_n32_r32`) instead of scalar `bf16_matmul` or
+    /// `bf16_matmul_mma_m16`.
+    ///
+    /// Returns `Ok(true)` when encoded, or `Ok(false)` when ineligible so the
+    /// caller can fall back to its standard projection path.
+    pub fn encode_bf16_commit_projection_fast(
+        encoder: &Encoder<'_>,
+        weight: &DrafterWeight,
+        rows: usize,
+        input: &Buffer,
+        x_half_buf: &Buffer,
+        out: &Buffer,
+    ) -> Result<bool, DrafterError> {
+        let DrafterWeight::Bf16 {
+            bits,
+            out_features,
+            in_features,
+        } = weight
+        else {
+            return Ok(false);
+        };
+        if !(9..=32).contains(&rows)
+            || !encoder.device().supports_bf16_f16a_tensor_matmul()
+            || !in_features.is_multiple_of(16)
+            || encoder
+                .device()
+                .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                .is_none()
+        {
+            return Ok(false);
+        }
+        let padded_rows = q4_tensor_padded_rows(rows);
+        let needed_half = padded_rows * (*in_features) * size_of::<u16>();
+        if x_half_buf.len() < needed_half {
+            return Ok(false);
+        }
+        let x_half = encoder.device().buffer_view(x_half_buf, 0, needed_half)?;
+        let f16_act = encode_f32_to_f16_into(encoder, input, &x_half, rows, *in_features)?;
+        encode_bf16_f16a_matmul_tensor_f16(
+            encoder,
+            rows,
+            *out_features,
+            *in_features,
+            f16_act.buf(),
+            bits,
+            out,
+        )?;
+        Ok(true)
     }
 }
 
@@ -10560,6 +11535,95 @@ mod tests {
                     assert!(
                         (actual - want).abs() <= tol,
                         "dflash2 encode_bf16 ({rows}x{in_f}x{out_f}) r={r} n={n}: got {actual}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_bf16_commit_projection_fast_matches_cpu_for_rows_9_to_16_and_registers_draft_ahead_kernels(
+    ) {
+        assert!(STANDALONE_DRAFTER_KERNELS.contains(&DRAFT_AHEAD_PREPARE_KERNEL));
+        assert!(STANDALONE_DRAFTER_KERNELS.contains(&CAPTURE_GATHER_INDIRECT_KERNEL));
+        assert!(STANDALONE_DRAFTER_KERNELS.contains(&CONTEXT_KV_RING_AHEAD_KERNEL));
+
+        const TOLERANCE_REL: f32 = 3.0e-3;
+        let Ok(device) = Device::open(&[
+            F32_TO_F16_KERNEL,
+            BF16_F16A_TENSOR_KERNEL,
+            BF16_F16A_TENSOR_M64_KERNEL,
+            BF16_F16A_TENSOR_SK4_M16_KERNEL,
+            BF16_F16A_TENSOR_SK4_R8_KERNEL,
+            BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+            BF16_F16A_TENSOR_SK8_R8_KERNEL,
+            BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+        ]) else {
+            return;
+        };
+        if !device.supports_bf16_f16a_tensor_matmul() {
+            return;
+        }
+
+        let in_f = 512usize;
+        let out_f = 1024usize;
+        let w_host: Vec<u16> = (0..out_f * in_f)
+            .map(|i| {
+                let v = (((i * 31 + 13) % 83) as f32 - 41.0) * 0.02;
+                let bits = v.to_bits();
+                ((bits.wrapping_add(0x7FFF + ((bits >> 16) & 1))) >> 16) as u16
+            })
+            .collect();
+        let w_bytes: Vec<u8> = w_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let w_buf = device.buffer_from_bytes(&w_bytes).unwrap();
+        let weight = DrafterWeight::Bf16 {
+            bits: w_buf,
+            out_features: out_f,
+            in_features: in_f,
+        };
+        let x_half = device
+            .buffer(q4_tensor_padded_rows(16) * in_f * size_of::<u16>())
+            .unwrap();
+
+        // Rows below 9 must decline fast path (`Ok(false)`).
+        {
+            let x_buf = device.buffer(8 * in_f * 4).unwrap();
+            let out_buf = device.buffer(8 * out_f * 4).unwrap();
+            let enc = device.encode().unwrap();
+            let used = Drafter::encode_bf16_commit_projection_fast(
+                &enc, &weight, 8, &x_buf, &x_half, &out_buf,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert!(!used, "rows=8 must not enter 9..=32 fast path");
+        }
+
+        for &rows in &[9usize, 15, 16] {
+            let shape = Bf16Shape::new(rows, in_f, out_f).unwrap();
+            let x_host: Vec<f32> = (0..rows * in_f)
+                .map(|i| (((i * 29 + 5) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let x_bytes: Vec<u8> = x_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let x_buf = device.buffer_from_bytes(&x_bytes).unwrap();
+            let out_buf = device.buffer(rows * out_f * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            let used = Drafter::encode_bf16_commit_projection_fast(
+                &enc, &weight, rows, &x_buf, &x_half, &out_buf,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            assert!(used, "rows={rows} must route through bf16_f16a fast path");
+
+            let got = out_buf.read_f32().unwrap();
+            for r in 0..rows {
+                for n in 0..out_f {
+                    let want = metal::dflash::bf16_dot(&x_host, &w_host, &shape, r, n);
+                    let actual = got[r * out_f + n];
+                    let tol = TOLERANCE_REL * want.abs().max(1.0);
+                    assert!(
+                        (actual - want).abs() <= tol,
+                        "encode_bf16_commit_projection_fast ({rows}x{in_f}x{out_f}) r={r} n={n}: got {actual}, want {want}"
                     );
                 }
             }

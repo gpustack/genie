@@ -4863,6 +4863,151 @@ pub fn encode_ple_residual_gpu(
     Ok(())
 }
 
+/// Like [`encode_ple_residual_gpu`], executing the key/value projections,
+/// grouped RMSNorms, and broadcast gate **once** across all `tokens`, while
+/// segmenting only the stateful `encode_dilated_conv1d_silu_add` recurrence at
+/// strictly ascending `boundary_ends` (`1 <= b <= tokens`) and invoking
+/// `on_boundary(boundary_end, encoder, conv_state)` at each boundary (`S7a`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ple_residual_gpu_segmented<F>(
+    encoder: &Encoder<'_>,
+    weights: &PleGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    ple_embeddings: &Buffer,
+    conv_state: &Buffer,
+    hyper_out: &Buffer,
+    scratch: &PleGpuScratch,
+    boundary_ends: &[usize],
+    mut on_boundary: F,
+) -> Result<(), PleError>
+where
+    F: FnMut(usize, &Encoder<'_>, &Buffer) -> Result<(), PleError>,
+{
+    if boundary_ends.is_empty() {
+        return encode_ple_residual_gpu(
+            encoder,
+            weights,
+            tokens,
+            hyper_in,
+            ple_embeddings,
+            conv_state,
+            hyper_out,
+            scratch,
+        );
+    }
+    let mut prev_end = 0usize;
+    for &b in boundary_ends {
+        if b <= prev_end || b > tokens {
+            return Err(PleError::InvalidShape {
+                context: "encode_ple_residual_gpu_segmented",
+                detail: format!("boundary_end {b} must be strictly ascending within 1..={tokens}"),
+            });
+        }
+        prev_end = b;
+    }
+
+    encode_ple_key_value_pair(encoder, weights, tokens, ple_embeddings, scratch)?;
+
+    let norm_shape = GroupedRmsNormShape::new(
+        tokens,
+        weights.hc_count,
+        weights.hidden_size,
+        weights.rms_norm_eps,
+    )?;
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        &scratch.keys_raw,
+        &weights.norm_key_one_centered,
+        &scratch.keys_normed,
+    )?;
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        hyper_in,
+        &weights.norm_query_one_centered,
+        &scratch.queries_normed,
+    )?;
+
+    let gate_shape =
+        GatedBroadcastMulShape::new(tokens, weights.hc_count, weights.hidden_size, PLE_GATE_EPS)?;
+    encode_gated_broadcast_mul(
+        encoder,
+        gate_shape,
+        &scratch.keys_normed,
+        &scratch.queries_normed,
+        &scratch.values,
+        &scratch.gated,
+    )?;
+
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        &scratch.gated,
+        &weights.norm_conv_one_centered,
+        &scratch.normed_conv,
+    )?;
+
+    let hc_channels = weights.hc_count * weights.hidden_size;
+    let hc_row_bytes = hc_channels * std::mem::size_of::<f32>();
+    let device = encoder.device();
+    let mut seg_start = 0usize;
+    for &b in boundary_ends {
+        let seg_rows = b - seg_start;
+        let byte_off = seg_start * hc_row_bytes;
+        let byte_len = seg_rows * hc_row_bytes;
+        let nc_v = device.buffer_view(&scratch.normed_conv, byte_off, byte_len)?;
+        let hin_v = device.buffer_view(hyper_in, byte_off, byte_len)?;
+        let gate_v = device.buffer_view(&scratch.gated, byte_off, byte_len)?;
+        let hout_v = device.buffer_view(hyper_out, byte_off, byte_len)?;
+        let conv_shape = DilatedConvShape::new(
+            seg_rows,
+            hc_channels,
+            weights.ple_conv_kernel_size,
+            weights.ngram_size,
+        )?;
+        encode_dilated_conv1d_silu_add(
+            encoder,
+            conv_shape,
+            &nc_v,
+            &weights.conv1d_weight,
+            conv_state,
+            &hin_v,
+            &gate_v,
+            &hout_v,
+        )?;
+        on_boundary(b, encoder, conv_state)?;
+        seg_start = b;
+    }
+    if seg_start < tokens {
+        let seg_rows = tokens - seg_start;
+        let byte_off = seg_start * hc_row_bytes;
+        let byte_len = seg_rows * hc_row_bytes;
+        let nc_v = device.buffer_view(&scratch.normed_conv, byte_off, byte_len)?;
+        let hin_v = device.buffer_view(hyper_in, byte_off, byte_len)?;
+        let gate_v = device.buffer_view(&scratch.gated, byte_off, byte_len)?;
+        let hout_v = device.buffer_view(hyper_out, byte_off, byte_len)?;
+        let conv_shape = DilatedConvShape::new(
+            seg_rows,
+            hc_channels,
+            weights.ple_conv_kernel_size,
+            weights.ngram_size,
+        )?;
+        encode_dilated_conv1d_silu_add(
+            encoder,
+            conv_shape,
+            &nc_v,
+            &weights.conv1d_weight,
+            conv_state,
+            &hin_v,
+            &gate_v,
+            &hout_v,
+        )?;
+    }
+    Ok(())
+}
+
 /// Non-mutating tree variant of [`encode_ple_residual_gpu`] for speculative tree
 /// verification. Uses precomputed `[tokens, kernel_size]` gather indices `conv_idx`
 /// and leaves `conv_state` untouched (accepted path compaction updates `conv_state`).
