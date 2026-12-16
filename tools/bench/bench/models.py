@@ -127,7 +127,10 @@ def is_dflash2_gguf_ready(directory: Path, filename: str) -> bool:
     return is_gguf_ready(directory, filename)
 
 
-def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path:
+def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
+    if not model.gguf_repo or not model.gguf_file:
+        print(f"[models] no upstream GGUF configured for {model.key}; GGUF engine arm will be skipped")
+        return None
     dest = config.paths.model_format_dir("gguf", model.key)
     target = dest / model.gguf_file
     if is_gguf_ready(dest, model.gguf_file):
@@ -656,7 +659,7 @@ def prepare_models(
 
         if fmt == "gguf":
             path: Path | None = ensure_gguf(config, active_model)
-            if vision_requested:
+            if vision_requested and path is not None:
                 ensure_mmproj(config, active_model)
         elif fmt == "mlx":
             path = ensure_mlx(config, active_model)
@@ -698,6 +701,9 @@ def prepare_drafts(
     memo_by_fmt: dict[str, Path | None] = {}
 
     for engine in config.engines:
+        if model_paths is not None and model_paths.get(engine) is None:
+            resolved[engine] = None
+            continue
         if engine not in config.model_overrides and active_model.unsupported_engine_reason(engine) is not None:
             resolved[engine] = None
             continue
@@ -737,13 +743,25 @@ def prepare_drafts(
                 print(f"[models] reuse cached Genie DFlash2 FP8 drafter: {cached_fp8}")
                 resolved[engine] = cached_fp8
                 continue
-            if active_model.bundled_speculator_subdir and model_paths is not None:
+            if model_paths is not None:
                 mpath = model_paths.get(engine)
                 if mpath is not None:
-                    bundled = mpath / active_model.bundled_speculator_subdir
-                    if config.dry_run or is_dflash2_dir_ready(bundled):
-                        print(f"[models] reuse bundled {active_model.speculator_label} drafter: {bundled}")
-                        resolved[engine] = bundled
+                    subdirs: list[str] = []
+                    if active_model.bundled_speculator_subdir:
+                        subdirs.append(active_model.bundled_speculator_subdir)
+                    if "dflash2" not in subdirs:
+                        subdirs.append("dflash2")
+                    found_bundled: Path | None = None
+                    for subdir in subdirs:
+                        cand = mpath / subdir
+                        if is_dflash2_dir_ready(cand):
+                            found_bundled = cand
+                            break
+                    if found_bundled is None and config.dry_run and active_model.bundled_speculator_subdir:
+                        found_bundled = mpath / active_model.bundled_speculator_subdir
+                    if found_bundled is not None:
+                        print(f"[models] reuse bundled {active_model.speculator_label} drafter: {found_bundled}")
+                        resolved[engine] = found_bundled
                         continue
 
         draft_fmt = repo_meta.draft_format

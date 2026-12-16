@@ -25,7 +25,11 @@ from bench.config import (
     DEFAULT_AGENTX_CONTEXT_LENGTH,
     DEFAULT_AGENTX_DATASET,
     DEFAULT_AGENTX_DURATION_S,
+    DEFAULT_EVAL_CONCURRENCY,
+    DEFAULT_EVAL_DRAIN_TIMEOUT_S,
+    DEFAULT_EVAL_SEED,
     DEFAULT_TEXT_SUITES,
+    EVAL_REASONING_EFFORTS,
     GENIE_ACTIVATION_FORMATS,
     GENIE_CACHED_STATE_FORMATS,
     GENIE_KV_FORMATS,
@@ -360,6 +364,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cold-tier SSD quota forwarded to genie serve when --genie-prefix-cache-cold is set (default: 8g).",
     )
     parser.add_argument(
+        "--eval-duration",
+        type=float,
+        default=0.0,
+        help="Wall-clock seconds budget per dataset eval suite (0 = full dataset, default: 0).",
+    )
+    parser.add_argument(
+        "--eval-drain-timeout",
+        type=float,
+        default=DEFAULT_EVAL_DRAIN_TIMEOUT_S,
+        help=f"Seconds to wait for in-flight eval requests after --eval-duration expires (default: {DEFAULT_EVAL_DRAIN_TIMEOUT_S:g}).",
+    )
+    parser.add_argument(
+        "--eval-max-items",
+        type=int,
+        default=None,
+        help="Optional cap on shuffled items per dataset eval suite.",
+    )
+    parser.add_argument(
+        "--eval-concurrency",
+        type=int,
+        default=DEFAULT_EVAL_CONCURRENCY,
+        help=f"Concurrent in-flight requests for dataset eval suites (default: {DEFAULT_EVAL_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--eval-reasoning-effort",
+        default=None,
+        choices=EVAL_REASONING_EFFORTS,
+        help="Reasoning effort for dataset eval suites (`off` maps to wire `'none'`; `high`/`xhigh` auto-raise context and max_tokens).",
+    )
+    parser.add_argument(
+        "--eval-temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature for dataset eval suites (default: 0.0 greedy).",
+    )
+    parser.add_argument(
+        "--eval-top-p",
+        type=float,
+        default=None,
+        help="Optional top_p sent in dataset eval requests.",
+    )
+    parser.add_argument(
+        "--eval-top-k",
+        type=int,
+        default=None,
+        help="Optional top_k sent in dataset eval requests.",
+    )
+    parser.add_argument(
+        "--eval-seed",
+        type=int,
+        default=DEFAULT_EVAL_SEED,
+        help=f"Deterministic seed for dataset shuffling and eval sampling (default: {DEFAULT_EVAL_SEED}).",
+    )
+    parser.add_argument(
+        "--eval-max-tokens",
+        type=int,
+        default=None,
+        help="Max tokens per dataset eval request (auto-defaults to 32768 under high/xhigh reasoning effort).",
+    )
+    parser.add_argument(
+        "--eval-dataset-dir",
+        default=None,
+        help="Optional local directory containing dataset files for offline/custom eval runs.",
+    )
+    parser.add_argument(
         "--model-dir",
         action="append",
         default=[],
@@ -428,11 +497,25 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         parser.error("--agentx-duration must be >= 1")
     if args.agentx_concurrency < 1:
         parser.error("--agentx-concurrency must be >= 1")
-    context_length = (
-        args.context
-        if args.context is not None
-        else (DEFAULT_AGENTX_CONTEXT_LENGTH if "agentx" in suites else 8192)
-    )
+    if args.eval_duration < 0.0:
+        parser.error("--eval-duration must be >= 0")
+    if args.eval_drain_timeout < 0.0:
+        parser.error("--eval-drain-timeout must be >= 0")
+    if args.eval_max_items is not None and args.eval_max_items < 1:
+        parser.error("--eval-max-items must be >= 1")
+    if args.eval_concurrency < 1:
+        parser.error("--eval-concurrency must be >= 1")
+    if args.eval_temperature is not None and args.eval_temperature < 0.0:
+        parser.error("--eval-temperature must be >= 0")
+    if args.eval_top_p is not None and not (0.0 < args.eval_top_p <= 1.0):
+        parser.error("--eval-top-p must be in (0, 1]")
+    if args.eval_top_k is not None and args.eval_top_k < 0:
+        parser.error("--eval-top-k must be >= 0")
+    if args.eval_seed < 0:
+        parser.error("--eval-seed must be >= 0")
+    if args.eval_max_tokens is not None and args.eval_max_tokens < 1:
+        parser.error("--eval-max-tokens must be >= 1")
+    context_length = args.context
 
     prefill_lengths = tuple(int(x.strip()) for x in args.prefill_lengths.split(",") if x.strip())
     try:
@@ -611,6 +694,17 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         agentx_top_p=agentx_top_p,
         agentx_top_k=agentx_top_k,
         agentx_seed=agentx_seed,
+        eval_duration_s=args.eval_duration,
+        eval_drain_timeout_s=args.eval_drain_timeout,
+        eval_max_items=args.eval_max_items,
+        eval_concurrency=args.eval_concurrency,
+        eval_reasoning_effort=args.eval_reasoning_effort,
+        eval_temperature=args.eval_temperature,
+        eval_top_p=args.eval_top_p,
+        eval_top_k=args.eval_top_k,
+        eval_seed=args.eval_seed,
+        eval_max_tokens=args.eval_max_tokens,
+        eval_dataset_dir=Path(args.eval_dataset_dir) if args.eval_dataset_dir else None,
         update_engines=not args.no_update,
         skip_build=args.skip_build,
         prepare_only=args.prepare_only,

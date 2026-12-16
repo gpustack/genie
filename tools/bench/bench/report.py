@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import time
 
-from .config import ENGINE_REPOS, ModelSpec
+from .config import ENGINE_REPOS, EVAL_SUITES, ModelSpec
 
 
 def _fmt(value: float | int | str | None, suffix: str = "") -> str:
@@ -482,6 +482,178 @@ def _has_agentx_metrics(results: list[dict]) -> bool:
     )
 
 
+def _has_eval_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("eval_") for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
+def _eval_suites_in_results(results: list[dict]) -> list[str]:
+    present: list[str] = []
+    for suite in EVAL_SUITES:
+        prefix = f"eval_{suite}_"
+        if any(any(k.startswith(prefix) for k in (r.get("metrics") or {})) for r in results):
+            present.append(suite)
+    return present
+
+
+def compute_eval_paired_comparisons(results: list[dict]) -> list[dict]:
+    """Compute paired intersection accuracy over exact `item_id`s completed by both arms."""
+
+    comparisons: list[dict] = []
+    suites_seen: list[str] = []
+    for row in results:
+        ei = row.get("eval_items")
+        if not isinstance(ei, dict):
+            continue
+        for s in ei:
+            if s not in suites_seen:
+                suites_seen.append(s)
+
+    for suite in suites_seen:
+        arm_rows: list[tuple[dict, dict[str, bool]]] = []
+        for row in results:
+            ei = row.get("eval_items")
+            if not isinstance(ei, dict) or suite not in ei:
+                continue
+            graded_map = {
+                str(rec["item_id"]): bool(rec.get("passed"))
+                for rec in ei[suite]
+                if rec.get("status") == "graded" and rec.get("item_id") is not None
+            }
+            if graded_map:
+                arm_rows.append((row, graded_map))
+        if len(arm_rows) < 2:
+            continue
+
+        # Prefer genie baseline, then any baseline, then first arm as reference.
+        ref_idx = 0
+        for idx, (row, _) in enumerate(arm_rows):
+            if row.get("engine") == "genie" and row.get("variant", "baseline") == "baseline":
+                ref_idx = idx
+                break
+        else:
+            for idx, (row, _) in enumerate(arm_rows):
+                if row.get("variant", "baseline") == "baseline":
+                    ref_idx = idx
+                    break
+
+        ref_row, ref_map = arm_rows[ref_idx]
+        ref_label = _row_label(ref_row)
+        if ref_row.get("model"):
+            ref_label = f"{ref_row['model']}:{ref_label}"
+
+        for idx, (other_row, other_map) in enumerate(arm_rows):
+            if idx == ref_idx:
+                continue
+            shared_ids = sorted(set(ref_map) & set(other_map))
+            shared_count = len(shared_ids)
+            if shared_count == 0:
+                continue
+            ref_passed = sum(1 for iid in shared_ids if ref_map[iid])
+            arm_passed = sum(1 for iid in shared_ids if other_map[iid])
+            ref_acc_pct = round(100.0 * ref_passed / shared_count, 2)
+            arm_acc_pct = round(100.0 * arm_passed / shared_count, 2)
+            delta_pp = round(100.0 * (arm_passed - ref_passed) / shared_count, 2)
+            arm_label = _row_label(other_row)
+            if other_row.get("model"):
+                arm_label = f"{other_row['model']}:{arm_label}"
+            comparisons.append({
+                "suite": suite,
+                "ref_label": ref_label,
+                "arm_label": arm_label,
+                "shared_count": shared_count,
+                "ref_passed": ref_passed,
+                "arm_passed": arm_passed,
+                "ref_acc_pct": ref_acc_pct,
+                "arm_acc_pct": arm_acc_pct,
+                "delta_pp": delta_pp,
+            })
+    return comparisons
+
+
+def _render_eval_table(results: list[dict], *, include_model_col: bool = False) -> list[str]:
+    suites = _eval_suites_in_results(results)
+    if not suites:
+        return []
+    header_cols = (["Model"] if include_model_col else []) + [
+        "Engine",
+        "Mode",
+        "Dataset",
+        "Accuracy (Passed/Graded)",
+        "Completed / Canceled / Err",
+        "Duration",
+        "Rep Collapse",
+        "Trunc Think",
+        "CJK Drift",
+        "Empty Ans",
+    ]
+    align_cols = (["---"] if include_model_col else []) + [
+        "---",
+        "---",
+        "---",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+        "---:",
+    ]
+    lines = [
+        "| " + " | ".join(header_cols) + " |",
+        "| " + " | ".join(align_cols) + " |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        for suite in suites:
+            prefix = f"eval_{suite}_"
+            if not any(k.startswith(prefix) for k in m):
+                continue
+            passed = int(m.get(f"{prefix}passed", 0))
+            graded = int(m.get(f"{prefix}graded", 0))
+            completed = int(m.get(f"{prefix}completed", graded))
+            canceled = int(m.get(f"{prefix}canceled", 0))
+            errors = int(m.get(f"{prefix}errors", 0))
+            acc_pct = float(m.get(f"{prefix}accuracy_pct", 0.0))
+            dur_s = m.get(f"{prefix}duration_s")
+            dur_cell = f"{float(dur_s):.2f} s" if dur_s is not None else "—"
+            acc_cell = f"{acc_pct:.2f}% ({passed}/{graded})" if graded > 0 else "— (0/0)"
+            cells = ([f"`{row.get('model', '')}`"] if include_model_col else []) + [
+                _row_label(row),
+                _row_mode(row),
+                f"`{suite}`",
+                acc_cell,
+                f"{completed} / {canceled} / {errors}",
+                dur_cell,
+                str(int(m.get(f"{prefix}repetition_collapse", 0))),
+                str(int(m.get(f"{prefix}truncated_thinking", 0))),
+                str(int(m.get(f"{prefix}cjk_drift", 0))),
+                str(int(m.get(f"{prefix}empty_answer", 0))),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    return lines
+
+
+def _render_eval_paired_table(comparisons: list[dict]) -> list[str]:
+    if not comparisons:
+        return []
+    lines = [
+        "| Dataset | Reference Arm | Compared Arm | Shared Items | Ref Paired Acc | Arm Paired Acc | Delta (pp) |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for c in comparisons:
+        lines.append(
+            f"| `{c['suite']}` | {c['ref_label']} | {c['arm_label']} "
+            f"| {c['shared_count']} "
+            f"| {c['ref_acc_pct']:.2f}% ({c['ref_passed']}/{c['shared_count']}) "
+            f"| {c['arm_acc_pct']:.2f}% ({c['arm_passed']}/{c['shared_count']}) "
+            f"| {c['delta_pp']:+.2f} pp |"
+        )
+    return lines
+
+
 def _render_agentx_table(results: list[dict]) -> list[str]:
     lines = [
         "| Engine | Mode | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Per-User (tok/s) | Output (tok/s) | Cache Hit | Requests (Err) | Dataset | Duration / Conc | Valid |",
@@ -603,6 +775,22 @@ def render_markdown(
         ])
         lines.extend(_render_agentx_table(results))
 
+    if _has_eval_metrics(results):
+        lines.extend([
+            "",
+            "## Dataset Evaluation Results",
+            "",
+        ])
+        lines.extend(_render_eval_table(results, include_model_col=False))
+        paired = compute_eval_paired_comparisons(results)
+        if paired:
+            lines.extend([
+                "",
+                "## Paired Intersection Accuracy",
+                "",
+            ])
+            lines.extend(_render_eval_paired_table(paired))
+
     if _has_alignment_metadata(results):
         lines.extend([
             "",
@@ -669,6 +857,13 @@ def render_multi_model_markdown(
                 "",
             ])
             lines.extend(_render_agentx_table(model_rows))
+        if _has_eval_metrics(model_rows):
+            lines.extend([
+                "",
+                f"### {model.display_name} (`{model.key}`) — Dataset Evaluation Results",
+                "",
+            ])
+            lines.extend(_render_eval_table(model_rows, include_model_col=False))
         if _has_alignment_metadata(model_rows):
             lines.extend([
                 "",
@@ -676,6 +871,16 @@ def render_multi_model_markdown(
                 "",
             ])
             lines.extend(_render_alignment_table(model_rows))
+
+    if _has_eval_metrics(results):
+        paired_all = compute_eval_paired_comparisons(results)
+        if paired_all:
+            lines.extend([
+                "",
+                "## Paired Intersection Accuracy",
+                "",
+            ])
+            lines.extend(_render_eval_paired_table(paired_all))
 
     lines.append("")
     return "\n".join(lines)
@@ -713,6 +918,7 @@ def write_outputs(
                 "host": host_info,
                 "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "dflash2_comparisons": compute_dflash2_comparisons(results),
+                "eval_paired_comparisons": compute_eval_paired_comparisons(results),
                 "results": results,
             },
             indent=2,

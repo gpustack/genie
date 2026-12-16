@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -2679,6 +2680,798 @@ class BenchSuiteTests(unittest.TestCase):
                     "precise",
                 ])
 
+    def test_cyber_frost_35b_catalog_and_modelspec_capability_flags(self) -> None:
+        from bench.config import resolve_bench_profile
+
+        cf = MODEL_CATALOG["cyber-frost-35b"]
+        self.assertEqual(cf.bundled_speculator_subdir, "speculator")
+        self.assertEqual(cf.dflash2_bf16_repo, "Blackfrost-AI/Cyber-Frost-35B-DFlash2")
+        self.assertEqual(cf.mlx_repo, "gpustack/Cyber-Frost-35B-MLX-4bit-dynamic")
+        self.assertEqual(cf.base_repo, "Blackfrost-AI/Cyber-Frost-35B")
+        self.assertTrue(cf.has_gdn_cached_state)
+        self.assertFalse(cf.is_sparse_moe)
+        self.assertTrue(cf.kapitsa_uses_mtp)
+        self.assertEqual(cf.kapitsa_default_profile, "precise")
+
+        qwen4 = MODEL_CATALOG["qwen4-35b-a3b"]
+        self.assertTrue(qwen4.has_gdn_cached_state)
+        self.assertFalse(qwen4.is_sparse_moe)
+        self.assertTrue(qwen4.kapitsa_uses_mtp)
+
+        ink = MODEL_CATALOG["inkling-2-mini"]
+        self.assertFalse(ink.has_gdn_cached_state)
+        self.assertTrue(ink.is_sparse_moe)
+        self.assertFalse(ink.kapitsa_uses_mtp)
+        self.assertEqual(ink.kapitsa_default_profile, "fast")
+
+        hy4 = MODEL_CATALOG["hy4-flash"]
+        self.assertFalse(hy4.has_gdn_cached_state)
+        self.assertTrue(hy4.is_sparse_moe)
+
+        # Profile resolution uses ModelSpec capability flags rather than key prefixes.
+        prof = resolve_bench_profile("splash", ("cyber-frost-35b",), ("agentx",))
+        self.assertEqual(prof["genie_cached_state_format"], "int8")
+        self.assertFalse(prof["splash_disable_ane"])
+
+        # Kapitsa MTP & Genie bundled speculator/ alignment work cleanly for cyber-frost-35b.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+            model_dir = root / "Cyber-Frost-35B-MLX-4bit-dynamic"
+            (model_dir / "speculator").mkdir(parents=True)
+            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+            (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (model_dir / "model.safetensors").write_bytes(b"CF")
+            (model_dir / "speculator" / "config.json").write_text("{}", encoding="utf-8")
+            (model_dir / "speculator" / "model.safetensors").write_bytes(b"DF2")
+
+            cfg = parse_config([
+                "--home",
+                str(paths.home),
+                "--model",
+                "cyber-frost-35b",
+                "--engines",
+                "genie,kapitsa",
+                "--model-dir",
+                f"genie={model_dir}",
+                "--model-dir",
+                f"kapitsa={model_dir}",
+                "--speculative-mode",
+                "both",
+                "--dry-run",
+            ])
+            m_paths = prepare_models(cfg, model=cf)
+            d_paths = prepare_drafts(cfg, model=cf, model_paths=m_paths)
+            self.assertEqual(d_paths["genie"], model_dir / "speculator")
+            arms = plan_arms(cfg, cf, m_paths, d_paths)
+            by_name = {a.display_name: a for a in arms}
+            self.assertEqual(by_name["genie+dflash2"].draft_path, model_dir / "speculator")
+            self.assertEqual(by_name["kapitsa+mtp"].variant, "mtp")
+            self.assertIsNone(by_name["kapitsa+mtp"].draft_path)
+
+            genie_eng = BuiltEngine("genie", Path("/bin/genie"), root, "abc", "0.1")
+            g_cmd, _, _ = server_command(genie_eng, model_dir, 8000, cfg, prefix_cache=False, model=cf)
+            g_align = describe_arm_alignment("genie", cf.key, g_cmd, cfg, prefix_cache=False)
+            self.assertEqual(g_align["state_format"], "fp32 live / exact cached")
+            self.assertEqual(g_align["ane"], "auto (Apple9+ Roofline)")
+
+            # Ensure runner.py has no hardcoded model-key checks.
+            runner_src = (Path(__file__).resolve().parents[1] / "bench" / "runner.py").read_text(encoding="utf-8")
+            for forbidden in ('"qwen4-35b-a3b"', '"inkling-2-mini"', '"hy4-flash"'):
+                self.assertNotIn(forbidden, runner_src)
+
+    def test_eval_cli_xhigh_safe_defaults_and_off_reasoning_wire_mapping(self) -> None:
+        from bench.config import ALL_SUITES, DEFAULT_TEXT_SUITES
+        from bench.eval_suite import normalize_eval_reasoning_effort
+
+        for ds in ("seceval", "humaneval", "math500", "aime2024"):
+            self.assertIn(ds, ALL_SUITES)
+            self.assertNotIn(ds, DEFAULT_TEXT_SUITES)
+
+        # xhigh and high auto-raise context >= 65536, max_tokens = 32768, timeout >= 1800s.
+        for effort in ("high", "xhigh"):
+            cfg = parse_config([
+                "--home",
+                "/tmp/test-eval",
+                "--suites",
+                "math500,aime2024",
+                "--eval-reasoning-effort",
+                effort,
+            ])
+            self.assertGreaterEqual(cfg.context_length, 65536)
+            self.assertEqual(cfg.eval_max_tokens, 32768)
+            self.assertGreaterEqual(cfg.request_timeout_s, 1800.0)
+
+        # Explicit --context and --eval-max-tokens override auto-defaults.
+        cfg_override = parse_config([
+            "--home",
+            "/tmp/test-eval",
+            "--suites",
+            "math500",
+            "--eval-reasoning-effort",
+            "xhigh",
+            "--context",
+            "32768",
+            "--eval-max-tokens",
+            "16384",
+        ])
+        self.assertEqual(cfg_override.context_length, 32768)
+        self.assertEqual(cfg_override.eval_max_tokens, 16384)
+        self.assertGreaterEqual(cfg_override.request_timeout_s, 1800.0)
+
+        # off -> wire "none" mapping.
+        self.assertEqual(normalize_eval_reasoning_effort("off"), "none")
+        self.assertEqual(normalize_eval_reasoning_effort("none"), "none")
+        self.assertEqual(normalize_eval_reasoning_effort("xhigh"), "xhigh")
+        self.assertIsNone(normalize_eval_reasoning_effort(None))
+
+        cfg_off = parse_config([
+            "--home",
+            "/tmp/test-eval",
+            "--suites",
+            "seceval",
+            "--eval-reasoning-effort",
+            "off",
+            "--eval-duration",
+            "60",
+            "--eval-drain-timeout",
+            "15",
+            "--eval-max-items",
+            "10",
+            "--eval-concurrency",
+            "2",
+            "--eval-temperature",
+            "0.2",
+            "--eval-top-p",
+            "0.95",
+            "--eval-top-k",
+            "20",
+            "--eval-seed",
+            "123",
+        ])
+        self.assertEqual(cfg_off.context_length, 8192)
+        self.assertEqual(cfg_off.eval_duration_s, 60.0)
+        self.assertEqual(cfg_off.eval_drain_timeout_s, 15.0)
+        self.assertEqual(cfg_off.eval_max_items, 10)
+        self.assertEqual(cfg_off.eval_concurrency, 2)
+        self.assertAlmostEqual(cfg_off.eval_temperature or 0.0, 0.2)
+        self.assertAlmostEqual(cfg_off.eval_top_p or 0.0, 0.95)
+        self.assertEqual(cfg_off.eval_top_k, 20)
+        self.assertEqual(cfg_off.eval_seed, 123)
+
+        # Invalid eval knobs fail fast.
+        for bad_argv in (
+            ["--eval-reasoning-effort", "extreme"],
+            ["--eval-duration", "-1"],
+            ["--eval-drain-timeout", "-1"],
+            ["--eval-concurrency", "0"],
+            ["--eval-max-items", "0"],
+            ["--eval-seed", "-1"],
+        ):
+            with self.subTest(bad_argv=bad_argv), mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_config(bad_argv)
+
+    def test_eval_graders_thinking_split_and_collapse_counters(self) -> None:
+        from bench.eval_suite import (
+            detect_cjk_drift,
+            detect_repetition_collapse,
+            extract_boxed,
+            grade_math,
+            grade_seceval,
+            split_thinking_and_answer,
+        )
+
+        # 1. Balanced-brace \boxed{...} extraction and Fraction/numeric equivalence.
+        self.assertEqual(extract_boxed(r"Step 1 \boxed{x} then final \boxed{\frac{14}{3}}."), r"\frac{14}{3}")
+        self.assertEqual(extract_boxed(r"Result is \boxed{\left( 3, \frac{\pi}{2} \right)}"), r"\left( 3, \frac{\pi}{2} \right)")
+        self.assertTrue(grade_math(r"So $\boxed{\frac{14}{3}}$", r"\frac{14}{3}")[0])
+        self.assertTrue(grade_math(r"\boxed{14/3}", r"\frac{14}{3}")[0])
+        self.assertTrue(grade_math(r"\boxed{0.5}", r"\frac{1}{2}")[0])
+        self.assertTrue(grade_math(r"\boxed{42}", r"42")[0])
+        self.assertFalse(grade_math(r"\boxed{41}", r"42")[0])
+        # AIME integer 0..999 normalization.
+        self.assertTrue(grade_math(r"\boxed{25}", "025", aime=True)[0])
+        self.assertTrue(grade_math(r"\boxed{025}", "25", aime=True)[0])
+        self.assertTrue(grade_math(r"\boxed{000}", "0", aime=True)[0])
+        self.assertFalse(grade_math(r"\boxed{1.05}", "1.5")[0])
+        self.assertFalse(grade_math(r"\boxed{1025}", "25", aime=True)[0])
+
+        # 2. SecEval MCQ single and multi-letter grading.
+        self.assertTrue(grade_seceval("Reasoning complete.\nAnswer: B", "B")[0])
+        self.assertTrue(grade_seceval("Answer: B, A", "AB")[0])
+        self.assertTrue(grade_seceval(r"\boxed{ACD}", "DCA")[0])
+        self.assertFalse(grade_seceval("Answer: A", "AB")[0])
+
+        # 3. Separated reasoning_content vs content & inline <think>...</think> splitting.
+        parsed_sep = split_thinking_and_answer(r"\boxed{42}", "", "length")
+        self.assertEqual(parsed_sep.answer, "")
+        self.assertTrue(parsed_sep.truncated_thinking)
+        self.assertFalse(grade_math(parsed_sep.answer, "42")[0])
+
+        parsed_inline = split_thinking_and_answer("", "<think>Wrong guess \\boxed{99}</think>\n\\boxed{42}", "stop")
+        self.assertIn("Wrong guess", parsed_inline.reasoning)
+        self.assertEqual(parsed_inline.answer.strip(), r"\boxed{42}")
+        self.assertFalse(parsed_inline.truncated_thinking)
+        self.assertTrue(grade_math(parsed_inline.answer, "42")[0])
+
+        parsed_unclosed = split_thinking_and_answer("", "<think>Still thinking \\boxed{42}", "length")
+        self.assertEqual(parsed_unclosed.answer, "")
+        self.assertTrue(parsed_unclosed.truncated_thinking)
+        self.assertFalse(grade_math(parsed_unclosed.answer, "42")[0])
+
+        # 4. Repetition collapse and CJK drift detectors.
+        loop_text = "Wait, let me re-check the equation carefully. " * 12
+        self.assertTrue(detect_repetition_collapse(loop_text))
+        self.assertFalse(detect_repetition_collapse("def add(a, b):\n    return a + b\n"))
+
+        self.assertTrue(detect_cjk_drift("Let me solve this.\n但是如果我们仔细分析这个方程的解，就会发现问题。"))
+        self.assertFalse(detect_cjk_drift("Normal English STEM derivation with x = 42."))
+
+    def test_eval_dataset_sha256_verification_and_deterministic_shuffle(self) -> None:
+        from bench.eval_suite import DATASET_MANIFESTS, load_eval_dataset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bench_home = Path(tmp) / "bench"
+            paths = BenchPaths(home=bench_home, repo_root=Path(tmp))
+            spec = DATASET_MANIFESTS["math500"]
+            cache_file = paths.datasets_dir / "math500" / spec.filename
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text('{"problem":"x","answer":"1","unique_id":"1"}\n', encoding="utf-8")
+
+            # Corrupted cached file must fail fast on SHA-256 mismatch.
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                load_eval_dataset("math500", paths=paths, seed=42)
+
+            # Remote fetch SHA-256 mismatch must fail fast without writing cache.
+            cache_file.unlink()
+            fake_resp = mock.MagicMock()
+            fake_resp.read.return_value = b'{"problem":"bad","answer":"1"}\n'
+            fake_resp.__enter__.return_value = fake_resp
+            with mock.patch("bench.eval_suite.urllib.request.urlopen", return_value=fake_resp):
+                with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                    load_eval_dataset("math500", paths=paths, seed=42)
+            self.assertFalse(cache_file.exists())
+
+            # Local --eval-dataset-dir override loads custom JSONL and shuffles deterministically.
+            local_dir = Path(tmp) / "local_ds"
+            local_dir.mkdir()
+            rows = [
+                {"unique_id": f"m_{i}", "problem": f"Compute {i}+1", "answer": str(i + 1)}
+                for i in range(10)
+            ]
+            (local_dir / "math500.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            a1 = load_eval_dataset("math500", paths=paths, seed=42, dataset_dir=local_dir)
+            a2 = load_eval_dataset("math500", paths=paths, seed=42, dataset_dir=local_dir)
+            b1 = load_eval_dataset("math500", paths=paths, seed=99, dataset_dir=local_dir)
+            self.assertEqual([x.item_id for x in a1], [x.item_id for x in a2])
+            self.assertNotEqual([x.item_id for x in a1], [x.item_id for x in b1])
+
+    def test_eval_suite_duration_drain_cancel_and_paired_intersection_report(self) -> None:
+        from bench.eval_suite import run_eval_suite
+        from bench.report import compute_eval_paired_comparisons
+
+        recorded_reqs: list[dict] = []
+
+        class _EvalMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                recorded_reqs.append(req)
+                prompt = req["messages"][0]["content"]
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                if "SLOW_HANG" in prompt:
+                    # Simulate a slow request exceeding eval_duration + drain_timeout.
+                    for _ in range(40):
+                        time.sleep(0.1)
+                    return
+
+                if "HIDDEN_THINK" in prompt:
+                    # Gold answer only inside reasoning_content; final content is empty -> MUST fail + count truncated_thinking.
+                    ev1 = {"choices": [{"delta": {"reasoning_content": r"\boxed{7}"}, "finish_reason": None}]}
+                    ev2 = {"choices": [{"delta": {}, "finish_reason": "length"}]}
+                    self.wfile.write(f"data: {json.dumps(ev1)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(ev2)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                if "INLINE_THINK" in prompt:
+                    ev1 = {"choices": [{"delta": {"content": "<think>wrong \\boxed{999}</think>\n\\boxed{5}"}, "finish_reason": "stop"}]}
+                    self.wfile.write(f"data: {json.dumps(ev1)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                ev1 = {"choices": [{"delta": {"content": r"\boxed{42}"}, "finish_reason": "stop"}]}
+                self.wfile.write(f"data: {json.dumps(ev1)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _EvalMockHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = BenchPaths(home=root / "bench", repo_root=root)
+                ds_dir = root / "ds"
+                ds_dir.mkdir()
+                items = [
+                    {"unique_id": "p1", "problem": "INLINE_THINK p1", "answer": "5"},
+                    {"unique_id": "p2", "problem": "HIDDEN_THINK p2", "answer": "7"},
+                    {"unique_id": "p3", "problem": "FAST_OK p3", "answer": "42"},
+                    {"unique_id": "p4", "problem": "SLOW_HANG p4", "answer": "99"},
+                ]
+                (ds_dir / "math500.jsonl").write_text(
+                    "\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8"
+                )
+
+                cfg = parse_config([
+                    "--home",
+                    str(paths.home),
+                    "--suites",
+                    "math500",
+                    "--eval-duration",
+                    "0.4",
+                    "--eval-drain-timeout",
+                    "0.25",
+                    "--eval-concurrency",
+                    "4",
+                    "--eval-reasoning-effort",
+                    "off",
+                    "--eval-dataset-dir",
+                    str(ds_dir),
+                ])
+
+                metrics, item_records = run_eval_suite(
+                    port=port,
+                    model_id="mock-model",
+                    suite="math500",
+                    config=cfg,
+                )
+
+                # Verify wire reasoning_effort == "none" for --eval-reasoning-effort off.
+                self.assertTrue(recorded_reqs)
+                self.assertTrue(all(r.get("reasoning_effort") == "none" for r in recorded_reqs))
+
+                # p4 hung past drain_timeout -> canceled_at_deadline, excluded from graded denominator!
+                self.assertEqual(metrics["eval_math500_canceled"], 1)
+                self.assertEqual(metrics["eval_math500_graded"], 3)
+                # p1 passed (5), p2 failed (reasoning_content ignored, truncated_thinking), p3 passed (42).
+                self.assertEqual(metrics["eval_math500_passed"], 2)
+                self.assertEqual(metrics["eval_math500_truncated_thinking"], 1)
+                self.assertAlmostEqual(metrics["eval_math500_accuracy_pct"], 66.67, places=2)
+
+                # Paired intersection accuracy between two arms with partial overlap.
+                arm_a = {
+                    "model": "cyber-frost-35b",
+                    "engine": "genie",
+                    "variant": "baseline",
+                    "display_name": "genie",
+                    "metrics": metrics,
+                    "eval_items": {"math500": item_records},
+                }
+                arm_b_items = [
+                    {"item_id": "p1", "status": "graded", "passed": True},
+                    {"item_id": "p2", "status": "graded", "passed": True},
+                    {"item_id": "p3", "status": "canceled_at_deadline", "passed": False},
+                    {"item_id": "p4", "status": "graded", "passed": True},
+                ]
+                arm_b = {
+                    "model": "cyber-frost-35b",
+                    "engine": "genie",
+                    "variant": "dflash2",
+                    "display_name": "genie+dflash2",
+                    "dflash2": True,
+                    "metrics": {
+                        "eval_math500_passed": 3,
+                        "eval_math500_graded": 3,
+                        "eval_math500_completed": 3,
+                        "eval_math500_canceled": 1,
+                        "eval_math500_errors": 0,
+                        "eval_math500_accuracy_pct": 100.0,
+                        "eval_math500_duration_s": 1.0,
+                        "eval_math500_repetition_collapse": 0,
+                        "eval_math500_truncated_thinking": 0,
+                        "eval_math500_cjk_drift": 0,
+                        "eval_math500_empty_answer": 0,
+                    },
+                    "eval_items": {"math500": arm_b_items},
+                }
+                paired = compute_eval_paired_comparisons([arm_a, arm_b])
+                self.assertEqual(len(paired), 1)
+                # Shared graded IDs: p1 and p2 (p3 canceled in B, p4 canceled in A).
+                self.assertEqual(paired[0]["shared_count"], 2)
+                self.assertEqual(paired[0]["ref_passed"], 1)  # p1 True, p2 False
+                self.assertEqual(paired[0]["arm_passed"], 2)  # p1 True, p2 True
+                self.assertAlmostEqual(paired[0]["ref_acc_pct"], 50.0, places=2)
+                self.assertAlmostEqual(paired[0]["arm_acc_pct"], 100.0, places=2)
+                self.assertAlmostEqual(paired[0]["delta_pp"], 50.0, places=2)
+
+                md = render_markdown(
+                    "Cyber-Frost-35B (4-bit)",
+                    {"chip": "Apple M5 Max", "memory_gib": 64, "os": "macOS"},
+                    [arm_a, arm_b],
+                    (512,),
+                    (4,),
+                )
+                self.assertIn("## Dataset Evaluation Results", md)
+                self.assertIn("## Paired Intersection Accuracy", md)
+                self.assertIn("math500", md)
+                self.assertIn("+50.00", md)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_humaneval_adversarial_sandbox_live_macos(self) -> None:
+        from bench.eval_suite import grade_humaneval_item
+
+        prompt = "def add_two(a: int, b: int) -> int:\n    \"\"\"Return a + b.\"\"\"\n"
+        test_code = "def check(candidate):\n    assert candidate(2, 3) == 5\n    assert candidate(-1, 1) == 0\n"
+
+        # 1. Valid HumanEval candidate passes cleanly.
+        valid_pred = "```python\ndef add_two(a: int, b: int) -> int:\n    return a + b\n```"
+        ok, detail = grade_humaneval_item(valid_pred, prompt=prompt, entry_point="add_two", test_code=test_code)
+        self.assertTrue(ok, detail)
+
+        # 2. Candidate reading HF_TOKEN when parent has HF_TOKEN=secret_test_token sees None.
+        env_leak_pred = (
+            "```python\n"
+            "import os\n"
+            "def add_two(a: int, b: int) -> int:\n"
+            "    assert os.environ.get('HF_TOKEN') is None, 'leaked HF_TOKEN'\n"
+            "    return a + b\n"
+            "```"
+        )
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "secret_test_token"}, clear=False):
+            ok_env, detail_env = grade_humaneval_item(
+                env_leak_pred, prompt=prompt, entry_point="add_two", test_code=test_code
+            )
+            self.assertTrue(ok_env, detail_env)
+
+            # And asserting HF_TOKEN == secret_test_token MUST fail!
+            env_expect_secret = (
+                "```python\n"
+                "import os\n"
+                "def add_two(a: int, b: int) -> int:\n"
+                "    assert os.environ.get('HF_TOKEN') == 'secret_test_token'\n"
+                "    return a + b\n"
+                "```"
+            )
+            ok_secret, _ = grade_humaneval_item(
+                env_expect_secret, prompt=prompt, entry_point="add_two", test_code=test_code
+            )
+            self.assertFalse(ok_secret)
+
+        # 3. Candidate trying to write a file outside tmpdir fails (denied by sandbox-exec on macOS).
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside_target = os.path.join(os.path.realpath(outside_dir), "pwned.txt")
+            write_pred = (
+                "```python\n"
+                "def add_two(a: int, b: int) -> int:\n"
+                f"    with open({outside_target!r}, 'w') as f:\n"
+                "        f.write('owned')\n"
+                "    return a + b\n"
+                "```"
+            )
+            ok_write, _ = grade_humaneval_item(
+                write_pred, prompt=prompt, entry_point="add_two", test_code=test_code
+            )
+            self.assertFalse(ok_write)
+            self.assertFalse(os.path.exists(outside_target))
+
+        # 4. Candidate trying to open a TCP/UDP network socket fails.
+        net_pred = (
+            "```python\n"
+            "import socket\n"
+            "def add_two(a: int, b: int) -> int:\n"
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "    s.sendto(b'hi', ('127.0.0.1', 9))\n"
+            "    return a + b\n"
+            "```"
+        )
+        ok_net, _ = grade_humaneval_item(
+            net_pred, prompt=prompt, entry_point="add_two", test_code=test_code
+        )
+        self.assertFalse(ok_net)
+
+        # 5. Candidate spawning a sleeping grandchild on timeout has entire process group killed (no orphan).
+        import subprocess
+        import uuid
+
+        marker = f"genie_sandbox_orphan_{uuid.uuid4().hex}"
+        fork_pred = (
+            "```python\n"
+            "import subprocess, sys, time\n"
+            "def add_two(a: int, b: int) -> int:\n"
+            f"    subprocess.Popen([sys.executable, '-I', '-B', '-S', '-c', 'import time; time.sleep(60) # {marker}'])\n"
+            "    time.sleep(60)\n"
+            "    return a + b\n"
+            "```"
+        )
+        ok_timeout, detail_timeout = grade_humaneval_item(
+            fork_pred,
+            prompt=prompt,
+            entry_point="add_two",
+            test_code=test_code,
+            timeout_s=0.5,
+        )
+        self.assertFalse(ok_timeout)
+        self.assertIn("timeout", detail_timeout.lower())
+        time.sleep(0.1)
+        ps_out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True)
+        self.assertNotIn(marker, ps_out, "orphan grandchild survived process-group kill")
+
+        # 6. Hard RLIMIT_CPU cannot be raised back to RLIM_INFINITY by untrusted child code.
+        rlimit_pred = (
+            "```python\n"
+            "import resource\n"
+            "def add_two(a, b):\n"
+            "    resource.setrlimit(resource.RLIMIT_CPU, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))\n"
+            "    return a + b\n"
+            "```"
+        )
+        ok_rl, _ = grade_humaneval_item(
+            rlimit_pred,
+            prompt=prompt,
+            entry_point="add_two",
+            test_code=test_code,
+            timeout_s=5.0,
+        )
+        self.assertFalse(ok_rl, "hard RLIMIT_CPU should be irreversibly lowered")
+
+        # 7. Stderr exfiltration scrubs hf_* tokens before returning.
+        scrub_pred = (
+            "```python\n"
+            "def add_two(a, b):\n"
+            "    raise RuntimeError('leak hf_AbCdEfGhIjKlMnOpQrStUvWxYz')\n"
+            "```"
+        )
+        ok_scrub, detail_scrub = grade_humaneval_item(
+            scrub_pred,
+            prompt=prompt,
+            entry_point="add_two",
+            test_code=test_code,
+            timeout_s=5.0,
+        )
+        self.assertFalse(ok_scrub)
+        self.assertNotIn("hf_AbCdEfGhIjKlMnOpQrStUvWxYz", detail_scrub)
+        self.assertIn("[REDACTED]", detail_scrub)
+
+        # 8. Grader regressions: SecEval multi-letter 'and' / multiline / bold,
+        # MATH-500 >=7-digit thousands commas & 3-digit tuples, paired delta_pp rounding.
+        from bench.eval_suite import grade_math, grade_seceval
+        from bench.report import compute_eval_paired_comparisons
+
+        self.assertEqual(grade_seceval("Answer: A and C", "AC"), (True, "AC"))
+        self.assertEqual(grade_seceval("Answer: B\nExplanation: because E is wrong", "B"), (True, "B"))
+        self.assertEqual(grade_seceval("Answer: **B**", "B"), (True, "B"))
+        self.assertEqual(grade_seceval(r"\boxed{\text{AC}}", "AC"), (True, "AC"))
+        self.assertEqual(grade_math(r"\boxed{1,000,000}", "1000000")[0], True)
+        self.assertEqual(grade_math(r"\boxed{(2,100)}", "(2, 100)")[0], True)
+
+        rows_round = [
+            {
+                "engine": "genie",
+                "variant": "baseline",
+                "eval_items": {
+                    "math500": [
+                        {"item_id": "1", "status": "graded", "passed": True},
+                        {"item_id": "2", "status": "graded", "passed": False},
+                        {"item_id": "3", "status": "graded", "passed": False},
+                    ]
+                },
+            },
+            {
+                "engine": "genie",
+                "variant": "dflash2",
+                "eval_items": {
+                    "math500": [
+                        {"item_id": "1", "status": "graded", "passed": True},
+                        {"item_id": "2", "status": "graded", "passed": True},
+                        {"item_id": "3", "status": "graded", "passed": False},
+                    ]
+                },
+            },
+        ]
+        comps = compute_eval_paired_comparisons(rows_round)
+        self.assertEqual(len(comps), 1)
+        self.assertAlmostEqual(comps[0]["delta_pp"], 33.33, places=2)
+
+        # 9. prepare_drafts skips engines with model_paths[engine] is None and detects <model>/dflash2/.
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td).resolve()
+            paths_d = BenchPaths(home=root_d / "bench", repo_root=root_d)
+            raw_cf = root_d / "Cyber-Frost-35B"
+            (raw_cf / "dflash2").mkdir(parents=True)
+            (raw_cf / "dflash2" / "config.json").write_text("{}", encoding="utf-8")
+            (raw_cf / "dflash2" / "model.safetensors").write_bytes(b"DF2")
+            cf_spec = MODEL_CATALOG["cyber-frost-35b"]
+            cfg_d = BenchConfig(
+                paths=paths_d,
+                model=cf_spec,
+                engines=("genie", "splash"),
+                speculative_mode="both",
+            )
+            with mock.patch("bench.models._run", side_effect=AssertionError("should not download")):
+                drafts = prepare_drafts(
+                    cfg_d,
+                    model=cf_spec,
+                    model_paths={"genie": raw_cf, "splash": None},
+                )
+            self.assertEqual(drafts["genie"], raw_cf / "dflash2")
+            self.assertIsNone(drafts["splash"])
+
+    def test_benchmark_engine_eval_suites_e2e_and_cyber_frost_dry_run(self) -> None:
+        class _MultiSuiteEvalHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                prompt = req["messages"][0]["content"]
+                if "Warmup:" in prompt:
+                    reply = "OK"
+                elif "cybersecurity" in prompt:
+                    reply = "Answer: B"
+                elif "AIME" in prompt:
+                    reply = r"\boxed{25}"
+                elif "Complete the following Python function" in prompt:
+                    reply = "```python\ndef mul(a, b):\n    return a * b\n```"
+                else:
+                    reply = r"\boxed{\frac{14}{3}}"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                ev = {"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}
+                self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MultiSuiteEvalHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        class _FakeProc:
+            pid = 34567
+
+            def poll(self) -> None:
+                return None
+
+            def send_signal(self, sig: int) -> None:
+                return None
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                paths = BenchPaths(home=root / "bench", repo_root=root)
+                ds_dir = root / "datasets"
+                ds_dir.mkdir()
+                (ds_dir / "seceval.json").write_text(
+                    json.dumps([
+                        {"id": "s1", "question": "Q1", "choices": ["A: no", "B: yes"], "answer": "B"},
+                        {"id": "s_empty", "question": "Skip me", "choices": ["A: x"], "answer": ""},
+                    ]),
+                    encoding="utf-8",
+                )
+                (ds_dir / "humaneval.jsonl").write_text(
+                    json.dumps({
+                        "task_id": "HumanEval/0",
+                        "prompt": "def mul(a: int, b: int) -> int:\n    pass\n",
+                        "entry_point": "mul",
+                        "test": "def check(candidate):\n    assert candidate(3, 4) == 12\n",
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                (ds_dir / "math500.jsonl").write_text(
+                    json.dumps({"unique_id": "m1", "problem": "14/3", "answer": r"\frac{14}{3}"}) + "\n",
+                    encoding="utf-8",
+                )
+                (ds_dir / "aime2024.jsonl").write_text(
+                    json.dumps({"id": "a1", "problem": "Find 25", "answer": "025"}) + "\n",
+                    encoding="utf-8",
+                )
+
+                cf = MODEL_CATALOG["cyber-frost-35b"]
+                genie_eng = BuiltEngine("genie", Path("/bin/genie"), root, "abc", "0.1")
+                cfg = parse_config([
+                    "--home",
+                    str(paths.home),
+                    "--model",
+                    "cyber-frost-35b",
+                    "--engines",
+                    "genie",
+                    "--suites",
+                    "seceval,humaneval,math500,aime2024",
+                    "--eval-reasoning-effort",
+                    "xhigh",
+                    "--eval-dataset-dir",
+                    str(ds_dir),
+                ])
+
+                import subprocess as real_subprocess
+                orig_popen = real_subprocess.Popen
+
+                def _selective_popen(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and len(cmd) >= 2 and cmd[1] == "serve":
+                        return _FakeProc()
+                    return orig_popen(cmd, *args, **kwargs)
+
+                with (
+                    mock.patch("bench.runner.free_loopback_port", return_value=port),
+                    mock.patch("bench.runner.subprocess.Popen", side_effect=_selective_popen),
+                    mock.patch("bench.runner.wait_server_ready", return_value="cyber-frost"),
+                    mock.patch("bench.runner.sample_rss_kib", return_value=2048),
+                ):
+                    row = benchmark_engine(genie_eng, root / "cf-model", cfg, root / "logs", model=cf)
+
+                self.assertEqual(row["status"], "ok")
+                m = row["metrics"]
+                for s in ("seceval", "humaneval", "math500", "aime2024"):
+                    self.assertEqual(m[f"eval_{s}_passed"], 1, f"{s} should pass")
+                    self.assertEqual(m[f"eval_{s}_graded"], 1)
+                    self.assertAlmostEqual(m[f"eval_{s}_accuracy_pct"], 100.0)
+
+                md_path, json_path = write_outputs(
+                    root / "out",
+                    cf.display_name,
+                    {"chip": "Apple M5 Max"},
+                    [row],
+                    cfg.prefill_lengths,
+                    cfg.concurrencies,
+                    models=[cf],
+                )
+                self.assertIn("## Dataset Evaluation Results", md_path.read_text(encoding="utf-8"))
+                parsed_json = json.loads(json_path.read_text(encoding="utf-8"))
+                self.assertIn("eval_paired_comparisons", parsed_json)
+
+                # Dry-run CLI with cyber-frost-35b + bundled speculator works across default engines.
+                ckpt = root / "cf-ckpt"
+                (ckpt / "speculator").mkdir(parents=True)
+                (ckpt / "config.json").write_text("{}", encoding="utf-8")
+                (ckpt / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (ckpt / "model.safetensors").write_bytes(b"CF")
+                (ckpt / "speculator" / "config.json").write_text("{}", encoding="utf-8")
+                (ckpt / "speculator" / "model.safetensors").write_bytes(b"DF2")
+                with mock.patch("sys.stdout", new=io.StringIO()):
+                    rc = bench_main([
+                        "--home",
+                        str(paths.home),
+                        "--model",
+                        "cyber-frost-35b",
+                        "--engines",
+                        "genie,llama.cpp",
+                        "--model-dir",
+                        f"genie={ckpt}",
+                        "--suites",
+                        "seceval,math500",
+                        "--eval-reasoning-effort",
+                        "xhigh",
+                        "--dry-run",
+                    ])
+                    self.assertEqual(rc, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
+

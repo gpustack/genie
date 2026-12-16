@@ -18,11 +18,21 @@ KAPITSA_PROFILES = ("precise", "fast")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
-ALL_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES
+EVAL_SUITES = ("seceval", "humaneval", "math500", "aime2024")
+ALL_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES + EVAL_SUITES
 DEFAULT_AGENTX_DATASET = "semianalysis_cc_traces_weka_062126"
 DEFAULT_AGENTX_DURATION_S = 900
 DEFAULT_AGENTX_CONCURRENCY = 2
 DEFAULT_AGENTX_CONTEXT_LENGTH = 131072
+EVAL_REASONING_EFFORTS = ("off", "none", "low", "medium", "high", "xhigh")
+HIGH_REASONING_EFFORTS = ("high", "xhigh")
+DEFAULT_EVAL_CONTEXT_LENGTH = 65536
+DEFAULT_EVAL_MAX_TOKENS_HIGH = 32768
+DEFAULT_EVAL_MAX_TOKENS = 4096
+DEFAULT_EVAL_REQUEST_TIMEOUT_S = 1800.0
+DEFAULT_EVAL_CONCURRENCY = 4
+DEFAULT_EVAL_DRAIN_TIMEOUT_S = 120.0
+DEFAULT_EVAL_SEED = 42
 SPECULATIVE_MODES = ("off", "on", "both")
 PREFIX_CACHE_MODES = ("auto", "on", "off")
 DFLASH2_FORMATS = ("genie-fp8", "gguf", "bf16")
@@ -129,6 +139,9 @@ def format_bench_profiles_table() -> str:
 
 def model_has_gdn_cached_state(model_key: str) -> bool:
     """Return True for hybrid GDN/recurrent architectures supporting --cached-state-format."""
+    spec = MODEL_CATALOG.get(model_key)
+    if spec is not None:
+        return spec.has_gdn_cached_state
     return model_key.startswith(("qwen3.", "qwen4"))
 
 
@@ -220,6 +233,11 @@ class ModelSpec:
     # Model-specific unsupported engines / DFlash2 modes (`(engine, reason)` pairs)
     unsupported_engines: tuple[tuple[str, str], ...] = ()
     unsupported_dflash2_engines: tuple[tuple[str, str], ...] = ()
+    # Explicit engine/architecture capability flags
+    has_gdn_cached_state: bool = False
+    is_sparse_moe: bool = False
+    kapitsa_uses_mtp: bool = False
+    kapitsa_default_profile: str = "precise"
 
     def unsupported_engine_reason(self, engine: str) -> str | None:
         for name, reason in self.unsupported_engines:
@@ -253,6 +271,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         dflash2_gguf_repo="z-lab/Qwen3.8-27B-DFlash2-GGUF",
         dflash2_gguf_file="Qwen3.8-27B-DFlash2-Q8_0.gguf",
         dflash2_bf16_repo="incoai/Qwen3.8-27B-DFlash2",
+        has_gdn_cached_state=True,
         unsupported_engines=(
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
@@ -267,6 +286,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         base_repo="Qwen/Qwen3.5-9B",
         uzu_model_id="trymirai/Qwen3.5-9B-M",
         splash_model="unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
+        has_gdn_cached_state=True,
         unsupported_engines=(
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
@@ -281,6 +301,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         base_repo="Qwen/Qwen3.5-27B",
         uzu_model_id="",
         splash_model="unsloth/Qwen3.5-27B-GGUF:Q4_K_M",
+        has_gdn_cached_state=True,
         unsupported_engines=(
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
@@ -296,6 +317,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         uzu_model_id="",
         splash_model="unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M",
         dflash2_bf16_repo="incoai/Qwen3.6-35B-A3B-DFlash2",
+        has_gdn_cached_state=True,
         unsupported_engines=(
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
@@ -314,6 +336,8 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         strata_file="Inkling-2-Mini-SQ-20.strata",
         strata_vision_file="Inkling-2-Mini-Vision.strata",
         dflash2_bf16_repo="incoai/Inkling-2-Mini-DFlash2",
+        is_sparse_moe=True,
+        kapitsa_default_profile="fast",
         unsupported_engines=(
             ("mlx-lm", "mlx-lm does not support inkling2_loop architecture"),
             ("uzu", "uzu does not support inkling2_loop architecture"),
@@ -343,6 +367,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         dflash2_genie_subdir="dfly",
         bundled_speculator_subdir="dfly",
         speculator_label="dfly2",
+        is_sparse_moe=True,
         unsupported_engines=(
             (
                 "llama.cpp",
@@ -385,6 +410,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         base_repo="openbmb/MiniCPM5-15B-A2.5B",
         uzu_model_id="",
         splash_model="",
+        is_sparse_moe=True,
         unsupported_engines=(
             ("mlx-lm", "mlx-lm does not support minicpm5_moe architecture"),
             ("mlx-dspark", "mlx-dspark does not support minicpm5_moe architecture"),
@@ -407,6 +433,28 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         splash_model="unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
         kapitsa_repo="nace-ai/Qwen4-35B-A3B-MLX-4bit",
         dflash2_bf16_repo="RadixArk/Qwen4-35B-A3B-Dflash2",
+        has_gdn_cached_state=True,
+        kapitsa_uses_mtp=True,
+        unsupported_engines=(
+            ("uzu", "uzu does not support qwen4_moe architecture"),
+            ("mlx-dspark", "mlx-dspark does not support qwen4_moe architecture"),
+            ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
+    ),
+    "cyber-frost-35b": ModelSpec(
+        key="cyber-frost-35b",
+        display_name="Cyber-Frost-35B (4-bit)",
+        gguf_repo="",
+        gguf_file="",
+        mmproj_file="",
+        mlx_repo="gpustack/Cyber-Frost-35B-MLX-4bit-dynamic",
+        base_repo="Blackfrost-AI/Cyber-Frost-35B",
+        uzu_model_id="",
+        splash_model="",
+        dflash2_bf16_repo="Blackfrost-AI/Cyber-Frost-35B-DFlash2",
+        bundled_speculator_subdir="speculator",
+        has_gdn_cached_state=True,
+        kapitsa_uses_mtp=True,
         unsupported_engines=(
             ("uzu", "uzu does not support qwen4_moe architecture"),
             ("mlx-dspark", "mlx-dspark does not support qwen4_moe architecture"),
@@ -554,6 +602,10 @@ class BenchPaths:
         return self.home / "results"
 
     @property
+    def datasets_dir(self) -> Path:
+        return self.home / "datasets"
+
+    @property
     def lock_file(self) -> Path:
         return self.home / "bench.lock"
 
@@ -619,6 +671,17 @@ class BenchConfig:
     agentx_duration_s: int = DEFAULT_AGENTX_DURATION_S
     agentx_concurrency: int = DEFAULT_AGENTX_CONCURRENCY
     agentx_bin: Path | None = None
+    eval_duration_s: float = 0.0
+    eval_drain_timeout_s: float = DEFAULT_EVAL_DRAIN_TIMEOUT_S
+    eval_max_items: int | None = None
+    eval_concurrency: int = DEFAULT_EVAL_CONCURRENCY
+    eval_reasoning_effort: str | None = None
+    eval_temperature: float | None = None
+    eval_top_p: float | None = None
+    eval_top_k: int | None = None
+    eval_seed: int = DEFAULT_EVAL_SEED
+    eval_max_tokens: int = DEFAULT_EVAL_MAX_TOKENS
+    eval_dataset_dir: Path | None = None
     update_engines: bool = True
     skip_build: bool = False
     prepare_only: bool = False
@@ -651,7 +714,7 @@ class BenchConfig:
         concurrencies: tuple[int, ...] | list[int] | None = None,
         align_concurrency: bool = False,
         reps: int = 3,
-        context_length: int = 8192,
+        context_length: int | None = None,
         speculative_mode: str = "both",
         force_drafter: bool = False,
         splash_disable_ane: bool = False,
@@ -684,6 +747,17 @@ class BenchConfig:
         agentx_top_p: float | None = None,
         agentx_top_k: int | None = None,
         agentx_seed: int | None = None,
+        eval_duration_s: float = 0.0,
+        eval_drain_timeout_s: float = DEFAULT_EVAL_DRAIN_TIMEOUT_S,
+        eval_max_items: int | None = None,
+        eval_concurrency: int = DEFAULT_EVAL_CONCURRENCY,
+        eval_reasoning_effort: str | None = None,
+        eval_temperature: float | None = None,
+        eval_top_p: float | None = None,
+        eval_top_k: int | None = None,
+        eval_seed: int = DEFAULT_EVAL_SEED,
+        eval_max_tokens: int | None = None,
+        eval_dataset_dir: Path | None = None,
         update_engines: bool = True,
         skip_build: bool = False,
         prepare_only: bool = False,
@@ -694,7 +768,7 @@ class BenchConfig:
         engine_bins: dict[str, Path] | None = None,
         engine_pins: dict[str, str] | None = None,
         ready_timeout_s: float = 180.0,
-        request_timeout_s: float = 300.0,
+        request_timeout_s: float | None = None,
         cooldown_s: float = 30.0,
     ) -> None:
         if models is not None and model is not None:
@@ -762,6 +836,29 @@ class BenchConfig:
             raise ValueError(f"agentx_top_p must be in (0, 1], got {agentx_top_p!r}")
         if agentx_top_k is not None and agentx_top_k < 0:
             raise ValueError(f"agentx_top_k must be >= 0, got {agentx_top_k!r}")
+        if eval_duration_s < 0.0:
+            raise ValueError(f"eval_duration_s must be >= 0, got {eval_duration_s!r}")
+        if eval_drain_timeout_s < 0.0:
+            raise ValueError(f"eval_drain_timeout_s must be >= 0, got {eval_drain_timeout_s!r}")
+        if eval_max_items is not None and eval_max_items < 1:
+            raise ValueError(f"eval_max_items must be >= 1, got {eval_max_items!r}")
+        if eval_concurrency < 1:
+            raise ValueError(f"eval_concurrency must be >= 1, got {eval_concurrency!r}")
+        if eval_reasoning_effort is not None and eval_reasoning_effort not in EVAL_REASONING_EFFORTS:
+            raise ValueError(
+                f"invalid eval_reasoning_effort {eval_reasoning_effort!r}; "
+                f"expected one of {EVAL_REASONING_EFFORTS}"
+            )
+        if eval_temperature is not None and eval_temperature < 0.0:
+            raise ValueError(f"eval_temperature must be >= 0, got {eval_temperature!r}")
+        if eval_top_p is not None and not (0.0 < eval_top_p <= 1.0):
+            raise ValueError(f"eval_top_p must be in (0, 1], got {eval_top_p!r}")
+        if eval_top_k is not None and eval_top_k < 0:
+            raise ValueError(f"eval_top_k must be >= 0, got {eval_top_k!r}")
+        if eval_seed < 0:
+            raise ValueError(f"eval_seed must be >= 0, got {eval_seed!r}")
+        if eval_max_tokens is not None and eval_max_tokens < 1:
+            raise ValueError(f"eval_max_tokens must be >= 1, got {eval_max_tokens!r}")
         if cooldown_s < 0.0:
             raise ValueError(f"cooldown_s must be >= 0, got {cooldown_s!r}")
         if profile is not None and profile not in BENCH_PROFILES:
@@ -777,10 +874,36 @@ class BenchConfig:
             resolved_concurrency = int(concurrency)
             resolved_concurrencies = (resolved_concurrency,)
 
+        resolved_suites = tuple(suites)
+        has_eval = any(s in EVAL_SUITES for s in resolved_suites)
+        is_high_reasoning = eval_reasoning_effort in HIGH_REASONING_EFFORTS
+        if context_length is not None:
+            resolved_context_length = int(context_length)
+        elif "agentx" in resolved_suites:
+            resolved_context_length = DEFAULT_AGENTX_CONTEXT_LENGTH
+        elif has_eval and is_high_reasoning:
+            resolved_context_length = DEFAULT_EVAL_CONTEXT_LENGTH
+        else:
+            resolved_context_length = 8192
+
+        if eval_max_tokens is not None:
+            resolved_eval_max_tokens = int(eval_max_tokens)
+        elif is_high_reasoning:
+            resolved_eval_max_tokens = DEFAULT_EVAL_MAX_TOKENS_HIGH
+        else:
+            resolved_eval_max_tokens = DEFAULT_EVAL_MAX_TOKENS
+
+        if request_timeout_s is not None:
+            resolved_request_timeout_s = float(request_timeout_s)
+        elif has_eval and is_high_reasoning:
+            resolved_request_timeout_s = DEFAULT_EVAL_REQUEST_TIMEOUT_S
+        else:
+            resolved_request_timeout_s = 300.0
+
         self.paths = paths
         self.models = resolved_models
         self.engines = tuple(engines)
-        self.suites = tuple(suites)
+        self.suites = resolved_suites
         self.prefill_lengths = tuple(prefill_lengths)
         self.decode_tokens = decode_tokens
         self.cached_prompt_tokens = cached_prompt_tokens
@@ -791,7 +914,7 @@ class BenchConfig:
         self.concurrencies = resolved_concurrencies
         self.align_concurrency = align_concurrency
         self.reps = reps
-        self.context_length = context_length
+        self.context_length = resolved_context_length
         self.speculative_mode = speculative_mode
         self.force_drafter = force_drafter
         self.splash_disable_ane = splash_disable_ane
@@ -824,6 +947,17 @@ class BenchConfig:
         self.agentx_top_p = float(agentx_top_p) if agentx_top_p is not None else None
         self.agentx_top_k = int(agentx_top_k) if agentx_top_k is not None else None
         self.agentx_seed = int(agentx_seed) if agentx_seed is not None else None
+        self.eval_duration_s = float(eval_duration_s)
+        self.eval_drain_timeout_s = float(eval_drain_timeout_s)
+        self.eval_max_items = int(eval_max_items) if eval_max_items is not None else None
+        self.eval_concurrency = int(eval_concurrency)
+        self.eval_reasoning_effort = eval_reasoning_effort
+        self.eval_temperature = float(eval_temperature) if eval_temperature is not None else None
+        self.eval_top_p = float(eval_top_p) if eval_top_p is not None else None
+        self.eval_top_k = int(eval_top_k) if eval_top_k is not None else None
+        self.eval_seed = int(eval_seed)
+        self.eval_max_tokens = resolved_eval_max_tokens
+        self.eval_dataset_dir = Path(eval_dataset_dir) if eval_dataset_dir is not None else None
         self.update_engines = update_engines
         self.skip_build = skip_build
         self.prepare_only = prepare_only
@@ -834,7 +968,7 @@ class BenchConfig:
         self.engine_bins = dict(engine_bins) if engine_bins else {}
         self.engine_pins = dict(engine_pins) if engine_pins else {}
         self.ready_timeout_s = ready_timeout_s
-        self.request_timeout_s = request_timeout_s
+        self.request_timeout_s = resolved_request_timeout_s
         self.cooldown_s = float(cooldown_s)
         self.profile = profile
 

@@ -26,8 +26,9 @@ from .agentx import (
     resolve_agentx_tokenizer,
     run_agentx_suite,
 )
-from .config import BenchConfig, ENGINE_REPOS, ModelSpec, VISION_SUITES
+from .config import BenchConfig, ENGINE_REPOS, EVAL_SUITES, MODEL_CATALOG, ModelSpec, VISION_SUITES
 from .engines import BuiltEngine
+from .eval_suite import run_eval_suite
 from .vision import (
     DEFAULT_VISION_FOLLOWUP_PROMPT,
     DEFAULT_VISION_PROMPT,
@@ -204,7 +205,7 @@ def plan_arms(
                 continue
 
         if cap == "toggleable":
-            kapitsa_uses_mtp = engine == "kapitsa" and model.key == "qwen4-35b-a3b"
+            kapitsa_uses_mtp = engine == "kapitsa" and model.kapitsa_uses_mtp
             if engine == "omlx" and config.omlx_spec_method == "mtp":
                 spec_label = "mtp"
                 spec_pretty = "Lightning MTP"
@@ -214,14 +215,23 @@ def plan_arms(
             else:
                 spec_label = model.speculator_label or "dflash2"
                 spec_pretty = "DFly2" if spec_label == "dfly2" else "DFlash2"
-            if dpath is None and model.bundled_speculator_subdir:
-                bundled = mpath / model.bundled_speculator_subdir
-                if config.dry_run or (
-                    bundled.is_dir()
-                    and (bundled / "config.json").is_file()
-                    and any(bundled.glob("*.safetensors"))
-                ):
-                    dpath = bundled
+            if dpath is None:
+                subdirs: list[str] = []
+                if model.bundled_speculator_subdir:
+                    subdirs.append(model.bundled_speculator_subdir)
+                if "dflash2" not in subdirs:
+                    subdirs.append("dflash2")
+                for subdir in subdirs:
+                    bundled = mpath / subdir
+                    if (
+                        bundled.is_dir()
+                        and (bundled / "config.json").is_file()
+                        and any(bundled.glob("*.safetensors"))
+                    ):
+                        dpath = bundled
+                        break
+                if dpath is None and config.dry_run and model.bundled_speculator_subdir:
+                    dpath = mpath / model.bundled_speculator_subdir
             if spec_mode in ("off", "both"):
                 arms.append(
                     BenchArm(
@@ -344,14 +354,18 @@ def plan_arms(
 
 
 def _effective_max_concurrency(config: BenchConfig) -> int:
-    """Resolve target concurrency across concurrent and agentx suites."""
+    """Resolve target concurrency across concurrent, agentx, and eval suites."""
 
-    if config.suites == ("agentx",):
-        return max(1, int(config.agentx_concurrency))
-    base = max(config.concurrencies) if config.concurrencies else config.concurrency
+    candidates: list[int] = [1]
+    if "concurrent" in config.suites or "vision_concurrent" in config.suites:
+        candidates.extend(int(c) for c in config.concurrencies)
     if "agentx" in config.suites:
-        return max(1, int(base), int(config.agentx_concurrency))
-    return max(1, int(base))
+        candidates.append(int(config.agentx_concurrency))
+    if any(s in EVAL_SUITES for s in config.suites):
+        candidates.append(int(config.eval_concurrency))
+    if len(candidates) == 1 and config.concurrencies:
+        candidates.extend(int(c) for c in config.concurrencies)
+    return max(candidates)
 
 
 def strata_serve_config(
@@ -605,7 +619,7 @@ def server_command(
             str(port),
         ]
         if config.align_concurrency:
-            max_conc = max(config.concurrencies)
+            max_conc = _effective_max_concurrency(config)
             cmd.extend(["--decode-concurrency", str(max_conc), "--prompt-concurrency", str(max_conc)])
         if not prefix_cache:
             cmd.extend(["--prompt-cache-size", "0"])
@@ -694,10 +708,9 @@ def server_command(
         ]
         if draft_path is not None:
             cmd.extend(["--draft-model", str(draft_path)])
-        is_inkling2 = active_model.key == "inkling-2-mini"
         if config.splash_aligned:
             cmd.extend(["--kv-format", "bf16"])
-            if not is_inkling2:
+            if active_model.has_gdn_cached_state:
                 cmd.extend(["--state-format", "fp32", "--cached-states", "exact"])
             cmd.extend(["--activations", "bf16", "--verify-rows", "all"])
         if not prefix_cache:
@@ -713,7 +726,7 @@ def server_command(
         if config.align_concurrency:
             max_conc = max(1, min(_effective_max_concurrency(config), 8))
             cmd.extend(["--max-concurrent-requests", str(max_conc)])
-        if config.splash_disable_ane and not is_inkling2:
+        if config.splash_disable_ane and not active_model.is_sparse_moe:
             cmd.append("--disable-ane")
         return cmd, served_id, {}
 
@@ -884,16 +897,18 @@ def describe_arm_alignment(
 ) -> dict[str, str]:
     """Summarize resolved precision, acceleration, cache, and concurrency alignment."""
 
-    is_inkling2 = model_key == "inkling-2-mini"
-    is_sparse_moe = model_key in ("inkling-2-mini", "hy4-flash")
+    model_spec = MODEL_CATALOG.get(model_key)
+    is_sparse_moe = model_spec.is_sparse_moe if model_spec is not None else False
+    has_gdn_state = model_spec.has_gdn_cached_state if model_spec is not None else (not is_sparse_moe)
+    kapitsa_default_prof = model_spec.kapitsa_default_profile if model_spec is not None else "precise"
     max_conc = _effective_max_concurrency(config)
     prefix_str = "on" if prefix_cache else "off"
 
     if engine_name == "genie":
         kv = config.genie_kv_format or "bf16"
         act = config.genie_activation_format or "bf16"
-        cached_state = "n/a" if is_sparse_moe else (config.genie_cached_state_format or "exact")
-        state_desc = "n/a" if is_sparse_moe else f"fp32 live / {cached_state} cached"
+        cached_state = "n/a" if not has_gdn_state else (config.genie_cached_state_format or "exact")
+        state_desc = "n/a" if not has_gdn_state else f"fp32 live / {cached_state} cached"
         ane = (
             "off (--no-ane-accelerate)"
             if config.genie_no_ane_accelerate
@@ -907,12 +922,12 @@ def describe_arm_alignment(
         elif kv == "int8" and act == "int8" and cached_state in ("int8", "n/a"):
             basis = (
                 "splash config (int8 KV / int8 W4A8 act)"
-                if is_sparse_moe
+                if not has_gdn_state
                 else "splash config (int8 KV / int8 W4A8 act / int8 cached state)"
             )
         else:
             parts = [f"{kv} KV", f"{act} act"]
-            if not is_sparse_moe:
+            if has_gdn_state:
                 parts.append(f"{cached_state} cached state")
             if config.genie_no_ane_accelerate:
                 parts.append("GPU-only")
@@ -937,27 +952,27 @@ def describe_arm_alignment(
         kv = "bf16" if config.splash_aligned else "int8"
         act = "bf16" if config.splash_aligned else "auto (W4A8 on M5+)"
         verify = "all" if config.splash_aligned else "auto"
-        if is_inkling2:
+        if is_sparse_moe or not has_gdn_state:
             state_desc = "n/a"
             ane = "off (sparse-MoE)"
         else:
             state_desc = "fp32 live / exact cached" if config.splash_aligned else "fp32 live / int8 cached"
             ane = "off (--disable-ane)" if config.splash_disable_ane else "auto"
         conc = str(max(1, min(max_conc, 8))) if config.align_concurrency else "default (4)"
-        if config.splash_aligned and (config.splash_disable_ane or is_inkling2):
+        if config.splash_aligned and (config.splash_disable_ane or is_sparse_moe):
             basis = (
                 "genie config (bf16 KV / bf16 act / verify-rows all / GPU-only)"
-                if is_inkling2
+                if not has_gdn_state
                 else "genie config (bf16 KV / fp32 state / exact cached / bf16 act / verify-rows all / GPU-only)"
             )
         elif config.splash_aligned:
             basis = "aligned precision + ANE (bf16 KV / bf16 act / verify-rows all / ANE auto)"
-        elif config.splash_disable_ane and not is_inkling2:
+        elif config.splash_disable_ane and not is_sparse_moe:
             basis = "factory + GPU-only (int8 KV / auto W4A8 / int8 cached / auto rows / GPU-only)"
         else:
             basis = (
                 "factory (int8 KV / auto W4A8 / auto rows)"
-                if is_inkling2
+                if not has_gdn_state
                 else "factory (int8 KV / auto W4A8 / int8 cached / auto rows / ANE auto)"
             )
         return {
@@ -1026,7 +1041,7 @@ def describe_arm_alignment(
         }
 
     if engine_name == "kapitsa":
-        prof = config.kapitsa_profile or ("fast" if is_inkling2 else "precise")
+        prof = config.kapitsa_profile or kapitsa_default_prof
         kv = "int8 (NI_KV_I8=1)" if config.kapitsa_kv_int8 else "fp16"
         conc = str(max(1, min(max_conc, 16))) if config.align_concurrency else "default (4)"
         pc_desc = (
@@ -1524,6 +1539,7 @@ def benchmark_engine(
 
     samples: list[RequestSample] = []
     metrics: dict[str, float | int | str] = {}
+    eval_items: dict[str, list[dict]] = {}
     peak_rss_kib = 0
 
     with log_path.open("w", encoding="utf-8") as log_file:
@@ -2021,6 +2037,28 @@ def benchmark_engine(
                 metrics.update(agentx_metrics)
                 peak_rss_kib = max(peak_rss_kib, agentx_peak_rss)
 
+            for eval_suite in config.suites:
+                if eval_suite not in EVAL_SUITES:
+                    continue
+                def _sample_eval_rss() -> int:
+                    nonlocal peak_rss_kib
+                    rss_val = sample_rss_kib(proc.pid)
+                    peak_rss_kib = max(peak_rss_kib, rss_val)
+                    return rss_val
+
+                eval_metrics, suite_records = run_eval_suite(
+                    port=port,
+                    model_id=model_id,
+                    suite=eval_suite,
+                    config=config,
+                    include_usage=include_usage,
+                    use_cache_salt=use_cache_salt,
+                    sample_rss_fn=_sample_eval_rss,
+                )
+                metrics.update(eval_metrics)
+                eval_items[eval_suite] = suite_records
+                peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
             metrics["peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)
             if vision_only and vision_skipped_reason is not None:
                 status = "skipped"
@@ -2050,7 +2088,7 @@ def benchmark_engine(
             for line in tail:
                 print(f"[bench]   {line}")
 
-    return {
+    row_out = {
         **row_base,
         "config_basis": alignment["config_basis"],
         "alignment": alignment,
@@ -2060,3 +2098,6 @@ def benchmark_engine(
         "metrics": metrics,
         "samples": [asdict(s) for s in samples],
     }
+    if eval_items:
+        row_out["eval_items"] = eval_items
+    return row_out

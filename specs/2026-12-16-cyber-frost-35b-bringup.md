@@ -296,7 +296,7 @@ Wave 1 (`T1`, `T2`, `T3`, `T4`) has strictly disjoint `Owns:` scopes and `Blocke
       Acceptance: `--preserve-sensitive <gates|sensitive|trunk|non-expert>` works across all four `ModelAdapter`s (applied after preset rules and before `--rule`, cleanly refusing `non-expert` on dense `qwen3_5`); `qwen4` preserves `tiktoken.model` + Qwen4 scripts, synthesizes stdlib-only HF `tokenizer.json` (ascending-rank 2-piece merges + `"ignore_merges": true` + `ByteLevel` pre-tokenizer/post-processor/decoder), strips `"auto_map"` in `<out>/tokenizer_config.json`, and emits pure-Jinja2 `chat_template.jinja` without `{% generation %}`; `convert_model` always emits `<out>/README.md`; `convert upload` supports post-validation standalone upload; `redact_token` scrubs `hf_[A-Za-z0-9]{16,}` patterns; `validate_output` rejects `false` overrides carrying `.scales`/`.biases` or non-`BF16` dtypes; all offline unit tests pass.
       Verify: `make test convert`
 
-- [ ] **T4 · `tools/bench` generic time-bounded dataset eval suites (`seceval`, `humaneval`, `math500`, `aime2024`) & `cyber-frost-35b` catalog**
+- [x] **T4 · `tools/bench` generic time-bounded dataset eval suites (`seceval`, `humaneval`, `math500`, `aime2024`) & `cyber-frost-35b` catalog**
       Blocked by: None
       Owns: `tools/bench/**`
       Gate: review
