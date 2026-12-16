@@ -132,32 +132,33 @@ pub use gated_hc::{
     encode_qsa_multirow_prep_bf16_batched4_f32,
     encode_qsa_multirow_prep_bf16_batched4_with_idx_format,
     encode_qsa_multirow_prep_int8_batched4_f32,
-    encode_qsa_multirow_prep_int8_batched4_with_idx_format, encode_row_cache_gather_q4g64_f32,
-    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
-    hc_mxu_r1_part_bytes, plan_block_sparse_splits, required_gated_hc_kernels,
-    select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerScoreBf16Lane,
-    BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape, BlockPoolMeanShape,
-    BlockSparseGqaDirectShape, BlockSparseGqaShape, BlockSparseTreeBufR8Batched8Config,
-    BlockSparseTreeBufR8Lane, BlockSparseTreeR8Batched8Workspace, CaptureCompactTreeLane,
-    DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodePrepShape,
-    GdnDeferredLaneArg, GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape,
-    HcInjectRmsNormShape, HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, HcUpGatedMixQ8Shape,
-    NgramHashLaneDesc, NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape,
-    QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
-    TreeVerifyPrepShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
-    BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL, BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL,
-    BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL,
-    BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_SCORE_BF16_KERNEL,
-    BLOCK_INDEXER_SCORE_KERNEL, BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL,
-    BLOCK_INDEXER_SCORE_TENSOR_KERNEL, BLOCK_INDEXER_TOPK_BATCHED8_KERNEL,
-    BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL, BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
-    BLOCK_SPARSE_GQA_KERNEL, BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
-    BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL, BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
-    BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL, BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL,
-    BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL,
-    BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL,
-    BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_FP32_KERNEL,
-    BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL,
+    encode_qsa_multirow_prep_int8_batched4_with_idx_format, encode_row_cache_gather_affine_g64_f32,
+    encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu,
+    gdn_deferred_slab_bytes, hc_mxu_r1_part_bytes, plan_block_sparse_splits,
+    required_gated_hc_kernels, select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane,
+    BlockIndexerScoreBf16Lane, BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape,
+    BlockPoolMeanShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
+    BlockSparseTreeBufR8Batched8Config, BlockSparseTreeBufR8Lane,
+    BlockSparseTreeR8Batched8Workspace, CaptureCompactTreeLane, DilatedConvShape,
+    GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDecodePrepShape, GdnDeferredLaneArg,
+    GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape,
+    HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, HcUpGatedMixQ8Shape, NgramHashLaneDesc,
+    NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape, QsaMultirowLaneArg,
+    RowCacheAffineBits, RowCacheAffineG64Format, RowCacheGatherAffineG64Shape,
+    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
+    BF16_ROUTER_SHARED_GATE_F16X_KERNEL, BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+    BLOCK_INDEXER_Q_F32_MROPE_BF16_BATCHED8_KERNEL, BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL, BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
+    BLOCK_INDEXER_SCORE_BF16_KERNEL, BLOCK_INDEXER_SCORE_KERNEL,
+    BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL, BLOCK_INDEXER_SCORE_TENSOR_KERNEL,
+    BLOCK_INDEXER_TOPK_BATCHED8_KERNEL, BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL,
+    BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL, BLOCK_SPARSE_GQA_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL, BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL, BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_FP32_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_KERNEL,
@@ -194,8 +195,8 @@ pub use gated_hc::{
     NGRAM_HASH_MAX_SIZE, NGRAM_HASH_SPLITMIX64_U32_KERNEL, QSA_COMPACT_TREE_KV_BATCHED10_KERNEL,
     QSA_COMPACT_TREE_KV_KERNEL, QSA_DECODE_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
-    ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL,
-    TREE_VERIFY_PREP_GPU_KERNEL,
+    ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+    ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL, TREE_VERIFY_PREP_GPU_KERNEL,
 };
 pub use hc_bf16::{
     encode_gdn_norm_sigmoid_to_bf16_into, encode_grouped_rmsnorm_bf16_into,
@@ -1182,8 +1183,13 @@ impl Device {
         }
         if kernels.contains(&BF16_TILE_PARTIAL_KERNEL)
             || kernels.contains(&crate::dflash::BF16_KERNEL)
+            || kernels.contains(&BF16_ROW_KERNEL)
         {
             for &name in &[
+                BF16_ROW_KERNEL,
+                BF16_ROW_PAIR_KERNEL,
+                BF16_ROW_TRIPLE_KERNEL,
+                BF16_ROW_QUAD_KERNEL,
                 BF16_MMA_KERNEL,
                 BF16_SPLITK_PARTIAL_KERNEL,
                 BF16_SPLITK_REDUCE_KERNEL,
@@ -1230,6 +1236,14 @@ impl Device {
                 BF16_F16A_TENSOR_KERNEL,
                 BF16_F16A_TENSOR_M64_KERNEL,
                 BF16_F16A_TENSOR_SK4_M16_KERNEL,
+                BF16_F16A_TENSOR_SK4_R8_KERNEL,
+                BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+                BF16_F16A_TENSOR_SK4_N32_R32_KERNEL,
+                BF16_F16A_TENSOR_SK8_R8_KERNEL,
+                BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+                BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+                BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL,
+                moe::HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
                 BF16_F32A_TENSOR_S16_KERNEL,
                 BF16_TENSOR_KERNEL,
                 BF16_TENSOR_M32_KERNEL,
@@ -1342,6 +1356,17 @@ impl Device {
         }
         if kernels.contains(&Q8_ROW_KERNEL) {
             for &name in Q8_MULTI_PROJ_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if (kernels.contains(&Q8_ROW_KERNEL) || kernels.contains(&Q8_SKINNY_KERNEL))
+            && routing.runs(ROW_KERNEL_STEM)
+        {
+            for &name in std::iter::once(&SKINNY_F32_TO_F16_ROWSUMS_KERNEL)
+                .chain(Q8_SKINNY_F16_KERNELS.iter())
+            {
                 if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
                     wrapper_fallbacks.push(name);
                 }
@@ -1621,6 +1646,27 @@ impl Device {
         })
     }
 
+    /// Whether this device compiled the pre-converted `(x_half, row_sums)` `Q8G64` skinny HMMA
+    /// pipelines (`skinny_f32_to_f16_rowsums` + `q8_matmul_skinny_f16_r1_n{1,2}_s4`).
+    pub fn supports_q8_skinny_f16(&self) -> bool {
+        self.routing.runs(ROW_KERNEL_STEM)
+            && self
+                .pipelines
+                .get(SKINNY_F32_TO_F16_ROWSUMS_KERNEL)
+                .is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= SKINNY_PACK_LANES
+                })
+            && [Q8_SKINNY_F16_R1_N1_S4_KERNEL, Q8_SKINNY_F16_R1_N2_S4_KERNEL]
+                .into_iter()
+                .all(|kernel| {
+                    self.pipelines.get(kernel).is_some_and(|pso| {
+                        pso.thread_execution_width() == SIMDGROUP_WIDTH
+                            && pso.max_total_threads_per_threadgroup() >= Q4_SKINNY_LANES
+                    })
+                })
+    }
+
     /// Whether this device compiled the multi-projection `q8_matmul_row_{pair,triple,quad}` pipelines.
     pub fn supports_q8_multi_proj(&self) -> bool {
         [Q8_ROW_PAIR_KERNEL, Q8_ROW_TRIPLE_KERNEL, Q8_ROW_QUAD_KERNEL]
@@ -1834,6 +1880,43 @@ impl Device {
                     && pso.max_total_threads_per_threadgroup() >= BF16_SPLITK_LANES
             })
             && self.pipelines.contains_key(BF16_SPLITK_REDUCE_KERNEL)
+    }
+
+    /// Whether this device compiled the low-SRAM coalesced `bf16_matmul_row` pipeline.
+    pub fn supports_bf16_row(&self) -> bool {
+        self.pipelines.get(BF16_ROW_KERNEL).is_some_and(|pso| {
+            pso.thread_execution_width() == SIMDGROUP_WIDTH
+                && pso.max_total_threads_per_threadgroup() >= BF16_ROW_LANES
+        })
+    }
+
+    /// Whether this device compiled the multi-projection `bf16_matmul_row_{pair,triple,quad}` pipelines.
+    pub fn supports_bf16_multi_proj(&self) -> bool {
+        [
+            BF16_ROW_PAIR_KERNEL,
+            BF16_ROW_TRIPLE_KERNEL,
+            BF16_ROW_QUAD_KERNEL,
+        ]
+        .into_iter()
+        .all(|kernel| {
+            self.pipelines.get(kernel).is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup() >= BF16_ROW_LANES
+            })
+        })
+    }
+
+    /// Whether this device compiled the fused dense BF16 `gate + up + SwiGLU`
+    /// gated TensorOps kernel (`bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16`).
+    pub fn supports_bf16_f16a_gate_up_swiglu_gated(&self) -> bool {
+        self.routing.runs(TENSOR_KERNEL_STEM)
+            && self
+                .pipelines
+                .get(BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL)
+                .is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= 256
+                })
     }
 
     /// Whether this device compiled the Apple10 Metal 4 W4A8 (`int8 x int8 -> int32`)
@@ -3206,6 +3289,22 @@ impl Encoder<'_> {
         self.device.supports_bf16_splitk()
     }
 
+    /// Whether this device compiled the low-SRAM coalesced `bf16_matmul_row` pipeline.
+    pub fn supports_bf16_row(&self) -> bool {
+        self.device.supports_bf16_row()
+    }
+
+    /// Whether this device compiled the multi-projection `bf16_matmul_row_{pair,triple,quad}` pipelines.
+    pub fn supports_bf16_multi_proj(&self) -> bool {
+        self.device.supports_bf16_multi_proj()
+    }
+
+    /// Whether this device compiled the fused dense BF16 `gate + up + SwiGLU`
+    /// gated TensorOps kernel (`bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16`).
+    pub fn supports_bf16_f16a_gate_up_swiglu_gated(&self) -> bool {
+        self.device.supports_bf16_f16a_gate_up_swiglu_gated()
+    }
+
     /// Whether this device compiled the `q5_matmul_skinny` (`M = 2..=8`) HMMA pipeline.
     pub fn supports_q5_skinny(&self) -> bool {
         self.device.supports_q5_skinny()
@@ -3219,6 +3318,12 @@ impl Encoder<'_> {
     /// Whether this device compiled the `q8_matmul_skinny` (`M = 2..=8`) HMMA pipeline.
     pub fn supports_q8_skinny(&self) -> bool {
         self.device.supports_q8_skinny()
+    }
+
+    /// Whether this device compiled the pre-converted `(x_half, row_sums)` `Q8G64` skinny HMMA
+    /// pipelines (`skinny_f32_to_f16_rowsums` + `q8_matmul_skinny_f16_r1_n{1,2}_s4`).
+    pub fn supports_q8_skinny_f16(&self) -> bool {
+        self.device.supports_q8_skinny_f16()
     }
 
     /// Whether this device compiled the multi-projection `q8_matmul_row_{pair,triple,quad}` pipelines.
@@ -8751,8 +8856,9 @@ pub fn encode_q8_matmul_skinny_f16_nt(
 }
 
 /// Dispatch shape-adaptive `q8_matmul_skinny_f16_*` on pre-converted `(x_half, row_sums)`,
-/// automatically selecting 4-slice Split-K (`ks4` + `splitk_reduce`) for deep-K projections
-/// (`in_features >= 16384 && out_features <= 4096`) when `partials` is provided.
+/// automatically selecting 4-slice Split-K (`ks4` + `splitk_reduce`) for deep-K or narrow-deep
+/// projections (`(in_features >= 16384 && out_features <= 4096) || (in_features >= 4096 && out_features <= 512)`)
+/// when `partials` is provided.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_q8_matmul_skinny_f16(
     encoder: &Encoder<'_>,
@@ -8768,8 +8874,8 @@ pub fn encode_q8_matmul_skinny_f16(
     out: &Buffer,
 ) -> Result<(), GpuError> {
     if rows <= 8
-        && in_features >= 16_384
-        && out_features <= 4096
+        && ((in_features >= 16_384 && out_features <= 4096)
+            || (in_features >= 4096 && out_features <= 512))
         && encoder
             .device
             .pipelines
@@ -12375,6 +12481,40 @@ pub const BF16_F16A_TENSOR_M64_KERNEL: &str = "bf16_f16a_matmul_tensor_m64";
 /// Intra-TG Split-K (`SK = 4`, `BM = 16, BN = 16`) Metal 4 FP16-activation x BF16-weight matmul.
 pub const BF16_F16A_TENSOR_SK4_M16_KERNEL: &str = "bf16_f16a_matmul_tensor_sk4_m16";
 
+/// Full-width `BN = 32` intra-TG Split-K (`SK = 4`, `BM_DESC = 16, BM_ACTIVE = 8, BN = 32`)
+/// Metal 4 FP16-activation x BF16-weight matmul (`rows <= 8, out_features >= 256, in_features >= 512`).
+pub const BF16_F16A_TENSOR_SK4_R8_KERNEL: &str = "bf16_f16a_matmul_tensor_sk4_r8";
+
+/// Full-width `BN = 32` intra-TG Split-K (`SK = 4`, `BM = 16, BN = 32`) Metal 4
+/// FP16-activation x BF16-weight matmul (`9 <= rows <= 16, out_features > 512, in_features >= 512`).
+pub const BF16_F16A_TENSOR_SK4_N32_M16_KERNEL: &str = "bf16_f16a_matmul_tensor_sk4_n32_m16";
+
+/// Full-width `BN = 32` `128 B`-interleaved single-pass `M_BLOCKS = 2` intra-TG Split-K
+/// (`SK = 4`, `BM = 32, BN = 32`, `128` threads/TG, `8.0 KiB` TG SRAM) Metal 4 FP16-activation x
+/// BF16-weight matmul (`17 <= rows <= 32, out_features > 512, in_features >= 512, in_features % 64 == 0`).
+pub const BF16_F16A_TENSOR_SK4_N32_R32_KERNEL: &str = "bf16_f16a_matmul_tensor_sk4_n32_r32";
+
+/// Full-width `BN = 32` `128 B`-interleaved intra-TG Split-K (`SK = 8`, `BM_ACTIVE = 8, BN = 32`,
+/// `256` threads/TG, `8.0 KiB` TG SRAM) Metal 4 FP16-activation x BF16-weight matmul
+/// (`rows <= 8, 513 <= out_features <= 4096, in_features >= 512, in_features % 64 == 0`).
+pub const BF16_F16A_TENSOR_SK8_R8_KERNEL: &str = "bf16_f16a_matmul_tensor_sk8_r8";
+
+/// Full-width `BN = 32` `128 B`-interleaved intra-TG Split-K (`SK = 8`, `BM = 16, BN = 32`,
+/// `256` threads/TG, `8.0 KiB` TG SRAM across two 8-row halves) Metal 4 FP16-activation x
+/// BF16-weight matmul (`9 <= rows <= 16, 513 <= out_features <= 4096, in_features >= 512, in_features % 64 == 0`).
+pub const BF16_F16A_TENSOR_SK8_N32_M16_KERNEL: &str = "bf16_f16a_matmul_tensor_sk8_n32_m16";
+
+/// Full-width `BN = 32` `128 B`-interleaved single-pass `M_BLOCKS = 2` intra-TG Split-K
+/// (`SK = 8`, `BM = 32, BN = 32`, `256` threads/TG, `8.0 KiB` TG SRAM reused across both 16-row
+/// blocks) Metal 4 FP16-activation x BF16-weight matmul
+/// (`17 <= rows <= 32, 513 <= out_features <= 4096, in_features >= 512, in_features % 64 == 0`).
+pub const BF16_F16A_TENSOR_SK8_N32_R32_KERNEL: &str = "bf16_f16a_matmul_tensor_sk8_n32_r32";
+
+/// Fused dense BF16 `gate + up + SwiGLU` (with optional per-row scalar sigmoid gate) -> raw FP16
+/// Metal 4 TensorOps kernel (`BM = 16, BN = 16, SK = 8`, `256` threads/TG, `8.0 KiB` TG SRAM).
+pub const BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL: &str =
+    "bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16";
+
 /// Zero-SRAM, zero-conversion narrow BF16 TensorOps matmul kernel (`BM = 16, BN = 32`, `32` threads/TG).
 pub const BF16_F32A_TENSOR_S16_KERNEL: &str = "bf16_f32a_matmul_tensor_s16";
 
@@ -12691,7 +12831,113 @@ pub fn encode_bf16_f16a_matmul_tensor_f16(
             out_features as u32,
         ],
     );
-    if rows <= 32
+    let aligned_g64 = in_features.is_multiple_of(64)
+        && x_half.span_offset().is_multiple_of(8)
+        && (x_half.gpu_address() as usize).is_multiple_of(8)
+        && weight_bf16.span_offset().is_multiple_of(8)
+        && (weight_bf16.gpu_address() as usize).is_multiple_of(8)
+        && out.span_offset().is_multiple_of(16)
+        && (out.gpu_address() as usize).is_multiple_of(16);
+    // Keep `out_features > 512` (`513..=4096`): `shared_down_proj [2048, 512]` gets `sk8`,
+    // while narrow `router_gate [256, 2048]` (`out_features <= 512`) stays on `BN = 16` `sk4_m16`
+    // (`16` TGs instead of starving to `8` TGs).
+    let sk8_eligible = (513..=4096).contains(&out_features) && in_features >= 512 && aligned_g64;
+    if rows <= 8
+        && sk8_eligible
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK8_R8_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK8_R8_KERNEL,
+            out_features.div_ceil(32),
+            1,
+            256,
+        )
+    } else if (9..=16).contains(&rows)
+        && sk8_eligible
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK8_N32_M16_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+            out_features.div_ceil(32),
+            1,
+            256,
+        )
+    } else if (17..=32).contains(&rows)
+        && sk8_eligible
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK8_N32_R32_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+            out_features.div_ceil(32),
+            1,
+            256,
+        )
+    } else if (17..=32).contains(&rows)
+        && sk8_eligible
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK8_N32_M16_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+            out_features.div_ceil(32),
+            rows.div_ceil(16),
+            256,
+        )
+    } else if rows <= 8
+        && out_features > 512
+        && in_features >= 512
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK4_R8_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK4_R8_KERNEL,
+            out_features.div_ceil(32),
+            1,
+            Q4_TENSOR_LANES,
+        )
+    } else if (17..=32).contains(&rows)
+        && out_features > 512
+        && in_features >= 512
+        && aligned_g64
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK4_N32_R32_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK4_N32_R32_KERNEL,
+            out_features.div_ceil(32),
+            1,
+            Q4_TENSOR_LANES,
+        )
+    } else if (9..=32).contains(&rows)
+        && out_features > 512
+        && in_features >= 512
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK4_N32_M16_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+            out_features.div_ceil(32),
+            rows.div_ceil(16),
+            Q4_TENSOR_LANES,
+        )
+    } else if rows <= 32
         && in_features >= 512
         && encoder
             .device
@@ -12719,6 +12965,136 @@ pub fn encode_bf16_f16a_matmul_tensor_f16(
             Q4_TENSOR_LANES,
         )
     }
+}
+
+/// Dispatch fused dense BF16 `gate + up + SwiGLU` (with optional per-row scalar sigmoid gate)
+/// -> contiguous row-major raw FP16 (`bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16`,
+/// `rows in 1..=32`, `BM = 16, BN = 16, SK = 8`, `256` threads/TG).
+///
+/// When `shared_scalar_gate` is `Some(buf)` (`[rows]` FP32), multiplies each output row by
+/// `sigmoid(shared_scalar_gate[row])`; when `None`, emits plain `silu(gate) * up`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    gate_weight_bf16: &Buffer,
+    up_weight_bf16: &Buffer,
+    shared_scalar_gate: Option<&Buffer>,
+    out_half: &Buffer,
+) -> Result<(), GpuError> {
+    let kernel = BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL;
+    if rows == 0 || rows > 32 || out_features == 0 || in_features == 0 {
+        return Err(GpuError::Encode(format!(
+            "{kernel} invalid shape ({rows}, {out_features}, {in_features})"
+        )));
+    }
+    let rows_u32 = u32::try_from(rows)
+        .map_err(|_| GpuError::Encode(format!("{kernel} rows overflow u32: {rows}")))?;
+    let out_u32 = u32::try_from(out_features).map_err(|_| {
+        GpuError::Encode(format!(
+            "{kernel} out_features overflow u32: {out_features}"
+        ))
+    })?;
+    let in_u32 = u32::try_from(in_features).map_err(|_| {
+        GpuError::Encode(format!("{kernel} in_features overflow u32: {in_features}"))
+    })?;
+    let check_align = |buf: &Buffer, align: usize, label: &str| -> Result<(), GpuError> {
+        if !buf.span_offset().is_multiple_of(align)
+            || !(buf.gpu_address() as usize).is_multiple_of(align)
+        {
+            return Err(GpuError::Encode(format!(
+                "{kernel} {label} must be {align}B-aligned (span_offset={}, gpu_address={:#x})",
+                buf.span_offset(),
+                buf.gpu_address()
+            )));
+        }
+        Ok(())
+    };
+    check_align(x_half, size_of::<u16>(), "x_half")?;
+    check_align(gate_weight_bf16, size_of::<u16>(), "gate_weight_bf16")?;
+    check_align(up_weight_bf16, size_of::<u16>(), "up_weight_bf16")?;
+    check_align(out_half, size_of::<u16>(), "out_half")?;
+    let x_bytes = rows
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode(format!("{kernel} x_half byte overflow")))?;
+    let w_bytes = out_features
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode(format!("{kernel} weight byte overflow")))?;
+    let out_bytes = rows
+        .checked_mul(out_features)
+        .and_then(|n| n.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode(format!("{kernel} out_half byte overflow")))?;
+    if x_half.len() < x_bytes
+        || gate_weight_bf16.len() < w_bytes
+        || up_weight_bf16.len() < w_bytes
+        || out_half.len() < out_bytes
+    {
+        return Err(GpuError::Encode(format!(
+            "{kernel} buffer too small (x_half {}/{x_bytes}, gate {}/{w_bytes}, up {}/{w_bytes}, out_half {}/{out_bytes})",
+            x_half.len(),
+            gate_weight_bf16.len(),
+            up_weight_bf16.len(),
+            out_half.len(),
+        )));
+    }
+    let flags = if let Some(gate_buf) = shared_scalar_gate {
+        check_align(gate_buf, size_of::<f32>(), "shared_scalar_gate")?;
+        let gate_bytes = rows.checked_mul(size_of::<f32>()).ok_or_else(|| {
+            GpuError::Encode(format!("{kernel} shared_scalar_gate byte overflow"))
+        })?;
+        if gate_buf.len() < gate_bytes {
+            return Err(GpuError::Encode(format!(
+                "{kernel} shared_scalar_gate buffer too small ({}/{gate_bytes})",
+                gate_buf.len()
+            )));
+        }
+        1u32
+    } else {
+        0u32
+    };
+
+    encoder.bind(0, x_half);
+    encoder.bind(1, gate_weight_bf16);
+    encoder.bind(2, up_weight_bf16);
+    encoder.bind(3, shared_scalar_gate.unwrap_or(x_half));
+    encoder.bind(4, out_half);
+    encoder.set_u32x4(5, [rows_u32, out_u32, in_u32, flags]);
+    encoder.dispatch_threadgroups(kernel, out_features.div_ceil(16), rows.div_ceil(16), 256)
+}
+
+/// Typed [`RawF16Act`] wrapper around
+/// [`encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16`], returning
+/// an unpadded `RawF16Act` (`zero_padded_rows = rows`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16_into(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    x_half: &RawF16Act,
+    gate_weight_bf16: &Buffer,
+    up_weight_bf16: &Buffer,
+    shared_scalar_gate: Option<&Buffer>,
+    out_half: &Buffer,
+) -> Result<RawF16Act, GpuError> {
+    let rows = x_half.rows();
+    let in_features = x_half.cols();
+    let dst = RawF16Act::unpadded(out_half.clone(), rows, out_features)?;
+    encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16(
+        encoder,
+        rows,
+        out_features,
+        in_features,
+        x_half.buf(),
+        gate_weight_bf16,
+        up_weight_bf16,
+        shared_scalar_gate,
+        out_half,
+    )?;
+    Ok(dst)
 }
 
 /// Dispatch zero-SRAM, zero-conversion Apple10 `bf16_f32a_matmul_tensor_s16` (`BM = 16, BN = 32`,
@@ -12994,6 +13370,14 @@ pub const TENSOR_KERNELS: &[&str] = &[
     BF16_F16A_TENSOR_KERNEL,
     BF16_F16A_TENSOR_M64_KERNEL,
     BF16_F16A_TENSOR_SK4_M16_KERNEL,
+    BF16_F16A_TENSOR_SK4_R8_KERNEL,
+    BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+    BF16_F16A_TENSOR_SK4_N32_R32_KERNEL,
+    BF16_F16A_TENSOR_SK8_R8_KERNEL,
+    BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+    BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+    BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL,
+    moe::HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
     BF16_F32A_TENSOR_S16_KERNEL,
     BF16_TENSOR_KERNEL,
     BF16_TENSOR_M32_KERNEL,
@@ -16026,6 +16410,299 @@ pub fn bf16_tile_weight_reads(
         .ok_or(Bf16TileError::DimOverflow {
             field: "out_features",
         })
+}
+
+/// Low-SRAM coalesced decode BF16 projection (`nn_bf16.metal`).
+pub const BF16_ROW_KERNEL: &str = "bf16_matmul_row";
+
+/// Fused 2-output low-SRAM decode BF16 projection (`nn_bf16.metal`).
+pub const BF16_ROW_PAIR_KERNEL: &str = "bf16_matmul_row_pair";
+
+/// Fused 3-output low-SRAM decode BF16 projection (`nn_bf16.metal`).
+pub const BF16_ROW_TRIPLE_KERNEL: &str = "bf16_matmul_row_triple";
+
+/// Fused 4-output low-SRAM decode BF16 projection (`nn_bf16.metal`).
+pub const BF16_ROW_QUAD_KERNEL: &str = "bf16_matmul_row_quad";
+
+/// Kernel list for the low-SRAM coalesced decode BF16 projections (`nn_bf16.metal`).
+pub const BF16_ROW_KERNELS: &[&str] = &[
+    BF16_ROW_KERNEL,
+    BF16_ROW_PAIR_KERNEL,
+    BF16_ROW_TRIPLE_KERNEL,
+    BF16_ROW_QUAD_KERNEL,
+];
+
+const BF16_ROW_SIMDGROUPS: usize = 4;
+const BF16_ROW_SPLIT_MAX_OUT: usize = 512;
+const BF16_ROW_MEDIUM_MAX_OUT: usize = 2048;
+const BF16_ROW_MEDIUM_MIN_IN: usize = 1024;
+
+/// Threads per threadgroup for [`BF16_ROW_KERNEL`] and sibling variants (four 32-lane simdgroups).
+pub const BF16_ROW_LANES: usize = BF16_ROW_SIMDGROUPS * SIMDGROUP_WIDTH;
+
+/// Borrowed buffers and output width for one leg of a multi-projection dense
+/// `BF16` matmul sharing a common FP32 input activation tensor.
+#[derive(Clone, Copy)]
+pub struct Bf16Projection<'a> {
+    pub out_features: usize,
+    pub weight: &'a Buffer,
+    pub out: &'a Buffer,
+}
+
+fn bf16_row_leg_groups(total_out: usize, out_features: usize, in_features: usize) -> usize {
+    if in_features >= 256 && (total_out <= BF16_ROW_SPLIT_MAX_OUT || out_features == 1) {
+        out_features
+    } else if in_features >= BF16_ROW_MEDIUM_MIN_IN
+        && total_out > BF16_ROW_SPLIT_MAX_OUT
+        && total_out <= BF16_ROW_MEDIUM_MAX_OUT
+        && out_features > BF16_ROW_SIMDGROUPS
+    {
+        out_features.div_ceil(BF16_ROW_SIMDGROUPS)
+    } else {
+        out_features.div_ceil(BF16_ROW_SIMDGROUPS * 2)
+    }
+}
+
+fn bf16_row_dispatch(
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+) -> (usize, usize, usize) {
+    (
+        bf16_row_leg_groups(out_features, out_features, in_features),
+        rows,
+        BF16_ROW_LANES,
+    )
+}
+
+fn check_bf16_row_buffers(
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x: &Buffer,
+    weight: &Buffer,
+    out: &Buffer,
+    label: &str,
+) -> Result<(), GpuError> {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(GpuError::Encode(format!(
+            "{label} dimensions must be non-zero (got rows={rows}, out_features={out_features}, in_features={in_features})"
+        )));
+    }
+    if u32::try_from(rows).is_err()
+        || u32::try_from(out_features).is_err()
+        || u32::try_from(in_features).is_err()
+    {
+        return Err(GpuError::Encode(format!(
+            "{label} dimensions exceed u32 (rows={rows}, out_features={out_features}, in_features={in_features})"
+        )));
+    }
+    let check_align = |buf: &Buffer, align: usize, name: &str| -> Result<(), GpuError> {
+        if !buf.span_offset().is_multiple_of(align)
+            || !(buf.gpu_address() as usize).is_multiple_of(align)
+        {
+            return Err(GpuError::Encode(format!(
+                "{label} {name} must be {align}-byte aligned (span_offset={}, gpu_address={:#x})",
+                buf.span_offset(),
+                buf.gpu_address()
+            )));
+        }
+        Ok(())
+    };
+    check_align(x, size_of::<f32>(), "x")?;
+    check_align(weight, size_of::<u16>(), "weight")?;
+    check_align(out, size_of::<f32>(), "out")?;
+
+    let x_bytes = rows
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode(format!("{label} x byte size overflow")))?;
+    let w_bytes = out_features
+        .checked_mul(in_features)
+        .and_then(|n| n.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode(format!("{label} weight byte size overflow")))?;
+    let out_bytes = rows
+        .checked_mul(out_features)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode(format!("{label} out byte size overflow")))?;
+    if x.len() < x_bytes || weight.len() < w_bytes || out.len() < out_bytes {
+        return Err(GpuError::Encode(format!(
+            "{label} buffer too small (x {}/{x_bytes}, weight {}/{w_bytes}, out {}/{out_bytes})",
+            x.len(),
+            weight.len(),
+            out.len(),
+        )));
+    }
+    Ok(())
+}
+
+fn bf16_multi_row_groups<const N: usize>(
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: &[Bf16Projection<'_>; N],
+    label: &str,
+) -> Result<([u32; N], usize), GpuError> {
+    let mut total_out = 0usize;
+    for proj in projs {
+        check_bf16_row_buffers(
+            rows,
+            proj.out_features,
+            in_features,
+            x,
+            proj.weight,
+            proj.out,
+            label,
+        )?;
+        total_out = total_out
+            .checked_add(proj.out_features)
+            .ok_or_else(|| GpuError::Encode(format!("{label} output width overflow")))?;
+    }
+    let mut groups = [0u32; N];
+    let mut total_groups = 0usize;
+    for (idx, proj) in projs.iter().enumerate() {
+        let gx = bf16_row_leg_groups(total_out, proj.out_features, in_features);
+        let gx_u32 = u32::try_from(gx)
+            .map_err(|_| GpuError::Encode(format!("{label} group count exceeds uint")))?;
+        groups[idx] = gx_u32;
+        total_groups = total_groups
+            .checked_add(gx)
+            .ok_or_else(|| GpuError::Encode(format!("{label} grid overflow")))?;
+    }
+    if u32::try_from(total_groups).is_err() {
+        return Err(GpuError::Encode(format!(
+            "{label} total groups exceed uint"
+        )));
+    }
+    Ok((groups, total_groups))
+}
+
+fn bind_bf16_multi_projs<const N: usize>(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    projs: &[Bf16Projection<'_>; N],
+) {
+    encoder.bind(0, x);
+    for (idx, proj) in projs.iter().enumerate() {
+        let base = 1 + idx * 2;
+        encoder.bind(base, proj.weight);
+        encoder.bind(base + 1, proj.out);
+    }
+}
+
+/// Bind and dispatch the low-SRAM coalesced `bf16_matmul_row` kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_matmul_row(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x: &Buffer,
+    weight: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    check_bf16_row_buffers(
+        rows,
+        out_features,
+        in_features,
+        x,
+        weight,
+        out,
+        BF16_ROW_KERNEL,
+    )?;
+    encoder.bind(0, x);
+    encoder.bind(1, weight);
+    encoder.bind(2, out);
+    encoder.set_u32x4(
+        3,
+        [
+            rows as u32,
+            out_features as u32,
+            in_features as u32,
+            out_features as u32,
+        ],
+    );
+    let (groups_x, groups_y, threads) = bf16_row_dispatch(rows, out_features, in_features);
+    encoder.dispatch_threadgroups(BF16_ROW_KERNEL, groups_x, groups_y, threads)
+}
+
+/// Bind and dispatch the fused 2-output `bf16_matmul_row_pair` kernel sharing `x`.
+pub fn encode_bf16_matmul_row_pair(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Bf16Projection<'_>; 2],
+) -> Result<(), GpuError> {
+    let (groups, total_groups) =
+        bf16_multi_row_groups(rows, in_features, x, &projs, BF16_ROW_PAIR_KERNEL)?;
+    bind_bf16_multi_projs(encoder, x, &projs);
+    let bytes = encode_u32x8_le([
+        rows as u32,
+        in_features as u32,
+        projs[0].out_features as u32,
+        projs[1].out_features as u32,
+        groups[0],
+        groups[1],
+        0,
+        0,
+    ]);
+    encoder.set_bytes(5, &bytes);
+    encoder.dispatch_threadgroups(BF16_ROW_PAIR_KERNEL, total_groups, rows, BF16_ROW_LANES)
+}
+
+/// Bind and dispatch the fused 3-output `bf16_matmul_row_triple` kernel sharing `x`.
+pub fn encode_bf16_matmul_row_triple(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Bf16Projection<'_>; 3],
+) -> Result<(), GpuError> {
+    let (groups, total_groups) =
+        bf16_multi_row_groups(rows, in_features, x, &projs, BF16_ROW_TRIPLE_KERNEL)?;
+    bind_bf16_multi_projs(encoder, x, &projs);
+    let bytes = encode_u32x8_le([
+        rows as u32,
+        in_features as u32,
+        projs[0].out_features as u32,
+        projs[1].out_features as u32,
+        projs[2].out_features as u32,
+        groups[0],
+        groups[1],
+        groups[2],
+    ]);
+    encoder.set_bytes(7, &bytes);
+    encoder.dispatch_threadgroups(BF16_ROW_TRIPLE_KERNEL, total_groups, rows, BF16_ROW_LANES)
+}
+
+/// Bind and dispatch the fused 4-output `bf16_matmul_row_quad` kernel sharing `x`.
+pub fn encode_bf16_matmul_row_quad(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Bf16Projection<'_>; 4],
+) -> Result<(), GpuError> {
+    let (groups, total_groups) =
+        bf16_multi_row_groups(rows, in_features, x, &projs, BF16_ROW_QUAD_KERNEL)?;
+    bind_bf16_multi_projs(encoder, x, &projs);
+    let bytes = encode_u32x12_le([
+        rows as u32,
+        in_features as u32,
+        projs[0].out_features as u32,
+        projs[1].out_features as u32,
+        projs[2].out_features as u32,
+        projs[3].out_features as u32,
+        groups[0],
+        groups[1],
+        groups[2],
+        groups[3],
+        0,
+        0,
+    ]);
+    encoder.set_bytes(9, &bytes);
+    encoder.dispatch_threadgroups(BF16_ROW_QUAD_KERNEL, total_groups, rows, BF16_ROW_LANES)
 }
 
 /// Many-row `simdgroup_matrix` BF16 projection (`nn_bf16.metal`).
@@ -20723,6 +21400,782 @@ mod affine_q6_q8_binding_tests {
             assert!(
                 med_fus < med_sep,
                 "expected fused Q8 multi-projection to beat separate dispatches at rows={rows}: sep={med_sep:.3} ms vs fus={med_fus:.3} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn bf16_row_dispatch_geometry_splits_narrow_and_pairs_wide() {
+        // Standalone narrow (`N <= 512 && K >= 256`): 1 output row per TG (4-warp split-K).
+        assert_eq!(bf16_row_dispatch(1, 1, 2048), (1, 1, BF16_ROW_LANES));
+        assert_eq!(bf16_row_dispatch(1, 32, 2048), (32, 1, BF16_ROW_LANES));
+        assert_eq!(bf16_row_dispatch(1, 256, 2048), (256, 1, BF16_ROW_LANES));
+        assert_eq!(bf16_row_dispatch(1, 512, 256), (512, 1, BF16_ROW_LANES));
+        // Medium (`512 < N <= 2048 && K >= 1024`): 4 output rows per TG (zero-barrier 1 row/SG).
+        assert_eq!(bf16_row_dispatch(1, 513, 2048), (129, 1, BF16_ROW_LANES));
+        assert_eq!(bf16_row_dispatch(1, 2048, 2048), (512, 1, BF16_ROW_LANES));
+        // Short K (`K < 1024` for medium, `K < 256` for narrow) or wide N (`N > 2048`): 8 rows/TG.
+        assert_eq!(bf16_row_dispatch(1, 512, 64), (64, 1, BF16_ROW_LANES));
+        assert_eq!(bf16_row_dispatch(1, 2048, 512), (256, 1, BF16_ROW_LANES));
+        assert_eq!(bf16_row_dispatch(1, 2049, 2048), (257, 1, BF16_ROW_LANES));
+        assert_eq!(bf16_row_dispatch(1, 8192, 2048), (1024, 1, BF16_ROW_LANES));
+        // Multi-projection MoE quad `[256, 512, 512, 1] x 2048` (`total_out = 1281`):
+        // medium 4 rows/TG on `> 4` legs + split-K on `out == 1` -> `64 + 128 + 128 + 1 = 321` TGs.
+        let quad_legs = [256usize, 512, 512, 1];
+        let total_out: usize = quad_legs.iter().sum();
+        let groups: Vec<usize> = quad_legs
+            .iter()
+            .map(|&o| bf16_row_leg_groups(total_out, o, 2048))
+            .collect();
+        assert_eq!(groups, vec![64, 128, 128, 1]);
+        assert_eq!(groups.iter().sum::<usize>(), 321);
+        // Leg with `out_features <= 4` in a medium quad stays wide (avoids `div_ceil(4) == 1` ambiguity).
+        assert_eq!(bf16_row_leg_groups(1281, 4, 2048), 1);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn bf16_matmul_row_and_siblings_match_fp64_reference() {
+        let device = Device::open(&[BF16_ROW_KERNEL]).expect("open Metal device");
+        assert!(device.supports_bf16_row());
+        assert!(device.supports_bf16_multi_proj());
+
+        fn f32_to_bf16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits.wrapping_add(0x7FFF + lsb).checked_shr(16).unwrap_or(0) as u16
+        }
+        fn bf16_to_f64(bits: u16) -> f64 {
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        }
+        fn next_val(state: &mut u64, scale: f32) -> f32 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((*state >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+        fn upload_f32(device: &Device, vals: &[f32]) -> Buffer {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            device.buffer_from_bytes(&bytes).unwrap()
+        }
+        fn upload_u16(device: &Device, vals: &[u16]) -> Buffer {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            device.buffer_from_bytes(&bytes).unwrap()
+        }
+        fn read_f32(buf: &Buffer, count: usize) -> Vec<f32> {
+            buf.read_range_f32(0, count).unwrap()
+        }
+        fn cpu_bf16_matmul_f64(
+            x: &[f32],
+            w: &[u16],
+            rows: usize,
+            out_f: usize,
+            in_f: usize,
+        ) -> Vec<f64> {
+            let mut out = vec![0.0f64; rows * out_f];
+            for r in 0..rows {
+                for n in 0..out_f {
+                    let mut sum = 0.0f64;
+                    for k in 0..in_f {
+                        sum += f64::from(x[r * in_f + k]) * bf16_to_f64(w[n * in_f + k]);
+                    }
+                    out[r * out_f + n] = sum;
+                }
+            }
+            out
+        }
+        fn assert_close(got: &[f32], want: &[f64], label: &str) {
+            assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+            let max_ref = want.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(g.is_finite(), "{label}[{i}] non-finite: {g}");
+                let err = (f64::from(g) - w).abs();
+                let tol = 1e-4 + 1e-4 * max_ref.max(w.abs());
+                assert!(
+                    err <= tol,
+                    "{label}[{i}] mismatch: got={g} ref={w} err={err:.3e} tol={tol:.3e}"
+                );
+            }
+        }
+
+        // 1. Standalone `bf16_matmul_row` matrix across narrow split-K, wide 2-row/SG,
+        //    odd `N`, `K % 8 != 0` (`2044`), `4304`, and short `K = 64`.
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let single_shapes: &[(usize, usize)] = &[
+            (1, 64),
+            (1, 2048),
+            (32, 256),
+            (32, 2044),
+            (128, 512),
+            (256, 2048),
+            (512, 256),
+            (512, 2044),
+            (513, 2048),
+            (513, 4304),
+            (2048, 2048),
+            (4096, 4096),
+            (8192, 2048),
+            (33, 65),
+        ];
+        for &(n, k) in single_shapes {
+            let inv_s = 1.0f32 / (k as f32).sqrt();
+            let x_vals: Vec<f32> = (0..k).map(|_| next_val(&mut rng, 1.0)).collect();
+            let w_vals: Vec<u16> = (0..n * k)
+                .map(|_| f32_to_bf16_bits(next_val(&mut rng, inv_s)))
+                .collect();
+            let x_buf = upload_f32(&device, &x_vals);
+            let w_buf = upload_u16(&device, &w_vals);
+            let o_buf = device.buffer(n * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_bf16_matmul_row(&enc, 1, n, k, &x_buf, &w_buf, &o_buf).unwrap();
+            enc.finish().unwrap();
+            let got = read_f32(&o_buf, n);
+            let want = cpu_bf16_matmul_f64(&x_vals, &w_vals, 1, n, k);
+            assert_close(&got, &want, &format!("bf16_matmul_row(1x{n}x{k})"));
+        }
+
+        // 2. Sub-buffer offsets (`2B` unaligned weight offset, `4B` unaligned x offset,
+        //    exercising both the `ushort4` 8B path and scalar fallback on narrow and wide N).
+        for &(n, k, x_off_elems, w_off_elems) in &[
+            (256usize, 2048usize, 1usize, 1usize),
+            (513usize, 2048usize, 1usize, 1usize),
+            (513usize, 2044usize, 0usize, 4usize),
+            (128usize, 512usize, 2usize, 3usize),
+        ] {
+            let inv_s = 1.0f32 / (k as f32).sqrt();
+            let mut x_parent = vec![0.0f32; x_off_elems + k];
+            for v in &mut x_parent[x_off_elems..] {
+                *v = next_val(&mut rng, 1.0);
+            }
+            let mut w_parent = vec![0u16; w_off_elems + n * k];
+            for v in &mut w_parent[w_off_elems..] {
+                *v = f32_to_bf16_bits(next_val(&mut rng, inv_s));
+            }
+            let x_full = upload_f32(&device, &x_parent);
+            let w_full = upload_u16(&device, &w_parent);
+            let x_view = device.buffer_view(&x_full, x_off_elems * 4, k * 4).unwrap();
+            let w_view = device
+                .buffer_view(&w_full, w_off_elems * 2, n * k * 2)
+                .unwrap();
+            let o_buf = device.buffer(n * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_bf16_matmul_row(&enc, 1, n, k, &x_view, &w_view, &o_buf).unwrap();
+            enc.finish().unwrap();
+            let got = read_f32(&o_buf, n);
+            let want =
+                cpu_bf16_matmul_f64(&x_parent[x_off_elems..], &w_parent[w_off_elems..], 1, n, k);
+            assert_close(
+                &got,
+                &want,
+                &format!(
+                    "bf16_matmul_row_subbuf(n={n},k={k},xoff={x_off_elems},woff={w_off_elems})"
+                ),
+            );
+        }
+
+        // 3. Multi-projection siblings: pair (PLE + narrow), triple, and quad (MoE `[256,512,512,1]`
+        //    + GDN `[8192,4096,32,32]` + QSA `[8192,512,512,128]` + `K = 2044` unaligned).
+        let run_siblings = |outs: &[usize], k: usize, rng: &mut u64| {
+            let inv_s = 1.0f32 / (k as f32).sqrt();
+            let x_vals: Vec<f32> = (0..k).map(|_| next_val(rng, 1.0)).collect();
+            let x_buf = upload_f32(&device, &x_vals);
+            let mut weights_host = Vec::with_capacity(outs.len());
+            let mut weights_buf = Vec::with_capacity(outs.len());
+            let mut outs_buf = Vec::with_capacity(outs.len());
+            for &n in outs {
+                let w: Vec<u16> = (0..n * k)
+                    .map(|_| f32_to_bf16_bits(next_val(rng, inv_s)))
+                    .collect();
+                weights_buf.push(upload_u16(&device, &w));
+                weights_host.push(w);
+                outs_buf.push(device.buffer(n * 4).unwrap());
+            }
+            let enc = device.encode().unwrap();
+            match outs.len() {
+                2 => encode_bf16_matmul_row_pair(
+                    &enc,
+                    1,
+                    k,
+                    &x_buf,
+                    [
+                        Bf16Projection {
+                            out_features: outs[0],
+                            weight: &weights_buf[0],
+                            out: &outs_buf[0],
+                        },
+                        Bf16Projection {
+                            out_features: outs[1],
+                            weight: &weights_buf[1],
+                            out: &outs_buf[1],
+                        },
+                    ],
+                )
+                .unwrap(),
+                3 => encode_bf16_matmul_row_triple(
+                    &enc,
+                    1,
+                    k,
+                    &x_buf,
+                    [
+                        Bf16Projection {
+                            out_features: outs[0],
+                            weight: &weights_buf[0],
+                            out: &outs_buf[0],
+                        },
+                        Bf16Projection {
+                            out_features: outs[1],
+                            weight: &weights_buf[1],
+                            out: &outs_buf[1],
+                        },
+                        Bf16Projection {
+                            out_features: outs[2],
+                            weight: &weights_buf[2],
+                            out: &outs_buf[2],
+                        },
+                    ],
+                )
+                .unwrap(),
+                4 => encode_bf16_matmul_row_quad(
+                    &enc,
+                    1,
+                    k,
+                    &x_buf,
+                    [
+                        Bf16Projection {
+                            out_features: outs[0],
+                            weight: &weights_buf[0],
+                            out: &outs_buf[0],
+                        },
+                        Bf16Projection {
+                            out_features: outs[1],
+                            weight: &weights_buf[1],
+                            out: &outs_buf[1],
+                        },
+                        Bf16Projection {
+                            out_features: outs[2],
+                            weight: &weights_buf[2],
+                            out: &outs_buf[2],
+                        },
+                        Bf16Projection {
+                            out_features: outs[3],
+                            weight: &weights_buf[3],
+                            out: &outs_buf[3],
+                        },
+                    ],
+                )
+                .unwrap(),
+                _ => unreachable!(),
+            }
+            enc.finish().unwrap();
+            for (i, &n) in outs.iter().enumerate() {
+                let got = read_f32(&outs_buf[i], n);
+                let want = cpu_bf16_matmul_f64(&x_vals, &weights_host[i], 1, n, k);
+                assert_close(&got, &want, &format!("bf16_sibling({outs:?},k={k})[{i}]"));
+            }
+        };
+
+        run_siblings(&[8192, 2048], 2048, &mut rng);
+        run_siblings(&[128, 256], 512, &mut rng);
+        run_siblings(&[513, 257, 1], 2044, &mut rng);
+        run_siblings(&[256, 512, 512, 1], 2048, &mut rng);
+        run_siblings(&[8192, 4096, 32, 32], 2048, &mut rng);
+        run_siblings(&[8192, 512, 512, 128], 2048, &mut rng);
+        run_siblings(&[64, 64, 64, 1], 64, &mut rng);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn bf16_f16a_tensor_sk4_and_gate_up_swiglu_gated_match_fp64_reference() {
+        let device = Device::open(&[
+            BF16_F16A_TENSOR_KERNEL,
+            BF16_F16A_TENSOR_M64_KERNEL,
+            BF16_F16A_TENSOR_SK4_M16_KERNEL,
+            BF16_F16A_TENSOR_SK4_R8_KERNEL,
+            BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+            BF16_F16A_TENSOR_SK4_N32_R32_KERNEL,
+            BF16_F16A_TENSOR_SK8_R8_KERNEL,
+            BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+            BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+            BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL,
+        ])
+        .expect("open Metal device");
+        if !device.supports_bf16_f16a_tensor_matmul() {
+            return;
+        }
+        assert!(device.supports_bf16_f16a_gate_up_swiglu_gated());
+
+        fn f32_to_bf16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits.wrapping_add(0x7FFF + lsb).checked_shr(16).unwrap_or(0) as u16
+        }
+        fn bf16_to_f64(bits: u16) -> f64 {
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        }
+        fn f32_to_f16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127;
+            let mant = bits & 0x007f_ffff;
+            if exp > 15 {
+                return sign | 0x7bff;
+            }
+            if exp < -14 {
+                return sign;
+            }
+            let h_exp = ((exp + 15) as u16) << 10;
+            let h_mant = (mant >> 13) as u16;
+            sign | h_exp | h_mant
+        }
+        fn f16_to_f64(bits: u16) -> f64 {
+            let sign = if (bits & 0x8000) != 0 {
+                -1.0f64
+            } else {
+                1.0f64
+            };
+            let exp = ((bits >> 10) & 0x1f) as i32;
+            let mant = u32::from(bits & 0x03ff);
+            if exp == 0 {
+                sign * (f64::from(mant) / 1024.0) * 2.0f64.powi(-14)
+            } else if exp == 31 {
+                if mant == 0 {
+                    sign * f64::INFINITY
+                } else {
+                    f64::NAN
+                }
+            } else {
+                sign * (1.0 + f64::from(mant) / 1024.0) * 2.0f64.powi(exp - 15)
+            }
+        }
+        fn next_val(state: &mut u64, scale: f32) -> f32 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((*state >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+        fn upload_u16(device: &Device, vals: &[u16]) -> Buffer {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            device.buffer_from_bytes(&bytes).unwrap()
+        }
+        fn upload_f32(device: &Device, vals: &[f32]) -> Buffer {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            device.buffer_from_bytes(&bytes).unwrap()
+        }
+        fn read_f32(buf: &Buffer, count: usize) -> Vec<f32> {
+            buf.read_range_f32(0, count).unwrap()
+        }
+        fn read_u16(buf: &Buffer, count: usize) -> Vec<u16> {
+            let bytes = buf.read_range(0, count * 2).unwrap();
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect()
+        }
+
+        let mut rng = 0xfeed_face_cafe_beefu64;
+
+        // 1. `bf16_f16a_matmul_tensor_sk4_r8` (`M in {2, 5, 8}`) and `sk4_n32_m16`
+        //    (`M in {9, 16, 25, 32}`) across aligned and unaligned `N, K`.
+        for &(m, n, k) in &[
+            (2usize, 256usize, 512usize),
+            (5, 513, 517),
+            (8, 2048, 2048),
+            (8, 273, 1024),
+            (9, 256, 512),
+            (16, 513, 517),
+            (25, 1024, 2048),
+            (32, 545, 1024),
+        ] {
+            let inv_s = 1.0f32 / (k as f32).sqrt();
+            let x_h: Vec<u16> = (0..m * k)
+                .map(|_| f32_to_f16_bits(next_val(&mut rng, 1.0)))
+                .collect();
+            let w_b: Vec<u16> = (0..n * k)
+                .map(|_| f32_to_bf16_bits(next_val(&mut rng, inv_s)))
+                .collect();
+            let x_buf = upload_u16(&device, &x_h);
+            let w_buf = upload_u16(&device, &w_b);
+            let o_buf = device.buffer(m * n * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_bf16_f16a_matmul_tensor_f16(&enc, m, n, k, &x_buf, &w_buf, &o_buf).unwrap();
+            enc.finish().unwrap();
+
+            let got = read_f32(&o_buf, m * n);
+            let mut want = vec![0.0f64; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut sum = 0.0f64;
+                    for kk in 0..k {
+                        sum += f16_to_f64(x_h[r * k + kk]) * bf16_to_f64(w_b[c * k + kk]);
+                    }
+                    want[r * n + c] = sum;
+                }
+            }
+            let max_ref = want.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+            let mut max_rel = 0.0f64;
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(g.is_finite(), "bf16_f16a({m}x{n}x{k})[{i}] non-finite: {g}");
+                let rel = (f64::from(g) - w).abs() / max_ref;
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            assert!(
+                max_rel <= 2e-3,
+                "bf16_f16a_tensor({m}x{n}x{k}) max_rel={max_rel:.4e} > 2e-3"
+            );
+        }
+
+        // 1b. `bf16_f16a_matmul_tensor_sk8_r8` (`M in {2, 5, 8}`) and `sk8_n32_m16`
+        //     (`M in {9, 16, 25, 32}`) across `N in {256, 512, 2048, 4096}` and
+        //     `K in {1024, 2048, 4096}` (plus unaligned `N = 513`).
+        for &kernel in &[
+            BF16_F16A_TENSOR_SK8_R8_KERNEL,
+            BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+        ] {
+            let max_tg = device
+                .max_threads_per_threadgroup(kernel)
+                .unwrap_or_else(|| panic!("missing pipeline for {kernel}"));
+            assert!(
+                max_tg >= 256,
+                "{kernel} max_threads_per_threadgroup={max_tg} < 256"
+            );
+        }
+        for &(m, n, k) in &[
+            (2usize, 256usize, 1024usize),
+            (5, 512, 2048),
+            (8, 2048, 4096),
+            (8, 4096, 1024),
+            (8, 513, 1024),
+            (9, 256, 1024),
+            (16, 512, 2048),
+            (25, 2048, 1024),
+            (32, 4096, 4096),
+        ] {
+            let inv_s = 1.0f32 / (k as f32).sqrt();
+            let x_h: Vec<u16> = (0..m * k)
+                .map(|_| f32_to_f16_bits(next_val(&mut rng, 1.0)))
+                .collect();
+            let w_b: Vec<u16> = (0..n * k)
+                .map(|_| f32_to_bf16_bits(next_val(&mut rng, inv_s)))
+                .collect();
+            let x_buf = upload_u16(&device, &x_h);
+            let w_buf = upload_u16(&device, &w_b);
+            let o_buf = device.buffer(m * n * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_bf16_f16a_matmul_tensor_f16(&enc, m, n, k, &x_buf, &w_buf, &o_buf).unwrap();
+            enc.finish().unwrap();
+
+            let got = read_f32(&o_buf, m * n);
+            let mut want = vec![0.0f64; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut sum = 0.0f64;
+                    for kk in 0..k {
+                        sum += f16_to_f64(x_h[r * k + kk]) * bf16_to_f64(w_b[c * k + kk]);
+                    }
+                    want[r * n + c] = sum;
+                }
+            }
+            let max_ref = want.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+            let mut max_rel = 0.0f64;
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    g.is_finite(),
+                    "bf16_f16a_sk8({m}x{n}x{k})[{i}] non-finite: {g}"
+                );
+                let rel = (f64::from(g) - w).abs() / max_ref;
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            assert!(
+                max_rel <= 2e-3,
+                "bf16_f16a_sk8({m}x{n}x{k}) max_rel={max_rel:.4e} > 2e-3"
+            );
+        }
+
+        // 2. `bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16`
+        //    with both `has_gate = true` and `has_gate = false` across aligned & unaligned `M, N, K`.
+        for &(m, n, k) in &[
+            (2usize, 64usize, 512usize),
+            (5, 512, 2048),
+            (8, 512, 2048),
+            (9, 131, 517),
+            (16, 512, 1024),
+            (25, 273, 512),
+            (32, 512, 2048),
+        ] {
+            let inv_s = 1.0f32 / (k as f32).sqrt();
+            let x_h: Vec<u16> = (0..m * k)
+                .map(|_| f32_to_f16_bits(next_val(&mut rng, 1.0)))
+                .collect();
+            let wg_b: Vec<u16> = (0..n * k)
+                .map(|_| f32_to_bf16_bits(next_val(&mut rng, inv_s)))
+                .collect();
+            let wu_b: Vec<u16> = (0..n * k)
+                .map(|_| f32_to_bf16_bits(next_val(&mut rng, inv_s)))
+                .collect();
+            let scalar_gate: Vec<f32> = (0..m).map(|_| next_val(&mut rng, 2.0)).collect();
+
+            let x_buf = upload_u16(&device, &x_h);
+            let wg_buf = upload_u16(&device, &wg_b);
+            let wu_buf = upload_u16(&device, &wu_b);
+            let sg_buf = upload_f32(&device, &scalar_gate);
+
+            for has_gate in [false, true] {
+                let o_buf = device.buffer(m * n * 2).unwrap();
+                let enc = device.encode().unwrap();
+                encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16(
+                    &enc,
+                    m,
+                    n,
+                    k,
+                    &x_buf,
+                    &wg_buf,
+                    &wu_buf,
+                    has_gate.then_some(&sg_buf),
+                    &o_buf,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got_h = read_u16(&o_buf, m * n);
+                let mut want = vec![0.0f64; m * n];
+                for r in 0..m {
+                    let row_gate = if has_gate {
+                        1.0f64 / (1.0f64 + (-f64::from(scalar_gate[r])).exp())
+                    } else {
+                        1.0f64
+                    };
+                    for c in 0..n {
+                        let mut g_sum = 0.0f64;
+                        let mut u_sum = 0.0f64;
+                        for kk in 0..k {
+                            let xv = f16_to_f64(x_h[r * k + kk]);
+                            g_sum += xv * bf16_to_f64(wg_b[c * k + kk]);
+                            u_sum += xv * bf16_to_f64(wu_b[c * k + kk]);
+                        }
+                        let silu_g = g_sum / (1.0f64 + (-g_sum).exp());
+                        want[r * n + c] = silu_g * u_sum * row_gate;
+                    }
+                }
+                let max_ref = want.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+                let mut max_rel = 0.0f64;
+                for (i, (&gh, &w)) in got_h.iter().zip(want.iter()).enumerate() {
+                    let g = f16_to_f64(gh);
+                    assert!(
+                        g.is_finite(),
+                        "bf16_gate_up_swiglu(m={m},n={n},k={k},gate={has_gate})[{i}] non-finite: {g}"
+                    );
+                    let rel = (g - w).abs() / max_ref;
+                    if rel > max_rel {
+                        max_rel = rel;
+                    }
+                }
+                assert!(
+                    max_rel <= 2e-3,
+                    "bf16_gate_up_swiglu(m={m},n={n},k={k},gate={has_gate}) max_rel={max_rel:.4e} > 2e-3"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn bf16_f16a_tensor_r32_and_sk8_k512_match_fp64_with_nan_tail_poisoning() {
+        let device = Device::open(&[
+            BF16_F16A_TENSOR_KERNEL,
+            BF16_F16A_TENSOR_M64_KERNEL,
+            BF16_F16A_TENSOR_SK4_M16_KERNEL,
+            BF16_F16A_TENSOR_SK4_R8_KERNEL,
+            BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+            BF16_F16A_TENSOR_SK4_N32_R32_KERNEL,
+            BF16_F16A_TENSOR_SK8_R8_KERNEL,
+            BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+            BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+        ])
+        .expect("open Metal device");
+        if !device.supports_bf16_f16a_tensor_matmul() {
+            return;
+        }
+        assert!(
+            device
+                .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK8_N32_R32_KERNEL)
+                .unwrap_or(0)
+                >= 256,
+            "bf16_f16a_matmul_tensor_sk8_n32_r32 must support >= 256 threads/TG"
+        );
+        assert!(
+            device
+                .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_N32_R32_KERNEL)
+                .unwrap_or(0)
+                >= 128,
+            "bf16_f16a_matmul_tensor_sk4_n32_r32 must support >= 128 threads/TG"
+        );
+
+        fn f32_to_bf16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits.wrapping_add(0x7FFF + lsb).checked_shr(16).unwrap_or(0) as u16
+        }
+        fn bf16_to_f64(bits: u16) -> f64 {
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        }
+        fn f32_to_f16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127;
+            let mant = bits & 0x007f_ffff;
+            if exp > 15 {
+                return sign | 0x7bff;
+            }
+            if exp < -14 {
+                return sign;
+            }
+            let h_exp = ((exp + 15) as u16) << 10;
+            let h_mant = (mant >> 13) as u16;
+            sign | h_exp | h_mant
+        }
+        fn f16_to_f64(bits: u16) -> f64 {
+            let sign = if (bits & 0x8000) != 0 {
+                -1.0f64
+            } else {
+                1.0f64
+            };
+            let exp = ((bits >> 10) & 0x1f) as i32;
+            let mant = u32::from(bits & 0x03ff);
+            if exp == 0 {
+                sign * (f64::from(mant) / 1024.0) * 2.0f64.powi(-14)
+            } else if exp == 31 {
+                if mant == 0 {
+                    sign * f64::INFINITY
+                } else {
+                    f64::NAN
+                }
+            } else {
+                sign * (1.0 + f64::from(mant) / 1024.0) * 2.0f64.powi(exp - 15)
+            }
+        }
+        fn next_val(state: &mut u64, scale: f32) -> f32 {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((*state >> 33) as u32) as f32 / (u32::MAX as f32 * 0.5);
+            (u - 1.0) * scale
+        }
+        fn upload_u16(device: &Device, vals: &[u16]) -> Buffer {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            device.buffer_from_bytes(&bytes).unwrap()
+        }
+        fn read_f32(buf: &Buffer, count: usize) -> Vec<f32> {
+            let bytes = buf.read_range(0, count * 4).unwrap();
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        }
+
+        let mut rng = 0x52_cafe_babe_1234u64;
+        // Cover:
+        // - `K = 512` `sk8_r8` (`shared_down_proj` `[2048, 512]`)
+        // - `out_features = 256 <= 512` zero-regression guard (`router_gate` stays on `sk4_m16`)
+        // - `rows in {17, 23, 31, 32}` for both `sk8_n32_r32` (`N in {513, 2048}`) and
+        //   `sk4_n32_r32` (`N in {4128, 4129}`) across aligned & unaligned `N` with `0x7E00`
+        //   FP16 quiet-NaN tail-row poisoning on rows `m..32`.
+        let cases: &[(usize, usize, usize, &str)] = &[
+            (8, 2048, 512, BF16_F16A_TENSOR_SK8_R8_KERNEL),
+            (8, 256, 2048, BF16_F16A_TENSOR_SK4_M16_KERNEL),
+            (17, 2048, 512, BF16_F16A_TENSOR_SK8_N32_R32_KERNEL),
+            (23, 513, 512, BF16_F16A_TENSOR_SK8_N32_R32_KERNEL),
+            (31, 513, 512, BF16_F16A_TENSOR_SK8_N32_R32_KERNEL),
+            (32, 2048, 512, BF16_F16A_TENSOR_SK8_N32_R32_KERNEL),
+            (17, 4129, 512, BF16_F16A_TENSOR_SK4_N32_R32_KERNEL),
+            (23, 4128, 512, BF16_F16A_TENSOR_SK4_N32_R32_KERNEL),
+            (31, 4129, 512, BF16_F16A_TENSOR_SK4_N32_R32_KERNEL),
+            (32, 4128, 512, BF16_F16A_TENSOR_SK4_N32_R32_KERNEL),
+        ];
+
+        for &(m, n, k, expected_kernel) in cases {
+            let inv_s = 1.0f32 / (k as f32).sqrt();
+            // Allocate 32 rows and poison tail rows `m..32` with FP16 quiet NaN (`0x7E00`).
+            let mut x_h = vec![0x7E00u16; 32 * k];
+            for v in x_h.iter_mut().take(m * k) {
+                *v = f32_to_f16_bits(next_val(&mut rng, 1.0));
+            }
+            let w_b: Vec<u16> = (0..n * k)
+                .map(|_| f32_to_bf16_bits(next_val(&mut rng, inv_s)))
+                .collect();
+            let x_buf = upload_u16(&device, &x_h);
+            let w_buf = upload_u16(&device, &w_b);
+            let o_buf = device.buffer(m * n * 4).unwrap();
+
+            let instrument = std::sync::Arc::new(crate::attribution::Instrument::new());
+            let setting = crate::attribution::Setting {
+                instrument: instrument.clone(),
+                split: crate::attribution::Split::Off,
+                wait_each: false,
+            };
+            crate::attribution::with_setting(setting, || {
+                let enc = device.encode().unwrap();
+                encode_bf16_f16a_matmul_tensor_f16(&enc, m, n, k, &x_buf, &w_buf, &o_buf).unwrap();
+                enc.finish().unwrap();
+            });
+            let forwards = instrument.take_forwards();
+            let dispatches = &forwards[0].kernel_dispatches;
+            assert_eq!(
+                dispatches.get(expected_kernel).copied().unwrap_or(0),
+                1,
+                "bf16_f16a({m}x{n}x{k}) expected {expected_kernel}, got {dispatches:?}"
+            );
+
+            let got = read_f32(&o_buf, m * n);
+            let mut want = vec![0.0f64; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut sum = 0.0f64;
+                    for kk in 0..k {
+                        sum += f16_to_f64(x_h[r * k + kk]) * bf16_to_f64(w_b[c * k + kk]);
+                    }
+                    want[r * n + c] = sum;
+                }
+            }
+            let max_ref = want.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+            let mut max_rel = 0.0f64;
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    g.is_finite(),
+                    "bf16_f16a({m}x{n}x{k})[{i}] non-finite (NaN tail leak?): {g}"
+                );
+                let rel = (f64::from(g) - w).abs() / max_ref;
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            assert!(
+                max_rel <= 2e-3,
+                "bf16_f16a({m}x{n}x{k}) via {expected_kernel} max_rel={max_rel:.4e} > 2e-3"
             );
         }
     }

@@ -1947,8 +1947,10 @@ kernel void q8_matmul_mma(device const float* x [[buffer(0)]],        // [rows, 
     threadgroup half4* act_dst3 =
         reinterpret_cast<threadgroup half4*>(&act_tile[(ar0 + 48u) * Q68_MMA_BKP + ak]);
 
-    uint c = lane & 31u;
-    uint w_sub = lane >> 5u;
+    // Coalesce Q8 weight loads along K: 4 consecutive lanes read all 32 contiguous Q8
+    // bytes (`4 x uint2 = 32 B`) of the same output column `c` per sub-tile (`8` cols/warp).
+    uint c = lane >> 2u;
+    uint w_sub = lane & 3u;
     uint wcol = col_base + c;
     bool valid_col = full_n || (wcol < out_features);
     threadgroup half* wdst = w_tile + (w_sub * 8u) * Q68_MMA_BNP + c;
@@ -1962,84 +1964,36 @@ kernel void q8_matmul_mma(device const float* x [[buffer(0)]],        // [rows, 
         device const ushort* s_ptr = scales + ulong(wcol) * groups_per_row;
         device const ushort* b_ptr = biases + ulong(wcol) * groups_per_row;
 
-        ushort next_s = s_ptr[0];
-        ushort next_b = b_ptr[0];
-        float4 next_a0 = *reinterpret_cast<device const float4*>(x_r0);
-        float4 next_a1 = *reinterpret_cast<device const float4*>(x_r1);
-        float4 next_a2 = *reinterpret_cast<device const float4*>(x_r2);
-        float4 next_a3 = *reinterpret_cast<device const float4*>(x_r3);
-        uint2 next_wp = *reinterpret_cast<device const uint2*>(w_ptr);
+        for (uint g = 0u; g < num_groups; ++g) {
+            float sc = q68_bf16_to_f32(s_ptr[g]);
+            float bi = q68_bf16_to_f32(b_ptr[g]);
 
-        for (uint g = 0u; g + 1u < num_groups; ++g) {
-            float sc = q68_bf16_to_f32(next_s);
-            float bi = q68_bf16_to_f32(next_b);
+            #pragma unroll
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                uint k_off = sub * 32u;
+                float4 a0 = *reinterpret_cast<device const float4*>(x_r0 + k_off);
+                float4 a1 = *reinterpret_cast<device const float4*>(x_r1 + k_off);
+                float4 a2 = *reinterpret_cast<device const float4*>(x_r2 + k_off);
+                float4 a3 = *reinterpret_cast<device const float4*>(x_r3 + k_off);
+                uint2 pair = *reinterpret_cast<device const uint2*>(w_ptr + sub * 8u);
 
-            *act_dst0 = half4(next_a0);
-            *act_dst1 = half4(next_a1);
-            *act_dst2 = half4(next_a2);
-            *act_dst3 = half4(next_a3);
-            q8_mma_unpack8_transposed(next_wp, sc, bi, wdst);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                *act_dst0 = half4(a0);
+                *act_dst1 = half4(a1);
+                *act_dst2 = half4(a2);
+                *act_dst3 = half4(a3);
+                q8_mma_unpack8_transposed(pair, sc, bi, wdst);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            next_a0 = *reinterpret_cast<device const float4*>(x_r0 + 32u);
-            next_a1 = *reinterpret_cast<device const float4*>(x_r1 + 32u);
-            next_a2 = *reinterpret_cast<device const float4*>(x_r2 + 32u);
-            next_a3 = *reinterpret_cast<device const float4*>(x_r3 + 32u);
-            next_wp = *reinterpret_cast<device const uint2*>(w_ptr + 8u);
-            next_s = s_ptr[g + 1u];
-            next_b = b_ptr[g + 1u];
-
-            q68_mma_fold_subtile_64x32(act_tile, w_tile, as_base, bs_base, acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            *act_dst0 = half4(next_a0);
-            *act_dst1 = half4(next_a1);
-            *act_dst2 = half4(next_a2);
-            *act_dst3 = half4(next_a3);
-            q8_mma_unpack8_transposed(next_wp, sc, bi, wdst);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                q68_mma_fold_subtile_64x32(act_tile, w_tile, as_base, bs_base, acc);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
 
             x_r0 += 64u;
             x_r1 += 64u;
             x_r2 += 64u;
             x_r3 += 64u;
             w_ptr += 16u;
-            next_a0 = *reinterpret_cast<device const float4*>(x_r0);
-            next_a1 = *reinterpret_cast<device const float4*>(x_r1);
-            next_a2 = *reinterpret_cast<device const float4*>(x_r2);
-            next_a3 = *reinterpret_cast<device const float4*>(x_r3);
-            next_wp = *reinterpret_cast<device const uint2*>(w_ptr);
-
-            q68_mma_fold_subtile_64x32(act_tile, w_tile, as_base, bs_base, acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-
-        float sc = q68_bf16_to_f32(next_s);
-        float bi = q68_bf16_to_f32(next_b);
-        *act_dst0 = half4(next_a0);
-        *act_dst1 = half4(next_a1);
-        *act_dst2 = half4(next_a2);
-        *act_dst3 = half4(next_a3);
-        q8_mma_unpack8_transposed(next_wp, sc, bi, wdst);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        next_a0 = *reinterpret_cast<device const float4*>(x_r0 + 32u);
-        next_a1 = *reinterpret_cast<device const float4*>(x_r1 + 32u);
-        next_a2 = *reinterpret_cast<device const float4*>(x_r2 + 32u);
-        next_a3 = *reinterpret_cast<device const float4*>(x_r3 + 32u);
-        next_wp = *reinterpret_cast<device const uint2*>(w_ptr + 8u);
-
-        q68_mma_fold_subtile_64x32(act_tile, w_tile, as_base, bs_base, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        *act_dst0 = half4(next_a0);
-        *act_dst1 = half4(next_a1);
-        *act_dst2 = half4(next_a2);
-        *act_dst3 = half4(next_a3);
-        q8_mma_unpack8_transposed(next_wp, sc, bi, wdst);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        q68_mma_fold_subtile_64x32(act_tile, w_tile, as_base, bs_base, acc);
     } else if (num_groups > 0u) {
         bool r0_ok = (row_base + ar0 + 0u) < rows;
         bool r1_ok = (row_base + ar0 + 16u) < rows;

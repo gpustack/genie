@@ -11713,3 +11713,722 @@ kernel void moe_gemv_w2_q4_qw_p4_shared_bf16_r1(device const float* inter_in [[b
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Zero-spill Q5G64 Indirect MoE GEMV (`p4` + Quarter-Warp `w2` BF16)
+//
+// Safe on zero-copy `mmap` safetensors tensors whose offsets are 4-byte aligned
+// (packed) and 2-byte aligned (scales/biases). Loads 5 contiguous `uint` words
+// (`20 B` = 32 Q5 weights) per half-group via `packed_uint4` + scalar `uint`,
+// decodes via IEEE-754 binary16 exponent injection (`0x64006400u`, zero
+// `uitofp`, zero unpacked weight arrays), and shares activation `sum_x`.
+// ---------------------------------------------------------------------------
+MOEG_INLINE float moeg_q5_dot8_h2(uint a, uint b, float4 lo, float4 hi, float acc) {
+    const uint p04 = (a & 0x1Fu) | ((a >> 4u) & 0x001F0000u);
+    const uint p15 = ((a >> 5u) & 0x1Fu) | ((a >> 9u) & 0x001F0000u);
+    const uint p26 = ((a >> 10u) & 0x1Fu) | ((b << 16u) & 0x001F0000u);
+    const uint p37 = ((a >> 15u) & 0x1Fu) | ((b << 11u) & 0x001F0000u);
+    const half2 q04 = as_type<half2>(p04 | 0x64006400u) - half2(1024.0h);
+    const half2 q15 = as_type<half2>(p15 | 0x64006400u) - half2(1024.0h);
+    const half2 q26 = as_type<half2>(p26 | 0x64006400u) - half2(1024.0h);
+    const half2 q37 = as_type<half2>(p37 | 0x64006400u) - half2(1024.0h);
+    acc = fma(lo.x, float(q04.x), acc);
+    acc = fma(lo.y, float(q15.x), acc);
+    acc = fma(lo.z, float(q26.x), acc);
+    acc = fma(lo.w, float(q37.x), acc);
+    acc = fma(hi.x, float(q04.y), acc);
+    acc = fma(hi.y, float(q15.y), acc);
+    acc = fma(hi.z, float(q26.y), acc);
+    acc = fma(hi.w, float(q37.y), acc);
+    return acc;
+}
+
+MOEG_INLINE float2 moeg_hw16_sum2(float2 v) {
+    v += simd_shuffle_xor(v, ushort(8));
+    v += simd_shuffle_xor(v, ushort(4));
+    v += simd_shuffle_xor(v, ushort(2));
+    v += simd_shuffle_xor(v, ushort(1));
+    return v;
+}
+
+struct MoeQ5Group64 {
+    uint2 p0;
+    uint2 p1;
+    uint2 p2;
+    uint2 p3;
+    uint2 p4;
+};
+
+MOEG_INLINE MoeQ5Group64 moeg_q5_load64(device const uint* wp, ulong g64) {
+    // One 64-weight Q5G64 group is `10 u32 = 40 B` (`0 mod 8`), so whenever the
+    // row/tensor base is 8-byte aligned every group is 8-byte aligned (`5 x uint2`
+    // `align 8` loads). Misaligned 4-byte-only mmap/test views fall back to
+    // `packed_uint2` (`align 4`).
+    device const uint* ptr = wp + g64 * 10ul;
+    MoeQ5Group64 q;
+    if ((reinterpret_cast<uintptr_t>(wp) & 7ul) == 0ul) {
+        device const uint2* v = reinterpret_cast<device const uint2*>(ptr);
+        q.p0 = v[0u];
+        q.p1 = v[1u];
+        q.p2 = v[2u];
+        q.p3 = v[3u];
+        q.p4 = v[4u];
+    } else {
+        device const packed_uint2* v = reinterpret_cast<device const packed_uint2*>(ptr);
+        q.p0 = uint2(v[0u]);
+        q.p1 = uint2(v[1u]);
+        q.p2 = uint2(v[2u]);
+        q.p3 = uint2(v[3u]);
+        q.p4 = uint2(v[4u]);
+    }
+    return q;
+}
+
+MOEG_INLINE float moeg_q5_dot32_h2(uint w0,
+                                   uint w1,
+                                   uint w2,
+                                   uint w3,
+                                   uint w4,
+                                   device const float4* xv,
+                                   thread float4& sx,
+                                   float dot) {
+    {
+        const float4 a0 = xv[0u];
+        const float4 a1 = xv[1u];
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2(w0, (w0 >> 30u) | (w1 << 2u), a0, a1, dot);
+    }
+    {
+        const float4 a0 = xv[2u];
+        const float4 a1 = xv[3u];
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2((w1 >> 8u) | (w2 << 24u), w2 >> 6u, a0, a1, dot);
+    }
+    {
+        const float4 a0 = xv[4u];
+        const float4 a1 = xv[5u];
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2((w2 >> 16u) | (w3 << 16u), w3 >> 14u, a0, a1, dot);
+    }
+    {
+        const float4 a0 = xv[6u];
+        const float4 a1 = xv[7u];
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2((w3 >> 24u) | (w4 << 8u), w4 >> 22u, a0, a1, dot);
+    }
+    return dot;
+}
+
+MOEG_INLINE float moeg_q5_fold64_h2(MoeQ5Group64 w,
+                                    device const float4* xv,
+                                    float scale,
+                                    float bias,
+                                    float acc) {
+    float4 sx = float4(0.0f);
+    float dot = moeg_q5_dot32_h2(w.p0.x, w.p0.y, w.p1.x, w.p1.y, w.p2.x, xv, sx, 0.0f);
+    dot = moeg_q5_dot32_h2(w.p2.y, w.p3.x, w.p3.y, w.p4.x, w.p4.y, xv + 8u, sx, dot);
+    const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+    return fma(dot, scale, fma(sum_x, bias, acc));
+}
+
+MOEG_INLINE float2 moeg_q5_dot32_pair_h2(uint w0_0,
+                                         uint w0_1,
+                                         uint w0_2,
+                                         uint w0_3,
+                                         uint w0_4,
+                                         uint w1_0,
+                                         uint w1_1,
+                                         uint w1_2,
+                                         uint w1_3,
+                                         uint w1_4,
+                                         device const float4* xv,
+                                         thread float4& sx,
+                                         float2 dot) {
+    {
+        const float4 a0 = xv[0u];
+        const float4 a1 = xv[1u];
+        sx += a0 + a1;
+        dot.x = moeg_q5_dot8_h2(w0_0, (w0_0 >> 30u) | (w0_1 << 2u), a0, a1, dot.x);
+        dot.y = moeg_q5_dot8_h2(w1_0, (w1_0 >> 30u) | (w1_1 << 2u), a0, a1, dot.y);
+    }
+    {
+        const float4 a0 = xv[2u];
+        const float4 a1 = xv[3u];
+        sx += a0 + a1;
+        dot.x = moeg_q5_dot8_h2((w0_1 >> 8u) | (w0_2 << 24u), w0_2 >> 6u, a0, a1, dot.x);
+        dot.y = moeg_q5_dot8_h2((w1_1 >> 8u) | (w1_2 << 24u), w1_2 >> 6u, a0, a1, dot.y);
+    }
+    {
+        const float4 a0 = xv[4u];
+        const float4 a1 = xv[5u];
+        sx += a0 + a1;
+        dot.x = moeg_q5_dot8_h2((w0_2 >> 16u) | (w0_3 << 16u), w0_3 >> 14u, a0, a1, dot.x);
+        dot.y = moeg_q5_dot8_h2((w1_2 >> 16u) | (w1_3 << 16u), w1_3 >> 14u, a0, a1, dot.y);
+    }
+    {
+        const float4 a0 = xv[6u];
+        const float4 a1 = xv[7u];
+        sx += a0 + a1;
+        dot.x = moeg_q5_dot8_h2((w0_3 >> 24u) | (w0_4 << 8u), w0_4 >> 22u, a0, a1, dot.x);
+        dot.y = moeg_q5_dot8_h2((w1_3 >> 24u) | (w1_4 << 8u), w1_4 >> 22u, a0, a1, dot.y);
+    }
+    return dot;
+}
+
+MOEG_INLINE float2 moeg_q5_fold64_pair_h2(MoeQ5Group64 w0,
+                                          MoeQ5Group64 w1,
+                                          device const float4* xv,
+                                          float sc0,
+                                          float bi0,
+                                          float sc1,
+                                          float bi1,
+                                          float2 acc) {
+    float4 sx = float4(0.0f);
+    float2 dot = moeg_q5_dot32_pair_h2(
+        w0.p0.x, w0.p0.y, w0.p1.x, w0.p1.y, w0.p2.x,
+        w1.p0.x, w1.p0.y, w1.p1.x, w1.p1.y, w1.p2.x,
+        xv, sx, float2(0.0f)
+    );
+    dot = moeg_q5_dot32_pair_h2(
+        w0.p2.y, w0.p3.x, w0.p3.y, w0.p4.x, w0.p4.y,
+        w1.p2.y, w1.p3.x, w1.p3.y, w1.p4.x, w1.p4.y,
+        xv + 8u, sx, dot
+    );
+    const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+    return float2(fma(dot.x, sc0, fma(sum_x, bi0, acc.x)),
+                  fma(dot.y, sc1, fma(sum_x, bi1, acc.y)));
+}
+
+MOEG_INLINE float moeg_q5_fold32_tg_half_h2(uint w0,
+                                            uint w1,
+                                            uint w2,
+                                            uint w3,
+                                            uint w4,
+                                            threadgroup const half4* xv,
+                                            float scale,
+                                            float bias,
+                                            float acc) {
+    float dot = 0.0f;
+    float4 sx = float4(0.0f);
+    {
+        const float4 a0 = float4(xv[0u]);
+        const float4 a1 = float4(xv[1u]);
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2(w0, (w0 >> 30u) | (w1 << 2u), a0, a1, dot);
+    }
+    {
+        const float4 a0 = float4(xv[2u]);
+        const float4 a1 = float4(xv[3u]);
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2((w1 >> 8u) | (w2 << 24u), w2 >> 6u, a0, a1, dot);
+    }
+    {
+        const float4 a0 = float4(xv[4u]);
+        const float4 a1 = float4(xv[5u]);
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2((w2 >> 16u) | (w3 << 16u), w3 >> 14u, a0, a1, dot);
+    }
+    {
+        const float4 a0 = float4(xv[6u]);
+        const float4 a1 = float4(xv[7u]);
+        sx += a0 + a1;
+        dot = moeg_q5_dot8_h2((w3 >> 24u) | (w4 << 8u), w4 >> 22u, a0, a1, dot);
+    }
+    const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+    return fma(dot, scale, fma(sum_x, bias, acc));
+}
+
+kernel void moe_gemv_split_gate_up_situ_q5_p4_r1(device const float* x [[buffer(0)]],
+                                                 device const uint* gate_packed [[buffer(1)]],
+                                                 device const ushort* gate_scales [[buffer(2)]],
+                                                 device const ushort* gate_biases [[buffer(3)]],
+                                                 device const uint* up_packed [[buffer(4)]],
+                                                 device const ushort* up_scales [[buffer(5)]],
+                                                 device const ushort* up_biases [[buffer(6)]],
+                                                 device const uint* active_experts [[buffer(7)]],
+                                                 device const uint* expert_offsets [[buffer(8)]],
+                                                 device const uint* grouped_tokens [[buffer(9)]],
+                                                 device float* inter_out [[buffer(10)]],
+                                                 constant MoeExecParams& p [[buffer(11)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+    // 1 `(gate, up)` output column per 16-lane half-warp = 8 cols per 128-thread TG
+    // (`w13_gx = ceil(I / 8)`). Each lane loads 1 full 64-weight group (`40 B` =
+    // `5 x uint2` `align 8`), so 16 lanes cover 1,024 weights (`640 B` = 5 exact
+    // 128 B cache lines) per step with 1x scale/bias load and 0 barriers.
+    const uint pair_local = tid >> 4u;
+    const uint sub = tid & 15u;
+    const uint col = group.x * 8u + pair_local;
+    if (col >= p.intermediate_size) {
+        return;
+    }
+
+    const uint active_idx = group.y;
+    const uint eid = active_experts[active_idx];
+    const uint tok_start = expert_offsets[active_idx];
+    const uint tok_end = expert_offsets[active_idx + 1u];
+    if (tok_end <= tok_start) {
+        return;
+    }
+
+    const uint d = p.hidden_size;
+    const uint groups = d >> 6u;
+    const ulong packed_stride = ulong(groups) * 10ul;
+    const ulong group_stride = ulong(groups);
+    const ulong row = ulong(eid) * ulong(p.intermediate_size) + ulong(col);
+
+    device const uint* wg = gate_packed + row * packed_stride;
+    device const uint* wu = up_packed + row * packed_stride;
+    device const ushort* sg = gate_scales + row * group_stride;
+    device const ushort* su = up_scales + row * group_stride;
+    device const ushort* bg = gate_biases + row * group_stride;
+    device const ushort* bu = up_biases + row * group_stride;
+
+    device const float* x_row = x + ulong(grouped_tokens[tok_start]) * ulong(d);
+    float2 total = float2(0.0f);
+
+    for (uint g = sub; g < groups; g += 16u) {
+        const MoeQ5Group64 gw = moeg_q5_load64(wg, ulong(g));
+        const MoeQ5Group64 uw = moeg_q5_load64(wu, ulong(g));
+        total = moeg_q5_fold64_pair_h2(
+            gw, uw,
+            reinterpret_cast<device const float4*>(x_row + ulong(g) * 64ul),
+            moeg_bf16_to_f32(sg[g]), moeg_bf16_to_f32(bg[g]),
+            moeg_bf16_to_f32(su[g]), moeg_bf16_to_f32(bu[g]),
+            total
+        );
+    }
+
+    const float2 sums = moeg_hw16_sum2(total);
+    if (sub == 0u) {
+        inter_out[ulong(tok_start) * ulong(p.intermediate_size) + ulong(col)] =
+            moeg_eval_pair(sums.x, sums.y, p.act_kind, p.gate_softcap, p.up_softcap);
+    }
+}
+
+kernel void moe_gemv_split_gate_up_situ_q5_p4_r8(device const float* x [[buffer(0)]],
+                                                 device const uint* gate_packed [[buffer(1)]],
+                                                 device const ushort* gate_scales [[buffer(2)]],
+                                                 device const ushort* gate_biases [[buffer(3)]],
+                                                 device const uint* up_packed [[buffer(4)]],
+                                                 device const ushort* up_scales [[buffer(5)]],
+                                                 device const ushort* up_biases [[buffer(6)]],
+                                                 device const uint* active_experts [[buffer(7)]],
+                                                 device const uint* expert_offsets [[buffer(8)]],
+                                                 device const uint* grouped_tokens [[buffer(9)]],
+                                                 device float* inter_out [[buffer(10)]],
+                                                 constant MoeExecParams& p [[buffer(11)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+    // 1 `(gate, up)` output column per 16-lane half-warp = 8 cols per 128-thread TG
+    // (`w13_gx = ceil(I / 8)`). Zero TG SRAM and zero barriers: `tok_cnt == 1`
+    // streams `float2 a0`, `tok_cnt == 2` streams `float2 a0, a1` (4 VGPRs), and
+    // `tok_cnt in 3..=8` holds `float2 tot0..tot7` (16 VGPRs) reading `x[tok]`
+    // once per token with `40 B` `5 x uint2` `align 8` full-group weight loads.
+    const uint pair_local = tid >> 4u;
+    const uint sub = tid & 15u;
+    const uint col = group.x * 8u + pair_local;
+    if (col >= p.intermediate_size) {
+        return;
+    }
+
+    const uint active_idx = group.y;
+    const uint eid = active_experts[active_idx];
+    const uint tok_start = expert_offsets[active_idx];
+    const uint tok_end = expert_offsets[active_idx + 1u];
+    const uint tok_cnt = min(tok_end - tok_start, 8u);
+    if (tok_cnt == 0u) {
+        return;
+    }
+
+    const uint d = p.hidden_size;
+    const uint groups = d >> 6u;
+    const ulong packed_stride = ulong(groups) * 10ul;
+    const ulong group_stride = ulong(groups);
+    const ulong row = ulong(eid) * ulong(p.intermediate_size) + ulong(col);
+
+    device const uint* wg = gate_packed + row * packed_stride;
+    device const uint* wu = up_packed + row * packed_stride;
+    device const ushort* sg = gate_scales + row * group_stride;
+    device const ushort* su = up_scales + row * group_stride;
+    device const ushort* bg = gate_biases + row * group_stride;
+    device const ushort* bu = up_biases + row * group_stride;
+
+    if (tok_cnt == 1u) {
+        device const float* x0_row = x + ulong(grouped_tokens[tok_start]) * ulong(d);
+        float2 a0 = float2(0.0f);
+        for (uint g = sub; g < groups; g += 16u) {
+            const MoeQ5Group64 gw = moeg_q5_load64(wg, ulong(g));
+            const MoeQ5Group64 uw = moeg_q5_load64(wu, ulong(g));
+            a0 = moeg_q5_fold64_pair_h2(
+                gw, uw,
+                reinterpret_cast<device const float4*>(x0_row + ulong(g) * 64ul),
+                moeg_bf16_to_f32(sg[g]), moeg_bf16_to_f32(bg[g]),
+                moeg_bf16_to_f32(su[g]), moeg_bf16_to_f32(bu[g]),
+                a0
+            );
+        }
+        const float2 s0 = moeg_hw16_sum2(a0);
+        if (sub == 0u) {
+            inter_out[ulong(tok_start) * ulong(p.intermediate_size) + ulong(col)] =
+                moeg_eval_pair(s0.x, s0.y, p.act_kind, p.gate_softcap, p.up_softcap);
+        }
+        return;
+    }
+
+    if (tok_cnt == 2u) {
+        device const float* x0_row = x + ulong(grouped_tokens[tok_start + 0u]) * ulong(d);
+        device const float* x1_row = x + ulong(grouped_tokens[tok_start + 1u]) * ulong(d);
+        float2 a0 = float2(0.0f);
+        float2 a1 = float2(0.0f);
+        for (uint g = sub; g < groups; g += 16u) {
+            const MoeQ5Group64 gw = moeg_q5_load64(wg, ulong(g));
+            const MoeQ5Group64 uw = moeg_q5_load64(wu, ulong(g));
+            const float sc_g = moeg_bf16_to_f32(sg[g]);
+            const float bi_g = moeg_bf16_to_f32(bg[g]);
+            const float sc_u = moeg_bf16_to_f32(su[g]);
+            const float bi_u = moeg_bf16_to_f32(bu[g]);
+            const ulong x_off = ulong(g) * 64ul;
+            a0 = moeg_q5_fold64_pair_h2(
+                gw, uw, reinterpret_cast<device const float4*>(x0_row + x_off),
+                sc_g, bi_g, sc_u, bi_u, a0
+            );
+            a1 = moeg_q5_fold64_pair_h2(
+                gw, uw, reinterpret_cast<device const float4*>(x1_row + x_off),
+                sc_g, bi_g, sc_u, bi_u, a1
+            );
+        }
+        const float2 s0 = moeg_hw16_sum2(a0);
+        const float2 s1 = moeg_hw16_sum2(a1);
+        if (sub == 0u) {
+            inter_out[ulong(tok_start + 0u) * ulong(p.intermediate_size) + ulong(col)] =
+                moeg_eval_pair(s0.x, s0.y, p.act_kind, p.gate_softcap, p.up_softcap);
+            inter_out[ulong(tok_start + 1u) * ulong(p.intermediate_size) + ulong(col)] =
+                moeg_eval_pair(s1.x, s1.y, p.act_kind, p.gate_softcap, p.up_softcap);
+        }
+        return;
+    }
+
+    float2 tot0 = float2(0.0f), tot1 = float2(0.0f), tot2 = float2(0.0f), tot3 = float2(0.0f);
+    float2 tot4 = float2(0.0f), tot5 = float2(0.0f), tot6 = float2(0.0f), tot7 = float2(0.0f);
+
+    for (uint g = sub; g < groups; g += 16u) {
+        const MoeQ5Group64 gw = moeg_q5_load64(wg, ulong(g));
+        const MoeQ5Group64 uw = moeg_q5_load64(wu, ulong(g));
+        const float sc_g = moeg_bf16_to_f32(sg[g]);
+        const float bi_g = moeg_bf16_to_f32(bg[g]);
+        const float sc_u = moeg_bf16_to_f32(su[g]);
+        const float bi_u = moeg_bf16_to_f32(bu[g]);
+        const ulong x_off = ulong(g) * 64ul;
+
+        for (uint t = 0u; t < tok_cnt; ++t) {
+            const uint tok = grouped_tokens[tok_start + t];
+            const float2 delta = moeg_q5_fold64_pair_h2(
+                gw, uw, reinterpret_cast<device const float4*>(x + ulong(tok) * ulong(d) + x_off),
+                sc_g, bi_g, sc_u, bi_u, float2(0.0f)
+            );
+            switch (t) {
+                case 0u: tot0 += delta; break;
+                case 1u: tot1 += delta; break;
+                case 2u: tot2 += delta; break;
+                case 3u: tot3 += delta; break;
+                case 4u: tot4 += delta; break;
+                case 5u: tot5 += delta; break;
+                case 6u: tot6 += delta; break;
+                default: tot7 += delta; break;
+            }
+        }
+    }
+
+    for (uint t = 0u; t < tok_cnt; ++t) {
+        float2 tot;
+        switch (t) {
+            case 0u: tot = tot0; break;
+            case 1u: tot = tot1; break;
+            case 2u: tot = tot2; break;
+            case 3u: tot = tot3; break;
+            case 4u: tot = tot4; break;
+            case 5u: tot = tot5; break;
+            case 6u: tot = tot6; break;
+            default: tot = tot7; break;
+        }
+        const float2 s = moeg_hw16_sum2(tot);
+        if (sub == 0u) {
+            inter_out[ulong(tok_start + t) * ulong(p.intermediate_size) + ulong(col)] =
+                moeg_eval_pair(s.x, s.y, p.act_kind, p.gate_softcap, p.up_softcap);
+        }
+    }
+}
+
+kernel void moe_gemv_w2_q5_qw_p4_bf16_r1(device const float* inter_in [[buffer(0)]],
+                                         device const uint* packed [[buffer(1)]],
+                                         device const ushort* scales [[buffer(2)]],
+                                         device const ushort* biases [[buffer(3)]],
+                                         device const uint* active_experts [[buffer(4)]],
+                                         device const uint* expert_offsets [[buffer(5)]],
+                                         device const float* grouped_weights [[buffer(6)]],
+                                         device ushort* expert_y_bf16 [[buffer(7)]],
+                                         constant MoeExecParams& p [[buffer(8)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    // 2 output columns per quarter-warp (`8` lanes) = `32` cols per 128-thread TG:
+    // 8 lanes x 64 weights = 512 weights per step (`5 x uint2` `align 8` loads,
+    // 1x scale/bias, shared `sum_x`), and coalesced `ushort2` BF16 stores.
+    constexpr uint LANES_PER_PAIR = 8u;
+    constexpr uint PAIRS_PER_TG = 128u / LANES_PER_PAIR;
+
+    const uint pair_local = tid >> 3u;
+    const uint sub = tid & (LANES_PER_PAIR - 1u);
+    const uint col0 = group.x * (PAIRS_PER_TG * 2u) + pair_local * 2u;
+    if (col0 >= p.hidden_size) {
+        return;
+    }
+    const bool has_col1 = (col0 + 1u) < p.hidden_size;
+    const uint col1 = has_col1 ? (col0 + 1u) : col0;
+
+    const uint active_idx = group.y;
+    const uint eid = active_experts[active_idx];
+    const uint tok_start = expert_offsets[active_idx];
+    const uint tok_end = expert_offsets[active_idx + 1u];
+    if (tok_end <= tok_start) {
+        return;
+    }
+
+    const uint in_f = p.intermediate_size;
+    const uint groups_per_row = in_f >> 6u;
+    const ulong words_per_row = ulong(groups_per_row) * 10ul;
+    const ulong exp_base = ulong(eid) * ulong(p.hidden_size);
+    const ulong row0 = exp_base + ulong(col0);
+    const ulong row1 = exp_base + ulong(col1);
+
+    device const uint* w0_ptr = packed + row0 * words_per_row;
+    device const ushort* s0_ptr = scales + row0 * ulong(groups_per_row);
+    device const ushort* b0_ptr = biases + row0 * ulong(groups_per_row);
+    device const uint* w1_ptr = packed + row1 * words_per_row;
+    device const ushort* s1_ptr = scales + row1 * ulong(groups_per_row);
+    device const ushort* b1_ptr = biases + row1 * ulong(groups_per_row);
+
+    device const float* x0_row = inter_in + ulong(tok_start) * ulong(in_f);
+    float2 a = float2(0.0f);
+    for (uint g = sub; g < groups_per_row; g += LANES_PER_PAIR) {
+        const MoeQ5Group64 w0 = moeg_q5_load64(w0_ptr, ulong(g));
+        const MoeQ5Group64 w1 = moeg_q5_load64(w1_ptr, ulong(g));
+        a = moeg_q5_fold64_pair_h2(
+            w0, w1,
+            reinterpret_cast<device const float4*>(x0_row + ulong(g) * 64ul),
+            moeg_bf16_to_f32(s0_ptr[g]), moeg_bf16_to_f32(b0_ptr[g]),
+            moeg_bf16_to_f32(s1_ptr[g]), moeg_bf16_to_f32(b1_ptr[g]),
+            a
+        );
+    }
+    #pragma unroll
+    for (ushort mask = LANES_PER_PAIR >> 1u; mask >= 1u; mask >>= 1u) {
+        a += simd_shuffle_xor(a, mask);
+    }
+    if (sub == 0u) {
+        const float rw = grouped_weights[tok_start];
+        const ulong dst = ulong(tok_start) * ulong(p.hidden_size) + ulong(col0);
+        if (has_col1) {
+            *reinterpret_cast<device ushort2*>(expert_y_bf16 + dst) =
+                ushort2(moeg_f32_to_bf16(a.x * rw), moeg_f32_to_bf16(a.y * rw));
+        } else {
+            expert_y_bf16[dst] = moeg_f32_to_bf16(a.x * rw);
+        }
+    }
+}
+
+kernel void moe_gemv_w2_q5_qw_p4_bf16_r8(device const float* inter_in [[buffer(0)]],
+                                         device const uint* packed [[buffer(1)]],
+                                         device const ushort* scales [[buffer(2)]],
+                                         device const ushort* biases [[buffer(3)]],
+                                         device const uint* active_experts [[buffer(4)]],
+                                         device const uint* expert_offsets [[buffer(5)]],
+                                         device const float* grouped_weights [[buffer(6)]],
+                                         device ushort* expert_y_bf16 [[buffer(7)]],
+                                         constant MoeExecParams& p [[buffer(8)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    // 1 output column per quarter-warp (`8` lanes) = `16` cols per 128-thread TG:
+    // - `tok_cnt in {1, 2}`: zero barriers, `8` lanes x `64` weights = `512` weights
+    //   per step (`1` single step at `I = 512`, `5 x uint2` `align 8` loads).
+    // - `tok_cnt in 3..=8`: stage `[tok_cnt, min(256, rem_k)]` into `4.0 KiB` TG
+    //   SRAM (`half x_sh[8][256]`, preserving `8` TGs/core on 32 KiB SRAM) so all
+    //   16 columns share one L2 read of `inter_in`, while even lanes load `40 B`
+    //   `5 x uint2` `align 8` groups and shuffle the upper half to odd lanes.
+    constexpr uint LANES_PER_COL = 8u;
+    constexpr uint COLS_PER_TG = 128u / LANES_PER_COL;
+
+    alignas(16) threadgroup half x_sh[8][256];
+
+    const uint col_local = tid >> 3u;
+    const uint sub = tid & (LANES_PER_COL - 1u);
+    const uint d_col = group.x * COLS_PER_TG + col_local;
+
+    const uint active_idx = group.y;
+    const uint eid = active_experts[active_idx];
+    const uint tok_start = expert_offsets[active_idx];
+    const uint tok_end = expert_offsets[active_idx + 1u];
+    const uint tok_cnt = min(tok_end - tok_start, 8u);
+    if (tok_cnt == 0u || p.hidden_size == 0u) {
+        return;
+    }
+
+    const bool valid_col = d_col < p.hidden_size;
+    const uint safe_col = valid_col ? d_col : (p.hidden_size - 1u);
+
+    const uint in_f = p.intermediate_size;
+    const uint groups_per_row = in_f >> 6u;
+    const ulong words_per_row = ulong(groups_per_row) * 10ul;
+    const ulong row_idx = ulong(eid) * ulong(p.hidden_size) + ulong(safe_col);
+
+    device const uint* w_ptr = packed + row_idx * words_per_row;
+    device const ushort* s_ptr = scales + row_idx * ulong(groups_per_row);
+    device const ushort* b_ptr = biases + row_idx * ulong(groups_per_row);
+
+    if (tok_cnt == 1u) {
+        if (!valid_col) {
+            return;
+        }
+        device const float* x0_row = inter_in + ulong(tok_start) * ulong(in_f);
+        float a0 = 0.0f;
+        for (uint g = sub; g < groups_per_row; g += LANES_PER_COL) {
+            const MoeQ5Group64 w = moeg_q5_load64(w_ptr, ulong(g));
+            a0 = moeg_q5_fold64_h2(
+                w,
+                reinterpret_cast<device const float4*>(x0_row + ulong(g) * 64ul),
+                moeg_bf16_to_f32(s_ptr[g]),
+                moeg_bf16_to_f32(b_ptr[g]),
+                a0
+            );
+        }
+        #pragma unroll
+        for (ushort mask = LANES_PER_COL >> 1u; mask >= 1u; mask >>= 1u) {
+            a0 += simd_shuffle_xor(a0, mask);
+        }
+        if (sub == 0u) {
+            expert_y_bf16[ulong(tok_start) * ulong(p.hidden_size) + ulong(d_col)] =
+                moeg_f32_to_bf16(a0 * grouped_weights[tok_start]);
+        }
+        return;
+    }
+
+    if (tok_cnt == 2u) {
+        if (!valid_col) {
+            return;
+        }
+        device const float* x0_row = inter_in + ulong(tok_start) * ulong(in_f);
+        device const float* x1_row = inter_in + ulong(tok_start + 1u) * ulong(in_f);
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        for (uint g = sub; g < groups_per_row; g += LANES_PER_COL) {
+            const MoeQ5Group64 w = moeg_q5_load64(w_ptr, ulong(g));
+            const float sc = moeg_bf16_to_f32(s_ptr[g]);
+            const float bi = moeg_bf16_to_f32(b_ptr[g]);
+            const ulong x_off = ulong(g) * 64ul;
+            a0 = moeg_q5_fold64_h2(
+                w, reinterpret_cast<device const float4*>(x0_row + x_off), sc, bi, a0
+            );
+            a1 = moeg_q5_fold64_h2(
+                w, reinterpret_cast<device const float4*>(x1_row + x_off), sc, bi, a1
+            );
+        }
+        #pragma unroll
+        for (ushort mask = LANES_PER_COL >> 1u; mask >= 1u; mask >>= 1u) {
+            a0 += simd_shuffle_xor(a0, mask);
+            a1 += simd_shuffle_xor(a1, mask);
+        }
+        if (sub == 0u) {
+            expert_y_bf16[ulong(tok_start) * ulong(p.hidden_size) + ulong(d_col)] =
+                moeg_f32_to_bf16(a0 * grouped_weights[tok_start]);
+            expert_y_bf16[ulong(tok_start + 1u) * ulong(p.hidden_size) + ulong(d_col)] =
+                moeg_f32_to_bf16(a1 * grouped_weights[tok_start + 1u]);
+        }
+        return;
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    const uint vec_idx = tid & 63u;
+    const uint t_half = tid >> 6u;
+
+    for (uint k_base = 0u; k_base < in_f; k_base += 256u) {
+        const uint tile_k = min(256u, in_f - k_base);
+        for (uint t = t_half; t < tok_cnt; t += 2u) {
+            const uint k_off = vec_idx * 4u;
+            if (k_off < tile_k) {
+                const float4 xv = *reinterpret_cast<device const float4*>(
+                    inter_in + ulong(tok_start + t) * ulong(in_f) + ulong(k_base + k_off));
+                *reinterpret_cast<threadgroup half4*>(&x_sh[t][k_off]) = half4(xv);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool lane_active = valid_col && ((sub * 32u) < tile_k);
+        const uint g = (k_base >> 6u) + (sub >> 1u);
+        MoeQ5Group64 q = { uint2(0u), uint2(0u), uint2(0u), uint2(0u), uint2(0u) };
+        if (((sub & 1u) == 0u) && lane_active) {
+            q = moeg_q5_load64(w_ptr, ulong(g));
+        }
+        const uint hi0 = simd_shuffle_xor(q.p2.y, ushort(1));
+        const uint hi1 = simd_shuffle_xor(q.p3.x, ushort(1));
+        const uint hi2 = simd_shuffle_xor(q.p3.y, ushort(1));
+        const uint hi3 = simd_shuffle_xor(q.p4.x, ushort(1));
+        const uint hi4 = simd_shuffle_xor(q.p4.y, ushort(1));
+
+        if (lane_active) {
+            const bool is_even = (sub & 1u) == 0u;
+            const uint w0 = is_even ? q.p0.x : hi0;
+            const uint w1 = is_even ? q.p0.y : hi1;
+            const uint w2 = is_even ? q.p1.x : hi2;
+            const uint w3 = is_even ? q.p1.y : hi3;
+            const uint w4 = is_even ? q.p2.x : hi4;
+            const float sc = moeg_bf16_to_f32(s_ptr[g]);
+            const float bi = moeg_bf16_to_f32(b_ptr[g]);
+            const uint x_col = sub * 32u;
+
+            for (uint t = 0u; t < tok_cnt; ++t) {
+                const float delta = moeg_q5_fold32_tg_half_h2(
+                    w0, w1, w2, w3, w4,
+                    reinterpret_cast<threadgroup const half4*>(&x_sh[t][x_col]),
+                    sc, bi, 0.0f
+                );
+                switch (t) {
+                    case 0u: acc0 += delta; break;
+                    case 1u: acc1 += delta; break;
+                    case 2u: acc2 += delta; break;
+                    case 3u: acc3 += delta; break;
+                    case 4u: acc4 += delta; break;
+                    case 5u: acc5 += delta; break;
+                    case 6u: acc6 += delta; break;
+                    default: acc7 += delta; break;
+                }
+            }
+        }
+
+        if (k_base + 256u < in_f) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (uint t = 0u; t < tok_cnt; ++t) {
+        float v;
+        switch (t) {
+            case 0u: v = acc0; break;
+            case 1u: v = acc1; break;
+            case 2u: v = acc2; break;
+            case 3u: v = acc3; break;
+            case 4u: v = acc4; break;
+            case 5u: v = acc5; break;
+            case 6u: v = acc6; break;
+            default: v = acc7; break;
+        }
+        v += simd_shuffle_xor(v, ushort(4));
+        v += simd_shuffle_xor(v, ushort(2));
+        v += simd_shuffle_xor(v, ushort(1));
+        if (sub == 0u && valid_col) {
+            const uint gp = tok_start + t;
+            expert_y_bf16[ulong(gp) * ulong(p.hidden_size) + ulong(d_col)] =
+                moeg_f32_to_bf16(v * grouped_weights[gp]);
+        }
+    }
+}

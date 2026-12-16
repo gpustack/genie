@@ -219,9 +219,36 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "q6_r8_and_attn_res" => metal4_tree_suites::verify_q6_r8_and_attn_res(inject_perturbation),
         "relpos_split_t16" => metal4_tree_suites::verify_relpos_split_t16(inject_perturbation),
         "draft_select_tree" => metal4_tree_suites::verify_draft_select_tree(inject_perturbation),
-        "affine_g64_small_m_matrix" => {
-            gated_hc_suites::verify_affine_g64_small_m_matrix(inject_perturbation)
-        }
+        "affine_g64_small_m_matrix" => (|| -> Result<SuiteOutcome, String> {
+            let base = gated_hc_suites::verify_affine_g64_small_m_matrix(inject_perturbation)?;
+            let bf16 = verify_bf16_f16a_small_m_tensor(inject_perturbation)?;
+            Ok(match (base, bf16) {
+                (
+                    SuiteOutcome::Passed {
+                        cases: c1,
+                        max_abs: a1,
+                        max_rel: r1,
+                        tol_abs: ta1,
+                        tol_rel: tr1,
+                    },
+                    SuiteOutcome::Passed {
+                        cases: c2,
+                        max_abs: a2,
+                        max_rel: r2,
+                        tol_abs: ta2,
+                        tol_rel: tr2,
+                    },
+                ) => SuiteOutcome::Passed {
+                    cases: c1 + c2,
+                    max_abs: a1.max(a2),
+                    max_rel: r1.max(r2),
+                    tol_abs: ta1.max(ta2),
+                    tol_rel: tr1.max(tr2),
+                },
+                (other, SuiteOutcome::Skipped { .. }) => other,
+                (SuiteOutcome::Skipped { .. }, other) => other,
+            })
+        })(),
         "planar_q6_q8_w8a8" => planar_w8a8_suites::verify_planar_q6_q8_w8a8(inject_perturbation),
         "hc_bf16_pipeline" => hc_bf16_suites::verify_hc_bf16_pipeline(inject_perturbation),
         "bf16_splitk" => verify_bf16_splitk(inject_perturbation),
@@ -3657,7 +3684,15 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
     let local_tier = HardwareTier::from_device(&probe);
     drop(probe);
 
-    let kernels = required_moe_kernels(&MoeWeightFormat::ALL, local_tier);
+    let mut kernels = required_moe_kernels(&MoeWeightFormat::ALL, local_tier);
+    for &k in metal::metallib::MOE_GROUPED_KERNEL_FUNCTIONS
+        .iter()
+        .chain(metal::metallib::MOE_SPLIT_GROUPED_KERNELS.iter())
+    {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
     let device = open_device(&kernels)?;
 
     let mut ws = MoeGroupedWorkspace::allocate(&device, MAX_T, NUM_EXPERTS, TOP_K, D, INTER)
@@ -4022,6 +4057,350 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
         }
     }
 
+    // Shipped `Q5G64` `p4` + quarter-warp `w2_q5_qw_p4_bf16` indirect & tiled-`r8` matrix
+    // (`M in {1, 2, 5, 8, 17, 32}`, `I in {256, 512}`, plus 1-bit weight negative control).
+    {
+        use metal::nn::loop_ops::MoeScoringKind;
+        use metal::nn::moe::{
+            encode_moe_indirect_gemv_w13_with_epilogue,
+            encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue, MoeCombineEpilogue,
+            MoeW13Weights, MOE_SPLIT_Q5_P4_KERNELS,
+        };
+
+        for &k in MOE_SPLIT_Q5_P4_KERNELS {
+            if device.max_threads_per_threadgroup(k).is_none() {
+                return Err(format!(
+                    "moe_matrix missing shipped Q5 p4 kernel {k:?} in genie.metallib"
+                ));
+            }
+        }
+
+        const Q5_P4_EXPERTS: usize = 8;
+        const Q5_P4_TOPK: usize = 2;
+        const Q5_P4_H: usize = 256;
+        const Q5_P4_MAX_M: usize = 32;
+        let x_p4 = prng_f32(Q5_P4_MAX_M * Q5_P4_H, 8601, 0.45);
+        let x_p4_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_p4))
+            .map_err(|e| gpu_err("moe_matrix q5_p4 x", e))?;
+        let out_p4_buf = device
+            .buffer(Q5_P4_MAX_M * Q5_P4_H * 4)
+            .map_err(|e| gpu_err("moe_matrix q5_p4 out", e))?;
+
+        struct SplitQ5Weight {
+            packed: Buffer,
+            scales: Buffer,
+            biases: Buffer,
+            words: Vec<u32>,
+            dequant: Vec<f32>,
+        }
+
+        let make_split_q5 =
+            |total_rows: usize, in_f: usize, seed: u64| -> Result<SplitQ5Weight, String> {
+                let groups = in_f / 64;
+                let mut codes = vec![0u8; total_rows * in_f];
+                let mut rng = seed | 1;
+                for c in &mut codes {
+                    rng = rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    *c = ((rng >> 33) as u32 & 31) as u8;
+                }
+                let scales_u16: Vec<u16> = prng_f32(total_rows * groups, seed + 1, 0.012)
+                    .into_iter()
+                    .map(|v| bf16_bits(v.abs() + 0.003))
+                    .collect();
+                let biases_u16: Vec<u16> = scales_u16
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| {
+                        let jitter = if i % 2 == 0 { 0.015 } else { -0.015 };
+                        bf16_bits(-15.5 * bf16_val(s) + jitter)
+                    })
+                    .collect();
+                let mut dequant = vec![0.0f32; total_rows * in_f];
+                for r in 0..total_rows {
+                    for g in 0..groups {
+                        let s = bf16_val(scales_u16[r * groups + g]);
+                        let b = bf16_val(biases_u16[r * groups + g]);
+                        let base = r * in_f + g * 64;
+                        for j in 0..64 {
+                            dequant[base + j] = (codes[base + j] as f32) * s + b;
+                        }
+                    }
+                }
+                let packed_words = pack_q5_words(&codes);
+                let p_buf = device
+                    .buffer_from_bytes(&u32_bytes(&packed_words))
+                    .map_err(|e| gpu_err("moe q5_p4 packed", e))?;
+                let s_buf = device
+                    .buffer_from_bytes(&u16_bytes(&scales_u16))
+                    .map_err(|e| gpu_err("moe q5_p4 scales", e))?;
+                let b_buf = device
+                    .buffer_from_bytes(&u16_bytes(&biases_u16))
+                    .map_err(|e| gpu_err("moe q5_p4 biases", e))?;
+                Ok(SplitQ5Weight {
+                    packed: p_buf,
+                    scales: s_buf,
+                    biases: b_buf,
+                    words: packed_words,
+                    dequant,
+                })
+            };
+
+        for &inter in &[256usize, 512usize] {
+            let mut p4_ws = MoeGroupedWorkspace::allocate(
+                &device,
+                Q5_P4_MAX_M,
+                Q5_P4_EXPERTS,
+                Q5_P4_TOPK,
+                Q5_P4_H,
+                inter,
+            )
+            .map_err(|e| gpu_err("moe_matrix q5_p4 workspace", e))?;
+            let gate_w = make_split_q5(Q5_P4_EXPERTS * inter, Q5_P4_H, 8701 + inter as u64)?;
+            let up_w = make_split_q5(Q5_P4_EXPERTS * inter, Q5_P4_H, 8711 + inter as u64)?;
+            let down_w = make_split_q5(Q5_P4_EXPERTS * Q5_P4_H, inter, 8721 + inter as u64)?;
+            let (gp, gs, gb, gp_words, gate_f) = (
+                &gate_w.packed,
+                &gate_w.scales,
+                &gate_w.biases,
+                &gate_w.words,
+                &gate_w.dequant,
+            );
+            let (up, us, ub, up_f) = (&up_w.packed, &up_w.scales, &up_w.biases, &up_w.dequant);
+            let (dp, ds, db, down_f) = (
+                &down_w.packed,
+                &down_w.scales,
+                &down_w.biases,
+                &down_w.dequant,
+            );
+
+            let w13_split = MoeW13Weights::SplitAffine {
+                bits: 5,
+                gate_packed: gp,
+                gate_scales: gs,
+                gate_biases: gb,
+                up_packed: up,
+                up_scales: us,
+                up_biases: ub,
+            };
+            let w2_q5 = MoeExpertWeights::Affine {
+                bits: 5,
+                packed: dp,
+                scales: ds,
+                biases: db,
+            };
+
+            let cpu_split_swiglu = |m: usize, topk_ids: &[u32], topk_weights: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; m * Q5_P4_H];
+                for t in 0..m {
+                    let x_row = &x_p4[t * Q5_P4_H..(t + 1) * Q5_P4_H];
+                    let mut acc_out = vec![0.0f64; Q5_P4_H];
+                    for slot in 0..Q5_P4_TOPK {
+                        let e = topk_ids[t * Q5_P4_TOPK + slot] as usize;
+                        let rw = topk_weights[t * Q5_P4_TOPK + slot] as f64;
+                        let mut act = vec![0.0f64; inter];
+                        for col in 0..inter {
+                            let g_row = &gate_f[(e * inter + col) * Q5_P4_H..][..Q5_P4_H];
+                            let u_row = &up_f[(e * inter + col) * Q5_P4_H..][..Q5_P4_H];
+                            let mut gv = 0.0f64;
+                            let mut uv = 0.0f64;
+                            for k in 0..Q5_P4_H {
+                                let xv = x_row[k] as f64;
+                                gv += xv * (g_row[k] as f64);
+                                uv += xv * (u_row[k] as f64);
+                            }
+                            act[col] = (gv / (1.0 + (-gv).exp())) * uv;
+                        }
+                        for col in 0..Q5_P4_H {
+                            let d_row = &down_f[(e * Q5_P4_H + col) * inter..][..inter];
+                            let mut dv = 0.0f64;
+                            for k in 0..inter {
+                                dv += act[k] * (d_row[k] as f64);
+                            }
+                            acc_out[col] += rw * dv;
+                        }
+                    }
+                    for col in 0..Q5_P4_H {
+                        out[t * Q5_P4_H + col] = acc_out[col] as f32;
+                    }
+                }
+                out
+            };
+
+            for &m in &[1usize, 2, 5, 8, 17, 32] {
+                let x_view = x_p4_buf
+                    .f32_rows(0, m, Q5_P4_H)
+                    .map_err(|e| gpu_err("moe_matrix q5_p4 x_view", e))?;
+                let out_view = out_p4_buf
+                    .f32_rows(0, m, Q5_P4_H)
+                    .map_err(|e| gpu_err("moe_matrix q5_p4 out_view", e))?;
+                let label = format!("moe_matrix(q5g64_p4,I={inter},M={m})");
+
+                let (topk_ids, topk_weights) = if m <= 8 {
+                    let mut ids = Vec::with_capacity(m * Q5_P4_TOPK);
+                    let mut wts = Vec::with_capacity(m * Q5_P4_TOPK);
+                    for t in 0..m {
+                        let e0 = (t % 3) as u32;
+                        let e1 = ((t + 3) % Q5_P4_EXPERTS) as u32;
+                        ids.push(e0);
+                        ids.push(e1);
+                        wts.push(0.625);
+                        wts.push(0.375);
+                    }
+                    p4_ws
+                        .topk_ids
+                        .write_u32(&ids)
+                        .map_err(|e| gpu_err(&label, e))?;
+                    p4_ws
+                        .topk_weights
+                        .write_f32(&wts)
+                        .map_err(|e| gpu_err(&label, e))?;
+                    let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+                    encode_moe_indirect_gemv_w13_with_epilogue(
+                        &enc,
+                        &x_view,
+                        w13_split,
+                        w2_q5,
+                        &p4_ws,
+                        m,
+                        Q5_P4_EXPERTS,
+                        Q5_P4_TOPK,
+                        Q5_P4_H,
+                        inter,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&out_view),
+                    )
+                    .map_err(|e| gpu_err(&label, e))?;
+                    enc.finish().map_err(|e| gpu_err(&label, e))?;
+                    (ids, wts)
+                } else {
+                    let mut logits = vec![-6.0f32; m * Q5_P4_EXPERTS];
+                    let mut ids = Vec::with_capacity(m * Q5_P4_TOPK);
+                    let mut wts = Vec::with_capacity(m * Q5_P4_TOPK);
+                    for t in 0..m {
+                        // Force expert 0 to receive > 8 tokens so tiled_r8 splits across >= 2 tiles.
+                        let e0 = if t < 11 {
+                            0usize
+                        } else {
+                            (t % Q5_P4_EXPERTS).max(1)
+                        };
+                        let e1 = (e0 + 2 + (t % 3)) % Q5_P4_EXPERTS;
+                        let l0 = 2.5f32 + 0.05 * ((t % 5) as f32);
+                        let l1 = 1.4f32 + 0.03 * ((t % 4) as f32);
+                        logits[t * Q5_P4_EXPERTS + e0] = l0;
+                        logits[t * Q5_P4_EXPERTS + e1] = l1;
+                        let max_l = l0.max(l1);
+                        let mut sum_exp = 0.0f64;
+                        for &lv in &logits[t * Q5_P4_EXPERTS..(t + 1) * Q5_P4_EXPERTS] {
+                            sum_exp += ((lv - max_l) as f64).exp();
+                        }
+                        let p0 = ((l0 - max_l) as f64).exp() / sum_exp;
+                        let p1 = ((l1 - max_l) as f64).exp() / sum_exp;
+                        let norm = p0 + p1;
+                        ids.push(e0 as u32);
+                        ids.push(e1 as u32);
+                        wts.push((p0 / norm) as f32);
+                        wts.push((p1 / norm) as f32);
+                    }
+                    let logits_buf = device
+                        .buffer_from_bytes(&f32_bytes(&logits))
+                        .map_err(|e| gpu_err(&label, e))?;
+                    let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+                    encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue(
+                        &enc,
+                        &logits_buf,
+                        None,
+                        MoeScoringKind::Softmax,
+                        1.0,
+                        true,
+                        &x_view,
+                        w13_split,
+                        w2_q5,
+                        &p4_ws,
+                        m,
+                        Q5_P4_EXPERTS,
+                        Q5_P4_TOPK,
+                        Q5_P4_H,
+                        inter,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&out_view),
+                    )
+                    .map_err(|e| gpu_err(&label, e))?;
+                    enc.finish().map_err(|e| gpu_err(&label, e))?;
+                    (ids, wts)
+                };
+
+                let want = cpu_split_swiglu(m, &topk_ids, &topk_weights);
+                let mut got = out_view.read_f32().map_err(|e| gpu_err(&label, e))?;
+                let (a, r) = check_parity(&label, &want, &mut got, TOL_ABS, TOL_REL, false)?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+
+                // Dedicated negative-control check on `q5_p4_r8`: corrupting one Q5 gate word
+                // must be rejected against the clean FP64 reference.
+                if inter == 256 && m == 8 {
+                    let mut bad_words = gp_words.clone();
+                    for w in &mut bad_words {
+                        *w ^= 0x10_8421;
+                    }
+                    let bad_gp = device
+                        .buffer_from_bytes(&u32_bytes(&bad_words))
+                        .map_err(|e| gpu_err("moe q5_p4 neg_ctrl", e))?;
+                    let bad_w13 = MoeW13Weights::SplitAffine {
+                        bits: 5,
+                        gate_packed: &bad_gp,
+                        gate_scales: gs,
+                        gate_biases: gb,
+                        up_packed: up,
+                        up_scales: us,
+                        up_biases: ub,
+                    };
+                    let enc = device
+                        .encode()
+                        .map_err(|e| gpu_err("moe q5_p4 neg_ctrl enc", e))?;
+                    encode_moe_indirect_gemv_w13_with_epilogue(
+                        &enc,
+                        &x_view,
+                        bad_w13,
+                        w2_q5,
+                        &p4_ws,
+                        m,
+                        Q5_P4_EXPERTS,
+                        Q5_P4_TOPK,
+                        Q5_P4_H,
+                        inter,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&out_view),
+                    )
+                    .map_err(|e| gpu_err("moe q5_p4 neg_ctrl dispatch", e))?;
+                    enc.finish()
+                        .map_err(|e| gpu_err("moe q5_p4 neg_ctrl finish", e))?;
+                    let mut bad_got = out_view
+                        .read_f32()
+                        .map_err(|e| gpu_err("moe q5_p4 neg_ctrl read", e))?;
+                    if check_parity(
+                        "moe_matrix(q5g64_p4_neg_ctrl)",
+                        &want,
+                        &mut bad_got,
+                        TOL_ABS,
+                        TOL_REL,
+                        false,
+                    )
+                    .is_ok()
+                    {
+                        return Err(
+                            "moe_matrix q5g64_p4 corrupted-weight negative control unexpectedly passed"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     Ok(SuiteOutcome::Passed {
         cases,
         max_abs: worst_abs,
@@ -4033,9 +4412,11 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
 
 fn verify_bf16_splitk(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     use metal::nn::{
-        bf16_matmul_splitk_partials_bytes, encode_bf16_matmul_splitk, encode_linear_typed,
-        required_linear_kernels, F32Act, HardwareTier, LinearBackend, LinearInput, LinearParams,
-        LinearScratch, LinearWeight, WeightFormat,
+        bf16_matmul_splitk_partials_bytes, encode_bf16_matmul_row, encode_bf16_matmul_row_pair,
+        encode_bf16_matmul_row_quad, encode_bf16_matmul_row_triple, encode_bf16_matmul_splitk,
+        encode_linear_typed, required_linear_kernels, Bf16Projection, F32Act, HardwareTier,
+        LinearBackend, LinearInput, LinearParams, LinearScratch, LinearWeight, WeightFormat,
+        BF16_ROW_KERNELS,
     };
 
     const TOL_ABS: f32 = 1.0e-3;
@@ -4044,7 +4425,12 @@ fn verify_bf16_splitk(inject_perturbation: bool) -> Result<SuiteOutcome, String>
     let probe = open_device(&[])?;
     let tier = HardwareTier::from_device(&probe);
     drop(probe);
-    let kernels = required_linear_kernels(&[WeightFormat::Bf16], tier, false);
+    let mut kernels = required_linear_kernels(&[WeightFormat::Bf16], tier, false);
+    for &k in BF16_ROW_KERNELS {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
     let device = open_device(&kernels)?;
     if !device.supports_bf16_splitk() {
         return Ok(SuiteOutcome::Skipped {
@@ -4163,6 +4549,462 @@ fn verify_bf16_splitk(inject_perturbation: bool) -> Result<SuiteOutcome, String>
             worst_abs = worst_abs.max(al);
             worst_rel = worst_rel.max(rl);
             cases += 1;
+        }
+    }
+
+    // Low-SRAM coalesced `bf16_matmul_row` and multi-projection `_pair`/`_triple`/`_quad`.
+    if !device.supports_bf16_row() || !device.supports_bf16_multi_proj() {
+        return Err(
+            "bf16_splitk missing shipped bf16_matmul_row{,_pair,_triple,_quad} pipelines"
+                .to_owned(),
+        );
+    }
+
+    let cpu_bf16_ref = |x: &[f32], w: &[u16], rows: usize, n: usize, k: usize| -> Vec<f32> {
+        let mut want = Vec::with_capacity(rows * n);
+        for r in 0..rows {
+            for col in 0..n {
+                let mut acc = 0.0f64;
+                for i in 0..k {
+                    let wv = f32::from_bits(u32::from(w[col * k + i]) << 16) as f64;
+                    acc += (x[r * k + i] as f64) * wv;
+                }
+                want.push(acc as f32);
+            }
+        }
+        want
+    };
+
+    for (idx, &(out_f, in_f)) in [
+        (1usize, 512usize),
+        (32, 512),
+        (256, 512),
+        (512, 512),
+        (513, 516),
+        (1024, 512),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = prng_f32(in_f, 9100 + idx as u64, 0.5);
+        let w: Vec<u16> = prng_f32(out_f * in_f, 9200 + idx as u64, 0.5)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x))
+            .map_err(|e| gpu_err("bf16_row x", e))?;
+        let w_buf = device
+            .buffer_from_bytes(&u16_bytes(&w))
+            .map_err(|e| gpu_err("bf16_row w", e))?;
+        let out_buf = device
+            .buffer(out_f * 4)
+            .map_err(|e| gpu_err("bf16_row out", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("bf16_row enc", e))?;
+        encode_bf16_matmul_row(&enc, 1, out_f, in_f, &x_buf, &w_buf, &out_buf)
+            .map_err(|e| gpu_err("encode_bf16_matmul_row", e))?;
+        enc.finish().map_err(|e| gpu_err("bf16_row finish", e))?;
+
+        let want = cpu_bf16_ref(&x, &w, 1, out_f, in_f);
+        let mut got = out_buf
+            .read_f32()
+            .map_err(|e| gpu_err("bf16_row read", e))?;
+        let (a, r) = check_parity(
+            &format!("bf16_matmul_row(1x{out_f}x{in_f})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 1;
+
+        if idx == 0
+            && check_parity(
+                "bf16_matmul_row(neg_ctrl)",
+                &want,
+                &mut got,
+                TOL_ABS,
+                TOL_REL,
+                true,
+            )
+            .is_ok()
+        {
+            return Err("bf16_matmul_row negative control unexpectedly passed".to_owned());
+        }
+    }
+
+    for (case_idx, leg_outs) in [
+        vec![512usize, 256usize],
+        vec![512, 256, 32],
+        vec![256, 512, 512, 1],
+        vec![1024, 512, 32, 32],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let k = 512usize;
+        let x = prng_f32(k, 9300 + case_idx as u64, 0.5);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x))
+            .map_err(|e| gpu_err("bf16_row_sib x", e))?;
+        let mut w_host = Vec::with_capacity(leg_outs.len());
+        let mut w_bufs = Vec::with_capacity(leg_outs.len());
+        let mut o_bufs = Vec::with_capacity(leg_outs.len());
+        for (li, &n) in leg_outs.iter().enumerate() {
+            let w: Vec<u16> = prng_f32(n * k, 9400 + (case_idx * 16 + li) as u64, 0.5)
+                .into_iter()
+                .map(bf16_bits)
+                .collect();
+            w_bufs.push(
+                device
+                    .buffer_from_bytes(&u16_bytes(&w))
+                    .map_err(|e| gpu_err("bf16_row_sib w", e))?,
+            );
+            o_bufs.push(
+                device
+                    .buffer(n * 4)
+                    .map_err(|e| gpu_err("bf16_row_sib o", e))?,
+            );
+            w_host.push(w);
+        }
+        let projs: Vec<Bf16Projection<'_>> = leg_outs
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| Bf16Projection {
+                out_features: n,
+                weight: &w_bufs[i],
+                out: &o_bufs[i],
+            })
+            .collect();
+        let enc = device
+            .encode()
+            .map_err(|e| gpu_err("bf16_row_sib enc", e))?;
+        match projs.len() {
+            2 => encode_bf16_matmul_row_pair(&enc, 1, k, &x_buf, [projs[0], projs[1]]),
+            3 => encode_bf16_matmul_row_triple(&enc, 1, k, &x_buf, [projs[0], projs[1], projs[2]]),
+            4 => encode_bf16_matmul_row_quad(
+                &enc,
+                1,
+                k,
+                &x_buf,
+                [projs[0], projs[1], projs[2], projs[3]],
+            ),
+            _ => unreachable!(),
+        }
+        .map_err(|e| gpu_err("encode_bf16_matmul_row_siblings", e))?;
+        enc.finish()
+            .map_err(|e| gpu_err("bf16_row_sib finish", e))?;
+
+        for (i, &n) in leg_outs.iter().enumerate() {
+            let want = cpu_bf16_ref(&x, &w_host[i], 1, n, k);
+            let mut got = o_bufs[i]
+                .read_f32()
+                .map_err(|e| gpu_err("bf16_row_sib read", e))?;
+            let (a, r) = check_parity(
+                &format!(
+                    "bf16_matmul_row_sib(legs={},leg={i},n={n},k={k})",
+                    leg_outs.len()
+                ),
+                &want,
+                &mut got,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
+        }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+fn verify_bf16_f16a_small_m_tensor(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    use metal::nn::{
+        encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16,
+        encode_bf16_f16a_matmul_tensor_f16, encode_f32_to_f16, q4_tensor_padded_rows, HardwareTier,
+        BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL,
+        BF16_F16A_TENSOR_SK4_M16_KERNEL, BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+        BF16_F16A_TENSOR_SK4_N32_R32_KERNEL, BF16_F16A_TENSOR_SK4_R8_KERNEL,
+        BF16_F16A_TENSOR_SK8_N32_M16_KERNEL, BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+        BF16_F16A_TENSOR_SK8_R8_KERNEL, F32_TO_F16_KERNEL,
+    };
+
+    const TOL_ABS: f32 = 8.0e-3;
+    const TOL_REL: f32 = 8.0e-3;
+
+    let probe = open_device(&[])?;
+    let tier = HardwareTier::from_device(&probe);
+    drop(probe);
+    if tier != HardwareTier::TensorOps {
+        return Ok(SuiteOutcome::Skipped {
+            tol_abs: TOL_ABS,
+            tol_rel: TOL_REL,
+        });
+    }
+
+    let device = open_device(&[
+        F32_TO_F16_KERNEL,
+        BF16_F16A_TENSOR_SK4_M16_KERNEL,
+        BF16_F16A_TENSOR_SK4_R8_KERNEL,
+        BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+        BF16_F16A_TENSOR_SK4_N32_R32_KERNEL,
+        BF16_F16A_TENSOR_SK8_R8_KERNEL,
+        BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+        BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+        BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL,
+    ])?;
+    for k in [
+        BF16_F16A_TENSOR_SK4_R8_KERNEL,
+        BF16_F16A_TENSOR_SK4_N32_M16_KERNEL,
+        BF16_F16A_TENSOR_SK4_N32_R32_KERNEL,
+        BF16_F16A_TENSOR_SK8_R8_KERNEL,
+        BF16_F16A_TENSOR_SK8_N32_M16_KERNEL,
+        BF16_F16A_TENSOR_SK8_N32_R32_KERNEL,
+        BF16_F16A_GATE_UP_SWIGLU_GATED_TENSOR_SK8_M16_TO_F16_KERNEL,
+    ] {
+        if device.max_threads_per_threadgroup(k).is_none() {
+            return Err(format!(
+                "affine_g64_small_m_matrix missing shipped Apple10 kernel {k:?}"
+            ));
+        }
+    }
+
+    let make_x_f16 = |rows: usize, cols: usize, seed: u64| -> Result<(Buffer, Vec<f64>), String> {
+        let x_f32 = prng_f32(rows * cols, seed, 0.45);
+        let x_f32_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_f32))
+            .map_err(|e| gpu_err("bf16_f16a x_f32", e))?;
+        let padded_rows = q4_tensor_padded_rows(rows);
+        let x_f16_buf = device
+            .buffer(padded_rows * cols * 2)
+            .map_err(|e| gpu_err("bf16_f16a x_f16", e))?;
+        let enc = device
+            .encode()
+            .map_err(|e| gpu_err("bf16_f16a cvt enc", e))?;
+        encode_f32_to_f16(&enc, &x_f32_buf, &x_f16_buf, rows, cols)
+            .map_err(|e| gpu_err("bf16_f16a cvt", e))?;
+        enc.finish()
+            .map_err(|e| gpu_err("bf16_f16a cvt finish", e))?;
+        let raw = x_f16_buf.read_bytes();
+        let mut vals = Vec::with_capacity(rows * cols);
+        for i in 0..(rows * cols) {
+            let bits = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+            vals.push(f16_to_f32(bits) as f64);
+        }
+        Ok((x_f16_buf, vals))
+    };
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    // 1. `bf16_f16a_matmul_tensor_sk{4,8}_r8`, `sk{4,8}_n32_m16`, `sk{4,8}_n32_r32`,
+    //    and preserved `sk4_m16` (`N = 128`).
+    for (idx, &(rows, n, k)) in [
+        (2usize, 256usize, 512usize),
+        (5, 300, 520),
+        (8, 256, 512),
+        (8, 640, 512),
+        (9, 256, 512),
+        (16, 300, 512),
+        (16, 640, 512),
+        (25, 256, 512),
+        (25, 640, 512),
+        (32, 256, 512),
+        (32, 640, 512),
+        (25, 4128, 512),
+        (8, 128, 512),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (x_buf, x_f64) = make_x_f16(rows, k, 9500 + idx as u64)?;
+        let w_u16: Vec<u16> = prng_f32(n * k, 9600 + idx as u64, 0.4)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let w_buf = device
+            .buffer_from_bytes(&u16_bytes(&w_u16))
+            .map_err(|e| gpu_err("bf16_f16a w", e))?;
+        let out_buf = device
+            .buffer(rows * n * 4)
+            .map_err(|e| gpu_err("bf16_f16a out", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("bf16_f16a enc", e))?;
+        encode_bf16_f16a_matmul_tensor_f16(&enc, rows, n, k, &x_buf, &w_buf, &out_buf)
+            .map_err(|e| gpu_err("encode_bf16_f16a_matmul_tensor_f16", e))?;
+        enc.finish().map_err(|e| gpu_err("bf16_f16a finish", e))?;
+
+        let mut want = Vec::with_capacity(rows * n);
+        for r in 0..rows {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for i in 0..k {
+                    let wv = f32::from_bits(u32::from(w_u16[c * k + i]) << 16) as f64;
+                    acc += x_f64[r * k + i] * wv;
+                }
+                want.push(acc as f32);
+            }
+        }
+        let mut got = out_buf
+            .read_f32()
+            .map_err(|e| gpu_err("bf16_f16a read", e))?;
+        let (a, r) = check_parity(
+            &format!("bf16_f16a_small_m(m={rows},n={n},k={k})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && cases == 0,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 1;
+
+        if idx == 0 && !inject_perturbation {
+            let mut bad_w = w_u16.clone();
+            for v in &mut bad_w {
+                *v ^= 0x0080;
+            }
+            let bad_w_buf = device
+                .buffer_from_bytes(&u16_bytes(&bad_w))
+                .map_err(|e| gpu_err("bf16_f16a neg_ctrl w", e))?;
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("bf16_f16a neg_ctrl enc", e))?;
+            encode_bf16_f16a_matmul_tensor_f16(&enc, rows, n, k, &x_buf, &bad_w_buf, &out_buf)
+                .map_err(|e| gpu_err("bf16_f16a neg_ctrl dispatch", e))?;
+            enc.finish()
+                .map_err(|e| gpu_err("bf16_f16a neg_ctrl finish", e))?;
+            let mut bad_got = out_buf
+                .read_f32()
+                .map_err(|e| gpu_err("bf16_f16a neg_ctrl read", e))?;
+            if check_parity(
+                "bf16_f16a_small_m.neg_ctrl",
+                &want,
+                &mut bad_got,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )
+            .is_ok()
+            {
+                return Err("bf16_f16a_small_m negative control unexpectedly passed".to_owned());
+            }
+        }
+    }
+
+    // 2. `bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16` (plain + sigmoid-gated).
+    for (idx, &(rows, n, k, with_gate)) in [
+        (2usize, 64usize, 512usize, false),
+        (8, 512, 512, true),
+        (17, 64, 512, true),
+        (32, 512, 512, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (x_buf, x_f64) = make_x_f16(rows, k, 9700 + idx as u64)?;
+        let wg_u16: Vec<u16> = prng_f32(n * k, 9800 + idx as u64, 0.25)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let wu_u16: Vec<u16> = prng_f32(n * k, 9900 + idx as u64, 0.25)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let gate_f32 = prng_f32(rows, 9950 + idx as u64, 1.5);
+        let wg_buf = device
+            .buffer_from_bytes(&u16_bytes(&wg_u16))
+            .map_err(|e| gpu_err("bf16_gu wg", e))?;
+        let wu_buf = device
+            .buffer_from_bytes(&u16_bytes(&wu_u16))
+            .map_err(|e| gpu_err("bf16_gu wu", e))?;
+        let gate_buf = device
+            .buffer_from_bytes(&f32_bytes(&gate_f32))
+            .map_err(|e| gpu_err("bf16_gu gate", e))?;
+        let out_h_buf = device
+            .buffer(rows * n * 2)
+            .map_err(|e| gpu_err("bf16_gu out_h", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("bf16_gu enc", e))?;
+        encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16(
+            &enc,
+            rows,
+            n,
+            k,
+            &x_buf,
+            &wg_buf,
+            &wu_buf,
+            with_gate.then_some(&gate_buf),
+            &out_h_buf,
+        )
+        .map_err(|e| gpu_err("encode_bf16_f16a_matmul_gate_up_swiglu_gated", e))?;
+        enc.finish().map_err(|e| gpu_err("bf16_gu finish", e))?;
+
+        let mut want = Vec::with_capacity(rows * n);
+        for r in 0..rows {
+            let row_scale = if with_gate {
+                1.0 / (1.0 + (-(gate_f32[r] as f64)).exp())
+            } else {
+                1.0
+            };
+            for c in 0..n {
+                let mut g_acc = 0.0f64;
+                let mut u_acc = 0.0f64;
+                for i in 0..k {
+                    let xv = x_f64[r * k + i];
+                    g_acc += xv * (f32::from_bits(u32::from(wg_u16[c * k + i]) << 16) as f64);
+                    u_acc += xv * (f32::from_bits(u32::from(wu_u16[c * k + i]) << 16) as f64);
+                }
+                let y = (g_acc / (1.0 + (-g_acc).exp())) * u_acc * row_scale;
+                want.push(y as f32);
+            }
+        }
+        let raw_out = out_h_buf.read_bytes();
+        let mut got = Vec::with_capacity(rows * n);
+        for i in 0..(rows * n) {
+            let bits = u16::from_le_bytes([raw_out[2 * i], raw_out[2 * i + 1]]);
+            got.push(f16_to_f32(bits));
+        }
+        let (a, r) = check_parity(
+            &format!("bf16_f16a_gate_up_swiglu(m={rows},n={n},k={k},gated={with_gate})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 1;
+
+        if idx == 1 && !inject_perturbation {
+            let mut bad_got = got.clone();
+            if check_parity(
+                "bf16_f16a_gate_up_swiglu.neg_ctrl",
+                &want,
+                &mut bad_got,
+                TOL_ABS,
+                TOL_REL,
+                true,
+            )
+            .is_ok()
+            {
+                return Err(
+                    "bf16_f16a_gate_up_swiglu negative control unexpectedly passed".to_owned(),
+                );
+            }
         }
     }
 

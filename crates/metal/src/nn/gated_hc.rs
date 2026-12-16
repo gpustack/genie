@@ -103,6 +103,7 @@ pub const GDN_STEP_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_deferred_batched8_
 pub const GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_tree_wy_deferred_batched8";
 pub const NGRAM_HASH_SPLITMIX64_U32_KERNEL: &str = "ngram_hash_splitmix64_u32";
 pub const ROW_CACHE_GATHER_Q4G64_F32_KERNEL: &str = "row_cache_gather_q4g64_f32";
+pub const ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL: &str = "row_cache_gather_affine_g64_f32";
 pub const TREE_VERIFY_PREP_GPU_KERNEL: &str = "tree_verify_prep_gpu";
 
 /// Maximum n-gram window size supported by [`NGRAM_HASH_SPLITMIX64_U32_KERNEL`].
@@ -247,6 +248,7 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
     NGRAM_HASH_SPLITMIX64_U32_KERNEL,
     ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+    ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
     TREE_VERIFY_PREP_GPU_KERNEL,
 ];
 
@@ -5129,40 +5131,44 @@ pub fn encode_bf16_router_shared_gate_f16x(
         rows * size_of::<f32>(),
         "bf16_router_shared_gate.shared_gate_out",
     )?;
-    if rows <= 16
-        && in_features.is_multiple_of(8)
-        && encoder
+    if rows <= 32 && in_features.is_multiple_of(8) {
+        if let Some(max_threads) = encoder
             .device()
             .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL)
-            .is_some()
-    {
-        let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
-            check_min_bytes(
-                xh,
-                rows * in_features * size_of::<u16>(),
-                "bf16_router_shared_gate.x_half_out",
-            )?;
-            let tiles = (rows * in_features / 4).div_ceil(128);
-            (1u32, xh, tiles)
-        } else {
-            (0u32, router_out, 0usize)
-        };
-        let col_tiles = total_out.div_ceil(4);
-        encoder.bind(0, x);
-        encoder.bind(1, router_and_shared_w_bf16);
-        encoder.bind(2, router_out);
-        encoder.bind(3, shared_gate_out);
-        encoder.bind(4, xh_buf);
-        encoder.set_u32x4(
-            5,
-            [rows as u32, num_experts as u32, in_features as u32, flags],
-        );
-        return encoder.dispatch_threadgroups(
-            BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
-            col_tiles + xh_tiles,
-            1,
-            128,
-        );
+        {
+            let use_256 = max_threads >= 256;
+            if use_256 || rows <= 16 {
+                let threads = if use_256 { 256usize } else { 128usize };
+                let cols_per_tg = if use_256 { 2usize } else { 4usize };
+                let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
+                    check_min_bytes(
+                        xh,
+                        rows * in_features * size_of::<u16>(),
+                        "bf16_router_shared_gate.x_half_out",
+                    )?;
+                    let tiles = (rows * in_features).div_ceil(4).div_ceil(threads);
+                    (1u32, xh, tiles)
+                } else {
+                    (0u32, router_out, 0usize)
+                };
+                let col_tiles = total_out.div_ceil(cols_per_tg);
+                encoder.bind(0, x);
+                encoder.bind(1, router_and_shared_w_bf16);
+                encoder.bind(2, router_out);
+                encoder.bind(3, shared_gate_out);
+                encoder.bind(4, xh_buf);
+                encoder.set_u32x4(
+                    5,
+                    [rows as u32, num_experts as u32, in_features as u32, flags],
+                );
+                return encoder.dispatch_threadgroups(
+                    BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+                    col_tiles + xh_tiles,
+                    1,
+                    threads,
+                );
+            }
+        }
     }
 
     let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
@@ -6835,8 +6841,8 @@ pub fn encode_ngram_hash_splitmix64_u32(
     )
 }
 
-/// Scale/bias element dtype for 2-buffer SoA raw `Q4G64` row-cache slabs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Scale/bias element dtype for 2-buffer SoA raw affine `G64` row-cache slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowCacheScaleDtype {
     Bf16,
     F16,
@@ -6947,6 +6953,230 @@ pub fn encode_row_cache_gather_q4g64_f32(
     encoder.set_bytes(4, &params);
     encoder.dispatch_threadgroups(
         ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+        shape.num_lookups,
+        1,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Quantization bit width for 2-buffer SoA raw affine `group_size = 64`
+/// row-cache slabs (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowCacheAffineBits {
+    Q4,
+    Q5,
+    Q6,
+    Q8,
+}
+
+impl RowCacheAffineBits {
+    /// Quantization bit width (`4`, `5`, `6`, or `8`).
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::Q4 => 4,
+            Self::Q5 => 5,
+            Self::Q6 => 6,
+            Self::Q8 => 8,
+        }
+    }
+
+    /// Parse a quantization bit width (`4`, `5`, `6`, or `8`).
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            4 => Some(Self::Q4),
+            5 => Some(Self::Q5),
+            6 => Some(Self::Q6),
+            8 => Some(Self::Q8),
+            _ => None,
+        }
+    }
+
+    /// Packed `u32` words per 64-element quantization group (`8`, `10`, `12`, or `16`).
+    pub const fn words_per_group(self) -> usize {
+        (self.bits() as usize) * 2
+    }
+
+    /// Packed payload bytes per row for a `64`-aligned `row_width`.
+    pub const fn packed_bytes_per_row(self, row_width: usize) -> usize {
+        (row_width / 64) * self.words_per_group() * size_of::<u32>()
+    }
+}
+
+/// Unified format descriptor for 2-buffer SoA raw affine `group_size = 64`
+/// row-cache slabs (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64` with `BF16` or `F16`
+/// scales/biases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowCacheAffineG64Format {
+    pub bits: RowCacheAffineBits,
+    pub scale_dtype: RowCacheScaleDtype,
+}
+
+impl RowCacheAffineG64Format {
+    /// Construct a format descriptor from bit width and scale/bias dtype.
+    pub const fn new(bits: RowCacheAffineBits, scale_dtype: RowCacheScaleDtype) -> Self {
+        Self { bits, scale_dtype }
+    }
+
+    /// Construct a `Q4G64` format descriptor.
+    pub const fn q4(scale_dtype: RowCacheScaleDtype) -> Self {
+        Self {
+            bits: RowCacheAffineBits::Q4,
+            scale_dtype,
+        }
+    }
+
+    /// Whether scales and biases are stored as `BF16` (`false` means `F16`).
+    pub const fn scale_is_bf16(self) -> bool {
+        matches!(self.scale_dtype, RowCacheScaleDtype::Bf16)
+    }
+
+    /// Packed quantized payload bytes per row (`(row_width / 64) * bits * 8`).
+    pub const fn packed_bytes_per_row(self, row_width: usize) -> usize {
+        self.bits.packed_bytes_per_row(row_width)
+    }
+
+    /// Interleaved `(scale_u16, bias_u16)` metadata bytes per row (`(row_width / 64) * 4`).
+    pub const fn meta_bytes_per_row(self, row_width: usize) -> usize {
+        (row_width / 64) * 4
+    }
+
+    /// Total interleaved row stride in bytes (`packed + meta`).
+    pub const fn row_stride_bytes(self, row_width: usize) -> usize {
+        self.packed_bytes_per_row(row_width) + self.meta_bytes_per_row(row_width)
+    }
+}
+
+/// Shape descriptor for [`encode_row_cache_gather_affine_g64_f32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowCacheGatherAffineG64Shape {
+    pub num_lookups: usize,
+    pub row_width: usize,
+    pub allocated_slots: usize,
+    pub format: RowCacheAffineG64Format,
+}
+
+impl RowCacheGatherAffineG64Shape {
+    /// Validate dimensions (`row_width` must be non-zero and divisible by `64`).
+    pub fn new(
+        num_lookups: usize,
+        row_width: usize,
+        allocated_slots: usize,
+        format: RowCacheAffineG64Format,
+    ) -> Result<Self, GpuError> {
+        if row_width == 0 || !row_width.is_multiple_of(64) {
+            return Err(GpuError::Encode(format!(
+                "RowCacheGatherAffineG64Shape requires non-zero row_width divisible by 64, got {row_width}"
+            )));
+        }
+        Ok(Self {
+            num_lookups,
+            row_width,
+            allocated_slots,
+            format,
+        })
+    }
+
+    /// Packed quantized payload bytes per row for `format` and `row_width`.
+    pub const fn packed_bytes_per_row(format: RowCacheAffineG64Format, row_width: usize) -> usize {
+        format.packed_bytes_per_row(row_width)
+    }
+
+    /// Interleaved `(scale_u16, bias_u16)` metadata bytes per row (`(row_width / 64) * 4`).
+    pub const fn meta_bytes_per_row(row_width: usize) -> usize {
+        (row_width / 64) * 4
+    }
+}
+
+/// Dispatch raw affine `G64` row-cache gather into exact `FP32`.
+///
+/// Routes [`RowCacheAffineBits::Q4`] directly to [`encode_row_cache_gather_q4g64_f32`]
+/// so `Q4G64` keeps its untouched fast kernel, and dispatches
+/// [`ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL`] for `Q5G64`, `Q6G64`, and `Q8G64`.
+/// Any slot index equal to [`ROW_CACHE_SENTINEL_SLOT`] or `>= allocated_slots` is
+/// safely zero-filled in the kernel without touching the slab buffers.
+pub fn encode_row_cache_gather_affine_g64_f32(
+    encoder: &Encoder<'_>,
+    shape: RowCacheGatherAffineG64Shape,
+    slot_ids: &Buffer,
+    slab_packed: &Buffer,
+    slab_meta: &Buffer,
+    out_f32: &Buffer,
+) -> Result<(), GpuError> {
+    if shape.format.bits == RowCacheAffineBits::Q4 {
+        let q4_shape = RowCacheGatherQ4G64Shape::new(
+            shape.num_lookups,
+            shape.row_width,
+            shape.allocated_slots,
+            shape.format.scale_dtype,
+        )?;
+        return encode_row_cache_gather_q4g64_f32(
+            encoder,
+            q4_shape,
+            slot_ids,
+            slab_packed,
+            slab_meta,
+            out_f32,
+        );
+    }
+    if shape.num_lookups == 0 {
+        return Ok(());
+    }
+    check_span_align(slot_ids, 4, "row_cache_gather_affine.slot_ids")?;
+    check_span_align(slab_packed, 4, "row_cache_gather_affine.slab_packed")?;
+    check_span_align(slab_meta, 4, "row_cache_gather_affine.slab_meta")?;
+    if !out_f32.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "row_cache_gather_affine_g64_f32 requires 16-byte aligned out_f32".to_owned(),
+        ));
+    }
+    check_min_bytes(
+        slot_ids,
+        shape.num_lookups * size_of::<u32>(),
+        "row_cache_gather_affine.slot_ids",
+    )?;
+    let need_packed = shape
+        .allocated_slots
+        .checked_mul(shape.format.packed_bytes_per_row(shape.row_width))
+        .ok_or_else(|| {
+            GpuError::Encode("row_cache_gather_affine slab_packed size overflow".into())
+        })?;
+    let need_meta = shape
+        .allocated_slots
+        .checked_mul(shape.format.meta_bytes_per_row(shape.row_width))
+        .ok_or_else(|| {
+            GpuError::Encode("row_cache_gather_affine slab_meta size overflow".into())
+        })?;
+    let need_out = shape
+        .num_lookups
+        .checked_mul(shape.row_width)
+        .and_then(|v| v.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("row_cache_gather_affine out_f32 size overflow".into()))?;
+    check_min_bytes(
+        slab_packed,
+        need_packed,
+        "row_cache_gather_affine.slab_packed",
+    )?;
+    check_min_bytes(slab_meta, need_meta, "row_cache_gather_affine.slab_meta")?;
+    check_min_bytes(out_f32, need_out, "row_cache_gather_affine.out_f32")?;
+
+    let scale_flag = match shape.format.scale_dtype {
+        RowCacheScaleDtype::Bf16 => 1u32,
+        RowCacheScaleDtype::F16 => 0u32,
+    };
+    let flags = scale_flag | (u32::from(shape.format.bits.bits()) << 8);
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&(shape.num_lookups as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.row_width as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.allocated_slots as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&flags.to_le_bytes());
+
+    encoder.bind(0, slot_ids);
+    encoder.bind(1, slab_packed);
+    encoder.bind(2, slab_meta);
+    encoder.bind(3, out_f32);
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(
+        ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
         shape.num_lookups,
         1,
         SIMDGROUP_WIDTH,
@@ -10462,5 +10692,196 @@ mod tests {
             "[Phase-0 Compaction c=2 (5 cap + 30L GDN + 10L QSA)] serial: {p0_s:.1} us | batched+concurrent: {p0_b:.1} us | delta: {:.1}%",
             (p0_b - p0_s) / p0_s * 100.0
         );
+    }
+
+    #[test]
+    fn row_cache_affine_g64_format_and_shape_geometry() {
+        let cases = [
+            (RowCacheAffineBits::Q4, 4u8, 8usize, 64usize, 88usize - 16),
+            (RowCacheAffineBits::Q5, 5, 10, 80, 88),
+            (RowCacheAffineBits::Q6, 6, 12, 96, 104),
+            (RowCacheAffineBits::Q8, 8, 16, 128, 136),
+        ];
+        for (bits, raw_bits, words_per_group, packed_128, stride_128) in cases {
+            assert_eq!(bits.bits(), raw_bits);
+            assert_eq!(RowCacheAffineBits::from_bits(raw_bits), Some(bits));
+            assert_eq!(bits.words_per_group(), words_per_group);
+            let fmt = RowCacheAffineG64Format::new(bits, RowCacheScaleDtype::Bf16);
+            assert!(fmt.scale_is_bf16());
+            assert_eq!(fmt.packed_bytes_per_row(128), packed_128);
+            assert_eq!(fmt.meta_bytes_per_row(128), 8);
+            assert_eq!(fmt.row_stride_bytes(128), stride_128);
+            assert_eq!(fmt.packed_bytes_per_row(192), packed_128 * 3 / 2);
+            assert_eq!(fmt.meta_bytes_per_row(192), 12);
+            assert!(RowCacheGatherAffineG64Shape::new(4, 192, 8, fmt).is_ok());
+            assert!(RowCacheGatherAffineG64Shape::new(4, 0, 8, fmt).is_err());
+            assert!(RowCacheGatherAffineG64Shape::new(4, 96, 8, fmt).is_err());
+        }
+        assert_eq!(RowCacheAffineBits::from_bits(3), None);
+        assert_eq!(RowCacheAffineBits::from_bits(7), None);
+        assert!(!RowCacheAffineG64Format::q4(RowCacheScaleDtype::F16).scale_is_bf16());
+    }
+
+    fn bf16_bits_to_f32(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from((bits >> 15) & 1) << 31;
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let mant = u32::from(bits & 0x03ff);
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let mut m = mant;
+                let mut e = -14i32;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03ff;
+                let f_exp = ((e + 127) as u32) << 23;
+                f32::from_bits(sign | f_exp | (m << 13))
+            }
+        } else if exp == 0x1f {
+            f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+        } else {
+            let f_exp = (exp + 112) << 23;
+            f32::from_bits(sign | f_exp | (mant << 13))
+        }
+    }
+
+    #[test]
+    fn bf16_router_shared_gate_f16x_r16_matches_fp64_reference() {
+        const TOLERANCE_ABS: f64 = 1e-3;
+        const TOLERANCE_REL: f64 = 2e-4;
+
+        let dev = Device::open(&[
+            BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+            BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+        ])
+        .expect("open Metal device for bf16_router_shared_gate_f16x_r16 test");
+
+        assert_eq!(
+            dev.max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL),
+            Some(1024),
+            "bf16_router_shared_gate_f16x_r16_f32 must stay below VGPR cliff (maxTotalThreadsPerThreadgroup == 1024)"
+        );
+
+        // Cover 256-thread 2-col/TG split-K across `rows in {1, 8, 9, 15, 16, 24, 32}`,
+        // `num_experts` in `{128, 256}`, `x_half_out` None/Some, aligned and 4B-misaligned views,
+        // plus short (`256`), exact 1-pass (`2048`), and multi-pass (`2112`) `in_features`.
+        let cases: &[(usize, usize, usize, bool, bool)] = &[
+            (1, 128, 2048, false, true),
+            (8, 256, 2048, false, true),
+            (8, 256, 2112, true, false),
+            (9, 128, 2048, false, true),
+            (15, 128, 256, true, false),
+            (16, 256, 2048, true, true),
+            (16, 256, 2112, false, false),
+            (24, 128, 2048, true, true),
+            (24, 256, 2112, false, false),
+            (32, 256, 2048, true, true),
+            (32, 128, 2048, false, false),
+            (32, 256, 2112, true, true),
+        ];
+
+        for &(rows, num_experts, in_features, with_x_half, aligned16) in cases {
+            let total_out = num_experts + 1;
+            let seed = ((rows as u64) << 32) ^ ((num_experts as u64) << 16) ^ (in_features as u64);
+            let x_vals = det_f32(rows * in_features, seed ^ 0x11, 1.25);
+            let w_f32 = det_f32(total_out * in_features, seed ^ 0x22, 0.35);
+            let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+
+            let x_buf = if aligned16 {
+                write_f32_buf(&dev, &x_vals)
+            } else {
+                let mut padded = Vec::with_capacity(x_vals.len() + 1);
+                padded.push(0.0f32);
+                padded.extend_from_slice(&x_vals);
+                let raw = write_f32_buf(&dev, &padded);
+                raw.byte_slice(4, x_vals.len() * size_of::<f32>()).unwrap()
+            };
+            let w_buf = if aligned16 {
+                write_u16_buf(&dev, &w_bf16)
+            } else {
+                let mut padded = Vec::with_capacity(w_bf16.len() + 2);
+                padded.push(0u16);
+                padded.push(0u16);
+                padded.extend_from_slice(&w_bf16);
+                let raw = write_u16_buf(&dev, &padded);
+                raw.byte_slice(4, w_bf16.len() * size_of::<u16>()).unwrap()
+            };
+
+            let router_out = dev.buffer(rows * num_experts * size_of::<f32>()).unwrap();
+            let shared_gate_out = dev.buffer(rows * size_of::<f32>()).unwrap();
+            let x_half_out = with_x_half.then(|| {
+                if aligned16 {
+                    dev.buffer(rows * in_features * size_of::<u16>()).unwrap()
+                } else {
+                    let raw = dev
+                        .buffer(4 + rows * in_features * size_of::<u16>())
+                        .unwrap();
+                    raw.byte_slice(4, rows * in_features * size_of::<u16>())
+                        .unwrap()
+                }
+            });
+
+            let enc = dev.encode_plain().unwrap();
+            encode_bf16_router_shared_gate_f16x(
+                &enc,
+                rows,
+                num_experts,
+                in_features,
+                &x_buf,
+                &w_buf,
+                &router_out,
+                &shared_gate_out,
+                x_half_out.as_ref(),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got_router = router_out.read_f32().unwrap();
+            let got_shared = shared_gate_out.read_f32().unwrap();
+
+            for r in 0..rows {
+                let x_row = &x_vals[r * in_features..(r + 1) * in_features];
+                for c in 0..total_out {
+                    let w_row = &w_bf16[c * in_features..(c + 1) * in_features];
+                    let mut ref_sum = 0.0f64;
+                    for k in 0..in_features {
+                        ref_sum += f64::from(x_row[k]) * f64::from(bf16_bits_to_f32(w_row[k]));
+                    }
+                    let got = if c < num_experts {
+                        f64::from(got_router[r * num_experts + c])
+                    } else {
+                        f64::from(got_shared[r])
+                    };
+                    let err = (got - ref_sum).abs();
+                    let limit = TOLERANCE_ABS + TOLERANCE_REL * ref_sum.abs();
+                    assert!(
+                        err <= limit,
+                        "bf16_router_shared_gate mismatch (rows={rows}, E={num_experts}, K={in_features}, xh={with_x_half}, aligned16={aligned16}, r={r}, c={c}): got={got} ref={ref_sum} err={err} limit={limit}"
+                    );
+                }
+            }
+
+            if let Some(xh_buf) = &x_half_out {
+                let bytes = xh_buf
+                    .read_range(0, rows * in_features * size_of::<u16>())
+                    .unwrap();
+                for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                    let got = f16_bits_to_f32(u16::from_le_bytes(*chunk));
+                    let expected = x_vals[i].clamp(-65504.0, 65504.0);
+                    let err = (got - expected).abs();
+                    assert!(
+                        err <= 2e-3 + 2e-3 * expected.abs(),
+                        "bf16_router_shared_gate x_half mismatch (rows={rows}, E={num_experts}, K={in_features}, aligned16={aligned16}, idx={i}): got={got} expected={expected} err={err}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -255,6 +255,9 @@ pub const Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL: &str =
     "q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16";
 /// Apple10 Metal 4 fused 4-stream `Q8G64` HC `input_mix_up` + `sigmoid`-gated reduction (`BM = 16`).
 pub const HC_UP_GATED_MIX_Q8_G64_M16_KERNEL: &str = "hc_up_gated_mix_q8_g64_m16";
+/// Apple10 Metal 4 fused 4-stream `Q8G64` HC `input_mix_up` + `sigmoid`-gated reduction
+/// (`M_BLOCKS = 2`, `BM = 32`, single-pass weight read for `rows in 17..=32`).
+pub const HC_UP_GATED_MIX_Q8_G64_R32_KERNEL: &str = "hc_up_gated_mix_q8_g64_r32";
 /// Fused single-threadgroup (`256` threads) top-k router + zero-atomic indirect GEMV planner (`num_tokens <= 16`).
 pub const MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL: &str =
     "moe_route_topk_plan_indirect_gemv_f32";
@@ -347,6 +350,7 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
     Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+    HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
     super::relpos_attention_split::MOE_W13_Q4_TENSOR_SK4_M16_KERNEL,
     super::relpos_attention_split::MOE_W13_Q4_IDX_TENSOR_SK4_M16_KERNEL,
     super::relpos_attention_split::MOE_W2_Q4_TENSOR_SK4_M16_KERNEL,
@@ -417,6 +421,16 @@ const MOE_GEMV_W2_U8_Q4_HW2_BF16_R16_KERNEL: &str = "moe_gemv_w2_u8_q4_hw2_bf16_
 const MOE_GEMV_W2_Q4_QW_P4_BF16_R1_KERNEL: &str = "moe_gemv_w2_q4_qw_p4_bf16_r1";
 const MOE_GEMV_W2_Q4_QW_P4_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_qw_p4_bf16_r8";
 const MOE_GEMV_W2_Q4_QW_P4_SHARED_BF16_R1_KERNEL: &str = "moe_gemv_w2_q4_qw_p4_shared_bf16_r1";
+pub const MOE_GEMV_SPLIT_Q5_P4_R1_KERNEL: &str = "moe_gemv_split_gate_up_situ_q5_p4_r1";
+pub const MOE_GEMV_SPLIT_Q5_P4_R8_KERNEL: &str = "moe_gemv_split_gate_up_situ_q5_p4_r8";
+pub const MOE_GEMV_W2_Q5_QW_P4_BF16_R1_KERNEL: &str = "moe_gemv_w2_q5_qw_p4_bf16_r1";
+pub const MOE_GEMV_W2_Q5_QW_P4_BF16_R8_KERNEL: &str = "moe_gemv_w2_q5_qw_p4_bf16_r8";
+pub const MOE_SPLIT_Q5_P4_KERNELS: &[&str] = &[
+    MOE_GEMV_SPLIT_Q5_P4_R1_KERNEL,
+    MOE_GEMV_SPLIT_Q5_P4_R8_KERNEL,
+    MOE_GEMV_W2_Q5_QW_P4_BF16_R1_KERNEL,
+    MOE_GEMV_W2_Q5_QW_P4_BF16_R8_KERNEL,
+];
 
 /// Same-shape Q4G64 shared expert weights (`gate: [I, H]`, `up: [I, H]`, `down: [H, I]`)
 /// piggybacked as an extra `group.y == top_k` slice onto single-token split-MoE GEMV.
@@ -519,6 +533,40 @@ fn w13_split_q4_p4_is_aligned(w13: MoeW13Weights<'_>) -> bool {
         w13,
         MoeW13Weights::SplitAffine {
             bits: 4,
+            gate_packed,
+            gate_scales,
+            gate_biases,
+            up_packed,
+            up_scales,
+            up_biases,
+        } if gate_packed.gpu_address().is_multiple_of(4)
+            && gate_scales.gpu_address().is_multiple_of(2)
+            && gate_biases.gpu_address().is_multiple_of(2)
+            && up_packed.gpu_address().is_multiple_of(4)
+            && up_scales.gpu_address().is_multiple_of(2)
+            && up_biases.gpu_address().is_multiple_of(2)
+    )
+}
+
+fn w2_q5_p4_is_aligned(w2: MoeExpertWeights<'_>) -> bool {
+    matches!(
+        w2,
+        MoeExpertWeights::Affine {
+            bits: 5,
+            packed,
+            scales,
+            biases,
+        } if packed.gpu_address().is_multiple_of(4)
+            && scales.gpu_address().is_multiple_of(2)
+            && biases.gpu_address().is_multiple_of(2)
+    )
+}
+
+fn w13_split_q5_p4_is_aligned(w13: MoeW13Weights<'_>) -> bool {
+    matches!(
+        w13,
+        MoeW13Weights::SplitAffine {
+            bits: 5,
             gate_packed,
             gate_scales,
             gate_biases,
@@ -1839,11 +1887,75 @@ fn encode_moe_indirect_gemv_impl(
             .device
             .pipelines
             .contains_key(MOE_GEMV_W2_Q4_QW_P4_BF16_R8_KERNEL);
-    let w2_use_r1 =
-        !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
+    let bf16_combine_available = match epilogue {
+        None => true,
+        Some(MoeCombineEpilogue::PlainOut(_)) => encoder
+            .device
+            .pipelines
+            .contains_key(MOE_COMBINE_TOPK_BF16_KERNEL),
+        Some(MoeCombineEpilogue::ResidualAdd(_)) => encoder
+            .device
+            .pipelines
+            .contains_key(MOE_COMBINE_TOPK_BF16_ADD_KERNEL),
+        Some(MoeCombineEpilogue::ResidualAddRmsNorm { .. }) => encoder
+            .device
+            .pipelines
+            .contains_key(MOE_COMBINE_TOPK_BF16_ADD_RMSNORM_KERNEL),
+        Some(MoeCombineEpilogue::FusedShortConv { lanes, .. }) => {
+            if lanes.iter().any(|l| l.rows > MAX_SHORTCONV_BATCHED_ROWS) {
+                encoder
+                    .device
+                    .pipelines
+                    .contains_key(MOE_COMBINE_SHORTCONV_PREFILL_BF16_KERNEL)
+                    && encoder
+                        .device
+                        .pipelines
+                        .contains_key(MOE_COMBINE_UPDATE_RING_BF16_KERNEL)
+            } else {
+                encoder
+                    .device
+                    .pipelines
+                    .contains_key(MOE_COMBINE_SHORTCONV_BATCHED_BF16_KERNEL)
+            }
+        }
+    };
+    let both_q5_p4_fast = num_tokens <= max_tokens_limit
+        && (num_tokens <= 8 || chunk_r8)
+        && shared_q4_opt.is_none()
+        && w13_split_q5_p4_is_aligned(w13)
+        && w2_q5_p4_is_aligned(w2)
+        && hidden_size.is_multiple_of(64)
+        && intermediate_size.is_multiple_of(64)
+        && intermediate_size >= 256
+        && bf16_combine_available
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_SPLIT_Q5_P4_R1_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_SPLIT_Q5_P4_R8_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q5_QW_P4_BF16_R1_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q5_QW_P4_BF16_R8_KERNEL);
+    let w13_use_split_q5_p4_r1 = both_q5_p4_fast && num_tokens == 1;
+    let w13_use_split_q5_p4_r8 = both_q5_p4_fast && num_tokens > 1;
+    let use_q5_w2_qw_p4_r1 = both_q5_p4_fast && num_tokens == 1;
+    let use_q5_w2_qw_p4_r8 = both_q5_p4_fast && num_tokens > 1;
+    let use_bf16_combine = both_q4_fast || both_q5_p4_fast;
+    let w2_use_r1 = !both_q4_fast
+        && !both_q5_p4_fast
+        && num_tokens == 1
+        && matches!(w2, MoeExpertWeights::Affine { .. });
     let w13_gx = if w13_use_split_q4_p4_r8 {
         intermediate_size.div_ceil(16)
-    } else if w13_use_c2_r16 || w13_use_r1 {
+    } else if w13_use_split_q5_p4_r8 || w13_use_c2_r16 || w13_use_r1 {
         intermediate_size.div_ceil(8)
     } else {
         intermediate_size.div_ceil(4)
@@ -1866,9 +1978,9 @@ fn encode_moe_indirect_gemv_impl(
         check_buf_bytes(shared.down_scales, w2_meta, "shared down_scales")?;
         check_buf_bytes(shared.down_biases, w2_meta, "shared down_biases")?;
     }
-    let w2_gx = if piggyback_shared || use_q4_w2_qw_p4_r1 {
+    let w2_gx = if piggyback_shared || use_q4_w2_qw_p4_r1 || use_q5_w2_qw_p4_r1 {
         hidden_size.div_ceil(32)
-    } else if both_q4_fast {
+    } else if both_q4_fast || both_q5_p4_fast {
         hidden_size.div_ceil(16)
     } else if w2_use_r1 {
         hidden_size.div_ceil(8)
@@ -2143,6 +2255,7 @@ fn encode_moe_indirect_gemv_impl(
                 match bits {
                     4 if w13_use_split_q4_p4_r1 => MOE_GEMV_SPLIT_Q4_P4_R1_KERNEL,
                     4 => "moe_gemv_split_gate_up_situ_q4_r1",
+                    5 if w13_use_split_q5_p4_r1 => MOE_GEMV_SPLIT_Q5_P4_R1_KERNEL,
                     5 => "moe_gemv_split_gate_up_situ_q5_r1",
                     6 => "moe_gemv_split_gate_up_situ_q6_r1",
                     8 => "moe_gemv_split_gate_up_situ_q8_r1",
@@ -2152,6 +2265,7 @@ fn encode_moe_indirect_gemv_impl(
                 match bits {
                     4 if w13_use_split_q4_p4_r8 => MOE_GEMV_SPLIT_Q4_P4_R8_KERNEL,
                     4 => "moe_gemv_split_gate_up_situ_q4_r8",
+                    5 if w13_use_split_q5_p4_r8 => MOE_GEMV_SPLIT_Q5_P4_R8_KERNEL,
                     5 => "moe_gemv_split_gate_up_situ_q5_r8",
                     6 => "moe_gemv_split_gate_up_situ_q6_r8",
                     8 => "moe_gemv_split_gate_up_situ_q8_r8",
@@ -2247,6 +2361,10 @@ fn encode_moe_indirect_gemv_impl(
                 MOE_GEMV_W2_Q4_QW_P4_BF16_R1_KERNEL
             } else if use_q4_w2_qw_p4_r8 {
                 MOE_GEMV_W2_Q4_QW_P4_BF16_R8_KERNEL
+            } else if use_q5_w2_qw_p4_r1 {
+                MOE_GEMV_W2_Q5_QW_P4_BF16_R1_KERNEL
+            } else if use_q5_w2_qw_p4_r8 {
+                MOE_GEMV_W2_Q5_QW_P4_BF16_R8_KERNEL
             } else if w2_aligned {
                 if num_tokens == 1 {
                     match bits {
@@ -2367,7 +2485,7 @@ fn encode_moe_indirect_gemv_impl(
             num_tokens,
             hidden_size,
             if piggyback_shared { top_k + 1 } else { top_k },
-            both_q4_fast,
+            use_bf16_combine,
             ep,
         )
     } else {
@@ -3419,8 +3537,7 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
             None => (router.logits, 0u32),
         };
         let (fused_k, fused_threads) = moe_route_plan_4b_small_kernel(num_experts);
-        if num_tokens <= 16 && total_assign <= 512 && encoder.device.pipelines.contains_key(fused_k)
-        {
+        if total_assign <= 512 && encoder.device.pipelines.contains_key(fused_k) {
             let mut rp = Vec::with_capacity(64);
             push_u32(&mut rp, num_tokens as u32);
             push_u32(&mut rp, num_experts as u32);
@@ -8034,10 +8151,11 @@ pub fn encode_q8_matmul_sg_tensor_m16_sk8_part(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_hc_up_gated_mix_affine_g64_m16_inner(
+fn encode_hc_up_gated_mix_affine_g64_inner(
     encoder: &Encoder<'_>,
     bits: usize,
     kernel: &'static str,
+    row_tile: usize,
     rows: usize,
     hidden_size: usize,
     lowrank: usize,
@@ -8115,7 +8233,7 @@ fn encode_hc_up_gated_mix_affine_g64_m16_inner(
     encoder.bind(6, mixed_half.unwrap_or(mixed_out));
     encoder.set_u32x4(7, [rows as u32, hidden_size as u32, lowrank as u32, flags]);
     encoder.set_f32(8, inv_num_streams);
-    encoder.dispatch_threadgroups(kernel, hidden_size / 32, rows.div_ceil(16), 128)
+    encoder.dispatch_threadgroups(kernel, hidden_size / 32, rows.div_ceil(row_tile), 128)
 }
 
 /// Dispatch fused 4-stream `Q8G64` HC `input_mix_up` + `sigmoid`-gated stream reduction
@@ -8136,10 +8254,48 @@ pub fn encode_hc_up_gated_mix_q8_g64_m16(
     mixed_out: &Buffer,
     mixed_half: Option<&Buffer>,
 ) -> Result<(), GpuError> {
-    encode_hc_up_gated_mix_affine_g64_m16_inner(
+    encode_hc_up_gated_mix_affine_g64_inner(
         encoder,
         8,
         HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        16,
+        rows,
+        hidden_size,
+        lowrank,
+        inv_num_streams,
+        down_half,
+        packed,
+        scales,
+        biases,
+        normed,
+        mixed_out,
+        mixed_half,
+    )
+}
+
+/// Dispatch fused 4-stream `Q8G64` HC `input_mix_up` + `sigmoid`-gated stream reduction
+/// (`hc_up_gated_mix_q8_g64_r32`, `M_BLOCKS = 2`, `BM = 32`, single-pass weight read for
+/// `rows in 17..=32`), writing FP32 `mixed_out` and optionally contiguous raw FP16 `mixed_half`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_gated_mix_q8_g64_r32(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    hidden_size: usize,
+    lowrank: usize,
+    inv_num_streams: f32,
+    down_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    normed: &Buffer,
+    mixed_out: &Buffer,
+    mixed_half: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    encode_hc_up_gated_mix_affine_g64_inner(
+        encoder,
+        8,
+        HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
+        32,
         rows,
         hidden_size,
         lowrank,
@@ -8510,10 +8666,11 @@ pub fn encode_hc_up_gated_mix_q4_g64_m16_typed(
     let out_act = mixed_half_out
         .map(|mh| super::activation::RawF16Act::unpadded(mh.clone(), rows, hidden_size))
         .transpose()?;
-    encode_hc_up_gated_mix_affine_g64_m16_inner(
+    encode_hc_up_gated_mix_affine_g64_inner(
         encoder,
         4,
         HC_UP_GATED_MIX_Q4_G64_M16_KERNEL,
+        16,
         rows,
         hidden_size,
         lowrank,
@@ -8549,10 +8706,11 @@ pub fn encode_hc_up_gated_mix_q5_g64_m16_typed(
     let out_act = mixed_half_out
         .map(|mh| super::activation::RawF16Act::unpadded(mh.clone(), rows, hidden_size))
         .transpose()?;
-    encode_hc_up_gated_mix_affine_g64_m16_inner(
+    encode_hc_up_gated_mix_affine_g64_inner(
         encoder,
         5,
         HC_UP_GATED_MIX_Q5_G64_M16_KERNEL,
+        16,
         rows,
         hidden_size,
         lowrank,
@@ -8588,10 +8746,11 @@ pub fn encode_hc_up_gated_mix_q6_g64_m16_typed(
     let out_act = mixed_half_out
         .map(|mh| super::activation::RawF16Act::unpadded(mh.clone(), rows, hidden_size))
         .transpose()?;
-    encode_hc_up_gated_mix_affine_g64_m16_inner(
+    encode_hc_up_gated_mix_affine_g64_inner(
         encoder,
         6,
         HC_UP_GATED_MIX_Q6_G64_M16_KERNEL,
+        16,
         rows,
         hidden_size,
         lowrank,
@@ -8627,10 +8786,51 @@ pub fn encode_hc_up_gated_mix_q8_g64_m16_typed(
     let out_act = mixed_half_out
         .map(|mh| super::activation::RawF16Act::unpadded(mh.clone(), rows, hidden_size))
         .transpose()?;
-    encode_hc_up_gated_mix_affine_g64_m16_inner(
+    encode_hc_up_gated_mix_affine_g64_inner(
         encoder,
         8,
         HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        16,
+        rows,
+        hidden_size,
+        lowrank,
+        inv_num_streams,
+        down_half.buf(),
+        packed,
+        scales,
+        biases,
+        normed,
+        mixed_out,
+        mixed_half_out,
+    )?;
+    Ok(out_act)
+}
+
+/// Typed [`super::activation::RawF16Act`] wrapper around [`encode_hc_up_gated_mix_q8_g64_r32`],
+/// returning `Option<RawF16Act>` (`zero_padded_rows = rows`) when `mixed_half_out` is supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_gated_mix_q8_g64_r32_typed(
+    encoder: &Encoder<'_>,
+    hidden_size: usize,
+    inv_num_streams: f32,
+    down_half: &super::activation::RawF16Act,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    normed: &Buffer,
+    mixed_out: &Buffer,
+    mixed_half_out: Option<&Buffer>,
+) -> Result<Option<super::activation::RawF16Act>, GpuError> {
+    let rows = down_half.rows();
+    let lowrank = down_half.cols();
+    let out_act = mixed_half_out
+        .map(|mh| super::activation::RawF16Act::unpadded(mh.clone(), rows, hidden_size))
+        .transpose()?;
+    encode_hc_up_gated_mix_affine_g64_inner(
+        encoder,
+        8,
+        HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
+        32,
         rows,
         hidden_size,
         lowrank,
@@ -13731,5 +13931,1080 @@ mod tests {
                 let _ = enc_bad.finish();
             }
         }
+    }
+
+    #[test]
+    fn moe_q5_p4_kernel_constants_and_naming_contract() {
+        assert_eq!(
+            MOE_GEMV_SPLIT_Q5_P4_R1_KERNEL,
+            "moe_gemv_split_gate_up_situ_q5_p4_r1"
+        );
+        assert_eq!(
+            MOE_GEMV_SPLIT_Q5_P4_R8_KERNEL,
+            "moe_gemv_split_gate_up_situ_q5_p4_r8"
+        );
+        assert_eq!(
+            MOE_GEMV_W2_Q5_QW_P4_BF16_R1_KERNEL,
+            "moe_gemv_w2_q5_qw_p4_bf16_r1"
+        );
+        assert_eq!(
+            MOE_GEMV_W2_Q5_QW_P4_BF16_R8_KERNEL,
+            "moe_gemv_w2_q5_qw_p4_bf16_r8"
+        );
+        assert_eq!(MOE_SPLIT_Q5_P4_KERNELS.len(), 4);
+        for &k in MOE_SPLIT_Q5_P4_KERNELS {
+            assert!(
+                k.ends_with("_r1") || k.ends_with("_r8"),
+                "kernel {k} must use _r<rows> naming"
+            );
+            assert!(
+                !k.contains("_m1") && !k.contains("_m8"),
+                "kernel {k} must never use _m1/_m8 for row counts"
+            );
+        }
+    }
+
+    #[test]
+    fn moe_q5_p4_indirect_gemv_matches_fp64_reference_and_fallback() {
+        fn bf16_to_f32(u: u16) -> f32 {
+            f32::from_bits((u as u32) << 16)
+        }
+        struct Q5Fixture {
+            _p_own: Buffer,
+            _s_own: Buffer,
+            _b_own: Buffer,
+            packed: Buffer,
+            scales: Buffer,
+            biases: Buffer,
+            dequant: Vec<f32>,
+        }
+        fn make_q5_fixture(
+            device: &Device,
+            rows: usize,
+            in_f: usize,
+            seed: usize,
+            unaligned_4b: bool,
+        ) -> Q5Fixture {
+            assert!(in_f.is_multiple_of(64));
+            let groups = in_f / 64;
+            let words_per_row = groups * 10;
+            let pad_u32 = usize::from(unaligned_4b);
+            let pad_u16 = usize::from(unaligned_4b);
+            let mut packed = Vec::with_capacity(pad_u32 + rows * words_per_row);
+            packed.resize(pad_u32, 0u32);
+            let mut scales = Vec::with_capacity(pad_u16 + rows * groups);
+            scales.resize(pad_u16, 0u16);
+            let mut biases = Vec::with_capacity(pad_u16 + rows * groups);
+            biases.resize(pad_u16, 0u16);
+            let mut dequant = vec![0.0f32; rows * in_f];
+
+            for r in 0..rows {
+                for g in 0..groups {
+                    let s_raw = 0.008 + (((r * 13 + g * 7 + seed * 3) % 19) as f32) * 0.0012;
+                    let sb = f32_to_bf16_bits(s_raw);
+                    let s = bf16_to_f32(sb);
+                    // Center biases around `-15.5 * s` so dequantized weights are zero-mean
+                    // and `gate`/`up` pre-activations span both negative and positive SiLU/SiTU regions.
+                    let b_delta = (((r * 11 + g * 5 + seed * 7) % 17) as f32 - 8.0) * 0.006;
+                    let bb = f32_to_bf16_bits(-15.5 * s + b_delta);
+                    scales.push(sb);
+                    biases.push(bb);
+                    let b = bf16_to_f32(bb);
+
+                    let mut bytes = [0u8; 40];
+                    for blk in 0..8 {
+                        let mut q = [0u32; 8];
+                        for (i, slot) in q.iter_mut().enumerate() {
+                            let col = g * 64 + blk * 8 + i;
+                            let code = ((r * 31 + col * 17 + seed * 13) % 32) as u32;
+                            *slot = code;
+                            dequant[r * in_f + col] = (code as f32) * s + b;
+                        }
+                        let o = blk * 5;
+                        bytes[o] = (q[0] | ((q[1] & 0x07) << 5)) as u8;
+                        bytes[o + 1] = ((q[1] >> 3) | (q[2] << 2) | ((q[3] & 0x01) << 7)) as u8;
+                        bytes[o + 2] = ((q[3] >> 1) | ((q[4] & 0x0F) << 4)) as u8;
+                        bytes[o + 3] = ((q[4] >> 4) | (q[5] << 1) | ((q[6] & 0x03) << 6)) as u8;
+                        bytes[o + 4] = ((q[6] >> 2) | (q[7] << 3)) as u8;
+                    }
+                    for w in 0..10 {
+                        packed.push(u32::from_le_bytes([
+                            bytes[w * 4],
+                            bytes[w * 4 + 1],
+                            bytes[w * 4 + 2],
+                            bytes[w * 4 + 3],
+                        ]));
+                    }
+                }
+            }
+            let p_own = buf_u32(device, &packed);
+            let s_own = buf_u16(device, &scales);
+            let b_own = buf_u16(device, &biases);
+            let p_view = device
+                .buffer_view(&p_own, pad_u32 * 4, rows * words_per_row * 4)
+                .unwrap();
+            let s_view = device
+                .buffer_view(&s_own, pad_u16 * 2, rows * groups * 2)
+                .unwrap();
+            let b_view = device
+                .buffer_view(&b_own, pad_u16 * 2, rows * groups * 2)
+                .unwrap();
+            if unaligned_4b {
+                assert_eq!(p_view.gpu_address() % 16, 4);
+                assert_eq!(s_view.gpu_address() % 16, 2);
+                assert_eq!(b_view.gpu_address() % 16, 2);
+            } else {
+                assert_eq!(p_view.gpu_address() % 16, 0);
+            }
+            Q5Fixture {
+                _p_own: p_own,
+                _s_own: s_own,
+                _b_own: b_own,
+                packed: p_view,
+                scales: s_view,
+                biases: b_view,
+                dequant,
+            }
+        }
+        fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| (x as f64) * (y as f64))
+                .sum()
+        }
+        fn eval_act_f64(gate: f64, up: f64, act: MoeActivationKind) -> f64 {
+            let sig = 1.0 / (1.0 + (-gate).exp());
+            match act {
+                MoeActivationKind::SwiGlu => (gate * sig) * up,
+                MoeActivationKind::Situ {
+                    gate_softcap,
+                    up_softcap,
+                } => {
+                    let gs = gate_softcap as f64;
+                    let us = up_softcap as f64;
+                    (gs * (gate / gs).tanh() * sig) * (us * (up / us).tanh())
+                }
+                MoeActivationKind::ClampedSwiGlu { limit } => {
+                    let lim = limit as f64;
+                    let sg = (gate * sig).min(lim);
+                    let uc = up.clamp(-lim, lim);
+                    sg * uc
+                }
+            }
+        }
+        fn build_skewed_logits(num_tokens: usize, num_experts: usize, top_k: usize) -> Vec<f32> {
+            // Force skewed expert multiplicities covering `tok_cnt in {1, 2, 3..8}`:
+            // - every token picks expert 0 (`tok_cnt = M`, covering 1, 2, 5, 8)
+            // - second slot distributes across experts 1 (tok 0 -> cnt 1),
+            //   2 (toks 1..=2 -> cnt 2), and 3 (toks 3.. -> cnt up to 5).
+            assert!(num_experts >= 4 && top_k == 2);
+            let mut logits = vec![-6.0f32; num_tokens * num_experts];
+            for t in 0..num_tokens {
+                logits[t * num_experts] = 3.2 - (t as f32) * 0.05;
+                let second = match t {
+                    0 => 1,
+                    1 | 2 => 2,
+                    _ => 3,
+                };
+                logits[t * num_experts + second] = 2.4 + (t as f32) * 0.04;
+            }
+            logits
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn cpu_moe_ref_f64(
+            x_host: &[f32],
+            logits_host: &[f32],
+            g_dq: &[f32],
+            u_dq: &[f32],
+            d_dq: &[f32],
+            res_init: Option<&[f32]>,
+            num_tokens: usize,
+            num_experts: usize,
+            top_k: usize,
+            hidden_size: usize,
+            inter_size: usize,
+            route_scale: f32,
+            act: MoeActivationKind,
+        ) -> Vec<f32> {
+            let mut out = res_init
+                .map(|r| r.to_vec())
+                .unwrap_or_else(|| vec![0.0f32; num_tokens * hidden_size]);
+            for t in 0..num_tokens {
+                let x_row = &x_host[t * hidden_size..(t + 1) * hidden_size];
+                let mut scores: Vec<(usize, f64)> = (0..num_experts)
+                    .map(|e| {
+                        let z = logits_host[t * num_experts + e] as f64;
+                        let p = 1.0 / (1.0 + (-z).exp());
+                        (e, p)
+                    })
+                    .collect();
+                scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let chosen = &scores[..top_k];
+                let wsum: f64 = chosen.iter().map(|c| c.1).sum();
+                let mut tok_sum = vec![0.0f64; hidden_size];
+                for &(eid, prob) in chosen {
+                    let wt = prob * (route_scale as f64) / wsum.max(1.0e-20);
+                    let mut inter = vec![0.0f32; inter_size];
+                    for (i, slot) in inter.iter_mut().enumerate() {
+                        let g_row = &g_dq[(eid * inter_size + i) * hidden_size..][..hidden_size];
+                        let u_row = &u_dq[(eid * inter_size + i) * hidden_size..][..hidden_size];
+                        let g = dot_f64(x_row, g_row);
+                        let u = dot_f64(x_row, u_row);
+                        *slot = eval_act_f64(g, u, act) as f32;
+                    }
+                    for (h, acc) in tok_sum.iter_mut().enumerate() {
+                        let d_row = &d_dq[(eid * hidden_size + h) * inter_size..][..inter_size];
+                        *acc += dot_f64(&inter, d_row) * wt;
+                    }
+                }
+                for (h, &v) in tok_sum.iter().enumerate() {
+                    out[t * hidden_size + h] += v as f32;
+                }
+            }
+            out
+        }
+        fn check_parity(got: &[f32], reference: &[f32], label: &str) {
+            assert_eq!(got.len(), reference.len());
+            let mut diff_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            let mut got_sq = 0.0f64;
+            let mut dot = 0.0f64;
+            for (&g, &r) in got.iter().zip(reference) {
+                assert!(g.is_finite(), "{label}: non-finite GPU output {g}");
+                let gf = g as f64;
+                let rf = r as f64;
+                diff_sq += (gf - rf) * (gf - rf);
+                ref_sq += rf * rf;
+                got_sq += gf * gf;
+                dot += gf * rf;
+            }
+            let rel_l2 = (diff_sq.sqrt()) / ref_sq.sqrt().max(1.0e-12);
+            let cos_sim = dot / (got_sq.sqrt() * ref_sq.sqrt()).max(1.0e-12);
+            assert!(
+                rel_l2 < 8.0e-3 && cos_sim > 0.9998,
+                "{label}: rel_l2={rel_l2:.6} cos_sim={cos_sim:.6}"
+            );
+        }
+
+        // Open device with all split MoE kernels plus the 4 new Q5 p4 kernels.
+        let mut kernels: Vec<&'static str> = required_loop_ops_kernels();
+        kernels.extend_from_slice(crate::metallib::MOE_SPLIT_GROUPED_KERNELS);
+        kernels.extend_from_slice(MOE_SPLIT_Q5_P4_KERNELS);
+        kernels.sort_unstable();
+        kernels.dedup();
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        for &k in MOE_SPLIT_Q5_P4_KERNELS {
+            assert!(
+                device.pipelines.contains_key(k),
+                "expected Q5 p4 pipeline {k} to be loaded"
+            );
+        }
+
+        struct Q5Case {
+            hidden_size: usize,
+            inter_size: usize,
+            num_experts: usize,
+            token_counts: &'static [usize],
+            unaligned_4b: bool,
+            act: MoeActivationKind,
+            use_residual: bool,
+        }
+        let route_scale = 1.25f32;
+        let cases = [
+            Q5Case {
+                hidden_size: 2048,
+                inter_size: 256,
+                num_experts: 6,
+                token_counts: &[1, 2, 3, 7, 8],
+                unaligned_4b: false,
+                act: MoeActivationKind::SwiGlu,
+                use_residual: false,
+            },
+            Q5Case {
+                hidden_size: 2048,
+                inter_size: 512,
+                num_experts: 6,
+                token_counts: &[1, 2, 3, 7, 8],
+                unaligned_4b: false,
+                act: MoeActivationKind::SwiGlu,
+                use_residual: false,
+            },
+            Q5Case {
+                hidden_size: 2048,
+                inter_size: 512,
+                num_experts: 6,
+                token_counts: &[1, 2, 3, 7, 8],
+                unaligned_4b: true,
+                act: MoeActivationKind::SwiGlu,
+                use_residual: true,
+            },
+            // `% 1024 != 0` hidden tail (`2112 = 2*1024 + 64`) and partial 3rd tile
+            // intermediate tail (`576 = 2*256 + 64`), both 16 B aligned and 4 B misaligned.
+            Q5Case {
+                hidden_size: 2112,
+                inter_size: 576,
+                num_experts: 6,
+                token_counts: &[1, 2, 3, 7, 8],
+                unaligned_4b: false,
+                act: MoeActivationKind::SwiGlu,
+                use_residual: false,
+            },
+            Q5Case {
+                hidden_size: 2112,
+                inter_size: 576,
+                num_experts: 6,
+                token_counts: &[1, 2, 3, 7, 8],
+                unaligned_4b: true,
+                act: MoeActivationKind::Situ {
+                    gate_softcap: 30.0,
+                    up_softcap: 30.0,
+                },
+                use_residual: true,
+            },
+            Q5Case {
+                hidden_size: 2304,
+                inter_size: 1152,
+                num_experts: 4,
+                token_counts: &[1, 2, 3, 8],
+                unaligned_4b: true,
+                act: MoeActivationKind::Situ {
+                    gate_softcap: 30.0,
+                    up_softcap: 30.0,
+                },
+                use_residual: false,
+            },
+            // Fallback when `I < 256` (must take legacy Q5 FP32 path cleanly).
+            Q5Case {
+                hidden_size: 256,
+                inter_size: 128,
+                num_experts: 6,
+                token_counts: &[1, 4],
+                unaligned_4b: true,
+                act: MoeActivationKind::SwiGlu,
+                use_residual: false,
+            },
+        ];
+
+        for &Q5Case {
+            hidden_size,
+            inter_size,
+            num_experts,
+            token_counts,
+            unaligned_4b,
+            act,
+            use_residual,
+        } in &cases
+        {
+            let top_k = 2usize;
+            let g_fix = make_q5_fixture(
+                &device,
+                num_experts * inter_size,
+                hidden_size,
+                1,
+                unaligned_4b,
+            );
+            let u_fix = make_q5_fixture(
+                &device,
+                num_experts * inter_size,
+                hidden_size,
+                2,
+                unaligned_4b,
+            );
+            let d_fix = make_q5_fixture(
+                &device,
+                num_experts * hidden_size,
+                inter_size,
+                3,
+                unaligned_4b,
+            );
+            let w13 = MoeW13Weights::SplitAffine {
+                bits: 5,
+                gate_packed: &g_fix.packed,
+                gate_scales: &g_fix.scales,
+                gate_biases: &g_fix.biases,
+                up_packed: &u_fix.packed,
+                up_scales: &u_fix.scales,
+                up_biases: &u_fix.biases,
+            };
+            let w2 = MoeExpertWeights::Affine {
+                bits: 5,
+                packed: &d_fix.packed,
+                scales: &d_fix.scales,
+                biases: &d_fix.biases,
+            };
+            let max_m = *token_counts.iter().max().unwrap();
+            let ws = MoeGroupedWorkspace::allocate(
+                &device,
+                max_m.max(10),
+                num_experts,
+                top_k,
+                hidden_size,
+                inter_size,
+            )
+            .unwrap();
+
+            for &num_tokens in token_counts {
+                let x_host: Vec<f32> = (0..num_tokens * hidden_size)
+                    .map(|i| (((i * 23 + 3) % 79) as f32) * 0.014 - 0.54)
+                    .collect();
+                let logits_host = build_skewed_logits(num_tokens, num_experts, top_k);
+                let res_init: Vec<f32> = (0..num_tokens * hidden_size)
+                    .map(|i| (((i * 17 + 5) % 53) as f32) * 0.02 - 0.5)
+                    .collect();
+
+                let x_buf = buf_f32(&device, &x_host);
+                let logits_buf = buf_f32(&device, &logits_host);
+                let out_buf = if use_residual {
+                    buf_f32(&device, &res_init)
+                } else {
+                    device.buffer(num_tokens * hidden_size * 4).unwrap()
+                };
+
+                let enc = device.encode().unwrap();
+                let ep = if use_residual {
+                    MoeCombineEpilogue::ResidualAdd(&out_buf)
+                } else {
+                    MoeCombineEpilogue::PlainOut(&out_buf)
+                };
+                encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                    &enc,
+                    &logits_buf,
+                    None,
+                    MoeScoringKind::Sigmoid,
+                    route_scale,
+                    true,
+                    &x_buf,
+                    w13,
+                    w2,
+                    &ws,
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                    act,
+                    ep,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = out_buf.read_f32().unwrap();
+                let reference = cpu_moe_ref_f64(
+                    &x_host,
+                    &logits_host,
+                    &g_fix.dequant,
+                    &u_fix.dequant,
+                    &d_fix.dequant,
+                    use_residual.then_some(res_init.as_slice()),
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                    route_scale,
+                    act,
+                );
+                let label = format!(
+                    "q5_p4 H={hidden_size} I={inter_size} M={num_tokens} unaligned={unaligned_4b}"
+                );
+                check_parity(&got, &reference, &label);
+
+                // Real GPU negative control: swapping `gate` and `up` weights on
+                // `H=2048, I=256, M=1` must break parity against the unswapped FP64 reference.
+                if hidden_size == 2048 && inter_size == 256 && num_tokens == 1 {
+                    let swapped_w13 = MoeW13Weights::SplitAffine {
+                        bits: 5,
+                        gate_packed: &u_fix.packed,
+                        gate_scales: &u_fix.scales,
+                        gate_biases: &u_fix.biases,
+                        up_packed: &g_fix.packed,
+                        up_scales: &g_fix.scales,
+                        up_biases: &g_fix.biases,
+                    };
+                    let bad_out = device.buffer(num_tokens * hidden_size * 4).unwrap();
+                    let enc_bad = device.encode().unwrap();
+                    encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                        &enc_bad,
+                        &logits_buf,
+                        None,
+                        MoeScoringKind::Sigmoid,
+                        route_scale,
+                        true,
+                        &x_buf,
+                        swapped_w13,
+                        w2,
+                        &ws,
+                        num_tokens,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        inter_size,
+                        act,
+                        MoeCombineEpilogue::PlainOut(&bad_out),
+                    )
+                    .unwrap();
+                    enc_bad.finish().unwrap();
+                    let got_bad = bad_out.read_f32().unwrap();
+                    let diff_sq: f64 = got_bad
+                        .iter()
+                        .zip(&reference)
+                        .map(|(&a, &b)| {
+                            let d = (a as f64) - (b as f64);
+                            d * d
+                        })
+                        .sum();
+                    let ref_sq: f64 = reference.iter().map(|&b| (b as f64) * (b as f64)).sum();
+                    let rel_l2 = diff_sq.sqrt() / ref_sq.sqrt().max(1.0e-12);
+                    assert!(
+                        rel_l2 > 8.0e-3,
+                        "negative control failed: swapped gate/up rel_l2={rel_l2}"
+                    );
+                }
+            }
+
+            // Also verify tiled `_r8` (`M = 10`, `force_tile_r8 = true`) on `H=2048, I=256`.
+            if hidden_size == 2048 && inter_size == 256 {
+                let num_tokens = 10usize;
+                let x_host: Vec<f32> = (0..num_tokens * hidden_size)
+                    .map(|i| (((i * 19 + 7) % 73) as f32) * 0.014 - 0.5)
+                    .collect();
+                let logits_host = build_skewed_logits(num_tokens, num_experts, top_k);
+                let x_buf = buf_f32(&device, &x_host);
+                let logits_buf = buf_f32(&device, &logits_host);
+                let out_buf = device.buffer(num_tokens * hidden_size * 4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue(
+                    &enc,
+                    &logits_buf,
+                    None,
+                    MoeScoringKind::Sigmoid,
+                    route_scale,
+                    true,
+                    &x_buf,
+                    w13,
+                    w2,
+                    &ws,
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                    act,
+                    MoeCombineEpilogue::PlainOut(&out_buf),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got = out_buf.read_f32().unwrap();
+                let reference = cpu_moe_ref_f64(
+                    &x_host,
+                    &logits_host,
+                    &g_fix.dequant,
+                    &u_fix.dequant,
+                    &d_fix.dequant,
+                    None,
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                    route_scale,
+                    act,
+                );
+                check_parity(&got, &reference, "q5_p4 tiled_r8 H=2048 I=256 M=10");
+            }
+        }
+
+        // Verify graceful fallback when the 4 new Q5 p4 pipelines are NOT loaded.
+        let mut legacy_kernels: Vec<&'static str> = required_loop_ops_kernels();
+        legacy_kernels.extend(
+            crate::metallib::MOE_SPLIT_GROUPED_KERNELS
+                .iter()
+                .copied()
+                .filter(|k| !MOE_SPLIT_Q5_P4_KERNELS.contains(k)),
+        );
+        legacy_kernels.sort_unstable();
+        legacy_kernels.dedup();
+        if let Ok(legacy_dev) = Device::open(&legacy_kernels) {
+            let (hidden_size, inter_size, num_experts, top_k) =
+                (256usize, 256usize, 4usize, 2usize);
+            let g_fix =
+                make_q5_fixture(&legacy_dev, num_experts * inter_size, hidden_size, 11, true);
+            let u_fix =
+                make_q5_fixture(&legacy_dev, num_experts * inter_size, hidden_size, 12, true);
+            let d_fix =
+                make_q5_fixture(&legacy_dev, num_experts * hidden_size, inter_size, 13, true);
+            let w13 = MoeW13Weights::SplitAffine {
+                bits: 5,
+                gate_packed: &g_fix.packed,
+                gate_scales: &g_fix.scales,
+                gate_biases: &g_fix.biases,
+                up_packed: &u_fix.packed,
+                up_scales: &u_fix.scales,
+                up_biases: &u_fix.biases,
+            };
+            let w2 = MoeExpertWeights::Affine {
+                bits: 5,
+                packed: &d_fix.packed,
+                scales: &d_fix.scales,
+                biases: &d_fix.biases,
+            };
+            let ws = MoeGroupedWorkspace::allocate(
+                &legacy_dev,
+                4,
+                num_experts,
+                top_k,
+                hidden_size,
+                inter_size,
+            )
+            .unwrap();
+            for &num_tokens in &[1usize, 4usize] {
+                let x_host: Vec<f32> = (0..num_tokens * hidden_size)
+                    .map(|i| (((i * 29 + 1) % 61) as f32) * 0.015 - 0.45)
+                    .collect();
+                let logits_host = build_skewed_logits(num_tokens, num_experts, top_k);
+                let x_buf = buf_f32(&legacy_dev, &x_host);
+                let logits_buf = buf_f32(&legacy_dev, &logits_host);
+                let out_buf = legacy_dev.buffer(num_tokens * hidden_size * 4).unwrap();
+                let enc = legacy_dev.encode().unwrap();
+                encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                    &enc,
+                    &logits_buf,
+                    None,
+                    MoeScoringKind::Sigmoid,
+                    route_scale,
+                    true,
+                    &x_buf,
+                    w13,
+                    w2,
+                    &ws,
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                    MoeActivationKind::SwiGlu,
+                    MoeCombineEpilogue::PlainOut(&out_buf),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got = out_buf.read_f32().unwrap();
+                let reference = cpu_moe_ref_f64(
+                    &x_host,
+                    &logits_host,
+                    &g_fix.dequant,
+                    &u_fix.dequant,
+                    &d_fix.dequant,
+                    None,
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                    route_scale,
+                    MoeActivationKind::SwiGlu,
+                );
+                check_parity(
+                    &got,
+                    &reference,
+                    &format!("q5_p4 missing-pipeline fallback M={num_tokens}"),
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn hc_up_gated_mix_q8_g64_r32_matches_fp64_reference_with_nan_tail_poisoning() {
+        let Ok(device) = Device::open(&[
+            HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+            HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
+        ]) else {
+            return;
+        };
+        if !device
+            .pipelines
+            .contains_key(HC_UP_GATED_MIX_Q8_G64_R32_KERNEL)
+        {
+            return;
+        }
+        assert!(
+            device
+                .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_R32_KERNEL)
+                .unwrap_or(0)
+                >= 128,
+            "hc_up_gated_mix_q8_g64_r32 must support >= 128 threads/TG"
+        );
+
+        fn f32_to_f16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127;
+            let mant = bits & 0x007f_ffff;
+            if exp > 15 {
+                return sign | 0x7bff;
+            }
+            if exp < -14 {
+                return sign;
+            }
+            sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
+        }
+        fn f16_to_f64(bits: u16) -> f64 {
+            let sign = if (bits & 0x8000) != 0 { -1.0 } else { 1.0 };
+            let exp = ((bits >> 10) & 0x1f) as i32;
+            let mant = u32::from(bits & 0x03ff);
+            if exp == 0 {
+                sign * (f64::from(mant) / 1024.0) * 2.0f64.powi(-14)
+            } else if exp == 31 {
+                if mant == 0 {
+                    sign * f64::INFINITY
+                } else {
+                    f64::NAN
+                }
+            } else {
+                sign * (1.0 + f64::from(mant) / 1024.0) * 2.0f64.powi(exp - 15)
+            }
+        }
+        fn bf16_to_f64(bits: u16) -> f64 {
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        }
+
+        let hidden_size = 256usize;
+        let lowrank = 128usize;
+        let total_out = 4 * hidden_size;
+        let groups = lowrank / 64;
+        let words_per_row = groups * 16;
+        let inv_num_streams = 0.25f32;
+
+        let mut packed_host = vec![0u32; total_out * words_per_row];
+        let mut scales_host = vec![0u16; total_out * groups];
+        let mut biases_host = vec![0u16; total_out * groups];
+        let mut dequant_w = vec![0.0f64; total_out * lowrank];
+        let mut rng = 0x88_feed_cafe_0001u64;
+        let mut next_u32 = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 32) as u32
+        };
+
+        for o in 0..total_out {
+            for g in 0..groups {
+                let sc_f = 0.002 + ((next_u32() % 17) as f32) * 0.0005;
+                let bi_f = -0.25 + ((next_u32() % 31) as f32) * 0.016;
+                let sc_b = f32_to_bf16_bits(sc_f);
+                let bi_b = f32_to_bf16_bits(bi_f);
+                scales_host[o * groups + g] = sc_b;
+                biases_host[o * groups + g] = bi_b;
+                let sc = bf16_to_f64(sc_b);
+                let bi = bf16_to_f64(bi_b);
+                for w in 0..16 {
+                    let word = next_u32();
+                    packed_host[o * words_per_row + g * 16 + w] = word;
+                    for b in 0..4 {
+                        let q = ((word >> (b * 8)) & 0xff) as f64;
+                        dequant_w[o * lowrank + g * 64 + w * 4 + b] = q * sc + bi;
+                    }
+                }
+            }
+        }
+        let packed_buf = buf_u32(&device, &packed_host);
+        let scales_buf = buf_u16(&device, &scales_host);
+        let biases_buf = buf_u16(&device, &biases_host);
+
+        for &rows in &[17usize, 23, 31, 32] {
+            // Allocate 32 rows and poison rows `rows..32` with FP16 quiet NaN (`0x7E00`).
+            let mut down_h = vec![0x7E00u16; 32 * lowrank];
+            for v in down_h.iter_mut().take(rows * lowrank) {
+                let f = ((next_u32() % 2001) as f32 - 1000.0) * 0.001;
+                *v = f32_to_f16_bits(f);
+            }
+            let normed_host: Vec<f32> = (0..rows * total_out)
+                .map(|_| ((next_u32() % 2001) as f32 - 1000.0) * 0.001)
+                .collect();
+
+            let down_buf = buf_u16(&device, &down_h);
+            let normed_buf = buf_f32(&device, &normed_host);
+
+            let mut ref_mixed = vec![0.0f64; rows * hidden_size];
+            for r in 0..rows {
+                for c in 0..hidden_size {
+                    let mut sum = 0.0f64;
+                    for s in 0..4 {
+                        let o = s * hidden_size + c;
+                        let mut dot = 0.0f64;
+                        for k in 0..lowrank {
+                            dot += f16_to_f64(down_h[r * lowrank + k]) * dequant_w[o * lowrank + k];
+                        }
+                        let gate = 1.0f64 / (1.0f64 + (-dot).exp());
+                        let n_val = f64::from(normed_host[(r * 4 + s) * hidden_size + c]);
+                        sum += gate * n_val;
+                    }
+                    ref_mixed[r * hidden_size + c] = sum * f64::from(inv_num_streams);
+                }
+            }
+
+            for with_half in [false, true] {
+                let mixed_out = device.buffer(rows * hidden_size * 4).unwrap();
+                let mixed_half = with_half.then(|| device.buffer(rows * hidden_size * 2).unwrap());
+                let enc = device.encode().unwrap();
+                encode_hc_up_gated_mix_q8_g64_r32(
+                    &enc,
+                    rows,
+                    hidden_size,
+                    lowrank,
+                    inv_num_streams,
+                    &down_buf,
+                    &packed_buf,
+                    &scales_buf,
+                    &biases_buf,
+                    &normed_buf,
+                    &mixed_out,
+                    mixed_half.as_ref(),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = mixed_out.read_f32().unwrap();
+                for (i, (&g, &w)) in got.iter().zip(ref_mixed.iter()).enumerate() {
+                    assert!(
+                        g.is_finite(),
+                        "hc_up_gated_mix_q8_g64_r32(rows={rows},half={with_half})[{i}] non-finite: {g}"
+                    );
+                    let err = (f64::from(g) - w).abs();
+                    assert!(
+                        err <= 2e-3 + 2e-3 * w.abs(),
+                        "hc_up_gated_mix_q8_g64_r32(rows={rows},half={with_half})[{i}] got={g} ref={w} err={err}"
+                    );
+                }
+                if let Some(mh_buf) = &mixed_half {
+                    let bytes = mh_buf.read_range(0, rows * hidden_size * 2).unwrap();
+                    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                        let g = f16_to_f64(u16::from_le_bytes(*chunk));
+                        let w = ref_mixed[i];
+                        assert!(
+                            g.is_finite(),
+                            "hc_up_gated_mix_q8_g64_r32 half(rows={rows})[{i}] non-finite: {g}"
+                        );
+                        assert!(
+                            (g - w).abs() <= 3e-3 + 3e-3 * w.abs(),
+                            "hc_up_gated_mix_q8_g64_r32 half(rows={rows})[{i}] got={g} ref={w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_route_topk_plan_tensor_4b_small_fuses_32_tokens_top8() {
+        let mut kernels: Vec<&'static str> = required_loop_ops_kernels();
+        kernels.extend_from_slice(EXTRA_SMALL_M_KERNELS);
+        kernels.sort_unstable();
+        kernels.dedup();
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_moe_tensor_gemm()
+            || !device
+                .pipelines
+                .contains_key(MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_F32_KERNEL)
+        {
+            return;
+        }
+
+        let num_tokens = 32usize;
+        let num_experts = 16usize;
+        let top_k = 8usize;
+        let hidden_size = 128usize;
+        let inter_size = 64usize;
+        let route_scale = 1.25f32;
+
+        let mut rng = 0x32_0008_face_9999u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((rng >> 33) as u32) as f32 / (u32::MAX as f32 * 0.5);
+            (u - 1.0) * scale
+        };
+        let quantize_q4 = |rows: usize, cols: usize, next_f32: &mut dyn FnMut(f32) -> f32| {
+            let groups = cols / 64;
+            let words_per_row = groups * 8;
+            let mut packed = vec![0u32; rows * words_per_row];
+            let mut scales = vec![0u16; rows * groups];
+            let mut biases = vec![0u16; rows * groups];
+            let mut dequant = vec![0.0f64; rows * cols];
+            for r in 0..rows {
+                for g in 0..groups {
+                    let sc_b = f32_to_bf16_bits(0.02 + next_f32(0.01).abs());
+                    let bi_b = f32_to_bf16_bits(-0.15 + next_f32(0.05));
+                    scales[r * groups + g] = sc_b;
+                    biases[r * groups + g] = bi_b;
+                    let sc = f64::from(f32::from_bits(u32::from(sc_b) << 16));
+                    let bi = f64::from(f32::from_bits(u32::from(bi_b) << 16));
+                    for w in 0..8 {
+                        let mut word = 0u32;
+                        for n in 0..8 {
+                            let q = (((r * 7 + g * 13 + w * 5 + n * 3) % 16) as u32) & 0xf;
+                            word |= q << (n * 4);
+                            dequant[r * cols + g * 64 + w * 8 + n] = f64::from(q) * sc + bi;
+                        }
+                        packed[r * words_per_row + g * 8 + w] = word;
+                    }
+                }
+            }
+            (
+                buf_u32(&device, &packed),
+                buf_u16(&device, &scales),
+                buf_u16(&device, &biases),
+                dequant,
+            )
+        };
+
+        let (w13_p, w13_s, w13_b, w13_dq) =
+            quantize_q4(num_experts * 2 * inter_size, hidden_size, &mut next_f32);
+        let (w2_p, w2_s, w2_b, w2_dq) =
+            quantize_q4(num_experts * hidden_size, inter_size, &mut next_f32);
+
+        let x_host: Vec<f32> = (0..num_tokens * hidden_size)
+            .map(|_| next_f32(0.5))
+            .collect();
+        let logits_host: Vec<f32> = (0..num_tokens * num_experts)
+            .map(|_| next_f32(2.0))
+            .collect();
+        let x_buf = buf_f32(&device, &x_host);
+        let logits_buf = buf_f32(&device, &logits_host);
+        let out_buf = device.buffer(num_tokens * hidden_size * 4).unwrap();
+
+        let ws = MoeGroupedWorkspace::allocate(
+            &device,
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            inter_size,
+        )
+        .unwrap();
+        let scratch =
+            MoeTensorPrefillScratch::allocate(&device, num_tokens, top_k, hidden_size).unwrap();
+
+        let w13 = MoeW13Weights::Interleaved(MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w13_p,
+            scales: &w13_s,
+            biases: &w13_b,
+        });
+        let w2 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w2_p,
+            scales: &w2_s,
+            biases: &w2_b,
+        };
+
+        let instrument = std::sync::Arc::new(crate::attribution::Instrument::new());
+        let setting = crate::attribution::Setting {
+            instrument: instrument.clone(),
+            split: crate::attribution::Split::Off,
+            wait_each: false,
+        };
+        crate::attribution::with_setting(setting, || {
+            let enc = device.encode().unwrap();
+            encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                &enc,
+                &logits_buf,
+                None,
+                MoeScoringKind::Softmax,
+                route_scale,
+                true,
+                &x_buf,
+                None,
+                w13,
+                w2,
+                &ws,
+                &scratch,
+                num_tokens,
+                num_experts,
+                top_k,
+                hidden_size,
+                inter_size,
+                MoeActivationKind::SwiGlu,
+                MoeCombineEpilogue::PlainOut(&out_buf),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        });
+
+        let forwards = instrument.take_forwards();
+        let dispatches = &forwards[0].kernel_dispatches;
+        assert_eq!(
+            dispatches
+                .get(MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_F32_KERNEL)
+                .copied()
+                .unwrap_or(0),
+            1,
+            "num_tokens=32 top_k=8 (total_assign=256<=512) must dispatch fused route+plan: {dispatches:?}"
+        );
+        assert_eq!(
+            dispatches
+                .get(MOE_PLAN_TENSOR_4B_SMALL_KERNEL)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "fused route+plan must NOT also dispatch standalone moe_plan_tensor_4b_small: {dispatches:?}"
+        );
+
+        // FP64 CPU reference for softmax top-k routing + SwiGLU MoE.
+        let mut expected = vec![0.0f64; num_tokens * hidden_size];
+        for t in 0..num_tokens {
+            let row = &logits_host[t * num_experts..(t + 1) * num_experts];
+            let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f64> = row.iter().map(|&z| f64::from((z - max_l).exp())).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f64>();
+            let probs: Vec<f64> = exps.iter().map(|&e| e * inv_sum).collect();
+            let mut order: Vec<usize> = (0..num_experts).collect();
+            order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then_with(|| a.cmp(&b)));
+            let top = &order[..top_k];
+            let wsum: f64 = top.iter().map(|&e| probs[e]).sum();
+            for &e in top {
+                let w_e = probs[e] * f64::from(route_scale) / wsum.max(1.0e-20);
+                let mut act = vec![0.0f64; inter_size];
+                for (i, slot) in act.iter_mut().enumerate() {
+                    let mut g = 0.0f64;
+                    let mut u = 0.0f64;
+                    let g_row = (e * 2 * inter_size + 2 * i) * hidden_size;
+                    let u_row = g_row + hidden_size;
+                    for k in 0..hidden_size {
+                        let xv = f64::from(x_host[t * hidden_size + k]);
+                        g += xv * w13_dq[g_row + k];
+                        u += xv * w13_dq[u_row + k];
+                    }
+                    *slot = (g / (1.0 + (-g).exp())) * u;
+                }
+                for h in 0..hidden_size {
+                    let d_row = (e * hidden_size + h) * inter_size;
+                    let mut y = 0.0f64;
+                    for (i, &a) in act.iter().enumerate() {
+                        y += a * w2_dq[d_row + i];
+                    }
+                    expected[t * hidden_size + h] += w_e * y;
+                }
+            }
+        }
+
+        let got = out_buf.read_f32().unwrap();
+        let max_ref = expected.iter().map(|v| v.abs()).fold(1.0f64, f64::max);
+        let mut max_rel = 0.0f64;
+        for (i, (&g, &w)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                g.is_finite(),
+                "moe fused route+plan M=32[{i}] non-finite: {g}"
+            );
+            let rel = (f64::from(g) - w).abs() / max_ref;
+            if rel > max_rel {
+                max_rel = rel;
+            }
+        }
+        assert!(
+            max_rel <= 5e-3,
+            "moe fused route+plan M=32 top_k=8 max_rel={max_rel:.4e} > 5e-3"
+        );
     }
 }

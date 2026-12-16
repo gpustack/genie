@@ -531,3 +531,559 @@ kernel void bf16_matmul_splitk_reduce(device const float* partials [[buffer(0)]]
         out[ulong(r) * ulong(out_stride) + ulong(n)] = sum;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Low-SRAM coalesced decode BF16 linear projection (`bf16_matmul_row{,_pair,_triple,_quad}`)
+// ---------------------------------------------------------------------------
+//
+// Uses <= 16 B threadgroup SRAM (`threadgroup float shared_part[4]`) so Apple10
+// sustains full 8 TGs/core (1024 threads/core) on single-token decode (`M = 1`),
+// eliminating the dead 8 KiB TG SRAM cap of `dflash.metal::bf16_matmul`.
+// - Wide path (`out_features > 512 || in_features < 256`, `groups_x = ceil(N / 8)`):
+//   zero barriers, 4 simdgroups (128 threads), 2 output rows per simdgroup (8 rows/TG),
+//   coalesced 16 B `uint4` loads (8 BF16 weights) sharing two L1 `float4` activations.
+// - Narrow split-K path (`out_features <= 512 && in_features >= 256`, `groups_x = N`):
+//   1 output row/TG with 4-way intra-TG split-K (`16 B` SRAM, 1 barrier) so standalone
+//   `N in {128, 256, 512}` and fused `N = 1` scalar gate legs saturate GPU cores.
+
+#define BF16_INLINE inline __attribute__((always_inline))
+
+constant uint BF16_ROW_SIMDGROUPS = 4u;
+constant uint BF16_ROW_SPLIT_MAX_OUT = 512u;
+
+BF16_INLINE void bf16_row_unpack8(uint4 w, thread float4& lo, thread float4& hi) {
+    lo = as_type<float4>(uint4(as_type<ushort4>(w.xy)) << 16u);
+    hi = as_type<float4>(uint4(as_type<ushort4>(w.zw)) << 16u);
+}
+
+BF16_INLINE float4 bf16_row_unpack4(ushort4 w) {
+    return as_type<float4>(uint4(w) << 16u);
+}
+
+BF16_INLINE float bf16_row_hsum4(float4 v) {
+    return (v.x + v.y) + (v.z + v.w);
+}
+
+BF16_INLINE bool bf16_row_ptr_aligned16(const device void* ptr) {
+    return (reinterpret_cast<ulong>(ptr) & 15ul) == 0ul;
+}
+
+BF16_INLINE bool bf16_row_ptr_aligned8(const device void* ptr) {
+    return (reinterpret_cast<ulong>(ptr) & 7ul) == 0ul;
+}
+
+BF16_INLINE void bf16_matmul_row_impl(device const float* x,
+                                      device const ushort* weight,
+                                      device float* out,
+                                      uint4 dims,
+                                      uint2 group,
+                                      uint2 grid_groups,
+                                      uint2 tg_threads,
+                                      uint lane,
+                                      threadgroup float* shared_part) {
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint out_stride = (dims.w != 0u) ? dims.w : out_features;
+    const uint r = group.y;
+    if (r >= rows || out_features == 0u || in_features == 0u) {
+        return;
+    }
+
+    const uint sg = lane >> 5u;
+    const uint l = lane & 31u;
+    const uint n_sgs = max(tg_threads.x >> 5u, 1u);
+    device const float* xb = x + ulong(r) * ulong(in_features);
+    const ulong out_row = ulong(r) * ulong(out_stride);
+    const bool x_aligned16 = bf16_row_ptr_aligned16(xb);
+
+    // 1. Narrow 4-way intra-TG split-K on 1 output row per TG (`N <= 512 && K >= 256`).
+    if (in_features >= 256u
+        && n_sgs == BF16_ROW_SIMDGROUPS
+        && grid_groups.x == out_features
+        && out_features <= BF16_ROW_SPLIT_MAX_OUT) {
+        const uint n = group.x;
+        if (n >= out_features) {
+            return;
+        }
+        device const ushort* wrow = weight + ulong(n) * ulong(in_features);
+        float s;
+        if ((in_features & 7u) == 0u && x_aligned16 && bf16_row_ptr_aligned16(wrow)) {
+            const uint num_octs = in_features >> 3u;
+            const device uint4* wv = reinterpret_cast<const device uint4*>(wrow);
+            const device float4* xv = reinterpret_cast<const device float4*>(xb);
+            float4 acc0 = float4(0.0f);
+            float4 acc1 = float4(0.0f);
+            uint c_base = 0u;
+            for (; c_base + 256u <= num_octs; c_base += 256u) {
+                const uint c0 = c_base + lane;
+                const uint c1 = c_base + 128u + lane;
+                const uint4 w0 = wv[c0];
+                const uint4 w1 = wv[c1];
+                float4 w0_lo, w0_hi, w1_lo, w1_hi;
+                bf16_row_unpack8(w0, w0_lo, w0_hi);
+                bf16_row_unpack8(w1, w1_lo, w1_hi);
+                acc0 = fma(xv[c0 * 2u], w0_lo, acc0);
+                acc0 = fma(xv[c0 * 2u + 1u], w0_hi, acc0);
+                acc1 = fma(xv[c1 * 2u], w1_lo, acc1);
+                acc1 = fma(xv[c1 * 2u + 1u], w1_hi, acc1);
+            }
+            for (uint c = c_base + lane; c < num_octs; c += 128u) {
+                float4 w0_lo, w0_hi;
+                bf16_row_unpack8(wv[c], w0_lo, w0_hi);
+                acc0 = fma(xv[c * 2u], w0_lo, acc0);
+                acc0 = fma(xv[c * 2u + 1u], w0_hi, acc0);
+            }
+            s = simd_sum(bf16_row_hsum4(acc0 + acc1));
+        } else if (x_aligned16 && bf16_row_ptr_aligned8(wrow)) {
+            const uint quads = in_features >> 2u;
+            const device ushort4* wv = reinterpret_cast<const device ushort4*>(wrow);
+            const device float4* xv = reinterpret_cast<const device float4*>(xb);
+            float4 acc = float4(0.0f);
+            for (uint q = lane; q < quads; q += 128u) {
+                acc = fma(xv[q], bf16_row_unpack4(wv[q]), acc);
+            }
+            float tail = 0.0f;
+            for (uint k = (quads << 2u) + lane; k < in_features; k += 128u) {
+                tail = fma(xb[k], bf16_tile_to_f32(wrow[k]), tail);
+            }
+            s = simd_sum(bf16_row_hsum4(acc) + tail);
+        } else {
+            float acc = 0.0f;
+            for (uint k = lane; k < in_features; k += 128u) {
+                acc = fma(xb[k], bf16_tile_to_f32(wrow[k]), acc);
+            }
+            s = simd_sum(acc);
+        }
+        if (l == 0u) {
+            shared_part[sg] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            out[out_row + ulong(n)] =
+                (shared_part[0] + shared_part[1]) + (shared_part[2] + shared_part[3]);
+        }
+        return;
+    }
+
+    // 2. Zero-barrier medium-width path: 4 output rows/TG (1 output row per simdgroup)
+    // with 2x scoreboard-pipelined `uint4` K-unroll.
+    if (n_sgs == BF16_ROW_SIMDGROUPS
+        && out_features > 4u
+        && grid_groups.x == ((out_features + 3u) >> 2u)) {
+        const uint n = group.x * BF16_ROW_SIMDGROUPS + sg;
+        if (n >= out_features) {
+            return;
+        }
+        device const ushort* wrow = weight + ulong(n) * ulong(in_features);
+        float sum;
+        if ((in_features & 7u) == 0u && x_aligned16 && bf16_row_ptr_aligned16(wrow)) {
+            const uint num_octs = in_features >> 3u;
+            const device uint4* wv = reinterpret_cast<const device uint4*>(wrow);
+            const device float4* xv = reinterpret_cast<const device float4*>(xb);
+            float4 acc_a = float4(0.0f);
+            float4 acc_b = float4(0.0f);
+            uint c_base = 0u;
+            for (; c_base + 64u <= num_octs; c_base += 64u) {
+                const uint c0 = c_base + l;
+                const uint c1 = c_base + 32u + l;
+                const uint4 w0 = wv[c0];
+                const uint4 w1 = wv[c1];
+                const float4 x0_lo = xv[c0 * 2u];
+                const float4 x0_hi = xv[c0 * 2u + 1u];
+                const float4 x1_lo = xv[c1 * 2u];
+                const float4 x1_hi = xv[c1 * 2u + 1u];
+                float4 w0_lo, w0_hi, w1_lo, w1_hi;
+                bf16_row_unpack8(w0, w0_lo, w0_hi);
+                acc_a = fma(x0_lo, w0_lo, acc_a);
+                acc_a = fma(x0_hi, w0_hi, acc_a);
+                bf16_row_unpack8(w1, w1_lo, w1_hi);
+                acc_b = fma(x1_lo, w1_lo, acc_b);
+                acc_b = fma(x1_hi, w1_hi, acc_b);
+            }
+            for (uint c = c_base + l; c < num_octs; c += 32u) {
+                const uint4 w0 = wv[c];
+                const float4 x0_lo = xv[c * 2u];
+                const float4 x0_hi = xv[c * 2u + 1u];
+                float4 w0_lo, w0_hi;
+                bf16_row_unpack8(w0, w0_lo, w0_hi);
+                acc_a = fma(x0_lo, w0_lo, acc_a);
+                acc_a = fma(x0_hi, w0_hi, acc_a);
+            }
+            sum = simd_sum(bf16_row_hsum4(acc_a + acc_b));
+        } else if (x_aligned16 && bf16_row_ptr_aligned8(wrow)) {
+            const uint quads = in_features >> 2u;
+            const device ushort4* wv = reinterpret_cast<const device ushort4*>(wrow);
+            const device float4* xv = reinterpret_cast<const device float4*>(xb);
+            float4 acc = float4(0.0f);
+            for (uint q = l; q < quads; q += 32u) {
+                acc = fma(xv[q], bf16_row_unpack4(wv[q]), acc);
+            }
+            float tail = 0.0f;
+            for (uint k = (quads << 2u) + l; k < in_features; k += 32u) {
+                tail = fma(xb[k], bf16_tile_to_f32(wrow[k]), tail);
+            }
+            sum = simd_sum(bf16_row_hsum4(acc) + tail);
+        } else {
+            float acc = 0.0f;
+            for (uint k = l; k < in_features; k += 32u) {
+                acc = fma(xb[k], bf16_tile_to_f32(wrow[k]), acc);
+            }
+            sum = simd_sum(acc);
+        }
+        if (l == 0u) {
+            out[out_row + ulong(n)] = sum;
+        }
+        return;
+    }
+
+    // 3. Zero-barrier wide path: 8 output rows/TG (2 output rows per simdgroup)
+    // with 2x scoreboard-pipelined `uint4` K-unroll.
+    const uint n0 = group.x * (BF16_ROW_SIMDGROUPS * 2u) + sg * 2u;
+    if (n0 >= out_features) {
+        return;
+    }
+    const uint n1 = n0 + 1u;
+    device const ushort* wrow0 = weight + ulong(n0) * ulong(in_features);
+
+    if (n1 < out_features) {
+        device const ushort* wrow1 = weight + ulong(n1) * ulong(in_features);
+        float sum0;
+        float sum1;
+        if ((in_features & 7u) == 0u && x_aligned16 && bf16_row_ptr_aligned16(wrow0)) {
+            const uint num_octs = in_features >> 3u;
+            const device uint4* wv0 = reinterpret_cast<const device uint4*>(wrow0);
+            const device uint4* wv1 = reinterpret_cast<const device uint4*>(wrow1);
+            const device float4* xv = reinterpret_cast<const device float4*>(xb);
+            float4 acc0_a = float4(0.0f);
+            float4 acc0_b = float4(0.0f);
+            float4 acc1_a = float4(0.0f);
+            float4 acc1_b = float4(0.0f);
+            uint c_base = 0u;
+            for (; c_base + 64u <= num_octs; c_base += 64u) {
+                const uint c0 = c_base + l;
+                const uint c1 = c_base + 32u + l;
+                const uint4 w0a = wv0[c0];
+                const uint4 w1a = wv1[c0];
+                const uint4 w0b = wv0[c1];
+                const uint4 w1b = wv1[c1];
+                const float4 x0_lo = xv[c0 * 2u];
+                const float4 x0_hi = xv[c0 * 2u + 1u];
+                const float4 x1_lo = xv[c1 * 2u];
+                const float4 x1_hi = xv[c1 * 2u + 1u];
+                float4 w0a_lo, w0a_hi, w1a_lo, w1a_hi;
+                bf16_row_unpack8(w0a, w0a_lo, w0a_hi);
+                bf16_row_unpack8(w1a, w1a_lo, w1a_hi);
+                acc0_a = fma(x0_lo, w0a_lo, acc0_a);
+                acc0_a = fma(x0_hi, w0a_hi, acc0_a);
+                acc1_a = fma(x0_lo, w1a_lo, acc1_a);
+                acc1_a = fma(x0_hi, w1a_hi, acc1_a);
+                float4 w0b_lo, w0b_hi, w1b_lo, w1b_hi;
+                bf16_row_unpack8(w0b, w0b_lo, w0b_hi);
+                bf16_row_unpack8(w1b, w1b_lo, w1b_hi);
+                acc0_b = fma(x1_lo, w0b_lo, acc0_b);
+                acc0_b = fma(x1_hi, w0b_hi, acc0_b);
+                acc1_b = fma(x1_lo, w1b_lo, acc1_b);
+                acc1_b = fma(x1_hi, w1b_hi, acc1_b);
+            }
+            for (uint c = c_base + l; c < num_octs; c += 32u) {
+                const uint4 w0 = wv0[c];
+                const uint4 w1 = wv1[c];
+                const float4 x0 = xv[c * 2u];
+                const float4 x1 = xv[c * 2u + 1u];
+                float4 w0_lo, w0_hi, w1_lo, w1_hi;
+                bf16_row_unpack8(w0, w0_lo, w0_hi);
+                bf16_row_unpack8(w1, w1_lo, w1_hi);
+                acc0_a = fma(x0, w0_lo, acc0_a);
+                acc0_a = fma(x1, w0_hi, acc0_a);
+                acc1_a = fma(x0, w1_lo, acc1_a);
+                acc1_a = fma(x1, w1_hi, acc1_a);
+            }
+            sum0 = simd_sum(bf16_row_hsum4(acc0_a + acc0_b));
+            sum1 = simd_sum(bf16_row_hsum4(acc1_a + acc1_b));
+        } else if (x_aligned16 && bf16_row_ptr_aligned8(wrow0) && bf16_row_ptr_aligned8(wrow1)) {
+            const uint quads = in_features >> 2u;
+            const device ushort4* wv0 = reinterpret_cast<const device ushort4*>(wrow0);
+            const device ushort4* wv1 = reinterpret_cast<const device ushort4*>(wrow1);
+            const device float4* xv = reinterpret_cast<const device float4*>(xb);
+            float4 acc0 = float4(0.0f);
+            float4 acc1 = float4(0.0f);
+            for (uint q = l; q < quads; q += 32u) {
+                const float4 xq = xv[q];
+                acc0 = fma(xq, bf16_row_unpack4(wv0[q]), acc0);
+                acc1 = fma(xq, bf16_row_unpack4(wv1[q]), acc1);
+            }
+            float tail0 = 0.0f;
+            float tail1 = 0.0f;
+            for (uint k = (quads << 2u) + l; k < in_features; k += 32u) {
+                const float xk = xb[k];
+                tail0 = fma(xk, bf16_tile_to_f32(wrow0[k]), tail0);
+                tail1 = fma(xk, bf16_tile_to_f32(wrow1[k]), tail1);
+            }
+            sum0 = simd_sum(bf16_row_hsum4(acc0) + tail0);
+            sum1 = simd_sum(bf16_row_hsum4(acc1) + tail1);
+        } else {
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            for (uint k = l; k < in_features; k += 32u) {
+                const float xk = xb[k];
+                acc0 = fma(xk, bf16_tile_to_f32(wrow0[k]), acc0);
+                acc1 = fma(xk, bf16_tile_to_f32(wrow1[k]), acc1);
+            }
+            sum0 = simd_sum(acc0);
+            sum1 = simd_sum(acc1);
+        }
+        if (l == 0u) {
+            out[out_row + ulong(n0)] = sum0;
+            out[out_row + ulong(n1)] = sum1;
+        }
+        return;
+    }
+
+    float sum0;
+    if ((in_features & 7u) == 0u && x_aligned16 && bf16_row_ptr_aligned16(wrow0)) {
+        const uint num_octs = in_features >> 3u;
+        const device uint4* wv0 = reinterpret_cast<const device uint4*>(wrow0);
+        const device float4* xv = reinterpret_cast<const device float4*>(xb);
+        float4 acc0 = float4(0.0f);
+        for (uint c = l; c < num_octs; c += 32u) {
+            float4 w0_lo, w0_hi;
+            bf16_row_unpack8(wv0[c], w0_lo, w0_hi);
+            acc0 = fma(xv[c * 2u], w0_lo, acc0);
+            acc0 = fma(xv[c * 2u + 1u], w0_hi, acc0);
+        }
+        sum0 = simd_sum(bf16_row_hsum4(acc0));
+    } else if (x_aligned16 && bf16_row_ptr_aligned8(wrow0)) {
+        const uint quads = in_features >> 2u;
+        const device ushort4* wv0 = reinterpret_cast<const device ushort4*>(wrow0);
+        const device float4* xv = reinterpret_cast<const device float4*>(xb);
+        float4 acc0 = float4(0.0f);
+        for (uint q = l; q < quads; q += 32u) {
+            acc0 = fma(xv[q], bf16_row_unpack4(wv0[q]), acc0);
+        }
+        float tail0 = 0.0f;
+        for (uint k = (quads << 2u) + l; k < in_features; k += 32u) {
+            tail0 = fma(xb[k], bf16_tile_to_f32(wrow0[k]), tail0);
+        }
+        sum0 = simd_sum(bf16_row_hsum4(acc0) + tail0);
+    } else {
+        float acc0 = 0.0f;
+        for (uint k = l; k < in_features; k += 32u) {
+            acc0 = fma(xb[k], bf16_tile_to_f32(wrow0[k]), acc0);
+        }
+        sum0 = simd_sum(acc0);
+    }
+    if (l == 0u) {
+        out[out_row + ulong(n0)] = sum0;
+    }
+}
+
+kernel void bf16_matmul_row(device const float* x [[buffer(0)]],       // [rows, in]
+                            device const ushort* weight [[buffer(1)]], // [out, in] bf16
+                            device float* out [[buffer(2)]],           // [rows, out_stride]
+                            constant uint4& dims [[buffer(3)]],        // (rows, out, in, out_stride)
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint2 grid_groups [[threadgroups_per_grid]],
+                            uint2 tg_threads [[threads_per_threadgroup]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float shared_part[BF16_ROW_SIMDGROUPS];
+    bf16_matmul_row_impl(
+        x, weight, out, dims, group, grid_groups, tg_threads, lane, shared_part
+    );
+}
+
+struct Bf16MultiProj2Params {
+    uint rows;
+    uint in_features;
+    uint out0;
+    uint out1;
+    uint g0;
+    uint g1;
+    uint pad0;
+    uint pad1;
+};
+
+struct Bf16MultiProj3Params {
+    uint rows;
+    uint in_features;
+    uint out0;
+    uint out1;
+    uint out2;
+    uint g0;
+    uint g1;
+    uint g2;
+};
+
+struct Bf16MultiProj4Params {
+    uint rows;
+    uint in_features;
+    uint out0;
+    uint out1;
+    uint out2;
+    uint out3;
+    uint g0;
+    uint g1;
+    uint g2;
+    uint g3;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void bf16_matmul_row_pair(device const float* x [[buffer(0)]],
+                                 device const ushort* w0 [[buffer(1)]],
+                                 device float* o0 [[buffer(2)]],
+                                 device const ushort* w1 [[buffer(3)]],
+                                 device float* o1 [[buffer(4)]],
+                                 constant Bf16MultiProj2Params& params [[buffer(5)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint2 grid_groups [[threadgroups_per_grid]],
+                                 uint2 tg_threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    uint local_gx = group.x;
+    uint local_groups_x;
+    uint out_features;
+    device const ushort* weight;
+    device float* out;
+    if (local_gx < params.g0) {
+        weight = w0;
+        out = o0;
+        out_features = params.out0;
+        local_groups_x = params.g0;
+    } else {
+        local_gx -= params.g0;
+        if (local_gx >= params.g1) {
+            return;
+        }
+        weight = w1;
+        out = o1;
+        out_features = params.out1;
+        local_groups_x = params.g1;
+    }
+    threadgroup float shared_part[BF16_ROW_SIMDGROUPS];
+    bf16_matmul_row_impl(
+        x,
+        weight,
+        out,
+        uint4(params.rows, out_features, params.in_features, out_features),
+        uint2(local_gx, group.y),
+        uint2(local_groups_x, grid_groups.y),
+        tg_threads,
+        lane,
+        shared_part
+    );
+}
+
+kernel void bf16_matmul_row_triple(device const float* x [[buffer(0)]],
+                                   device const ushort* w0 [[buffer(1)]],
+                                   device float* o0 [[buffer(2)]],
+                                   device const ushort* w1 [[buffer(3)]],
+                                   device float* o1 [[buffer(4)]],
+                                   device const ushort* w2 [[buffer(5)]],
+                                   device float* o2 [[buffer(6)]],
+                                   constant Bf16MultiProj3Params& params [[buffer(7)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint2 grid_groups [[threadgroups_per_grid]],
+                                   uint2 tg_threads [[threads_per_threadgroup]],
+                                   uint lane [[thread_index_in_threadgroup]]) {
+    uint local_gx = group.x;
+    uint local_groups_x;
+    uint out_features;
+    device const ushort* weight;
+    device float* out;
+    const uint g01 = params.g0 + params.g1;
+    if (local_gx < params.g0) {
+        weight = w0;
+        out = o0;
+        out_features = params.out0;
+        local_groups_x = params.g0;
+    } else if (local_gx < g01) {
+        local_gx -= params.g0;
+        weight = w1;
+        out = o1;
+        out_features = params.out1;
+        local_groups_x = params.g1;
+    } else {
+        local_gx -= g01;
+        if (local_gx >= params.g2) {
+            return;
+        }
+        weight = w2;
+        out = o2;
+        out_features = params.out2;
+        local_groups_x = params.g2;
+    }
+    threadgroup float shared_part[BF16_ROW_SIMDGROUPS];
+    bf16_matmul_row_impl(
+        x,
+        weight,
+        out,
+        uint4(params.rows, out_features, params.in_features, out_features),
+        uint2(local_gx, group.y),
+        uint2(local_groups_x, grid_groups.y),
+        tg_threads,
+        lane,
+        shared_part
+    );
+}
+
+kernel void bf16_matmul_row_quad(device const float* x [[buffer(0)]],
+                                 device const ushort* w0 [[buffer(1)]],
+                                 device float* o0 [[buffer(2)]],
+                                 device const ushort* w1 [[buffer(3)]],
+                                 device float* o1 [[buffer(4)]],
+                                 device const ushort* w2 [[buffer(5)]],
+                                 device float* o2 [[buffer(6)]],
+                                 device const ushort* w3 [[buffer(7)]],
+                                 device float* o3 [[buffer(8)]],
+                                 constant Bf16MultiProj4Params& params [[buffer(9)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint2 grid_groups [[threadgroups_per_grid]],
+                                 uint2 tg_threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    uint local_gx = group.x;
+    uint local_groups_x;
+    uint out_features;
+    device const ushort* weight;
+    device float* out;
+    const uint g01 = params.g0 + params.g1;
+    const uint g012 = g01 + params.g2;
+    if (local_gx < params.g0) {
+        weight = w0;
+        out = o0;
+        out_features = params.out0;
+        local_groups_x = params.g0;
+    } else if (local_gx < g01) {
+        local_gx -= params.g0;
+        weight = w1;
+        out = o1;
+        out_features = params.out1;
+        local_groups_x = params.g1;
+    } else if (local_gx < g012) {
+        local_gx -= g01;
+        weight = w2;
+        out = o2;
+        out_features = params.out2;
+        local_groups_x = params.g2;
+    } else {
+        local_gx -= g012;
+        if (local_gx >= params.g3) {
+            return;
+        }
+        weight = w3;
+        out = o3;
+        out_features = params.out3;
+        local_groups_x = params.g3;
+    }
+    threadgroup float shared_part[BF16_ROW_SIMDGROUPS];
+    bf16_matmul_row_impl(
+        x,
+        weight,
+        out,
+        uint4(params.rows, out_features, params.in_features, out_features),
+        uint2(local_gx, group.y),
+        uint2(local_groups_x, grid_groups.y),
+        tg_threads,
+        lane,
+        shared_part
+    );
+}

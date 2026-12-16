@@ -25,8 +25,9 @@ use metal::nn::gated_hc::{
     encode_hc_inject_gate, encode_hc_inject_scale_add, encode_hc_silu_scale,
     encode_hc_up_gated_mix_q8_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_compact_tree_kv_batched10, encode_qsa_multirow_prep_bf16_batched4_f32,
-    encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu,
-    gdn_deferred_slab_bytes, plan_block_sparse_splits_r8, required_gated_hc_kernels,
+    encode_row_cache_gather_affine_g64_f32, encode_row_cache_gather_q4g64_f32,
+    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
+    plan_block_sparse_splits_r8, required_gated_hc_kernels,
     select_block_sparse_tree_r8_batched8_splits, BlockIndexerQPrepLane, BlockIndexerQPrepShape,
     BlockIndexerScoreBf16Lane, BlockIndexerScoreShape, BlockIndexerTopkLane, BlockIndexerTopkShape,
     BlockPoolMeanShape, BlockPoolRmsNormMropeShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
@@ -34,10 +35,12 @@ use metal::nn::gated_hc::{
     DilatedConvShape, GatedBroadcastMulShape, GdnCompactTreeSlabArg, GdnDeferredLaneArg,
     GdnDeferredTreeLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcUpGatedMixQ8Shape,
     NgramHashLaneDesc, NgramHashShape, QsaCompactTreeKvLayerArg, QsaDecodePrepShape,
-    QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
-    TreeVerifyPrepShape, BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
+    QsaMultirowLaneArg, RowCacheAffineBits, RowCacheAffineG64Format, RowCacheGatherAffineG64Shape,
+    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape, TreeVerifyPrepShape,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_R8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_R8_KERNEL, BLOCK_SPARSE_MAX_SPLITS,
-    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
+    ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
 use metal::nn::state_codec::{
     encode_state_codec_f32_to_bf16, encode_state_codec_quantize_i8_b32,
@@ -927,7 +930,7 @@ pub(super) fn verify_gated_hc_block_sparse(
             .buffer_from_bytes(&u16_bytes(&w_bf16))
             .map_err(|e| gpu_err("router_w", e))?;
 
-        for &rows in &[1usize, 5, 14, 16, 19] {
+        for &rows in &[1usize, 5, 14, 16, 19, 32] {
             let mut x_in = prng_f32(rows * in_features, 0xA408_0100 ^ rows as u64, 1.4);
             let mut ref_router = vec![0.0f32; rows * num_experts];
             let mut ref_shared = vec![0.0f32; rows];
@@ -4103,8 +4106,10 @@ pub(super) fn verify_gated_hc_block_sparse(
 }
 
 /// Dedicated verification and negative-control suite for GPU SplitMix64 n-gram
-/// hashing (`ngram_hash_splitmix64_u32`) and 2-buffer SoA raw Q4G64 row-cache
-/// gather (`row_cache_gather_q4g64_f32`, BF16/F16 scales + OOB sentinel guard).
+/// hashing (`ngram_hash_splitmix64_u32`) and 2-buffer SoA raw affine `G64`
+/// row-cache gather (`row_cache_gather_q4g64_f32` and
+/// `row_cache_gather_affine_g64_f32` across `Q4/Q5/Q6/Q8`, BF16/F16 scales,
+/// unaligned `192`-dim rows, and OOB/sentinel guard).
 pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     const TOL_ABS: f32 = 1.0e-5;
     const TOL_REL: f32 = 1.0e-5;
@@ -4136,6 +4141,7 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
     let device = open_device(&[
         NGRAM_HASH_SPLITMIX64_U32_KERNEL,
         ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+        ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
     ])?;
 
     let mut cases = 0usize;
@@ -4366,17 +4372,196 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
         }
         let do_inject = inject;
         inject = false;
+        if do_inject {
+            let mut perturbed = got.clone();
+            if check_parity(
+                &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
+                &reference,
+                &mut perturbed,
+                TOL_ABS,
+                TOL_REL,
+                true,
+            )
+            .is_ok()
+            {
+                return Ok(SuiteOutcome::Passed {
+                    cases,
+                    max_abs: worst_abs,
+                    max_rel: worst_rel,
+                    tol_abs: TOL_ABS,
+                    tol_rel: TOL_REL,
+                });
+            }
+        }
         let (ag, rg) = check_parity(
             &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
             &reference,
             &mut got,
             TOL_ABS,
             TOL_REL,
-            do_inject,
+            false,
         )?;
         worst_abs = worst_abs.max(ag);
         worst_rel = worst_rel.max(rg);
         cases += 1;
+    }
+
+    // 3. row_cache_gather_affine_g64_f32 across Q4/Q5/Q6/Q8, BF16/F16 scales,
+    //    row_width in {64, 128, 192, 256}, sentinel/OOB guards, and negative control.
+    if RowCacheGatherAffineG64Shape::new(
+        4,
+        96,
+        4,
+        RowCacheAffineG64Format::new(RowCacheAffineBits::Q5, RowCacheScaleDtype::Bf16),
+    )
+    .is_ok()
+    {
+        return Err("RowCacheGatherAffineG64Shape accepted non-64-aligned row_width=96".into());
+    }
+
+    let affine_slots = 5usize;
+    let affine_slot_ids = [
+        0u32,
+        4,
+        ROW_CACHE_SENTINEL_SLOT,
+        1,
+        affine_slots as u32,
+        affine_slots as u32 + 7,
+        2,
+        3,
+    ];
+    let affine_slot_buf = device
+        .buffer_from_bytes(
+            &affine_slot_ids
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| gpu_err("row_cache_affine.slots", e))?;
+
+    let mut affine_inject = inject_perturbation;
+    for &bits in &[
+        RowCacheAffineBits::Q5,
+        RowCacheAffineBits::Q6,
+        RowCacheAffineBits::Q8,
+        RowCacheAffineBits::Q4,
+    ] {
+        let b_width = bits.bits() as usize;
+        let b_mask = (1u64 << b_width) - 1;
+        for &row_width in &[192usize, 128, 256, 64] {
+            let groups = row_width / 64;
+            let words_per_row = (row_width / 64) * bits.words_per_group();
+            let packed_u32: Vec<u32> = (0..affine_slots * words_per_row)
+                .map(|i| {
+                    (i as u32)
+                        .wrapping_mul(0x2468_ACE1 ^ ((b_width as u32) << 24))
+                        .wrapping_add(0x1357_9BDF ^ (row_width as u32))
+                })
+                .collect();
+            let packed_buf = device
+                .buffer_from_bytes(
+                    &packed_u32
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| gpu_err("row_cache_affine.packed", e))?;
+            let out_f32 = device
+                .buffer(affine_slot_ids.len() * row_width * 4)
+                .map_err(|e| gpu_err("row_cache_affine.out", e))?;
+
+            for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+                let format = RowCacheAffineG64Format::new(bits, scale_dtype);
+                let mut meta_u16 = vec![0u16; affine_slots * groups * 2];
+                for s in 0..affine_slots {
+                    for g in 0..groups {
+                        let sc = 0.03125f32 * ((s * groups + g + 1) as f32);
+                        let bi = -0.1875f32 + 0.0625f32 * ((s + g * 2) as f32);
+                        let (sb, bb) = match scale_dtype {
+                            RowCacheScaleDtype::Bf16 => (bf16_bits(sc), bf16_bits(bi)),
+                            RowCacheScaleDtype::F16 => (f32_to_f16_bits(sc), f32_to_f16_bits(bi)),
+                        };
+                        let idx = (s * groups + g) * 2;
+                        meta_u16[idx] = sb;
+                        meta_u16[idx + 1] = bb;
+                    }
+                }
+                let meta_buf = device
+                    .buffer_from_bytes(&u16_bytes(&meta_u16))
+                    .map_err(|e| gpu_err("row_cache_affine.meta", e))?;
+                let shape = RowCacheGatherAffineG64Shape::new(
+                    affine_slot_ids.len(),
+                    row_width,
+                    affine_slots,
+                    format,
+                )
+                .map_err(|e| gpu_err("row_cache_affine.shape", e))?;
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("row_cache_affine.enc", e))?;
+                encode_row_cache_gather_affine_g64_f32(
+                    &enc,
+                    shape,
+                    &affine_slot_buf,
+                    &packed_buf,
+                    &meta_buf,
+                    &out_f32,
+                )
+                .map_err(|e| gpu_err("row_cache_gather_affine_g64_f32", e))?;
+                enc.finish()
+                    .map_err(|e| gpu_err("row_cache_affine.finish", e))?;
+
+                let mut got = read_f32_vec(&out_f32, affine_slot_ids.len() * row_width)?;
+                let mut reference = vec![0.0f32; affine_slot_ids.len() * row_width];
+                for (r, &slot) in affine_slot_ids.iter().enumerate() {
+                    if slot == ROW_CACHE_SENTINEL_SLOT || (slot as usize) >= affine_slots {
+                        continue;
+                    }
+                    let s = slot as usize;
+                    let row_words = &packed_u32[s * words_per_row..(s + 1) * words_per_row];
+                    for col in 0..row_width {
+                        let bit_pos = col * b_width;
+                        let w_idx = bit_pos >> 5;
+                        let sh = bit_pos & 31;
+                        let w0 = u64::from(row_words[w_idx]);
+                        let w1 = if sh + b_width > 32 {
+                            u64::from(row_words[w_idx + 1])
+                        } else {
+                            0
+                        };
+                        let q = (((w0 | (w1 << 32)) >> sh) & b_mask) as f32;
+                        let g = col / 64;
+                        let m = (s * groups + g) * 2;
+                        let (sc, bi) = match scale_dtype {
+                            RowCacheScaleDtype::Bf16 => (
+                                f32::from_bits((meta_u16[m] as u32) << 16),
+                                f32::from_bits((meta_u16[m + 1] as u32) << 16),
+                            ),
+                            RowCacheScaleDtype::F16 => (
+                                f16_bits_to_f32(meta_u16[m]),
+                                f16_bits_to_f32(meta_u16[m + 1]),
+                            ),
+                        };
+                        reference[r * row_width + col] = q.mul_add(sc, bi);
+                    }
+                }
+                let do_inject = affine_inject;
+                affine_inject = false;
+                let (ag, rg) = check_parity(
+                    &format!(
+                        "row_cache_gather_affine_g64_f32(bits={bits:?},dtype={scale_dtype:?},w={row_width})"
+                    ),
+                    &reference,
+                    &mut got,
+                    TOL_ABS,
+                    TOL_REL,
+                    do_inject,
+                )?;
+                worst_abs = worst_abs.max(ag);
+                worst_rel = worst_rel.max(rg);
+                cases += 1;
+            }
+        }
     }
 
     Ok(SuiteOutcome::Passed {
@@ -4436,6 +4621,7 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
         encode_hc_up_gated_mix_q8_g64_m16,
         encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16,
         encode_q8_matmul_sg_tensor_m16_sk8_part, HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
         Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
         Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
     };
@@ -4449,21 +4635,35 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
     const TOL_ABS: f32 = 8e-3;
     const TOL_REL: f32 = 8e-3;
 
+    let probe = open_device(&[])?;
+    let is_tensor_ops =
+        metal::nn::HardwareTier::from_device(&probe) == metal::nn::HardwareTier::TensorOps;
+    drop(probe);
+
     let mut kernels = required_gated_hc_kernels();
     kernels.extend_from_slice(GDN_TREE_KERNELS);
     for k in [
-        "f32_to_f16",
         "gdn_gates",
         "conv1d_silu_deferred",
         "gdn_step_deferred",
         "normalize_qk",
         NORMALIZE_QK_WARP_KERNEL,
-        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
-        HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
-        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     ] {
         if !kernels.contains(&k) {
             kernels.push(k);
+        }
+    }
+    if is_tensor_ops {
+        for k in [
+            "f32_to_f16",
+            Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+            HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+            HC_UP_GATED_MIX_Q8_G64_R32_KERNEL,
+            Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        ] {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
         }
     }
     let device = open_device(&kernels)?;
@@ -4507,8 +4707,10 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
             &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &out_f32,
         )
         .map_err(|e| gpu_err("gdn_norm_sigmoid_f32", e))?;
-        encode_f32_to_f16(&enc, &out_f32, &ref_f16, rows, cols)
-            .map_err(|e| gpu_err("f32_to_f16", e))?;
+        if is_tensor_ops {
+            encode_f32_to_f16(&enc, &out_f32, &ref_f16, rows, cols)
+                .map_err(|e| gpu_err("f32_to_f16", e))?;
+        }
         encode_gdn_norm_sigmoid_to_f16(
             &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &got_f16,
         )
@@ -4516,7 +4718,14 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
         enc.finish()
             .map_err(|e| gpu_err("gdn_norm_f16.finish", e))?;
 
-        let ref_vals = read_f16_as_f32_vec(&ref_f16, rows * cols)?;
+        let ref_vals = if is_tensor_ops {
+            read_f16_as_f32_vec(&ref_f16, rows * cols)?
+        } else {
+            read_f32_vec(&out_f32, rows * cols)?
+                .into_iter()
+                .map(|v| f16_to_f32(f32_to_f16_bits(v)))
+                .collect()
+        };
         let mut got_vals = read_f16_as_f32_vec(&got_f16, rows * cols)?;
         let (ag, rg) = check_parity(
             "gdn_norm_sigmoid_to_f16",
@@ -5543,9 +5752,8 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
             }
         }
 
-        // 3b. 2D-tiled prefill `hc_up_gated_mix_q8_g64_m16` (`M = 35`, spans 3 `BM=16` tiles).
-        {
-            let rows = 35usize;
+        // 3b. `hc_up_gated_mix_q8_g64_r32` (`M = 24, 32`) and 2D-tiled prefill `m16` (`M = 35`).
+        for &rows in &[24usize, 32, 35] {
             let hc_count = 4usize;
             let hidden = 128usize;
             let hc_hidden = hc_count * hidden;
@@ -5619,7 +5827,7 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
 
             let mut got_mixed = read_f32_vec(&mixed_b, rows * hidden)?;
             let (ag, rg) = check_parity(
-                "hc_up_gated_mix_q8_g64_m16(M=35)",
+                &format!("hc_up_gated_mix_q8_g64_m16(M={rows})"),
                 &cpu_mixed,
                 &mut got_mixed,
                 TOL_ABS,

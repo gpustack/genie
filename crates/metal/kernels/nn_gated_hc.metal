@@ -4839,10 +4839,14 @@ kernel void bf16_router_shared_gate_f16x_f32(
     }
 }
 
-// Zero-TG-SRAM, zero-barrier BF16 router + shared-gate GEMV for `1 <= rows <= 16`
-// (`in_features % 8 == 0`). Processes all `rows <= 16` in ONE weight read (`row_tiles = 1`),
-// `4` output columns per TG (`1` per simdgroup -> `65` TGs at `E = 256`, saturating 40 cores),
-// avoiding both the `2x` weight re-read at `rows = 9..=16` and the `9.2 KiB` TG-SRAM bounce.
+// BF16 router + shared-gate GEMV for `1 <= rows <= 32` (`in_features % 8 == 0`).
+// - `rows <= 32` (`tg_threads == 256`): `2` output columns per TG x `8`-way intra-TG
+//   Split-K (`129` TGs = `1,032` warps at `E = 256`, `512 B` TG SRAM), processing rows in
+//   8-row chunks (`row_base = 0, 8, 16, 24`) to keep VGPRs <= 64 (`maxTotalThreadsPerThreadgroup == 1024`).
+//   When `in_features <= 2048` (1 K-step/thread), `w0, w1` are loaded once and reused across all
+//   row chunks; aligned `uint4` weights and `float4` activations are shared across `(c0, c1)`.
+// - `rows <= 16` (`tg_threads == 128` fallback): `4` output columns per TG (`1` per simdgroup)
+//   in a single weight pass without TG-SRAM staging.
 kernel void bf16_router_shared_gate_f16x_r16_f32(
     device const float* x [[buffer(0)]],
     device const ushort* w_bf16 [[buffer(1)]],
@@ -4853,12 +4857,221 @@ kernel void bf16_router_shared_gate_f16x_r16_f32(
     uint group_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sgi [[simdgroup_index_in_threadgroup]],
-    uint slid [[thread_index_in_simdgroup]]) {
+    uint slid [[thread_index_in_simdgroup]],
+    uint tg_threads [[threads_per_threadgroup]]) {
+    threadgroup float partial[8][16];
+
     const uint rows = dims.x;
     const uint num_experts = dims.y;
     const uint in_features = dims.z;
     const bool write_x_half = (dims.w & 1u) != 0u;
     const uint total_out = num_experts + 1u;
+
+    if (tg_threads == 256u && rows <= 32u && (in_features & 7u) == 0u) {
+        const uint col_tiles = (total_out + 1u) >> 1u;
+
+        if (group_x >= col_tiles) {
+            if (!write_x_half) {
+                return;
+            }
+            const uint xh_tg = group_x - col_tiles;
+            const uint elem_off = (xh_tg * 256u + tid) * 4u;
+            const uint total_elems = rows * in_features;
+            if (elem_off >= total_elems) {
+                return;
+            }
+            const uint r = elem_off / in_features;
+            const uint c = elem_off - r * in_features;
+            const ulong off = ulong(r) * ulong(in_features) + ulong(c);
+            if (c + 3u < in_features) {
+                const float4 v = *reinterpret_cast<device const packed_float4*>(x + off);
+                *reinterpret_cast<device packed_half4*>(x_half_out + off) =
+                    half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
+            } else {
+                for (uint i = 0u; i < 4u && (c + i) < in_features; ++i) {
+                    x_half_out[off + i] = half(clamp(x[off + i], -65504.0f, 65504.0f));
+                }
+            }
+            return;
+        }
+
+        const uint c0 = group_x * 2u;
+        const bool has_c1 = (c0 + 1u) < total_out;
+        const uint c1 = has_c1 ? (c0 + 1u) : c0;
+
+        device const ushort* w0 = w_bf16 + ulong(c0) * ulong(in_features);
+        device const ushort* w1 = w_bf16 + ulong(c1) * ulong(in_features);
+
+        const bool aligned16 =
+            ((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(w_bf16)) & 15ul) == 0ul
+            && (in_features & 7u) == 0u;
+
+        #define ACC_R8_ALIGNED(RB, CR, R, K, A0, A1) \
+            if ((CR) > (R)) { \
+                device const float* xr = x + ulong((RB) + (R)) * ulong(in_features) + ulong(K); \
+                const float4 xa = *reinterpret_cast<device const float4*>(xr); \
+                const float4 xb = *reinterpret_cast<device const float4*>(xr + 4u); \
+                A0 = fma(w0a.x, xa.x, fma(w0a.y, xa.y, fma(w0a.z, xa.z, fma(w0a.w, xa.w, A0)))); \
+                A0 = fma(w0b.x, xb.x, fma(w0b.y, xb.y, fma(w0b.z, xb.z, fma(w0b.w, xb.w, A0)))); \
+                A1 = fma(w1a.x, xa.x, fma(w1a.y, xa.y, fma(w1a.z, xa.z, fma(w1a.w, xa.w, A1)))); \
+                A1 = fma(w1b.x, xb.x, fma(w1b.y, xb.y, fma(w1b.z, xb.z, fma(w1b.w, xb.w, A1)))); \
+            }
+
+        #define ACC_R8_PACKED(RB, CR, R, K, A0, A1) \
+            if ((CR) > (R)) { \
+                device const float* xr = x + ulong((RB) + (R)) * ulong(in_features) + ulong(K); \
+                const float4 xa = *reinterpret_cast<device const packed_float4*>(xr); \
+                const float4 xb = *reinterpret_cast<device const packed_float4*>(xr + 4u); \
+                A0 = fma(w0a.x, xa.x, fma(w0a.y, xa.y, fma(w0a.z, xa.z, fma(w0a.w, xa.w, A0)))); \
+                A0 = fma(w0b.x, xb.x, fma(w0b.y, xb.y, fma(w0b.z, xb.z, fma(w0b.w, xb.w, A0)))); \
+                A1 = fma(w1a.x, xa.x, fma(w1a.y, xa.y, fma(w1a.z, xa.z, fma(w1a.w, xa.w, A1)))); \
+                A1 = fma(w1b.x, xb.x, fma(w1b.y, xb.y, fma(w1b.z, xb.z, fma(w1b.w, xb.w, A1)))); \
+            }
+
+        #define REDUCE_AND_STORE_R8(RB, CR) \
+            do { \
+                if ((CR) > 0u) { const float s0 = simd_sum(a0_0); const float s1 = simd_sum(a1_0); if (slid == 0u) { partial[sgi][0u] = s0; partial[sgi][8u] = s1; } } \
+                if ((CR) > 1u) { const float s0 = simd_sum(a0_1); const float s1 = simd_sum(a1_1); if (slid == 0u) { partial[sgi][1u] = s0; partial[sgi][9u] = s1; } } \
+                if ((CR) > 2u) { const float s0 = simd_sum(a0_2); const float s1 = simd_sum(a1_2); if (slid == 0u) { partial[sgi][2u] = s0; partial[sgi][10u] = s1; } } \
+                if ((CR) > 3u) { const float s0 = simd_sum(a0_3); const float s1 = simd_sum(a1_3); if (slid == 0u) { partial[sgi][3u] = s0; partial[sgi][11u] = s1; } } \
+                if ((CR) > 4u) { const float s0 = simd_sum(a0_4); const float s1 = simd_sum(a1_4); if (slid == 0u) { partial[sgi][4u] = s0; partial[sgi][12u] = s1; } } \
+                if ((CR) > 5u) { const float s0 = simd_sum(a0_5); const float s1 = simd_sum(a1_5); if (slid == 0u) { partial[sgi][5u] = s0; partial[sgi][13u] = s1; } } \
+                if ((CR) > 6u) { const float s0 = simd_sum(a0_6); const float s1 = simd_sum(a1_6); if (slid == 0u) { partial[sgi][6u] = s0; partial[sgi][14u] = s1; } } \
+                if ((CR) > 7u) { const float s0 = simd_sum(a0_7); const float s1 = simd_sum(a1_7); if (slid == 0u) { partial[sgi][7u] = s0; partial[sgi][15u] = s1; } } \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+                if (tid < (CR) * 2u) { \
+                    const uint col_sel = (tid >= (CR)) ? 1u : 0u; \
+                    const uint r = (col_sel != 0u) ? (tid - (CR)) : tid; \
+                    if (col_sel == 0u || has_c1) { \
+                        const uint slot = col_sel * 8u + r; \
+                        const float sum = ((partial[0][slot] + partial[1][slot]) \
+                                         + (partial[2][slot] + partial[3][slot])) \
+                                        + ((partial[4][slot] + partial[5][slot]) \
+                                         + (partial[6][slot] + partial[7][slot])); \
+                        const uint c = (col_sel == 0u) ? c0 : c1; \
+                        const uint g_row = (RB) + r; \
+                        if (c < num_experts) { \
+                            router_out[ulong(g_row) * ulong(num_experts) + ulong(c)] = sum; \
+                        } else { \
+                            shared_gate_out[g_row] = sum; \
+                        } \
+                    } \
+                } \
+                if ((RB) + 8u < rows) { \
+                    threadgroup_barrier(mem_flags::mem_threadgroup); \
+                } \
+            } while (false)
+
+        if (in_features <= 2048u) {
+            const uint k = (sgi * 32u + slid) * 8u;
+            float4 w0a = float4(0.0f);
+            float4 w0b = float4(0.0f);
+            float4 w1a = float4(0.0f);
+            float4 w1b = float4(0.0f);
+            if (k < in_features) {
+                if (aligned16) {
+                    const uint4 w0_raw = *reinterpret_cast<device const uint4*>(w0 + k);
+                    const uint4 w1_raw = *reinterpret_cast<device const uint4*>(w1 + k);
+                    w0a = as_type<float4>(uint4(as_type<ushort4>(w0_raw.xy)) << 16u);
+                    w0b = as_type<float4>(uint4(as_type<ushort4>(w0_raw.zw)) << 16u);
+                    w1a = as_type<float4>(uint4(as_type<ushort4>(w1_raw.xy)) << 16u);
+                    w1b = as_type<float4>(uint4(as_type<ushort4>(w1_raw.zw)) << 16u);
+                } else {
+                    const ushort4 u0a = *reinterpret_cast<device const packed_ushort4*>(w0 + k);
+                    const ushort4 u0b = *reinterpret_cast<device const packed_ushort4*>(w0 + k + 4u);
+                    const ushort4 u1a = *reinterpret_cast<device const packed_ushort4*>(w1 + k);
+                    const ushort4 u1b = *reinterpret_cast<device const packed_ushort4*>(w1 + k + 4u);
+                    w0a = as_type<float4>(uint4(u0a) << 16u);
+                    w0b = as_type<float4>(uint4(u0b) << 16u);
+                    w1a = as_type<float4>(uint4(u1a) << 16u);
+                    w1b = as_type<float4>(uint4(u1b) << 16u);
+                }
+            }
+
+            for (uint row_base = 0u; row_base < rows; row_base += 8u) {
+                const uint chunk_rows = min(8u, rows - row_base);
+                float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+                float a0_4 = 0.0f, a0_5 = 0.0f, a0_6 = 0.0f, a0_7 = 0.0f;
+                float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+                float a1_4 = 0.0f, a1_5 = 0.0f, a1_6 = 0.0f, a1_7 = 0.0f;
+                if (k < in_features) {
+                    if (aligned16) {
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 0u, k, a0_0, a1_0)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 1u, k, a0_1, a1_1)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 2u, k, a0_2, a1_2)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 3u, k, a0_3, a1_3)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 4u, k, a0_4, a1_4)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 5u, k, a0_5, a1_5)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 6u, k, a0_6, a1_6)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 7u, k, a0_7, a1_7)
+                    } else {
+                        ACC_R8_PACKED(row_base, chunk_rows, 0u, k, a0_0, a1_0)
+                        ACC_R8_PACKED(row_base, chunk_rows, 1u, k, a0_1, a1_1)
+                        ACC_R8_PACKED(row_base, chunk_rows, 2u, k, a0_2, a1_2)
+                        ACC_R8_PACKED(row_base, chunk_rows, 3u, k, a0_3, a1_3)
+                        ACC_R8_PACKED(row_base, chunk_rows, 4u, k, a0_4, a1_4)
+                        ACC_R8_PACKED(row_base, chunk_rows, 5u, k, a0_5, a1_5)
+                        ACC_R8_PACKED(row_base, chunk_rows, 6u, k, a0_6, a1_6)
+                        ACC_R8_PACKED(row_base, chunk_rows, 7u, k, a0_7, a1_7)
+                    }
+                }
+                REDUCE_AND_STORE_R8(row_base, chunk_rows);
+            }
+        } else {
+            for (uint row_base = 0u; row_base < rows; row_base += 8u) {
+                const uint chunk_rows = min(8u, rows - row_base);
+                float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+                float a0_4 = 0.0f, a0_5 = 0.0f, a0_6 = 0.0f, a0_7 = 0.0f;
+                float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+                float a1_4 = 0.0f, a1_5 = 0.0f, a1_6 = 0.0f, a1_7 = 0.0f;
+
+                if (aligned16) {
+                    for (uint k = (sgi * 32u + slid) * 8u; k < in_features; k += 2048u) {
+                        const uint4 w0_raw = *reinterpret_cast<device const uint4*>(w0 + k);
+                        const uint4 w1_raw = *reinterpret_cast<device const uint4*>(w1 + k);
+                        const float4 w0a = as_type<float4>(uint4(as_type<ushort4>(w0_raw.xy)) << 16u);
+                        const float4 w0b = as_type<float4>(uint4(as_type<ushort4>(w0_raw.zw)) << 16u);
+                        const float4 w1a = as_type<float4>(uint4(as_type<ushort4>(w1_raw.xy)) << 16u);
+                        const float4 w1b = as_type<float4>(uint4(as_type<ushort4>(w1_raw.zw)) << 16u);
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 0u, k, a0_0, a1_0)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 1u, k, a0_1, a1_1)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 2u, k, a0_2, a1_2)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 3u, k, a0_3, a1_3)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 4u, k, a0_4, a1_4)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 5u, k, a0_5, a1_5)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 6u, k, a0_6, a1_6)
+                        ACC_R8_ALIGNED(row_base, chunk_rows, 7u, k, a0_7, a1_7)
+                    }
+                } else {
+                    for (uint k = (sgi * 32u + slid) * 8u; k < in_features; k += 2048u) {
+                        const ushort4 u0a = *reinterpret_cast<device const packed_ushort4*>(w0 + k);
+                        const ushort4 u0b = *reinterpret_cast<device const packed_ushort4*>(w0 + k + 4u);
+                        const ushort4 u1a = *reinterpret_cast<device const packed_ushort4*>(w1 + k);
+                        const ushort4 u1b = *reinterpret_cast<device const packed_ushort4*>(w1 + k + 4u);
+                        const float4 w0a = as_type<float4>(uint4(u0a) << 16u);
+                        const float4 w0b = as_type<float4>(uint4(u0b) << 16u);
+                        const float4 w1a = as_type<float4>(uint4(u1a) << 16u);
+                        const float4 w1b = as_type<float4>(uint4(u1b) << 16u);
+                        ACC_R8_PACKED(row_base, chunk_rows, 0u, k, a0_0, a1_0)
+                        ACC_R8_PACKED(row_base, chunk_rows, 1u, k, a0_1, a1_1)
+                        ACC_R8_PACKED(row_base, chunk_rows, 2u, k, a0_2, a1_2)
+                        ACC_R8_PACKED(row_base, chunk_rows, 3u, k, a0_3, a1_3)
+                        ACC_R8_PACKED(row_base, chunk_rows, 4u, k, a0_4, a1_4)
+                        ACC_R8_PACKED(row_base, chunk_rows, 5u, k, a0_5, a1_5)
+                        ACC_R8_PACKED(row_base, chunk_rows, 6u, k, a0_6, a1_6)
+                        ACC_R8_PACKED(row_base, chunk_rows, 7u, k, a0_7, a1_7)
+                    }
+                }
+                REDUCE_AND_STORE_R8(row_base, chunk_rows);
+            }
+        }
+
+        #undef REDUCE_AND_STORE_R8
+        #undef ACC_R8_PACKED
+        #undef ACC_R8_ALIGNED
+        return;
+    }
+
     const uint col_tiles = (total_out + 3u) >> 2u;
 
     if (group_x >= col_tiles) {
@@ -7023,6 +7236,108 @@ kernel void row_cache_gather_q4g64_f32(
             float((word >> (shift + 4u)) & 0xFu),
             float((word >> (shift + 8u)) & 0xFu),
             float((word >> (shift + 12u)) & 0xFu));
+        dst4[c4] = fma(q, float4(scale), float4(bias));
+    }
+}
+
+// Gather-dequantize raw affine G64 (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`) rows
+// from a 2-buffer SoA StorageModeShared slab (`slab_packed`: `bits * 2` uint32
+// words per 64-element group, `slab_meta`: 4B interleaved `(scale_u16, bias_u16)`
+// per 64-element group supporting both BF16 and F16 scales/biases) into exact FP32.
+//
+// Strict bounds check: `slot_id == 0xFFFFFFFFu || slot_id >= allocated_slots`
+// (or unsupported `quant_bits`) writes `0.0f` safely and returns without touching
+// the slab (zero MMU fault on sentinel/OOB or aborted HostStep).
+//
+// Dispatch: `grid = (num_lookups, 1, 1)`, `threads = (32, 1, 1)`.
+// `params = uint4(num_lookups, row_width, allocated_slots, flags)` where
+// `flags & 1` selects `BF16(1)/F16(0)` scale dtype and `(flags >> 8) & 0xFF`
+// carries `quant_bits` in `{4, 5, 6, 8}`.
+kernel void row_cache_gather_affine_g64_f32(
+    device const uint* slot_ids [[buffer(0)]],
+    device const uint* slab_packed [[buffer(1)]],
+    device const ushort2* slab_meta [[buffer(2)]],
+    device float* out_f32 [[buffer(3)]],
+    constant uint4& params [[buffer(4)]],
+    uint row_idx [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint num_lookups = params.x;
+    uint row_width = params.y;
+    uint allocated_slots = params.z;
+    uint flags = params.w;
+    if (row_idx >= num_lookups) {
+        return;
+    }
+
+    uint vec4_per_row = row_width >> 2u;
+    device float4* dst4 =
+        reinterpret_cast<device float4*>(out_f32) + ulong(row_idx) * ulong(vec4_per_row);
+    uint slot_id = slot_ids[row_idx];
+    uint quant_bits = (flags >> 8u) & 0xFFu;
+    bool valid_bits = (quant_bits == 4u || quant_bits == 5u || quant_bits == 6u || quant_bits == 8u);
+    if (slot_id == ROW_CACHE_SENTINEL_SLOT || slot_id >= allocated_slots || !valid_bits) {
+        for (uint c4 = tid; c4 < vec4_per_row; c4 += 32u) {
+            dst4[c4] = float4(0.0f);
+        }
+        return;
+    }
+
+    uint groups_per_row = row_width >> 6u;
+    uint words_per_group = quant_bits << 1u;
+    uint words_per_row = groups_per_row * words_per_group;
+    device const uint* row_packed = slab_packed + ulong(slot_id) * ulong(words_per_row);
+    device const ushort2* row_meta = slab_meta + ulong(slot_id) * ulong(groups_per_row);
+    bool is_bf16 = (flags & ROW_CACHE_FLAG_BF16_SCALE) != 0u;
+
+    for (uint c4 = tid; c4 < vec4_per_row; c4 += 32u) {
+        uint group = c4 >> 4u;
+        uint in_grp = c4 & 15u;
+        ushort2 sb = row_meta[group];
+        float scale = is_bf16
+            ? as_type<float>(uint(sb.x) << 16u)
+            : float(as_type<half>(sb.x));
+        float bias = is_bf16
+            ? as_type<float>(uint(sb.y) << 16u)
+            : float(as_type<half>(sb.y));
+
+        device const uint* gp = row_packed + ulong(group) * ulong(words_per_group);
+        float4 q;
+        if (quant_bits == 4u) {
+            uint word = gp[in_grp >> 1u];
+            uint shift = (in_grp & 1u) << 4u;
+            q = float4(
+                float((word >> shift) & 0xFu),
+                float((word >> (shift + 4u)) & 0xFu),
+                float((word >> (shift + 8u)) & 0xFu),
+                float((word >> (shift + 12u)) & 0xFu));
+        } else if (quant_bits == 5u) {
+            uint bit0 = in_grp * 20u;
+            uint w_idx = bit0 >> 5u;
+            uint sh = bit0 & 31u;
+            ulong bits64 = (ulong(gp[w_idx]) | (ulong(sh > 12u ? gp[w_idx + 1u] : 0u) << 32ul))
+                >> ulong(sh);
+            uint lo20 = uint(bits64);
+            q = float4(
+                float(lo20 & 0x1Fu),
+                float((lo20 >> 5u) & 0x1Fu),
+                float((lo20 >> 10u) & 0x1Fu),
+                float((lo20 >> 15u) & 0x1Fu));
+        } else if (quant_bits == 6u) {
+            uint bit0 = in_grp * 24u;
+            uint w_idx = bit0 >> 5u;
+            uint sh = bit0 & 31u;
+            ulong bits64 = (ulong(gp[w_idx]) | (ulong(sh > 8u ? gp[w_idx + 1u] : 0u) << 32ul))
+                >> ulong(sh);
+            uint lo24 = uint(bits64);
+            q = float4(
+                float(lo24 & 0x3Fu),
+                float((lo24 >> 6u) & 0x3Fu),
+                float((lo24 >> 12u) & 0x3Fu),
+                float((lo24 >> 18u) & 0x3Fu));
+        } else {
+            uchar4 q8 = as_type<uchar4>(row_packed[c4]);
+            q = float4(q8);
+        }
         dst4[c4] = fma(q, float4(scale), float4(bias));
     }
 }
