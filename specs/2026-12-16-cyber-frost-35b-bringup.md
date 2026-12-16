@@ -1,6 +1,6 @@
 # Spec: Cyber-Frost-35B and Cyber-Frost-35B-DFlash2 Bring-Up
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -317,7 +317,7 @@ Wave 1 (`T1`, `T2`, `T3`, `T4`) has strictly disjoint `Owns:` scopes and `Blocke
       Acceptance: `tools/bench` `seceval`, `humaneval`, `math500` (and `aime2024`) confirm `4bit-dynamic` (M5 Max) and `5bit-dynamic` (M2 Ultra) meet `<= 2.0 pp` paired delta on `seceval`/`humaneval` and `<= 3.0 pp` on `math500` vs `8bit-dynamic` (same grader), with zero repetition-loop collapse; `GENIE_TRACE_ATTRIBUTION=kernel:<path>` identifies hotspots and clean wall-clock runs (attribution unset) measure optimal Plain vs `+DFlash2` performance across `prefill`, `decode`, `cached`, `concurrent`, `multiturn`, and `agentx`; verified optimizations (such as `Q5G64`/`Q8G64` PLE `PackedPleTable` + `1-sync` on M2 Ultra and `Bf16` shared-expert verify overlap if needed) pass all workspace/GPU verification gates with zero regression on shipped models and update `.agents/skills/genie-metal-kernels-overview/`.
       Verify: `make lint && make test && make verify && make verify negative-control`
 
-- [ ] **T7 · User-gated Hugging Face upload & `gpustack/genie` collection registration**
+- [x] **T7 · User-gated Hugging Face upload & `gpustack/genie` collection registration**
       Blocked by: T6
       Owns: `specs/2026-12-16-cyber-frost-35b-bringup.md`
       Gate: review
