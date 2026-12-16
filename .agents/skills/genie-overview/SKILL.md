@@ -12,9 +12,9 @@ Genie is a macOS inference engine for Apple Silicon shipped as a single self-con
 
 ## Architecture in Brief
 
-1. **CLI & API Ingress (`crates/genie`, `crates/server`)**: `genie serve` exposes OpenAI Models/Chat Completions/Responses and Anthropic Messages endpoints; `genie generate` runs deterministic greedy single-prompt continuation (and native `--image` inference for `hy_v4_flash`). Startup probes host UMA headroom to auto-size `--context`, hot prefix cache budget, and MoE expert residency.
-2. **Engine & Scheduling (`crates/engine`, `crates/cache`, `crates/spec`, `crates/sampling`, `crates/vision`)**: Iteration-level continuous batching (`1..=8`), Longest Prefix Match (LPM) scheduling, prefix caching across UMA and default-on NVMe SSD Cold Tier (`qwen3_5`, `inkling2_loop`, and `hy_v4_flash`; `--no-prefix-cache-cold` disables), header-only visual planning, GPU logit sampling, and Roofline-scaled multi-lane speculative decoding (`DFlash2`, bundled `DFly2`, and embedded `MTP`).
-3. **Model Implementations (`crates/models/*`)**: Model-agnostic reusable building blocks (`blocks`), hybrid Gated DeltaNet + full-attention dense/VLM models (`qwen3_5`), looped sparse-MoE + SWA/ShortConv models (`inkling2`), 512-expert LatentMoE + MLA/DSA/SWA + iHC/Engram + SigLIP2 multimodal models (`hy4_flash`), standalone speculative drafters (`dflash2`), and startup-calibrated Apple9 Neural Engine FFN co-prefill (`ane`).
+1. **CLI & API Ingress (`crates/genie`, `crates/server`)**: `genie serve` exposes OpenAI Models/Chat Completions/Responses and Anthropic Messages endpoints; `genie generate` runs deterministic greedy single-prompt continuation; `genie plan` reports UMA weight/KV/speculator capacity planning without loading full weights. Startup probes host UMA headroom to auto-size `--context`, hot prefix cache budget, and MoE expert residency.
+2. **Engine & Scheduling (`crates/engine`, `crates/cache`, `crates/spec`, `crates/sampling`, `crates/vision`)**: Iteration-level continuous batching (`1..=8`), EWMA latency-bounded chunked prefill with time-debt decode interleaving, Longest Prefix Match (LPM) scheduling, prefix caching across UMA and default-on NVMe SSD Cold Tier (`--no-prefix-cache-cold` disables), header-only visual planning, GPU logit sampling, and Roofline-scaled multi-lane speculative decoding (`DFlash2`, bundled `DFly2`, and embedded `MTP`).
+3. **Model Implementations (`crates/models/*`)**: Model-agnostic reusable building blocks (`blocks`), hybrid Gated DeltaNet + full-attention dense/VLM models (`qwen3_5`), looped sparse-MoE + SWA/ShortConv models (`inkling2`), 512-expert LatentMoE + MLA/DSA/SWA + iHC/Engram + SigLIP2 multimodal models (`hy4_flash`), hybrid sparse-MoE + GDN/block-sparse QSA + gated HC + PLE N-gram models (`qwen4`), sparse-MoE models (`minicpm5`), standalone speculative drafters (`dflash2`), and startup-calibrated Apple9 Neural Engine FFN co-prefill (`ane`).
 4. **Metal Runtime & Kernels (`crates/metal`)**: Model-agnostic device/encoder wrappers, chip-routed dispatch tables (`Apple7`–`Apple10+`, `Metal 3` & `Metal 4`), absorbed MLA & DSA IndexPool, 4-stream iHC/Engram apply, grouped sparse-MoE GEMV/GEMM and bounded `MoeSlotPool`, asynchronous `MTLIOCommandQueue` / `F_NOCACHE` `pread` shard transport, and `KvPagePool` / `KeepAliveController`.
 
 Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [Documentation Index](../../../docs/README.md) for user guides and architecture diagrams.
@@ -23,9 +23,9 @@ Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [
 
 | Crate / Tool | Directory | Responsibility |
 | --- | --- | --- |
-| `genie` | [crates/genie](../../../crates/genie/) | Unified CLI binary (`serve`, `generate`, `--version`), `GENIE_*` env mapping, HF Hub download, UMA auto-context and residency policy wiring |
+| `genie` | [crates/genie](../../../crates/genie/) | Unified CLI binary (`serve`, `generate`, `plan`, `--version`), `GENIE_*` env mapping, HF Hub download, UMA auto-context and residency policy wiring |
 | `server` | [crates/server](../../../crates/server/) | OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE server |
-| `engine` | [crates/engine](../../../crates/engine/) | Continuous batching scheduler, LPM queue ordering, resident adapters (`QwenResident`, `InklingResident`, `Hy4FlashResident`), `StartupEntryLog`, memory pressure guard |
+| `engine` | [crates/engine](../../../crates/engine/) | Continuous batching scheduler, LPM queue ordering, resident adapters (`QwenResident`, `InklingResident`, `Hy4FlashResident`, `Qwen4Resident`, `MiniCpm5Resident`), `StartupEntryLog`, memory pressure guard |
 | `metal` | [crates/metal](../../../crates/metal/) | Model-agnostic Metal device/encoder/buffer runtime, embedded metallib loader, explicit linear/MLA/MoE dispatch matrices, `KvPagePool`, `MoeSlotPool`, `MetalIoTransport` / `PreadTransport` |
 | `cache` | [crates/cache](../../../crates/cache/) | Zero-copy radix prefix tree, hot UMA page accounting, TTL/LRU eviction, and optional Cold Tier NVMe store |
 | `sampling` | [crates/sampling](../../../crates/sampling/) | GPU/CPU logit transforms (`temperature`, `top-k`, `top-p`, `min-p`, penalties), deterministic greedy argmax, speculative `verify_match` |
@@ -35,11 +35,13 @@ Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [
 | `qwen3_5` | [crates/models/qwen3_5](../../../crates/models/qwen3_5/) | Hybrid Gated DeltaNet + full-attention text & M-RoPE VLM runtime, native `mtp.*` self-speculation, `uzu` RHT checkpoints |
 | `inkling2` | [crates/models/inkling2](../../../crates/models/inkling2/) | Looped sparse-MoE (`inkling2_loop`) + SWA/ShortConv + ViT runtime supporting both `FullResident` zero-copy mmap and `Streamed` NVMe expert pools |
 | `hy4_flash` | [crates/models/hy4_flash](../../../crates/models/hy4_flash/) | 512-expert LatentMoE (`hy_v4_flash`) + MLA/DSA/SWA + 4-stream iHC + NVMe-streamed Engram + SigLIP2-400M vision + bundled `DFly2` speculative drafter runtime |
+| `qwen4` | [crates/models/qwen4](../../../crates/models/qwen4/) | Hybrid sparse-MoE (`qwen4_moe`) + GDN / block-sparse QSA + gated HC + NVMe/GPU PLE N-gram table + `tiktoken.model`/`ignore_merges` tokenizer + DFlash2 runtime |
+| `minicpm5` | [crates/models/minicpm5](../../../crates/models/minicpm5/) | Sparse-MoE (`minicpm5`) runtime with continuous batching and prefix caching |
 | `dflash2` | [crates/models/dflash2](../../../crates/models/dflash2/) | Standalone DFlash2 speculative drafter (`BF16` and `FP8` checkpoints) and hidden-state capture committer |
 | `ane` | [crates/models/ane](../../../crates/models/ane/) | Startup-calibrated Apple9+ Neural Engine FFN co-prefill lane (`--no-ane-accelerate` opt-out, pure GPU on Apple7/8 and sparse-MoE) |
 | `tools/verify` | [tools/verify](../../../tools/verify/) | Shipped Metal kernel correctness and `--negative-control` verification runner against embedded `.metallib` archives (`make verify`, `make verify negative-control`) |
-| `tools/convert` | [tools/convert](../../../tools/convert/) | Safetensors model quantization/conversion toolkit ([docs/convert.md](../../../docs/convert.md)) |
-| `tools/bench` | [tools/bench](../../../tools/bench/) | Cross-engine benchmark harness (`genie`, `llama.cpp`, `mlx-lm`, `uzu`, `splash`, `strata`; [docs/bench.md](../../../docs/bench.md)) |
+| `tools/convert` | [tools/convert](../../../tools/convert/) | Safetensors quantization/conversion, `--preserve-sensitive`, portable tokenizer/model-card packaging, and validation-gated HF Hub upload toolkit ([tools/convert/README.md](../../../tools/convert/README.md), [docs/convert.md](../../../docs/convert.md)) |
+| `tools/bench` | [tools/bench](../../../tools/bench/) | Cross-engine benchmark & time-bounded accuracy eval harness (`prefill`/`decode`/`cached`/`concurrent`/`multiturn`/`vision`/`agentx` + `seceval`/`humaneval`/`math500`/`aime2024`; [tools/bench/README.md](../../../tools/bench/README.md), [docs/bench.md](../../../docs/bench.md)) |
 
 ## Repository Skill Routing
 
@@ -58,3 +60,4 @@ Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [
 - Enforce `#![forbid(unsafe_code)]` across workspace crates (only checked, module-local FFI/Metal boundaries in `crates/metal` and `crates/models/ane` may opt back in).
 - Never mutate a tuned Metal kernel or dispatch cutoff in place for one model shape without shape-/tier-gating and `make verify` + benchmark regression evidence.
 - Keep CPU, mock, GPU, and benchmark evidence strictly distinct, and never commit local paths, credentials, host identifiers, or timestamps into repository prose.
+- Align touched docs and tool READMEs (`tools/convert/README.md`, `tools/bench/README.md`, `docs/*.md`, and generated checkpoint `README.md`) in the same change as code changes so flags, datasets, and provenance never drift.

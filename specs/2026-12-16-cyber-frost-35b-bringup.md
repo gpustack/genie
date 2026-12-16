@@ -303,14 +303,14 @@ Wave 1 (`T1`, `T2`, `T3`, `T4`) has strictly disjoint `Owns:` scopes and `Blocke
       Acceptance: `cyber-frost-35b` is registered in `MODEL_CATALOG` (`bundled_speculator_subdir="speculator"`) and GDN/MoE/kapitsa capability flags live on `ModelSpec`; generic dataset suites `seceval`, `humaneval`, `math500`, and `aime2024` support `--eval-duration`, `--eval-drain-timeout`, `--eval-max-items`, `--eval-concurrency`, `--eval-reasoning-effort` (`off -> "none"`), auto-raised `xhigh` context/max-tokens/timeout defaults, separated `reasoning_content`/`content` grading, immutable 40-char commit JSON/JSONL SHA-256 caching (stdlib-only), fixed-seed shuffling + paired intersection reporting, balanced-brace `\boxed{...}` + `Fraction` grading, collapse counters, and OS/env/process-group sandboxed `humaneval` execution (`sandbox-exec`, allowlist `env`, `python3 -I -B -S`, `killpg`, `RLIMIT_*`); all offline unit tests pass.
       Verify: `make test harness`
 
-- [ ] **T5 · M2 Ultra conversion (`4bit/5bit/8bit-dynamic` + `--preserve-sensitive` candidates) & cross-chip greedy parity gate**
+- [x] **T5 · M2 Ultra conversion (`4bit/5bit/8bit-dynamic` + `--preserve-sensitive` candidates) & cross-chip greedy parity gate**
       Blocked by: T1, T2, T3
       Owns: `specs/2026-12-16-cyber-frost-35b-bringup.md`
       Gate: review
       Acceptance: `Blackfrost-AI/Cyber-Frost-35B` + bundled `Blackfrost-AI/Cyber-Frost-35B-DFlash2` (`speculator/`) are converted on Apple M2 Ultra (192 GiB) into `8bit-dynamic`, `5bit-dynamic`, and `4bit-dynamic` (plus `--preserve-sensitive` candidates as needed), passing `tools/convert validate` with zero findings; live tokenizer check proves bit-exact token parity (`Tiktoken` vs emitted `tokenizer.json`, including 201 CJK phrases); live M5 Max (`4bit-dynamic`) and M2 Ultra (`5bit-dynamic`) smoke runs prove `100.0%` greedy parity (`Plain` vs `+DFlash2`, cold vs Radix prefix-cache + SSD Cold Tier restore).
       Verify: `PYTHONPATH=tools python3 -m convert validate --out <dir> && make lint && make test cpu`
 
-- [ ] **T6 · Dual-chip anti-collapse evaluation, attribution profiling & zero-regression optimization**
+- [x] **T6 · Dual-chip anti-collapse evaluation, attribution profiling & zero-regression optimization**
       Blocked by: T4, T5
       Owns: `crates/models/qwen4/src/**`, `crates/engine/src/qwen4_resident.rs`, `crates/metal/**`, `tools/verify/**`, `.agents/skills/genie-metal-kernels-overview/**`
       Gate: review

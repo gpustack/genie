@@ -102,6 +102,16 @@ When converting `qwen4_moe` / `qwen4_moe_text` checkpoints from Hugging Face BF1
 - **Conv1d layout**: transposes `linear_attn.conv1d.weight` and `ple.conv1d.weight` from `[C, 1, K]` to MLX `[C, K, 1]`.
 - **Streaming MoE & PLE conversion**: splits fused `mlp.experts.gate_up_proj` and `down_proj` into `mlp.switch_mlp.{gate_proj,up_proj,down_proj}`, and streams sharded flat PLE `ngram_embedding.shard_{0..N-1}` tables into per-head `ngram_embedding.{0..H-1}` tables with bounded RAM (dropping config-rebuilt hash constants).
 - **Folded hyper-connections with oMLX alias parity**: concatenates `input_mix_weight_down` + `block_inject_weight` along axis 0 and mirrors per-module `config.json` quantization overrides onto `block_inject_weight` so `omlx`'s runtime split constructs matching bit widths.
+- **Portable tokenizer & chat template synthesis (`tiktoken.model`-only checkpoints)**: synthesizes a Hugging Face `tokenizer.json` (`ignore_merges: true`, preserving non-monotone BPE merges) when only `tiktoken.model` is present, strips `"auto_map"` and `{% generation %}` tags, and emits a pure-Jinja2 `chat_template.jinja` fallback when neither `chat_template.jinja` nor `tokenizer_config.json["chat_template"]` is provided.
+
+#### Proactive Sensitive-Layer Preservation (`--preserve-sensitive`)
+
+Pass `--preserve-sensitive <gates|sensitive|trunk|non-expert>` to keep architecture-specific sensitive projections in native `BF16` (`false` override in `config.json`) on top of any preset (`preset < --preserve-sensitive < explicit --rule`):
+
+- `gates`: MoE routers and shared-expert scalar gates (plus attention/recurrence gate projections where defined).
+- `sensitive`: `gates` plus embeddings, LM head, and hyper-connection mixing projections.
+- `trunk`: keeps full dense trunk/attention/recurrence/shared-expert layers in `BF16` while quantizing routed MoE experts (recommended for fine-tuned / merged-LoRA checkpoints showing `4bit` repetition collapse).
+- `non-expert`: keeps all non-expert projections in `BF16` (refused on dense models such as `qwen3_5`).
 
 #### Offline AWQ Calibration & Cache Layout
 
@@ -130,16 +140,26 @@ When a non-empty cached `.jsonl` exists and matches its `.meta.json` SHA-256 dig
 
 Pass `--speculator <dir|org/drafter>` to validate and bundle a DFlash2 drafter (for example `RadixArk/Qwen4-35B-A3B-Dflash2`) into `<out>/speculator/`. The converter verifies `config.json` and at least one `.safetensors` file before writing shards, copies the speculator into `<out>/speculator/`, drops `mtp.*`, and records portable metadata under `profile.json` (`"speculator"`). Once bundled, `genie serve --model <out>` auto-discovers `<out>/speculator/` out of the box.
 
-#### Hugging Face Hub Upload (`--upload-repo`, `--upload-collection`)
+#### Hugging Face Hub Upload (`--upload-repo`, `--upload-collection`, `upload` subcommand)
 
-Pass `--upload-repo <owner/name>` to publish the converted output directory directly to Hugging Face Hub after conversion, and optionally `--upload-collection <owner/slug>` to add the uploaded model to a Hugging Face collection:
+Pass `--upload-repo <owner/name>` to publish the converted output directory directly to Hugging Face Hub after conversion, and optionally `--upload-collection <owner/slug>` to add the uploaded model to a Hugging Face collection. When converting from a pre-downloaded local directory, pass `--source-repo <owner/name>` and `--speculator-source-repo <owner/name>` so the emitted `README.md` records `base_model`, `base_model_relation: quantized`, and clickable Hugging Face links:
 
 ```sh
 HF_TOKEN=hf_... PYTHONPATH=tools python3 tools/convert/cli.py convert \
   --source Qwen/Qwen4-35B-A3B \
   --out ./qwen4-35b-a3b-4bit-dynamic \
   --preset q4-dynamic \
+  --preserve-sensitive trunk \
   --speculator RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --upload-repo gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic \
+  --upload-collection gpustack/genie
+```
+
+To validate and upload an already-converted directory without re-converting (for example after completing quality and speed verification), use the standalone `upload` subcommand:
+
+```sh
+HF_TOKEN=hf_... PYTHONPATH=tools python3 tools/convert/cli.py upload \
+  --out ./qwen4-35b-a3b-4bit-dynamic \
   --upload-repo gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic \
   --upload-collection gpustack/genie
 ```

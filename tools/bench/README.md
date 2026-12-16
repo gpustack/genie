@@ -22,9 +22,11 @@ $BENCH_HOME/
 │   ├── mlx-dspark/                 # Cloned/pulled latest source + isolated venv
 │   ├── uzu/                        # Cloned/pulled latest source + cargo --release build
 │   └── splash/                     # Cloned/pulled latest source + make build
+├── datasets/
+│   └── <suite>/<filename>          # Commit-pinned, SHA-256-verified eval datasets
 └── results/<timestamp>-<models>/
-    ├── summary.md                  # Per-model tables + Cross-Model DFlash2 Summary
-    ├── results.json                # Raw timings, dflash2_comparisons, engine SHAs, host metadata
+    ├── summary.md                  # Per-model tables, DFlash2 Summary, & paired eval tables
+    ├── results.json                # Raw timings, eval items/metrics, engine SHAs, host metadata
     └── logs/                       # Per-(model, arm) engine server logs
 ```
 
@@ -43,12 +45,53 @@ python3 tools/bench/run.py \
   --speculative-mode both \
   --force-drafter
 
+# Time-bounded accuracy & anti-collapse evaluation (180s per suite, 90s drain)
+python3 tools/bench/run.py \
+  --models cyber-frost-35b \
+  --engines genie \
+  --suites seceval,humaneval,math500 \
+  --eval-duration 180 \
+  --eval-drain-timeout 90 \
+  --eval-concurrency 4 \
+  --eval-reasoning-effort high \
+  --eval-seed 42
+
 # Dry-run planned build, download, and server commands
 python3 tools/bench/run.py \
   --models qwen3.8-27b,qwen3.5-9b \
   --speculative-mode both \
   --dry-run
 ```
+
+## Supported Suites & Dataset Sources
+
+### Performance & Stress Suites (`--suites`)
+
+| Suite | Workload & Scope | Source / Generation |
+| --- | --- | --- |
+| `prefill` | Cold prefill (`512`, `2048` tokens, greedy) | Deterministic synthetic prompts with unique per-rep salts |
+| `decode` | Steady-state decode (`128` output tokens, greedy + DFlash2 speedup) | Deterministic synthetic prompts |
+| `cached` | Prefix-cache hit TTFT (`0%`–`80%` shared prefix) | Deterministic shared-prefix prompt pairs |
+| `concurrent` | Simultaneous streaming clients (`2×` / `4×` / `8×`) | Deterministic concurrent prompt batches |
+| `multiturn` | Multi-turn prefix reuse (`1×` / `8×`) | Deterministic multi-turn dialogue traces |
+| `vision` | Multimodal image prefill & decode (`1024×1024` inputs, VLM models) | Deterministic local PNG fixtures |
+| `agentx` | Long-horizon coding replay (`128K`, `c = 2`, `--agentx` / `RUN_AGENTX=1`) | AIPerf trace replay (time-bounded via `--agentx-duration`) |
+
+### Generic Accuracy & Anti-Collapse Eval Suites (`--suites`)
+
+Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` using **commit-pinned raw URLs** and verified against expected **SHA-256** checksums before grading (offline runs can pass `--eval-dataset-dir <dir>`):
+
+| Suite | Domain & Grading | Items | Upstream Source (Pinned Commit) | SHA-256 (prefix) |
+| --- | --- | ---: | --- | --- |
+| `seceval` | Cybersecurity multi-choice (single & multi-select exact set match) | `2,000` | [`XuanwuAI/SecEval`](https://huggingface.co/datasets/XuanwuAI/SecEval/blob/205dab7b0888a06f4b53ca7d9c7093e1326683e1/questions.json) (`205dab7b`) | `194c3a51...` |
+| `humaneval` | Python code generation (`pass@1` executed in a macOS `sandbox-exec` + `ulimit` subprocess with no network/writes/credential reads) | `164` | [`openai/human-eval`](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz) (`b9453e8f`) | `b796127e...` |
+| `math500` | Competition math (`\boxed{...}` / symbolic & numeric equivalence) | `500` | [`HuggingFaceH4/MATH-500`](https://huggingface.co/datasets/HuggingFaceH4/MATH-500/blob/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl) (`6e4ed1a2`) | `35dc4108...` |
+| `aime2024` | Olympiad integer math (AIME 2024 exact integer / LaTeX match) | `30` | [`QwenLM/Qwen2.5-Math`](https://github.com/QwenLM/Qwen2.5-Math/blob/a45202bd16f1ec06f433442dc1152d0074773465/evaluation/data/aime24/test.jsonl) (`a45202bd`) | `af2b8bd2...` |
+
+Key controls and guardrails for dataset eval suites:
+- **Time-bounded execution**: `--eval-duration <sec>` stops dispatching new items when the budget expires (`0` runs the full dataset); `--eval-drain-timeout <sec>` bounds draining of in-flight requests and cancels stragglers cleanly. `--eval-max-items` caps shuffled item counts, and `--eval-seed` guarantees identical item ordering across arms.
+- **Reasoning & collapse diagnostics**: `--eval-reasoning-effort off|low|high|xhigh` (`off` maps to wire `"none"`; `high`/`xhigh` auto-raise `--eval-max-tokens` to `32768`). Streaming separates `<think>` traces from final answers and records `repetition_collapse_count`, `truncated_thinking_count`, and `empty_answer_count`.
+- **Paired intersection reporting**: When multiple arms or checkpoints run under a time budget, `summary.md` and `results.json` report paired accuracy deltas (`Delta pp`) strictly over the exact `item_id` intersection completed by both arms.
 
 ## Sampling & Config Alignment
 
