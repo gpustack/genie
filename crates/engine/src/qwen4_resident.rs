@@ -14,7 +14,7 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -39,7 +39,7 @@ use dflash2::{
 };
 use metal::dflash::{
     encode_capture_gather_at, encode_capture_stage_bf16_ring, encode_draft_context_kv_ring_bf16,
-    encode_rmsnorm as encode_dflash_rmsnorm, DraftAttentionShape, WalkGate,
+    encode_rmsnorm as encode_dflash_rmsnorm, DraftAheadLaneMeta, DraftAttentionShape, WalkGate,
 };
 use qwen3_5::state_codec::{dequantize_i8_b32_layer, quantize_i8_b32_layer, CachedStateFormat};
 use qwen3_5::{CaptureGeometry as QwenCaptureGeometry, CapturePlan as QwenCapturePlan};
@@ -707,6 +707,10 @@ struct Qwen4ColdChunkStore {
     quota_bytes: u64,
     state: Mutex<ColdChunkStoreState>,
     tmp_seq: AtomicU64,
+    /// Set on every published chunk rename and cleared by [`Self::sync_dir`],
+    /// ensuring [`Self::flush_pending_dir_sync`] and [`Drop`] bound the
+    /// unsynced directory-entry window without per-chunk `f.sync_data()`.
+    dirty_dir: AtomicBool,
     /// Active foreground GPU/NVMe activity counter (prefill, decode, or cold
     /// restore). Background chunk writers yield briefly between chunks while
     /// non-zero so NVMe DMA writes never starve 4 KiB `ple-rows.bin` `pread`s.
@@ -751,6 +755,18 @@ impl<R: Read> Read for Crc32cReader<R> {
     }
 }
 
+/// Standalone `Q4CH` v1 chunk header layout (20 bytes):
+/// - `[0..4]`: magic (`b"Q4CH"`)
+/// - `[4..8]`: version (`1u32`, little-endian)
+/// - `[8]`: `kv_format` tag (`0` = Fp32, `1` = Bf16, `2` = Int8)
+/// - `[9]`: `indexer_format` tag (`0` = Fp32, `1` = Bf16)
+/// - `[10..12]`: reserved (2 bytes)
+/// - `[12..16]`: `token_count` (`u32`, little-endian)
+/// - `[16..20]`: `qsa_layers` (`u32`, little-endian)
+const Q4CH_CHUNK_MAGIC: &[u8; 4] = b"Q4CH";
+const Q4CH_CHUNK_VERSION: u32 = 1;
+const Q4CH_HEADER_BYTES: usize = 20;
+
 /// Stream-deserialize a standalone `Q4CH` v1 [`QsaKvChunk`] directly into its
 /// destination layer `Vec<u8>`s while computing its payload CRC32C, avoiding
 /// an extra ~20 MiB full-file `Vec<u8>` allocation per cold chunk read.
@@ -759,12 +775,6 @@ fn read_qsa_kv_chunk_from_reader<R: Read>(
     max_payload_bytes: u64,
 ) -> Result<(QsaKvChunk, u32), String> {
     let mut crc_reader = Crc32cReader::new(reader);
-    let read_u32 = |r: &mut Crc32cReader<R>| -> Result<u32, String> {
-        let mut buf = [0u8; 4];
-        r.read_exact(&mut buf)
-            .map_err(|err| format!("truncated cold chunk u32: {err}"))?;
-        Ok(u32::from_le_bytes(buf))
-    };
     let read_u64 = |r: &mut Crc32cReader<R>| -> Result<u64, String> {
         let mut buf = [0u8; 8];
         r.read_exact(&mut buf)
@@ -772,15 +782,15 @@ fn read_qsa_kv_chunk_from_reader<R: Read>(
         Ok(u64::from_le_bytes(buf))
     };
 
-    let mut header = [0u8; 20];
+    let mut header = [0u8; Q4CH_HEADER_BYTES];
     crc_reader
         .read_exact(&mut header)
         .map_err(|err| format!("truncated cold chunk header: {err}"))?;
-    if &header[0..4] != b"Q4CH" {
+    if &header[0..4] != Q4CH_CHUNK_MAGIC {
         return Err("invalid QSA chunk magic".to_string());
     }
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
-    if version != 1 {
+    if version != Q4CH_CHUNK_VERSION {
         return Err(format!("unsupported QSA chunk version {version}"));
     }
     let kv_format = match header[8] {
@@ -800,7 +810,7 @@ fn read_qsa_kv_chunk_from_reader<R: Read>(
         return Err(format!("implausible QSA chunk layer count {qsa_layers}"));
     }
 
-    let mut remaining_budget = max_payload_bytes.saturating_sub(20);
+    let mut remaining_budget = max_payload_bytes.saturating_sub(Q4CH_HEADER_BYTES as u64);
     let mut k_layers = Vec::with_capacity(qsa_layers);
     let mut v_layers = Vec::with_capacity(qsa_layers);
     let mut pooled_layers = Vec::with_capacity(qsa_layers);
@@ -840,7 +850,6 @@ fn read_qsa_kv_chunk_from_reader<R: Read>(
         pooled_layers.push(p);
     }
 
-    let _ = read_u32;
     let mut trailing = [0u8; 1];
     match crc_reader.read(&mut trailing) {
         Ok(0) => {}
@@ -862,52 +871,127 @@ fn read_qsa_kv_chunk_from_reader<R: Read>(
     ))
 }
 
+/// `Q4CK` v2 external-chunk manifest header layout (41 bytes, matching
+/// [`Qwen4ChunkedSnapshot::from_manifest_bytes`]):
+/// - `[0..4]`: magic (`b"Q4CK"`)
+/// - `[4..8]`: version (`2u32` LE = external chunk-referenced manifest)
+/// - `[8]`: `kv_format` tag (`u8`)
+/// - `[9]`: `indexer_format` tag (`u8`)
+/// - `[10..12]`: reserved (2 bytes)
+/// - `[12..16]`: `seq_len` (`u32` LE)
+/// - `[16..20]`: `num_layers` (`u32` LE)
+/// - `[20..24]`: `compress_ratio` (`u32` LE)
+/// - `[24..28]`: `gdn_count` (`u32` LE)
+/// - `[28..32]`: `ple_count` (`u32` LE)
+/// - `[32..36]`: `full_chunk_count` (`u32` LE)
+/// - `[36]`: `has_tail` (`u8`)
+/// - `[37..41]`: `qsa_tail_count` (`u32` LE)
+///
+/// Followed by:
+/// - `positions`: `seq_len * 12` bytes (`[i32; 3]` LE)
+/// - `gdn_layers`: `gdn_count` records of 12-byte header (`layer_idx: u32`,
+///   `conv_len: u32`, `rec_len: u32`) + `(conv_len + rec_len) * 4` f32 bytes
+/// - `ple_layers`: `ple_count` records of 12-byte header (`layer_idx: u32`,
+///   `ple_len: u64`) + `ple_len` payload bytes
+/// - `full_chunks`: `full_chunk_count` external chunk IDs (`[u64; 2]` LE, 16 bytes each)
+const Q4CK_MANIFEST_MAGIC: &[u8; 4] = b"Q4CK";
+const Q4CK_MANIFEST_VERSION_REF: u32 = 2;
+const Q4CK_HEADER_BYTES: usize = 41;
+const Q4CK_VERSION_OFFSET: usize = 4;
+const Q4CK_SEQ_LEN_OFFSET: usize = 12;
+const Q4CK_GDN_COUNT_OFFSET: usize = 24;
+const Q4CK_PLE_COUNT_OFFSET: usize = 28;
+const Q4CK_FULL_CHUNK_COUNT_OFFSET: usize = 32;
+const Q4CK_POSITION_STRIDE_BYTES: usize = 12;
+const Q4CK_GDN_ENTRY_HEADER_BYTES: usize = 12;
+const Q4CK_GDN_CONV_LEN_OFFSET: usize = 4;
+const Q4CK_GDN_REC_LEN_OFFSET: usize = 8;
+const Q4CK_F32_BYTES: usize = 4;
+const Q4CK_PLE_ENTRY_HEADER_BYTES: usize = 12;
+const Q4CK_PLE_LEN_OFFSET: usize = 4;
+const Q4CK_CHUNK_ID_BYTES: usize = 16;
+
 /// Extract external `[u64; 2]` chunk IDs from a `Q4CK` v2 manifest slice
 /// without materializing chunks, enabling parallel `QD = 8` pre-loading before
 /// calling [`Qwen4ChunkedSnapshot::from_manifest_bytes`].
 fn scan_manifest_external_chunk_ids(bytes: &[u8]) -> Option<Vec<[u64; 2]>> {
-    if bytes.len() < 41 || &bytes[0..4] != b"Q4CK" {
+    if bytes.len() < Q4CK_HEADER_BYTES || &bytes[0..4] != Q4CK_MANIFEST_MAGIC {
         return None;
     }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if version != 2 {
+    let version = u32::from_le_bytes(
+        bytes[Q4CK_VERSION_OFFSET..Q4CK_VERSION_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    );
+    if version != Q4CK_MANIFEST_VERSION_REF {
         return None;
     }
-    let seq_len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
-    let gdn_count = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
-    let ple_count = u32::from_le_bytes(bytes[28..32].try_into().ok()?) as usize;
-    let full_chunk_count = u32::from_le_bytes(bytes[32..36].try_into().ok()?) as usize;
+    let seq_len = u32::from_le_bytes(
+        bytes[Q4CK_SEQ_LEN_OFFSET..Q4CK_SEQ_LEN_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    ) as usize;
+    let gdn_count = u32::from_le_bytes(
+        bytes[Q4CK_GDN_COUNT_OFFSET..Q4CK_GDN_COUNT_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    ) as usize;
+    let ple_count = u32::from_le_bytes(
+        bytes[Q4CK_PLE_COUNT_OFFSET..Q4CK_PLE_COUNT_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    ) as usize;
+    let full_chunk_count = u32::from_le_bytes(
+        bytes[Q4CK_FULL_CHUNK_COUNT_OFFSET..Q4CK_FULL_CHUNK_COUNT_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    ) as usize;
 
-    let mut cur = 41usize.checked_add(seq_len.checked_mul(12)?)?;
+    let mut cur =
+        Q4CK_HEADER_BYTES.checked_add(seq_len.checked_mul(Q4CK_POSITION_STRIDE_BYTES)?)?;
     if cur > bytes.len() {
         return None;
     }
     for _ in 0..gdn_count {
-        if cur.checked_add(12)? > bytes.len() {
+        if cur.checked_add(Q4CK_GDN_ENTRY_HEADER_BYTES)? > bytes.len() {
             return None;
         }
-        let conv_len = u32::from_le_bytes(bytes[cur + 4..cur + 8].try_into().ok()?) as usize;
-        let rec_len = u32::from_le_bytes(bytes[cur + 8..cur + 12].try_into().ok()?) as usize;
-        let payload = conv_len.checked_add(rec_len)?.checked_mul(4)?;
-        cur = cur.checked_add(12)?.checked_add(payload)?;
+        let conv_len = u32::from_le_bytes(
+            bytes[cur + Q4CK_GDN_CONV_LEN_OFFSET..cur + Q4CK_GDN_CONV_LEN_OFFSET + 4]
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let rec_len = u32::from_le_bytes(
+            bytes[cur + Q4CK_GDN_REC_LEN_OFFSET..cur + Q4CK_GDN_REC_LEN_OFFSET + 4]
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let payload = conv_len.checked_add(rec_len)?.checked_mul(Q4CK_F32_BYTES)?;
+        cur = cur
+            .checked_add(Q4CK_GDN_ENTRY_HEADER_BYTES)?
+            .checked_add(payload)?;
         if cur > bytes.len() {
             return None;
         }
     }
     for _ in 0..ple_count {
-        if cur.checked_add(12)? > bytes.len() {
+        if cur.checked_add(Q4CK_PLE_ENTRY_HEADER_BYTES)? > bytes.len() {
             return None;
         }
         let ple_len = usize::try_from(u64::from_le_bytes(
-            bytes[cur + 4..cur + 12].try_into().ok()?,
+            bytes[cur + Q4CK_PLE_LEN_OFFSET..cur + Q4CK_PLE_LEN_OFFSET + 8]
+                .try_into()
+                .ok()?,
         ))
         .ok()?;
-        cur = cur.checked_add(12)?.checked_add(ple_len)?;
+        cur = cur
+            .checked_add(Q4CK_PLE_ENTRY_HEADER_BYTES)?
+            .checked_add(ple_len)?;
         if cur > bytes.len() {
             return None;
         }
     }
-    let id_bytes = full_chunk_count.checked_mul(16)?;
+    let id_bytes = full_chunk_count.checked_mul(Q4CK_CHUNK_ID_BYTES)?;
     if cur.checked_add(id_bytes)? > bytes.len() {
         return None;
     }
@@ -916,10 +1000,12 @@ fn scan_manifest_external_chunk_ids(bytes: &[u8]) -> Option<Vec<[u64; 2]>> {
         let id0 = u64::from_le_bytes(bytes[cur..cur + 8].try_into().ok()?);
         let id1 = u64::from_le_bytes(bytes[cur + 8..cur + 16].try_into().ok()?);
         ids.push([id0, id1]);
-        cur += 16;
+        cur += Q4CK_CHUNK_ID_BYTES;
     }
     Some(ids)
 }
+
+type ParallelChunkLoadOutcome = (HashMap<[u64; 2], Arc<QsaKvChunk>>, Vec<([u64; 2], String)>);
 
 struct ColdChunkStoreState {
     used_bytes: u64,
@@ -964,6 +1050,7 @@ impl Qwen4ColdChunkStore {
                 entries,
             }),
             tmp_seq: AtomicU64::new(1),
+            dirty_dir: AtomicBool::new(false),
             foreground_io_active: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -980,8 +1067,17 @@ impl Qwen4ColdChunkStore {
     }
 
     fn sync_dir(&self) {
+        // Clear `dirty_dir` before `sync_data()` so any concurrent chunk rename
+        // racing with this flush re-arms the flag for the subsequent sync.
+        self.dirty_dir.store(false, Ordering::Release);
         if let Ok(dir) = File::open(&self.dir) {
             let _ = dir.sync_data();
+        }
+    }
+
+    fn flush_pending_dir_sync(&self) {
+        if self.dirty_dir.load(Ordering::Acquire) {
+            self.sync_dir();
         }
     }
 
@@ -1090,6 +1186,7 @@ impl Qwen4ColdChunkStore {
             drop(f);
             fs::rename(&tmp_path, &path)
                 .map_err(|err| format!("publish chunk {}: {err}", path.display()))?;
+            self.dirty_dir.store(true, Ordering::Release);
             Ok(())
         })();
         if let Err(err) = write_res {
@@ -1172,19 +1269,24 @@ impl Qwen4ColdChunkStore {
 
     /// Load `ids` concurrently with up to [`COLD_CHUNK_LOAD_QD`] (`8`) parallel
     /// `F_NOCACHE` reader threads + parallel CRC32C verification.
-    fn load_chunks_parallel(
-        &self,
-        ids: &[[u64; 2]],
-    ) -> Result<HashMap<[u64; 2], Arc<QsaKvChunk>>, String> {
+    ///
+    /// Returns `(loaded, failed)` so intact chunks are preserved even when one
+    /// `.q4c` file is corrupt or missing; callers can inspect or salvage intact
+    /// entries and log or fail cleanly on `failed`.
+    fn load_chunks_parallel(&self, ids: &[[u64; 2]]) -> ParallelChunkLoadOutcome {
         if ids.is_empty() {
-            return Ok(HashMap::new());
+            return (HashMap::new(), Vec::new());
         }
         let _fg_guard = self.begin_foreground_io();
         if ids.len() == 1 {
-            let chunk = self.load_chunk(ids[0])?;
-            let mut out = HashMap::with_capacity(1);
-            out.insert(ids[0], chunk);
-            return Ok(out);
+            return match self.load_chunk(ids[0]) {
+                Ok(chunk) => {
+                    let mut out = HashMap::with_capacity(1);
+                    out.insert(ids[0], chunk);
+                    (out, Vec::new())
+                }
+                Err(err) => (HashMap::new(), vec![(ids[0], err)]),
+            };
         }
         type ChunkLoadSlot = Mutex<Option<Result<Arc<QsaKvChunk>, String>>>;
         let worker_count = ids.len().min(COLD_CHUNK_LOAD_QD);
@@ -1207,15 +1309,25 @@ impl Qwen4ColdChunkStore {
             }
         });
 
-        let mut out = HashMap::with_capacity(ids.len());
+        let mut loaded = HashMap::with_capacity(ids.len());
+        let mut failed = Vec::new();
         for (idx, slot) in slots.into_iter().enumerate() {
-            let res = slot
-                .into_inner()
-                .unwrap_or_else(|p| p.into_inner())
-                .ok_or_else(|| "parallel cold chunk worker dropped result".to_string())?;
-            out.insert(ids[idx], res?);
+            match slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                Some(Ok(chunk)) => {
+                    loaded.insert(ids[idx], chunk);
+                }
+                Some(Err(err)) => {
+                    failed.push((ids[idx], err));
+                }
+                None => {
+                    failed.push((
+                        ids[idx],
+                        "parallel cold chunk worker dropped result".to_string(),
+                    ));
+                }
+            }
         }
-        Ok(out)
+        (loaded, failed)
     }
 
     /// Refresh LRU recency in memory (zero disk I/O) for chunks hit in hot RAM
@@ -1256,6 +1368,17 @@ impl Qwen4ColdChunkStore {
             .unwrap_or_else(|p| p.into_inner())
             .entries
             .len()
+    }
+
+    #[cfg(test)]
+    fn is_dir_dirty(&self) -> bool {
+        self.dirty_dir.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Qwen4ColdChunkStore {
+    fn drop(&mut self) {
+        self.flush_pending_dir_sync();
     }
 }
 
@@ -1483,10 +1606,19 @@ impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
                     self.base.full_chunks.iter().map(|(id, _)| *id).collect();
                 let mut wrote_any = false;
                 for (id, chunk) in &self.base.full_chunks {
-                    if store.ensure_persisted(*id, chunk, &protected)? {
-                        wrote_any = true;
-                        if store.is_foreground_io_active() {
-                            std::thread::sleep(COLD_CHUNK_FOREGROUND_YIELD);
+                    match store.ensure_persisted(*id, chunk, &protected) {
+                        Ok(true) => {
+                            wrote_any = true;
+                            if store.is_foreground_io_active() {
+                                std::thread::sleep(COLD_CHUNK_FOREGROUND_YIELD);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            if wrote_any {
+                                store.flush_pending_dir_sync();
+                            }
+                            return Err(err);
                         }
                     }
                 }
@@ -1573,7 +1705,28 @@ impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
                     }
                 }
                 if !missing.is_empty() {
-                    store.load_chunks_parallel(&missing)?
+                    let (loaded, failed) = store.load_chunks_parallel(&missing);
+                    if !failed.is_empty() {
+                        for (bad_id, err) in &failed {
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = qwen4::MODEL_TYPE,
+                                "cold chunk {:016x}{:016x} parallel preload failed: {err}",
+                                bad_id[0],
+                                bad_id[1]
+                            );
+                        }
+                        let (first_id, first_err) = &failed[0];
+                        return Err(format!(
+                            "failed to load {}/{} cold chunks (loaded {} intact; first {:016x}{:016x}: {first_err})",
+                            failed.len(),
+                            missing.len(),
+                            loaded.len(),
+                            first_id[0],
+                            first_id[1],
+                        ));
+                    }
+                    loaded
                 } else {
                     HashMap::new()
                 }
@@ -2087,6 +2240,9 @@ impl<C> Qwen4PrefixCache<C> {
             std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
         }
         let _ = state.tier.tick(flush_ms);
+        if let Some(store) = &state.chunk_store {
+            store.flush_pending_dir_sync();
+        }
         state.tier.shutdown();
     }
 }
@@ -2446,6 +2602,9 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                             {
                                 break;
                             }
+                        }
+                        if let Some(store) = &worker_store {
+                            store.flush_pending_dir_sync();
                         }
                     })
                     .ok();
@@ -3150,21 +3309,26 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         if !has_deeper_continuation {
             let new_len = prefix_tokens.len();
             let step = self.page_size.max(1);
-            // Walk ancestors strictly deepest-to-shallowest (independent of LRU
-            // order in `self.entries`) so the deepest representative in each
-            // recent 4K bucket and each older 16K stride bucket survives.
-            let mut ancestors: Vec<(usize, usize)> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, entry)| {
-                    let old_len = entry.tokens.len();
-                    (entry.namespace_hash == ns
-                        && old_len < new_len
-                        && prefix_tokens.starts_with(&entry.tokens))
-                    .then_some((idx, old_len))
-                })
-                .collect();
+            // Collect ancestors of `prefix_tokens` and the maximum LCP of any
+            // diverging branch in the same namespace in one O(n * L) pass.
+            // Because every ancestor `a` is a prefix of `prefix_tokens`, another
+            // entry `other` diverges from `a` iff `other` diverges from
+            // `prefix_tokens` (`lcp < other.len() && lcp < new_len`) with
+            // `lcp >= a.len()`, turning the per-ancestor check into O(1).
+            let mut ancestors: Vec<(usize, usize)> = Vec::new();
+            let mut max_branch_lcp: Option<usize> = None;
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.namespace_hash != ns {
+                    continue;
+                }
+                let lcp = common_prefix_len(&entry.tokens, &prefix_tokens);
+                let old_len = entry.tokens.len();
+                if lcp == old_len && old_len < new_len {
+                    ancestors.push((idx, old_len));
+                } else if lcp < old_len && lcp < new_len {
+                    max_branch_lcp = Some(max_branch_lcp.map_or(lcp, |cur| cur.max(lcp)));
+                }
+            }
             ancestors.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
             let mut kept_recent_buckets: HashSet<usize> = HashSet::new();
             let mut kept_stride_buckets: HashSet<usize> = HashSet::new();
@@ -3172,15 +3336,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             let mut retire_indices = Vec::new();
             for (idx, old_len) in ancestors {
                 // Protect any ancestor that another distinct branch diverges from.
-                let is_branched = self.entries.iter().enumerate().any(|(other_idx, other)| {
-                    other_idx != idx
-                        && other.namespace_hash == ns
-                        && other.tokens.len() > old_len
-                        && other.tokens.starts_with(&self.entries[idx].tokens)
-                        && !prefix_tokens.starts_with(&other.tokens)
-                        && !other.tokens.starts_with(&prefix_tokens)
-                });
-                if is_branched {
+                if max_branch_lcp.is_some_and(|lcp| lcp >= old_len) {
                     continue;
                 }
                 // Non-page-aligned prior turn heads cannot persist to cold tier
@@ -3473,19 +3629,38 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             return Vec::new();
         }
         let len = self.entries.len();
+        // Sort indices lexicographically by `(namespace_hash, tokens)`. In
+        // sorted order, any strict extension of `entry_i` in the same namespace
+        // forces the immediately following distinct entry to also start with
+        // `entry_i`, reducing leaf detection from O(n^2 * L) to O(n log n).
+        let mut order: Vec<usize> = (0..len).collect();
+        order.sort_unstable_by(|&a, &b| {
+            self.entries[a]
+                .namespace_hash
+                .cmp(&self.entries[b].namespace_hash)
+                .then_with(|| self.entries[a].tokens.cmp(&self.entries[b].tokens))
+        });
         let mut is_leaf = vec![true; len];
-        for (i, entry_i) in self.entries.iter().enumerate() {
-            for (j, entry_j) in self.entries.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                if entry_j.namespace_hash == entry_i.namespace_hash
-                    && entry_j.tokens.len() > entry_i.tokens.len()
-                    && entry_j.tokens.starts_with(&entry_i.tokens)
-                {
-                    is_leaf[i] = false;
-                    break;
-                }
+        for pos in (0..len.saturating_sub(1)).rev() {
+            let i = order[pos];
+            let next = order[pos + 1];
+            let entry_i = &self.entries[i];
+            let entry_next = &self.entries[next];
+            if entry_next.namespace_hash != entry_i.namespace_hash {
+                continue;
+            }
+            let cur_len = entry_i.tokens.len();
+            let next_len = entry_next.tokens.len();
+            if next_len == cur_len && entry_next.tokens == entry_i.tokens {
+                is_leaf[i] = is_leaf[next];
+            } else if next_len > cur_len
+                && (cur_len == 0
+                    || (entry_next.tokens[0] == entry_i.tokens[0]
+                        && entry_next.tokens[cur_len / 2] == entry_i.tokens[cur_len / 2]
+                        && entry_next.tokens[cur_len - 1] == entry_i.tokens[cur_len - 1]))
+                && entry_next.tokens.starts_with(&entry_i.tokens)
+            {
+                is_leaf[i] = false;
             }
         }
         let mut protected = vec![false; len];
@@ -4667,18 +4842,20 @@ struct PrefillCommitScratch {
 /// tail continuation (`S6`) when set to `1`/`true`/`yes`/`on`. Enabled by default.
 const DISABLE_DRAFT_AHEAD_ENV: &str = "GENIE_DISABLE_DRAFT_AHEAD";
 
+/// Return `true` when `GENIE_DISABLE_DRAFT_AHEAD` is set to a truthy value
+/// (`1`/`true`/`yes`/`on`), disabling speculative `draft_ahead`.
 fn parse_disable_draft_ahead_env(raw: Option<&str>) -> bool {
     let Some(val) = raw else {
-        return true;
+        return false;
     };
-    !matches!(
+    matches!(
         val.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
 }
 
 fn draft_ahead_enabled() -> bool {
-    parse_disable_draft_ahead_env(std::env::var(DISABLE_DRAFT_AHEAD_ENV).ok().as_deref())
+    !parse_disable_draft_ahead_env(std::env::var(DISABLE_DRAFT_AHEAD_ENV).ok().as_deref())
 }
 
 struct PendingDraftAhead {
@@ -7676,6 +7853,8 @@ struct Qwen4CkptInFlightGate {
     cvar: Condvar,
 }
 
+const CHECKPOINT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Qwen4CkptInFlightGate {
     fn new() -> Self {
         Self {
@@ -7714,6 +7893,29 @@ impl Qwen4CkptInFlightGate {
         page_size: usize,
         current_hot_depth: usize,
     ) {
+        if !self.wait_for_matching_prefix_with_timeout(
+            prompt_tokens,
+            page_size,
+            current_hot_depth,
+            CHECKPOINT_WAIT_TIMEOUT,
+        ) {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = qwen4::MODEL_TYPE,
+                "timed out waiting {:?} for in-flight prefix checkpoint; falling back to prefill",
+                CHECKPOINT_WAIT_TIMEOUT
+            );
+        }
+    }
+
+    fn wait_for_matching_prefix_with_timeout(
+        &self,
+        prompt_tokens: &[u32],
+        page_size: usize,
+        current_hot_depth: usize,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         while guard.active.iter().any(|(_, in_flight_tokens)| {
             has_matching_prefix_overlap(
@@ -7723,8 +7925,30 @@ impl Qwen4CkptInFlightGate {
                 current_hot_depth,
             )
         }) {
-            guard = self.cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                let still_active = guard.active.iter().any(|(_, in_flight_tokens)| {
+                    has_matching_prefix_overlap(
+                        in_flight_tokens,
+                        prompt_tokens,
+                        page_size,
+                        current_hot_depth,
+                    )
+                });
+                return !still_active;
+            }
         }
+        true
     }
 }
 
@@ -7761,84 +7985,105 @@ impl Qwen4CkptPersistWorker {
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     let job_id = job.job_id;
-                    let depth = job.prefix_tokens.len();
-                    let materialized = match job.payload {
-                        PendingCkptPayload::HostSnapshot {
-                            snap,
-                            gdn_i8,
-                            drafter_snap,
-                        } => Ok((snap, gdn_i8, drafter_snap, None, None)),
-                        PendingCkptPayload::GpuCapture {
-                            slot,
-                            host_meta,
-                            drafter_captured_on_gpu,
-                            drafter_snap_fallback,
-                            shared_full_chunks,
-                        } => {
-                            let res = slot.gpu_cap.materialize_chunked(&host_meta).and_then(
-                                |(snap, gdn_i8)| {
-                                    let drafter_snap = if drafter_captured_on_gpu {
-                                        let Some(dcap) = slot.drafter_cap.as_ref() else {
-                                            return Err(Qwen4ModelError::InvalidSession(
-                                                "missing drafter GPU capture slot".to_owned(),
-                                            ));
-                                        };
-                                        let dsnap = dcap.materialize().map_err(|err| {
-                                            Qwen4ModelError::InvalidSnapshot(err.to_string())
-                                        })?;
-                                        Some(dsnap)
-                                    } else {
-                                        drafter_snap_fallback
-                                    };
-                                    Ok((snap, gdn_i8, drafter_snap))
-                                },
-                            );
-                            match res {
-                                Ok((snap, gdn_i8, drafter_snap)) => {
-                                    Ok((snap, gdn_i8, drafter_snap, Some(slot), shared_full_chunks))
-                                }
-                                Err(_) => {
-                                    let _ = slot_return_tx.send(slot);
-                                    Err(())
-                                }
-                            }
-                        }
-                    };
-                    if let Ok((snap, gdn_i8, drafter_snap, returned_slot, shared_full_chunks)) =
-                        materialized
-                    {
-                        if let Some(shared) = shared_full_chunks {
-                            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                            if snap.full_chunks.len() > guard.len() {
-                                *guard = snap.full_chunks.clone();
-                            }
-                        }
-                        if let Some(slot) = returned_slot {
-                            let _ = slot_return_tx.send(slot);
-                        }
-                        let ckpt = match gdn_i8 {
-                            Some(gdn_i8) => {
-                                Qwen4CachedCheckpoint::from_gpu_i8_parts(snap, gdn_i8, drafter_snap)
-                            }
-                            None => Qwen4CachedCheckpoint::from_parts(
+                    let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let depth = job.prefix_tokens.len();
+                        let materialized = match job.payload {
+                            PendingCkptPayload::HostSnapshot {
                                 snap,
-                                job.cached_state_format,
+                                gdn_i8,
                                 drafter_snap,
-                            ),
-                        };
-                        let tokens_owned = Arc::unwrap_or_clone(job.prefix_tokens);
-                        let inserted = {
-                            let mut cache = prefix_cache.lock().unwrap_or_else(|p| p.into_inner());
-                            cache.insert(tokens_owned, Arc::new(ckpt))
-                        };
-                        if inserted {
-                            if let Some(slot) = job.cache_creation_slot {
-                                slot.fetch_max(
-                                    depth.saturating_sub(job.cached_tokens),
-                                    Ordering::Release,
+                            } => Ok((snap, gdn_i8, drafter_snap, None, None)),
+                            PendingCkptPayload::GpuCapture {
+                                slot,
+                                host_meta,
+                                drafter_captured_on_gpu,
+                                drafter_snap_fallback,
+                                shared_full_chunks,
+                            } => {
+                                let res = slot.gpu_cap.materialize_chunked(&host_meta).and_then(
+                                    |(snap, gdn_i8)| {
+                                        let drafter_snap = if drafter_captured_on_gpu {
+                                            let Some(dcap) = slot.drafter_cap.as_ref() else {
+                                                return Err(Qwen4ModelError::InvalidSession(
+                                                    "missing drafter GPU capture slot".to_owned(),
+                                                ));
+                                            };
+                                            let dsnap = dcap.materialize().map_err(|err| {
+                                                Qwen4ModelError::InvalidSnapshot(err.to_string())
+                                            })?;
+                                            Some(dsnap)
+                                        } else {
+                                            drafter_snap_fallback
+                                        };
+                                        Ok((snap, gdn_i8, drafter_snap))
+                                    },
                                 );
+                                match res {
+                                    Ok((snap, gdn_i8, drafter_snap)) => Ok((
+                                        snap,
+                                        gdn_i8,
+                                        drafter_snap,
+                                        Some(slot),
+                                        shared_full_chunks,
+                                    )),
+                                    Err(_) => {
+                                        let _ = slot_return_tx.send(slot);
+                                        Err(())
+                                    }
+                                }
+                            }
+                        };
+                        if let Ok((snap, gdn_i8, drafter_snap, returned_slot, shared_full_chunks)) =
+                            materialized
+                        {
+                            if let Some(shared) = shared_full_chunks {
+                                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                                if snap.full_chunks.len() > guard.len() {
+                                    *guard = snap.full_chunks.clone();
+                                }
+                            }
+                            if let Some(slot) = returned_slot {
+                                let _ = slot_return_tx.send(slot);
+                            }
+                            let ckpt = match gdn_i8 {
+                                Some(gdn_i8) => Qwen4CachedCheckpoint::from_gpu_i8_parts(
+                                    snap,
+                                    gdn_i8,
+                                    drafter_snap,
+                                ),
+                                None => Qwen4CachedCheckpoint::from_parts(
+                                    snap,
+                                    job.cached_state_format,
+                                    drafter_snap,
+                                ),
+                            };
+                            let tokens_owned = Arc::unwrap_or_clone(job.prefix_tokens);
+                            let inserted = {
+                                let mut cache =
+                                    prefix_cache.lock().unwrap_or_else(|p| p.into_inner());
+                                cache.insert(tokens_owned, Arc::new(ckpt))
+                            };
+                            if inserted {
+                                if let Some(slot) = job.cache_creation_slot {
+                                    slot.fetch_max(
+                                        depth.saturating_sub(job.cached_tokens),
+                                        Ordering::Release,
+                                    );
+                                }
                             }
                         }
+                    }));
+                    if let Err(payload) = run_res {
+                        let panic_msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("non-string panic payload");
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = qwen4::MODEL_TYPE,
+                            "checkpoint persist job {job_id} panicked ({panic_msg}); releasing in-flight gate"
+                        );
                     }
                     worker_in_flight.finish(job_id);
                 }
@@ -13336,6 +13581,16 @@ impl Qwen4Resident {
                 da_state
                     .wait_idle()
                     .map_err(|e| GenerationError::Device(e.to_string()))?;
+                // Read every lane's GPU metadata up front before mutating any
+                // lane state so a metadata read error never leaves lanes half-rolled-back.
+                let mut lane_metas: Vec<DraftAheadLaneMeta> = Vec::with_capacity(surviving.len());
+                for (orig_idx, _, _) in &surviving {
+                    lane_metas.push(
+                        da_state
+                            .read_lane_meta(*orig_idx)
+                            .map_err(|e| GenerationError::Device(e.to_string()))?,
+                    );
+                }
                 let sliding_window = self
                     .speculator
                     .as_mut()
@@ -13348,10 +13603,7 @@ impl Qwen4Resident {
                     })
                     .unwrap_or(usize::MAX);
                 let mut recycle_wrapped_spec_lanes: Vec<Qwen4SpecLane> = Vec::new();
-                for (orig_idx, lane, _) in &mut surviving {
-                    let meta = da_state
-                        .read_lane_meta(*orig_idx)
-                        .map_err(|e| GenerationError::Device(e.to_string()))?;
+                for ((orig_idx, lane, _), meta) in surviving.iter_mut().zip(lane_metas) {
                     let snap = snap_positions[*orig_idx];
                     let host_kept = host_kept_counts[*orig_idx];
                     let gpu_kept = meta.kept_count;
@@ -14754,9 +15006,17 @@ impl Resident for Qwen4Resident {
         // Drop freed multi-hundred-MiB checkpoint `Arc`s off the main decode
         // thread so XNU VM unmap never stalls Token-1 -> Token-2 ITL.
         if !evicted.is_empty() {
-            let _ = std::thread::Builder::new()
+            let evicted_count = evicted.len();
+            if let Err(err) = std::thread::Builder::new()
                 .name("genie-q4-evict-drop".to_string())
-                .spawn(move || drop(evicted));
+                .spawn(move || drop(evicted))
+            {
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = qwen4::MODEL_TYPE,
+                    "failed to spawn background prefix-cache eviction drop thread for {evicted_count} entries ({err}); evicted entries dropped inline"
+                );
+            }
         }
         for session in &mut self.free_sessions {
             session.release_non_resident_pages();
@@ -16513,6 +16773,7 @@ mod tests {
         let dir = temp_dir("qd8_parallel_chunks");
         let store = Qwen4ColdChunkStore::open(dir.clone(), 64 * 1024 * 1024).unwrap();
         let protected = HashSet::new();
+        assert!(!store.is_dir_dirty());
 
         // Persist 12 distinct chunks (> QD = 8) to exercise parallel work-stealing across all 8 workers.
         let mut expected = Vec::new();
@@ -16527,23 +16788,40 @@ mod tests {
                 pooled_layers: vec![vec![(i as u8).wrapping_add(33); 256]; 2],
             };
             assert!(store.ensure_persisted(id, &chunk, &protected).unwrap());
+            assert!(
+                store.is_dir_dirty(),
+                "publishing a new chunk must mark directory dirty until synced"
+            );
             // Re-persisting an existing chunk is a no-op (`Ok(false)`).
             assert!(!store.ensure_persisted(id, &chunk, &protected).unwrap());
             expected.push((id, chunk));
         }
         store.sync_dir();
+        assert!(
+            !store.is_dir_dirty(),
+            "sync_dir must clear the dirty_dir flag"
+        );
+        // Re-persisting an already-present chunk must not re-arm dirty_dir.
+        assert!(!store
+            .ensure_persisted(expected[0].0, &expected[0].1, &protected)
+            .unwrap());
+        assert!(!store.is_dir_dirty());
 
         let ids: Vec<[u64; 2]> = expected.iter().map(|(id, _)| *id).collect();
-        let loaded = store
-            .load_chunks_parallel(&ids)
-            .expect("QD=8 parallel F_NOCACHE load must succeed");
+        let (loaded, failed) = store.load_chunks_parallel(&ids);
+        assert!(
+            failed.is_empty(),
+            "QD=8 parallel F_NOCACHE load must succeed: {failed:?}"
+        );
         assert_eq!(loaded.len(), expected.len());
         for (id, exp_chunk) in &expected {
             let got = loaded.get(id).expect("missing chunk id");
             assert_eq!(got.as_ref(), exp_chunk);
         }
 
-        // Negative control 1: CRC mismatch on chunk #5 must fail and invalidate that file.
+        // Negative control 1 (T03): CRC mismatch on chunk #5 must invalidate that
+        // file, report only that chunk in `failed`, and STILL return all 11 intact
+        // chunks without discarding successful preads.
         let bad_id = expected[5].0;
         let bad_path = store.chunk_path(bad_id);
         let mut raw = fs::read(&bad_path).unwrap();
@@ -16551,15 +16829,203 @@ mod tests {
             *last ^= 0x5A;
         }
         fs::write(&bad_path, raw).unwrap();
-        assert!(store.load_chunks_parallel(&ids).is_err());
+        let (partial_loaded, partial_failed) = store.load_chunks_parallel(&ids);
+        assert_eq!(partial_failed.len(), 1);
+        assert_eq!(partial_failed[0].0, bad_id);
+        assert_eq!(partial_loaded.len(), expected.len() - 1);
+        assert!(!partial_loaded.contains_key(&bad_id));
+        for (id, exp_chunk) in &expected {
+            if *id == bad_id {
+                continue;
+            }
+            let got = partial_loaded
+                .get(id)
+                .expect("intact chunk must be preserved in partial parallel load");
+            assert_eq!(got.as_ref(), exp_chunk);
+        }
         assert!(!bad_path.exists(), "corrupt chunk must be invalidated");
+
+        // Verify `flush_pending_dir_sync` flushes newly written chunk and clears dirty flag.
+        let extra_id = [0xC000, 0xD000];
+        assert!(store
+            .ensure_persisted(extra_id, &expected[0].1, &protected)
+            .unwrap());
+        assert!(store.is_dir_dirty());
+        store.flush_pending_dir_sync();
+        assert!(!store.is_dir_dirty());
 
         // Negative control 2: trailing garbage byte rejected by streaming reader.
         let mut payload = expected[0].1.to_bytes();
         payload.push(0xFF);
         assert!(read_qsa_kv_chunk_from_reader(payload.as_slice(), payload.len() as u64).is_err());
 
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_manifest_external_chunk_ids_matches_from_manifest_bytes() {
+        let make_chunk = |seed: u8| {
+            Arc::new(QsaKvChunk {
+                token_count: QWEN4_KV_CHUNK_TOKENS,
+                kv_format: metal::kv_pool::KvFormat::Bf16,
+                indexer_format: QsaIndexerFormat::Bf16,
+                k_layers: vec![vec![seed; 64]; 2],
+                v_layers: vec![vec![seed.wrapping_add(1); 64]; 2],
+                pooled_layers: vec![vec![seed.wrapping_add(2); 32]; 2],
+            })
+        };
+        let chunk_ids = [
+            [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64],
+            [0xAAAA_BBBB_CCCC_DDDDu64, 0x0102_0304_0506_0708u64],
+            [0xDEAD_BEEF_CAFE_BABEu64, 0xFEDC_BA98_7654_3210u64],
+        ];
+        let full_chunks: Vec<([u64; 2], Arc<QsaKvChunk>)> = chunk_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, make_chunk((idx as u8) + 10)))
+            .collect();
+        let ple_state = qwen4::ple::PleState::new(3, 4, 8, 248_046).unwrap();
+        let snap = Qwen4ChunkedSnapshot {
+            seq_len: 5,
+            kv_format: metal::kv_pool::KvFormat::Bf16,
+            indexer_format: QsaIndexerFormat::Bf16,
+            num_layers: 4,
+            compress_ratio: 4,
+            positions: vec![[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4]],
+            gdn_layers: vec![
+                GdnSnapshotEntry {
+                    layer_idx: 0,
+                    conv_state: vec![1.0, 2.0, 3.0],
+                    recurrent_state: vec![4.0, 5.0],
+                },
+                GdnSnapshotEntry {
+                    layer_idx: 2,
+                    conv_state: vec![6.0],
+                    recurrent_state: vec![7.0, 8.0, 9.0, 10.0],
+                },
+            ],
+            ple_layers: vec![qwen4::model::PleSnapshotEntry {
+                layer_idx: 1,
+                state: ple_state,
+            }],
+            full_chunks: full_chunks.clone(),
+            tail_chunk: Some((*make_chunk(99)).clone()),
+            qsa_tail_raw_keys: vec![vec![0.5, -0.5], vec![1.5, -1.5]],
+        };
+
+        let mut manifest_bytes = Vec::with_capacity(snap.manifest_encoded_byte_len());
+        snap.write_manifest_to(&mut |slice| manifest_bytes.extend_from_slice(slice));
+
+        let scanned = scan_manifest_external_chunk_ids(&manifest_bytes)
+            .expect("Q4CK v2 manifest must scan cleanly");
+        let chunk_map: HashMap<[u64; 2], Arc<QsaKvChunk>> = full_chunks.into_iter().collect();
+        let mut resolved = Vec::new();
+        let restored = Qwen4ChunkedSnapshot::from_manifest_bytes(&manifest_bytes, |id| {
+            resolved.push(id);
+            chunk_map.get(&id).cloned().ok_or_else(|| {
+                Qwen4ModelError::InvalidSnapshot(format!("missing chunk {id:016x?}"))
+            })
+        })
+        .expect("from_manifest_bytes must decode Q4CK v2 manifest");
+
+        assert_eq!(scanned, resolved);
+        assert_eq!(scanned, chunk_ids.to_vec());
+        assert_eq!(restored, snap);
+
+        // Negative controls: inline Q4CK v1 bytes and truncated manifests return None.
+        let inline_v1 = snap.to_bytes();
+        assert!(scan_manifest_external_chunk_ids(&inline_v1).is_none());
+        assert!(
+            scan_manifest_external_chunk_ids(&manifest_bytes[..Q4CK_HEADER_BYTES - 1]).is_none()
+        );
+    }
+
+    #[test]
+    fn insert_hot_only_and_evict_warn_bytes_preserve_branches_and_leaves() {
+        let page_size = 32usize;
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 64 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_session_bytes: 64 * 1024 * 1024,
+            admission_total_bytes: 64 * 1024 * 1024,
+            salt: "qwen4-t04-t05".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = Qwen4PrefixCache::<FakeSnapshot>::open(
+            &cfg,
+            "qwen4_moe/2",
+            "weights-t04-t05",
+            "layout-t04-t05",
+            None,
+        )
+        .unwrap();
+
+        // T04: shared ancestor chain with one diverging branch at depth 320
+        // (same 4K bucket as 640 and 960). Extending main chain to 1,280 must
+        // keep branched ancestor 320 while retiring unbranched same-bucket
+        // non-aligned intermediate 500.
+        let main_chain: Vec<u32> = (1u32..=1_280).collect();
+        let mut alt_branch = main_chain[..320].to_vec();
+        alt_branch.extend(90_000u32..90_400);
+        let now = Instant::now();
+        for &(depth, tag) in &[(320usize, 1u8), (500, 2), (640, 3)] {
+            cache.insert_hot_only(
+                main_chain[..depth].to_vec(),
+                Arc::new(FakeSnapshot {
+                    seq_len: depth,
+                    payload_len: 1024,
+                    tag,
+                }),
+                now,
+            );
+        }
+        cache.insert_hot_only(
+            alt_branch.clone(),
+            Arc::new(FakeSnapshot {
+                seq_len: alt_branch.len(),
+                payload_len: 1024,
+                tag: 4,
+            }),
+            now,
+        );
+        cache.insert_hot_only(
+            main_chain.clone(),
+            Arc::new(FakeSnapshot {
+                seq_len: main_chain.len(),
+                payload_len: 1024,
+                tag: 5,
+            }),
+            now,
+        );
+        assert!(
+            cache.entries.iter().any(|e| e.tokens == main_chain[..320]),
+            "branched ancestor at depth 320 must be protected by max_branch_lcp"
+        );
+        assert!(
+            !cache.entries.iter().any(|e| e.tokens.len() == 500),
+            "unbranched non-aligned intermediate at depth 500 must be retired"
+        );
+
+        // T05: verify sorted leaf classification evicts all non-leaf ancestors
+        // (320, 640) before touching either branch leaf (`alt_branch`, `main_chain`).
+        let evicted = cache.evict_warn_bytes(2048, 2);
+        let evicted_lens: HashSet<usize> = evicted.iter().map(|(t, _)| t.len()).collect();
+        assert!(
+            evicted_lens.contains(&320) || evicted_lens.contains(&640),
+            "non-leaf ancestors must be evicted before branch leaves: {evicted_lens:?}"
+        );
+        assert!(
+            cache.entries.iter().any(|e| e.tokens == alt_branch),
+            "protected branch leaf alt_branch must survive warn eviction"
+        );
+        assert!(
+            cache.entries.iter().any(|e| e.tokens == main_chain),
+            "protected branch leaf main_chain must survive warn eviction"
+        );
     }
 
     #[test]
@@ -16603,6 +17069,24 @@ mod tests {
             "matching in-flight checkpoint with >= page_size gain must block until complete"
         );
         releaser.join().unwrap();
+
+        // 4. Stalled in-flight checkpoint must return after the bounded timeout
+        //    instead of deadlocking callers forever.
+        let stalled_id = gate.register(Arc::new(conv_a_ckpt));
+        let t3 = Instant::now();
+        let completed = gate.wait_for_matching_prefix_with_timeout(
+            &conv_a_next,
+            page_size,
+            128,
+            Duration::from_millis(40),
+        );
+        assert!(!completed, "stalled checkpoint wait must report timeout");
+        assert!(
+            t3.elapsed() >= Duration::from_millis(30) && t3.elapsed() < Duration::from_secs(1),
+            "bounded timeout wait elapsed {:?}",
+            t3.elapsed()
+        );
+        gate.finish(stalled_id);
     }
 
     #[test]
@@ -19255,15 +19739,15 @@ mod tests {
 
         #[test]
         fn parse_disable_draft_ahead_env_defaults_enabled_and_honors_opt_out() {
-            assert!(parse_disable_draft_ahead_env(None));
-            assert!(parse_disable_draft_ahead_env(Some("")));
-            assert!(parse_disable_draft_ahead_env(Some("0")));
-            assert!(parse_disable_draft_ahead_env(Some("false")));
-            assert!(!parse_disable_draft_ahead_env(Some("1")));
-            assert!(!parse_disable_draft_ahead_env(Some("true")));
-            assert!(!parse_disable_draft_ahead_env(Some("TRUE")));
-            assert!(!parse_disable_draft_ahead_env(Some("yes")));
-            assert!(!parse_disable_draft_ahead_env(Some("on")));
+            assert!(!parse_disable_draft_ahead_env(None));
+            assert!(!parse_disable_draft_ahead_env(Some("")));
+            assert!(!parse_disable_draft_ahead_env(Some("0")));
+            assert!(!parse_disable_draft_ahead_env(Some("false")));
+            assert!(parse_disable_draft_ahead_env(Some("1")));
+            assert!(parse_disable_draft_ahead_env(Some("true")));
+            assert!(parse_disable_draft_ahead_env(Some("TRUE")));
+            assert!(parse_disable_draft_ahead_env(Some("yes")));
+            assert!(parse_disable_draft_ahead_env(Some("on")));
         }
 
         #[test]
