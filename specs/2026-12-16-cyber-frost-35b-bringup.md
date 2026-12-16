@@ -1,6 +1,6 @@
 # Spec: Cyber-Frost-35B and Cyber-Frost-35B-DFlash2 Bring-Up
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary
