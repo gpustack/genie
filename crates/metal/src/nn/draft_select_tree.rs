@@ -1233,13 +1233,12 @@ mod tests {
                     if top_tok.is_none() {
                         top_tok = Some(tok);
                     }
-                    let raw_p = ref_cal_estimate(
+                    let dr = ref_cal_estimate(
                         desc.calibration_slope,
                         desc.calibration_intercepts,
                         q,
                         slot,
                     );
-                    let dr = if q < 0.10 { raw_p.min(q * 1.2) } else { raw_p };
                     drawn.push((tok, k, dr, clp));
                 }
                 let mut left = 1.0f32;
