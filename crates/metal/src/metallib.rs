@@ -1098,6 +1098,13 @@ pub const RELPOS_ATTENTION_SPLIT_KERNEL_STEM: &str = "nn_relpos_attention_split"
 /// The GPU tree topology packing function committed in `nn_relpos_attention_split.metal`.
 pub const RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS: &[&str] = &["pack_relpos_gpu_tree_inputs"];
 
+/// The file stem whose sidecar declares the portable bidirectional multi-head
+/// cross-attention kernels (`nn_cross_attn.metal`).
+pub const CROSS_ATTN_KERNEL_STEM: &str = "nn_cross_attn";
+
+/// The MSL functions committed unconditionally in `nn_cross_attn.metal`.
+pub const CROSS_ATTN_KERNEL_FUNCTIONS: &[&str] = &["cross_attn_f32", "cross_attn_bf16"];
+
 /// The GPU families the selection table declares for one kernel.
 ///
 /// The families are the ones the kernel's own sidecar declares, so this is a
@@ -1393,6 +1400,7 @@ mod tests {
             super::IHC_ENGRAM_KERNEL_STEM,
             super::GATED_HC_KERNEL_STEM,
             super::DRAFT_SELECT_TREE_KERNEL_STEM,
+            super::CROSS_ATTN_KERNEL_STEM,
         ] {
             for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
                 assert!(
@@ -1598,6 +1606,10 @@ mod tests {
             (
                 "RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS",
                 super::RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS,
+            ),
+            (
+                "CROSS_ATTN_KERNEL_FUNCTIONS",
+                super::CROSS_ATTN_KERNEL_FUNCTIONS,
             ),
             ("GATED_HC_KERNELS", crate::nn::gated_hc::GATED_HC_KERNELS),
             (

@@ -45,6 +45,7 @@ use metal::nn::{
 };
 use serde::{Deserialize, Serialize};
 
+mod cross_attn_suites;
 mod gated_hc_suites;
 mod hc_bf16_suites;
 mod metal4_tree_suites;
@@ -86,6 +87,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "bf16_splitk",
     "gdn_decode_fused_sg8_sg16",
     "dflash_draft_ahead",
+    "cross_attn",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -260,6 +262,7 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "dflash_draft_ahead" => {
             metal4_tree_suites::verify_dflash_draft_ahead_tree_and_linear(inject_perturbation)
         }
+        "cross_attn" => cross_attn_suites::verify_cross_attn(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

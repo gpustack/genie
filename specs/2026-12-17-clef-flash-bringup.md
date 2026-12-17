@@ -228,8 +228,10 @@ crates/
 │   ├── qwen3_5/src/
 │   │   ├── config.rs                      # Vision out_hidden_size == text.hidden_size validation
 │   │   ├── vision.rs                      # Parameterized out_hidden_size (4096/5120) merger & schema helpers
-│   │   ├── model.rs                       # Q5G64 TensorOps/skinny kernels, post-norm chunk capture, skip lm_head repack
-│   │   └── joint_schema.rs                # JointSchemaHead aligned loader, encode_record, Apple8/Apple10 Metal forward
+│   │   └── model.rs                       # Q5G64 TensorOps/skinny kernels, post-norm chunk capture, skip lm_head repack
+│   ├── joint_schema/                      # Standalone backbone-agnostic decision-head crate (mirrors dflash2)
+│   │   ├── Cargo.toml                     # Depends on metal + serde/serde_json only (zero backbone coupling)
+│   │   └── src/{lib.rs,config.rs,weights.rs,encode.rs,head.rs}
 │   └── ane/src/{tower.rs,vision.rs}       # Preserved 5120-compatible ANE tower checks
 ├── engine/src/
 │   ├── clef_resident.rs                   # Decision resident, chunked memory projection, 3-track prefix cache, LPM burst
@@ -268,9 +270,9 @@ let model = string_field(object.get("model"), "model")?;
 
 ### Implementation Plan
 
-- [ ] **T1 · Model-agnostic bidirectional cross-attention kernel & `tools/verify` gate**
+- [x] **T1 · Model-agnostic bidirectional cross-attention kernel & `tools/verify` gate**
       Blocked by: None
-      Owns: `crates/metal/kernels/nn_cross_attn.metal`, `crates/metal/src/nn/cross_attn.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `crates/metal/metallib/**`, `tools/verify/src/**`
+      Owns: `crates/metal/kernels/nn_cross_attn.metal`, `crates/metal/kernels/nn_cross_attn.family`, `crates/metal/src/nn/cross_attn.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `crates/metal/metallib/**`, `tools/verify/src/**`, `tools/verify/tests/test_tool_entries.rs`
       Gate: review
       Acceptance: Add a model-agnostic bidirectional cross-attention kernel (`Q [N_q, H, D]` × `K/V [T, H, D]`, `Q_rows != KV_rows`, no causal mask) working on both Apple8 (Metal 3) and Apple10; add buffer-length bounds checks to `encode_bf16_matmul_tensor_epilogue`; register the kernel in `metallib.rs` and `attribution.rs`; rebuild embedded metallibs with zero warnings; add deterministic FP64/FP32 correctness and negative-control suites in `tools/verify`.
       Verify: `make build metallib && make verify && make verify negative-control`
@@ -301,23 +303,23 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Add `ModelKind::{Generation, Decision}` and `ModelRuntime::{Generation(Arc<dyn Engine>), Decision(Arc<dyn DecisionEngine>)}` while keeping `ModelRouter` unified; expose additive `"kind"` and `"capabilities"` on `/v1/models` and `/v1/models/{id}`; enforce pre-wake kind validation returning `400` without waking sleeping models on endpoint/kind mismatch; mount `POST /v1/systemone` with a route-scoped `32 MiB` body limit, Jev `{"detail": ...}` envelopes on `400`/`404`/`405`/`413`/`415`/`500`/`503`, tolerant JSON parsing (unknown fields/headers ignored, optional `null` omitted, `box`/`videos` -> `400`, `multipart/form-data` -> `415`), `parse_systemone_image` (raw base64 / data URI / URL + header-only `crates/vision` preflight), and `RequestPeek` (`decode_tokens: 0`, base64 discounted).
       Verify: `cargo test -p server`
 
-- [ ] **T5 · `JointSchemaHead` Metal runtime, `encode_record`, aligned loader, and live PyTorch BF16 Oracle Parity Gate**
+- [ ] **T5 · Standalone `crates/models/joint_schema` crate (`JointSchemaHead` Metal runtime, `encode_record`, aligned loader) & live PyTorch BF16 Oracle Parity Gate**
       Blocked by: T1, T2
-      Owns: `crates/models/qwen3_5/src/joint_schema.rs`, `crates/models/qwen3_5/src/lib.rs`, `crates/models/qwen3_5/tests/joint_schema_parity.rs`
+      Owns: `Cargo.toml`, `crates/models/joint_schema/**`
       Gate: review
-      Acceptance: Load `joint_head.safetensors` via aligned buffer copies with load-time `F32` upcast of 1-D norms/biases and 0-D scalars (passing odd `offset % 4 == 2` torture test); implement exact `encode_record` (piecewise BPE, recursive `BTreeMap` compact JSON `render()`, single-pass longest-key-first `assets` substitution, atomic visual-span `max_length` truncation, `noul`/`choice`/`score` rules); compute lexical option prior via `embed_gather_{q4,q5,q6,q8,bf16}` without `lm_head` matmul; dispatch `JointSchemaHead` across both Apple8 and Apple10; pass live BF16 oracle parity against `joint_schema_model.py` (`100.0%` argmax, `<= 1e-3` prob error, `<= 1e-2` logit error on `T > 1024`, mixed primitives, and `4096`-width images).
-      Verify: `cargo test -p qwen3_5 --test joint_schema_parity`
+      Acceptance: Create backbone-agnostic workspace crate `crates/models/joint_schema` (mirroring `crates/models/dflash2`; library depends only on `metal`, `serde`, `serde_json` with zero runtime coupling to `qwen3_5`); load `joint_head.safetensors` via aligned buffer copies with load-time `F32` upcast of 1-D norms/biases and 0-D scalars (passing odd `offset % 4 == 2` torture test); implement exact `encode_record` (piecewise BPE via tokenizer callback, recursive `BTreeMap` compact JSON `render()`, single-pass longest-key-first `assets` substitution, atomic visual-span `max_length` truncation, `noul`/`choice`/`score` rules); accept backbone-gathered lexical option embeddings (`embed_gather_{q4,q5,q6,q8,bf16}` without `lm_head` matmul) and projected BF16 `memory`; dispatch `JointSchemaHead` across both Apple8 and Apple10; pass live BF16 oracle parity against `joint_schema_model.py` (`100.0%` argmax, `<= 1e-3` prob error, `<= 1e-2` logit error on `T > 1024`, mixed primitives, and `4096`-width images).
+      Verify: `cargo test -p joint_schema`
 
 - [ ] **T7 · Clef Decision Resident, 3-track `(KV, GDN, memory)` prefix cache, sleep/wake lifecycle, and `genie` CLI/Registry/Planner wiring**
       Blocked by: T5, T6
-      Owns: `crates/engine/src/**`, `crates/engine/tests/**`, `crates/genie/src/**`, `crates/genie/tests/**`
+      Owns: `crates/engine/Cargo.toml`, `crates/engine/src/**`, `crates/engine/tests/**`, `crates/genie/Cargo.toml`, `crates/genie/src/**`, `crates/genie/tests/**`
       Gate: review
       Acceptance: Wire `visual_facts.out_hidden_size` in `qwen3_5_resident.rs`; build `clef_resident.rs` (skipping `Template::open_directory`, chunk-projecting `< schema_offset` into canonical BF16 `memory [prefix_len, 1024]`, coherent 3-track `(KV, GDN, memory)` prefix cache clamped at `<= floor_to_page(schema_offset)` with visual salt scoped to `span_end <= schema_offset`, cold-vs-cached `max_abs_logit_diff <= 1e-4`, zero `GROUP_WINDOW = 4 ms` wait on idle `c = 1`, LPM cohort ordering on concurrent bursts); wire `ModelKind::Decision` + `ModelRuntime::Decision` through `adapter.rs`, `registry.rs` (persisted `kind`, full empty-boot / `genie attach` / `genie detach` / idle-timeout sleep / on-demand wake on `/v1/systemone` without waking on mismatched endpoints), `planner.rs` (counting `joint_head.safetensors` locally and remotely with zero decode/speculator reserves), `models.rs`, and `main.rs` (`genie ps` kind column + `genie generate` guard).
       Verify: `cargo test -p engine -p genie`
 
 - [ ] **T8 · M2 Ultra quantization (`q4/q5/q8-dynamic`), dual-chip anti-collapse verification, and attribution-driven optimization**
       Blocked by: T3, T4, T7
-      Owns: `crates/metal/kernels/**`, `crates/models/qwen3_5/src/**`, `crates/engine/src/clef_resident.rs`, `.agents/skills/genie-metal-kernels-overview/**`
+      Owns: `crates/metal/kernels/**`, `crates/models/qwen3_5/src/**`, `crates/models/joint_schema/src/**`, `crates/engine/src/clef_resident.rs`, `.agents/skills/genie-metal-kernels-overview/**`
       Gate: review
       Acceptance: Convert `Cloudflare/clef-flash` on the remote Apple M2 Ultra build host into validated `q4-dynamic`, `q5-dynamic`, and `q8-dynamic` checkpoints (`0` findings from `tools/convert validate`); run `typed-decisions`, `safeagents-judge`, and `systemone` on Apple M2 Ultra (`8bit-dynamic` baseline) and Apple M5 Max (`5bit-dynamic` primary + `4bit-dynamic` candidate); pass all paired calibration anti-collapse gates (running `--preserve-sensitive` A/B sweeps if any candidate drifts); profile with `GENIE_TRACE_ATTRIBUTION` on both chips, optimize verified hotspots (including ANE vs GPU prefill A/B on M5 Max), re-measure clean wall latency/QPS with attribution unset, and back-propagate findings into `.agents/skills/genie-metal-kernels-overview/`.
       Verify: `python3 tools/bench/run.py --models clef-flash --engines genie --model-dir genie=<checkpoint-dir> --suites typed-decisions,safeagents-judge,systemone`
@@ -339,14 +341,14 @@ let model = string_field(object.get("model"), "model")?;
 
 #### Unit tests
 - `crates/metal`: `2026-12-17` - cover bidirectional cross-attention (`Q_rows != KV_rows`), `encode_bf16_matmul_tensor_epilogue` buffer-bounds validation, and `attribution.rs` `KernelFamily` mapping (`tools/verify` + `cargo test -p metal`).
-- `crates/models/qwen3_5`: `2026-12-17` - cover `Q5G64` TensorOps/skinny pipeline residency, `Config::visual()` `out_hidden_size == hidden_size` check, unaligned `joint_head.safetensors` torture fixture (`data_base % 16 == 8` and odd 2-byte scalar `offset % 4 == 2`), piecewise BPE `encode_record`, recursive `BTreeMap` `render()`, longest-key-first `assets` substitution (`img1` vs `img10`), atomic visual-span `max_length` truncation, `noul` polarity (`p("true")`), sorted `choice`, and `score` (`2..=10`) validation (`cargo test -p qwen3_5`).
+- `crates/models/qwen3_5` & `crates/models/joint_schema`: `2026-12-17` - cover `Q5G64` TensorOps/skinny pipeline residency, `Config::visual()` `out_hidden_size == hidden_size` check, unaligned `joint_head.safetensors` torture fixture (`data_base % 16 == 8` and odd 2-byte scalar `offset % 4 == 2`), piecewise BPE `encode_record`, recursive `BTreeMap` `render()`, longest-key-first `assets` substitution (`img1` vs `img10`), atomic visual-span `max_length` truncation, `noul` polarity (`p("true")`), sorted `choice`, and `score` (`2..=10`) validation (`cargo test -p qwen3_5 -p joint_schema`).
 - `crates/server`: `2026-12-17` - cover `ModelKind` + `"capabilities"` on `/v1/models`, pre-wake kind mismatch rejection (`400`), tolerant `POST /v1/systemone` parsing (unknown fields/headers, optional `null`, `4 MiB` base64 image under `32 MiB` limit, `> 32 MiB` -> `413 {"detail":...}`, `multipart/form-data` -> `415`, `box`/`videos` -> `400`, `RequestPeek` `decode_tokens == 0`), and unchanged OpenAI/Anthropic error envelopes (`cargo test -p server`).
 - `crates/engine` & `crates/genie`: `2026-12-17` - cover `is_clef_directory`, `planner.rs` local/remote `joint_head.safetensors` budgeting, `genie generate` refusal on `Decision` models, and `registry.rs` persisted `ModelKind` (`cargo test -p engine -p genie`).
 - `tools/convert`: `2026-12-17` - cover `processor_config.json`, optional `chat_template.jinja`/`generation_config.json`, verbatim `joint_head.*` copy, `_check_joint_head` positive + negative (corrupt/truncated/missing) findings, and Clef model card rendering (`make test convert`).
 - `tools/bench`: `2026-12-17` - cover pure-stdlib `SNAPPY` + Thrift Compact + `RLE_DICTIONARY` Parquet decoding against golden rows, `/resolve/` manifest handling, `typed-decisions` (`accuracy`, `kl_from_gold`, `brier`, `ece`) and `safeagents-judge` (`balanced_accuracy`, `auroc`, `false_block_rate`, `category_macro_f1`) graders, paired intersection deltas, and `runner.py` `/v1/systemone` warmup on a mock server (`make test harness`).
 
 #### Integration tests
-- **PyTorch BF16 Oracle Parity (`crates/models/qwen3_5/tests/joint_schema_parity.rs`):** Compare Genie Metal `JointSchemaHead` + `qwen3_5` backbone against `joint_schema_model.py` (`PyTorch` BF16) over `T > 1024` multi-chunk JSON `state`, mixed `noul`/`choice`/`score` questions, and `4096`-width images (`100.0%` argmax, `<= 1e-3` prob error, `<= 1e-2` logit error).
+- **PyTorch BF16 Oracle Parity (`crates/models/joint_schema/tests/joint_schema_parity.rs`):** Compare Genie Metal `JointSchemaHead` + `qwen3_5` backbone against `joint_schema_model.py` (`PyTorch` BF16) over `T > 1024` multi-chunk JSON `state`, mixed `noul`/`choice`/`score` questions, and `4096`-width images (`100.0%` argmax, `<= 1e-3` prob error, `<= 1e-2` logit error).
 - **3-Track Prefix-Cache Coherence & Fault Injection (`crates/engine/tests/`):** Verify shared-`state` (`T > 1024`, text and visual) cold vs cached `max_abs_logit_diff <= 1e-4`, forced `memory` eviction fallback while `(KV, GDN)` stays hot/cold, GDN->KV `[applied..depth]` replay populating `memory`, and suffix `criteria` images not invalidating shared `state` visual salt.
 - **Dynamic Sleep/Wake & Pre-Wake Routing (`crates/genie/tests/`):** Attach a `Decision` model -> verify `/v1/models` reports `"kind": "decision"` -> let idle timeout sleep it -> send `/v1/chat/completions` and assert `400` **without waking** -> send `POST /v1/systemone` and assert on-demand wake + `200` answer -> verify idle return to `sleeping` and clean `genie detach`.
 - **Concurrent Burst (`c = 8`) & Mid-Chunk Cancellation (`crates/engine/tests/`):** Mixed shared-`state` cohorts + distinct images + mid-prefill disconnects across `T > 2048` chunks asserting zero leaked KV pages, zero deadlock, and exact output match vs `c = 1`.
@@ -362,7 +364,7 @@ let model = string_field(object.get("model"), "model")?;
 - **Text-only `POST /v1/systemone` v1 (skipping `vision.rs` parameterization):** Rejected because `Cloudflare/clef-flash` already ships its 27-layer vision encoder (~1 GiB weights), fixing `VISION_OUT_HIDDEN` also unblocks stock `Qwen3.5-9B` VLM, and adding images later would require refactoring `/v1/systemone` request types and prefix cache keys.
 - **Full v1 including `multipart/form-data` and video frames (`videos`):** Rejected because official public Clef benchmarks contain no video workloads and multipart/video framing doubles initial HTTP parser surface without immediate validation coverage; both can be added cleanly later without breaking JSON clients.
 - **Quantizing `joint_head.safetensors` alongside the backbone:** Rejected because `joint_head.safetensors` is only `232.26 MiB` BF16 and contains sensitive LayerNorms, cross-attention routers, and scalar logit temperatures (`prior_logit_scale`, `joint_logit_scale`, `residual_gate`) where quantization risks probability calibration collapse for negligible memory savings.
-- **Separate `crates/models/clef` crate duplicating `qwen3_5`:** Rejected because `Cloudflare/clef-flash` uses the exact `Qwen3_5ForConditionalGeneration` 9B backbone; extending `crates/models/qwen3_5` avoids duplicating 27K lines of GDN/full-attention/vision Metal orchestration.
+- **Embedding `JointSchemaHead` inside `crates/models/qwen3_5` or duplicating the backbone into a monolithic `crates/models/clef` crate:** Rejected both extremes. Duplicating the 27K-line `qwen3_5` backbone is unmaintainable, while placing `JointSchemaHead` inside `crates/models/qwen3_5` couples a backbone-agnostic decision head to one LLM architecture. Mirroring `crates/models/dflash2` with a standalone `crates/models/joint_schema` crate keeps `qwen3_5` purely a backbone and allows future decision models on `qwen4` or other backbones to reuse `JointSchemaHead` directly.
 - **Running all 41 Decision Index 0.2.1 benchmarks inside `tools/bench`:** Rejected due to 110K-request runtime and heterogeneous/restricted dataset licensing; `typed-decisions` + `safeagents-judge` cover Clef-Flash's committed `.eval_results` baselines (including all four official workflows plus agent safety) in under a minute on M5 Max.
 
 ## Open Questions

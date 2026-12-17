@@ -27,6 +27,7 @@
 
 pub mod activation;
 pub mod cpu_coprefill;
+pub mod cross_attn;
 pub mod draft_select_tree;
 pub mod dsa;
 mod fused_mlp;
@@ -50,6 +51,10 @@ pub use activation::{
     encode_f32_to_bf16_into, encode_f32_to_f16_g64_into, encode_f32_to_f16_into,
     encode_f32_to_i8_g64_into, encode_skinny_f32_to_f16_rowsums_into, ensure_disjoint_buffers,
     F32Act, LinearInput, MxuF16G64Act, RawBf16Act, RawF16Act, SkinnyF16Act, W4A8Int8Act,
+};
+pub use cross_attn::{
+    encode_cross_attn_bf16, encode_cross_attn_f32, required_cross_attn_kernels, CrossAttnArgs,
+    CROSS_ATTN_BF16_KERNEL, CROSS_ATTN_F32_KERNEL, CROSS_ATTN_KERNELS, CROSS_ATTN_KERNEL_STEM,
 };
 pub use draft_select_tree::{
     encode_draft_select_tree, encode_draft_select_tree_pool_rows, encode_lane_descs,
@@ -18526,11 +18531,34 @@ pub fn encode_vision_layer_norm_bf16(
     Ok(())
 }
 
+fn check_bf16_tensor_epilogue_buffer(
+    label: &'static str,
+    buf: &Buffer,
+    needed_bytes: usize,
+    align_bytes: usize,
+) -> Result<(), GpuError> {
+    if buf.len() < needed_bytes {
+        return Err(GpuError::RangeOutOfBounds {
+            offset: 0,
+            len: needed_bytes,
+            available: buf.len(),
+        });
+    }
+    if !buf.span.start().is_multiple_of(align_bytes) {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_epilogue {label} buffer offset ({}) must be {align_bytes}-byte aligned",
+            buf.span.start()
+        )));
+    }
+    Ok(())
+}
+
 /// Fused Metal 4 `bf16_matmul_tensor` with bias and optional GELU / residual epilogue.
 ///
 /// `x_bf16` must be padded to `ceil(rows / 64) * 64` rows. For `_bf16` output kernels,
 /// `out` must hold `ceil(rows / 64) * 64 * out_features * 2` bytes (`BN = 128`);
 /// for `_f32` output kernels, `out` must hold `rows * out_features * 4` bytes (`BN = 64`).
+/// `bias_f32` must hold `out_features * 4` bytes (F32).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_bf16_matmul_tensor_epilogue(
     encoder: &Encoder<'_>,
@@ -18543,12 +18571,64 @@ pub fn encode_bf16_matmul_tensor_epilogue(
     bias_f32: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
-    let bn = match kernel {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_epilogue requires non-zero dimensions, got rows={rows} out_features={out_features} in_features={in_features}"
+        )));
+    }
+    if u32::try_from(rows).is_err()
+        || u32::try_from(out_features).is_err()
+        || u32::try_from(in_features).is_err()
+    {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_epilogue dimensions exceed u32::MAX (rows={rows}, out_features={out_features}, in_features={in_features})"
+        )));
+    }
+    let (bn, out_is_bf16) = match kernel {
         BF16_TENSOR_BIAS_BF16_KERNEL
         | BF16_TENSOR_BIAS_GELU_TANH_BF16_KERNEL
-        | BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL => 128usize,
-        _ => 64usize,
+        | BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL => (128usize, true),
+        BF16_TENSOR_BIAS_F32_KERNEL | BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL => (64usize, false),
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "unsupported bf16_matmul_tensor_epilogue kernel '{kernel}'"
+            )));
+        }
     };
+    let padded_rows = rows.checked_next_multiple_of(64).ok_or_else(|| {
+        GpuError::Encode("bf16_matmul_tensor_epilogue padded_rows overflow".to_owned())
+    })?;
+    let x_needed = padded_rows
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode("bf16_matmul_tensor_epilogue x_bf16 byte overflow".to_owned())
+        })?;
+    let w_needed = out_features
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode("bf16_matmul_tensor_epilogue weight_bf16 byte overflow".to_owned())
+        })?;
+    let bias_needed = out_features.checked_mul(4).ok_or_else(|| {
+        GpuError::Encode("bf16_matmul_tensor_epilogue bias_f32 byte overflow".to_owned())
+    })?;
+    let out_needed = if out_is_bf16 {
+        padded_rows
+            .checked_mul(out_features)
+            .and_then(|v| v.checked_mul(2))
+    } else {
+        rows.checked_mul(out_features)
+            .and_then(|v| v.checked_mul(4))
+    }
+    .ok_or_else(|| GpuError::Encode("bf16_matmul_tensor_epilogue out byte overflow".to_owned()))?;
+
+    let out_align = if out_is_bf16 { 2 } else { 4 };
+    check_bf16_tensor_epilogue_buffer("x_bf16", x_bf16, x_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("weight_bf16", weight_bf16, w_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("bias_f32", bias_f32, bias_needed, 4)?;
+    check_bf16_tensor_epilogue_buffer("out", out, out_needed, out_align)?;
+
     encoder.bind(0, x_bf16);
     encoder.bind(1, weight_bf16);
     encoder.bind(2, bias_f32);
@@ -18580,6 +18660,60 @@ pub fn encode_bf16_matmul_tensor_bias_scaled_residual_f32(
     scale_f32: &Buffer,
     out_f32: &Buffer,
 ) -> Result<(), GpuError> {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 requires non-zero dimensions, got rows={rows} out_features={out_features} in_features={in_features}"
+        )));
+    }
+    if u32::try_from(rows).is_err()
+        || u32::try_from(out_features).is_err()
+        || u32::try_from(in_features).is_err()
+    {
+        return Err(GpuError::Encode(format!(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 dimensions exceed u32::MAX (rows={rows}, out_features={out_features}, in_features={in_features})"
+        )));
+    }
+    let padded_rows = rows.checked_next_multiple_of(64).ok_or_else(|| {
+        GpuError::Encode(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 padded_rows overflow".to_owned(),
+        )
+    })?;
+    let x_needed = padded_rows
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "bf16_matmul_tensor_bias_scaled_residual_f32 x_bf16 byte overflow".to_owned(),
+            )
+        })?;
+    let w_needed = out_features
+        .checked_mul(in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "bf16_matmul_tensor_bias_scaled_residual_f32 weight_bf16 byte overflow".to_owned(),
+            )
+        })?;
+    let vec_needed = out_features.checked_mul(4).ok_or_else(|| {
+        GpuError::Encode(
+            "bf16_matmul_tensor_bias_scaled_residual_f32 vector byte overflow".to_owned(),
+        )
+    })?;
+    let out_needed = rows
+        .checked_mul(out_features)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "bf16_matmul_tensor_bias_scaled_residual_f32 out_f32 byte overflow".to_owned(),
+            )
+        })?;
+
+    check_bf16_tensor_epilogue_buffer("x_bf16", x_bf16, x_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("weight_bf16", weight_bf16, w_needed, 16)?;
+    check_bf16_tensor_epilogue_buffer("bias_f32", bias_f32, vec_needed, 4)?;
+    check_bf16_tensor_epilogue_buffer("scale_f32", scale_f32, vec_needed, 4)?;
+    check_bf16_tensor_epilogue_buffer("out_f32", out_f32, out_needed, 4)?;
+
     encoder.bind(0, x_bf16);
     encoder.bind(1, weight_bf16);
     encoder.bind(2, bias_f32);
@@ -22374,5 +22508,148 @@ mod affine_q6_q8_binding_tests {
             b.command.commit();
             b.command.wait_until_completed();
         }
+    }
+
+    #[test]
+    fn bf16_matmul_tensor_epilogue_rejects_undersized_buffers_and_bf16_sized_bias() {
+        let Ok(device) = Device::open(&[]) else {
+            return;
+        };
+        let rows = 10usize;
+        let padded_rows = 64usize;
+        let out_features = 128usize;
+        let in_features = 64usize;
+
+        let x_ok = device.buffer(padded_rows * in_features * 2).unwrap();
+        let x_unpadded = device.buffer(rows * in_features * 2).unwrap();
+        let w_ok = device.buffer(out_features * in_features * 2).unwrap();
+        let w_small = device.buffer(out_features * in_features * 2 - 2).unwrap();
+        let bias_f32_ok = device.buffer(out_features * 4).unwrap();
+        let bias_bf16_too_small = device.buffer(out_features * 2).unwrap();
+        let out_bf16_ok = device.buffer(padded_rows * out_features * 2).unwrap();
+        let out_bf16_unpadded = device.buffer(rows * out_features * 2).unwrap();
+        let out_f32_ok = device.buffer(rows * out_features * 4).unwrap();
+        let out_f32_small = device.buffer(rows * out_features * 4 - 4).unwrap();
+
+        let enc = device.encode().unwrap();
+        // Zero dims & unknown kernel refused before binding.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                0,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                "unknown_epilogue_kernel",
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        // Unpadded x_bf16 rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_unpadded,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // Undersized weight rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_small,
+                &bias_f32_ok,
+                &out_f32_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // BF16-sized bias (2 B/elem instead of F32 4 B/elem) rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_bf16_too_small,
+                &out_f32_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // Undersized F32 out rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_f32_small,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // Unpadded BF16 out rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_BF16_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_f32_ok,
+                &out_bf16_unpadded,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        // BF16-sized bias on BF16-out kernel also rejected.
+        assert!(matches!(
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL,
+                rows,
+                out_features,
+                in_features,
+                &x_ok,
+                &w_ok,
+                &bias_bf16_too_small,
+                &out_bf16_ok,
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
     }
 }

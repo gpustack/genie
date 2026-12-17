@@ -1008,7 +1008,9 @@ impl KernelFamily {
             | "qsa_compact_tree_kv"
             | "qsa_compact_tree_kv_batched10"
             | "attn_relpos_paged_tensor_gqa_hd128"
-            | "attn_relpos_paged_tensor_gqa_int8_hd128" => Self::Attention,
+            | "attn_relpos_paged_tensor_gqa_int8_hd128"
+            | "cross_attn_f32"
+            | "cross_attn_bf16" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -2339,6 +2341,23 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::Other,
                 "{kernel} must classify as KernelFamily::Other"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_attn_kernels_classify_under_attention() {
+        for kernel in ["cross_attn_f32", "cross_attn_bf16"] {
+            let family = KernelFamily::classify(kernel);
+            assert_ne!(
+                family,
+                KernelFamily::Other,
+                "{kernel} must not fall through to KernelFamily::Other"
+            );
+            assert_eq!(
+                family,
+                KernelFamily::Attention,
+                "{kernel} must classify as KernelFamily::Attention"
             );
         }
     }
