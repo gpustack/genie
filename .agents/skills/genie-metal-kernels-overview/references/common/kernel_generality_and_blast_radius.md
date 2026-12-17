@@ -47,11 +47,12 @@ Any PR or commit modifying a file under `crates/metal/kernels/` or `crates/metal
 
 ## Universal Metal Runtime & Attribution Contracts
 
-Every kernel and host wrapper in `crates/metal` MUST uphold three runtime invariants across all chip families:
+Every kernel and host wrapper in `crates/metal` MUST uphold four runtime invariants across all chip families:
 
 1. **16-byte buffer-offset alignment checks in `uint4` / TensorOps host wrappers**: Any host wrapper dispatching a shader that casts device pointers to `uint4*` / `float4*` or constructs Metal 4 `tensor` views MUST validate `offset.is_multiple_of(16)` (returning `GpuError::Encode` on misalignment) before encoding so unaligned safetensors shards or sub-buffer views never trigger misaligned GPU loads or silent corruption.
 2. **`Encoder` RAII `Drop` `end_encoding` invariant**: `Encoder` owns an active `MTLComputeCommandEncoder` and MUST unconditionally end encoding in `Drop` whenever `finish()` was not reached (for example, on early `?` error returns during multi-dispatch encoding), preventing Metal command-buffer deallocation assertions.
 3. **Mandatory `KernelFamily` registration in `crates/metal/src/attribution.rs`**: Every new shipped Metal kernel MUST be classified explicitly under its owning `KernelFamily` in `crates/metal/src/attribution.rs` AND covered by a unit test in `attribution::tests`, so `GENIE_TRACE_ATTRIBUTION` never misclassifies new kernels as `KernelFamily::Other`.
+4. **No barrier-free threadgroup SRAM reuse across multi-pass simdgroup reductions (WAR race invariant)**: In multi-simdgroup two-pass reductions (such as `mean` → `variance` in LayerNorm or `max` → `sum` in softmax), never overwrite the same `threadgroup` scratch array (`sg_sum[sg] = pass2`) immediately after reading `sg_sum[0..SG-1]` without a second barrier or a separate array. On Apple Silicon (verified on Apple10), a faster simdgroup can finish pass 1 and clobber `sg_sum[sg]` while sibling simdgroups are still reading pass-1 results, producing silent non-deterministic corruption. Always allocate a distinct `threadgroup` reduction slot (`sg_sq_buf[SG]`, typically `16 B`) so pass 2 avoids the Write-After-Read race with **zero extra barriers** and zero occupancy loss.
 
 ## Gotchas & Refutations
 
