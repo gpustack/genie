@@ -465,7 +465,7 @@ def render_model_card(
             "### Decision Inference (`POST /v1/systemone`)",
             "",
             "```sh",
-            "curl -fsS http://127.0.0.1:8080/v1/systemone \\",
+            "curl -fsS http://127.0.0.1:8000/v1/systemone \\",
             '  -H "Content-Type: application/json" \\',
             "  -d '{",
             f'    "model": "{model_id_sample}",',
