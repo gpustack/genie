@@ -426,7 +426,15 @@ where
                 asset.key
             )));
         }
-        unique_assets.insert(asset.key.as_str(), &asset.placeholder);
+        if unique_assets
+            .insert(asset.key.as_str(), &asset.placeholder)
+            .is_some()
+        {
+            return Err(JointSchemaError::InvalidRequest(format!(
+                "duplicate asset key '{}'",
+                asset.key
+            )));
+        }
     }
     for image in record.images {
         if image.tokens.is_empty() {
@@ -449,25 +457,35 @@ where
             unique_assets.iter().map(|(&k, &v)| (k, v)).collect();
         keys_longest_first.sort_unstable_by_key(|(k, _)| (Reverse(k.len()), *k));
 
+        let mut first_byte_mask = [false; 256];
+        for (k, _) in &keys_longest_first {
+            if let Some(&b) = k.as_bytes().first() {
+                first_byte_mask[usize::from(b)] = true;
+            }
+        }
+
+        let state_bytes = state_text.as_bytes();
         let mut pos = 0usize;
         let mut text_start = 0usize;
         while pos < state_text.len() {
             let rest = &state_text[pos..];
-            if let Some(&(key, placeholder)) = keys_longest_first
-                .iter()
-                .find(|(k, _)| rest.starts_with(*k))
-            {
-                if pos > text_start {
-                    state_segments.push(StateSegment::Text(&state_text[text_start..pos]));
+            if first_byte_mask[usize::from(state_bytes[pos])] {
+                if let Some(&(key, placeholder)) = keys_longest_first
+                    .iter()
+                    .find(|(k, _)| rest.starts_with(*k))
+                {
+                    if pos > text_start {
+                        state_segments.push(StateSegment::Text(&state_text[text_start..pos]));
+                    }
+                    state_segments.push(StateSegment::Visual(placeholder));
+                    referenced_assets.insert(key);
+                    pos += key.len();
+                    text_start = pos;
+                    continue;
                 }
-                state_segments.push(StateSegment::Visual(placeholder));
-                referenced_assets.insert(key);
-                pos += key.len();
-                text_start = pos;
-            } else {
-                let ch_len = rest.chars().next().map_or(1, char::len_utf8);
-                pos += ch_len;
             }
+            let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+            pos += ch_len;
         }
         if text_start < state_text.len() {
             state_segments.push(StateSegment::Text(&state_text[text_start..]));

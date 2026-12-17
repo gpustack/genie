@@ -115,6 +115,28 @@ impl JointHeadConfig {
         Ok(())
     }
 
+    /// Extract the backbone text `hidden_size` from `config.json` (preferring
+    /// `text_config.hidden_size`, falling back to top-level `hidden_size`) and
+    /// validate it against `self.hidden_size`.
+    pub fn validate_against_backbone_config(
+        &self,
+        backbone_config: &serde_json::Value,
+    ) -> Result<(), JointSchemaError> {
+        let hidden = backbone_config
+            .get("text_config")
+            .and_then(|tc| tc.get("hidden_size"))
+            .or_else(|| backbone_config.get("hidden_size"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| {
+                JointSchemaError::InvalidConfig(
+                    "backbone config.json is missing a valid text_config.hidden_size or hidden_size"
+                        .to_owned(),
+                )
+            })?;
+        self.validate_hidden_size(hidden)
+    }
+
     /// Attention head dimension (`width / heads`).
     pub const fn head_dim(&self) -> usize {
         self.width / self.heads

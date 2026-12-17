@@ -206,6 +206,10 @@ pub fn pool_lexical_option_embeddings_into(
 ///
 /// After the first warm-up request, steady-state and smaller requests perform
 /// zero per-request `MTLBuffer` allocations (`allocation_count()` stays flat).
+/// Note that [`JointSchemaHead::forward_into`] still performs bounded GPU→CPU
+/// readbacks and host `Vec` staging at Stages 1, 3, and 5 (span mean-pooling,
+/// softmax-weighted option summaries, and final FP64/FP32 scoring); the arena
+/// eliminates GPU buffer allocation churn rather than host synchronization.
 #[derive(Default)]
 pub struct JointHeadArena {
     allocation_count: usize,
