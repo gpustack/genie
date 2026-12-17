@@ -75,6 +75,86 @@ fn reduction_threads(width: usize) -> usize {
     simdgroups * SIMDGROUP_WIDTH
 }
 
+metal_params! {
+    /// Mirrors `struct HcInjectRmsNormBf16Params` in `crates/metal/kernels/nn_gated_hc.metal`.
+    struct HcInjectRmsNormBf16Params {
+        tokens: u32,
+        zero_padded_rows: u32,
+        num_streams: u32,
+        hidden_size: u32,
+        eps: f32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct GroupedRmsNormBf16Params` in `crates/metal/kernels/nn_gated_hc.metal`.
+    struct GroupedRmsNormBf16Params {
+        tokens: u32,
+        zero_padded_rows: u32,
+        num_groups: u32,
+        group_dim: u32,
+        eps: f32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct HcSplitSiluInjectBf16Params` in `crates/metal/kernels/nn_gated_hc.metal`.
+    struct HcSplitSiluInjectBf16Params {
+        tokens: u32,
+        zero_padded_rows: u32,
+        lowrank: u32,
+        num_streams: u32,
+        src_stride: u32,
+        inv_scale: f32,
+        flags: u32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct HcGatedMixBf16Params` in `crates/metal/kernels/nn_gated_hc.metal`.
+    struct HcGatedMixBf16Params {
+        tokens: u32,
+        zero_padded_rows: u32,
+        num_streams: u32,
+        hidden_size: u32,
+        inv_num_streams: f32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct GdnNormSigmoidBf16Params` in `crates/metal/kernels/nn_gated_hc.metal`.
+    struct GdnNormSigmoidBf16Params {
+        rows: u32,
+        zero_padded_rows: u32,
+        heads: u32,
+        head_dim: u32,
+        z_stride: u32,
+        z_col_offset: u32,
+        eps: f32,
+        flags: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MulSigmoidBf16Params` in `crates/metal/kernels/nn_gated_hc.metal`.
+    struct MulSigmoidBf16Params {
+        tokens: u32,
+        zero_padded_rows: u32,
+        width: u32,
+        flags: u32,
+    }
+}
+
 /// Encode single-output fused HC residual injection + grouped RMSNorm writing ONLY
 /// updated FP32 4-stream `hyper_out` + RNE BF16 `norm_bf16` (eliminating redundant
 /// FP32 `norm_out` writes).
@@ -207,13 +287,16 @@ pub fn encode_hc_inject_scale_add_rmsnorm_bf16_into(
         flags |= HC_BF16_FLAG_BRANCH_BF16;
     }
 
-    let mut params = [0u8; 32];
-    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(zero_padded_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
-    params[20..24].copy_from_slice(&flags.to_le_bytes());
+    let params = HcInjectRmsNormBf16Params {
+        tokens: shape.tokens as u32,
+        zero_padded_rows: zero_padded_rows as u32,
+        num_streams: shape.num_streams as u32,
+        hidden_size: shape.hidden_size as u32,
+        eps: shape.eps,
+        flags,
+        pad0: 0,
+        pad1: 0,
+    };
 
     let threads = if vec4_ok && shape.hidden_size <= 2048 {
         256
@@ -231,7 +314,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_bf16_into(
     encoder.bind(3, norm_weight);
     encoder.bind(4, hyper_out);
     encoder.bind(5, norm_bf16);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(HC_INJECT_SCALE_ADD_RMSNORM_BF16_KERNEL, grid_x, 1, threads)?;
     Ok(out_act)
 }
@@ -288,13 +371,16 @@ pub fn encode_grouped_rmsnorm_bf16_into(
         && is_aligned(out_bf16, 8);
     let flags = if vec4_ok { HC_BF16_FLAG_VEC4_OK } else { 0u32 };
 
-    let mut params = [0u8; 32];
-    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(zero_padded_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.num_groups as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.group_dim as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
-    params[20..24].copy_from_slice(&flags.to_le_bytes());
+    let params = GroupedRmsNormBf16Params {
+        tokens: shape.tokens as u32,
+        zero_padded_rows: zero_padded_rows as u32,
+        num_groups: shape.num_groups as u32,
+        group_dim: shape.group_dim as u32,
+        eps: shape.eps,
+        flags,
+        pad0: 0,
+        pad1: 0,
+    };
 
     let threads = if vec4_ok && shape.group_dim <= 2048 {
         256
@@ -309,7 +395,7 @@ pub fn encode_grouped_rmsnorm_bf16_into(
     encoder.bind(0, x);
     encoder.bind(1, weight);
     encoder.bind(2, out_bf16);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(GROUPED_RMSNORM_BF16_KERNEL, grid_x, 1, threads)?;
     Ok(out_act)
 }
@@ -401,21 +487,23 @@ pub fn encode_hc_split_silu_inject_to_bf16_into(
     } else {
         0u32
     };
-    let mut params = [0u8; 32];
-    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(zero_padded_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(lowrank as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(num_streams as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(src_stride as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&inv_scale.to_le_bytes());
-    params[24..28].copy_from_slice(&flags.to_le_bytes());
+    let params = HcSplitSiluInjectBf16Params {
+        tokens: tokens as u32,
+        zero_padded_rows: zero_padded_rows as u32,
+        lowrank: lowrank as u32,
+        num_streams: num_streams as u32,
+        src_stride: src_stride as u32,
+        inv_scale,
+        flags,
+        pad0: 0,
+    };
 
     let out_act = RawBf16Act::new(down_bf16.clone(), tokens, zero_padded_rows, lowrank)?;
     let total_cols = lowrank + num_streams;
     encoder.bind(0, src);
     encoder.bind(1, down_bf16);
     encoder.bind(2, inj_bind);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_SPLIT_SILU_INJECT_TO_BF16_KERNEL,
         total_cols.div_ceil(128),
@@ -523,13 +611,16 @@ pub fn encode_hc_gated_mix_bf16_into(
     }
 
     let inv_num_streams = 1.0f32 / (shape.num_streams as f32);
-    let mut params = [0u8; 32];
-    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(zero_padded_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&inv_num_streams.to_le_bytes());
-    params[20..24].copy_from_slice(&flags.to_le_bytes());
+    let params = HcGatedMixBf16Params {
+        tokens: shape.tokens as u32,
+        zero_padded_rows: zero_padded_rows as u32,
+        num_streams: shape.num_streams as u32,
+        hidden_size: shape.hidden_size as u32,
+        inv_num_streams,
+        flags,
+        pad0: 0,
+        pad1: 0,
+    };
 
     let work_cols = if vec4_ok {
         shape.hidden_size / 4
@@ -546,7 +637,7 @@ pub fn encode_hc_gated_mix_bf16_into(
     encoder.bind(1, up_gate);
     encoder.bind(2, mixed_bf16);
     encoder.bind(3, f32_bind);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_GATED_MIX_BF16_KERNEL,
         work_cols.div_ceil(128),
@@ -667,22 +758,23 @@ pub fn encode_gdn_norm_sigmoid_to_bf16_into(
         flags |= HC_BF16_FLAG_Z_BF16;
     }
 
-    let mut params = [0u8; 32];
-    params[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(zero_padded_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(heads as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(head_dim as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(z_stride as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(z_col_offset as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&eps.to_le_bytes());
-    params[28..32].copy_from_slice(&flags.to_le_bytes());
+    let params = GdnNormSigmoidBf16Params {
+        rows: rows as u32,
+        zero_padded_rows: zero_padded_rows as u32,
+        heads: heads as u32,
+        head_dim: head_dim as u32,
+        z_stride: z_stride as u32,
+        z_col_offset: z_col_offset as u32,
+        eps,
+        flags,
+    };
 
     let out_act = RawBf16Act::new(out_bf16.clone(), rows, zero_padded_rows, cols)?;
     encoder.bind(0, delta_out);
     encoder.bind(1, z);
     encoder.bind(2, norm_weight);
     encoder.bind(3, out_bf16);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         GDN_NORM_SIGMOID_TO_BF16_KERNEL,
         heads.div_ceil(4),
@@ -733,18 +825,19 @@ pub fn encode_mul_sigmoid_to_bf16_into(
         && is_aligned(out_bf16, 8);
     let flags = if vec4_ok { HC_BF16_FLAG_VEC4_OK } else { 0u32 };
 
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(zero_padded_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(width as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&flags.to_le_bytes());
+    let params = MulSigmoidBf16Params {
+        tokens: tokens as u32,
+        zero_padded_rows: zero_padded_rows as u32,
+        width: width as u32,
+        flags,
+    };
 
     let work_cols = if vec4_ok { width / 4 } else { width };
     let out_act = RawBf16Act::new(out_bf16.clone(), tokens, zero_padded_rows, width)?;
     encoder.bind(0, x);
     encoder.bind(1, gate);
     encoder.bind(2, out_bf16);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         MUL_SIGMOID_TO_BF16_KERNEL,
         work_cols.div_ceil(128),

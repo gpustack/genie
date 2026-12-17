@@ -6396,48 +6396,57 @@ pub struct Q8Projection<'a> {
     pub out: &'a Buffer,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Q8MultiProj2Params {
-    rows: u32,
-    in_features: u32,
-    out0: u32,
-    out1: u32,
-    g0: u32,
-    g1: u32,
-    pad0: u32,
-    pad1: u32,
+metal_params! {
+    /// Mirrors `struct Q8MultiProj2Params` in `crates/metal/kernels/nn_linear_q6_q8.metal`.
+    struct Q8MultiProj2Params {
+        rows: u32,
+        in_features: u32,
+        out0: u32,
+        out1: u32,
+        g0: u32,
+        g1: u32,
+        pad0: u32,
+        pad1: u32,
+    }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Q8MultiProj3Params {
-    rows: u32,
-    in_features: u32,
-    out0: u32,
-    out1: u32,
-    out2: u32,
-    g0: u32,
-    g1: u32,
-    g2: u32,
+metal_params! {
+    /// Mirrors `struct Q8MultiProj3Params` in `crates/metal/kernels/nn_linear_q6_q8.metal`.
+    struct Q8MultiProj3Params {
+        rows: u32,
+        in_features: u32,
+        out0: u32,
+        out1: u32,
+        out2: u32,
+        g0: u32,
+        g1: u32,
+        g2: u32,
+    }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Q8MultiProj4Params {
-    rows: u32,
-    in_features: u32,
-    out0: u32,
-    out1: u32,
-    out2: u32,
-    out3: u32,
-    g0: u32,
-    g1: u32,
-    g2: u32,
-    g3: u32,
-    pad0: u32,
-    pad1: u32,
+metal_params! {
+    /// Mirrors `struct Q8MultiProj4Params` in `crates/metal/kernels/nn_linear_q6_q8.metal`.
+    struct Q8MultiProj4Params {
+        rows: u32,
+        in_features: u32,
+        out0: u32,
+        out1: u32,
+        out2: u32,
+        out3: u32,
+        g0: u32,
+        g1: u32,
+        g2: u32,
+        g3: u32,
+        pad0: u32,
+        pad1: u32,
+    }
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Q8MultiProj2Params>() == 32);
+    assert!(std::mem::size_of::<Q8MultiProj3Params>() == 32);
+    assert!(std::mem::size_of::<Q8MultiProj4Params>() == 48);
+};
 
 fn q8_multi_row_groups<const N: usize>(
     rows: usize,
@@ -6542,22 +6551,6 @@ fn bind_q8_multi_projs<const N: usize>(
     }
 }
 
-fn encode_u32x8_le(words: [u32; 8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (idx, w) in words.into_iter().enumerate() {
-        out[idx * 4..(idx + 1) * 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-fn encode_u32x12_le(words: [u32; 12]) -> [u8; 48] {
-    let mut out = [0u8; 48];
-    for (idx, w) in words.into_iter().enumerate() {
-        out[idx * 4..(idx + 1) * 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
 /// Bind and dispatch the fused 2-output `q8_matmul_row_pair` kernel sharing `x`.
 pub fn encode_q8_matmul_row_pair(
     encoder: &Encoder<'_>,
@@ -6578,17 +6571,7 @@ pub fn encode_q8_matmul_row_pair(
         pad0: 0,
         pad1: 0,
     };
-    let bytes = encode_u32x8_le([
-        params.rows,
-        params.in_features,
-        params.out0,
-        params.out1,
-        params.g0,
-        params.g1,
-        params.pad0,
-        params.pad1,
-    ]);
-    encoder.set_bytes(9, &bytes);
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(
         Q8_ROW_PAIR_KERNEL,
         total_groups,
@@ -6617,17 +6600,7 @@ pub fn encode_q8_matmul_row_triple(
         g1: groups[1],
         g2: groups[2],
     };
-    let bytes = encode_u32x8_le([
-        params.rows,
-        params.in_features,
-        params.out0,
-        params.out1,
-        params.out2,
-        params.g0,
-        params.g1,
-        params.g2,
-    ]);
-    encoder.set_bytes(13, &bytes);
+    encoder.set_bytes(13, params.as_bytes());
     encoder.dispatch_threadgroups(
         Q8_ROW_TRIPLE_KERNEL,
         total_groups,
@@ -6660,21 +6633,7 @@ pub fn encode_q8_matmul_row_quad(
         pad0: 0,
         pad1: 0,
     };
-    let bytes = encode_u32x12_le([
-        params.rows,
-        params.in_features,
-        params.out0,
-        params.out1,
-        params.out2,
-        params.out3,
-        params.g0,
-        params.g1,
-        params.g2,
-        params.g3,
-        params.pad0,
-        params.pad1,
-    ]);
-    encoder.set_bytes(17, &bytes);
+    encoder.set_bytes(17, params.as_bytes());
     encoder.dispatch_threadgroups(
         Q8_ROW_QUAD_KERNEL,
         total_groups,
@@ -6694,17 +6653,17 @@ pub fn encode_q8_matmul_skinny_pair(
     let (groups, total_groups, groups_y, threads) =
         q8_multi_skinny_groups(rows, in_features, x, &projs)?;
     bind_q8_multi_projs(encoder, x, &projs);
-    let bytes = encode_u32x8_le([
-        rows as u32,
-        in_features as u32,
-        projs[0].out_features as u32,
-        projs[1].out_features as u32,
-        groups[0],
-        groups[1],
-        0,
-        0,
-    ]);
-    encoder.set_bytes(9, &bytes);
+    let params = Q8MultiProj2Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        pad0: 0,
+        pad1: 0,
+    };
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(Q8_SKINNY_PAIR_KERNEL, total_groups, groups_y, threads)
 }
 
@@ -6719,17 +6678,17 @@ pub fn encode_q8_matmul_skinny_triple(
     let (groups, total_groups, groups_y, threads) =
         q8_multi_skinny_groups(rows, in_features, x, &projs)?;
     bind_q8_multi_projs(encoder, x, &projs);
-    let bytes = encode_u32x8_le([
-        rows as u32,
-        in_features as u32,
-        projs[0].out_features as u32,
-        projs[1].out_features as u32,
-        projs[2].out_features as u32,
-        groups[0],
-        groups[1],
-        groups[2],
-    ]);
-    encoder.set_bytes(13, &bytes);
+    let params = Q8MultiProj3Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        out2: projs[2].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        g2: groups[2],
+    };
+    encoder.set_bytes(13, params.as_bytes());
     encoder.dispatch_threadgroups(Q8_SKINNY_TRIPLE_KERNEL, total_groups, groups_y, threads)
 }
 
@@ -6744,21 +6703,21 @@ pub fn encode_q8_matmul_skinny_quad(
     let (groups, total_groups, groups_y, threads) =
         q8_multi_skinny_groups(rows, in_features, x, &projs)?;
     bind_q8_multi_projs(encoder, x, &projs);
-    let bytes = encode_u32x12_le([
-        rows as u32,
-        in_features as u32,
-        projs[0].out_features as u32,
-        projs[1].out_features as u32,
-        projs[2].out_features as u32,
-        projs[3].out_features as u32,
-        groups[0],
-        groups[1],
-        groups[2],
-        groups[3],
-        0,
-        0,
-    ]);
-    encoder.set_bytes(17, &bytes);
+    let params = Q8MultiProj4Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        out2: projs[2].out_features as u32,
+        out3: projs[3].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        g2: groups[2],
+        g3: groups[3],
+        pad0: 0,
+        pad1: 0,
+    };
+    encoder.set_bytes(17, params.as_bytes());
     encoder.dispatch_threadgroups(Q8_SKINNY_QUAD_KERNEL, total_groups, groups_y, threads)
 }
 
@@ -9504,40 +9463,29 @@ pub const fn supports_attention_prefill_mma_paged(shape: AttentionShape) -> bool
         && shape.qheads.is_multiple_of(shape.kv_heads)
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PrefillMmaPagedAttnParams {
-    slot_bytes: u64,
-    k_offset: u32,
-    k_scale_offset: u32,
-    v_offset: u32,
-    v_scale_offset: u32,
-    page_size: u32,
-    tokens: u32,
-    qheads: u32,
-    kheads: u32,
-    head_dim: u32,
-    offset: u32,
-    splits: u32,
-    chunk: u32,
-    scale: f32,
-    _pad: u32,
+metal_params! {
+    /// Mirrors `struct PagedAttnParams` in `crates/metal/kernels/nn_attn_paged.metal` and
+    /// `struct PrefillTensorPagedAttnParams` in `crates/metal/kernels/nn_linear_tensor.metal`.
+    struct PrefillMmaPagedAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        tokens: u32,
+        qheads: u32,
+        kheads: u32,
+        head_dim: u32,
+        offset: u32,
+        splits: u32,
+        chunk: u32,
+        scale: f32,
+        _pad: u32,
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<PrefillMmaPagedAttnParams>() == 64);
-
-impl PrefillMmaPagedAttnParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` so
-        // every byte in the 64-byte representation is initialized.
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
-    }
-}
 
 fn prefill_attn_mma_kernel(format: crate::kv_pool::KvFormat) -> &'static str {
     match format {
@@ -9693,168 +9641,113 @@ pub const PAGED_TREE_ATTN_KERNELS: &[&str] = &[
     "kv_compact_tree_paged_int8",
 ];
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RopeQTreeParams {
-    heads: u32,
-    head_dim: u32,
-    tokens: u32,
-    rotary_dim: u32,
-    rotary_angle: u32,
-    theta_base: f32,
-    depths: [u32; TREE_ATTN_MAX_WIDTH],
+metal_params! {
+    /// Mirrors `struct RopeQTreeParams` in `crates/metal/kernels/nn_core.metal`.
+    struct RopeQTreeParams {
+        heads: u32,
+        head_dim: u32,
+        tokens: u32,
+        rotary_dim: u32,
+        rotary_angle: u32,
+        theta_base: f32,
+        depths: [u32; TREE_ATTN_MAX_WIDTH],
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<RopeQTreeParams>() == 88);
 
-impl RopeQTreeParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with all 4-byte initialized fields.
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
+metal_params! {
+    /// Mirrors `struct PagedTreeKvWriteParams` in `crates/metal/kernels/nn_attn_paged.metal`.
+    struct PagedTreeKvWriteParams {
+        slot_bytes: u64,
+        data_offset: u32,
+        scale_offset: u32,
+        page_size: u32,
+        kheads: u32,
+        head_dim: u32,
+        tokens: u32,
+        token_base: u32,
+        rotary_dim: u32,
+        rotary_angle: u32,
+        theta_base: f32,
+        depths: [u32; TREE_ATTN_MAX_WIDTH],
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedTreeKvWriteParams {
-    slot_bytes: u64,
-    data_offset: u32,
-    scale_offset: u32,
-    page_size: u32,
-    kheads: u32,
-    head_dim: u32,
-    tokens: u32,
-    token_base: u32,
-    rotary_dim: u32,
-    rotary_angle: u32,
-    theta_base: f32,
-    depths: [u32; TREE_ATTN_MAX_WIDTH],
 }
 
 const _: () = assert!(std::mem::size_of::<PagedTreeKvWriteParams>() == 112);
 
-impl PagedTreeKvWriteParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct (80 bytes, naturally aligned).
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
+metal_params! {
+    /// Mirrors `struct PagedTreeAttnParams` in `crates/metal/kernels/nn_attn_paged.metal`.
+    struct PagedTreeAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        tokens: u32,
+        qheads: u32,
+        kheads: u32,
+        head_dim: u32,
+        offset: u32,
+        splits: u32,
+        chunk: u32,
+        scale: f32,
+        _pad: u32,
+        anc_masks: [u32; TREE_ATTN_MAX_WIDTH],
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedTreeAttnParams {
-    slot_bytes: u64,
-    k_offset: u32,
-    k_scale_offset: u32,
-    v_offset: u32,
-    v_scale_offset: u32,
-    page_size: u32,
-    tokens: u32,
-    qheads: u32,
-    kheads: u32,
-    head_dim: u32,
-    offset: u32,
-    splits: u32,
-    chunk: u32,
-    scale: f32,
-    _pad: u32,
-    anc_masks: [u32; TREE_ATTN_MAX_WIDTH],
 }
 
 const _: () = assert!(std::mem::size_of::<PagedTreeAttnParams>() == 128);
 
-impl PagedTreeAttnParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` (96 bytes).
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
+metal_params! {
+    /// Mirrors `struct PagedTreeMultirowAttnParams` in `crates/metal/kernels/nn_attn_paged.metal`.
+    struct PagedTreeMultirowAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        qheads_qlen: u32,
+        kheads_headdim: u32,
+        offset: u32,
+        splits: u32,
+        chunk: u32,
+        rg_rowspadded: u32,
+        ds_nsg: u32,
+        scale: f32,
+        _pad: u32,
+        anc_masks: [u32; TREE_ATTN_MAX_WIDTH],
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedTreeMultirowAttnParams {
-    slot_bytes: u64,
-    k_offset: u32,
-    k_scale_offset: u32,
-    v_offset: u32,
-    v_scale_offset: u32,
-    page_size: u32,
-    qheads_qlen: u32,
-    kheads_headdim: u32,
-    offset: u32,
-    splits: u32,
-    chunk: u32,
-    rg_rowspadded: u32,
-    ds_nsg: u32,
-    scale: f32,
-    _pad: u32,
-    anc_masks: [u32; TREE_ATTN_MAX_WIDTH],
 }
 
 const _: () = assert!(std::mem::size_of::<PagedTreeMultirowAttnParams>() == 128);
 
-impl PagedTreeMultirowAttnParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` (96 bytes).
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
-    }
-}
-
 /// Maximum accepted-tree row count supported by [`encode_kv_compact_tree_paged`].
 pub const KV_COMPACT_TREE_MAX_WIDTH: usize = 32;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedTreeKvCompactParams {
-    slot_bytes: u64,
-    layer_stride: u32,
-    k_offset0: u32,
-    k_scale_offset0: u32,
-    v_offset0: u32,
-    v_scale_offset0: u32,
-    page_size: u32,
-    num_layers: u32,
-    kheads: u32,
-    head_dim: u32,
-    base_pos: u32,
-    accepted_count: u32,
-    _pad: u32,
-    accepted_rows: [u8; KV_COMPACT_TREE_MAX_WIDTH],
+metal_params! {
+    /// Mirrors `struct PagedTreeKvCompactParams` in `crates/metal/kernels/nn_attn_paged.metal`.
+    struct PagedTreeKvCompactParams {
+        slot_bytes: u64,
+        layer_stride: u32,
+        k_offset0: u32,
+        k_scale_offset0: u32,
+        v_offset0: u32,
+        v_scale_offset0: u32,
+        page_size: u32,
+        num_layers: u32,
+        kheads: u32,
+        head_dim: u32,
+        base_pos: u32,
+        accepted_count: u32,
+        _pad: u32,
+        accepted_rows: [u8; KV_COMPACT_TREE_MAX_WIDTH],
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<PagedTreeKvCompactParams>() == 88);
-
-impl PagedTreeKvCompactParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` (88 bytes).
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
-    }
-}
 
 const fn rope_k_paged_tree_kernel(format: crate::kv_pool::KvFormat) -> &'static str {
     match format {
@@ -13055,6 +12948,22 @@ pub fn encode_q6_matmul_tensor_f16(
     Ok(())
 }
 
+metal_params! {
+    /// Mirrors `struct Q6Split5Params` in `crates/metal/kernels/nn_linear_tensor.metal`.
+    struct Q6Split5Params {
+        rows: u32,
+        total_out: u32,
+        in_features: u32,
+        end0: u32,
+        end1: u32,
+        end2: u32,
+        end3: u32,
+        end4: u32,
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Q6Split5Params>() == 32);
+
 /// Dispatch fused multi-output `q6_matmul_tensor_split5{,_m64,_m32}` writing up to 5
 /// `64`-column-aligned output projections directly from cooperative tensor registers
 /// (eliminating intermediate fused buffer writes and `split_rows_5way_f32` copies).
@@ -13104,22 +13013,16 @@ pub fn encode_q6_matmul_tensor_split5_f16(
     }
     ends[outputs.len()..].fill(cursor as u32);
 
-    let mut params = [0u8; 32];
-    for (i, v) in [
-        shape.rows as u32,
-        shape.out_features as u32,
-        shape.in_features as u32,
-        ends[0],
-        ends[1],
-        ends[2],
-        ends[3],
-        ends[4],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        params[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
+    let params = Q6Split5Params {
+        rows: shape.rows as u32,
+        total_out: shape.out_features as u32,
+        in_features: shape.in_features as u32,
+        end0: ends[0],
+        end1: ends[1],
+        end2: ends[2],
+        end3: ends[3],
+        end4: ends[4],
+    };
 
     encoder.bind(0, x_half);
     encoder.bind(1, packed);
@@ -13129,7 +13032,7 @@ pub fn encode_q6_matmul_tensor_split5_f16(
     for slot in 0..5 {
         encoder.bind(4 + slot, outputs.get(slot).map_or(fallback_buf, |o| o.0));
     }
-    encoder.set_bytes(9, &params);
+    encoder.set_bytes(9, params.as_bytes());
 
     let (columns, default_rows) = shape.dispatch_groups();
     let (kernel, rows) = if shape.rows <= Q4_TENSOR_M32_ROWS_PER_GROUP {
@@ -13182,6 +13085,26 @@ pub fn encode_q6_matmul_tensor_w6a8_i8(
     )
 }
 
+metal_params! {
+    /// Mirrors `struct Q6W6A8Split5Params` in `crates/metal/kernels/nn_linear_tensor.metal`.
+    struct Q6W6A8Split5Params {
+        rows: u32,
+        total_out: u32,
+        in_features: u32,
+        storage_rows: u32,
+        end0: u32,
+        end1: u32,
+        end2: u32,
+        end3: u32,
+        end4: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Q6W6A8Split5Params>() == 48);
+
 /// Dispatch fused multi-output Apple10 W6A8 `q6_matmul_tensor_w6a8_split5` directly on
 /// pre-quantized `(x_codes, x_scales)` into up to 5 `32`-column-aligned output buffers.
 #[allow(clippy::too_many_arguments)]
@@ -13232,26 +13155,20 @@ pub fn encode_q6_matmul_tensor_w6a8_split5_i8(
     ends[outputs.len()..].fill(cursor as u32);
 
     let storage_rows = w4a8_storage_rows(shape.rows) as u32;
-    let mut params = [0u8; 48];
-    for (i, v) in [
-        shape.rows as u32,
-        shape.out_features as u32,
-        shape.in_features as u32,
+    let params = Q6W6A8Split5Params {
+        rows: shape.rows as u32,
+        total_out: shape.out_features as u32,
+        in_features: shape.in_features as u32,
         storage_rows,
-        ends[0],
-        ends[1],
-        ends[2],
-        ends[3],
-        ends[4],
-        0,
-        0,
-        0,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        params[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
+        end0: ends[0],
+        end1: ends[1],
+        end2: ends[2],
+        end3: ends[3],
+        end4: ends[4],
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
 
     encoder.bind(0, x_codes);
     encoder.bind(1, x_scales);
@@ -13262,7 +13179,7 @@ pub fn encode_q6_matmul_tensor_w6a8_split5_i8(
     for slot in 0..5 {
         encoder.bind(5 + slot, outputs.get(slot).map_or(fallback_buf, |o| o.0));
     }
-    encoder.set_bytes(10, &params);
+    encoder.set_bytes(10, params.as_bytes());
     encoder.dispatch_threadgroups(
         Q6_TENSOR_W6A8_SPLIT5_KERNEL,
         shape.out_features.div_ceil(32),
@@ -17094,6 +17011,52 @@ pub fn encode_bf16_matmul_row(
     encoder.dispatch_threadgroups(BF16_ROW_KERNEL, groups_x, groups_y, threads)
 }
 
+metal_params! {
+    /// Mirrors `struct Bf16MultiProj2Params` in `crates/metal/kernels/nn_bf16.metal`.
+    struct Bf16MultiProj2Params {
+        rows: u32,
+        in_features: u32,
+        out0: u32,
+        out1: u32,
+        g0: u32,
+        g1: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct Bf16MultiProj3Params` in `crates/metal/kernels/nn_bf16.metal`.
+    struct Bf16MultiProj3Params {
+        rows: u32,
+        in_features: u32,
+        out0: u32,
+        out1: u32,
+        out2: u32,
+        g0: u32,
+        g1: u32,
+        g2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct Bf16MultiProj4Params` in `crates/metal/kernels/nn_bf16.metal`.
+    struct Bf16MultiProj4Params {
+        rows: u32,
+        in_features: u32,
+        out0: u32,
+        out1: u32,
+        out2: u32,
+        out3: u32,
+        g0: u32,
+        g1: u32,
+        g2: u32,
+        g3: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
 /// Bind and dispatch the fused 2-output `bf16_matmul_row_pair` kernel sharing `x`.
 pub fn encode_bf16_matmul_row_pair(
     encoder: &Encoder<'_>,
@@ -17105,17 +17068,17 @@ pub fn encode_bf16_matmul_row_pair(
     let (groups, total_groups) =
         bf16_multi_row_groups(rows, in_features, x, &projs, BF16_ROW_PAIR_KERNEL)?;
     bind_bf16_multi_projs(encoder, x, &projs);
-    let bytes = encode_u32x8_le([
-        rows as u32,
-        in_features as u32,
-        projs[0].out_features as u32,
-        projs[1].out_features as u32,
-        groups[0],
-        groups[1],
-        0,
-        0,
-    ]);
-    encoder.set_bytes(5, &bytes);
+    let params = Bf16MultiProj2Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        pad0: 0,
+        pad1: 0,
+    };
+    encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(BF16_ROW_PAIR_KERNEL, total_groups, rows, BF16_ROW_LANES)
 }
 
@@ -17130,17 +17093,17 @@ pub fn encode_bf16_matmul_row_triple(
     let (groups, total_groups) =
         bf16_multi_row_groups(rows, in_features, x, &projs, BF16_ROW_TRIPLE_KERNEL)?;
     bind_bf16_multi_projs(encoder, x, &projs);
-    let bytes = encode_u32x8_le([
-        rows as u32,
-        in_features as u32,
-        projs[0].out_features as u32,
-        projs[1].out_features as u32,
-        projs[2].out_features as u32,
-        groups[0],
-        groups[1],
-        groups[2],
-    ]);
-    encoder.set_bytes(7, &bytes);
+    let params = Bf16MultiProj3Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        out2: projs[2].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        g2: groups[2],
+    };
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups(BF16_ROW_TRIPLE_KERNEL, total_groups, rows, BF16_ROW_LANES)
 }
 
@@ -17155,21 +17118,21 @@ pub fn encode_bf16_matmul_row_quad(
     let (groups, total_groups) =
         bf16_multi_row_groups(rows, in_features, x, &projs, BF16_ROW_QUAD_KERNEL)?;
     bind_bf16_multi_projs(encoder, x, &projs);
-    let bytes = encode_u32x12_le([
-        rows as u32,
-        in_features as u32,
-        projs[0].out_features as u32,
-        projs[1].out_features as u32,
-        projs[2].out_features as u32,
-        projs[3].out_features as u32,
-        groups[0],
-        groups[1],
-        groups[2],
-        groups[3],
-        0,
-        0,
-    ]);
-    encoder.set_bytes(9, &bytes);
+    let params = Bf16MultiProj4Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        out2: projs[2].out_features as u32,
+        out3: projs[3].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        g2: groups[2],
+        g3: groups[3],
+        pad0: 0,
+        pad1: 0,
+    };
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(BF16_ROW_QUAD_KERNEL, total_groups, rows, BF16_ROW_LANES)
 }
 
@@ -19327,6 +19290,15 @@ pub fn encode_vision_segment_attention_tensor_fast(
     Ok(())
 }
 
+metal_params! {
+    /// Mirrors `constant float4&` parameters in `crates/metal/kernels/nn_vision.metal`.
+    struct Float4Param {
+        values: [f32; 4],
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Float4Param>() == 16);
+
 /// GPU pixel patchify: uint8 interleaved RGB `[grid_h * patch, grid_w * patch, 3]` ->
 /// `[padded_64, 3 * 2 * patch^2]` BF16 merge-group-major patch tensor.
 #[allow(clippy::too_many_arguments)]
@@ -19345,14 +19317,12 @@ pub fn encode_vision_patchify_bf16(
         .checked_mul(grid_w)
         .ok_or(VisionError::DimOverflow { field: "rows" })?;
     let padded_rows = rows.div_ceil(64) * 64;
-    let scale_f4 = [norm_scale[0], norm_scale[1], norm_scale[2], 0.0f32];
-    let bias_f4 = [norm_bias[0], norm_bias[1], norm_bias[2], 0.0f32];
-    let mut scale_bytes = [0u8; 16];
-    let mut bias_bytes = [0u8; 16];
-    for i in 0..4 {
-        scale_bytes[i * 4..(i + 1) * 4].copy_from_slice(&scale_f4[i].to_le_bytes());
-        bias_bytes[i * 4..(i + 1) * 4].copy_from_slice(&bias_f4[i].to_le_bytes());
-    }
+    let scale_f4 = Float4Param {
+        values: [norm_scale[0], norm_scale[1], norm_scale[2], 0.0f32],
+    };
+    let bias_f4 = Float4Param {
+        values: [norm_bias[0], norm_bias[1], norm_bias[2], 0.0f32],
+    };
     encoder.bind(0, pixels_u8);
     encoder.bind(1, out_patches_bf16);
     encoder.set_u32x4(
@@ -19364,8 +19334,8 @@ pub fn encode_vision_patchify_bf16(
             merge_size as u32,
         ],
     );
-    encoder.set_bytes(3, &scale_bytes);
-    encoder.set_bytes(4, &bias_bytes);
+    encoder.set_bytes(3, scale_f4.as_bytes());
+    encoder.set_bytes(4, bias_f4.as_bytes());
     encoder.dispatch_threadgroups(VISION_PATCHIFY_BF16_KERNEL, padded_rows, 1, 256)?;
     Ok(())
 }

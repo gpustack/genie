@@ -362,12 +362,476 @@ impl Encoder<'_> {
     }
 }
 
-fn push_u32(dst: &mut Vec<u8>, v: u32) {
-    dst.extend_from_slice(&v.to_le_bytes());
+metal_params! {
+    #[allow(dead_code)]
+    struct SituParams {
+        rows: u32,
+        cols: u32,
+        gate_softcap: f32,
+        up_softcap: f32,
+    }
 }
 
-fn push_f32(dst: &mut Vec<u8>, v: f32) {
-    dst.extend_from_slice(&v.to_le_bytes());
+metal_params! {
+    #[allow(dead_code)]
+    struct LogitSoftcapParams {
+        count: u32,
+        cap: f32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct ShortConvParams {
+        tokens: u32,
+        channels: u32,
+        kernel_size: u32,
+        ring_slots: u32,
+        step_offset: u32,
+        num_heads: u32,
+        has_dyn: u32,
+        plain_scale: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct ShortConvRingUpdateParams {
+        tokens: u32,
+        channels: u32,
+        ring_slots: u32,
+        step_offset: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct ShortConvBatchedParams {
+        channels: u32,
+        kernel_size: u32,
+        num_heads: u32,
+        has_dyn: u32,
+        plain_scale: u32,
+        add_residual: u32,
+        num_lanes: u32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct KvPrepParams {
+        tokens: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        k_clip_threshold: f32,
+        v_rms_eps: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct KvWriteParams {
+        tokens: u32,
+        kv_dim: u32,
+        capacity: u32,
+        start_pos: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct KvPrepCacheBatchedParams {
+        num_kv_heads: u32,
+        head_dim: u32,
+        k_clip_threshold: f32,
+        v_rms_eps: f32,
+        is_ring: u32,
+        num_lanes: u32,
+        max_lane_rows: u32,
+        write_cache: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct KvWriteBatchedParams {
+        kv_dim: u32,
+        is_ring: u32,
+        num_lanes: u32,
+        max_tail_rows: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    pub(crate) struct RelPosAttnParams {
+        pub num_queries: u32,
+        pub num_q_heads: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub start_pos: u32,
+        pub window_size: u32,
+        pub d_rel: u32,
+        pub rel_extent: u32,
+        pub flags: u32,
+        pub log_n_floor: u32,
+        pub log_alpha: f32,
+        pub qk_clip_threshold: f32,
+        pub rel_clip_threshold: f32,
+        pub v_rms_eps: f32,
+        pub pad0: u32,
+        pub pad1: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    pub(crate) struct RelPosAttnBatchedParams {
+        pub num_queries: u32,
+        pub num_q_heads: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub start_pos: u32,
+        pub window_size: u32,
+        pub d_rel: u32,
+        pub rel_extent: u32,
+        pub flags: u32,
+        pub log_n_floor: u32,
+        pub log_alpha: f32,
+        pub qk_clip_threshold: f32,
+        pub rel_clip_threshold: f32,
+        pub v_rms_eps: f32,
+        pub pad0: u32,
+        pub pad1: u32,
+        pub num_lanes: u32,
+        pub max_lane_rows: u32,
+        pub pad_b0: u32,
+        pub pad_b1: u32,
+    }
+}
+
+impl RelPosAttnBatchedParams {
+    #[inline]
+    pub(crate) fn from_base(base: RelPosAttnParams, num_lanes: u32, max_lane_rows: u32) -> Self {
+        Self {
+            num_queries: base.num_queries,
+            num_q_heads: base.num_q_heads,
+            num_kv_heads: base.num_kv_heads,
+            head_dim: base.head_dim,
+            start_pos: base.start_pos,
+            window_size: base.window_size,
+            d_rel: base.d_rel,
+            rel_extent: base.rel_extent,
+            flags: base.flags,
+            log_n_floor: base.log_n_floor,
+            log_alpha: base.log_alpha,
+            qk_clip_threshold: base.qk_clip_threshold,
+            rel_clip_threshold: base.rel_clip_threshold,
+            v_rms_eps: base.v_rms_eps,
+            pad0: base.pad0,
+            pad1: base.pad1,
+            num_lanes,
+            max_lane_rows,
+            pad_b0: 0,
+            pad_b1: 0,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct KvPrepPagedBatchedParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        v_offset: u32,
+        page_size: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        num_lanes: u32,
+        max_lane_rows: u32,
+        k_clip_threshold: f32,
+        v_rms_eps: f32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    pub(crate) struct RelPosPagedAttnParams {
+        pub num_queries: u32,
+        pub num_q_heads: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub start_pos: u32,
+        pub window_size: u32,
+        pub d_rel: u32,
+        pub rel_extent: u32,
+        pub flags: u32,
+        pub log_n_floor: u32,
+        pub log_alpha: f32,
+        pub qk_clip_threshold: f32,
+        pub rel_clip_threshold: f32,
+        pub v_rms_eps: f32,
+        pub pad0: u32,
+        pub pad1: u32,
+        pub slot_bytes: u64,
+        pub k_offset: u32,
+        pub v_offset: u32,
+        pub page_size: u32,
+        pub max_pages: u32,
+    }
+}
+
+impl RelPosPagedAttnParams {
+    #[inline]
+    pub(crate) fn from_base(
+        base: RelPosAttnParams,
+        slot_bytes: u64,
+        k_offset: u32,
+        v_offset: u32,
+        page_size: u32,
+        max_pages: u32,
+    ) -> Self {
+        Self {
+            num_queries: base.num_queries,
+            num_q_heads: base.num_q_heads,
+            num_kv_heads: base.num_kv_heads,
+            head_dim: base.head_dim,
+            start_pos: base.start_pos,
+            window_size: base.window_size,
+            d_rel: base.d_rel,
+            rel_extent: base.rel_extent,
+            flags: base.flags,
+            log_n_floor: base.log_n_floor,
+            log_alpha: base.log_alpha,
+            qk_clip_threshold: base.qk_clip_threshold,
+            rel_clip_threshold: base.rel_clip_threshold,
+            v_rms_eps: base.v_rms_eps,
+            pad0: base.pad0,
+            pad1: base.pad1,
+            slot_bytes,
+            k_offset,
+            v_offset,
+            page_size,
+            max_pages,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    pub(crate) struct RelPosPagedAttnBatchedParams {
+        pub num_queries: u32,
+        pub num_q_heads: u32,
+        pub num_kv_heads: u32,
+        pub head_dim: u32,
+        pub start_pos: u32,
+        pub window_size: u32,
+        pub d_rel: u32,
+        pub rel_extent: u32,
+        pub flags: u32,
+        pub log_n_floor: u32,
+        pub log_alpha: f32,
+        pub qk_clip_threshold: f32,
+        pub rel_clip_threshold: f32,
+        pub v_rms_eps: f32,
+        pub pad0: u32,
+        pub pad1: u32,
+        pub slot_bytes: u64,
+        pub k_offset: u32,
+        pub v_offset: u32,
+        pub page_size: u32,
+        pub max_pages: u32,
+        pub num_lanes: u32,
+        pub max_lane_rows: u32,
+    }
+}
+
+impl RelPosPagedAttnBatchedParams {
+    #[inline]
+    pub(crate) fn from_paged(
+        paged: RelPosPagedAttnParams,
+        num_lanes: u32,
+        max_lane_rows: u32,
+    ) -> Self {
+        Self {
+            num_queries: paged.num_queries,
+            num_q_heads: paged.num_q_heads,
+            num_kv_heads: paged.num_kv_heads,
+            head_dim: paged.head_dim,
+            start_pos: paged.start_pos,
+            window_size: paged.window_size,
+            d_rel: paged.d_rel,
+            rel_extent: paged.rel_extent,
+            flags: paged.flags,
+            log_n_floor: paged.log_n_floor,
+            log_alpha: paged.log_alpha,
+            qk_clip_threshold: paged.qk_clip_threshold,
+            rel_clip_threshold: paged.rel_clip_threshold,
+            v_rms_eps: paged.v_rms_eps,
+            pad0: paged.pad0,
+            pad1: paged.pad1,
+            slot_bytes: paged.slot_bytes,
+            k_offset: paged.k_offset,
+            v_offset: paged.v_offset,
+            page_size: paged.page_size,
+            max_pages: paged.max_pages,
+            num_lanes,
+            max_lane_rows,
+        }
+    }
+}
+
+metal_params! {
+    /// Fixed-capacity `uint4[MAX_BATCHED_STATE_LANES]` per-lane metadata array
+    /// passed to multi-lane (`1..=8`) kernels via `constant uint4*`.
+    #[allow(dead_code)]
+    pub(crate) struct BatchedLaneMeta {
+        pub lanes: [[u32; 4]; MAX_BATCHED_STATE_LANES],
+    }
+}
+
+impl BatchedLaneMeta {
+    #[inline]
+    pub(crate) fn zeroed() -> Self {
+        Self {
+            lanes: [[0u32; 4]; MAX_BATCHED_STATE_LANES],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes_for(&self, lane_count: usize) -> &[u8] {
+        &self.as_bytes()[..lane_count * core::mem::size_of::<[u32; 4]>()]
+    }
+}
+
+metal_params! {
+    /// Fixed-capacity `uint[MAX_BATCHED_STATE_LANES]` per-lane `max_pages` array
+    /// passed to multi-lane (`1..=8`) paged kernels via `constant uint*`.
+    #[allow(dead_code)]
+    pub(crate) struct BatchedLaneMaxPages {
+        pub max_pages: [u32; MAX_BATCHED_STATE_LANES],
+    }
+}
+
+impl BatchedLaneMaxPages {
+    #[inline]
+    pub(crate) fn zeroed() -> Self {
+        Self {
+            max_pages: [0u32; MAX_BATCHED_STATE_LANES],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes_for(&self, lane_count: usize) -> &[u8] {
+        &self.as_bytes()[..lane_count * core::mem::size_of::<u32>()]
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct LoopConcatParams {
+        rows: u32,
+        hidden_size: u32,
+        eps: f32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct LoopControllerMixParams {
+        rows: u32,
+        hidden_size: u32,
+        rank: u32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct AttnResParams {
+        rows: u32,
+        hidden_size: u32,
+        num_blocks: u32,
+        num_queries: u32,
+        normalize_values: u32,
+        eps: f32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct SplitRows5Params {
+        rows: u32,
+        total_cols4: u32,
+        end0_4: u32,
+        end1_4: u32,
+        end2_4: u32,
+        end3_4: u32,
+        num_outputs: u32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct MoeRouterParams {
+        num_tokens: u32,
+        num_experts: u32,
+        top_k: u32,
+        scoring: u32,
+        has_bias: u32,
+        norm_topk_prob: u32,
+        route_scale: f32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    pub(crate) struct MoePlanParams {
+        pub num_tokens: u32,
+        pub num_experts: u32,
+        pub top_k: u32,
+        pub hidden_size: u32,
+        pub intermediate_size: u32,
+        pub w13_groups_x: u32,
+        pub w2_groups_x: u32,
+        pub pad0: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    pub(crate) struct MoeExecParams {
+        pub num_tokens: u32,
+        pub hidden_size: u32,
+        pub intermediate_size: u32,
+        pub act_kind: u32,
+        pub gate_softcap: f32,
+        pub up_softcap: f32,
+        pub pad0: u32,
+        pub pad1: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    pub(crate) struct MoeCombineParams {
+        pub num_tokens: u32,
+        pub hidden_size: u32,
+        pub top_k: u32,
+        pub pad0: u32,
+    }
 }
 
 fn check_buf_bytes(buf: &Buffer, needed: usize, label: &str) -> Result<(), GpuError> {
@@ -428,22 +892,17 @@ pub fn encode_situ(
     check_buf_bytes(up, bytes, "SITU up")?;
     check_buf_bytes(out, bytes, "SITU out")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(
-        &mut params,
-        u32::try_from(rows).map_err(|_| GpuError::Encode("rows > u32".into()))?,
-    );
-    push_u32(
-        &mut params,
-        u32::try_from(cols).map_err(|_| GpuError::Encode("cols > u32".into()))?,
-    );
-    push_f32(&mut params, gate_softcap);
-    push_f32(&mut params, up_softcap);
+    let params = SituParams {
+        rows: u32::try_from(rows).map_err(|_| GpuError::Encode("rows > u32".into()))?,
+        cols: u32::try_from(cols).map_err(|_| GpuError::Encode("cols > u32".into()))?,
+        gate_softcap,
+        up_softcap,
+    };
 
     encoder.bind(0, gate);
     encoder.bind(1, up);
     encoder.bind(2, out);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_1d("situ_f32", count)
 }
 
@@ -478,21 +937,16 @@ pub fn encode_situ_gate_up(
     check_buf_bytes(gate_up, in_bytes, "SITU gate_up")?;
     check_buf_bytes(out, out_bytes, "SITU out")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(
-        &mut params,
-        u32::try_from(rows).map_err(|_| GpuError::Encode("rows > u32".into()))?,
-    );
-    push_u32(
-        &mut params,
-        u32::try_from(cols).map_err(|_| GpuError::Encode("cols > u32".into()))?,
-    );
-    push_f32(&mut params, gate_softcap);
-    push_f32(&mut params, up_softcap);
+    let params = SituParams {
+        rows: u32::try_from(rows).map_err(|_| GpuError::Encode("rows > u32".into()))?,
+        cols: u32::try_from(cols).map_err(|_| GpuError::Encode("cols > u32".into()))?,
+        gate_softcap,
+        up_softcap,
+    };
 
     encoder.bind(0, gate_up);
     encoder.bind(1, out);
-    encoder.set_bytes(2, &params);
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch("situ_gate_up_f32", cols, rows, 1)
 }
 
@@ -518,18 +972,16 @@ pub fn encode_logit_softcap(
     check_buf_bytes(src, bytes, "logit softcap src")?;
     check_buf_bytes(dst, bytes, "logit softcap dst")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(
-        &mut params,
-        u32::try_from(count).map_err(|_| GpuError::Encode("count > u32".into()))?,
-    );
-    push_f32(&mut params, cap);
-    push_u32(&mut params, 0);
-    push_u32(&mut params, 0);
+    let params = LogitSoftcapParams {
+        count: u32::try_from(count).map_err(|_| GpuError::Encode("count > u32".into()))?,
+        cap,
+        pad0: 0,
+        pad1: 0,
+    };
 
     encoder.bind(0, src);
     encoder.bind(1, dst);
-    encoder.set_bytes(2, &params);
+    encoder.set_bytes(2, params.as_bytes());
     if count.is_multiple_of(4) && count >= 256 {
         let count4 = count / 4;
         return encoder.dispatch_threadgroups(
@@ -677,22 +1129,23 @@ pub fn encode_shortconv(
     let _ = u32::try_from(end_step)
         .map_err(|_| GpuError::Encode("ShortConv step_offset + tokens exceeds u32".into()))?;
 
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, cfg.tokens as u32);
-    push_u32(&mut params, cfg.channels as u32);
-    push_u32(&mut params, cfg.kernel_size as u32);
-    push_u32(&mut params, cfg.ring_slots as u32);
-    push_u32(&mut params, cfg.step_offset as u32);
-    push_u32(&mut params, num_heads as u32);
-    push_u32(&mut params, has_dyn);
-    push_u32(&mut params, u32::from(cfg.plain_scale));
+    let params = ShortConvParams {
+        tokens: cfg.tokens as u32,
+        channels: cfg.channels as u32,
+        kernel_size: cfg.kernel_size as u32,
+        ring_slots: cfg.ring_slots as u32,
+        step_offset: cfg.step_offset as u32,
+        num_heads: num_heads as u32,
+        has_dyn,
+        plain_scale: u32::from(cfg.plain_scale),
+    };
 
     encoder.bind(0, x);
     encoder.bind(1, ring);
     encoder.bind(2, static_weights);
     encoder.bind(3, dyn_buf);
     encoder.bind(4, out);
-    encoder.set_bytes(5, &params);
+    encoder.set_bytes(5, params.as_bytes());
     let can_vec4 =
         cfg.tokens > 1 && cfg.channels.is_multiple_of(4) && cfg.kernel_size == 4 && has_dyn == 0;
     if can_vec4 {
@@ -705,15 +1158,16 @@ pub fn encode_shortconv(
     }
 
     let tail_len = cfg.tokens.min(cfg.ring_slots);
-    let mut ring_params = Vec::with_capacity(16);
-    push_u32(&mut ring_params, cfg.tokens as u32);
-    push_u32(&mut ring_params, cfg.channels as u32);
-    push_u32(&mut ring_params, cfg.ring_slots as u32);
-    push_u32(&mut ring_params, cfg.step_offset as u32);
+    let ring_params = ShortConvRingUpdateParams {
+        tokens: cfg.tokens as u32,
+        channels: cfg.channels as u32,
+        ring_slots: cfg.ring_slots as u32,
+        step_offset: cfg.step_offset as u32,
+    };
 
     encoder.bind(0, x);
     encoder.bind(1, ring);
-    encoder.set_bytes(2, &ring_params);
+    encoder.set_bytes(2, ring_params.as_bytes());
     if cfg.channels.is_multiple_of(4) {
         encoder.dispatch(
             SHORTCONV_UPDATE_RING_VEC4_F32_KERNEL,
@@ -781,15 +1235,16 @@ pub fn encode_shortconv_residual(
     let _ = u32::try_from(end_step)
         .map_err(|_| GpuError::Encode("ShortConv step_offset + tokens exceeds u32".into()))?;
 
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, cfg.tokens as u32);
-    push_u32(&mut params, cfg.channels as u32);
-    push_u32(&mut params, cfg.kernel_size as u32);
-    push_u32(&mut params, cfg.ring_slots as u32);
-    push_u32(&mut params, cfg.step_offset as u32);
-    push_u32(&mut params, num_heads as u32);
-    push_u32(&mut params, has_dyn);
-    push_u32(&mut params, u32::from(cfg.plain_scale));
+    let params = ShortConvParams {
+        tokens: cfg.tokens as u32,
+        channels: cfg.channels as u32,
+        kernel_size: cfg.kernel_size as u32,
+        ring_slots: cfg.ring_slots as u32,
+        step_offset: cfg.step_offset as u32,
+        num_heads: num_heads as u32,
+        has_dyn,
+        plain_scale: u32::from(cfg.plain_scale),
+    };
 
     encoder.bind(0, x);
     encoder.bind(1, ring);
@@ -797,7 +1252,7 @@ pub fn encode_shortconv_residual(
     encoder.bind(3, dyn_buf);
     encoder.bind(4, residual);
     encoder.bind(5, out);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     let can_vec4 =
         cfg.tokens > 1 && cfg.channels.is_multiple_of(4) && cfg.kernel_size == 4 && has_dyn == 0;
     if can_vec4 {
@@ -815,15 +1270,16 @@ pub fn encode_shortconv_residual(
     }
 
     let tail_len = cfg.tokens.min(cfg.ring_slots);
-    let mut ring_params = Vec::with_capacity(16);
-    push_u32(&mut ring_params, cfg.tokens as u32);
-    push_u32(&mut ring_params, cfg.channels as u32);
-    push_u32(&mut ring_params, cfg.ring_slots as u32);
-    push_u32(&mut ring_params, cfg.step_offset as u32);
+    let ring_params = ShortConvRingUpdateParams {
+        tokens: cfg.tokens as u32,
+        channels: cfg.channels as u32,
+        ring_slots: cfg.ring_slots as u32,
+        step_offset: cfg.step_offset as u32,
+    };
 
     encoder.bind(0, x);
     encoder.bind(1, ring);
-    encoder.set_bytes(2, &ring_params);
+    encoder.set_bytes(2, ring_params.as_bytes());
     if cfg.channels.is_multiple_of(4) {
         encoder.dispatch(
             SHORTCONV_UPDATE_RING_VEC4_F32_KERNEL,
@@ -916,22 +1372,25 @@ pub fn encode_shortconv_batched(
     }
 
     let use_vec4 = channels.is_multiple_of(4) && kernel_size == 4 && has_dyn == 0;
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, channels as u32);
-    push_u32(&mut params, kernel_size as u32);
-    push_u32(&mut params, num_heads as u32);
-    push_u32(&mut params, has_dyn);
-    push_u32(&mut params, u32::from(plain_scale));
-    push_u32(&mut params, u32::from(residual.is_some()));
-    push_u32(&mut params, lanes.len() as u32);
-    push_u32(&mut params, u32::from(use_vec4));
+    let params = ShortConvBatchedParams {
+        channels: channels as u32,
+        kernel_size: kernel_size as u32,
+        num_heads: num_heads as u32,
+        has_dyn,
+        plain_scale: u32::from(plain_scale),
+        add_residual: u32::from(residual.is_some()),
+        num_lanes: lanes.len() as u32,
+        pad0: u32::from(use_vec4),
+    };
 
-    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
-    for l in lanes {
-        push_u32(&mut lane_meta, l.row_offset as u32);
-        push_u32(&mut lane_meta, l.rows as u32);
-        push_u32(&mut lane_meta, l.ring_slots as u32);
-        push_u32(&mut lane_meta, l.step_offset as u32);
+    let mut lane_meta = BatchedLaneMeta::zeroed();
+    for (idx, l) in lanes.iter().enumerate() {
+        lane_meta.lanes[idx] = [
+            l.row_offset as u32,
+            l.rows as u32,
+            l.ring_slots as u32,
+            l.step_offset as u32,
+        ];
     }
 
     encoder.bind(0, x);
@@ -943,8 +1402,8 @@ pub fn encode_shortconv_batched(
     for idx in 0..MAX_BATCHED_STATE_LANES {
         encoder.bind(5 + idx, lanes.get(idx).map_or(fallback_ring, |l| l.ring));
     }
-    encoder.set_bytes(13, &params);
-    encoder.set_bytes(14, &lane_meta);
+    encoder.set_bytes(13, params.as_bytes());
+    encoder.set_bytes(14, lane_meta.as_bytes_for(lanes.len()));
     if use_vec4 {
         let d4 = channels / 4;
         encoder.dispatch_threadgroups(
@@ -1004,21 +1463,22 @@ pub fn encode_kv_prep(
     check_buf_bytes(k_out, bytes, "KV prep k_out")?;
     check_buf_bytes(v_out, bytes, "KV prep v_out")?;
 
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, tokens as u32);
-    push_u32(&mut params, num_kv_heads as u32);
-    push_u32(&mut params, head_dim as u32);
-    push_f32(&mut params, k_clip_threshold);
-    push_f32(&mut params, v_rms_eps);
-    push_u32(&mut params, 0);
-    push_u32(&mut params, 0);
-    push_u32(&mut params, 0);
+    let params = KvPrepParams {
+        tokens: tokens as u32,
+        num_kv_heads: num_kv_heads as u32,
+        head_dim: head_dim as u32,
+        k_clip_threshold,
+        v_rms_eps,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
 
     encoder.bind(0, k_in);
     encoder.bind(1, v_in);
     encoder.bind(2, k_out);
     encoder.bind(3, v_out);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups("kv_prep_f32", num_kv_heads, tokens, 32)
 }
 
@@ -1107,22 +1567,25 @@ pub fn encode_kv_prep_cache_batched_bf16(
         max_lane_rows = max_lane_rows.max(l.rows);
     }
 
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, num_kv_heads as u32);
-    push_u32(&mut params, head_dim as u32);
-    push_f32(&mut params, k_clip_threshold);
-    push_f32(&mut params, v_rms_eps);
-    push_u32(&mut params, u32::from(is_ring));
-    push_u32(&mut params, lanes.len() as u32);
-    push_u32(&mut params, max_lane_rows as u32);
-    push_u32(&mut params, u32::from(safe_pre_attn_cache_write));
+    let params = KvPrepCacheBatchedParams {
+        num_kv_heads: num_kv_heads as u32,
+        head_dim: head_dim as u32,
+        k_clip_threshold,
+        v_rms_eps,
+        is_ring: u32::from(is_ring),
+        num_lanes: lanes.len() as u32,
+        max_lane_rows: max_lane_rows as u32,
+        write_cache: u32::from(safe_pre_attn_cache_write),
+    };
 
-    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
-    for l in lanes {
-        push_u32(&mut lane_meta, l.row_offset as u32);
-        push_u32(&mut lane_meta, l.rows as u32);
-        push_u32(&mut lane_meta, l.capacity as u32);
-        push_u32(&mut lane_meta, l.start_pos as u32);
+    let mut lane_meta = BatchedLaneMeta::zeroed();
+    for (idx, l) in lanes.iter().enumerate() {
+        lane_meta.lanes[idx] = [
+            l.row_offset as u32,
+            l.rows as u32,
+            l.capacity as u32,
+            l.start_pos as u32,
+        ];
     }
 
     encoder.bind(0, k_in);
@@ -1135,8 +1598,8 @@ pub fn encode_kv_prep_cache_batched_bf16(
         encoder.bind(4 + idx, lanes.get(idx).map_or(fb_k, |l| l.k_cache));
         encoder.bind(12 + idx, lanes.get(idx).map_or(fb_v, |l| l.v_cache));
     }
-    encoder.set_bytes(20, &params);
-    encoder.set_bytes(21, &lane_meta);
+    encoder.set_bytes(20, params.as_bytes());
+    encoder.set_bytes(21, lane_meta.as_bytes_for(lanes.len()));
     encoder.dispatch_threadgroups(
         KV_PREP_CACHE_BATCHED_BF16_KERNEL,
         num_kv_heads,
@@ -1182,18 +1645,21 @@ pub fn encode_kv_cache_update_batched_bf16(
         max_tail_rows = max_tail_rows.max(tail);
     }
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(&mut params, kv_dim as u32);
-    push_u32(&mut params, u32::from(is_ring));
-    push_u32(&mut params, lanes.len() as u32);
-    push_u32(&mut params, max_tail_rows as u32);
+    let params = KvWriteBatchedParams {
+        kv_dim: kv_dim as u32,
+        is_ring: u32::from(is_ring),
+        num_lanes: lanes.len() as u32,
+        max_tail_rows: max_tail_rows as u32,
+    };
 
-    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
-    for l in lanes {
-        push_u32(&mut lane_meta, l.row_offset as u32);
-        push_u32(&mut lane_meta, l.rows as u32);
-        push_u32(&mut lane_meta, l.capacity as u32);
-        push_u32(&mut lane_meta, l.start_pos as u32);
+    let mut lane_meta = BatchedLaneMeta::zeroed();
+    for (idx, l) in lanes.iter().enumerate() {
+        lane_meta.lanes[idx] = [
+            l.row_offset as u32,
+            l.rows as u32,
+            l.capacity as u32,
+            l.start_pos as u32,
+        ];
     }
 
     encoder.bind(0, k_in);
@@ -1204,8 +1670,8 @@ pub fn encode_kv_cache_update_batched_bf16(
         encoder.bind(2 + idx, lanes.get(idx).map_or(fb_k, |l| l.k_cache));
         encoder.bind(10 + idx, lanes.get(idx).map_or(fb_v, |l| l.v_cache));
     }
-    encoder.set_bytes(18, &params);
-    encoder.set_bytes(19, &lane_meta);
+    encoder.set_bytes(18, params.as_bytes());
+    encoder.set_bytes(19, lane_meta.as_bytes_for(lanes.len()));
     encoder.dispatch_threadgroups(
         KV_CACHE_UPDATE_BATCHED_BF16_KERNEL,
         kv_dim.div_ceil(256),
@@ -1239,18 +1705,19 @@ pub fn encode_swa_ring_update(
     check_buf_bytes(k_ring, ring_bytes, "SWA k_ring")?;
     check_buf_bytes(v_ring, ring_bytes, "SWA v_ring")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(&mut params, tokens as u32);
-    push_u32(&mut params, kv_dim as u32);
-    push_u32(&mut params, window_size as u32);
-    push_u32(&mut params, start_pos as u32);
+    let params = KvWriteParams {
+        tokens: tokens as u32,
+        kv_dim: kv_dim as u32,
+        capacity: window_size as u32,
+        start_pos: start_pos as u32,
+    };
 
     let tail_len = tokens.min(window_size);
     encoder.bind(0, k_batch);
     encoder.bind(1, v_batch);
     encoder.bind(2, k_ring);
     encoder.bind(3, v_ring);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch("swa_ring_update_f32", kv_dim, tail_len, 1)
 }
 
@@ -1287,17 +1754,18 @@ pub fn encode_kv_global_append(
     check_buf_bytes(k_cache, cache_bytes, "global k_cache")?;
     check_buf_bytes(v_cache, cache_bytes, "global v_cache")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(&mut params, tokens as u32);
-    push_u32(&mut params, kv_dim as u32);
-    push_u32(&mut params, capacity as u32);
-    push_u32(&mut params, start_pos as u32);
+    let params = KvWriteParams {
+        tokens: tokens as u32,
+        kv_dim: kv_dim as u32,
+        capacity: capacity as u32,
+        start_pos: start_pos as u32,
+    };
 
     encoder.bind(0, k_batch);
     encoder.bind(1, v_batch);
     encoder.bind(2, k_cache);
     encoder.bind(3, v_cache);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch("kv_global_append_f32", kv_dim, tokens, 1)
 }
 
@@ -1327,18 +1795,19 @@ pub fn encode_swa_ring_update_bf16(
     check_buf_bytes(k_ring, ring_bytes, "SWA k_ring (bf16)")?;
     check_buf_bytes(v_ring, ring_bytes, "SWA v_ring (bf16)")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(&mut params, tokens as u32);
-    push_u32(&mut params, kv_dim as u32);
-    push_u32(&mut params, window_size as u32);
-    push_u32(&mut params, start_pos as u32);
+    let params = KvWriteParams {
+        tokens: tokens as u32,
+        kv_dim: kv_dim as u32,
+        capacity: window_size as u32,
+        start_pos: start_pos as u32,
+    };
 
     let tail_len = tokens.min(window_size);
     encoder.bind(0, k_batch);
     encoder.bind(1, v_batch);
     encoder.bind(2, k_ring);
     encoder.bind(3, v_ring);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch("swa_ring_update_bf16", kv_dim, tail_len, 1)
 }
 
@@ -1376,17 +1845,18 @@ pub fn encode_kv_global_append_bf16(
     check_buf_bytes(k_cache, cache_bytes, "global k_cache (bf16)")?;
     check_buf_bytes(v_cache, cache_bytes, "global v_cache (bf16)")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(&mut params, tokens as u32);
-    push_u32(&mut params, kv_dim as u32);
-    push_u32(&mut params, capacity as u32);
-    push_u32(&mut params, start_pos as u32);
+    let params = KvWriteParams {
+        tokens: tokens as u32,
+        kv_dim: kv_dim as u32,
+        capacity: capacity as u32,
+        start_pos: start_pos as u32,
+    };
 
     encoder.bind(0, k_batch);
     encoder.bind(1, v_batch);
     encoder.bind(2, k_cache);
     encoder.bind(3, v_cache);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch("kv_global_append_bf16", kv_dim, tokens, 1)
 }
 
@@ -1438,7 +1908,7 @@ pub struct RelPosAttnSplitScratch<'a> {
 }
 
 struct ValidatedRelPosAttn<'a> {
-    params: Vec<u8>,
+    params: RelPosAttnParams,
     flags: u32,
     r_queries: &'a Buffer,
     rel_proj: &'a Buffer,
@@ -1611,23 +2081,24 @@ fn validate_relpos_attention<'a>(
         log_alpha = alpha;
     }
 
-    let mut params = Vec::with_capacity(64);
-    push_u32(&mut params, cfg.num_queries as u32);
-    push_u32(&mut params, cfg.num_q_heads as u32);
-    push_u32(&mut params, cfg.num_kv_heads as u32);
-    push_u32(&mut params, cfg.head_dim as u32);
-    push_u32(&mut params, cfg.start_pos as u32);
-    push_u32(&mut params, cfg.window_size.unwrap_or(0) as u32);
-    push_u32(&mut params, d_rel as u32);
-    push_u32(&mut params, rel_extent as u32);
-    push_u32(&mut params, flags);
-    push_u32(&mut params, log_n_floor);
-    push_f32(&mut params, log_alpha);
-    push_f32(&mut params, qk_th);
-    push_f32(&mut params, rel_th);
-    push_f32(&mut params, v_eps);
-    push_u32(&mut params, pad0);
-    push_u32(&mut params, pad1);
+    let params = RelPosAttnParams {
+        num_queries: cfg.num_queries as u32,
+        num_q_heads: cfg.num_q_heads as u32,
+        num_kv_heads: cfg.num_kv_heads as u32,
+        head_dim: cfg.head_dim as u32,
+        start_pos: cfg.start_pos as u32,
+        window_size: cfg.window_size.unwrap_or(0) as u32,
+        d_rel: d_rel as u32,
+        rel_extent: rel_extent as u32,
+        flags,
+        log_n_floor,
+        log_alpha,
+        qk_clip_threshold: qk_th,
+        rel_clip_threshold: rel_th,
+        v_rms_eps: v_eps,
+        pad0,
+        pad1,
+    };
 
     Ok(ValidatedRelPosAttn {
         params,
@@ -1659,7 +2130,7 @@ pub fn encode_relpos_attention(
     encoder.bind(9, v.sinks);
     encoder.bind(10, v.attn_gate);
     encoder.bind(11, cfg.out);
-    encoder.set_bytes(12, &v.params);
+    encoder.set_bytes(12, v.params.as_bytes());
     encoder.dispatch_threadgroups("attn_relpos_f32", cfg.num_q_heads, cfg.num_queries, 256)
 }
 
@@ -1683,7 +2154,7 @@ pub fn encode_relpos_attention_bf16_kv(
     encoder.bind(9, v.sinks);
     encoder.bind(10, v.attn_gate);
     encoder.bind(11, cfg.out);
-    encoder.set_bytes(12, &v.params);
+    encoder.set_bytes(12, v.params.as_bytes());
     encoder.dispatch_threadgroups("attn_relpos_bf16_kv", cfg.num_q_heads, cfg.num_queries, 256)
 }
 
@@ -1780,7 +2251,7 @@ pub fn encode_relpos_attention_bf16_kv_split_configured(
     encoder.bind(11, scratch.partial_v);
     encoder.bind(12, scratch.partial_ml);
     encoder.bind(13, cfg.out);
-    encoder.set_bytes(14, &v.params);
+    encoder.set_bytes(14, v.params.as_bytes());
 
     encoder.dispatch_threadgroups(
         "attn_relpos_bf16_kv_gqa_split",
@@ -1795,7 +2266,7 @@ pub fn encode_relpos_attention_bf16_kv_split_configured(
         encoder.bind(2, v.sinks);
         encoder.bind(3, v.attn_gate);
         encoder.bind(4, cfg.out);
-        encoder.set_bytes(5, &v.params);
+        encoder.set_bytes(5, v.params.as_bytes());
         encoder.dispatch_threadgroups(
             "attn_relpos_bf16_kv_reduce",
             cfg.num_q_heads,
@@ -1913,19 +2384,17 @@ pub fn encode_relpos_attention_bf16_kv_split_batched(
     }
 
     let v = validate_relpos_attention(shared_cfg, true, splits as u32, chunk_keys as u32)?;
-    let mut bparams = Vec::with_capacity(80);
-    bparams.extend_from_slice(&v.params);
-    push_u32(&mut bparams, lanes.len() as u32);
-    push_u32(&mut bparams, max_lane_rows as u32);
-    push_u32(&mut bparams, 0);
-    push_u32(&mut bparams, 0);
+    let bparams =
+        RelPosAttnBatchedParams::from_base(v.params, lanes.len() as u32, max_lane_rows as u32);
 
-    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
-    for l in lanes {
-        push_u32(&mut lane_meta, l.row_offset as u32);
-        push_u32(&mut lane_meta, l.rows as u32);
-        push_u32(&mut lane_meta, l.start_pos as u32);
-        push_u32(&mut lane_meta, l.window_size.unwrap_or(0) as u32);
+    let mut lane_meta = BatchedLaneMeta::zeroed();
+    for (idx, l) in lanes.iter().enumerate() {
+        lane_meta.lanes[idx] = [
+            l.row_offset as u32,
+            l.rows as u32,
+            l.start_pos as u32,
+            l.window_size.unwrap_or(0) as u32,
+        ];
     }
 
     encoder.bind(0, base_cfg.q);
@@ -1946,8 +2415,8 @@ pub fn encode_relpos_attention_bf16_kv_split_batched(
         encoder.bind(12 + idx, lanes.get(idx).map_or(fb_k, |l| l.k_hist));
         encoder.bind(20 + idx, lanes.get(idx).map_or(fb_v, |l| l.v_hist));
     }
-    encoder.set_bytes(28, &bparams);
-    encoder.set_bytes(29, &lane_meta);
+    encoder.set_bytes(28, bparams.as_bytes());
+    encoder.set_bytes(29, lane_meta.as_bytes_for(lanes.len()));
     encoder.dispatch_threadgroups(
         ATTN_RELPOS_BF16_KV_GQA_SPLIT_B8_KERNEL,
         base_cfg.num_kv_heads * splits,
@@ -1961,7 +2430,7 @@ pub fn encode_relpos_attention_bf16_kv_split_batched(
         encoder.bind(2, v.sinks);
         encoder.bind(3, v.attn_gate);
         encoder.bind(4, base_cfg.out);
-        encoder.set_bytes(5, &v.params);
+        encoder.set_bytes(5, v.params.as_bytes());
         encoder.dispatch_threadgroups(
             "attn_relpos_bf16_kv_reduce",
             base_cfg.num_q_heads,
@@ -2013,8 +2482,8 @@ pub struct RelPosPagedAttentionLaunch<'a> {
 }
 
 pub(crate) struct ValidatedRelPosPagedAttn<'a> {
-    pub base_params: Vec<u8>,
-    pub paged_params: Vec<u8>,
+    pub base_params: RelPosAttnParams,
+    pub paged_params: RelPosPagedAttnParams,
     pub flags: u32,
     pub r_queries: &'a Buffer,
     pub rel_proj: &'a Buffer,
@@ -2197,31 +2666,33 @@ pub(crate) fn validate_relpos_paged_attention<'a>(
         log_alpha = alpha;
     }
 
-    let mut base_params = Vec::with_capacity(64);
-    push_u32(&mut base_params, cfg.num_queries as u32);
-    push_u32(&mut base_params, cfg.num_q_heads as u32);
-    push_u32(&mut base_params, cfg.num_kv_heads as u32);
-    push_u32(&mut base_params, cfg.head_dim as u32);
-    push_u32(&mut base_params, cfg.start_pos as u32);
-    push_u32(&mut base_params, cfg.window_size.unwrap_or(0) as u32);
-    push_u32(&mut base_params, d_rel as u32);
-    push_u32(&mut base_params, rel_extent as u32);
-    push_u32(&mut base_params, flags);
-    push_u32(&mut base_params, log_n_floor);
-    push_f32(&mut base_params, log_alpha);
-    push_f32(&mut base_params, qk_th);
-    push_f32(&mut base_params, rel_th);
-    push_f32(&mut base_params, v_eps);
-    push_u32(&mut base_params, pad0);
-    push_u32(&mut base_params, pad1);
+    let base_params = RelPosAttnParams {
+        num_queries: cfg.num_queries as u32,
+        num_q_heads: cfg.num_q_heads as u32,
+        num_kv_heads: cfg.num_kv_heads as u32,
+        head_dim: cfg.head_dim as u32,
+        start_pos: cfg.start_pos as u32,
+        window_size: cfg.window_size.unwrap_or(0) as u32,
+        d_rel: d_rel as u32,
+        rel_extent: rel_extent as u32,
+        flags,
+        log_n_floor,
+        log_alpha,
+        qk_clip_threshold: qk_th,
+        rel_clip_threshold: rel_th,
+        v_rms_eps: v_eps,
+        pad0,
+        pad1,
+    };
 
-    let mut paged_params = Vec::with_capacity(88);
-    paged_params.extend_from_slice(&base_params);
-    paged_params.extend_from_slice(&(cfg.layout.slot_bytes() as u64).to_le_bytes());
-    push_u32(&mut paged_params, cfg.layout.k_offset(cfg.attn_layer));
-    push_u32(&mut paged_params, cfg.layout.v_offset(cfg.attn_layer));
-    push_u32(&mut paged_params, cfg.layout.page_size as u32);
-    push_u32(&mut paged_params, cfg.max_pages as u32);
+    let paged_params = RelPosPagedAttnParams::from_base(
+        base_params,
+        cfg.layout.slot_bytes() as u64,
+        cfg.layout.k_offset(cfg.attn_layer),
+        cfg.layout.v_offset(cfg.attn_layer),
+        cfg.layout.page_size as u32,
+        cfg.max_pages as u32,
+    );
 
     Ok(ValidatedRelPosPagedAttn {
         base_params,
@@ -2308,25 +2779,28 @@ pub fn encode_kv_prep_paged_batched_bf16(
             max_lane_rows = max_lane_rows.max(l.rows);
         }
 
-        let mut params = Vec::with_capacity(48);
-        params.extend_from_slice(&(layout.slot_bytes() as u64).to_le_bytes());
-        push_u32(&mut params, layout.k_offset(attn_layer));
-        push_u32(&mut params, layout.v_offset(attn_layer));
-        push_u32(&mut params, layout.page_size as u32);
-        push_u32(&mut params, layout.kv_heads as u32);
-        push_u32(&mut params, layout.head_dim as u32);
-        push_u32(&mut params, chunk.len() as u32);
-        push_u32(&mut params, max_lane_rows as u32);
-        push_f32(&mut params, k_clip_threshold);
-        push_f32(&mut params, v_rms_eps);
-        push_u32(&mut params, 0);
+        let params = KvPrepPagedBatchedParams {
+            slot_bytes: layout.slot_bytes() as u64,
+            k_offset: layout.k_offset(attn_layer),
+            v_offset: layout.v_offset(attn_layer),
+            page_size: layout.page_size as u32,
+            num_kv_heads: layout.kv_heads as u32,
+            head_dim: layout.head_dim as u32,
+            num_lanes: chunk.len() as u32,
+            max_lane_rows: max_lane_rows as u32,
+            k_clip_threshold,
+            v_rms_eps,
+            pad0: 0,
+        };
 
-        let mut lane_meta = Vec::with_capacity(chunk.len() * 16);
-        for l in chunk {
-            push_u32(&mut lane_meta, l.row_offset as u32);
-            push_u32(&mut lane_meta, l.rows as u32);
-            push_u32(&mut lane_meta, l.start_pos as u32);
-            push_u32(&mut lane_meta, l.max_pages as u32);
+        let mut lane_meta = BatchedLaneMeta::zeroed();
+        for (idx, l) in chunk.iter().enumerate() {
+            lane_meta.lanes[idx] = [
+                l.row_offset as u32,
+                l.rows as u32,
+                l.start_pos as u32,
+                l.max_pages as u32,
+            ];
         }
 
         encoder.bind(0, k_in);
@@ -2336,8 +2810,8 @@ pub fn encode_kv_prep_paged_batched_bf16(
         for idx in 0..MAX_BATCHED_STATE_LANES {
             encoder.bind(3 + idx, chunk.get(idx).map_or(fb_pt, |l| l.page_table));
         }
-        encoder.set_bytes(11, &params);
-        encoder.set_bytes(12, &lane_meta);
+        encoder.set_bytes(11, params.as_bytes());
+        encoder.set_bytes(12, lane_meta.as_bytes_for(chunk.len()));
         encoder.dispatch_threadgroups(
             KV_PREP_PAGED_BATCHED_BF16_KERNEL,
             layout.kv_heads,
@@ -2381,9 +2855,8 @@ pub fn encode_relpos_paged_attention_bf16_kv(
         // Clear `ATTN_FLAG_NORM_V` so historical BF16 rows in `pool` (`kp < start_pos`,
         // already V-normed by `kv_prep_paged_batched_bf16`) are not double-normed!
         let flags_without_hist_norm = v.flags & !ATTN_FLAG_NORM_V;
-        let fb = flags_without_hist_norm.to_le_bytes();
-        v.base_params[32..36].copy_from_slice(&fb);
-        v.paged_params[32..36].copy_from_slice(&fb);
+        v.base_params.flags = flags_without_hist_norm;
+        v.paged_params.flags = flags_without_hist_norm;
     }
     encoder.bind(0, cfg.q);
     encoder.bind(1, cfg.pool);
@@ -2397,7 +2870,7 @@ pub fn encode_relpos_paged_attention_bf16_kv(
     encoder.bind(9, cfg.out);
     encoder.bind(10, k_batch_buf);
     encoder.bind(11, v_batch_buf);
-    encoder.set_bytes(12, &v.paged_params);
+    encoder.set_bytes(12, v.paged_params.as_bytes());
     encoder.dispatch_threadgroups(
         ATTN_RELPOS_PAGED_BF16_KV_KERNEL,
         cfg.num_q_heads,
@@ -2447,7 +2920,7 @@ pub fn encode_relpos_paged_attention_bf16_kv_split(
         encoder.bind(7, v.sinks);
         encoder.bind(8, v.attn_gate);
         encoder.bind(9, cfg.out);
-        encoder.set_bytes(10, &v.paged_params);
+        encoder.set_bytes(10, v.paged_params.as_bytes());
         return encoder.dispatch_threadgroups(
             ATTN_RELPOS_PAGED_BF16_KV_SG4_HD128_KERNEL,
             cfg.num_q_heads,
@@ -2520,7 +2993,7 @@ pub fn encode_relpos_paged_attention_bf16_kv_split(
     encoder.bind(9, scratch.partial_v);
     encoder.bind(10, scratch.partial_ml);
     encoder.bind(11, cfg.out);
-    encoder.set_bytes(12, &v.paged_params);
+    encoder.set_bytes(12, v.paged_params.as_bytes());
     encoder.dispatch_threadgroups(
         ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_KERNEL,
         cfg.num_kv_heads * splits,
@@ -2534,7 +3007,7 @@ pub fn encode_relpos_paged_attention_bf16_kv_split(
         encoder.bind(2, v.sinks);
         encoder.bind(3, v.attn_gate);
         encoder.bind(4, cfg.out);
-        encoder.set_bytes(5, &v.base_params);
+        encoder.set_bytes(5, v.base_params.as_bytes());
         encoder.dispatch_threadgroups(
             ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
             cfg.num_q_heads,
@@ -2684,19 +3157,22 @@ pub fn encode_relpos_paged_attention_bf16_kv_split_batched(
     }
     let v = validate_relpos_paged_attention(val_cfg, splits as u32, chunk_keys as u32)?;
 
-    let mut bparams = Vec::with_capacity(96);
-    bparams.extend_from_slice(&v.paged_params);
-    push_u32(&mut bparams, lanes.len() as u32);
-    push_u32(&mut bparams, max_lane_rows as u32);
+    let bparams = RelPosPagedAttnBatchedParams::from_paged(
+        v.paged_params,
+        lanes.len() as u32,
+        max_lane_rows as u32,
+    );
 
-    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
-    let mut lane_max_pages = Vec::with_capacity(lanes.len() * 4);
-    for l in lanes {
-        push_u32(&mut lane_meta, l.row_offset as u32);
-        push_u32(&mut lane_meta, l.rows as u32);
-        push_u32(&mut lane_meta, l.start_pos as u32);
-        push_u32(&mut lane_meta, l.window_size.unwrap_or(0) as u32);
-        push_u32(&mut lane_max_pages, l.max_pages as u32);
+    let mut lane_meta = BatchedLaneMeta::zeroed();
+    let mut lane_max_pages = BatchedLaneMaxPages::zeroed();
+    for (idx, l) in lanes.iter().enumerate() {
+        lane_meta.lanes[idx] = [
+            l.row_offset as u32,
+            l.rows as u32,
+            l.start_pos as u32,
+            l.window_size.unwrap_or(0) as u32,
+        ];
+        lane_max_pages.max_pages[idx] = l.max_pages as u32;
     }
 
     encoder.bind(0, base_cfg.q);
@@ -2714,9 +3190,9 @@ pub fn encode_relpos_paged_attention_bf16_kv_split_batched(
     for idx in 0..MAX_BATCHED_STATE_LANES {
         encoder.bind(11 + idx, lanes.get(idx).map_or(fb_pt, |l| l.page_table));
     }
-    encoder.set_bytes(19, &bparams);
-    encoder.set_bytes(20, &lane_meta);
-    encoder.set_bytes(21, &lane_max_pages);
+    encoder.set_bytes(19, bparams.as_bytes());
+    encoder.set_bytes(20, lane_meta.as_bytes_for(lanes.len()));
+    encoder.set_bytes(21, lane_max_pages.as_bytes_for(lanes.len()));
     encoder.dispatch_threadgroups(
         ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_B8_KERNEL,
         base_cfg.num_kv_heads * splits,
@@ -2730,7 +3206,7 @@ pub fn encode_relpos_paged_attention_bf16_kv_split_batched(
         encoder.bind(2, v.sinks);
         encoder.bind(3, v.attn_gate);
         encoder.bind(4, base_cfg.out);
-        encoder.set_bytes(5, &v.base_params);
+        encoder.set_bytes(5, v.base_params.as_bytes());
         encoder.dispatch_threadgroups(
             ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
             base_cfg.num_q_heads,
@@ -2766,16 +3242,17 @@ pub fn encode_loop_rms_concat(
     check_buf_bytes(msg, in_bytes, "loop_rms_concat msg")?;
     check_buf_bytes(out, out_bytes, "loop_rms_concat out")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(&mut params, rows as u32);
-    push_u32(&mut params, hidden_size as u32);
-    push_f32(&mut params, eps);
-    push_u32(&mut params, 0);
+    let params = LoopConcatParams {
+        rows: rows as u32,
+        hidden_size: hidden_size as u32,
+        eps,
+        pad0: 0,
+    };
 
     encoder.bind(0, cur);
     encoder.bind(1, msg);
     encoder.bind(2, out);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups("loop_rms_concat_f32", rows, 1, rmsnorm_lanes(hidden_size))
 }
 
@@ -2814,11 +3291,12 @@ pub fn encode_loop_controller_mix(
     check_buf_bytes(w_gain, w_bytes, "loop_controller_mix w_gain")?;
     check_buf_bytes(out, io_bytes, "loop_controller_mix out")?;
 
-    let mut params = Vec::with_capacity(16);
-    push_u32(&mut params, rows as u32);
-    push_u32(&mut params, hidden_size as u32);
-    push_u32(&mut params, rank as u32);
-    push_u32(&mut params, 0);
+    let params = LoopControllerMixParams {
+        rows: rows as u32,
+        hidden_size: hidden_size as u32,
+        rank: rank as u32,
+        pad0: 0,
+    };
 
     encoder.bind(0, cur);
     encoder.bind(1, msg);
@@ -2826,7 +3304,7 @@ pub fn encode_loop_controller_mix(
     encoder.bind(3, w_forget);
     encoder.bind(4, w_gain);
     encoder.bind(5, out);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     if weights_bf16 {
         if rows == 1 && rank.is_multiple_of(8) {
             return encoder.dispatch_threadgroups(
@@ -3021,21 +3499,22 @@ fn encode_attn_res_mix_impl(
         cur
     };
 
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, rows as u32);
-    push_u32(&mut params, hidden_size as u32);
-    push_u32(&mut params, num_blocks as u32);
-    push_u32(&mut params, num_queries as u32);
-    push_u32(&mut params, u32::from(normalize_values));
-    push_f32(&mut params, eps);
-    push_u32(&mut params, u32::from(q_major));
-    push_u32(&mut params, 0);
+    let params = AttnResParams {
+        rows: rows as u32,
+        hidden_size: hidden_size as u32,
+        num_blocks: num_blocks as u32,
+        num_queries: num_queries as u32,
+        normalize_values: u32::from(normalize_values),
+        eps,
+        pad0: u32::from(q_major),
+        pad1: 0,
+    };
 
     encoder.bind(0, blocks_buf);
     encoder.bind(1, cur);
     encoder.bind(2, queries);
     encoder.bind(3, out);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     let threads = rmsnorm_lanes(hidden_size).min(256);
     encoder.dispatch_threadgroups("attn_res_mix_f32", rows, 1, threads)
 }
@@ -3116,28 +3595,29 @@ pub fn encode_attn_res_mix_with_scratch(
         "AttnRes blocks",
     )?;
 
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, rows as u32);
-    push_u32(&mut params, hidden_size as u32);
-    push_u32(&mut params, num_blocks as u32);
-    push_u32(&mut params, num_queries as u32);
-    push_u32(&mut params, u32::from(normalize_values));
-    push_f32(&mut params, eps);
-    push_u32(&mut params, u32::from(q_major));
-    push_u32(&mut params, 0);
+    let params = AttnResParams {
+        rows: rows as u32,
+        hidden_size: hidden_size as u32,
+        num_blocks: num_blocks as u32,
+        num_queries: num_queries as u32,
+        normalize_values: u32::from(normalize_values),
+        eps,
+        pad0: u32::from(q_major),
+        pad1: 0,
+    };
 
     encoder.bind(0, blocks_buf);
     encoder.bind(1, cur);
     encoder.bind(2, queries);
     encoder.bind(3, scratch);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(ATTN_RES_SCORES_F32_KERNEL, num_blocks + 1, rows, 128)?;
 
     encoder.bind(0, blocks_buf);
     encoder.bind(1, cur);
     encoder.bind(2, scratch);
     encoder.bind(3, out);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         ATTN_RES_COMBINE_F32_KERNEL,
         (hidden_size / 4).div_ceil(64),
@@ -3184,29 +3664,27 @@ pub fn encode_split_rows_5way_f32(
     )?;
 
     let total_cols4 = running / 4;
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, rows as u32);
-    push_u32(&mut params, total_cols4 as u32);
-    push_u32(&mut params, ends4[0]);
-    push_u32(&mut params, ends4[1]);
-    push_u32(&mut params, ends4[2]);
-    push_u32(
-        &mut params,
-        if outputs.len() == 5 {
+    let params = SplitRows5Params {
+        rows: rows as u32,
+        total_cols4: total_cols4 as u32,
+        end0_4: ends4[0],
+        end1_4: ends4[1],
+        end2_4: ends4[2],
+        end3_4: if outputs.len() == 5 {
             ends4[3]
         } else {
             ends4[2]
         },
-    );
-    push_u32(&mut params, outputs.len() as u32);
-    push_u32(&mut params, 0);
+        num_outputs: outputs.len() as u32,
+        pad0: 0,
+    };
 
     encoder.bind(0, src);
     let fb = outputs[0].0;
     for slot in 0..5 {
         encoder.bind(1 + slot, outputs.get(slot).map_or(fb, |(b, _)| *b));
     }
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(
         SPLIT_ROWS_5WAY_F32_KERNEL,
         total_cols4.div_ceil(256),
@@ -3680,27 +4158,25 @@ pub fn encode_moe_route_topk(
         None => (logits, 0u32),
     };
 
-    let mut params = Vec::with_capacity(32);
-    push_u32(&mut params, num_tokens as u32);
-    push_u32(&mut params, num_experts as u32);
-    push_u32(&mut params, top_k as u32);
-    push_u32(
-        &mut params,
-        match scoring {
+    let params = MoeRouterParams {
+        num_tokens: num_tokens as u32,
+        num_experts: num_experts as u32,
+        top_k: top_k as u32,
+        scoring: match scoring {
             MoeScoringKind::Sigmoid => 0,
             MoeScoringKind::Softmax => 1,
         },
-    );
-    push_u32(&mut params, has_bias);
-    push_u32(&mut params, u32::from(norm_topk_prob));
-    push_f32(&mut params, route_scale);
-    push_u32(&mut params, 0);
+        has_bias,
+        norm_topk_prob: u32::from(norm_topk_prob),
+        route_scale,
+        pad0: 0,
+    };
 
     encoder.bind(0, logits);
     encoder.bind(1, bias_buf);
     encoder.bind(2, topk_ids);
     encoder.bind(3, topk_weights);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     let kernel = if num_experts <= MAX_MOE_EXPERTS_BASE {
         "moe_route_topk_f32"
     } else {
@@ -3750,15 +4226,16 @@ pub fn encode_moe_indirect_gemv(
         d.div_ceil(4)
     };
 
-    let mut plan_params = Vec::with_capacity(32);
-    push_u32(&mut plan_params, num_tokens as u32);
-    push_u32(&mut plan_params, ws.num_experts as u32);
-    push_u32(&mut plan_params, ws.top_k as u32);
-    push_u32(&mut plan_params, d as u32);
-    push_u32(&mut plan_params, inter as u32);
-    push_u32(&mut plan_params, w13_gx as u32);
-    push_u32(&mut plan_params, w2_gx as u32);
-    push_u32(&mut plan_params, 0);
+    let plan_params = MoePlanParams {
+        num_tokens: num_tokens as u32,
+        num_experts: ws.num_experts as u32,
+        top_k: ws.top_k as u32,
+        hidden_size: d as u32,
+        intermediate_size: inter as u32,
+        w13_groups_x: w13_gx as u32,
+        w2_groups_x: w2_gx as u32,
+        pad0: 0,
+    };
 
     // 1. Zero-atomic compaction + GPU indirect grid write:
     encoder.bind(0, &ws.topk_ids);
@@ -3769,7 +4246,7 @@ pub fn encode_moe_indirect_gemv(
     encoder.bind(5, &ws.grouped_weights);
     encoder.bind(6, &ws.assign_to_grouped);
     encoder.bind(7, &ws.indirect_args);
-    encoder.set_bytes(8, &plan_params);
+    encoder.set_bytes(8, plan_params.as_bytes());
     let (plan_kernel, plan_threads) = if ws.num_experts <= MAX_MOE_EXPERTS_BASE {
         ("moe_plan_indirect_gemv", 256)
     } else {
@@ -3777,15 +4254,16 @@ pub fn encode_moe_indirect_gemv(
     };
     encoder.dispatch_threadgroups(plan_kernel, 1, 1, plan_threads)?;
 
-    let mut exec_params = Vec::with_capacity(32);
-    push_u32(&mut exec_params, num_tokens as u32);
-    push_u32(&mut exec_params, d as u32);
-    push_u32(&mut exec_params, inter as u32);
-    push_u32(&mut exec_params, act_kind);
-    push_f32(&mut exec_params, gate_sc);
-    push_f32(&mut exec_params, up_sc);
-    push_u32(&mut exec_params, 0);
-    push_u32(&mut exec_params, 0);
+    let exec_params = MoeExecParams {
+        num_tokens: num_tokens as u32,
+        hidden_size: d as u32,
+        intermediate_size: inter as u32,
+        act_kind,
+        gate_softcap: gate_sc,
+        up_softcap: up_sc,
+        pad0: 0,
+        pad1: 0,
+    };
 
     // 2. Indirect `w13` + fused `SITU` GEMV (`indirect_args` byte offset 0):
     match w13 {
@@ -3828,7 +4306,7 @@ pub fn encode_moe_indirect_gemv(
             encoder.bind(5, &ws.expert_offsets);
             encoder.bind(6, &ws.grouped_tokens);
             encoder.bind(7, &ws.inter_buf);
-            encoder.set_bytes(8, &exec_params);
+            encoder.set_bytes(8, exec_params.as_bytes());
             encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 0, 128)?;
         }
         MoeExpertWeights::Bf16 { weight } => {
@@ -3838,7 +4316,7 @@ pub fn encode_moe_indirect_gemv(
             encoder.bind(3, &ws.expert_offsets);
             encoder.bind(4, &ws.grouped_tokens);
             encoder.bind(5, &ws.inter_buf);
-            encoder.set_bytes(6, &exec_params);
+            encoder.set_bytes(6, exec_params.as_bytes());
             encoder.dispatch_threadgroups_indirect(
                 "moe_gemv_w13_situ_bf16",
                 &ws.indirect_args,
@@ -3853,7 +4331,7 @@ pub fn encode_moe_indirect_gemv(
             encoder.bind(3, &ws.expert_offsets);
             encoder.bind(4, &ws.grouped_tokens);
             encoder.bind(5, &ws.inter_buf);
-            encoder.set_bytes(6, &exec_params);
+            encoder.set_bytes(6, exec_params.as_bytes());
             encoder.dispatch_threadgroups_indirect(
                 "moe_gemv_w13_situ_f32",
                 &ws.indirect_args,
@@ -3904,7 +4382,7 @@ pub fn encode_moe_indirect_gemv(
             encoder.bind(5, &ws.expert_offsets);
             encoder.bind(6, &ws.grouped_weights);
             encoder.bind(7, &ws.expert_y);
-            encoder.set_bytes(8, &exec_params);
+            encoder.set_bytes(8, exec_params.as_bytes());
             encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 12, 128)?;
         }
         MoeExpertWeights::Bf16 { weight } => {
@@ -3914,7 +4392,7 @@ pub fn encode_moe_indirect_gemv(
             encoder.bind(3, &ws.expert_offsets);
             encoder.bind(4, &ws.grouped_weights);
             encoder.bind(5, &ws.expert_y);
-            encoder.set_bytes(6, &exec_params);
+            encoder.set_bytes(6, exec_params.as_bytes());
             encoder.dispatch_threadgroups_indirect(
                 "moe_gemv_w2_bf16",
                 &ws.indirect_args,
@@ -3929,7 +4407,7 @@ pub fn encode_moe_indirect_gemv(
             encoder.bind(3, &ws.expert_offsets);
             encoder.bind(4, &ws.grouped_weights);
             encoder.bind(5, &ws.expert_y);
-            encoder.set_bytes(6, &exec_params);
+            encoder.set_bytes(6, exec_params.as_bytes());
             encoder.dispatch_threadgroups_indirect(
                 "moe_gemv_w2_f32",
                 &ws.indirect_args,
@@ -3941,16 +4419,17 @@ pub fn encode_moe_indirect_gemv(
 
     // 4. Zero-atomic deterministic top-k combine:
     let use_vec4 = d.is_multiple_of(4);
-    let mut comb_params = Vec::with_capacity(16);
-    push_u32(&mut comb_params, num_tokens as u32);
-    push_u32(&mut comb_params, d as u32);
-    push_u32(&mut comb_params, ws.top_k as u32);
-    push_u32(&mut comb_params, u32::from(use_vec4));
+    let comb_params = MoeCombineParams {
+        num_tokens: num_tokens as u32,
+        hidden_size: d as u32,
+        top_k: ws.top_k as u32,
+        pad0: u32::from(use_vec4),
+    };
 
     encoder.bind(0, &ws.expert_y);
     encoder.bind(1, &ws.assign_to_grouped);
     encoder.bind(2, out);
-    encoder.set_bytes(3, &comb_params);
+    encoder.set_bytes(3, comb_params.as_bytes());
     encoder.dispatch(
         "moe_combine_topk_f32",
         if use_vec4 { d / 4 } else { d },
@@ -3990,20 +4469,21 @@ pub fn encode_moe_bucketed_gemm(
     let w13_gx = (2 * inter).div_ceil(64);
     let w2_gx = d.div_ceil(64);
 
-    let mut plan_params = Vec::with_capacity(32);
-    push_u32(&mut plan_params, num_tokens as u32);
-    push_u32(&mut plan_params, ws.num_experts as u32);
-    push_u32(&mut plan_params, ws.top_k as u32);
-    push_u32(&mut plan_params, d as u32);
-    push_u32(&mut plan_params, inter as u32);
-    push_u32(&mut plan_params, w13_gx as u32);
-    push_u32(&mut plan_params, w2_gx as u32);
-    push_u32(&mut plan_params, 0);
+    let plan_params = MoePlanParams {
+        num_tokens: num_tokens as u32,
+        num_experts: ws.num_experts as u32,
+        top_k: ws.top_k as u32,
+        hidden_size: d as u32,
+        intermediate_size: inter as u32,
+        w13_groups_x: w13_gx as u32,
+        w2_groups_x: w2_gx as u32,
+        pad0: 0,
+    };
 
     // 1. Deterministic 3-pass sort (`hist -> scan/bucket -> place`):
     encoder.bind(0, &ws.topk_ids);
     encoder.bind(1, &ws.expert_counts);
-    encoder.set_bytes(2, &plan_params);
+    encoder.set_bytes(2, plan_params.as_bytes());
     encoder.dispatch_threadgroups("moe_hist_experts", ws.num_experts, 1, 128)?;
 
     encoder.bind(0, &ws.expert_counts);
@@ -4012,7 +4492,7 @@ pub fn encode_moe_bucketed_gemm(
     encoder.bind(3, &ws.tiles_32);
     encoder.bind(4, &ws.tiles_16);
     encoder.bind(5, &ws.indirect_args);
-    encoder.set_bytes(6, &plan_params);
+    encoder.set_bytes(6, plan_params.as_bytes());
     let (scan_kernel, scan_threads) = if ws.num_experts <= MAX_MOE_EXPERTS_BASE {
         ("moe_scan_and_emit_buckets", 256)
     } else {
@@ -4026,18 +4506,19 @@ pub fn encode_moe_bucketed_gemm(
     encoder.bind(3, &ws.grouped_tokens);
     encoder.bind(4, &ws.grouped_weights);
     encoder.bind(5, &ws.assign_to_grouped);
-    encoder.set_bytes(6, &plan_params);
+    encoder.set_bytes(6, plan_params.as_bytes());
     encoder.dispatch_threadgroups("moe_place_tokens", ws.num_experts, 1, 32)?;
 
-    let mut exec_params = Vec::with_capacity(32);
-    push_u32(&mut exec_params, num_tokens as u32);
-    push_u32(&mut exec_params, d as u32);
-    push_u32(&mut exec_params, inter as u32);
-    push_u32(&mut exec_params, act_kind);
-    push_f32(&mut exec_params, gate_sc);
-    push_f32(&mut exec_params, up_sc);
-    push_u32(&mut exec_params, 0);
-    push_u32(&mut exec_params, 0);
+    let exec_params = MoeExecParams {
+        num_tokens: num_tokens as u32,
+        hidden_size: d as u32,
+        intermediate_size: inter as u32,
+        act_kind,
+        gate_softcap: gate_sc,
+        up_softcap: up_sc,
+        pad0: 0,
+        pad1: 0,
+    };
 
     let is_f32_dense =
         matches!(w13, MoeExpertWeights::F32 { .. }) || matches!(w2, MoeExpertWeights::F32 { .. });
@@ -4055,8 +4536,8 @@ pub fn encode_moe_bucketed_gemm(
         encoder.bind(2, &ws.expert_offsets);
         encoder.bind(3, &ws.grouped_tokens);
         encoder.bind(4, &ws.inter_buf);
-        encoder.set_bytes(5, &plan_params);
-        encoder.set_bytes(6, &exec_params);
+        encoder.set_bytes(5, plan_params.as_bytes());
+        encoder.set_bytes(6, exec_params.as_bytes());
         encoder.dispatch("moe_grouped_f32_w13_situ", inter, total_assign, 1)?;
 
         encoder.bind(0, &ws.inter_buf);
@@ -4064,8 +4545,8 @@ pub fn encode_moe_bucketed_gemm(
         encoder.bind(2, &ws.expert_offsets);
         encoder.bind(3, &ws.grouped_weights);
         encoder.bind(4, &ws.expert_y);
-        encoder.set_bytes(5, &plan_params);
-        encoder.set_bytes(6, &exec_params);
+        encoder.set_bytes(5, plan_params.as_bytes());
+        encoder.set_bytes(6, exec_params.as_bytes());
         encoder.dispatch("moe_grouped_f32_w2", d, total_assign, 1)?;
     } else {
         // Pre-convert `x[T, D]` to saturated `FP16` once across all 128 experts:
@@ -4116,7 +4597,7 @@ pub fn encode_moe_bucketed_gemm(
                     encoder.bind(4, tile_bufs[b_idx]);
                     encoder.bind(5, &ws.grouped_tokens);
                     encoder.bind(6, &ws.inter_buf);
-                    encoder.set_bytes(7, &exec_params);
+                    encoder.set_bytes(7, exec_params.as_bytes());
                     encoder.dispatch_threadgroups_indirect(
                         kname,
                         &ws.indirect_args,
@@ -4137,7 +4618,7 @@ pub fn encode_moe_bucketed_gemm(
                     encoder.bind(2, tile_bufs[b_idx]);
                     encoder.bind(3, &ws.grouped_tokens);
                     encoder.bind(4, &ws.inter_buf);
-                    encoder.set_bytes(5, &exec_params);
+                    encoder.set_bytes(5, exec_params.as_bytes());
                     encoder.dispatch_threadgroups_indirect(
                         kname,
                         &ws.indirect_args,
@@ -4188,7 +4669,7 @@ pub fn encode_moe_bucketed_gemm(
                     encoder.bind(4, tile_bufs[b_idx]);
                     encoder.bind(5, &ws.grouped_weights);
                     encoder.bind(6, &ws.expert_y);
-                    encoder.set_bytes(7, &exec_params);
+                    encoder.set_bytes(7, exec_params.as_bytes());
                     encoder.dispatch_threadgroups_indirect(
                         kname,
                         &ws.indirect_args,
@@ -4209,7 +4690,7 @@ pub fn encode_moe_bucketed_gemm(
                     encoder.bind(2, tile_bufs[b_idx]);
                     encoder.bind(3, &ws.grouped_weights);
                     encoder.bind(4, &ws.expert_y);
-                    encoder.set_bytes(5, &exec_params);
+                    encoder.set_bytes(5, exec_params.as_bytes());
                     encoder.dispatch_threadgroups_indirect(
                         kname,
                         &ws.indirect_args,
@@ -4224,16 +4705,17 @@ pub fn encode_moe_bucketed_gemm(
 
     // 4. Zero-atomic deterministic top-k combine:
     let use_vec4 = d.is_multiple_of(4);
-    let mut comb_params = Vec::with_capacity(16);
-    push_u32(&mut comb_params, num_tokens as u32);
-    push_u32(&mut comb_params, d as u32);
-    push_u32(&mut comb_params, ws.top_k as u32);
-    push_u32(&mut comb_params, u32::from(use_vec4));
+    let comb_params = MoeCombineParams {
+        num_tokens: num_tokens as u32,
+        hidden_size: d as u32,
+        top_k: ws.top_k as u32,
+        pad0: u32::from(use_vec4),
+    };
 
     encoder.bind(0, &ws.expert_y);
     encoder.bind(1, &ws.assign_to_grouped);
     encoder.bind(2, out);
-    encoder.set_bytes(3, &comb_params);
+    encoder.set_bytes(3, comb_params.as_bytes());
     encoder.dispatch(
         "moe_combine_topk_f32",
         if use_vec4 { d / 4 } else { d },

@@ -83,6 +83,91 @@ pub struct DsaStoreShape {
     pub ig_stride: usize,
 }
 
+metal_params! {
+    /// Mirrors `struct DsaStoreParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaStoreParams {
+        tokens: u32,
+        p0: u32,
+        ring_capacity: u32,
+        iv_stride: u32,
+        ig_stride: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaPoolParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaPoolParams {
+        group_start: u32,
+        group_count: u32,
+        p0: u32,
+        ring_capacity: u32,
+        pos_base_token: u32,
+        theta: f32,
+        eps: f32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaQRopeParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaQRopeParams {
+        tokens: u32,
+        num_heads: u32,
+        p0: u32,
+        pos_row_offset: u32,
+        theta: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaScoreParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaScoreParams {
+        tokens: u32,
+        num_heads: u32,
+        p0: u32,
+        total_groups: u32,
+        score_stride: u32,
+        head_scale: f32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaSelectParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaSelectParams {
+        tokens: u32,
+        p0: u32,
+        top_pools: u32,
+        max_keys: u32,
+        score_stride: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaCompactKvIvgParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaCompactKvIvgParams {
+        p0: u32,
+        kv_ring_capacity: u32,
+        ivg_ring_capacity: u32,
+        kv_row_dim: u32,
+        accepted_len: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+        accepted_nodes: [u32; 8],
+    }
+}
+
 impl DsaStoreShape {
     pub fn contiguous(tokens: usize, p0: usize, ring_capacity: usize) -> Result<Self, GpuError> {
         if tokens == 0 {
@@ -99,14 +184,17 @@ impl DsaStoreShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.p0 as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.ring_capacity as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.iv_stride as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.ig_stride as u32).to_le_bytes());
-        out
+    fn to_params(self) -> DsaStoreParams {
+        DsaStoreParams {
+            tokens: self.tokens as u32,
+            p0: self.p0 as u32,
+            ring_capacity: self.ring_capacity as u32,
+            iv_stride: self.iv_stride as u32,
+            ig_stride: self.ig_stride as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
     }
 }
 
@@ -158,16 +246,17 @@ impl DsaPoolShape {
         self
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.group_start as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.group_count as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.p0 as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.ring_capacity as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.pos_base_token as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&self.theta.to_le_bytes());
-        out[24..28].copy_from_slice(&self.eps.to_le_bytes());
-        out
+    fn to_params(self) -> DsaPoolParams {
+        DsaPoolParams {
+            group_start: self.group_start as u32,
+            group_count: self.group_count as u32,
+            p0: self.p0 as u32,
+            ring_capacity: self.ring_capacity as u32,
+            pos_base_token: self.pos_base_token as u32,
+            theta: self.theta,
+            eps: self.eps,
+            pad0: 0,
+        }
     }
 }
 
@@ -203,14 +292,17 @@ impl DsaQRopeShape {
         self
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.p0 as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.pos_row_offset as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&self.theta.to_le_bytes());
-        out
+    fn to_params(self) -> DsaQRopeParams {
+        DsaQRopeParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            p0: self.p0 as u32,
+            pos_row_offset: self.pos_row_offset as u32,
+            theta: self.theta,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
     }
 }
 
@@ -254,15 +346,17 @@ impl DsaScoreShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.p0 as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.total_groups as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.score_stride as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&self.head_scale.to_le_bytes());
-        out
+    fn to_params(self) -> DsaScoreParams {
+        DsaScoreParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            p0: self.p0 as u32,
+            total_groups: self.total_groups as u32,
+            score_stride: self.score_stride as u32,
+            head_scale: self.head_scale,
+            pad0: 0,
+            pad1: 0,
+        }
     }
 }
 
@@ -304,14 +398,17 @@ impl DsaSelectShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.p0 as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.top_pools as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.max_keys as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.score_stride as u32).to_le_bytes());
-        out
+    fn to_params(self) -> DsaSelectParams {
+        DsaSelectParams {
+            tokens: self.tokens as u32,
+            p0: self.p0 as u32,
+            top_pools: self.top_pools as u32,
+            max_keys: self.max_keys as u32,
+            score_stride: self.score_stride as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
     }
 }
 
@@ -360,7 +457,7 @@ pub fn encode_dsa_idx_store(
     encoder.bind_at(0, iv, iv_offset_bytes);
     encoder.bind_at(1, ig, ig_offset_bytes);
     encoder.bind(2, ivg_cache);
-    encoder.set_bytes(3, &shape.to_bytes());
+    encoder.set_bytes(3, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_STORE_KERNEL, shape.tokens, 1, DSA_IDX_DIM)
 }
 
@@ -407,7 +504,7 @@ pub fn encode_dsa_idx_pool(
     encoder.bind(1, intra_group_ape);
     encoder.bind(2, key_norm);
     encoder.bind(3, pooled_cache);
-    encoder.set_bytes(4, &shape.to_bytes());
+    encoder.set_bytes(4, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_POOL_KERNEL, shape.group_count, 1, DSA_IDX_DIM)
 }
 
@@ -473,7 +570,7 @@ pub fn encode_dsa_idx_pool_mrope(
     encoder.bind(3, positions);
     encoder.bind(4, selector);
     encoder.bind(5, pooled_cache);
-    encoder.set_bytes(6, &shape.to_bytes());
+    encoder.set_bytes(6, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_POOL_MROPE_KERNEL, shape.group_count, 1, DSA_IDX_DIM)
 }
 
@@ -518,7 +615,7 @@ pub fn encode_dsa_idx_pool_tree(
     encoder.bind(1, intra_group_ape);
     encoder.bind(2, key_norm);
     encoder.bind(3, tmp_pooled);
-    encoder.set_bytes(4, &shape.to_bytes());
+    encoder.set_bytes(4, shape.to_params().as_bytes());
     encoder.set_bytes(5, &tree.to_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_POOL_TREE_KERNEL, tree.num_nodes(), 2, DSA_IDX_DIM)
 }
@@ -539,7 +636,7 @@ pub fn encode_dsa_idx_q_rope(
     )?;
     encoder.bind(0, iq_f32);
     encoder.bind(1, iq_out_f16);
-    encoder.set_bytes(2, &shape.to_bytes());
+    encoder.set_bytes(2, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(
         DSA_IDX_Q_ROPE_KERNEL,
         shape.tokens,
@@ -576,7 +673,7 @@ pub fn encode_dsa_idx_q_rope_tree(
     )?;
     encoder.bind(0, iq_f32);
     encoder.bind(1, iq_out_f16);
-    encoder.set_bytes(2, &shape.to_bytes());
+    encoder.set_bytes(2, shape.to_params().as_bytes());
     encoder.set_bytes(3, &tree.to_bytes());
     encoder.dispatch_threadgroups(
         DSA_IDX_Q_ROPE_TREE_KERNEL,
@@ -612,7 +709,7 @@ pub fn encode_dsa_idx_q_mrope(
     encoder.bind(1, positions);
     encoder.bind(2, selector);
     encoder.bind(3, iq_out_f16);
-    encoder.set_bytes(4, &shape.to_bytes());
+    encoder.set_bytes(4, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(
         DSA_IDX_Q_MROPE_KERNEL,
         shape.tokens,
@@ -662,7 +759,7 @@ pub fn encode_dsa_idx_score(
     encoder.bind(1, head_weights_f32);
     encoder.bind(2, pooled_cache);
     encoder.bind(3, scores_out);
-    encoder.set_bytes(4, &shape.to_bytes());
+    encoder.set_bytes(4, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(
         DSA_IDX_SCORE_KERNEL,
         shape.total_groups.div_ceil(64),
@@ -729,7 +826,7 @@ pub fn encode_dsa_idx_score_tree(
     encoder.bind(2, pooled_cache);
     encoder.bind(3, tmp_pooled);
     encoder.bind(4, scores_out);
-    encoder.set_bytes(5, &shape.to_bytes());
+    encoder.set_bytes(5, shape.to_params().as_bytes());
     encoder.set_bytes(6, &tree.to_bytes());
     encoder.dispatch_threadgroups(
         DSA_IDX_SCORE_TREE_KERNEL,
@@ -777,7 +874,7 @@ pub fn encode_dsa_idx_select(
     encoder.bind(0, scores);
     encoder.bind(1, key_indices);
     encoder.bind(2, key_counts);
-    encoder.set_bytes(3, &shape.to_bytes());
+    encoder.set_bytes(3, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_SELECT_KERNEL, shape.tokens, 1, 256)
 }
 
@@ -826,7 +923,7 @@ pub fn encode_dsa_idx_select_tree(
     encoder.bind(0, scores);
     encoder.bind(1, key_indices);
     encoder.bind(2, key_counts);
-    encoder.set_bytes(3, &shape.to_bytes());
+    encoder.set_bytes(3, shape.to_params().as_bytes());
     encoder.set_bytes(4, &tree.to_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_SELECT_TREE_KERNEL, shape.tokens, 1, 256)
 }
@@ -878,18 +975,23 @@ pub fn encode_dsa_idx_compact_kv_ivg(
         "dsa_idx_compact_kv_ivg ivg_cache",
     )?;
 
-    let mut params = [0u8; 64];
-    params[0..4].copy_from_slice(&(p0 as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(kv_ring_capacity as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(ivg_ring_capacity as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(kv_row_dim as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(accepted_nodes.len() as u32).to_le_bytes());
+    let mut accepted_nodes_arr = [0u32; 8];
     for (k, &node) in accepted_nodes.iter().enumerate() {
-        let off = 32 + k * 4;
-        params[off..off + 4].copy_from_slice(&u32::from(node).to_le_bytes());
+        accepted_nodes_arr[k] = u32::from(node);
     }
+    let params = DsaCompactKvIvgParams {
+        p0: p0 as u32,
+        kv_ring_capacity: kv_ring_capacity as u32,
+        ivg_ring_capacity: ivg_ring_capacity as u32,
+        kv_row_dim: kv_row_dim as u32,
+        accepted_len: accepted_nodes.len() as u32,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+        accepted_nodes: accepted_nodes_arr,
+    };
     encoder.bind(0, kv_cache);
     encoder.bind(1, ivg_cache);
-    encoder.set_bytes(2, &params);
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_COMPACT_KV_IVG_KERNEL, 1, 1, 256)
 }

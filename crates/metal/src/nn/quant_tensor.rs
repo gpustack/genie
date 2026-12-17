@@ -4123,34 +4123,38 @@ const fn prefill_attn_tensor_wave_tgs(
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TensorPrefillPagedAttnParams {
-    slot_bytes: u64,
-    k_offset: u32,
-    k_scale_offset: u32,
-    v_offset: u32,
-    v_scale_offset: u32,
-    page_size: u32,
-    tokens: u32,
-    qheads: u32,
-    kheads: u32,
-    head_dim: u32,
-    offset: u32,
-    splits: u32,
-    chunk: u32,
-    scale: f32,
-    _pad: u32,
-}
-
-const _: () = assert!(size_of::<TensorPrefillPagedAttnParams>() == 64);
-
-impl TensorPrefillPagedAttnParams {
-    fn as_raw_bytes(&self) -> &[u8] {
-        // SAFETY: `#[repr(C)]` POD struct with explicit `_pad: u32`; all 64 bytes are initialized.
-        unsafe { std::slice::from_raw_parts((self as *const Self).cast::<u8>(), size_of::<Self>()) }
+metal_params! {
+    /// Mirrors `struct TensorPrefillPagedAttnParams` in `crates/metal/kernels/nn_quant_tensor.metal`.
+    struct TensorPrefillPagedAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        tokens: u32,
+        qheads: u32,
+        kheads: u32,
+        head_dim: u32,
+        offset: u32,
+        splits: u32,
+        chunk: u32,
+        scale: f32,
+        _pad: u32,
     }
 }
+
+metal_params! {
+    /// Inline constant-buffer ancestor masks (`constant uint* anc_masks`) for split tree tensor attention.
+    struct TreeAncMasksParams {
+        masks: [u32; super::TREE_ATTN_MAX_WIDTH],
+    }
+}
+
+const _: () = {
+    assert!(size_of::<TensorPrefillPagedAttnParams>() == 64);
+    assert!(size_of::<TreeAncMasksParams>() == super::TREE_ATTN_MAX_WIDTH * size_of::<u32>());
+};
 
 /// Whether `layout` and `shape` satisfy the Apple10+ Metal 4 `matmul2d` paged
 /// causal prefill FlashAttention contract.
@@ -4275,7 +4279,7 @@ pub fn encode_attention_prefill_tensor_paged_with_scratch(
     encoder.bind(1, pool);
     encoder.bind(2, page_table);
     encoder.bind(3, out);
-    encoder.set_bytes(4, params.as_raw_bytes());
+    encoder.set_bytes(4, params.as_bytes());
     if layout.format == crate::kv_pool::KvFormat::Bf16 {
         if let Some(ws) = prequant_ws {
             encoder.bind_at(5, ws, k_scales_bytes);
@@ -4331,7 +4335,7 @@ fn encode_prequant_k_bf16(
     encoder.bind_at(1, page_table, page_table_byte_offset);
     encoder.bind_at(2, ws, ws_byte_offset + k_scales_bytes);
     encoder.bind_at(3, ws, ws_byte_offset);
-    encoder.set_bytes(4, params.as_raw_bytes());
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         ATTENTION_PREFILL_QUANT_K_PAGED_BF16_KERNEL,
         (total_kv_pad * shape.kv_heads).div_ceil(4),
@@ -4847,20 +4851,18 @@ pub fn encode_attention_prefill_tensor_paged_split_int8_tiled(
     encoder.bind(2, page_table);
     encoder.bind(3, partial);
     encoder.bind(4, meta);
-    encoder.set_bytes(5, params.as_raw_bytes());
+    encoder.set_bytes(5, params.as_bytes());
     if let Some(masks) = anc_masks {
         if masks.len() != shape.tokens || shape.tokens > super::TREE_ATTN_MAX_WIDTH {
             return Err(GpuError::Encode(
                 "tiled split tree attention invalid anc_masks".into(),
             ));
         }
-        let mut masks_arr = [0u32; super::TREE_ATTN_MAX_WIDTH];
-        masks_arr[..masks.len()].copy_from_slice(masks);
-        let mut mask_bytes = [0u8; super::TREE_ATTN_MAX_WIDTH * size_of::<u32>()];
-        for (i, &word) in masks_arr.iter().enumerate() {
-            mask_bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-        }
-        encoder.set_bytes(6, &mask_bytes);
+        let mut anc_params = TreeAncMasksParams {
+            masks: [0u32; super::TREE_ATTN_MAX_WIDTH],
+        };
+        anc_params.masks[..masks.len()].copy_from_slice(masks);
+        encoder.set_bytes(6, anc_params.as_bytes());
     }
     encoder.dispatch_threadgroups(
         kernel,
@@ -5058,7 +5060,7 @@ fn encode_split_stage_with_plan(
     encoder.bind_at(2, page_table, page_table_byte_offset);
     encoder.bind_at(3, partial, partial_byte_offset);
     encoder.bind_at(4, meta, meta_byte_offset);
-    encoder.set_bytes(5, params.as_raw_bytes());
+    encoder.set_bytes(5, params.as_bytes());
     if prequant {
         let (k_scales_bytes, _) = prequant_k_workspace_layout(shape);
         encoder.bind_at(6, partial, ws_byte_offset + k_scales_bytes);
@@ -5122,7 +5124,7 @@ pub fn encode_attention_tensor_split_combine_at(
     encoder.bind_at(0, partial, partial_byte_offset);
     encoder.bind_at(1, meta, meta_byte_offset);
     encoder.bind_at(2, out, out_byte_offset);
-    encoder.set_bytes(3, params.as_raw_bytes());
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL,
         shape.tokens * shape.qheads,
@@ -5422,7 +5424,7 @@ pub fn encode_attention_decode_tensor_paged_split_stage_at(
     encoder.bind_at(2, page_table, page_table_byte_offset);
     encoder.bind_at(3, partial, partial_byte_offset);
     encoder.bind_at(4, meta, meta_byte_offset);
-    encoder.set_bytes(5, params.as_raw_bytes());
+    encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(kernel, shape.kv_heads, plan.q_blocks * plan.splits, 32)?;
     Ok(plan)
 }
@@ -5645,7 +5647,7 @@ fn encode_attention_prefill_tensor_paged_split_tree_stage_inner(
             layout.format
         )));
     }
-    let mask_bytes_opt = match anc_masks {
+    let mask_params_opt = match anc_masks {
         TreeAncMasksArg::Slice(slice) => {
             if slice.len() != shape.tokens {
                 return Err(GpuError::Encode(format!(
@@ -5654,13 +5656,11 @@ fn encode_attention_prefill_tensor_paged_split_tree_stage_inner(
                     shape.tokens
                 )));
             }
-            let mut masks_arr = [0u32; super::TREE_ATTN_MAX_WIDTH];
-            masks_arr[..slice.len()].copy_from_slice(slice);
-            let mut mask_bytes = [0u8; super::TREE_ATTN_MAX_WIDTH * size_of::<u32>()];
-            for (i, &word) in masks_arr.iter().enumerate() {
-                mask_bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-            }
-            Some(mask_bytes)
+            let mut anc_params = TreeAncMasksParams {
+                masks: [0u32; super::TREE_ATTN_MAX_WIDTH],
+            };
+            anc_params.masks[..slice.len()].copy_from_slice(slice);
+            Some(anc_params)
         }
         TreeAncMasksArg::Buffer { buf, byte_offset } => {
             let need_masks = super::TREE_ATTN_MAX_WIDTH * size_of::<u32>();
@@ -5757,10 +5757,10 @@ fn encode_attention_prefill_tensor_paged_split_tree_stage_inner(
     encoder.bind_at(2, page_table, page_table_byte_offset);
     encoder.bind_at(3, partial, partial_byte_offset);
     encoder.bind_at(4, meta, meta_byte_offset);
-    encoder.set_bytes(5, params.as_raw_bytes());
-    match (anc_masks, mask_bytes_opt) {
-        (TreeAncMasksArg::Slice(_), Some(mask_bytes)) => {
-            encoder.set_bytes(6, &mask_bytes);
+    encoder.set_bytes(5, params.as_bytes());
+    match (anc_masks, mask_params_opt) {
+        (TreeAncMasksArg::Slice(_), Some(mask_params)) => {
+            encoder.set_bytes(6, mask_params.as_bytes());
         }
         (TreeAncMasksArg::Buffer { buf, byte_offset }, None) => {
             encoder.bind_at(6, buf, byte_offset);
@@ -9799,46 +9799,69 @@ impl<'a> PlanarSiblingLeg<'a> {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PlanarSiblingSegDescHost {
-    n_cols: u32,
-    out_stride: u32,
-    tile_start: u32,
-    tile_end_and_fmt: u32,
-    hi_vec16_off: u32,
-    meta_vec16_off: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PlanarSiblingParamsHost {
-    rows: u32,
-    in_features: u32,
-    total_tiles: u32,
-    num_segs: u32,
-    segs: [PlanarSiblingSegDescHost; 4],
-}
-
-impl PlanarSiblingParamsHost {
-    fn to_bytes(self) -> [u8; 112] {
-        let mut out = [0u8; 112];
-        out[0..4].copy_from_slice(&self.rows.to_le_bytes());
-        out[4..8].copy_from_slice(&self.in_features.to_le_bytes());
-        out[8..12].copy_from_slice(&self.total_tiles.to_le_bytes());
-        out[12..16].copy_from_slice(&self.num_segs.to_le_bytes());
-        for (i, seg) in self.segs.iter().enumerate() {
-            let b = 16 + i * 24;
-            out[b..b + 4].copy_from_slice(&seg.n_cols.to_le_bytes());
-            out[b + 4..b + 8].copy_from_slice(&seg.out_stride.to_le_bytes());
-            out[b + 8..b + 12].copy_from_slice(&seg.tile_start.to_le_bytes());
-            out[b + 12..b + 16].copy_from_slice(&seg.tile_end_and_fmt.to_le_bytes());
-            out[b + 16..b + 20].copy_from_slice(&seg.hi_vec16_off.to_le_bytes());
-            out[b + 20..b + 24].copy_from_slice(&seg.meta_vec16_off.to_le_bytes());
-        }
-        out
+metal_params! {
+    /// Mirrors `struct PlanarSiblingSegDesc` in `crates/metal/kernels/nn_linear_tensor.metal`.
+    #[derive(Default)]
+    struct PlanarSiblingSegDescHost {
+        n_cols: u32,
+        out_stride: u32,
+        tile_start: u32,
+        tile_end_and_fmt: u32,
+        hi_vec16_off: u32,
+        meta_vec16_off: u32,
     }
 }
+
+metal_params! {
+    /// Mirrors `struct PlanarSiblingParams` in `crates/metal/kernels/nn_linear_tensor.metal`.
+    #[derive(Default)]
+    struct PlanarSiblingParamsHost {
+        rows: u32,
+        in_features: u32,
+        total_tiles: u32,
+        num_segs: u32,
+        segs: [PlanarSiblingSegDescHost; 4],
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct Q8PlanarHcDownSiluInjectParams` in `crates/metal/kernels/nn_linear_tensor.metal`.
+    struct Q8PlanarHcDownSiluInjectParams {
+        rows: u32,
+        lowrank: u32,
+        num_streams: u32,
+        in_features: u32,
+        inv_scale: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct PlanarGateUpSwigluParams` in `crates/metal/kernels/nn_linear_tensor.metal`.
+    struct PlanarGateUpSwigluParams {
+        rows: u32,
+        out_features: u32,
+        in_features: u32,
+        out_stride: u32,
+        gate_fmt: u32,
+        gate_hi_vec16_off: u32,
+        gate_meta_vec16_off: u32,
+        up_fmt: u32,
+        up_hi_vec16_off: u32,
+        up_meta_vec16_off: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+const _: () = {
+    assert!(size_of::<PlanarSiblingSegDescHost>() == 24);
+    assert!(size_of::<PlanarSiblingParamsHost>() == 112);
+    assert!(size_of::<Q8PlanarHcDownSiluInjectParams>() == 32);
+    assert!(size_of::<PlanarGateUpSwigluParams>() == 48);
+};
 
 struct PreparedPlanarSiblings<'a> {
     params: PlanarSiblingParamsHost,
@@ -10054,7 +10077,7 @@ pub fn encode_planar_siblings_bf16a_typed(
         encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
         encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
     }
-    encoder.set_bytes(9, &params.to_bytes());
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         params.total_tiles as usize,
@@ -10173,7 +10196,7 @@ pub fn encode_planar_siblings_f16a_typed(
         encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
         encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
     }
-    encoder.set_bytes(9, &params.to_bytes());
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         params.total_tiles as usize,
@@ -10502,12 +10525,16 @@ pub fn encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed(
     };
 
     let dst = super::activation::RawF16Act::unpadded(down_half_out.clone(), rows, lowrank)?;
-    let mut params = [0u8; 32];
-    params[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(lowrank as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(num_streams as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(in_features as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&inv_scale.to_le_bytes());
+    let params = Q8PlanarHcDownSiluInjectParams {
+        rows: rows as u32,
+        lowrank: lowrank as u32,
+        num_streams: num_streams as u32,
+        in_features: in_features as u32,
+        inv_scale,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
 
     let n_sub_tiles = out_features.div_ceil(32);
     encoder.bind(0, x.buf());
@@ -10517,7 +10544,7 @@ pub fn encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed(
     encoder.bind(4, counters);
     encoder.bind(5, down_half_out);
     encoder.bind(6, inj_buf);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups(
         Q8_PLANAR_HC_DOWN_SILU_INJECT_TENSOR_R8_SK8_KERNEL,
         n_sub_tiles,
@@ -10986,7 +11013,7 @@ pub fn encode_planar_siblings_f16a_m16_typed(
         encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
         encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
     }
-    encoder.set_bytes(9, &params.to_bytes());
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         params.total_tiles as usize,
@@ -11018,7 +11045,7 @@ pub fn encode_planar_siblings_bf16a_m16_typed(
         encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
         encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
     }
-    encoder.set_bytes(9, &params.to_bytes());
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         params.total_tiles as usize,
@@ -11125,29 +11152,25 @@ fn encode_planar_gate_up_swiglu_common(
     )?;
     super::activation::ensure_disjoint_buffers(act_buf, "x_act", out, "out")?;
 
-    let words = [
-        rows as u32,
-        g_desc.out_features as u32,
-        in_features as u32,
-        stride as u32,
-        g_desc.fmt,
-        g_desc.hi_vec16_off,
-        g_desc.meta_vec16_off,
-        u_desc.fmt,
-        u_desc.hi_vec16_off,
-        u_desc.meta_vec16_off,
-        0u32,
-        0u32,
-    ];
-    let mut param_bytes = [0u8; 48];
-    for (i, w) in words.iter().enumerate() {
-        param_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
+    let params = PlanarGateUpSwigluParams {
+        rows: rows as u32,
+        out_features: g_desc.out_features as u32,
+        in_features: in_features as u32,
+        out_stride: stride as u32,
+        gate_fmt: g_desc.fmt,
+        gate_hi_vec16_off: g_desc.hi_vec16_off,
+        gate_meta_vec16_off: g_desc.meta_vec16_off,
+        up_fmt: u_desc.fmt,
+        up_hi_vec16_off: u_desc.hi_vec16_off,
+        up_meta_vec16_off: u_desc.meta_vec16_off,
+        pad0: 0,
+        pad1: 0,
+    };
     encoder.bind(0, act_buf);
     encoder.bind_at(1, g_desc.buf, g_desc.base_offset);
     encoder.bind_at(2, u_desc.buf, u_desc.base_offset);
     encoder.bind(3, out);
-    encoder.set_bytes(4, &param_bytes);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         g_desc.out_features.div_ceil(32),
@@ -11619,7 +11642,7 @@ pub fn encode_bf16_planar_sibling_gemv_r1_f32(
         encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
         encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
     }
-    encoder.set_bytes(9, &params.to_bytes());
+    encoder.set_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(
         BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL,
         params.total_tiles as usize,
@@ -16700,7 +16723,7 @@ mod tests {
                                 enc.bind(2, &b_pt);
                                 enc.bind(3, &b_partial);
                                 enc.bind(4, &b_meta);
-                                enc.set_bytes(5, params.as_raw_bytes());
+                                enc.set_bytes(5, params.as_bytes());
                                 enc.dispatch_threadgroups(
                                     kname,
                                     kv_heads,

@@ -341,6 +341,16 @@ fn reduction_threads(width: usize) -> usize {
     simdgroups * SIMDGROUP_WIDTH
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct GroupedRmsNormParams {
+        tokens: u32,
+        num_groups: u32,
+        group_dim: u32,
+        eps: f32,
+    }
+}
+
 /// Shape descriptor for [`encode_grouped_rmsnorm`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GroupedRmsNormShape {
@@ -370,13 +380,24 @@ impl GroupedRmsNormShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_groups as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.group_dim as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&self.eps.to_le_bytes());
-        out
+    fn to_params(self) -> GroupedRmsNormParams {
+        GroupedRmsNormParams {
+            tokens: self.tokens as u32,
+            num_groups: self.num_groups as u32,
+            group_dim: self.group_dim as u32,
+            eps: self.eps,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct StridedUnaryScaleParams {
+        tokens: u32,
+        width: u32,
+        src_stride: u32,
+        col_offset: u32,
+        inv_scale: f32,
     }
 }
 
@@ -416,14 +437,25 @@ impl StridedUnaryScaleShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.width as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.src_stride as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.col_offset as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&self.inv_scale.to_le_bytes());
-        out
+    fn to_params(self) -> StridedUnaryScaleParams {
+        StridedUnaryScaleParams {
+            tokens: self.tokens as u32,
+            width: self.width as u32,
+            src_stride: self.src_stride as u32,
+            col_offset: self.col_offset as u32,
+            inv_scale: self.inv_scale,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcGatedMixParams {
+        tokens: u32,
+        num_streams: u32,
+        hidden_size: u32,
+        inv_num_streams: f32,
+        branch_bf16_rows: u32,
     }
 }
 
@@ -449,18 +481,29 @@ impl HcGatedMixShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 20] {
-        self.to_bytes_with_bf16_rows(0)
+    fn to_params(self) -> HcGatedMixParams {
+        self.to_params_with_bf16_rows(0)
     }
 
-    fn to_bytes_with_bf16_rows(self, branch_bf16_rows: usize) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(1.0f32 / self.num_streams as f32).to_le_bytes());
-        out[16..20].copy_from_slice(&(branch_bf16_rows as u32).to_le_bytes());
-        out
+    fn to_params_with_bf16_rows(self, branch_bf16_rows: usize) -> HcGatedMixParams {
+        HcGatedMixParams {
+            tokens: self.tokens as u32,
+            num_streams: self.num_streams as u32,
+            hidden_size: self.hidden_size as u32,
+            inv_num_streams: 1.0f32 / self.num_streams as f32,
+            branch_bf16_rows: branch_bf16_rows as u32,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GatedBroadcastMulParams {
+        tokens: u32,
+        num_streams: u32,
+        hidden_size: u32,
+        inv_sqrt_dim: f32,
+        gate_eps: f32,
     }
 }
 
@@ -499,14 +542,25 @@ impl GatedBroadcastMulShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(1.0f32 / (self.hidden_size as f32).sqrt()).to_le_bytes());
-        out[16..20].copy_from_slice(&self.gate_eps.to_le_bytes());
-        out
+    fn to_params(self) -> GatedBroadcastMulParams {
+        GatedBroadcastMulParams {
+            tokens: self.tokens as u32,
+            num_streams: self.num_streams as u32,
+            hidden_size: self.hidden_size as u32,
+            inv_sqrt_dim: 1.0f32 / (self.hidden_size as f32).sqrt(),
+            gate_eps: self.gate_eps,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct DilatedConvParams {
+        tokens: u32,
+        channels: u32,
+        kernel_size: u32,
+        dilation: u32,
+        state_len: u32,
     }
 }
 
@@ -551,14 +605,25 @@ impl DilatedConvShape {
         (self.kernel_size - 1) * self.dilation
     }
 
-    fn to_bytes(self) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.channels as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.kernel_size as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.dilation as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.state_len() as u32).to_le_bytes());
-        out
+    fn to_params(self) -> DilatedConvParams {
+        DilatedConvParams {
+            tokens: self.tokens as u32,
+            channels: self.channels as u32,
+            kernel_size: self.kernel_size as u32,
+            dilation: self.dilation as u32,
+            state_len: self.state_len() as u32,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockPoolMeanParams {
+        num_blocks: u32,
+        block_size: u32,
+        dim: u32,
+        raw_start_token: u32,
+        dst_start_block: u32,
     }
 }
 
@@ -594,14 +659,30 @@ impl BlockPoolMeanShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.block_size as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.dim as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.raw_start_token as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.dst_start_block as u32).to_le_bytes());
-        out
+    fn to_params(self) -> BlockPoolMeanParams {
+        BlockPoolMeanParams {
+            num_blocks: self.num_blocks as u32,
+            block_size: self.block_size as u32,
+            dim: self.dim as u32,
+            raw_start_token: self.raw_start_token as u32,
+            dst_start_block: self.dst_start_block as u32,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockPoolRmsNormMropeParams {
+        num_blocks: u32,
+        block_size: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        raw_start_token: u32,
+        dst_start_block: u32,
+        pos_start_block: u32,
+        eps: f32,
+        theta_base: f32,
+        pad0: u32,
     }
 }
 
@@ -662,18 +743,35 @@ impl BlockPoolRmsNormMropeShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 40] {
-        let mut out = [0u8; 40];
-        out[0..4].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.block_size as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.rotary_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.raw_start_token as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.dst_start_block as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(self.pos_start_block as u32).to_le_bytes());
-        out[28..32].copy_from_slice(&self.eps.to_le_bytes());
-        out[32..36].copy_from_slice(&self.theta_base.to_le_bytes());
-        out
+    fn to_params(self) -> BlockPoolRmsNormMropeParams {
+        BlockPoolRmsNormMropeParams {
+            num_blocks: self.num_blocks as u32,
+            block_size: self.block_size as u32,
+            head_dim: self.head_dim as u32,
+            rotary_dim: self.rotary_dim as u32,
+            raw_start_token: self.raw_start_token as u32,
+            dst_start_block: self.dst_start_block as u32,
+            pos_start_block: self.pos_start_block as u32,
+            eps: self.eps,
+            theta_base: self.theta_base,
+            pad0: 0,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockIndexerQPrepParams {
+        tokens: u32,
+        num_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        pos_offset: u32,
+        weight_head_stride: u32,
+        apply_norm: u32,
+        eps: f32,
+        theta_base: f32,
+        pad0: u32,
     }
 }
 
@@ -735,23 +833,37 @@ impl BlockIndexerQPrepShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 40] {
-        let mut out = [0u8; 40];
+    fn to_params(self) -> BlockIndexerQPrepParams {
         let weight_stride = if self.tiled_norm_weight {
             self.head_dim as u32
         } else {
             0
         };
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.rotary_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.pos_offset as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&weight_stride.to_le_bytes());
-        out[24..28].copy_from_slice(&u32::from(self.apply_norm).to_le_bytes());
-        out[28..32].copy_from_slice(&self.eps.to_le_bytes());
-        out[32..36].copy_from_slice(&self.theta_base.to_le_bytes());
-        out
+        BlockIndexerQPrepParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            head_dim: self.head_dim as u32,
+            rotary_dim: self.rotary_dim as u32,
+            pos_offset: self.pos_offset as u32,
+            weight_head_stride: weight_stride,
+            apply_norm: u32::from(self.apply_norm),
+            eps: self.eps,
+            theta_base: self.theta_base,
+            pad0: 0,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockIndexerScoreParams {
+        tokens: u32,
+        num_heads: u32,
+        head_dim: u32,
+        num_blocks: u32,
+        block_size: u32,
+        query_offset: u32,
+        inv_sqrt_dim: f32,
     }
 }
 
@@ -790,16 +902,30 @@ impl BlockIndexerScoreShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 28] {
-        let mut out = [0u8; 28];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.block_size as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.query_offset as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(1.0f32 / (self.head_dim as f32).sqrt()).to_le_bytes());
-        out
+    fn to_params(self) -> BlockIndexerScoreParams {
+        BlockIndexerScoreParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            head_dim: self.head_dim as u32,
+            num_blocks: self.num_blocks as u32,
+            block_size: self.block_size as u32,
+            query_offset: self.query_offset as u32,
+            inv_sqrt_dim: 1.0f32 / (self.head_dim as f32).sqrt(),
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockIndexerTopkParams {
+        tokens: u32,
+        num_blocks: u32,
+        topk_blocks: u32,
+        block_size: u32,
+        query_offset: u32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
     }
 }
 
@@ -845,20 +971,40 @@ impl BlockIndexerTopkShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.topk_blocks as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.block_size as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.query_offset as u32).to_le_bytes());
+    fn to_params(self) -> BlockIndexerTopkParams {
         let flags = if self.dense_only {
             BLOCK_TOPK_FLAG_DENSE_ONLY
         } else {
             0
         };
-        out[20..24].copy_from_slice(&flags.to_le_bytes());
-        out
+        BlockIndexerTopkParams {
+            tokens: self.tokens as u32,
+            num_blocks: self.num_blocks as u32,
+            topk_blocks: self.topk_blocks as u32,
+            block_size: self.block_size as u32,
+            query_offset: self.query_offset as u32,
+            flags,
+            pad0: 0,
+            pad1: 0,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaSplitParams {
+        tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        topk_blocks: u32,
+        block_size: u32,
+        cache_len: u32,
+        kv_row_bytes: u32,
+        kv_scales_offset: u32,
+        splits: u32,
+        blocks_per_split: u32,
+        scale: f32,
     }
 }
 
@@ -943,21 +1089,21 @@ impl BlockSparseGqaDirectShape {
         })
     }
 
-    fn to_bytes(self, splits: usize, blocks_per_split: usize) -> [u8; 48] {
-        let mut out = [0u8; 48];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_q_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.num_kv_heads as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.topk_blocks as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.block_size as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(self.cache_len as u32).to_le_bytes());
-        out[28..32].copy_from_slice(&(self.kv_row_bytes as u32).to_le_bytes());
-        out[32..36].copy_from_slice(&(self.kv_scales_offset as u32).to_le_bytes());
-        out[36..40].copy_from_slice(&(splits as u32).to_le_bytes());
-        out[40..44].copy_from_slice(&(blocks_per_split as u32).to_le_bytes());
-        out[44..48].copy_from_slice(&self.scale.to_le_bytes());
-        out
+    fn to_params(self, splits: usize, blocks_per_split: usize) -> BlockSparseGqaSplitParams {
+        BlockSparseGqaSplitParams {
+            tokens: self.tokens as u32,
+            num_q_heads: self.num_q_heads as u32,
+            num_kv_heads: self.num_kv_heads as u32,
+            head_dim: self.head_dim as u32,
+            topk_blocks: self.topk_blocks as u32,
+            block_size: self.block_size as u32,
+            cache_len: self.cache_len as u32,
+            kv_row_bytes: self.kv_row_bytes as u32,
+            kv_scales_offset: self.kv_scales_offset as u32,
+            splits: splits as u32,
+            blocks_per_split: blocks_per_split as u32,
+            scale: self.scale,
+        }
     }
 }
 
@@ -1130,6 +1276,20 @@ pub const fn block_sparse_split_meta_bytes(max_split_slots: usize) -> usize {
     max_split_slots * 2 * size_of::<f32>()
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaParams {
+        tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        topk_blocks: u32,
+        block_size: u32,
+        cache_len: u32,
+        scale: f32,
+    }
+}
+
 /// Shape descriptor for [`encode_block_sparse_gqa`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockSparseGqaShape {
@@ -1182,17 +1342,17 @@ impl BlockSparseGqaShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_q_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.num_kv_heads as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.topk_blocks as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.block_size as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(self.cache_len as u32).to_le_bytes());
-        out[28..32].copy_from_slice(&self.scale.to_le_bytes());
-        out
+    fn to_params(self) -> BlockSparseGqaParams {
+        BlockSparseGqaParams {
+            tokens: self.tokens as u32,
+            num_q_heads: self.num_q_heads as u32,
+            num_kv_heads: self.num_kv_heads as u32,
+            head_dim: self.head_dim as u32,
+            topk_blocks: self.topk_blocks as u32,
+            block_size: self.block_size as u32,
+            cache_len: self.cache_len as u32,
+            scale: self.scale,
+        }
     }
 }
 
@@ -1211,12 +1371,12 @@ pub fn encode_grouped_rmsnorm(
     check_min_bytes(weight, w_bytes, "grouped_rmsnorm.weight")?;
     check_min_bytes(out, io_bytes, "grouped_rmsnorm.out")?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     let threads = reduction_threads(shape.group_dim);
     encoder.bind(0, x);
     encoder.bind(1, weight);
     encoder.bind(2, out);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         GROUPED_RMSNORM_KERNEL,
         shape.tokens * shape.num_groups,
@@ -1242,10 +1402,10 @@ pub fn encode_hc_silu_scale(
         shape.tokens * shape.width * size_of::<f32>(),
         "hc_silu_scale.out",
     )?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, src);
     encoder.bind(1, out);
-    encoder.set_bytes(2, &params);
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_1d(HC_SILU_SCALE_KERNEL, shape.tokens * shape.width)
 }
 
@@ -1266,10 +1426,10 @@ pub fn encode_hc_inject_gate(
         shape.tokens * shape.width * size_of::<f32>(),
         "hc_inject_gate.out",
     )?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, src);
     encoder.bind(1, out);
-    encoder.set_bytes(2, &params);
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_1d(HC_INJECT_GATE_KERNEL, shape.tokens * shape.width)
 }
 
@@ -1286,11 +1446,11 @@ pub fn encode_hc_gated_mix(
     check_min_bytes(normed, stream_bytes, "hc_gated_mix.normed")?;
     check_min_bytes(up_gate, stream_bytes, "hc_gated_mix.up_gate")?;
     check_min_bytes(out, out_bytes, "hc_gated_mix.out")?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, normed);
     encoder.bind(1, up_gate);
     encoder.bind(2, out);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     if shape.hidden_size.is_multiple_of(4)
         && normed.span.start().is_multiple_of(16)
         && up_gate.span.start().is_multiple_of(16)
@@ -1349,12 +1509,12 @@ pub fn encode_hc_inject_scale_add_bf16_rows(
     check_min_bytes(branch, branch_bytes, "hc_inject_scale_add.branch")?;
     check_min_bytes(inject_w, w_bytes, "hc_inject_scale_add.inject_w")?;
     check_min_bytes(out, stream_bytes, "hc_inject_scale_add.out")?;
-    let params = shape.to_bytes_with_bf16_rows(branch_bf16_rows);
+    let params = shape.to_params_with_bf16_rows(branch_bf16_rows);
     encoder.bind(0, hyper);
     encoder.bind(1, branch);
     encoder.bind(2, inject_w);
     encoder.bind(3, out);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_1d(
         HC_INJECT_SCALE_ADD_KERNEL,
         shape.tokens * shape.num_streams * shape.hidden_size,
@@ -1377,13 +1537,13 @@ pub fn encode_gated_broadcast_mul(
     check_min_bytes(values, value_bytes, "gated_broadcast_mul.values")?;
     check_min_bytes(out, stream_bytes, "gated_broadcast_mul.out")?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     let threads = reduction_threads(shape.hidden_size);
     encoder.bind(0, keys);
     encoder.bind(1, queries);
     encoder.bind(2, values);
     encoder.bind(3, out);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         GATED_BROADCAST_MUL_KERNEL,
         shape.tokens * shape.num_streams,
@@ -1417,14 +1577,14 @@ pub fn encode_dilated_conv1d_silu_add(
     check_min_bytes(residual_b, io_bytes, "dilated_conv1d.residual_b")?;
     check_min_bytes(out, io_bytes, "dilated_conv1d.out")?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, x);
     encoder.bind(1, weight);
     encoder.bind(2, state);
     encoder.bind(3, residual_a);
     encoder.bind(4, residual_b);
     encoder.bind(5, out);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_1d(DILATED_CONV1D_SILU_ADD_KERNEL, shape.channels)
 }
 
@@ -1456,7 +1616,7 @@ pub fn encode_dilated_conv1d_silu_add_tree(
     check_min_bytes(conv_idx, idx_bytes, "dilated_conv1d_tree.conv_idx")?;
     check_min_bytes(out, io_bytes, "dilated_conv1d_tree.out")?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, x);
     encoder.bind(1, weight);
     encoder.bind(2, state);
@@ -1464,8 +1624,16 @@ pub fn encode_dilated_conv1d_silu_add_tree(
     encoder.bind(4, residual_b);
     encoder.bind(5, conv_idx);
     encoder.bind(6, out);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_1d(DILATED_CONV1D_SILU_ADD_TREE_KERNEL, shape.channels)
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct ScalarGateAddParams {
+        tokens: u32,
+        width: u32,
+    }
 }
 
 /// Encode `dst[t, d] += src[t, d] * sigmoid(gate[t])`.
@@ -1490,13 +1658,14 @@ pub fn encode_scalar_sigmoid_gate_add(
         tokens * size_of::<f32>(),
         "scalar_sigmoid_gate_add.gate",
     )?;
-    let mut params = [0u8; 8];
-    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(width as u32).to_le_bytes());
+    let params = ScalarGateAddParams {
+        tokens: tokens as u32,
+        width: width as u32,
+    };
     encoder.bind(0, dst);
     encoder.bind(1, src);
     encoder.bind(2, gate);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_1d(SCALAR_SIGMOID_GATE_ADD_KERNEL, tokens * width)
 }
 
@@ -1519,10 +1688,10 @@ pub fn encode_block_pool_mean(
         dst_end_blk * shape.dim * size_of::<f32>(),
         "block_pool_mean.pooled_keys",
     )?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, raw_keys);
     encoder.bind(1, pooled_keys);
-    encoder.set_bytes(2, &params);
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_1d(BLOCK_POOL_MEAN_KERNEL, shape.num_blocks * shape.dim)
 }
 
@@ -1618,13 +1787,13 @@ pub fn encode_block_pool_rmsnorm_mrope_bf16(
         "block_pool_rmsnorm_mrope_bf16.mrope_selector",
     )?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, raw_keys.buf());
     encoder.bind(1, k_norm_weight);
     encoder.bind(2, block_positions);
     encoder.bind(3, mrope_selector);
     encoder.bind(4, pooled_keys.buf());
-    encoder.set_bytes(5, &params);
+    encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
         shape.num_blocks,
@@ -1704,13 +1873,13 @@ fn validate_and_encode_indexer_q_prep_bf16(
         "indexer_q_prep.mrope_selector",
     )?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, q_in_buf);
     encoder.bind(1, q_norm_weight);
     encoder.bind(2, positions);
     encoder.bind(3, mrope_selector);
     encoder.bind(4, q_out.buf());
-    encoder.set_bytes(5, &params);
+    encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         shape.num_heads,
@@ -1812,11 +1981,11 @@ pub fn encode_block_indexer_score_bf16(
         shape.tokens * shape.num_blocks * size_of::<f32>(),
         "block_indexer_score_bf16.scores",
     )?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, q.buf());
     encoder.bind(1, pooled_k.buf());
     encoder.bind(2, scores);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     let use_tensor = shape.num_heads == 4
         && shape.head_dim == 128
         && shape.tokens >= 2
@@ -1863,11 +2032,11 @@ pub fn encode_block_indexer_score(
         shape.tokens * shape.num_blocks * size_of::<f32>(),
         "block_indexer_score.scores",
     )?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, q);
     encoder.bind(1, pooled_k);
     encoder.bind(2, scores);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     let use_tensor = shape.num_heads == 4
         && shape.head_dim == 128
         && shape.tokens >= 2
@@ -1925,17 +2094,27 @@ pub fn encode_block_indexer_topk(
         shape.tokens * size_of::<i32>(),
         "block_indexer_topk.query_ends",
     )?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, scores);
     encoder.bind(1, block_indices);
     encoder.bind(2, query_ends);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_INDEXER_TOPK_KERNEL,
         shape.tokens,
         1,
         BLOCK_SPARSE_TG_THREADS,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaCombineParams {
+        tokens: u32,
+        num_q_heads: u32,
+        head_dim: u32,
+        splits: u32,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1949,15 +2128,16 @@ fn encode_block_sparse_gqa_combine(
     meta: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(num_q_heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(splits as u32).to_le_bytes());
+    let params = BlockSparseGqaCombineParams {
+        tokens: tokens as u32,
+        num_q_heads: num_q_heads as u32,
+        head_dim: head_dim as u32,
+        splits: splits as u32,
+    };
     encoder.bind(0, partial);
     encoder.bind(1, meta);
     encoder.bind(2, out);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
         num_q_heads,
@@ -2030,7 +2210,7 @@ pub fn encode_block_sparse_gqa_split(
     let gqa = shape.num_q_heads / shape.num_kv_heads;
     let q_groups = gqa.div_ceil(8);
     let tg_threads = gqa.min(8) * SIMDGROUP_WIDTH;
-    let params = shape.to_bytes(splits, blocks_per_split);
+    let params = shape.to_params(splits, blocks_per_split);
 
     encoder.bind(0, q);
     encoder.bind(1, k_cache);
@@ -2039,7 +2219,7 @@ pub fn encode_block_sparse_gqa_split(
     encoder.bind(4, query_ends);
     encoder.bind(5, if splits == 1 { out } else { partial });
     encoder.bind(6, meta);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         shape.num_kv_heads * q_groups,
@@ -2137,7 +2317,7 @@ pub fn encode_block_sparse_gqa_tensor(
 
     let gqa = shape.num_q_heads / shape.num_kv_heads;
     let q_groups = gqa.div_ceil(16);
-    let params = shape.to_bytes(splits, blocks_per_split);
+    let params = shape.to_params(splits, blocks_per_split);
 
     encoder.bind(0, q);
     encoder.bind(1, k_cache);
@@ -2146,7 +2326,7 @@ pub fn encode_block_sparse_gqa_tensor(
     encoder.bind(4, query_ends);
     encoder.bind(5, if splits == 1 { out } else { partial });
     encoder.bind(6, meta);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         shape.num_kv_heads * q_groups,
@@ -2167,6 +2347,47 @@ pub fn encode_block_sparse_gqa_tensor(
         )?;
     }
     Ok(())
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseQPackR8Params {
+        tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        q_groups: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseTileListR8Params {
+        tokens: u32,
+        topk_blocks: u32,
+        block_size: u32,
+        cache_len: u32,
+        list_stride: u32,
+        tree_base_plus1: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaR8Params {
+        tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        cache_len: u32,
+        kv_row_bytes: u32,
+        kv_scales_offset: u32,
+        splits: u32,
+        q_groups: u32,
+        list_stride: u32,
+        scale: f32,
+    }
 }
 
 /// Encode Apple10+ Metal 4 8-row tile-union `mpp::tensor_ops::matmul2d`
@@ -2290,15 +2511,16 @@ pub fn encode_block_sparse_gqa_tensor_r8(
     let kv_groups = shape.num_kv_heads * q_groups;
 
     // 1. Pack FP32 `q` into tile-contiguous RNE BF16 `[num_tiles, kv_groups, 64, 256]`.
-    let mut qpack_params = [0u8; 20];
-    qpack_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    qpack_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-    qpack_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
-    qpack_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-    qpack_params[16..20].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    let qpack_params = BlockSparseQPackR8Params {
+        tokens: shape.tokens as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        q_groups: q_groups as u32,
+    };
     encoder.bind(0, q);
     encoder.bind_at(1, partial, q_bf16_off);
-    encoder.set_bytes(2, &qpack_params);
+    encoder.set_bytes(2, qpack_params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_SPARSE_Q_BF16_R8_KERNEL,
         kv_groups,
@@ -2308,17 +2530,19 @@ pub fn encode_block_sparse_gqa_tensor_r8(
 
     // 2. Union top-k block selections + partial tail blocks once per 8-row tile
     //    into `(block_id << 9) | (unmasked << 8) | row_mask` (`list_stride = 8*(topk+1)`).
-    let mut list_params = [0u8; 24];
-    list_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    list_params[4..8].copy_from_slice(&(shape.topk_blocks as u32).to_le_bytes());
-    list_params[8..12].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
-    list_params[12..16].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
-    list_params[16..20].copy_from_slice(&(list_stride as u32).to_le_bytes());
+    let list_params = BlockSparseTileListR8Params {
+        tokens: shape.tokens as u32,
+        topk_blocks: shape.topk_blocks as u32,
+        block_size: shape.block_size as u32,
+        cache_len: shape.cache_len as u32,
+        list_stride: list_stride as u32,
+        tree_base_plus1: 0,
+    };
     encoder.bind(0, block_indices);
     encoder.bind(1, query_ends);
     encoder.bind_at(2, partial, lists_off);
     encoder.bind_at(3, partial, counts_off);
-    encoder.set_bytes(4, &list_params);
+    encoder.set_bytes(4, list_params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_SPARSE_TILE_LIST_R8_KERNEL,
         num_tiles,
@@ -2331,19 +2555,20 @@ pub fn encode_block_sparse_gqa_tensor_r8(
     //    register `Q`) with `group.x = split * kv_groups + kvg` co-scheduling
     //    sibling KV heads on SLC.
     let dst_buf = if splits == 1 { out } else { partial };
-    let mut r8_params = [0u8; 48];
-    r8_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    r8_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-    r8_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
-    r8_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-    r8_params[16..20].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
-    r8_params[20..24].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
-    r8_params[24..28].copy_from_slice(&(shape.kv_row_bytes as u32).to_le_bytes());
-    r8_params[28..32].copy_from_slice(&(shape.kv_scales_offset as u32).to_le_bytes());
-    r8_params[32..36].copy_from_slice(&(splits as u32).to_le_bytes());
-    r8_params[36..40].copy_from_slice(&(q_groups as u32).to_le_bytes());
-    r8_params[40..44].copy_from_slice(&(list_stride as u32).to_le_bytes());
-    r8_params[44..48].copy_from_slice(&shape.scale.to_le_bytes());
+    let r8_params = BlockSparseGqaR8Params {
+        tokens: shape.tokens as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        block_size: shape.block_size as u32,
+        cache_len: shape.cache_len as u32,
+        kv_row_bytes: shape.kv_row_bytes as u32,
+        kv_scales_offset: shape.kv_scales_offset as u32,
+        splits: splits as u32,
+        q_groups: q_groups as u32,
+        list_stride: list_stride as u32,
+        scale: shape.scale,
+    };
 
     encoder.bind_at(0, partial, q_bf16_off);
     encoder.bind(1, k_cache);
@@ -2353,7 +2578,7 @@ pub fn encode_block_sparse_gqa_tensor_r8(
     encoder.bind(5, query_ends);
     encoder.bind(6, dst_buf);
     encoder.bind(7, meta);
-    encoder.set_bytes(8, &r8_params);
+    encoder.set_bytes(8, r8_params.as_bytes());
     encoder.dispatch_threadgroups(
         kernel,
         splits * kv_groups,
@@ -2510,6 +2735,26 @@ pub fn encode_block_sparse_gqa_direct(
     }
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaTreeParams {
+        tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        topk_blocks: u32,
+        block_size: u32,
+        cache_len: u32,
+        kv_row_bytes: u32,
+        kv_scales_offset: u32,
+        splits: u32,
+        blocks_per_split: u32,
+        scale: f32,
+        tree_base: u32,
+        anc_masks: [u32; 16],
+    }
+}
+
 /// Dispatch tree-masked direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse GQA
 /// (`tokens <= 16`) for speculative tree verification.
 ///
@@ -2591,14 +2836,26 @@ pub fn encode_block_sparse_gqa_tree_direct(
         )?;
     }
 
-    let base_bytes = shape.to_bytes(splits, blocks_per_split);
-    let mut params = [0u8; 48 + 4 + 64];
-    params[0..48].copy_from_slice(&base_bytes);
-    params[48..52].copy_from_slice(&(tree_base as u32).to_le_bytes());
-    for (i, &m) in anc_masks.iter().take(16).enumerate() {
-        let off = 52 + i * 4;
-        params[off..off + 4].copy_from_slice(&m.to_le_bytes());
+    let mut masks = [0u32; 16];
+    for (dst, &m) in masks.iter_mut().zip(anc_masks.iter()) {
+        *dst = m;
     }
+    let params = BlockSparseGqaTreeParams {
+        tokens: shape.tokens as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        topk_blocks: shape.topk_blocks as u32,
+        block_size: shape.block_size as u32,
+        cache_len: shape.cache_len as u32,
+        kv_row_bytes: shape.kv_row_bytes as u32,
+        kv_scales_offset: shape.kv_scales_offset as u32,
+        splits: splits as u32,
+        blocks_per_split: blocks_per_split as u32,
+        scale: shape.scale,
+        tree_base: tree_base as u32,
+        anc_masks: masks,
+    };
 
     let dst_buf = if splits == 1 { out } else { partial };
     encoder.bind(0, q);
@@ -2608,7 +2865,7 @@ pub fn encode_block_sparse_gqa_tree_direct(
     encoder.bind(4, query_ends);
     encoder.bind(5, dst_buf);
     encoder.bind(6, meta);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
 
     if use_tensor {
         let kernel = tensor_kernel.expect("checked Some above");
@@ -2648,6 +2905,17 @@ pub fn encode_block_sparse_gqa_tree_direct(
         )?;
     }
     Ok(())
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct QsaCompactTreeKvParams {
+        old_len: u32,
+        accepted_count: u32,
+        kv_row_words: u32,
+        idx_row_words: u32,
+        path: [u32; 16],
+    }
 }
 
 /// In-place compaction of a speculative tree's accepted QSA KV + `indexer_raw_keys`
@@ -2712,19 +2980,21 @@ pub fn encode_qsa_compact_tree_kv(
 
     let kv_row_words = kv_row_bytes / 4;
     let idx_row_words = idx_row_bytes / 4;
-    let mut params = [0u8; 16 + 64];
-    params[0..4].copy_from_slice(&(old_len as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(path.len() as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(kv_row_words as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(idx_row_words as u32).to_le_bytes());
-    for (i, &node) in path.iter().enumerate() {
-        let off = 16 + i * 4;
-        params[off..off + 4].copy_from_slice(&(node as u32).to_le_bytes());
+    let mut path_u32 = [0u32; 16];
+    for (dst, &node) in path_u32.iter_mut().zip(path.iter()) {
+        *dst = node as u32;
     }
+    let params = QsaCompactTreeKvParams {
+        old_len: old_len as u32,
+        accepted_count: path.len() as u32,
+        kv_row_words: kv_row_words as u32,
+        idx_row_words: idx_row_words as u32,
+        path: path_u32,
+    };
     encoder.bind(0, k_cache);
     encoder.bind(1, v_cache);
     encoder.bind(2, idx_raw_keys);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_1d(QSA_COMPACT_TREE_KV_KERNEL, kv_row_words.max(idx_row_words))
 }
 
@@ -2754,20 +3024,31 @@ pub fn encode_block_sparse_gqa(
     check_min_bytes(query_ends, qe_bytes, "block_sparse_gqa.query_ends")?;
     check_min_bytes(out, q_bytes, "block_sparse_gqa.out")?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, q);
     encoder.bind(1, k_cache);
     encoder.bind(2, v_cache);
     encoder.bind(3, block_indices);
     encoder.bind(4, query_ends);
     encoder.bind(5, out);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_SPARSE_GQA_KERNEL,
         shape.num_q_heads,
         shape.tokens,
         BLOCK_SPARSE_TG_THREADS,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcSplitSiluInjectParams {
+        tokens: u32,
+        lowrank: u32,
+        num_streams: u32,
+        src_stride: u32,
+        inv_scale: f32,
+    }
 }
 
 /// Shape descriptor for [`encode_hc_split_silu_inject_gate`].
@@ -2807,14 +3088,14 @@ impl HcSplitSiluInjectShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.lowrank as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.src_stride as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&self.inv_scale.to_le_bytes());
-        out
+    fn to_params(self) -> HcSplitSiluInjectParams {
+        HcSplitSiluInjectParams {
+            tokens: self.tokens as u32,
+            lowrank: self.lowrank as u32,
+            num_streams: self.num_streams as u32,
+            src_stride: self.src_stride as u32,
+            inv_scale: self.inv_scale,
+        }
     }
 }
 
@@ -2838,12 +3119,23 @@ pub fn encode_hc_split_silu_inject_gate(
         inject_bytes,
         "hc_split_silu_inject_gate.inject_out",
     )?;
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, src);
     encoder.bind(1, down_out);
     encoder.bind(2, inject_out);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_1d(HC_SPLIT_SILU_INJECT_GATE_KERNEL, shape.tokens * row_out)
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcInjectRmsNormParams {
+        tokens: u32,
+        num_streams: u32,
+        hidden_size: u32,
+        eps: f32,
+        branch_bf16_rows: u32,
+    }
 }
 
 /// Shape descriptor for [`encode_hc_inject_scale_add_rmsnorm`].
@@ -2875,14 +3167,14 @@ impl HcInjectRmsNormShape {
         })
     }
 
-    fn to_bytes_with_bf16_rows(self, branch_bf16_rows: usize) -> [u8; 20] {
-        let mut out = [0u8; 20];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&self.eps.to_le_bytes());
-        out[16..20].copy_from_slice(&(branch_bf16_rows as u32).to_le_bytes());
-        out
+    fn to_params_with_bf16_rows(self, branch_bf16_rows: usize) -> HcInjectRmsNormParams {
+        HcInjectRmsNormParams {
+            tokens: self.tokens as u32,
+            num_streams: self.num_streams as u32,
+            hidden_size: self.hidden_size as u32,
+            eps: self.eps,
+            branch_bf16_rows: branch_bf16_rows as u32,
+        }
     }
 }
 
@@ -2963,20 +3255,30 @@ pub fn encode_hc_inject_scale_add_rmsnorm_bf16_rows(
     } else {
         reduction_threads(shape.hidden_size).min(128)
     };
-    let params = shape.to_bytes_with_bf16_rows(branch_bf16_rows);
+    let params = shape.to_params_with_bf16_rows(branch_bf16_rows);
     encoder.bind(0, hyper_in);
     encoder.bind(1, branch);
     encoder.bind(2, inject_w);
     encoder.bind(3, norm_weight);
     encoder.bind(4, hyper_out);
     encoder.bind(5, norm_out);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_INJECT_SCALE_ADD_RMSNORM_KERNEL,
         shape.tokens * shape.num_streams,
         1,
         threads,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcUpGatedMixQ4Params {
+        num_streams: u32,
+        hidden_size: u32,
+        lowrank: u32,
+        inv_num_streams: f32,
+    }
 }
 
 /// Shape descriptor for [`encode_hc_up_gated_mix_q4_g64_r1`].
@@ -3006,13 +3308,13 @@ impl HcUpGatedMixQ4Shape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.lowrank as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(1.0f32 / self.num_streams as f32).to_le_bytes());
-        out
+    fn to_params(self) -> HcUpGatedMixQ4Params {
+        HcUpGatedMixQ4Params {
+            num_streams: self.num_streams as u32,
+            hidden_size: self.hidden_size as u32,
+            lowrank: self.lowrank as u32,
+            inv_num_streams: 1.0f32 / self.num_streams as f32,
+        }
     }
 }
 
@@ -3065,14 +3367,14 @@ pub fn encode_hc_up_gated_mix_q4_g64_r1(
         "hc_up_gated_mix.out",
     )?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, down_act);
     encoder.bind(1, normed);
     encoder.bind(2, packed);
     encoder.bind(3, scales);
     encoder.bind(4, biases);
     encoder.bind(5, out);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
         shape.hidden_size.div_ceil(4),
@@ -3141,20 +3443,32 @@ pub fn encode_hc_up_gated_mix_q8_g64_r1(
         "hc_up_gated_mix_q8.out",
     )?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, down_act);
     encoder.bind(1, normed);
     encoder.bind(2, packed);
     encoder.bind(3, scales);
     encoder.bind(4, biases);
     encoder.bind(5, out);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_UP_GATED_MIX_Q8_G64_R1_KERNEL,
         shape.hidden_size.div_ceil(4),
         1,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnDecodePrepParams {
+        conv_dim: u32,
+        num_v_heads: u32,
+        num_k_heads: u32,
+        k_head_dim: u32,
+        inv_scale: f32,
+        eps: f32,
+    }
 }
 
 /// Shape descriptor for [`encode_gdn_decode_prep_f32`].
@@ -3197,16 +3511,16 @@ impl GdnDecodePrepShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 24] {
-        let mut out = [0u8; 24];
+    fn to_params(self) -> GdnDecodePrepParams {
         let inv_scale = 1.0f32 / (self.k_head_dim as f32).sqrt();
-        out[0..4].copy_from_slice(&(self.conv_dim as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_v_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.num_k_heads as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.k_head_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&inv_scale.to_le_bytes());
-        out[20..24].copy_from_slice(&self.eps.to_le_bytes());
-        out
+        GdnDecodePrepParams {
+            conv_dim: self.conv_dim as u32,
+            num_v_heads: self.num_v_heads as u32,
+            num_k_heads: self.num_k_heads as u32,
+            k_head_dim: self.k_head_dim as u32,
+            inv_scale,
+            eps: self.eps,
+        }
     }
 }
 
@@ -3277,7 +3591,7 @@ pub fn encode_gdn_decode_prep_f32(
         "gdn_decode_prep.beta_out",
     )?;
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     let conv_groups = (shape.conv_dim / 4).div_ceil(128);
     let gate_groups = shape.num_v_heads.div_ceil(128);
     encoder.bind(0, qkv);
@@ -3290,8 +3604,20 @@ pub fn encode_gdn_decode_prep_f32(
     encoder.bind(7, conv_state);
     encoder.bind(8, g_out);
     encoder.bind(9, beta_out);
-    encoder.set_bytes(10, &params);
+    encoder.set_bytes(10, params.as_bytes());
     encoder.dispatch_threadgroups(GDN_DECODE_PREP_KERNEL, conv_groups + gate_groups, 1, 128)
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnNormSigmoidParams {
+        rows: u32,
+        heads: u32,
+        head_dim: u32,
+        eps: f32,
+        z_col_offset: u32,
+        z_bf16_stride: u32,
+    }
 }
 
 /// Encode fused per-head `RMSNorm(delta_out, norm_weight, eps) * sigmoid(z)` -> FP32 `out`
@@ -3361,18 +3687,19 @@ pub fn encode_gdn_norm_sigmoid_f32(
     )?;
     check_min_bytes(out, rows * cols * size_of::<f32>(), "gdn_norm_sigmoid.out")?;
 
-    let mut params = [0u8; 24];
-    params[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&eps.to_le_bytes());
-    params[16..20].copy_from_slice(&z_col_off.to_le_bytes());
-    params[20..24].copy_from_slice(&z_stride.to_le_bytes());
+    let params = GdnNormSigmoidParams {
+        rows: rows as u32,
+        heads: heads as u32,
+        head_dim: head_dim as u32,
+        eps,
+        z_col_offset: z_col_off,
+        z_bf16_stride: z_stride,
+    };
     encoder.bind(0, delta_out);
     encoder.bind(1, z);
     encoder.bind(2, norm_weight);
     encoder.bind(3, out);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(GDN_NORM_SIGMOID_KERNEL, heads.div_ceil(4), rows, 128)
 }
 
@@ -3446,18 +3773,19 @@ pub fn encode_gdn_norm_sigmoid_to_f16(
         "gdn_norm_sigmoid_to_f16.out_half",
     )?;
 
-    let mut params = [0u8; 24];
-    params[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&eps.to_le_bytes());
-    params[16..20].copy_from_slice(&z_col_off.to_le_bytes());
-    params[20..24].copy_from_slice(&z_stride.to_le_bytes());
+    let params = GdnNormSigmoidParams {
+        rows: rows as u32,
+        heads: heads as u32,
+        head_dim: head_dim as u32,
+        eps,
+        z_col_offset: z_col_off,
+        z_bf16_stride: z_stride,
+    };
     encoder.bind(0, delta_out);
     encoder.bind(1, z);
     encoder.bind(2, norm_weight);
     encoder.bind(3, out_half);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(GDN_NORM_SIGMOID_TO_F16_KERNEL, heads.div_ceil(4), rows, 128)
 }
 
@@ -3493,6 +3821,16 @@ pub fn encode_gdn_norm_sigmoid_to_f16_into(
         out_half,
     )?;
     Ok(dst)
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcDownInjectQ4Params {
+        lowrank: u32,
+        inject_rows: u32,
+        in_features: u32,
+        inv_scale: f32,
+    }
 }
 
 /// Encode single-token (`M = 1`) 4-row register-shared x `SK = 4` Q4G64 `down_and_inject`
@@ -3563,24 +3901,36 @@ pub fn encode_hc_down_inject_q4_g64_r1(
         )?;
     }
 
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&(lowrank as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(inject_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(in_features as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&inv_scale.to_le_bytes());
+    let params = HcDownInjectQ4Params {
+        lowrank: lowrank as u32,
+        inject_rows: inject_rows as u32,
+        in_features: in_features as u32,
+        inv_scale,
+    };
     encoder.bind(0, normed);
     encoder.bind(1, packed);
     encoder.bind(2, scales);
     encoder.bind(3, biases);
     encoder.bind(4, down_out);
     encoder.bind(5, inject_out.unwrap_or(down_out));
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_DOWN_INJECT_Q4_G64_R1_KERNEL,
         total_out.div_ceil(4),
         1,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcDownInjectQ8Params {
+        lowrank: u32,
+        inject_rows: u32,
+        in_features: u32,
+        inv_scale: f32,
+        inject_is_bf16: u32,
+    }
 }
 
 /// Encode single-token (`M = 1`) 4-row register-shared x `SK = 4` Q8G64 `down_and_inject`
@@ -3685,12 +4035,13 @@ pub fn encode_hc_down_inject_q8_g64_r1(
         )?;
     }
 
-    let mut params = [0u8; 20];
-    params[0..4].copy_from_slice(&(lowrank as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(inject_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(in_features as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&inv_scale.to_le_bytes());
-    params[16..20].copy_from_slice(&u32::from(inject_bf16.is_some()).to_le_bytes());
+    let params = HcDownInjectQ8Params {
+        lowrank: lowrank as u32,
+        inject_rows: inject_rows as u32,
+        in_features: in_features as u32,
+        inv_scale,
+        inject_is_bf16: u32::from(inject_bf16.is_some()),
+    };
     encoder.bind(0, normed);
     encoder.bind(1, packed);
     encoder.bind(2, scales);
@@ -3698,13 +4049,39 @@ pub fn encode_hc_down_inject_q8_g64_r1(
     encoder.bind(4, inject_bf16.unwrap_or(scales));
     encoder.bind(5, down_out);
     encoder.bind(6, inject_out.unwrap_or(down_out));
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_DOWN_INJECT_Q8_G64_R1_KERNEL,
         total_out.div_ceil(4),
         1,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcDownInjectMxuPartParams {
+        out_features: u32,
+        in_features: u32,
+        k_groups_total: u32,
+        k_splits: u32,
+        flags: u32,
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcUpGatedMixMxuParams {
+        num_streams: u32,
+        hidden_size: u32,
+        lowrank: u32,
+        inject_rows: u32,
+        k_splits: u32,
+        k_groups_total: u32,
+        flags: u32,
+        inv_down_scale: f32,
+        inv_num_streams: f32,
+    }
 }
 
 /// Minimum scratch byte capacity required for `part_buf` in [`encode_hc_mxu_g64_r1`].
@@ -3803,17 +4180,18 @@ pub fn encode_hc_mxu_g64_r1(
 
     let down_k_total = down_mxu.in_features / 64;
     let down_flags = if down_mxu.zero_point { 2u32 } else { 0u32 };
-    let mut p_down = [0u8; 20];
-    p_down[0..4].copy_from_slice(&(total_down_out as u32).to_le_bytes());
-    p_down[4..8].copy_from_slice(&(hc_hidden as u32).to_le_bytes());
-    p_down[8..12].copy_from_slice(&(down_k_total as u32).to_le_bytes());
-    p_down[12..16].copy_from_slice(&(k_splits as u32).to_le_bytes());
-    p_down[16..20].copy_from_slice(&down_flags.to_le_bytes());
+    let p_down = HcDownInjectMxuPartParams {
+        out_features: total_down_out as u32,
+        in_features: hc_hidden as u32,
+        k_groups_total: down_k_total as u32,
+        k_splits: k_splits as u32,
+        flags: down_flags,
+    };
     encoder.bind(0, normed);
     encoder.bind(1, &down_mxu.packed);
     encoder.bind(2, &down_mxu.meta);
     encoder.bind(3, part_buf);
-    encoder.set_bytes(4, &p_down);
+    encoder.set_bytes(4, p_down.as_bytes());
     let down_half_blocks =
         2 * total_down_out.div_ceil(32) - usize::from((1..=4).contains(&(total_down_out % 32)));
     encoder.dispatch_threadgroups(
@@ -3826,29 +4204,45 @@ pub fn encode_hc_mxu_g64_r1(
     let up_k_total = up_mxu.in_features / 64;
     let up_flags = if up_mxu.zero_point { 2u32 } else { 0u32 };
     let inv_streams = 1.0f32 / (num_streams as f32);
-    let mut p_up = [0u8; 36];
-    p_up[0..4].copy_from_slice(&(num_streams as u32).to_le_bytes());
-    p_up[4..8].copy_from_slice(&(hidden_size as u32).to_le_bytes());
-    p_up[8..12].copy_from_slice(&(lowrank as u32).to_le_bytes());
-    p_up[12..16].copy_from_slice(&(inject_rows as u32).to_le_bytes());
-    p_up[16..20].copy_from_slice(&(k_splits as u32).to_le_bytes());
-    p_up[20..24].copy_from_slice(&(up_k_total as u32).to_le_bytes());
-    p_up[24..28].copy_from_slice(&up_flags.to_le_bytes());
-    p_up[28..32].copy_from_slice(&inv_down_scale.to_le_bytes());
-    p_up[32..36].copy_from_slice(&inv_streams.to_le_bytes());
+    let p_up = HcUpGatedMixMxuParams {
+        num_streams: num_streams as u32,
+        hidden_size: hidden_size as u32,
+        lowrank: lowrank as u32,
+        inject_rows: inject_rows as u32,
+        k_splits: k_splits as u32,
+        k_groups_total: up_k_total as u32,
+        flags: up_flags,
+        inv_down_scale,
+        inv_num_streams: inv_streams,
+    };
     encoder.bind(0, part_buf);
     encoder.bind(1, normed);
     encoder.bind(2, &up_mxu.packed);
     encoder.bind(3, &up_mxu.meta);
     encoder.bind(4, mixed_out);
     encoder.bind(5, inject_out.unwrap_or(mixed_out));
-    encoder.set_bytes(6, &p_up);
+    encoder.set_bytes(6, p_up.as_bytes());
     encoder.dispatch_threadgroups(
         HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL,
         hidden_size / 16,
         1,
         256,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnDecodePrepBf16Params {
+        row_idx: u32,
+        conv_dim: u32,
+        z_cols: u32,
+        row_stride: u32,
+        num_v_heads: u32,
+        num_k_heads: u32,
+        k_head_dim: u32,
+        inv_scale: f32,
+        eps: f32,
+    }
 }
 
 /// Encode per-lane single-token GDN decode prep reading directly from row `row_idx`
@@ -3930,16 +4324,17 @@ pub fn encode_gdn_decode_prep_bf16_strided_f32(
     )?;
 
     let inv_scale = 1.0f32 / (shape.k_head_dim as f32).sqrt();
-    let mut params = [0u8; 36];
-    params[0..4].copy_from_slice(&(row_idx as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.conv_dim as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(z_cols as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(row_stride as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(shape.num_v_heads as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(shape.num_k_heads as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&(shape.k_head_dim as u32).to_le_bytes());
-    params[28..32].copy_from_slice(&inv_scale.to_le_bytes());
-    params[32..36].copy_from_slice(&shape.eps.to_le_bytes());
+    let params = GdnDecodePrepBf16Params {
+        row_idx: row_idx as u32,
+        conv_dim: shape.conv_dim as u32,
+        z_cols: z_cols as u32,
+        row_stride: row_stride as u32,
+        num_v_heads: shape.num_v_heads as u32,
+        num_k_heads: shape.num_k_heads as u32,
+        k_head_dim: shape.k_head_dim as u32,
+        inv_scale,
+        eps: shape.eps,
+    };
 
     let conv_groups = (shape.conv_dim / 4).div_ceil(128);
     let gate_groups = shape.num_v_heads.div_ceil(128);
@@ -3951,7 +4346,7 @@ pub fn encode_gdn_decode_prep_bf16_strided_f32(
     encoder.bind(5, conv_state);
     encoder.bind(6, g_out);
     encoder.bind(7, beta_out);
-    encoder.set_bytes(8, &params);
+    encoder.set_bytes(8, params.as_bytes());
     encoder.dispatch_threadgroups(
         GDN_DECODE_PREP_BF16_STRIDED_KERNEL,
         conv_groups + gate_groups,
@@ -3963,6 +4358,22 @@ pub fn encode_gdn_decode_prep_bf16_strided_f32(
 /// Maximum concurrent decode lanes batched by [`encode_gdn_decode_prep_bf16_batched8_f32`]
 /// and [`encode_gdn_step_batched8_r1_f32`].
 pub const MAX_GDN_BATCHED_DECODE_LANES: usize = 8;
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnDecodePrepBf16Batched8Params {
+        num_lanes: u32,
+        conv_dim: u32,
+        z_cols: u32,
+        row_stride: u32,
+        num_v_heads: u32,
+        num_k_heads: u32,
+        k_head_dim: u32,
+        inv_scale: f32,
+        eps: f32,
+        row_indices: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+    }
+}
 
 /// Encode up to 8 concurrent single-token GDN decode prep lanes reading from strided BF16
 /// `qzba` rows (`row_indices[lane]`) and updating independent per-lane `conv_states[lane]`
@@ -4059,21 +4470,22 @@ pub fn encode_gdn_decode_prep_bf16_batched8_f32(
     }
 
     let inv_scale = 1.0f32 / (shape.k_head_dim as f32).sqrt();
-    let mut params = [0u8; 68];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.conv_dim as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(z_cols as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(row_stride as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(shape.num_v_heads as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(shape.num_k_heads as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&(shape.k_head_dim as u32).to_le_bytes());
-    params[28..32].copy_from_slice(&inv_scale.to_le_bytes());
-    params[32..36].copy_from_slice(&shape.eps.to_le_bytes());
-    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
-        let r = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
-        let off = 36 + slot * 4;
-        params[off..off + 4].copy_from_slice(&r.to_le_bytes());
+    let mut lane_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    for (slot, dst) in lane_rows.iter_mut().enumerate() {
+        *dst = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
     }
+    let params = GdnDecodePrepBf16Batched8Params {
+        num_lanes: num_lanes as u32,
+        conv_dim: shape.conv_dim as u32,
+        z_cols: z_cols as u32,
+        row_stride: row_stride as u32,
+        num_v_heads: shape.num_v_heads as u32,
+        num_k_heads: shape.num_k_heads as u32,
+        k_head_dim: shape.k_head_dim as u32,
+        inv_scale,
+        eps: shape.eps,
+        row_indices: lane_rows,
+    };
 
     let conv_groups = (shape.conv_dim / 4).div_ceil(128);
     let gate_groups = shape.num_v_heads.div_ceil(128);
@@ -4090,13 +4502,26 @@ pub fn encode_gdn_decode_prep_bf16_batched8_f32(
     encoder.bind(12, conv_out);
     encoder.bind(13, g_out);
     encoder.bind(14, beta_out);
-    encoder.set_bytes(15, &params);
+    encoder.set_bytes(15, params.as_bytes());
     encoder.dispatch_threadgroups(
         GDN_DECODE_PREP_BF16_BATCHED8_KERNEL,
         conv_groups + gate_groups,
         num_lanes,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnStepBatched8Params {
+        num_lanes: u32,
+        value_heads: u32,
+        value_dim: u32,
+        key_dim: u32,
+        key_heads: u32,
+        key_total: u32,
+        row_indices: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+    }
 }
 
 /// Encode up to 8 concurrent single-token (`shape.tokens == 1`) gated delta recurrence lanes
@@ -4170,18 +4595,19 @@ pub fn encode_gdn_step_batched8_r1_f32(
         check_min_bytes(st, min_state_bytes, "gdn_step_batched8.state")?;
     }
 
-    let mut params = [0u8; 56];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.value_heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.value_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.state_width as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(shape.key_heads as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(shape.key_total as u32).to_le_bytes());
-    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
-        let r = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
-        let off = 24 + slot * 4;
-        params[off..off + 4].copy_from_slice(&r.to_le_bytes());
+    let mut lane_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    for (slot, dst) in lane_rows.iter_mut().enumerate() {
+        *dst = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
     }
+    let params = GdnStepBatched8Params {
+        num_lanes: num_lanes as u32,
+        value_heads: shape.value_heads as u32,
+        value_dim: shape.value_dim as u32,
+        key_dim: shape.state_width as u32,
+        key_heads: shape.key_heads as u32,
+        key_total: shape.key_total as u32,
+        row_indices: lane_rows,
+    };
 
     encoder.bind(0, conv);
     encoder.bind(1, g);
@@ -4190,7 +4616,7 @@ pub fn encode_gdn_step_batched8_r1_f32(
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
         encoder.bind(4 + slot, states.get(slot).copied().unwrap_or(states[0]));
     }
-    encoder.set_bytes(12, &params);
+    encoder.set_bytes(12, params.as_bytes());
     if use_multirow {
         encoder.dispatch_threadgroups_3d(
             GDN_STEP_BATCHED8_R1_KERNEL,
@@ -4213,6 +4639,23 @@ pub fn encode_gdn_step_batched8_r1_f32(
 /// Maximum concurrent decode lanes batched by [`encode_qsa_decode_prep_bf16_batched4_f32`]
 /// (`108`-byte inline constant payload within Metal's 128-byte wide-slot cap).
 pub const MAX_QSA_BATCHED_DECODE_LANES: usize = 4;
+
+metal_params! {
+    #[allow(dead_code)]
+    struct QsaDecodePrepBf16Batched4Params {
+        num_lanes: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        idx_head_dim: u32,
+        theta_base: f32,
+        row_indices: [u32; MAX_QSA_BATCHED_DECODE_LANES],
+        old_lens: [u32; MAX_QSA_BATCHED_DECODE_LANES],
+        positions_xyz: [[i32; 3]; MAX_QSA_BATCHED_DECODE_LANES],
+        idx_bf16: u32,
+    }
+}
 
 /// Geometry descriptor for [`encode_qsa_decode_prep_bf16_batched4_f32`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4406,28 +4849,27 @@ pub fn encode_qsa_decode_prep_bf16_batched4_with_idx_format(
         )?;
     }
 
-    let mut params = [0u8; 112];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(shape.rotary_dim as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(shape.idx_head_dim as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&shape.theta_base.to_le_bytes());
+    let mut lane_rows = [0u32; MAX_QSA_BATCHED_DECODE_LANES];
+    let mut lane_old_lens = [0u32; MAX_QSA_BATCHED_DECODE_LANES];
+    let mut lane_positions = [[0i32; 3]; MAX_QSA_BATCHED_DECODE_LANES];
     for slot in 0..MAX_QSA_BATCHED_DECODE_LANES {
-        let r = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
-        let ol = old_lens.get(slot).copied().unwrap_or(old_lens[0]) as u32;
-        let pos = positions_xyz.get(slot).copied().unwrap_or(positions_xyz[0]);
-        let r_off = 28 + slot * 4;
-        let ol_off = 44 + slot * 4;
-        let p_off = 60 + slot * 12;
-        params[r_off..r_off + 4].copy_from_slice(&r.to_le_bytes());
-        params[ol_off..ol_off + 4].copy_from_slice(&ol.to_le_bytes());
-        params[p_off..p_off + 4].copy_from_slice(&pos[0].to_le_bytes());
-        params[p_off + 4..p_off + 8].copy_from_slice(&pos[1].to_le_bytes());
-        params[p_off + 8..p_off + 12].copy_from_slice(&pos[2].to_le_bytes());
+        lane_rows[slot] = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
+        lane_old_lens[slot] = old_lens.get(slot).copied().unwrap_or(old_lens[0]) as u32;
+        lane_positions[slot] = positions_xyz.get(slot).copied().unwrap_or(positions_xyz[0]);
     }
-    params[108..112].copy_from_slice(&u32::from(idx_bf16).to_le_bytes());
+    let params = QsaDecodePrepBf16Batched4Params {
+        num_lanes: num_lanes as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        rotary_dim: shape.rotary_dim as u32,
+        idx_head_dim: shape.idx_head_dim as u32,
+        theta_base: shape.theta_base,
+        row_indices: lane_rows,
+        old_lens: lane_old_lens,
+        positions_xyz: lane_positions,
+        idx_bf16: u32::from(idx_bf16),
+    };
 
     encoder.bind(0, q_normed);
     encoder.bind(1, k_normed);
@@ -4449,7 +4891,7 @@ pub fn encode_qsa_decode_prep_bf16_batched4_with_idx_format(
                 .unwrap_or(idx_raw_caches[0]),
         );
     }
-    encoder.set_bytes(18, &params);
+    encoder.set_bytes(18, params.as_bytes());
 
     let per_head = (shape.rotary_dim / 2) + (shape.head_dim - shape.rotary_dim);
     let total_work = shape.num_q_heads * per_head
@@ -4462,6 +4904,17 @@ pub fn encode_qsa_decode_prep_bf16_batched4_with_idx_format(
         num_lanes,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcInjectRmsNormF16Params {
+        tokens: u32,
+        num_streams: u32,
+        hidden_size: u32,
+        storage_rows: u32,
+        eps: f32,
+    }
 }
 
 /// Encode fused `hc_inject_scale_add` + `grouped_rmsnorm` + MXU `(norm_half, norm_scales)`
@@ -4532,12 +4985,13 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64(
         "hc_inject_rmsnorm_f16.norm_scales",
     )?;
 
-    let mut params = [0u8; 20];
-    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(storage_rows as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
+    let params = HcInjectRmsNormF16Params {
+        tokens: shape.tokens as u32,
+        num_streams: shape.num_streams as u32,
+        hidden_size: shape.hidden_size as u32,
+        storage_rows: storage_rows as u32,
+        eps: shape.eps,
+    };
     encoder.bind(0, hyper_in);
     encoder.bind(1, branch);
     encoder.bind(2, inject_w);
@@ -4546,7 +5000,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64(
     encoder.bind(5, norm_out);
     encoder.bind(6, norm_half);
     encoder.bind(7, norm_scales);
-    encoder.set_bytes(8, &params);
+    encoder.set_bytes(8, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
         shape.tokens * shape.num_streams,
@@ -4662,12 +5116,13 @@ fn encode_hc_inject_scale_add_rmsnorm_f16_inner(
 
     let storage_rows_word =
         (shape.tokens as u32) | if write_norm_f32 { 0u32 } else { 0x8000_0000u32 };
-    let mut params = [0u8; 20];
-    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&storage_rows_word.to_le_bytes());
-    params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
+    let params = HcInjectRmsNormF16Params {
+        tokens: shape.tokens as u32,
+        num_streams: shape.num_streams as u32,
+        hidden_size: shape.hidden_size as u32,
+        storage_rows: storage_rows_word,
+        eps: shape.eps,
+    };
     encoder.bind(0, hyper_in);
     encoder.bind(1, branch);
     encoder.bind(2, inject_w);
@@ -4675,7 +5130,7 @@ fn encode_hc_inject_scale_add_rmsnorm_f16_inner(
     encoder.bind(4, hyper_out);
     encoder.bind(5, norm_out);
     encoder.bind(6, norm_half);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL,
         shape.tokens * shape.num_streams,
@@ -4780,6 +5235,19 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_only_into(
     Ok(dst)
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct HcSplitSiluInjectF16Params {
+        tokens: u32,
+        lowrank: u32,
+        num_streams: u32,
+        src_stride: u32,
+        storage_rows: u32,
+        inv_scale: f32,
+        k_splits: u32,
+    }
+}
+
 /// Encode fused folded HC `[tokens, lowrank + num_streams]` SiLU down-scale ->
 /// MXU `(down_half, down_scales)` + optional `2 * sigmoid` `inject_out` (`num_streams == 0` skips inject).
 #[allow(clippy::too_many_arguments)]
@@ -4874,19 +5342,20 @@ pub fn encode_hc_split_silu_inject_to_f16_g64_splitk(
         )?;
     }
 
-    let mut params = [0u8; 28];
-    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(lowrank as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(num_streams as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(src_stride as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(storage_rows as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&inv_scale.to_le_bytes());
-    params[24..28].copy_from_slice(&(k_splits as u32).to_le_bytes());
+    let params = HcSplitSiluInjectF16Params {
+        tokens: tokens as u32,
+        lowrank: lowrank as u32,
+        num_streams: num_streams as u32,
+        src_stride: src_stride as u32,
+        storage_rows: storage_rows as u32,
+        inv_scale,
+        k_splits: k_splits as u32,
+    };
     encoder.bind(0, src);
     encoder.bind(1, down_half);
     encoder.bind(2, down_scales);
     encoder.bind(3, inject_out.unwrap_or(src));
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL,
         lowrank / 64,
@@ -5024,18 +5493,19 @@ pub fn encode_hc_split_silu_inject_to_f16_splitk(
         )?;
     }
 
-    let mut params = [0u8; 28];
-    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(lowrank as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(num_streams as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(src_stride as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&inv_scale.to_le_bytes());
-    params[24..28].copy_from_slice(&(k_splits as u32).to_le_bytes());
+    let params = HcSplitSiluInjectF16Params {
+        tokens: tokens as u32,
+        lowrank: lowrank as u32,
+        num_streams: num_streams as u32,
+        src_stride: src_stride as u32,
+        storage_rows: tokens as u32,
+        inv_scale,
+        k_splits: k_splits as u32,
+    };
     encoder.bind(0, src);
     encoder.bind(1, down_half);
     encoder.bind(2, inject_out.unwrap_or(src));
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL, lowrank / 64, tokens, 32)
 }
 
@@ -5068,6 +5538,18 @@ pub fn encode_hc_split_silu_inject_to_f16_splitk_into(
         inject_out,
     )?;
     Ok(dst)
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct HcGatedMixF16Params {
+        tokens: u32,
+        num_streams: u32,
+        hidden_size: u32,
+        storage_rows: u32,
+        inv_num_streams: f32,
+        up_is_bf16: u32,
+    }
 }
 
 /// Encode fused `hc_gated_mix` -> FP32 `mixed_out` + MXU `(mixed_half, mixed_scales)`
@@ -5120,19 +5602,20 @@ pub fn encode_hc_gated_mix_to_f16_g64(
     )?;
 
     let inv_streams = 1.0f32 / (shape.num_streams as f32);
-    let mut params = [0u8; 24];
-    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(storage_rows as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&inv_streams.to_le_bytes());
-    params[20..24].copy_from_slice(&0u32.to_le_bytes());
+    let params = HcGatedMixF16Params {
+        tokens: shape.tokens as u32,
+        num_streams: shape.num_streams as u32,
+        hidden_size: shape.hidden_size as u32,
+        storage_rows: storage_rows as u32,
+        inv_num_streams: inv_streams,
+        up_is_bf16: 0,
+    };
     encoder.bind(0, normed);
     encoder.bind(1, up_gate);
     encoder.bind(2, mixed_out);
     encoder.bind(3, mixed_half);
     encoder.bind(4, mixed_scales);
-    encoder.set_bytes(5, &params);
+    encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_GATED_MIX_TO_F16_G64_KERNEL,
         (shape.hidden_size / 64).div_ceil(8),
@@ -5362,6 +5845,24 @@ pub struct QsaMultirowLaneArg<'a> {
     pub idx_raw_cache: &'a Buffer,
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct QsaMultirowPrepBf16Batched4Params {
+        num_lanes: u32,
+        max_lane_rows: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        idx_head_dim: u32,
+        theta_base: f32,
+        row_offsets: [u32; MAX_QSA_BATCHED_DECODE_LANES],
+        rows: [u32; MAX_QSA_BATCHED_DECODE_LANES],
+        old_lens: [u32; MAX_QSA_BATCHED_DECODE_LANES],
+        idx_bf16: u32,
+    }
+}
+
 /// Encode up to 4 concurrent multi-row (`rows >= 1`) `KvFormat::Bf16` QSA prep lanes
 /// (`mrope_q` + `mrope_k -> bf16` + `v -> bf16` + `idx_k` FP32 copy) in one 2D dispatch.
 #[allow(clippy::too_many_arguments)]
@@ -5492,25 +5993,29 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_with_idx_format(
         max_lane_rows = max_lane_rows.max(lane.rows);
     }
 
-    let mut params = [0u8; 84];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(max_lane_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(shape.rotary_dim as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&(shape.idx_head_dim as u32).to_le_bytes());
-    params[28..32].copy_from_slice(&shape.theta_base.to_le_bytes());
+    let mut row_offsets = [0u32; MAX_QSA_BATCHED_DECODE_LANES];
+    let mut lane_rows = [0u32; MAX_QSA_BATCHED_DECODE_LANES];
+    let mut old_lens = [0u32; MAX_QSA_BATCHED_DECODE_LANES];
     for slot in 0..MAX_QSA_BATCHED_DECODE_LANES {
         let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
-        let ro_off = 32 + slot * 4;
-        let rw_off = 48 + slot * 4;
-        let ol_off = 64 + slot * 4;
-        params[ro_off..ro_off + 4].copy_from_slice(&(l.row_offset as u32).to_le_bytes());
-        params[rw_off..rw_off + 4].copy_from_slice(&(l.rows as u32).to_le_bytes());
-        params[ol_off..ol_off + 4].copy_from_slice(&(l.old_len as u32).to_le_bytes());
+        row_offsets[slot] = l.row_offset as u32;
+        lane_rows[slot] = l.rows as u32;
+        old_lens[slot] = l.old_len as u32;
     }
-    params[80..84].copy_from_slice(&u32::from(idx_bf16).to_le_bytes());
+    let params = QsaMultirowPrepBf16Batched4Params {
+        num_lanes: num_lanes as u32,
+        max_lane_rows: max_lane_rows as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        rotary_dim: shape.rotary_dim as u32,
+        idx_head_dim: shape.idx_head_dim as u32,
+        theta_base: shape.theta_base,
+        row_offsets,
+        rows: lane_rows,
+        old_lens,
+        idx_bf16: u32::from(idx_bf16),
+    };
 
     encoder.bind(0, q_normed);
     encoder.bind(1, k_normed);
@@ -5525,7 +6030,7 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_with_idx_format(
         encoder.bind(14 + slot, l.v_cache);
         encoder.bind(18 + slot, l.idx_raw_cache);
     }
-    encoder.set_bytes(22, &params);
+    encoder.set_bytes(22, params.as_bytes());
 
     let per_head = (shape.rotary_dim / 2) + (shape.head_dim - shape.rotary_dim);
     let total_work = shape.num_q_heads * per_head
@@ -5538,6 +6043,25 @@ pub fn encode_qsa_multirow_prep_bf16_batched4_with_idx_format(
         num_lanes * max_lane_rows,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct QsaMultirowPrepInt8Batched4Params {
+        num_lanes: u32,
+        max_lane_rows: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        idx_head_dim: u32,
+        kv_row_bytes: u32,
+        kv_scales_offset: u32,
+        theta_base: f32,
+        /// Per-lane `[row_offset, rows, old_len]` tuples.
+        lane_triples: [[u32; 3]; MAX_QSA_BATCHED_DECODE_LANES],
+        idx_bf16: u32,
+    }
 }
 
 /// Encode up to 4 concurrent multi-row (`rows >= 1`) `KvFormat::Int8` QSA prep lanes
@@ -5705,25 +6229,25 @@ pub fn encode_qsa_multirow_prep_int8_batched4_with_idx_format(
         max_lane_rows = max_lane_rows.max(lane.rows);
     }
 
-    let mut params = [0u8; 92];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(max_lane_rows as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(shape.rotary_dim as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&(shape.idx_head_dim as u32).to_le_bytes());
-    params[28..32].copy_from_slice(&(kv_row_bytes as u32).to_le_bytes());
-    params[32..36].copy_from_slice(&(kv_scales_offset as u32).to_le_bytes());
-    params[36..40].copy_from_slice(&shape.theta_base.to_le_bytes());
-    for slot in 0..MAX_QSA_BATCHED_DECODE_LANES {
+    let mut lane_triples = [[0u32; 3]; MAX_QSA_BATCHED_DECODE_LANES];
+    for (slot, dst) in lane_triples.iter_mut().enumerate() {
         let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
-        let base = 40 + slot * 12;
-        params[base..base + 4].copy_from_slice(&(l.row_offset as u32).to_le_bytes());
-        params[base + 4..base + 8].copy_from_slice(&(l.rows as u32).to_le_bytes());
-        params[base + 8..base + 12].copy_from_slice(&(l.old_len as u32).to_le_bytes());
+        *dst = [l.row_offset as u32, l.rows as u32, l.old_len as u32];
     }
-    params[88..92].copy_from_slice(&u32::from(idx_bf16).to_le_bytes());
+    let params = QsaMultirowPrepInt8Batched4Params {
+        num_lanes: num_lanes as u32,
+        max_lane_rows: max_lane_rows as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        rotary_dim: shape.rotary_dim as u32,
+        idx_head_dim: shape.idx_head_dim as u32,
+        kv_row_bytes: kv_row_bytes as u32,
+        kv_scales_offset: kv_scales_offset as u32,
+        theta_base: shape.theta_base,
+        lane_triples,
+        idx_bf16: u32::from(idx_bf16),
+    };
 
     encoder.bind(0, q_normed);
     encoder.bind(1, k_normed);
@@ -5738,7 +6262,7 @@ pub fn encode_qsa_multirow_prep_int8_batched4_with_idx_format(
         encoder.bind(14 + slot, l.v_cache);
         encoder.bind(18 + slot, l.idx_raw_cache);
     }
-    encoder.set_bytes(22, &params);
+    encoder.set_bytes(22, params.as_bytes());
 
     let per_head = (shape.rotary_dim / 2) + (shape.head_dim - shape.rotary_dim);
     let q_tgs = (shape.num_q_heads * per_head).div_ceil(128);
@@ -5771,6 +6295,20 @@ pub struct GdnDeferredLaneArg<'a> {
 /// consumed by [`encode_gdn_deferred_prep_bf16_batched8`] and [`encode_gdn_step_deferred_batched8`].
 pub const fn gdn_deferred_slab_bytes(cap_rows: usize, conv_dim: usize, v_heads: usize) -> usize {
     2 * cap_rows * (2 * conv_dim + 2 * v_heads) * size_of::<f32>()
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnDeferredPrepBatched8Params {
+        num_lanes: u32,
+        conv_dim: u32,
+        z_cols: u32,
+        v_heads: u32,
+        k_heads: u32,
+        cur_slot_mask: u32,
+        lane_pack: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+        cap_rows: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+    }
 }
 
 /// Encode up to 8 concurrent speculative-verify GDN deferred prep lanes (`tokens <= 16`)
@@ -5827,12 +6365,6 @@ pub fn encode_gdn_deferred_prep_bf16_batched8(
     )?;
 
     let mut cur_slot_mask = 0u32;
-    let mut params = [0u8; 88];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(z_cols as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(v_heads as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(k_heads as u32).to_le_bytes());
 
     for (i, l) in lanes.iter().enumerate() {
         if l.tokens > 16
@@ -5869,16 +6401,24 @@ pub fn encode_gdn_deferred_prep_bf16_batched8(
             cur_slot_mask |= 1u32 << i;
         }
     }
-    params[20..24].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    let mut lane_pack = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut cap_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
         let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
-        let pack =
+        lane_pack[slot] =
             (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
-        let p_off = 24 + slot * 4;
-        let c_off = 56 + slot * 4;
-        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
-        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+        cap_rows[slot] = l.cap_rows as u32;
     }
+    let params = GdnDeferredPrepBatched8Params {
+        num_lanes: num_lanes as u32,
+        conv_dim: conv_dim as u32,
+        z_cols: z_cols as u32,
+        v_heads: v_heads as u32,
+        k_heads: k_heads as u32,
+        cur_slot_mask,
+        lane_pack,
+        cap_rows,
+    };
 
     encoder.bind(0, qzba_bf16);
     encoder.bind(1, conv_weight_bf16);
@@ -5889,7 +6429,7 @@ pub fn encode_gdn_deferred_prep_bf16_batched8(
         encoder.bind(4 + slot, l.conv_state);
         encoder.bind(12 + slot, l.pending_slab);
     }
-    encoder.set_bytes(20, &params);
+    encoder.set_bytes(20, params.as_bytes());
 
     let conv_groups = (conv_dim / 4).div_ceil(128);
     let gate_groups = v_heads.div_ceil(128);
@@ -5971,12 +6511,6 @@ pub fn encode_gdn_deferred_prep_f32_batched8(
     )?;
 
     let mut cur_slot_mask = 0u32;
-    let mut params = [0u8; 88];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&0u32.to_le_bytes());
-    params[12..16].copy_from_slice(&(v_heads as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(k_heads as u32).to_le_bytes());
 
     for (i, l) in lanes.iter().enumerate() {
         if l.tokens > 16
@@ -6013,16 +6547,24 @@ pub fn encode_gdn_deferred_prep_f32_batched8(
             cur_slot_mask |= 1u32 << i;
         }
     }
-    params[20..24].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    let mut lane_pack = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut cap_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
         let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
-        let pack =
+        lane_pack[slot] =
             (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
-        let p_off = 24 + slot * 4;
-        let c_off = 56 + slot * 4;
-        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
-        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+        cap_rows[slot] = l.cap_rows as u32;
     }
+    let params = GdnDeferredPrepBatched8Params {
+        num_lanes: num_lanes as u32,
+        conv_dim: conv_dim as u32,
+        z_cols: 0,
+        v_heads: v_heads as u32,
+        k_heads: k_heads as u32,
+        cur_slot_mask,
+        lane_pack,
+        cap_rows,
+    };
 
     encoder.bind(0, qkv_f32);
     encoder.bind(1, a_f32);
@@ -6035,7 +6577,7 @@ pub fn encode_gdn_deferred_prep_f32_batched8(
         encoder.bind(6 + slot, l.conv_state);
         encoder.bind(14 + slot, l.pending_slab);
     }
-    encoder.set_bytes(22, &params);
+    encoder.set_bytes(22, params.as_bytes());
 
     let conv_groups = (conv_dim / 4).div_ceil(128);
     let gate_groups = v_heads.div_ceil(128);
@@ -6045,6 +6587,24 @@ pub fn encode_gdn_deferred_prep_f32_batched8(
         num_lanes,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnDeferredPrepTreeParams {
+        row_offset: u32,
+        tokens: u32,
+        pending_tokens: u32,
+        cap_rows: u32,
+        cur_slot: u32,
+        conv_dim: u32,
+        z_cols: u32,
+        v_heads: u32,
+        k_heads: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
 }
 
 /// Encode single-lane speculative-tree fused GDN deferred prep (`conv1d` tree +
@@ -6129,16 +6689,20 @@ pub fn encode_gdn_deferred_prep_tree_bf16(
         )?;
     }
 
-    let mut params = [0u8; 48];
-    params[0..4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(lane.pending_tokens as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(lane.cap_rows as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(lane.cur_slot as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(conv_dim as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&(z_cols as u32).to_le_bytes());
-    params[28..32].copy_from_slice(&(v_heads as u32).to_le_bytes());
-    params[32..36].copy_from_slice(&(k_heads as u32).to_le_bytes());
+    let params = GdnDeferredPrepTreeParams {
+        row_offset: lane.row_offset as u32,
+        tokens: lane.tokens as u32,
+        pending_tokens: lane.pending_tokens as u32,
+        cap_rows: lane.cap_rows as u32,
+        cur_slot: lane.cur_slot as u32,
+        conv_dim: conv_dim as u32,
+        z_cols: z_cols as u32,
+        v_heads: v_heads as u32,
+        k_heads: k_heads as u32,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
 
     encoder.bind(0, qzba_bf16);
     encoder.bind(1, conv_weight_bf16);
@@ -6147,7 +6711,7 @@ pub fn encode_gdn_deferred_prep_tree_bf16(
     encoder.bind(4, lane.conv_state);
     encoder.bind(5, lane.pending_slab);
     encoder.bind(6, conv_idx);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
 
     let conv_groups = (conv_dim / 4).div_ceil(128);
     let gate_groups = v_heads.div_ceil(128);
@@ -6157,6 +6721,22 @@ pub fn encode_gdn_deferred_prep_tree_bf16(
         1,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnStepDeferredBatched8Params {
+        num_lanes: u32,
+        value_heads: u32,
+        value_dim: u32,
+        key_dim: u32,
+        key_heads: u32,
+        key_total: u32,
+        cur_slot_mask: u32,
+        pad0: u32,
+        lane_pack: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+        cap_rows: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+    }
 }
 
 /// Encode up to 8 concurrent speculative-verify GDN deferred step lanes over per-lane
@@ -6250,24 +6830,26 @@ pub fn encode_gdn_step_deferred_batched8(
         }
     }
 
-    let mut params = [0u8; 96];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(value_heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(value_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(key_dim as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(key_heads as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(key_total as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&cur_slot_mask.to_le_bytes());
-    params[28..32].copy_from_slice(&0u32.to_le_bytes());
+    let mut lane_pack = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut cap_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
         let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
-        let pack =
+        lane_pack[slot] =
             (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
-        let p_off = 32 + slot * 4;
-        let c_off = 64 + slot * 4;
-        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
-        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+        cap_rows[slot] = l.cap_rows as u32;
     }
+    let params = GdnStepDeferredBatched8Params {
+        num_lanes: num_lanes as u32,
+        value_heads: value_heads as u32,
+        value_dim: value_dim as u32,
+        key_dim: key_dim as u32,
+        key_heads: key_heads as u32,
+        key_total: key_total as u32,
+        cur_slot_mask,
+        pad0: 0,
+        lane_pack,
+        cap_rows,
+    };
 
     encoder.bind(0, out);
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
@@ -6275,7 +6857,7 @@ pub fn encode_gdn_step_deferred_batched8(
         encoder.bind(1 + slot, l.recurrent_state);
         encoder.bind(9 + slot, l.pending_slab);
     }
-    encoder.set_bytes(17, &params);
+    encoder.set_bytes(17, params.as_bytes());
     if use_multirow {
         encoder.dispatch_threadgroups_3d(
             GDN_STEP_DEFERRED_BATCHED8_KERNEL,
@@ -6305,6 +6887,20 @@ pub struct GdnDeferredTreeLaneArg<'a> {
     pub conv_idx: Option<&'a Buffer>,
     /// Optional `[tokens]` `i32` topological parent indices (`None` for linear chain).
     pub parents: Option<&'a Buffer>,
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnDeferredPrepTreeBatched8Params {
+        num_lanes: u32,
+        conv_dim: u32,
+        tree_lane_mask: u32,
+        v_heads: u32,
+        k_heads: u32,
+        cur_slot_mask: u32,
+        lane_pack: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+        cap_rows: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+    }
 }
 
 /// Encode up to 8 concurrent speculative-verify GDN deferred prep lanes (mixed tree and
@@ -6437,23 +7033,25 @@ pub fn encode_gdn_deferred_prep_tree_f32_batched8(
         }
     }
 
-    let mut params = [0u8; 88];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&tree_lane_mask.to_le_bytes());
-    params[12..16].copy_from_slice(&(v_heads as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(k_heads as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    let mut lane_pack = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut cap_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
         let entry = lanes.get(slot).copied().unwrap_or(lanes[0]);
         let l = entry.lane;
-        let pack =
+        lane_pack[slot] =
             (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
-        let p_off = 24 + slot * 4;
-        let c_off = 56 + slot * 4;
-        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
-        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+        cap_rows[slot] = l.cap_rows as u32;
     }
+    let params = GdnDeferredPrepTreeBatched8Params {
+        num_lanes: num_lanes as u32,
+        conv_dim: conv_dim as u32,
+        tree_lane_mask,
+        v_heads: v_heads as u32,
+        k_heads: k_heads as u32,
+        cur_slot_mask,
+        lane_pack,
+        cap_rows,
+    };
 
     encoder.bind(0, qkv_f32);
     encoder.bind(1, a_f32);
@@ -6467,7 +7065,7 @@ pub fn encode_gdn_deferred_prep_tree_f32_batched8(
         encoder.bind(14 + slot, entry.lane.pending_slab);
         encoder.bind(22 + slot, entry.conv_idx.unwrap_or(entry.lane.conv_state));
     }
-    encoder.set_bytes(30, &params);
+    encoder.set_bytes(30, params.as_bytes());
 
     let conv_groups = (conv_dim / 4).div_ceil(128);
     let gate_groups = v_heads.div_ceil(128);
@@ -6477,6 +7075,22 @@ pub fn encode_gdn_deferred_prep_tree_f32_batched8(
         num_lanes,
         128,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnStepTreeWyDeferredBatched8Params {
+        num_lanes: u32,
+        value_heads: u32,
+        value_dim: u32,
+        key_dim: u32,
+        key_heads: u32,
+        key_total: u32,
+        cur_slot_mask: u32,
+        tree_lane_mask: u32,
+        lane_pack: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+        cap_rows: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+    }
 }
 
 /// Encode up to 8 concurrent speculative-verify WY deferred gated delta recurrence lanes
@@ -6591,25 +7205,27 @@ pub fn encode_gdn_step_tree_wy_deferred_batched8(
         }
     }
 
-    let mut params = [0u8; 96];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(value_heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(value_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(key_dim as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(key_heads as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(key_total as u32).to_le_bytes());
-    params[24..28].copy_from_slice(&cur_slot_mask.to_le_bytes());
-    params[28..32].copy_from_slice(&tree_lane_mask.to_le_bytes());
+    let mut lane_pack = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut cap_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
         let entry = lanes.get(slot).copied().unwrap_or(lanes[0]);
         let l = entry.lane;
-        let pack =
+        lane_pack[slot] =
             (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
-        let p_off = 32 + slot * 4;
-        let c_off = 64 + slot * 4;
-        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
-        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+        cap_rows[slot] = l.cap_rows as u32;
     }
+    let params = GdnStepTreeWyDeferredBatched8Params {
+        num_lanes: num_lanes as u32,
+        value_heads: value_heads as u32,
+        value_dim: value_dim as u32,
+        key_dim: key_dim as u32,
+        key_heads: key_heads as u32,
+        key_total: key_total as u32,
+        cur_slot_mask,
+        tree_lane_mask,
+        lane_pack,
+        cap_rows,
+    };
 
     encoder.bind(0, out);
     for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
@@ -6618,7 +7234,7 @@ pub fn encode_gdn_step_tree_wy_deferred_batched8(
         encoder.bind(9 + slot, entry.lane.pending_slab);
         encoder.bind(17 + slot, entry.parents.unwrap_or(entry.lane.pending_slab));
     }
-    encoder.set_bytes(25, &params);
+    encoder.set_bytes(25, params.as_bytes());
     encoder.dispatch_threadgroups_3d(
         GDN_STEP_TREE_WY_DEFERRED_BATCHED8_KERNEL,
         value_heads,
@@ -6675,6 +7291,27 @@ pub struct GdnDecodeDeferredTreeLaneArg<'a> {
     pub conv_idx: Option<&'a Buffer>,
     /// Optional `[tokens]` `i32` topological parent indices (`None` for linear chain).
     pub parents: Option<&'a Buffer>,
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnDecodeDeferredBatched8Params {
+        num_lanes: u32,
+        conv_dim: u32,
+        value_heads: u32,
+        key_heads: u32,
+        cur_slot_mask: u32,
+        cur_conv_slot_mask: u32,
+        tree_lane_mask: u32,
+        eps: f32,
+        lane_pack: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+        cap_rows: [u32; MAX_GDN_BATCHED_DECODE_LANES],
+        conv_state: [u64; MAX_GDN_BATCHED_DECODE_LANES],
+        state: [u64; MAX_GDN_BATCHED_DECODE_LANES],
+        slab: [u64; MAX_GDN_BATCHED_DECODE_LANES],
+        conv_idx: [u64; MAX_GDN_BATCHED_DECODE_LANES],
+        parent: [u64; MAX_GDN_BATCHED_DECODE_LANES],
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6934,46 +7571,52 @@ fn encode_gdn_decode_deferred_batched8_common(
         }
     };
 
-    // Pack 416-byte `GdnDecodeDeferredBatched8Params`.
-    let mut params = [0u8; 416];
-    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(v_heads as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(k_heads as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&cur_slot_mask.to_le_bytes());
-    params[20..24].copy_from_slice(&cur_conv_slot_mask.to_le_bytes());
-    params[24..28].copy_from_slice(&tree_lane_mask.to_le_bytes());
-    params[28..32].copy_from_slice(&eps.to_le_bytes());
+    let mut lane_pack = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut cap_rows = [0u32; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut conv_state = [0u64; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut state = [0u64; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut slab = [0u64; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut conv_idx = [0u64; MAX_GDN_BATCHED_DECODE_LANES];
+    let mut parent = [0u64; MAX_GDN_BATCHED_DECODE_LANES];
 
     for (slot, entry) in lanes.iter().enumerate() {
         let l = &entry.lane;
-        let pack =
+        lane_pack[slot] =
             (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
-        let lp_off = 32 + slot * 4;
-        let cr_off = 64 + slot * 4;
-        params[lp_off..lp_off + 4].copy_from_slice(&pack.to_le_bytes());
-        params[cr_off..cr_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
-
-        let cs_off = 96 + slot * 8;
-        let st_off = 160 + slot * 8;
-        let sl_off = 224 + slot * 8;
-        let ci_off = 288 + slot * 8;
-        let pa_off = 352 + slot * 8;
-        params[cs_off..cs_off + 8].copy_from_slice(&l.conv_state_slab.gpu_address().to_le_bytes());
-        params[st_off..st_off + 8].copy_from_slice(&l.recurrent_state.gpu_address().to_le_bytes());
-        params[sl_off..sl_off + 8].copy_from_slice(&l.pending_slab.gpu_address().to_le_bytes());
+        cap_rows[slot] = l.cap_rows as u32;
+        conv_state[slot] = l.conv_state_slab.gpu_address();
+        state[slot] = l.recurrent_state.gpu_address();
+        slab[slot] = l.pending_slab.gpu_address();
         if let Some(ci) = entry.conv_idx {
-            params[ci_off..ci_off + 8].copy_from_slice(&ci.gpu_address().to_le_bytes());
+            conv_idx[slot] = ci.gpu_address();
             encoder.use_resource_read(ci);
         }
         if let Some(pa) = entry.parents {
-            params[pa_off..pa_off + 8].copy_from_slice(&pa.gpu_address().to_le_bytes());
+            parent[slot] = pa.gpu_address();
             encoder.use_resource_read(pa);
         }
         encoder.use_resource_read_write(l.conv_state_slab);
         encoder.use_resource_read_write(l.recurrent_state);
         encoder.use_resource_read_write(l.pending_slab);
     }
+
+    let params = GdnDecodeDeferredBatched8Params {
+        num_lanes: num_lanes as u32,
+        conv_dim: conv_dim as u32,
+        value_heads: v_heads as u32,
+        key_heads: k_heads as u32,
+        cur_slot_mask,
+        cur_conv_slot_mask,
+        tree_lane_mask,
+        eps,
+        lane_pack,
+        cap_rows,
+        conv_state,
+        state,
+        slab,
+        conv_idx,
+        parent,
+    };
 
     let dst = super::activation::RawF16Act::unpadded(out_half.clone(), total_rows, val_total)?;
     encoder.bind(0, qkv_f32);
@@ -6985,7 +7628,7 @@ fn encode_gdn_decode_deferred_batched8_common(
     encoder.bind(6, dt_bias);
     encoder.bind(7, norm_weight);
     encoder.bind(8, out_half);
-    encoder.set_inline_bytes(9, &params);
+    encoder.set_inline_bytes(9, params.as_bytes());
     encoder.dispatch_threadgroups(kernel, v_heads, num_lanes, threads)?;
     Ok(dst)
 }
@@ -7153,19 +7796,20 @@ pub fn encode_hc_gated_mix_bf16_to_f16_g64(
     )?;
 
     let inv_streams = 1.0f32 / (shape.num_streams as f32);
-    let mut params = [0u8; 24];
-    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(storage_rows as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&inv_streams.to_le_bytes());
-    params[20..24].copy_from_slice(&1u32.to_le_bytes());
+    let params = HcGatedMixF16Params {
+        tokens: shape.tokens as u32,
+        num_streams: shape.num_streams as u32,
+        hidden_size: shape.hidden_size as u32,
+        storage_rows: storage_rows as u32,
+        inv_num_streams: inv_streams,
+        up_is_bf16: 1,
+    };
     encoder.bind(0, normed);
     encoder.bind(1, up_gate_bf16);
     encoder.bind(2, mixed_out);
     encoder.bind(3, mixed_half);
     encoder.bind(4, mixed_scales);
-    encoder.set_bytes(5, &params);
+    encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(
         HC_GATED_MIX_TO_F16_G64_KERNEL,
         (shape.hidden_size / 64).div_ceil(8),
@@ -7203,6 +7847,33 @@ pub fn encode_hc_gated_mix_bf16_to_f16_g64_into(
     Ok(dst)
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct NgramHashLaneDescParams {
+        token_offset: u32,
+        out_row_offset: u32,
+        token_count: u32,
+        pad0: u32,
+        prior_tokens: [i64; NGRAM_HASH_MAX_SIZE],
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct NgramHashParams {
+        lane_count: u32,
+        ngram_size: u32,
+        heads_per_ngram: u32,
+        ngram_heads: u32,
+        flags: u32,
+        pad0: u32,
+        eos_token_id: i64,
+        layer_multipliers: [i64; NGRAM_HASH_MAX_SIZE],
+        head_vocab_sizes: [i64; NGRAM_HASH_MAX_HEADS],
+        head_offsets: [i64; NGRAM_HASH_MAX_HEADS],
+    }
+}
+
 /// Per-lane token slice and rolling prior context for [`encode_ngram_hash_splitmix64_u32`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NgramHashLaneDesc {
@@ -7218,7 +7889,7 @@ pub struct NgramHashLaneDesc {
 
 impl NgramHashLaneDesc {
     /// Serialized byte size matching `NgramHashLaneDesc` in `nn_gated_hc.metal`.
-    pub const BYTES: usize = 80;
+    pub const BYTES: usize = size_of::<NgramHashLaneDescParams>();
 
     /// Construct a lane descriptor from a rolling prior-context slice.
     pub fn new(
@@ -7248,13 +7919,14 @@ impl NgramHashLaneDesc {
     }
 
     fn write_bytes(&self, dst: &mut Vec<u8>) {
-        dst.extend_from_slice(&self.token_offset.to_le_bytes());
-        dst.extend_from_slice(&self.out_row_offset.to_le_bytes());
-        dst.extend_from_slice(&self.token_count.to_le_bytes());
-        dst.extend_from_slice(&0u32.to_le_bytes());
-        for &tok in &self.prior_tokens {
-            dst.extend_from_slice(&tok.to_le_bytes());
-        }
+        let raw = NgramHashLaneDescParams {
+            token_offset: self.token_offset,
+            out_row_offset: self.out_row_offset,
+            token_count: self.token_count,
+            pad0: 0,
+            prior_tokens: self.prior_tokens,
+        };
+        dst.extend_from_slice(raw.as_bytes());
     }
 }
 
@@ -7274,12 +7946,9 @@ pub struct NgramHashShape {
 
 impl NgramHashShape {
     /// Serialized byte size matching `NgramHashParams` in `nn_gated_hc.metal`.
-    pub const PARAMS_BYTES: usize = 608;
+    pub const PARAMS_BYTES: usize = size_of::<NgramHashParams>();
 
-    fn validate_and_serialize(
-        &self,
-        lane_count: usize,
-    ) -> Result<[u8; Self::PARAMS_BYTES], GpuError> {
+    fn validate_and_build(&self, lane_count: usize) -> Result<NgramHashParams, GpuError> {
         if lane_count == 0
             || self.ngram_size < 2
             || self.ngram_size > NGRAM_HASH_MAX_SIZE
@@ -7298,44 +7967,36 @@ impl NgramHashShape {
             ));
         }
         let flags = u32::from(self.use_tree_parents) | (u32::from(self.pack_tokens) << 1);
-        let mut out = [0u8; Self::PARAMS_BYTES];
-        let mut off = 0usize;
-        let mut push = |bytes: &[u8]| {
-            out[off..off + bytes.len()].copy_from_slice(bytes);
-            off += bytes.len();
-        };
-        push(&(lane_count as u32).to_le_bytes());
-        push(&(self.ngram_size as u32).to_le_bytes());
-        push(&(self.heads_per_ngram as u32).to_le_bytes());
-        push(&(self.ngram_heads as u32).to_le_bytes());
-        push(&flags.to_le_bytes());
-        push(&0u32.to_le_bytes());
-        push(&self.eos_token_id.to_le_bytes());
-        for i in 0..NGRAM_HASH_MAX_SIZE {
-            push(
-                &self
-                    .layer_multipliers
-                    .get(i)
-                    .copied()
-                    .unwrap_or(0)
-                    .to_le_bytes(),
-            );
+        let mut layer_multipliers = [0i64; NGRAM_HASH_MAX_SIZE];
+        for (dst, &val) in layer_multipliers
+            .iter_mut()
+            .zip(self.layer_multipliers.iter())
+        {
+            *dst = val;
         }
-        for i in 0..NGRAM_HASH_MAX_HEADS {
-            push(
-                &self
-                    .head_vocab_sizes
-                    .get(i)
-                    .copied()
-                    .unwrap_or(1)
-                    .to_le_bytes(),
-            );
+        let mut head_vocab_sizes = [1i64; NGRAM_HASH_MAX_HEADS];
+        for (dst, &val) in head_vocab_sizes
+            .iter_mut()
+            .zip(self.head_vocab_sizes.iter())
+        {
+            *dst = val;
         }
-        for i in 0..NGRAM_HASH_MAX_HEADS {
-            push(&self.head_offsets.get(i).copied().unwrap_or(0).to_le_bytes());
+        let mut head_offsets = [0i64; NGRAM_HASH_MAX_HEADS];
+        for (dst, &val) in head_offsets.iter_mut().zip(self.head_offsets.iter()) {
+            *dst = val;
         }
-        debug_assert_eq!(off, Self::PARAMS_BYTES);
-        Ok(out)
+        Ok(NgramHashParams {
+            lane_count: lane_count as u32,
+            ngram_size: self.ngram_size as u32,
+            heads_per_ngram: self.heads_per_ngram as u32,
+            ngram_heads: self.ngram_heads as u32,
+            flags,
+            pad0: 0,
+            eos_token_id: self.eos_token_id,
+            layer_multipliers,
+            head_vocab_sizes,
+            head_offsets,
+        })
     }
 }
 
@@ -7357,7 +8018,7 @@ pub fn encode_ngram_hash_splitmix64_u32(
             lanes.len()
         )));
     }
-    let params = shape.validate_and_serialize(lanes.len())?;
+    let params = shape.validate_and_build(lanes.len())?;
     let mut max_tok_end = 0usize;
     let mut max_out_end = 0usize;
     let mut max_lane_tokens = 0usize;
@@ -7415,7 +8076,7 @@ pub fn encode_ngram_hash_splitmix64_u32(
     encoder.set_inline_bytes(2, &lane_bytes);
     encoder.bind(3, out_rows);
     encoder.bind(4, packed_buf);
-    encoder.set_inline_bytes(5, &params);
+    encoder.set_inline_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(
         NGRAM_HASH_SPLITMIX64_U32_KERNEL,
         max_lane_tokens.div_ceil(SIMDGROUP_WIDTH),
@@ -7472,6 +8133,16 @@ impl RowCacheGatherQ4G64Shape {
     }
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct RowCacheGatherParams {
+        num_lookups: u32,
+        row_width: u32,
+        allocated_slots: u32,
+        flags: u32,
+    }
+}
+
 /// Dispatch [`ROW_CACHE_GATHER_Q4G64_F32_KERNEL`] to gather-dequantize `num_lookups`
 /// rows from a 2-buffer SoA raw `Q4G64` `StorageModeShared` slab into exact `FP32`.
 ///
@@ -7523,17 +8194,18 @@ pub fn encode_row_cache_gather_q4g64_f32(
         RowCacheScaleDtype::Bf16 => 1u32,
         RowCacheScaleDtype::F16 => 0u32,
     };
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&(shape.num_lookups as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.row_width as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.allocated_slots as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&flags.to_le_bytes());
+    let params = RowCacheGatherParams {
+        num_lookups: shape.num_lookups as u32,
+        row_width: shape.row_width as u32,
+        allocated_slots: shape.allocated_slots as u32,
+        flags,
+    };
 
     encoder.bind(0, slot_ids);
     encoder.bind(1, slab_packed);
     encoder.bind(2, slab_meta);
     encoder.bind(3, out_f32);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
         shape.num_lookups,
@@ -7753,23 +8425,46 @@ pub fn encode_row_cache_gather_affine_g64_f32(
         RowCacheScaleDtype::F16 => 0u32,
     };
     let flags = scale_flag | (u32::from(shape.format.bits.bits()) << 8);
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&(shape.num_lookups as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.row_width as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.allocated_slots as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&flags.to_le_bytes());
+    let params = RowCacheGatherParams {
+        num_lookups: shape.num_lookups as u32,
+        row_width: shape.row_width as u32,
+        allocated_slots: shape.allocated_slots as u32,
+        flags,
+    };
 
     encoder.bind(0, slot_ids);
     encoder.bind(1, slab_packed);
     encoder.bind(2, slab_meta);
     encoder.bind(3, out_f32);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         ROW_CACHE_GATHER_AFFINE_G64_F32_KERNEL,
         shape.num_lookups,
         1,
         SIMDGROUP_WIDTH,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaTreeBufR8Params {
+        tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        cache_len: u32,
+        kv_row_bytes: u32,
+        kv_scales_offset: u32,
+        splits: u32,
+        q_groups: u32,
+        list_stride: u32,
+        scale: f32,
+        tree_base: u32,
+        anc_mask_offset: u32,
+        pad0: u32,
+        pad1: u32,
+    }
 }
 
 /// Encode Apple10+ Metal 4 8-row tile-union `mpp::tensor_ops::matmul2d`
@@ -7935,15 +8630,16 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8(
     let kv_groups = shape.num_kv_heads * q_groups;
 
     // 1. Pack FP32 `q` into tile-contiguous RNE BF16 `[num_tiles, kv_groups, 64, 256]`.
-    let mut qpack_params = [0u8; 20];
-    qpack_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    qpack_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-    qpack_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
-    qpack_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-    qpack_params[16..20].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    let qpack_params = BlockSparseQPackR8Params {
+        tokens: shape.tokens as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        q_groups: q_groups as u32,
+    };
     encoder.bind(0, q);
     encoder.bind_at(1, partial, q_bf16_off);
-    encoder.set_bytes(2, &qpack_params);
+    encoder.set_bytes(2, qpack_params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_SPARSE_Q_BF16_R8_KERNEL,
         kv_groups,
@@ -7952,18 +8648,19 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8(
     )?;
 
     // 2. Union top-k prefix blocks + speculative tree tail blocks per 8-row tile.
-    let mut list_params = [0u8; 24];
-    list_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    list_params[4..8].copy_from_slice(&(shape.topk_blocks as u32).to_le_bytes());
-    list_params[8..12].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
-    list_params[12..16].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
-    list_params[16..20].copy_from_slice(&(list_stride as u32).to_le_bytes());
-    list_params[20..24].copy_from_slice(&tree_base_plus1.to_le_bytes());
+    let list_params = BlockSparseTileListR8Params {
+        tokens: shape.tokens as u32,
+        topk_blocks: shape.topk_blocks as u32,
+        block_size: shape.block_size as u32,
+        cache_len: shape.cache_len as u32,
+        list_stride: list_stride as u32,
+        tree_base_plus1,
+    };
     encoder.bind(0, block_indices);
     encoder.bind(1, query_ends);
     encoder.bind_at(2, partial, lists_off);
     encoder.bind_at(3, partial, counts_off);
-    encoder.set_bytes(4, &list_params);
+    encoder.set_bytes(4, list_params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_SPARSE_TILE_LIST_R8_KERNEL,
         num_tiles,
@@ -7973,21 +8670,24 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8(
 
     // 3. Execute `execution_simdgroups<8>` `64 x 32 x 256` tree-masked sparse GQA.
     let dst_buf = if splits == 1 { out } else { partial };
-    let mut r8_params = [0u8; 64];
-    r8_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    r8_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-    r8_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
-    r8_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-    r8_params[16..20].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
-    r8_params[20..24].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
-    r8_params[24..28].copy_from_slice(&(shape.kv_row_bytes as u32).to_le_bytes());
-    r8_params[28..32].copy_from_slice(&(shape.kv_scales_offset as u32).to_le_bytes());
-    r8_params[32..36].copy_from_slice(&(splits as u32).to_le_bytes());
-    r8_params[36..40].copy_from_slice(&(q_groups as u32).to_le_bytes());
-    r8_params[40..44].copy_from_slice(&(list_stride as u32).to_le_bytes());
-    r8_params[44..48].copy_from_slice(&shape.scale.to_le_bytes());
-    r8_params[48..52].copy_from_slice(&(tree_base as u32).to_le_bytes());
-    r8_params[52..56].copy_from_slice(&(anc_mask_offset as u32).to_le_bytes());
+    let r8_params = BlockSparseGqaTreeBufR8Params {
+        tokens: shape.tokens as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        block_size: shape.block_size as u32,
+        cache_len: shape.cache_len as u32,
+        kv_row_bytes: shape.kv_row_bytes as u32,
+        kv_scales_offset: shape.kv_scales_offset as u32,
+        splits: splits as u32,
+        q_groups: q_groups as u32,
+        list_stride: list_stride as u32,
+        scale: shape.scale,
+        tree_base: tree_base as u32,
+        anc_mask_offset: anc_mask_offset as u32,
+        pad0: 0,
+        pad1: 0,
+    };
 
     encoder.bind_at(0, partial, q_bf16_off);
     encoder.bind(1, k_cache);
@@ -7997,7 +8697,7 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8(
     encoder.bind(5, query_ends);
     encoder.bind(6, dst_buf);
     encoder.bind(7, meta);
-    encoder.set_bytes(8, &r8_params);
+    encoder.set_bytes(8, r8_params.as_bytes());
     encoder.bind(9, anc_masks_buf);
     encoder.dispatch_threadgroups(
         kernel,
@@ -8007,23 +8707,40 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8(
     )?;
 
     if splits > 1 {
-        let mut combine_params = [0u8; 16];
-        combine_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-        combine_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-        combine_params[8..12].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-        combine_params[12..16].copy_from_slice(&(splits as u32).to_le_bytes());
-        encoder.bind(0, partial);
-        encoder.bind(1, meta);
-        encoder.bind(2, out);
-        encoder.set_bytes(3, &combine_params);
-        encoder.dispatch_threadgroups(
-            BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
-            shape.num_q_heads,
+        encode_block_sparse_gqa_combine(
+            encoder,
             shape.tokens,
-            SIMDGROUP_WIDTH,
+            shape.num_q_heads,
+            shape.head_dim,
+            splits,
+            partial,
+            meta,
+            out,
         )?;
     }
     Ok(())
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaTreeBufParams {
+        tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        topk_blocks: u32,
+        block_size: u32,
+        cache_len: u32,
+        kv_row_bytes: u32,
+        kv_scales_offset: u32,
+        splits: u32,
+        blocks_per_split: u32,
+        scale: f32,
+        tree_base: u32,
+        anc_mask_offset: u32,
+        pad0: u32,
+        pad1: u32,
+    }
 }
 
 /// GPU-buffer ancestor-mask variant of [`encode_block_sparse_gqa_tree_direct`]
@@ -8199,11 +8916,24 @@ pub fn encode_block_sparse_gqa_tree_buf_direct(
         )?;
     }
 
-    let base_bytes = shape.to_bytes(splits, blocks_per_split);
-    let mut params = [0u8; 48 + 16];
-    params[0..48].copy_from_slice(&base_bytes);
-    params[48..52].copy_from_slice(&(tree_base as u32).to_le_bytes());
-    params[52..56].copy_from_slice(&(anc_mask_offset as u32).to_le_bytes());
+    let params = BlockSparseGqaTreeBufParams {
+        tokens: shape.tokens as u32,
+        num_q_heads: shape.num_q_heads as u32,
+        num_kv_heads: shape.num_kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        topk_blocks: shape.topk_blocks as u32,
+        block_size: shape.block_size as u32,
+        cache_len: shape.cache_len as u32,
+        kv_row_bytes: shape.kv_row_bytes as u32,
+        kv_scales_offset: shape.kv_scales_offset as u32,
+        splits: splits as u32,
+        blocks_per_split: blocks_per_split as u32,
+        scale: shape.scale,
+        tree_base: tree_base as u32,
+        anc_mask_offset: anc_mask_offset as u32,
+        pad0: 0,
+        pad1: 0,
+    };
 
     let dst_buf = if splits == 1 { out } else { partial };
     encoder.bind(0, q);
@@ -8213,7 +8943,7 @@ pub fn encode_block_sparse_gqa_tree_buf_direct(
     encoder.bind(4, query_ends);
     encoder.bind(5, dst_buf);
     encoder.bind(6, meta);
-    encoder.set_bytes(7, &params);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.bind(8, anc_masks_buf);
 
     if use_tensor {
@@ -8241,24 +8971,33 @@ pub fn encode_block_sparse_gqa_tree_buf_direct(
     }
 
     if splits > 1 {
-        let mut cparams = [0u8; 16];
-        cparams[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-        cparams[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
-        cparams[8..12].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
-        cparams[12..16].copy_from_slice(&(splits as u32).to_le_bytes());
-        encoder.bind(0, partial);
-        encoder.bind(1, meta);
-        encoder.bind(2, out);
-        encoder.set_bytes(3, &cparams);
-        encoder.dispatch_threadgroups(
-            BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
-            shape.num_q_heads,
+        encode_block_sparse_gqa_combine(
+            encoder,
             shape.tokens,
-            SIMDGROUP_WIDTH,
+            shape.num_q_heads,
+            shape.head_dim,
+            splits,
+            partial,
+            meta,
+            out,
         )?;
     }
 
     Ok(())
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct TreeVerifyPrepParams {
+        src_offset: u32,
+        tokens: u32,
+        old_seq_len: u32,
+        ple_kernel_size: u32,
+        ple_dilation: u32,
+        ple_state_len: u32,
+        pad0: u32,
+        pad1: u32,
+    }
 }
 
 /// Parameters for [`encode_tree_verify_prep_gpu`].
@@ -8318,13 +9057,16 @@ pub fn encode_tree_verify_prep_gpu(
         )?;
     }
 
-    let mut params = [0u8; 32];
-    params[0..4].copy_from_slice(&(shape.src_offset as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(shape.old_seq_len as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.ple_kernel_size as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(shape.ple_dilation as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&(shape.ple_state_len as u32).to_le_bytes());
+    let params = TreeVerifyPrepParams {
+        src_offset: shape.src_offset as u32,
+        tokens: shape.tokens as u32,
+        old_seq_len: shape.old_seq_len as u32,
+        ple_kernel_size: shape.ple_kernel_size as u32,
+        ple_dilation: shape.ple_dilation as u32,
+        ple_state_len: shape.ple_state_len as u32,
+        pad0: 0,
+        pad1: 0,
+    };
 
     encoder.bind(0, src_parents);
     encoder.bind(1, src_depths);
@@ -8332,7 +9074,7 @@ pub fn encode_tree_verify_prep_gpu(
     encoder.bind(3, dst_positions);
     encoder.bind(4, dst_gdn_conv_idx);
     encoder.bind(5, dst_ple_conv_idx);
-    encoder.set_bytes(6, &params);
+    encoder.set_bytes(6, params.as_bytes());
     encoder.dispatch_threadgroups(TREE_VERIFY_PREP_GPU_KERNEL, 1, 1, SIMDGROUP_WIDTH)
 }
 
@@ -8351,6 +9093,20 @@ pub struct BlockIndexerQPrepLane<'a> {
     pub tokens: usize,
     pub pos_offset: usize,
     pub positions: &'a Buffer,
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockIndexerQPrepBatched8Params {
+        num_lanes: u32,
+        num_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        theta_base: f32,
+        pad0: u32,
+        /// Per-lane `[row_offset, tokens, pos_offset, pad0]` matching `BlockIndexerQPrepLaneDesc`.
+        lanes: [[u32; 4]; MAX_QSA_BATCHED_VERIFY_LANES],
+    }
 }
 
 /// Encode batched multi-lane (`<= 8` lanes) prenormed FP32 -> BF16 interleaved 3D MRoPE
@@ -8419,13 +9175,7 @@ pub fn encode_block_indexer_q_f32_mrope_bf16_batched8(
         "block_indexer_q_f32_mrope_bf16_batched8.mrope_selector",
     )?;
 
-    let mut params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 16];
-    params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(num_heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(rotary_dim as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&theta_base.to_le_bytes());
-
+    let mut lane_descs = [[0u32; 4]; MAX_QSA_BATCHED_VERIFY_LANES];
     let mut max_tokens = 0usize;
     for (i, lane) in lanes.iter().enumerate() {
         let end_row = lane.row_offset.checked_add(lane.tokens).ok_or_else(|| {
@@ -8445,14 +9195,25 @@ pub fn encode_block_indexer_q_f32_mrope_bf16_batched8(
             )?;
         }
         max_tokens = max_tokens.max(lane.tokens);
-        let base = 24 + i * 16;
-        params[base..base + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-        params[base + 4..base + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
-        params[base + 8..base + 12].copy_from_slice(&(lane.pos_offset as u32).to_le_bytes());
+        lane_descs[i] = [
+            lane.row_offset as u32,
+            lane.tokens as u32,
+            lane.pos_offset as u32,
+            0,
+        ];
     }
     if max_tokens == 0 {
         return Ok(());
     }
+    let params = BlockIndexerQPrepBatched8Params {
+        num_lanes: lanes.len() as u32,
+        num_heads: num_heads as u32,
+        head_dim: head_dim as u32,
+        rotary_dim: rotary_dim as u32,
+        theta_base,
+        pad0: 0,
+        lanes: lane_descs,
+    };
 
     encoder.bind(0, q_norm.buf());
     encoder.bind(1, mrope_selector);
@@ -8461,7 +9222,7 @@ pub fn encode_block_indexer_q_f32_mrope_bf16_batched8(
         let pos_buf = lanes.get(i).map_or(lanes[0].positions, |l| l.positions);
         encoder.bind(3 + i, pos_buf);
     }
-    encoder.set_inline_bytes(11, &params);
+    encoder.set_inline_bytes(11, params.as_bytes());
     let tg_threads = head_dim
         .clamp(SIMDGROUP_WIDTH, 256)
         .next_power_of_two()
@@ -8482,6 +9243,20 @@ pub struct BlockIndexerScoreBf16Lane<'a> {
     pub num_blocks: usize,
     pub query_offset: usize,
     pub pooled_k: &'a super::activation::RawBf16Act,
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockIndexerScoreBatched8Params {
+        num_lanes: u32,
+        num_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        score_stride: u32,
+        inv_sqrt_dim: f32,
+        /// Per-lane `[row_offset, tokens, num_blocks, query_offset]` matching `BlockIndexerScoreLaneDesc`.
+        lanes: [[u32; 4]; MAX_QSA_BATCHED_VERIFY_LANES],
+    }
 }
 
 /// Encode batched multi-lane (`<= 8` lanes) BF16 block indexer scoring
@@ -8524,15 +9299,8 @@ pub fn encode_block_indexer_score_bf16_batched8(
         )));
     }
 
-    let mut params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 16];
     let inv_sqrt_dim = 1.0f32 / (head_dim as f32).sqrt();
-    params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(num_heads as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(block_size as u32).to_le_bytes());
-    params[16..20].copy_from_slice(&(score_stride as u32).to_le_bytes());
-    params[20..24].copy_from_slice(&inv_sqrt_dim.to_le_bytes());
-
+    let mut lane_descs = [[0u32; 4]; MAX_QSA_BATCHED_VERIFY_LANES];
     let mut max_tokens = 0usize;
     let mut max_blocks = 0usize;
     let mut max_end_row = 0usize;
@@ -8569,11 +9337,12 @@ pub fn encode_block_indexer_score_bf16_batched8(
         max_tokens = max_tokens.max(lane.tokens);
         max_blocks = max_blocks.max(lane.num_blocks);
         max_end_row = max_end_row.max(end_row);
-        let base = 24 + i * 16;
-        params[base..base + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-        params[base + 4..base + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
-        params[base + 8..base + 12].copy_from_slice(&(lane.num_blocks as u32).to_le_bytes());
-        params[base + 12..base + 16].copy_from_slice(&(lane.query_offset as u32).to_le_bytes());
+        lane_descs[i] = [
+            lane.row_offset as u32,
+            lane.tokens as u32,
+            lane.num_blocks as u32,
+            lane.query_offset as u32,
+        ];
     }
     if max_tokens == 0 || max_blocks == 0 {
         return Ok(());
@@ -8583,6 +9352,15 @@ pub fn encode_block_indexer_score_bf16_batched8(
         max_end_row * score_stride * size_of::<f32>(),
         "block_indexer_score_bf16_batched8.scores",
     )?;
+    let params = BlockIndexerScoreBatched8Params {
+        num_lanes: lanes.len() as u32,
+        num_heads: num_heads as u32,
+        head_dim: head_dim as u32,
+        block_size: block_size as u32,
+        score_stride: score_stride as u32,
+        inv_sqrt_dim,
+        lanes: lane_descs,
+    };
 
     encoder.bind(0, q.buf());
     encoder.bind(1, scores_out);
@@ -8592,7 +9370,7 @@ pub fn encode_block_indexer_score_bf16_batched8(
             .map_or(lanes[0].pooled_k.buf(), |l| l.pooled_k.buf());
         encoder.bind(2 + i, pk_buf);
     }
-    encoder.set_inline_bytes(10, &params);
+    encoder.set_inline_bytes(10, params.as_bytes());
     encoder.dispatch_threadgroups_3d(
         BLOCK_INDEXER_SCORE_BF16_BATCHED8_KERNEL,
         max_blocks.div_ceil(4),
@@ -8611,6 +9389,18 @@ pub struct BlockIndexerTopkLane {
     pub topk_blocks: usize,
     pub query_offset: usize,
     pub dense_only: bool,
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockIndexerTopkBatched8Params {
+        num_lanes: u32,
+        block_size: u32,
+        score_stride: u32,
+        topk_stride: u32,
+        /// Per-lane `[row_offset, tokens, num_blocks, topk_blocks, query_offset, flags]` matching `BlockIndexerTopkLaneDesc`.
+        lanes: [[u32; 6]; MAX_QSA_BATCHED_VERIFY_LANES],
+    }
 }
 
 /// Encode batched multi-lane (`<= 8` lanes) zero-sync GPU top-K causal block selection
@@ -8637,12 +9427,7 @@ pub fn encode_block_indexer_topk_batched8(
             "block_indexer_topk_batched8 requires non-zero block_size and topk_stride".to_owned(),
         ));
     }
-    let mut params = [0u8; 16 + MAX_QSA_BATCHED_VERIFY_LANES * 24];
-    params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(block_size as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(score_stride as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(topk_stride as u32).to_le_bytes());
-
+    let mut lane_descs = [[0u32; 6]; MAX_QSA_BATCHED_VERIFY_LANES];
     let mut max_tokens = 0usize;
     let mut max_end_row = 0usize;
     let mut any_sparse = false;
@@ -8666,13 +9451,14 @@ pub fn encode_block_indexer_topk_batched8(
             any_sparse = true;
         }
         let flags = if lane.dense_only { 1u32 } else { 0u32 };
-        let base = 16 + i * 24;
-        params[base..base + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-        params[base + 4..base + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
-        params[base + 8..base + 12].copy_from_slice(&(lane.num_blocks as u32).to_le_bytes());
-        params[base + 12..base + 16].copy_from_slice(&(lane.topk_blocks as u32).to_le_bytes());
-        params[base + 16..base + 20].copy_from_slice(&(lane.query_offset as u32).to_le_bytes());
-        params[base + 20..base + 24].copy_from_slice(&flags.to_le_bytes());
+        lane_descs[i] = [
+            lane.row_offset as u32,
+            lane.tokens as u32,
+            lane.num_blocks as u32,
+            lane.topk_blocks as u32,
+            lane.query_offset as u32,
+            flags,
+        ];
     }
     if max_tokens == 0 {
         return Ok(());
@@ -8694,11 +9480,18 @@ pub fn encode_block_indexer_topk_batched8(
         max_end_row * size_of::<i32>(),
         "block_indexer_topk_batched8.query_ends",
     )?;
+    let params = BlockIndexerTopkBatched8Params {
+        num_lanes: lanes.len() as u32,
+        block_size: block_size as u32,
+        score_stride: score_stride as u32,
+        topk_stride: topk_stride as u32,
+        lanes: lane_descs,
+    };
 
     encoder.bind(0, scores);
     encoder.bind(1, block_indices_out);
     encoder.bind(2, query_ends_out);
-    encoder.set_inline_bytes(3, &params);
+    encoder.set_inline_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_INDEXER_TOPK_BATCHED8_KERNEL,
         max_tokens,
@@ -8851,6 +9644,68 @@ pub fn select_block_sparse_tree_r8_batched8_splits(
     splits.max(1)
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseQPackR8Batched8Params {
+        num_lanes: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        q_groups: u32,
+        lane_tile_q_elems: u32,
+        /// Per-lane `[row_offset, tokens]` matching `BlockSparseQPackR8LaneDesc`.
+        lanes: [[u32; 2]; MAX_QSA_BATCHED_VERIFY_LANES],
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseTileListR8Batched8Params {
+        num_lanes: u32,
+        topk_stride: u32,
+        block_size: u32,
+        list_stride: u32,
+        max_tiles_per_lane: u32,
+        pad0: u32,
+        /// Per-lane `[row_offset, tokens, topk_blocks, cache_len, tree_base_plus1, pad0]` matching `BlockSparseTileListR8LaneDesc`.
+        lanes: [[u32; 6]; MAX_QSA_BATCHED_VERIFY_LANES],
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaTreeBufR8Batched8Params {
+        num_lanes: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        kv_row_bytes: u32,
+        kv_scales_offset: u32,
+        splits: u32,
+        q_groups: u32,
+        list_stride: u32,
+        max_tiles_per_lane: u32,
+        lane_tile_q_elems: u32,
+        scale: f32,
+        pad0: u32,
+        /// Per-lane `[row_offset, tokens, cache_len, tree_base, anc_mask_offset, partial_slot_base]` matching `BlockSparseGqaTreeBufR8LaneDesc`.
+        lanes: [[u32; 6]; MAX_QSA_BATCHED_VERIFY_LANES],
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct BlockSparseGqaCombineBatched8Params {
+        num_lanes: u32,
+        num_q_heads: u32,
+        head_dim: u32,
+        splits: u32,
+        /// Per-lane `[row_offset, tokens, partial_slot_base, pad0]` matching `BlockSparseGqaCombineLaneDesc`.
+        lanes: [[u32; 4]; MAX_QSA_BATCHED_VERIFY_LANES],
+    }
+}
+
 /// Encode batched multi-lane (`<= 8` lanes) Apple10 Metal 4 TensorOps `r8` tree-masked
 /// block-sparse GQA (`q_bf16_r8_batched8` + `tile_list_r8_batched8` +
 /// `block_sparse_gqa_tree_buf_tensor_hd256_{bf16,int8}_r8_batched8` + optional
@@ -8986,21 +9841,22 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
     }
 
     // 1. Batched RNE BF16 query packing (`block_sparse_q_bf16_r8_batched8`).
-    let mut qpack_params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 8];
-    qpack_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-    qpack_params[4..8].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
-    qpack_params[8..12].copy_from_slice(&(cfg.num_kv_heads as u32).to_le_bytes());
-    qpack_params[12..16].copy_from_slice(&(cfg.head_dim as u32).to_le_bytes());
-    qpack_params[16..20].copy_from_slice(&(q_groups as u32).to_le_bytes());
-    qpack_params[20..24].copy_from_slice(&(ws.lane_tile_q_elems as u32).to_le_bytes());
+    let mut qpack_lanes = [[0u32; 2]; MAX_QSA_BATCHED_VERIFY_LANES];
     for (i, lane) in lanes.iter().enumerate() {
-        let b = 24 + i * 8;
-        qpack_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-        qpack_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
+        qpack_lanes[i] = [lane.row_offset as u32, lane.tokens as u32];
     }
+    let qpack_params = BlockSparseQPackR8Batched8Params {
+        num_lanes: lanes.len() as u32,
+        num_q_heads: cfg.num_q_heads as u32,
+        num_kv_heads: cfg.num_kv_heads as u32,
+        head_dim: cfg.head_dim as u32,
+        q_groups: q_groups as u32,
+        lane_tile_q_elems: ws.lane_tile_q_elems as u32,
+        lanes: qpack_lanes,
+    };
     encoder.bind(0, q);
     encoder.bind_at(1, partial, ws.q_bf16_off);
-    encoder.set_inline_bytes(2, &qpack_params);
+    encoder.set_inline_bytes(2, qpack_params.as_bytes());
     encoder.dispatch_threadgroups_3d(
         BLOCK_SPARSE_Q_BF16_R8_BATCHED8_KERNEL,
         kv_groups,
@@ -9010,29 +9866,35 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
     )?;
 
     // 2. Batched tile block-list union (`block_sparse_tile_list_r8_batched8`).
-    let mut list_params = [0u8; 24 + MAX_QSA_BATCHED_VERIFY_LANES * 24];
-    list_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-    list_params[4..8].copy_from_slice(&(cfg.topk_stride as u32).to_le_bytes());
-    list_params[8..12].copy_from_slice(&(cfg.block_size as u32).to_le_bytes());
-    list_params[12..16].copy_from_slice(&(ws.list_stride as u32).to_le_bytes());
-    list_params[16..20].copy_from_slice(&(ws.max_tiles_per_lane as u32).to_le_bytes());
+    let mut list_lanes = [[0u32; 6]; MAX_QSA_BATCHED_VERIFY_LANES];
     for (i, lane) in lanes.iter().enumerate() {
         let tree_base_plus1 = u32::try_from(lane.tree_base)
             .ok()
             .and_then(|v| v.checked_add(1))
             .ok_or_else(|| GpuError::Encode("r8_batched8 tree_base overflow".to_owned()))?;
-        let b = 24 + i * 24;
-        list_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-        list_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
-        list_params[b + 8..b + 12].copy_from_slice(&(lane.topk_blocks as u32).to_le_bytes());
-        list_params[b + 12..b + 16].copy_from_slice(&(lane.cache_len as u32).to_le_bytes());
-        list_params[b + 16..b + 20].copy_from_slice(&tree_base_plus1.to_le_bytes());
+        list_lanes[i] = [
+            lane.row_offset as u32,
+            lane.tokens as u32,
+            lane.topk_blocks as u32,
+            lane.cache_len as u32,
+            tree_base_plus1,
+            0,
+        ];
     }
+    let list_params = BlockSparseTileListR8Batched8Params {
+        num_lanes: lanes.len() as u32,
+        topk_stride: cfg.topk_stride as u32,
+        block_size: cfg.block_size as u32,
+        list_stride: ws.list_stride as u32,
+        max_tiles_per_lane: ws.max_tiles_per_lane as u32,
+        pad0: 0,
+        lanes: list_lanes,
+    };
     encoder.bind(0, block_indices);
     encoder.bind(1, query_ends);
     encoder.bind_at(2, partial, ws.lists_off);
     encoder.bind_at(3, partial, ws.counts_off);
-    encoder.set_inline_bytes(4, &list_params);
+    encoder.set_inline_bytes(4, list_params.as_bytes());
     encoder.dispatch_threadgroups(
         BLOCK_SPARSE_TILE_LIST_R8_BATCHED8_KERNEL,
         ws.max_tiles_per_lane,
@@ -9042,37 +9904,41 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
 
     // 3. Batched Metal 4 TensorOps `r8` tree-masked sparse GQA.
     let dst_buf = if splits == 1 { out } else { partial };
-    let mut r8_params = [0u8; 56 + MAX_QSA_BATCHED_VERIFY_LANES * 24];
-    r8_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-    r8_params[4..8].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
-    r8_params[8..12].copy_from_slice(&(cfg.num_kv_heads as u32).to_le_bytes());
-    r8_params[12..16].copy_from_slice(&(cfg.head_dim as u32).to_le_bytes());
-    r8_params[16..20].copy_from_slice(&(cfg.block_size as u32).to_le_bytes());
-    r8_params[20..24].copy_from_slice(&(cfg.kv_row_bytes as u32).to_le_bytes());
-    r8_params[24..28].copy_from_slice(&(cfg.kv_scales_offset as u32).to_le_bytes());
-    r8_params[28..32].copy_from_slice(&(splits as u32).to_le_bytes());
-    r8_params[32..36].copy_from_slice(&(q_groups as u32).to_le_bytes());
-    r8_params[36..40].copy_from_slice(&(ws.list_stride as u32).to_le_bytes());
-    r8_params[40..44].copy_from_slice(&(ws.max_tiles_per_lane as u32).to_le_bytes());
-    r8_params[44..48].copy_from_slice(&(ws.lane_tile_q_elems as u32).to_le_bytes());
-    r8_params[48..52].copy_from_slice(&cfg.scale.to_le_bytes());
+    let mut r8_lanes = [[0u32; 6]; MAX_QSA_BATCHED_VERIFY_LANES];
     for (i, lane) in lanes.iter().enumerate() {
-        let b = 56 + i * 24;
-        r8_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-        r8_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
-        r8_params[b + 8..b + 12].copy_from_slice(&(lane.cache_len as u32).to_le_bytes());
-        r8_params[b + 12..b + 16].copy_from_slice(&(lane.tree_base as u32).to_le_bytes());
-        r8_params[b + 16..b + 20].copy_from_slice(&(lane.anc_mask_offset as u32).to_le_bytes());
-        r8_params[b + 20..b + 24]
-            .copy_from_slice(&(ws.lane_partial_slot_bases[i] as u32).to_le_bytes());
+        r8_lanes[i] = [
+            lane.row_offset as u32,
+            lane.tokens as u32,
+            lane.cache_len as u32,
+            lane.tree_base as u32,
+            lane.anc_mask_offset as u32,
+            ws.lane_partial_slot_bases[i] as u32,
+        ];
     }
+    let r8_params = BlockSparseGqaTreeBufR8Batched8Params {
+        num_lanes: lanes.len() as u32,
+        num_q_heads: cfg.num_q_heads as u32,
+        num_kv_heads: cfg.num_kv_heads as u32,
+        head_dim: cfg.head_dim as u32,
+        block_size: cfg.block_size as u32,
+        kv_row_bytes: cfg.kv_row_bytes as u32,
+        kv_scales_offset: cfg.kv_scales_offset as u32,
+        splits: splits as u32,
+        q_groups: q_groups as u32,
+        list_stride: ws.list_stride as u32,
+        max_tiles_per_lane: ws.max_tiles_per_lane as u32,
+        lane_tile_q_elems: ws.lane_tile_q_elems as u32,
+        scale: cfg.scale,
+        pad0: 0,
+        lanes: r8_lanes,
+    };
     encoder.bind_at(0, partial, ws.q_bf16_off);
     encoder.bind_at(1, partial, ws.lists_off);
     encoder.bind_at(2, partial, ws.counts_off);
     encoder.bind(3, query_ends);
     encoder.bind(4, dst_buf);
     encoder.bind(5, meta);
-    encoder.set_inline_bytes(6, &r8_params);
+    encoder.set_inline_bytes(6, r8_params.as_bytes());
     for i in 0..MAX_QSA_BATCHED_VERIFY_LANES {
         let lane = lanes.get(i).unwrap_or(&lanes[0]);
         encoder.bind(7 + i, lane.k_cache);
@@ -9089,22 +9955,26 @@ pub fn encode_block_sparse_gqa_tree_buf_tensor_r8_batched8(
 
     // 4. Batched Split-KV combine (`block_sparse_gqa_split_combine_batched8`).
     if splits > 1 {
-        let mut combine_params = [0u8; 16 + MAX_QSA_BATCHED_VERIFY_LANES * 16];
-        combine_params[0..4].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-        combine_params[4..8].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
-        combine_params[8..12].copy_from_slice(&(cfg.head_dim as u32).to_le_bytes());
-        combine_params[12..16].copy_from_slice(&(splits as u32).to_le_bytes());
+        let mut combine_lanes = [[0u32; 4]; MAX_QSA_BATCHED_VERIFY_LANES];
         for (i, lane) in lanes.iter().enumerate() {
-            let b = 16 + i * 16;
-            combine_params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-            combine_params[b + 4..b + 8].copy_from_slice(&(lane.tokens as u32).to_le_bytes());
-            combine_params[b + 8..b + 12]
-                .copy_from_slice(&(ws.lane_partial_slot_bases[i] as u32).to_le_bytes());
+            combine_lanes[i] = [
+                lane.row_offset as u32,
+                lane.tokens as u32,
+                ws.lane_partial_slot_bases[i] as u32,
+                0,
+            ];
         }
+        let combine_params = BlockSparseGqaCombineBatched8Params {
+            num_lanes: lanes.len() as u32,
+            num_q_heads: cfg.num_q_heads as u32,
+            head_dim: cfg.head_dim as u32,
+            splits: splits as u32,
+            lanes: combine_lanes,
+        };
         encoder.bind(0, partial);
         encoder.bind(1, meta);
         encoder.bind(2, out);
-        encoder.set_inline_bytes(3, &combine_params);
+        encoder.set_inline_bytes(3, combine_params.as_bytes());
         encoder.dispatch_threadgroups_3d(
             BLOCK_SPARSE_GQA_SPLIT_COMBINE_BATCHED8_KERNEL,
             cfg.num_q_heads,
@@ -9141,6 +10011,18 @@ fn validate_strictly_increasing_tree_path(label: &str, path: &[usize]) -> Result
     Ok(())
 }
 
+metal_params! {
+    #[allow(dead_code)]
+    struct CaptureCompactTreeBatched8Params {
+        num_slots: u32,
+        num_lanes: u32,
+        hidden_size: u32,
+        pad0: u32,
+        /// Per-lane `[row_offset, accepted_count, path[0..16]]` matching `CaptureCompactTreeLaneDesc`.
+        lanes: [[u32; 18]; 8],
+    }
+}
+
 /// Encode batched in-place Phase-0 compaction of up to 8 capture-slot buffers across
 /// up to 8 lanes (`capture_compact_tree_rows_batched8`).
 pub fn encode_capture_compact_tree_rows_batched8(
@@ -9161,21 +10043,16 @@ pub fn encode_capture_compact_tree_rows_batched8(
             lanes.len()
         )));
     }
-    let mut params = [0u8; 16 + 8 * 72];
-    params[0..4].copy_from_slice(&(slots.len() as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(lanes.len() as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(hidden_size as u32).to_le_bytes());
+    let mut lane_descs = [[0u32; 18]; 8];
     let mut max_row_end = 0usize;
     for (i, lane) in lanes.iter().enumerate() {
         validate_strictly_increasing_tree_path("capture_compact_tree_rows_batched8", lane.path)?;
         let max_src = lane.path.iter().copied().max().unwrap_or(0);
         max_row_end = max_row_end.max(lane.row_offset + max_src + 1);
-        let b = 16 + i * 72;
-        params[b..b + 4].copy_from_slice(&(lane.row_offset as u32).to_le_bytes());
-        params[b + 4..b + 8].copy_from_slice(&(lane.path.len() as u32).to_le_bytes());
+        lane_descs[i][0] = lane.row_offset as u32;
+        lane_descs[i][1] = lane.path.len() as u32;
         for (j, &node) in lane.path.iter().enumerate() {
-            let off = b + 8 + j * 4;
-            params[off..off + 4].copy_from_slice(&(node as u32).to_le_bytes());
+            lane_descs[i][2 + j] = node as u32;
         }
     }
     let min_bytes = max_row_end * hidden_size * size_of::<f32>();
@@ -9187,10 +10064,17 @@ pub fn encode_capture_compact_tree_rows_batched8(
             &format!("capture_compact_tree_rows_batched8.slot[{i}]"),
         )?;
     }
+    let params = CaptureCompactTreeBatched8Params {
+        num_slots: slots.len() as u32,
+        num_lanes: lanes.len() as u32,
+        hidden_size: hidden_size as u32,
+        pad0: 0,
+        lanes: lane_descs,
+    };
     for i in 0..8 {
         encoder.bind(i, slots.get(i).copied().unwrap_or(slots[0]));
     }
-    encoder.set_inline_bytes(8, &params);
+    encoder.set_inline_bytes(8, params.as_bytes());
     let groups_x = hidden_size.div_ceil(4).div_ceil(256);
     encoder.dispatch_threadgroups_3d(
         CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL,
@@ -9199,6 +10083,20 @@ pub fn encode_capture_compact_tree_rows_batched8(
         lanes.len(),
         256,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct GdnCompactTreePendingBatched30Params {
+        num_slabs: u32,
+        conv_dim: u32,
+        v_heads: u32,
+        num_paths: u32,
+        /// Per-slab `[cap_rows, cur_slot, path_idx, pad0]` matching `GdnCompactTreeSlabEntry`.
+        entries: [[u32; 4]; MAX_GDN_COMPACT_BATCHED_SLABS],
+        /// Per-path `[accepted_count, path[0..16]]` matching `TreeCompactPathDesc`.
+        paths: [[u32; 17]; 8],
+    }
 }
 
 /// Per-slab descriptor for [`encode_gdn_compact_tree_pending_batched30`].
@@ -9230,20 +10128,15 @@ pub fn encode_gdn_compact_tree_pending_batched30(
             paths.len()
         )));
     }
-    let mut params = [0u8; 16 + MAX_GDN_COMPACT_BATCHED_SLABS * 16 + 8 * 68];
-    params[0..4].copy_from_slice(&(slabs.len() as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(v_heads as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(paths.len() as u32).to_le_bytes());
+    let mut path_descs = [[0u32; 17]; 8];
     for (pi, path) in paths.iter().enumerate() {
         validate_strictly_increasing_tree_path("gdn_compact_tree_pending_batched30", path)?;
-        let b = 16 + MAX_GDN_COMPACT_BATCHED_SLABS * 16 + pi * 68;
-        params[b..b + 4].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        path_descs[pi][0] = path.len() as u32;
         for (j, &node) in path.iter().enumerate() {
-            let off = b + 4 + j * 4;
-            params[off..off + 4].copy_from_slice(&(node as u32).to_le_bytes());
+            path_descs[pi][1 + j] = node as u32;
         }
     }
+    let mut entry_descs = [[0u32; 4]; MAX_GDN_COMPACT_BATCHED_SLABS];
     for (i, arg) in slabs.iter().enumerate() {
         if arg.cur_slot > 1 || arg.path_idx >= paths.len() {
             return Err(GpuError::Encode(format!(
@@ -9265,16 +10158,26 @@ pub fn encode_gdn_compact_tree_pending_batched30(
             need_bytes,
             "gdn_compact_tree_pending_batched30.slab",
         )?;
-        let b = 16 + i * 16;
-        params[b..b + 4].copy_from_slice(&(arg.cap_rows as u32).to_le_bytes());
-        params[b + 4..b + 8].copy_from_slice(&(arg.cur_slot as u32).to_le_bytes());
-        params[b + 8..b + 12].copy_from_slice(&(arg.path_idx as u32).to_le_bytes());
+        entry_descs[i] = [
+            arg.cap_rows as u32,
+            arg.cur_slot as u32,
+            arg.path_idx as u32,
+            0,
+        ];
     }
+    let params = GdnCompactTreePendingBatched30Params {
+        num_slabs: slabs.len() as u32,
+        conv_dim: conv_dim as u32,
+        v_heads: v_heads as u32,
+        num_paths: paths.len() as u32,
+        entries: entry_descs,
+        paths: path_descs,
+    };
     for i in 0..MAX_GDN_COMPACT_BATCHED_SLABS {
         let buf = slabs.get(i).map_or(slabs[0].slab, |s| s.slab);
         encoder.bind(i, buf);
     }
-    encoder.set_inline_bytes(30, &params);
+    encoder.set_inline_bytes(30, params.as_bytes());
     let groups_x = conv_dim.max(v_heads).div_ceil(4).div_ceil(256);
     encoder.dispatch_threadgroups(
         GDN_COMPACT_TREE_PENDING_BATCHED30_KERNEL,
@@ -9282,6 +10185,20 @@ pub fn encode_gdn_compact_tree_pending_batched30(
         slabs.len(),
         256,
     )
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct QsaCompactTreeKvBatched10Params {
+        num_entries: u32,
+        num_paths: u32,
+        pad0: u32,
+        pad1: u32,
+        /// Per-entry `[old_len, kv_row_words, idx_row_words, path_idx]` matching `QsaCompactTreeKvEntry`.
+        entries: [[u32; 4]; MAX_QSA_COMPACT_BATCHED_LAYERS],
+        /// Per-path `[accepted_count, path[0..16]]` matching `TreeCompactPathDesc`.
+        paths: [[u32; 17]; 8],
+    }
 }
 
 /// Per-layer descriptor for [`encode_qsa_compact_tree_kv_batched10`].
@@ -9313,18 +10230,15 @@ pub fn encode_qsa_compact_tree_kv_batched10(
             paths.len()
         )));
     }
-    let mut params = [0u8; 16 + MAX_QSA_COMPACT_BATCHED_LAYERS * 16 + 8 * 68];
-    params[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(paths.len() as u32).to_le_bytes());
+    let mut path_descs = [[0u32; 17]; 8];
     for (pi, path) in paths.iter().enumerate() {
         validate_strictly_increasing_tree_path("qsa_compact_tree_kv_batched10", path)?;
-        let b = 16 + MAX_QSA_COMPACT_BATCHED_LAYERS * 16 + pi * 68;
-        params[b..b + 4].copy_from_slice(&(path.len() as u32).to_le_bytes());
+        path_descs[pi][0] = path.len() as u32;
         for (j, &node) in path.iter().enumerate() {
-            let off = b + 4 + j * 4;
-            params[off..off + 4].copy_from_slice(&(node as u32).to_le_bytes());
+            path_descs[pi][1 + j] = node as u32;
         }
     }
+    let mut entry_descs = [[0u32; 4]; MAX_QSA_COMPACT_BATCHED_LAYERS];
     let mut max_words = 0usize;
     for (i, ent) in entries.iter().enumerate() {
         if ent.path_idx >= paths.len()
@@ -9362,22 +10276,31 @@ pub fn encode_qsa_compact_tree_kv_batched10(
         let kv_words = ent.kv_row_bytes / 4;
         let idx_words = ent.idx_row_bytes / 4;
         max_words = max_words.max(kv_words).max(idx_words);
-        let b = 16 + i * 16;
-        params[b..b + 4].copy_from_slice(&(ent.old_len as u32).to_le_bytes());
-        params[b + 4..b + 8].copy_from_slice(&(kv_words as u32).to_le_bytes());
-        params[b + 8..b + 12].copy_from_slice(&(idx_words as u32).to_le_bytes());
-        params[b + 12..b + 16].copy_from_slice(&(ent.path_idx as u32).to_le_bytes());
+        entry_descs[i] = [
+            ent.old_len as u32,
+            kv_words as u32,
+            idx_words as u32,
+            ent.path_idx as u32,
+        ];
     }
     if max_words == 0 {
         return Ok(());
     }
+    let params = QsaCompactTreeKvBatched10Params {
+        num_entries: entries.len() as u32,
+        num_paths: paths.len() as u32,
+        pad0: 0,
+        pad1: 0,
+        entries: entry_descs,
+        paths: path_descs,
+    };
     for i in 0..MAX_QSA_COMPACT_BATCHED_LAYERS {
         let ent = entries.get(i).unwrap_or(&entries[0]);
         encoder.bind(i, ent.k_cache);
         encoder.bind(10 + i, ent.v_cache);
         encoder.bind(20 + i, ent.idx_raw_keys);
     }
-    encoder.set_inline_bytes(30, &params);
+    encoder.set_inline_bytes(30, params.as_bytes());
     let groups_x = max_words.div_ceil(256);
     encoder.dispatch_threadgroups(
         QSA_COMPACT_TREE_KV_BATCHED10_KERNEL,

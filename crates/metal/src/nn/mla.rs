@@ -195,8 +195,145 @@ pub fn build_interleaved_mrope_selector(
     Ok(selector)
 }
 
-/// Validated speculative Tree-8 topology descriptor (`1..=8` nodes).
-///
+metal_params! {
+    /// Validated speculative Tree-8 topology descriptor (`1..=8` nodes).
+    ///
+    /// Mirrors `struct MlaTreeParams` in `crates/metal/kernels/nn_mla.metal` and
+    /// `crates/metal/kernels/nn_mla_tensor.metal` (and `struct DsaTreeParams` in
+    /// `crates/metal/kernels/nn_dsa_indexer.metal`).
+    pub(crate) struct MlaTreeParams {
+        num_nodes: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+        depth: [u8; MAX_MLA_TREE_NODES],
+        ancestors: [[u8; MAX_MLA_TREE_NODES]; MAX_MLA_TREE_NODES],
+    }
+}
+
+impl MlaTreeParams {
+    const fn empty() -> Self {
+        Self {
+            num_nodes: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            depth: [0u8; MAX_MLA_TREE_NODES],
+            ancestors: [[0u8; MAX_MLA_TREE_NODES]; MAX_MLA_TREE_NODES],
+        }
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct TrailingRopeParams` in `crates/metal/kernels/nn_mla.metal`.
+    struct TrailingRopeParams {
+        tokens: u32,
+        num_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        pos_offset: u32,
+        theta: f32,
+        head_stride: u32,
+        token_stride: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MlaWriteKvParams` in `crates/metal/kernels/nn_mla.metal`.
+    struct MlaWriteKvParams {
+        tokens: u32,
+        kv_lora: u32,
+        qk_rope: u32,
+        p0: u32,
+        ring_capacity: u32,
+        input_stride: u32,
+        pos_row_offset: u32,
+        theta: f32,
+        eps: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MlaCompactKvParams` in `crates/metal/kernels/nn_mla.metal`.
+    struct MlaCompactKvParams {
+        p0: u32,
+        ring_capacity: u32,
+        kv_row_dim: u32,
+        accepted_len: u32,
+        accepted_nodes: [u32; MAX_MLA_TREE_NODES],
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MlaPrepQParams` in `crates/metal/kernels/nn_mla.metal` and
+    /// `crates/metal/kernels/nn_mla_tensor.metal`.
+    struct MlaPrepQParams {
+        tokens: u32,
+        num_heads: u32,
+        kv_lora: u32,
+        qk_nope: u32,
+        qk_rope: u32,
+        p0: u32,
+        q_nope_head_stride: u32,
+        q_nope_token_stride: u32,
+        q_pe_head_stride: u32,
+        q_pe_token_stride: u32,
+        pos_row_offset: u32,
+        skip_rope: u32,
+        theta: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MlaAttendParams` in `crates/metal/kernels/nn_mla.metal` and
+    /// `crates/metal/kernels/nn_mla_tensor.metal`.
+    struct MlaAttendParams {
+        tokens: u32,
+        num_heads: u32,
+        kv_lora: u32,
+        qk_rope: u32,
+        p0: u32,
+        mode: u32,
+        window_size: u32,
+        ring_capacity: u32,
+        max_keys: u32,
+        cache_slots: u32,
+        num_splits: u32,
+        scale: f32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MlaVupGateParams` in `crates/metal/kernels/nn_mla.metal` and
+    /// `crates/metal/kernels/nn_mla_tensor.metal`.
+    struct MlaVupGateParams {
+        tokens: u32,
+        num_heads: u32,
+        kv_lora: u32,
+        v_head_dim: u32,
+        gate_token_stride: u32,
+        out_token_stride: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+const _: () = {
+    assert!(size_of::<MlaTreeParams>() == 88);
+    assert!(size_of::<TrailingRopeParams>() == 32);
+    assert!(size_of::<MlaWriteKvParams>() == 48);
+    assert!(size_of::<MlaCompactKvParams>() == 48);
+    assert!(size_of::<MlaPrepQParams>() == 64);
+    assert!(size_of::<MlaAttendParams>() == 48);
+    assert!(size_of::<MlaVupGateParams>() == 32);
+};
+
 /// Node `t` sits at logical position `p0 + depth[t]` and sees committed prefix
 /// positions `< p0` plus its root-to-self ancestor chain
 /// `p0 + ancestors[t][0..=depth[t]]`.
@@ -278,15 +415,23 @@ impl MlaTreeSpec {
         self.ancestors[node][step]
     }
 
-    pub(crate) fn to_bytes(self) -> [u8; 96] {
-        let mut out = [0u8; 96];
-        out[0..4].copy_from_slice(&(self.num_nodes as u32).to_le_bytes());
-        out[16..24].copy_from_slice(&self.depth);
-        for (t, ancestors) in self.ancestors.iter().enumerate() {
-            let start = 24 + t * MAX_MLA_TREE_NODES;
-            out[start..start + MAX_MLA_TREE_NODES].copy_from_slice(ancestors);
+    pub(crate) const fn to_params(self) -> MlaTreeParams {
+        MlaTreeParams {
+            num_nodes: self.num_nodes as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            depth: self.depth,
+            ancestors: self.ancestors,
         }
-        out
+    }
+
+    pub(crate) fn to_bytes(self) -> [u8; size_of::<MlaTreeParams>()] {
+        let params = self.to_params();
+        params
+            .as_bytes()
+            .try_into()
+            .expect("MlaTreeParams::as_bytes matches size_of::<MlaTreeParams>()")
     }
 }
 
@@ -444,17 +589,17 @@ impl TrailingRopeShape {
             .ok_or_else(|| GpuError::Encode("TrailingRopeShape element span overflow".to_owned()))
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.rotary_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.pos_offset as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&self.theta.to_le_bytes());
-        out[24..28].copy_from_slice(&(self.head_stride as u32).to_le_bytes());
-        out[28..32].copy_from_slice(&(self.token_stride as u32).to_le_bytes());
-        out
+    const fn to_params(self) -> TrailingRopeParams {
+        TrailingRopeParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            head_dim: self.head_dim as u32,
+            rotary_dim: self.rotary_dim as u32,
+            pos_offset: self.pos_offset as u32,
+            theta: self.theta,
+            head_stride: self.head_stride as u32,
+            token_stride: self.token_stride as u32,
+        }
     }
 }
 
@@ -528,18 +673,21 @@ impl MlaWriteKvShape {
         Ok(())
     }
 
-    fn to_bytes(self) -> [u8; 48] {
-        let mut out = [0u8; 48];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.kv_lora as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.qk_rope as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.p0 as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.ring_capacity as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.input_stride as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(self.pos_row_offset as u32).to_le_bytes());
-        out[28..32].copy_from_slice(&self.theta.to_le_bytes());
-        out[32..36].copy_from_slice(&self.eps.to_le_bytes());
-        out
+    const fn to_params(self) -> MlaWriteKvParams {
+        MlaWriteKvParams {
+            tokens: self.tokens as u32,
+            kv_lora: self.kv_lora as u32,
+            qk_rope: self.qk_rope as u32,
+            p0: self.p0 as u32,
+            ring_capacity: self.ring_capacity as u32,
+            input_stride: self.input_stride as u32,
+            pos_row_offset: self.pos_row_offset as u32,
+            theta: self.theta,
+            eps: self.eps,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
     }
 }
 
@@ -653,22 +801,25 @@ impl MlaPrepQShape {
         Ok(())
     }
 
-    fn to_bytes(self, skip_rope: bool) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.kv_lora as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.qk_nope as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.qk_rope as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.p0 as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(self.q_nope_head_stride as u32).to_le_bytes());
-        out[28..32].copy_from_slice(&(self.q_nope_token_stride as u32).to_le_bytes());
-        out[32..36].copy_from_slice(&(self.q_pe_head_stride as u32).to_le_bytes());
-        out[36..40].copy_from_slice(&(self.q_pe_token_stride as u32).to_le_bytes());
-        out[40..44].copy_from_slice(&(self.pos_row_offset as u32).to_le_bytes());
-        out[44..48].copy_from_slice(&u32::from(skip_rope).to_le_bytes());
-        out[48..52].copy_from_slice(&self.theta.to_le_bytes());
-        out
+    const fn to_params(self, skip_rope: bool) -> MlaPrepQParams {
+        MlaPrepQParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            kv_lora: self.kv_lora as u32,
+            qk_nope: self.qk_nope as u32,
+            qk_rope: self.qk_rope as u32,
+            p0: self.p0 as u32,
+            q_nope_head_stride: self.q_nope_head_stride as u32,
+            q_nope_token_stride: self.q_nope_token_stride as u32,
+            q_pe_head_stride: self.q_pe_head_stride as u32,
+            q_pe_token_stride: self.q_pe_token_stride as u32,
+            pos_row_offset: self.pos_row_offset as u32,
+            skip_rope: if skip_rope { 1 } else { 0 },
+            theta: self.theta,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
     }
 }
 
@@ -803,15 +954,17 @@ impl MlaVupGateShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.kv_lora as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.v_head_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.gate_token_stride as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.out_token_stride as u32).to_le_bytes());
-        out
+    const fn to_params(self) -> MlaVupGateParams {
+        MlaVupGateParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            kv_lora: self.kv_lora as u32,
+            v_head_dim: self.v_head_dim as u32,
+            gate_token_stride: self.gate_token_stride as u32,
+            out_token_stride: self.out_token_stride as u32,
+            pad0: 0,
+            pad1: 0,
+        }
     }
 }
 
@@ -842,7 +995,8 @@ pub fn encode_rope_trailing_interleaved_f32(
     check_min_bytes(dst, elems * size_of::<f32>(), "rope_trailing_f32 dst")?;
     encoder.bind(0, src);
     encoder.bind(1, dst);
-    encoder.set_bytes(2, &shape.to_bytes());
+    let params = shape.to_params();
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_1d(
         ROPE_TRAILING_INTERLEAVED_F32_KERNEL,
         shape.tokens * shape.num_heads * shape.head_dim,
@@ -862,7 +1016,8 @@ pub fn encode_rope_trailing_interleaved_f16(
     check_min_bytes(dst, elems * size_of::<u16>(), "rope_trailing_f16 dst")?;
     encoder.bind(0, src);
     encoder.bind(1, dst);
-    encoder.set_bytes(2, &shape.to_bytes());
+    let params = shape.to_params();
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_1d(
         ROPE_TRAILING_INTERLEAVED_F16_KERNEL,
         shape.tokens * shape.num_heads * shape.head_dim,
@@ -896,7 +1051,8 @@ pub fn encode_mrope_trailing_interleaved_f32(
     encoder.bind(1, positions);
     encoder.bind(2, selector);
     encoder.bind(3, dst);
-    encoder.set_bytes(4, &shape.to_bytes());
+    let params = shape.to_params();
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_1d(
         MROPE_TRAILING_INTERLEAVED_F32_KERNEL,
         shape.tokens * shape.num_heads * shape.head_dim,
@@ -930,7 +1086,8 @@ pub fn encode_mrope_trailing_interleaved_f16(
     encoder.bind(1, positions);
     encoder.bind(2, selector);
     encoder.bind(3, dst);
-    encoder.set_bytes(4, &shape.to_bytes());
+    let params = shape.to_params();
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_1d(
         MROPE_TRAILING_INTERLEAVED_F16_KERNEL,
         shape.tokens * shape.num_heads * shape.head_dim,
@@ -973,7 +1130,8 @@ pub fn encode_mla_write_kv(
     encoder.bind(0, kv_a);
     encoder.bind(1, kv_a_layernorm);
     encoder.bind(2, kv_cache);
-    encoder.set_bytes(3, &shape.to_bytes());
+    let params = shape.to_params();
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(MLA_WRITE_KV_KERNEL, shape.tokens, 1, 256)
 }
 
@@ -997,8 +1155,10 @@ pub fn encode_mla_write_kv_tree(
     encoder.bind(0, kv_a);
     encoder.bind(1, kv_a_layernorm);
     encoder.bind(2, kv_cache);
-    encoder.set_bytes(3, &shape.to_bytes());
-    encoder.set_bytes(4, &tree.to_bytes());
+    let params = shape.to_params();
+    let tree_params = tree.to_params();
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.set_bytes(4, tree_params.as_bytes());
     encoder.dispatch_threadgroups(MLA_WRITE_KV_TREE_KERNEL, shape.tokens, 1, 256)
 }
 
@@ -1024,7 +1184,8 @@ pub fn encode_mla_write_kv_mrope(
     encoder.bind(2, positions);
     encoder.bind(3, selector);
     encoder.bind(4, kv_cache);
-    encoder.set_bytes(5, &shape.to_bytes());
+    let params = shape.to_params();
+    encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(MLA_WRITE_KV_MROPE_KERNEL, shape.tokens, 1, 256)
 }
 
@@ -1059,17 +1220,19 @@ pub fn encode_mla_compact_kv_tree(
         min_slots * kv_row_dim * size_of::<u16>(),
         "mla_compact_kv_tree kv_cache",
     )?;
-    let mut params = [0u8; 48];
-    params[0..4].copy_from_slice(&(p0 as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(ring_capacity as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(kv_row_dim as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(accepted_nodes.len() as u32).to_le_bytes());
-    for (k, &node) in accepted_nodes.iter().enumerate() {
-        let off = 16 + k * 4;
-        params[off..off + 4].copy_from_slice(&u32::from(node).to_le_bytes());
+    let mut nodes = [0u32; MAX_MLA_TREE_NODES];
+    for (slot, &node) in nodes.iter_mut().zip(accepted_nodes.iter()) {
+        *slot = u32::from(node);
     }
+    let params = MlaCompactKvParams {
+        p0: p0 as u32,
+        ring_capacity: ring_capacity as u32,
+        kv_row_dim: kv_row_dim as u32,
+        accepted_len: accepted_nodes.len() as u32,
+        accepted_nodes: nodes,
+    };
     encoder.bind(0, kv_cache);
-    encoder.set_bytes(1, &params);
+    encoder.set_bytes(1, params.as_bytes());
     encoder.dispatch_threadgroups(MLA_COMPACT_KV_TREE_KERNEL, 1, 1, 256)
 }
 
@@ -1122,7 +1285,7 @@ fn encode_mla_prep_q_core(
         }
     };
 
-    let params = shape.to_bytes(skip_rope);
+    let params = shape.to_params(skip_rope);
     encoder.bind_at(0, q_nope, q_nope_offset_bytes);
     encoder.bind_at(1, q_pe, q_pe_offset_bytes);
 
@@ -1137,7 +1300,7 @@ fn encode_mla_prep_q_core(
                 encoder.bind(3, scales);
                 encoder.bind(4, biases);
                 encoder.bind(5, qa_out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_PREP_Q_Q8_DECODE_KERNEL
             }
             MlaQuantWeight::Q4G64 {
@@ -1149,13 +1312,13 @@ fn encode_mla_prep_q_core(
                 encoder.bind(3, scales);
                 encoder.bind(4, biases);
                 encoder.bind(5, qa_out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_PREP_Q_Q4_DECODE_KERNEL
             }
             MlaQuantWeight::Bf16 { weights } => {
                 encoder.bind(2, weights);
                 encoder.bind(3, qa_out);
-                encoder.set_bytes(4, &params);
+                encoder.set_bytes(4, params.as_bytes());
                 MLA_PREP_Q_BF16_DECODE_KERNEL
             }
         };
@@ -1174,7 +1337,7 @@ fn encode_mla_prep_q_core(
                 encoder.bind(3, scales);
                 encoder.bind(4, biases);
                 encoder.bind(5, qa_out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_PREP_Q_Q8_MMA_KERNEL
             }
             (
@@ -1189,7 +1352,7 @@ fn encode_mla_prep_q_core(
                 encoder.bind(3, scales);
                 encoder.bind(4, biases);
                 encoder.bind(5, qa_out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_PREP_Q_Q8_TENSOR_KERNEL
             }
             (
@@ -1204,7 +1367,7 @@ fn encode_mla_prep_q_core(
                 encoder.bind(3, scales);
                 encoder.bind(4, biases);
                 encoder.bind(5, qa_out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_PREP_Q_Q4_MMA_KERNEL
             }
             (
@@ -1219,19 +1382,19 @@ fn encode_mla_prep_q_core(
                 encoder.bind(3, scales);
                 encoder.bind(4, biases);
                 encoder.bind(5, qa_out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_PREP_Q_Q4_TENSOR_KERNEL
             }
             (MlaQuantWeight::Bf16 { weights }, false) => {
                 encoder.bind(2, weights);
                 encoder.bind(3, qa_out);
-                encoder.set_bytes(4, &params);
+                encoder.set_bytes(4, params.as_bytes());
                 MLA_PREP_Q_BF16_MMA_KERNEL
             }
             (MlaQuantWeight::Bf16 { weights }, true) => {
                 encoder.bind(2, weights);
                 encoder.bind(3, qa_out);
-                encoder.set_bytes(4, &params);
+                encoder.set_bytes(4, params.as_bytes());
                 MLA_PREP_Q_BF16_TENSOR_KERNEL
             }
         };
@@ -1335,8 +1498,10 @@ pub fn encode_mla_prep_q_tree(
     )?;
     encoder.bind_at(0, q_pe, q_pe_offset_bytes);
     encoder.bind(1, qa_out);
-    encoder.set_bytes(2, &shape.to_bytes(true));
-    encoder.set_bytes(3, &tree.to_bytes());
+    let params = shape.to_params(true);
+    let tree_params = tree.to_params();
+    encoder.set_bytes(2, params.as_bytes());
+    encoder.set_bytes(3, tree_params.as_bytes());
     encoder.dispatch_threadgroups(MLA_ROPE_Q_TREE_KERNEL, shape.num_heads, shape.tokens, 32)
 }
 
@@ -1376,7 +1541,8 @@ pub fn encode_mla_prep_q_mrope(
     encoder.bind(1, positions);
     encoder.bind(2, selector);
     encoder.bind(3, qa_out);
-    encoder.set_bytes(4, &shape.to_bytes(true));
+    let params = shape.to_params(true);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(MLA_ROPE_Q_MROPE_KERNEL, shape.num_heads, shape.tokens, 32)
 }
 
@@ -1527,15 +1693,15 @@ fn encode_mla_attend_core(
             cache_slots,
             1,
         );
-        let tree_bytes = tree.map_or([0u8; 96], MlaTreeSpec::to_bytes);
+        let tree_params = tree.map_or_else(MlaTreeParams::empty, MlaTreeSpec::to_params);
         encoder.bind(0, qa);
         encoder.bind(1, kv_cache);
         encoder.bind(2, sink_weights);
         encoder.bind(3, out_ctx);
-        encoder.set_bytes(4, &params);
+        encoder.set_bytes(4, params.as_bytes());
         encoder.bind(5, keys_buf);
         encoder.bind(6, counts_buf);
-        encoder.set_bytes(7, &tree_bytes);
+        encoder.set_bytes(7, tree_params.as_bytes());
         return encoder.dispatch_threadgroups(
             MLA_ATTEND_GENERIC_KERNEL,
             shape.num_heads,
@@ -1589,11 +1755,12 @@ fn encode_mla_attend_core(
         encoder.bind(0, qa);
         encoder.bind(1, kv_cache);
         encoder.bind(2, ws);
-        encoder.set_bytes(3, &params);
+        encoder.set_bytes(3, params.as_bytes());
         encoder.bind(4, keys_buf);
         encoder.bind(5, counts_buf);
         if let Some(tr) = tree {
-            encoder.set_bytes(6, &tr.to_bytes());
+            let tree_params = tr.to_params();
+            encoder.set_bytes(6, tree_params.as_bytes());
             let (part_k, threads) = if use_tensor {
                 (MLA_ATTEND_TENSOR_SPLITK_PART_TREE_KERNEL, 128)
             } else {
@@ -1624,7 +1791,7 @@ fn encode_mla_attend_core(
         encoder.bind(0, ws);
         encoder.bind(1, sink_weights);
         encoder.bind(2, out_ctx);
-        encoder.set_bytes(3, &params);
+        encoder.set_bytes(3, params.as_bytes());
         encoder.dispatch_threadgroups(
             MLA_ATTEND_SPLITK_REDUCE_KERNEL,
             shape.num_heads,
@@ -1636,11 +1803,12 @@ fn encode_mla_attend_core(
         encoder.bind(1, kv_cache);
         encoder.bind(2, sink_weights);
         encoder.bind(3, out_ctx);
-        encoder.set_bytes(4, &params);
+        encoder.set_bytes(4, params.as_bytes());
         encoder.bind(5, keys_buf);
         encoder.bind(6, counts_buf);
         if let Some(tr) = tree {
-            encoder.set_bytes(7, &tr.to_bytes());
+            let tree_params = tr.to_params();
+            encoder.set_bytes(7, tree_params.as_bytes());
             let (k_name, threads) = if use_tensor {
                 (MLA_ATTEND_TENSOR_TREE_KERNEL, 128)
             } else {
@@ -1658,7 +1826,7 @@ fn encode_mla_attend_core(
     }
 }
 
-fn pack_attend_params(
+const fn pack_attend_params(
     shape: MlaAttendShape,
     mode: u32,
     window_size: usize,
@@ -1666,21 +1834,21 @@ fn pack_attend_params(
     max_keys: usize,
     cache_slots: usize,
     num_splits: usize,
-) -> [u8; 48] {
-    let mut out = [0u8; 48];
-    out[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
-    out[4..8].copy_from_slice(&(shape.num_heads as u32).to_le_bytes());
-    out[8..12].copy_from_slice(&(shape.kv_lora as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(shape.qk_rope as u32).to_le_bytes());
-    out[16..20].copy_from_slice(&(shape.p0 as u32).to_le_bytes());
-    out[20..24].copy_from_slice(&mode.to_le_bytes());
-    out[24..28].copy_from_slice(&(window_size as u32).to_le_bytes());
-    out[28..32].copy_from_slice(&(ring_capacity as u32).to_le_bytes());
-    out[32..36].copy_from_slice(&(max_keys as u32).to_le_bytes());
-    out[36..40].copy_from_slice(&(cache_slots as u32).to_le_bytes());
-    out[40..44].copy_from_slice(&(num_splits as u32).to_le_bytes());
-    out[44..48].copy_from_slice(&shape.scale.to_le_bytes());
-    out
+) -> MlaAttendParams {
+    MlaAttendParams {
+        tokens: shape.tokens as u32,
+        num_heads: shape.num_heads as u32,
+        kv_lora: shape.kv_lora as u32,
+        qk_rope: shape.qk_rope as u32,
+        p0: shape.p0 as u32,
+        mode,
+        window_size: window_size as u32,
+        ring_capacity: ring_capacity as u32,
+        max_keys: max_keys as u32,
+        cache_slots: cache_slots as u32,
+        num_splits: num_splits as u32,
+        scale: shape.scale,
+    }
 }
 
 /// Encode Absorbed MLA attention (causal, SWA-ring, or sparse key-list) with
@@ -1857,7 +2025,7 @@ pub fn encode_mla_vup_gate_with_backend(
         }
     };
 
-    let params = shape.to_bytes();
+    let params = shape.to_params();
     encoder.bind(0, ctx);
 
     // On non-TensorOps (Apple8) devices, `mla_vup_gate_q8_mma` beats `_decode`
@@ -1882,7 +2050,7 @@ pub fn encode_mla_vup_gate_with_backend(
                 encoder.bind(3, biases);
                 encoder.bind(4, linear_gate);
                 encoder.bind(5, out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_VUP_GATE_Q8_DECODE_KERNEL
             }
             MlaQuantWeight::Q4G64 {
@@ -1895,14 +2063,14 @@ pub fn encode_mla_vup_gate_with_backend(
                 encoder.bind(3, biases);
                 encoder.bind(4, linear_gate);
                 encoder.bind(5, out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_VUP_GATE_Q4_DECODE_KERNEL
             }
             MlaQuantWeight::Bf16 { weights } => {
                 encoder.bind(1, weights);
                 encoder.bind(2, linear_gate);
                 encoder.bind(3, out);
-                encoder.set_bytes(4, &params);
+                encoder.set_bytes(4, params.as_bytes());
                 MLA_VUP_GATE_BF16_DECODE_KERNEL
             }
         };
@@ -1922,7 +2090,7 @@ pub fn encode_mla_vup_gate_with_backend(
                 encoder.bind(3, biases);
                 encoder.bind(4, linear_gate);
                 encoder.bind(5, out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_VUP_GATE_Q8_MMA_KERNEL
             }
             (
@@ -1938,7 +2106,7 @@ pub fn encode_mla_vup_gate_with_backend(
                 encoder.bind(3, biases);
                 encoder.bind(4, linear_gate);
                 encoder.bind(5, out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_VUP_GATE_Q8_TENSOR_KERNEL
             }
             (
@@ -1954,7 +2122,7 @@ pub fn encode_mla_vup_gate_with_backend(
                 encoder.bind(3, biases);
                 encoder.bind(4, linear_gate);
                 encoder.bind(5, out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_VUP_GATE_Q4_MMA_KERNEL
             }
             (
@@ -1970,21 +2138,21 @@ pub fn encode_mla_vup_gate_with_backend(
                 encoder.bind(3, biases);
                 encoder.bind(4, linear_gate);
                 encoder.bind(5, out);
-                encoder.set_bytes(6, &params);
+                encoder.set_bytes(6, params.as_bytes());
                 MLA_VUP_GATE_Q4_TENSOR_KERNEL
             }
             (MlaQuantWeight::Bf16 { weights }, false) => {
                 encoder.bind(1, weights);
                 encoder.bind(2, linear_gate);
                 encoder.bind(3, out);
-                encoder.set_bytes(4, &params);
+                encoder.set_bytes(4, params.as_bytes());
                 MLA_VUP_GATE_BF16_MMA_KERNEL
             }
             (MlaQuantWeight::Bf16 { weights }, true) => {
                 encoder.bind(1, weights);
                 encoder.bind(2, linear_gate);
                 encoder.bind(3, out);
-                encoder.set_bytes(4, &params);
+                encoder.set_bytes(4, params.as_bytes());
                 MLA_VUP_GATE_BF16_TENSOR_KERNEL
             }
         };

@@ -59,40 +59,17 @@ pub struct CrossAttnArgs {
     pub out_offset_bytes: usize,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CrossAttnParams {
-    q_rows: u32,
-    kv_rows: u32,
-    num_heads: u32,
-    head_dim: u32,
-    scale: f32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
-}
-
-const CROSS_ATTN_PARAMS_BYTES: usize = size_of::<CrossAttnParams>();
-
-impl CrossAttnParams {
-    fn to_le_bytes(self) -> [u8; CROSS_ATTN_PARAMS_BYTES] {
-        let mut out = [0u8; CROSS_ATTN_PARAMS_BYTES];
-        let mut pos = 0;
-        for field in [
-            self.q_rows.to_le_bytes(),
-            self.kv_rows.to_le_bytes(),
-            self.num_heads.to_le_bytes(),
-            self.head_dim.to_le_bytes(),
-            self.scale.to_le_bytes(),
-            self.pad0.to_le_bytes(),
-            self.pad1.to_le_bytes(),
-            self.pad2.to_le_bytes(),
-        ] {
-            out[pos..pos + field.len()].copy_from_slice(&field);
-            pos += field.len();
-        }
-        debug_assert_eq!(pos, CROSS_ATTN_PARAMS_BYTES);
-        out
+metal_params! {
+    /// Mirrors `struct CrossAttnParams` in `crates/metal/kernels/nn_cross_attn.metal`.
+    struct CrossAttnParams {
+        q_rows: u32,
+        kv_rows: u32,
+        num_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
     }
 }
 
@@ -196,7 +173,7 @@ impl CrossAttnArgs {
         Ok(())
     }
 
-    fn params_bytes(&self) -> [u8; CROSS_ATTN_PARAMS_BYTES] {
+    fn params(&self) -> CrossAttnParams {
         CrossAttnParams {
             q_rows: self.q_rows as u32,
             kv_rows: self.kv_rows as u32,
@@ -207,7 +184,6 @@ impl CrossAttnArgs {
             pad1: 0,
             pad2: 0,
         }
-        .to_le_bytes()
     }
 }
 
@@ -276,12 +252,12 @@ fn encode_cross_attn_common(
     check_buffer_range("v", v, args.v_offset_bytes, kv_bytes, elem_bytes)?;
     check_buffer_range("out", out, args.out_offset_bytes, q_bytes, elem_bytes)?;
 
-    let params = args.params_bytes();
+    let params = args.params();
     encoder.bind_at(0, q, args.q_offset_bytes);
     encoder.bind_at(1, k, args.k_offset_bytes);
     encoder.bind_at(2, v, args.v_offset_bytes);
     encoder.bind_at(3, out, args.out_offset_bytes);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch_threadgroups(
         dtype.kernel(),
         args.num_heads,
@@ -411,7 +387,7 @@ mod tests {
 
         // Verify constant-buffer params length matches `size_of::<CrossAttnParams>()`
         // and a valid F32 dispatch completes cleanly on Metal.
-        assert_eq!(args.params_bytes().len(), size_of::<CrossAttnParams>());
+        assert_eq!(args.params().as_bytes().len(), size_of::<CrossAttnParams>());
         let enc_ok = dev.encode().unwrap();
         encode_cross_attn_f32(&enc_ok, args, &q_ok, &kv_ok, &kv_ok, &out_ok).unwrap();
         enc_ok.finish().unwrap();

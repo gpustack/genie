@@ -8,10 +8,11 @@
 
 use super::draft_select_tree::DRAFT_SELECT_MAX_WIDTH;
 use super::loop_ops::{
-    RelPosAttnSplitScratch, RelPosPagedAttentionLaunch, RelPosPagedLaneSlice, ATTN_FLAG_CLIP_KEYS,
-    ATTN_FLAG_GATE, ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE,
-    ATTN_FLAG_REL_CLIP, ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS,
-    ATTN_RELPOS_BF16_KV_REDUCE_KERNEL, MAX_BATCHED_STATE_LANES, MAX_SHORTCONV_BATCHED_ROWS,
+    BatchedLaneMaxPages, BatchedLaneMeta, RelPosAttnParams, RelPosAttnSplitScratch,
+    RelPosPagedAttentionLaunch, RelPosPagedLaneSlice, ATTN_FLAG_CLIP_KEYS, ATTN_FLAG_GATE,
+    ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE, ATTN_FLAG_REL_CLIP,
+    ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS, ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+    MAX_BATCHED_STATE_LANES, MAX_SHORTCONV_BATCHED_ROWS,
 };
 use super::relpos_prefill::MAX_RELPOS_FLASH_DIM;
 use super::{Buffer, Device, Encoder, GpuError};
@@ -247,14 +248,221 @@ impl Encoder<'_> {
     }
 }
 
-#[inline]
-fn push_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
+metal_params! {
+    #[allow(dead_code)]
+    struct RelPosSplitPagedInt8Params {
+        num_queries: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        start_pos: u32,
+        window_size: u32,
+        d_rel: u32,
+        rel_extent: u32,
+        flags: u32,
+        log_n_floor: u32,
+        log_alpha: f32,
+        qk_clip_threshold: f32,
+        rel_clip_threshold: f32,
+        value_rms_eps: f32,
+        pad0: u32,
+        pad1: u32,
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        max_pages: u32,
+        q_blocks: u32,
+        pad_align: u32,
+        split_range: u32,
+        prefix_page_end: u32,
+    }
 }
 
-#[inline]
-fn push_f32(buf: &mut Vec<u8>, v: f32) {
-    buf.extend_from_slice(&v.to_le_bytes());
+impl RelPosSplitPagedInt8Params {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn from_base(
+        base: RelPosAttnParams,
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        max_pages: u32,
+        q_blocks: u32,
+        pad_align: u32,
+        split_range: u32,
+        prefix_page_end: u32,
+    ) -> Self {
+        Self {
+            num_queries: base.num_queries,
+            num_q_heads: base.num_q_heads,
+            num_kv_heads: base.num_kv_heads,
+            head_dim: base.head_dim,
+            start_pos: base.start_pos,
+            window_size: base.window_size,
+            d_rel: base.d_rel,
+            rel_extent: base.rel_extent,
+            flags: base.flags,
+            log_n_floor: base.log_n_floor,
+            log_alpha: base.log_alpha,
+            qk_clip_threshold: base.qk_clip_threshold,
+            rel_clip_threshold: base.rel_clip_threshold,
+            value_rms_eps: base.v_rms_eps,
+            pad0: base.pad0,
+            pad1: base.pad1,
+            slot_bytes,
+            k_offset,
+            k_scale_offset,
+            v_offset,
+            v_scale_offset,
+            page_size,
+            max_pages,
+            q_blocks,
+            pad_align,
+            split_range,
+            prefix_page_end,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct RelPosSplitPagedInt8BatchedParams {
+        num_queries: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        start_pos: u32,
+        window_size: u32,
+        d_rel: u32,
+        rel_extent: u32,
+        flags: u32,
+        log_n_floor: u32,
+        log_alpha: f32,
+        qk_clip_threshold: f32,
+        rel_clip_threshold: f32,
+        value_rms_eps: f32,
+        pad0: u32,
+        pad1: u32,
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        max_pages: u32,
+        q_blocks: u32,
+        pad_align: u32,
+        split_range: u32,
+        prefix_page_end: u32,
+        num_lanes: u32,
+        max_q_blocks: u32,
+        has_tree: u32,
+        pad: u32,
+    }
+}
+
+impl RelPosSplitPagedInt8BatchedParams {
+    #[inline]
+    fn from_paged(
+        paged: RelPosSplitPagedInt8Params,
+        num_lanes: u32,
+        max_q_blocks: u32,
+        has_tree: u32,
+    ) -> Self {
+        Self {
+            num_queries: paged.num_queries,
+            num_q_heads: paged.num_q_heads,
+            num_kv_heads: paged.num_kv_heads,
+            head_dim: paged.head_dim,
+            start_pos: paged.start_pos,
+            window_size: paged.window_size,
+            d_rel: paged.d_rel,
+            rel_extent: paged.rel_extent,
+            flags: paged.flags,
+            log_n_floor: paged.log_n_floor,
+            log_alpha: paged.log_alpha,
+            qk_clip_threshold: paged.qk_clip_threshold,
+            rel_clip_threshold: paged.rel_clip_threshold,
+            value_rms_eps: paged.value_rms_eps,
+            pad0: paged.pad0,
+            pad1: paged.pad1,
+            slot_bytes: paged.slot_bytes,
+            k_offset: paged.k_offset,
+            k_scale_offset: paged.k_scale_offset,
+            v_offset: paged.v_offset,
+            v_scale_offset: paged.v_scale_offset,
+            page_size: paged.page_size,
+            max_pages: paged.max_pages,
+            q_blocks: paged.q_blocks,
+            pad_align: paged.pad_align,
+            split_range: paged.split_range,
+            prefix_page_end: paged.prefix_page_end,
+            num_lanes,
+            max_q_blocks,
+            has_tree,
+            pad: 0,
+        }
+    }
+}
+
+metal_params! {
+    #[allow(dead_code)]
+    struct RelPosSplitReduceParams {
+        num_queries: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        start_pos: u32,
+        window_size: u32,
+        d_rel: u32,
+        rel_extent: u32,
+        flags: u32,
+        log_n_floor: u32,
+        log_alpha: f32,
+        qk_clip_threshold: f32,
+        rel_clip_threshold: f32,
+        value_rms_eps: f32,
+        base_pad0: u32,
+        base_pad1: u32,
+        padded_rows: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+impl RelPosSplitReduceParams {
+    #[inline]
+    fn from_base(base: RelPosAttnParams, padded_rows: u32) -> Self {
+        Self {
+            num_queries: base.num_queries,
+            num_q_heads: base.num_q_heads,
+            num_kv_heads: base.num_kv_heads,
+            head_dim: base.head_dim,
+            start_pos: base.start_pos,
+            window_size: base.window_size,
+            d_rel: base.d_rel,
+            rel_extent: base.rel_extent,
+            flags: base.flags,
+            log_n_floor: base.log_n_floor,
+            log_alpha: base.log_alpha,
+            qk_clip_threshold: base.qk_clip_threshold,
+            rel_clip_threshold: base.rel_clip_threshold,
+            value_rms_eps: base.v_rms_eps,
+            base_pad0: base.pad0,
+            base_pad1: base.pad1,
+            padded_rows,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
+    }
 }
 
 #[inline]
@@ -510,8 +718,8 @@ fn choose_relpos_int8_tensor_split_plan(
 }
 
 struct ValidatedInt8SplitParams<'a> {
-    base_params: Vec<u8>,
-    paged_params: Vec<u8>,
+    base_params: RelPosAttnParams,
+    paged_params: RelPosSplitPagedInt8Params,
     r_queries: &'a Buffer,
     rel_proj: &'a Buffer,
     q_scale: &'a Buffer,
@@ -742,40 +950,40 @@ fn validate_relpos_int8_split_params<'a>(
         flags |= RELPOS_SPLIT_FLAG_TREE_META;
     }
 
-    let mut base_params = Vec::with_capacity(64);
-    push_u32(&mut base_params, cfg.num_queries as u32);
-    push_u32(&mut base_params, cfg.num_q_heads as u32);
-    push_u32(&mut base_params, cfg.num_kv_heads as u32);
-    push_u32(&mut base_params, cfg.head_dim as u32);
-    push_u32(&mut base_params, cfg.start_pos as u32);
-    push_u32(&mut base_params, cfg.window_size.unwrap_or(0) as u32);
-    push_u32(&mut base_params, d_rel as u32);
-    push_u32(&mut base_params, rel_extent as u32);
-    push_u32(&mut base_params, flags);
-    push_u32(&mut base_params, log_n_floor);
-    push_f32(&mut base_params, log_alpha);
-    push_f32(&mut base_params, qk_th);
-    push_f32(&mut base_params, rel_th);
-    push_f32(&mut base_params, v_eps);
-    push_u32(&mut base_params, total_splits);
-    push_u32(&mut base_params, pages_per_split);
-    debug_assert_eq!(base_params.len(), 64);
+    let base_params = RelPosAttnParams {
+        num_queries: cfg.num_queries as u32,
+        num_q_heads: cfg.num_q_heads as u32,
+        num_kv_heads: cfg.num_kv_heads as u32,
+        head_dim: cfg.head_dim as u32,
+        start_pos: cfg.start_pos as u32,
+        window_size: cfg.window_size.unwrap_or(0) as u32,
+        d_rel: d_rel as u32,
+        rel_extent: rel_extent as u32,
+        flags,
+        log_n_floor,
+        log_alpha,
+        qk_clip_threshold: qk_th,
+        rel_clip_threshold: rel_th,
+        v_rms_eps: v_eps,
+        pad0: total_splits,
+        pad1: pages_per_split,
+    };
 
     let split_range = (split_offset & 0xFFFF) | ((local_splits & 0xFFFF) << 16);
-    let mut paged_params = Vec::with_capacity(112);
-    paged_params.extend_from_slice(&base_params);
-    paged_params.extend_from_slice(&(cfg.layout.slot_bytes() as u64).to_le_bytes());
-    push_u32(&mut paged_params, cfg.layout.k_offset(cfg.attn_layer));
-    push_u32(&mut paged_params, cfg.layout.k_scale_offset(cfg.attn_layer));
-    push_u32(&mut paged_params, cfg.layout.v_offset(cfg.attn_layer));
-    push_u32(&mut paged_params, cfg.layout.v_scale_offset(cfg.attn_layer));
-    push_u32(&mut paged_params, cfg.layout.page_size as u32);
-    push_u32(&mut paged_params, cfg.max_pages as u32);
-    push_u32(&mut paged_params, q_blocks);
-    push_u32(&mut paged_params, pad_align);
-    push_u32(&mut paged_params, split_range);
-    push_u32(&mut paged_params, prefix_page_end);
-    debug_assert_eq!(paged_params.len(), 112);
+    let paged_params = RelPosSplitPagedInt8Params::from_base(
+        base_params,
+        cfg.layout.slot_bytes() as u64,
+        cfg.layout.k_offset(cfg.attn_layer),
+        cfg.layout.k_scale_offset(cfg.attn_layer),
+        cfg.layout.v_offset(cfg.attn_layer),
+        cfg.layout.v_scale_offset(cfg.attn_layer),
+        cfg.layout.page_size as u32,
+        cfg.max_pages as u32,
+        q_blocks,
+        pad_align,
+        split_range,
+        prefix_page_end,
+    );
 
     Ok(ValidatedInt8SplitParams {
         base_params,
@@ -796,7 +1004,7 @@ fn encode_relpos_int8_split_reduce(
     sinks: &Buffer,
     attn_gate: &Buffer,
     out_buf: &Buffer,
-    base_params: &[u8],
+    base_params: RelPosAttnParams,
     num_q_heads: usize,
     num_queries: usize,
     out_f16_padded_rows: Option<usize>,
@@ -807,20 +1015,14 @@ fn encode_relpos_int8_split_reduce(
         .is_some()
     {
         let padded = out_f16_padded_rows.unwrap_or(num_queries);
-        let mut rparams = Vec::with_capacity(80);
-        rparams.extend_from_slice(base_params);
-        push_u32(&mut rparams, padded as u32);
-        push_u32(&mut rparams, 0);
-        push_u32(&mut rparams, 0);
-        push_u32(&mut rparams, 0);
-        debug_assert_eq!(rparams.len(), 80);
+        let rparams = RelPosSplitReduceParams::from_base(base_params, padded as u32);
 
         encoder.bind(0, scratch.partial_v);
         encoder.bind(1, scratch.partial_ml);
         encoder.bind(2, sinks);
         encoder.bind(3, attn_gate);
         encoder.bind(4, out_buf);
-        encoder.set_bytes(5, &rparams);
+        encoder.set_bytes(5, rparams.as_bytes());
         return encoder.dispatch_threadgroups(
             ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL,
             num_q_heads.div_ceil(4),
@@ -838,7 +1040,7 @@ fn encode_relpos_int8_split_reduce(
     encoder.bind(2, sinks);
     encoder.bind(3, attn_gate);
     encoder.bind(4, out_buf);
-    encoder.set_bytes(5, base_params);
+    encoder.set_bytes(5, base_params.as_bytes());
     encoder.dispatch_threadgroups(
         ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
         num_q_heads,
@@ -1082,9 +1284,9 @@ fn encode_relpos_paged_int8_tensor_gqa_split_with_width(
             encoder.bind(11, dst_out);
             if let Some(tm) = tree_meta {
                 encoder.bind(12, tm);
-                encoder.set_bytes(13, &v.paged_params);
+                encoder.set_bytes(13, v.paged_params.as_bytes());
             } else {
-                encoder.set_bytes(12, &v.paged_params);
+                encoder.set_bytes(12, v.paged_params.as_bytes());
             }
             encoder.dispatch_threadgroups(
                 kernel_name,
@@ -1118,7 +1320,7 @@ fn encode_relpos_paged_int8_tensor_gqa_split_with_width(
             encoder.bind(4, scratch.partial_v);
             encoder.bind(5, scratch.partial_ml);
             encoder.bind(6, tree_meta.unwrap_or(cfg.q));
-            encoder.set_bytes(7, &vp.paged_params);
+            encoder.set_bytes(7, vp.paged_params.as_bytes());
             encoder.dispatch_threadgroups(
                 prefix_kernel,
                 cfg.num_kv_heads * prefix_splits * q_blocks,
@@ -1151,9 +1353,9 @@ fn encode_relpos_paged_int8_tensor_gqa_split_with_width(
             encoder.bind(11, dst_out);
             if let Some(tm) = tree_meta {
                 encoder.bind(12, tm);
-                encoder.set_bytes(13, &vt.paged_params);
+                encoder.set_bytes(13, vt.paged_params.as_bytes());
             } else {
-                encoder.set_bytes(12, &vt.paged_params);
+                encoder.set_bytes(12, vt.paged_params.as_bytes());
             }
             encoder.dispatch_threadgroups(
                 kernel_name,
@@ -1172,7 +1374,7 @@ fn encode_relpos_paged_int8_tensor_gqa_split_with_width(
             reduce_meta.sinks,
             reduce_meta.attn_gate,
             dst_out,
-            &reduce_meta.base_params,
+            reduce_meta.base_params,
             cfg.num_q_heads,
             cfg.num_queries,
             out_f16.map(|(_, pr)| pr),
@@ -1506,25 +1708,27 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
     }
     let dst_out = out_f16.map_or(base_cfg.out, |(b, _)| b);
 
-    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
-    let mut lane_max_pages = Vec::with_capacity(lanes.len() * 4);
-    for l in lanes {
-        push_u32(&mut lane_meta, l.row_offset as u32);
-        push_u32(&mut lane_meta, l.rows as u32);
-        push_u32(&mut lane_meta, l.start_pos as u32);
-        push_u32(&mut lane_meta, l.window_size.unwrap_or(0) as u32);
-        push_u32(&mut lane_max_pages, l.max_pages as u32);
+    let mut lane_meta = BatchedLaneMeta::zeroed();
+    let mut lane_max_pages = BatchedLaneMaxPages::zeroed();
+    for (idx, l) in lanes.iter().enumerate() {
+        lane_meta.lanes[idx] = [
+            l.row_offset as u32,
+            l.rows as u32,
+            l.start_pos as u32,
+            l.window_size.unwrap_or(0) as u32,
+        ];
+        lane_max_pages.max_pages[idx] = l.max_pages as u32;
     }
+    let lane_meta_bytes = lane_meta.as_bytes_for(lanes.len());
+    let lane_max_pages_bytes = lane_max_pages.as_bytes_for(lanes.len());
 
-    let build_bparams = |paged: &[u8]| -> Vec<u8> {
-        let mut bparams = Vec::with_capacity(128);
-        bparams.extend_from_slice(paged);
-        push_u32(&mut bparams, lanes.len() as u32);
-        push_u32(&mut bparams, max_q_blocks as u32);
-        push_u32(&mut bparams, u32::from(tree_meta.is_some()));
-        push_u32(&mut bparams, 0u32);
-        debug_assert_eq!(bparams.len(), 128);
-        bparams
+    let build_bparams = |paged: RelPosSplitPagedInt8Params| -> RelPosSplitPagedInt8BatchedParams {
+        RelPosSplitPagedInt8BatchedParams::from_paged(
+            paged,
+            lanes.len() as u32,
+            max_q_blocks as u32,
+            u32::from(tree_meta.is_some()),
+        )
     };
 
     let fb_pt = lanes[0].page_table;
@@ -1544,7 +1748,7 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
                 tree_meta.is_some(),
                 out_f16,
             )?;
-            let bparams = build_bparams(&v.paged_params);
+            let bparams = build_bparams(v.paged_params);
             encoder.bind(0, base_cfg.q);
             encoder.bind(1, base_cfg.pool);
             encoder.bind(2, v.r_queries);
@@ -1561,13 +1765,13 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
             }
             if let Some(tm) = tree_meta {
                 encoder.bind(19, tm);
-                encoder.set_bytes(20, &bparams);
-                encoder.set_bytes(21, &lane_meta);
-                encoder.set_bytes(22, &lane_max_pages);
+                encoder.set_bytes(20, bparams.as_bytes());
+                encoder.set_bytes(21, lane_meta_bytes);
+                encoder.set_bytes(22, lane_max_pages_bytes);
             } else {
-                encoder.set_bytes(19, &bparams);
-                encoder.set_bytes(20, &lane_meta);
-                encoder.set_bytes(21, &lane_max_pages);
+                encoder.set_bytes(19, bparams.as_bytes());
+                encoder.set_bytes(20, lane_meta_bytes);
+                encoder.set_bytes(21, lane_max_pages_bytes);
             }
             encoder.dispatch_threadgroups(
                 b8_kernel,
@@ -1594,7 +1798,7 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
                 tree_meta.is_some(),
                 out_f16,
             )?;
-            let bp_prefix = build_bparams(&vp.paged_params);
+            let bp_prefix = build_bparams(vp.paged_params);
             encoder.bind(0, base_cfg.q);
             encoder.bind(1, base_cfg.pool);
             encoder.bind(2, vp.q_scale);
@@ -1604,9 +1808,9 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
                 encoder.bind(5 + idx, lanes.get(idx).map_or(fb_pt, |l| l.page_table));
             }
             encoder.bind(13, tree_meta.unwrap_or(base_cfg.q));
-            encoder.set_bytes(14, &bp_prefix);
-            encoder.set_bytes(15, &lane_meta);
-            encoder.set_bytes(16, &lane_max_pages);
+            encoder.set_bytes(14, bp_prefix.as_bytes());
+            encoder.set_bytes(15, lane_meta_bytes);
+            encoder.set_bytes(16, lane_max_pages_bytes);
             encoder.dispatch_threadgroups(
                 b8_prefix_kernel,
                 base_cfg.num_kv_heads * prefix_splits * max_q_blocks,
@@ -1625,7 +1829,7 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
                 tree_meta.is_some(),
                 out_f16,
             )?;
-            let bp_tail = build_bparams(&vt.paged_params);
+            let bp_tail = build_bparams(vt.paged_params);
             encoder.bind(0, base_cfg.q);
             encoder.bind(1, base_cfg.pool);
             encoder.bind(2, vt.r_queries);
@@ -1642,13 +1846,13 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
             }
             if let Some(tm) = tree_meta {
                 encoder.bind(19, tm);
-                encoder.set_bytes(20, &bp_tail);
-                encoder.set_bytes(21, &lane_meta);
-                encoder.set_bytes(22, &lane_max_pages);
+                encoder.set_bytes(20, bp_tail.as_bytes());
+                encoder.set_bytes(21, lane_meta_bytes);
+                encoder.set_bytes(22, lane_max_pages_bytes);
             } else {
-                encoder.set_bytes(19, &bp_tail);
-                encoder.set_bytes(20, &lane_meta);
-                encoder.set_bytes(21, &lane_max_pages);
+                encoder.set_bytes(19, bp_tail.as_bytes());
+                encoder.set_bytes(20, lane_meta_bytes);
+                encoder.set_bytes(21, lane_max_pages_bytes);
             }
             encoder.dispatch_threadgroups(
                 b8_kernel,
@@ -1667,7 +1871,7 @@ fn encode_relpos_paged_int8_tensor_gqa_split_batched_impl(
             reduce_meta.sinks,
             reduce_meta.attn_gate,
             dst_out,
-            &reduce_meta.base_params,
+            reduce_meta.base_params,
             base_cfg.num_q_heads,
             base_cfg.num_queries,
             out_f16.map(|(_, pr)| pr),
@@ -1722,7 +1926,7 @@ pub fn encode_pack_relpos_gpu_tree_inputs(
         )));
     }
     let mut max_token_end = 0usize;
-    let mut lane_params_bytes = Vec::with_capacity(lanes.len() * 16);
+    let mut lane_params = BatchedLaneMeta::zeroed();
     for (idx, lane) in lanes.iter().enumerate() {
         if lane.fixed_width == 0 || lane.fixed_width > DRAFT_SELECT_MAX_WIDTH {
             return Err(GpuError::Encode(format!(
@@ -1750,10 +1954,7 @@ pub fn encode_pack_relpos_gpu_tree_inputs(
             .map_err(|_| GpuError::Encode("start_step exceeds u32".into()))?;
         let ring_slots_u32 = u32::try_from(lane.ring_slots)
             .map_err(|_| GpuError::Encode("ring_slots exceeds u32".into()))?;
-        push_u32(&mut lane_params_bytes, fixed_w_u32);
-        push_u32(&mut lane_params_bytes, row_off_u32);
-        push_u32(&mut lane_params_bytes, start_step_u32);
-        push_u32(&mut lane_params_bytes, ring_slots_u32);
+        lane_params.lanes[idx] = [fixed_w_u32, row_off_u32, start_step_u32, ring_slots_u32];
     }
 
     let tree_elems = lanes.len() * DRAFT_SELECT_MAX_WIDTH;
@@ -1782,7 +1983,7 @@ pub fn encode_pack_relpos_gpu_tree_inputs(
     encoder.bind(5, buffers.token_ids);
     encoder.bind(6, buffers.tree_attn_meta);
     encoder.bind(7, buffers.tree_sconv_slots);
-    encoder.set_bytes(8, &lane_params_bytes);
+    encoder.set_bytes(8, lane_params.as_bytes_for(lanes.len()));
     encoder.set_u32x4(
         9,
         [lanes.len() as u32, MAX_SHORTCONV_BATCHED_ROWS as u32, 0, 0],

@@ -11,6 +11,8 @@
 //! ever has to merge into another task's file.
 
 pub mod attribution;
+#[macro_use]
+pub(crate) mod params;
 // The ANE lane's staging, packing and joining kernels. The module binds the
 // kernels and computes nothing; its only device access is the two event
 // selectors `nn` messages on its behalf, so it carries the same checked

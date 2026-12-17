@@ -79,6 +79,62 @@ pub struct IhcShape {
     pub hc_magnitude: f32,
 }
 
+metal_params! {
+    /// Mirrors `struct IhcParams` in `crates/metal/kernels/nn_ihc_engram.metal`.
+    struct IhcParams {
+        tokens: u32,
+        hidden_size: u32,
+        rms_eps: f32,
+        hc_eps: f32,
+        hc_magnitude: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct IhcPostParams` in `crates/metal/kernels/nn_ihc_engram.metal`.
+    struct IhcPostParams {
+        tokens: u32,
+        hidden_size: u32,
+        branch_stride: u32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct NgramNormParams` in `crates/metal/kernels/nn_ihc_engram.metal`.
+    struct NgramNormParams {
+        tokens: u32,
+        num_heads: u32,
+        head_dim: u32,
+        eps: f32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct NgramGateParams` in `crates/metal/kernels/nn_ihc_engram.metal`.
+    struct NgramGateParams {
+        tokens: u32,
+        hidden_size: u32,
+        valid_heads: u32,
+        has_bias: u32,
+        eps: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `constant uint2& dims` in `ihc_expand_4stream_f32`.
+    struct IhcExpandDims {
+        tokens: u32,
+        hidden_size: u32,
+    }
+}
+
 impl IhcShape {
     pub fn new(
         tokens: usize,
@@ -110,19 +166,22 @@ impl IhcShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&self.rms_eps.to_le_bytes());
-        out[12..16].copy_from_slice(&self.hc_eps.to_le_bytes());
-        out[16..20].copy_from_slice(&self.hc_magnitude.to_le_bytes());
-        out
+    fn to_params(self) -> IhcParams {
+        IhcParams {
+            tokens: self.tokens as u32,
+            hidden_size: self.hidden_size as u32,
+            rms_eps: self.rms_eps,
+            hc_eps: self.hc_eps,
+            hc_magnitude: self.hc_magnitude,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
     }
 
-    fn to_bytes_with_splits(self, num_splits: u32) -> [u8; 32] {
-        let mut out = self.to_bytes();
-        out[20..24].copy_from_slice(&num_splits.to_le_bytes());
+    fn to_params_with_splits(self, num_splits: u32) -> IhcParams {
+        let mut out = self.to_params();
+        out.pad0 = num_splits;
         out
     }
 }
@@ -156,13 +215,13 @@ impl NgramNormShape {
         })
     }
 
-    fn to_bytes(self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&self.eps.to_le_bytes());
-        out
+    fn to_params(self) -> NgramNormParams {
+        NgramNormParams {
+            tokens: self.tokens as u32,
+            num_heads: self.num_heads as u32,
+            head_dim: self.head_dim as u32,
+            eps: self.eps,
+        }
     }
 }
 
@@ -195,14 +254,17 @@ impl NgramGateShape {
         })
     }
 
-    fn to_bytes(self, has_bias: bool) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.valid_heads as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&u32::from(has_bias).to_le_bytes());
-        out[16..20].copy_from_slice(&self.eps.to_le_bytes());
-        out
+    fn to_params(self, has_bias: bool) -> NgramGateParams {
+        NgramGateParams {
+            tokens: self.tokens as u32,
+            hidden_size: self.hidden_size as u32,
+            valid_heads: self.valid_heads as u32,
+            has_bias: u32::from(has_bias),
+            eps: self.eps,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
     }
 }
 
@@ -230,12 +292,13 @@ pub fn encode_ihc_expand_4stream(
         elems * IHC_NUM_STREAMS * size_of::<f32>(),
         "ihc_expand_4stream dst_4stream_f32",
     )?;
-    let mut dims = [0u8; 8];
-    dims[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    dims[4..8].copy_from_slice(&(hidden_size as u32).to_le_bytes());
+    let dims = IhcExpandDims {
+        tokens: tokens as u32,
+        hidden_size: hidden_size as u32,
+    };
     encoder.bind(0, src_f32);
     encoder.bind(1, dst_4stream_f32);
-    encoder.set_bytes(2, &dims);
+    encoder.set_bytes(2, dims.as_bytes());
     encoder.dispatch_1d(IHC_EXPAND_4STREAM_KERNEL, elems)
 }
 
@@ -292,11 +355,11 @@ pub fn encode_ihc_pre_reduce(
     if use_splitk {
         let max_by_buf = (shape.hidden_size / 9).max(1);
         let num_splits = (shape.hidden_size / 128).clamp(2, 32).min(max_by_buf);
-        let params = shape.to_bytes_with_splits(num_splits as u32);
+        let params = shape.to_params_with_splits(num_splits as u32);
         encoder.bind(0, x_4stream);
         encoder.bind(1, hc_fn);
         encoder.bind(2, cur_out);
-        encoder.set_bytes(3, &params);
+        encoder.set_bytes(3, params.as_bytes());
         encoder.dispatch_threadgroups(
             IHC_PRE_REDUCE_SPLITK_PART_KERNEL,
             num_splits,
@@ -308,7 +371,7 @@ pub fn encode_ihc_pre_reduce(
         encoder.bind(2, hc_base);
         encoder.bind(3, cur_out);
         encoder.bind(4, post_out);
-        encoder.set_bytes(5, &params);
+        encoder.set_bytes(5, params.as_bytes());
         return encoder.dispatch_threadgroups(
             IHC_PRE_REDUCE_SPLITK_REDUCE_KERNEL,
             shape.tokens,
@@ -323,7 +386,7 @@ pub fn encode_ihc_pre_reduce(
     encoder.bind(3, hc_base);
     encoder.bind(4, cur_out);
     encoder.bind(5, post_out);
-    encoder.set_bytes(6, &shape.to_bytes());
+    encoder.set_bytes(6, shape.to_params().as_bytes());
     if shape.tokens >= 4 {
         encoder.dispatch_threadgroups(IHC_PRE_REDUCE_BLK4_KERNEL, shape.tokens.div_ceil(4), 1, 256)
     } else {
@@ -360,14 +423,16 @@ pub fn encode_ihc_post_scatter(
         tokens * IHC_NUM_STREAMS * size_of::<f32>(),
         "ihc_post_scatter post",
     )?;
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
-    params[4..8].copy_from_slice(&(hidden_size as u32).to_le_bytes());
-    params[8..12].copy_from_slice(&(hidden_size as u32).to_le_bytes());
+    let params = IhcPostParams {
+        tokens: tokens as u32,
+        hidden_size: hidden_size as u32,
+        branch_stride: hidden_size as u32,
+        pad0: 0,
+    };
     encoder.bind(0, x_4stream);
     encoder.bind(1, branch_out);
     encoder.bind(2, post);
-    encoder.set_bytes(3, &params);
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         IHC_POST_SCATTER_KERNEL,
         hidden_size.div_ceil(1024),
@@ -418,7 +483,7 @@ pub fn encode_ihc_head_reduce(
     encoder.bind(2, hc_head_scale);
     encoder.bind(3, hc_head_base);
     encoder.bind(4, out);
-    encoder.set_bytes(5, &shape.to_bytes());
+    encoder.set_bytes(5, shape.to_params().as_bytes());
     encoder.dispatch_threadgroups(IHC_HEAD_REDUCE_KERNEL, shape.tokens, 1, 256)
 }
 
@@ -459,7 +524,7 @@ pub fn encode_ngram_per_head_norm(
     encoder.bind(1, lookup_per_head_norms);
     encoder.bind(2, valid_mask_u8);
     encoder.bind(3, out_f32);
-    encoder.set_bytes(4, &shape.to_bytes());
+    encoder.set_bytes(4, shape.to_params().as_bytes());
     let kernel = match row_dtype {
         NgramRowDtype::Bf16 => NGRAM_PER_HEAD_NORM_BF16_KERNEL,
         NgramRowDtype::F32 => NGRAM_PER_HEAD_NORM_F32_KERNEL,
@@ -535,7 +600,7 @@ pub fn encode_ngram_gate_apply_4stream(
     encoder.bind(9, unified_pre_gamma);
     encoder.bind(10, unified_per_hc_scales);
     encoder.bind(11, valid_mask_u8);
-    encoder.set_bytes(12, &shape.to_bytes(kv_biases.is_some()));
+    encoder.set_bytes(12, shape.to_params(kv_biases.is_some()).as_bytes());
     encoder.dispatch_threadgroups(
         NGRAM_GATE_APPLY_4STREAM_KERNEL,
         IHC_NUM_STREAMS,

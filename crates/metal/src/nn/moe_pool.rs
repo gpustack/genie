@@ -1446,23 +1446,44 @@ pub fn encode_moe_scatter_wave_y(
     }
 
     let src_rows = (src_expert_y.len() / row_bytes).min(u32::MAX as usize) as u32;
-    let mut params = Vec::with_capacity(16);
-    params.extend_from_slice(&total_assign_u32.to_le_bytes());
-    params.extend_from_slice(&hidden_u32.to_le_bytes());
-    params.extend_from_slice(&src_rows.to_le_bytes());
-    params.extend_from_slice(&0u32.to_le_bytes());
+    let params = MoeScatterWaveParams {
+        total_assign: total_assign_u32,
+        hidden_size: hidden_u32,
+        src_rows,
+        pad1: 0,
+    };
 
     encoder.bind(0, wave_slot_ids);
     encoder.bind(1, assign_to_grouped);
     encoder.bind(2, src_expert_y);
     encoder.bind(3, dst_wave_expert_y);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     let kernel = if expert_y_bf16 {
         MOE_SCATTER_WAVE_Y_BF16_KERNEL
     } else {
         MOE_SCATTER_WAVE_Y_F32_KERNEL
     };
     encoder.dispatch(kernel, hidden_size.div_ceil(4), total_assign, 1)
+}
+
+metal_params! {
+    /// Mirrors `struct MoeScatterWaveParams` in `crates/metal/kernels/nn_moe_grouped.metal`.
+    struct MoeScatterWaveParams {
+        total_assign: u32,
+        hidden_size: u32,
+        src_rows: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MoeInterleaveW13Params` in `crates/metal/kernels/nn_moe_grouped.metal`.
+    struct MoeInterleaveW13Params {
+        count: u32,
+        half_rows: u32,
+        row_u16s: u32,
+        slot_count: u32,
+    }
 }
 
 /// Standalone bounds-checked wrapper for `moe_interleave_w13_slots`.
@@ -1517,17 +1538,18 @@ pub fn encode_moe_interleave_w13_slots(
         ));
     }
 
-    let mut params = Vec::with_capacity(16);
-    params.extend_from_slice(&count_u32.to_le_bytes());
-    params.extend_from_slice(&half_rows_u32.to_le_bytes());
-    params.extend_from_slice(&row_u16s_u32.to_le_bytes());
-    params.extend_from_slice(&slot_count_u32.to_le_bytes());
+    let params = MoeInterleaveW13Params {
+        count: count_u32,
+        half_rows: half_rows_u32,
+        row_u16s: row_u16s_u32,
+        slot_count: slot_count_u32,
+    };
 
     encoder.bind(0, dst_slots);
     encoder.bind(1, src_gate);
     encoder.bind(2, src_up);
     encoder.bind(3, dst_w13);
-    encoder.set_bytes(4, &params);
+    encoder.set_bytes(4, params.as_bytes());
     encoder.dispatch(
         MOE_INTERLEAVE_W13_SLOTS_KERNEL,
         row_u16s.div_ceil(4),

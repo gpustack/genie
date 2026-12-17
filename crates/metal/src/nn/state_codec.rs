@@ -151,24 +151,15 @@ impl StateCodecShape {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MetalStateCodecParams {
-    state_layer_bytes: u64,
-    codes_layer_bytes: u64,
-    scales_offset: u64,
-    threads_per_layer: u32,
-    padding: u32,
-}
-
-fn params_bytes(params: MetalStateCodecParams) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out[0..8].copy_from_slice(&params.state_layer_bytes.to_le_bytes());
-    out[8..16].copy_from_slice(&params.codes_layer_bytes.to_le_bytes());
-    out[16..24].copy_from_slice(&params.scales_offset.to_le_bytes());
-    out[24..28].copy_from_slice(&params.threads_per_layer.to_le_bytes());
-    out[28..32].copy_from_slice(&params.padding.to_le_bytes());
-    out
+metal_params! {
+    /// Mirrors `struct StateCodecParams` in `crates/metal/kernels/nn_state_codec.metal`.
+    struct MetalStateCodecParams {
+        state_layer_bytes: u64,
+        codes_layer_bytes: u64,
+        scales_offset: u64,
+        threads_per_layer: u32,
+        padding: u32,
+    }
 }
 
 fn check_layer_extents(
@@ -235,7 +226,7 @@ pub fn encode_state_codec_quantize_i8_b32(
     };
     encoder.bind_at(0, src_f32, src_offset);
     encoder.bind_at(1, dst_codes, dst_offset);
-    encoder.set_bytes(2, &params_bytes(params));
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_threadgroups(
         STATE_CODEC_QUANTIZE_I8_B32_KERNEL,
         threads_per_layer.div_ceil(STATE_CODEC_TG_THREADS),
@@ -284,7 +275,7 @@ pub fn encode_state_codec_dequantize_i8_b32(
     };
     encoder.bind_at(0, src_codes, src_offset);
     encoder.bind_at(1, dst_f32, dst_offset);
-    encoder.set_bytes(2, &params_bytes(params));
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_threadgroups(
         STATE_CODEC_DEQUANTIZE_I8_B32_KERNEL,
         threads_per_layer.div_ceil(STATE_CODEC_TG_THREADS),
@@ -332,7 +323,7 @@ pub fn encode_state_codec_f32_to_bf16(
     };
     encoder.bind_at(0, src_f32, src_offset);
     encoder.bind_at(1, dst_bf16, dst_offset);
-    encoder.set_bytes(2, &params_bytes(params));
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_threadgroups(
         STATE_CODEC_ENCODE_BF16_KERNEL,
         threads_per_layer.div_ceil(STATE_CODEC_TG_THREADS),
@@ -381,7 +372,7 @@ pub fn encode_state_codec_bf16_to_f32(
     };
     encoder.bind_at(0, src_bf16, src_offset);
     encoder.bind_at(1, dst_f32, dst_offset);
-    encoder.set_bytes(2, &params_bytes(params));
+    encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_threadgroups(
         STATE_CODEC_DECODE_BF16_KERNEL,
         threads_per_layer.div_ceil(STATE_CODEC_TG_THREADS),

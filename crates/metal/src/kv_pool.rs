@@ -1147,98 +1147,121 @@ impl Drop for PhysicalPage {
 // Kernel parameter structs (layout-matched with `nn_attn_paged.metal`)
 // ---------------------------------------------------------------------------
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedKvWriteParams {
-    slot_bytes: u64,
-    data_offset: u32,
-    scale_offset: u32,
-    page_size: u32,
-    kheads: u32,
-    head_dim: u32,
-    tokens: u32,
-    token_base: u32,
-    rotary_dim: u32,
-    rotary_angle: u32,
-    theta_base: f32,
-}
-
-impl PagedKvWriteParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with no uninitialized padding
-        // (u64 + 9*u32 + f32 = 8 + 40 = 48 bytes, naturally aligned).
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
+metal_params! {
+    struct PagedKvWriteParams {
+        slot_bytes: u64,
+        data_offset: u32,
+        scale_offset: u32,
+        page_size: u32,
+        kheads: u32,
+        head_dim: u32,
+        tokens: u32,
+        token_base: u32,
+        rotary_dim: u32,
+        rotary_angle: u32,
+        theta_base: f32,
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedAttnParams {
-    slot_bytes: u64,
-    k_offset: u32,
-    k_scale_offset: u32,
-    v_offset: u32,
-    v_scale_offset: u32,
-    page_size: u32,
-    tokens: u32,
-    qheads: u32,
-    kheads: u32,
-    head_dim: u32,
-    offset: u32,
-    splits: u32,
-    chunk: u32,
-    scale: f32,
-    _pad: u32,
-}
-
-impl PagedAttnParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` so
-        // every byte in the 64-byte representation is initialized.
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
+metal_params! {
+    struct PagedAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        tokens: u32,
+        qheads: u32,
+        kheads: u32,
+        head_dim: u32,
+        offset: u32,
+        splits: u32,
+        chunk: u32,
+        scale: f32,
+        _pad: u32,
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedMultirowAttnParams {
-    slot_bytes: u64,
-    k_offset: u32,
-    k_scale_offset: u32,
-    v_offset: u32,
-    v_scale_offset: u32,
-    page_size: u32,
-    qheads_qlen: u32,
-    kheads_headdim: u32,
-    offset: u32,
-    splits: u32,
-    chunk: u32,
-    rg_rowspadded: u32,
-    ds_nsg: u32,
-    scale: f32,
-    _pad: u32,
+metal_params! {
+    struct PagedMultirowAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        qheads_qlen: u32,
+        kheads_headdim: u32,
+        offset: u32,
+        splits: u32,
+        chunk: u32,
+        rg_rowspadded: u32,
+        ds_nsg: u32,
+        scale: f32,
+        _pad: u32,
+    }
 }
 
-impl PagedMultirowAttnParams {
-    fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` so
-        // every byte in the 64-byte representation is initialized.
-        unsafe {
-            std::slice::from_raw_parts(
-                (self as *const Self).cast::<u8>(),
-                std::mem::size_of::<Self>(),
-            )
-        }
+metal_params! {
+    struct PagedBatchQkvWriteParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        page_table_stride: u32,
+        num_lanes: u32,
+        max_rows: u32,
+        qheads: u32,
+        kheads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        theta_base: f32,
+        _pad: u32,
+    }
+}
+
+metal_params! {
+    struct PagedBatchMultirowAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        page_table_stride: u32,
+        num_lanes: u32,
+        max_splits: u32,
+        qheads: u32,
+        kheads: u32,
+        head_dim: u32,
+        row_groups: u32,
+        rows_padded: u32,
+        ds_nsg: u32,
+        scale: f32,
+        _pad: u32,
+    }
+}
+
+metal_params! {
+    struct PagedBatchDecodeAttnParams {
+        slot_bytes: u64,
+        k_offset: u32,
+        k_scale_offset: u32,
+        v_offset: u32,
+        v_scale_offset: u32,
+        page_size: u32,
+        page_table_stride: u32,
+        num_lanes: u32,
+        qheads: u32,
+        kheads: u32,
+        head_dim: u32,
+        scale: f32,
+        has_gate: u32,
+        _pad1: u32,
+        _pad2: u32,
     }
 }
 
@@ -1246,6 +1269,9 @@ const _: () = {
     assert!(std::mem::size_of::<PagedKvWriteParams>() == 48);
     assert!(std::mem::size_of::<PagedAttnParams>() == 64);
     assert!(std::mem::size_of::<PagedMultirowAttnParams>() == 64);
+    assert!(std::mem::size_of::<PagedBatchQkvWriteParams>() == 64);
+    assert!(std::mem::size_of::<PagedBatchMultirowAttnParams>() == 72);
+    assert!(std::mem::size_of::<PagedBatchDecodeAttnParams>() == 64);
 };
 
 // ---------------------------------------------------------------------------
@@ -1760,22 +1786,23 @@ pub fn encode_rope_qkv_paged_batch_tree(
     if cfg.num_lanes == 0 || cfg.max_rows == 0 {
         return Ok(());
     }
-    let mut bytes = [0u8; 64];
-    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
-    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
-    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
-    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
-    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
-    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
-    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
-    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
-    bytes[36..40].copy_from_slice(&(cfg.max_rows as u32).to_le_bytes());
-    bytes[40..44].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
-    bytes[44..48].copy_from_slice(&(layout.kv_heads as u32).to_le_bytes());
-    bytes[48..52].copy_from_slice(&(layout.head_dim as u32).to_le_bytes());
-    bytes[52..56].copy_from_slice(&(cfg.rotary_dim as u32).to_le_bytes());
-    bytes[56..60].copy_from_slice(&cfg.theta_base.to_le_bytes());
-    bytes[60..64].copy_from_slice(&0u32.to_le_bytes());
+    let params = PagedBatchQkvWriteParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        page_table_stride: cfg.page_table_stride as u32,
+        num_lanes: cfg.num_lanes as u32,
+        max_rows: cfg.max_rows as u32,
+        qheads: cfg.num_q_heads as u32,
+        kheads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        rotary_dim: cfg.rotary_dim as u32,
+        theta_base: cfg.theta_base,
+        _pad: 0,
+    };
 
     encoder.bind(0, q_in);
     encoder.bind(1, q_out);
@@ -1784,7 +1811,7 @@ pub fn encode_rope_qkv_paged_batch_tree(
     encoder.bind(4, pool);
     encoder.bind(5, page_tables);
     encoder.bind(6, lanes_buf);
-    encoder.set_bytes(7, &bytes);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups2d(
         layout.format.rope_qkv_batch_tree_kernel(),
         cfg.num_lanes * cfg.max_rows,
@@ -1825,24 +1852,25 @@ pub fn encode_attention_multirow_paged_batch_tree(
     }
     let plan = cfg.plan;
     let ds_nsg = ((plan.ds as u32) << 16) | (plan.nsg as u32);
-    let mut bytes = [0u8; 72];
-    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
-    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
-    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
-    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
-    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
-    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
-    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
-    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
-    bytes[36..40].copy_from_slice(&(cfg.max_splits as u32).to_le_bytes());
-    bytes[40..44].copy_from_slice(&(plan.qheads as u32).to_le_bytes());
-    bytes[44..48].copy_from_slice(&(plan.kheads as u32).to_le_bytes());
-    bytes[48..52].copy_from_slice(&(plan.head_dim as u32).to_le_bytes());
-    bytes[52..56].copy_from_slice(&(plan.row_groups as u32).to_le_bytes());
-    bytes[56..60].copy_from_slice(&(plan.rows_padded as u32).to_le_bytes());
-    bytes[60..64].copy_from_slice(&ds_nsg.to_le_bytes());
-    bytes[64..68].copy_from_slice(&cfg.scale.to_le_bytes());
-    bytes[68..72].copy_from_slice(&0u32.to_le_bytes());
+    let params = PagedBatchMultirowAttnParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        page_table_stride: cfg.page_table_stride as u32,
+        num_lanes: cfg.num_lanes as u32,
+        max_splits: cfg.max_splits as u32,
+        qheads: plan.qheads as u32,
+        kheads: plan.kheads as u32,
+        head_dim: plan.head_dim as u32,
+        row_groups: plan.row_groups as u32,
+        rows_padded: plan.rows_padded as u32,
+        ds_nsg,
+        scale: cfg.scale,
+        _pad: 0,
+    };
 
     let kernel = layout.format.attention_multirow_batch_tree_kernel(plan.ds);
     encoder.bind(0, q);
@@ -1852,7 +1880,7 @@ pub fn encode_attention_multirow_paged_batch_tree(
     encoder.bind(4, meta);
     encoder.bind(5, out);
     encoder.bind(6, lanes_buf);
-    encoder.set_bytes(7, &bytes);
+    encoder.set_bytes(7, params.as_bytes());
     encoder.dispatch_threadgroups2d(
         kernel,
         plan.kheads * plan.row_groups,
@@ -1866,7 +1894,7 @@ pub fn encode_attention_multirow_paged_batch_tree(
         encoder.bind(1, meta);
         encoder.bind(2, out);
         encoder.bind(3, lanes_buf);
-        encoder.set_bytes(4, &bytes);
+        encoder.set_bytes(4, params.as_bytes());
         encoder.dispatch_threadgroups2d(
             PAGED_MULTIROW_COMBINE_BATCH_KERNEL,
             plan.rows,
@@ -1908,22 +1936,23 @@ pub fn encode_rope_qgate_kv_paged_batch(
     if cfg.num_lanes == 0 || cfg.max_rows == 0 {
         return Ok(());
     }
-    let mut bytes = [0u8; 64];
-    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
-    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
-    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
-    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
-    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
-    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
-    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
-    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
-    bytes[36..40].copy_from_slice(&(cfg.max_rows as u32).to_le_bytes());
-    bytes[40..44].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
-    bytes[44..48].copy_from_slice(&(layout.kv_heads as u32).to_le_bytes());
-    bytes[48..52].copy_from_slice(&(layout.head_dim as u32).to_le_bytes());
-    bytes[52..56].copy_from_slice(&(cfg.rotary_dim as u32).to_le_bytes());
-    bytes[56..60].copy_from_slice(&cfg.theta_base.to_le_bytes());
-    bytes[60..64].copy_from_slice(&0u32.to_le_bytes());
+    let params = PagedBatchQkvWriteParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        page_table_stride: cfg.page_table_stride as u32,
+        num_lanes: cfg.num_lanes as u32,
+        max_rows: cfg.max_rows as u32,
+        qheads: cfg.num_q_heads as u32,
+        kheads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        rotary_dim: cfg.rotary_dim as u32,
+        theta_base: cfg.theta_base,
+        _pad: 0,
+    };
 
     encoder.bind(0, qg_in);
     encoder.bind(1, q_out);
@@ -1933,7 +1962,7 @@ pub fn encode_rope_qgate_kv_paged_batch(
     encoder.bind(5, pool);
     encoder.bind(6, page_tables);
     encoder.bind(7, lanes_buf);
-    encoder.set_bytes(8, &bytes);
+    encoder.set_bytes(8, params.as_bytes());
     encoder.dispatch_threadgroups2d(
         layout.format.rope_qgate_kv_batch_kernel(),
         cfg.num_lanes * cfg.max_rows,
@@ -1965,29 +1994,30 @@ pub fn encode_attention_paged_batch_decode(
     }
     let has_gate = u32::from(gate.is_some());
     let gate_buf = gate.unwrap_or(q);
-    let mut bytes = [0u8; 64];
-    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
-    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
-    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
-    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
-    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
-    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
-    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
-    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
-    bytes[36..40].copy_from_slice(&(cfg.qheads as u32).to_le_bytes());
-    bytes[40..44].copy_from_slice(&(layout.kv_heads as u32).to_le_bytes());
-    bytes[44..48].copy_from_slice(&(layout.head_dim as u32).to_le_bytes());
-    bytes[48..52].copy_from_slice(&cfg.scale.to_le_bytes());
-    bytes[52..56].copy_from_slice(&has_gate.to_le_bytes());
-    bytes[56..60].copy_from_slice(&0u32.to_le_bytes());
-    bytes[60..64].copy_from_slice(&0u32.to_le_bytes());
+    let params = PagedBatchDecodeAttnParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        page_table_stride: cfg.page_table_stride as u32,
+        num_lanes: cfg.num_lanes as u32,
+        qheads: cfg.qheads as u32,
+        kheads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        scale: cfg.scale,
+        has_gate,
+        _pad1: 0,
+        _pad2: 0,
+    };
 
     encoder.bind(0, q);
     encoder.bind(1, pool);
     encoder.bind(2, page_tables);
     encoder.bind(3, out);
     encoder.bind(4, lanes_buf);
-    encoder.set_bytes(5, &bytes);
+    encoder.set_bytes(5, params.as_bytes());
     encoder.bind(6, gate_buf);
     encoder.dispatch_threadgroups(
         layout.format.attention_batch_decode_kernel(),
