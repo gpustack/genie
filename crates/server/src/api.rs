@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -190,7 +190,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             move |req: Request, next: Next| async move {
                 let path = req.uri().path();
                 let is_anthropic = path.starts_with("/v1/messages");
-                let is_systemone = path == "/v1/systemone" || path.starts_with("/v1/systemone/");
+                let is_systemone = path == "/v1/systemone";
                 let response = next.run(req).await;
                 if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     if is_systemone {
@@ -962,17 +962,21 @@ async fn systemone_handler(
         ))
         .into_response();
     }
+    // Estimate input tokens from the original wire body BEFORE inlining remote
+    // image URLs so fetched image bytes are not subtracted from `body.len()`.
+    let estimated_tokens = systemone::estimate_systemone_tokens(&body, &request);
     if let Err(error) = resolve_systemone_image_references(&mut request).await {
         return error.into_response();
     }
-    let resolved = match acquire_model_async(&shared, &request.model, ModelKind::Decision, || {
-        systemone::estimate_systemone_tokens(&body, &request)
-    })
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => return SystemOneError::from_api_error(&error).into_response(),
-    };
+    let resolved =
+        match acquire_model_async(&shared, &request.model, ModelKind::Decision, move || {
+            estimated_tokens
+        })
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return SystemOneError::from_api_error(&error).into_response(),
+        };
     let model_id = resolved.id;
     let Ok(decision_engine) = resolved.runtime.into_decision() else {
         return SystemOneError::from_api_error(&model_kind_mismatch_error(
@@ -1021,6 +1025,13 @@ enum SystemOneImageSlot {
     Image(usize),
 }
 
+/// Maximum number of remote `http(s)://` image references allowed in a single
+/// `/v1/systemone` request.
+const MAX_SYSTEMONE_URL_IMAGES: usize = 16;
+/// Aggregate wall-clock budget across all remote image URL fetches in one
+/// `/v1/systemone` request.
+const SYSTEMONE_URL_FETCH_DEADLINE: Duration = Duration::from_secs(30);
+
 async fn resolve_systemone_image_references(
     request: &mut SystemOneRequest,
 ) -> Result<(), SystemOneError> {
@@ -1046,15 +1057,30 @@ async fn resolve_systemone_image_references(
     if refs.is_empty() {
         return Ok(());
     }
+    if refs.len() > MAX_SYSTEMONE_URL_IMAGES {
+        return Err(SystemOneError::bad_request(format!(
+            "too many remote image URLs ({}); at most {MAX_SYSTEMONE_URL_IMAGES} per request",
+            refs.len()
+        )));
+    }
 
     let fetched = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + SYSTEMONE_URL_FETCH_DEADLINE;
         let mut resolved = Vec::with_capacity(refs.len());
         for (slot, field, url) in refs {
-            let bytes = fetch_visual_reference(&url).map_err(|reason| {
-                SystemOneError::bad_request(format!(
-                    "failed to fetch image URL for '{field}' ('{url}'): {reason}"
-                ))
-            })?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SystemOneError::bad_request(
+                    "timed out fetching image URLs (exceeded 30s aggregate deadline)",
+                ));
+            }
+            let per_req_secs = remaining.as_secs().clamp(1, 15).to_string();
+            let bytes =
+                fetch_visual_reference_with_timeout(&url, &per_req_secs).map_err(|reason| {
+                    SystemOneError::bad_request(format!(
+                        "failed to fetch image URL for '{field}' ('{url}'): {reason}"
+                    ))
+                })?;
             let media_type = systemone::detect_image_media_type(&bytes).map(str::to_string);
             resolved.push((slot, bytes, media_type));
         }
@@ -1085,6 +1111,10 @@ fn is_supported_image_header(bytes: &[u8]) -> bool {
 }
 
 fn fetch_visual_reference(url: &str) -> Result<Vec<u8>, String> {
+    fetch_visual_reference_with_timeout(url, VISUAL_FETCH_MAX_TIME_SECS)
+}
+
+fn fetch_visual_reference_with_timeout(url: &str, max_time_secs: &str) -> Result<Vec<u8>, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("only http:// and https:// visual URLs are supported".to_string());
     }
@@ -1103,7 +1133,7 @@ fn fetch_visual_reference(url: &str) -> Result<Vec<u8>, String> {
             "--connect-timeout",
             VISUAL_FETCH_CONNECT_TIMEOUT_SECS,
             "--max-time",
-            VISUAL_FETCH_MAX_TIME_SECS,
+            max_time_secs,
             "--max-filesize",
             &max_size_str,
             "--",

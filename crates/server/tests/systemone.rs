@@ -963,11 +963,82 @@ async fn systemone_fetches_http_image_urls_and_rejects_bad_urls_before_waking() 
     assert_eq!(
         captured.assets[0].image,
         SystemOneImageInput::Inline {
-            data: png,
+            data: png.clone(),
             media_type: Some("image/png".to_string())
         }
     );
     ok_handle.await.unwrap();
+
+    // Token estimate must be computed BEFORE remote URL bytes are inlined, so
+    // fetching a payload larger than the JSON wire body does not collapse
+    // `input_tokens` to 1.
+    let mut padded_png = png;
+    padded_png.extend(std::iter::repeat_n(0u8, 4096));
+    let long_state = "review state sentence ".repeat(60); // ~1320 bytes
+    let (big_url, big_handle) = spawn_fixture_http("200 OK", "image/png", padded_png).await;
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": long_state,
+                    "questions": {"q": {"type": "noul"}},
+                    "assets": {"photo": {"url": big_url}}
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let est = multi
+        .last_estimate
+        .lock()
+        .unwrap()
+        .expect("token estimate recorded");
+    assert!(
+        est.prefill_tokens > 100,
+        "expected pre-inline token estimate > 100, got {:?}",
+        est
+    );
+    big_handle.await.unwrap();
+
+    // More than 16 remote image URLs in one request must be rejected with 400
+    // before any fetch or model wake.
+    let too_many_urls: Vec<String> = (0..17)
+        .map(|i| format!("http://127.0.0.1:9/img_{i}.png"))
+        .collect();
+    let wakes_before = multi.wake_count(DEC_MODEL);
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "too many urls",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": too_many_urls
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("too many remote image URLs")),
+        "expected cap detail, got {body}"
+    );
+    assert_eq!(multi.wake_count(DEC_MODEL), wakes_before);
 }
 
 #[tokio::test]
