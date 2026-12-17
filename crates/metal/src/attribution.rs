@@ -112,6 +112,9 @@ impl KernelFamily {
             | "q4_matmul_mma_half"
             | "q4_matmul_mma_half_wide"
             | "q4_matmul_mma_half_wide_bf16"
+            | "q8_matmul_mma_half_wide"
+            | "q8_matmul_mma_half_wide_bf16"
+            | "q8_dequant_f16_tiled"
             | "mma_f32_to_f16"
             | "q4_matmul_tensor"
             | "q4_matmul_tensor_bf16"
@@ -148,6 +151,10 @@ impl KernelFamily {
             | "hc_up_gated_mix_q4_g64_m16"
             | "q5_matmul_tensor"
             | "q5_matmul_tensor_m64"
+            | "q5_matmul_tensor_w5a8"
+            | "q5_matmul_tensor_w5a8_bf16"
+            | "q5_matmul_tensor_w5a8_m64"
+            | "q5_matmul_tensor_w5a8_bf16_m64"
             | "q5_matmul_sg_tensor_sk4_r8"
             | "q5_matmul_sg_tensor_sk8_r8"
             | "q5_matmul_sg_tensor_sk4_m16"
@@ -2358,6 +2365,26 @@ mod tests {
                 family,
                 KernelFamily::Attention,
                 "{kernel} must classify as KernelFamily::Attention"
+            );
+        }
+    }
+
+    #[test]
+    fn q5_w5a8_and_apple8_q8_half_wide_kernels_classify_under_matmul() {
+        for kernel in [
+            "q5_matmul_tensor_w5a8",
+            "q5_matmul_tensor_w5a8_bf16",
+            "q5_matmul_tensor_w5a8_m64",
+            "q5_matmul_tensor_w5a8_bf16_m64",
+            "q8_matmul_mma_half_wide",
+            "q8_matmul_mma_half_wide_bf16",
+            "q8_dequant_f16_tiled",
+        ] {
+            let family = KernelFamily::classify(kernel);
+            assert_eq!(
+                family,
+                KernelFamily::Matmul,
+                "{kernel} must classify as KernelFamily::Matmul"
             );
         }
     }

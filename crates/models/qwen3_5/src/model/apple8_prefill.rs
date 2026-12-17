@@ -166,6 +166,105 @@ pub(super) fn encode_wide(
     nn::encode_q4_matmul_mma_half_wide(encoder, shape, x, x_half, packed, scales, biases, out)
 }
 
+/// Dispatch one Apple8 wide-M `Q8G64` projection from pre-converted FP16
+/// activations into FP32 output, choosing pre-tiled dense FP16 GEMM at
+/// `rows >= APPLE8_TILED_DEQUANT_MIN_ROWS` (`320`) and fused
+/// `q8_matmul_mma_half_wide` below the crossover.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_q8_wide_f16(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    tiled_weight_f16: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if uses_tiled_wide_gemm(
+        shape.rows,
+        shape.out_features,
+        shape.in_features,
+        tiled_weight_f16.len(),
+        encoder.device().supports_q8_tiled_wide_gemm(),
+    ) {
+        return nn::encode_q8_matmul_mma_half_wide_tiled_f16(
+            encoder,
+            shape,
+            x_half,
+            tiled_weight_f16,
+            packed,
+            scales,
+            biases,
+            out,
+        );
+    }
+    nn::encode_q8_matmul_mma_half_wide_f16(encoder, shape, x_half, packed, scales, biases, out)
+}
+
+/// Dispatch one Apple8 wide-M `Q8G64` projection from pre-converted FP16
+/// activations into BF16 output (`gate_proj` / `up_proj`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_q8_wide_f16_bf16_out(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    tiled_weight_f16: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_bf16: &Buffer,
+) -> Result<(), GpuError> {
+    if uses_tiled_wide_gemm(
+        shape.rows,
+        shape.out_features,
+        shape.in_features,
+        tiled_weight_f16.len(),
+        encoder.device().supports_q8_tiled_wide_gemm(),
+    ) {
+        return nn::encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out(
+            encoder,
+            shape,
+            x_half,
+            tiled_weight_f16,
+            packed,
+            scales,
+            biases,
+            out_bf16,
+        );
+    }
+    nn::encode_q8_matmul_mma_half_wide_f16_bf16_out(
+        encoder, shape, x_half, packed, scales, biases, out_bf16,
+    )
+}
+
+/// Pre-convert `[rows, in_features]` FP32 activations into `x_half` and run
+/// [`encode_q8_wide_f16`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_q8_wide(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x: &Buffer,
+    x_half: &Buffer,
+    tiled_weight_f16: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    nn::encode_mma_f32_to_f16(encoder, shape.rows, shape.in_features, x, x_half)?;
+    encode_q8_wide_f16(
+        encoder,
+        shape,
+        x_half,
+        tiled_weight_f16,
+        packed,
+        scales,
+        biases,
+        out,
+    )
+}
+
 /// Resolve how many head rows of a wide prefill block should execute on CPU AMX
 /// concurrently with the GPU MLP slice (`0` = pure GPU).
 pub(super) fn resolve_cpu_coprefill_rows(

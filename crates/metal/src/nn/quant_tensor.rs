@@ -7389,6 +7389,11 @@ pub const Q8_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL: &str =
 pub const Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL: &str =
     "q8_planar_matmul_tensor_bf16a_bf16_sk8_m16";
 
+pub const Q5_MATMUL_TENSOR_W5A8_KERNEL: &str = "q5_matmul_tensor_w5a8";
+pub const Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL: &str = "q5_matmul_tensor_w5a8_bf16";
+pub const Q5_MATMUL_TENSOR_W5A8_M64_KERNEL: &str = "q5_matmul_tensor_w5a8_m64";
+pub const Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL: &str = "q5_matmul_tensor_w5a8_bf16_m64";
+
 pub const Q8_MATMUL_TENSOR_W8A8_KERNEL: &str = "q8_matmul_tensor_w8a8";
 pub const Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL: &str = "q8_matmul_tensor_w8a8_bf16";
 pub const Q8_MATMUL_TENSOR_W8A8_M64_KERNEL: &str = "q8_matmul_tensor_w8a8_m64";
@@ -7523,6 +7528,10 @@ pub const PLANAR_W8A8_TENSOR_KERNELS: &[&str] = &[
     Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL,
     Q8_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL,
     Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
     Q8_MATMUL_TENSOR_W8A8_KERNEL,
     Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL,
     Q8_MATMUL_TENSOR_W8A8_M64_KERNEL,
@@ -9063,6 +9072,97 @@ pub fn encode_q8_planar_matmul_f16a_typed(
         ],
     );
     encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
+    Ok(kernel)
+}
+
+/// Encode row-major `Q5G64` `W5A8` (`int8 x int8 -> int32`) TensorOps prefill matmul
+/// (`q5_matmul_tensor_w5a8*`) consuming a typed [`super::activation::W4A8Int8Act`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q5_matmul_tensor_w5a8_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::W4A8Int8Act,
+    out_features: usize,
+    weight_in: usize,
+    packed: &Buffer,
+    w_scales: &Buffer,
+    w_biases: &Buffer,
+    out: &Buffer,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    let w_in = if weight_in == 0 {
+        in_features
+    } else {
+        weight_in
+    };
+    if out_features == 0 || w_in < in_features || !w_in.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "encode_q5_matmul_tensor_w5a8_typed invalid dimensions out={out_features} in={in_features} weight_in={w_in}"
+        )));
+    }
+    if !x.codes().span.start().is_multiple_of(16)
+        || !x.scales().span.start().is_multiple_of(8)
+        || !packed.span.start().is_multiple_of(4)
+        || !w_scales.span.start().is_multiple_of(2)
+        || !w_biases.span.start().is_multiple_of(2)
+    {
+        return Err(GpuError::Encode(
+            "encode_q5_matmul_tensor_w5a8_typed buffer alignment violation".into(),
+        ));
+    }
+    let req_packed = out_features
+        .checked_mul(w_in / Q4_GROUP)
+        .and_then(|n| n.checked_mul(10 * size_of::<u32>()))
+        .ok_or_else(|| GpuError::Encode("q5 w5a8 packed byte overflow".into()))?;
+    let req_sb = out_features
+        .checked_mul(w_in / Q4_GROUP)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| GpuError::Encode("q5 w5a8 scale byte overflow".into()))?;
+    if packed.len() < req_packed || w_scales.len() < req_sb || w_biases.len() < req_sb {
+        return Err(GpuError::Encode(
+            "encode_q5_matmul_tensor_w5a8_typed weight buffer too small".into(),
+        ));
+    }
+    validate_out_buffer_alignment(
+        "encode_q5_matmul_tensor_w5a8_typed",
+        out,
+        0,
+        rows,
+        out_features,
+        out_features,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.codes(), "x.codes", out, "out")?;
+    super::activation::ensure_disjoint_buffers(x.scales(), "x.scales", out, "out")?;
+
+    let (kernel, bm, bn) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, 64usize, 64usize),
+        (true, true) => (Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, 64usize, 64usize),
+        (false, false) => (Q5_MATMUL_TENSOR_W5A8_KERNEL, 128usize, 32usize),
+        (false, true) => (Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL, 128usize, 32usize),
+    };
+    let total_tiles = out_features.div_ceil(bn) * rows.div_ceil(bm);
+    let groups_x = total_tiles.min(16);
+    let groups_y = total_tiles.div_ceil(16);
+
+    encoder.bind(0, x.codes());
+    encoder.bind(1, x.scales());
+    encoder.bind(2, packed);
+    encoder.bind(3, w_scales);
+    encoder.bind(4, w_biases);
+    encoder.bind(5, out);
+    encoder.set_u32x4(
+        6,
+        [
+            rows as u32,
+            out_features as u32,
+            in_features as u32,
+            w_in as u32,
+        ],
+    );
+    encoder.set_u32(7, x.storage_rows() as u32);
+    encoder.dispatch_threadgroups(kernel, groups_x, groups_y, 128)?;
     Ok(kernel)
 }
 

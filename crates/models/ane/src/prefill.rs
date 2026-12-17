@@ -580,6 +580,20 @@ impl AnePrefillLane {
             };
         }
 
+        // Physical Roofline gate: on Apple10 (`HardwareTier::TensorOps`), MXU/planar
+        // W*A8 TensorOps (85-105 TFLOPS) with BF16 cross-layer residual fusion outpaces
+        // ANE split FFN (~16-19 TFLOPS) and avoids row-major split FFN + IOSurface/snapshot
+        // overhead. Return PureGpu immediately before consulting or writing the calibration cache.
+        if metal::nn::HardwareTier::from_device(device) == metal::nn::HardwareTier::TensorOps
+            && activation_format.uses_w4a8_prefill()
+        {
+            return AneInstallOutcome::PureGpu {
+                reason: "Apple10 W*A8 TensorOps outpaces ANE split FFN".to_string(),
+                from_cache: false,
+                calibration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+
         let fingerprint = CalibrationFingerprint {
             gpu_name: device.name(),
             gpu_family,

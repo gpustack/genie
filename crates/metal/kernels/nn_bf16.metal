@@ -296,30 +296,78 @@ kernel void bf16_matmul_mma(device const float* x [[buffer(0)]],       // [rows,
         acc[i] = simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
+    const bool r0_ok = full_m || ((row_base + ar0 + 0u) < rows);
+    const bool r1_ok = full_m || ((row_base + ar0 + 16u) < rows);
+    const bool r2_ok = full_m || ((row_base + ar0 + 32u) < rows);
+    const bool r3_ok = full_m || ((row_base + ar0 + 48u) < rows);
+    if (!full_m) {
+        if (!r0_ok) {
+            *(threadgroup half4*)&act_tile[(ar0 + 0u) * BF16_MMA_BKP + ak] = half4(0.0h);
+        }
+        if (!r1_ok) {
+            *(threadgroup half4*)&act_tile[(ar0 + 16u) * BF16_MMA_BKP + ak] = half4(0.0h);
+        }
+        if (!r2_ok) {
+            *(threadgroup half4*)&act_tile[(ar0 + 32u) * BF16_MMA_BKP + ak] = half4(0.0h);
+        }
+        if (!r3_ok) {
+            *(threadgroup half4*)&act_tile[(ar0 + 48u) * BF16_MMA_BKP + ak] = half4(0.0h);
+        }
+    }
+    if (!valid_col) {
+        threadgroup half* w_dst = w_tile + wk_base * BF16_MMA_BNP + wbi;
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) {
+            w_dst[j * BF16_MMA_BNP] = half(0.0h);
+        }
+    }
+
     for (uint k_base = 0u; k_base < in_features; k_base += BF16_MMA_BK) {
-        if (vec_aligned && (k_base + BF16_MMA_BK <= in_features) && full_m && full_n) {
+        const bool k_full = (k_base + BF16_MMA_BK) <= in_features;
+        if (vec_aligned && k_full) {
             const device float* x_ptr =
                 x + ulong(row_base + ar0) * ulong(in_features) + ulong(k_base + ak);
             const ulong x_step = 16ul * ulong(in_features);
-            *(threadgroup half4*)&act_tile[(ar0 + 0u) * BF16_MMA_BKP + ak] =
-                half4(*(const device float4*)(x_ptr));
-            *(threadgroup half4*)&act_tile[(ar0 + 16u) * BF16_MMA_BKP + ak] =
-                half4(*(const device float4*)(x_ptr + x_step));
-            *(threadgroup half4*)&act_tile[(ar0 + 32u) * BF16_MMA_BKP + ak] =
-                half4(*(const device float4*)(x_ptr + 2ul * x_step));
-            *(threadgroup half4*)&act_tile[(ar0 + 48u) * BF16_MMA_BKP + ak] =
-                half4(*(const device float4*)(x_ptr + 3ul * x_step));
+            if (full_m) {
+                *(threadgroup half4*)&act_tile[(ar0 + 0u) * BF16_MMA_BKP + ak] =
+                    half4(*(const device float4*)(x_ptr));
+                *(threadgroup half4*)&act_tile[(ar0 + 16u) * BF16_MMA_BKP + ak] =
+                    half4(*(const device float4*)(x_ptr + x_step));
+                *(threadgroup half4*)&act_tile[(ar0 + 32u) * BF16_MMA_BKP + ak] =
+                    half4(*(const device float4*)(x_ptr + 2ul * x_step));
+                *(threadgroup half4*)&act_tile[(ar0 + 48u) * BF16_MMA_BKP + ak] =
+                    half4(*(const device float4*)(x_ptr + 3ul * x_step));
+            } else {
+                if (r0_ok) {
+                    *(threadgroup half4*)&act_tile[(ar0 + 0u) * BF16_MMA_BKP + ak] =
+                        half4(*(const device float4*)(x_ptr));
+                }
+                if (r1_ok) {
+                    *(threadgroup half4*)&act_tile[(ar0 + 16u) * BF16_MMA_BKP + ak] =
+                        half4(*(const device float4*)(x_ptr + x_step));
+                }
+                if (r2_ok) {
+                    *(threadgroup half4*)&act_tile[(ar0 + 32u) * BF16_MMA_BKP + ak] =
+                        half4(*(const device float4*)(x_ptr + 2ul * x_step));
+                }
+                if (r3_ok) {
+                    *(threadgroup half4*)&act_tile[(ar0 + 48u) * BF16_MMA_BKP + ak] =
+                        half4(*(const device float4*)(x_ptr + 3ul * x_step));
+                }
+            }
 
-            const device ushort* w_ptr =
-                weight + ulong(wcol) * ulong(in_features) + ulong(k_base + wk_base);
-            threadgroup half* w_dst = w_tile + wk_base * BF16_MMA_BNP + wbi;
-            #pragma unroll
-            for (uint g = 0u; g < 4u; ++g) {
-                ushort4 w4 = *(const device ushort4*)(w_ptr + g * 4u);
-                w_dst[(g * 4u + 0u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.x));
-                w_dst[(g * 4u + 1u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.y));
-                w_dst[(g * 4u + 2u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.z));
-                w_dst[(g * 4u + 3u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.w));
+            if (valid_col) {
+                const device ushort* w_ptr =
+                    weight + ulong(wcol) * ulong(in_features) + ulong(k_base + wk_base);
+                threadgroup half* w_dst = w_tile + wk_base * BF16_MMA_BNP + wbi;
+                #pragma unroll
+                for (uint g = 0u; g < 4u; ++g) {
+                    ushort4 w4 = *(const device ushort4*)(w_ptr + g * 4u);
+                    w_dst[(g * 4u + 0u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.x));
+                    w_dst[(g * 4u + 1u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.y));
+                    w_dst[(g * 4u + 2u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.z));
+                    w_dst[(g * 4u + 3u) * BF16_MMA_BNP] = half(bf16_tile_to_f32(w4.w));
+                }
             }
         } else {
             #pragma unroll
@@ -334,24 +382,17 @@ kernel void bf16_matmul_mma(device const float* x [[buffer(0)]],       // [rows,
                         const uint k = k_base + ak + i;
                         a_dst[i] = (k < in_features) ? half(x_row[k]) : half(0.0h);
                     }
-                } else {
-                    *(threadgroup half4*)a_dst = half4(0.0h);
                 }
             }
 
-            threadgroup half* w_dst = w_tile + wk_base * BF16_MMA_BNP + wbi;
             if (valid_col) {
+                threadgroup half* w_dst = w_tile + wk_base * BF16_MMA_BNP + wbi;
                 const device ushort* w_row = weight + ulong(wcol) * ulong(in_features);
                 #pragma unroll
                 for (uint j = 0u; j < 16u; ++j) {
                     const uint k = k_base + wk_base + j;
                     w_dst[j * BF16_MMA_BNP] =
                         (k < in_features) ? half(bf16_tile_to_f32(w_row[k])) : half(0.0h);
-                }
-            } else {
-                #pragma unroll
-                for (uint j = 0u; j < 16u; ++j) {
-                    w_dst[j * BF16_MMA_BNP] = half(0.0h);
                 }
             }
         }

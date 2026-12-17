@@ -16823,6 +16823,204 @@ kernel void q8_matmul_tensor_w8a8_kernel<bfloat, 2u, 2u, 16u>(
     device const char*, device const float2*, device const uint*, device const ushort*,
     device const ushort*, device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
 
+// ---------------------------------------------------------------------------
+// Apple10 Metal 4 W5A8 (`int8_t x int8_t -> int32_t`) Q5G64 Prefill
+// (`q5_matmul_tensor_w5a8*` centered `q' = q - 16`, `b_adj = fma(16.0f, s_w, b_w)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-SRAM, zero-barrier `32x32x32` hardware `left_tensor` DMA W5A8 (`int8 x int8 -> int32`)
+/// simdgroup matmul over row-major MLX `Q5G64` weights (`q' = q - 16`, `b_adj = fma(16.0f, s_w, b_w)`).
+template <typename OutT>
+inline void q5_matmul_tensor_w5a8_sg_32x32(device const char* codes,
+                                           device const float2* x_scales,
+                                           device const uint* packed,
+                                           device const ushort* w_scales,
+                                           device const ushort* w_biases,
+                                           device OutT* out,
+                                           uint rows,
+                                           uint out_features,
+                                           uint in_features,
+                                           uint weight_in,
+                                           uint storage_rows,
+                                           uint row_base,
+                                           uint col_base,
+                                           ushort lane) {
+    const uint k_groups = in_features >> 6u;
+    const uint groups_per_row = weight_in >> 6u;
+    const uint words_per_row = groups_per_row * 10u;
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const uint bit_base = ((cx >> 1u) * 8u + (cx & 1u)) * 5u;
+    const uint w_idx0 = bit_base >> 5u;
+    const uint sh0 = bit_base & 31u;
+
+    constexpr auto desc_set = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+    device int8_t* a_ptr = reinterpret_cast<device int8_t*>(
+        const_cast<device char*>(codes + ulong(row_base) * ulong(in_features)));
+    auto dummy_a = tensor(a_ptr, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+    using lt_t = decltype(dummy_a);
+    using rb_t = decltype(op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>());
+    auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_c = op_set.template get_destination_cooperative_tensor<lt_t, rb_t, int32_t>();
+
+    float cf[32];
+    #pragma unroll
+    for (int e = 0; e < 32; ++e) {
+        cf[e] = 0.0f;
+    }
+
+    device const uint* w_ptr[4];
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint n_q = min(col_base + cy + 8u * q, out_features - 1u);
+        w_ptr[q] = packed + ulong(n_q) * ulong(words_per_row) + ulong(w_idx0);
+    }
+
+    const uint col_lane = col_base + uint(lane);
+    const bool valid_col_lane = (col_lane < out_features);
+    const ulong sb_off = ulong(valid_col_lane ? col_lane : (out_features - 1u)) * ulong(groups_per_row);
+    device const ushort* s_lane_ptr = w_scales + sb_off;
+    device const ushort* b_lane_ptr = w_biases + sb_off;
+
+    const uint m00 = min(row_base + cy, rows - 1u);
+    const ushort sd01 = ushort(min(row_base + cy + 8u, rows - 1u) - m00);
+    const ushort sd10 = ushort(min(row_base + 16u + cy, rows - 1u) - m00);
+    const ushort sd11 = ushort(min(row_base + 24u + cy, rows - 1u) - m00);
+    device const float2* s_ptr = x_scales + ulong(m00);
+
+    for (uint g = 0u; g < k_groups; ++g) {
+        const ushort s_u16 = valid_col_lane ? s_lane_ptr[g] : ushort(0u);
+        const ushort b_u16 = valid_col_lane ? b_lane_ptr[g] : ushort(0u);
+        const uint sb_lane = uint(s_u16) | (uint(b_u16) << 16u);
+
+        #pragma unroll
+        for (uint hk = 0u; hk < 2u; ++hk) {
+            #pragma unroll
+            for (uint t = 0u; t < 2u; ++t) {
+                const uint base = t * 16u;
+                const ulong g_word_off = ulong(g * 10u + hk * 5u + t * 2u);
+                const uint sh = sh0 + t * 16u;
+                #pragma unroll
+                for (uint q = 0u; q < 4u; ++q) {
+                    device const uint* wp = w_ptr[q] + g_word_off;
+                    const ulong bits = ((ulong(wp[1]) << 32u) | ulong(wp[0])) >> sh;
+                    const uint lo32 = uint(bits);
+                    const uint p4 = (lo32 & 0x1Fu)
+                                  | ((lo32 >> 2u) & 0x1F00u)
+                                  | ((lo32 >> 4u) & 0x1F0000u)
+                                  | (uint(bits >> 6u) & 0x1F000000u);
+                    // Carry-free SWAR centering: [0..31] -> [112..143] ^ 128 = [-16..+15].
+                    const char4 quad = as_type<char4>((p4 + 0x70707070u) ^ 0x80808080u);
+                    const uint qb = base + q * 4u;
+                    ct_b[qb + 0u] = quad.x;
+                    ct_b[qb + 1u] = quad.y;
+                    ct_b[qb + 2u] = quad.z;
+                    ct_b[qb + 3u] = quad.w;
+                }
+            }
+            auto left_t = tensor(a_ptr + hk * 32u, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+            if (hk == 0u) {
+                op_set.run(left_t, ct_b, ct_c);
+            } else {
+                op_acc.run(left_t, ct_b, ct_c);
+            }
+        }
+        a_ptr += 64;
+
+        const float2 sa00 = s_ptr[0u];
+        const float2 sa01 = s_ptr[sd01];
+        const float2 sa10 = s_ptr[sd10];
+        const float2 sa11 = s_ptr[sd11];
+        s_ptr += storage_rows;
+
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint sb0 = simd_shuffle(sb_lane, ushort(cx * 4u + uint(c)));
+            const uint sb1 = simd_shuffle(sb_lane, ushort(16u + cx * 4u + uint(c)));
+            const float sw_lo = as_type<float>(sb0 << 16u);
+            const float sw_hi = as_type<float>(sb1 << 16u);
+            const float bw_lo = fma(16.0f, sw_lo, as_type<float>(sb0 & 0xffff0000u));
+            const float bw_hi = fma(16.0f, sw_hi, as_type<float>(sb1 & 0xffff0000u));
+            cf[c]      += fma(sa00.x * sw_lo, float(ct_c[c]),      bw_lo * sa00.y);
+            cf[4 + c]  += fma(sa01.x * sw_lo, float(ct_c[4 + c]),  bw_lo * sa01.y);
+            cf[8 + c]  += fma(sa00.x * sw_hi, float(ct_c[8 + c]),  bw_hi * sa00.y);
+            cf[12 + c] += fma(sa01.x * sw_hi, float(ct_c[12 + c]), bw_hi * sa01.y);
+            cf[16 + c] += fma(sa10.x * sw_lo, float(ct_c[16 + c]), bw_lo * sa10.y);
+            cf[20 + c] += fma(sa11.x * sw_lo, float(ct_c[20 + c]), bw_lo * sa11.y);
+            cf[24 + c] += fma(sa10.x * sw_hi, float(ct_c[24 + c]), bw_hi * sa10.y);
+            cf[28 + c] += fma(sa11.x * sw_hi, float(ct_c[28 + c]), bw_hi * sa11.y);
+        }
+    }
+
+    nn_w8a8_store_frag32x32<OutT>(
+        cf, out, rows, out_features, out_features, row_base, col_base, cx, cy);
+}
+
+template <typename OutT, uint SG_M, uint SG_N, uint WALK>
+kernel void q5_matmul_tensor_w5a8_kernel(
+    device const char* codes [[buffer(0)]],        // [rows, in]
+    device const float2* x_scales [[buffer(1)]],   // [in / 64, storage_rows]
+    device const uint* packed [[buffer(2)]],       // [out, (weight_in / 64) * 10]
+    device const ushort* w_scales [[buffer(3)]],   // [out, weight_in / 64]
+    device const ushort* w_biases [[buffer(4)]],   // [out, weight_in / 64]
+    device OutT* out [[buffer(5)]],                // [rows, out]
+    constant uint4& dims [[buffer(6)]],            // (rows, out, in, weight_in)
+    constant uint& storage_rows [[buffer(7)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BM = 32u * SG_M;
+    constexpr uint BN = 32u * SG_N;
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint weight_in = (dims.w == 0u) ? in_features : dims.w;
+    if (rows == 0u || out_features == 0u || (in_features >> 6u) == 0u) {
+        return;
+    }
+    const uint col_tiles = (out_features + BN - 1u) / BN;
+    const uint row_tiles = (rows + BM - 1u) / BM;
+    const uint at = tgpig.y * WALK + tgpig.x;
+    if (at >= col_tiles * row_tiles) {
+        return;
+    }
+    const uint2 tile = nn_w4a8_walk<WALK>(at, col_tiles, row_tiles);
+    const uint sg_m = uint(sg) / SG_N;
+    const uint sg_n = uint(sg) % SG_N;
+    const uint row_base = tile.y * BM + sg_m * 32u;
+    const uint col_base = tile.x * BN + sg_n * 32u;
+    if (row_base >= rows || col_base >= out_features) {
+        return;
+    }
+    q5_matmul_tensor_w5a8_sg_32x32<OutT>(
+        codes, x_scales, packed, w_scales, w_biases, out,
+        rows, out_features, in_features, weight_in, storage_rows, row_base, col_base, lane);
+}
+
+template [[host_name("q5_matmul_tensor_w5a8")]]
+kernel void q5_matmul_tensor_w5a8_kernel<float, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q5_matmul_tensor_w5a8_bf16")]]
+kernel void q5_matmul_tensor_w5a8_kernel<bfloat, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q5_matmul_tensor_w5a8_m64")]]
+kernel void q5_matmul_tensor_w5a8_kernel<float, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q5_matmul_tensor_w5a8_bf16_m64")]]
+kernel void q5_matmul_tensor_w5a8_kernel<bfloat, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+
 /// Zero-SRAM, zero-barrier, zero-shift, zero-shuffle `32x32x32` hardware `left_tensor` DMA
 /// W8A8 (`int8 x int8 -> int32`) simdgroup matmul over `PlanarQ8Weight`.
 template <typename OutT>

@@ -53,12 +53,13 @@ use super::moe::{
 use super::quant_tensor::{
     encode_bf16_planar_gemv_r1_f32, encode_bf16_planar_matmul_bf16a_typed,
     encode_bf16_planar_matmul_f16a_typed, encode_bf16_to_i8_g64_typed, encode_f16_to_i8_g64_typed,
-    encode_f32_to_i8_g64_typed, encode_q6_planar_matmul_bf16a_typed,
-    encode_q6_planar_matmul_f16a_typed, encode_q6_planar_matmul_tensor_w6a8_typed,
-    encode_q8_matmul_tensor_w8a8_typed, encode_q8_planar_matmul_bf16a_typed,
-    encode_q8_planar_matmul_f16a_typed, encode_q8_planar_matmul_tensor_w8a8_typed,
-    PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight, BF16_PLANAR_GEMV_R1_F32_KERNEL,
-    F16_TO_I8_G64_KERNEL, PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
+    encode_f32_to_i8_g64_typed, encode_q5_matmul_tensor_w5a8_typed,
+    encode_q6_planar_matmul_bf16a_typed, encode_q6_planar_matmul_f16a_typed,
+    encode_q6_planar_matmul_tensor_w6a8_typed, encode_q8_matmul_tensor_w8a8_typed,
+    encode_q8_planar_matmul_bf16a_typed, encode_q8_planar_matmul_f16a_typed,
+    encode_q8_planar_matmul_tensor_w8a8_typed, PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight,
+    BF16_PLANAR_GEMV_R1_F32_KERNEL, F16_TO_I8_G64_KERNEL,
+    PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL,
@@ -76,8 +77,10 @@ use super::quant_tensor::{
     PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
-    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
-    Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL, Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
     Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_SK8_M16_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL,
     Q6_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_BF16A_SK8_M16_KERNEL,
     Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL, Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
@@ -116,25 +119,29 @@ use super::{
     encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_bf16_out,
     encode_q4_matmul_tensor_w4a8_i8, encode_q4_matmul_tensor_w4a8_i8_bf16_out,
     encode_q5_matmul_mma, encode_q5_matmul_row, encode_q5_matmul_skinny, encode_q6_matmul_mma,
-    encode_q6_matmul_row, encode_q6_matmul_skinny, encode_q8_matmul_mma, encode_q8_matmul_row,
-    encode_q8_matmul_skinny, encode_q8_matmul_skinny_f16, q4_tensor_padded_rows,
-    skinny_padded_rows, skinny_row_sums_bytes, w4a8_codes_bytes, w4a8_scales_bytes, Bf16TileShape,
-    Buffer, Device, Encoder, GpuError, HalfMmaMatmulShape, MmaMatmulShape, Range,
-    TensorMatmulShape, BF16_BFLOAT_MMA_KERNEL, BF16_MMA_KERNEL, BF16_ROW_KERNEL,
-    BF16_ROW_PAIR_KERNEL, BF16_ROW_QUAD_KERNEL, BF16_ROW_TRIPLE_KERNEL, BF16_SPLITK_PARTIAL_KERNEL,
-    BF16_SPLITK_REDUCE_KERNEL, BF16_TENSOR_KERNEL, BF16_TO_I8_G64_KERNEL, EMBED_GATHER_BF16_KERNEL,
-    EMBED_GATHER_Q4_KERNEL, EMBED_GATHER_Q5_KERNEL, EMBED_GATHER_Q6_KERNEL, EMBED_GATHER_Q8_KERNEL,
-    F32_TO_BF16_KERNEL, F32_TO_F16_KERNEL, F32_TO_I8_G64_KERNEL, FWHT32_IN_F32_KERNEL,
-    FWHT32_IN_TO_F16_KERNEL, FWHT32_IN_TO_F16_ROWSUMS_KERNEL, FWHT32_IN_TO_I8_G64_KERNEL,
-    FWHT32_OUT_F32_KERNEL, MMA_F32_TO_F16_KERNEL, Q4_GROUP, Q4_HALF_MMA_KERNEL,
-    Q4_HALF_MMA_OUT_PER_GROUP, Q4_HALF_MMA_WIDE_BF16_KERNEL, Q4_HALF_MMA_WIDE_KERNEL,
-    Q4_MMA_KERNEL, Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_ROW_WIDTH, Q4_SCALAR_KERNEL,
-    Q4_TENSOR_BF16_KERNEL, Q4_TENSOR_BF16_M32_KERNEL, Q4_TENSOR_BF16_M64_KERNEL, Q4_TENSOR_KERNEL,
-    Q4_TENSOR_M32_KERNEL, Q4_TENSOR_M64_KERNEL, Q4_TENSOR_W4A8_BF16_KERNEL,
-    Q4_TENSOR_W4A8_BF16_M64_KERNEL, Q4_TENSOR_W4A8_KERNEL, Q4_TENSOR_W4A8_M32_KERNEL,
-    Q4_TENSOR_W4A8_M64_KERNEL, Q5_MMA_KERNEL, Q5_ROW_KERNEL, Q5_SKINNY_KERNEL, Q6_MMA_KERNEL,
-    Q6_ROW_KERNEL, Q6_SKINNY_KERNEL, Q6_TENSOR_KERNEL, Q6_TENSOR_M64_KERNEL, Q8_MMA_KERNEL,
-    Q8_ROW_KERNEL, Q8_SKINNY_KERNEL, Q8_TENSOR_KERNEL, Q8_TENSOR_M64_KERNEL,
+    encode_q6_matmul_row, encode_q6_matmul_skinny, encode_q8_matmul_mma,
+    encode_q8_matmul_mma_half_wide, encode_q8_matmul_mma_half_wide_f16,
+    encode_q8_matmul_mma_half_wide_f16_bf16_out, encode_q8_matmul_row, encode_q8_matmul_skinny,
+    encode_q8_matmul_skinny_f16, q4_tensor_padded_rows, skinny_padded_rows, skinny_row_sums_bytes,
+    w4a8_codes_bytes, w4a8_scales_bytes, Bf16TileShape, Buffer, Device, Encoder, GpuError,
+    HalfMmaMatmulShape, MmaMatmulShape, Range, TensorMatmulShape, BF16_BFLOAT_MMA_KERNEL,
+    BF16_MMA_KERNEL, BF16_ROW_KERNEL, BF16_ROW_PAIR_KERNEL, BF16_ROW_QUAD_KERNEL,
+    BF16_ROW_TRIPLE_KERNEL, BF16_SPLITK_PARTIAL_KERNEL, BF16_SPLITK_REDUCE_KERNEL,
+    BF16_TENSOR_KERNEL, BF16_TO_I8_G64_KERNEL, EMBED_GATHER_BF16_KERNEL, EMBED_GATHER_Q4_KERNEL,
+    EMBED_GATHER_Q5_KERNEL, EMBED_GATHER_Q6_KERNEL, EMBED_GATHER_Q8_KERNEL,
+    F16_MATMUL_MMA_TILED_BF16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL, F32_TO_BF16_KERNEL,
+    F32_TO_F16_KERNEL, F32_TO_I8_G64_KERNEL, FWHT32_IN_F32_KERNEL, FWHT32_IN_TO_F16_KERNEL,
+    FWHT32_IN_TO_F16_ROWSUMS_KERNEL, FWHT32_IN_TO_I8_G64_KERNEL, FWHT32_OUT_F32_KERNEL,
+    MMA_F32_TO_F16_KERNEL, Q4_GROUP, Q4_HALF_MMA_KERNEL, Q4_HALF_MMA_OUT_PER_GROUP,
+    Q4_HALF_MMA_WIDE_BF16_KERNEL, Q4_HALF_MMA_WIDE_KERNEL, Q4_MMA_KERNEL, Q4_ROW_GROUP_KERNEL,
+    Q4_ROW_KERNEL, Q4_ROW_WIDTH, Q4_SCALAR_KERNEL, Q4_TENSOR_BF16_KERNEL,
+    Q4_TENSOR_BF16_M32_KERNEL, Q4_TENSOR_BF16_M64_KERNEL, Q4_TENSOR_KERNEL, Q4_TENSOR_M32_KERNEL,
+    Q4_TENSOR_M64_KERNEL, Q4_TENSOR_W4A8_BF16_KERNEL, Q4_TENSOR_W4A8_BF16_M64_KERNEL,
+    Q4_TENSOR_W4A8_KERNEL, Q4_TENSOR_W4A8_M32_KERNEL, Q4_TENSOR_W4A8_M64_KERNEL,
+    Q4_WIDE_GEMM_MIN_ROWS, Q5_MMA_KERNEL, Q5_ROW_KERNEL, Q5_SKINNY_KERNEL, Q6_MMA_KERNEL,
+    Q6_ROW_KERNEL, Q6_SKINNY_KERNEL, Q6_TENSOR_KERNEL, Q6_TENSOR_M64_KERNEL,
+    Q8_DEQUANT_F16_TILED_KERNEL, Q8_HALF_MMA_WIDE_BF16_KERNEL, Q8_HALF_MMA_WIDE_KERNEL,
+    Q8_MMA_KERNEL, Q8_ROW_KERNEL, Q8_SKINNY_KERNEL, Q8_TENSOR_KERNEL, Q8_TENSOR_M64_KERNEL,
     SKINNY_F32_TO_F16_ROWSUMS_KERNEL,
 };
 
@@ -324,6 +331,8 @@ pub enum LinearBackend {
     Q5Mma,
     Q5TensorM64,
     Q5Tensor,
+    Q5TensorW5A8M64,
+    Q5TensorW5A8,
     Q6Row,
     Q6Skinny,
     Q6Mma,
@@ -507,6 +516,32 @@ const K_Q5_TENSOR: &[&str] = &[
     Q5_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     HC_UP_GATED_MIX_Q5_G64_M16_KERNEL,
 ];
+const K_Q5_W5A8_M64: &[&str] = &[
+    F32_TO_I8_G64_KERNEL,
+    BF16_TO_I8_G64_KERNEL,
+    F16_TO_I8_G64_KERNEL,
+    F32_TO_F16_KERNEL,
+    F32_TO_BF16_KERNEL,
+    Q5_TENSOR_KERNEL,
+    Q5_TENSOR_M64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+];
+const K_Q5_W5A8: &[&str] = &[
+    F32_TO_I8_G64_KERNEL,
+    BF16_TO_I8_G64_KERNEL,
+    F16_TO_I8_G64_KERNEL,
+    F32_TO_F16_KERNEL,
+    F32_TO_BF16_KERNEL,
+    Q5_TENSOR_KERNEL,
+    Q5_TENSOR_M64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+];
 
 const K_Q6_ROW: &[&str] = &[Q6_ROW_KERNEL];
 const K_Q6_SKINNY: &[&str] = &[Q6_SKINNY_KERNEL, Q6_ROW_KERNEL];
@@ -679,6 +714,15 @@ const K_Q8_SKINNY_TENSOR: &[&str] = &[
     Q8_MATMUL_SG_TENSOR_SK8_R8_KERNEL,
 ];
 const K_Q8_MMA: &[&str] = &[Q8_MMA_KERNEL];
+const K_Q8_HALF_MMA_WIDE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    Q8_HALF_MMA_WIDE_KERNEL,
+    Q8_HALF_MMA_WIDE_BF16_KERNEL,
+    Q8_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_BF16_KERNEL,
+    Q8_MMA_KERNEL,
+];
 const K_Q8_SMALL_BLOCK_HALF_MMA: &[&str] = &[
     Q8_MMA_KERNEL,
     SKINNY_F32_TO_F16_ROWSUMS_KERNEL,
@@ -1271,15 +1315,29 @@ pub const fn resolve_linear_entry(
             Optimal,
             K_Q5_MMA,
         ),
-        (Q5G64, MedBlock, TensorOps) => entry(
-            Q5G64,
-            MedBlock,
-            TensorOps,
-            Act::F16,
-            Back::Q5TensorM64,
-            Optimal,
-            K_Q5_TENSOR_M64,
-        ),
+        (Q5G64, MedBlock, TensorOps) => {
+            if prefer_w4a8 {
+                entry(
+                    Q5G64,
+                    MedBlock,
+                    TensorOps,
+                    Act::Int8G64,
+                    Back::Q5TensorW5A8M64,
+                    Optimal,
+                    K_Q5_W5A8_M64,
+                )
+            } else {
+                entry(
+                    Q5G64,
+                    MedBlock,
+                    TensorOps,
+                    Act::F16,
+                    Back::Q5TensorM64,
+                    Optimal,
+                    K_Q5_TENSOR_M64,
+                )
+            }
+        }
 
         (Q5G64, LargeBlock, BaselineMma) => entry(
             Q5G64,
@@ -1299,15 +1357,29 @@ pub const fn resolve_linear_entry(
             Optimal,
             K_Q5_MMA,
         ),
-        (Q5G64, LargeBlock, TensorOps) => entry(
-            Q5G64,
-            LargeBlock,
-            TensorOps,
-            Act::F16,
-            Back::Q5Tensor,
-            Optimal,
-            K_Q5_TENSOR,
-        ),
+        (Q5G64, LargeBlock, TensorOps) => {
+            if prefer_w4a8 {
+                entry(
+                    Q5G64,
+                    LargeBlock,
+                    TensorOps,
+                    Act::Int8G64,
+                    Back::Q5TensorW5A8,
+                    Optimal,
+                    K_Q5_W5A8,
+                )
+            } else {
+                entry(
+                    Q5G64,
+                    LargeBlock,
+                    TensorOps,
+                    Act::F16,
+                    Back::Q5Tensor,
+                    Optimal,
+                    K_Q5_TENSOR,
+                )
+            }
+        }
 
         // =====================================================================
         // 3. Q6G64 (15 cells)
@@ -1555,7 +1627,7 @@ pub const fn resolve_linear_entry(
             Act::F32,
             Back::Q8Mma,
             Optimal,
-            K_Q8_MMA,
+            K_Q8_HALF_MMA_WIDE,
         ),
         (Q8G64, MedBlock, TensorOps) => {
             if prefer_w4a8 {
@@ -1597,7 +1669,7 @@ pub const fn resolve_linear_entry(
             Act::F32,
             Back::Q8Mma,
             Optimal,
-            K_Q8_MMA,
+            K_Q8_HALF_MMA_WIDE,
         ),
         (Q8G64, LargeBlock, TensorOps) => {
             if prefer_w4a8 {
@@ -3750,7 +3822,13 @@ pub fn encode_linear_typed(
             scales,
             biases,
         } => {
-            require_f32_output(format, params)?;
+            let bf16_out = params.output_format == OutputFormat::Bf16;
+            let can_w5a8 = supports_q5_w5a8(encoder, tier, bf16_out);
+            let w5a8_backend = if rows <= 64 {
+                LinearBackend::Q5TensorW5A8M64
+            } else {
+                LinearBackend::Q5TensorW5A8
+            };
             let can_q5_tensor = encoder.supports_q5_tensor_matmul()
                 || can_run_small_m_sg_tensor(
                     encoder,
@@ -3762,7 +3840,88 @@ pub fn encode_linear_typed(
                     Q5_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
                 );
             match input {
+                LinearInput::W4A8Int8(w4a8_act) => {
+                    if !can_w5a8 {
+                        return reject_incompatible_input(
+                            format,
+                            "W4A8Int8",
+                            "device does not support Q5G64 W5A8 TensorOps",
+                        );
+                    }
+                    encode_q5_matmul_tensor_w5a8_typed(
+                        encoder,
+                        &w4a8_act,
+                        out_features,
+                        in_features,
+                        packed,
+                        scales,
+                        biases,
+                        out,
+                        bf16_out,
+                    )?;
+                    Ok(w5a8_backend)
+                }
+                LinearInput::RawBf16(bf16_act) => {
+                    if can_w5a8
+                        && encoder
+                            .device()
+                            .max_threads_per_threadgroup(BF16_TO_I8_G64_KERNEL)
+                            .is_some()
+                    {
+                        if let Some((codes, x_scales)) =
+                            w4a8_views(encoder, scratch, rows, in_features)?
+                        {
+                            let w4a8_act =
+                                encode_bf16_to_i8_g64_typed(encoder, &bf16_act, &codes, &x_scales)?;
+                            encode_q5_matmul_tensor_w5a8_typed(
+                                encoder,
+                                &w4a8_act,
+                                out_features,
+                                in_features,
+                                packed,
+                                scales,
+                                biases,
+                                out,
+                                bf16_out,
+                            )?;
+                            return Ok(w5a8_backend);
+                        }
+                    }
+                    reject_incompatible_input(
+                        format,
+                        "RawBf16",
+                        "Q5G64 RawBf16 requires Apple10 W5A8 TensorOps with w4a8 scratch",
+                    )
+                }
                 LinearInput::RawF16(f16_act) => {
+                    if params.prefer_w4a8
+                        && rows > 32
+                        && can_w5a8
+                        && encoder
+                            .device()
+                            .max_threads_per_threadgroup(F16_TO_I8_G64_KERNEL)
+                            .is_some()
+                    {
+                        if let Some((codes, x_scales)) =
+                            w4a8_views(encoder, scratch, rows, in_features)?
+                        {
+                            let w4a8_act =
+                                encode_f16_to_i8_g64_typed(encoder, &f16_act, &codes, &x_scales)?;
+                            encode_q5_matmul_tensor_w5a8_typed(
+                                encoder,
+                                &w4a8_act,
+                                out_features,
+                                in_features,
+                                packed,
+                                scales,
+                                biases,
+                                out,
+                                bf16_out,
+                            )?;
+                            return Ok(w5a8_backend);
+                        }
+                    }
+                    require_f32_output(format, params)?;
                     if rows <= 1 || !can_q5_tensor {
                         return reject_incompatible_input(
                             format,
@@ -3783,6 +3942,8 @@ pub fn encode_linear_typed(
                         LinearBackend::Q5Skinny
                         | LinearBackend::Q5TensorM64
                         | LinearBackend::Q5Tensor => resolved.backend,
+                        LinearBackend::Q5TensorW5A8M64 => LinearBackend::Q5TensorM64,
+                        LinearBackend::Q5TensorW5A8 => LinearBackend::Q5Tensor,
                         _ => LinearBackend::Q5TensorM64,
                     };
                     Ok(backend)
@@ -3791,6 +3952,7 @@ pub fn encode_linear_typed(
                     let x = f32_act.buf();
                     match resolved.backend {
                         LinearBackend::Q5Row => {
+                            require_f32_output(format, params)?;
                             encode_q5_matmul_row(
                                 encoder,
                                 rows,
@@ -3801,6 +3963,7 @@ pub fn encode_linear_typed(
                             Ok(LinearBackend::Q5Row)
                         }
                         LinearBackend::Q5Skinny => {
+                            require_f32_output(format, params)?;
                             if tier == HardwareTier::TensorOps
                                 && can_q5_tensor
                                 && encoder
@@ -3854,7 +4017,80 @@ pub fn encode_linear_typed(
                                 Ok(LinearBackend::Q5Row)
                             }
                         }
+                        LinearBackend::Q5TensorW5A8M64 | LinearBackend::Q5TensorW5A8 => {
+                            if can_w5a8
+                                && encoder
+                                    .device()
+                                    .max_threads_per_threadgroup(F32_TO_I8_G64_KERNEL)
+                                    .is_some()
+                            {
+                                if let Some((codes, x_scales)) =
+                                    w4a8_views(encoder, scratch, rows, in_features)?
+                                {
+                                    let w4a8_act = encode_f32_to_i8_g64_typed(
+                                        encoder, &f32_act, &codes, &x_scales,
+                                    )?;
+                                    encode_q5_matmul_tensor_w5a8_typed(
+                                        encoder,
+                                        &w4a8_act,
+                                        out_features,
+                                        in_features,
+                                        packed,
+                                        scales,
+                                        biases,
+                                        out,
+                                        bf16_out,
+                                    )?;
+                                    return Ok(resolved.backend);
+                                }
+                            }
+                            // SLOW PATH (no W5A8 scratch or pipeline unavailable): fall back to FP16 TensorOps or FP32 MMA.
+                            require_f32_output(format, params)?;
+                            let needed_half =
+                                q4_tensor_padded_rows(rows) * in_features * size_of::<u16>();
+                            if can_q5_tensor
+                                && encoder
+                                    .device()
+                                    .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                                    .is_some()
+                            {
+                                if let Some(x_half) =
+                                    activation_view(encoder, scratch, needed_half)?
+                                {
+                                    let f16_act = encode_f32_to_f16_into(
+                                        encoder,
+                                        x,
+                                        &x_half,
+                                        rows,
+                                        in_features,
+                                    )?;
+                                    encode_q5_matmul_tensor_f16_fast_typed(
+                                        encoder,
+                                        out_features,
+                                        &f16_act,
+                                        packed,
+                                        scales,
+                                        biases,
+                                        out,
+                                    )?;
+                                    return Ok(if rows <= 64 {
+                                        LinearBackend::Q5TensorM64
+                                    } else {
+                                        LinearBackend::Q5Tensor
+                                    });
+                                }
+                            }
+                            encode_q5_matmul_mma(
+                                encoder,
+                                rows,
+                                out_features,
+                                in_features,
+                                [x, packed, scales, biases, out],
+                            )?;
+                            Ok(LinearBackend::Q5Mma)
+                        }
                         LinearBackend::Q5TensorM64 | LinearBackend::Q5Tensor => {
+                            require_f32_output(format, params)?;
                             let needed_half =
                                 q4_tensor_padded_rows(rows) * in_features * size_of::<u16>();
                             if can_q5_tensor
@@ -3896,6 +4132,7 @@ pub fn encode_linear_typed(
                             Ok(LinearBackend::Q5Mma)
                         }
                         _ => {
+                            require_f32_output(format, params)?;
                             encode_q5_matmul_mma(
                                 encoder,
                                 rows,
@@ -3907,18 +4144,10 @@ pub fn encode_linear_typed(
                         }
                     }
                 }
-                LinearInput::RawBf16(_) => {
-                    reject_incompatible_input(format, "RawBf16", "Q5G64 requires F32 or RawF16")
-                }
                 LinearInput::SkinnyF16(_) => reject_incompatible_input(
                     format,
                     "SkinnyF16",
                     "Q5G64 does not consume row_sums",
-                ),
-                LinearInput::W4A8Int8(_) => reject_incompatible_input(
-                    format,
-                    "W4A8Int8",
-                    "Q5G64 does not consume W4A8 codes",
                 ),
                 LinearInput::MxuF16G64(_) => unreachable!("rejected above"),
             }
@@ -4219,6 +4448,26 @@ pub fn encode_linear(
     let typed_input =
         LinearInput::F32(F32Act::new(input.clone(), params.rows, params.in_features)?);
     encode_linear_typed(encoder, params, typed_input, weight, out, scratch)
+}
+
+fn supports_q5_w5a8(encoder: &Encoder<'_>, tier: HardwareTier, bf16_out: bool) -> bool {
+    if tier != HardwareTier::TensorOps {
+        return false;
+    }
+    let dev = encoder.device();
+    let (m128, m64) = if bf16_out {
+        (
+            Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+        )
+    } else {
+        (
+            Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+        )
+    };
+    dev.max_threads_per_threadgroup(m128).is_some()
+        && dev.max_threads_per_threadgroup(m64).is_some()
 }
 
 fn supports_q8_w8a8(encoder: &Encoder<'_>, tier: HardwareTier, bf16_out: bool) -> bool {
@@ -4596,6 +4845,34 @@ fn encode_linear_q8_typed(
                     return Ok(w8a8_backend);
                 }
             }
+            if tier == HardwareTier::HalfMma
+                && rows >= Q4_WIDE_GEMM_MIN_ROWS
+                && encoder.supports_q8_wide_gemm()
+            {
+                let shape = HalfMmaMatmulShape::new(rows, out_features, in_features)?;
+                if bf16_out {
+                    encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                        encoder,
+                        shape,
+                        f16_act.buf(),
+                        packed,
+                        scales,
+                        biases,
+                        out,
+                    )?;
+                } else {
+                    encode_q8_matmul_mma_half_wide_f16(
+                        encoder,
+                        shape,
+                        f16_act.buf(),
+                        packed,
+                        scales,
+                        biases,
+                        out,
+                    )?;
+                }
+                return Ok(LinearBackend::Q8Mma);
+            }
             require_f32_output(format, params)?;
             if rows <= 1 || !can_q8_tensor {
                 return reject_incompatible_input(
@@ -4801,6 +5078,26 @@ fn encode_linear_q8_typed(
                     Ok(LinearBackend::Q8Mma)
                 }
                 _ => {
+                    if tier == HardwareTier::HalfMma
+                        && rows >= Q4_WIDE_GEMM_MIN_ROWS
+                        && encoder.supports_q8_wide_gemm()
+                    {
+                        let needed_half = rows * in_features * size_of::<u16>();
+                        if let Some(x_half) = activation_view(encoder, scratch, needed_half)? {
+                            let shape = HalfMmaMatmulShape::new(rows, out_features, in_features)?;
+                            if bf16_out {
+                                encode_mma_f32_to_f16(encoder, rows, in_features, x, &x_half)?;
+                                encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                                    encoder, shape, &x_half, packed, scales, biases, out,
+                                )?;
+                            } else {
+                                encode_q8_matmul_mma_half_wide(
+                                    encoder, shape, x, &x_half, packed, scales, biases, out,
+                                )?;
+                            }
+                            return Ok(LinearBackend::Q8Mma);
+                        }
+                    }
                     require_f32_output(format, params)?;
                     if tier == HardwareTier::HalfMma
                         && try_encode_q8_skinny_f16_from_f32(
@@ -9500,6 +9797,764 @@ mod tests {
                     (best - base_conc_us) / base_conc_us * 100.0
                 );
             }
+        }
+    }
+
+    fn pack_q5g64_codes(codes: &[u8], out_features: usize, in_features: usize) -> Vec<u32> {
+        let groups = in_features / 64;
+        let words_per_row = groups * 10;
+        let mut packed = vec![0u32; out_features * words_per_row];
+        for n in 0..out_features {
+            for g in 0..groups {
+                for hk in 0..2 {
+                    let word_base = n * words_per_row + g * 10 + hk * 5;
+                    for k_in_half in 0..32 {
+                        let k = g * 64 + hk * 32 + k_in_half;
+                        let q = u32::from(codes[n * in_features + k] & 0x1F);
+                        let bit_pos = k_in_half * 5;
+                        let w_idx = bit_pos / 32;
+                        let sh = bit_pos % 32;
+                        packed[word_base + w_idx] |= q << sh;
+                        if sh + 5 > 32 {
+                            packed[word_base + w_idx + 1] |= q >> (32 - sh);
+                        }
+                    }
+                }
+            }
+        }
+        packed
+    }
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+    }
+
+    fn bf16_bits_to_f32(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    #[test]
+    fn q5_matmul_tensor_w5a8_lane_bijection_32x32x64_and_shapes() {
+        let kernels = &[
+            F32_TO_I8_G64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+        ];
+        let Ok(device) = Device::open(kernels) else {
+            return;
+        };
+        if HardwareTier::from_device(&device) != HardwareTier::TensorOps
+            || device
+                .max_threads_per_threadgroup(Q5_MATMUL_TENSOR_W5A8_KERNEL)
+                .is_none()
+        {
+            return;
+        }
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let u16_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        // 1. Exact 32x32x64 one-hot identity lane bijection probe (both k=0..31 and k=32..63 halves).
+        for half_idx in 0..2usize {
+            let rows = 32usize;
+            let out_features = 32usize;
+            let in_features = 64usize;
+            let mut x_host = vec![0.0f32; rows * in_features];
+            for r in 0..rows {
+                // One-hot activation in half `half_idx`, exact representable int8 code +127 -> x = 1.0
+                x_host[r * in_features + half_idx * 32 + r] = 1.0f32;
+            }
+            let mut q_codes = vec![0u8; out_features * in_features];
+            let mut scales_bf16 = vec![0u16; out_features];
+            let mut biases_bf16 = vec![0u16; out_features];
+            for n in 0..out_features {
+                // Distinct per-(n, k) code in [0..31] so any lane transposition fails immediately.
+                for k in 0..in_features {
+                    q_codes[n * in_features + k] = ((n * 7 + k * 3 + 5) % 32) as u8;
+                }
+                scales_bf16[n] = f32_to_bf16_bits(0.25 + 0.015625 * (n as f32));
+                biases_bf16[n] = f32_to_bf16_bits(-0.5 + 0.03125 * ((n % 16) as f32));
+            }
+            let packed_host = pack_q5g64_codes(&q_codes, out_features, in_features);
+
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x_host)).unwrap();
+            let packed_buf = device.buffer_from_bytes(&u32_bytes(&packed_host)).unwrap();
+            let s_buf = device.buffer_from_bytes(&u16_bytes(&scales_bf16)).unwrap();
+            let b_buf = device.buffer_from_bytes(&u16_bytes(&biases_bf16)).unwrap();
+            let codes_buf = device
+                .buffer(super::w4a8_codes_bytes(rows, in_features))
+                .unwrap();
+            let x_scales_buf = device
+                .buffer(super::w4a8_scales_bytes(rows, in_features))
+                .unwrap();
+            let out_buf = device.buffer(rows * out_features * 4).unwrap();
+
+            let x_act = F32Act::new(x_buf, rows, in_features).unwrap();
+            let enc = device.encode().unwrap();
+            let w4a8_act =
+                encode_f32_to_i8_g64_typed(&enc, &x_act, &codes_buf, &x_scales_buf).unwrap();
+            encode_q5_matmul_tensor_w5a8_typed(
+                &enc,
+                &w4a8_act,
+                out_features,
+                in_features,
+                &packed_buf,
+                &s_buf,
+                &b_buf,
+                &out_buf,
+                false,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let gpu: Vec<f32> = out_buf.read_f32().unwrap();
+            let mut max_rel = 0.0f32;
+            let mut max_abs = 0.0f32;
+            for r in 0..rows {
+                let k_hot = half_idx * 32 + r;
+                for n in 0..out_features {
+                    let sw = bf16_bits_to_f32(scales_bf16[n]);
+                    let bw = bf16_bits_to_f32(biases_bf16[n]);
+                    let q = f32::from(q_codes[n * in_features + k_hot]);
+                    // Exact centered formula: s_w * (q - 16) * 1.0 + (bw + 16*sw) * 1.0 = sw * q + bw
+                    let expected = sw * q + bw;
+                    let got = gpu[r * out_features + n];
+                    let abs_err = (got - expected).abs();
+                    let rel_err = abs_err / expected.abs().max(1.0);
+                    max_abs = max_abs.max(abs_err);
+                    max_rel = max_rel.max(rel_err);
+                    assert!(
+                        rel_err <= 1e-5,
+                        "32x32x64 bijection mismatch half={half_idx} r={r} n={n}: got={got} expected={expected} rel={rel_err}"
+                    );
+                }
+            }
+            println!(
+                "q5_matmul_tensor_w5a8 32x32x64 bijection half={half_idx}: max_abs={max_abs:.2e} max_rel={max_rel:.2e}"
+            );
+            assert!(max_rel <= 1e-5, "max_rel={max_rel} max_abs={max_abs}");
+        }
+
+        // 2. Canonical & unaligned tail shapes (`m64` and `m128`, F32 and BF16 output) + dispatch routing.
+        for &(rows, out_features, in_features, bf16_out) in &[
+            (33usize, 64usize, 128usize, false),
+            (64, 96, 192, true),
+            (127, 130, 256, false),
+            (131, 160, 128, true),
+        ] {
+            let mut state = 0x9E37_79B9u32 ^ (rows as u32);
+            let mut next_f32 = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            };
+            let x_host: Vec<f32> = (0..rows * in_features).map(|_| next_f32()).collect();
+            let mut q_state = 0xD1B5_4A35u32 ^ (out_features as u32);
+            let q_codes: Vec<u8> = (0..out_features * in_features)
+                .map(|_| {
+                    q_state = q_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((q_state >> 24) % 32) as u8
+                })
+                .collect();
+            let groups = in_features / 64;
+            let scales_bf16: Vec<u16> = (0..out_features * groups)
+                .map(|_| f32_to_bf16_bits(0.01 + next_f32().abs() * 0.05))
+                .collect();
+            let biases_bf16: Vec<u16> = (0..out_features * groups)
+                .map(|_| f32_to_bf16_bits(next_f32() * 0.25))
+                .collect();
+            let packed_host = pack_q5g64_codes(&q_codes, out_features, in_features);
+
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x_host)).unwrap();
+            let packed_buf = device.buffer_from_bytes(&u32_bytes(&packed_host)).unwrap();
+            let s_buf = device.buffer_from_bytes(&u16_bytes(&scales_bf16)).unwrap();
+            let b_buf = device.buffer_from_bytes(&u16_bytes(&biases_bf16)).unwrap();
+            let codes_buf = device
+                .buffer(super::w4a8_codes_bytes(rows, in_features))
+                .unwrap();
+            let x_scales_buf = device
+                .buffer(super::w4a8_scales_bytes(rows, in_features))
+                .unwrap();
+            let out_bytes = rows * out_features * if bf16_out { 2 } else { 4 };
+            let out_buf = device.buffer(out_bytes).unwrap();
+
+            let params = LinearParams {
+                rows,
+                out_features,
+                in_features,
+                output_format: if bf16_out {
+                    OutputFormat::Bf16
+                } else {
+                    OutputFormat::F32
+                },
+                prefer_w4a8: true,
+            };
+            let scratch = LinearScratch::new()
+                .with_w4a8_codes(Some(&codes_buf))
+                .with_mxu_or_w4a8_scales(Some(&x_scales_buf));
+            let enc = device.encode().unwrap();
+            let backend = encode_linear(
+                &enc,
+                params,
+                &x_buf,
+                LinearWeight::Q5G64 {
+                    packed: &packed_buf,
+                    scales: &s_buf,
+                    biases: &b_buf,
+                },
+                &out_buf,
+                scratch,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let expected_backend = if rows <= 64 {
+                LinearBackend::Q5TensorW5A8M64
+            } else {
+                LinearBackend::Q5TensorW5A8
+            };
+            assert_eq!(backend, expected_backend);
+
+            let gpu: Vec<f32> = if bf16_out {
+                out_buf
+                    .read_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
+                    .collect()
+            } else {
+                out_buf.read_f32().unwrap()
+            };
+
+            // CPU FP64 reference (exact dequantized FP32 weights * exact FP32 activations).
+            let mut dot = 0.0f64;
+            let mut norm_ref = 0.0f64;
+            let mut norm_gpu = 0.0f64;
+            let mut sq_err = 0.0f64;
+            for r in 0..rows {
+                for n in 0..out_features {
+                    let mut acc = 0.0f64;
+                    for g in 0..groups {
+                        let sw = f64::from(bf16_bits_to_f32(scales_bf16[n * groups + g]));
+                        let bw = f64::from(bf16_bits_to_f32(biases_bf16[n * groups + g]));
+                        for k_off in 0..64 {
+                            let k = g * 64 + k_off;
+                            let w = sw * f64::from(q_codes[n * in_features + k]) + bw;
+                            acc += f64::from(x_host[r * in_features + k]) * w;
+                        }
+                    }
+                    let got = f64::from(gpu[r * out_features + n]);
+                    dot += acc * got;
+                    norm_ref += acc * acc;
+                    norm_gpu += got * got;
+                    sq_err += (acc - got) * (acc - got);
+                }
+            }
+            let cos = dot / (norm_ref.sqrt() * norm_gpu.sqrt());
+            let rms_rel = (sq_err / norm_ref).sqrt();
+            let max_rms = if bf16_out { 6e-3 } else { 4e-3 };
+            assert!(
+                cos >= 0.9998 && rms_rel <= max_rms,
+                "Q5 W5A8 parity failed for ({rows},{out_features},{in_features}) bf16={bf16_out}: cos={cos} rms_rel={rms_rel}"
+            );
+        }
+
+        // 3. Reject non-4-byte-aligned packed view.
+        let p_raw = device.buffer(32 * 10 * 4 + 16).unwrap();
+        let bad_packed = device.buffer_view(&p_raw, 2, 32 * 10 * 4).unwrap();
+        let s_ok = device.buffer(32 * 2).unwrap();
+        let b_ok = device.buffer(32 * 2).unwrap();
+        let x_ok = device.buffer(32 * 64 * 4).unwrap();
+        let c_ok = device.buffer(super::w4a8_codes_bytes(32, 64)).unwrap();
+        let xs_ok = device.buffer(super::w4a8_scales_bytes(32, 64)).unwrap();
+        let o_ok = device.buffer(32 * 32 * 4).unwrap();
+        let x_act = F32Act::new(x_ok, 32, 64).unwrap();
+        let enc = device.encode().unwrap();
+        let w4a8_act = encode_f32_to_i8_g64_typed(&enc, &x_act, &c_ok, &xs_ok).unwrap();
+        assert!(
+            encode_q5_matmul_tensor_w5a8_typed(
+                &enc,
+                &w4a8_act,
+                32,
+                64,
+                &bad_packed,
+                &s_ok,
+                &b_ok,
+                &o_ok,
+                false,
+            )
+            .is_err(),
+            "q5_matmul_tensor_w5a8 must reject non-4B-aligned packed Q5 buffer"
+        );
+    }
+
+    fn f32_to_f16_bits_exact(v: f32) -> u16 {
+        // Exact IEEE-754 round-to-nearest-even f32 -> f16 for 0.0-ULP GPU verification.
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let mant = bits & 0x007F_FFFF;
+        if exp == 255 {
+            if mant == 0 {
+                return sign | 0x7C00;
+            }
+            return sign | 0x7E00 | ((mant >> 13) as u16);
+        }
+        let unbiased = exp - 127;
+        if unbiased > 15 {
+            return sign | 0x7C00;
+        }
+        if unbiased < -24 {
+            return sign;
+        }
+        if unbiased < -14 {
+            let sig = mant | 0x0080_0000;
+            let shift = (-14 - unbiased) as u32 + 13;
+            let halfway = 1u32 << (shift - 1);
+            let rem = sig & ((1u32 << shift) - 1);
+            let mut sub = sig >> shift;
+            if rem > halfway || (rem == halfway && (sub & 1) != 0) {
+                sub += 1;
+            }
+            return sign | (sub as u16);
+        }
+        let h_exp = ((unbiased + 15) as u16) << 10;
+        let rem = mant & 0x1FFF;
+        let mut h_mant = (mant >> 13) as u16;
+        if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
+            h_mant += 1;
+        }
+        sign | (h_exp + h_mant)
+    }
+
+    #[test]
+    fn q8_dequant_f16_tiled_and_q8_matmul_mma_half_wide_parity() {
+        let kernels = &[
+            MMA_F32_TO_F16_KERNEL,
+            Q8_DEQUANT_F16_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_BF16_KERNEL,
+            Q8_HALF_MMA_WIDE_KERNEL,
+            Q8_HALF_MMA_WIDE_BF16_KERNEL,
+            Q8_MMA_KERNEL,
+        ];
+        let Ok(device) = Device::open(kernels) else {
+            return;
+        };
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let u16_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        // 1. Exact 0.0-ULP bitwise parity of `q8_dequant_f16_tiled` vs FP32 fma -> f16.
+        {
+            let out_features = 128usize;
+            let in_features = 128usize;
+            let groups = in_features / 64;
+            let mut state = 0x1234_5678u32;
+            let mut next_u32 = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                state
+            };
+            let packed_bytes: Vec<u8> = (0..out_features * in_features)
+                .map(|i| {
+                    if i < 256 {
+                        (i & 0xFF) as u8 // hit full [0..255] range including 255!
+                    } else {
+                        (next_u32() >> 24) as u8
+                    }
+                })
+                .collect();
+            let scales_bf16: Vec<u16> = (0..out_features * groups)
+                .map(|_| {
+                    let u = ((next_u32() >> 8) as f32) / ((1u32 << 24) as f32);
+                    f32_to_bf16_bits(0.005 + u * 0.08)
+                })
+                .collect();
+            let biases_bf16: Vec<u16> = (0..out_features * groups)
+                .map(|_| {
+                    let u = ((next_u32() >> 8) as f32) / ((1u32 << 24) as f32);
+                    f32_to_bf16_bits(u * 2.0 - 1.0)
+                })
+                .collect();
+
+            let p_buf = device.buffer_from_bytes(&packed_bytes).unwrap();
+            let s_buf = device.buffer_from_bytes(&u16_bytes(&scales_bf16)).unwrap();
+            let b_buf = device.buffer_from_bytes(&u16_bytes(&biases_bf16)).unwrap();
+            let tiled_buf = device.buffer(out_features * in_features * 2).unwrap();
+
+            let enc = device.encode().unwrap();
+            super::super::encode_q8_dequant_f16_tiled(
+                &enc,
+                out_features,
+                in_features,
+                &p_buf,
+                &s_buf,
+                &b_buf,
+                &tiled_buf,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got_bytes = tiled_buf.read_bytes();
+            let got_u16: Vec<u16> = got_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            for col_tile in 0..(out_features / 64) {
+                for k in 0..in_features {
+                    let g = k / 64;
+                    for c_in in 0..64 {
+                        let col = col_tile * 64 + c_in;
+                        let code = f32::from(packed_bytes[col * in_features + k]);
+                        let s = bf16_bits_to_f32(scales_bf16[col * groups + g]);
+                        let b = bf16_bits_to_f32(biases_bf16[col * groups + g]);
+                        let expected_bits = f32_to_f16_bits_exact(code.mul_add(s, b));
+                        let idx = (col_tile * in_features + k) * 64 + c_in;
+                        assert_eq!(
+                            got_u16[idx], expected_bits,
+                            "q8_dequant_f16_tiled 0-ULP mismatch at col={col} k={k}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. End-to-end `q8_matmul_mma_half_wide{,_bf16}` and `q8_dequant_f16_tiled + f16_matmul_mma_tiled{,_bf16}` parity.
+        for &(rows, out_features, in_features, use_tiled, bf16_out) in &[
+            (64usize, 64usize, 128usize, false, false),
+            (127, 192, 128, false, true),
+            (127, 48, 128, false, false), // non-multiple-of-64 N tail
+            (320, 128, 128, true, false),
+            (325, 192, 128, true, true),
+        ] {
+            let mut state = 0x55AA_1234u32 ^ (rows as u32) ^ ((out_features as u32) << 8);
+            let mut next_f32 = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            };
+            let x_host: Vec<f32> = (0..rows * in_features).map(|_| next_f32()).collect();
+            let mut q_state = 0xCAFE_BABEu32 ^ (out_features as u32);
+            let packed_bytes: Vec<u8> = (0..out_features * in_features)
+                .map(|_| {
+                    q_state = q_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (q_state >> 24) as u8
+                })
+                .collect();
+            let groups = in_features / 64;
+            let scales_bf16: Vec<u16> = (0..out_features * groups)
+                .map(|_| f32_to_bf16_bits(0.002 + next_f32().abs() * 0.01))
+                .collect();
+            let biases_bf16: Vec<u16> = (0..out_features * groups)
+                .map(|_| f32_to_bf16_bits(next_f32() * 0.25))
+                .collect();
+
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x_host)).unwrap();
+            let x_half = device.buffer(rows * in_features * 2).unwrap();
+            let p_buf = device.buffer_from_bytes(&packed_bytes).unwrap();
+            let s_buf = device.buffer_from_bytes(&u16_bytes(&scales_bf16)).unwrap();
+            let b_buf = device.buffer_from_bytes(&u16_bytes(&biases_bf16)).unwrap();
+            let out_buf = device
+                .buffer(rows * out_features * if bf16_out { 2 } else { 4 })
+                .unwrap();
+            let shape = HalfMmaMatmulShape::new(rows, out_features, in_features).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_mma_f32_to_f16(&enc, rows, in_features, &x_buf, &x_half).unwrap();
+            if use_tiled {
+                let w_tiled = device.buffer(out_features * in_features * 2).unwrap();
+                if bf16_out {
+                    super::super::encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out(
+                        &enc, shape, &x_half, &w_tiled, &p_buf, &s_buf, &b_buf, &out_buf,
+                    )
+                    .unwrap();
+                } else {
+                    super::super::encode_q8_matmul_mma_half_wide_tiled_f16(
+                        &enc, shape, &x_half, &w_tiled, &p_buf, &s_buf, &b_buf, &out_buf,
+                    )
+                    .unwrap();
+                }
+            } else if bf16_out {
+                encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                    &enc, shape, &x_half, &p_buf, &s_buf, &b_buf, &out_buf,
+                )
+                .unwrap();
+            } else {
+                encode_q8_matmul_mma_half_wide_f16(
+                    &enc, shape, &x_half, &p_buf, &s_buf, &b_buf, &out_buf,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+
+            let gpu: Vec<f32> = if bf16_out {
+                out_buf
+                    .read_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
+                    .collect()
+            } else {
+                out_buf.read_f32().unwrap()
+            };
+
+            let mut max_abs_f16ref = 0.0f64;
+            let mut sq_err_f32ref = 0.0f64;
+            let mut sq_norm_f32ref = 0.0f64;
+            let f16_to_f64 = |bits: u16| -> f64 {
+                let sign = ((bits >> 15) & 1) as u32;
+                let exp = ((bits >> 10) & 0x1F) as i32;
+                let mant = (bits & 0x03FF) as u32;
+                let f = if exp == 0 {
+                    if mant == 0 {
+                        f32::from_bits(sign << 31)
+                    } else {
+                        let v = (mant as f32) * 2.0f32.powi(-24);
+                        if sign != 0 {
+                            -v
+                        } else {
+                            v
+                        }
+                    }
+                } else if exp == 31 {
+                    f32::NAN
+                } else {
+                    let f_exp = ((exp - 15 + 127) as u32) << 23;
+                    f32::from_bits((sign << 31) | f_exp | (mant << 13))
+                };
+                f64::from(f)
+            };
+            for r in 0..rows {
+                for n in 0..out_features {
+                    let mut acc_f32 = 0.0f64;
+                    let mut acc_f16 = 0.0f64;
+                    for g in 0..groups {
+                        let s = bf16_bits_to_f32(scales_bf16[n * groups + g]);
+                        let b = bf16_bits_to_f32(biases_bf16[n * groups + g]);
+                        for k_off in 0..64 {
+                            let k = g * 64 + k_off;
+                            let xf = x_host[r * in_features + k];
+                            let wf = f32::from(packed_bytes[n * in_features + k]).mul_add(s, b);
+                            acc_f32 += f64::from(xf) * f64::from(wf);
+                            acc_f16 += f16_to_f64(f32_to_f16_bits_exact(xf))
+                                * f16_to_f64(f32_to_f16_bits_exact(wf));
+                        }
+                    }
+                    let got = f64::from(gpu[r * out_features + n]);
+                    let ref_expected = if bf16_out {
+                        f64::from(bf16_bits_to_f32(f32_to_bf16_bits(acc_f16 as f32)))
+                    } else {
+                        acc_f16
+                    };
+                    let elem_err = (got - ref_expected).abs();
+                    if bf16_out {
+                        // Allow at most 1 BF16 ULP when HMMA accumulation sits near a BF16 rounding tie.
+                        let ulp = (ref_expected.abs().max(1.0) / 128.0).max(1e-3);
+                        assert!(
+                            elem_err <= ulp * 1.01,
+                            "Q8 half-MMA bf16 ULP exceeded ({rows},{out_features},{in_features}) tiled={use_tiled}: got={got} ref={ref_expected} err={elem_err} ulp={ulp}"
+                        );
+                    }
+                    max_abs_f16ref = max_abs_f16ref.max(elem_err);
+                    sq_err_f32ref += (got - acc_f32) * (got - acc_f32);
+                    sq_norm_f32ref += acc_f32 * acc_f32;
+                }
+            }
+            let rms_rel_f32 = (sq_err_f32ref / sq_norm_f32ref).sqrt();
+            let tol_rms = if bf16_out { 4e-3 } else { 1e-3 };
+            assert!(
+                (bf16_out || max_abs_f16ref <= 1e-4) && rms_rel_f32 <= tol_rms,
+                "Q8 half-MMA parity failed ({rows},{out_features},{in_features}) tiled={use_tiled} bf16={bf16_out}: max_abs_f16ref={max_abs_f16ref} rms_rel_f32={rms_rel_f32}"
+            );
+        }
+    }
+
+    #[test]
+    fn bf16_matmul_mma_narrow_n_vectorized_parity() {
+        let kernels = &[BF16_MMA_KERNEL];
+        let Ok(device) = Device::open(kernels) else {
+            return;
+        };
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let u16_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        for &(rows, out_features, in_features) in &[
+            (64usize, 32usize, 128usize),
+            (127, 48, 128),
+            (128, 32, 256),
+            (73, 48, 96),
+            (64, 33, 66), // unaligned N & K tail
+        ] {
+            let mut state = 0x7777_1357u32 ^ (rows as u32) ^ ((out_features as u32) << 12);
+            let mut next_f32 = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            };
+            let x_host: Vec<f32> = (0..rows * in_features).map(|_| next_f32()).collect();
+            let w_bf16: Vec<u16> = (0..out_features * in_features)
+                .map(|_| f32_to_bf16_bits(next_f32() * 0.5))
+                .collect();
+
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x_host)).unwrap();
+            let w_buf = device.buffer_from_bytes(&u16_bytes(&w_bf16)).unwrap();
+            let out_buf = device.buffer(rows * out_features * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            let shape = Bf16TileShape::new(rows, in_features, out_features).unwrap();
+            encode_bf16_matmul_mma(&enc, shape, &x_buf, &w_buf, &out_buf).unwrap();
+            enc.finish().unwrap();
+
+            let gpu = out_buf.read_f32().unwrap();
+            let mut max_abs = 0.0f64;
+            let mut max_rel = 0.0f64;
+            for r in 0..rows {
+                for n in 0..out_features {
+                    let mut acc = 0.0f64;
+                    for k in 0..in_features {
+                        acc += f64::from(x_host[r * in_features + k])
+                            * f64::from(bf16_bits_to_f32(w_bf16[n * in_features + k]));
+                    }
+                    let got = f64::from(gpu[r * out_features + n]);
+                    let abs_err = (got - acc).abs();
+                    let rel_err = abs_err / acc.abs().max(1.0);
+                    max_abs = max_abs.max(abs_err);
+                    max_rel = max_rel.max(rel_err);
+                }
+            }
+            assert!(
+                max_rel <= 2e-3 && max_abs <= 2e-2,
+                "bf16_matmul_mma narrow-N parity failed ({rows},{out_features},{in_features}): max_abs={max_abs} max_rel={max_rel}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "local hardware microbenchmark for Q5 FP16 vs W5A8 TFLOPS"]
+    fn bench_q5_matmul_tensor_w5a8_tflops() {
+        let kernels = &[
+            F32_TO_F16_KERNEL,
+            F32_TO_I8_G64_KERNEL,
+            Q5_TENSOR_KERNEL,
+            Q5_TENSOR_M64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+        ];
+        let Ok(device) = Device::open(kernels) else {
+            return;
+        };
+        if HardwareTier::from_device(&device) != HardwareTier::TensorOps {
+            return;
+        }
+        for &(rows, out_features, in_features) in &[
+            (1024usize, 12288usize, 4096usize),
+            (1024usize, 4096usize, 12288usize),
+        ] {
+            let x_buf = device.buffer(rows * in_features * 4).unwrap();
+            let x_half = device
+                .buffer(q4_tensor_padded_rows(rows) * in_features * 2)
+                .unwrap();
+            let codes_buf = device
+                .buffer(super::w4a8_codes_bytes(rows, in_features))
+                .unwrap();
+            let x_scales_buf = device
+                .buffer(super::w4a8_scales_bytes(rows, in_features))
+                .unwrap();
+            let packed_buf = device
+                .buffer(out_features * (in_features / 64) * 40)
+                .unwrap();
+            let s_buf = device
+                .buffer(out_features * (in_features / 64) * 2)
+                .unwrap();
+            let b_buf = device
+                .buffer(out_features * (in_features / 64) * 2)
+                .unwrap();
+            let out_f32 = device.buffer(rows * out_features * 4).unwrap();
+            let out_bf16 = device.buffer(rows * out_features * 2).unwrap();
+
+            let x_act = F32Act::new(x_buf.clone(), rows, in_features).unwrap();
+            let enc_prep = device.encode().unwrap();
+            let f16_act =
+                encode_f32_to_f16_into(&enc_prep, &x_buf, &x_half, rows, in_features).unwrap();
+            let w4a8_act =
+                encode_f32_to_i8_g64_typed(&enc_prep, &x_act, &codes_buf, &x_scales_buf).unwrap();
+            enc_prep.finish().unwrap();
+
+            let flops = 2.0 * (rows as f64) * (out_features as f64) * (in_features as f64);
+            let time_ms = |f: &dyn Fn(&Encoder<'_>)| -> f64 {
+                for _ in 0..3 {
+                    let enc = device.encode().unwrap();
+                    f(&enc);
+                    enc.finish().unwrap();
+                }
+                let mut samples = Vec::with_capacity(9);
+                for _ in 0..9 {
+                    let t0 = std::time::Instant::now();
+                    let enc = device.encode().unwrap();
+                    for _ in 0..4 {
+                        f(&enc);
+                    }
+                    enc.finish().unwrap();
+                    samples.push(t0.elapsed().as_secs_f64() * 1000.0 / 4.0);
+                }
+                samples.sort_by(|a, b| a.total_cmp(b));
+                samples[samples.len() / 2]
+            };
+
+            let fp16_ms = time_ms(&|enc| {
+                super::super::relpos_prefill::encode_q5_matmul_tensor_f16(
+                    enc,
+                    TensorMatmulShape::new(rows, out_features, in_features).unwrap(),
+                    f16_act.buf(),
+                    &packed_buf,
+                    &s_buf,
+                    &b_buf,
+                    &out_f32,
+                )
+                .unwrap();
+            });
+            let w5a8_f32_ms = time_ms(&|enc| {
+                encode_q5_matmul_tensor_w5a8_typed(
+                    enc,
+                    &w4a8_act,
+                    out_features,
+                    in_features,
+                    &packed_buf,
+                    &s_buf,
+                    &b_buf,
+                    &out_f32,
+                    false,
+                )
+                .unwrap();
+            });
+            let w5a8_bf16_ms = time_ms(&|enc| {
+                encode_q5_matmul_tensor_w5a8_typed(
+                    enc,
+                    &w4a8_act,
+                    out_features,
+                    in_features,
+                    &packed_buf,
+                    &s_buf,
+                    &b_buf,
+                    &out_bf16,
+                    true,
+                )
+                .unwrap();
+            });
+            println!(
+                "Q5 [{rows}x{out_features}x{in_features}]: FP16={fp16_ms:.3}ms ({:.2} TFLOPS) | W5A8_F32={w5a8_f32_ms:.3}ms ({:.2} TFLOPS) | W5A8_BF16={w5a8_bf16_ms:.3}ms ({:.2} TFLOPS)",
+                flops / (fp16_ms * 1e9),
+                flops / (w5a8_f32_ms * 1e9),
+                flops / (w5a8_bf16_ms * 1e9),
+            );
         }
     }
 }

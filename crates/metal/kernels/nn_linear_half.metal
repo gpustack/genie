@@ -1054,3 +1054,363 @@ kernel void f16_matmul_mma_tiled_bf16(device const half* x_half [[buffer(0)]],  
         x_half, w_tiled, out, dims, act_tile, w_tile, grid, tid, sgi, slid
     );
 }
+
+// ---------------------------------------------------------------------------
+// Apple8 Q8G64 `64x64x32` Half-MMA (`q8_matmul_mma_half_wide{,_bf16}`) &
+// Pre-tiled Q8->FP16 dequantization (`q8_dequant_f16_tiled`)
+// ---------------------------------------------------------------------------
+
+constant uint Q8_WIDE_MMA_W_STRIDE = 36u;
+
+MMA_HALF_INLINE void q8_mma_half_fold_subtile_64x64(
+    const threadgroup half* act_tile,
+    const threadgroup half* w_tile,
+    uint sg_m,
+    uint sg_n,
+    thread simdgroup_matrix<float, 8, 8>* acc
+) {
+    const threadgroup half* a_sg = act_tile + sg_m * 32u * WIDE_MMA_BKP;
+    const threadgroup half* b_sg = w_tile + sg_n * 32u * Q8_WIDE_MMA_W_STRIDE;
+    simdgroup_half8x8 ma0[4], mb0[4];
+    simdgroup_half8x8 ma1[4], mb1[4];
+
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        simdgroup_load(ma0[m], a_sg + m * 8u * WIDE_MMA_BKP, WIDE_MMA_BKP, ulong2(0, 0), false);
+    }
+    #pragma unroll
+    for (uint n = 0u; n < 4u; ++n) {
+        simdgroup_load(
+            mb0[n], b_sg + n * 8u * Q8_WIDE_MMA_W_STRIDE, Q8_WIDE_MMA_W_STRIDE, ulong2(0, 0), true
+        );
+    }
+
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        simdgroup_load(
+            ma1[m], a_sg + m * 8u * WIDE_MMA_BKP + 8u, WIDE_MMA_BKP, ulong2(0, 0), false
+        );
+    }
+    #pragma unroll
+    for (uint n = 0u; n < 4u; ++n) {
+        simdgroup_load(
+            mb1[n],
+            b_sg + n * 8u * Q8_WIDE_MMA_W_STRIDE + 8u,
+            Q8_WIDE_MMA_W_STRIDE,
+            ulong2(0, 0),
+            true
+        );
+    }
+    mma_half_hmma_step_4x4(acc, ma0, mb0);
+
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        simdgroup_load(
+            ma0[m], a_sg + m * 8u * WIDE_MMA_BKP + 16u, WIDE_MMA_BKP, ulong2(0, 0), false
+        );
+    }
+    #pragma unroll
+    for (uint n = 0u; n < 4u; ++n) {
+        simdgroup_load(
+            mb0[n],
+            b_sg + n * 8u * Q8_WIDE_MMA_W_STRIDE + 16u,
+            Q8_WIDE_MMA_W_STRIDE,
+            ulong2(0, 0),
+            true
+        );
+    }
+    mma_half_hmma_step_4x4(acc, ma1, mb1);
+
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        simdgroup_load(
+            ma1[m], a_sg + m * 8u * WIDE_MMA_BKP + 24u, WIDE_MMA_BKP, ulong2(0, 0), false
+        );
+    }
+    #pragma unroll
+    for (uint n = 0u; n < 4u; ++n) {
+        simdgroup_load(
+            mb1[n],
+            b_sg + n * 8u * Q8_WIDE_MMA_W_STRIDE + 24u,
+            Q8_WIDE_MMA_W_STRIDE,
+            ulong2(0, 0),
+            true
+        );
+    }
+    mma_half_hmma_step_4x4(acc, ma0, mb0);
+    mma_half_hmma_step_4x4(acc, ma1, mb1);
+}
+
+template <bool OUT_BF16, typename OutT>
+MMA_HALF_INLINE void q8_matmul_mma_half_wide_impl(
+    device const half* x_half,
+    device const uint* packed,
+    device const ushort* scales,
+    device const ushort* biases,
+    device OutT* out,
+    constant uint4& dims,
+    threadgroup half* act_tile,
+    threadgroup half* w_tile,
+    uint3 grid,
+    uint3 tid,
+    uint sgi,
+    uint slid
+) {
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint weight_in = (dims.w == 0u) ? in_features : dims.w;
+
+    const uint lane = tid.x;
+    const uint sg_m = sgi / 2u;
+    const uint sg_n = sgi % 2u;
+
+    const uint grid_cols = (out_features + WIDE_MMA_BN - 1u) / WIDE_MMA_BN;
+    const uint grid_rows = (rows + WIDE_MMA_BM - 1u) / WIDE_MMA_BM;
+    const uint2 swizzled = mma_half_swizzle_tile(grid.xy, grid_cols, grid_rows, WIDE_MMA_SWIZZLE_M);
+    const uint col_base = swizzled.x * WIDE_MMA_BN;
+    const uint row_base = swizzled.y * WIDE_MMA_BM;
+
+    const bool full_m = row_base + WIDE_MMA_BM <= rows;
+    const bool full_n = col_base + WIDE_MMA_BN <= out_features;
+
+    const short qid = short(slid) / 4;
+    const short fm = (qid & 4) + ((short(slid) / 2) % 4);
+    const short fn = (qid & 2) * 2 + (short(slid) % 2) * 2;
+
+    // 128 lanes stage `[64, 32]` activations via 2 `uint4` (`half8`) loads per lane.
+    const uint ar0 = lane / 4u;        // 0..31
+    const uint ak = (lane % 4u) * 8u;  // 0..24
+    threadgroup uint4* act_dst0 = (threadgroup uint4*)&act_tile[ar0 * WIDE_MMA_BKP + ak];
+    threadgroup uint4* act_dst1 = (threadgroup uint4*)&act_tile[(ar0 + 32u) * WIDE_MMA_BKP + ak];
+
+    // 128 lanes stage row-major `[64, 36]` weights via contiguous `half4` stores
+    // (zero 8-way TG SRAM bank conflict; `simdgroup_load(..., transpose=true)` reads B^T).
+    const uint wbi = lane >> 1u;          // 0..63
+    const uint wk_half = (lane & 1u) * 16u; // 0 or 16
+    threadgroup half4* w_dst =
+        reinterpret_cast<threadgroup half4*>(w_tile + wbi * Q8_WIDE_MMA_W_STRIDE + wk_half);
+    const device uchar* wsrc = reinterpret_cast<const device uchar*>(packed);
+
+    const ulong row_bytes = ulong(weight_in);
+    const ulong groups_per_row = ulong(weight_in >> 6u);
+    const uint wcol = col_base + wbi;
+    const bool valid_col = full_n || (wcol < out_features);
+
+    simdgroup_matrix<float, 8, 8> acc[16];
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        acc[i] = simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    const uint num_groups = in_features >> 6u;
+    if (full_m && full_n && num_groups > 0u) {
+        const device half* x_row0 = x_half + ulong(row_base + ar0) * ulong(in_features) + ulong(ak);
+        const device half* x_row1 = x_row0 + 32ul * ulong(in_features);
+        const device uchar* w_ptr = wsrc + ulong(wcol) * row_bytes + ulong(wk_half);
+        const device ushort* s_ptr = scales + ulong(wcol) * groups_per_row;
+        const device ushort* b_ptr = biases + ulong(wcol) * groups_per_row;
+
+        for (uint g = 0u; g < num_groups; ++g) {
+            const float s = mma_half_bf16_to_f32(s_ptr[g]);
+            const float b = mma_half_bf16_to_f32(b_ptr[g]);
+            const float4 s4 = float4(s);
+            const float4 b4 = float4(b);
+
+            #pragma unroll
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                const uint k_off = sub * 32u;
+                *act_dst0 = *(const device uint4*)(x_row0 + k_off);
+                *act_dst1 = *(const device uint4*)(x_row1 + k_off);
+                const device uchar* wp = w_ptr + sub * 32u;
+                w_dst[0] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 0u)), s4, b4));
+                w_dst[1] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 4u)), s4, b4));
+                w_dst[2] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 8u)), s4, b4));
+                w_dst[3] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 12u)), s4, b4));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                q8_mma_half_fold_subtile_64x64(act_tile, w_tile, sg_m, sg_n, acc);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            x_row0 += 64u;
+            x_row1 += 64u;
+            w_ptr += 64u;
+        }
+    } else if (num_groups > 0u) {
+        const bool r0_ok = (row_base + ar0) < rows;
+        const bool r1_ok = (row_base + ar0 + 32u) < rows;
+        if (!r0_ok) {
+            *act_dst0 = uint4(0u);
+        }
+        if (!r1_ok) {
+            *act_dst1 = uint4(0u);
+        }
+        if (!valid_col) {
+            w_dst[0] = half4(0.0h);
+            w_dst[1] = half4(0.0h);
+            w_dst[2] = half4(0.0h);
+            w_dst[3] = half4(0.0h);
+        }
+        const device half* x_row0 = x_half + ulong(row_base + ar0) * ulong(in_features) + ulong(ak);
+        const device half* x_row1 = x_row0 + 32ul * ulong(in_features);
+        const uint wcol_safe = valid_col ? wcol : (out_features - 1u);
+        const device uchar* w_ptr = wsrc + ulong(wcol_safe) * row_bytes + ulong(wk_half);
+        const device ushort* s_ptr = scales + ulong(wcol_safe) * groups_per_row;
+        const device ushort* b_ptr = biases + ulong(wcol_safe) * groups_per_row;
+
+        for (uint g = 0u; g < num_groups; ++g) {
+            const float s = valid_col ? mma_half_bf16_to_f32(s_ptr[g]) : 0.0f;
+            const float b = valid_col ? mma_half_bf16_to_f32(b_ptr[g]) : 0.0f;
+            const float4 s4 = float4(s);
+            const float4 b4 = float4(b);
+
+            #pragma unroll
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                const uint k_off = sub * 32u;
+                if (r0_ok) {
+                    *act_dst0 = *(const device uint4*)(x_row0 + k_off);
+                }
+                if (r1_ok) {
+                    *act_dst1 = *(const device uint4*)(x_row1 + k_off);
+                }
+                if (valid_col) {
+                    const device uchar* wp = w_ptr + sub * 32u;
+                    w_dst[0] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 0u)), s4, b4));
+                    w_dst[1] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 4u)), s4, b4));
+                    w_dst[2] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 8u)), s4, b4));
+                    w_dst[3] = half4(fma(float4(*reinterpret_cast<const device uchar4*>(wp + 12u)), s4, b4));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                q8_mma_half_fold_subtile_64x64(act_tile, w_tile, sg_m, sg_n, acc);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            x_row0 += 64u;
+            x_row1 += 64u;
+            w_ptr += 64u;
+        }
+    }
+
+    const bool can_vec_store = full_m && full_n && ((out_features & 1u) == 0u);
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint r0 = row_base + sg_m * 32u + m * 8u + uint(fm);
+            const uint c0 = col_base + sg_n * 32u + j * 8u + uint(fn);
+            const float2 frag =
+                reinterpret_cast<thread const float2&>(acc[m * 4u + j].thread_elements());
+            if constexpr (OUT_BF16) {
+                const ushort b0 = mma_half_f32_to_bf16(frag.x);
+                const ushort b1 = mma_half_f32_to_bf16(frag.y);
+                if (can_vec_store) {
+                    *(device ushort2*)(out + ulong(r0) * ulong(out_features) + ulong(c0)) =
+                        ushort2(b0, b1);
+                } else if (r0 < rows) {
+                    if (c0 < out_features) {
+                        out[ulong(r0) * ulong(out_features) + ulong(c0)] = b0;
+                    }
+                    if (c0 + 1u < out_features) {
+                        out[ulong(r0) * ulong(out_features) + ulong(c0 + 1u)] = b1;
+                    }
+                }
+            } else {
+                if (can_vec_store) {
+                    *(device float2*)(out + ulong(r0) * ulong(out_features) + ulong(c0)) = frag;
+                } else if (r0 < rows) {
+                    if (c0 < out_features) {
+                        out[ulong(r0) * ulong(out_features) + ulong(c0)] = frag.x;
+                    }
+                    if (c0 + 1u < out_features) {
+                        out[ulong(r0) * ulong(out_features) + ulong(c0 + 1u)] = frag.y;
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void q8_matmul_mma_half_wide(device const half* x_half [[buffer(0)]],   // [rows, in]
+                                    device const uint* packed [[buffer(1)]],   // [out, weight_in / 4]
+                                    device const ushort* scales [[buffer(2)]], // [out, weight_in / 64]
+                                    device const ushort* biases [[buffer(3)]], // [out, weight_in / 64]
+                                    device float* out [[buffer(4)]],           // [rows, out]
+                                    constant uint4& dims [[buffer(5)]],        // (rows, out, in, weight_in)
+                                    uint3 grid [[threadgroup_position_in_grid]],
+                                    uint3 tid [[thread_position_in_threadgroup]],
+                                    uint sgi [[simdgroup_index_in_threadgroup]],
+                                    uint slid [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup half act_tile[WIDE_MMA_BM * WIDE_MMA_BKP];
+    alignas(16) threadgroup half w_tile[WIDE_MMA_BN * Q8_WIDE_MMA_W_STRIDE];
+    q8_matmul_mma_half_wide_impl<false>(
+        x_half, packed, scales, biases, out, dims, act_tile, w_tile, grid, tid, sgi, slid
+    );
+}
+
+kernel void q8_matmul_mma_half_wide_bf16(device const half* x_half [[buffer(0)]],   // [rows, in]
+                                         device const uint* packed [[buffer(1)]],   // [out, weight_in / 4]
+                                         device const ushort* scales [[buffer(2)]], // [out, weight_in / 64]
+                                         device const ushort* biases [[buffer(3)]], // [out, weight_in / 64]
+                                         device ushort* out [[buffer(4)]],          // [rows, out], bf16
+                                         constant uint4& dims [[buffer(5)]],        // (rows, out, in, weight_in)
+                                         uint3 grid [[threadgroup_position_in_grid]],
+                                         uint3 tid [[thread_position_in_threadgroup]],
+                                         uint sgi [[simdgroup_index_in_threadgroup]],
+                                         uint slid [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup half act_tile[WIDE_MMA_BM * WIDE_MMA_BKP];
+    alignas(16) threadgroup half w_tile[WIDE_MMA_BN * Q8_WIDE_MMA_W_STRIDE];
+    q8_matmul_mma_half_wide_impl<true>(
+        x_half, packed, scales, biases, out, dims, act_tile, w_tile, grid, tid, sgi, slid
+    );
+}
+
+/// Dequantize a whole-tile `Q8G64` weight `[out, weight_in / 4]` into column-tiled
+/// `[out / 64, in, 64]` FP16 consumed by `f16_matmul_mma_tiled{,_bf16}`.
+/// Uses exact FP32 `fma(float4(raw), float4(s), float4(b))` -> `half4` for
+/// 0.0-ULP bitwise parity with `q8_matmul_mma`.
+kernel void q8_dequant_f16_tiled(device const uint* packed [[buffer(0)]],   // [out, weight_in / 4]
+                                 device const ushort* scales [[buffer(1)]], // [out, weight_in / 64]
+                                 device const ushort* biases [[buffer(2)]], // [out, weight_in / 64]
+                                 device half* out_tiled [[buffer(3)]],      // [out / 64, in, 64]
+                                 constant uint4& dims [[buffer(4)]],        // (out, in, weight_in, 0)
+                                 uint3 grid [[threadgroup_position_in_grid]],
+                                 uint3 tid [[thread_position_in_threadgroup]]) {
+    const uint in_features = dims.y;
+    const uint weight_in = (dims.z == 0u) ? in_features : dims.z;
+    const uint col_tile = grid.x;
+    const uint grp = grid.y;
+    const uint lane = tid.x;
+
+    alignas(16) threadgroup half tile[64u * 64u];
+    const uint wbi = lane % 64u;
+    const uint half_k = lane / 64u;
+    const uint col = col_tile * 64u + wbi;
+    const ulong groups_per_row = ulong(weight_in >> 6u);
+    const ulong gidx = ulong(col) * groups_per_row + ulong(grp);
+    const float4 s4 = float4(mma_half_bf16_to_f32(scales[gidx]));
+    const float4 b4 = float4(mma_half_bf16_to_f32(biases[gidx]));
+
+    const device uchar* w_bytes = reinterpret_cast<const device uchar*>(packed)
+        + ulong(col) * ulong(weight_in)
+        + ulong(grp) * 64ul
+        + ulong(half_k) * 32ul;
+    threadgroup half* dst = &tile[half_k * 32u * 64u + wbi];
+    #pragma unroll
+    for (uint u = 0u; u < 8u; ++u) {
+        const uchar4 raw = *reinterpret_cast<const device uchar4*>(w_bytes + u * 4u);
+        const half4 h = half4(fma(float4(raw), s4, b4));
+        dst[(u * 4u + 0u) * 64u] = h.x;
+        dst[(u * 4u + 1u) * 64u] = h.y;
+        dst[(u * 4u + 2u) * 64u] = h.z;
+        dst[(u * 4u + 3u) * 64u] = h.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device uint4* out4 =
+        (device uint4*)(out_tiled + (ulong(col_tile) * ulong(in_features) + ulong(grp) * 64ul) * 64ul);
+    const threadgroup uint4* src4 = (const threadgroup uint4*)tile;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        out4[i * 128u + lane] = src4[i * 128u + lane];
+    }
+}

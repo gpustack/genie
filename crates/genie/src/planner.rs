@@ -690,7 +690,9 @@ pub fn plan_runtime(
     let mut tiers: Vec<(KvFormat, CachedStateFormat, ActivationFormat)> = Vec::new();
     for &kv in &kv_candidates {
         let act = constraints.activation_format.unwrap_or_else(|| {
-            if kv == KvFormat::Int8 && host.supports_tensor_ops {
+            if host.supports_tensor_ops
+                && (kv == KvFormat::Int8 || model.kind == ModelKind::Decision)
+            {
                 ActivationFormat::Auto
             } else {
                 ActivationFormat::Bf16
@@ -780,7 +782,9 @@ pub fn plan_runtime(
         }
     });
     let min_act = constraints.activation_format.unwrap_or_else(|| {
-        if min_kv == KvFormat::Int8 && host.supports_tensor_ops {
+        if host.supports_tensor_ops
+            && (min_kv == KvFormat::Int8 || model.kind == ModelKind::Decision)
+        {
             ActivationFormat::Auto
         } else {
             ActivationFormat::Bf16
@@ -2685,6 +2689,31 @@ mod tests {
         assert_eq!(
             plan.drafter_weight_bytes, 0,
             "Decision model must have zero speculator/drafter weight reserve"
+        );
+        assert_eq!(
+            plan.activation_format,
+            ActivationFormat::Auto,
+            "Apple10 Decision model must default to ActivationFormat::Auto even with BF16 KV"
+        );
+        let host_apple8 = mock_host(64, false);
+        let plan_apple8 = plan_runtime(&host_apple8, &profile, &PlannerConstraints::default());
+        assert_eq!(
+            plan_apple8.activation_format,
+            ActivationFormat::Bf16,
+            "Apple8 Decision model must remain on ActivationFormat::Bf16"
+        );
+        let mut gen_profile = profile.clone();
+        gen_profile.kind = ModelKind::Generation;
+        let plan_gen = plan_runtime(&host, &gen_profile, &PlannerConstraints::default());
+        assert_eq!(
+            plan_gen.kv_format,
+            KvFormat::Bf16,
+            "64 GiB Apple10 fits BF16 KV for generative profile"
+        );
+        assert_eq!(
+            plan_gen.activation_format,
+            ActivationFormat::Bf16,
+            "Generative BF16 KV model on Apple10 must remain on ActivationFormat::Bf16"
         );
         let report = format_plan_report(&plan, "--model-hf Cloudflare/clef-flash");
         assert!(report.contains("decision"));

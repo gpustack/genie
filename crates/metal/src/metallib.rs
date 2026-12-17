@@ -237,6 +237,10 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "attention_prefill_tensor_paged_bf16_d256_bq16",
     "q5_matmul_tensor",
     "q5_matmul_tensor_m64",
+    "q5_matmul_tensor_w5a8",
+    "q5_matmul_tensor_w5a8_bf16",
+    "q5_matmul_tensor_w5a8_m64",
+    "q5_matmul_tensor_w5a8_bf16_m64",
     "q5_matmul_sg_tensor_sk4_r8",
     "q5_matmul_sg_tensor_sk8_r8",
     "q5_matmul_sg_tensor_sk4_m16",
@@ -595,6 +599,9 @@ pub const HALF_MMA_KERNEL_FUNCTIONS: &[&str] = &[
     "q4_dequant_f16_tiled",
     "f16_matmul_mma_tiled",
     "f16_matmul_mma_tiled_bf16",
+    "q8_matmul_mma_half_wide",
+    "q8_matmul_mma_half_wide_bf16",
+    "q8_dequant_f16_tiled",
 ];
 
 /// The MSL functions committed unconditionally in `nn_bf16.metal`.

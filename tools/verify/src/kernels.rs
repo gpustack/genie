@@ -26,22 +26,30 @@ use metal::nn::{
     encode_q4_matmul_skinny, encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_f16_bf16_out,
     encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
     encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q5_matmul_mma, encode_q5_matmul_row,
-    encode_q5_matmul_skinny, encode_rmsnorm, encode_swiglu_bf16_to_f16,
-    encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16, encode_swiglu_f32_to_i8_g64,
-    gdn_wy_workspace_bytes, q4_tensor_padded_rows, w4a8_codes_bytes, w4a8_scales_bytes,
-    AttentionShape, Buffer, Device, GdnDeferredShape, GdnStepShape, GdnWyChunk, GpuError,
-    HalfMmaMatmulShape, TensorMatmulShape, BF16_TO_I8_G64_KERNEL, CONV1D_SILU_DEFERRED_KERNEL,
-    DOWN_ADD_KERNEL, EMBED_GATHER_Q5_KERNEL, F32_TO_I8_G64_KERNEL, GATE_UP_ACT_KERNEL,
-    GDN_COPY_F32_KERNEL, GDN_STEP_DEFERRED_KERNEL, GDN_STEP_KERNEL, MUL_SIGMOID_TO_I8_G64_KERNEL,
-    PAGED_PREFILL_MMA_KERNELS, Q4_DECODE_PAIR_17408_KERNEL, Q4_DECODE_PAIR_5120_KERNEL,
-    Q4_DECODE_PAIR_6144_KERNEL, Q4_DECODE_PAIR_ROWS_PER_GROUP, Q4_DECODE_ROW_PAIR_5120_KERNEL,
+    encode_q5_matmul_skinny, encode_q5_matmul_tensor_w5a8_typed, encode_q8_dequant_f16_tiled,
+    encode_q8_matmul_mma_half_wide_f16, encode_q8_matmul_mma_half_wide_f16_bf16_out,
+    encode_q8_matmul_mma_half_wide_tiled_f16, encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out,
+    encode_rmsnorm, encode_swiglu_bf16_to_f16, encode_swiglu_bf16_to_i8_g64,
+    encode_swiglu_f32_to_f16, encode_swiglu_f32_to_i8_g64, gdn_wy_workspace_bytes,
+    q4_tensor_padded_rows, w4a8_codes_bytes, w4a8_scales_bytes, AttentionShape, Bf16TileShape,
+    Buffer, Device, F32Act, GdnDeferredShape, GdnStepShape, GdnWyChunk, GpuError,
+    HalfMmaMatmulShape, HardwareTier, TensorMatmulShape, BF16_MMA_KERNEL, BF16_TO_I8_G64_KERNEL,
+    CONV1D_SILU_DEFERRED_KERNEL, DOWN_ADD_KERNEL, EMBED_GATHER_Q5_KERNEL,
+    F16_MATMUL_MMA_TILED_BF16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL, F32_TO_I8_G64_KERNEL,
+    GATE_UP_ACT_KERNEL, GDN_COPY_F32_KERNEL, GDN_STEP_DEFERRED_KERNEL, GDN_STEP_KERNEL,
+    MMA_F32_TO_F16_KERNEL, MUL_SIGMOID_TO_I8_G64_KERNEL, PAGED_PREFILL_MMA_KERNELS,
+    Q4_DECODE_PAIR_17408_KERNEL, Q4_DECODE_PAIR_5120_KERNEL, Q4_DECODE_PAIR_6144_KERNEL,
+    Q4_DECODE_PAIR_ROWS_PER_GROUP, Q4_DECODE_ROW_PAIR_5120_KERNEL,
     Q4_DECODE_ROW_PAIR_ROWS_PER_GROUP, Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_TENSOR_BF16_KERNEL,
     Q4_TENSOR_BF16_M32_KERNEL, Q4_TENSOR_BF16_M64_KERNEL, Q4_TENSOR_KERNEL, Q4_TENSOR_M32_KERNEL,
     Q4_TENSOR_M64_KERNEL, Q4_TENSOR_ROWS_PER_GROUP, Q4_TENSOR_W4A8_BF16_KERNEL,
     Q4_TENSOR_W4A8_BF16_M32_KERNEL, Q4_TENSOR_W4A8_BF16_M64_KERNEL, Q4_TENSOR_W4A8_KERNEL,
-    Q4_TENSOR_W4A8_M32_KERNEL, Q4_TENSOR_W4A8_M64_KERNEL, Q5_MMA_KERNEL, Q5_ROW_KERNEL,
-    Q5_SKINNY_KERNEL, SWIGLU_BF16_TO_F16_KERNEL, SWIGLU_BF16_TO_I8_G64_KERNEL,
-    SWIGLU_F32_TO_F16_KERNEL, SWIGLU_F32_TO_I8_G64_KERNEL,
+    Q4_TENSOR_W4A8_M32_KERNEL, Q4_TENSOR_W4A8_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_MMA_KERNEL, Q5_ROW_KERNEL, Q5_SKINNY_KERNEL,
+    Q8_DEQUANT_F16_TILED_KERNEL, Q8_HALF_MMA_WIDE_BF16_KERNEL, Q8_HALF_MMA_WIDE_KERNEL,
+    SWIGLU_BF16_TO_F16_KERNEL, SWIGLU_BF16_TO_I8_G64_KERNEL, SWIGLU_F32_TO_F16_KERNEL,
+    SWIGLU_F32_TO_I8_G64_KERNEL,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2914,6 +2922,214 @@ fn verify_q5_affine(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     max_rel = max_rel.max(r);
     cases += 1;
 
+    // On Apple10 TensorOps, also verify centered `q5_matmul_tensor_w5a8{,_bf16,_m64,_bf16_m64}`
+    // starting with the 32x32x64 one-hot identity lane bijection probe.
+    if HardwareTier::from_device(&device) == HardwareTier::TensorOps {
+        let w5a8_dev = open_device(&[
+            F32_TO_I8_G64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+        ])?;
+        // 1. 32x32x64 one-hot lane bijection probe across both K halves.
+        for half_idx in 0..2usize {
+            let (rows, out_f, in_f) = (32usize, 32usize, 64usize);
+            let mut x_hot = vec![0.0f32; rows * in_f];
+            for r in 0..rows {
+                x_hot[r * in_f + half_idx * 32 + r] = 1.0f32;
+            }
+            let mut q_codes = vec![0u8; out_f * in_f];
+            let mut s_u16 = vec![0u16; out_f];
+            let mut b_u16 = vec![0u16; out_f];
+            for o in 0..out_f {
+                for k in 0..in_f {
+                    q_codes[o * in_f + k] = ((o * 7 + k * 3 + 5) % 32) as u8;
+                }
+                s_u16[o] = bf16_bits(0.25 + 0.015625 * (o as f32));
+                b_u16[o] = bf16_bits(-0.5 + 0.03125 * ((o % 16) as f32));
+            }
+            let packed_words = pack_q5_words(&q_codes);
+            let x_buf = w5a8_dev
+                .buffer_from_bytes(&f32_bytes(&x_hot))
+                .map_err(|e| format!("q5_w5a8 bijection x_buf: {e}"))?;
+            let p_buf = w5a8_dev
+                .buffer_from_bytes(&u32_bytes(&packed_words))
+                .map_err(|e| format!("q5_w5a8 bijection p_buf: {e}"))?;
+            let s_buf = w5a8_dev
+                .buffer_from_bytes(&u16_bytes(&s_u16))
+                .map_err(|e| format!("q5_w5a8 bijection s_buf: {e}"))?;
+            let b_buf = w5a8_dev
+                .buffer_from_bytes(&u16_bytes(&b_u16))
+                .map_err(|e| format!("q5_w5a8 bijection b_buf: {e}"))?;
+            let c_buf = w5a8_dev
+                .buffer(w4a8_codes_bytes(rows, in_f))
+                .map_err(|e| format!("q5_w5a8 bijection c_buf: {e}"))?;
+            let xs_buf = w5a8_dev
+                .buffer(w4a8_scales_bytes(rows, in_f))
+                .map_err(|e| format!("q5_w5a8 bijection xs_buf: {e}"))?;
+            let out_buf = w5a8_dev
+                .buffer(rows * out_f * 4)
+                .map_err(|e| format!("q5_w5a8 bijection out_buf: {e}"))?;
+
+            let x_act = F32Act::new(x_buf, rows, in_f)
+                .map_err(|e| format!("q5_w5a8 bijection act: {e}"))?;
+            let enc = w5a8_dev
+                .encode()
+                .map_err(|e| format!("q5_w5a8 bijection enc: {e}"))?;
+            let w4a8_act =
+                metal::nn::quant_tensor::encode_f32_to_i8_g64_typed(&enc, &x_act, &c_buf, &xs_buf)
+                    .map_err(|e| format!("q5_w5a8 bijection quant: {e}"))?;
+            encode_q5_matmul_tensor_w5a8_typed(
+                &enc, &w4a8_act, out_f, in_f, &p_buf, &s_buf, &b_buf, &out_buf, false,
+            )
+            .map_err(|e| format!("q5_w5a8 bijection matmul: {e}"))?;
+            enc.finish()
+                .map_err(|e| format!("q5_w5a8 bijection finish: {e}"))?;
+
+            let mut expected_hot = vec![0.0f32; rows * out_f];
+            for r in 0..rows {
+                let k_hot = half_idx * 32 + r;
+                for o in 0..out_f {
+                    expected_hot[r * out_f + o] = bf16_val(s_u16[o])
+                        * f32::from(q_codes[o * in_f + k_hot])
+                        + bf16_val(b_u16[o]);
+                }
+            }
+            let mut got_hot = out_buf
+                .read_f32()
+                .map_err(|e| format!("q5_w5a8 bijection read: {e}"))?;
+            let (a, r) = check_parity(
+                &format!("q5_matmul_tensor_w5a8_bijection_half{half_idx}"),
+                &expected_hot,
+                &mut got_hot,
+                1.0e-4,
+                1.0e-5,
+                false,
+            )?;
+            max_abs = max_abs.max(a);
+            max_rel = max_rel.max(r);
+            cases += 1;
+        }
+
+        // 2. Canonical and unaligned m64/m128 F32/BF16 shapes vs exact quantized W5A8 CPU reference.
+        for &(label, rows, out_f, in_f, bf16_out) in &[
+            ("q5_w5a8_m64_f32", 48usize, 96usize, 192usize, false),
+            ("q5_w5a8_m64_bf16", 64, 96, 128, true),
+            ("q5_w5a8_m128_f32", 131, 130, 256, false),
+            ("q5_w5a8_m128_bf16", 129, 160, 128, true),
+        ] {
+            let groups = in_f / 64;
+            let mut q_codes = vec![0u8; out_f * in_f];
+            let mut rng = 0x1357_9BDF_2468_ACE0u64 ^ (rows as u64);
+            for c in &mut q_codes {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *c = ((rng >> 33) as u8) & 0x1F;
+            }
+            let packed_words = pack_q5_words(&q_codes);
+            let s_u16: Vec<u16> = prng_f32(out_f * groups, 5500 + rows as u64, 0.04)
+                .into_iter()
+                .map(|v| bf16_bits(v.abs() + 0.01))
+                .collect();
+            let b_u16: Vec<u16> = prng_f32(out_f * groups, 5600 + rows as u64, 0.20)
+                .into_iter()
+                .map(bf16_bits)
+                .collect();
+            let x = prng_f32(rows * in_f, 5700 + rows as u64, 0.8);
+
+            let x_buf = w5a8_dev
+                .buffer_from_bytes(&f32_bytes(&x))
+                .map_err(|e| format!("{label} x_buf: {e}"))?;
+            let p_buf = w5a8_dev
+                .buffer_from_bytes(&u32_bytes(&packed_words))
+                .map_err(|e| format!("{label} p_buf: {e}"))?;
+            let s_buf = w5a8_dev
+                .buffer_from_bytes(&u16_bytes(&s_u16))
+                .map_err(|e| format!("{label} s_buf: {e}"))?;
+            let b_buf = w5a8_dev
+                .buffer_from_bytes(&u16_bytes(&b_u16))
+                .map_err(|e| format!("{label} b_buf: {e}"))?;
+            let c_buf = w5a8_dev
+                .buffer(w4a8_codes_bytes(rows, in_f))
+                .map_err(|e| format!("{label} c_buf: {e}"))?;
+            let xs_buf = w5a8_dev
+                .buffer(w4a8_scales_bytes(rows, in_f))
+                .map_err(|e| format!("{label} xs_buf: {e}"))?;
+            let out_buf = w5a8_dev
+                .buffer(rows * out_f * if bf16_out { 2 } else { 4 })
+                .map_err(|e| format!("{label} out_buf: {e}"))?;
+
+            let x_act = F32Act::new(x_buf, rows, in_f).map_err(|e| format!("{label} act: {e}"))?;
+            let enc = w5a8_dev.encode().map_err(|e| format!("{label} enc: {e}"))?;
+            let w4a8_act =
+                metal::nn::quant_tensor::encode_f32_to_i8_g64_typed(&enc, &x_act, &c_buf, &xs_buf)
+                    .map_err(|e| format!("{label} quant: {e}"))?;
+            encode_q5_matmul_tensor_w5a8_typed(
+                &enc, &w4a8_act, out_f, in_f, &p_buf, &s_buf, &b_buf, &out_buf, bf16_out,
+            )
+            .map_err(|e| format!("{label} matmul: {e}"))?;
+            enc.finish().map_err(|e| format!("{label} finish: {e}"))?;
+
+            let x_codes_bytes = c_buf.read_bytes();
+            let x_scales_f32 = xs_buf
+                .read_f32()
+                .map_err(|e| format!("{label} read scales: {e}"))?;
+            let storage_rows = w4a8_act.storage_rows();
+            let mut expected_w5a8 = vec![0.0f32; rows * out_f];
+            for r in 0..rows {
+                for o in 0..out_f {
+                    let mut acc = 0.0f64;
+                    for g in 0..groups {
+                        let sx = f64::from(x_scales_f32[(g * storage_rows + r) * 2]);
+                        let sum_x = f64::from(x_scales_f32[(g * storage_rows + r) * 2 + 1]);
+                        let sw = f64::from(bf16_val(s_u16[o * groups + g]));
+                        let bw_adj = f64::from(bf16_val(b_u16[o * groups + g])) + 16.0 * sw;
+                        let mut dot_i32 = 0i32;
+                        for k in 0..64 {
+                            let col = g * 64 + k;
+                            // `nn_w4a8_quantize_group64` stores each 8-element block as
+                            // `[q0, q2, q4, q6, q1, q3, q5, q7]` for Metal 4 int8 matmul2d.
+                            let swizzled_col = g * 64 + (k & !7) + ((k & 1) << 2) + ((k & 7) >> 1);
+                            let xq = i32::from(x_codes_bytes[r * in_f + swizzled_col] as i8);
+                            let wq = i32::from(q_codes[o * in_f + col]) - 16;
+                            dot_i32 += xq * wq;
+                        }
+                        acc += f64::from(dot_i32) * (sx * sw) + bw_adj * sum_x;
+                    }
+                    expected_w5a8[r * out_f + o] = if bf16_out {
+                        bf16_val(bf16_bits(acc as f32))
+                    } else {
+                        acc as f32
+                    };
+                }
+            }
+            let mut got = if bf16_out {
+                out_buf
+                    .read_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| bf16_val(u16::from_le_bytes(c)))
+                    .collect()
+            } else {
+                out_buf
+                    .read_f32()
+                    .map_err(|e| format!("{label} read_f32: {e}"))?
+            };
+            let (t_abs, t_rel) = if bf16_out {
+                (5.0e-2f32, 1.0e-2f32)
+            } else {
+                (1.0e-3f32, 5.0e-4f32)
+            };
+            let (a, r) = check_parity(label, &expected_w5a8, &mut got, t_abs, t_rel, false)?;
+            max_abs = max_abs.max(a);
+            max_rel = max_rel.max(r);
+            cases += 1;
+        }
+    }
+
     Ok(SuiteOutcome::Passed {
         cases,
         max_abs,
@@ -2924,15 +3140,284 @@ fn verify_q5_affine(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
 }
 
 // ---------------------------------------------------------------------------
-// 12. q6_q8_affine (`q6_matmul*`, `q8_matmul*`, `embed_gather_q6/q8/bf16`)
+// 12. q6_q8_affine (`q6_matmul*`, `q8_matmul*`, `embed_gather_q6/q8/bf16`,
+//     plus Apple8 `q8_dequant_f16_tiled` & `q8_matmul_mma_half_wide{,_bf16}`)
 // ---------------------------------------------------------------------------
+
+fn f32_to_f16_bits_exact_verify(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let sig = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let halfway = 1u32 << (shift - 1);
+        let rem = sig & ((1u32 << shift) - 1);
+        let mut sub = sig >> shift;
+        if rem > halfway || (rem == halfway && (sub & 1) != 0) {
+            sub += 1;
+        }
+        return sign | (sub as u16);
+    }
+    let h_exp = ((unbiased + 15) as u16) << 10;
+    let rem = mant & 0x1FFF;
+    let mut h_mant = (mant >> 13) as u16;
+    if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
+        h_mant += 1;
+    }
+    sign | (h_exp + h_mant)
+}
+
+fn f16_bits_to_f32_verify(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = i32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign << 31)
+        } else {
+            let v = (mant as f32) * 2.0f32.powi(-24);
+            if sign != 0 {
+                -v
+            } else {
+                v
+            }
+        }
+    } else if exp == 31 {
+        f32::NAN
+    } else {
+        let f_exp = ((exp - 15 + 127) as u32) << 23;
+        f32::from_bits((sign << 31) | f_exp | (mant << 13))
+    }
+}
 
 fn verify_q6_q8_affine_suite(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     let outcome = metal::validation::q6_q8_affine::verify_q6_q8_affine(inject_perturbation)?;
+    let mut cases = outcome.cases;
+    let mut max_abs = outcome.max_abs;
+    let mut max_rel = outcome.max_rel;
+    let bf16_val = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+
+    let dev = open_device(&[
+        MMA_F32_TO_F16_KERNEL,
+        Q8_DEQUANT_F16_TILED_KERNEL,
+        F16_MATMUL_MMA_TILED_KERNEL,
+        F16_MATMUL_MMA_TILED_BF16_KERNEL,
+        Q8_HALF_MMA_WIDE_KERNEL,
+        Q8_HALF_MMA_WIDE_BF16_KERNEL,
+    ])?;
+
+    // 1. Exact 0.0-ULP bitwise parity of `q8_dequant_f16_tiled` vs FP32 fma -> f16.
+    {
+        let (out_f, in_f) = (128usize, 128usize);
+        let groups = in_f / 64;
+        let packed_bytes: Vec<u8> = (0..out_f * in_f)
+            .map(|i| ((i * 29 + 7) & 0xFF) as u8)
+            .collect();
+        let s_u16: Vec<u16> = prng_f32(out_f * groups, 6101, 0.04)
+            .into_iter()
+            .map(|v| bf16_bits(v.abs() + 0.005))
+            .collect();
+        let b_u16: Vec<u16> = prng_f32(out_f * groups, 6102, 0.5)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let p_buf = dev
+            .buffer_from_bytes(&packed_bytes)
+            .map_err(|e| format!("q8_dequant p_buf: {e}"))?;
+        let s_buf = dev
+            .buffer_from_bytes(&u16_bytes(&s_u16))
+            .map_err(|e| format!("q8_dequant s_buf: {e}"))?;
+        let b_buf = dev
+            .buffer_from_bytes(&u16_bytes(&b_u16))
+            .map_err(|e| format!("q8_dequant b_buf: {e}"))?;
+        let tiled_buf = dev
+            .buffer(out_f * in_f * 2)
+            .map_err(|e| format!("q8_dequant tiled_buf: {e}"))?;
+        let enc = dev.encode().map_err(|e| format!("q8_dequant enc: {e}"))?;
+        encode_q8_dequant_f16_tiled(&enc, out_f, in_f, &p_buf, &s_buf, &b_buf, &tiled_buf)
+            .map_err(|e| format!("q8_dequant encode: {e}"))?;
+        enc.finish()
+            .map_err(|e| format!("q8_dequant finish: {e}"))?;
+
+        let got_u16: Vec<u16> = tiled_buf
+            .read_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        for col_tile in 0..(out_f / 64) {
+            for k in 0..in_f {
+                let g = k / 64;
+                for c_in in 0..64 {
+                    let col = col_tile * 64 + c_in;
+                    let expected_bits = f32_to_f16_bits_exact_verify(
+                        f32::from(packed_bytes[col * in_f + k]).mul_add(
+                            bf16_val(s_u16[col * groups + g]),
+                            bf16_val(b_u16[col * groups + g]),
+                        ),
+                    );
+                    let idx = (col_tile * in_f + k) * 64 + c_in;
+                    if got_u16[idx] != expected_bits {
+                        return Err(format!(
+                            "q8_dequant_f16_tiled 0-ULP mismatch at col={col} k={k}: got=0x{:04x} expected=0x{:04x}",
+                            got_u16[idx], expected_bits
+                        ));
+                    }
+                }
+            }
+        }
+        cases += 1;
+    }
+
+    // 2. End-to-end `q8_matmul_mma_half_wide{,_bf16}` and tiled `f16_matmul_mma_tiled{,_bf16}`.
+    for &(label, rows, out_f, in_f, use_tiled, bf16_out) in &[
+        (
+            "q8_half_wide_f32",
+            64usize,
+            128usize,
+            128usize,
+            false,
+            false,
+        ),
+        ("q8_half_wide_narrow_n", 127, 48, 128, false, false),
+        ("q8_half_wide_bf16", 127, 128, 128, false, true),
+        ("q8_tiled_f32", 320, 128, 128, true, false),
+        ("q8_tiled_bf16", 325, 128, 128, true, true),
+    ] {
+        let groups = in_f / 64;
+        let x = prng_f32(rows * in_f, 6200 + rows as u64, 0.5);
+        let packed_bytes: Vec<u8> = (0..out_f * in_f)
+            .map(|i| ((i * 37 + rows * 13) & 0xFF) as u8)
+            .collect();
+        let s_u16: Vec<u16> = prng_f32(out_f * groups, 6300 + rows as u64, 0.008)
+            .into_iter()
+            .map(|v| bf16_bits(v.abs() + 0.002))
+            .collect();
+        let b_u16: Vec<u16> = prng_f32(out_f * groups, 6400 + rows as u64, 0.25)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+
+        let x_buf = dev
+            .buffer_from_bytes(&f32_bytes(&x))
+            .map_err(|e| format!("{label} x_buf: {e}"))?;
+        let x_half = dev
+            .buffer(rows * in_f * 2)
+            .map_err(|e| format!("{label} x_half: {e}"))?;
+        let p_buf = dev
+            .buffer_from_bytes(&packed_bytes)
+            .map_err(|e| format!("{label} p_buf: {e}"))?;
+        let s_buf = dev
+            .buffer_from_bytes(&u16_bytes(&s_u16))
+            .map_err(|e| format!("{label} s_buf: {e}"))?;
+        let b_buf = dev
+            .buffer_from_bytes(&u16_bytes(&b_u16))
+            .map_err(|e| format!("{label} b_buf: {e}"))?;
+        let out_buf = dev
+            .buffer(rows * out_f * if bf16_out { 2 } else { 4 })
+            .map_err(|e| format!("{label} out_buf: {e}"))?;
+        let shape = HalfMmaMatmulShape::new(rows, out_f, in_f)
+            .map_err(|e| format!("{label} shape: {e}"))?;
+
+        let enc = dev.encode().map_err(|e| format!("{label} enc: {e}"))?;
+        encode_mma_f32_to_f16(&enc, rows, in_f, &x_buf, &x_half)
+            .map_err(|e| format!("{label} f32_to_f16: {e}"))?;
+        if use_tiled {
+            let w_tiled = dev
+                .buffer(out_f * in_f * 2)
+                .map_err(|e| format!("{label} w_tiled: {e}"))?;
+            if bf16_out {
+                encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out(
+                    &enc, shape, &x_half, &w_tiled, &p_buf, &s_buf, &b_buf, &out_buf,
+                )
+            } else {
+                encode_q8_matmul_mma_half_wide_tiled_f16(
+                    &enc, shape, &x_half, &w_tiled, &p_buf, &s_buf, &b_buf, &out_buf,
+                )
+            }
+            .map_err(|e| format!("{label} tiled: {e}"))?;
+        } else if bf16_out {
+            encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                &enc, shape, &x_half, &p_buf, &s_buf, &b_buf, &out_buf,
+            )
+            .map_err(|e| format!("{label} wide_bf16: {e}"))?;
+        } else {
+            encode_q8_matmul_mma_half_wide_f16(
+                &enc, shape, &x_half, &p_buf, &s_buf, &b_buf, &out_buf,
+            )
+            .map_err(|e| format!("{label} wide: {e}"))?;
+        }
+        enc.finish().map_err(|e| format!("{label} finish: {e}"))?;
+
+        let mut expected = vec![0.0f32; rows * out_f];
+        for r in 0..rows {
+            for o in 0..out_f {
+                let mut acc = 0.0f64;
+                for g in 0..groups {
+                    let s = bf16_val(s_u16[o * groups + g]);
+                    let b = bf16_val(b_u16[o * groups + g]);
+                    for k_off in 0..64 {
+                        let k = g * 64 + k_off;
+                        let xh =
+                            f16_bits_to_f32_verify(f32_to_f16_bits_exact_verify(x[r * in_f + k]));
+                        let wh = f16_bits_to_f32_verify(f32_to_f16_bits_exact_verify(
+                            f32::from(packed_bytes[o * in_f + k]).mul_add(s, b),
+                        ));
+                        acc += f64::from(xh) * f64::from(wh);
+                    }
+                }
+                expected[r * out_f + o] = if bf16_out {
+                    bf16_val(bf16_bits(acc as f32))
+                } else {
+                    acc as f32
+                };
+            }
+        }
+        let mut got = if bf16_out {
+            out_buf
+                .read_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_val(u16::from_le_bytes(c)))
+                .collect()
+        } else {
+            out_buf
+                .read_f32()
+                .map_err(|e| format!("{label} read_f32: {e}"))?
+        };
+        let (t_abs, t_rel) = if bf16_out {
+            (4.0e-2f32, 1.0e-2f32)
+        } else {
+            (2.0e-3f32, 1.0e-3f32)
+        };
+        let (a, r) = check_parity(label, &expected, &mut got, t_abs, t_rel, false)?;
+        max_abs = max_abs.max(a);
+        max_rel = max_rel.max(r);
+        cases += 1;
+    }
+
     Ok(SuiteOutcome::Passed {
-        cases: outcome.cases,
-        max_abs: outcome.max_abs,
-        max_rel: outcome.max_rel,
+        cases,
+        max_abs,
+        max_rel,
         tol_abs: outcome.tol_abs,
         tol_rel: outcome.tol_rel,
     })
@@ -4924,6 +5409,9 @@ fn verify_bf16_splitk(inject_perturbation: bool) -> Result<SuiteOutcome, String>
             kernels.push(k);
         }
     }
+    if !kernels.contains(&BF16_MMA_KERNEL) {
+        kernels.push(BF16_MMA_KERNEL);
+    }
     let device = open_device(&kernels)?;
     if !device.supports_bf16_splitk() {
         return Ok(SuiteOutcome::Skipped {
@@ -5211,6 +5699,68 @@ fn verify_bf16_splitk(inject_perturbation: bool) -> Result<SuiteOutcome, String>
             worst_rel = worst_rel.max(r);
             cases += 1;
         }
+    }
+
+    // Verify `bf16_matmul_mma` narrow-N (`N = 32, 48`, aligned & unaligned M/K) decoupled
+    // vectorization against exact FP16-operand CPU reference.
+    let bf16_val = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    for &(rows, out_f, in_f) in &[
+        (64usize, 32usize, 128usize),
+        (127, 48, 128),
+        (128, 32, 256),
+        (64, 33, 66),
+    ] {
+        let x = prng_f32(rows * in_f, 9000 + rows as u64 + out_f as u64, 0.5);
+        let w: Vec<u16> = prng_f32(out_f * in_f, 9100 + rows as u64 + out_f as u64, 0.5)
+            .into_iter()
+            .map(bf16_bits)
+            .collect();
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x))
+            .map_err(|e| gpu_err("bf16_mma_narrow x", e))?;
+        let w_buf = device
+            .buffer_from_bytes(&u16_bytes(&w))
+            .map_err(|e| gpu_err("bf16_mma_narrow w", e))?;
+        let out_buf = device
+            .buffer(rows * out_f * 4)
+            .map_err(|e| gpu_err("bf16_mma_narrow out", e))?;
+        let shape = Bf16TileShape::new(rows, in_f, out_f)
+            .map_err(|e| gpu_err("bf16_mma_narrow shape", e))?;
+        let enc = device
+            .encode()
+            .map_err(|e| gpu_err("bf16_mma_narrow enc", e))?;
+        metal::nn::encode_bf16_matmul_mma(&enc, shape, &x_buf, &w_buf, &out_buf)
+            .map_err(|e| gpu_err("bf16_mma_narrow encode", e))?;
+        enc.finish()
+            .map_err(|e| gpu_err("bf16_mma_narrow finish", e))?;
+        let mut want = vec![0.0f32; rows * out_f];
+        for r in 0..rows {
+            for o in 0..out_f {
+                let mut acc = 0.0f64;
+                for k in 0..in_f {
+                    let xh = f16_bits_to_f32_verify(f32_to_f16_bits_exact_verify(x[r * in_f + k]));
+                    let wh = f16_bits_to_f32_verify(f32_to_f16_bits_exact_verify(bf16_val(
+                        w[o * in_f + k],
+                    )));
+                    acc += f64::from(xh) * f64::from(wh);
+                }
+                want[r * out_f + o] = acc as f32;
+            }
+        }
+        let mut got = out_buf
+            .read_f32()
+            .map_err(|e| gpu_err("bf16_mma_narrow read", e))?;
+        let (a, r) = check_parity(
+            &format!("bf16_matmul_mma_narrow(m={rows},n={out_f},k={in_f})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 1;
     }
 
     Ok(SuiteOutcome::Passed {

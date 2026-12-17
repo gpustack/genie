@@ -615,8 +615,6 @@ def prepare_models(
     """Ensure every selected engine has its target model cached under BENCH_HOME/models/."""
 
     active_model = model or config.model
-    if active_model.is_decision_model:
-        return {engine: None for engine in config.engines}
     resolved: dict[str, Path | None] = {}
     memo_by_fmt: dict[str, Path | None] = {}
     built_bins = built_bins or {}

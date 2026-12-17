@@ -285,6 +285,8 @@ pub use quant_tensor::{
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a16_mxu_m16_sk8_part,
     encode_q4_matmul_w4a8_mxu, encode_q4_repack_w4a8_mxu_g32, encode_q4_repack_w4a8_mxu_g64,
     encode_q4_repack_w4a8_mxu_zp_g32, encode_q4_repack_w4a8_mxu_zp_g64,
+    encode_q5_matmul_tensor_w5a8_typed, encode_q6_planar_matmul_tensor_w6a8_typed,
+    encode_q8_matmul_tensor_w8a8_typed, encode_q8_planar_matmul_tensor_w8a8_typed,
     encode_qgate_split_qknorm_any_rows_f32, encode_qgate_split_qknorm_f32,
     encode_qgate_split_qknorm_rope_f32, encode_qkv_split_qgate_qknorm_bf16,
     encode_qkv_split_qgate_qknorm_rope_bf16, encode_rmsnorm_affine_to_i8_g32,
@@ -293,16 +295,27 @@ pub use quant_tensor::{
     encode_swiglu_concat_bf16_fwht32_in_to_i8_g32, encode_swiglu_concat_bf16_fwht32_in_to_i8_g64,
     encode_swiglu_concat_bf16_gated_to_f16_g64, encode_swiglu_concat_bf16_to_f16_g64,
     encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes, repack_q4_slices_to_mxu,
-    repack_q4_zp_slices_to_mxu, supports_gdn_wy_tensor_prefill, w4a8_g32_scales_bytes, MxuEpilogue,
-    MxuGroupSize, MxuNormShortcut, MxuQ4Weight, MxuSchedule, CONV1D_SILU_BF16_STRIDED_KERNEL,
-    CONV1D_SILU_PREFILL_VEC4_KERNEL, GDN_BF16_DEFERRED_PREP_KERNEL,
-    GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
-    GDN_WY_PREP_TENSOR_C64_KERNEL, GDN_WY_SCAN_TENSOR_C64_KERNEL,
-    HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL, MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
-    MXU_OUT_BLOCK, NORMALIZE_QK_WARP_KERNEL, Q4_GROUP32, Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL,
-    QGATE_SPLIT_QKNORM_F32_KERNEL, QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL, QUANT_TENSOR_KERNELS,
-    QUANT_TENSOR_KERNEL_STEM, SPLIT3_BF16_TO_F32_KERNEL, SPLIT4_BF16_TO_F32_KERNEL,
-    SPLIT_Z_GDN_GATES_BF16_KERNEL, SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
+    repack_q4_zp_slices_to_mxu, repack_q6_to_planar, repack_q8_to_planar,
+    supports_gdn_wy_tensor_prefill, w4a8_g32_scales_bytes, MxuEpilogue, MxuGroupSize,
+    MxuNormShortcut, MxuQ4Weight, MxuSchedule, PlanarQ6Weight, PlanarQ8Weight,
+    CONV1D_SILU_BF16_STRIDED_KERNEL, CONV1D_SILU_PREFILL_VEC4_KERNEL,
+    GDN_BF16_DEFERRED_PREP_KERNEL, GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
+    GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_PREP_TENSOR_C64_KERNEL,
+    GDN_WY_SCAN_TENSOR_C64_KERNEL, HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL,
+    MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, MXU_OUT_BLOCK, NORMALIZE_QK_WARP_KERNEL,
+    Q4_GROUP32, Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL, Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL, Q6_REPACK_PLANAR_G64_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL, Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_KERNEL, Q8_MATMUL_TENSOR_W8A8_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL,
+    Q8_REPACK_PLANAR_G64_KERNEL, QGATE_SPLIT_QKNORM_F32_KERNEL, QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL,
+    QUANT_TENSOR_KERNELS, QUANT_TENSOR_KERNEL_STEM, SPLIT3_BF16_TO_F32_KERNEL,
+    SPLIT4_BF16_TO_F32_KERNEL, SPLIT_Z_GDN_GATES_BF16_KERNEL,
+    SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
 };
 pub use roofline::{derive_spec_max_lanes, RooflineProfile};
 
@@ -2262,6 +2275,42 @@ impl Device {
         })
     }
 
+    /// Whether this device supports Apple8 wide-M (`M >= 64`) `Q8G64` half-MMA
+    /// GEMM (`mma_f32_to_f16` + `q8_matmul_mma_half_wide{,_bf16}`).
+    pub fn supports_q8_wide_gemm(&self) -> bool {
+        if !self.supports_wide_gemm() {
+            return false;
+        }
+        [Q8_HALF_MMA_WIDE_KERNEL, Q8_HALF_MMA_WIDE_BF16_KERNEL]
+            .into_iter()
+            .all(|name| {
+                self.pipelines.get(name).is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= Q4_HALF_MMA_WIDE_LANES
+                })
+            })
+    }
+
+    /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`)
+    /// `Q8G64` prefill GEMM (`q8_dequant_f16_tiled` + `f16_matmul_mma_tiled{,_bf16}`).
+    pub fn supports_q8_tiled_wide_gemm(&self) -> bool {
+        if !self.supports_wide_gemm() {
+            return false;
+        }
+        [
+            Q8_DEQUANT_F16_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_BF16_KERNEL,
+        ]
+        .into_iter()
+        .all(|name| {
+            self.pipelines.get(name).is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup() >= Q4_HALF_MMA_WIDE_LANES
+            })
+        })
+    }
+
     /// Whether this device compiled the portable single-threadgroup GPU draft
     /// tree selector (`draft_select_tree_gpu`).
     pub fn supports_draft_select_tree(&self) -> bool {
@@ -3471,6 +3520,16 @@ impl Encoder<'_> {
     /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`) Q4 prefill GEMM.
     pub fn supports_tiled_wide_gemm(&self) -> bool {
         self.device.supports_tiled_wide_gemm()
+    }
+
+    /// Whether this device supports Apple8 wide-M (`M >= 64`) Q8 prefill GEMM.
+    pub fn supports_q8_wide_gemm(&self) -> bool {
+        self.device.supports_q8_wide_gemm()
+    }
+
+    /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`) Q8 prefill GEMM.
+    pub fn supports_q8_tiled_wide_gemm(&self) -> bool {
+        self.device.supports_q8_tiled_wide_gemm()
     }
 
     /// Whether this encoder's device supports single-pass tiled MMA causal paged
@@ -11199,6 +11258,15 @@ pub const Q4_HALF_MMA_WIDE_BF16_KERNEL: &str = "q4_matmul_mma_half_wide_bf16";
 /// The kernel that dequantizes `Q4G64` weights into column-tiled `[out / 64, in, 64]` FP16.
 pub const Q4_DEQUANT_F16_TILED_KERNEL: &str = "q4_dequant_f16_tiled";
 
+/// The kernel that runs Apple8 wide-M FP16-activation `Q8G64` GEMM (`64x64x32`).
+pub const Q8_HALF_MMA_WIDE_KERNEL: &str = "q8_matmul_mma_half_wide";
+
+/// The kernel that runs Apple8 wide-M FP16-activation `Q8G64` GEMM writing BF16 outputs.
+pub const Q8_HALF_MMA_WIDE_BF16_KERNEL: &str = "q8_matmul_mma_half_wide_bf16";
+
+/// The kernel that dequantizes `Q8G64` weights into column-tiled `[out / 64, in, 64]` FP16.
+pub const Q8_DEQUANT_F16_TILED_KERNEL: &str = "q8_dequant_f16_tiled";
+
 /// The kernel that multiplies pre-converted FP16 activations by tiled FP16 weights (FP32 output).
 pub const F16_MATMUL_MMA_TILED_KERNEL: &str = "f16_matmul_mma_tiled";
 
@@ -11206,13 +11274,16 @@ pub const F16_MATMUL_MMA_TILED_KERNEL: &str = "f16_matmul_mma_tiled";
 pub const F16_MATMUL_MMA_TILED_BF16_KERNEL: &str = "f16_matmul_mma_tiled_bf16";
 
 /// Minimum row count where `wide_gemm` pre-converts activations to FP16 once
-/// before dispatching [`Q4_HALF_MMA_WIDE_KERNEL`].
+/// before dispatching [`Q4_HALF_MMA_WIDE_KERNEL`] / [`Q8_HALF_MMA_WIDE_KERNEL`].
 pub const Q4_WIDE_GEMM_MIN_ROWS: usize = 64;
 
 /// Minimum row count where two-pass pre-tiled weight dequantization
-/// (`q4_dequant_f16_tiled` + `f16_matmul_mma_tiled`) beats fused `wide_gemm`
-/// on Apple8 (`M2 Ultra` measured crossover between `M = 256` and `M = 512`).
+/// (`q{4,8}_dequant_f16_tiled` + `f16_matmul_mma_tiled`) beats fused `wide_gemm`
+/// on Apple8 (`M2 Ultra` physical Roofline crossover rounded to `BM = 64`).
 pub const Q4_TILED_WIDE_MIN_ROWS: usize = 320;
+
+/// Alias for the Apple8 two-pass tiled dequantization row crossover (`320`).
+pub const APPLE8_TILED_DEQUANT_MIN_ROWS: usize = Q4_TILED_WIDE_MIN_ROWS;
 
 /// Threadgroup width of [`MMA_F32_TO_F16_KERNEL`].
 const MMA_F32_TO_F16_LANES: usize = 256;
@@ -11804,6 +11875,239 @@ pub fn encode_q4_matmul_mma_half_wide_tiled_f16_bf16_out(
     out_bf16: &Buffer,
 ) -> Result<(), GpuError> {
     encode_q4_dequant_f16_tiled(
+        encoder,
+        shape.out_features,
+        shape.in_features,
+        packed,
+        scales,
+        biases,
+        w_tiled,
+    )?;
+    encode_f16_matmul_mma_tiled_inner(encoder, shape, x_half, w_tiled, out_bf16, true)
+}
+
+/// Dispatch [`Q8_HALF_MMA_WIDE_KERNEL`] directly on a pre-converted FP16
+/// activation buffer `x_half` (`[rows, in_features]`), writing FP32 outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_f16(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let [_, req_packed, req_scales, req_biases, req_out] =
+        q8_required_bytes(shape.rows, shape.out_features, shape.in_features)?;
+    let needed_half_bytes = shape
+        .rows
+        .checked_mul(shape.in_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| {
+            GpuError::Encode("q8_matmul_mma_half_wide half activation byte size overflow".into())
+        })?;
+    for (buf, align, needed, label) in [
+        (x_half, size_of::<u16>(), needed_half_bytes, "x_half"),
+        (packed, size_of::<u32>(), req_packed, "packed"),
+        (scales, size_of::<u16>(), req_scales, "scales"),
+        (biases, size_of::<u16>(), req_biases, "biases"),
+        (out, size_of::<f32>(), req_out, "out"),
+    ] {
+        if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "q8_matmul_mma_half_wide {label} buffer invalid (len={}, offset={}, needed={needed})",
+                buf.len(),
+                buf.span.start
+            )));
+        }
+    }
+    encoder.bind(0, x_half);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, out);
+    encoder.set_u32x4(5, shape.config());
+    encoder.dispatch_threadgroups(
+        Q8_HALF_MMA_WIDE_KERNEL,
+        shape.out_features.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        shape.rows.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        Q4_HALF_MMA_WIDE_LANES,
+    )
+}
+
+/// Dispatch [`Q8_HALF_MMA_WIDE_BF16_KERNEL`] directly on a pre-converted FP16
+/// activation buffer `x_half`, writing BF16 (`u16`) outputs into `out_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_f16_bf16_out(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_bf16: &Buffer,
+) -> Result<(), GpuError> {
+    let [_, req_packed, req_scales, req_biases, _] =
+        q8_required_bytes(shape.rows, shape.out_features, shape.in_features)?;
+    let needed_half_bytes = shape
+        .rows
+        .checked_mul(shape.in_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| {
+            GpuError::Encode(
+                "q8_matmul_mma_half_wide_bf16 half activation byte size overflow".into(),
+            )
+        })?;
+    let needed_out_bytes = shape
+        .rows
+        .checked_mul(shape.out_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| {
+            GpuError::Encode("q8_matmul_mma_half_wide_bf16 output byte size overflow".into())
+        })?;
+    for (buf, align, needed, label) in [
+        (x_half, size_of::<u16>(), needed_half_bytes, "x_half"),
+        (packed, size_of::<u32>(), req_packed, "packed"),
+        (scales, size_of::<u16>(), req_scales, "scales"),
+        (biases, size_of::<u16>(), req_biases, "biases"),
+        (out_bf16, size_of::<u16>(), needed_out_bytes, "out_bf16"),
+    ] {
+        if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "q8_matmul_mma_half_wide_bf16 {label} buffer invalid (len={}, offset={}, needed={needed})",
+                buf.len(),
+                buf.span.start
+            )));
+        }
+    }
+    encoder.bind(0, x_half);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, out_bf16);
+    encoder.set_u32x4(5, shape.config());
+    encoder.dispatch_threadgroups(
+        Q8_HALF_MMA_WIDE_BF16_KERNEL,
+        shape.out_features.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        shape.rows.div_ceil(Q4_HALF_MMA_WIDE_TILE),
+        Q4_HALF_MMA_WIDE_LANES,
+    )
+}
+
+/// Pre-convert `[rows, in_features]` FP32 activations into `x_half` and dispatch
+/// [`Q8_HALF_MMA_WIDE_KERNEL`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x: &Buffer,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_mma_f32_to_f16(encoder, shape.rows, shape.in_features, x, x_half)?;
+    encode_q8_matmul_mma_half_wide_f16(encoder, shape, x_half, packed, scales, biases, out)
+}
+
+/// Dequantize a whole-tile `Q8G64` weight `[out_features, in_features]` into
+/// column-tiled `[out_features / 64, in_features, 64]` FP16 inside `w_tiled`.
+///
+/// Uses exact FP32 `fma(float4(raw), float4(s), float4(b))` -> `half4` for
+/// `0.0`-ULP bitwise weight parity with `q8_matmul_mma`.
+pub fn encode_q8_dequant_f16_tiled(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    w_tiled: &Buffer,
+) -> Result<(), GpuError> {
+    if out_features == 0
+        || in_features == 0
+        || !out_features.is_multiple_of(Q4_HALF_MMA_WIDE_TILE)
+        || !in_features.is_multiple_of(Q4_GROUP)
+    {
+        return Err(GpuError::Encode(format!(
+            "q8_dequant_f16_tiled requires 64-aligned non-zero (out, in), got ({out_features}, {in_features})"
+        )));
+    }
+    let [_, req_packed, req_scales, req_biases, _] =
+        q8_required_bytes(1, out_features, in_features)?;
+    let req_tiled = out_features
+        .checked_mul(in_features)
+        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| GpuError::Encode("q8_dequant_f16_tiled byte size overflow".into()))?;
+    for (buf, align, needed, label) in [
+        (packed, size_of::<u32>(), req_packed, "packed"),
+        (scales, size_of::<u16>(), req_scales, "scales"),
+        (biases, size_of::<u16>(), req_biases, "biases"),
+        (w_tiled, 16, req_tiled, "w_tiled"),
+    ] {
+        if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
+            return Err(GpuError::Encode(format!(
+                "q8_dequant_f16_tiled {label} buffer invalid (len={}, offset={}, needed={needed})",
+                buf.len(),
+                buf.span.start
+            )));
+        }
+    }
+    encoder.bind(0, packed);
+    encoder.bind(1, scales);
+    encoder.bind(2, biases);
+    encoder.bind(3, w_tiled);
+    encoder.set_u32x4(4, [out_features as u32, in_features as u32, 0, 0]);
+    encoder.dispatch_threadgroups(
+        Q8_DEQUANT_F16_TILED_KERNEL,
+        out_features / Q4_HALF_MMA_WIDE_TILE,
+        in_features / Q4_GROUP,
+        Q4_HALF_MMA_WIDE_LANES,
+    )
+}
+
+/// Two-pass pre-tiled `Q8G64` GEMM on pre-converted FP16 activations writing FP32 outputs.
+///
+/// Dequantizes the weight once via [`Q8_DEQUANT_F16_TILED_KERNEL`] into `w_tiled`
+/// and runs [`F16_MATMUL_MMA_TILED_KERNEL`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_tiled_f16(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    w_tiled: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_q8_dequant_f16_tiled(
+        encoder,
+        shape.out_features,
+        shape.in_features,
+        packed,
+        scales,
+        biases,
+        w_tiled,
+    )?;
+    encode_f16_matmul_mma_tiled_inner(encoder, shape, x_half, w_tiled, out, false)
+}
+
+/// Two-pass pre-tiled `Q8G64` GEMM on pre-converted FP16 activations writing BF16 outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out(
+    encoder: &Encoder<'_>,
+    shape: HalfMmaMatmulShape,
+    x_half: &Buffer,
+    w_tiled: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_bf16: &Buffer,
+) -> Result<(), GpuError> {
+    encode_q8_dequant_f16_tiled(
         encoder,
         shape.out_features,
         shape.in_features,
