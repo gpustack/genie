@@ -1381,13 +1381,14 @@ fn canonicalize_main_path_first(
 /// Number of proposal positions modeled by [`AcceptanceCalibration`].
 pub const CALIBRATION_POSITIONS: usize = 7;
 
-/// Prior logistic slope mapping `logit(q)` to `logit(p)` for greedy draft tree steps.
-pub const DEFAULT_CALIBRATION_SLOPE: f32 = 0.95;
+/// Prior logistic slope mapping `logit(q)` to `logit(p)` for greedy draft tree steps
+/// (fitted across block-diffusion draft cycles).
+pub const DEFAULT_CALIBRATION_SLOPE: f32 = 0.70;
 
 /// Per-position prior logistic intercepts (`logit(p) = slope * logit(q) + intercepts[pos]`)
 /// for greedy (`T = 0`) verification.
 pub const DEFAULT_CALIBRATION_INTERCEPTS: [f32; CALIBRATION_POSITIONS] =
-    [0.0, -0.08, -0.15, -0.20, -0.24, -0.28, -0.30];
+    [0.0, -0.35, -0.80, -0.75, -0.75, -0.85, -0.45];
 
 /// Prior logistic slope for stochastic (`T > 0`) draft tree verification.
 pub const DEFAULT_SAMPLED_CALIBRATION_SLOPE: f32 = 0.90;
@@ -3561,8 +3562,7 @@ pub fn best_first_scored_tree_with_lookup(
                 if top_tok.is_none() {
                     top_tok = Some(tok);
                 }
-                let raw_p = calibration.estimate(q, slot);
-                let draft_rate = if q < 0.10 { raw_p.min(q * 1.2) } else { raw_p };
+                let draft_rate = calibration.estimate(q, slot);
                 drawn.push(DraftChild {
                     tok,
                     cand_idx: k,
@@ -6003,8 +6003,8 @@ mod tests {
         //    (not inflated to 0.15..0.20) so width selectors keep non-lookup blocks
         //    compact inside `W <= 8`.
         assert!(
-            est_sharp[7] < 0.09,
-            "non-lookup sibling past sharp 7-slot spine must stay realistic (< 0.09), got {:?}",
+            est_sharp[7] < 0.14,
+            "non-lookup sibling past sharp 7-slot spine must stay realistic (< 0.14), got {:?}",
             &est_sharp[7..]
         );
         let sharp_w8 = sharp_tree.to_stochastic_tree(7, cfg);

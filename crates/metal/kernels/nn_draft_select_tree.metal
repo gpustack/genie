@@ -448,9 +448,8 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                     uint chosen_tok = simd_broadcast(orig_tok, ushort(win));
                     float chosen_q = simd_broadcast(q, ushort(win));
                     uint cal_slot = min(slot, DST_CAL_POSITIONS - 1u);
-                    float raw_p = dst_cal_estimate(
+                    float dr = dst_cal_estimate(
                         desc.calibration_slope, desc.calibration_intercepts[cal_slot], chosen_q);
-                    float dr = (chosen_q < 0.10f) ? min(raw_p, chosen_q * 1.2f) : raw_p;
                     lin_est = min(lin_est, lin_est * clamp(dr, 0.0f, 1.0f));
                     if (lane == 0u) {
                         tg_raw_tokens[w_lin] = chosen_tok;
@@ -887,10 +886,9 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
 
                         float q = (active && dst_is_finite(lp)) ? exp(lp) : 0.0f;
                         uint cal_slot = min(exp_slot, DST_CAL_POSITIONS - 1u);
-                        float raw_p = (q > 0.0f && dst_is_finite(q))
+                        float dr = (q > 0.0f && dst_is_finite(q))
                             ? dst_cal_estimate(desc.calibration_slope, desc.calibration_intercepts[cal_slot], q)
                             : 0.0f;
-                        float dr = (q < 0.10f) ? min(raw_p, q * 1.2f) : raw_p;
 
                         uint skey = active ? dst_float_total_key(s) : 0u;
                         bool alive = active;
@@ -1835,11 +1833,15 @@ kernel void draft_select_tree_pool_rows(device uint* verify_tokens              
     threadgroup uint2 new_edge_meta[DST_MAX_WIDTH];
     threadgroup ulong new_row_steps[DST_MAX_WIDTH];
 
-    // Step 1: For each lane, rank non-root nodes `1..avail_w[l]` descending by
-    // `(estimate DESC, depth ASC, canonical_row ASC)`. Because `est[parent] >= est[child]`
-    // and `depth[parent] < depth[child]` in every `draft_select_tree_gpu` tree, every
-    // prefix `0..k` plus root `0` is guaranteed to be a connected valid subtree and to
-    // keep a contiguous prefix of every stochastic parent's without-replacement edges.
+    // Step 1: For each lane, rank ALL non-root nodes `1..raw_w[l]` descending by
+    // `(estimate DESC, depth ASC, canonical_row ASC)` while capping Step 2 selection
+    // at `avail_w[l] = min(raw_w[l], cap_w)`. Because `draft_select_tree_gpu`
+    // canonicalizes trees longest-spine-first, ranking the full `1..rw` tree ensures
+    // high-probability off-spine branches past `cap_w` are never dropped before
+    // top-k selection, and because `est[parent] >= est[child]` and
+    // `depth[parent] < depth[child]` across all `1..rw`, every prefix `0..k` plus
+    // root `0` is guaranteed to be a connected valid subtree and to keep a
+    // contiguous prefix of every stochastic parent's without-replacement edges.
     for (uint l = 0u; l < lanes; ++l) {
         uint rw = clamp(verify_width[l], 1u, DST_MAX_WIDTH);
         uint cap_w = clamp(params.lane_caps[l], 1u, DST_MAX_WIDTH);
@@ -1849,7 +1851,7 @@ kernel void draft_select_tree_pool_rows(device uint* verify_tokens              
             avail_w[l] = aw;
         }
         uint base = l * DST_MAX_WIDTH;
-        bool active = (lane >= 1u && lane < aw);
+        bool active = (lane >= 1u && lane < rw);
         float est_v = active ? verify_estimates[base + lane] : -INFINITY;
         if (active && (!dst_is_finite(est_v) || est_v < 0.0f)) {
             est_v = 0.0f;
@@ -1857,7 +1859,7 @@ kernel void draft_select_tree_pool_rows(device uint* verify_tokens              
         uint my_ek = active ? dst_float_total_key(est_v) : 0u;
         uint my_dep = active ? verify_depths[base + lane] : 0xFFFFFFFFu;
         uint rank = 0u;
-        for (uint other = 1u; other < aw; ++other) {
+        for (uint other = 1u; other < rw; ++other) {
             uint o_ek = simd_broadcast(my_ek, ushort(other));
             uint o_dep = simd_broadcast(my_dep, ushort(other));
             if (active && other != lane) {

@@ -2059,7 +2059,7 @@ fn cpu_select_greedy_tree(
                 }
                 let raw_p =
                     ref_cal_estimate(desc.calibration_slope, desc.calibration_intercepts, q, slot);
-                let dr = if q < 0.10 { raw_p.min(q * 1.2) } else { raw_p };
+                let dr = raw_p;
                 drawn.push((tok, k, dr, clp));
             }
             let mut left = 1.0f32;
