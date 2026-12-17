@@ -257,6 +257,23 @@ impl SleepingMultiRouter {
         );
     }
 
+    fn attach_unverified_decision(&self, id: &str, engine: Arc<dyn DecisionEngine>) {
+        // Simulates a freshly attached uncached `hf:` Decision model whose
+        // default placeholder kind is `Generation` with `kind_verified = false`.
+        let entry =
+            ModelEntry::generation(id, 1_729_555_200, Limits::default(), OutputFormat::QwenXml)
+                .with_kind_verified(false);
+        self.slots.lock().unwrap().insert(
+            id.to_string(),
+            Arc::new(TrackedSlot {
+                entry,
+                runtime: SleepingSlot::Decision(engine),
+                wake_count: AtomicUsize::new(0),
+                try_acquire_count: AtomicUsize::new(0),
+            }),
+        );
+    }
+
     fn wake_count(&self, id: &str) -> usize {
         self.slots
             .lock()
@@ -1039,6 +1056,36 @@ async fn systemone_fetches_http_image_urls_and_rejects_bad_urls_before_waking() 
         "expected cap detail, got {body}"
     );
     assert_eq!(multi.wake_count(DEC_MODEL), wakes_before);
+}
+
+#[tokio::test]
+async fn unverified_hf_decision_model_wakes_and_serves_systemone_on_first_request() {
+    let (app, _shared, multi, dec) = setup_router();
+    multi.attach_unverified_decision(
+        "clef-hf-uncached",
+        Arc::clone(&dec) as Arc<dyn DecisionEngine>,
+    );
+
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "clef-hf-uncached",
+                    "state": "uncached hf wake",
+                    "questions": {"q": {"type": "noul"}}
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(multi.wake_count("clef-hf-uncached"), 1);
+    assert_eq!(body["answers"]["q"]["noul"], json!(0.92));
 }
 
 #[tokio::test]

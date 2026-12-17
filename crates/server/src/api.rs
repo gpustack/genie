@@ -535,7 +535,7 @@ async fn acquire_model_async(
     let Some(entry) = shared.router.lookup_model(model_id) else {
         return Err(ApiError::model_not_found(model_id));
     };
-    if entry.kind != expected_kind {
+    if entry.kind_verified && entry.kind != expected_kind {
         return Err(model_kind_mismatch_error(
             &entry.id,
             entry.kind,
@@ -954,7 +954,7 @@ async fn systemone_handler(
         return SystemOneError::from_api_error(&ApiError::model_not_found(&request.model))
             .into_response();
     };
-    if entry.kind != ModelKind::Decision {
+    if entry.kind_verified && entry.kind != ModelKind::Decision {
         return SystemOneError::from_api_error(&model_kind_mismatch_error(
             &entry.id,
             entry.kind,

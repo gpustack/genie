@@ -213,6 +213,9 @@ pub struct PersistedModelSpec {
     pub arguments: Vec<String>,
     pub created: u64,
     pub kind: ModelKind,
+    /// `true` when `kind` was confirmed from local/cached files or a live wake;
+    /// `false` for a freshly attached uncached `hf:` spec awaiting first wake.
+    pub kind_verified: bool,
 }
 
 /// Metadata extracted cheaply during validation (without opening a Metal engine).
@@ -308,11 +311,16 @@ pub fn load_persisted_registry(path: &Path) -> Result<Vec<PersistedModelSpec>, S
             .get("kind")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        let kind_verified = item
+            .get("kind_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         out.push(PersistedModelSpec {
             served_model_name: name.to_string(),
             arguments: args,
             created,
             kind,
+            kind_verified,
         });
     }
     Ok(out)
@@ -338,6 +346,7 @@ pub fn save_persisted_registry(path: &Path, specs: &[PersistedModelSpec]) -> Res
                 "arguments": spec.arguments,
                 "created": spec.created,
                 "kind": spec.kind,
+                "kind_verified": spec.kind_verified,
             })
         })
         .collect();
@@ -410,6 +419,7 @@ struct ManagedModelSlot {
     spec: PersistedModelSpec,
     source_label: String,
     kind: ModelKind,
+    kind_verified: bool,
     phase: ResidencyPhase,
     generation: u64,
     /// Set while `detach_model` or `attach_model(--replace)` is draining active
@@ -445,12 +455,15 @@ impl ManagedModelSlot {
         idle_timeout: Option<Duration>,
     ) -> Self {
         let max_concurrency = valid.max_concurrency.max(1);
+        let kind_verified = valid.kind.is_some() || spec.kind_verified;
         let kind = valid.kind.unwrap_or(spec.kind);
         spec.kind = kind;
+        spec.kind_verified = kind_verified;
         Self {
             spec,
             source_label: valid.source_label,
             kind,
+            kind_verified,
             phase: ResidencyPhase::Sleeping,
             generation,
             pending_removal: false,
@@ -571,7 +584,7 @@ impl ManagedModelSlot {
             max_concurrency: self.max_concurrency.max(1),
             ..Limits::default()
         };
-        match self.kind {
+        let entry = match self.kind {
             ModelKind::Generation => ModelEntry::generation(
                 self.spec.served_model_name.clone(),
                 self.spec.created,
@@ -583,7 +596,8 @@ impl ManagedModelSlot {
                 self.spec.created,
                 limits,
             ),
-        }
+        };
+        entry.with_kind_verified(self.kind_verified)
     }
 
     fn to_info(&self, now: Instant) -> ManagedModelInfo {
@@ -1134,6 +1148,7 @@ impl ModelManager {
                 arguments: request.arguments,
                 created: unix_now_secs(),
                 kind: valid.kind.unwrap_or(ModelKind::Generation),
+                kind_verified: valid.kind.is_some(),
             };
             guard.slots.insert(
                 name.clone(),
@@ -2180,10 +2195,15 @@ impl ModelManager {
             guard.draining_models.remove(model_id);
             let slot = guard.slots.get_mut(model_id).expect("slot exists");
             let loaded_kind = loaded.runtime.kind();
-            let kind_changed = slot.kind != loaded_kind || slot.spec.kind != loaded_kind;
+            let kind_changed = slot.kind != loaded_kind
+                || slot.spec.kind != loaded_kind
+                || !slot.kind_verified
+                || !slot.spec.kind_verified;
             slot.phase = ResidencyPhase::Loaded;
             slot.kind = loaded_kind;
+            slot.kind_verified = true;
             slot.spec.kind = loaded_kind;
+            slot.spec.kind_verified = true;
             slot.runtime = Some(loaded.runtime.clone());
             slot.shutdown = Some(loaded.shutdown);
             slot.context = Some(loaded.context);
@@ -3674,6 +3694,58 @@ mod tests {
             SharedModelManager(Arc::clone(&refreshed_mgr)).lookup_kind("clef-flash"),
             Some(ModelKind::Generation)
         );
+
+        // Fresh attach of an uncached `hf:` Decision model (`validated_kind = None`,
+        // `preload = false`) starts with `kind_verified = false` so `/v1/systemone`
+        // is not deadlocked pre-wake; first wake discovers `ModelKind::Decision`,
+        // marks `kind_verified = true`, and persists both.
+        let uncached_hf_loader = Arc::new(MockLoader::new(Duration::from_millis(5)));
+        uncached_hf_loader.set_kind("clef-hf", ModelKind::Decision);
+        uncached_hf_loader.set_validated_kind("clef-hf", None);
+        let hf_reg_path = std::env::temp_dir().join(format!(
+            "genie-registry-uncached-hf-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&hf_reg_path);
+        let hf_mgr = ModelManager::new(
+            Arc::clone(&uncached_hf_loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(hf_reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        hf_mgr
+            .attach_model(AttachRequest {
+                served_model_name: "clef-hf".to_string(),
+                arguments: vec!["--model-hf".to_string(), "org/clef-flash".to_string()],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        let hf_shared = SharedModelManager(Arc::clone(&hf_mgr));
+        let pre_wake = hf_shared.lookup_model("clef-hf").expect("entry exists");
+        assert!(!pre_wake.kind_verified);
+
+        let woken = hf_mgr
+            .acquire_model("clef-hf", RequestTokenEstimate::default(), no_cancel())
+            .expect("uncached hf decision model wakes");
+        assert_eq!(woken.kind(), ModelKind::Decision);
+        drop(woken);
+
+        let post_wake = hf_shared.lookup_model("clef-hf").expect("entry exists");
+        assert!(post_wake.kind_verified);
+        assert_eq!(post_wake.kind, ModelKind::Decision);
+        let persisted_hf = load_persisted_registry(&hf_reg_path).unwrap();
+        assert_eq!(persisted_hf[0].kind, ModelKind::Decision);
+        assert!(persisted_hf[0].kind_verified);
+        let _ = fs::remove_file(&hf_reg_path);
 
         let _ = fs::remove_file(&reg_path);
     }

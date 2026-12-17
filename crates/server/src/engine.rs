@@ -652,6 +652,10 @@ pub struct ModelEntry {
     pub id: String,
     pub created: u64,
     pub kind: ModelKind,
+    /// `true` once `kind` has been confirmed from a local checkpoint, cached HF
+    /// snapshot, or live load; `false` for freshly attached uncached `hf:` specs
+    /// so the pre-wake endpoint gate allows first wake to discover the true kind.
+    pub kind_verified: bool,
     pub limits: crate::Limits,
     pub output_format: crate::parsers::OutputFormat,
 }
@@ -668,6 +672,7 @@ impl ModelEntry {
             id: id.into(),
             created,
             kind: ModelKind::Generation,
+            kind_verified: true,
             limits,
             output_format,
         }
@@ -679,9 +684,16 @@ impl ModelEntry {
             id: id.into(),
             created,
             kind: ModelKind::Decision,
+            kind_verified: true,
             limits,
             output_format: crate::parsers::OutputFormat::QwenXml,
         }
+    }
+
+    /// Mark whether `kind` has been verified against checkpoint files or a live load.
+    pub const fn with_kind_verified(mut self, verified: bool) -> Self {
+        self.kind_verified = verified;
+        self
     }
 
     /// API capabilities advertised for this model's [`ModelKind`].
