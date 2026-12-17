@@ -48,6 +48,7 @@ kernel void vision_layer_norm(device const float* x [[buffer(0)]],          // [
     device const float* src = x + ulong(row) * ulong(width);
     device float* dst = out + ulong(row) * ulong(width);
     threadgroup float sg_sum[4];
+    threadgroup float sg_sq_buf[4];
 
     float local_sum = 0.0f;
     if ((width & 3u) == 0u) {
@@ -87,10 +88,10 @@ kernel void vision_layer_norm(device const float* x [[buffer(0)]],          // [
     }
     float sg_sq = simd_sum(local_sq);
     if (lane == 0u) {
-        sg_sum[sg] = sg_sq;
+        sg_sq_buf[sg] = sg_sq;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float var = ((sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])) / float(width);
+    const float var = ((sg_sq_buf[0] + sg_sq_buf[1]) + (sg_sq_buf[2] + sg_sq_buf[3])) / float(width);
     const float scale = rsqrt(var + eps);
 
     if ((width & 3u) == 0u) {
@@ -147,6 +148,7 @@ kernel void vision_layer_norm_bf16(device const float* x [[buffer(0)]],      // 
 
     device const float* src = x + ulong(row) * ulong(width);
     threadgroup float sg_sum[4];
+    threadgroup float sg_sq_buf[4];
 
     float local_sum = 0.0f;
     if ((width & 3u) == 0u) {
@@ -186,10 +188,10 @@ kernel void vision_layer_norm_bf16(device const float* x [[buffer(0)]],      // 
     }
     float sg_sq = simd_sum(local_sq);
     if (lane == 0u) {
-        sg_sum[sg] = sg_sq;
+        sg_sq_buf[sg] = sg_sq;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float var = ((sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3])) / float(width);
+    const float var = ((sg_sq_buf[0] + sg_sq_buf[1]) + (sg_sq_buf[2] + sg_sq_buf[3])) / float(width);
     const float scale = rsqrt(var + eps);
 
     if ((width & 3u) == 0u) {

@@ -303,7 +303,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Add `ModelKind::{Generation, Decision}` and `ModelRuntime::{Generation(Arc<dyn Engine>), Decision(Arc<dyn DecisionEngine>)}` while keeping `ModelRouter` unified; expose additive `"kind"` and `"capabilities"` on `/v1/models` and `/v1/models/{id}`; enforce pre-wake kind validation returning `400` without waking sleeping models on endpoint/kind mismatch; mount `POST /v1/systemone` with a route-scoped `32 MiB` body limit, Jev `{"detail": ...}` envelopes on `400`/`404`/`405`/`413`/`415`/`500`/`503`, tolerant JSON parsing (unknown fields/headers ignored, optional `null` omitted, `box`/`videos` -> `400`, `multipart/form-data` -> `415`), `parse_systemone_image` (raw base64 / data URI / URL + header-only `crates/vision` preflight), and `RequestPeek` (`decode_tokens: 0`, base64 discounted).
       Verify: `cargo test -p server`
 
-- [ ] **T5 · Standalone `crates/models/joint_schema` crate (`JointSchemaHead` Metal runtime, `encode_record`, aligned loader) & live PyTorch BF16 Oracle Parity Gate**
+- [x] **T5 · Standalone `crates/models/joint_schema` crate (`JointSchemaHead` Metal runtime, `encode_record`, aligned loader) & live PyTorch BF16 Oracle Parity Gate**
       Blocked by: T1, T2
       Owns: `Cargo.toml`, `crates/models/joint_schema/**`
       Gate: review
@@ -326,9 +326,9 @@ let model = string_field(object.get("model"), "model")?;
 
 - [ ] **T9 · Documentation alignment, full CI/verify gates, and user-gated Hugging Face publication**
       Blocked by: T8
-      Owns: `docs/serve.md`, `docs/convert.md`, `docs/bench.md`, `tools/convert/README.md`, `tools/bench/README.md`
+      Owns: `README.md`, `docs/serve.md`, `docs/convert.md`, `docs/bench.md`, `tools/convert/README.md`, `tools/bench/README.md`
       Gate: review
-      Acceptance: Align all touched docs (`ModelKind` / `/v1/models`, dynamic sleep/wake for decision models, `POST /v1/systemone`, `tools/convert` Clef pass-through, `tools/bench` `typed-decisions`/`safeagents-judge`/`systemone` suites and pinned dataset provenance); pass `make build metallib`, `make lint`, `make test`, `make test convert`, `make test harness`, and `make verify && make verify negative-control`; present full M5 Max and M2 Ultra calibration and latency/QPS tables to the user and upload `gpustack/Clef-Flash-MLX-{4,5,8}bit-dynamic` into `gpustack/genie` ONLY after explicit user confirmation.
+      Acceptance: Align all touched docs and READMEs (`README.md`, `docs/serve.md`, `docs/convert.md`, `docs/bench.md`, `tools/convert/README.md`, `tools/bench/README.md`: `ModelKind` / `/v1/models`, dynamic sleep/wake for decision models, `POST /v1/systemone`, `tools/convert` Clef pass-through/validation/model card, `tools/bench` `typed-decisions`/`safeagents-judge`/`systemone` suites and pinned dataset provenance); pass `make build metallib`, `make lint`, `make test`, `make test convert`, `make test harness`, and `make verify && make verify negative-control`; present full M5 Max and M2 Ultra calibration and latency/QPS tables to the user and upload `gpustack/Clef-Flash-MLX-{4,5,8}bit-dynamic` into `gpustack/genie` ONLY after explicit user confirmation.
       Verify: `make lint && make test && make test convert && make test harness && make verify && make verify negative-control`
 
 ### Test Plan

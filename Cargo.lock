@@ -1467,6 +1467,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "joint_schema"
+version = "0.0.0"
+dependencies = [
+ "metal",
+ "qwen3_5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"

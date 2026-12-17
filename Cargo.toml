@@ -10,6 +10,7 @@ members = [
     "crates/genie",
     "crates/models/qwen3_5",
     "crates/models/dflash2",
+    "crates/models/joint_schema",
     "crates/models/ane",
     "crates/models/blocks",
     "crates/models/inkling2",

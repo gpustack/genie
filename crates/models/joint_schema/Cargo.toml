@@ -1,0 +1,17 @@
+[package]
+name = "joint_schema"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+metal = { path = "../../metal", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+qwen3_5 = { path = "../qwen3_5", default-features = false }
+
+[lints]
+workspace = true
