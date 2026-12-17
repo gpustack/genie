@@ -944,16 +944,17 @@ meta = {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let lower = stderr.to_ascii_lowercase();
-        let env_unavailable = lower.contains("failed to fetch")
-            || lower.contains("failed to download")
-            || lower.contains("no module named")
-            || lower.contains("dns error")
-            || lower.contains("network")
-            || lower.contains("offline")
-            || lower.contains("could not connect")
-            || lower.contains("certificate")
-            || lower.contains("no interpreter found");
-        if env_unavailable {
+        let has_python_traceback = stderr.contains("Traceback (most recent call last):");
+        let uv_bootstrap_unavailable = !has_python_traceback
+            && (lower.contains("error: failed to fetch")
+                || lower.contains("error: failed to download")
+                || lower.contains("error: no interpreter found")
+                || lower.contains("failed to resolve")
+                || lower.contains("dns error")
+                || lower.contains("failed to connect")
+                || lower.contains("offline mode"));
+        let torch_missing = lower.contains("modulenotfounderror: no module named 'torch'");
+        if uv_bootstrap_unavailable || torch_missing {
             eprintln!(
                 "skipping live PyTorch BF16 oracle parity test: uv/torch environment unavailable:\n{stderr}"
             );
@@ -2057,12 +2058,21 @@ fn joint_head_config_validate_against_backbone_config_checks_hidden_size() {
         "expected InvalidConfig for hidden_size mismatch, got {mismatch:?}"
     );
 
-    // Missing hidden_size is rejected.
+    // Missing hidden_size is rejected with missing message.
     let missing = cfg
         .validate_against_backbone_config(&json!({ "model_type": "qwen3_5" }))
         .expect_err("missing hidden_size must be rejected");
     assert!(
-        matches!(missing, JointSchemaError::InvalidConfig(ref msg) if msg.contains("hidden_size")),
-        "expected InvalidConfig for missing hidden_size, got {missing:?}"
+        matches!(missing, JointSchemaError::InvalidConfig(ref msg) if msg.contains("missing")),
+        "expected InvalidConfig mentioning missing hidden_size, got {missing:?}"
+    );
+
+    // Non-integer hidden_size is rejected with distinct type message naming the value.
+    let non_int = cfg
+        .validate_against_backbone_config(&json!({ "hidden_size": 4096.0 }))
+        .expect_err("float hidden_size must be rejected");
+    assert!(
+        matches!(non_int, JointSchemaError::InvalidConfig(ref msg) if msg.contains("non-negative integer") && msg.contains("4096.0")),
+        "expected InvalidConfig naming non-integer value, got {non_int:?}"
     );
 }

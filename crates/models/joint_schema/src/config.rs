@@ -122,17 +122,23 @@ impl JointHeadConfig {
         &self,
         backbone_config: &serde_json::Value,
     ) -> Result<(), JointSchemaError> {
-        let hidden = backbone_config
+        let raw_hidden = backbone_config
             .get("text_config")
             .and_then(|tc| tc.get("hidden_size"))
             .or_else(|| backbone_config.get("hidden_size"))
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| {
                 JointSchemaError::InvalidConfig(
-                    "backbone config.json is missing a valid text_config.hidden_size or hidden_size"
+                    "backbone config.json is missing text_config.hidden_size or hidden_size"
                         .to_owned(),
                 )
+            })?;
+        let hidden = raw_hidden
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| {
+                JointSchemaError::InvalidConfig(format!(
+                    "backbone config.json hidden_size must be a non-negative integer, got {raw_hidden}"
+                ))
             })?;
         self.validate_hidden_size(hidden)
     }

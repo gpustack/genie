@@ -1392,6 +1392,9 @@ fn tower_geometry(summary: &ane::inspect::ProgramSummary) -> Result<TowerGeometr
             let output_width = text
                 .parse::<usize>()
                 .map_err(|_| format!("the package names an invalid tower output width {text}"))?;
+            if output_width == 0 {
+                return Err("the package names a zero tower output width".to_string());
+            }
             geometry = geometry.with_merger_out_hidden(output_width);
         }
     }

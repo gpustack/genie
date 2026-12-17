@@ -2499,7 +2499,13 @@ impl ClefEngine {
                 .fetch_add(1, Ordering::Relaxed);
             cvar.notify_one();
         }
-        let _ = rx.recv_timeout(Duration::from_secs(30));
+        if let Err(error) = rx.recv_timeout(Duration::from_secs(30)) {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = "clef",
+                "clear_memory_prefix_cache timed out or worker gone ({error}); memory pages may still be resident"
+            );
+        }
     }
 
     /// Score all questions in `request` synchronously in a single forward pass,
