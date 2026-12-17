@@ -219,7 +219,10 @@ pub struct PersistedModelSpec {
 #[derive(Debug, Clone)]
 pub struct ValidatedModelSpec {
     pub source_label: String,
-    pub kind: ModelKind,
+    /// `Some(kind)` when inspected from a local directory or cached Hugging Face
+    /// snapshot; `None` when the remote snapshot is not cached locally yet so a
+    /// previously persisted kind can be retained until first wake.
+    pub kind: Option<ModelKind>,
     pub default_context: Option<usize>,
     pub max_concurrency: usize,
     pub output_format: OutputFormat,
@@ -442,13 +445,7 @@ impl ManagedModelSlot {
         idle_timeout: Option<Duration>,
     ) -> Self {
         let max_concurrency = valid.max_concurrency.max(1);
-        let kind = if valid.kind == ModelKind::Decision {
-            ModelKind::Decision
-        } else if valid.source_label.starts_with("hf:") {
-            spec.kind
-        } else {
-            valid.kind
-        };
+        let kind = valid.kind.unwrap_or(spec.kind);
         spec.kind = kind;
         Self {
             spec,
@@ -1136,7 +1133,7 @@ impl ModelManager {
                 served_model_name: name.clone(),
                 arguments: request.arguments,
                 created: unix_now_secs(),
-                kind: valid.kind,
+                kind: valid.kind.unwrap_or(ModelKind::Generation),
             };
             guard.slots.insert(
                 name.clone(),
@@ -2394,6 +2391,7 @@ mod tests {
     struct MockLoader {
         uma_by_name: Mutex<BTreeMap<String, u64>>,
         kind_by_name: Mutex<BTreeMap<String, ModelKind>>,
+        validated_kind_by_name: Mutex<BTreeMap<String, Option<ModelKind>>>,
         load_delay: Duration,
         shutdown_delay: Duration,
         max_concurrency: usize,
@@ -2409,6 +2407,7 @@ mod tests {
             Self {
                 uma_by_name: Mutex::new(BTreeMap::new()),
                 kind_by_name: Mutex::new(BTreeMap::new()),
+                validated_kind_by_name: Mutex::new(BTreeMap::new()),
                 load_delay,
                 shutdown_delay: Duration::ZERO,
                 max_concurrency: 4,
@@ -2443,6 +2442,13 @@ mod tests {
                 .unwrap()
                 .insert(name.to_string(), kind);
         }
+
+        fn set_validated_kind(&self, name: &str, kind: Option<ModelKind>) {
+            self.validated_kind_by_name
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), kind);
+        }
     }
 
     impl ModelLoader for MockLoader {
@@ -2454,13 +2460,23 @@ mod tests {
             if arguments.is_empty() {
                 return Err("missing model arguments".to_string());
             }
-            let kind = self
-                .kind_by_name
+            let kind = match self
+                .validated_kind_by_name
                 .lock()
                 .unwrap()
                 .get(served_model_name)
                 .copied()
-                .unwrap_or(ModelKind::Generation);
+            {
+                Some(explicit) => explicit,
+                None => Some(
+                    self.kind_by_name
+                        .lock()
+                        .unwrap()
+                        .get(served_model_name)
+                        .copied()
+                        .unwrap_or(ModelKind::Generation),
+                ),
+            };
             Ok(ValidatedModelSpec {
                 source_label: arguments.join(" "),
                 kind,
@@ -3613,6 +3629,51 @@ mod tests {
         let status = shared_restarted.status();
         assert_eq!(status.models[0].state, "sleeping");
         assert_eq!(status.models[0].kind, ModelKind::Decision);
+
+        // Uncached HF restart (`validated_kind = None`) preserves persisted Decision kind,
+        // whereas fresh cached inspection (`validated_kind = Some(Generation)`) overrides
+        // a stale persisted Decision kind even for `hf:` specs.
+        let uncached_loader = Arc::new(MockLoader::new(Duration::from_millis(5)));
+        uncached_loader.set_validated_kind("clef-flash", None);
+        let uncached_mgr = ModelManager::new(
+            Arc::clone(&uncached_loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(1)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            SharedModelManager(Arc::clone(&uncached_mgr)).lookup_kind("clef-flash"),
+            Some(ModelKind::Decision)
+        );
+
+        let refreshed_loader = Arc::new(MockLoader::new(Duration::from_millis(5)));
+        refreshed_loader.set_validated_kind("clef-flash", Some(ModelKind::Generation));
+        let refreshed_mgr = ModelManager::new(
+            Arc::clone(&refreshed_loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(1)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            SharedModelManager(Arc::clone(&refreshed_mgr)).lookup_kind("clef-flash"),
+            Some(ModelKind::Generation)
+        );
 
         let _ = fs::remove_file(&reg_path);
     }

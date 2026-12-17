@@ -308,18 +308,16 @@ impl ModelProfile {
         let (kind, joint_head_weight_bytes) = match detect_joint_head(model_dir) {
             Ok(JointHeadDetection::Absent) => (ModelKind::Generation, 0u64),
             Ok(JointHeadDetection::Present(head_cfg)) => {
-                if let Some(text_hidden) = parsed
-                    .get("text_config")
-                    .and_then(|tc| tc.get("hidden_size"))
-                    .or_else(|| parsed.get("hidden_size"))
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                {
-                    head_cfg
-                        .validate_hidden_size(text_hidden)
-                        .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
-                }
-                let head_bytes = joint_head_weights_size_bytes(model_dir).unwrap_or(0);
+                head_cfg
+                    .validate_against_backbone_config(&parsed)
+                    .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
+                let head_bytes = joint_head_weights_size_bytes(model_dir).ok_or_else(|| {
+                    format!(
+                        "cannot stat '{}' in '{}'",
+                        joint_schema::JOINT_HEAD_WEIGHTS_FILE,
+                        model_dir.display()
+                    )
+                })?;
                 (ModelKind::Decision, head_bytes)
             }
             Ok(JointHeadDetection::Incomplete(reason)) => {

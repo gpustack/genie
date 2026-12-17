@@ -5726,17 +5726,9 @@ fn detect_model_kind(directory: &Path) -> Result<server::engine::ModelKind, Stri
                 .map_err(|err| format!("cannot read '{}': {err}", config_path.display()))?;
             let parsed: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|err| format!("invalid JSON in '{}': {err}", config_path.display()))?;
-            if let Some(text_hidden) = parsed
-                .get("text_config")
-                .and_then(|tc| tc.get("hidden_size"))
-                .or_else(|| parsed.get("hidden_size"))
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-            {
-                head_cfg
-                    .validate_hidden_size(text_hidden)
-                    .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
-            }
+            head_cfg
+                .validate_against_backbone_config(&parsed)
+                .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
             Ok(server::engine::ModelKind::Decision)
         }
     }
@@ -5900,7 +5892,7 @@ impl registry::ModelLoader for RealModelLoader {
                 let kind = detect_model_kind(dir)?;
                 let planned = plan_for_local_dir(dir);
                 (
-                    kind,
+                    Some(kind),
                     detect_model_output_format(dir),
                     options
                         .context
@@ -5919,7 +5911,7 @@ impl registry::ModelLoader for RealModelLoader {
                     let kind = detect_model_kind(&cached_dir)?;
                     let planned = plan_for_local_dir(&cached_dir);
                     (
-                        kind,
+                        Some(kind),
                         detect_model_output_format(&cached_dir),
                         options
                             .context
@@ -5934,7 +5926,7 @@ impl registry::ModelLoader for RealModelLoader {
                     )
                 } else {
                     (
-                        server::engine::ModelKind::Generation,
+                        None,
                         server::parsers::OutputFormat::QwenXml,
                         options.context.or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                         options.concurrency,
