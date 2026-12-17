@@ -1,6 +1,6 @@
 # Spec: Cloudflare/clef-flash and SystemOne/Jev API Bring-Up
 
-Status: Planned
+Status: Building
 Type: Feature
 
 ## Summary
@@ -282,7 +282,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Register `q5_matmul_tensor{,_m64}`, `q5_matmul_skinny`, and `q5_matmul_sg_tensor_sk*` via `metal::nn::required_linear_kernels(...)` in `Model::open_identifying` and verify residency in tests; skip `repack_single(&mut self.lm_head)` when opened in decision mode; add idempotent `forward_block_post_norm` and `forward_visual_block_post_norm` writing `[chunk_rows, hidden_size]` into `(dst, dst_row_offset)` with `alloc_full_logits = false` and ANE-retry safety; validate `vision.out_hidden_size == text.hidden_size` in `Config::visual()`, fix `encode_vision_merger` to read `plan.output_width`, and parameterize `merger_tensor_keys_for` / `validate_visual_schema_for` / `plan_vision_tower_for` across `4096` and `5120` while keeping `crates/models/ane` and 27B `vision_step` green.
       Verify: `cargo test -p qwen3_5 -p ane`
 
-- [ ] **T3 · `tools/convert`: `processor_config.json`, verbatim `joint_head.*` pass-through, validation, and Clef model card**
+- [x] **T3 · `tools/convert`: `processor_config.json`, verbatim `joint_head.*` pass-through, validation, and Clef model card**
       Blocked by: None
       Owns: `tools/convert/**`
       Acceptance: Accept `processor_config.json` or `preprocessor_config.json` in `qwen3_5.py`; treat `chat_template.jinja` and `generation_config.json` as optional when `joint_head_config.json` is present; copy `joint_head_config.json`, `joint_head.safetensors` (verbatim BF16, outside `index.json["weight_map"]`), and optional `joint_schema_model.py`; add `_check_joint_head` in `validate.py` verifying config and all 122 BF16 tensors with positive and negative tests; specialize `upload.py` model card for Clef checkpoints (`total_size` including `joint_head.safetensors`, `/v1/systemone` usage, no `mlx-vlm` tag or `genie generate`).

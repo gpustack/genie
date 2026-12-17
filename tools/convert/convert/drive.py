@@ -2318,7 +2318,7 @@ def convert_model(
         encoding="utf-8",
     )
 
-    required_files, optional_files = adapter.runtime_files_for_config(config)
+    required_files, optional_files = adapter.resolve_runtime_files(config, source)
     copied = copy_runtime_files(
         source,
         out,

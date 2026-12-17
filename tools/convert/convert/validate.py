@@ -13,11 +13,18 @@ never raises for a bad artifact.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 from .layout import ALIGNMENT, PAD_PREFIX, WEIGHT_ALIGNMENT
-from .models import ConfigError, resolve_model_adapter
+from .models import ConfigError, resolve_model_adapter, text_config_of
+from .models.qwen3_5 import (
+    JOINT_HEAD_CONFIG_NAME,
+    JOINT_HEAD_WEIGHTS_NAME,
+    PROCESSOR_CONFIG_NAME,
+    expected_joint_head_tensor_shapes,
+)
 from .models.qwen4 import is_qwen4_compat_override_alias
 from .quantize import PACKED_DTYPE, SCALES_DTYPE, SUPPORTED_BITS, SUPPORTED_GROUP_SIZE
 from .reader import read_header
@@ -115,6 +122,8 @@ def validate_output(out_dir: Path | str) -> tuple[Finding, ...]:
     findings.extend(_check_padding_figures(metadata, padding_by_file))
     findings.extend(_check_safetensors_index(out, weight_map, measured_total))
     findings.extend(_check_quantization(out, metadata, real_by_file))
+    findings.extend(_check_qwen3_5_runtime_files(out))
+    findings.extend(_check_joint_head(out, weight_map))
     findings.extend(_check_speculator(out))
     findings.extend(_check_speculator(out, subdir=DRAFTER_SUBDIR))
 
@@ -886,4 +895,320 @@ def _check_speculator(out: Path, *, subdir: str = SPECULATOR_SUBDIR) -> list[Fin
                         f"speculator shard header is unreadable: {exc}",
                     )
                 )
+    return findings
+
+
+def _check_qwen3_5_runtime_files(out: Path) -> list[Finding]:
+    """Validate required Qwen3.5 runtime files without breaking Clef `processor_config.json`."""
+    config_path = out / CONFIG_NAME
+    if not config_path.is_file():
+        return []
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    try:
+        adapter = resolve_model_adapter(cfg)
+    except ConfigError:
+        return []
+    if adapter.name != "qwen3_5":
+        return []
+
+    findings: list[Finding] = []
+    required_files, _ = adapter.resolve_runtime_files(cfg, out)
+    for fname in required_files:
+        if fname in (JOINT_HEAD_CONFIG_NAME, JOINT_HEAD_WEIGHTS_NAME):
+            continue
+        if not (out / fname).is_file():
+            findings.append(
+                Finding(fname, "", f"missing required runtime file '{fname}'")
+            )
+
+    proc_path = out / PROCESSOR_CONFIG_NAME
+    if proc_path.is_file():
+        try:
+            proc_doc = json.loads(proc_path.read_text(encoding="utf-8"))
+            if not isinstance(proc_doc, dict):
+                findings.append(
+                    Finding(
+                        PROCESSOR_CONFIG_NAME,
+                        "",
+                        "processor_config.json is not a JSON object",
+                    )
+                )
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(
+                Finding(
+                    PROCESSOR_CONFIG_NAME,
+                    "",
+                    f"processor_config.json is unreadable: {exc}",
+                )
+            )
+    return findings
+
+
+def _read_expected_text_hidden_size(out: Path) -> int | None:
+    model_cfg_path = out / CONFIG_NAME
+    if not model_cfg_path.is_file():
+        return None
+    try:
+        model_cfg = json.loads(model_cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(model_cfg, dict):
+        return None
+    raw_hidden = text_config_of(model_cfg).get("hidden_size")
+    if isinstance(raw_hidden, int) and not isinstance(raw_hidden, bool) and raw_hidden > 0:
+        return raw_hidden
+    return None
+
+
+def _parse_joint_head_config(
+    out: Path, cfg_path: Path
+) -> tuple[list[Finding], dict[str, int] | None]:
+    """Parse and validate `joint_head_config.json` against `config.json`."""
+    try:
+        jh_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [
+            Finding(
+                JOINT_HEAD_CONFIG_NAME,
+                "",
+                f"joint_head_config.json is unreadable: {exc}",
+            )
+        ], None
+    if not isinstance(jh_cfg, dict):
+        return [
+            Finding(
+                JOINT_HEAD_CONFIG_NAME,
+                "",
+                "joint_head_config.json is not a JSON object",
+            )
+        ], None
+
+    findings: list[Finding] = []
+    dims: dict[str, int] = {}
+    required_keys = (
+        "hidden_size",
+        "width",
+        "routing_layers",
+        "layers",
+        "heads",
+        "feedforward",
+    )
+    for key in required_keys:
+        val = jh_cfg.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            findings.append(
+                Finding(
+                    JOINT_HEAD_CONFIG_NAME,
+                    key,
+                    f"expected positive integer for '{key}', got {val!r}",
+                )
+            )
+        else:
+            dims[key] = val
+
+    if len(dims) != len(required_keys):
+        return findings, None
+
+    if dims["width"] % dims["heads"] != 0:
+        findings.append(
+            Finding(
+                JOINT_HEAD_CONFIG_NAME,
+                "heads",
+                f"width ({dims['width']}) must be divisible by heads ({dims['heads']})",
+            )
+        )
+    expected_text_hidden = _read_expected_text_hidden_size(out)
+    if expected_text_hidden is not None and dims["hidden_size"] != expected_text_hidden:
+        findings.append(
+            Finding(
+                JOINT_HEAD_CONFIG_NAME,
+                "hidden_size",
+                f"joint_head_config.json hidden_size ({dims['hidden_size']}) "
+                f"disagrees with text_config.hidden_size ({expected_text_hidden})",
+            )
+        )
+    return findings, dims
+
+
+def _validate_joint_head_safetensors(
+    weights_path: Path, parsed_dims: dict[str, int] | None
+) -> tuple[list[Finding], set[str]]:
+    """Verify `joint_head.safetensors` framing, contiguity, BF16 dtypes, and expected shapes."""
+    try:
+        header = read_header(weights_path)
+    except Exception as exc:  # noqa: BLE001 - any read failure is a finding
+        return [
+            Finding(
+                JOINT_HEAD_WEIGHTS_NAME,
+                "",
+                f"joint_head.safetensors header is unreadable: {exc}",
+            )
+        ], set()
+
+    findings: list[Finding] = []
+    file_size = weights_path.stat().st_size
+    region_end = header.data_start + header.region_bytes
+    if file_size != region_end:
+        findings.append(
+            Finding(
+                JOINT_HEAD_WEIGHTS_NAME,
+                "",
+                f"the file holds {file_size} bytes, but its last entry ends at {region_end}",
+            )
+        )
+
+    expected_start = 0
+    for entry in sorted(header.entries, key=lambda e: e.relative_start):
+        if entry.relative_start != expected_start:
+            findings.append(
+                Finding(
+                    JOINT_HEAD_WEIGHTS_NAME,
+                    entry.name,
+                    f"starts at {entry.relative_start}, but the preceding entry ended at {expected_start}",
+                )
+            )
+        expected_start = max(expected_start, entry.relative_end)
+
+    actual_entries = {entry.name: entry for entry in header.entries}
+    jh_tensor_names = set(actual_entries)
+    for name, entry in sorted(actual_entries.items()):
+        if entry.dtype != SCALES_DTYPE:
+            findings.append(
+                Finding(
+                    JOINT_HEAD_WEIGHTS_NAME,
+                    name,
+                    f"has dtype '{entry.dtype}', expected '{SCALES_DTYPE}'",
+                )
+            )
+            continue
+        expected_bytes = math.prod(entry.shape) * 2
+        if entry.nbytes != expected_bytes:
+            findings.append(
+                Finding(
+                    JOINT_HEAD_WEIGHTS_NAME,
+                    name,
+                    f"holds {entry.nbytes} bytes, expected {expected_bytes} for BF16 shape {list(entry.shape)}",
+                )
+            )
+
+    if parsed_dims is not None:
+        expected_shapes = expected_joint_head_tensor_shapes(
+            hidden_size=parsed_dims["hidden_size"],
+            width=parsed_dims["width"],
+            routing_layers=parsed_dims["routing_layers"],
+            layers=parsed_dims["layers"],
+            feedforward=parsed_dims["feedforward"],
+        )
+        for missing_name in sorted(set(expected_shapes) - jh_tensor_names):
+            findings.append(
+                Finding(
+                    JOINT_HEAD_WEIGHTS_NAME,
+                    missing_name,
+                    "missing expected joint_head tensor",
+                )
+            )
+        for extra_name in sorted(jh_tensor_names - set(expected_shapes)):
+            findings.append(
+                Finding(
+                    JOINT_HEAD_WEIGHTS_NAME,
+                    extra_name,
+                    "unexpected tensor in joint_head.safetensors",
+                )
+            )
+        for name, exp_shape in sorted(expected_shapes.items()):
+            entry = actual_entries.get(name)
+            if entry is not None and entry.shape != exp_shape:
+                findings.append(
+                    Finding(
+                        JOINT_HEAD_WEIGHTS_NAME,
+                        name,
+                        f"has shape {list(entry.shape)}, expected {list(exp_shape)}",
+                    )
+                )
+
+    return findings, jh_tensor_names
+
+
+def _check_joint_head_weight_map_leak(
+    out: Path, weight_map: dict | None, jh_tensor_names: set[str]
+) -> list[Finding]:
+    """Ensure `joint_head.safetensors` tensors never leak into index `weight_map`s."""
+    wmap_sources: list[tuple[str, dict]] = []
+    if isinstance(weight_map, dict):
+        wmap_sources.append((INDEX_NAME, weight_map))
+    st_idx_path = out / SAFETENSORS_INDEX_NAME
+    if st_idx_path.is_file():
+        try:
+            st_doc = json.loads(st_idx_path.read_text(encoding="utf-8"))
+            if isinstance(st_doc, dict) and isinstance(st_doc.get("weight_map"), dict):
+                wmap_sources.append((SAFETENSORS_INDEX_NAME, st_doc["weight_map"]))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    findings: list[Finding] = []
+    seen: set[tuple[str, str]] = set()
+    for file_label, wmap in wmap_sources:
+        for key, shard_name in sorted(wmap.items()):
+            if (shard_name == JOINT_HEAD_WEIGHTS_NAME or key in jh_tensor_names) and (
+                file_label,
+                key,
+            ) not in seen:
+                seen.add((file_label, key))
+                findings.append(
+                    Finding(
+                        file_label,
+                        key,
+                        "joint_head.safetensors tensor leaked into weight_map",
+                    )
+                )
+    return findings
+
+
+def _check_joint_head(
+    out: Path, weight_map: dict | None = None
+) -> list[Finding]:
+    """Validate optional Clef `joint_head_config.json` and verbatim BF16 `joint_head.safetensors`."""
+    cfg_path = out / JOINT_HEAD_CONFIG_NAME
+    weights_path = out / JOINT_HEAD_WEIGHTS_NAME
+    if not cfg_path.exists() and not weights_path.exists():
+        return []
+
+    findings: list[Finding] = []
+    if not cfg_path.is_file():
+        findings.append(
+            Finding(
+                JOINT_HEAD_CONFIG_NAME,
+                "",
+                "missing joint_head_config.json alongside joint_head.safetensors",
+            )
+        )
+    if not weights_path.is_file():
+        findings.append(
+            Finding(
+                JOINT_HEAD_WEIGHTS_NAME,
+                "",
+                "missing joint_head.safetensors alongside joint_head_config.json",
+            )
+        )
+
+    parsed_dims: dict[str, int] | None = None
+    if cfg_path.is_file():
+        cfg_findings, parsed_dims = _parse_joint_head_config(out, cfg_path)
+        findings.extend(cfg_findings)
+
+    jh_tensor_names: set[str] = set()
+    if weights_path.is_file():
+        st_findings, jh_tensor_names = _validate_joint_head_safetensors(
+            weights_path, parsed_dims
+        )
+        findings.extend(st_findings)
+
+    findings.extend(
+        _check_joint_head_weight_map_leak(out, weight_map, jh_tensor_names)
+    )
     return findings

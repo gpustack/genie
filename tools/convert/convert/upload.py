@@ -23,6 +23,7 @@ import re
 from pathlib import Path
 
 from .models import QWEN3_5, resolve_model_adapter_by_type
+from .models.qwen3_5 import JOINT_HEAD_CONFIG_NAME, JOINT_HEAD_WEIGHTS_NAME
 from .validate import validate_output
 
 HF_TOKEN_ENV_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
@@ -249,6 +250,8 @@ def render_model_card(
     is_vlm: bool = False,
     total_size: int | None = None,
     shard_count: int | None = None,
+    is_decision: bool = False,
+    joint_head_size: int | None = None,
 ) -> str:
     """Render an Inkling2-aligned portable HF README.md model card.
 
@@ -260,6 +263,18 @@ def render_model_card(
     overrides = quantization.get("overrides") or {}
     is_mixed = isinstance(overrides, dict) and bool(overrides)
     is_dynamic = is_mixed or (isinstance(preset, str) and preset.endswith("-dynamic"))
+    effective_decision = is_decision or (
+        isinstance(joint_head_size, int) and joint_head_size > 0
+    )
+    has_jh_size = isinstance(joint_head_size, int) and joint_head_size > 0
+    if isinstance(total_size, int) and total_size > 0:
+        effective_total_size: int | None = total_size + (
+            joint_head_size if has_jh_size else 0
+        )
+    elif has_jh_size:
+        effective_total_size = joint_head_size
+    else:
+        effective_total_size = total_size
 
     source_is_repo = _looks_like_repo_label(source_label)
     spec_source = speculator.get("source") if isinstance(speculator, dict) else None
@@ -273,7 +288,7 @@ def render_model_card(
     adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
     pipeline_tag = "image-text-to-text" if is_vlm else "text-generation"
     tags: list[str] = ["gpustack", "genie", "mlx"]
-    if adapter.include_mlx_framework_tag:
+    if adapter.include_mlx_framework_tag and not effective_decision:
         tags.append("mlx-vlm" if is_vlm else "mlx-lm")
     if model_type:
         tags.append(model_type)
@@ -287,6 +302,8 @@ def render_model_card(
         tags.append("dflash2")
     if is_vlm:
         tags.append("multimodal")
+    if effective_decision:
+        tags.extend(("decision-model", "systemone"))
 
     frontmatter: list[str] = ["---", "library_name: mlx"]
     if source_license:
@@ -330,18 +347,25 @@ def render_model_card(
     intro_extras: list[str] = []
     if is_vlm:
         intro_extras.append("preserving the full BF16 vision tower")
+    if effective_decision:
+        intro_extras.append(f"preserving `{JOINT_HEAD_WEIGHTS_NAME}` verbatim in BF16")
     if isinstance(speculator, dict):
         intro_extras.append(f"bundling {spec_display} under `{spec_path_slash}`")
     extras_text = f", {' and '.join(intro_extras)}" if intro_extras else ""
 
     title = repo_id or f"{source_label} (MLX {quant_label})"
+    model_kind_desc = (
+        "non-autoregressive SystemOne decision quantization"
+        if effective_decision
+        else "quantization"
+    )
     lines: list[str] = [
         "\n".join(frontmatter),
         "",
         f"# {title}",
         "",
         f"An MLX-native {'mixed-precision ' if is_mixed else ''}{mode} (`group_size = {group_size}`) "
-        f"{quant_label} quantization of {source_display}{arch_clause} for Apple Silicon, "
+        f"{quant_label} {model_kind_desc} of {source_display}{arch_clause} for Apple Silicon, "
         f"recommended for use with [Genie](https://github.com/gpustack/genie){extras_text}.",
         "",
         "## Original Models & License",
@@ -360,12 +384,17 @@ def render_model_card(
         detail_parts.append(f"preset `{preset}`")
     if preserve_sensitive:
         detail_parts.append(f"preserve-sensitive `{preserve_sensitive}`")
-    size_str = _format_weight_size(total_size)
+    size_str = _format_weight_size(effective_total_size)
     if size_str:
         detail_parts.append(size_str)
     if isinstance(shard_count, int) and shard_count > 0:
         detail_parts.append(f"{shard_count} Shard{'s' if shard_count != 1 else ''}")
 
+    jh_note = (
+        f" Backbone weights are quantized while `{JOINT_HEAD_WEIGHTS_NAME}` is preserved verbatim in BF16"
+        if effective_decision
+        else ""
+    )
     lines.extend(
         [
             "",
@@ -373,7 +402,7 @@ def render_model_card(
             "",
             f"All quantized tensors use standard MLX `{mode}` packing (`group_size = {group_size}`, "
             f"method `{method}`) in 64-byte header-aligned safetensors with zero virtual padding keys"
-            f"{' and per-module precision overrides in `config.json`' if is_mixed else ''}:",
+            f"{' and per-module precision overrides in `config.json`' if is_mixed else ''}.{jh_note}",
             "",
             "| Precision | Modules | Override Count |",
             "| --- | --- | ---: |",
@@ -405,6 +434,14 @@ def render_model_card(
     lines.append(
         f"| **BF16 (preserved)** | {_preserved_description(model_type, is_vlm)} | preserved |"
     )
+    if effective_decision:
+        jh_size_label = _format_weight_size(joint_head_size)
+        jh_desc = (
+            f"`{JOINT_HEAD_WEIGHTS_NAME}` (`JointSchemaHead`, {jh_size_label})"
+            if jh_size_label
+            else f"`{JOINT_HEAD_WEIGHTS_NAME}` (`JointSchemaHead`)"
+        )
+        lines.append(f"| **BF16 (decision head)** | {jh_desc} | preserved |")
     if isinstance(speculator, dict):
         lines.append(
             f"| **Speculator (`{spec_path_slash}`)** | Bundled {spec_display} drafter | — |"
@@ -416,14 +453,53 @@ def render_model_card(
         if isinstance(speculator, dict)
         else ""
     )
+    if effective_decision:
+        usage_intro = (
+            "We recommend running this checkpoint with [Genie](https://github.com/gpustack/genie), "
+            "a single-binary Apple Silicon inference engine with hardware-routed Metal / Metal 4 "
+            "kernels, automatic UMA context sizing, coherent 3-track prefix caching, and native "
+            "`POST /v1/systemone` decision inference."
+        )
+        model_id_sample = Path(repo_id).name if repo_id else "clef-flash"
+        invocation_section = [
+            "### Decision Inference (`POST /v1/systemone`)",
+            "",
+            "```sh",
+            "curl -fsS http://127.0.0.1:8080/v1/systemone \\",
+            '  -H "Content-Type: application/json" \\',
+            "  -d '{",
+            f'    "model": "{model_id_sample}",',
+            '    "state": {"status": "ok"},',
+            '    "questions": {',
+            '      "is_ready": {"type": "noul", "instructions": "Is the state ready?"}',
+            "    }",
+            "  }'",
+            "```",
+            "",
+        ]
+    else:
+        usage_intro = (
+            "We recommend running this checkpoint with [Genie](https://github.com/gpustack/genie), "
+            "a single-binary Apple Silicon LLM inference engine with hardware-routed Metal / Metal 4 "
+            f"kernels, automatic UMA context sizing, zero-copy radix prefix caching{auto_spec_note}."
+        )
+        invocation_section = [
+            "### Generate (One-Shot)",
+            "",
+            "```sh",
+            "genie generate \\",
+            f"  {model_flag} \\",
+            '  --prompt "Write a Python Fibonacci function."',
+            "```",
+            "",
+        ]
+
     lines.extend(
         [
             "",
             "## Usage (Recommended: Genie)",
             "",
-            "We recommend running this checkpoint with [Genie](https://github.com/gpustack/genie), "
-            "a single-binary Apple Silicon LLM inference engine with hardware-routed Metal / Metal 4 "
-            f"kernels, automatic UMA context sizing, zero-copy radix prefix caching{auto_spec_note}.",
+            usage_intro,
             "",
             "### Install Genie",
             "",
@@ -449,14 +525,7 @@ def render_model_card(
             "genie stop     # stop the service",
             "```",
             "",
-            "### Generate (One-Shot)",
-            "",
-            "```sh",
-            "genie generate \\",
-            f"  {model_flag} \\",
-            '  --prompt "Write a Python Fibonacci function."',
-            "```",
-            "",
+            *invocation_section,
         ]
     )
     return "\n".join(lines)
@@ -480,11 +549,25 @@ def ensure_model_card(
     is_vlm: bool = False,
     total_size: int | None = None,
     shard_count: int | None = None,
+    is_decision: bool | None = None,
+    joint_head_size: int | None = None,
 ) -> bool:
     """Write `<out_dir>/README.md` if absent. Returns True if created."""
-    readme = Path(out_dir) / MODEL_CARD_NAME
+    out = Path(out_dir)
+    readme = out / MODEL_CARD_NAME
     if readme.exists():
         return False
+    jh_weights = out / JOINT_HEAD_WEIGHTS_NAME
+    resolved_is_decision = (
+        is_decision
+        if is_decision is not None
+        else ((out / JOINT_HEAD_CONFIG_NAME).is_file() or jh_weights.is_file())
+    )
+    resolved_jh_size = (
+        joint_head_size
+        if joint_head_size is not None
+        else (jh_weights.stat().st_size if jh_weights.is_file() else None)
+    )
     body = render_model_card(
         source_label=source_label,
         quantization=quantization,
@@ -501,6 +584,8 @@ def ensure_model_card(
         is_vlm=is_vlm,
         total_size=total_size,
         shard_count=shard_count,
+        is_decision=resolved_is_decision,
+        joint_head_size=resolved_jh_size,
     )
     readme.write_text(body, encoding="utf-8")
     return True

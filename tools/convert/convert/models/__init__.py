@@ -190,6 +190,9 @@ class ModelAdapter:
     runtime_files_for_config: Callable[
         [dict], tuple[tuple[str, ...], tuple[str, ...]]
     ]
+    runtime_files_for_source: Callable[
+        [dict, Path], tuple[tuple[str, ...], tuple[str, ...]]
+    ] | None = None
     build_preserve_sensitive_rules: Callable[[str], tuple[PrecisionRule, ...]] = (
         _no_preserve_sensitive_rules
     )
@@ -227,6 +230,14 @@ class ModelAdapter:
             and len(archs) == 1
             and archs[0] in self.architectures
         )
+
+    def resolve_runtime_files(
+        self, config: dict, source: Path | None = None
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return `(required, optional)` runtime files for `config` and optional `source`."""
+        if self.runtime_files_for_source is not None and source is not None:
+            return self.runtime_files_for_source(config, source)
+        return self.runtime_files_for_config(config)
 
 
 from . import inkling2, minicpm5, qwen3_5, qwen4  # noqa: E402
