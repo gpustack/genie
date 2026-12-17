@@ -294,7 +294,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Add `is_decision_model` and register `clef-flash` in `config.py`; update `runner.py` to warm up decision models with `POST /v1/systemone`, suppress speculative arms, and reject generative suites cleanly; implement a pure-stdlib Snappy + Thrift Compact + `PLAIN`/`RLE_DICTIONARY` Parquet reader (with optional `pyarrow` fast path) fetching `/resolve/<commit>/...` SHA-256-pinned URLs; implement `typed-decisions`, `safeagents-judge`, and `systemone` latency/fan-out/prefix-cache/concurrency suites with paired calibration deltas and mock-server unit tests.
       Verify: `make test harness`
 
-- [ ] **T6 · `crates/server`: `ModelKind` + `ModelRuntime` separation and tolerant `POST /v1/systemone` HTTP API**
+- [x] **T6 · `crates/server`: `ModelKind` + `ModelRuntime` separation and tolerant `POST /v1/systemone` HTTP API**
       Blocked by: None
       Owns: `crates/server/src/**`, `crates/server/tests/**`
       Gate: review

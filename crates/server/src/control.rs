@@ -38,6 +38,8 @@ pub const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 pub struct ManagedModelInfo {
     pub served_model_name: String,
     pub source: String,
+    #[serde(default)]
+    pub kind: crate::engine::ModelKind,
     pub state: String,
     pub active_requests: usize,
     pub estimated_uma_bytes: u64,
@@ -510,6 +512,7 @@ mod tests {
             let info = ManagedModelInfo {
                 served_model_name: request.served_model_name.clone(),
                 source: request.arguments.join(" "),
+                kind: crate::engine::ModelKind::Generation,
                 state: if request.preload {
                     "loaded".to_string()
                 } else {

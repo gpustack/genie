@@ -22,6 +22,7 @@ pub mod parsers;
 pub mod protocol;
 pub mod responses;
 pub mod serve;
+pub mod systemone;
 pub mod thinking;
 pub mod timing;
 

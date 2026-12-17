@@ -2239,26 +2239,26 @@ async fn empty_boot_and_multi_model_router_dispatches_openai_and_anthropic() {
                 .lock()
                 .unwrap()
                 .keys()
-                .map(|id| ModelEntry {
-                    id: id.clone(),
-                    created: 1_700_000_000,
-                    limits: Limits::default(),
-                    output_format: server::parsers::OutputFormat::QwenXml,
+                .map(|id| {
+                    ModelEntry::generation(
+                        id.clone(),
+                        1_700_000_000,
+                        Limits::default(),
+                        server::parsers::OutputFormat::QwenXml,
+                    )
                 })
                 .collect()
         }
 
         fn lookup_model(&self, model_id: &str) -> Option<ModelEntry> {
-            self.models
-                .lock()
-                .unwrap()
-                .contains_key(model_id)
-                .then(|| ModelEntry {
-                    id: model_id.to_string(),
-                    created: 1_700_000_000,
-                    limits: Limits::default(),
-                    output_format: server::parsers::OutputFormat::QwenXml,
-                })
+            self.models.lock().unwrap().contains_key(model_id).then(|| {
+                ModelEntry::generation(
+                    model_id.to_string(),
+                    1_700_000_000,
+                    Limits::default(),
+                    server::parsers::OutputFormat::QwenXml,
+                )
+            })
         }
 
         fn acquire_model(
@@ -2273,14 +2273,14 @@ async fn empty_boot_and_multi_model_router_dispatches_openai_and_anthropic() {
             };
             wakes.fetch_add(1, Ordering::SeqCst);
             self.active_leases.fetch_add(1, Ordering::SeqCst);
-            Ok(ResolvedModel {
-                id: model_id.to_string(),
-                created: 1_700_000_000,
-                engine: Arc::clone(engine) as Arc<dyn Engine>,
-                limits: Limits::default(),
-                output_format: server::parsers::OutputFormat::QwenXml,
-                lease: Some(Box::new(LeaseCounter(Arc::clone(&self.active_leases)))),
-            })
+            Ok(ResolvedModel::generation(
+                model_id.to_string(),
+                1_700_000_000,
+                Arc::clone(engine) as Arc<dyn Engine>,
+                Limits::default(),
+                server::parsers::OutputFormat::QwenXml,
+                Some(Box::new(LeaseCounter(Arc::clone(&self.active_leases)))),
+            ))
         }
     }
 

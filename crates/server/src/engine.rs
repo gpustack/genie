@@ -18,6 +18,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Set by the server when the client goes away or the process stops; the
@@ -345,6 +346,9 @@ pub enum EngineErrorKind {
     /// The request was cancelled before it finished. Server respects the
     /// cancel token and stays in the existing cancel/shutdown path.
     Cancelled,
+    /// The engine queue is full and cannot admit this request right now.
+    /// Server maps to 503.
+    Overloaded,
 }
 
 impl EngineError {
@@ -354,6 +358,14 @@ impl EngineError {
         Self {
             kind: EngineErrorKind::Cancelled,
             message: String::new(),
+        }
+    }
+
+    /// Build an overloaded error mapped to HTTP 503.
+    pub fn overloaded(message: impl Into<String>) -> Self {
+        Self {
+            kind: EngineErrorKind::Overloaded,
+            message: message.into(),
         }
     }
 }
@@ -408,13 +420,274 @@ pub trait Engine: Send + Sync {
     }
 }
 
+/// High-level execution class of an attached model.
+///
+/// Advertised on `/v1/models` and `/v1/models/{model_id}` and enforced before
+/// waking a sleeping model so endpoint/kind mismatches fail fast with HTTP 400.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    /// Autoregressive text/multimodal generation (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
+    #[default]
+    Generation,
+    /// Non-autoregressive structured decision scoring (`/v1/systemone`).
+    Decision,
+}
+
+impl ModelKind {
+    /// Stable wire identifier (`"generation"` or `"decision"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generation => "generation",
+            Self::Decision => "decision",
+        }
+    }
+
+    /// API surface capabilities advertised for this model kind.
+    pub const fn capabilities(self) -> &'static [&'static str] {
+        match self {
+            Self::Generation => &["chat", "responses", "messages"],
+            Self::Decision => &["systemone"],
+        }
+    }
+}
+
+impl std::fmt::Display for ModelKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Optional per-outcome criteria overrides for a `noul` question.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemOneNoulCriteria {
+    #[serde(rename = "true", default, skip_serializing_if = "Option::is_none")]
+    pub when_true: Option<Value>,
+    #[serde(rename = "false", default, skip_serializing_if = "Option::is_none")]
+    pub when_false: Option<Value>,
+}
+
+/// One typed decision question in a `POST /v1/systemone` request.
+///
+/// Preserves original JSON [`Value`] descriptions so `JointSchemaHead` can
+/// render structured rubric objects and arrays verbatim.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemOneQuestion {
+    /// Yes/no probability question (`type: "noul"`).
+    Noul {
+        instructions: Option<Value>,
+        criteria: Option<SystemOneNoulCriteria>,
+    },
+    /// Discrete multi-option selection (`type: "choice"`, `1..=255` options).
+    Choice {
+        instructions: Option<Value>,
+        /// Ordered `(option_key, description)` pairs preserving request order.
+        criteria: Vec<(String, Value)>,
+    },
+    /// Ordered rubric score (`type: "score"`, `2..=10` levels).
+    Score {
+        instructions: Option<Value>,
+        /// Ordered rubric level descriptions (`"0"`..`"N-1"`).
+        criteria: Vec<Value>,
+    },
+}
+
+/// One image supplied via `assets` or `images` in a `POST /v1/systemone` request.
+///
+/// Inline payloads have already passed base64 decoding and header-only image
+/// magic-byte preflight (PNG, JPEG, or WebP) at the HTTP boundary. Remote
+/// `http(s)://` URLs are resolved into [`SystemOneImageInput::Inline`] by the
+/// HTTP handler before invoking [`DecisionEngine::decide`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemOneImageInput {
+    /// Decoded image bytes with detected or declared MIME media type.
+    Inline {
+        data: Vec<u8>,
+        media_type: Option<String>,
+    },
+    /// Remote `http://` or `https://` URL awaiting HTTP-layer fetch.
+    Url(String),
+}
+
+/// One named placeholder asset from `POST /v1/systemone` (`assets` object).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemOneAsset {
+    pub key: String,
+    pub image: SystemOneImageInput,
+}
+
+/// Validated `POST /v1/systemone` request passed to [`DecisionEngine::decide`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemOneRequest {
+    pub model: String,
+    pub state: Value,
+    /// Named questions preserving JSON request insertion order.
+    pub questions: Vec<(String, SystemOneQuestion)>,
+    /// Named Jev placeholder assets preserving JSON request insertion order.
+    pub assets: Vec<SystemOneAsset>,
+    /// Positional Clef image inputs in request order.
+    pub images: Vec<SystemOneImageInput>,
+}
+
+/// Token accounting for one `POST /v1/systemone` evaluation.
+///
+/// Decision models perform a single forward pass with no generated tokens, so
+/// `output_tokens` is always `0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemOneUsage {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+}
+
+impl SystemOneUsage {
+    /// Construct usage with `output_tokens = 0`.
+    pub const fn new(input_tokens: usize) -> Self {
+        Self {
+            input_tokens,
+            output_tokens: 0,
+        }
+    }
+}
+
+/// One typed answer returned by [`DecisionEngine::decide`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemOneAnswer {
+    /// Probability of yes/true in `[0.0, 1.0]`.
+    Noul { noul: f64 },
+    /// Selected option, confidence, and per-option probabilities.
+    Choice {
+        choice: String,
+        confidence: f64,
+        probabilities: Vec<(String, f64)>,
+    },
+    /// Expected score, confidence, ordered level legend (`"0"`..`"N-1"`), and per-level probabilities.
+    Score {
+        score: f64,
+        confidence: f64,
+        legend: Vec<(String, Value)>,
+        probabilities: Vec<(String, f64)>,
+    },
+}
+
+/// Complete response returned by [`DecisionEngine::decide`] for `POST /v1/systemone`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemOneResponse {
+    pub model: String,
+    /// Named answers keyed by question ID, preserving request question order.
+    pub answers: Vec<(String, SystemOneAnswer)>,
+    pub usage: SystemOneUsage,
+}
+
+/// A resident non-autoregressive decision model serving `POST /v1/systemone`.
+///
+/// Follows [`Engine`]'s synchronous blocking-thread seam: HTTP handlers run
+/// [`DecisionEngine::decide`] inside `tokio::task::spawn_blocking` and propagate
+/// client disconnect or server shutdown via [`CancelToken`].
+pub trait DecisionEngine: Send + Sync {
+    /// Score all questions in `request` in a single forward pass.
+    fn decide(
+        &self,
+        request: SystemOneRequest,
+        cancel: CancelToken,
+    ) -> Result<SystemOneResponse, EngineError>;
+
+    /// The context capacity in tokens, as configured at startup.
+    fn context_size(&self) -> usize;
+}
+
+/// Typed runtime handle for a resolved, awake model.
+#[derive(Clone)]
+pub enum ModelRuntime {
+    /// Autoregressive generation runtime (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
+    Generation(Arc<dyn Engine>),
+    /// Non-autoregressive decision runtime (`/v1/systemone`).
+    Decision(Arc<dyn DecisionEngine>),
+}
+
+impl ModelRuntime {
+    /// The execution class of this runtime handle.
+    pub const fn kind(&self) -> ModelKind {
+        match self {
+            Self::Generation(_) => ModelKind::Generation,
+            Self::Decision(_) => ModelKind::Decision,
+        }
+    }
+
+    /// Borrow the generative [`Engine`] when this handle is [`ModelRuntime::Generation`].
+    pub fn as_generation(&self) -> Option<&Arc<dyn Engine>> {
+        match self {
+            Self::Generation(engine) => Some(engine),
+            Self::Decision(_) => None,
+        }
+    }
+
+    /// Borrow the [`DecisionEngine`] when this handle is [`ModelRuntime::Decision`].
+    pub fn as_decision(&self) -> Option<&Arc<dyn DecisionEngine>> {
+        match self {
+            Self::Decision(engine) => Some(engine),
+            Self::Generation(_) => None,
+        }
+    }
+
+    /// Extract the generative [`Engine`] when this handle is [`ModelRuntime::Generation`].
+    pub fn into_generation(self) -> Result<Arc<dyn Engine>, Self> {
+        match self {
+            Self::Generation(engine) => Ok(engine),
+            other => Err(other),
+        }
+    }
+
+    /// Extract the [`DecisionEngine`] when this handle is [`ModelRuntime::Decision`].
+    pub fn into_decision(self) -> Result<Arc<dyn DecisionEngine>, Self> {
+        match self {
+            Self::Decision(engine) => Ok(engine),
+            other => Err(other),
+        }
+    }
+}
+
 /// Metadata for one registered model exposed by `/v1/models` and `/v1/models/{model_id}`.
 #[derive(Debug, Clone)]
 pub struct ModelEntry {
     pub id: String,
     pub created: u64,
+    pub kind: ModelKind,
     pub limits: crate::Limits,
     pub output_format: crate::parsers::OutputFormat,
+}
+
+impl ModelEntry {
+    /// Construct metadata for a generative model.
+    pub fn generation(
+        id: impl Into<String>,
+        created: u64,
+        limits: crate::Limits,
+        output_format: crate::parsers::OutputFormat,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            created,
+            kind: ModelKind::Generation,
+            limits,
+            output_format,
+        }
+    }
+
+    /// Construct metadata for a decision model (`/v1/systemone`).
+    pub fn decision(id: impl Into<String>, created: u64, limits: crate::Limits) -> Self {
+        Self {
+            id: id.into(),
+            created,
+            kind: ModelKind::Decision,
+            limits,
+            output_format: crate::parsers::OutputFormat::QwenXml,
+        }
+    }
+
+    /// API capabilities advertised for this model's [`ModelKind`].
+    pub const fn capabilities(&self) -> &'static [&'static str] {
+        self.kind.capabilities()
+    }
 }
 
 /// One resolved, awake model plus an RAII lease held for the duration of a request.
@@ -424,10 +697,54 @@ pub struct ModelEntry {
 pub struct ResolvedModel {
     pub id: String,
     pub created: u64,
-    pub engine: Arc<dyn Engine>,
+    pub runtime: ModelRuntime,
     pub limits: crate::Limits,
     pub output_format: crate::parsers::OutputFormat,
     pub lease: Option<Box<dyn Send + Sync>>,
+}
+
+impl ResolvedModel {
+    /// Construct a resolved generative model handle.
+    pub fn generation(
+        id: impl Into<String>,
+        created: u64,
+        engine: Arc<dyn Engine>,
+        limits: crate::Limits,
+        output_format: crate::parsers::OutputFormat,
+        lease: Option<Box<dyn Send + Sync>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            created,
+            runtime: ModelRuntime::Generation(engine),
+            limits,
+            output_format,
+            lease,
+        }
+    }
+
+    /// Construct a resolved decision model handle.
+    pub fn decision(
+        id: impl Into<String>,
+        created: u64,
+        engine: Arc<dyn DecisionEngine>,
+        limits: crate::Limits,
+        lease: Option<Box<dyn Send + Sync>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            created,
+            runtime: ModelRuntime::Decision(engine),
+            limits,
+            output_format: crate::parsers::OutputFormat::QwenXml,
+            lease,
+        }
+    }
+
+    /// The execution class of this resolved model.
+    pub const fn kind(&self) -> ModelKind {
+        self.runtime.kind()
+    }
 }
 
 /// Lightweight pre-parse request size hints for multi-model queue scheduling.
@@ -447,6 +764,12 @@ pub struct RequestTokenEstimate {
 pub enum ResolveModelError {
     /// Requested model name is not currently attached.
     NotFound(String),
+    /// Requested model has a different [`ModelKind`] than the target endpoint requires.
+    KindMismatch {
+        model: String,
+        actual: ModelKind,
+        expected: ModelKind,
+    },
     /// Requested model could not be woken right now (e.g. UMA headroom busy).
     Overloaded(String),
     /// Server shutdown has started.
@@ -465,6 +788,11 @@ pub trait ModelRouter: Send + Sync {
 
     /// Look up metadata for one attached model without waking it.
     fn lookup_model(&self, model_id: &str) -> Option<ModelEntry>;
+
+    /// Look up a model's [`ModelKind`] without waking it.
+    fn lookup_kind(&self, model_id: &str) -> Option<ModelKind> {
+        self.lookup_model(model_id).map(|entry| entry.kind)
+    }
 
     /// Fast non-blocking path for already-loaded, uncontended models (avoids
     /// `spawn_blocking` overhead on the hot single-model and warm-model path).
@@ -494,13 +822,15 @@ pub trait ModelRouter: Send + Sync {
     ) -> Result<ResolvedModel, ResolveModelError>;
 }
 
-/// Static single-model [`ModelRouter`] preserving existing single-engine server construction.
+/// Static single-model [`ModelRouter`] wrapping either a [`ModelRuntime::Generation`]
+/// or [`ModelRuntime::Decision`] runtime.
 pub struct SingleModelRouter {
     entry: ModelEntry,
-    engine: Arc<dyn Engine>,
+    runtime: ModelRuntime,
 }
 
 impl SingleModelRouter {
+    /// Create a static router for one generative [`Engine`].
     pub fn new(
         engine: Arc<dyn Engine>,
         model_id: String,
@@ -509,13 +839,21 @@ impl SingleModelRouter {
         output_format: crate::parsers::OutputFormat,
     ) -> Self {
         Self {
-            entry: ModelEntry {
-                id: model_id,
-                created,
-                limits,
-                output_format,
-            },
-            engine,
+            entry: ModelEntry::generation(model_id, created, limits, output_format),
+            runtime: ModelRuntime::Generation(engine),
+        }
+    }
+
+    /// Create a static router for one [`DecisionEngine`].
+    pub fn new_decision(
+        engine: Arc<dyn DecisionEngine>,
+        model_id: String,
+        created: u64,
+        limits: crate::Limits,
+    ) -> Self {
+        Self {
+            entry: ModelEntry::decision(model_id, created, limits),
+            runtime: ModelRuntime::Decision(engine),
         }
     }
 }
@@ -552,7 +890,7 @@ impl ModelRouter for SingleModelRouter {
         Ok(ResolvedModel {
             id: self.entry.id.clone(),
             created: self.entry.created,
-            engine: Arc::clone(&self.engine),
+            runtime: self.runtime.clone(),
             limits: self.entry.limits,
             output_format: self.entry.output_format,
             lease: None,

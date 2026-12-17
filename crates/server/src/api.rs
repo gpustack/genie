@@ -36,13 +36,15 @@ use tokio_stream::Stream;
 
 use crate::anthropic::{self, AnthropicError, AnthropicSseState};
 use crate::engine::{
-    CancelToken, Engine, EngineError, EngineErrorKind, GenerateParams, Job, ModelRouter,
-    Overloaded, RequestTokenEstimate, ResolveModelError, ResolvedModel, SingleModelRouter, Usage,
+    CancelToken, DecisionEngine, Engine, EngineError, EngineErrorKind, GenerateParams, Job,
+    ModelKind, ModelRouter, Overloaded, RequestTokenEstimate, ResolveModelError, ResolvedModel,
+    SingleModelRouter, SystemOneImageInput, SystemOneRequest, Usage,
 };
 use crate::error::ApiError;
 use crate::parsers::{self, Assembler, OutEvent, ToolError};
 use crate::protocol::{self, AssistantMessage, CompletionStop, ResolvedToolChoice};
 use crate::responses::{self, ResponsesSseState};
+use crate::systemone::{self, SystemOneError, SYSTEMONE_MAX_BODY_BYTES};
 use crate::timing::{RequestTimer, TimedJob, Timings};
 use crate::Limits;
 
@@ -86,6 +88,18 @@ impl Shared {
             created,
             limits,
             output_format,
+        ));
+        Self::with_router(router, limits.max_body_bytes)
+    }
+
+    /// Construct shared HTTP state backed by a single [`DecisionEngine`].
+    pub fn new_decision(engine: Arc<dyn DecisionEngine>, model_id: String, limits: Limits) -> Self {
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let router: Arc<dyn ModelRouter> = Arc::new(SingleModelRouter::new_decision(
+            engine, model_id, created, limits,
         ));
         Self::with_router(router, limits.max_body_bytes)
     }
@@ -138,6 +152,7 @@ impl Shared {
 /// The router for the text API.
 pub fn router(shared: Arc<Shared>) -> Router {
     let max_body_bytes = shared.max_body_bytes;
+    let systemone_max_body_bytes = max_body_bytes.max(SYSTEMONE_MAX_BODY_BYTES);
     Router::new()
         .route(
             "/v1/models",
@@ -163,18 +178,30 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/v1/responses",
             post(responses_handler).fallback(chat_method_not_allowed),
         )
+        .route(
+            "/v1/systemone",
+            post(systemone_handler)
+                .fallback(systemone_method_not_allowed)
+                .layer(DefaultBodyLimit::max(systemone_max_body_bytes)),
+        )
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(
             move |req: Request, next: Next| async move {
-                let is_anthropic = req.uri().path().starts_with("/v1/messages");
+                let path = req.uri().path();
+                let is_anthropic = path.starts_with("/v1/messages");
+                let is_systemone = path == "/v1/systemone" || path.starts_with("/v1/systemone/");
                 let response = next.run(req).await;
                 if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    let err = ApiError::body_too_large(max_body_bytes);
-                    if is_anthropic {
-                        AnthropicError::from_api_error(&err).into_response()
+                    if is_systemone {
+                        SystemOneError::body_too_large(systemone_max_body_bytes).into_response()
                     } else {
-                        error_response(&err)
+                        let err = ApiError::body_too_large(max_body_bytes);
+                        if is_anthropic {
+                            AnthropicError::from_api_error(&err).into_response()
+                        } else {
+                            error_response(&err)
+                        }
                     }
                 } else {
                     response
@@ -464,9 +491,27 @@ impl Drop for WakeCancelGuard {
     }
 }
 
+fn model_kind_mismatch_error(model_id: &str, actual: ModelKind, expected: ModelKind) -> ApiError {
+    let supported = match actual {
+        ModelKind::Generation => "/v1/chat/completions, /v1/responses, or /v1/messages",
+        ModelKind::Decision => "/v1/systemone",
+    };
+    ApiError::invalid_value(
+        "model",
+        format!(
+            "Model '{model_id}' has kind '{actual}' and does not support '{expected}' requests; use {supported}"
+        ),
+    )
+}
+
 fn map_resolve_error(shared: &Shared, err: ResolveModelError) -> ApiError {
     match err {
         ResolveModelError::NotFound(name) => ApiError::model_not_found(&name),
+        ResolveModelError::KindMismatch {
+            model,
+            actual,
+            expected,
+        } => model_kind_mismatch_error(&model, actual, expected),
         ResolveModelError::Overloaded(detail) => {
             if shared.shutdown.load(Ordering::SeqCst) {
                 ApiError::shutting_down()
@@ -481,28 +526,54 @@ fn map_resolve_error(shared: &Shared, err: ResolveModelError) -> ApiError {
 
 async fn acquire_model_async(
     shared: &Arc<Shared>,
-    peeked: PeekedRequest,
-    body: &[u8],
+    model_id: &str,
+    expected_kind: ModelKind,
+    estimate_fn: impl FnOnce() -> RequestTokenEstimate,
 ) -> Result<ResolvedModel, ApiError> {
+    // Pre-wake kind validation: check attached model metadata BEFORE waking
+    // any sleeping model so endpoint/kind mismatches fail fast with 400.
+    let Some(entry) = shared.router.lookup_model(model_id) else {
+        return Err(ApiError::model_not_found(model_id));
+    };
+    if entry.kind != expected_kind {
+        return Err(model_kind_mismatch_error(
+            &entry.id,
+            entry.kind,
+            expected_kind,
+        ));
+    }
     // Zero-hop fast path when the requested model is already loaded and uncontended.
-    if let Some(fast) = shared.router.try_acquire_loaded(&peeked.model) {
-        return fast.map_err(|err| map_resolve_error(shared, err));
+    if let Some(fast) = shared.router.try_acquire_loaded(model_id) {
+        let resolved = fast.map_err(|err| map_resolve_error(shared, err))?;
+        if resolved.kind() != expected_kind {
+            return Err(model_kind_mismatch_error(
+                &resolved.id,
+                resolved.kind(),
+                expected_kind,
+            ));
+        }
+        return Ok(resolved);
     }
-    if shared.router.lookup_model(&peeked.model).is_none() {
-        return Err(ApiError::model_not_found(&peeked.model));
-    }
-    let estimate = estimate_request_tokens(body, peeked.explicit_decode_tokens);
+    let estimate = estimate_fn();
     let cancel: CancelToken = Arc::new(AtomicBool::new(false));
     let mut wake_guard = WakeCancelGuard::register(Arc::clone(shared), Arc::clone(&cancel))?;
     let router = Arc::clone(&shared.router);
-    let requested_model = peeked.model;
+    let requested_model = model_id.to_string();
     let acquired = tokio::task::spawn_blocking(move || {
         router.acquire_model(&requested_model, estimate, cancel)
     })
     .await
     .map_err(|err| ApiError::internal(format!("model wake task failed: {err}")))?;
     wake_guard.disarm();
-    acquired.map_err(|err| map_resolve_error(shared, err))
+    let resolved = acquired.map_err(|err| map_resolve_error(shared, err))?;
+    if resolved.kind() != expected_kind {
+        return Err(model_kind_mismatch_error(
+            &resolved.id,
+            resolved.kind(),
+            expected_kind,
+        ));
+    }
+    Ok(resolved)
 }
 
 async fn models(State(shared): State<Arc<Shared>>) -> Response {
@@ -524,7 +595,7 @@ async fn model_by_id(
             error_response(&err)
         };
     };
-    let body = protocol::model_json(&entry.id, entry.created, &entry.limits);
+    let body = protocol::model_entry_json(&entry);
     json_response(StatusCode::OK, body)
 }
 
@@ -552,7 +623,11 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         };
         return error_response(&err);
     };
-    let resolved = match acquire_model_async(&shared, peeked, &body).await {
+    let resolved = match acquire_model_async(&shared, &peeked.model, ModelKind::Generation, || {
+        estimate_request_tokens(&body, peeked.explicit_decode_tokens)
+    })
+    .await
+    {
         Ok(resolved) => resolved,
         Err(error) => return error_response(&error),
     };
@@ -581,10 +656,17 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let starts_in_thinking = request_starts_in_thinking(&params);
     let model_id = resolved.id;
     let created = resolved.created;
+    let Ok(engine) = resolved.runtime.into_generation() else {
+        return error_response(&model_kind_mismatch_error(
+            &model_id,
+            ModelKind::Decision,
+            ModelKind::Generation,
+        ));
+    };
 
     let (receiver, cancel) = match start_generation(
         &shared,
-        resolved.engine,
+        engine,
         output_format,
         resolved.lease,
         params,
@@ -629,7 +711,11 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         };
         return err.into_response();
     };
-    let resolved = match acquire_model_async(&shared, peeked, &body).await {
+    let resolved = match acquire_model_async(&shared, &peeked.model, ModelKind::Generation, || {
+        estimate_request_tokens(&body, peeked.explicit_decode_tokens)
+    })
+    .await
+    {
         Ok(resolved) => resolved,
         Err(error) => return AnthropicError::from_api_error(&error).into_response(),
     };
@@ -650,10 +736,18 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let params = request.into_generate();
     let starts_in_thinking = request_starts_in_thinking(&params);
     let model = resolved.id;
+    let Ok(engine) = resolved.runtime.into_generation() else {
+        return AnthropicError::from_api_error(&model_kind_mismatch_error(
+            &model,
+            ModelKind::Decision,
+            ModelKind::Generation,
+        ))
+        .into_response();
+    };
 
     let (receiver, cancel) = match start_generation(
         &shared,
-        resolved.engine,
+        engine,
         output_format,
         resolved.lease,
         params,
@@ -715,6 +809,14 @@ async fn count_tokens(State(shared): State<Arc<Shared>>, body: Bytes) -> Respons
         let err = ApiError::model_not_found(&peeked.model);
         return AnthropicError::from_api_error(&err).into_response();
     };
+    if entry.kind != ModelKind::Generation {
+        return AnthropicError::from_api_error(&model_kind_mismatch_error(
+            &entry.id,
+            entry.kind,
+            ModelKind::Generation,
+        ))
+        .into_response();
+    }
     let output_format = shared.effective_output_format(entry.output_format);
     let request = match anthropic::parse_count_tokens_request_for_format(
         &body,
@@ -747,7 +849,11 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
         };
         return error_response(&err);
     };
-    let resolved = match acquire_model_async(&shared, peeked, &body).await {
+    let resolved = match acquire_model_async(&shared, &peeked.model, ModelKind::Generation, || {
+        estimate_request_tokens(&body, peeked.explicit_decode_tokens)
+    })
+    .await
+    {
         Ok(resolved) => resolved,
         Err(error) => return error_response(&error),
     };
@@ -769,10 +875,17 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     let starts_in_thinking = request_starts_in_thinking(&params);
     let created_at = resolved.created;
     let model = resolved.id;
+    let Ok(engine) = resolved.runtime.into_generation() else {
+        return error_response(&model_kind_mismatch_error(
+            &model,
+            ModelKind::Decision,
+            ModelKind::Generation,
+        ));
+    };
 
     let (receiver, cancel) = match start_generation(
         &shared,
-        resolved.engine,
+        engine,
         output_format,
         resolved.lease,
         params,
@@ -820,16 +933,155 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     }
 }
 
+async fn systemone_handler(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return SystemOneError::service_unavailable("The server is shutting down.").into_response();
+    }
+    if let Err(error) = systemone::validate_content_type(&headers) {
+        return error.into_response();
+    }
+    let mut request = match systemone::parse_systemone_request(&body) {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
+    // Pre-wake model & kind validation BEFORE fetching remote image URLs or
+    // waking any sleeping model.
+    let Some(entry) = shared.router.lookup_model(&request.model) else {
+        return SystemOneError::from_api_error(&ApiError::model_not_found(&request.model))
+            .into_response();
+    };
+    if entry.kind != ModelKind::Decision {
+        return SystemOneError::from_api_error(&model_kind_mismatch_error(
+            &entry.id,
+            entry.kind,
+            ModelKind::Decision,
+        ))
+        .into_response();
+    }
+    if let Err(error) = resolve_systemone_image_references(&mut request).await {
+        return error.into_response();
+    }
+    let resolved = match acquire_model_async(&shared, &request.model, ModelKind::Decision, || {
+        systemone::estimate_systemone_tokens(&body, &request)
+    })
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return SystemOneError::from_api_error(&error).into_response(),
+    };
+    let model_id = resolved.id;
+    let Ok(decision_engine) = resolved.runtime.into_decision() else {
+        return SystemOneError::from_api_error(&model_kind_mismatch_error(
+            &model_id,
+            ModelKind::Generation,
+            ModelKind::Decision,
+        ))
+        .into_response();
+    };
+
+    let cancel: CancelToken = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = match WakeCancelGuard::register(Arc::clone(&shared), Arc::clone(&cancel))
+    {
+        Ok(guard) => guard,
+        Err(error) => return SystemOneError::from_api_error(&error).into_response(),
+    };
+    let lease = resolved.lease;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        decision_engine.decide(request, cancel)
+    })
+    .await;
+    cancel_guard.disarm();
+
+    match outcome {
+        Ok(Ok(mut response)) => {
+            if response.model.is_empty() {
+                response.model = model_id;
+            }
+            response.usage.output_tokens = 0;
+            json_response(StatusCode::OK, systemone::response_json(&response))
+        }
+        Ok(Err(engine_err)) => {
+            let shutting_down = shared.shutdown.load(Ordering::SeqCst);
+            systemone::failure_to_systemone_error(engine_err, shutting_down).into_response()
+        }
+        Err(join_err) => {
+            SystemOneError::internal(format!("the decision engine task failed: {join_err}"))
+                .into_response()
+        }
+    }
+}
+
+enum SystemOneImageSlot {
+    Asset(usize),
+    Image(usize),
+}
+
+async fn resolve_systemone_image_references(
+    request: &mut SystemOneRequest,
+) -> Result<(), SystemOneError> {
+    let mut refs: Vec<(SystemOneImageSlot, String, String)> = Vec::new();
+    for (idx, asset) in request.assets.iter().enumerate() {
+        if let SystemOneImageInput::Url(url) = &asset.image {
+            refs.push((
+                SystemOneImageSlot::Asset(idx),
+                format!("assets.{}", asset.key),
+                url.clone(),
+            ));
+        }
+    }
+    for (idx, image) in request.images.iter().enumerate() {
+        if let SystemOneImageInput::Url(url) = image {
+            refs.push((
+                SystemOneImageSlot::Image(idx),
+                format!("images[{idx}]"),
+                url.clone(),
+            ));
+        }
+    }
+    if refs.is_empty() {
+        return Ok(());
+    }
+
+    let fetched = tokio::task::spawn_blocking(move || {
+        let mut resolved = Vec::with_capacity(refs.len());
+        for (slot, field, url) in refs {
+            let bytes = fetch_visual_reference(&url).map_err(|reason| {
+                SystemOneError::bad_request(format!(
+                    "failed to fetch image URL for '{field}' ('{url}'): {reason}"
+                ))
+            })?;
+            let media_type = systemone::detect_image_media_type(&bytes).map(str::to_string);
+            resolved.push((slot, bytes, media_type));
+        }
+        Ok::<_, SystemOneError>(resolved)
+    })
+    .await
+    .map_err(|join_err| {
+        SystemOneError::internal(format!("image URL fetch task failed: {join_err}"))
+    })??;
+
+    for (slot, data, media_type) in fetched {
+        let inlined = SystemOneImageInput::Inline { data, media_type };
+        match slot {
+            SystemOneImageSlot::Asset(idx) => request.assets[idx].image = inlined,
+            SystemOneImageSlot::Image(idx) => request.images[idx] = inlined,
+        }
+    }
+    Ok(())
+}
+
 /// Maximum size (in bytes) accepted when fetching a remote `http(s)://` image.
 const MAX_VISUAL_REFERENCE_BYTES: usize = 20 * 1024 * 1024;
 const VISUAL_FETCH_CONNECT_TIMEOUT_SECS: &str = "5";
 const VISUAL_FETCH_MAX_TIME_SECS: &str = "15";
 
 fn is_supported_image_header(bytes: &[u8]) -> bool {
-    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
-    let is_png = bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n";
-    let is_webp = bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
-    is_jpeg || is_png || is_webp
+    systemone::detect_image_media_type(bytes).is_some()
 }
 
 fn fetch_visual_reference(url: &str) -> Result<Vec<u8>, String> {
@@ -1688,6 +1940,15 @@ async fn messages_method_not_allowed(method: Method, uri: Uri) -> Response {
     let path = uri.path().to_string();
     let err = ApiError::method_not_allowed(method.as_ref(), &path);
     let mut response = AnthropicError::from_api_error(&err).into_response();
+    if let Ok(value) = HeaderValue::from_str("POST") {
+        response.headers_mut().insert(header::ALLOW, value);
+    }
+    response
+}
+
+async fn systemone_method_not_allowed(method: Method, uri: Uri) -> Response {
+    let path = uri.path().to_string();
+    let mut response = SystemOneError::method_not_allowed(method.as_ref(), &path).into_response();
     if let Ok(value) = HeaderValue::from_str("POST") {
         response.headers_mut().insert(header::ALLOW, value);
     }

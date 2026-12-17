@@ -15,8 +15,9 @@
 use serde_json::{json, Map, Value};
 
 use crate::engine::{
-    Content, ContentPart, GenerateParams, Message, ModelEntry, RawFrame, Role, SamplingOverrides,
-    ToolCall, ToolChoiceDirective, ToolSpec, Usage, VisualKind, VisualPart, VisualSource,
+    Content, ContentPart, GenerateParams, Message, ModelEntry, ModelKind, RawFrame, Role,
+    SamplingOverrides, ToolCall, ToolChoiceDirective, ToolSpec, Usage, VisualKind, VisualPart,
+    VisualSource,
 };
 use crate::error::ApiError;
 use crate::thinking::{
@@ -1562,12 +1563,15 @@ fn format_rfc3339_utc(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// One model object aligned with the OpenAI and Anthropic Models APIs.
-fn model_object(model_id: &str, created: u64, limits: &Limits) -> Value {
+/// One model object aligned with the OpenAI and Anthropic Models APIs,
+/// carrying additive Genie `kind` and `capabilities` metadata.
+fn model_object(model_id: &str, created: u64, kind: ModelKind, limits: &Limits) -> Value {
     json!({
         "id": model_id,
         "object": "model",
         "type": "model",
+        "kind": kind.as_str(),
+        "capabilities": kind.capabilities(),
         "created": created,
         "created_at": format_rfc3339_utc(created),
         "owned_by": "genie",
@@ -1579,9 +1583,24 @@ fn model_object(model_id: &str, created: u64, limits: &Limits) -> Value {
     })
 }
 
-/// The `GET /v1/models/{model_id}` single-model body.
+/// The `GET /v1/models/{model_id}` single-model body for a generative model.
 pub fn model_json(model_id: &str, created: u64, limits: &Limits) -> String {
-    value_string(&model_object(model_id, created, limits))
+    value_string(&model_object(
+        model_id,
+        created,
+        ModelKind::Generation,
+        limits,
+    ))
+}
+
+/// The `GET /v1/models/{model_id}` single-model body preserving [`ModelEntry::kind`].
+pub fn model_entry_json(entry: &ModelEntry) -> String {
+    value_string(&model_object(
+        &entry.id,
+        entry.created,
+        entry.kind,
+        &entry.limits,
+    ))
 }
 
 /// The `GET /v1/models` list body for 0, 1, or many attached models, aligned
@@ -1590,7 +1609,7 @@ pub fn model_json(model_id: &str, created: u64, limits: &Limits) -> String {
 pub fn models_list_json(entries: &[ModelEntry]) -> String {
     let data: Vec<Value> = entries
         .iter()
-        .map(|entry| model_object(&entry.id, entry.created, &entry.limits))
+        .map(|entry| model_object(&entry.id, entry.created, entry.kind, &entry.limits))
         .collect();
     let first_id = entries
         .first()
@@ -1613,12 +1632,12 @@ pub fn models_list_json(entries: &[ModelEntry]) -> String {
 /// The `GET /v1/models` list body aligned with OpenAI (`object`, `data`)
 /// and Anthropic (`data`, `first_id`, `last_id`, `has_more`) Models APIs.
 pub fn models_json(model_id: &str, created: u64, limits: &Limits) -> String {
-    let entry = ModelEntry {
-        id: model_id.to_string(),
+    let entry = ModelEntry::generation(
+        model_id,
         created,
-        limits: *limits,
-        output_format: crate::parsers::OutputFormat::QwenXml,
-    };
+        *limits,
+        crate::parsers::OutputFormat::QwenXml,
+    );
     models_list_json(&[entry])
 }
 
@@ -2654,6 +2673,11 @@ mod tests {
         assert_eq!(model["id"], "model-q4");
         assert_eq!(model["object"], "model");
         assert_eq!(model["type"], "model");
+        assert_eq!(model["kind"], "generation");
+        assert_eq!(
+            model["capabilities"],
+            json!(["chat", "responses", "messages"])
+        );
         assert_eq!(model["created"], created);
         assert_eq!(model["created_at"], "2024-10-22T00:00:00Z");
         assert_eq!(model["owned_by"], "genie");

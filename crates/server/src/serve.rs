@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{self, Shared};
-use crate::engine::{Engine, ModelRouter};
+use crate::engine::{DecisionEngine, Engine, ModelRouter};
 use crate::Limits;
 
 /// How long shutdown waits for in-flight requests before abandoning them.
@@ -41,6 +41,19 @@ pub struct Bound {
 /// Bind the listener. Returns an error when the address is unusable.
 pub async fn bind(engine: Arc<dyn Engine>, config: &ServeConfig) -> Result<Bound, String> {
     let shared = Arc::new(Shared::new(engine, config.model_id.clone(), config.limits));
+    bind_shared(shared, &config.host, config.port).await
+}
+
+/// Bind a listener serving a single [`DecisionEngine`] on `POST /v1/systemone`.
+pub async fn bind_decision(
+    engine: Arc<dyn DecisionEngine>,
+    config: &ServeConfig,
+) -> Result<Bound, String> {
+    let shared = Arc::new(Shared::new_decision(
+        engine,
+        config.model_id.clone(),
+        config.limits,
+    ));
     bind_shared(shared, &config.host, config.port).await
 }
 
@@ -133,6 +146,17 @@ pub async fn serve(
     shutdown: CancellationToken,
 ) -> Result<(), String> {
     let bound = bind(engine, config).await?;
+    run(bound, shutdown).await;
+    Ok(())
+}
+
+/// Bind, serve, and tear down a single [`DecisionEngine`].
+pub async fn serve_decision(
+    engine: Arc<dyn DecisionEngine>,
+    config: &ServeConfig,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
+    let bound = bind_decision(engine, config).await?;
     run(bound, shutdown).await;
     Ok(())
 }
