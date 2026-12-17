@@ -9377,7 +9377,11 @@ pub fn encode_q5_matmul_tensor_w5a8_typed(
     } else {
         weight_in
     };
-    if out_features == 0 || w_in < in_features || !w_in.is_multiple_of(Q4_GROUP) {
+    if out_features == 0
+        || w_in < in_features
+        || !w_in.is_multiple_of(Q4_GROUP)
+        || !in_features.is_multiple_of(Q4_GROUP)
+    {
         return Err(GpuError::Encode(format!(
             "encode_q5_matmul_tensor_w5a8_typed invalid dimensions out={out_features} in={in_features} weight_in={w_in}"
         )));
@@ -19376,5 +19380,35 @@ mod tests {
                 "Q5 [{m}x{n}x{k}] FP16={fp16_ms:.3}ms ({fp16_tf:.2} TFLOPS) | RowW5A8_BF16={rm_ms:.3}ms ({rm_tf:.2} TFLOPS) | PlanarQ5_F32={pl_f32_ms:.3}ms ({pl_f32_tf:.2} TFLOPS) | PlanarQ5_BF16={pl_bf16_ms:.3}ms ({pl_bf16_tf:.2} TFLOPS)"
             );
         }
+    }
+
+    #[test]
+    fn q5_matmul_tensor_w5a8_rejects_invalid_group_dimensions() {
+        let Ok(dev) = Device::open(&[Q5_MATMUL_TENSOR_W5A8_M64_KERNEL]) else {
+            return;
+        };
+        // Non-Q4_GROUP-aligned cols are rejected by W4A8Int8Act constructor itself.
+        let codes = dev.buffer(w4a8_codes_bytes(16, 128)).unwrap();
+        let scales = dev.buffer(w4a8_scales_bytes(16, 128)).unwrap();
+        assert!(matches!(
+            crate::nn::W4A8Int8Act::new(codes, scales, 16, 96),
+            Err(GpuError::Encode(_))
+        ));
+
+        // Non-Q4_GROUP-aligned `weight_in` is rejected by `encode_q5_matmul_tensor_w5a8_typed`.
+        let codes_ok = dev.buffer(w4a8_codes_bytes(16, 64)).unwrap();
+        let scales_ok = dev.buffer(w4a8_scales_bytes(16, 64)).unwrap();
+        let act = crate::nn::W4A8Int8Act::new(codes_ok, scales_ok, 16, 64).unwrap();
+        let packed = dev.buffer(64 * 2 * 10 * size_of::<u32>()).unwrap();
+        let w_scales = dev.buffer(64 * 2 * size_of::<u16>()).unwrap();
+        let w_biases = dev.buffer(64 * 2 * size_of::<u16>()).unwrap();
+        let out = dev.buffer(16 * 64 * size_of::<f32>()).unwrap();
+        let enc = dev.encode().unwrap();
+        assert!(matches!(
+            encode_q5_matmul_tensor_w5a8_typed(
+                &enc, &act, 64, 96, &packed, &w_scales, &w_biases, &out, false
+            ),
+            Err(GpuError::Encode(_))
+        ));
     }
 }

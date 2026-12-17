@@ -11685,11 +11685,16 @@ pub fn encode_q4_matmul_mma_half_wide_f16_bf16_out(
         .and_then(|elems| elems.checked_mul(size_of::<u16>()))
         .ok_or_else(|| GpuError::Encode("wide_gemm_bf16 output byte size overflow".into()))?;
     for (buf, align, needed, label) in [
-        (x_half, size_of::<u16>(), needed_half_bytes, "x_half"),
+        (x_half, size_of::<[u16; 8]>(), needed_half_bytes, "x_half"),
         (packed, size_of::<u32>(), req_packed, "packed"),
         (scales, size_of::<u16>(), req_scales, "scales"),
         (biases, size_of::<u16>(), req_biases, "biases"),
-        (out_bf16, size_of::<u16>(), needed_out_bytes, "out_bf16"),
+        (
+            out_bf16,
+            size_of::<[u16; 2]>(),
+            needed_out_bytes,
+            "out_bf16",
+        ),
     ] {
         if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
             return Err(GpuError::Encode(format!(
@@ -11943,11 +11948,11 @@ pub fn encode_q8_matmul_mma_half_wide_f16(
             GpuError::Encode("q8_matmul_mma_half_wide half activation byte size overflow".into())
         })?;
     for (buf, align, needed, label) in [
-        (x_half, size_of::<u16>(), needed_half_bytes, "x_half"),
+        (x_half, size_of::<[u16; 8]>(), needed_half_bytes, "x_half"),
         (packed, size_of::<u32>(), req_packed, "packed"),
         (scales, size_of::<u16>(), req_scales, "scales"),
         (biases, size_of::<u16>(), req_biases, "biases"),
-        (out, size_of::<f32>(), req_out, "out"),
+        (out, size_of::<[f32; 2]>(), req_out, "out"),
     ] {
         if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
             return Err(GpuError::Encode(format!(
@@ -12002,11 +12007,16 @@ pub fn encode_q8_matmul_mma_half_wide_f16_bf16_out(
             GpuError::Encode("q8_matmul_mma_half_wide_bf16 output byte size overflow".into())
         })?;
     for (buf, align, needed, label) in [
-        (x_half, size_of::<u16>(), needed_half_bytes, "x_half"),
+        (x_half, size_of::<[u16; 8]>(), needed_half_bytes, "x_half"),
         (packed, size_of::<u32>(), req_packed, "packed"),
         (scales, size_of::<u16>(), req_scales, "scales"),
         (biases, size_of::<u16>(), req_biases, "biases"),
-        (out_bf16, size_of::<u16>(), needed_out_bytes, "out_bf16"),
+        (
+            out_bf16,
+            size_of::<[u16; 2]>(),
+            needed_out_bytes,
+            "out_bf16",
+        ),
     ] {
         if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
             return Err(GpuError::Encode(format!(
@@ -22990,5 +23000,130 @@ mod affine_q6_q8_binding_tests {
             ),
             Err(GpuError::RangeOutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn q8_and_q4_half_wide_f16_reject_misaligned_vector_views() {
+        let Ok(dev) = Device::open(&[
+            Q8_HALF_MMA_WIDE_KERNEL,
+            Q8_HALF_MMA_WIDE_BF16_KERNEL,
+            Q4_HALF_MMA_WIDE_BF16_KERNEL,
+        ]) else {
+            return;
+        };
+        let shape = HalfMmaMatmulShape::new(32, 64, 64).expect("valid shape");
+        let x_backing = dev
+            .buffer(shape.rows * shape.in_features * size_of::<u16>() + 32)
+            .unwrap();
+        let x_aligned = dev
+            .buffer_view(
+                &x_backing,
+                0,
+                shape.rows * shape.in_features * size_of::<u16>(),
+            )
+            .unwrap();
+        let x_misaligned = dev
+            .buffer_view(
+                &x_backing,
+                8,
+                shape.rows * shape.in_features * size_of::<u16>(),
+            )
+            .unwrap();
+
+        let [_, req_q8_packed, req_q8_scales, req_q8_biases, req_q8_out] =
+            q8_required_bytes(shape.rows, shape.out_features, shape.in_features).unwrap();
+        let q8_packed = dev.buffer(req_q8_packed).unwrap();
+        let q8_scales = dev.buffer(req_q8_scales).unwrap();
+        let q8_biases = dev.buffer(req_q8_biases).unwrap();
+
+        let out_f32_backing = dev.buffer(req_q8_out + 16).unwrap();
+        let out_f32_aligned = dev.buffer_view(&out_f32_backing, 0, req_q8_out).unwrap();
+        let out_f32_misaligned = dev.buffer_view(&out_f32_backing, 4, req_q8_out).unwrap();
+
+        let bf16_bytes = shape.rows * shape.out_features * size_of::<u16>();
+        let out_bf16_backing = dev.buffer(bf16_bytes + 16).unwrap();
+        let out_bf16_aligned = dev.buffer_view(&out_bf16_backing, 0, bf16_bytes).unwrap();
+        let out_bf16_misaligned = dev.buffer_view(&out_bf16_backing, 2, bf16_bytes).unwrap();
+
+        let enc = dev.encode().unwrap();
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16(
+                &enc,
+                shape,
+                &x_misaligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_f32_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16(
+                &enc,
+                shape,
+                &x_aligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_f32_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_misaligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_bf16_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+
+        let [_, req_q4_packed, req_q4_scales, req_q4_biases, _] =
+            q4_required_bytes(shape.rows, shape.out_features, shape.in_features).unwrap();
+        let q4_packed = dev.buffer(req_q4_packed).unwrap();
+        let q4_scales = dev.buffer(req_q4_scales).unwrap();
+        let q4_biases = dev.buffer(req_q4_biases).unwrap();
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_misaligned,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        drop(enc);
     }
 }

@@ -3282,7 +3282,7 @@ fn f32_to_f16_bits_exact_verify(v: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7C00;
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign;
     }
     if unbiased < -14 {
@@ -6370,5 +6370,31 @@ mod w4a8_verify_tests {
             verify_bf16_splitk(true).is_err(),
             "negative control perturbation on bf16_splitk suite must be rejected"
         );
+    }
+
+    #[test]
+    fn f32_to_f16_bits_exact_verify_matches_ieee754_subnormal_rne_boundaries() {
+        // Exact halfway 2^-25 (unbiased = -25, mant = 0) ties to even -> +0.0 / -0.0.
+        let half_min_subnormal = f32::from_bits((127 - 25) << 23);
+        assert_eq!(f32_to_f16_bits_exact_verify(half_min_subnormal), 0x0000);
+        assert_eq!(f32_to_f16_bits_exact_verify(-half_min_subnormal), 0x8000);
+
+        // Strictly above 2^-25 (unbiased = -25, mant = 1) MUST round up to 0x0001 (2^-24).
+        let just_above_half = f32::from_bits(((127 - 25) << 23) | 1);
+        assert_eq!(f32_to_f16_bits_exact_verify(just_above_half), 0x0001);
+        assert_eq!(f32_to_f16_bits_exact_verify(-just_above_half), 0x8001);
+
+        // Largest value with unbiased = -26 (< 2^-25 strictly) MUST round to 0x0000.
+        let largest_unbiased_neg26 = f32::from_bits(((127 - 26) << 23) | 0x007F_FFFF);
+        assert_eq!(f32_to_f16_bits_exact_verify(largest_unbiased_neg26), 0x0000);
+        assert_eq!(
+            f32_to_f16_bits_exact_verify(-largest_unbiased_neg26),
+            0x8000
+        );
+
+        // Exact smallest subnormal 2^-24 -> 0x0001.
+        let min_subnormal = f32::from_bits((127 - 24) << 23);
+        assert_eq!(f32_to_f16_bits_exact_verify(min_subnormal), 0x0001);
+        assert_eq!(f32_to_f16_bits_exact_verify(-min_subnormal), 0x8001);
     }
 }

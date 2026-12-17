@@ -59,6 +59,43 @@ pub struct CrossAttnArgs {
     pub out_offset_bytes: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CrossAttnParams {
+    q_rows: u32,
+    kv_rows: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+const CROSS_ATTN_PARAMS_BYTES: usize = size_of::<CrossAttnParams>();
+
+impl CrossAttnParams {
+    fn to_le_bytes(self) -> [u8; CROSS_ATTN_PARAMS_BYTES] {
+        let mut out = [0u8; CROSS_ATTN_PARAMS_BYTES];
+        let mut pos = 0;
+        for field in [
+            self.q_rows.to_le_bytes(),
+            self.kv_rows.to_le_bytes(),
+            self.num_heads.to_le_bytes(),
+            self.head_dim.to_le_bytes(),
+            self.scale.to_le_bytes(),
+            self.pad0.to_le_bytes(),
+            self.pad1.to_le_bytes(),
+            self.pad2.to_le_bytes(),
+        ] {
+            out[pos..pos + field.len()].copy_from_slice(&field);
+            pos += field.len();
+        }
+        debug_assert_eq!(pos, CROSS_ATTN_PARAMS_BYTES);
+        out
+    }
+}
+
 impl CrossAttnArgs {
     /// Build a validated descriptor with default `scale = 1.0 / sqrt(head_dim)`
     /// and zero buffer offsets.
@@ -159,14 +196,18 @@ impl CrossAttnArgs {
         Ok(())
     }
 
-    fn params_bytes(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&(self.q_rows as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(self.kv_rows as u32).to_le_bytes());
-        out[8..12].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&self.scale.to_le_bytes());
-        out
+    fn params_bytes(&self) -> [u8; CROSS_ATTN_PARAMS_BYTES] {
+        CrossAttnParams {
+            q_rows: self.q_rows as u32,
+            kv_rows: self.kv_rows as u32,
+            num_heads: self.num_heads as u32,
+            head_dim: self.head_dim as u32,
+            scale: self.scale,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        }
+        .to_le_bytes()
     }
 }
 
@@ -367,6 +408,13 @@ mod tests {
             Err(GpuError::Encode(_))
         ));
         drop(enc);
+
+        // Verify constant-buffer params length matches `size_of::<CrossAttnParams>()`
+        // and a valid F32 dispatch completes cleanly on Metal.
+        assert_eq!(args.params_bytes().len(), size_of::<CrossAttnParams>());
+        let enc_ok = dev.encode().unwrap();
+        encode_cross_attn_f32(&enc_ok, args, &q_ok, &kv_ok, &kv_ok, &out_ok).unwrap();
+        enc_ok.finish().unwrap();
 
         // Verify both PSOs compile with healthy threadgroup occupancy (>= 256).
         for &kernel in required_cross_attn_kernels() {
