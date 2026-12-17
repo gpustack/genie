@@ -11,9 +11,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use engine::{ActivationFormat, CachedStateFormat};
+use joint_schema::{
+    detect_joint_head, joint_head_weights_size_bytes, JointHeadDetection, JOINT_HEAD_CONFIG_FILE,
+    JOINT_HEAD_WEIGHTS_FILE,
+};
 use metal::identity::GpuFamily;
 use metal::kv_pool::KvFormat;
 use serde_json::{json, Value};
+use server::engine::ModelKind;
 
 use crate::hub::{self, HfRepoSpec, RemoteModelMetadata, RemoteRepoFile};
 
@@ -188,6 +193,7 @@ impl ModelArchitecture {
 pub struct ModelProfile {
     pub source_label: String,
     pub is_remote: bool,
+    pub kind: ModelKind,
     pub architecture: ModelArchitecture,
     pub quant_label: String,
     pub max_position_embeddings: usize,
@@ -200,8 +206,11 @@ pub struct ModelProfile {
     pub gdn_layers: usize,
     pub gdn_state_bytes_per_layer_bf16: u64,
     pub gdn_state_bytes_per_layer_int8: u64,
-    /// GPU-resident model weights (excluding disk-backed PLE / NVMe Engrams).
+    /// GPU-resident model weights (excluding disk-backed PLE / NVMe Engrams,
+    /// including `joint_head_weight_bytes` when `kind == ModelKind::Decision`).
     pub resident_weight_bytes: u64,
+    /// Verbatim BF16 `joint_head.safetensors` bytes for `ModelKind::Decision` checkpoints.
+    pub joint_head_weight_bytes: u64,
     /// Disk-backed weights streamed on demand (Qwen4 PLE or Hy4 NVMe Engrams).
     pub disk_backed_weight_bytes: u64,
     pub disk_backed_label: Option<&'static str>,
@@ -286,8 +295,37 @@ impl ModelProfile {
         let arch = detect_architecture(&parsed)?;
         let quant_label = detect_quant_label(&parsed);
 
+        let (kind, joint_head_weight_bytes) = match detect_joint_head(model_dir) {
+            Ok(JointHeadDetection::Absent) => (ModelKind::Generation, 0u64),
+            Ok(JointHeadDetection::Present(head_cfg)) => {
+                if let Some(text_hidden) = parsed
+                    .get("text_config")
+                    .and_then(|tc| tc.get("hidden_size"))
+                    .or_else(|| parsed.get("hidden_size"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    head_cfg
+                        .validate_hidden_size(text_hidden)
+                        .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
+                }
+                let head_bytes = joint_head_weights_size_bytes(model_dir).unwrap_or(0);
+                (ModelKind::Decision, head_bytes)
+            }
+            Ok(JointHeadDetection::Incomplete(reason)) => {
+                return Err(format!("incomplete Clef decision checkpoint: {reason}"));
+            }
+            Err(err) => {
+                return Err(format!("invalid Clef decision head: {err}"));
+            }
+        };
+
         let top_safetensors = local_safetensors_bytes(model_dir);
-        let (bundled_spec_bytes, bundled_spec_label) = detect_local_bundled_speculator(model_dir);
+        let (bundled_spec_bytes, bundled_spec_label) = if kind == ModelKind::Decision {
+            (0u64, None)
+        } else {
+            detect_local_bundled_speculator(model_dir)
+        };
 
         let mut resident_weight_bytes = top_safetensors;
         let mut disk_backed_weight_bytes = 0u64;
@@ -352,7 +390,9 @@ impl ModelProfile {
             ModelArchitecture::Qwen35 => {}
         }
 
+        resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
         let total_download_bytes = top_safetensors
+            .saturating_add(joint_head_weight_bytes)
             .saturating_add(if matches!(arch, ModelArchitecture::Hy4Flash) {
                 disk_backed_weight_bytes
             } else {
@@ -363,11 +403,13 @@ impl ModelProfile {
         build_profile_from_config(
             model_dir.display().to_string(),
             false,
+            kind,
             arch,
             quant_label,
             &config_json,
             &parsed,
             resident_weight_bytes,
+            joint_head_weight_bytes,
             disk_backed_weight_bytes,
             disk_backed_label,
             non_expert_weight_bytes,
@@ -393,7 +435,19 @@ impl ModelProfile {
             .and_then(parse_index_referenced_shards);
         let mut top_safetensors = 0u64;
         let mut engram_safetensors = 0u64;
+        let mut has_joint_head_config = false;
+        let mut joint_head_file_bytes: Option<u64> = None;
         for f in &meta.files {
+            if !f.path.contains('/') {
+                if f.path == JOINT_HEAD_CONFIG_FILE {
+                    has_joint_head_config = true;
+                    continue;
+                }
+                if f.path == JOINT_HEAD_WEIGHTS_FILE {
+                    joint_head_file_bytes = Some(f.size_bytes);
+                    continue;
+                }
+            }
             if !f.path.ends_with(".safetensors") {
                 continue;
             }
@@ -409,8 +463,28 @@ impl ModelProfile {
             }
         }
 
-        let (bundled_spec_bytes, bundled_spec_label) =
-            detect_remote_bundled_speculator(meta, &parsed, arch);
+        let (kind, joint_head_weight_bytes) = match (has_joint_head_config, joint_head_file_bytes) {
+            (false, None) => (ModelKind::Generation, 0u64),
+            (true, Some(bytes)) => (ModelKind::Decision, bytes),
+            (true, None) => {
+                return Err(format!(
+                    "incomplete remote Clef decision checkpoint '{}': found {JOINT_HEAD_CONFIG_FILE} without {JOINT_HEAD_WEIGHTS_FILE}",
+                    meta.spec
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(format!(
+                    "incomplete remote Clef decision checkpoint '{}': found {JOINT_HEAD_WEIGHTS_FILE} without {JOINT_HEAD_CONFIG_FILE}",
+                    meta.spec
+                ));
+            }
+        };
+
+        let (bundled_spec_bytes, bundled_spec_label) = if kind == ModelKind::Decision {
+            (0u64, None)
+        } else {
+            detect_remote_bundled_speculator(meta, &parsed, arch)
+        };
 
         let mut resident_weight_bytes = top_safetensors;
         let mut disk_backed_weight_bytes = 0u64;
@@ -447,18 +521,22 @@ impl ModelProfile {
             ModelArchitecture::MiniCpm5Moe | ModelArchitecture::Qwen35 => {}
         }
 
+        resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
         let total_download_bytes = top_safetensors
+            .saturating_add(joint_head_weight_bytes)
             .saturating_add(engram_safetensors)
             .saturating_add(bundled_spec_bytes);
 
         build_profile_from_config(
             format!("hf:{}", meta.spec),
             true,
+            kind,
             arch,
             quant_label,
             &meta.config_json,
             &parsed,
             resident_weight_bytes,
+            joint_head_weight_bytes,
             disk_backed_weight_bytes,
             disk_backed_label,
             non_expert_weight_bytes,
@@ -566,15 +644,21 @@ pub fn plan_runtime(
     model: &ModelProfile,
     constraints: &PlannerConstraints,
 ) -> RuntimePlan {
+    let is_decision = model.kind == ModelKind::Decision;
     let target_context = constraints
         .context
         .unwrap_or_else(|| model.default_target_context());
-    let drafter_weight_bytes = if constraints.speculative_disabled {
+    let drafter_weight_bytes = if is_decision || constraints.speculative_disabled {
         0
     } else if constraints.external_drafter_bytes > 0 {
         constraints.external_drafter_bytes
     } else {
         model.bundled_speculator_bytes
+    };
+    let effective_lookup_window = if is_decision {
+        0
+    } else {
+        constraints.lookup_window_tokens
     };
 
     let (effective_weight_bytes, expert_streaming_expected) = resolve_effective_weights(
@@ -650,7 +734,7 @@ pub fn plan_runtime(
                 conc,
                 constraints.prefix_cache_enabled,
                 constraints.mode,
-                constraints.lookup_window_tokens,
+                effective_lookup_window,
                 max_cap,
             );
             let effective_ctx = if let Some(explicit_ctx) = constraints.context {
@@ -722,7 +806,7 @@ pub fn plan_runtime(
         concurrency,
         context,
         constraints.mode,
-        constraints.lookup_window_tokens,
+        effective_lookup_window,
     );
     let estimated_peak_uma_bytes = estimate_peak_uma_bytes(
         model,
@@ -734,7 +818,7 @@ pub fn plan_runtime(
         context,
         constraints.prefix_cache_enabled,
         constraints.mode,
-        constraints.lookup_window_tokens,
+        effective_lookup_window,
     );
     let fits_safe_budget = estimated_peak_uma_bytes
         <= safe_budget.saturating_add(SCRATCH_RESERVE_BYTES)
@@ -775,6 +859,12 @@ pub fn plan_runtime(
     if expert_streaming_expected {
         rationale
             .push("Enabled MoE expert streaming so routed experts stay within UMA".to_string());
+    }
+    if model.kind == ModelKind::Decision {
+        rationale.push(format!(
+            "Decision model: budgeted {} BF16 JointSchemaHead weights with zero decode/speculator reserves",
+            hub::format_bytes(model.joint_head_weight_bytes),
+        ));
     }
     if model.disk_backed_weight_bytes > 0 {
         if let Some(label) = model.disk_backed_label {
@@ -830,7 +920,7 @@ pub fn plan_runtime(
                 m_conc,
                 constraints.prefix_cache_enabled,
                 constraints.mode,
-                constraints.lookup_window_tokens,
+                effective_lookup_window,
                 matrix_cap,
             );
             let m_peak = estimate_peak_uma_bytes(
@@ -843,7 +933,7 @@ pub fn plan_runtime(
                 m_ctx,
                 constraints.prefix_cache_enabled,
                 constraints.mode,
-                constraints.lookup_window_tokens,
+                effective_lookup_window,
             );
             cells.push(ContextMatrixCell {
                 concurrency: m_conc,
@@ -932,15 +1022,25 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
     } else {
         String::new()
     };
+    let head_note = if plan.model.joint_head_weight_bytes > 0 {
+        format!(
+            " (incl. {} joint_head)",
+            hub::format_bytes(plan.model.joint_head_weight_bytes)
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "  MODEL   {}  [{} · {}]\n",
+        "  MODEL   {}  [{} · {} · {}]\n",
         plan.model.source_label,
         plan.model.architecture.as_str(),
         plan.model.quant_label,
+        plan.model.kind.as_str(),
     ));
     out.push_str(&format!(
-        "          GPU resident {}{}{}  •  Target ctx {} (model max {})\n",
+        "          GPU resident {}{}{}{}  •  Target ctx {} (model max {})\n",
         hub::format_bytes(plan.effective_weight_bytes),
+        head_note,
         spec_note,
         disk_note,
         format_context_tokens(plan.target_context),
@@ -1085,10 +1185,12 @@ pub fn format_plan_json(plan: &RuntimePlan) -> String {
         "model": {
             "source": plan.model.source_label,
             "is_remote": plan.model.is_remote,
+            "kind": plan.model.kind.as_str(),
             "architecture": plan.model.architecture.as_str(),
             "quant": plan.model.quant_label,
             "max_position_embeddings": plan.model.max_position_embeddings,
             "resident_weight_bytes": plan.effective_weight_bytes,
+            "joint_head_weight_bytes": plan.model.joint_head_weight_bytes,
             "disk_backed_weight_bytes": plan.model.disk_backed_weight_bytes,
             "drafter_weight_bytes": plan.drafter_weight_bytes,
             "total_download_bytes": plan.model.total_download_bytes,
@@ -1130,11 +1232,24 @@ pub fn format_context_tokens(tokens: usize) -> String {
 // Internal physics & geometry helpers
 // ---------------------------------------------------------------------------
 
-fn pool_factor(mode: PlannerMode, prefix_cache_enabled: bool) -> u64 {
+fn pool_factor(kind: ModelKind, mode: PlannerMode, prefix_cache_enabled: bool) -> u64 {
+    if kind == ModelKind::Decision {
+        // Non-autoregressive decision models execute one GPU prefill at a time
+        // (zero decode-token reserve): 1x active KV + 1x hot prefix cache.
+        return if prefix_cache_enabled { 2 } else { 1 };
+    }
     match (mode, prefix_cache_enabled) {
         (PlannerMode::Generate, _) => 1,
         (PlannerMode::Serve, false) => 2,
         (PlannerMode::Serve, true) => 3,
+    }
+}
+
+fn live_state_lanes(kind: ModelKind, concurrency: usize) -> u64 {
+    if kind == ModelKind::Decision {
+        1
+    } else {
+        concurrency as u64
     }
 }
 
@@ -1230,7 +1345,7 @@ fn max_context_for_config(
     cap: usize,
 ) -> usize {
     let safe_budget = host.safe_budget_bytes();
-    let live_state_bytes = (concurrency as u64)
+    let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
     let cached_gdn_bytes = gdn_cache_overhead_bytes(
@@ -1262,7 +1377,7 @@ fn max_context_for_config(
     }
 
     let denom = kv_per_tok
-        .saturating_mul(pool_factor(mode, prefix_cache_enabled))
+        .saturating_mul(pool_factor(model.kind, mode, prefix_cache_enabled))
         .max(1);
     let max_steps = (cap / PLANNER_CONTEXT_ALIGN).max(1);
     let mut lo = 1usize;
@@ -1298,7 +1413,7 @@ fn estimate_peak_uma_bytes(
     mode: PlannerMode,
     lookup_window_tokens: usize,
 ) -> u64 {
-    let live_state_bytes = (concurrency as u64)
+    let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
     let cached_gdn_bytes = gdn_cache_overhead_bytes(
@@ -1310,7 +1425,7 @@ fn estimate_peak_uma_bytes(
     let lookup_bytes = lookup_index_bytes(lookup_window_tokens, concurrency, context);
     let kv_pool_bytes = (context as u64)
         .saturating_mul(model.kv_bytes_per_token(kv_format))
-        .saturating_mul(pool_factor(mode, prefix_cache_enabled));
+        .saturating_mul(pool_factor(model.kind, mode, prefix_cache_enabled));
     effective_weight_bytes
         .saturating_add(drafter_weight_bytes)
         .saturating_add(live_state_bytes)
@@ -1334,7 +1449,7 @@ fn compute_prefix_cache_budget(
     lookup_window_tokens: usize,
 ) -> u64 {
     let safe_budget = host.safe_budget_bytes();
-    let live_state_bytes = (concurrency as u64)
+    let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
     let lookup_bytes = lookup_index_bytes(lookup_window_tokens, concurrency, context);
@@ -1442,11 +1557,13 @@ fn detect_quant_label(config: &Value) -> String {
 fn build_profile_from_config(
     source_label: String,
     is_remote: bool,
+    kind: ModelKind,
     architecture: ModelArchitecture,
     quant_label: String,
     config_json: &str,
     parsed_json: &Value,
     resident_weight_bytes: u64,
+    joint_head_weight_bytes: u64,
     disk_backed_weight_bytes: u64,
     disk_backed_label: Option<&'static str>,
     non_expert_weight_bytes: Option<u64>,
@@ -1484,6 +1601,7 @@ fn build_profile_from_config(
             Ok(ModelProfile {
                 source_label,
                 is_remote,
+                kind,
                 architecture,
                 quant_label,
                 max_position_embeddings: cfg.text.max_position_embeddings,
@@ -1495,6 +1613,7 @@ fn build_profile_from_config(
                 gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_state_bytes,
                 resident_weight_bytes,
+                joint_head_weight_bytes,
                 disk_backed_weight_bytes,
                 disk_backed_label,
                 non_expert_weight_bytes,
@@ -1518,6 +1637,7 @@ fn build_profile_from_config(
             Ok(ModelProfile {
                 source_label,
                 is_remote,
+                kind,
                 architecture,
                 quant_label,
                 max_position_embeddings: cfg.text.max_position_embeddings,
@@ -1531,6 +1651,7 @@ fn build_profile_from_config(
                 gdn_state_bytes_per_layer_bf16: swa_bytes_per_layer,
                 gdn_state_bytes_per_layer_int8: swa_bytes_per_layer,
                 resident_weight_bytes,
+                joint_head_weight_bytes,
                 disk_backed_weight_bytes,
                 disk_backed_label,
                 non_expert_weight_bytes,
@@ -1546,6 +1667,7 @@ fn build_profile_from_config(
             Ok(ModelProfile {
                 source_label,
                 is_remote,
+                kind,
                 architecture,
                 quant_label,
                 max_position_embeddings: cfg.max_position_embeddings,
@@ -1557,6 +1679,7 @@ fn build_profile_from_config(
                 gdn_state_bytes_per_layer_bf16: 0,
                 gdn_state_bytes_per_layer_int8: 0,
                 resident_weight_bytes,
+                joint_head_weight_bytes,
                 disk_backed_weight_bytes,
                 disk_backed_label,
                 non_expert_weight_bytes,
@@ -1603,6 +1726,7 @@ fn build_profile_from_config(
             Ok(ModelProfile {
                 source_label,
                 is_remote,
+                kind,
                 architecture,
                 quant_label,
                 max_position_embeddings: cfg.text.model_max_length,
@@ -1614,6 +1738,7 @@ fn build_profile_from_config(
                 gdn_state_bytes_per_layer_bf16: swa_bf16,
                 gdn_state_bytes_per_layer_int8: swa_int8,
                 resident_weight_bytes,
+                joint_head_weight_bytes,
                 disk_backed_weight_bytes,
                 disk_backed_label,
                 non_expert_weight_bytes,
@@ -1644,6 +1769,7 @@ fn build_profile_from_config(
             Ok(ModelProfile {
                 source_label,
                 is_remote,
+                kind,
                 architecture,
                 quant_label,
                 max_position_embeddings: cfg.text.max_position_embeddings,
@@ -1655,6 +1781,7 @@ fn build_profile_from_config(
                 gdn_state_bytes_per_layer_bf16: gdn_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_bytes,
                 resident_weight_bytes,
+                joint_head_weight_bytes,
                 disk_backed_weight_bytes,
                 disk_backed_label,
                 non_expert_weight_bytes,
@@ -1698,11 +1825,14 @@ fn local_safetensors_bytes(dir: &Path) -> u64 {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
         {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if fname == JOINT_HEAD_WEIGHTS_FILE {
+                continue;
+            }
             if let Some(ref set) = active_shards {
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
                 if !set.contains(fname) {
                     continue;
                 }
@@ -1914,6 +2044,7 @@ mod tests {
         ModelProfile {
             source_label: "hf:gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic".to_string(),
             is_remote: true,
+            kind: ModelKind::Generation,
             architecture: ModelArchitecture::Qwen4Moe,
             quant_label: "Q4G64-dynamic".to_string(),
             max_position_embeddings: 1_048_576,
@@ -1925,6 +2056,7 @@ mod tests {
             gdn_state_bytes_per_layer_bf16: 13 * MIB,
             gdn_state_bytes_per_layer_int8: 13 * MIB,
             resident_weight_bytes: resident_gib * GIB,
+            joint_head_weight_bytes: 0,
             disk_backed_weight_bytes: 11 * GIB,
             disk_backed_label: Some("PLE (mmap)"),
             non_expert_weight_bytes: None,
@@ -1939,6 +2071,7 @@ mod tests {
         ModelProfile {
             source_label: "hf:mlx-community/Qwen3.8-27B-4bit".to_string(),
             is_remote: true,
+            kind: ModelKind::Generation,
             architecture: ModelArchitecture::Qwen35,
             quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
@@ -1950,6 +2083,7 @@ mod tests {
             gdn_state_bytes_per_layer_bf16: 16 * MIB,
             gdn_state_bytes_per_layer_int8: 16 * MIB,
             resident_weight_bytes: 15 * GIB,
+            joint_head_weight_bytes: 0,
             disk_backed_weight_bytes: 0,
             disk_backed_label: None,
             non_expert_weight_bytes: None,
@@ -2469,5 +2603,118 @@ mod tests {
             assert_eq!(discover_local_bundled_speculator(&model_dir), None);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn remote_clef_decision_budgets_joint_head_and_zero_speculator_reserves() {
+        let spec = hub::parse_hf_repo_spec("Cloudflare/clef-flash").unwrap();
+        let qwen35_cfg = json!({
+            "model_type": "qwen3_5",
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 4096,
+                "intermediate_size": 12288,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "full_attention_interval": 4,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "vocab_size": 248320,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000000.0
+            }
+        })
+        .to_string();
+        let index_json = json!({
+            "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "lm_head.weight": "model-00002-of-00002.safetensors"
+            }
+        })
+        .to_string();
+        let joint_bytes: u64 = 243_540_000; // ~232.26 MiB
+        let meta = RemoteModelMetadata {
+            spec: spec.clone(),
+            config_json: qwen35_cfg.clone(),
+            index_json: Some(index_json.clone()),
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model-00001-of-00002.safetensors".to_string(),
+                    size_bytes: 4 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "model-00002-of-00002.safetensors".to_string(),
+                    size_bytes: 3 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: JOINT_HEAD_CONFIG_FILE.to_string(),
+                    size_bytes: 160,
+                },
+                hub::RemoteRepoFile {
+                    path: JOINT_HEAD_WEIGHTS_FILE.to_string(),
+                    size_bytes: joint_bytes,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+
+        let profile = ModelProfile::from_remote_metadata(&meta).expect("valid remote clef");
+        assert_eq!(profile.kind, ModelKind::Decision);
+        assert_eq!(profile.joint_head_weight_bytes, joint_bytes);
+        assert_eq!(profile.resident_weight_bytes, 7 * GIB + joint_bytes);
+        assert_eq!(profile.total_download_bytes, 7 * GIB + joint_bytes);
+        assert_eq!(profile.bundled_speculator_bytes, 0);
+
+        let host = mock_host(64, true);
+        let plan = plan_runtime(
+            &host,
+            &profile,
+            &PlannerConstraints {
+                external_drafter_bytes: 512 * MIB,
+                lookup_window_tokens: 131_072,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            plan.drafter_weight_bytes, 0,
+            "Decision model must have zero speculator/drafter weight reserve"
+        );
+        let report = format_plan_report(&plan, "--model-hf Cloudflare/clef-flash");
+        assert!(report.contains("decision"));
+        assert!(report.contains("joint_head"));
+        let json_out: Value = serde_json::from_str(&format_plan_json(&plan)).unwrap();
+        assert_eq!(json_out["model"]["kind"], "decision");
+        assert_eq!(json_out["model"]["joint_head_weight_bytes"], joint_bytes);
+        assert_eq!(json_out["model"]["drafter_weight_bytes"], 0);
+
+        // Incomplete remote Clef repo (config without weights) MUST be refused.
+        let incomplete_meta = RemoteModelMetadata {
+            spec,
+            config_json: qwen35_cfg,
+            index_json: Some(index_json),
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model-00001-of-00002.safetensors".to_string(),
+                    size_bytes: 4 * GIB,
+                },
+                hub::RemoteRepoFile {
+                    path: JOINT_HEAD_CONFIG_FILE.to_string(),
+                    size_bytes: 160,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let err = ModelProfile::from_remote_metadata(&incomplete_meta).unwrap_err();
+        assert!(
+            err.contains("incomplete"),
+            "expected incomplete refusal, got: {err}"
+        );
     }
 }

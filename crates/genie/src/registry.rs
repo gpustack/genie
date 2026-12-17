@@ -49,8 +49,8 @@ use server::control::{
     DetachRequest, DetachResponse, ManagedModelInfo,
 };
 use server::engine::{
-    CancelToken, Engine, ModelEntry, ModelRouter, RequestTokenEstimate, ResolveModelError,
-    ResolvedModel,
+    CancelToken, ModelEntry, ModelKind, ModelRouter, ModelRuntime, RequestTokenEstimate,
+    ResolveModelError, ResolvedModel,
 };
 use server::parsers::OutputFormat;
 use server::Limits;
@@ -212,12 +212,14 @@ pub struct PersistedModelSpec {
     pub served_model_name: String,
     pub arguments: Vec<String>,
     pub created: u64,
+    pub kind: ModelKind,
 }
 
 /// Metadata extracted cheaply during validation (without opening a Metal engine).
 #[derive(Debug, Clone)]
 pub struct ValidatedModelSpec {
     pub source_label: String,
+    pub kind: ModelKind,
     pub default_context: Option<usize>,
     pub max_concurrency: usize,
     pub output_format: OutputFormat,
@@ -228,6 +230,7 @@ pub struct ValidatedModelSpec {
 
 /// Prepared on-disk model ready to open on Metal after UMA headroom check.
 pub struct PreparedModel {
+    pub kind: ModelKind,
     pub estimated_uma_bytes: u64,
     pub context: usize,
     pub max_concurrency: usize,
@@ -235,9 +238,9 @@ pub struct PreparedModel {
     pub opener: Box<dyn FnOnce() -> Result<LoadedModelHandle, String> + Send>,
 }
 
-/// Live loaded engine handle plus teardown hook.
+/// Live loaded runtime handle plus teardown hook.
 pub struct LoadedModelHandle {
-    pub engine: Arc<dyn Engine>,
+    pub runtime: ModelRuntime,
     pub shutdown: Box<dyn FnOnce() + Send>,
     pub context: usize,
     pub max_concurrency: usize,
@@ -298,10 +301,15 @@ pub fn load_persisted_registry(path: &Path) -> Result<Vec<PersistedModelSpec>, S
             .get("created")
             .and_then(Value::as_u64)
             .unwrap_or_else(unix_now_secs);
+        let kind: ModelKind = item
+            .get("kind")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
         out.push(PersistedModelSpec {
             served_model_name: name.to_string(),
             arguments: args,
             created,
+            kind,
         });
     }
     Ok(out)
@@ -326,6 +334,7 @@ pub fn save_persisted_registry(path: &Path, specs: &[PersistedModelSpec]) -> Res
                 "served_model_name": spec.served_model_name,
                 "arguments": spec.arguments,
                 "created": spec.created,
+                "kind": spec.kind,
             })
         })
         .collect();
@@ -397,6 +406,7 @@ struct ActiveLeaseMeta {
 struct ManagedModelSlot {
     spec: PersistedModelSpec,
     source_label: String,
+    kind: ModelKind,
     phase: ResidencyPhase,
     generation: u64,
     /// Set while `detach_model` or `attach_model(--replace)` is draining active
@@ -404,7 +414,7 @@ struct ManagedModelSlot {
     pending_removal: bool,
     active_leases: Vec<ActiveLeaseMeta>,
     waiting: VecDeque<QueuedRequestEntry>,
-    engine: Option<Arc<dyn Engine>>,
+    runtime: Option<ModelRuntime>,
     shutdown: Option<Box<dyn FnOnce() + Send>>,
     context: Option<usize>,
     max_concurrency: usize,
@@ -426,21 +436,30 @@ struct ManagedModelSlot {
 
 impl ManagedModelSlot {
     fn new_sleeping(
-        spec: PersistedModelSpec,
+        mut spec: PersistedModelSpec,
         valid: ValidatedModelSpec,
         generation: u64,
         idle_timeout: Option<Duration>,
     ) -> Self {
         let max_concurrency = valid.max_concurrency.max(1);
+        let kind = if valid.kind == ModelKind::Decision {
+            ModelKind::Decision
+        } else if valid.source_label.starts_with("hf:") {
+            spec.kind
+        } else {
+            valid.kind
+        };
+        spec.kind = kind;
         Self {
             spec,
             source_label: valid.source_label,
+            kind,
             phase: ResidencyPhase::Sleeping,
             generation,
             pending_removal: false,
             active_leases: Vec::with_capacity(max_concurrency),
             waiting: VecDeque::new(),
-            engine: None,
+            runtime: None,
             shutdown: None,
             context: valid.default_context,
             max_concurrency,
@@ -550,15 +569,23 @@ impl ManagedModelSlot {
     }
 
     fn to_model_entry(&self) -> ModelEntry {
-        ModelEntry {
-            id: self.spec.served_model_name.clone(),
-            created: self.spec.created,
-            limits: Limits {
-                context: self.context.unwrap_or(Limits::default().context),
-                max_concurrency: self.max_concurrency.max(1),
-                ..Limits::default()
-            },
-            output_format: self.output_format,
+        let limits = Limits {
+            context: self.context.unwrap_or(Limits::default().context),
+            max_concurrency: self.max_concurrency.max(1),
+            ..Limits::default()
+        };
+        match self.kind {
+            ModelKind::Generation => ModelEntry::generation(
+                self.spec.served_model_name.clone(),
+                self.spec.created,
+                limits,
+                self.output_format,
+            ),
+            ModelKind::Decision => ModelEntry::decision(
+                self.spec.served_model_name.clone(),
+                self.spec.created,
+                limits,
+            ),
         }
     }
 
@@ -566,6 +593,7 @@ impl ManagedModelSlot {
         ManagedModelInfo {
             served_model_name: self.spec.served_model_name.clone(),
             source: self.source_label.clone(),
+            kind: self.kind,
             state: self.phase.as_str().to_string(),
             active_requests: self.active_requests(),
             estimated_uma_bytes: self.estimated_uma_bytes,
@@ -1014,17 +1042,17 @@ impl ModelManager {
                 let slot = guard.slots.get_mut(name).expect("slot exists");
                 slot.phase = ResidencyPhase::Unloading;
                 let gen_id = slot.generation;
-                let engine = slot.engine.take();
+                let runtime = slot.runtime.take();
                 let shutdown = slot.shutdown.take();
                 self.cv.notify_all();
-                break (gen_id, engine, shutdown);
+                break (gen_id, runtime, shutdown);
             }
         };
 
-        let (gen_id, engine, shutdown) = unload_job;
+        let (gen_id, runtime, shutdown) = unload_job;
         let mut transition_guard = TransitionGuard::new(Arc::clone(self), name.to_string());
         let mut phase_guard = PhaseResetGuard::new(Arc::clone(self), name.to_string(), gen_id);
-        drop(engine);
+        drop(runtime);
         if let Some(f) = shutdown {
             f();
         }
@@ -1108,6 +1136,7 @@ impl ModelManager {
                 served_model_name: name.clone(),
                 arguments: request.arguments,
                 created: unix_now_secs(),
+                kind: valid.kind,
             };
             guard.slots.insert(
                 name.clone(),
@@ -1140,6 +1169,15 @@ impl ModelManager {
                 Err(ResolveModelError::NotFound(m)) => {
                     return Err(ControlError::not_found(format!(
                         "model '{m}' was detached while loading"
+                    )));
+                }
+                Err(ResolveModelError::KindMismatch {
+                    model,
+                    actual,
+                    expected,
+                }) => {
+                    return Err(ControlError::bad_request(format!(
+                        "model '{model}' has kind '{actual}' (expected '{expected}')"
                     )));
                 }
                 Err(ResolveModelError::Internal(msg)) => {
@@ -1245,16 +1283,16 @@ impl ModelManager {
                 let slot = guard.slots.get_mut(&vname).expect("victim exists");
                 slot.phase = ResidencyPhase::Unloading;
                 slot.clear_admitted_flags();
-                let engine = slot.engine.take();
+                let runtime = slot.runtime.take();
                 let shutdown = slot.shutdown.take();
                 let gen_id = slot.generation;
-                (vname, gen_id, engine, shutdown)
+                (vname, gen_id, runtime, shutdown)
             };
 
-            let (vname, gen_id, engine, shutdown) = victim;
+            let (vname, gen_id, runtime, shutdown) = victim;
             let mut transition_guard = TransitionGuard::new(Arc::clone(self), vname.clone());
             let mut phase_guard = PhaseResetGuard::new(Arc::clone(self), vname.clone(), gen_id);
-            drop(engine);
+            drop(runtime);
             if let Some(f) = shutdown {
                 f();
             }
@@ -1299,10 +1337,10 @@ impl ModelManager {
             .slots
             .get_mut(model_id)
             .expect("mint_lease_locked requires existing loaded slot");
-        let engine = slot
-            .engine
+        let runtime = slot
+            .runtime
             .as_ref()
-            .expect("loaded slot must carry engine")
+            .expect("loaded slot must carry runtime")
             .clone();
         let est_duration_ms = slot.estimate_request_ms(estimate);
         slot.active_leases.push(ActiveLeaseMeta {
@@ -1323,7 +1361,7 @@ impl ModelManager {
         ResolvedModel {
             id: entry.id,
             created: entry.created,
-            engine,
+            runtime,
             limits: entry.limits,
             output_format: entry.output_format,
             lease: Some(lease),
@@ -1708,6 +1746,8 @@ impl ModelManager {
                         .get_mut(waking_model)
                         .expect("validated waking slot exists");
                     slot.phase = ResidencyPhase::Loading;
+                    slot.kind = prepared.kind;
+                    slot.spec.kind = prepared.kind;
                     slot.estimated_uma_bytes = prepared.estimated_uma_bytes;
                     slot.last_known_uma_bytes = prepared.estimated_uma_bytes;
                     slot.context = Some(prepared.context);
@@ -1750,14 +1790,14 @@ impl ModelManager {
                 let slot = guard.slots.get_mut(&vname).expect("victim exists");
                 slot.phase = ResidencyPhase::Unloading;
                 slot.clear_admitted_flags();
-                let engine = slot.engine.take();
+                let runtime = slot.runtime.take();
                 let shutdown = slot.shutdown.take();
                 let victim_gen = slot.generation;
                 guard.draining_models.remove(&vname);
-                (vname, victim_gen, engine, shutdown)
+                (vname, victim_gen, runtime, shutdown)
             };
 
-            let (vname, victim_gen, engine, shutdown) = victim;
+            let (vname, victim_gen, runtime, shutdown) = victim;
             let mut unload_guard = TransitionGuard::new(Arc::clone(self), waking_model.to_string());
             let mut victim_phase_guard =
                 PhaseResetGuard::new(Arc::clone(self), vname.clone(), victim_gen);
@@ -1767,7 +1807,7 @@ impl ModelManager {
                 "unloading LRU idle model to free residency for '{waking_model}'"
             );
             let unload_start = Instant::now();
-            drop(engine);
+            drop(runtime);
             if let Some(f) = shutdown {
                 f();
             }
@@ -1797,7 +1837,7 @@ impl ModelManager {
     pub fn shutdown_all(&self) {
         struct PendingShutdown {
             name: String,
-            engine: Option<Arc<dyn Engine>>,
+            runtime: Option<ModelRuntime>,
             shutdown: Box<dyn FnOnce() + Send>,
         }
         let shutdowns: Vec<PendingShutdown> = {
@@ -1808,11 +1848,11 @@ impl ModelManager {
             let mut out = Vec::new();
             for (name, slot) in &mut guard.slots {
                 slot.clear_admitted_flags();
-                let engine = slot.engine.take();
+                let runtime = slot.runtime.take();
                 if let Some(f) = slot.shutdown.take() {
                     out.push(PendingShutdown {
                         name: name.clone(),
-                        engine,
+                        runtime,
                         shutdown: f,
                     });
                 }
@@ -1831,7 +1871,7 @@ impl ModelManager {
                 model = item.name,
                 "shutting down resident model"
             );
-            drop(item.engine);
+            drop(item.runtime);
             (item.shutdown)();
         }
 
@@ -2094,6 +2134,11 @@ impl ModelManager {
                         }
                         ResolveModelError::ShuttingDown => "server is shutting down".to_string(),
                         ResolveModelError::NotFound(m) => format!("model '{m}' not found"),
+                        ResolveModelError::KindMismatch {
+                            model,
+                            actual,
+                            expected,
+                        } => format!("model '{model}' has kind '{actual}' (expected '{expected}')"),
                     };
                     self.mark_wake_failed(model_id, my_gen, &msg);
                     phase_guard.disarm();
@@ -2125,7 +2170,7 @@ impl ModelManager {
             if !still_valid {
                 let shutting_down = guard.shutting_down;
                 drop(guard);
-                drop(loaded.engine);
+                drop(loaded.runtime);
                 (loaded.shutdown)();
                 return if shutting_down {
                     Err(ResolveModelError::ShuttingDown)
@@ -2137,8 +2182,12 @@ impl ModelManager {
             let now = Instant::now();
             guard.draining_models.remove(model_id);
             let slot = guard.slots.get_mut(model_id).expect("slot exists");
+            let loaded_kind = loaded.runtime.kind();
+            let kind_changed = slot.kind != loaded_kind || slot.spec.kind != loaded_kind;
             slot.phase = ResidencyPhase::Loaded;
-            slot.engine = Some(Arc::clone(&loaded.engine));
+            slot.kind = loaded_kind;
+            slot.spec.kind = loaded_kind;
+            slot.runtime = Some(loaded.runtime.clone());
             slot.shutdown = Some(loaded.shutdown);
             slot.context = Some(loaded.context);
             slot.max_concurrency = loaded.max_concurrency.max(1);
@@ -2170,12 +2219,29 @@ impl ModelManager {
             if guard.scheduled_wake.as_deref() == Some(model_id) {
                 guard.scheduled_wake = None;
             }
+            let updated_specs = kind_changed.then(|| {
+                guard
+                    .slots
+                    .values()
+                    .map(|s| s.spec.clone())
+                    .collect::<Vec<_>>()
+            });
             transition_guard.disarm();
             phase_guard.disarm();
             scheduled_guard.disarm();
             guard.recompute_cold_waiting();
             self.cv.notify_all();
             drop(guard);
+
+            if let Some(specs) = updated_specs {
+                if let Err(err) = self.persist_specs(&specs) {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Scheduler,
+                        model = model_id,
+                        "failed to persist updated model kind: {err}"
+                    );
+                }
+            }
 
             metal::log_info!(
                 metal::log::LogDomain::Scheduler,
@@ -2276,7 +2342,28 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use server::engine::{CancelToken, GenerateParams, Job, Overloaded, SamplingDefaults};
+    use server::engine::{
+        CancelToken, DecisionEngine, Engine, EngineError, GenerateParams, Job, Overloaded,
+        SamplingDefaults, SystemOneRequest, SystemOneResponse, SystemOneUsage,
+    };
+
+    struct DummyDecisionEngine;
+    impl DecisionEngine for DummyDecisionEngine {
+        fn decide(
+            &self,
+            request: SystemOneRequest,
+            _cancel: CancelToken,
+        ) -> Result<SystemOneResponse, EngineError> {
+            Ok(SystemOneResponse {
+                model: request.model,
+                answers: Vec::new(),
+                usage: SystemOneUsage::new(1),
+            })
+        }
+        fn context_size(&self) -> usize {
+            4096
+        }
+    }
 
     struct DummyEngine;
     impl Engine for DummyEngine {
@@ -2306,6 +2393,7 @@ mod tests {
 
     struct MockLoader {
         uma_by_name: Mutex<BTreeMap<String, u64>>,
+        kind_by_name: Mutex<BTreeMap<String, ModelKind>>,
         load_delay: Duration,
         shutdown_delay: Duration,
         max_concurrency: usize,
@@ -2320,6 +2408,7 @@ mod tests {
         fn new(load_delay: Duration) -> Self {
             Self {
                 uma_by_name: Mutex::new(BTreeMap::new()),
+                kind_by_name: Mutex::new(BTreeMap::new()),
                 load_delay,
                 shutdown_delay: Duration::ZERO,
                 max_concurrency: 4,
@@ -2347,19 +2436,34 @@ mod tests {
                 .unwrap()
                 .insert(name.to_string(), bytes);
         }
+
+        fn set_kind(&self, name: &str, kind: ModelKind) {
+            self.kind_by_name
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), kind);
+        }
     }
 
     impl ModelLoader for MockLoader {
         fn validate(
             &self,
-            _served_model_name: &str,
+            served_model_name: &str,
             arguments: &[String],
         ) -> Result<ValidatedModelSpec, String> {
             if arguments.is_empty() {
                 return Err("missing model arguments".to_string());
             }
+            let kind = self
+                .kind_by_name
+                .lock()
+                .unwrap()
+                .get(served_model_name)
+                .copied()
+                .unwrap_or(ModelKind::Generation);
             Ok(ValidatedModelSpec {
                 source_label: arguments.join(" "),
+                kind,
                 default_context: Some(4096),
                 max_concurrency: self.max_concurrency,
                 output_format: OutputFormat::QwenXml,
@@ -2379,6 +2483,13 @@ mod tests {
                 .get(served_model_name)
                 .copied()
                 .unwrap_or(10 * 1024 * 1024 * 1024);
+            let kind = self
+                .kind_by_name
+                .lock()
+                .unwrap()
+                .get(served_model_name)
+                .copied()
+                .unwrap_or(ModelKind::Generation);
             let delay = self.load_delay;
             let shutdown_delay = self.shutdown_delay;
             let max_concurrency = self.max_concurrency;
@@ -2389,6 +2500,7 @@ mod tests {
             let load_order = Arc::clone(&self.load_order);
             let model_name = served_model_name.to_string();
             Ok(PreparedModel {
+                kind,
                 estimated_uma_bytes: bytes,
                 context: 4096,
                 max_concurrency,
@@ -2403,8 +2515,14 @@ mod tests {
                     load_order.lock().unwrap().push(model_name);
                     let shutdowns_inner = Arc::clone(&shutdowns);
                     let live_inner = Arc::clone(&live);
+                    let runtime = match kind {
+                        ModelKind::Generation => ModelRuntime::Generation(Arc::new(DummyEngine)),
+                        ModelKind::Decision => {
+                            ModelRuntime::Decision(Arc::new(DummyDecisionEngine))
+                        }
+                    };
                     Ok(LoadedModelHandle {
-                        engine: Arc::new(DummyEngine),
+                        runtime,
                         shutdown: Box::new(move || {
                             if !shutdown_delay.is_zero() {
                                 std::thread::sleep(shutdown_delay);
@@ -3410,5 +3528,92 @@ mod tests {
             guard.recompute_cold_waiting();
         }
         drop(lease_fast);
+    }
+
+    #[test]
+    fn decision_model_kind_persists_across_restart_sleep_and_wake() {
+        let reg_path = temp_registry_path("decision-persist");
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(5)));
+        loader.set_kind("clef-flash", ModelKind::Decision);
+        loader.set_uma("clef-flash", 6 * 1024 * 1024 * 1024);
+
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        let attach_resp = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "clef-flash".to_string(),
+                arguments: vec!["--model".to_string(), "/tmp/clef-flash".to_string()],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        assert_eq!(attach_resp.model.kind, ModelKind::Decision);
+        assert_eq!(attach_resp.model.state, "sleeping");
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 0);
+
+        // Verify persisted JSON carries `"kind": "decision"`.
+        let persisted = load_persisted_registry(&reg_path).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].kind, ModelKind::Decision);
+
+        // Restart into a fresh manager: sleeping model retains `ModelKind::Decision`.
+        let shared = SharedModelManager(Arc::clone(&mgr));
+        let entry = shared.lookup_model("clef-flash").expect("entry exists");
+        assert_eq!(entry.kind, ModelKind::Decision);
+        assert_eq!(entry.capabilities(), &["systemone"]);
+
+        let restarted_loader = Arc::new(MockLoader::new(Duration::from_millis(5)));
+        restarted_loader.set_kind("clef-flash", ModelKind::Decision);
+        let restarted = ModelManager::new(
+            Arc::clone(&restarted_loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(1)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let shared_restarted = SharedModelManager(Arc::clone(&restarted));
+        assert_eq!(
+            shared_restarted.lookup_kind("clef-flash"),
+            Some(ModelKind::Decision)
+        );
+        assert_eq!(restarted_loader.loads.load(Ordering::SeqCst), 0);
+
+        // Wake on demand returns `ModelRuntime::Decision`.
+        let resolved = restarted
+            .acquire_model("clef-flash", RequestTokenEstimate::default(), no_cancel())
+            .expect("wake decision model");
+        assert_eq!(resolved.kind(), ModelKind::Decision);
+        assert!(resolved.runtime.as_decision().is_some());
+        assert!(resolved.runtime.as_generation().is_none());
+        drop(resolved);
+
+        // Idle reaper puts Decision model back to sleep while retaining `kind = Decision`.
+        let evicted = restarted.reap_idle_models(Instant::now() + Duration::from_secs(5));
+        assert_eq!(evicted, 1);
+        let status = shared_restarted.status();
+        assert_eq!(status.models[0].state, "sleeping");
+        assert_eq!(status.models[0].kind, ModelKind::Decision);
+
+        let _ = fs::remove_file(&reg_path);
     }
 }

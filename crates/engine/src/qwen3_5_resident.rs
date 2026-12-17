@@ -2022,14 +2022,15 @@ const CONFIG_FILE: &str = "config.json";
 /// silently truncate) and preserves the admission-time refusal reason
 /// for text-only checkpoints in its `Err` arm.
 #[derive(Debug, Clone)]
-struct VisualSurfaceFacts {
-    patch_size: u32,
-    temporal_patch_size: u32,
-    spatial_merge_size: u32,
-    image_token_id: u32,
-    video_token_id: u32,
-    vision_start_token_id: u32,
-    vision_end_token_id: u32,
+pub(crate) struct VisualSurfaceFacts {
+    pub(crate) patch_size: u32,
+    pub(crate) temporal_patch_size: u32,
+    pub(crate) spatial_merge_size: u32,
+    pub(crate) image_token_id: u32,
+    pub(crate) video_token_id: u32,
+    pub(crate) vision_start_token_id: u32,
+    pub(crate) vision_end_token_id: u32,
+    pub(crate) out_hidden_size: usize,
 }
 
 /// Fold a borrowed visual surface into owned facts, or capture the
@@ -2038,8 +2039,32 @@ struct VisualSurfaceFacts {
 /// planner's geometry, not as a separate fact — surfaces where
 /// `merge_side ≠ spatial_merge_size` are not produced by the
 /// upstream config pipeline.
-fn visual_surface_facts(config: &QwenConfig) -> Result<VisualSurfaceFacts, String> {
+pub(crate) fn visual_surface_facts(config: &QwenConfig) -> Result<VisualSurfaceFacts, String> {
     let surface = config.visual().map_err(|error| error.to_string())?;
+    let tower_cfg = qwen3_5::vision::VisionTowerConfig {
+        blocks: surface.vision.depth,
+        hidden: surface.vision.hidden_size,
+        heads: surface.vision.num_heads,
+        head_dim: surface
+            .vision
+            .hidden_size
+            .checked_div(surface.vision.num_heads)
+            .unwrap_or(0),
+        mlp: surface.vision.intermediate_size,
+        out_hidden: surface.out_hidden_size,
+        rope_theta: surface.vision.rope_parameters.rope_theta,
+        merge_size: surface.vision.spatial_merge_size,
+        hidden_act: if surface.vision.hidden_act == "gelu_pytorch_tanh" {
+            "gelu_pytorch_tanh"
+        } else {
+            "unknown"
+        },
+        temporal_patch: surface.vision.temporal_patch_size,
+        patch_size: surface.vision.patch_size,
+    };
+    tower_cfg
+        .validate_for(surface.out_hidden_size)
+        .map_err(|error| format!("vision tower config invalid: {error:?}"))?;
     let patch_size = u32::try_from(surface.vision.patch_size).map_err(|_| {
         format!(
             "the surface's patch_size {} does not fit u32",
@@ -2058,18 +2083,6 @@ fn visual_surface_facts(config: &QwenConfig) -> Result<VisualSurfaceFacts, Strin
             surface.vision.spatial_merge_size
         )
     })?;
-    // `merge_side` (upstream: `Config::visual().merge_side`) is the
-    // byte-column merge factor the planner derives from
-    // `patch_size × spatial_merge_size` (config.rs:370-377) — a
-    // different粒度 (byte column, not the patch grid factor) than the
-    // `spatial_merge_size` the encoder reads. The fold intentionally
-    // drops it: visual-surface facts only carry the patch grid
-    // quantities the position-table kernel divides by, so the byte
-    // merge factor has no consumer on the fold's output side. A
-    // future config pipeline that breaks the `merge_side =
-    // patch_size × spatial_merge_size` invariant would surface as a
-    // planner-side mismatch (R6-3 / R7-3 / R5c W4 — `geometry`
-    // carries the actual `(patch_size, spatial_merge_size)` triple).
     Ok(VisualSurfaceFacts {
         patch_size,
         temporal_patch_size,
@@ -2078,6 +2091,7 @@ fn visual_surface_facts(config: &QwenConfig) -> Result<VisualSurfaceFacts, Strin
         video_token_id: surface.video_token_id,
         vision_start_token_id: surface.vision_start_token_id,
         vision_end_token_id: surface.vision_end_token_id,
+        out_hidden_size: surface.out_hidden_size,
     })
 }
 
@@ -3199,10 +3213,10 @@ fn load_qwen_resident_with_options(
     // gone (R1 W1 close). Upload failure surfaces as `EngineError::Device`
     // with the failing step named; the engine does not open and the
     // caller cannot reach `serve()` — no per-encode fallback path.
-    if resident.visual_facts.is_ok() {
+    if let Ok(facts) = resident.visual_facts.clone() {
         let tower = qwen3_5::weights::Weights::open(directory)
             .map_err(|error| EngineError::Model(format!("weights open for tower: {error}")))?;
-        let folded = load_tower_weights(&tower)
+        let folded = load_tower_weights(&tower, facts.out_hidden_size)
             .map_err(|error| EngineError::Model(format!("visual tower load: {error}")))?;
         // Open-period upload of the folded BF16/f32 tensor set onto the
         // model device. ~879 MiB BF16 + ~24 MiB f32; runs on the same
@@ -3233,39 +3247,15 @@ fn load_qwen_resident_with_options(
             ),
         }
 
-        // T12 R2 — wire the visual-feature cache (F8). The cache reads its
-        // `out_hidden_size` from the folded visual surface facts, not from a
-        // hardcoded 5120 (R2 ordering rule 3, the hard rule against
-        // hardcoding the merger output width). The standing admission gate
-        // for the per-request transient reservation is its own `Admission`
-        // instance: the prefix cache's gate already bounds KV/snapshot
-        // demand; the visual cache's gates bounds feature demand. The
-        // session id matches the engine's single-session model.
-        //
-        // F7: The previous `match resident.visual_facts.as_ref() { Ok(_)
-        // => {} Err(reason) => return }` was a redundant double-check —
-        // we've already entered this branch under `visual_facts.is_ok()`,
-        // so we use `if let Ok(...)` directly on the `Result` rather
-        // than chaining `is_ok()` and a blind `.expect()` (the latter
-        // trips `clippy::expect_used` as redundant-after-is_ok).
-        let _facts = match resident.visual_facts.as_ref() {
-            Ok(facts) => facts,
-            Err(reason) => {
-                // Defensive: the surrounding `if is_ok()` makes this
-                // unreachable, but the `match` keeps the type-checker
-                // happy without a `.expect()`.
-                return Err(EngineError::Model(format!(
-                    "visual_facts unexpectedly Err after is_ok guard: {reason}"
-                )));
-            }
-        };
+        let out_hidden_size_u32 = u32::try_from(facts.out_hidden_size).map_err(|_| {
+            EngineError::Model(format!(
+                "visual out_hidden_size {} does not fit u32",
+                facts.out_hidden_size
+            ))
+        })?;
         let config = VisualCacheConfig {
             max_bytes: 1 << 30, // 1 GiB aggregate budget; configurable later
-            // R2 ordering rule 3 (hard): read the merger width from the
-            // surface's own constant, not a hardcoded `5120`. The constant
-            // moves with the model; a hardcoded literal would silently
-            // drift when the surface changes.
-            out_hidden_size: qwen3_5::vision::VISION_OUT_HIDDEN as u32,
+            out_hidden_size: out_hidden_size_u32,
         };
         let storage: Box<dyn crate::visual_cache::VisualFeatureStorage> =
             Box::new(MetalVisualFeatureStorage::new());
@@ -3281,10 +3271,10 @@ fn load_qwen_resident_with_options(
             cache::admission::SessionId(1),
         ));
         let token_ids = VisionTokenIds {
-            vision_start: _facts.vision_start_token_id,
-            vision_end: _facts.vision_end_token_id,
-            image_pad: _facts.image_token_id,
-            video_pad: _facts.video_token_id,
+            vision_start: facts.vision_start_token_id,
+            vision_end: facts.vision_end_token_id,
+            image_pad: facts.image_token_id,
+            video_pad: facts.video_token_id,
         };
         let gpu_patchify = resident
             .tower_device
@@ -3298,7 +3288,7 @@ fn load_qwen_resident_with_options(
                 |spelling| resident.tokenizer.id_of(spelling),
             ) {
                 if let Ok(pool) = VisualPreprocessPool::with_gpu_patchify(
-                    _facts,
+                    &facts,
                     spellings,
                     resident.tower_weights.clone(),
                     gpu_patchify,
@@ -5026,12 +5016,16 @@ impl QwenResident {
         produced_buffer: &metal::nn::Buffer,
     ) {
         let now_ms = cold_unix_ms();
+        let out_hidden = self
+            .visual_facts
+            .as_ref()
+            .map_or(qwen3_5::vision::VISION_OUT_HIDDEN, |f| f.out_hidden_size);
         let Some(engine_cache) = self.visual_engine_cache.as_mut() else {
             return;
         };
         let key = visual_cache_key(engine_cache, plan, rgb);
         let bytes_in = (merged_rows as u64)
-            .saturating_mul(qwen3_5::vision::VISION_OUT_HIDDEN as u64)
+            .saturating_mul(out_hidden as u64)
             .saturating_mul(4);
         let buf_arc: Arc<dyn crate::visual_cache::VisualFeatureBuffer> =
             Arc::new(MetalVisualFeatureBuffer::new(
@@ -5348,15 +5342,20 @@ impl QwenResident {
             .filter_map(|plan_index| admission.plans.get(plan_index)?.merged_tokens())
             .sum();
 
+        let out_hidden = self
+            .visual_facts
+            .as_ref()
+            .map_or(qwen3_5::vision::VISION_OUT_HIDDEN, |f| f.out_hidden_size);
         let mut reservation = None;
         if unconsumed_visual_tokens > 0 {
             if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
-                let reserve_res = vision_peak_breakdown(&admission).and_then(|breakdown| {
-                    let peak = peak_request_from_breakdown(&breakdown);
-                    engine_cache
-                        .peak_reservation(peak, &breakdown)
-                        .map_err(|refused| GenerationError::Device(format!("{refused}")))
-                });
+                let reserve_res =
+                    vision_peak_breakdown_for(&admission, out_hidden).and_then(|breakdown| {
+                        let peak = peak_request_from_breakdown(&breakdown);
+                        engine_cache
+                            .peak_reservation(peak, &breakdown)
+                            .map_err(|refused| GenerationError::Device(format!("{refused}")))
+                    });
                 match reserve_res {
                     Ok(res) => reservation = Some(res),
                     Err(error) => {
@@ -10930,9 +10929,13 @@ impl QwenResident {
             .into_iter()
             .filter_map(|plan_index| admission.plans.get(plan_index)?.merged_tokens())
             .sum();
+        let out_hidden = self
+            .visual_facts
+            .as_ref()
+            .map_or(qwen3_5::vision::VISION_OUT_HIDDEN, |f| f.out_hidden_size);
         if total_visual_merged_tokens > 0 {
             if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
-                let breakdown = vision_peak_breakdown(admission)?;
+                let breakdown = vision_peak_breakdown_for(admission, out_hidden)?;
                 let peak = peak_request_from_breakdown(&breakdown);
                 let reservation = engine_cache
                     .peak_reservation(peak, &breakdown)
@@ -17106,8 +17109,16 @@ pub struct VisionPeakBreakdown {
 /// `plan_vision_tower` is a pure function (no device state, no
 /// allocation): it is the right place to compute the demand *before*
 /// the encoder runs and *after* the admission has settled the grid.
+#[cfg(test)]
 pub(crate) fn vision_peak_breakdown(
     admission: &VisualAdmission,
+) -> Result<VisionPeakBreakdown, GenerationError> {
+    vision_peak_breakdown_for(admission, qwen3_5::vision::VISION_OUT_HIDDEN)
+}
+
+pub(crate) fn vision_peak_breakdown_for(
+    admission: &VisualAdmission,
+    out_hidden_size: usize,
 ) -> Result<VisionPeakBreakdown, GenerationError> {
     let mut feature_total: u64 = 0;
     let mut staging_total: u64 = 0;
@@ -17131,8 +17142,10 @@ pub(crate) fn vision_peak_breakdown(
                 "vision admission: cu_seqlens_for_visual_grid refused: {error}"
             ))
         })?;
-        let tower = qwen3_5::vision::plan_vision_tower(qwen_grid, &cu_seqlens)
-            .map_err(|error| map_vision_plan_error("vision admission: plan_vision_tower", error))?;
+        let tower = qwen3_5::vision::plan_vision_tower_for(out_hidden_size, qwen_grid, &cu_seqlens)
+            .map_err(|error| {
+                map_vision_plan_error("vision admission: plan_vision_tower_for", error)
+            })?;
 
         // feature_i — slot bytes of the merger's output
         let feature_i = (tower.merged_rows as u64)
@@ -17549,6 +17562,7 @@ pub(crate) struct MergerTensors {
 /// weights and fits within the ~0.9 GB budget documented in the handoff.
 #[derive(Debug)]
 pub(crate) struct TowerWeights {
+    pub out_hidden_size: usize,
     pub patch_embed_weight: Vec<u8>,
     pub patch_embed_bias: Vec<f32>,
     pub pos_embed_weight: Vec<f32>,
@@ -17604,10 +17618,11 @@ enum TensorBytes {
 /// the first surface for a schema problem.
 pub(crate) fn load_tower_weights(
     weights: &qwen3_5::weights::Weights,
+    out_hidden_size: usize,
 ) -> Result<TowerWeights, String> {
-    use qwen3_5::vision::{validate_visual_schema, VisionResolverReport};
+    use qwen3_5::vision::{validate_visual_schema_for, VisionResolverReport};
     let mut report = VisionResolverReport::default();
-    validate_visual_schema(weights, &mut report)
+    validate_visual_schema_for(out_hidden_size, weights, &mut report)
         .map_err(|error| format!("visual schema validation failed: {error:?}"))?;
 
     let patch_embed_tensor = weights
@@ -17749,14 +17764,14 @@ pub(crate) fn load_tower_weights(
     let merger_fc2_weight = read_visual_tensor(
         weights,
         "model.visual.merger.linear_fc2.weight",
-        &[5120, 4608],
+        &[out_hidden_size, 4608],
         DtypeRole::RawBf16,
     )
     .and_then(raw_from)?;
     let merger_fc2_bias = read_visual_tensor(
         weights,
         "model.visual.merger.linear_fc2.bias",
-        &[5120],
+        &[out_hidden_size],
         DtypeRole::F32Upcast,
     )
     .and_then(f32_from)?;
@@ -17770,6 +17785,7 @@ pub(crate) fn load_tower_weights(
     };
 
     Ok(TowerWeights {
+        out_hidden_size,
         patch_embed_weight,
         patch_embed_bias,
         pos_embed_weight,
@@ -17880,7 +17896,7 @@ fn build_preprocessed_slot(
     tower: Option<&TowerWeights>,
     gpu_patchify: bool,
 ) -> Result<Option<PreprocessedSlot>, GenerationError> {
-    use qwen3_5::vision::{interpolate_position_embedding, plan_vision_tower};
+    use qwen3_5::vision::{interpolate_position_embedding, plan_vision_tower_for};
 
     let Some(tower) = tower else {
         return Ok(None);
@@ -17906,8 +17922,8 @@ fn build_preprocessed_slot(
             "produce_visual_features: cu_seqlens_for_visual_grid refused: {error}"
         ))
     })?;
-    let tower_plan = plan_vision_tower(qwen_grid, &cu_seqlens)
-        .map_err(|error| map_vision_plan_error("plan_vision_tower", error))?;
+    let tower_plan = plan_vision_tower_for(tower.out_hidden_size, qwen_grid, &cu_seqlens)
+        .map_err(|error| map_vision_plan_error("plan_vision_tower_for", error))?;
     cross_check_placeholder_count(
         u32::try_from(placeholder_count).map_err(|_| {
             GenerationError::InvalidRequest(format!(
@@ -18034,7 +18050,7 @@ fn build_preprocessed_slot(
 /// Guarded by `tower_encode_lock` so concurrent visual requests serialize their
 /// tower submits without re-allocating ~150 MiB of transient Metal buffers per image.
 #[derive(Default)]
-struct VisionScratchArena {
+pub(crate) struct VisionScratchArena {
     pixels: Option<metal::nn::Buffer>,
     rope_cos: Option<metal::nn::Buffer>,
     rope_sin: Option<metal::nn::Buffer>,
@@ -18082,7 +18098,7 @@ pub(crate) fn produce_visual_features_with_preprocessed(
     produce_visual_features_with_arena(device, tower, uploaded, plan, rgb, preprocessed, None)
 }
 
-fn produce_visual_features_with_arena(
+pub(crate) fn produce_visual_features_with_arena(
     device: &metal::nn::Device,
     tower: &TowerWeights,
     uploaded: &UploadedWeights,
@@ -18584,7 +18600,7 @@ pub(crate) static UPLOAD_TOWER_WEIGHTS_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// period to reach into `produce_visual_features`'s private
 /// upload paths; keeping it as the single, named implementation
 /// matches the "one source of truth for weight upload" rule.
-fn upload_tower_weights(
+pub(crate) fn upload_tower_weights(
     device: &metal::nn::Device,
     tower: &TowerWeights,
 ) -> Result<UploadedWeights, GenerationError> {
@@ -19552,7 +19568,7 @@ fn kernel_list_for_open_with_lane(visual: bool, ane_prefill: bool) -> Vec<&'stat
 /// This list is the tower's alone: the second device exists to give the
 /// tower a queue of its own, so it compiles only what the tower
 /// dispatches.
-fn tower_device_kernels() -> Vec<&'static str> {
+pub(crate) fn tower_device_kernels() -> Vec<&'static str> {
     let mut kernels: Vec<&'static str> = qwen3_5::vision::VISION_TOWER_KERNELS.to_vec();
     if !kernels.contains(&metal::dflash::ADD_KERNEL) {
         kernels.push(metal::dflash::ADD_KERNEL);
@@ -19567,7 +19583,7 @@ fn tower_device_kernels() -> Vec<&'static str> {
 /// slot's pixel bytes in request order. Both halves are needed for
 /// correct cache equality: a 64-bit digest cannot distinguish two
 /// inputs whose identities happen to land on the same hash.
-fn visual_cache_key(
+pub(crate) fn visual_cache_key(
     engine_cache: &VisualEngineCache,
     plan: &vision::VisualPlan,
     rgb: &DecodedRgb,
@@ -21354,6 +21370,7 @@ mod tests {
             video_token_id: 103,
             vision_start_token_id: 100,
             vision_end_token_id: 101,
+            out_hidden_size: qwen3_5::vision::VISION_OUT_HIDDEN,
         });
         let request = image_visual_request(crate::request::VisualSource::Inline(tiny_png()));
         let outcome = reject_unserved(&request, &facts);
@@ -22106,6 +22123,7 @@ mod vision_tests {
             video_token_id: 103,
             vision_start_token_id: 100,
             vision_end_token_id: 101,
+            out_hidden_size: qwen3_5::vision::VISION_OUT_HIDDEN,
         });
         let request = image_visual_request(crate::request::VisualSource::Inline(tiny_png()));
         let outcome = reject_unserved(&request, &facts);
@@ -25892,10 +25910,12 @@ mod vision_tests {
             vision_end_token_id: ids.vision_end,
             image_token_id: ids.image_pad,
             video_token_id: ids.video_pad,
+            out_hidden_size: qwen3_5::vision::VISION_OUT_HIDDEN,
         };
         let (decode, encode) = spellings_mock();
         let spellings = recover_spellings(&ids, decode, encode).unwrap();
         let dummy_tower = Arc::new(TowerWeights {
+            out_hidden_size: qwen3_5::vision::VISION_OUT_HIDDEN,
             patch_embed_weight: vec![0u8; 1152 * 1536 * 2],
             patch_embed_bias: vec![0.0f32; 1152],
             pos_embed_weight: (0..2304 * 1152)

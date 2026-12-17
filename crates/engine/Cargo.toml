@@ -50,6 +50,8 @@ spec = { path = "../spec" }
 # The drafter itself. The engine opens it once, keeps it resident beside the
 # target and borrows the target's vocabulary through it.
 dflash2 = { path = "../models/dflash2" }
+# The backbone-agnostic SystemOne/Clef decision head.
+joint_schema = { path = "../models/joint_schema" }
 # The device layer, used only to tell one device error apart from the rest so
 # a fully masked row is reported as the request's failure. It never appears in
 # this crate's public API, which is why the handle can carry no Metal type.

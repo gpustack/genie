@@ -310,7 +310,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Create backbone-agnostic workspace crate `crates/models/joint_schema` (mirroring `crates/models/dflash2`; library depends only on `metal`, `serde`, `serde_json` with zero runtime coupling to `qwen3_5`); load `joint_head.safetensors` via aligned buffer copies with load-time `F32` upcast of 1-D norms/biases and 0-D scalars (passing odd `offset % 4 == 2` torture test); implement exact `encode_record` (piecewise BPE via tokenizer callback, recursive `BTreeMap` compact JSON `render()`, single-pass longest-key-first `assets` substitution, atomic visual-span `max_length` truncation, `noul`/`choice`/`score` rules); accept backbone-gathered lexical option embeddings (`embed_gather_{q4,q5,q6,q8,bf16}` without `lm_head` matmul) and projected BF16 `memory`; dispatch `JointSchemaHead` across both Apple8 and Apple10; pass live BF16 oracle parity against `joint_schema_model.py` (`100.0%` argmax, `<= 1e-3` prob error, `<= 1e-2` logit error on `T > 1024`, mixed primitives, and `4096`-width images).
       Verify: `cargo test -p joint_schema`
 
-- [ ] **T7 · Clef Decision Resident, 3-track `(KV, GDN, memory)` prefix cache, sleep/wake lifecycle, and `genie` CLI/Registry/Planner wiring**
+- [x] **T7 · Clef Decision Resident, 3-track `(KV, GDN, memory)` prefix cache, sleep/wake lifecycle, and `genie` CLI/Registry/Planner wiring**
       Blocked by: T5, T6
       Owns: `crates/engine/Cargo.toml`, `crates/engine/src/**`, `crates/engine/tests/**`, `crates/genie/Cargo.toml`, `crates/genie/src/**`, `crates/genie/tests/**`
       Gate: review

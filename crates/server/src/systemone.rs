@@ -475,12 +475,14 @@ impl<'de> Deserialize<'de> for RawValueOrOrderedObject {
     }
 }
 
+struct RawQuestionObject {
+    kind: Option<Value>,
+    instructions: Option<Value>,
+    criteria: Option<RawValueOrOrderedObject>,
+}
+
 enum RawQuestionEntry {
-    Object {
-        kind: Option<Value>,
-        instructions: Option<Value>,
-        criteria: Option<RawValueOrOrderedObject>,
-    },
+    Object(Box<RawQuestionObject>),
     NonObject,
 }
 
@@ -534,11 +536,11 @@ impl<'de> Deserialize<'de> for RawQuestionEntry {
                         }
                     }
                 }
-                Ok(RawQuestionEntry::Object {
+                Ok(RawQuestionEntry::Object(Box::new(RawQuestionObject {
                     kind,
                     instructions,
                     criteria,
-                })
+                })))
             }
         }
         deserializer.deserialize_any(V)
@@ -598,15 +600,17 @@ impl<'de> Deserialize<'de> for RawQuestionsField {
     }
 }
 
+struct RawRootObject {
+    model: Option<Value>,
+    state: Option<Value>,
+    questions: Option<RawQuestionsField>,
+    assets: Option<RawValueOrOrderedObject>,
+    images: Option<Value>,
+    videos: Option<Value>,
+}
+
 enum RawRoot {
-    Object {
-        model: Option<Value>,
-        state: Option<Value>,
-        questions: Option<RawQuestionsField>,
-        assets: Option<RawValueOrOrderedObject>,
-        images: Option<Value>,
-        videos: Option<Value>,
-    },
+    Object(Box<RawRootObject>),
     NonObject,
 }
 
@@ -665,14 +669,14 @@ impl<'de> Deserialize<'de> for RawRoot {
                         }
                     }
                 }
-                Ok(RawRoot::Object {
+                Ok(RawRoot::Object(Box::new(RawRootObject {
                     model,
                     state,
                     questions,
                     assets,
                     images,
                     videos,
-                })
+                })))
             }
         }
         deserializer.deserialize_any(V)
@@ -709,16 +713,16 @@ fn parse_question(
     question_id: &str,
     entry: RawQuestionEntry,
 ) -> Result<SystemOneQuestion, SystemOneError> {
-    let RawQuestionEntry::Object {
-        kind,
-        instructions,
-        criteria,
-    } = entry
-    else {
+    let RawQuestionEntry::Object(raw) = entry else {
         return Err(SystemOneError::bad_request(format!(
             "'questions.{question_id}' must be a JSON object"
         )));
     };
+    let RawQuestionObject {
+        kind,
+        instructions,
+        criteria,
+    } = *raw;
 
     let type_field = format!("questions.{question_id}.type");
     let kind_str = kind.as_ref().and_then(Value::as_str).ok_or_else(|| {
@@ -847,19 +851,19 @@ pub fn parse_systemone_request(body: &[u8]) -> Result<SystemOneRequest, SystemOn
     let root: RawRoot = serde_json::from_slice(body).map_err(|error| {
         SystemOneError::bad_request(format!("Invalid JSON in request body: {error}"))
     })?;
-    let RawRoot::Object {
+    let RawRoot::Object(raw) = root else {
+        return Err(SystemOneError::bad_request(
+            "The request body must be a JSON object",
+        ));
+    };
+    let RawRootObject {
         model,
         state,
         questions,
         assets,
         images,
         videos,
-    } = root
-    else {
-        return Err(SystemOneError::bad_request(
-            "The request body must be a JSON object",
-        ));
-    };
+    } = *raw;
 
     let model = match model {
         None => {

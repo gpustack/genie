@@ -16,8 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use server::engine::{
-    CancelToken, Engine, EngineError, FinishReason, GenerateParams, Job, Overloaded,
-    Role as ServerRole, SamplingDefaults, StreamEvent, ToolChoiceDirective, Usage,
+    CancelToken, DecisionEngine, Engine, EngineError, EngineErrorKind, FinishReason,
+    GenerateParams, Job, Overloaded, Role as ServerRole, SamplingDefaults, StreamEvent,
+    SystemOneAnswer, SystemOneImageInput, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
+    SystemOneUsage, ToolChoiceDirective, Usage,
 };
 
 /// A resident engine handle behind the server seam.
@@ -69,6 +71,181 @@ impl ResidentEngine {
     /// Shut down the underlying [`engine::Engine`] and join its execution thread.
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+/// A resident non-autoregressive Clef decision engine behind the server seam.
+#[derive(Debug, Clone)]
+pub struct ResidentDecisionEngine {
+    inner: engine::ClefEngine,
+}
+
+impl ResidentDecisionEngine {
+    /// Open a Clef decision checkpoint directory with explicit [`engine::EngineOpenOptions`].
+    pub fn open_with_options(
+        directory: &std::path::Path,
+        config: engine::EngineConfig,
+        options: engine::EngineOpenOptions,
+    ) -> Result<Self, String> {
+        let inner = engine::ClefEngine::open_with_options(directory, config, options)
+            .map_err(|error| error.to_string())?;
+        Ok(Self { inner })
+    }
+
+    /// Shut down the underlying [`engine::ClefEngine`] and join its execution thread.
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+}
+
+impl DecisionEngine for ResidentDecisionEngine {
+    fn decide(
+        &self,
+        request: SystemOneRequest,
+        cancel: CancelToken,
+    ) -> Result<SystemOneResponse, EngineError> {
+        let decision_request = build_decision_request(request)?;
+        let response =
+            self.inner
+                .decide(decision_request, cancel)
+                .map_err(|failure| match failure {
+                    engine::DecisionFailure::Engine(engine::EngineError::QueueFull {
+                        capacity,
+                    }) => EngineError::overloaded(format!(
+                        "the decision engine queue holds {capacity} waiting requests and is full"
+                    )),
+                    engine::DecisionFailure::Engine(engine::EngineError::Overloaded(reason)) => {
+                        EngineError::overloaded(reason)
+                    }
+                    engine::DecisionFailure::Engine(engine::EngineError::WorkerGone) => {
+                        EngineError::overloaded("the decision engine execution thread has stopped")
+                    }
+                    engine::DecisionFailure::Engine(other) => EngineError {
+                        kind: EngineErrorKind::Device,
+                        message: other.to_string(),
+                    },
+                    engine::DecisionFailure::Request(err) => engine_failure(err),
+                })?;
+        Ok(map_decision_response(response))
+    }
+
+    fn context_size(&self) -> usize {
+        self.inner.info().context
+    }
+}
+
+fn extract_inline_image_bytes(
+    input: SystemOneImageInput,
+    context: &str,
+) -> Result<Vec<u8>, EngineError> {
+    match input {
+        SystemOneImageInput::Inline { data, .. } => Ok(data),
+        SystemOneImageInput::Url(url) => Err(EngineError {
+            kind: EngineErrorKind::InvalidRequest,
+            message: format!("unresolved remote image URL '{url}' in {context}"),
+        }),
+    }
+}
+
+fn build_decision_request(
+    request: SystemOneRequest,
+) -> Result<engine::DecisionRequest, EngineError> {
+    let questions = request
+        .questions
+        .into_iter()
+        .map(|(id, q)| {
+            let mapped = match q {
+                SystemOneQuestion::Noul {
+                    instructions,
+                    criteria,
+                } => engine::QuestionSpec::Noul {
+                    instructions,
+                    criteria: criteria.map(|c| engine::NoulCriteria {
+                        when_true: c.when_true,
+                        when_false: c.when_false,
+                    }),
+                },
+                SystemOneQuestion::Choice {
+                    instructions,
+                    criteria,
+                } => engine::QuestionSpec::Choice {
+                    instructions,
+                    criteria,
+                },
+                SystemOneQuestion::Score {
+                    instructions,
+                    criteria,
+                } => engine::QuestionSpec::Score {
+                    instructions,
+                    criteria,
+                },
+            };
+            (id, mapped)
+        })
+        .collect();
+
+    let mut assets = Vec::with_capacity(request.assets.len());
+    for asset in request.assets {
+        let image_bytes =
+            extract_inline_image_bytes(asset.image, &format!("asset '{}'", asset.key))?;
+        assets.push(engine::DecisionAsset {
+            key: asset.key,
+            image_bytes,
+        });
+    }
+
+    let mut images = Vec::with_capacity(request.images.len());
+    for (idx, image) in request.images.into_iter().enumerate() {
+        images.push(extract_inline_image_bytes(
+            image,
+            &format!("images[{idx}]"),
+        )?);
+    }
+
+    Ok(engine::DecisionRequest {
+        model: request.model,
+        state: request.state,
+        questions,
+        assets,
+        images,
+    })
+}
+
+fn map_decision_response(response: engine::DecisionResponse) -> SystemOneResponse {
+    let answers = response
+        .answers
+        .into_iter()
+        .map(|(id, answer)| {
+            let mapped = match answer {
+                engine::DecisionAnswer::Noul { noul } => SystemOneAnswer::Noul { noul },
+                engine::DecisionAnswer::Choice {
+                    choice,
+                    confidence,
+                    probabilities,
+                } => SystemOneAnswer::Choice {
+                    choice,
+                    confidence,
+                    probabilities,
+                },
+                engine::DecisionAnswer::Score {
+                    score,
+                    confidence,
+                    legend,
+                    probabilities,
+                } => SystemOneAnswer::Score {
+                    score,
+                    confidence,
+                    legend,
+                    probabilities,
+                },
+            };
+            (id, mapped)
+        })
+        .collect();
+    SystemOneResponse {
+        model: response.model,
+        answers,
+        usage: SystemOneUsage::new(response.input_tokens),
     }
 }
 

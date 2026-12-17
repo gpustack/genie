@@ -72,6 +72,7 @@
 
 #![warn(missing_docs)]
 
+mod clef_resident;
 mod config;
 mod engine;
 mod error;
@@ -96,6 +97,10 @@ mod visual_cache;
 /// The cold-restore session: the verification kit for the cold tier's wiring.
 pub mod cold_session;
 
+pub use clef_resident::{
+    compute_visual_prefix_salt, detect_clef_directory, is_clef_directory, ClefEngine,
+    DecisionAnswer, DecisionAsset, DecisionFailure, DecisionRequest, DecisionResponse,
+};
 pub use config::{
     CachedStateFormat, DecodeMlp, EngineConfig, EngineOpenOptions, ExpertResidencyPolicy,
     SpeculativeConfig,
@@ -104,6 +109,8 @@ pub use engine::{Engine, EVENT_QUEUE_CAPACITY, GROUP_LIMIT};
 pub use error::{EngineError, GenerationError};
 pub use hy4_flash_resident::is_hy4_flash_directory;
 pub use info::EngineInfo;
+/// Decision schema types re-exported so `genie` and callers share one contract.
+pub use joint_schema::{JointHeadConfig, JointHeadDetection, NoulCriteria, QuestionSpec};
 pub use memory_guard::{
     MacOsMemoryPressure, MemoryGuard, MemoryPressureLevel, MemoryPressureSource, ShedAction,
 };

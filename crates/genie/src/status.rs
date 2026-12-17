@@ -1071,6 +1071,12 @@ fn natural_attached_table_width(models: &[ManagedModelInfo]) -> usize {
         .max()
         .unwrap_or(14)
         .max("ATTACHED MODEL".len());
+    let kind_w = models
+        .iter()
+        .map(|m| m.kind.as_str().len())
+        .max()
+        .unwrap_or(8)
+        .max("KIND".len());
     let state_w = models
         .iter()
         .map(|m| m.state.len())
@@ -1113,7 +1119,21 @@ fn natural_attached_table_width(models: &[ManagedModelInfo]) -> usize {
         .max()
         .unwrap_or(6)
         .max("SOURCE".len());
-    2 + name_w + 2 + state_w + 2 + req_w + 2 + ctx_w + 2 + uma_w + 2 + idle_w + 2 + source_w
+    2 + name_w
+        + 2
+        + kind_w
+        + 2
+        + state_w
+        + 2
+        + req_w
+        + 2
+        + ctx_w
+        + 2
+        + uma_w
+        + 2
+        + idle_w
+        + 2
+        + source_w
 }
 
 /// Plan `genie ps` process-table columns for `cols`, keeping `MODEL` untruncated first
@@ -1277,6 +1297,12 @@ fn render_attached_models_section(
         .max()
         .unwrap_or(5)
         .max("ATTACHED MODEL".len());
+    let kind_w = models
+        .iter()
+        .map(|m| m.kind.as_str().len())
+        .max()
+        .unwrap_or(8)
+        .max("KIND".len());
     let state_w = models
         .iter()
         .map(|m| m.state.chars().count())
@@ -1317,6 +1343,7 @@ fn render_attached_models_section(
     const GAP: usize = 2;
     let core_non_name = 2 + GAP + state_w + GAP + req_w;
     let mut name_w = nat_name;
+    let mut show_kind = false;
     let mut show_uma = false;
     let mut show_ctx = false;
     let mut show_idle = false;
@@ -1327,6 +1354,10 @@ fn render_attached_models_section(
         name_w = cols.saturating_sub(core_non_name).max(12);
     } else {
         let mut rem = cols - (core_non_name + name_w);
+        if rem >= GAP + kind_w {
+            show_kind = true;
+            rem -= GAP + kind_w;
+        }
         if rem >= GAP + uma_w {
             show_uma = true;
             rem -= GAP + uma_w;
@@ -1345,11 +1376,12 @@ fn render_attached_models_section(
         }
     }
 
-    let mut hdr = vec![
-        format!("{:<w$}", "ATTACHED MODEL", w = name_w),
-        format!("{:<w$}", "STATE", w = state_w),
-        format!("{:>w$}", "REQ", w = req_w),
-    ];
+    let mut hdr = vec![format!("{:<w$}", "ATTACHED MODEL", w = name_w)];
+    if show_kind {
+        hdr.push(format!("{:<w$}", "KIND", w = kind_w));
+    }
+    hdr.push(format!("{:<w$}", "STATE", w = state_w));
+    hdr.push(format!("{:>w$}", "REQ", w = req_w));
     if show_ctx {
         hdr.push(format!("{:>w$}", "CTX", w = ctx_w));
     }
@@ -1385,15 +1417,16 @@ fn render_attached_models_section(
         } else {
             state_plain
         };
-        let mut parts = vec![
-            format!(
-                "{:<w$}",
-                truncate_ellipsis(&model.served_model_name, name_w),
-                w = name_w
-            ),
-            state_col,
-            format!("{:>w$}", model.active_requests, w = req_w),
-        ];
+        let mut parts = vec![format!(
+            "{:<w$}",
+            truncate_ellipsis(&model.served_model_name, name_w),
+            w = name_w
+        )];
+        if show_kind {
+            parts.push(format!("{:<w$}", model.kind.as_str(), w = kind_w));
+        }
+        parts.push(state_col);
+        parts.push(format!("{:>w$}", model.active_requests, w = req_w));
         if show_ctx {
             let ctx_str = model
                 .context
@@ -1920,6 +1953,7 @@ mod tests {
             attached_models: vec![ManagedModelInfo {
                 served_model_name: "qwen4".to_string(),
                 source: "hf:gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic".to_string(),
+                kind: server::engine::ModelKind::Generation,
                 state: "loaded".to_string(),
                 active_requests: 0,
                 estimated_uma_bytes: 24 * 1024 * 1024 * 1024,
@@ -2022,5 +2056,52 @@ mod tests {
         assert_eq!(status.manifest_count, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_report_displays_decision_model_kind_column() {
+        let snap = GenieStatusSnapshot {
+            rows: vec![],
+            attached_models: vec![ManagedModelInfo {
+                served_model_name: "clef-flash".to_string(),
+                source: "/tmp/clef-flash".to_string(),
+                kind: server::engine::ModelKind::Decision,
+                state: "sleeping".to_string(),
+                active_requests: 0,
+                estimated_uma_bytes: 0,
+                context: Some(32768),
+                max_concurrency: 4,
+                idle_timeout_secs: Some(600),
+                last_active_secs_ago: None,
+                last_error: None,
+            }],
+            total_rss_bytes: 0,
+            total_cpu_percent: 0.0,
+            host_cpu_cores: Some(16),
+            load_avg: None,
+            total_uma_bytes: Some(64 * 1024 * 1024 * 1024),
+            gpu: None,
+            cold_cache: ColdCacheStatus {
+                dir: PathBuf::from("/tmp/prefix-cache"),
+                exists: false,
+                used_bytes: 0,
+                quota_bytes: DEFAULT_COLD_QUOTA_BYTES,
+                disk_total_bytes: None,
+                disk_used_bytes: None,
+                namespace_count: 0,
+                file_count: 0,
+                chunk_count: 0,
+                manifest_count: 0,
+            },
+        };
+        let rendered = format_status_report(&snap, 120, false, None);
+        assert!(
+            rendered.contains("KIND"),
+            "expected KIND header:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("decision"),
+            "expected decision kind in attached models table:\n{rendered}"
+        );
     }
 }

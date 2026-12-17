@@ -1688,6 +1688,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         (ModelSource::HfRepo(_), Some(path)) => path,
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
+    guard_generate_model_dir(&model_dir)?;
     if let Some(drafter_path) = downloaded_drafter {
         options.speculative.drafter = Some(drafter_path);
         options.speculative.drafter_hf = None;
@@ -5708,6 +5709,53 @@ fn cache_command(arguments: &[String]) -> Result<(), String> {
     }
 }
 
+fn detect_model_kind(directory: &Path) -> Result<server::engine::ModelKind, String> {
+    match joint_schema::detect_joint_head(directory).map_err(|err| {
+        format!(
+            "invalid Clef decision head in '{}': {err}",
+            directory.display()
+        )
+    })? {
+        joint_schema::JointHeadDetection::Absent => Ok(server::engine::ModelKind::Generation),
+        joint_schema::JointHeadDetection::Incomplete(reason) => {
+            Err(format!("incomplete Clef decision checkpoint: {reason}"))
+        }
+        joint_schema::JointHeadDetection::Present(head_cfg) => {
+            let config_path = directory.join("config.json");
+            let raw = std::fs::read_to_string(&config_path)
+                .map_err(|err| format!("cannot read '{}': {err}", config_path.display()))?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|err| format!("invalid JSON in '{}': {err}", config_path.display()))?;
+            if let Some(text_hidden) = parsed
+                .get("text_config")
+                .and_then(|tc| tc.get("hidden_size"))
+                .or_else(|| parsed.get("hidden_size"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            {
+                head_cfg
+                    .validate_hidden_size(text_hidden)
+                    .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
+            }
+            Ok(server::engine::ModelKind::Decision)
+        }
+    }
+}
+
+fn guard_generate_model_dir(model_dir: &Path) -> Result<(), String> {
+    if detect_model_kind(model_dir)? == server::engine::ModelKind::Decision {
+        return Err(format!(
+            "'{}' is a non-autoregressive Decision model (JointSchemaHead); \
+             `genie generate` only supports text generation models. \
+             Start the server with `genie serve --model {}` (or `genie attach`) \
+             and send requests to `POST /v1/systemone`.",
+            model_dir.display(),
+            model_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 fn detect_model_output_format(directory: &Path) -> server::parsers::OutputFormat {
     if engine::is_hy4_flash_directory(directory) {
         server::parsers::OutputFormat::Hy4Opensource
@@ -5847,10 +5895,12 @@ impl registry::ModelLoader for RealModelLoader {
             Some((plan.context, plan.concurrency))
         };
 
-        let (output_format, default_context, max_concurrency) = match model {
+        let (kind, output_format, default_context, max_concurrency) = match model {
             ModelSource::LocalDir(dir) => {
+                let kind = detect_model_kind(dir)?;
                 let planned = plan_for_local_dir(dir);
                 (
+                    kind,
                     detect_model_output_format(dir),
                     options
                         .context
@@ -5866,8 +5916,10 @@ impl registry::ModelLoader for RealModelLoader {
             }
             ModelSource::HfRepo(spec) => {
                 if let Some(cached_dir) = hub::resolve_cached_hf_snapshot(spec) {
+                    let kind = detect_model_kind(&cached_dir)?;
                     let planned = plan_for_local_dir(&cached_dir);
                     (
+                        kind,
                         detect_model_output_format(&cached_dir),
                         options
                             .context
@@ -5882,6 +5934,7 @@ impl registry::ModelLoader for RealModelLoader {
                     )
                 } else {
                     (
+                        server::engine::ModelKind::Generation,
                         server::parsers::OutputFormat::QwenXml,
                         options.context.or(Some(planner::DEFAULT_TARGET_CONTEXT)),
                         options.concurrency,
@@ -5891,6 +5944,7 @@ impl registry::ModelLoader for RealModelLoader {
         };
         Ok(registry::ValidatedModelSpec {
             source_label: format_model_source_label(model),
+            kind,
             default_context,
             max_concurrency,
             output_format,
@@ -6041,17 +6095,23 @@ impl registry::ModelLoader for RealModelLoader {
                 lookup_window_tokens,
             )?
         };
+        let kind = detect_model_kind(&model_dir)?;
         let output_format = detect_model_output_format(&model_dir);
         let max_concurrency = options.concurrency;
 
-        let disable_speculative = options.speculative.disabled;
+        let disable_speculative =
+            options.speculative.disabled || kind == server::engine::ModelKind::Decision;
         let cold_dir_optional = options.prefix_cache.uses_default_cold_dir();
         let prefix_cache_config = options.prefix_cache.into_config_for_concurrency(
             context,
             recommended_prefix_budget,
             options.concurrency,
         )?;
-        let speculative_config = options.speculative.into_config_for_model(&model_dir)?;
+        let speculative_config = if kind == server::engine::ModelKind::Decision {
+            None
+        } else {
+            options.speculative.into_config_for_model(&model_dir)?
+        };
         let engine_config = engine::EngineConfig {
             context,
             queue_capacity: serve_queue_capacity(options.concurrency),
@@ -6075,27 +6135,47 @@ impl registry::ModelLoader for RealModelLoader {
             .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos);
 
         Ok(registry::PreparedModel {
+            kind,
             estimated_uma_bytes,
             context,
             max_concurrency,
             output_format,
-            opener: Box::new(move || {
-                let resident = adapter::ResidentEngine::open_with_options(
-                    &model_dir,
-                    engine_config,
-                    engine::DecodeMlp::default(),
-                    open_options,
-                )?;
-                let resident = Arc::new(resident);
-                let shutdown_handle = Arc::clone(&resident);
-                Ok(registry::LoadedModelHandle {
-                    engine: resident,
-                    shutdown: Box::new(move || shutdown_handle.shutdown()),
-                    context,
-                    max_concurrency,
-                    output_format,
-                    estimated_uma_bytes,
-                })
+            opener: Box::new(move || match kind {
+                server::engine::ModelKind::Decision => {
+                    let resident = adapter::ResidentDecisionEngine::open_with_options(
+                        &model_dir,
+                        engine_config,
+                        open_options,
+                    )?;
+                    let resident = Arc::new(resident);
+                    let shutdown_handle = Arc::clone(&resident);
+                    Ok(registry::LoadedModelHandle {
+                        runtime: server::engine::ModelRuntime::Decision(resident),
+                        shutdown: Box::new(move || shutdown_handle.shutdown()),
+                        context,
+                        max_concurrency,
+                        output_format,
+                        estimated_uma_bytes,
+                    })
+                }
+                server::engine::ModelKind::Generation => {
+                    let resident = adapter::ResidentEngine::open_with_options(
+                        &model_dir,
+                        engine_config,
+                        engine::DecodeMlp::default(),
+                        open_options,
+                    )?;
+                    let resident = Arc::new(resident);
+                    let shutdown_handle = Arc::clone(&resident);
+                    Ok(registry::LoadedModelHandle {
+                        runtime: server::engine::ModelRuntime::Generation(resident),
+                        shutdown: Box::new(move || shutdown_handle.shutdown()),
+                        context,
+                        max_concurrency,
+                        output_format,
+                        estimated_uma_bytes,
+                    })
+                }
             }),
         })
     }
