@@ -1,6 +1,6 @@
 # Spec: Cloudflare/clef-flash and SystemOne/Jev API Bring-Up
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -324,7 +324,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Convert `Cloudflare/clef-flash` on the remote Apple M2 Ultra build host into validated `q4-dynamic`, `q5-dynamic`, and `q8-dynamic` checkpoints (`0` findings from `tools/convert validate`); run `typed-decisions`, `safeagents-judge`, and `systemone` on Apple M2 Ultra (`8bit-dynamic` baseline) and Apple M5 Max (`5bit-dynamic` primary + `4bit-dynamic` candidate); pass all paired calibration anti-collapse gates (running `--preserve-sensitive` A/B sweeps if any candidate drifts); profile with `GENIE_TRACE_ATTRIBUTION` on both chips, optimize verified hotspots (including ANE vs GPU prefill A/B on M5 Max), re-measure clean wall latency/QPS with attribution unset, and back-propagate findings into `.agents/skills/genie-metal-kernels-overview/`.
       Verify: `python3 tools/bench/run.py --models clef-flash --engines genie --model-dir genie=<checkpoint-dir> --suites typed-decisions,safeagents-judge,systemone`
 
-- [ ] **T9 · Documentation alignment, full CI/verify gates, and user-gated Hugging Face publication**
+- [x] **T9 · Documentation alignment, full CI/verify gates, and user-gated Hugging Face publication** *(docs, CI, and dual-chip verify gates complete; Hub upload deferred until post-release per user confirmation)*
       Blocked by: T8
       Owns: `README.md`, `docs/serve.md`, `docs/convert.md`, `docs/bench.md`, `tools/convert/README.md`, `tools/bench/README.md`
       Gate: review
