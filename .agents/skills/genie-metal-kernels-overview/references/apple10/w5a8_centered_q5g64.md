@@ -39,6 +39,7 @@ Lift Apple10 `Q5G64` prefill GEMMs (`M > 32`) from FP16 TensorOps (`~53.8 TFLOPS
 - Fall back to zero-repack row-major `q5_matmul_tensor_w5a8{,_bf16,_m64,_bf16_m64}` for arbitrary non-planar callers or tight UMA budgets.
 - **When NOT to use**:
   - Narrow recurrent / decay gates (`N <= 64`, e.g., `N = 32 / 48`): keep exact FP16 activation paths so low-rank recurrence dynamics never suffer INT8 activation noise; share a single `x_f16` conversion across sibling narrow gates.
+  - Sensitivity-promoted `Q6G64` / `Q8G64` layers inside dense hybrid mixed-precision checkpoints (`self_attn.{q,k,v,o}`, GDN `out_proj`, boundary `layers.{0,N-1}.mlp`): keep exact FP16 activations (`W6A16` / `W8A16` TensorOps). Quantizing their activations to symmetric group-64 `INT8` (`W6A8` / `W8A8`) injects correlated systematic calibration drift (`+0.009–0.015` KL, `-1.2 pp` AUROC) on both `4bit-dynamic` and `5bit-dynamic` decision workloads while adding extra planar UMA copies; restricting `W4A8`/`W5A8` to the `Q4G64`/`Q5G64` trunk eliminates the KL shift (`0.1986` vs `0.1988` `bf16` ref on 100-case `typed-decisions`, `0.1983` vs `0.1990` on `4bit-dynamic`) and runs faster (`23.5 s` vs `36.1 s`) `[MEASURED]`.
   - Small batches (`M <= 32`): use the unified small-M FP16 TensorOps family (`q5_matmul_tensor_sk{4,8}_{r8,m16,r32,m32}`).
   - Non-TensorOps hardware (`apple7`–`apple9`): Metal 4 `mpp::tensor_ops` is unavailable.
 

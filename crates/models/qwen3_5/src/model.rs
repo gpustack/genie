@@ -319,20 +319,6 @@ pub fn required_qwen3_5_kernels(tier: nn::HardwareTier) -> Vec<&'static str> {
             nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
             nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
             nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
-            nn::Q6_REPACK_PLANAR_G64_KERNEL,
-            nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL,
-            nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL,
-            nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL,
-            nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL,
-            nn::Q8_REPACK_PLANAR_G64_KERNEL,
-            nn::Q8_MATMUL_TENSOR_W8A8_KERNEL,
-            nn::Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL,
-            nn::Q8_MATMUL_TENSOR_W8A8_M64_KERNEL,
-            nn::Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
-            nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL,
-            nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL,
-            nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL,
-            nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
         ] {
             push_unique(name);
         }
@@ -946,8 +932,6 @@ impl IncoherenceSigns {
 enum RepackedWeight {
     MxuQ4(metal::nn::MxuQ4Weight),
     PlanarQ5(metal::nn::PlanarQ5Weight),
-    PlanarQ6(metal::nn::PlanarQ6Weight),
-    PlanarQ8(metal::nn::PlanarQ8Weight),
 }
 
 impl RepackedWeight {
@@ -955,8 +939,6 @@ impl RepackedWeight {
         match self {
             Self::MxuQ4(w) => w.resident_bytes(),
             Self::PlanarQ5(w) => w.resident_bytes(),
-            Self::PlanarQ6(w) => w.storage.len() as u64,
-            Self::PlanarQ8(w) => w.storage.len() as u64,
         }
     }
 }
@@ -1215,32 +1197,6 @@ impl QuantizedBuffer {
     /// Attach planar-repacked `Q5G64` weight buffers to this projection.
     fn set_planar_q5(&mut self, planar: metal::nn::PlanarQ5Weight) {
         self.mxu = Some(Arc::new(RepackedWeight::PlanarQ5(planar)));
-    }
-
-    /// Borrow planar-repacked `Q6G64` weight buffers when prepared on Apple10+.
-    fn planar_q6(&self) -> Option<&metal::nn::PlanarQ6Weight> {
-        match self.mxu.as_deref() {
-            Some(RepackedWeight::PlanarQ6(w)) => Some(w),
-            _ => None,
-        }
-    }
-
-    /// Attach planar-repacked `Q6G64` weight buffers to this projection.
-    fn set_planar_q6(&mut self, planar: metal::nn::PlanarQ6Weight) {
-        self.mxu = Some(Arc::new(RepackedWeight::PlanarQ6(planar)));
-    }
-
-    /// Borrow planar-repacked `Q8G64` weight buffers when prepared on Apple10+.
-    fn planar_q8(&self) -> Option<&metal::nn::PlanarQ8Weight> {
-        match self.mxu.as_deref() {
-            Some(RepackedWeight::PlanarQ8(w)) => Some(w),
-            _ => None,
-        }
-    }
-
-    /// Attach planar-repacked `Q8G64` weight buffers to this projection.
-    fn set_planar_q8(&mut self, planar: metal::nn::PlanarQ8Weight) {
-        self.mxu = Some(Arc::new(RepackedWeight::PlanarQ8(planar)));
     }
 
     /// Release redundant row-major `Affine` buffers once `self.mxu` is populated.
@@ -5348,41 +5304,20 @@ impl Model {
         Ok(())
     }
 
-    /// Lazily materialize Apple10+ `PlanarQ5Weight` (for `Q5G64` with `out > 64`),
-    /// `PlanarQ6Weight` (for `Q6G64` with 64-aligned `(out, in)`), and
-    /// `PlanarQ8Weight` (for `Q8G64` with `out > 64`, explicitly keeping narrow
-    /// GDN recurrence gates `in_proj_{a,b}` on exact FP16) when
-    /// `activation_format.uses_w4a8_prefill()` is active.
+    /// Lazily materialize Apple10+ `0.0%`-bloat `PlanarQ5Weight` (for `Q5G64`
+    /// with `out > 64`) when `activation_format.uses_w4a8_prefill()` is active.
+    ///
+    /// Layers deliberately promoted to `Q6G64` / `Q8G64` in mixed-precision
+    /// dynamic checkpoints (`self_attn.{q,k,v,o}`, GDN `out_proj`, boundary
+    /// `layers.{0,N-1}.mlp`, and narrow `in_proj_{a,b}`) remain on exact FP16
+    /// activations (`W6A16` / `W8A16` TensorOps) to avoid correlated INT8
+    /// activation drift on outlier-sensitive projections and eliminate unused
+    /// planar weight copies.
     fn ensure_planar_weights(&mut self) -> Result<(), GpuError> {
         if self.planar_prepared || !self.activation_format.uses_w4a8_prefill() {
             return Ok(());
         }
-        let supports_planar_q5 = self.device.supports_planar_q5();
-        let supports_planar_q6 = self
-            .device
-            .max_threads_per_threadgroup(nn::Q6_REPACK_PLANAR_G64_KERNEL)
-            .is_some()
-            && self
-                .device
-                .max_threads_per_threadgroup(nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL)
-                .is_some()
-            && self
-                .device
-                .max_threads_per_threadgroup(nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL)
-                .is_some();
-        let supports_planar_q8 = self
-            .device
-            .max_threads_per_threadgroup(nn::Q8_REPACK_PLANAR_G64_KERNEL)
-            .is_some()
-            && self
-                .device
-                .max_threads_per_threadgroup(nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL)
-                .is_some()
-            && self
-                .device
-                .max_threads_per_threadgroup(nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL)
-                .is_some();
-        if !supports_planar_q5 && !supports_planar_q6 && !supports_planar_q8 {
+        if !self.device.supports_planar_q5() {
             return Ok(());
         }
 
@@ -5394,20 +5329,9 @@ impl Model {
             {
                 return 0;
             }
-            if supports_planar_q5
-                && w.planar_q5().is_none()
+            if w.planar_q5().is_none()
                 && w.out > nn::W4A8_MAX_EXACT_OUT_FEATURES
                 && w.q5_parts().is_some()
-            {
-                return w.resident_bytes();
-            }
-            if supports_planar_q6 && w.planar_q6().is_none() && w.q6_parts().is_some() {
-                return w.resident_bytes();
-            }
-            if supports_planar_q8
-                && w.planar_q8().is_none()
-                && w.out > nn::W4A8_MAX_EXACT_OUT_FEATURES
-                && w.q8_parts().is_some()
             {
                 return w.resident_bytes();
             }
@@ -5459,10 +5383,7 @@ impl Model {
             {
                 return Ok(());
             }
-            if supports_planar_q5
-                && w.planar_q5().is_none()
-                && w.out > nn::W4A8_MAX_EXACT_OUT_FEATURES
-            {
+            if w.planar_q5().is_none() && w.out > nn::W4A8_MAX_EXACT_OUT_FEATURES {
                 if let Some((packed, scales, biases)) = w.q5_parts() {
                     let planar = nn::repack_q5_to_planar(
                         device,
@@ -5474,37 +5395,6 @@ impl Model {
                         biases,
                     )?;
                     w.set_planar_q5(planar);
-                }
-            }
-            if supports_planar_q6 && w.planar_q6().is_none() {
-                if let Some((packed, scales, biases)) = w.q6_parts() {
-                    let planar = nn::repack_q6_to_planar(
-                        device,
-                        w.out,
-                        w.input,
-                        nn::Q4_GROUP,
-                        packed,
-                        scales,
-                        biases,
-                    )?;
-                    w.set_planar_q6(planar);
-                }
-            }
-            if supports_planar_q8
-                && w.planar_q8().is_none()
-                && w.out > nn::W4A8_MAX_EXACT_OUT_FEATURES
-            {
-                if let Some((packed, scales, biases)) = w.q8_parts() {
-                    let planar = nn::repack_q8_to_planar(
-                        device,
-                        w.out,
-                        w.input,
-                        nn::Q4_GROUP,
-                        packed,
-                        scales,
-                        biases,
-                    )?;
-                    w.set_planar_q8(planar);
                 }
             }
             Ok(())
@@ -8896,7 +8786,8 @@ impl Model {
             }
         }
         let prefer_w4a8 = self.activation_format.uses_w4a8_prefill()
-            && weight.out > metal::nn::W4A8_MAX_EXACT_OUT_FEATURES;
+            && weight.out > metal::nn::W4A8_MAX_EXACT_OUT_FEATURES
+            && weight.q5_parts().is_some();
         let w4a8_ok = prefer_w4a8
             && rows > 32
             && weight.input.is_multiple_of(metal::nn::Q4_GROUP)
@@ -8920,28 +8811,6 @@ impl Model {
                 )?;
                 nn::encode_q5_planar_matmul_tensor_w5a8_typed(
                     encoder, &w4a8_act, planar_q5, out, 0, false,
-                )?;
-                return Ok(());
-            }
-            if let Some(planar_q6) = weight.planar_q6() {
-                nn::encode_linear_typed(
-                    encoder,
-                    params,
-                    f32_input.into(),
-                    nn::LinearWeight::Q6G64Planar(planar_q6),
-                    out,
-                    linear_scratch,
-                )?;
-                return Ok(());
-            }
-            if let Some(planar_q8) = weight.planar_q8() {
-                nn::encode_linear_typed(
-                    encoder,
-                    params,
-                    f32_input.into(),
-                    nn::LinearWeight::Q8G64Planar(planar_q8),
-                    out,
-                    linear_scratch,
                 )?;
                 return Ok(());
             }
@@ -9062,34 +8931,6 @@ impl Model {
         if weight.planar_q5().is_some() {
             return dev.supports_planar_q5();
         }
-        if weight.planar_q6().is_some() {
-            return dev
-                .max_threads_per_threadgroup(nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL)
-                .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL)
-                    .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL)
-                    .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL)
-                    .is_some();
-        }
-        if weight.planar_q8().is_some() {
-            return dev
-                .max_threads_per_threadgroup(nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL)
-                .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL)
-                    .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL)
-                    .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL)
-                    .is_some();
-        }
         if weight.q5_parts().is_some() {
             return dev
                 .max_threads_per_threadgroup(nn::Q5_MATMUL_TENSOR_W5A8_KERNEL)
@@ -9102,20 +8943,6 @@ impl Model {
                     .is_some()
                 && dev
                     .max_threads_per_threadgroup(nn::Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL)
-                    .is_some();
-        }
-        if weight.q8_parts().is_some() {
-            return dev
-                .max_threads_per_threadgroup(nn::Q8_MATMUL_TENSOR_W8A8_KERNEL)
-                .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL)
-                    .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q8_MATMUL_TENSOR_W8A8_M64_KERNEL)
-                    .is_some()
-                && dev
-                    .max_threads_per_threadgroup(nn::Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL)
                     .is_some();
         }
         false
@@ -9164,34 +8991,8 @@ impl Model {
             )?;
             return Ok(());
         }
-        if let Some(planar_q6) = weight.planar_q6() {
-            nn::encode_q6_planar_matmul_tensor_w6a8_typed(
-                encoder, &w4a8_act, planar_q6, out, 0, bf16_out,
-            )?;
-            return Ok(());
-        }
-        if let Some(planar_q8) = weight.planar_q8() {
-            nn::encode_q8_planar_matmul_tensor_w8a8_typed(
-                encoder, &w4a8_act, planar_q8, out, 0, bf16_out,
-            )?;
-            return Ok(());
-        }
         if let Some((packed, w_scales, w_biases)) = weight.q5_parts() {
             nn::encode_q5_matmul_tensor_w5a8_typed(
-                encoder,
-                &w4a8_act,
-                weight.out,
-                weight.input,
-                packed,
-                w_scales,
-                w_biases,
-                out,
-                bf16_out,
-            )?;
-            return Ok(());
-        }
-        if let Some((packed, w_scales, w_biases)) = weight.q8_parts() {
-            nn::encode_q8_matmul_tensor_w8a8_typed(
                 encoder,
                 &w4a8_act,
                 weight.out,
@@ -30875,12 +30676,6 @@ mod zero_copy_mmap_tests {
             nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
             nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
             nn::Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
-            nn::Q6_REPACK_PLANAR_G64_KERNEL,
-            nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL,
-            nn::Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL,
-            nn::Q8_REPACK_PLANAR_G64_KERNEL,
-            nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL,
-            nn::Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL,
         ] {
             assert!(
                 tensor_kernels.contains(&required),
