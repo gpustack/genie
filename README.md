@@ -14,8 +14,8 @@ See the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md),
 
 ![Genie Architecture Overview](./docs/assets/diagrams/architecture.svg)
 
-- **Clients & Agents**: OpenAI Chat/Responses, Anthropic Messages (Claude Code / Codex / Pi), and local CLI for text and vision.
-- **Genie Runtime**: On-demand multi-model wake (`attach` / `detach` over local UDS), continuous batching (`--concurrency 8`), LPM scheduling, multi-lane DFlash2 / DFly2 speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy UMA + NVMe radix prefix cache.
+- **Clients & Agents**: OpenAI Chat/Responses, Anthropic Messages (Claude Code / Codex / Pi), SystemOne / Jev / Clef (`POST /v1/systemone`), and local CLI for text and vision.
+- **Genie Runtime**: On-demand multi-model wake (`attach` / `detach` over local UDS) with first-class `generation` and `decision` model separation, continuous batching (`--concurrency 8`), LPM scheduling, multi-lane DFlash2 / DFly2 speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy UMA + NVMe radix prefix cache.
 - **Apple AI Suite & MLX Weights**: Chip-routed Metal kernels across M1–M5 (Metal 4 TensorOps on Apple10+, optional Core ML ANE prefill on Apple9), directly loading MLX-compatible (`Q4` / `Q5` / `Q6` / `Q8` / `BF16`) weights.
 - **Apple Silicon Base**: Runs natively on MacBook Pro, Mac mini, Mac Studio, and Mac Pro Unified Memory (UMA) and local NVMe SSD.
 
@@ -38,6 +38,7 @@ Requires Apple Silicon (`arm64`) on **macOS 14.0+ (Sonoma, Metal 3.1+)**; **macO
 | **Inkling-2-Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE (`inkling2_loop`) | ~15.7 GiB | 16 GiB (NVMe streamed) / 24–32 GiB+ | ~25 GiB | Text + Vision | DFlash2 |
 | **Qwen3.8-27B** | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense Hybrid GDN + Full Attn (`qwen3_5`) | ~19.2 GiB | 32 GiB / 48–64 GiB+ | ~30 GiB | Text + Vision | DFlash2 |
 | **Hy4-Flash** | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE + MLA/DSA + Engram (`hy_v4_flash`) | ~86 GiB (+118 GiB Engram on SSD) | 64 GiB (NVMe streamed) / 128–192 GiB | ~220 GiB | Text + Vision | DFly2 |
+| **Clef-Flash** *(decision)* | [`Cloudflare/clef-flash`](https://huggingface.co/Cloudflare/clef-flash) | Hybrid GDN + Full Attn + `JointSchemaHead` (`qwen3_5` + `joint_schema`) | ~7.0 GiB (4-bit) / ~7.8 GiB (5-bit, incl. 232 MiB BF16 head) | 16 GiB / 24–32 GiB+ | ~12 GiB | Text + Vision (`POST /v1/systemone`) | N/A (single-pass) |
 
 > Ready-to-run dynamic checkpoints (with bundled `speculator/` weights) are hosted in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Standard `mlx-community` group-64 checkpoints also work directly; see [Checkpoint Selection](./docs/bench.md#checkpoint-selection) for precision trade-offs.
 

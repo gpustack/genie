@@ -317,7 +317,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Wire `visual_facts.out_hidden_size` in `qwen3_5_resident.rs`; build `clef_resident.rs` (skipping `Template::open_directory`, chunk-projecting `< schema_offset` into canonical BF16 `memory [prefix_len, 1024]`, coherent 3-track `(KV, GDN, memory)` prefix cache clamped at `<= floor_to_page(schema_offset)` with visual salt scoped to `span_end <= schema_offset`, cold-vs-cached `max_abs_logit_diff <= 1e-4`, zero `GROUP_WINDOW = 4 ms` wait on idle `c = 1`, LPM cohort ordering on concurrent bursts); wire `ModelKind::Decision` + `ModelRuntime::Decision` through `adapter.rs`, `registry.rs` (persisted `kind`, full empty-boot / `genie attach` / `genie detach` / idle-timeout sleep / on-demand wake on `/v1/systemone` without waking on mismatched endpoints), `planner.rs` (counting `joint_head.safetensors` locally and remotely with zero decode/speculator reserves), `models.rs`, and `main.rs` (`genie ps` kind column + `genie generate` guard).
       Verify: `cargo test -p engine -p genie`
 
-- [ ] **T8 · M2 Ultra quantization (`q4/q5/q8-dynamic`), dual-chip anti-collapse verification, and attribution-driven optimization**
+- [x] **T8 · M2 Ultra quantization (`q4/q5/q8-dynamic`), dual-chip anti-collapse verification, and attribution-driven optimization**
       Blocked by: T3, T4, T7
       Owns: `crates/metal/kernels/**`, `crates/models/qwen3_5/src/**`, `crates/models/joint_schema/src/**`, `crates/engine/src/clef_resident.rs`, `.agents/skills/genie-metal-kernels-overview/**`
       Gate: review

@@ -115,11 +115,11 @@ python3 tools/bench/run.py \
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--home <dir>` | `$BENCH_HOME` or `~/.cache/genie-bench` | Unified cache root for models, drafters, engines, and results |
-| `--model <key>` | `qwen3.8-27b` | Single catalog model (`cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`) |
+| `--model <key>` | `qwen3.8-27b` | Single catalog model (`cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`) |
 | `--models <list>` | none (uses `--model`) | Comma-separated catalog models for multi-model runs (overrides `--model`) |
 | `--engines <list>` | `genie,llama.cpp,mlx-lm,mlx-dspark,uzu,splash,strata,omlx` | Comma-separated engines to benchmark |
 | `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` arms only), or `both` |
-| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, and dataset eval suites `seceval`, `humaneval`, `math500`, `aime2024`) |
+| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, generative dataset eval suites `seceval`, `humaneval`, `math500`, `aime2024`, and SystemOne decision suites `typed-decisions`, `safeagents-judge`, `systemone`) |
 | `--agentx` | off | Opt-in InferenceX AgentX long-horizon coding replay (`semianalysis_cc_traces_weka_062126`; defaults `--context` to `131072`) |
 | `--agentx-duration <secs>` | `900` | AgentX profiling duration in seconds (`< 900` adds `--unsafe-override` for quick local probes) |
 | `--agentx-concurrency <n>` | `2` | AgentX concurrent trajectory lanes |
@@ -182,6 +182,7 @@ python3 tools/bench/run.py \
 - **Cached TTFT** (`cached`): replay TTFT (`ms`) on a repeated prompt prefix with prefix caching enabled.
 - **Concurrent Aggregate Decode** (`concurrent`): aggregate output `tok/s` across `N` simultaneous streaming clients.
 - **Generic Accuracy & Anti-Collapse Eval Suites** (`seceval`, `humaneval`, `math500`, `aime2024`): commit-pinned, SHA-256-verified datasets (`XuanwuAI/SecEval`, `openai/human-eval` in a macOS `sandbox-exec` + `ulimit` subprocess, `HuggingFaceH4/MATH-500`, `QwenLM/Qwen2.5-Math` AIME24 — see [tools/bench/README.md](../tools/bench/README.md) for exact commit SHAs) reporting accuracy, `eval_<suite>_repetition_collapse`, `eval_<suite>_truncated_thinking`, `eval_<suite>_empty_answer`, and paired `item_id` intersection `Delta pp` across arms.
+- **Decision / SystemOne Calibration & Performance Suites** (`typed-decisions`, `safeagents-judge`, `systemone` on `--model clef-flash`): exercises `POST /v1/systemone` (auto-skipping speculative drafters and generative-only suites), decodes commit-pinned SHA-256-verified Hugging Face Parquet datasets (`LocalLLaMA/typed-decisions` `56e5fa72`, `harness-hub/safeagents-judge-bench` `c71a3e14`) with a pure-stdlib Snappy/Thrift/Dremel reader (`parquet_stdlib.py`), and reports Accuracy, KL from gold, Brier, 10-bin ECE, Balanced Accuracy, AUROC, False Block Rate, Category Macro F1, `NaN/Inf` counts, probability-sum deviation, cold/fan-out (`1`/`16`/`64`)/prefix-reuse latency, concurrent QPS (`1×`/`4×`/`8×`), Peak RSS, and paired calibration deltas across arms.
 - **Guardrails**: peak resident memory (`Peak RSS GiB`) and greedy prefix agreement against the same model's `genie` baseline.
 
 ## Benchmark Results

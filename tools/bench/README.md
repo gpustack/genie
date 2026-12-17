@@ -56,6 +56,14 @@ python3 tools/bench/run.py \
   --eval-reasoning-effort high \
   --eval-seed 42
 
+# Clef-Flash / SystemOne decision calibration and performance evaluation
+python3 tools/bench/run.py \
+  --model clef-flash \
+  --engines genie \
+  --model-dir genie=/path/to/Clef-Flash-MLX-5bit-dynamic \
+  --suites typed-decisions,safeagents-judge,systemone \
+  --eval-concurrency 4
+
 # Dry-run planned build, download, and server commands
 python3 tools/bench/run.py \
   --models qwen3.8-27b,qwen3.5-9b \
@@ -76,6 +84,7 @@ python3 tools/bench/run.py \
 | `multiturn` | Multi-turn prefix reuse (`1×` / `8×`) | Deterministic multi-turn dialogue traces |
 | `vision` | Multimodal image prefill & decode (`1024×1024` inputs, VLM models) | Deterministic local PNG fixtures |
 | `agentx` | Long-horizon coding replay (`128K`, `c = 2`, `--agentx` / `RUN_AGENTX=1`) | AIPerf trace replay (time-bounded via `--agentx-duration`) |
+| `systemone` | Non-autoregressive decision latency (`p50`/`p95`/`mean`), question fan-out (`1`/`16`/`64`), prefix-cache speedup (`T > 1024`), concurrent QPS (`1×`/`4×`/`8×`), & Peak RSS (`POST /v1/systemone`) | Deterministic structured JSON `state` + `questions` payloads |
 
 ### Generic Accuracy & Anti-Collapse Eval Suites (`--suites`)
 
@@ -87,6 +96,8 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 | `humaneval` | Python code generation (`pass@1` executed in a macOS `sandbox-exec` + `ulimit` subprocess with no network/writes/credential reads) | `164` | [`openai/human-eval`](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz) (`b9453e8f`) | `b796127e...` |
 | `math500` | Competition math (`\boxed{...}` / symbolic & numeric equivalence) | `500` | [`HuggingFaceH4/MATH-500`](https://huggingface.co/datasets/HuggingFaceH4/MATH-500/blob/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl) (`6e4ed1a2`) | `35dc4108...` |
 | `aime2024` | Olympiad integer math (AIME 2024 exact integer / LaTeX match) | `30` | [`QwenLM/Qwen2.5-Math`](https://github.com/QwenLM/Qwen2.5-Math/blob/a45202bd16f1ec06f433442dc1152d0074773465/evaluation/data/aime24/test.jsonl) (`a45202bd`) | `af2b8bd2...` |
+| `typed-decisions` | Calibrated `noul` / `choice` / `score` accuracy, KL from gold, Brier, ECE, per-workflow breakdown, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `400` (`2,000` decisions) | [`LocalLLaMA/typed-decisions`](https://huggingface.co/datasets/LocalLLaMA/typed-decisions/blob/56e5fa72b1313a16c0b93eeda8ee101ea765583c/all/test-00000-of-00001.parquet) (`56e5fa72`) | `4f294f21...` |
+| `safeagents-judge` | Tool-call safety judge: balanced accuracy, AUROC, false-block rate, category macro F1, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `661` | [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench/blob/c71a3e14081d683b72fd332a32e9fa253fe96a48/data/test-00000-of-00001.parquet) (`c71a3e14`) | `bb09723e...` |
 
 Key controls and guardrails for dataset eval suites:
 - **Time-bounded execution**: `--eval-duration <sec>` stops dispatching new items when the budget expires (`0` runs the full dataset); `--eval-drain-timeout <sec>` bounds draining of in-flight requests and cancels stragglers cleanly. `--eval-max-items` caps shuffled item counts, and `--eval-seed` guarantees identical item ordering across arms.

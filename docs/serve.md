@@ -48,7 +48,7 @@ genie plan --model-hf gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic --json
 
 - **Zero-download remote inspection**: For uncached `--model-hf` specs, `genie plan` fetches only `config.json`, file sizes, and tiny `.safetensors` headers over HTTP byte-range requests (separating GPU-resident weights from disk-backed PLE/Engram tables or streamable MoE routed experts).
 - **Strict OS headroom reserve**: The planner budgets against `min(working_set, 75% × total_UMA) − max(10% × total_UMA, 2 GiB) − 512 MiB` so macOS and other desktop apps always keep `>= 35%` of total UMA free.
-- **Automatic runtime planning on `serve` / `start` / `attach`**: Whenever `--context`, `--kv-format`, `--activation-format`, `--cached-state-format`, or `--concurrency` are omitted, Genie automatically solves them for the host Mac—preferring `bf16` KV + `bf16` activations + `exact` cached GDN state at the model's target context (up to `256K`), and stepping down concurrency or KV/state precision only when UMA is tight. Any explicitly passed CLI flag or `GENIE_*` environment variable is strictly honored as a hard constraint.
+- **Automatic runtime planning on `serve` / `start` / `attach`**: Whenever `--context`, `--kv-format`, `--activation-format`, `--cached-state-format`, or `--concurrency` are omitted, Genie automatically solves them for the host Mac—preferring `bf16` KV + `bf16` activations + `exact` cached GDN state at the model's target context (up to `256K` for generative models, or `64K` default target context for non-autoregressive `decision` models while retaining full native `--context` up to `max_position_embeddings`), and stepping down concurrency or KV/state precision only when UMA is tight. For `decision` checkpoints (such as `Cloudflare/clef-flash`), `genie plan` automatically budgets `joint_head.safetensors` locally and remotely, applies zero decode/speculator reserves, and selects `auto` activations (`W4A8`/`PlanarQ5 W5A8` on trunk projections with exact `FP16` activations on sensitivity-promoted `Q6`/`Q8` layers) on Apple10+. Any explicitly passed CLI flag or `GENIE_*` environment variable is strictly honored as a hard constraint.
 
 ## Local Models, Prefix Caches & Live Status (`genie model` / `cache` / `ps`)
 
@@ -78,7 +78,7 @@ genie ps --watch --interval 500ms
 - `genie model rm (<name>... | --all) [-y|--yes] [--control-socket <path>]` deletes selected (or all) cached models and prunes unreferenced shared HF blobs while strictly preserving `datasets--*` and other cached models. It refuses to delete models or drafters referenced by a running Genie service or `attached-models.json` and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie cache ls [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]` (`list`) inspects `~/.cache/genie/prefix-cache` (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing each scoped prefix cache's short ID, model label, entry count, chunk count, disk usage, and last update time (with optional live refresh until Ctrl-C).
 - `genie cache rm (<id|model>... | --all) [-y|--yes] [--prefix-cache-cold-dir <path>] [--control-socket <path>]` removes selected (or all) SSD cold-tier prefix caches. It accepts a full cache ID, unique ID prefix, or unique model label, refuses removal while a loaded model actively holds the cache directory, and prompts for confirmation unless `-y` / `--yes` is passed.
-- `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its wake state (`loaded` / `loading` / `sleeping`).
+- `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its kind (`generation` / `decision`) and live wake state (`loaded` / `loading` / `sleeping`).
 
 ## On-Demand Model Wake (`genie attach` / `genie detach`)
 
@@ -105,7 +105,7 @@ genie detach --all
 
 - **Local-only UDS control plane**: All management calls (`status`, `attach`, `detach`) use `--control-socket` (default `~/.cache/genie/control.sock`, env `GENIE_CONTROL_SOCKET`). External inference ports (`0.0.0.0:8000`) never expose admin endpoints.
 - **Persistent sleeping registry**: Attached specifications are saved atomically to `--registry` (default `~/.cache/genie/attached-models.json`, env `GENIE_REGISTRY`) and restored in `sleeping` state on restart.
-- **Two-level token-aware scheduling, serialized transitions & UMA budgeting**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) requests route dynamically by `model`. Single-model and uncontended warm traffic takes an inline O(1) fast path with zero queueing or `spawn_blocking` overhead. Metal load/unload transitions are globally serialized so an evicted model finishes shutting down (spilling live hot prefix leaves to SSD cold tier) before the next model opens. `--max-loaded-models` defaults to `1` (pass `2` or `auto` on large-UMA Macs for co-residency). Un-drained resident models keep a `5s` post-active idle grace window to bridge multi-turn agent tool-execution gaps, while already-idle (`>= 5s`) or drained models switch immediately (`0 ms`). Under concurrent multi-model traffic, requests queue per model, resident models amortize the round-trip switch cost (`max(2 × T_resident, T_resident + T_waiting)`, capped at `60s`) before entering anchor-based Smart Drain (admitting only short piggybacks that fit inside remaining in-flight time), cold queues are elected by starvation guard + prefill/decode amortization + batch fill + aging score, and up to `max_concurrency` waiting requests cohort-admit together into L2 continuous batching. Any idle loaded model sleeps after `--idle-timeout` (default `10m`, or `off` to keep resident), releasing Metal memory (and spilling live prefix leaves to the SSD cold tier) until the next matching request wakes it on demand.
+- **Two-level token-aware scheduling, model-kind separation, serialized transitions & UMA budgeting**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), and SystemOne (`/v1/systemone`) requests route dynamically by `model`. Every attached model records its `kind` (`generation` or `decision`) persistently in `attached-models.json`; mismatched endpoints (such as sending `/v1/chat/completions` to a `decision` model or `/v1/systemone` to a `generation` model) return `400` immediately **before waking a sleeping model**. Single-model and uncontended warm traffic takes an inline O(1) fast path with zero queueing or `spawn_blocking` overhead. Metal load/unload transitions are globally serialized so an evicted model finishes shutting down (spilling live hot prefix leaves to SSD cold tier) before the next model opens. `--max-loaded-models` defaults to `1` (pass `2` or `auto` on large-UMA Macs for co-residency, e.g., keeping one generative model and one Clef decision model warm simultaneously). Un-drained resident models keep a `5s` post-active idle grace window to bridge multi-turn agent tool-execution gaps, while already-idle (`>= 5s`) or drained models switch immediately (`0 ms`). Under concurrent multi-model traffic, requests queue per model, resident models amortize the round-trip switch cost (`max(2 × T_resident, T_resident + T_waiting)`, capped at `60s`) before entering anchor-based Smart Drain (admitting only short piggybacks that fit inside remaining in-flight time), cold queues are elected by starvation guard + prefill/decode amortization + batch fill + aging score, and up to `max_concurrency` waiting requests cohort-admit together into L2 continuous batching. Any idle loaded model sleeps after `--idle-timeout` (default `10m`, or `off` to keep resident), releasing Metal memory (and spilling live prefix leaves to the SSD cold tier) until the next matching request wakes it on demand.
 
 ## Background Service (`genie start` / `ps` / `logs` / `stop`)
 
@@ -284,16 +284,17 @@ Non-CLI runtime environment variables are grouped by domain:
 
 ## HTTP API
 
-`genie serve` exposes HTTP endpoints covering OpenAI Models & Chat Completions, Anthropic Models & Messages (Claude Code compatible), and stateless OpenAI Responses (Codex CLI compatible). Maximum request body size is `1048576` bytes (`1 MiB`), and requests execute via continuous batching up to `--concurrency` (default `8`) concurrent generations:
+`genie serve` exposes HTTP endpoints covering OpenAI Models & Chat Completions, Anthropic Models & Messages (Claude Code compatible), stateless OpenAI Responses (Codex CLI compatible), and SystemOne / Jev / Clef single-pass structured decisions (`POST /v1/systemone`). Maximum request body size is `1048576` bytes (`1 MiB`) on generative endpoints and `33554432` bytes (`32 MiB`) on `/v1/systemone` (to carry inline base64 images), and requests execute via continuous batching up to `--concurrency` (default `8`) concurrent generations:
 
 | Method | Path | Protocol |
 | --- | --- | --- |
-| `GET` | `/v1/models` | OpenAI & Anthropic Models API listing with startup `--context` limits |
-| `GET` | `/v1/models/{model_id}` | OpenAI & Anthropic single-model retrieval with startup `--context` limits |
+| `GET` | `/v1/models` | OpenAI & Anthropic Models API listing with startup `--context` limits, `kind`, and `capabilities` |
+| `GET` | `/v1/models/{model_id}` | OpenAI & Anthropic single-model retrieval with startup `--context` limits, `kind`, and `capabilities` |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions (streaming & non-streaming, tools, thinking, visual parts) |
 | `POST` | `/v1/messages` | Anthropic Messages API (Claude Code compatible: `system`, `tools`/`tool_use`/`tool_result`, `thinking`, `cache_control`, SSE streams) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic input token estimation |
 | `POST` | `/v1/responses` | Stateless OpenAI Responses API (Codex CLI compatible: `instructions`, `input`, flat `tools`/`function_call`/`function_call_output`, `reasoning`, SSE streams) |
+| `POST` | `/v1/systemone` | SystemOne / Jev / Clef single-pass calibrated `noul`, `choice`, and `score` decisions (text & inline base64 images) |
 
 ### `GET /v1/models` & `GET /v1/models/{model_id}`
 
@@ -301,7 +302,7 @@ Aligned with both the OpenAI Models API and Anthropic Models API:
 
 - `GET /v1/models` returns `{"object": "list", "data": [<model>...], "first_id": "<first>"|null, "last_id": "<last>"|null, "has_more": false}` covering zero, one, or many attached models (returning `"data": []` on an empty boot before `genie attach`).
 - `GET /v1/models/{model_id}` returns `<model>` when `{model_id}` matches any attached model, or `404` (`model_not_found`, wrapped in Anthropic's `not_found_error` envelope when the `anthropic-version` header is present).
-- Each model object reports `id`, `object` (`"model"`), `type` (`"model"`), `created` (Unix seconds), `created_at` (RFC-3339 UTC), `owned_by` (`"genie"`), `display_name`, and the resolved startup `--context` via `context_length`, `max_model_len`, `max_input_tokens`, and `max_tokens`.
+- Each model object reports `id`, `object` (`"model"`), `type` (`"model"`), `created` (Unix seconds), `created_at` (RFC-3339 UTC), `owned_by` (`"genie"`), `display_name`, `kind` (`"generation"` or `"decision"`), `capabilities` (`["chat", "responses", "messages"]` for generation models; `["systemone"]` for decision models), and the resolved startup `--context` via `context_length`, `max_model_len`, `max_input_tokens`, and `max_tokens`.
 
 ### `POST /v1/chat/completions`
 
@@ -345,6 +346,37 @@ Stateless OpenAI Responses endpoint compatible with Codex CLI and OpenAI Respons
 - Accepts `model`, `instructions`, `input` (string or structured items: `message`, `function_call`, `function_call_output`, `reasoning` including `encrypted_content`), `include` (e.g. `["reasoning.encrypted_content"]`), flat `tools`, `tool_choice`, `max_output_tokens`, `temperature`, `top_p`, `reasoning` (`effort`, `budget_tokens`), `thinking_budget`, `preserve_thinking`, and `stream`.
 - Rejects stateful `previous_response_id` explicitly with `400 unsupported_parameter`.
 - Supports both JSON `response` objects and SSE streaming events (`response.created`, `response.output_item.*`, `response.output_text.delta`, `response.reasoning_text.*`, `response.function_call_arguments.*`, `response.completed`), emitting `encrypted_content` on `type: "reasoning"` items so stateless clients preserve multi-turn chain-of-thought across tool calls, with `usage` carrying `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, and `total_tokens`.
+
+### `POST /v1/systemone` (SystemOne / Jev / Clef Decision API)
+
+Single-pass calibrated decision endpoint for non-autoregressive `ModelKind::Decision` checkpoints (such as `Cloudflare/clef-flash` and Genie-converted MLX dynamic variants), compatible with both TypeSafe Jev and Cloudflare Clef payloads:
+
+- **Tolerant forward-compatible parsing**: Accepts `model` (optional when a single decision model is attached), `state` (arbitrary JSON value), `questions` (keyed JSON object, or list with explicit `id`/`name`), and optional JSON inline images (`assets` map with `data_base64` / `mime_type` referenced by placeholder key in `state`, or Clef positional `images` array). Unrecognized metadata/extension fields are ignored so future protocol additions do not break clients.
+- **Supported primitives**:
+  - `noul` (binary calibrated probability `{"noul": <f64>}`)
+  - `choice` (`options` as string list or `{id: description}` map, returning `{"choice": "<id>", "confidence": <f64>, "probabilities": {<id>: <f64>, ...}}`)
+  - `score` (`levels` as string list or `{level: description}` map, returning `{"score": <expected_f64>, "confidence": <f64>, "probabilities": {"0": <f64>, ...}}`)
+- **Explicit rejections & error envelopes**: Uses Jev-compatible `{"detail": ...}` error payloads (`400` for unsupported `box` questions or `videos`, `400` for model kind mismatch without waking sleeping models, `413` over `32 MiB`, `415` for `multipart/form-data`, `404` for unknown model).
+- **3-track prefix caching & LPM bursts**: Prefix chunks strictly below `schema_offset` reuse cached `(KV, GDN, BF16 memory)` pages across questions sharing the same `state` or document prefix, and concurrent bursts order by Longest Prefix Match.
+
+Example request:
+
+```sh
+curl -s http://127.0.0.1:8000/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "clef-flash",
+    "state": {"invoice_total": 12450, "po_total": 12000, "vendor_verified": true},
+    "questions": {
+      "needs_review": {"type": "noul", "question": "Does this invoice require manual review?"},
+      "severity": {
+        "type": "choice",
+        "question": "Classify the discrepancy severity.",
+        "options": {"none": "Matches PO", "minor": "Under 5%", "major": "Over 5%"}
+      }
+    }
+  }'
+```
 
 ### Error Codes
 
@@ -469,7 +501,7 @@ Example:
 genie generate --model /path/to/converted-model --prompt "The quick brown fox" --max-tokens 32
 ```
 
-Passing `--image` on `hy_v4_flash` models runs native multimodal inference through the SigLIP2 + Perceive vision tower (with `--frames` still refused). On other architectures or when `--frames` is passed, `genie generate` plans the visual inputs from file headers (`<= 16` images, `<= 64` sampled frames, `<= 8192` merged tokens), prints the plan to stderr, and exits refusing inference because their visual inference runs through `genie serve`.
+Passing `--image` on `hy_v4_flash` models runs native multimodal inference through the SigLIP2 + Perceive vision tower (with `--frames` still refused). On other architectures or when `--frames` is passed, `genie generate` plans the visual inputs from file headers (`<= 16` images, `<= 64` sampled frames, `<= 8192` merged tokens), prints the plan to stderr, and exits refusing inference because their visual inference runs through `genie serve`. Passing a non-autoregressive `decision` checkpoint (containing `joint_head_config.json` + `joint_head.safetensors`) to `genie generate` is refused immediately with guidance to serve it via `genie serve` and `POST /v1/systemone`.
 
 
 ## Startup Entry Log

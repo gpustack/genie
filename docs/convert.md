@@ -80,6 +80,7 @@ Uniform presets (`q4`, `q5`, `q6`, `q8`) quantize all manifest-selected weights 
 - **`qwen3_5`** ([manifest.toml](../tools/convert/manifest.toml)):
   - **`q4-dynamic`**: `embed_tokens`, `lm_head`, and GDN `in_proj_{a,b}` at `Q8G64`; full `self_attn.*_proj`, first/last MLP, and GDN `out_proj` at `Q6G64`; remaining quantized text projections at `Q4G64`; norms, `A_log`, `dt_bias`, `conv1d`, and `model.visual.*` preserved in BF16.
   - **`q5-dynamic`** / **`q6-dynamic`** / **`q8-dynamic`**: monotonic mixed-precision ladder up to BF16 boundary & GDN gates on `q8-dynamic`.
+  - **Clef / SystemOne decision checkpoints (`Cloudflare/clef-flash`)**: pass through `processor_config.json`, tolerate absent `chat_template.jinja` / `generation_config.json`, copy `joint_head_config.json` and `joint_head.safetensors` verbatim in BF16 outside `model.safetensors.index.json` `weight_map`, validate `joint_head.*` headers and hidden-size alignment in `validate`, and generate a SystemOne `/v1/systemone` model card.
 - **`inkling2_loop`** ([manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml)):
   - **`q4-dynamic`** / **`q5-dynamic`** / **`q6-dynamic`** / **`q8-dynamic`**: routed MoE experts at base bits, attention projections promoted (`Q6G64`/`Q8G64`), boundary embed/unembed at `Q8G64` (or BF16 on `q8-dynamic`), vision tower & loop controllers preserved in BF16.
 
@@ -185,7 +186,7 @@ Safety guarantees:
 
 ### `validate`
 
-Verify the pure MLX 64B-header-padded layout (zero `__genie_align_*` keys, `data_base % 64 == 0`, GPU weight `file_offset % 16 == 0`), `model.safetensors.index.json`, quantization shapes, MLX `config.json` agreement (including Qwen4 `block_inject_weight` aliases), optional `speculator/` bundle, and index invariants of a converted output directory:
+Verify the pure MLX 64B-header-padded layout (zero `__genie_align_*` keys, `data_base % 64 == 0`, GPU weight `file_offset % 16 == 0`), `model.safetensors.index.json`, quantization shapes, MLX `config.json` agreement (including Qwen4 `block_inject_weight` aliases), optional `speculator/` bundle, optional Clef/SystemOne BF16 `joint_head_config.json` + `joint_head.safetensors` integrity, and index invariants of a converted output directory:
 
 ```sh
 PYTHONPATH=tools python3 tools/convert/cli.py validate --out <output-dir>
