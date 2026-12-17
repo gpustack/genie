@@ -368,7 +368,7 @@ fn build(rest: &[String]) -> Result<(), String> {
             let weights = TowerWeights::synthetic(&geometry, SEED);
             let built = tower::build_package(&geometry, &weights, data_type)
                 .map_err(|error| format!("the package could not be built: {error}"))?;
-            (built, geometry.stage.output_width())
+            (built, geometry.output_width())
         }
         _ => {
             let geometry = geometry_for(
@@ -736,7 +736,7 @@ fn dispatch_here(
                     patch_rows: geometry.patch_rows,
                     input_width: geometry.stage.input_width(),
                     intermediate_width: geometry.stage.intermediate_width().unwrap_or(0),
-                    output_width: geometry.stage.output_width(),
+                    output_width: geometry.output_width(),
                 }),
             }
         }
@@ -1386,7 +1386,16 @@ fn tower_geometry(summary: &ane::inspect::ProgramSummary) -> Result<TowerGeometr
     let patch_rows = metadata_text(summary, "genie.patch_rows")
         .and_then(|text| text.parse().ok())
         .ok_or_else(|| "the package does not name its patch rows".to_string())?;
-    Ok(TowerGeometry::new(stage, patch_rows))
+    let mut geometry = TowerGeometry::new(stage, patch_rows);
+    if stage == TowerStage::Merger {
+        if let Some(text) = metadata_text(summary, "genie.tower.output_width") {
+            let output_width = text
+                .parse::<usize>()
+                .map_err(|_| format!("the package names an invalid tower output width {text}"))?;
+            geometry = geometry.with_merger_out_hidden(output_width);
+        }
+    }
+    Ok(geometry)
 }
 
 fn dtype_name(data_type: DataType) -> &'static str {

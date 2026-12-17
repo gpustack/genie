@@ -973,5 +973,21 @@ mod tests {
             .metadata
             .iter()
             .any(|(k, v)| k == "genie.tower.output_width" && v == "4096"));
+
+        let input = synthetic_input(&small, 23);
+        let ref_out = reference(&small, &weights, &input);
+        let fp16_out = program_arithmetic(&small, &weights, &input, DataType::Float16);
+        assert_eq!(ref_out.len(), 4096);
+        assert_eq!(fp16_out.len(), 4096);
+        assert!(ref_out.iter().all(|v| v.is_finite()));
+        assert!(ref_out.iter().any(|&v| v != 0.0));
+        let max_abs_err = ref_out
+            .iter()
+            .zip(fp16_out.iter())
+            .fold(0.0f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        assert!(
+            max_abs_err < 1e-2,
+            "4096-width merger FP16 program_arithmetic diverged from f32 reference: max_abs={max_abs_err}"
+        );
     }
 }

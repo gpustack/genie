@@ -6651,6 +6651,12 @@ impl Model {
                 "a block must hold at least one token".to_string(),
             ));
         }
+        if tokens.len() > BLOCK_ROWS_LIMIT {
+            return Err(ModelError::Shape(format!(
+                "forward_block_post_norm_with_checkpoints accepts at most {BLOCK_ROWS_LIMIT} tokens per chunk, got {}",
+                tokens.len()
+            )));
+        }
         self.rotary_offset.checked_scalar()?;
         let dst_view = self.post_norm_dst_view(dst, dst_row_offset, tokens.len())?;
         let path = if self.rotary_offset.offset() == 0 && tokens.len() > 1 {
@@ -30321,6 +30327,9 @@ mod zero_copy_mmap_tests {
         };
         use crate::ane_ffn::AneFfnExecutor;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let _w4a8_guard = ACTIVE_W4A8_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         struct FailingAneOnce {
             retired: AtomicBool,
@@ -30657,6 +30666,24 @@ mod zero_copy_mmap_tests {
         assert!(
             tail_err < 1e-6,
             "forward_block_post_norm_with_tail diverged from forward_block_post_norm: max_abs={tail_err}"
+        );
+
+        // 7. `forward_block_post_norm_with_checkpoints` rejects chunks larger
+        //    than `BLOCK_ROWS_LIMIT` cleanly with `ModelError::Shape`.
+        model.reset();
+        let over_limit_tokens = vec![10u32; BLOCK_ROWS_LIMIT + 1];
+        let err = model
+            .forward_block_post_norm_with_checkpoints(
+                &over_limit_tokens,
+                &tail_dst,
+                0,
+                crate::state_codec::CachedStateFormat::Exact,
+                &[1],
+            )
+            .expect_err("chunks exceeding BLOCK_ROWS_LIMIT must be rejected");
+        assert!(
+            matches!(err, ModelError::Shape(ref msg) if msg.contains("BLOCK_ROWS_LIMIT") || msg.contains(&BLOCK_ROWS_LIMIT.to_string())),
+            "expected ModelError::Shape mentioning chunk limit, got {err:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
