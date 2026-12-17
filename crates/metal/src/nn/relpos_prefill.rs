@@ -9,11 +9,11 @@
 use super::loop_ops::{
     validate_relpos_paged_attention, BatchedLaneMaxPages, BatchedLaneMeta, MoeActivationKind,
     MoeCombineParams, MoeExecParams, MoeExpertWeights, MoeGroupedWorkspace, MoePlanParams,
-    RelPosAttentionLaunch, RelPosAttnBatchedParams, RelPosAttnLaneSlice, RelPosAttnParams,
-    RelPosAttnSplitScratch, RelPosPagedAttentionLaunch, RelPosPagedAttnBatchedParams,
-    RelPosPagedAttnParams, RelPosPagedLaneSlice, ATTN_FLAG_BF16_KV, ATTN_FLAG_CLIP_KEYS,
-    ATTN_FLAG_GATE, ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE,
-    ATTN_FLAG_REL_CLIP, ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS,
+    MoeTensorExecParams, RelPosAttentionLaunch, RelPosAttnBatchedParams, RelPosAttnLaneSlice,
+    RelPosAttnParams, RelPosAttnSplitScratch, RelPosPagedAttentionLaunch,
+    RelPosPagedAttnBatchedParams, RelPosPagedAttnParams, RelPosPagedLaneSlice, ATTN_FLAG_BF16_KV,
+    ATTN_FLAG_CLIP_KEYS, ATTN_FLAG_GATE, ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP,
+    ATTN_FLAG_Q_SCALE, ATTN_FLAG_REL_CLIP, ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS,
     ATTN_RELPOS_BF16_KV_REDUCE_KERNEL, MAX_BATCHED_STATE_LANES, MAX_MOE_EXPERTS,
     MAX_MOE_EXPERTS_BASE, MOE_SCAN_4B_E512_KERNEL,
 };
@@ -801,7 +801,7 @@ pub fn encode_moe_bucketed_gemm_tensor(
         intermediate_size: intermediate_size as u32,
         w13_groups_x: w13_gx as u32,
         w2_groups_x: w2_gx as u32,
-        pad0: m128_cut,
+        max_tile_tokens: m128_cut,
     };
     let plan_4b_params = MoePlan4bParams {
         num_tokens: num_tokens as u32,
@@ -867,8 +867,8 @@ pub fn encode_moe_bucketed_gemm_tensor(
         act_kind,
         gate_softcap: gate_sc,
         up_softcap: up_sc,
-        pad0: 0,
-        pad1: 0,
+        shared_slot: 0,
+        flags: 0,
     };
 
     let tile_bufs = [&ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
@@ -1054,7 +1054,7 @@ pub fn encode_moe_bucketed_gemm_tensor(
         num_tokens: num_tokens as u32,
         hidden_size: hidden_size as u32,
         top_k: top_k as u32,
-        pad0: u32::from(use_vec4),
+        use_vec4: u32::from(use_vec4),
     };
 
     encoder.bind(0, &ws.expert_y);
@@ -1173,7 +1173,7 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8(
         intermediate_size: intermediate_size as u32,
         w13_groups_x: w13_gx as u32,
         w2_groups_x: w2_gx as u32,
-        pad0: MOE_Q4_W4A8_M128_CUTOFF,
+        max_tile_tokens: MOE_Q4_W4A8_M128_CUTOFF,
     };
     let plan_4b_params = MoePlan4bParams {
         num_tokens: num_tokens as u32,
@@ -1233,15 +1233,15 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8(
 
     let x_storage_rows = w4a8_storage_rows(num_tokens) as u32;
     let inter_storage_rows = w4a8_storage_rows(total_assign) as u32;
-    let exec_params = MoeExecParams {
+    let exec_params = MoeTensorExecParams {
         num_tokens: num_tokens as u32,
         hidden_size: hidden_size as u32,
         intermediate_size: intermediate_size as u32,
         act_kind,
         gate_softcap: gate_sc,
         up_softcap: up_sc,
-        pad0: x_storage_rows,
-        pad1: inter_storage_rows,
+        x_storage_rows,
+        inter_storage_rows,
     };
 
     let all_tiles = [&scratch.tiles_128, &ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
@@ -1302,7 +1302,7 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8(
         num_tokens: num_tokens as u32,
         hidden_size: hidden_size as u32,
         top_k: top_k as u32,
-        pad0: u32::from(use_vec4),
+        use_vec4: u32::from(use_vec4),
     };
 
     encoder.bind(0, &ws.expert_y);

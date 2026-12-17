@@ -408,15 +408,15 @@ metal_params! {
 
 metal_params! {
     #[allow(dead_code)]
-    struct ShortConvBatchedParams {
-        channels: u32,
-        kernel_size: u32,
-        num_heads: u32,
-        has_dyn: u32,
-        plain_scale: u32,
-        add_residual: u32,
-        num_lanes: u32,
-        pad0: u32,
+    pub(crate) struct ShortConvBatchedParams {
+        pub channels: u32,
+        pub kernel_size: u32,
+        pub num_heads: u32,
+        pub has_dyn: u32,
+        pub plain_scale: u32,
+        pub add_residual: u32,
+        pub num_lanes: u32,
+        pub use_vec4: u32,
     }
 }
 
@@ -705,6 +705,45 @@ impl BatchedLaneMeta {
         }
     }
 
+    pub(crate) fn from_shortconv_lanes(lanes: &[ShortConvLaneSlice<'_>]) -> Self {
+        let mut out = Self::zeroed();
+        for (dst, l) in out.lanes.iter_mut().zip(lanes.iter()) {
+            *dst = [
+                l.row_offset as u32,
+                l.rows as u32,
+                l.ring_slots as u32,
+                l.step_offset as u32,
+            ];
+        }
+        out
+    }
+
+    pub(crate) fn from_paged_kv_lanes(lanes: &[RelPosPagedLaneSlice<'_>]) -> Self {
+        let mut out = Self::zeroed();
+        for (dst, l) in out.lanes.iter_mut().zip(lanes.iter()) {
+            *dst = [
+                l.row_offset as u32,
+                l.rows as u32,
+                l.start_pos as u32,
+                l.max_pages as u32,
+            ];
+        }
+        out
+    }
+
+    pub(crate) fn from_paged_attn_lanes(lanes: &[RelPosPagedLaneSlice<'_>]) -> Self {
+        let mut out = Self::zeroed();
+        for (dst, l) in out.lanes.iter_mut().zip(lanes.iter()) {
+            *dst = [
+                l.row_offset as u32,
+                l.rows as u32,
+                l.start_pos as u32,
+                l.window_size.unwrap_or(0) as u32,
+            ];
+        }
+        out
+    }
+
     #[inline]
     pub(crate) fn as_bytes_for(&self, lane_count: usize) -> &[u8] {
         &self.as_bytes()[..lane_count * core::mem::size_of::<[u32; 4]>()]
@@ -726,6 +765,14 @@ impl BatchedLaneMaxPages {
         Self {
             max_pages: [0u32; MAX_BATCHED_STATE_LANES],
         }
+    }
+
+    pub(crate) fn from_paged_lanes(lanes: &[RelPosPagedLaneSlice<'_>]) -> Self {
+        let mut out = Self::zeroed();
+        for (dst, l) in out.max_pages.iter_mut().zip(lanes.iter()) {
+            *dst = l.max_pages as u32;
+        }
+        out
     }
 
     #[inline]
@@ -756,15 +803,15 @@ metal_params! {
 
 metal_params! {
     #[allow(dead_code)]
-    struct AttnResParams {
-        rows: u32,
-        hidden_size: u32,
-        num_blocks: u32,
-        num_queries: u32,
-        normalize_values: u32,
-        eps: f32,
-        pad0: u32,
-        pad1: u32,
+    pub(crate) struct AttnResParams {
+        pub rows: u32,
+        pub hidden_size: u32,
+        pub num_blocks: u32,
+        pub num_queries: u32,
+        pub normalize_values: u32,
+        pub eps: f32,
+        pub q_major: u32,
+        pub fuse_flags: u32,
     }
 }
 
@@ -806,7 +853,7 @@ metal_params! {
         pub intermediate_size: u32,
         pub w13_groups_x: u32,
         pub w2_groups_x: u32,
-        pub pad0: u32,
+        pub max_tile_tokens: u32,
     }
 }
 
@@ -819,8 +866,24 @@ metal_params! {
         pub act_kind: u32,
         pub gate_softcap: f32,
         pub up_softcap: f32,
-        pub pad0: u32,
-        pub pad1: u32,
+        pub shared_slot: u32,
+        pub flags: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct MoeTensorExecParams` (`nn_linear_tensor.metal`) for W4A8
+    /// tensor MoE prefill where the trailing two words carry activation storage row strides.
+    #[allow(dead_code)]
+    pub(crate) struct MoeTensorExecParams {
+        pub num_tokens: u32,
+        pub hidden_size: u32,
+        pub intermediate_size: u32,
+        pub act_kind: u32,
+        pub gate_softcap: f32,
+        pub up_softcap: f32,
+        pub x_storage_rows: u32,
+        pub inter_storage_rows: u32,
     }
 }
 
@@ -830,7 +893,7 @@ metal_params! {
         pub num_tokens: u32,
         pub hidden_size: u32,
         pub top_k: u32,
-        pub pad0: u32,
+        pub use_vec4: u32,
     }
 }
 
@@ -1380,7 +1443,7 @@ pub fn encode_shortconv_batched(
         plain_scale: u32::from(plain_scale),
         add_residual: u32::from(residual.is_some()),
         num_lanes: lanes.len() as u32,
-        pad0: u32::from(use_vec4),
+        use_vec4: u32::from(use_vec4),
     };
 
     let mut lane_meta = BatchedLaneMeta::zeroed();
@@ -3506,8 +3569,8 @@ fn encode_attn_res_mix_impl(
         num_queries: num_queries as u32,
         normalize_values: u32::from(normalize_values),
         eps,
-        pad0: u32::from(q_major),
-        pad1: 0,
+        q_major: u32::from(q_major),
+        fuse_flags: 0,
     };
 
     encoder.bind(0, blocks_buf);
@@ -3602,8 +3665,8 @@ pub fn encode_attn_res_mix_with_scratch(
         num_queries: num_queries as u32,
         normalize_values: u32::from(normalize_values),
         eps,
-        pad0: u32::from(q_major),
-        pad1: 0,
+        q_major: u32::from(q_major),
+        fuse_flags: 0,
     };
 
     encoder.bind(0, blocks_buf);
@@ -4234,7 +4297,7 @@ pub fn encode_moe_indirect_gemv(
         intermediate_size: inter as u32,
         w13_groups_x: w13_gx as u32,
         w2_groups_x: w2_gx as u32,
-        pad0: 0,
+        max_tile_tokens: 0,
     };
 
     // 1. Zero-atomic compaction + GPU indirect grid write:
@@ -4261,8 +4324,8 @@ pub fn encode_moe_indirect_gemv(
         act_kind,
         gate_softcap: gate_sc,
         up_softcap: up_sc,
-        pad0: 0,
-        pad1: 0,
+        shared_slot: 0,
+        flags: 0,
     };
 
     // 2. Indirect `w13` + fused `SITU` GEMV (`indirect_args` byte offset 0):
@@ -4423,7 +4486,7 @@ pub fn encode_moe_indirect_gemv(
         num_tokens: num_tokens as u32,
         hidden_size: d as u32,
         top_k: ws.top_k as u32,
-        pad0: u32::from(use_vec4),
+        use_vec4: u32::from(use_vec4),
     };
 
     encoder.bind(0, &ws.expert_y);
@@ -4477,7 +4540,7 @@ pub fn encode_moe_bucketed_gemm(
         intermediate_size: inter as u32,
         w13_groups_x: w13_gx as u32,
         w2_groups_x: w2_gx as u32,
-        pad0: 0,
+        max_tile_tokens: 0,
     };
 
     // 1. Deterministic 3-pass sort (`hist -> scan/bucket -> place`):
@@ -4516,8 +4579,8 @@ pub fn encode_moe_bucketed_gemm(
         act_kind,
         gate_softcap: gate_sc,
         up_softcap: up_sc,
-        pad0: 0,
-        pad1: 0,
+        shared_slot: 0,
+        flags: 0,
     };
 
     let is_f32_dense =
@@ -4709,7 +4772,7 @@ pub fn encode_moe_bucketed_gemm(
         num_tokens: num_tokens as u32,
         hidden_size: d as u32,
         top_k: ws.top_k as u32,
-        pad0: u32::from(use_vec4),
+        use_vec4: u32::from(use_vec4),
     };
 
     encoder.bind(0, &ws.expert_y);

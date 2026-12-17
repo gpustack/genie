@@ -333,7 +333,7 @@ struct MoePlanParams {
     uint intermediate_size;
     uint w13_groups_x;
     uint w2_groups_x;
-    uint pad0;
+    uint max_tile_tokens;
 };
 
 // Single-threadgroup (`256` threads) zero-atomic planner for `M <= 16` decode/verify.
@@ -366,7 +366,7 @@ kernel void moe_plan_indirect_gemv(device const uint* topk_ids [[buffer(0)]],
     }
     uint is_act = (cnt == 0u)
         ? 0u
-        : ((p.pad0 != 0u) ? ((cnt + p.pad0 - 1u) / p.pad0) : 1u);
+        : ((p.max_tile_tokens != 0u) ? ((cnt + p.max_tile_tokens - 1u) / p.max_tile_tokens) : 1u);
 
     uint act_pre = simd_prefix_exclusive_sum(is_act);
     uint cnt_pre = simd_prefix_exclusive_sum(cnt);
@@ -403,10 +403,10 @@ kernel void moe_plan_indirect_gemv(device const uint* topk_ids [[buffer(0)]],
     if (is_act != 0u) {
         uint act_idx = sg_act_sums[sg] + act_pre;
         uint dst_off = sg_cnt_sums[sg] + cnt_pre;
-        if (p.pad0 != 0u) {
+        if (p.max_tile_tokens != 0u) {
             for (uint t = 0u; t < is_act; ++t) {
                 active_experts[act_idx + t] = tid;
-                expert_offsets[act_idx + t] = dst_off + t * p.pad0;
+                expert_offsets[act_idx + t] = dst_off + t * p.max_tile_tokens;
             }
         } else {
             active_experts[act_idx] = tid;
@@ -454,7 +454,7 @@ kernel void moe_plan_indirect_gemv_e512(device const uint* topk_ids [[buffer(0)]
     }
     uint is_act = (cnt == 0u)
         ? 0u
-        : ((p.pad0 != 0u) ? ((cnt + p.pad0 - 1u) / p.pad0) : 1u);
+        : ((p.max_tile_tokens != 0u) ? ((cnt + p.max_tile_tokens - 1u) / p.max_tile_tokens) : 1u);
 
     uint act_pre = simd_prefix_exclusive_sum(is_act);
     uint cnt_pre = simd_prefix_exclusive_sum(cnt);
@@ -489,10 +489,10 @@ kernel void moe_plan_indirect_gemv_e512(device const uint* topk_ids [[buffer(0)]
     if (is_act != 0u) {
         uint act_idx = sg_act_sums[sg] + act_pre;
         uint dst_off = sg_cnt_sums[sg] + cnt_pre;
-        if (p.pad0 != 0u) {
+        if (p.max_tile_tokens != 0u) {
             for (uint t = 0u; t < is_act; ++t) {
                 active_experts[act_idx + t] = tid;
-                expert_offsets[act_idx + t] = dst_off + t * p.pad0;
+                expert_offsets[act_idx + t] = dst_off + t * p.max_tile_tokens;
             }
         } else {
             active_experts[act_idx] = tid;
@@ -521,8 +521,8 @@ struct MoeRoutePlanGemvParams {
     float route_scale;
     uint w13_groups_x;
     uint w2_groups_x;
-    uint pad0;
-    uint pad1;
+    uint max_tile_tokens;
+    uint shared_mode;     // 0 = routed only, 1 = piggyback shared, 2 = piggyback sigmoid-gated shared
     uint pad2;
 };
 
@@ -677,7 +677,7 @@ kernel void moe_route_topk_plan_indirect_gemv_f32(device const float* logits [[b
     }
     uint is_act = (cnt == 0u)
         ? 0u
-        : ((p.pad0 != 0u) ? ((cnt + p.pad0 - 1u) / p.pad0) : 1u);
+        : ((p.max_tile_tokens != 0u) ? ((cnt + p.max_tile_tokens - 1u) / p.max_tile_tokens) : 1u);
 
     uint act_pre = simd_prefix_exclusive_sum(is_act);
     uint cnt_pre = simd_prefix_exclusive_sum(cnt);
@@ -712,10 +712,10 @@ kernel void moe_route_topk_plan_indirect_gemv_f32(device const float* logits [[b
     if (is_act != 0u) {
         uint act_idx = sg_act_sums[sg] + act_pre;
         uint dst_off = sg_cnt_sums[sg] + cnt_pre;
-        if (p.pad0 != 0u) {
+        if (p.max_tile_tokens != 0u) {
             for (uint t = 0u; t < is_act; ++t) {
                 active_experts[act_idx + t] = tid;
-                expert_offsets[act_idx + t] = dst_off + t * p.pad0;
+                expert_offsets[act_idx + t] = dst_off + t * p.max_tile_tokens;
             }
         } else {
             active_experts[act_idx] = tid;
@@ -876,7 +876,7 @@ kernel void moe_route_topk_plan_indirect_gemv_e512_f32(device const float* logit
     }
     uint is_act = (cnt == 0u)
         ? 0u
-        : ((p.pad0 != 0u) ? ((cnt + p.pad0 - 1u) / p.pad0) : 1u);
+        : ((p.max_tile_tokens != 0u) ? ((cnt + p.max_tile_tokens - 1u) / p.max_tile_tokens) : 1u);
 
     uint act_pre = simd_prefix_exclusive_sum(is_act);
     uint cnt_pre = simd_prefix_exclusive_sum(cnt);
@@ -911,10 +911,10 @@ kernel void moe_route_topk_plan_indirect_gemv_e512_f32(device const float* logit
     if (is_act != 0u) {
         uint act_idx = sg_act_sums[sg] + act_pre;
         uint dst_off = sg_cnt_sums[sg] + cnt_pre;
-        if (p.pad0 != 0u) {
+        if (p.max_tile_tokens != 0u) {
             for (uint t = 0u; t < is_act; ++t) {
                 active_experts[act_idx + t] = tid;
-                expert_offsets[act_idx + t] = dst_off + t * p.pad0;
+                expert_offsets[act_idx + t] = dst_off + t * p.max_tile_tokens;
             }
         } else {
             active_experts[act_idx] = tid;
@@ -2229,11 +2229,11 @@ struct MoeCombineParams {
     uint num_tokens;
     uint hidden_size;
     uint top_k;
-    uint pad0;
+    uint use_vec4;
 };
 
 // Zero-atomic deterministic top-k expert sum (`out[tok, d] = sum_{j=0..top_k-1} expert_y[gp, d]`).
-// When `p.pad0 != 0` (`hidden_size % 4 == 0`), `gid.x` indexes `float4` vectors (`d4 = 0..hidden_size/4`).
+// When `p.use_vec4 != 0` (`hidden_size % 4 == 0`), `gid.x` indexes `float4` vectors (`d4 = 0..hidden_size/4`).
 kernel void moe_combine_topk_f32(device const float* expert_y [[buffer(0)]],
                                  device const uint* assign_to_grouped [[buffer(1)]],
                                  device float* out [[buffer(2)]],
@@ -2244,7 +2244,7 @@ kernel void moe_combine_topk_f32(device const float* expert_y [[buffer(0)]],
         return;
     }
     ulong a_base = ulong(tok) * ulong(p.top_k);
-    if (p.pad0 != 0u) {
+    if (p.use_vec4 != 0u) {
         uint d4 = gid.x;
         uint d4_total = p.hidden_size >> 2u;
         if (d4 >= d4_total) {
@@ -2327,7 +2327,7 @@ kernel void moe_combine_topk_bf16(device const ushort* expert_y_bf16 [[buffer(0)
         return;
     }
     ulong a_base = ulong(tok) * ulong(p.top_k);
-    if (p.pad0 != 0u) {
+    if (p.use_vec4 != 0u) {
         uint d4 = gid.x;
         uint d4_total = p.hidden_size >> 2u;
         if (d4 >= d4_total) {
@@ -2409,7 +2409,7 @@ kernel void moe_combine_topk_f32_add(device const float* expert_y [[buffer(0)]],
         return;
     }
     ulong a_base = ulong(tok) * ulong(p.top_k);
-    if (p.pad0 != 0u) {
+    if (p.use_vec4 != 0u) {
         uint d4 = gid.x;
         uint d4_total = p.hidden_size >> 2u;
         if (d4 >= d4_total) {
@@ -2449,7 +2449,7 @@ kernel void moe_combine_topk_bf16_add(device const ushort* expert_y_bf16 [[buffe
         return;
     }
     ulong a_base = ulong(tok) * ulong(p.top_k);
-    if (p.pad0 != 0u) {
+    if (p.use_vec4 != 0u) {
         uint d4 = gid.x;
         uint d4_total = p.hidden_size >> 2u;
         if (d4 >= d4_total) {
@@ -3534,8 +3534,8 @@ struct MoeExecParams {
     uint act_kind;         // 0 = SwiGLU, 1 = SITU
     float gate_softcap;
     float up_softcap;
-    uint pad0;
-    uint pad1;
+    uint shared_slot;      // piggyback shared expert slot (= top_k) when enabled, else 0
+    uint flags;            // bit 0: shared_sigmoid_gated, bit 1: align16, bit 2: bf16_inter
 };
 
 // Dedicated `M = 1` single-token decode Indirect Grouped MoE `w13 + SITU` GEMV.
@@ -10030,8 +10030,8 @@ kernel void moe_route_topk_plan_indirect_gemv_r1_f32(device const float* logits 
                 grouped_weights[lane] = wt;
             }
             if (lane == 0u) {
-                if (p.pad1 != 0u) {
-                    if (p.pad1 == 2u) {
+                if (p.shared_mode != 0u) {
+                    if (p.shared_mode == 2u) {
                         grouped_weights[k_sel] = moeg_sigmoid(logits[num_e]);
                     }
                     assign_to_grouped[k_sel] = k_sel;
@@ -10158,8 +10158,8 @@ kernel void moe_route_topk_plan_indirect_gemv_r1_f32(device const float* logits 
         grouped_weights[lane] = wt;
     }
     if (lane == 0u) {
-        if (p.pad1 != 0u) {
-            if (p.pad1 == 2u) {
+        if (p.shared_mode != 0u) {
+            if (p.shared_mode == 2u) {
                 grouped_weights[k_sel] = moeg_sigmoid(logits[num_e]);
             }
             assign_to_grouped[k_sel] = k_sel;
@@ -10260,7 +10260,7 @@ MOEG_INLINE void moeg_gemv_split_gate_up_situ_q4_p4_impl(device const float* x,
         if (tok_cnt == 0u || p.intermediate_size == 0u) {
             return;
         }
-        const bool align16 = (p.pad1 & 2u) != 0u;
+        const bool align16 = (p.flags & 2u) != 0u;
         const uint c0 = min(col0, p.intermediate_size - 1u);
         const bool has_col1 = (col0 + 1u) < p.intermediate_size;
         const uint c1 = has_col1 ? (col0 + 1u) : c0;
@@ -11209,7 +11209,7 @@ kernel void moe_gemv_w2_q4_qw_p4_bf16_r8(device const float* inter_in [[buffer(0
                                          constant MoeExecParams& p [[buffer(8)]],
                                          uint2 group [[threadgroup_position_in_grid]],
                                          uint tid [[thread_index_in_threadgroup]]) {
-    if ((p.pad1 & 4u) != 0u) {
+    if ((p.flags & 4u) != 0u) {
         moeg_gemv_w2_q4_qw_p4_bf16_impl<8u, true>(
             inter_in, packed, scales, biases, active_experts, expert_offsets, grouped_weights,
             expert_y_bf16, p, group, tid
@@ -11223,8 +11223,8 @@ kernel void moe_gemv_w2_q4_qw_p4_bf16_r8(device const float* inter_in [[buffer(0
 }
 
 // Piggybacked single-token (`M = 1`) split Q4G64 `w13` + shared expert kernel.
-// Launched directly with `grid.y = top_k + 1`: `group.y < p.pad0` evaluates routed
-// expert `active_experts[group.y]`, while `group.y == p.pad0` evaluates the
+// Launched directly with `grid.y = top_k + 1`: `group.y < p.shared_slot` evaluates routed
+// expert `active_experts[group.y]`, while `group.y == p.shared_slot` evaluates the
 // same-shape shared expert into `inter_out[top_k * intermediate_size + col]`.
 kernel void moe_gemv_split_gate_up_situ_q4_p4_shared_r1(device const float* x [[buffer(0)]],
                                                         device const uint* gate_packed [[buffer(1)]],
@@ -11258,7 +11258,7 @@ kernel void moe_gemv_split_gate_up_situ_q4_p4_shared_r1(device const float* x [[
     const uint d = p.hidden_size;
     const ulong packed_stride = ulong(d >> 3u);
     const ulong group_stride = ulong(d >> 6u);
-    const bool is_shared = (group.y == p.pad0);
+    const bool is_shared = (group.y == p.shared_slot);
 
     uint dst_slot;
     device const float* x_row;
@@ -11276,7 +11276,7 @@ kernel void moe_gemv_split_gate_up_situ_q4_p4_shared_r1(device const float* x [[
     device const ushort* bu1;
 
     if (is_shared) {
-        dst_slot = p.pad0;
+        dst_slot = p.shared_slot;
         x_row = x;
         wg0 = shared_gp + ulong(col0) * packed_stride;
         wu0 = shared_up + ulong(col0) * packed_stride;
@@ -11512,7 +11512,7 @@ kernel void moe_gemv_split_gate_up_situ_q4_hw_p4_shared_r1(device const float* x
     const uint d = p.hidden_size;
     const ulong packed_stride = ulong(d >> 3u);
     const ulong group_stride = ulong(d >> 6u);
-    const bool is_shared = (group.y == p.pad0);
+    const bool is_shared = (group.y == p.shared_slot);
 
     uint dst_slot;
     device const float* x_row;
@@ -11530,7 +11530,7 @@ kernel void moe_gemv_split_gate_up_situ_q4_hw_p4_shared_r1(device const float* x
     device const ushort* bu1;
 
     if (is_shared) {
-        dst_slot = p.pad0;
+        dst_slot = p.shared_slot;
         x_row = x;
         wg0 = shared_gp + ulong(c0) * packed_stride;
         wu0 = shared_up + ulong(c0) * packed_stride;
@@ -11637,7 +11637,7 @@ MOEG_INLINE float2 moeg_w2_qw_p4_shared_r1_loop(device const float* x0_row,
 }
 
 // Piggybacked single-token (`M = 1`) quarter-warp 2-col Q4G64 `w2` + shared expert.
-// Launched directly with `grid.y = top_k + 1`: `group.y == p.pad0` evaluates the
+// Launched directly with `grid.y = top_k + 1`: `group.y == p.shared_slot` evaluates the
 // shared expert `down_proj` with weight `1.0` into `expert_y_bf16[top_k]`.
 kernel void moe_gemv_w2_q4_qw_p4_shared_bf16_r1(device const float* inter_in [[buffer(0)]],
                                                 device const uint* packed [[buffer(1)]],
@@ -11668,7 +11668,7 @@ kernel void moe_gemv_w2_q4_qw_p4_shared_bf16_r1(device const float* inter_in [[b
     const uint in_f = p.intermediate_size;
     const uint groups_per_row = in_f >> 6u;
     const ulong words_per_row = ulong(groups_per_row) * 8ul;
-    const bool is_shared = (group.y == p.pad0);
+    const bool is_shared = (group.y == p.shared_slot);
 
     uint dst_slot;
     float rw;
@@ -11680,8 +11680,8 @@ kernel void moe_gemv_w2_q4_qw_p4_shared_bf16_r1(device const float* inter_in [[b
     device const ushort* b1_ptr;
 
     if (is_shared) {
-        dst_slot = p.pad0;
-        rw = ((p.pad1 & 1u) != 0u) ? grouped_weights[p.pad0] : 1.0f;
+        dst_slot = p.shared_slot;
+        rw = ((p.flags & 1u) != 0u) ? grouped_weights[p.shared_slot] : 1.0f;
         w0_ptr = shared_dp + ulong(col0) * words_per_row;
         s0_ptr = shared_ds + ulong(col0) * ulong(groups_per_row);
         b0_ptr = shared_db + ulong(col0) * ulong(groups_per_row);
@@ -11711,7 +11711,7 @@ kernel void moe_gemv_w2_q4_qw_p4_shared_bf16_r1(device const float* inter_in [[b
 
     const uint chunks32 = in_f >> 5u;
     device const float* x0_row = inter_in + ulong(dst_slot) * ulong(in_f);
-    float2 a = ((p.pad1 & 4u) != 0u)
+    float2 a = ((p.flags & 4u) != 0u)
         ? moeg_w2_qw_p4_shared_r1_loop<true>(x0_row, w0_ptr, s0_ptr, b0_ptr, w1_ptr, s1_ptr, b1_ptr, chunks32, sub)
         : moeg_w2_qw_p4_shared_r1_loop<false>(x0_row, w0_ptr, s0_ptr, b0_ptr, w1_ptr, s1_ptr, b1_ptr, chunks32, sub);
     #pragma unroll

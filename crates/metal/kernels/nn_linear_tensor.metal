@@ -7611,8 +7611,8 @@ struct MoeTensorExecParams {
     uint act_kind;         // 0 = SwiGLU, 1 = SITU, 2 = ClampedSwiGLU
     float gate_softcap;
     float up_softcap;
-    uint pad0;
-    uint pad1;
+    uint x_storage_rows;
+    uint inter_storage_rows;
 };
 
 inline float nn_tensor_sigmoid(float x) {
@@ -8796,7 +8796,7 @@ inline void moe_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes,
 
     const uint out_features = IS_W13 ? (2u * p.intermediate_size) : p.hidden_size;
     const uint in_features = IS_W13 ? p.hidden_size : p.intermediate_size;
-    const uint storage_rows = IS_W13 ? p.pad0 : p.pad1;
+    const uint storage_rows = IS_W13 ? p.x_storage_rows : p.inter_storage_rows;
 
     const uint sg_m = (SG_N == 1u) ? uint(sg) : (uint(sg) % SG_M);
     const uint sg_n = (SG_N == 1u) ? 0u : (uint(sg) / SG_M);

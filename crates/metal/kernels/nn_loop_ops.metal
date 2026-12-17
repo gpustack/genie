@@ -537,7 +537,7 @@ struct ShortConvBatchedParams {
     uint plain_scale;
     uint add_residual;
     uint num_lanes;
-    uint pad0;
+    uint use_vec4;
 };
 
 // Multi-lane (`1..=8`) shift-register causal ShortConv + fused ring state update
@@ -566,8 +566,8 @@ kernel void shortconv_batched_f32(device const float* x [[buffer(0)]],
     if (lane_idx >= p.num_lanes) {
         return;
     }
-    // Fast float4 path when `p.pad0 != 0` (`channels % 4 == 0 && kernel_size == 4 && has_dyn == 0`).
-    if (p.pad0 != 0u) {
+    // Fast float4 path when `p.use_vec4 != 0` (`channels % 4 == 0 && kernel_size == 4 && has_dyn == 0`).
+    if (p.use_vec4 != 0u) {
         uint d4 = group.x * tg_size.x + tid;
         uint d4_total = p.channels >> 2u;
         if (d4 >= d4_total) {
@@ -832,7 +832,7 @@ kernel void shortconv_kv_pair_batched_f32(device const float* k_in [[buffer(0)]]
         ? rsqrt(float((p.has_dyn != 0u) ? (2u * k + 1u) : (k + 1u)))
         : 1.0f;
 
-    if (p.pad0 != 0u) {
+    if (p.use_vec4 != 0u) {
         uint d4 = group.x * tg_size.x + tid;
         uint d4_total = c >> 2u;
         if (d4 >= d4_total) {
@@ -2985,13 +2985,13 @@ struct AttnResParams {
     uint num_queries;
     uint normalize_values;
     float eps;
-    uint pad0;
-    uint pad1;
+    uint q_major;
+    uint fuse_flags;
 };
 
 // Mixes `blocks[num_blocks, rows, D]` + `cur[rows, D]` against `queries[num_queries, D]`,
-// writing `out[rows, num_queries, D]` when `pad0 == 0` (legacy) or `out[num_queries, rows, D]`
-// when `pad0 != 0` (`q_major`). One 256-thread threadgroup per token `row`.
+// writing `out[rows, num_queries, D]` when `q_major == 0` (legacy) or `out[num_queries, rows, D]`
+// when `q_major != 0`. One 256-thread threadgroup per token `row`.
 kernel void attn_res_mix_f32(device const float* blocks [[buffer(0)]],
                                       device const float* cur [[buffer(1)]],
                                       device const float* queries [[buffer(2)]],
@@ -3011,7 +3011,7 @@ kernel void attn_res_mix_f32(device const float* blocks [[buffer(0)]],
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint num_sg = threads >> 5u;
-    bool q_major = (p.pad0 != 0u);
+    bool q_major = (p.q_major != 0u);
     bool vec4_ok = ((d & 3u) == 0u);
 
     threadgroup float shared_inv_rms[INK2_MAX_ATTN_RES_STATES];
@@ -3334,7 +3334,7 @@ kernel void attn_res_combine_f32(device const float* blocks [[buffer(0)]],
     uint n_blocks = p.num_blocks;
     uint n_states = n_blocks + 1u;
     uint n_q = p.num_queries;
-    bool q_major = (p.pad0 != 0u);
+    bool q_major = (p.q_major != 0u);
 
     threadgroup float shared_inv_rms[INK2_MAX_ATTN_RES_STATES];
     threadgroup float shared_weights[INK2_MAX_ATTN_RES_QUERIES * INK2_MAX_ATTN_RES_STATES];
@@ -3433,9 +3433,9 @@ static __attribute__((noinline)) void attn_res_mix_bf16_f32_fallback(
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint num_sg = threads >> 5u;
-    bool q_major = (p.pad0 != 0u);
-    bool fuse_rms = ((p.pad1 & 1u) != 0u) && (n_q == 1u);
-    bool fp32_blocks = ((p.pad1 & 2u) != 0u);
+    bool q_major = (p.q_major != 0u);
+    bool fuse_rms = ((p.fuse_flags & 1u) != 0u) && (n_q == 1u);
+    bool fp32_blocks = ((p.fuse_flags & 2u) != 0u);
     bool vec4_ok = ((d & 3u) == 0u);
     device const float* blocks_f32 = reinterpret_cast<device const float*>(blocks);
     float inv_sqrt_d = rsqrt(float(d));
@@ -3732,7 +3732,7 @@ static __attribute__((noinline)) void attn_res_mix_bf16_f32_fallback(
 }
 
 // Half-bandwidth BF16-blocks `AttnRes` (`blocks` stored in `BF16` `ushort`, live `cur` in exact `FP32`),
-// plus optional fused post-`AttnRes` `RMSNorm` (`gamma` at `buffer(4)`, active when `p.pad1 != 0 && num_queries == 1`).
+// plus optional fused post-`AttnRes` `RMSNorm` (`gamma` at `buffer(4)`, active when `(p.fuse_flags & 1) != 0 && num_queries == 1`).
 kernel void attn_res_mix_bf16_f32(device const ushort* blocks [[buffer(0)]],
                                   device const float* cur [[buffer(1)]],
                                   device const float* queries [[buffer(2)]],
@@ -3753,9 +3753,9 @@ kernel void attn_res_mix_bf16_f32(device const ushort* blocks [[buffer(0)]],
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint num_sg = threads >> 5u;
-    bool q_major = (p.pad0 != 0u);
-    bool fuse_rms = ((p.pad1 & 1u) != 0u) && (n_q == 1u);
-    bool fp32_blocks = ((p.pad1 & 2u) != 0u);
+    bool q_major = (p.q_major != 0u);
+    bool fuse_rms = ((p.fuse_flags & 1u) != 0u) && (n_q == 1u);
+    bool fp32_blocks = ((p.fuse_flags & 2u) != 0u);
     bool vec4_ok = ((d & 3u) == 0u);
 
     threadgroup float shared_inv_rms[INK2_MAX_ATTN_RES_STATES];
@@ -4329,7 +4329,7 @@ static __attribute__((noinline)) void attn_res_combine_bf16_f32_many_q(
     uint n_blocks = p.num_blocks;
     uint n_states = n_blocks + 1u;
     uint n_q = p.num_queries;
-    bool q_major = (p.pad0 != 0u);
+    bool q_major = (p.q_major != 0u);
     float4 acc[INK2_MAX_ATTN_RES_QUERIES];
     for (uint qi = 0u; qi < n_q; ++qi) {
         acc[qi] = float4(0.0f);
@@ -4382,7 +4382,7 @@ kernel void attn_res_combine_bf16_f32(device const ushort* blocks [[buffer(0)]],
     uint n_blocks = p.num_blocks;
     uint n_states = n_blocks + 1u;
     uint n_q = p.num_queries;
-    bool q_major = (p.pad0 != 0u);
+    bool q_major = (p.q_major != 0u);
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
 
@@ -6364,9 +6364,20 @@ kernel void attn_relpos_paged_bf16_kv_gqa_split_b8(device const float* q [[buffe
 //    and Format-Parameterized (`Fp32`, `Bf16`, `Int8`) Paged RelPos Attention
 // ---------------------------------------------------------------------------
 
+struct ShortConvTreeBatchedParams {
+    uint channels;
+    uint kernel_size;
+    uint num_heads;
+    uint has_dyn;
+    uint plain_scale;
+    uint add_residual;
+    uint num_lanes;
+    uint max_rows_stride;
+};
+
 // Multi-lane (`1..=8`) causal tree `ShortConv` (`kernel_size <= 4`) + fused ring update
 // + optional dynamic taps + optional residual add.
-// `tree_slots[lane_idx * p.pad0 + b]` holds `(slot_lag1, slot_lag2, slot_lag3, dst_slot)`
+// `tree_slots[lane_idx * p.max_rows_stride + b]` holds `(slot_lag1, slot_lag2, slot_lag3, dst_slot)`
 // where `0xFFFFFFFFu` indicates zero padding before position `0`.
 kernel void shortconv_tree_batched_f32(device const float* x [[buffer(0)]],
                                        device const float* static_w [[buffer(1)]],
@@ -6382,7 +6393,7 @@ kernel void shortconv_tree_batched_f32(device const float* x [[buffer(0)]],
                                        device float* ring6 [[buffer(11)]],
                                        device float* ring7 [[buffer(12)]],
                                        device const uint4* tree_slots [[buffer(13)]],
-                                       constant ShortConvBatchedParams& p [[buffer(14)]],
+                                       constant ShortConvTreeBatchedParams& p [[buffer(14)]],
                                        constant uint4* lane_meta [[buffer(15)]],
                                        uint2 group [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]]) {
@@ -6412,7 +6423,7 @@ kernel void shortconv_tree_batched_f32(device const float* x [[buffer(0)]],
 
     uint c = p.channels;
     uint k = p.kernel_size;
-    uint max_rows = p.pad0;
+    uint max_rows = p.max_rows_stride;
     device const float* sw = static_w + ulong(ch) * ulong(k);
     uint head_dim = (p.has_dyn != 0u) ? (c / p.num_heads) : c;
     uint hd_idx = (p.has_dyn != 0u) ? (ch / head_dim) : 0u;

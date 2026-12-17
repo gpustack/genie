@@ -87,7 +87,7 @@ metal_params! {
         rms_eps: f32,
         hc_eps: f32,
         hc_magnitude: f32,
-        pad0: u32,
+        num_splits: u32,
         pad1: u32,
         pad2: u32,
     }
@@ -173,7 +173,7 @@ impl IhcShape {
             rms_eps: self.rms_eps,
             hc_eps: self.hc_eps,
             hc_magnitude: self.hc_magnitude,
-            pad0: 0,
+            num_splits: 0,
             pad1: 0,
             pad2: 0,
         }
@@ -181,7 +181,7 @@ impl IhcShape {
 
     fn to_params_with_splits(self, num_splits: u32) -> IhcParams {
         let mut out = self.to_params();
-        out.pad0 = num_splits;
+        out.num_splits = num_splits;
         out
     }
 }

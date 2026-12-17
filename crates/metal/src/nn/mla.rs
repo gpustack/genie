@@ -425,14 +425,6 @@ impl MlaTreeSpec {
             ancestors: self.ancestors,
         }
     }
-
-    pub(crate) fn to_bytes(self) -> [u8; size_of::<MlaTreeParams>()] {
-        let params = self.to_params();
-        params
-            .as_bytes()
-            .try_into()
-            .expect("MlaTreeParams::as_bytes matches size_of::<MlaTreeParams>()")
-    }
 }
 
 /// Pre-split per-head MLA projection weight (`[num_heads, out_features, in_features]`).

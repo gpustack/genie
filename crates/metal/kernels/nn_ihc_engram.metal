@@ -32,7 +32,7 @@ struct IhcParams {
     float rms_eps;
     float hc_eps;
     float hc_magnitude;
-    uint pad0;
+    uint num_splits;
     uint pad1;
     uint pad2;
 };
@@ -321,7 +321,7 @@ kernel void ihc_pre_reduce_splitk_part_f32(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     const uint s = tgp.x;
-    const uint num_splits = p.pad0;
+    const uint num_splits = p.num_splits;
     const uint t0 = tgp.y * 4u;
     if (s >= num_splits || t0 >= p.tokens) {
         return;
@@ -412,7 +412,7 @@ kernel void ihc_pre_reduce_splitk_reduce_f32(
     }
     const uint H = p.hidden_size;
     const uint K = IHC_STREAMS * H;
-    const uint num_splits = p.pad0;
+    const uint num_splits = p.num_splits;
     device float* dst = cur_out + ulong(tok) * ulong(H);
 
     threadgroup float s_pre[4];

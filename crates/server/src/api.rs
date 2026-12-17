@@ -1231,6 +1231,23 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         return true;
     }
+    // 6to4 2002::/16 embeds an IPv4 address in bits 16-47.
+    if s[0] == 0x2002 {
+        let v4 = Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+        return is_non_public_ipv4(v4);
+    }
+    // Teredo 2001:0::/32 (conservatively block the whole prefix; client IPv4 is obfuscated).
+    if s[0] == 0x2001 && s[1] == 0 {
+        return true;
+    }
+    // RFC 8215 local-use NAT64 64:ff9b:1::/48.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return true;
+    }
+    // RFC 6666 discard-only prefix 100::/64.
+    if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+        return true;
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -2416,6 +2433,12 @@ mod tests {
             "::ffff:10.0.0.5",
             "64:ff9b::10.0.0.1",
             "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "2002:0a00:0001::",
+            "2002:7f00:0001::",
+            "2002:a9fe:a9fe::",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "100::1",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
@@ -2427,7 +2450,12 @@ mod tests {
         }
 
         // Public IPv6 and public IPv4-mapped IPv6 must be allowed.
-        for addr in ["2606:4700:4700::1111", "::ffff:1.1.1.1", "64:ff9b::1.1.1.1"] {
+        for addr in [
+            "2606:4700:4700::1111",
+            "::ffff:1.1.1.1",
+            "64:ff9b::1.1.1.1",
+            "2002:0101:0101::",
+        ] {
             let ip: IpAddr = addr.parse().unwrap();
             assert!(!is_non_public_ip(ip), "expected public IPv6 {addr}");
         }

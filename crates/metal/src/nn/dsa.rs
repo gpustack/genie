@@ -616,7 +616,7 @@ pub fn encode_dsa_idx_pool_tree(
     encoder.bind(2, key_norm);
     encoder.bind(3, tmp_pooled);
     encoder.set_bytes(4, shape.to_params().as_bytes());
-    encoder.set_bytes(5, &tree.to_bytes());
+    encoder.set_bytes(5, tree.to_params().as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_POOL_TREE_KERNEL, tree.num_nodes(), 2, DSA_IDX_DIM)
 }
 
@@ -674,7 +674,7 @@ pub fn encode_dsa_idx_q_rope_tree(
     encoder.bind(0, iq_f32);
     encoder.bind(1, iq_out_f16);
     encoder.set_bytes(2, shape.to_params().as_bytes());
-    encoder.set_bytes(3, &tree.to_bytes());
+    encoder.set_bytes(3, tree.to_params().as_bytes());
     encoder.dispatch_threadgroups(
         DSA_IDX_Q_ROPE_TREE_KERNEL,
         shape.tokens,
@@ -827,7 +827,7 @@ pub fn encode_dsa_idx_score_tree(
     encoder.bind(3, tmp_pooled);
     encoder.bind(4, scores_out);
     encoder.set_bytes(5, shape.to_params().as_bytes());
-    encoder.set_bytes(6, &tree.to_bytes());
+    encoder.set_bytes(6, tree.to_params().as_bytes());
     encoder.dispatch_threadgroups(
         DSA_IDX_SCORE_TREE_KERNEL,
         shape.total_groups.div_ceil(64),
@@ -924,7 +924,7 @@ pub fn encode_dsa_idx_select_tree(
     encoder.bind(1, key_indices);
     encoder.bind(2, key_counts);
     encoder.set_bytes(3, shape.to_params().as_bytes());
-    encoder.set_bytes(4, &tree.to_bytes());
+    encoder.set_bytes(4, tree.to_params().as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_SELECT_TREE_KERNEL, shape.tokens, 1, 256)
 }
 
