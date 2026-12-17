@@ -173,6 +173,9 @@ in all Rust identifiers.
   - **ALWAYS** use `_r<rows>` (`_r1`, `_r2`, `_r3`, `_r8`, etc.) for single-token and small-batch row/token counts (e.g., `*_r1_f32`, `*_r2`, `*_r8`), and reserve `_m<tile>` strictly for matrix tile sizes `>= 16` (`_m16`, `_m32`, `_m64`, `_m128`).
 - Use a GPU-family suffix or prefix (`apple8`, `apple9`, `apple10`, etc.) only when a kernel or code path is strictly exclusive to that hardware family and cannot serve other families.
 - Express hardware eligibility in `.family` sidecars and `crates/metal/kernels/machines.table` rather than baking chip names into generic kernel names.
+- **Compiler-derived parameter layouts and buffer sizing (no hand-counted byte literals):**
+  - Mirror every Metal constant-buffer `struct` with a 1:1 `#[repr(C)]` Rust struct and derive its byte length with `std::mem::size_of::<T>()` (never hand-count `[0u8; N]` sizes or manual byte offsets across fields).
+  - Express element widths, vector alignments, and stride checks with type-derived expressions (`size_of::<[u16; 8]>()`, `size_of::<[f32; 2]>()`, `align_of::<T>()`) rather than raw `4`/`8`/`16` literals, and verify new constant-buffer bindings under `MTL_DEBUG_LAYER=1` so Metal API validation checks `bytes.length` against the shader's `sizeof(struct)`.
 
 ## Testing conventions
 
