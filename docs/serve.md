@@ -180,6 +180,7 @@ All byte-size flags (`--kv-pool-bytes`, `--prefix-cache-hot-bytes`, `--prefix-ca
 | `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane (Apple9+ auto-calibrated on dense Q4G64 models; pure GPU on Apple7/8 and sparse-MoE); see [Neural Engine Prefill](#neural-engine-prefill) |
 | `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming and keep all routed experts resident in unified memory (`GENIE_NO_EXPERT_STREAMING=1`; cannot be combined with `GENIE_EXPERT_CACHE_BYTES`) |
 | `--no-async-schedule` | off | Disable asynchronous CPU/GPU/ANE pipeline scheduling across all overlap paths (1-step GPU lookahead double-buffered decode, ANE FFN co-prefill, background mid-GDN checkpoint assembly, background visual preprocessing / ViT tower prefetch, `Hy4-flash` background `EngramPrefetcher` workers, and mid-forward non-blocking command-buffer splits) and fall back to strict synchronous step-by-step execution (`GENIE_NO_ASYNC_SCHEDULE=1`) |
+| `--no-private-image-urls` | off | Reject remote `http(s)://` image URLs resolving to loopback, private, link-local, CGNAT, or cloud-metadata IP addresses (with IP pinning and per-hop redirect validation) across `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, and `/v1/systemone` (`GENIE_NO_PRIVATE_IMAGE_URLS=1`) |
 | `--no-generation-config` | off | Skip the model's `generation_config.json` and use neutral sampling defaults |
 
 #### Flag Relationships & Local Desktop Tuning

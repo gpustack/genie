@@ -1204,3 +1204,88 @@ async fn single_decision_router_and_model_kind_serde_work_end_to_end() {
     assert_eq!(ok_body["answers"]["refund"]["noul"], 0.92);
     assert_eq!(ok_body["usage"]["output_tokens"], 0);
 }
+
+#[tokio::test]
+async fn no_private_image_urls_blocks_loopback_and_smuggled_urls_across_endpoints() {
+    let multi = Arc::new(SleepingMultiRouter::new());
+    let dec = Arc::new(StubDecisionEngine::new());
+    multi.attach_generation(GEN_MODEL, Arc::new(StubGenEngine));
+    multi.attach_decision(DEC_MODEL, Arc::clone(&dec) as Arc<dyn DecisionEngine>);
+    let shared = Arc::new(
+        Shared::with_router(
+            Arc::clone(&multi) as Arc<dyn ModelRouter>,
+            Limits::default().max_body_bytes,
+        )
+        .with_block_private_image_urls(true),
+    );
+    let app = api::router(shared);
+
+    // 1. `/v1/systemone` rejects loopback, IPv6 loopback, metadata, and userinfo URLs
+    //    with 400 BEFORE waking the sleeping decision model.
+    for blocked_url in [
+        "http://127.0.0.1:8080/img.png",
+        "http://[::1]:8080/img.png",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://public.example@127.0.0.1:8080/img.png",
+    ] {
+        let (status, _, body) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/systemone")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": DEC_MODEL,
+                        "state": "check blocked url",
+                        "questions": {"q": {"type": "noul"}},
+                        "images": [blocked_url]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "url={blocked_url} body={body}"
+        );
+        assert_eq!(
+            multi.wake_count(DEC_MODEL),
+            0,
+            "url={blocked_url} must not wake model"
+        );
+    }
+
+    // 2. `/v1/chat/completions` applies the exact same `--no-private-image-urls` guard.
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": GEN_MODEL,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image_url", "image_url": {"url": "http://127.0.0.1:8080/img.png"}}
+                        ]
+                    }]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--no-private-image-urls")),
+        "expected --no-private-image-urls error detail, got {body}"
+    );
+}

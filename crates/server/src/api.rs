@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,6 +66,9 @@ pub struct Shared {
     pub max_body_bytes: usize,
     /// Optional parser output-format override (used by single-model tests).
     output_format_override: Option<parsers::OutputFormat>,
+    /// When `true`, reject remote image URLs that resolve to loopback, private,
+    /// link-local, metadata, or other non-public IP addresses (`--no-private-image-urls`).
+    block_private_image_urls: bool,
     /// Set once shutdown starts; handlers stop admitting work and the
     /// producer stops pulling.
     pub shutdown: AtomicBool,
@@ -110,10 +114,22 @@ impl Shared {
             router,
             max_body_bytes,
             output_format_override: None,
+            block_private_image_urls: false,
             shutdown: AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
         }
+    }
+
+    /// Reject remote `http(s)://` image URLs resolving to non-public IPs.
+    pub fn with_block_private_image_urls(mut self, block: bool) -> Self {
+        self.block_private_image_urls = block;
+        self
+    }
+
+    /// Whether remote `http(s)://` image URLs resolving to non-public IPs are blocked.
+    pub fn blocks_private_image_urls(&self) -> bool {
+        self.block_private_image_urls
     }
 
     /// Override the native output parser format (for tests or custom adapters).
@@ -968,7 +984,9 @@ async fn systemone_handler(
     // malformed URLs fail fast with 400 without triggering a GPU wake or
     // multi-GB uncached HF snapshot download.
     let estimated_tokens = systemone::estimate_systemone_tokens(&body, &request);
-    if let Err(error) = resolve_systemone_image_references(&mut request).await {
+    if let Err(error) =
+        resolve_systemone_image_references(&mut request, shared.blocks_private_image_urls()).await
+    {
         return error.into_response();
     }
     let resolved =
@@ -1037,6 +1055,7 @@ const SYSTEMONE_URL_FETCH_DEADLINE: Duration = Duration::from_secs(30);
 
 async fn resolve_systemone_image_references(
     request: &mut SystemOneRequest,
+    block_private_image_urls: bool,
 ) -> Result<(), SystemOneError> {
     let mut refs: Vec<(SystemOneImageSlot, String, String)> = Vec::new();
     for (idx, asset) in request.assets.iter().enumerate() {
@@ -1079,7 +1098,8 @@ async fn resolve_systemone_image_references(
             }
             let per_req_secs = remaining.as_secs().clamp(1, 15).to_string();
             let bytes =
-                fetch_visual_reference_with_timeout(&url, &per_req_secs).map_err(|reason| {
+                fetch_visual_reference_with_policy(&url, &per_req_secs, block_private_image_urls)
+                    .map_err(|reason| {
                     SystemOneError::bad_request(format!(
                         "failed to fetch image URL for '{field}' ('{url}'): {reason}"
                     ))
@@ -1108,30 +1128,196 @@ async fn resolve_systemone_image_references(
 const MAX_VISUAL_REFERENCE_BYTES: usize = 20 * 1024 * 1024;
 const VISUAL_FETCH_CONNECT_TIMEOUT_SECS: &str = "5";
 const VISUAL_FETCH_MAX_TIME_SECS: &str = "15";
+const MAX_VISUAL_REDIRECTS: usize = 5;
+const CURL_META_PREFIX: &str = "GENIE_CURL_META ";
 
 fn is_supported_image_header(bytes: &[u8]) -> bool {
     systemone::detect_image_media_type(bytes).is_some()
 }
 
-fn fetch_visual_reference(url: &str) -> Result<Vec<u8>, String> {
-    fetch_visual_reference_with_timeout(url, VISUAL_FETCH_MAX_TIME_SECS)
+struct ParsedHttpTarget {
+    host: String,
+    port: u16,
 }
 
-fn fetch_visual_reference_with_timeout(url: &str, max_time_secs: &str) -> Result<Vec<u8>, String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("only http:// and https:// visual URLs are supported".to_string());
+fn parse_http_url_target(url: &str) -> Result<ParsedHttpTarget, String> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("visual URL must not contain whitespace or control characters".to_string());
     }
+    let (default_port, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        (80u16, rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (443u16, rest)
+    } else {
+        return Err("only http:// and https:// visual URLs are supported".to_string());
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("visual URL is missing a host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("visual URL must not contain userinfo credentials".to_string());
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket
+            .find(']')
+            .ok_or_else(|| "visual URL has an unterminated IPv6 literal".to_string())?;
+        let ipv6_host = &after_bracket[..close];
+        let suffix = &after_bracket[close + 1..];
+        let port = if suffix.is_empty() {
+            default_port
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("visual URL has an invalid port '{port_str}'"))?
+        } else {
+            return Err("visual URL has trailing characters after IPv6 literal".to_string());
+        };
+        (ipv6_host, port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("visual URL has an invalid port '{port_str}'"))?;
+        (h, port)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        return Err("visual URL is missing a host".to_string());
+    }
+    Ok(ParsedHttpTarget {
+        host: host.to_string(),
+        port,
+    })
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        // 0.0.0.0/8 ("this network")
+        || o[0] == 0
+        // 100.64.0.0/10 (RFC 6598 shared/CGNAT)
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        // 192.0.0.0/24 (IETF protocol assignments)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 198.18.0.0/15 (benchmarking)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        // 240.0.0.0/4 (reserved / future use)
+        || o[0] >= 240
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let s = ip.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the low 32 bits.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let v4 = Ipv4Addr::from(((u32::from(s[6])) << 16) | u32::from(s[7]));
+        return is_non_public_ipv4(v4);
+    }
+    // Deprecated IPv4-compatible addresses ::/96 (includes :: and ::1).
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return true;
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Unique Local Addresses fc00::/7
+        || (s[0] & 0xfe00) == 0xfc00
+        // Link-local unicast fe80::/10
+        || (s[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local fec0::/10
+        || (s[0] & 0xffc0) == 0xfec0
+        // Documentation 2001:db8::/32
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => is_non_public_ipv6(v6),
+    }
+}
+
+/// Resolve `url`'s host and confirm every resolved IP is globally routable.
+/// Returns an optional curl `--resolve` entry (`host:port:ip`) for DNS names to
+/// prevent DNS-rebinding TOCTOU between validation and curl's connection.
+fn validate_and_pin_public_url(url: &str) -> Result<Option<String>, String> {
+    let target = parse_http_url_target(url)?;
+    if let Ok(ip) = target.host.parse::<IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(format!(
+                "visual URL host '{}' is a non-public IP address (blocked by --no-private-image-urls)",
+                target.host
+            ));
+        }
+        return Ok(None);
+    }
+    let resolved: Vec<IpAddr> = (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|error| {
+            format!(
+                "failed to resolve visual URL host '{}': {error}",
+                target.host
+            )
+        })?
+        .map(|addr| addr.ip())
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!(
+            "visual URL host '{}' did not resolve to any address",
+            target.host
+        ));
+    }
+    for &ip in &resolved {
+        if is_non_public_ip(ip) {
+            return Err(format!(
+                "visual URL host '{}' resolves to non-public address {ip} (blocked by --no-private-image-urls)",
+                target.host
+            ));
+        }
+    }
+    let pinned = match resolved[0] {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    Ok(Some(format!("{}:{}:{pinned}", target.host, target.port)))
+}
+
+fn fetch_visual_reference_with_policy(
+    url: &str,
+    max_time_secs: &str,
+    block_private_image_urls: bool,
+) -> Result<Vec<u8>, String> {
+    if !block_private_image_urls {
+        return fetch_visual_reference_unrestricted(url, max_time_secs);
+    }
+    fetch_visual_reference_public_only(url, max_time_secs)
+}
+
+fn fetch_visual_reference_public_only(url: &str, max_time_secs: &str) -> Result<Vec<u8>, String> {
     let max_size_str = MAX_VISUAL_REFERENCE_BYTES.to_string();
-    let mut child = Command::new("/usr/bin/curl")
-        .args([
+    let mut current_url = url.to_string();
+    for hop in 0..=MAX_VISUAL_REDIRECTS {
+        let resolve_pin = validate_and_pin_public_url(&current_url)?;
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.args([
             "-sS",
-            "-f",
-            "-L",
             "--max-redirs",
-            "5",
+            "0",
             "--proto",
-            "=http,https",
-            "--proto-redir",
             "=http,https",
             "--connect-timeout",
             VISUAL_FETCH_CONNECT_TIMEOUT_SECS,
@@ -1139,9 +1325,117 @@ fn fetch_visual_reference_with_timeout(url: &str, max_time_secs: &str) -> Result
             max_time_secs,
             "--max-filesize",
             &max_size_str,
-            "--",
-            url,
-        ])
+            "-w",
+            "%{stderr}\nGENIE_CURL_META %{http_code} %{redirect_url}\n",
+        ]);
+        if let Some(pin) = resolve_pin.as_deref() {
+            cmd.args(["--resolve", pin]);
+        }
+        cmd.args(["--", &current_url]);
+
+        let (bytes, status, err_text) = run_bounded_curl(cmd)?;
+        let mut http_code: Option<u16> = None;
+        let mut redirect_url = String::new();
+        let mut clean_err = Vec::new();
+        for line in err_text.lines() {
+            if let Some(rest) = line.strip_prefix(CURL_META_PREFIX) {
+                let mut parts = rest.splitn(2, ' ');
+                if let Some(code_str) = parts.next() {
+                    http_code = code_str.trim().parse::<u16>().ok();
+                }
+                if let Some(redir) = parts.next() {
+                    redirect_url = redir.trim().to_string();
+                }
+            } else if !line.trim().is_empty() {
+                clean_err.push(line);
+            }
+        }
+        if !status.success() {
+            let detail = if clean_err.is_empty() {
+                format!("exit status {status}")
+            } else {
+                clean_err.join("; ")
+            };
+            return Err(detail);
+        }
+        let code = http_code.unwrap_or(0);
+        if (300..400).contains(&code) {
+            if redirect_url.is_empty() {
+                return Err(format!("HTTP {code} redirect missing Location header"));
+            }
+            if hop == MAX_VISUAL_REDIRECTS {
+                return Err(format!("exceeded maximum {MAX_VISUAL_REDIRECTS} redirects"));
+            }
+            current_url = redirect_url;
+            continue;
+        }
+        if !(200..300).contains(&code) {
+            return Err(format!("HTTP status {code}"));
+        }
+        if bytes.is_empty() {
+            return Err("response body was empty".to_string());
+        }
+        if !is_supported_image_header(&bytes) {
+            return Err(
+                "response is not a supported image format; expected image/jpeg, image/png, or image/webp"
+                    .to_string(),
+            );
+        }
+        return Ok(bytes);
+    }
+    Err(format!("exceeded maximum {MAX_VISUAL_REDIRECTS} redirects"))
+}
+
+fn fetch_visual_reference_unrestricted(url: &str, max_time_secs: &str) -> Result<Vec<u8>, String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("only http:// and https:// visual URLs are supported".to_string());
+    }
+    let max_size_str = MAX_VISUAL_REFERENCE_BYTES.to_string();
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-sS",
+        "-f",
+        "-L",
+        "--max-redirs",
+        "5",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--connect-timeout",
+        VISUAL_FETCH_CONNECT_TIMEOUT_SECS,
+        "--max-time",
+        max_time_secs,
+        "--max-filesize",
+        &max_size_str,
+        "--",
+        url,
+    ]);
+    let (bytes, status, err_text) = run_bounded_curl(cmd)?;
+    if !status.success() {
+        let detail = if err_text.is_empty() {
+            format!("exit status {status}")
+        } else {
+            err_text
+        };
+        return Err(detail);
+    }
+    if bytes.is_empty() {
+        return Err("response body was empty".to_string());
+    }
+    if !is_supported_image_header(&bytes) {
+        return Err(
+            "response is not a supported image format; expected image/jpeg, image/png, or image/webp"
+                .to_string(),
+        );
+    }
+    Ok(bytes)
+}
+
+fn run_bounded_curl(
+    mut cmd: Command,
+) -> Result<(Vec<u8>, std::process::ExitStatus, String), String> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1159,7 +1453,7 @@ fn fetch_visual_reference_with_timeout(url: &str, max_time_secs: &str) -> Result
 
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr.take(4096).read_to_end(&mut buf);
+        let _ = stderr.take(8192).read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).trim().to_string()
     });
 
@@ -1184,28 +1478,12 @@ fn fetch_visual_reference_with_timeout(url: &str, max_time_secs: &str) -> Result
     if let Err(error) = read_result {
         return Err(format!("failed reading image response: {error}"));
     }
-    if !status.success() {
-        let detail = if err_text.is_empty() {
-            format!("exit status {status}")
-        } else {
-            err_text
-        };
-        return Err(detail);
-    }
-    if bytes.is_empty() {
-        return Err("response body was empty".to_string());
-    }
-    if !is_supported_image_header(&bytes) {
-        return Err(
-            "response is not a supported image format; expected image/jpeg, image/png, or image/webp"
-                .to_string(),
-        );
-    }
-    Ok(bytes)
+    Ok((bytes, status, err_text))
 }
 
 async fn resolve_visual_references(
     messages: &mut [crate::engine::Message],
+    block_private_image_urls: bool,
 ) -> Result<(), ApiError> {
     use crate::engine::{ContentPart, VisualSource};
 
@@ -1228,7 +1506,12 @@ async fn resolve_visual_references(
     let fetched = tokio::task::spawn_blocking(move || {
         let mut resolved = Vec::with_capacity(refs.len());
         for (msg_idx, part_idx, frame_idx, url) in refs {
-            let bytes = fetch_visual_reference(&url).map_err(|reason| {
+            let bytes = fetch_visual_reference_with_policy(
+                &url,
+                VISUAL_FETCH_MAX_TIME_SECS,
+                block_private_image_urls,
+            )
+            .map_err(|reason| {
                 ApiError::invalid_value(
                     format!("messages[{msg_idx}].content[{part_idx}]"),
                     format!("failed to fetch visual URL '{url}': {reason}"),
@@ -1271,7 +1554,7 @@ async fn start_generation(
     let timer = RequestTimer::start();
     // Resolve any remote `http(s)://` visual URLs into inline bytes at the
     // HTTP boundary before engine admission.
-    resolve_visual_references(&mut params.messages).await?;
+    resolve_visual_references(&mut params.messages, shared.blocks_private_image_urls()).await?;
     // Visual requests get a synchronous preflight: the engine's admission
     // can refuse a request before the first token, and a 400 with the
     // engine's named limit and demand is the only way the client can
@@ -2091,5 +2374,84 @@ mod tests {
         assert_eq!(est_cjk.decode_tokens, 128);
         // Same ~1200 payload bytes: CJK carries higher token density (~2 B/tok) than ASCII (~4 B/tok).
         assert!(est_cjk.prefill_tokens > est_ascii.prefill_tokens);
+    }
+
+    #[test]
+    fn private_image_url_classifier_and_parser_block_ssrf_targets() {
+        // Non-public IPv4 ranges must be blocked.
+        for addr in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_non_public_ip(ip), "expected non-public IPv4 {addr}");
+        }
+
+        // Public IPv4 addresses must be allowed.
+        for addr in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "100.128.0.1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_non_public_ip(ip), "expected public IPv4 {addr}");
+        }
+
+        // Non-public IPv6 ranges (including IPv4-mapped & NAT64) must be blocked.
+        for addr in [
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.5",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_non_public_ip(ip), "expected non-public IPv6 {addr}");
+        }
+
+        // Public IPv6 and public IPv4-mapped IPv6 must be allowed.
+        for addr in ["2606:4700:4700::1111", "::ffff:1.1.1.1", "64:ff9b::1.1.1.1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_non_public_ip(ip), "expected public IPv6 {addr}");
+        }
+
+        // URL parser rejects userinfo smuggling, non-HTTP schemes, control chars, and port 0.
+        assert!(parse_http_url_target("http://public.example@127.0.0.1/img.png").is_err());
+        assert!(parse_http_url_target("file:///etc/passwd").is_err());
+        assert!(parse_http_url_target("http://example.com:0/img.png").is_err());
+        assert!(parse_http_url_target("http://example.com/a b.png").is_err());
+        assert!(parse_http_url_target("http://[::1/img.png").is_err());
+
+        let v6 = parse_http_url_target("https://[2606:4700:4700::1111]:8443/a.png").unwrap();
+        assert_eq!(v6.host, "2606:4700:4700::1111");
+        assert_eq!(v6.port, 8443);
+
+        // validate_and_pin_public_url blocks loopback & metadata literals directly.
+        assert!(validate_and_pin_public_url("http://127.0.0.1:8080/x.png").is_err());
+        assert!(validate_and_pin_public_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_and_pin_public_url("http://[::1]:8080/x.png").is_err());
+        assert!(validate_and_pin_public_url("http://[::ffff:127.0.0.1]/x.png").is_err());
+        // Public literal IP is allowed without needing a `--resolve` override.
+        assert_eq!(
+            validate_and_pin_public_url("https://1.1.1.1/img.png").unwrap(),
+            None
+        );
     }
 }

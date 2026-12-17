@@ -183,6 +183,10 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
   --no-gpu-keepalive
                      disable the 250 ms idle GPU residency keep-alive heartbeat
                      (on by default in serve to prevent macOS AGX unwiring stalls)
+  --no-private-image-urls
+                     reject remote http(s):// image URLs resolving to loopback,
+                     private, link-local, or cloud-metadata IP addresses across
+                     all API endpoints (env: GENIE_NO_PRIVATE_IMAGE_URLS=1)
   --no-async-schedule
                      disable asynchronous CPU/GPU/ANE pipeline scheduling (1-step
                      GPU lookahead, background checkpoint assembly, ANE co-prefill,
@@ -3571,6 +3575,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: true,
     },
     EnvFlagSpec {
+        flag: "--no-private-image-urls",
+        env_var: "GENIE_NO_PRIVATE_IMAGE_URLS",
+        is_bool: true,
+    },
+    EnvFlagSpec {
         flag: "--concurrency",
         env_var: "GENIE_CONCURRENCY",
         is_bool: false,
@@ -4359,6 +4368,10 @@ struct ServeOptions {
     /// Keep resident GPU allocations wired across idle gaps (`true` by default;
     /// disabled with `--no-gpu-keepalive` or `GENIE_NO_GPU_KEEPALIVE=1`).
     gpu_keepalive: bool,
+    /// Reject remote `http(s)://` image URLs resolving to non-public IP addresses
+    /// (`false` by default; enabled with `--no-private-image-urls` or
+    /// `GENIE_NO_PRIVATE_IMAGE_URLS=1`).
+    block_private_image_urls: bool,
 }
 
 /// Environment lookup scoped strictly to cache-directory keys for self-contained
@@ -6303,6 +6316,7 @@ async fn serve_async(options: ServeOptions, startup_model_args: Vec<String>) -> 
                 host: options.host,
                 port: options.port,
                 max_body_bytes: server::Limits::default().max_body_bytes,
+                block_private_image_urls: options.block_private_image_urls,
             },
             token.clone(),
         ),
@@ -6371,6 +6385,7 @@ fn parse_serve_with_env(
     let mut disable_async_schedule = false;
     let mut mask_eos_on_ignore_eos = false;
     let mut gpu_keepalive = true;
+    let mut block_private_image_urls = false;
     let mut overrides = engine::SamplingOverrides::default();
 
     let mut index = 0usize;
@@ -6464,6 +6479,10 @@ fn parse_serve_with_env(
             }
             "--no-gpu-keepalive" => {
                 gpu_keepalive = false;
+                index += 1;
+            }
+            "--no-private-image-urls" => {
+                block_private_image_urls = true;
                 index += 1;
             }
             "--served-model-name" => {
@@ -6650,6 +6669,7 @@ fn parse_serve_with_env(
         disable_async_schedule,
         mask_eos_on_ignore_eos,
         gpu_keepalive,
+        block_private_image_urls,
         model,
         served_model_name,
         host,
@@ -9210,6 +9230,42 @@ mod tests {
         );
 
         assert!(SERVE_USAGE.contains("--no-gpu-keepalive"));
+    }
+
+    #[test]
+    fn no_private_image_urls_defaults_off_and_honors_flag_and_env() {
+        let default_serve = parse_serve(&arguments(&["--model", "m"])).expect("default serve");
+        assert!(
+            !default_serve.block_private_image_urls,
+            "genie serve must allow local/private image URLs by default"
+        );
+
+        let blocked_flag = parse_serve(&arguments(&["--model", "m", "--no-private-image-urls"]))
+            .expect("--no-private-image-urls parses");
+        assert!(
+            blocked_flag.block_private_image_urls,
+            "--no-private-image-urls must enable private image URL blocking"
+        );
+
+        let blocked_env = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_PRIVATE_IMAGE_URLS").then(|| "1".to_string())
+        })
+        .expect("GENIE_NO_PRIVATE_IMAGE_URLS=1 parses");
+        assert!(
+            blocked_env.block_private_image_urls,
+            "GENIE_NO_PRIVATE_IMAGE_URLS=1 must enable private image URL blocking"
+        );
+
+        let allowed_env = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_PRIVATE_IMAGE_URLS").then(|| "0".to_string())
+        })
+        .expect("GENIE_NO_PRIVATE_IMAGE_URLS=0 parses");
+        assert!(
+            !allowed_env.block_private_image_urls,
+            "GENIE_NO_PRIVATE_IMAGE_URLS=0 must leave private image URLs allowed"
+        );
+
+        assert!(SERVE_USAGE.contains("--no-private-image-urls"));
     }
 
     #[test]
