@@ -16,21 +16,25 @@ use metal::nn::moe::{
 };
 use metal::nn::quant_tensor::{
     bf16_planar_sibling_m16_schedule_and_kernel, encode_bf16_planar_gate_up_swiglu_gated_f16a_into,
-    encode_bf16_planar_matmul_bf16a_typed, encode_bf16_planar_matmul_f16a_m16_typed,
-    encode_bf16_planar_matmul_f16a_typed, encode_bf16_repack_planar_g64,
+    encode_bf16_planar_gemv_r1_f32, encode_bf16_planar_matmul_bf16a_typed,
+    encode_bf16_planar_matmul_f16a_m16_typed, encode_bf16_planar_matmul_f16a_typed,
+    encode_bf16_planar_sibling_gemv_r1_f32, encode_bf16_repack_planar_g64,
     encode_bf16_to_i8_g64_typed, encode_f16_to_i8_g64_typed, encode_f32_to_i8_g64_typed,
-    encode_planar_gate_up_swiglu_bf16a_typed, encode_planar_gate_up_swiglu_f16a_typed,
-    encode_planar_siblings_bf16a_m16_typed, encode_planar_siblings_bf16a_typed,
-    encode_planar_siblings_f16a_m16_typed, encode_planar_siblings_f16a_typed,
-    encode_q6_planar_matmul_bf16a_m16_typed, encode_q6_planar_matmul_bf16a_typed,
-    encode_q6_planar_matmul_f16a_m16_typed, encode_q6_planar_matmul_f16a_typed,
-    encode_q6_planar_matmul_tensor_w6a8_typed, encode_q8_matmul_tensor_w8a8_typed,
+    encode_hc_up_gated_mix_planar_q8_r8_typed, encode_planar_gate_up_swiglu_bf16a_typed,
+    encode_planar_gate_up_swiglu_f16a_typed, encode_planar_siblings_bf16a_m16_typed,
+    encode_planar_siblings_bf16a_typed, encode_planar_siblings_f16a_m16_typed,
+    encode_planar_siblings_f16a_typed, encode_q6_planar_matmul_bf16a_m16_typed,
+    encode_q6_planar_matmul_bf16a_typed, encode_q6_planar_matmul_f16a_m16_typed,
+    encode_q6_planar_matmul_f16a_typed, encode_q6_planar_matmul_tensor_w6a8_typed,
+    encode_q8_matmul_tensor_w8a8_typed, encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed,
     encode_q8_planar_matmul_bf16a_m16_typed, encode_q8_planar_matmul_bf16a_typed,
     encode_q8_planar_matmul_f16a_m16_typed, encode_q8_planar_matmul_f16a_typed,
-    encode_q8_planar_matmul_tensor_w8a8_typed, repack_bf16_planar_cpu, repack_bf16_to_planar,
+    encode_q8_planar_matmul_tensor_w8a8_typed, q8_planar_hc_down_r8_sk8_counters_bytes,
+    q8_planar_hc_down_r8_sk8_partials_bytes, repack_bf16_planar_cpu, repack_bf16_to_planar,
     repack_q6_planar_cpu, repack_q6_to_planar, repack_q8_planar_cpu, repack_q8_to_planar,
     PlanarAffineWeight, PlanarBf16Weight, PlanarM16Schedule, PlanarQ6Weight, PlanarQ8Weight,
-    PlanarSiblingLeg, PlanarSiblingWeight, BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    PlanarSiblingLeg, PlanarSiblingWeight, BF16_PLANAR_GEMV_R1_F32_KERNEL,
+    BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL, BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
     BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
     BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
     BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL, PLANAR_W8A8_TENSOR_KERNELS,
@@ -2330,6 +2334,741 @@ fn verify_bf16_planar_and_r32_sk8_part(
             );
         }
         cases += 3;
+    }
+
+    // 9. Planar `Q8G64` `_r8` hyper-connection fused kernels:
+    //    `q8_planar_hc_down_silu_inject_tensor_r8_sk8` (atomic last-arrival counter reset
+    //    verified across back-to-back dispatches inside ONE command buffer, Folded + MixOnly)
+    //    and `hc_up_gated_mix_planar_q8_r8` (`lowrank = 256` single-group + `lowrank = 320`
+    //    multi-group, reading `half4* norm_half` directly, with/without `mixed_half`).
+    {
+        let make_planar_q8 =
+            |n_out: usize, k_in: usize, seed: u64| -> Result<(PlanarQ8Weight, Vec<f32>), String> {
+                let groups = k_in / 64;
+                let w_raw = prng_f32(n_out * k_in, seed, 0.25);
+                let mut codes = vec![0u8; n_out * k_in];
+                let mut scales = vec![0u16; n_out * groups];
+                let mut biases = vec![0u16; n_out * groups];
+                let mut deq = vec![0.0f32; n_out * k_in];
+                for r in 0..n_out {
+                    for g in 0..groups {
+                        let base = r * k_in + g * 64;
+                        let slice = &w_raw[base..base + 64];
+                        let mn = slice.iter().copied().fold(f32::INFINITY, f32::min);
+                        let mx = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let sc = ((mx - mn) / 255.0).max(1e-5);
+                        let sc_bf = f32_to_bf16_rne(sc);
+                        let bi_bf = f32_to_bf16_rne(mn);
+                        scales[r * groups + g] = sc_bf;
+                        biases[r * groups + g] = bi_bf;
+                        let sc_v = bf16_to_f32(sc_bf);
+                        let bi_v = bf16_to_f32(bi_bf);
+                        for j in 0..64 {
+                            let q = ((slice[j] - bi_v) / sc_v).round().clamp(0.0, 255.0) as u8;
+                            codes[base + j] = q;
+                            deq[base + j] = f32::from(q) * sc_v + bi_v;
+                        }
+                    }
+                }
+                let p_buf = device
+                    .buffer_from_bytes(&u32_bytes(&pack_q8_words(&codes)))
+                    .map_err(|e| gpu_err("hc_planar_q8 packed", e))?;
+                let s_buf = device
+                    .buffer_from_bytes(&u16_bytes(&scales))
+                    .map_err(|e| gpu_err("hc_planar_q8 scales", e))?;
+                let b_buf = device
+                    .buffer_from_bytes(&u16_bytes(&biases))
+                    .map_err(|e| gpu_err("hc_planar_q8 biases", e))?;
+                let pl = repack_q8_to_planar(device, n_out, k_in, 64, &p_buf, &s_buf, &b_buf)
+                    .map_err(|e| gpu_err("hc_planar_q8 repack", e))?;
+                Ok((pl, deq))
+            };
+
+        let inv_scale = 0.25f32;
+        for &(hidden_hc, lowrank_hc, streams_hc) in &[
+            (128usize, 64usize, 4usize),
+            (128usize, 256usize, 4usize),
+            (128usize, 320usize, 0usize),
+        ] {
+            let hc_hidden = 4 * hidden_hc;
+            let down_out_cols = lowrank_hc + streams_hc;
+            let (down_pl, down_deq) =
+                make_planar_q8(down_out_cols, hc_hidden, 0xC109_0001 ^ (lowrank_hc as u64))?;
+            let (up_pl, up_deq) =
+                make_planar_q8(hc_hidden, lowrank_hc, 0xC109_0101 ^ (lowrank_hc as u64))?;
+            let counters_bytes = q8_planar_hc_down_r8_sk8_counters_bytes(lowrank_hc, streams_hc);
+            let counters_buf = device
+                .buffer_from_bytes(&vec![0u8; counters_bytes.max(64)])
+                .map_err(|e| gpu_err("hc_planar_q8 counters", e))?;
+
+            for &rows in &[1usize, 2, 7, 8] {
+                let norm_f32 = prng_f32(
+                    rows * hc_hidden,
+                    0xC109_0200 ^ ((rows as u64) << 8) ^ (lowrank_hc as u64),
+                    0.8,
+                );
+                let norm_f16_bits: Vec<u16> = norm_f32.iter().map(|&v| f32_to_f16_rne(v)).collect();
+                let norm_q: Vec<f32> = norm_f16_bits.iter().map(|&b| f16_to_f32(b)).collect();
+                let norm_buf = device
+                    .buffer_from_bytes(&u16_bytes(&norm_f16_bits))
+                    .map_err(|e| gpu_err("hc_planar_q8 norm_f16", e))?;
+                let norm_act = RawF16Act::unpadded(norm_buf, rows, hc_hidden)
+                    .map_err(|e| gpu_err("hc_planar_q8 norm_act", e))?;
+
+                let partials_buf = device
+                    .buffer(q8_planar_hc_down_r8_sk8_partials_bytes(
+                        rows, lowrank_hc, streams_hc,
+                    ))
+                    .map_err(|e| gpu_err("hc_planar_q8 partials", e))?;
+                let down_half_buf = device
+                    .buffer(rows * lowrank_hc * 2)
+                    .map_err(|e| gpu_err("hc_planar_q8 down_half", e))?;
+                let inj_buf = device
+                    .buffer((rows * streams_hc.max(1)) * 4)
+                    .map_err(|e| gpu_err("hc_planar_q8 inj", e))?;
+                let mixed_buf = device
+                    .buffer(rows * hidden_hc * 4)
+                    .map_err(|e| gpu_err("hc_planar_q8 mixed", e))?;
+                let mixed_half_buf = device
+                    .buffer(rows * hidden_hc * 2)
+                    .map_err(|e| gpu_err("hc_planar_q8 mixed_half", e))?;
+
+                // Encode TWO consecutive `down + up` pairs in ONE command buffer reusing the
+                // SAME `counters_buf` to verify atomic last-arrival reset is race-free.
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("hc_planar_q8 enc", e))?;
+                for pass in 0..2 {
+                    let down_act = encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed(
+                        &enc,
+                        lowrank_hc,
+                        streams_hc,
+                        inv_scale,
+                        &norm_act,
+                        &down_pl,
+                        &partials_buf,
+                        &counters_buf,
+                        &down_half_buf,
+                        (streams_hc > 0).then_some(&inj_buf),
+                    )
+                    .map_err(|e| gpu_err("q8_planar_hc_down_silu_inject_tensor_r8_sk8", e))?;
+                    let _ = encode_hc_up_gated_mix_planar_q8_r8_typed(
+                        &enc,
+                        hidden_hc,
+                        inv_scale,
+                        &down_act,
+                        &up_pl,
+                        &norm_act,
+                        &mixed_buf,
+                        (pass == 1).then_some(&mixed_half_buf),
+                    )
+                    .map_err(|e| gpu_err("hc_up_gated_mix_planar_q8_r8", e))?;
+                }
+                enc.finish()
+                    .map_err(|e| gpu_err("hc_planar_q8 finish", e))?;
+
+                // Verify counters were cleanly reset back to 0.
+                let ctrs = counters_buf
+                    .read_u32()
+                    .map_err(|e| gpu_err("hc_planar_q8 read counters", e))?;
+                if ctrs.iter().any(|&v| v != 0) {
+                    return Err(format!(
+                        "q8_planar_hc_down_silu_inject_tensor_r8_sk8 left non-zero counters: {ctrs:?}"
+                    ));
+                }
+
+                // FP64 reference for down + SiLU + inject and up + sigmoid gated mix.
+                let mut ref_down_f16 = vec![0.0f32; rows * lowrank_hc];
+                let mut ref_inj = vec![0.0f32; rows * streams_hc];
+                for r in 0..rows {
+                    for c in 0..down_out_cols {
+                        let mut acc = 0.0f64;
+                        for kk in 0..hc_hidden {
+                            acc += f64::from(norm_q[r * hc_hidden + kk])
+                                * f64::from(down_deq[c * hc_hidden + kk]);
+                        }
+                        let raw = acc * f64::from(inv_scale);
+                        if c < lowrank_hc {
+                            let silu = raw / (1.0 + (-raw).exp());
+                            ref_down_f16[r * lowrank_hc + c] =
+                                f16_to_f32(f32_to_f16_rne(silu as f32));
+                        } else {
+                            let inj = 2.0 / (1.0 + (-raw).exp());
+                            ref_inj[r * streams_hc + (c - lowrank_hc)] = inj as f32;
+                        }
+                    }
+                }
+                let mut ref_mixed = vec![0.0f32; rows * hidden_hc];
+                for r in 0..rows {
+                    for d in 0..hidden_hc {
+                        let mut acc_mix = 0.0f64;
+                        for s in 0..4 {
+                            let u_col = s * hidden_hc + d;
+                            let mut up_dot = 0.0f64;
+                            for kk in 0..lowrank_hc {
+                                up_dot += f64::from(ref_down_f16[r * lowrank_hc + kk])
+                                    * f64::from(up_deq[u_col * lowrank_hc + kk]);
+                            }
+                            let gate = 1.0 / (1.0 + (-up_dot).exp());
+                            acc_mix += gate * f64::from(norm_q[(r * 4 + s) * hidden_hc + d]);
+                        }
+                        ref_mixed[r * hidden_hc + d] = (acc_mix * f64::from(inv_scale)) as f32;
+                    }
+                }
+
+                let got_down_bytes = down_half_buf.read_bytes();
+                let mut got_down: Vec<f32> = got_down_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(rows * lowrank_hc)
+                    .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
+                    .collect();
+                let (ad, rd) = check_parity(
+                    &format!(
+                        "q8_planar_hc_down_r8_sk8.down(L={lowrank_hc},S={streams_hc},M={rows})"
+                    ),
+                    &ref_down_f16,
+                    &mut got_down,
+                    2.5e-2,
+                    2.5e-2,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(ad);
+                worst_rel = worst_rel.max(rd);
+                cases += 1;
+
+                if streams_hc > 0 {
+                    let mut got_inj = inj_buf
+                        .read_f32()
+                        .map_err(|e| gpu_err("hc_planar_q8 read inj", e))?;
+                    got_inj.truncate(rows * streams_hc);
+                    let (ai, ri) = check_parity(
+                        &format!("q8_planar_hc_down_r8_sk8.inject(L={lowrank_hc},M={rows})"),
+                        &ref_inj,
+                        &mut got_inj,
+                        2.5e-2,
+                        2.5e-2,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(ai);
+                    worst_rel = worst_rel.max(ri);
+                    cases += 1;
+                }
+
+                let mut got_mixed = mixed_buf
+                    .read_f32()
+                    .map_err(|e| gpu_err("hc_planar_q8 read mixed", e))?;
+                got_mixed.truncate(rows * hidden_hc);
+                let (am, rm) = check_parity(
+                    &format!("hc_up_gated_mix_planar_q8_r8.mixed(L={lowrank_hc},M={rows})"),
+                    &ref_mixed,
+                    &mut got_mixed,
+                    2.5e-2,
+                    2.5e-2,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(am);
+                worst_rel = worst_rel.max(rm);
+                cases += 1;
+
+                let got_mh_bytes = mixed_half_buf.read_bytes();
+                let mut got_mh: Vec<f32> = got_mh_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(rows * hidden_hc)
+                    .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
+                    .collect();
+                let (amh, rmh) = check_parity(
+                    &format!("hc_up_gated_mix_planar_q8_r8.mixed_half(L={lowrank_hc},M={rows})"),
+                    &ref_mixed,
+                    &mut got_mh,
+                    3.0e-2,
+                    3.0e-2,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(amh);
+                worst_rel = worst_rel.max(rmh);
+                cases += 1;
+
+                if rows == 8 && lowrank_hc == 256 {
+                    let mut pert_mixed = mixed_buf
+                        .read_f32()
+                        .map_err(|e| gpu_err("hc_planar_q8 neg_ctrl read", e))?;
+                    pert_mixed.truncate(rows * hidden_hc);
+                    if check_parity(
+                        "hc_planar_q8_r8_neg_ctrl",
+                        &ref_mixed,
+                        &mut pert_mixed,
+                        2.5e-2,
+                        2.5e-2,
+                        true,
+                    )
+                    .is_ok()
+                    {
+                        return Err(
+                            "hc_up_gated_mix_planar_q8_r8 negative control was not rejected".into(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Edge cases for `q8_planar_hc_down_silu_inject_tensor_r8_sk8` where `k_groups = in_features / 64`
+        // is NOT divisible by `K_SPLITS = 4` (`k_groups = 3 < 4` with an empty split, and `k_groups = 5`
+        // with uneven contiguous K ranges across splits), reusing `counters_buf` back-to-back.
+        for &(in_k_edge, lowrank_edge, streams_edge) in
+            &[(192usize, 64usize, 4usize), (320usize, 128usize, 0usize)]
+        {
+            let down_out_cols = lowrank_edge + streams_edge;
+            let (down_pl, down_deq) = make_planar_q8(
+                down_out_cols,
+                in_k_edge,
+                0xC109_0901 ^ (in_k_edge as u64) ^ ((streams_edge as u64) << 12),
+            )?;
+            let counters_bytes =
+                q8_planar_hc_down_r8_sk8_counters_bytes(lowrank_edge, streams_edge);
+            let counters_buf = device
+                .buffer_from_bytes(&vec![0u8; counters_bytes.max(64)])
+                .map_err(|e| gpu_err("hc_planar_q8 edge counters", e))?;
+
+            for &rows in &[1usize, 3, 5, 8] {
+                let x_f32 = prng_f32(
+                    rows * in_k_edge,
+                    0xC109_0A00 ^ ((rows as u64) << 8) ^ (in_k_edge as u64),
+                    0.8,
+                );
+                let x_f16_bits: Vec<u16> = x_f32.iter().map(|&v| f32_to_f16_rne(v)).collect();
+                let x_q: Vec<f32> = x_f16_bits.iter().map(|&b| f16_to_f32(b)).collect();
+                let x_buf = device
+                    .buffer_from_bytes(&u16_bytes(&x_f16_bits))
+                    .map_err(|e| gpu_err("hc_planar_q8 edge x_f16", e))?;
+                let x_act = RawF16Act::unpadded(x_buf, rows, in_k_edge)
+                    .map_err(|e| gpu_err("hc_planar_q8 edge x_act", e))?;
+
+                let partials_buf = device
+                    .buffer(q8_planar_hc_down_r8_sk8_partials_bytes(
+                        rows,
+                        lowrank_edge,
+                        streams_edge,
+                    ))
+                    .map_err(|e| gpu_err("hc_planar_q8 edge partials", e))?;
+                let down_half_buf = device
+                    .buffer(rows * lowrank_edge * 2)
+                    .map_err(|e| gpu_err("hc_planar_q8 edge down_half", e))?;
+                let inj_buf = device
+                    .buffer((rows * streams_edge.max(1)) * 4)
+                    .map_err(|e| gpu_err("hc_planar_q8 edge inj", e))?;
+
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("hc_planar_q8 edge enc", e))?;
+                for _ in 0..2 {
+                    let _ = encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed(
+                        &enc,
+                        lowrank_edge,
+                        streams_edge,
+                        inv_scale,
+                        &x_act,
+                        &down_pl,
+                        &partials_buf,
+                        &counters_buf,
+                        &down_half_buf,
+                        (streams_edge > 0).then_some(&inj_buf),
+                    )
+                    .map_err(|e| gpu_err("q8_planar_hc_down_silu_inject_tensor_r8_sk8 edge", e))?;
+                }
+                enc.finish()
+                    .map_err(|e| gpu_err("hc_planar_q8 edge finish", e))?;
+
+                let ctrs = counters_buf
+                    .read_u32()
+                    .map_err(|e| gpu_err("hc_planar_q8 edge read counters", e))?;
+                if ctrs.iter().any(|&v| v != 0) {
+                    return Err(format!(
+                        "q8_planar_hc_down_silu_inject_tensor_r8_sk8 edge(K={in_k_edge},M={rows}) left non-zero counters: {ctrs:?}"
+                    ));
+                }
+
+                let mut ref_down_f16 = vec![0.0f32; rows * lowrank_edge];
+                let mut ref_inj = vec![0.0f32; rows * streams_edge];
+                for r in 0..rows {
+                    for c in 0..down_out_cols {
+                        let mut acc = 0.0f64;
+                        for kk in 0..in_k_edge {
+                            acc += f64::from(x_q[r * in_k_edge + kk])
+                                * f64::from(down_deq[c * in_k_edge + kk]);
+                        }
+                        let raw = acc * f64::from(inv_scale);
+                        if c < lowrank_edge {
+                            let silu = raw / (1.0 + (-raw).exp());
+                            ref_down_f16[r * lowrank_edge + c] =
+                                f16_to_f32(f32_to_f16_rne(silu as f32));
+                        } else {
+                            let inj = 2.0 / (1.0 + (-raw).exp());
+                            ref_inj[r * streams_edge + (c - lowrank_edge)] = inj as f32;
+                        }
+                    }
+                }
+
+                let got_down_bytes = down_half_buf.read_bytes();
+                let mut got_down: Vec<f32> = got_down_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(rows * lowrank_edge)
+                    .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
+                    .collect();
+                let (ad, rd) = check_parity(
+                    &format!(
+                        "q8_planar_hc_down_r8_sk8.edge_down(K={in_k_edge},L={lowrank_edge},S={streams_edge},M={rows})"
+                    ),
+                    &ref_down_f16,
+                    &mut got_down,
+                    2.5e-2,
+                    2.5e-2,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(ad);
+                worst_rel = worst_rel.max(rd);
+                cases += 1;
+
+                if streams_edge > 0 {
+                    let mut got_inj = inj_buf
+                        .read_f32()
+                        .map_err(|e| gpu_err("hc_planar_q8 edge read inj", e))?;
+                    got_inj.truncate(rows * streams_edge);
+                    let (ai, ri) = check_parity(
+                        &format!(
+                            "q8_planar_hc_down_r8_sk8.edge_inject(K={in_k_edge},L={lowrank_edge},M={rows})"
+                        ),
+                        &ref_inj,
+                        &mut got_inj,
+                        2.5e-2,
+                        2.5e-2,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(ai);
+                    worst_rel = worst_rel.max(ri);
+                    cases += 1;
+                }
+            }
+        }
+    }
+
+    // 10. `PlanarBf16` `M = 1` GEMV kernels (`bf16_planar_gemv_r1_f32` &
+    //     `bf16_planar_sibling_gemv_r1_f32`): FP64 parity across canonical `N=2048, K=4096`,
+    //     `N=2048, K=512`, `K=64` single-group edge, unaligned `N=48`, 2-leg & 4-leg siblings
+    //     (including `N_leg = 32` single sub-tile GDN `qkv|z|b|a` and QSA `q|k|v|ik`),
+    //     `LinearWeight::Bf16Planar` `rows=1` F32 dispatch, plus negative controls.
+    {
+        let make_planar_bf16 = |n_out: usize,
+                                k_in: usize,
+                                seed: u64|
+         -> Result<(PlanarBf16Weight, Vec<f64>), String> {
+            let w_u16: Vec<u16> = prng_f32(n_out * k_in, seed, 0.25)
+                .into_iter()
+                .map(f32_to_bf16_rne)
+                .collect();
+            let w_f64: Vec<f64> = w_u16.iter().map(|&b| f64::from(bf16_to_f32(b))).collect();
+            let w_buf = device
+                .buffer_from_bytes(&u16_bytes(&w_u16))
+                .map_err(|e| gpu_err("bf16_planar_r1 w_buf", e))?;
+            let pl = repack_bf16_to_planar(device, n_out, k_in, &w_buf)
+                .map_err(|e| gpu_err("bf16_planar_r1 repack", e))?;
+            Ok((pl, w_f64))
+        };
+
+        // 10a. Single-matrix `bf16_planar_gemv_r1_f32` + `encode_linear_typed(F32, rows=1)`.
+        for &(n_case, k_case, seed) in &[
+            (2048usize, 4096usize, 9801u64),
+            (2048, 512, 9802),
+            (64, 64, 9803),
+            (48, 128, 9804),
+        ] {
+            let (pl_w, w_f64) = make_planar_bf16(n_case, k_case, seed)?;
+            let x_f32 = prng_f32(k_case, seed + 100, 0.4);
+            let x_f64: Vec<f64> = x_f32.iter().map(|&v| f64::from(v)).collect();
+            let ref_y = cpu_matmul_f64(&x_f64, &w_f64, 1, n_case, k_case);
+
+            let x_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_f32))
+                .map_err(|e| gpu_err("bf16_planar_r1 x_buf", e))?;
+            let out_direct = device
+                .buffer(n_case * 4)
+                .map_err(|e| gpu_err("bf16_planar_r1 out_direct", e))?;
+            let out_dispatch = device
+                .buffer(n_case * 4)
+                .map_err(|e| gpu_err("bf16_planar_r1 out_dispatch", e))?;
+
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("bf16_planar_r1 enc", e))?;
+            let k_name = encode_bf16_planar_gemv_r1_f32(&enc, &x_buf, &pl_w, &out_direct)
+                .map_err(|e| gpu_err("encode_bf16_planar_gemv_r1_f32", e))?;
+            if k_name != BF16_PLANAR_GEMV_R1_F32_KERNEL {
+                return Err(format!(
+                    "encode_bf16_planar_gemv_r1_f32 returned {k_name}, expected {BF16_PLANAR_GEMV_R1_F32_KERNEL}"
+                ));
+            }
+            let backend = encode_linear_typed(
+                &enc,
+                LinearParams::f32_out(1, n_case, k_case),
+                LinearInput::F32(
+                    F32Act::new(x_buf.clone(), 1, k_case)
+                        .map_err(|e| gpu_err("bf16_planar_r1 F32Act", e))?,
+                ),
+                LinearWeight::Bf16Planar(&pl_w),
+                &out_dispatch,
+                LinearScratch::new(),
+            )
+            .map_err(|e| gpu_err("linear_dispatch bf16_planar_r1", e))?;
+            if backend != metal::nn::LinearBackend::Bf16Row {
+                return Err(format!(
+                    "LinearWeight::Bf16Planar F32 rows=1 returned {backend:?}, expected Bf16Row"
+                ));
+            }
+            enc.finish()
+                .map_err(|e| gpu_err("bf16_planar_r1 finish", e))?;
+
+            let mut got_direct = out_direct
+                .read_f32()
+                .map_err(|e| gpu_err("bf16_planar_r1 read direct", e))?;
+            got_direct.truncate(n_case);
+            let (a0, r0) = check_parity(
+                &format!("bf16_planar_gemv_r1_f32(N={n_case},K={k_case})"),
+                &ref_y,
+                &mut got_direct,
+                1.0e-3,
+                1.0e-3,
+                inject_perturbation && n_case == 2048 && k_case == 4096,
+            )?;
+            worst_abs = worst_abs.max(a0);
+            worst_rel = worst_rel.max(r0);
+            cases += 1;
+
+            let mut got_dispatch = out_dispatch
+                .read_f32()
+                .map_err(|e| gpu_err("bf16_planar_r1 read dispatch", e))?;
+            got_dispatch.truncate(n_case);
+            let (a1, r1) = check_parity(
+                &format!("linear_dispatch_bf16_planar_r1(N={n_case},K={k_case})"),
+                &ref_y,
+                &mut got_dispatch,
+                1.0e-3,
+                1.0e-3,
+                false,
+            )?;
+            worst_abs = worst_abs.max(a1);
+            worst_rel = worst_rel.max(r1);
+            cases += 1;
+        }
+
+        // 10b. Fused 2-leg (`PLE key|value` / shared `gate|up`) and 4-leg (`GDN qkv|z|b|a`
+        //      with `N_leg = 32` single sub-tile and `QSA q|k|v|ik`) sibling `r1` GEMV.
+        for &(label, k_sib, leg_ns, seed_base) in &[
+            ("ple_2leg", 512usize, &[256usize, 128][..], 9820u64),
+            ("gdn_4leg_n32", 2048, &[512, 256, 32, 32], 9830),
+            ("qsa_4leg", 2048, &[512, 128, 128, 64], 9840),
+            ("unaligned_3leg_k64", 64, &[48, 32, 96], 9850),
+        ] {
+            let x_f32 = prng_f32(k_sib, seed_base + 50, 0.35);
+            let x_f64: Vec<f64> = x_f32.iter().map(|&v| f64::from(v)).collect();
+            let x_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_f32))
+                .map_err(|e| gpu_err("bf16_planar_sib_r1 x_buf", e))?;
+
+            let mut weights = Vec::with_capacity(leg_ns.len());
+            let mut refs = Vec::with_capacity(leg_ns.len());
+            let mut outs = Vec::with_capacity(leg_ns.len());
+            for (li, &n_leg) in leg_ns.iter().enumerate() {
+                let (pl, w_f64) = make_planar_bf16(n_leg, k_sib, seed_base + li as u64)?;
+                refs.push(cpu_matmul_f64(&x_f64, &w_f64, 1, n_leg, k_sib));
+                weights.push(pl);
+                outs.push(
+                    device
+                        .buffer(n_leg * 4)
+                        .map_err(|e| gpu_err("bf16_planar_sib_r1 out", e))?,
+                );
+            }
+            let legs: Vec<PlanarSiblingLeg<'_>> = weights
+                .iter()
+                .zip(outs.iter())
+                .map(|(w, o)| PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(w), o))
+                .collect();
+
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("bf16_planar_sib_r1 enc", e))?;
+            let k_name = encode_bf16_planar_sibling_gemv_r1_f32(&enc, k_sib, &x_buf, &legs)
+                .map_err(|e| gpu_err("encode_bf16_planar_sibling_gemv_r1_f32", e))?;
+            if k_name != BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL {
+                return Err(format!(
+                    "encode_bf16_planar_sibling_gemv_r1_f32 returned {k_name}, expected {BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL}"
+                ));
+            }
+            enc.finish()
+                .map_err(|e| gpu_err("bf16_planar_sib_r1 finish", e))?;
+
+            for (li, (&n_leg, (ref_y, out_buf))) in
+                leg_ns.iter().zip(refs.iter().zip(outs.iter())).enumerate()
+            {
+                let mut got = out_buf
+                    .read_f32()
+                    .map_err(|e| gpu_err("bf16_planar_sib_r1 read", e))?;
+                got.truncate(n_leg);
+                let (a, r) = check_parity(
+                    &format!(
+                        "bf16_planar_sibling_gemv_r1_f32.{label}(leg={li},N={n_leg},K={k_sib})"
+                    ),
+                    ref_y,
+                    &mut got,
+                    1.0e-3,
+                    1.0e-3,
+                    false,
+                )?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
+        }
+
+        // 10c. Negative controls: misaligned activation rejection, non-PlanarBf16 leg rejection,
+        //      and 1-ULP weight perturbation rejection on both single and sibling `r1` kernels.
+        let k_neg = 256usize;
+        let n_neg = 64usize;
+        let ones_x = vec![1.0f32; k_neg];
+        let x_ones_buf = device
+            .buffer_from_bytes(&f32_bytes(&ones_x))
+            .map_err(|e| gpu_err("bf16_planar_r1 neg x", e))?;
+        let x_parent = device
+            .buffer((k_neg + 4) * 4)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg x_parent", e))?;
+        let x_misaligned = device
+            .buffer_view(&x_parent, 4, k_neg * 4)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg x_view", e))?;
+        let mut w_ones = vec![f32_to_bf16_rne(1.0); n_neg * k_neg];
+        let w_clean_buf = device
+            .buffer_from_bytes(&u16_bytes(&w_ones))
+            .map_err(|e| gpu_err("bf16_planar_r1 neg w_clean", e))?;
+        let pl_clean = repack_bf16_to_planar(device, n_neg, k_neg, &w_clean_buf)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg repack clean", e))?;
+        w_ones[33 * k_neg + 17] = w_ones[33 * k_neg + 17].wrapping_add(1);
+        let w_pert_buf = device
+            .buffer_from_bytes(&u16_bytes(&w_ones))
+            .map_err(|e| gpu_err("bf16_planar_r1 neg w_pert", e))?;
+        let pl_pert = repack_bf16_to_planar(device, n_neg, k_neg, &w_pert_buf)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg repack pert", e))?;
+        let out_neg0 = device
+            .buffer(n_neg * 4)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg out0", e))?;
+        let out_neg1 = device
+            .buffer(n_neg * 4)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg out1", e))?;
+
+        let enc_bad = device
+            .encode()
+            .map_err(|e| gpu_err("bf16_planar_r1 neg enc_bad", e))?;
+        if encode_bf16_planar_gemv_r1_f32(&enc_bad, &x_misaligned, &pl_clean, &out_neg0).is_ok() {
+            return Err("encode_bf16_planar_gemv_r1_f32 accepted 4B-misaligned x".into());
+        }
+        if encode_bf16_planar_sibling_gemv_r1_f32(
+            &enc_bad,
+            k_neg,
+            &x_misaligned,
+            &[PlanarSiblingLeg::contiguous(
+                PlanarSiblingWeight::PlanarBf16(&pl_clean),
+                &out_neg0,
+            )],
+        )
+        .is_ok()
+        {
+            return Err("encode_bf16_planar_sibling_gemv_r1_f32 accepted 4B-misaligned x".into());
+        }
+        if encode_bf16_planar_sibling_gemv_r1_f32(
+            &enc_bad,
+            k_neg,
+            &x_ones_buf,
+            &[PlanarSiblingLeg::contiguous(
+                PlanarSiblingWeight::DenseBf16 {
+                    weight: &w_clean_buf,
+                    out_features: n_neg,
+                    in_features: k_neg,
+                },
+                &out_neg0,
+            )],
+        )
+        .is_ok()
+        {
+            return Err(
+                "encode_bf16_planar_sibling_gemv_r1_f32 accepted non-PlanarBf16 leg".into(),
+            );
+        }
+        drop(enc_bad);
+
+        let out_neg_single = device
+            .buffer(n_neg * 4)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg out_single", e))?;
+        let enc_pert = device
+            .encode()
+            .map_err(|e| gpu_err("bf16_planar_r1 neg enc_pert", e))?;
+        let _ = encode_bf16_planar_gemv_r1_f32(&enc_pert, &x_ones_buf, &pl_pert, &out_neg_single)
+            .map_err(|e| gpu_err("bf16_planar_r1 neg single", e))?;
+        let _ = encode_bf16_planar_sibling_gemv_r1_f32(
+            &enc_pert,
+            k_neg,
+            &x_ones_buf,
+            &[
+                PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(&pl_clean), &out_neg0),
+                PlanarSiblingLeg::contiguous(PlanarSiblingWeight::PlanarBf16(&pl_pert), &out_neg1),
+            ],
+        )
+        .map_err(|e| gpu_err("bf16_planar_r1 neg sibling", e))?;
+        enc_pert
+            .finish()
+            .map_err(|e| gpu_err("bf16_planar_r1 neg finish", e))?;
+
+        let want_clean = vec![k_neg as f32; n_neg];
+        let mut got_single_pert = out_neg_single
+            .read_f32()
+            .map_err(|e| gpu_err("bf16_planar_r1 neg read single", e))?;
+        got_single_pert.truncate(n_neg);
+        if check_parity(
+            "bf16_planar_gemv_r1_1ulp_neg_ctrl",
+            &want_clean,
+            &mut got_single_pert,
+            1.0e-5,
+            1.0e-5,
+            false,
+        )
+        .is_ok()
+        {
+            return Err(
+                "bf16_planar_gemv_r1_f32 negative control failed: 1-ulp perturbation was not rejected"
+                    .into(),
+            );
+        }
+        let mut got_sib_pert = out_neg1
+            .read_f32()
+            .map_err(|e| gpu_err("bf16_planar_r1 neg read", e))?;
+        got_sib_pert.truncate(n_neg);
+        if check_parity(
+            "bf16_planar_sibling_gemv_r1_1ulp_neg_ctrl",
+            &want_clean,
+            &mut got_sib_pert,
+            1.0e-5,
+            1.0e-5,
+            false,
+        )
+        .is_ok()
+        {
+            return Err(
+                "bf16_planar_sibling_gemv_r1_f32 negative control failed: 1-ulp perturbation was not rejected"
+                    .into(),
+            );
+        }
+        cases += 5;
     }
 
     Ok((cases, worst_abs, worst_rel))

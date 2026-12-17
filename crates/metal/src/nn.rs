@@ -847,6 +847,22 @@ impl Buffer {
         unsafe { std::slice::from_raw_parts(self.contents(), self.len()) }
     }
 
+    /// Borrow the whole buffer's host-visible bytes mutably without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::Encode`] when called on a `StorageModePrivate` buffer.
+    pub fn as_mut_bytes(&mut self) -> Result<&mut [u8], GpuError> {
+        if self.is_private() {
+            return Err(GpuError::Encode(
+                "cannot CPU-write a StorageModePrivate Metal buffer".to_string(),
+            ));
+        }
+        // SAFETY: `contents` points to `self.len()` host-visible bytes for a
+        // non-private buffer, and `&mut self` guarantees exclusive CPU access.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.contents(), self.len()) })
+    }
+
     /// Read the whole buffer back as its raw bytes.
     ///
     /// The caller must have committed and waited. The slice covers this

@@ -28,13 +28,22 @@ use std::thread::JoinHandle;
 use sha2::{Digest, Sha256};
 
 use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format};
+use metal::nn::quant_tensor::{
+    bf16_planar_sibling_m16_schedule_and_kernel, encode_bf16_planar_sibling_gemv_r1_f32,
+    encode_planar_siblings_bf16a_typed, encode_planar_siblings_f16a_m16_typed,
+    encode_planar_siblings_f16a_typed, PlanarSiblingLeg, PlanarSiblingWeight,
+    BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL, PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M128_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL, PLANAR_SIBLING_MATMUL_TENSOR_F16A_M128_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_M64_KERNEL,
+};
 use metal::nn::{
     encode_bf16_f16a_matmul_tensor_f16, encode_dilated_conv1d_silu_add,
-    encode_dilated_conv1d_silu_add_tree, encode_f32_to_f16_into, encode_gated_broadcast_mul,
-    encode_grouped_rmsnorm, q4_tensor_padded_rows, w4a8_scales_bytes, Buffer, Device,
-    DilatedConvShape, Encoder, GatedBroadcastMulShape, GpuError, GroupedRmsNormShape,
-    HostBufferMutView, HostBufferView, RowCacheScaleDtype, BF16_F16A_TENSOR_SK4_M16_KERNEL,
-    BF16_F16A_TENSOR_SK4_R8_KERNEL, F32_TO_F16_KERNEL,
+    encode_dilated_conv1d_silu_add_tree, encode_f32_to_bf16_into, encode_f32_to_f16_into,
+    encode_gated_broadcast_mul, encode_grouped_rmsnorm, q4_tensor_padded_rows, w4a8_scales_bytes,
+    Buffer, Device, DilatedConvShape, Encoder, GatedBroadcastMulShape, GpuError,
+    GroupedRmsNormShape, HostBufferMutView, HostBufferView, RowCacheScaleDtype,
+    BF16_F16A_TENSOR_SK4_M16_KERNEL, BF16_F16A_TENSOR_SK4_R8_KERNEL, F32_TO_BF16_KERNEL,
+    F32_TO_F16_KERNEL,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -4739,6 +4748,161 @@ fn encode_ple_key_value_pair(
     ple_embeddings: &Buffer,
     scratch: &PleGpuScratch,
 ) -> Result<(), PleError> {
+    if let (GpuLinearWeight::PlanarBf16(kp), GpuLinearWeight::PlanarBf16(vp)) =
+        (&weights.key_proj, &weights.value_proj)
+    {
+        if kp.in_features == vp.in_features {
+            let in_features = kp.in_features;
+            if tokens == 1
+                && ple_embeddings.gpu_address().is_multiple_of(16)
+                && encoder
+                    .device()
+                    .max_threads_per_threadgroup(BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL)
+                    .is_some()
+            {
+                let _ = encode_bf16_planar_sibling_gemv_r1_f32(
+                    encoder,
+                    in_features,
+                    ple_embeddings,
+                    &[
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::PlanarBf16(kp),
+                            &scratch.keys_raw,
+                        ),
+                        PlanarSiblingLeg::contiguous(
+                            PlanarSiblingWeight::PlanarBf16(vp),
+                            &scratch.values,
+                        ),
+                    ],
+                )?;
+                return Ok(());
+            }
+            if (2..=32).contains(&tokens)
+                && encoder
+                    .device()
+                    .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                    .is_some()
+            {
+                let (sched, req_kernel) =
+                    bf16_planar_sibling_m16_schedule_and_kernel(tokens, in_features);
+                if encoder
+                    .device()
+                    .max_threads_per_threadgroup(req_kernel)
+                    .is_some()
+                    && scratch.linear_activation.len()
+                        >= q4_tensor_padded_rows(tokens) * in_features * size_of::<u16>()
+                {
+                    let x_raw_f16 = encode_f32_to_f16_into(
+                        encoder,
+                        ple_embeddings,
+                        &scratch.linear_activation,
+                        tokens,
+                        in_features,
+                    )?;
+                    let _ = encode_planar_siblings_f16a_m16_typed(
+                        encoder,
+                        &x_raw_f16,
+                        &[
+                            PlanarSiblingLeg::contiguous(
+                                PlanarSiblingWeight::PlanarBf16(kp),
+                                &scratch.keys_raw,
+                            ),
+                            PlanarSiblingLeg::contiguous(
+                                PlanarSiblingWeight::PlanarBf16(vp),
+                                &scratch.values,
+                            ),
+                        ],
+                        false,
+                        sched,
+                    )?;
+                    return Ok(());
+                }
+            }
+            if tokens > 32 {
+                let padded_rows = tokens.div_ceil(64) * 64;
+                let needed_act_bytes = padded_rows * in_features * size_of::<u16>();
+                if scratch.linear_activation.len() >= needed_act_bytes {
+                    let req_bf16 = if tokens <= 64 {
+                        PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL
+                    } else {
+                        PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M128_KERNEL
+                    };
+                    if encoder
+                        .device()
+                        .max_threads_per_threadgroup(F32_TO_BF16_KERNEL)
+                        .is_some()
+                        && encoder
+                            .device()
+                            .max_threads_per_threadgroup(req_bf16)
+                            .is_some()
+                    {
+                        let x_raw_bf16 = encode_f32_to_bf16_into(
+                            encoder,
+                            ple_embeddings,
+                            &scratch.linear_activation,
+                            tokens,
+                            in_features,
+                        )?;
+                        let _ = encode_planar_siblings_bf16a_typed(
+                            encoder,
+                            &x_raw_bf16,
+                            &[
+                                PlanarSiblingLeg::contiguous(
+                                    PlanarSiblingWeight::PlanarBf16(kp),
+                                    &scratch.keys_raw,
+                                ),
+                                PlanarSiblingLeg::contiguous(
+                                    PlanarSiblingWeight::PlanarBf16(vp),
+                                    &scratch.values,
+                                ),
+                            ],
+                            false,
+                        )?;
+                        return Ok(());
+                    }
+                    let req_f16 = if tokens <= 64 {
+                        PLANAR_SIBLING_MATMUL_TENSOR_F16A_M64_KERNEL
+                    } else {
+                        PLANAR_SIBLING_MATMUL_TENSOR_F16A_M128_KERNEL
+                    };
+                    if encoder
+                        .device()
+                        .max_threads_per_threadgroup(F32_TO_F16_KERNEL)
+                        .is_some()
+                        && encoder
+                            .device()
+                            .max_threads_per_threadgroup(req_f16)
+                            .is_some()
+                    {
+                        let x_raw_f16 = encode_f32_to_f16_into(
+                            encoder,
+                            ple_embeddings,
+                            &scratch.linear_activation,
+                            tokens,
+                            in_features,
+                        )?;
+                        let _ = encode_planar_siblings_f16a_typed(
+                            encoder,
+                            &x_raw_f16,
+                            &[
+                                PlanarSiblingLeg::contiguous(
+                                    PlanarSiblingWeight::PlanarBf16(kp),
+                                    &scratch.keys_raw,
+                                ),
+                                PlanarSiblingLeg::contiguous(
+                                    PlanarSiblingWeight::PlanarBf16(vp),
+                                    &scratch.values,
+                                ),
+                            ],
+                            false,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     if (2..=32).contains(&tokens)
         && encoder
             .device()

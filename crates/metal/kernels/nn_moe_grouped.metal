@@ -994,6 +994,27 @@ MOEG_INLINE uint moeg_m16_groups_x(uint pad0, uint groups_x_bn64, uint total_col
     return groups_x_bn64;
 }
 
+// When `pad0 & 8u` is set (single-dispatch chained `w13 -> w2` `_r8`), emit a strict 1D grid
+// `(w13_gx * total_16, 1, 1)` into `indirect_args[6..9]` so Apple Silicon launches all `G * live`
+// W13 threadgroups strictly before any `D * live` W2 threadgroups (avoiding 2D tile-block launch
+// order that starts high-`y` W2 TGs concurrently with low-`y` W13 TGs).
+MOEG_INLINE void moeg_emit_m16_w13_indirect(device uint* indirect_args,
+                                            uint pad0,
+                                            uint w13_groups_x,
+                                            uint intermediate_size,
+                                            uint total_16) {
+    const uint gx = moeg_m16_groups_x(pad0, w13_groups_x, 2u * intermediate_size);
+    if ((pad0 & 8u) != 0u) {
+        indirect_args[6] = gx * total_16;
+        indirect_args[7] = 1u;
+        indirect_args[8] = 1u;
+    } else {
+        indirect_args[6] = gx;
+        indirect_args[7] = total_16;
+        indirect_args[8] = 1u;
+    }
+}
+
 // Prefill Pass 2 (4-Bucket Metal 4 TensorOps): Single-TG (`256` threads) exclusive scan over
 // `expert_counts` + `{128, 64, 32, 16}` M-tile descriptor emission. Populates `indirect_args`
 // (`[0..18]` for `{64, 32, 16}`) and `indirect_args_128` (`[0..6]` for `m128` `w13` & `w2`).
@@ -1098,9 +1119,8 @@ kernel void moe_scan_and_emit_buckets_4b(device const uint* expert_counts [[buff
             indirect_args[4] = total_32;
             indirect_args[5] = 1u;
 
-            indirect_args[6] = moeg_m16_groups_x(p.pad0, p.w13_groups_x, 2u * p.intermediate_size);
-            indirect_args[7] = total_16;
-            indirect_args[8] = 1u;
+            moeg_emit_m16_w13_indirect(
+                indirect_args, p.pad0, p.w13_groups_x, p.intermediate_size, total_16);
 
             // w2 indirect dispatches (64, 32, 16):
             indirect_args[9] = p.w2_groups_x;
@@ -1278,9 +1298,8 @@ kernel void moe_scan_and_emit_buckets_4b_e512(device const uint* expert_counts [
             indirect_args[4] = total_32;
             indirect_args[5] = 1u;
 
-            indirect_args[6] = moeg_m16_groups_x(p.pad0, p.w13_groups_x, 2u * p.intermediate_size);
-            indirect_args[7] = total_16;
-            indirect_args[8] = 1u;
+            moeg_emit_m16_w13_indirect(
+                indirect_args, p.pad0, p.w13_groups_x, p.intermediate_size, total_16);
 
             indirect_args[9] = p.w2_groups_x;
             indirect_args[10] = total_64;
@@ -1476,9 +1495,8 @@ kernel void moe_plan_tensor_4b_small(device const uint* topk_ids [[buffer(0)]],
             indirect_args[4] = total_32;
             indirect_args[5] = 1u;
 
-            indirect_args[6] = moeg_m16_groups_x(p.pad0, p.w13_groups_x, 2u * p.intermediate_size);
-            indirect_args[7] = total_16;
-            indirect_args[8] = 1u;
+            moeg_emit_m16_w13_indirect(
+                indirect_args, p.pad0, p.w13_groups_x, p.intermediate_size, total_16);
 
             indirect_args[9] = p.w2_groups_x;
             indirect_args[10] = total_64;
@@ -1705,9 +1723,8 @@ kernel void moe_plan_tensor_4b_small_e512(device const uint* topk_ids [[buffer(0
             indirect_args[4] = total_32;
             indirect_args[5] = 1u;
 
-            indirect_args[6] = moeg_m16_groups_x(p.pad0, p.w13_groups_x, 2u * p.intermediate_size);
-            indirect_args[7] = total_16;
-            indirect_args[8] = 1u;
+            moeg_emit_m16_w13_indirect(
+                indirect_args, p.pad0, p.w13_groups_x, p.intermediate_size, total_16);
 
             indirect_args[9] = p.w2_groups_x;
             indirect_args[10] = total_64;
@@ -6735,9 +6752,8 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
                 indirect_args[4] = 0u;
                 indirect_args[5] = 1u;
 
-                indirect_args[6] = moeg_m16_groups_x(p.pad0, p.w13_groups_x, 2u * p.intermediate_size);
-                indirect_args[7] = total_16;
-                indirect_args[8] = 1u;
+                moeg_emit_m16_w13_indirect(
+                    indirect_args, p.pad0, p.w13_groups_x, p.intermediate_size, total_16);
 
                 indirect_args[9] = p.w2_groups_x;
                 indirect_args[10] = 0u;
@@ -6873,9 +6889,8 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             indirect_args[4] = total_32;
             indirect_args[5] = 1u;
 
-            indirect_args[6] = moeg_m16_groups_x(p.pad0, p.w13_groups_x, 2u * p.intermediate_size);
-            indirect_args[7] = total_16;
-            indirect_args[8] = 1u;
+            moeg_emit_m16_w13_indirect(
+                indirect_args, p.pad0, p.w13_groups_x, p.intermediate_size, total_16);
 
             indirect_args[9] = p.w2_groups_x;
             indirect_args[10] = total_64;

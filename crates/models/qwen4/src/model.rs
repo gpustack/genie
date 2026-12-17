@@ -79,20 +79,21 @@ use metal::nn::moe::{
     encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_deferred_combine,
-    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent,
-    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue,
+    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_chained_epilogue,
+    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained,
     encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue,
     encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
     encode_q6_matmul_tensor_f16_fast_typed,
     encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
-    encode_q8_matmul_tensor_f16_fast_typed, MoeCombineEpilogue, MoeSharedQ4Weights, MoeW13Weights,
-    COPY_BF16_VEC4_KERNEL, EXTRA_SMALL_M_KERNELS, MOE_SPLIT_Q5_P4_KERNELS,
-    Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+    encode_q8_matmul_tensor_f16_fast_typed, moe_chained_r8_counters_bytes, MoeCombineEpilogue,
+    MoeSharedQ4Weights, MoeW13Weights, COPY_BF16_VEC4_KERNEL, EXTRA_SMALL_M_KERNELS,
+    MOE_SPLIT_Q5_P4_KERNELS, Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
 };
 use metal::nn::quant_tensor::{
     bf16_planar_sibling_m16_schedule_and_kernel, encode_bf16_planar_gate_up_swiglu_gated_f16a_into,
-    encode_bf16_planar_matmul_f16a_m16_typed, encode_bf16_to_i8_g64_typed,
+    encode_bf16_planar_gemv_r1_f32, encode_bf16_planar_matmul_f16a_m16_typed,
+    encode_bf16_planar_sibling_gemv_r1_f32, encode_bf16_to_i8_g64_typed,
     encode_planar_gate_up_swiglu_bf16a_typed, encode_planar_siblings_bf16a_typed,
     encode_planar_siblings_f16a_m16_typed, encode_q6_planar_matmul_f16a_m16_typed,
     encode_q6_planar_matmul_tensor_w6a8_typed, encode_q8_planar_matmul_f16a_m16_typed,
@@ -100,9 +101,10 @@ use metal::nn::quant_tensor::{
     PlanarSiblingLeg, PlanarSiblingWeight,
     BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL,
     BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL,
-    BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL, BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
-    BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL, BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL,
-    BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL, BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    BF16_PLANAR_GEMV_R1_F32_KERNEL, BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R32_KERNEL, BF16_PLANAR_MATMUL_TENSOR_F16A_SK4_R8_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_M16_KERNEL, BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R32_KERNEL,
+    BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL, BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL,
@@ -161,12 +163,12 @@ use crate::config::{
     OutputGateType, Qwen4Config, Qwen4LayerType, Qwen4TextConfig, QUANT_GROUP_128, QUANT_GROUP_64,
 };
 use crate::hc::{
-    as_bf16_projection, as_planar_sibling_weight, as_q4g64_slices, as_q8_projection,
-    buffer_from_f32, encode_hc_inject_and_rmsnorm, encode_hc_inject_and_rmsnorm_ext,
-    encode_hc_inject_bf16_rows, encode_hc_mix_prefill_with_options, encode_hc_mix_with_options,
-    encode_repack_q4_slices_to_mxu, f32_to_le_bytes, one_centered_norm_weights, read_buffer_f32,
-    repack_affine_to_planar_private, repack_linear_to_mxu_in_place, required_hc_kernels, HcError,
-    HcGpuScratch, HcGpuWeights, HcNormF16Target, StagedAct,
+    as_bf16_projection, as_planar_bf16, as_planar_sibling_weight, as_q4g64_slices,
+    as_q8_projection, buffer_from_f32, encode_hc_inject_and_rmsnorm,
+    encode_hc_inject_and_rmsnorm_ext, encode_hc_inject_bf16_rows,
+    encode_hc_mix_prefill_with_options, encode_hc_mix_with_options, encode_repack_q4_slices_to_mxu,
+    f32_to_le_bytes, one_centered_norm_weights, read_buffer_f32, repack_linear_to_mxu_in_place,
+    required_hc_kernels, HcError, HcGpuScratch, HcGpuWeights, HcNormF16Target, StagedAct,
 };
 use crate::ple::{
     encode_ple_residual_gpu, encode_ple_residual_gpu_segmented, encode_ple_residual_tree_gpu,
@@ -186,9 +188,9 @@ use crate::vision::{required_vision_kernels, Qwen4VisionError, Qwen4VisionTower,
 use crate::weights::{
     bf16_to_f32, cast_metadata_to_bf16, dequantize_affine_row_f32,
     expand_g128_metadata_to_g64_bf16, f32_to_bf16_rne, Dtype, GpuAffineWeight, GpuLinearWeight,
-    HcSlotKind, LinearFormat, LoadedLinearBytes, MoeExpertLayout, PlanarRepackBudget, PleMmapTable,
-    QuantBits, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights, StackedLinearSpec,
-    SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
+    HcSlotKind, LinearFormat, LoadedLinearBytes, MoeExpertLayout, PlanarRepackBatch,
+    PlanarRepackBudget, PleMmapTable, QuantBits, Qwen4UploadContext, Qwen4WeightError,
+    Qwen4Weights, StackedLinearSpec, SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
 };
 
 // ---------------------------------------------------------------------------
@@ -880,6 +882,7 @@ struct Qwen4GpuScratch {
     router_logits: Buffer,
     moe_ws: MoeGroupedWorkspace,
     moe_tensor_scratch: Option<MoeTensorPrefillScratch>,
+    moe_chained_counters: Option<Buffer>,
     shared_gate: Buffer,
     shared_up: Buffer,
     shared_act: Buffer,
@@ -1002,6 +1005,20 @@ impl Qwen4GpuScratch {
         } else {
             None
         };
+        let moe_chained_counters = if moe_tensor_scratch.is_some() {
+            let max_live_tiles = cfg
+                .num_experts
+                .min(8usize.saturating_mul(cfg.num_experts_per_tok));
+            moe_chained_r8_counters_bytes(max_live_tiles, h)
+                .map(|bytes| {
+                    let mut buf = device.buffer(bytes)?;
+                    buf.zero();
+                    Ok::<Buffer, GpuError>(buf)
+                })
+                .transpose()?
+        } else {
+            None
+        };
 
         let wy_f32 = if cfg.linear_key_head_dim.is_multiple_of(16)
             && cfg.linear_value_head_dim.is_multiple_of(8)
@@ -1108,6 +1125,7 @@ impl Qwen4GpuScratch {
             router_logits: device.buffer(max_tokens * cfg.num_experts * size_of::<f32>())?,
             moe_ws,
             moe_tensor_scratch,
+            moe_chained_counters,
             shared_gate: device.buffer(max_tokens * shared_inter * size_of::<f32>())?,
             shared_up: device.buffer(max_tokens * shared_inter * size_of::<f32>())?,
             shared_act: device.buffer(shared_act_bytes)?,
@@ -1232,6 +1250,9 @@ impl Qwen4GpuScratch {
             ] {
                 total = total.saturating_add(b.len() as u64);
             }
+        }
+        if let Some(b) = &self.moe_chained_counters {
+            total = total.saturating_add(b.len() as u64);
         }
         total
     }
@@ -5023,6 +5044,15 @@ impl Qwen4Model {
         let lm_head_spec = weights.resolve_lm_head_linear()?;
         let mut lm_head = ctx.upload_linear(&lm_head_spec)?;
 
+        let mut planar_state = (device.supports_w4a8_mxu()
+            && options.activation_format != ActivationFormat::Fp32)
+            .then(|| {
+                (
+                    ctx.planar_repack_batch(),
+                    PlanarRepackBudget::from_device(&device),
+                )
+            });
+
         // 2. Final MixOnly hyper-connection mixer (no standalone final_norm).
         let final_hc_spec = weights.resolve_final_hc()?;
         let mut hyper_connection_mixer = HcGpuWeights::upload(
@@ -5035,6 +5065,9 @@ impl Qwen4Model {
             text.hc_lowrank,
             text.rms_norm_eps,
         )?;
+        if let Some((ref mut batch, ref mut budget)) = planar_state {
+            hyper_connection_mixer.repack_to_planar_nocache(batch, &final_hc_spec, budget)?;
+        }
 
         // 3. Interleaved 3D MRoPE selector.
         let rotary_dim = text
@@ -5052,7 +5085,8 @@ impl Qwen4Model {
         let selector_bytes = build_interleaved_mrope_selector(mrope_section, rotary_dim)?;
         let mrope_selector = device.buffer_from_bytes(&selector_bytes)?;
 
-        // 4. Decoder layers.
+        // 4. Decoder layers (streaming BF16/Q6/Q8 planar repacks via `F_NOCACHE` directly into
+        //    `StorageModePrivate` without faulting `MAP_PRIVATE` shard pages into CPU `pmap`).
         let mut layers = Vec::with_capacity(text.num_hidden_layers);
         for layer_idx in 0..text.num_hidden_layers {
             let ple = if text.is_ple_layer(layer_idx) {
@@ -5063,13 +5097,14 @@ impl Qwen4Model {
                     text,
                     layer_idx,
                     options.ple_cache_rows,
+                    planar_state.as_mut(),
                 )?)
             } else {
                 None
             };
 
             let attn_hc_spec = weights.resolve_hc_layer(layer_idx, HcSlotKind::Attn)?;
-            let attn_hc = HcGpuWeights::upload(
+            let mut attn_hc = HcGpuWeights::upload(
                 &device,
                 weights,
                 &ctx,
@@ -5079,18 +5114,31 @@ impl Qwen4Model {
                 text.hc_lowrank,
                 text.rms_norm_eps,
             )?;
+            if let Some((ref mut batch, ref mut budget)) = planar_state {
+                attn_hc.repack_to_planar_nocache(batch, &attn_hc_spec, budget)?;
+            }
 
             let attn = match text.layer_types[layer_idx] {
                 Qwen4LayerType::LinearAttention => LayerAttnGpuWeights::Gdn(load_gdn_layer(
-                    &device, weights, &ctx, text, layer_idx,
+                    &device,
+                    weights,
+                    &ctx,
+                    text,
+                    layer_idx,
+                    planar_state.as_mut(),
                 )?),
                 Qwen4LayerType::QwenSparseAttention => LayerAttnGpuWeights::Qsa(load_qsa_layer(
-                    &device, weights, &ctx, text, layer_idx,
+                    &device,
+                    weights,
+                    &ctx,
+                    text,
+                    layer_idx,
+                    planar_state.as_mut(),
                 )?),
             };
 
             let mlp_hc_spec = weights.resolve_hc_layer(layer_idx, HcSlotKind::Mlp)?;
-            let mlp_hc = HcGpuWeights::upload(
+            let mut mlp_hc = HcGpuWeights::upload(
                 &device,
                 weights,
                 &ctx,
@@ -5100,8 +5148,18 @@ impl Qwen4Model {
                 text.hc_lowrank,
                 text.rms_norm_eps,
             )?;
+            if let Some((ref mut batch, ref mut budget)) = planar_state {
+                mlp_hc.repack_to_planar_nocache(batch, &mlp_hc_spec, budget)?;
+            }
 
-            let mlp = load_moe_layer(&device, weights, &ctx, text, layer_idx)?;
+            let mlp = load_moe_layer(
+                &device,
+                weights,
+                &ctx,
+                text,
+                layer_idx,
+                planar_state.as_mut(),
+            )?;
 
             layers.push(DecoderLayerGpuWeights {
                 ple,
@@ -5112,18 +5170,22 @@ impl Qwen4Model {
             });
         }
 
-        // 5. Repack dense Q4G64 trunk projections into Apple10 MXU layout and eligible
-        //    Q6G64/Q8G64 trunk projections into GPU-private 64-col planar layout in small
-        //    8-layer batches so retired AffineG64 buffers free immediately (zero RSS spike).
         let mut planar_allocated_bytes = 0u64;
+        if let Some((batch, budget)) = planar_state.take() {
+            batch.finish()?;
+            planar_allocated_bytes = budget.allocated_extra_bytes();
+        }
+        drop(planar_state);
+        drop(ctx);
+
+        // 5. Repack dense Q4G64 trunk projections into Apple10 MXU layout in small
+        //    8-layer batches so retired AffineG64 buffers free immediately (zero RSS spike).
         if device.supports_w4a8_mxu() && options.activation_format != ActivationFormat::Fp32 {
-            let mut planar_budget = PlanarRepackBudget::from_device(&device);
             {
                 let mut retired = Vec::new();
                 let enc = device.encode()?;
                 hyper_connection_mixer.repack_to_mxu(&device, &enc, &mut retired)?;
                 repack_linear_to_mxu_in_place(&device, &enc, &mut lm_head, &mut retired)?;
-                hyper_connection_mixer.repack_to_planar(&device, &enc, &mut planar_budget)?;
                 enc.finish()?;
                 drop(retired);
             }
@@ -5156,27 +5218,10 @@ impl Qwen4Model {
                         }
                     }
                     repack_moe_shared_to_mxu(&device, &enc, &mut layer.mlp, &mut retired)?;
-
-                    layer
-                        .attn_hc
-                        .repack_to_planar(&device, &enc, &mut planar_budget)?;
-                    layer
-                        .mlp_hc
-                        .repack_to_planar(&device, &enc, &mut planar_budget)?;
-                    match &mut layer.attn {
-                        LayerAttnGpuWeights::Gdn(gdn) => {
-                            repack_gdn_to_planar(&device, &enc, gdn, &mut planar_budget)?;
-                        }
-                        LayerAttnGpuWeights::Qsa(qsa) => {
-                            repack_qsa_to_planar(&device, &enc, qsa, &mut planar_budget)?;
-                        }
-                    }
-                    repack_moe_shared_to_planar(&device, &enc, &mut layer.mlp, &mut planar_budget)?;
                 }
                 enc.finish()?;
                 drop(retired);
             }
-            planar_allocated_bytes = planar_budget.allocated_extra_bytes();
         }
 
         // 6. Optional 27-layer ViT vision tower.
@@ -5522,6 +5567,11 @@ impl Qwen4Model {
                 )
             }
             GpuLinearWeight::MxuQ4(mxu) => (Qwen4VocabHead::MxuQ4(mxu), mxu.out_features, true),
+            GpuLinearWeight::PlanarBf16(w) => (
+                Qwen4VocabHead::Linear(LinearWeight::Bf16Planar(w)),
+                w.out_features,
+                false,
+            ),
         };
         Qwen4VocabularyParts {
             device: &self.device,
@@ -9996,6 +10046,7 @@ impl Qwen4Model {
             GpuLinearWeight::MxuQ4(mxu) => {
                 prefer_w4a8 && has_w4a8 && mxu.in_features.is_multiple_of(64)
             }
+            GpuLinearWeight::PlanarBf16(w) => w.in_features.is_multiple_of(64),
         }
     }
 
@@ -10097,6 +10148,30 @@ impl Qwen4Model {
                     LinearScratch::new(),
                 )?;
                 Ok(false)
+            }
+            GpuLinearWeight::PlanarBf16(w)
+                if w.in_features.is_multiple_of(64) && enc.supports_w4a8_mxu() =>
+            {
+                let output_format = if want_bf16_out {
+                    OutputFormat::Bf16
+                } else {
+                    OutputFormat::F32
+                };
+                encode_linear_typed(
+                    enc,
+                    LinearParams {
+                        rows,
+                        out_features: w.out_features,
+                        in_features: w.in_features,
+                        output_format,
+                        prefer_w4a8,
+                    },
+                    LinearInput::RawBf16(bf16_act.clone()),
+                    LinearWeight::Bf16Planar(w),
+                    out,
+                    LinearScratch::new(),
+                )?;
+                Ok(want_bf16_out)
             }
             GpuLinearWeight::MxuQ4(mxu)
                 if prefer_w4a8
@@ -11495,7 +11570,10 @@ impl Qwen4Model {
         if let Some(raw_f16) = gdn_raw_f16 {
             let mut used_planar = false;
             if (2..=32).contains(&total_rows)
-                && matches!(&gdn.in_proj_qkv, GpuLinearWeight::Bf16 { .. })
+                && matches!(
+                    &gdn.in_proj_qkv,
+                    GpuLinearWeight::Bf16 { .. } | GpuLinearWeight::PlanarBf16(_)
+                )
                 && h.is_multiple_of(64)
                 && raw_f16.rows() == total_rows
                 && raw_f16.cols() == h
@@ -11642,6 +11720,9 @@ impl Qwen4Model {
                                     .device
                                     .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_M16_KERNEL)
                                     .is_some()))
+                }
+                GpuLinearWeight::PlanarBf16(w) => {
+                    w.in_features == val_dim && w.in_features >= 1024 && w.out_features >= 256
                 }
                 GpuLinearWeight::MxuQ4(_) => false,
             }
@@ -12383,7 +12464,7 @@ impl Qwen4Model {
                     &self.scratch.linear_activation,
                 )?,
             };
-            if let Some(PlanarAffineWeight::Bf16(ref pl_bf16)) = gdn.out_proj_planar {
+            if let Some(pl_bf16) = as_planar_bf16(&gdn.out_proj, gdn.out_proj_planar.as_ref()) {
                 if total_rows <= 32 {
                     let (sched, req_kernel) =
                         bf16_planar_m16_schedule_and_kernel(total_rows, pl_bf16.out_features);
@@ -12880,25 +12961,22 @@ impl Qwen4Model {
                 let qsa_small_raw_f16 = match mixed_raw_act {
                     Some(raw_f16) => Some(raw_f16),
                     None if (2..=32).contains(&total_rows)
-                        && matches!(qsa.q_proj_planar, Some(PlanarAffineWeight::Bf16(_)))
+                        && as_planar_bf16(&qsa.q_proj, qsa.q_proj_planar.as_ref()).is_some()
                         && text.hidden_size.is_multiple_of(64)
                         && self.scratch.linear_activation.len()
                             >= total_rows * text.hidden_size * size_of::<u16>()
                         && self
                             .device
                             .max_threads_per_threadgroup(
-                                if matches!(
-                                    (
-                                        qsa.k_proj_planar.as_ref(),
-                                        qsa.v_proj_planar.as_ref(),
+                                if as_planar_bf16(&qsa.k_proj, qsa.k_proj_planar.as_ref()).is_some()
+                                    && as_planar_bf16(&qsa.v_proj, qsa.v_proj_planar.as_ref())
+                                        .is_some()
+                                    && as_planar_bf16(
+                                        &qsa.index_k_proj,
                                         qsa.index_k_proj_planar.as_ref(),
-                                    ),
-                                    (
-                                        Some(PlanarAffineWeight::Bf16(_)),
-                                        Some(PlanarAffineWeight::Bf16(_)),
-                                        Some(PlanarAffineWeight::Bf16(_)),
                                     )
-                                ) {
+                                    .is_some()
+                                {
                                     bf16_planar_sibling_m16_schedule_and_kernel(
                                         total_rows,
                                         text.hidden_size,
@@ -14337,7 +14415,7 @@ impl Qwen4Model {
                 .max_threads_per_threadgroup(MUL_SIGMOID_TO_F16_KERNEL)
                 .is_some()
         {
-            if let Some(PlanarAffineWeight::Bf16(ref pl_bf16)) = qsa.o_proj_planar {
+            if let Some(pl_bf16) = as_planar_bf16(&qsa.o_proj, qsa.o_proj_planar.as_ref()) {
                 let (sched, req_kernel) =
                     bf16_planar_m16_schedule_and_kernel(total_rows, pl_bf16.out_features);
                 let padded_rows = q4_tensor_padded_rows(total_rows);
@@ -14735,7 +14813,7 @@ impl Qwen4Model {
                                     MxuEpilogue::F32,
                                 )
                             };
-                            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent(
+                            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained(
                                 enc,
                                 &self.scratch.router_logits,
                                 None,
@@ -14748,6 +14826,7 @@ impl Qwen4Model {
                                 w2,
                                 &self.scratch.moe_ws,
                                 tensor_scratch,
+                                self.scratch.moe_chained_counters.as_ref(),
                                 total_rows,
                                 num_experts,
                                 top_k,
@@ -14881,7 +14960,7 @@ impl Qwen4Model {
 
                 if use_only_m16 {
                     let tensor_scratch = self.scratch.moe_tensor_scratch.as_ref().unwrap();
-                    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue(
+                    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_chained_epilogue(
                         enc,
                         &self.scratch.router_logits,
                         None,
@@ -14894,6 +14973,8 @@ impl Qwen4Model {
                         w2,
                         &self.scratch.moe_ws,
                         tensor_scratch,
+                        self.scratch.moe_chained_counters.as_ref(),
+                        None,
                         total_rows,
                         num_experts,
                         top_k,
@@ -15468,7 +15549,7 @@ impl Qwen4Model {
                     _ => unreachable!(),
                 }
             };
-            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent(
+            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained(
                 enc,
                 &self.scratch.router_logits,
                 None,
@@ -15481,6 +15562,7 @@ impl Qwen4Model {
                 w2,
                 &self.scratch.moe_ws,
                 tensor_scratch,
+                self.scratch.moe_chained_counters.as_ref(),
                 total_rows,
                 num_experts,
                 top_k,
@@ -15503,10 +15585,10 @@ impl Qwen4Model {
         }
 
         let planar_bf16_gate_up = match (
-            moe.shared_gate_proj_planar.as_ref(),
-            moe.shared_up_proj_planar.as_ref(),
+            as_planar_bf16(&moe.shared_gate_proj, moe.shared_gate_proj_planar.as_ref()),
+            as_planar_bf16(&moe.shared_up_proj, moe.shared_up_proj_planar.as_ref()),
         ) {
-            (Some(PlanarAffineWeight::Bf16(g)), Some(PlanarAffineWeight::Bf16(u))) => {
+            (Some(g), Some(u)) => {
                 let req = if total_rows > 16 {
                     BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL
                 } else {
@@ -15519,61 +15601,66 @@ impl Qwen4Model {
             }
             _ => None,
         };
-        let planar_bf16_down = match moe.shared_down_proj_planar.as_ref() {
-            Some(PlanarAffineWeight::Bf16(d)) => {
-                let (sched, req) = bf16_planar_m16_schedule_and_kernel(total_rows, d.out_features);
-                self.device
-                    .max_threads_per_threadgroup(req)
-                    .is_some()
-                    .then_some((d, sched))
+        let planar_bf16_down =
+            match as_planar_bf16(&moe.shared_down_proj, moe.shared_down_proj_planar.as_ref()) {
+                Some(d) => {
+                    let (sched, req) =
+                        bf16_planar_m16_schedule_and_kernel(total_rows, d.out_features);
+                    self.device
+                        .max_threads_per_threadgroup(req)
+                        .is_some()
+                        .then_some((d, sched))
+                }
+                None => None,
+            };
+
+        let dense_bf16_gate_up = match (&moe.shared_gate_proj, &moe.shared_up_proj) {
+            (
+                GpuLinearWeight::Bf16 {
+                    out_features: g_out,
+                    in_features: g_in,
+                    weight: g,
+                },
+                GpuLinearWeight::Bf16 {
+                    out_features: u_out,
+                    in_features: u_in,
+                    weight: u,
+                },
+            ) if *g_out == shared_inter && *u_out == shared_inter && *g_in == h && *u_in == h => {
+                Some((g, u))
             }
             _ => None,
         };
+        let dense_bf16_down = match &moe.shared_down_proj {
+            GpuLinearWeight::Bf16 {
+                out_features: d_out,
+                in_features: d_in,
+                weight: d,
+            } if *d_in == shared_inter && *d_out == h => Some(d),
+            _ => None,
+        };
+        let shared_shapes_ok = moe.shared_gate_proj.shape() == (shared_inter, h)
+            && moe.shared_up_proj.shape() == (shared_inter, h)
+            && moe.shared_down_proj.shape() == (h, shared_inter);
 
         let fused_bf16_shared_overlap = use_only_m16
             && (2..=32).contains(&total_rows)
             && shared_inter >= 64
             && shared_inter.is_multiple_of(16)
             && h >= 512
-            && (planar_bf16_gate_up.is_some() || enc.supports_bf16_f16a_gate_up_swiglu_gated())
+            && shared_shapes_ok
+            && (planar_bf16_gate_up.is_some()
+                || (dense_bf16_gate_up.is_some() && enc.supports_bf16_f16a_gate_up_swiglu_gated()))
             && (planar_bf16_down.is_some()
-                || (self
-                    .device
-                    .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_R8_KERNEL)
-                    .is_some()
+                || (dense_bf16_down.is_some()
+                    && self
+                        .device
+                        .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_R8_KERNEL)
+                        .is_some()
                     && self
                         .device
                         .max_threads_per_threadgroup(BF16_F16A_TENSOR_M64_KERNEL)
                         .is_some()))
-            && matches!(
-                (
-                    &moe.shared_gate_proj,
-                    &moe.shared_up_proj,
-                    &moe.shared_down_proj,
-                ),
-                (
-                    GpuLinearWeight::Bf16 {
-                        out_features: g_out,
-                        in_features: g_in,
-                        ..
-                    },
-                    GpuLinearWeight::Bf16 {
-                        out_features: u_out,
-                        in_features: u_in,
-                        ..
-                    },
-                    GpuLinearWeight::Bf16 {
-                        out_features: d_out,
-                        in_features: d_in,
-                        ..
-                    },
-                ) if *g_out == shared_inter
-                    && *u_out == shared_inter
-                    && *g_in == h
-                    && *u_in == h
-                    && *d_in == shared_inter
-                    && *d_out == h
-            )
             && self.scratch.hc_scratch.linear_activation.len()
                 >= total_rows * shared_inter * size_of::<u16>()
             && self.scratch.moe_ws.x_half.len() >= total_rows * h * size_of::<u16>()
@@ -15643,18 +15730,6 @@ impl Qwen4Model {
                 }
             };
             let tensor_scratch = self.scratch.moe_tensor_scratch.as_ref().unwrap();
-            let (gate_w, up_w, down_w) = match (
-                &moe.shared_gate_proj,
-                &moe.shared_up_proj,
-                &moe.shared_down_proj,
-            ) {
-                (
-                    GpuLinearWeight::Bf16 { weight: g, .. },
-                    GpuLinearWeight::Bf16 { weight: u, .. },
-                    GpuLinearWeight::Bf16 { weight: d, .. },
-                ) => (g, u, d),
-                _ => unreachable!(),
-            };
             let shared_f16_slot: RefCell<Option<RawF16Act>> = RefCell::new(None);
             let mut run_shared_gate_up_swiglu = |e: &Encoder<'_>| {
                 let act = if let Some((gate_pl, up_pl)) = planar_bf16_gate_up {
@@ -15667,6 +15742,7 @@ impl Qwen4Model {
                         &self.scratch.hc_scratch.linear_activation,
                     )?
                 } else {
+                    let (gate_w, up_w) = dense_bf16_gate_up.expect("checked Some");
                     encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16_into(
                         e,
                         shared_inter,
@@ -15698,6 +15774,7 @@ impl Qwen4Model {
                     )
                     .map(|_| ());
                 }
+                let down_w = dense_bf16_down.expect("checked Some");
                 encode_bf16_f16a_matmul_tensor_f16(
                     e,
                     total_rows,
@@ -15708,7 +15785,7 @@ impl Qwen4Model {
                     &self.scratch.mlp_branch,
                 )
             };
-            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent(
+            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained(
                 enc,
                 &self.scratch.router_logits,
                 None,
@@ -15721,6 +15798,7 @@ impl Qwen4Model {
                 w2,
                 &self.scratch.moe_ws,
                 tensor_scratch,
+                self.scratch.moe_chained_counters.as_ref(),
                 total_rows,
                 num_experts,
                 top_k,
@@ -15976,7 +16054,7 @@ impl Qwen4Model {
                     }
                     _ => unreachable!(),
                 };
-                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent(
+                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained(
                     enc,
                     &self.scratch.router_logits,
                     None,
@@ -15989,6 +16067,7 @@ impl Qwen4Model {
                     w2,
                     &self.scratch.moe_ws,
                     tensor_scratch,
+                    self.scratch.moe_chained_counters.as_ref(),
                     total_rows,
                     num_experts,
                     top_k,
@@ -16001,7 +16080,7 @@ impl Qwen4Model {
                 )?;
                 shared_done = true;
             } else {
-                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue(
+                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_chained_epilogue(
                     enc,
                     &self.scratch.router_logits,
                     None,
@@ -16014,6 +16093,8 @@ impl Qwen4Model {
                     w2,
                     &self.scratch.moe_ws,
                     tensor_scratch,
+                    self.scratch.moe_chained_counters.as_ref(),
+                    None,
                     total_rows,
                     num_experts,
                     top_k,
@@ -16205,10 +16286,9 @@ impl Qwen4Model {
             enc.bind(2, &self.scratch.shared_act);
             enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
 
-            if let Some(PlanarAffineWeight::Bf16(down_pl)) = moe
-                .shared_down_proj_planar
-                .as_ref()
-                .filter(|_| total_rows > 1 && enc.supports_w4a8_mxu())
+            if let Some(down_pl) =
+                as_planar_bf16(&moe.shared_down_proj, moe.shared_down_proj_planar.as_ref())
+                    .filter(|_| total_rows > 1 && enc.supports_w4a8_mxu())
             {
                 let needed_act_bytes =
                     total_rows.div_ceil(64) * 64 * shared_inter * size_of::<u16>();
@@ -16400,6 +16480,61 @@ impl Qwen4Model {
                         return Ok(None);
                     }
                     _ => {}
+                }
+            }
+        }
+
+        if rows == 1
+            && input.gpu_address().is_multiple_of(16)
+            && enc
+                .device()
+                .max_threads_per_threadgroup(BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL)
+                .is_some()
+        {
+            let mut planar_in: Option<usize> = None;
+            let mut planar_legs: Vec<PlanarSiblingLeg<'_>> = Vec::with_capacity(legs.len());
+            let mut other_legs: Vec<(&GpuLinearWeight, &Buffer)> = Vec::with_capacity(legs.len());
+
+            for &(weight, out) in legs {
+                match weight {
+                    GpuLinearWeight::PlanarBf16(w) if planar_legs.len() < 4 => match planar_in {
+                        None => {
+                            planar_in = Some(w.in_features);
+                            planar_legs.push(PlanarSiblingLeg::contiguous(
+                                PlanarSiblingWeight::PlanarBf16(w),
+                                out,
+                            ));
+                        }
+                        Some(expected_in) if expected_in == w.in_features => {
+                            planar_legs.push(PlanarSiblingLeg::contiguous(
+                                PlanarSiblingWeight::PlanarBf16(w),
+                                out,
+                            ));
+                        }
+                        Some(_) => other_legs.push((weight, out)),
+                    },
+                    _ => other_legs.push((weight, out)),
+                }
+            }
+
+            if let Some(in_f) = planar_in {
+                if planar_legs.len() >= 2 {
+                    let _ = encode_bf16_planar_sibling_gemv_r1_f32(enc, in_f, input, &planar_legs)?;
+                    if other_legs.len() >= 2 {
+                        let _ = self.encode_model_linear_siblings_ext(
+                            enc,
+                            rows,
+                            input,
+                            &other_legs,
+                            prefer_w4a8,
+                            None,
+                        )?;
+                    } else {
+                        for (w, o) in other_legs {
+                            self.encode_model_linear(enc, rows, w, input, o, prefer_w4a8)?;
+                        }
+                    }
+                    return Ok(None);
                 }
             }
         }
@@ -16610,6 +16745,7 @@ impl Qwen4Model {
             GpuLinearWeight::Bf16 { in_features, .. } => *in_features,
             GpuLinearWeight::AffineG64(a) => a.in_features,
             GpuLinearWeight::MxuQ4(m) => m.in_features,
+            GpuLinearWeight::PlanarBf16(p) => p.in_features,
         };
         let common_in = legs.first().map(|&(w, _)| weight_in(w)).unwrap_or(0);
         let all_same_in = common_in > 0
@@ -16628,7 +16764,10 @@ impl Qwen4Model {
             matches!(
                 w,
                 GpuLinearWeight::AffineG64(a) if matches!(a.bits, QuantBits::Q6 | QuantBits::Q8)
-            ) || matches!(w, GpuLinearWeight::Bf16 { .. })
+            ) || matches!(
+                w,
+                GpuLinearWeight::Bf16 { .. } | GpuLinearWeight::PlanarBf16(_)
+            )
         });
         let needed_half_bytes = q4_tensor_padded_rows(rows) * common_in * size_of::<u16>();
         if raw_f16.is_none()
@@ -16661,6 +16800,10 @@ impl Qwen4Model {
                                 .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_M16_KERNEL)
                                 .is_some()
                     }
+                    GpuLinearWeight::PlanarBf16(w) => {
+                        let (_, req) = bf16_planar_m16_schedule_and_kernel(rows, w.out_features);
+                        enc.device().max_threads_per_threadgroup(req).is_some()
+                    }
                     GpuLinearWeight::MxuQ4(_) => false,
                 });
             if all_read_only_raw_f16 {
@@ -16680,6 +16823,19 @@ impl Qwen4Model {
                                     f16_act.buf(),
                                     weight,
                                     out,
+                                )?;
+                            }
+                            GpuLinearWeight::PlanarBf16(w) => {
+                                let (sched, _) =
+                                    bf16_planar_m16_schedule_and_kernel(rows, w.out_features);
+                                let _ = encode_bf16_planar_matmul_f16a_m16_typed(
+                                    enc,
+                                    f16_act,
+                                    w,
+                                    out,
+                                    w.out_features,
+                                    false,
+                                    sched,
                                 )?;
                             }
                             GpuLinearWeight::AffineG64(aff) => {
@@ -16798,6 +16954,32 @@ impl Qwen4Model {
         raw_f16_act: Option<RawF16Act>,
     ) -> Result<Option<RawF16Act>, Qwen4ModelError> {
         match weight {
+            GpuLinearWeight::PlanarBf16(w) if (2..=32).contains(&rows) => {
+                let (sched, req_kernel) = bf16_planar_m16_schedule_and_kernel(rows, w.out_features);
+                if enc
+                    .device()
+                    .max_threads_per_threadgroup(req_kernel)
+                    .is_some()
+                {
+                    if let Some(f16_act) =
+                        raw_f16_act.filter(|a| a.rows() == rows && a.cols() == w.in_features)
+                    {
+                        let _ = encode_bf16_planar_matmul_f16a_m16_typed(
+                            enc,
+                            &f16_act,
+                            w,
+                            out,
+                            w.out_features,
+                            false,
+                            sched,
+                        )?;
+                        return Ok(Some(f16_act));
+                    }
+                }
+                let _ =
+                    self.encode_model_linear_ext(enc, rows, weight, input, out, prefer_w4a8, None)?;
+                Ok(None)
+            }
             GpuLinearWeight::Bf16 {
                 out_features,
                 in_features,
@@ -17091,6 +17273,26 @@ impl Qwen4Model {
                     scratch,
                 )?;
             }
+            GpuLinearWeight::PlanarBf16(w) => {
+                if rows == 1
+                    && input.gpu_address().is_multiple_of(16)
+                    && enc
+                        .device()
+                        .max_threads_per_threadgroup(BF16_PLANAR_GEMV_R1_F32_KERNEL)
+                        .is_some()
+                {
+                    let _ = encode_bf16_planar_gemv_r1_f32(enc, input, w, out)?;
+                    return Ok(mxu_act);
+                }
+                encode_linear_typed(
+                    enc,
+                    LinearParams::f32_out(rows, w.out_features, w.in_features),
+                    LinearInput::F32(F32Act::new(input.clone(), rows, w.in_features)?),
+                    LinearWeight::Bf16Planar(w),
+                    out,
+                    scratch,
+                )?;
+            }
             GpuLinearWeight::MxuQ4(_) => unreachable!("handled above"),
         }
         Ok(None)
@@ -17184,6 +17386,71 @@ fn gpu_linear_as_embed(w: &GpuLinearWeight) -> EmbedWeight<'_> {
             },
         },
         GpuLinearWeight::MxuQ4(_) => unreachable!("embedding table is never MXU-repacked"),
+        GpuLinearWeight::PlanarBf16(_) => {
+            unreachable!("embedding table is never planar-repacked")
+        }
+    }
+}
+
+fn upload_text_linear_planar_or_flexible(
+    device: &Device,
+    weights: &Qwen4Weights,
+    ctx: &Qwen4UploadContext<'_>,
+    suffix: &str,
+    expected_out: usize,
+    expected_in: usize,
+    planar: Option<&mut (PlanarRepackBatch<'_>, PlanarRepackBudget)>,
+) -> Result<(GpuLinearWeight, Option<PlanarAffineWeight>), Qwen4ModelError> {
+    match weights.resolve_text_linear(suffix, expected_out, expected_in) {
+        Ok(spec) => {
+            if let Some((batch, budget)) = planar {
+                if spec.format == LinearFormat::Bf16 {
+                    if let Some(pl_bf16) = batch.repack_bf16_spec(&spec, budget)? {
+                        return Ok((GpuLinearWeight::PlanarBf16(pl_bf16), None));
+                    }
+                } else {
+                    let pl_aff = batch.repack_affine_spec(&spec, budget)?;
+                    let linear = ctx.upload_linear(&spec)?;
+                    return Ok((linear, pl_aff));
+                }
+            }
+            Ok((ctx.upload_linear(&spec)?, None))
+        }
+        Err(Qwen4WeightError::DtypeMismatch { .. }) => {
+            // Fallback for unquantized F32/F16 small projections (e.g. `shared_expert_gate`,
+            // `mlp.gate`, `in_proj_a`/`in_proj_b`): cast to BF16 once at load time.
+            let meta = weights
+                .resolve_text_tensor(&format!("{suffix}.weight"))
+                .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                    name: format!("{}{suffix}.weight", weights.text_prefix()),
+                })?;
+            if meta.shape != [expected_out, expected_in] {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: meta.name.clone(),
+                    expected: format!("[{expected_out}, {expected_in}]"),
+                    actual: meta.shape.clone(),
+                }
+                .into());
+            }
+            let vals = weights.read_tensor_f32(meta)?;
+            let bf16 = f32_slice_to_bf16_le_bytes(&vals);
+            if let Some((batch, budget)) = planar {
+                if let Some(pl_bf16) =
+                    batch.repack_bf16_bytes(expected_out, expected_in, &bf16, budget)?
+                {
+                    return Ok((GpuLinearWeight::PlanarBf16(pl_bf16), None));
+                }
+            }
+            Ok((
+                GpuLinearWeight::Bf16 {
+                    out_features: expected_out,
+                    in_features: expected_in,
+                    weight: device.buffer_from_bytes(&bf16)?,
+                },
+                None,
+            ))
+        }
+        Err(other) => Err(other.into()),
     }
 }
 
@@ -17385,6 +17652,10 @@ fn slice_linear_rows(
         GpuLinearWeight::MxuQ4(mxu) => Ok(GpuLinearWeight::MxuQ4(
             mxu.slice_out_rows(device, row_start, row_count)?,
         )),
+        GpuLinearWeight::PlanarBf16(_) => Err(Qwen4ModelError::InvalidShape {
+            context: "slice_linear_rows",
+            detail: "cannot row-slice an already repacked PlanarBf16Weight".to_owned(),
+        }),
     }
 }
 
@@ -17395,27 +17666,30 @@ fn load_ple_layer(
     text: &Qwen4TextConfig,
     layer_idx: usize,
     ple_cache_rows: usize,
+    mut planar: Option<&mut (PlanarRepackBatch<'_>, PlanarRepackBudget)>,
 ) -> Result<LayerPleGpu, Qwen4ModelError> {
     let table = weights.open_ple_table(layer_idx)?;
     let hash_spec = PleHashSpec::from_config_and_table(text, &table)?;
     let prefix = format!("layers.{layer_idx}.ple");
     let hc_hidden = text.hc_hidden_size();
 
-    let key_proj = upload_text_linear_flexible(
+    let (key_proj, _) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.key_proj"),
         hc_hidden,
         text.ple_embed_dim,
+        planar.as_deref_mut(),
     )?;
-    let value_proj = upload_text_linear_flexible(
+    let (value_proj, _) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.value_proj"),
         text.hidden_size,
         text.ple_embed_dim,
+        planar,
     )?;
 
     let norm_key =
@@ -17488,6 +17762,7 @@ fn load_gdn_layer(
     ctx: &Qwen4UploadContext<'_>,
     text: &Qwen4TextConfig,
     layer_idx: usize,
+    mut planar: Option<&mut (PlanarRepackBatch<'_>, PlanarRepackBudget)>,
 ) -> Result<GdnGpuWeights, Qwen4ModelError> {
     let prefix = format!("layers.{layer_idx}.linear_attn");
     let h = text.hidden_size;
@@ -17506,33 +17781,50 @@ fn load_gdn_layer(
         });
     }
 
-    let in_proj_qkv = upload_text_linear_flexible(
+    let (in_proj_qkv, in_proj_qkv_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.in_proj_qkv"),
         conv_dim,
         h,
+        planar.as_deref_mut(),
     )?;
-    let in_proj_z = upload_text_linear_flexible(
+    let (in_proj_z, in_proj_z_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.in_proj_z"),
         val_dim,
         h,
+        planar.as_deref_mut(),
     )?;
-    let in_proj_a =
-        upload_text_linear_flexible(device, weights, ctx, &format!("{prefix}.in_proj_a"), hv, h)?;
-    let in_proj_b =
-        upload_text_linear_flexible(device, weights, ctx, &format!("{prefix}.in_proj_b"), hv, h)?;
-    let out_proj = upload_text_linear_flexible(
+    let (in_proj_a, in_proj_a_planar) = upload_text_linear_planar_or_flexible(
+        device,
+        weights,
+        ctx,
+        &format!("{prefix}.in_proj_a"),
+        hv,
+        h,
+        planar.as_deref_mut(),
+    )?;
+    let (in_proj_b, in_proj_b_planar) = upload_text_linear_planar_or_flexible(
+        device,
+        weights,
+        ctx,
+        &format!("{prefix}.in_proj_b"),
+        hv,
+        h,
+        planar.as_deref_mut(),
+    )?;
+    let (out_proj, out_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.out_proj"),
         h,
         val_dim,
+        planar,
     )?;
 
     let conv_f32 = read_conv1d_weight_f32(
@@ -17557,13 +17849,13 @@ fn load_gdn_layer(
         in_proj_z,
         in_proj_a,
         in_proj_b,
-        in_proj_qkv_planar: None,
-        in_proj_z_planar: None,
-        in_proj_a_planar: None,
-        in_proj_b_planar: None,
+        in_proj_qkv_planar,
+        in_proj_z_planar,
+        in_proj_a_planar,
+        in_proj_b_planar,
         qzba_mxu: None,
         out_proj,
-        out_proj_planar: None,
+        out_proj_planar,
         conv1d_weight_bf16,
         a_log: buffer_from_f32(device, &a_log_vals)?,
         dt_bias: buffer_from_f32(device, &dt_bias_vals)?,
@@ -17578,6 +17870,7 @@ fn load_qsa_layer(
     ctx: &Qwen4UploadContext<'_>,
     text: &Qwen4TextConfig,
     layer_idx: usize,
+    mut planar: Option<&mut (PlanarRepackBatch<'_>, PlanarRepackBudget)>,
 ) -> Result<QsaGpuWeights, Qwen4ModelError> {
     let prefix = format!("layers.{layer_idx}.self_attn");
     let h = text.hidden_size;
@@ -17585,37 +17878,41 @@ fn load_qsa_layer(
     let nkv = text.num_key_value_heads;
     let hd = text.head_dim;
 
-    let q_proj = upload_text_linear_flexible(
+    let (q_proj, q_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.q_proj"),
         2 * nq * hd,
         h,
+        planar.as_deref_mut(),
     )?;
-    let k_proj = upload_text_linear_flexible(
+    let (k_proj, k_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.k_proj"),
         nkv * hd,
         h,
+        planar.as_deref_mut(),
     )?;
-    let v_proj = upload_text_linear_flexible(
+    let (v_proj, v_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.v_proj"),
         nkv * hd,
         h,
+        planar.as_deref_mut(),
     )?;
-    let o_proj = upload_text_linear_flexible(
+    let (o_proj, o_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.o_proj"),
         h,
         nq * hd,
+        planar.as_deref_mut(),
     )?;
 
     let fold_one = weights.norm_weight_centering().needs_load_shift();
@@ -17656,16 +17953,61 @@ fn load_qsa_layer(
         prefix.clone()
     };
 
-    let index_qk = upload_text_linear_flexible(
-        device,
-        weights,
-        ctx,
-        &format!("{idx_prefix}.index_qk_proj"),
-        idx_total_rows,
-        h,
-    )?;
-    let index_q_proj = slice_linear_rows(device, &index_qk, 0, idx_q_rows)?;
-    let index_k_proj = slice_linear_rows(device, &index_qk, idx_q_rows, idx_hd)?;
+    let idx_qk_suffix = format!("{idx_prefix}.index_qk_proj");
+    let (index_q_proj, index_k_proj, index_q_proj_planar, index_k_proj_planar) = if let (
+        Ok(spec),
+        Some((batch, budget)),
+    ) = (
+        weights.resolve_text_linear(&idx_qk_suffix, idx_total_rows, h),
+        planar,
+    ) {
+        let slices = [(0usize, idx_q_rows), (idx_q_rows, idx_hd)];
+        if spec.format == LinearFormat::Bf16 {
+            if let Some(mut parts) = batch.repack_bf16_spec_sliced(&spec, &slices, budget)? {
+                let k_pl = parts.pop().expect("two slices");
+                let q_pl = parts.pop().expect("two slices");
+                (
+                    GpuLinearWeight::PlanarBf16(q_pl),
+                    GpuLinearWeight::PlanarBf16(k_pl),
+                    None,
+                    None,
+                )
+            } else {
+                let index_qk = ctx.upload_linear(&spec)?;
+                (
+                    slice_linear_rows(device, &index_qk, 0, idx_q_rows)?,
+                    slice_linear_rows(device, &index_qk, idx_q_rows, idx_hd)?,
+                    None,
+                    None,
+                )
+            }
+        } else {
+            let (q_pl, k_pl) =
+                if let Some(mut parts) = batch.repack_affine_spec_sliced(&spec, &slices, budget)? {
+                    let k_p = parts.pop();
+                    let q_p = parts.pop();
+                    (q_p, k_p)
+                } else {
+                    (None, None)
+                };
+            let index_qk = ctx.upload_linear(&spec)?;
+            (
+                slice_linear_rows(device, &index_qk, 0, idx_q_rows)?,
+                slice_linear_rows(device, &index_qk, idx_q_rows, idx_hd)?,
+                q_pl,
+                k_pl,
+            )
+        }
+    } else {
+        let index_qk =
+            upload_text_linear_flexible(device, weights, ctx, &idx_qk_suffix, idx_total_rows, h)?;
+        (
+            slice_linear_rows(device, &index_qk, 0, idx_q_rows)?,
+            slice_linear_rows(device, &index_qk, idx_q_rows, idx_hd)?,
+            None,
+            None,
+        )
+    };
 
     let raw_idx_q_norm =
         read_required_text_f32(weights, &format!("{idx_prefix}.q_layernorm.weight"), idx_hd)?;
@@ -17690,12 +18032,12 @@ fn load_qsa_layer(
         q_proj,
         k_proj,
         v_proj,
-        q_proj_planar: None,
-        k_proj_planar: None,
-        v_proj_planar: None,
+        q_proj_planar,
+        k_proj_planar,
+        v_proj_planar,
         qkv_idx_mxu: None,
         o_proj,
-        o_proj_planar: None,
+        o_proj_planar,
         q_norm_one_centered: buffer_from_f32(device, &q_norm)?,
         k_norm_one_centered: buffer_from_f32(device, &k_norm)?,
         q_norm_tiled_one_centered: buffer_from_f32(device, &q_norm_tiled)?,
@@ -17703,8 +18045,8 @@ fn load_qsa_layer(
         indexer_cfg,
         index_q_proj,
         index_k_proj,
-        index_q_proj_planar: None,
-        index_k_proj_planar: None,
+        index_q_proj_planar,
+        index_k_proj_planar,
         index_q_norm_tiled_one_centered: buffer_from_f32(device, &idx_q_norm_tiled)?,
         index_k_norm_one_centered: buffer_from_f32(device, &idx_k_norm)?,
     })
@@ -17959,19 +18301,25 @@ fn load_moe_layer(
     ctx: &Qwen4UploadContext<'_>,
     text: &Qwen4TextConfig,
     layer_idx: usize,
+    mut planar: Option<&mut (PlanarRepackBatch<'_>, PlanarRepackBudget)>,
 ) -> Result<MoeGpuWeights, Qwen4ModelError> {
     let prefix = format!("layers.{layer_idx}.mlp");
     let h = text.hidden_size;
     let shared_inter = text.shared_expert_intermediate_size;
 
-    let router_gate = upload_text_linear_flexible(
-        device,
-        weights,
-        ctx,
-        &format!("{prefix}.gate"),
-        text.num_experts,
-        h,
-    )?;
+    let router_suffix = format!("{prefix}.gate");
+    let shared_gate_suffix = format!("{prefix}.shared_expert_gate");
+    let router_spec = weights
+        .resolve_text_linear(&router_suffix, text.num_experts, h)
+        .ok();
+    let shared_gate_spec = weights.resolve_text_linear(&shared_gate_suffix, 1, h).ok();
+
+    let mut router_gate = match &router_spec {
+        Some(spec) => ctx.upload_linear(spec)?,
+        None => {
+            upload_text_linear_flexible(device, weights, ctx, &router_suffix, text.num_experts, h)?
+        }
+    };
 
     let layout = weights.resolve_moe_experts(layer_idx)?;
     let (experts_w13, experts_w2) = match layout {
@@ -17996,42 +18344,72 @@ fn load_moe_layer(
         }
     };
 
-    let shared_gate_proj = upload_text_linear_flexible(
+    let (shared_gate_proj, shared_gate_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.shared_expert.gate_proj"),
         shared_inter,
         h,
+        planar.as_deref_mut(),
     )?;
-    let shared_up_proj = upload_text_linear_flexible(
+    let (shared_up_proj, shared_up_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.shared_expert.up_proj"),
         shared_inter,
         h,
+        planar.as_deref_mut(),
     )?;
-    let shared_down_proj = upload_text_linear_flexible(
+    let (shared_down_proj, shared_down_proj_planar) = upload_text_linear_planar_or_flexible(
         device,
         weights,
         ctx,
         &format!("{prefix}.shared_expert.down_proj"),
         h,
         shared_inter,
+        planar,
     )?;
-    let shared_expert_gate = upload_text_linear_flexible(
-        device,
-        weights,
-        ctx,
-        &format!("{prefix}.shared_expert_gate"),
-        1,
-        h,
-    )?;
+    let shared_expert_gate = match &shared_gate_spec {
+        Some(spec) => ctx.upload_linear(spec)?,
+        None => upload_text_linear_flexible(device, weights, ctx, &shared_gate_suffix, 1, h)?,
+    };
 
-    let mut router_gate = router_gate;
-    let router_and_shared_gate_bf16 =
-        try_build_router_and_shared_gate_bf16(device, &mut router_gate, &shared_expert_gate)?;
+    // Read BF16 router + shared_expert_gate via `F_NOCACHE` when available so building
+    // the stacked `[num_experts + 1, h]` buffer never faults `MAP_PRIVATE` shard pages.
+    let router_and_shared_gate_bf16 = if let (Some(r_spec), Some(s_spec)) = (
+        router_spec
+            .as_ref()
+            .filter(|s| s.format == LinearFormat::Bf16),
+        shared_gate_spec
+            .as_ref()
+            .filter(|s| s.format == LinearFormat::Bf16),
+    ) {
+        if (r_spec.out_features * r_spec.in_features * size_of::<u16>())
+            .is_multiple_of(WEIGHT_BUFFER_ALIGNMENT)
+            && s_spec.out_features == 1
+            && s_spec.in_features == r_spec.in_features
+        {
+            let r_bytes = ctx.read_tensor_bytes(&r_spec.weight)?;
+            let s_bytes = ctx.read_tensor_bytes(&s_spec.weight)?;
+            let mut combined_bytes = Vec::with_capacity(r_bytes.len() + s_bytes.len());
+            combined_bytes.extend_from_slice(&r_bytes);
+            combined_bytes.extend_from_slice(&s_bytes);
+            let combined_buf = device.buffer_from_bytes(&combined_bytes)?;
+            let router_view = device.buffer_view(&combined_buf, 0, r_bytes.len())?;
+            router_gate = GpuLinearWeight::Bf16 {
+                out_features: r_spec.out_features,
+                in_features: r_spec.in_features,
+                weight: router_view,
+            };
+            Some(combined_buf)
+        } else {
+            try_build_router_and_shared_gate_bf16(device, &mut router_gate, &shared_expert_gate)?
+        }
+    } else {
+        try_build_router_and_shared_gate_bf16(device, &mut router_gate, &shared_expert_gate)?
+    };
 
     Ok(MoeGpuWeights {
         router_gate,
@@ -18041,9 +18419,9 @@ fn load_moe_layer(
         shared_gate_proj,
         shared_up_proj,
         shared_down_proj,
-        shared_gate_proj_planar: None,
-        shared_up_proj_planar: None,
-        shared_down_proj_planar: None,
+        shared_gate_proj_planar,
+        shared_up_proj_planar,
+        shared_down_proj_planar,
         shared_gate_up_mxu: None,
         shared_down_mxu: None,
         shared_expert_gate,
@@ -18285,53 +18663,6 @@ fn repack_moe_shared_to_mxu(
     Ok(())
 }
 
-fn repack_gdn_to_planar(
-    device: &Device,
-    enc: &Encoder<'_>,
-    gdn: &mut GdnGpuWeights,
-    budget: &mut PlanarRepackBudget,
-) -> Result<(), GpuError> {
-    gdn.in_proj_qkv_planar =
-        repack_affine_to_planar_private(device, enc, &gdn.in_proj_qkv, budget)?;
-    gdn.in_proj_z_planar = repack_affine_to_planar_private(device, enc, &gdn.in_proj_z, budget)?;
-    gdn.in_proj_a_planar = repack_affine_to_planar_private(device, enc, &gdn.in_proj_a, budget)?;
-    gdn.in_proj_b_planar = repack_affine_to_planar_private(device, enc, &gdn.in_proj_b, budget)?;
-    gdn.out_proj_planar = repack_affine_to_planar_private(device, enc, &gdn.out_proj, budget)?;
-    Ok(())
-}
-
-fn repack_qsa_to_planar(
-    device: &Device,
-    enc: &Encoder<'_>,
-    qsa: &mut QsaGpuWeights,
-    budget: &mut PlanarRepackBudget,
-) -> Result<(), GpuError> {
-    qsa.q_proj_planar = repack_affine_to_planar_private(device, enc, &qsa.q_proj, budget)?;
-    qsa.k_proj_planar = repack_affine_to_planar_private(device, enc, &qsa.k_proj, budget)?;
-    qsa.v_proj_planar = repack_affine_to_planar_private(device, enc, &qsa.v_proj, budget)?;
-    qsa.o_proj_planar = repack_affine_to_planar_private(device, enc, &qsa.o_proj, budget)?;
-    qsa.index_q_proj_planar =
-        repack_affine_to_planar_private(device, enc, &qsa.index_q_proj, budget)?;
-    qsa.index_k_proj_planar =
-        repack_affine_to_planar_private(device, enc, &qsa.index_k_proj, budget)?;
-    Ok(())
-}
-
-fn repack_moe_shared_to_planar(
-    device: &Device,
-    enc: &Encoder<'_>,
-    moe: &mut MoeGpuWeights,
-    budget: &mut PlanarRepackBudget,
-) -> Result<(), GpuError> {
-    moe.shared_gate_proj_planar =
-        repack_affine_to_planar_private(device, enc, &moe.shared_gate_proj, budget)?;
-    moe.shared_up_proj_planar =
-        repack_affine_to_planar_private(device, enc, &moe.shared_up_proj, budget)?;
-    moe.shared_down_proj_planar =
-        repack_affine_to_planar_private(device, enc, &moe.shared_down_proj, budget)?;
-    Ok(())
-}
-
 fn bf16_planar_m16_schedule_and_kernel(
     rows: usize,
     out_features: usize,
@@ -18565,6 +18896,7 @@ mod tests {
             "bf16_matmul_splitk_partial",
             "bf16_matmul_splitk_reduce",
             "moe_route_topk_f32",
+            "bf16_router_shared_gate_mma_f32",
             "state_codec_encode_f32_to_bf16",
             "state_codec_quantize_f32_to_i8_b32",
         ] {
@@ -18600,6 +18932,11 @@ mod tests {
             "gdn_decode_deferred_f32_batched8_sg16",
             "gdn_decode_tree_wy_deferred_f32_batched8_sg8",
             "gdn_decode_tree_wy_deferred_f32_batched8_sg16",
+            "hc_up_gated_mix_planar_q8_r8",
+            "q8_planar_hc_down_silu_inject_tensor_r8_sk8",
+            "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_r8",
+            "moe_gemm_split_q4_chained_tensor_sk4_r8",
+            "moe_gemm_w2_q4_tensor_bf16_sk4_r8",
         ] {
             assert!(
                 tensor_kernels.contains(&expected),

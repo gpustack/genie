@@ -1768,13 +1768,420 @@ DEFINE_MOES_TENSOR_BF16_BUCKET(32u, m32)
 DEFINE_MOES_TENSOR_BF16_BUCKET(16u, m16)
 
 // ---------------------------------------------------------------------------
-// 6. Intra-TG Split-K (`SK = 4`, `BN = 32`, `128` threads, `8 KiB` TG SRAM)
-//    Zero-Copy Split Gate/Up and Byte-Addressed `w2_u8` `Q4G64` `m16` Kernels
+// 6. Intra-TG Split-K (`SK = 4`, `BN = 32`, `128` threads, `8 KiB` / `4 KiB` TG SRAM)
+//    Zero-Copy Split Gate/Up, Byte-Addressed `w2_u8`, and Single-Dispatch Chained
+//    `w13 -> w2` `Q4G64` `m16` / `r8` Kernels
 // ---------------------------------------------------------------------------
 
-template <bool IS_W13, typename OutT, bool IS_INDEXED>
+constant uint MOES_CHAINED_READY = 1u;
+constant uint MOES_CHAINED_GIVEN_UP = 2u;
+constant uint MOES_CHAINED_DEFAULT_POLLS = 4096u;
+
+static inline half4 moes_load_half4(device const half* p) {
+    return *reinterpret_cast<device const half4*>(p);
+}
+
+static inline half4 moes_load_half4(device coherent(device) const half* p) {
+    return *reinterpret_cast<device coherent(device) const half4*>(p);
+}
+
+static inline void moes_store_half2(device half* p, half2 v) {
+    *reinterpret_cast<device packed_half2*>(p) = v;
+}
+
+static inline void moes_store_half2(device coherent(device) half* p, half2 v) {
+    *reinterpret_cast<device coherent(device) packed_half2*>(p) = v;
+}
+
+static inline float moes_q4_dot8_h2(uint bits, float4 lo, float4 hi, float acc) {
+#pragma clang fp reassociate(off) contract(off)
+    const half2 q04 = as_type<half2>((bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q15 = as_type<half2>((bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    const uint hi_bits = bits >> 8u;
+    const half2 q26 = as_type<half2>((hi_bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q37 = as_type<half2>((hi_bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    acc = fma(lo.x, float(q04.x), acc);
+    acc = fma(lo.y, float(q15.x), acc);
+    acc = fma(lo.z, float(q26.x), acc);
+    acc = fma(lo.w, float(q37.x), acc);
+    acc = fma(hi.x, float(q04.y), acc);
+    acc = fma(hi.y, float(q15.y), acc);
+    acc = fma(hi.z, float(q26.y), acc);
+    acc = fma(hi.w, float(q37.y), acc);
+    return acc;
+}
+
+static inline void moes_q4_dot8_h2_r2(uint bits,
+                                      float4 lo0,
+                                      float4 hi0,
+                                      float4 lo1,
+                                      float4 hi1,
+                                      thread float& acc0,
+                                      thread float& acc1) {
+#pragma clang fp reassociate(off) contract(off)
+    const half2 q04 = as_type<half2>((bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q15 = as_type<half2>((bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    const uint hi_bits = bits >> 8u;
+    const half2 q26 = as_type<half2>((hi_bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q37 = as_type<half2>((hi_bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    const float f0 = float(q04.x);
+    const float f1 = float(q15.x);
+    const float f2 = float(q26.x);
+    const float f3 = float(q37.x);
+    const float f4 = float(q04.y);
+    const float f5 = float(q15.y);
+    const float f6 = float(q26.y);
+    const float f7 = float(q37.y);
+    acc0 = fma(lo0.x, f0, acc0);
+    acc0 = fma(lo0.y, f1, acc0);
+    acc0 = fma(lo0.z, f2, acc0);
+    acc0 = fma(lo0.w, f3, acc0);
+    acc0 = fma(hi0.x, f4, acc0);
+    acc0 = fma(hi0.y, f5, acc0);
+    acc0 = fma(hi0.z, f6, acc0);
+    acc0 = fma(hi0.w, f7, acc0);
+    acc1 = fma(lo1.x, f0, acc1);
+    acc1 = fma(lo1.y, f1, acc1);
+    acc1 = fma(lo1.z, f2, acc1);
+    acc1 = fma(lo1.w, f3, acc1);
+    acc1 = fma(hi1.x, f4, acc1);
+    acc1 = fma(hi1.y, f5, acc1);
+    acc1 = fma(hi1.z, f6, acc1);
+    acc1 = fma(hi1.w, f7, acc1);
+}
+
+// Quarter-warp (`8` lanes/pair, `16` (gate, up) pairs = `32` cols per 128-thread TG)
+// register GEMV fast path for `row_count in 1..=2` on 8-byte-aligned split Q4G64 w13.
+// Zero TG SRAM, zero barriers; 8 lanes coalesce exact 128 B cache lines per weight row.
+template <typename OutPtr>
+__attribute__((noinline)) static void moes_w13_q4_gemv_r2_impl(
+    device const half* x_half,
+    device const uchar* gate_packed,
+    device const uchar* gate_scales,
+    device const uchar* gate_biases,
+    device const uchar* up_packed,
+    device const uchar* up_scales,
+    device const uchar* up_biases,
+    uint4 desc_row,
+    device const uint* grouped_tokens,
+    OutPtr inter_half,
+    constant MoeSplitTensorExecParams& p,
+    uint col_tile_x,
+    uint tid
+) {
+    const uint eid = desc_row.x;
+    const uint row_start = desc_row.y;
+    const uint row_count = desc_row.z;
+    const uint pair_local = tid >> 3u;
+    const uint sub = tid & 7u;
+    const uint inter_col = col_tile_x * 16u + pair_local;
+    if (row_count == 0u || inter_col >= p.intermediate_size) {
+        return;
+    }
+
+    const uint in_f = p.hidden_size;
+    const uint chunks32 = in_f >> 5u;
+    const uint groups_per_row = in_f >> 6u;
+    const ulong bytes_per_row = ulong(groups_per_row) * 32ul;
+    const ulong sb_bytes_per_row = ulong(groups_per_row) * 2ul;
+    const ulong full_row = ulong(eid) * ulong(p.intermediate_size) + ulong(inter_col);
+
+    device const uchar* gw_base = gate_packed + full_row * bytes_per_row;
+    device const ushort* gs_ptr =
+        reinterpret_cast<device const ushort*>(gate_scales + full_row * sb_bytes_per_row);
+    device const ushort* gb_ptr =
+        reinterpret_cast<device const ushort*>(gate_biases + full_row * sb_bytes_per_row);
+    device const uchar* uw_base = up_packed + full_row * bytes_per_row;
+    device const ushort* us_ptr =
+        reinterpret_cast<device const ushort*>(up_scales + full_row * sb_bytes_per_row);
+    device const ushort* ub_ptr =
+        reinterpret_cast<device const ushort*>(up_biases + full_row * sb_bytes_per_row);
+
+    const uint src_r0 = grouped_tokens[row_start];
+    device const half* x0_row = x_half + ulong(src_r0) * ulong(in_f);
+
+    if (row_count == 1u) {
+        float ag = 0.0f;
+        float au = 0.0f;
+        for (uint c32 = sub; c32 < chunks32; c32 += 8u) {
+            const uint g = c32 >> 1u;
+            const ulong w_off = ulong(c32) * 16ul;
+            const uint2 gw_lo = *reinterpret_cast<device const uint2*>(gw_base + w_off);
+            const uint2 gw_hi = *reinterpret_cast<device const uint2*>(gw_base + w_off + 8ul);
+            const uint2 uw_lo = *reinterpret_cast<device const uint2*>(uw_base + w_off);
+            const uint2 uw_hi = *reinterpret_cast<device const uint2*>(uw_base + w_off + 8ul);
+            const float gsc = moes_bf16_to_f32(gs_ptr[g]);
+            const float gbi = moes_bf16_to_f32(gb_ptr[g]);
+            const float usc = moes_bf16_to_f32(us_ptr[g]);
+            const float ubi = moes_bf16_to_f32(ub_ptr[g]);
+            device const half* xp = x0_row + ulong(c32 * 32u);
+            float dg = 0.0f;
+            float du = 0.0f;
+            float4 sx = float4(0.0f);
+            const uint4 gw = uint4(gw_lo.x, gw_lo.y, gw_hi.x, gw_hi.y);
+            const uint4 uw = uint4(uw_lo.x, uw_lo.y, uw_hi.x, uw_hi.y);
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const float4 x_lo = float4(moes_load_half4(xp + ulong(i * 8u)));
+                const float4 x_hi = float4(moes_load_half4(xp + ulong(i * 8u + 4u)));
+                sx += x_lo + x_hi;
+                dg = moes_q4_dot8_h2(gw[i], x_lo, x_hi, dg);
+                du = moes_q4_dot8_h2(uw[i], x_lo, x_hi, du);
+            }
+            const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+            ag = fma(dg, gsc, fma(sum_x, gbi, ag));
+            au = fma(du, usc, fma(sum_x, ubi, au));
+        }
+        ag += simd_shuffle_xor(ag, ushort(4));
+        au += simd_shuffle_xor(au, ushort(4));
+        ag += simd_shuffle_xor(ag, ushort(2));
+        au += simd_shuffle_xor(au, ushort(2));
+        ag += simd_shuffle_xor(ag, ushort(1));
+        au += simd_shuffle_xor(au, ushort(1));
+        if (sub == 0u) {
+            const float act = moes_eval_pair(ag, au, p.act_kind, p.gate_softcap, p.up_softcap);
+            inter_half[ulong(row_start) * ulong(p.intermediate_size) + ulong(inter_col)] =
+                half(clamp(act, -65504.0f, 65504.0f));
+        }
+        return;
+    }
+
+    const uint src_r1 = grouped_tokens[row_start + 1u];
+    device const half* x1_row = x_half + ulong(src_r1) * ulong(in_f);
+    float ag0 = 0.0f;
+    float au0 = 0.0f;
+    float ag1 = 0.0f;
+    float au1 = 0.0f;
+    for (uint c32 = sub; c32 < chunks32; c32 += 8u) {
+        const uint g = c32 >> 1u;
+        const ulong w_off = ulong(c32) * 16ul;
+        const uint2 gw_lo = *reinterpret_cast<device const uint2*>(gw_base + w_off);
+        const uint2 gw_hi = *reinterpret_cast<device const uint2*>(gw_base + w_off + 8ul);
+        const uint2 uw_lo = *reinterpret_cast<device const uint2*>(uw_base + w_off);
+        const uint2 uw_hi = *reinterpret_cast<device const uint2*>(uw_base + w_off + 8ul);
+        const float gsc = moes_bf16_to_f32(gs_ptr[g]);
+        const float gbi = moes_bf16_to_f32(gb_ptr[g]);
+        const float usc = moes_bf16_to_f32(us_ptr[g]);
+        const float ubi = moes_bf16_to_f32(ub_ptr[g]);
+        device const half* xp0 = x0_row + ulong(c32 * 32u);
+        device const half* xp1 = x1_row + ulong(c32 * 32u);
+        float dg0 = 0.0f;
+        float du0 = 0.0f;
+        float dg1 = 0.0f;
+        float du1 = 0.0f;
+        float4 sx0 = float4(0.0f);
+        float4 sx1 = float4(0.0f);
+        const uint4 gw = uint4(gw_lo.x, gw_lo.y, gw_hi.x, gw_hi.y);
+        const uint4 uw = uint4(uw_lo.x, uw_lo.y, uw_hi.x, uw_hi.y);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float4 x0_lo = float4(moes_load_half4(xp0 + ulong(i * 8u)));
+            const float4 x0_hi = float4(moes_load_half4(xp0 + ulong(i * 8u + 4u)));
+            const float4 x1_lo = float4(moes_load_half4(xp1 + ulong(i * 8u)));
+            const float4 x1_hi = float4(moes_load_half4(xp1 + ulong(i * 8u + 4u)));
+            sx0 += x0_lo + x0_hi;
+            sx1 += x1_lo + x1_hi;
+            moes_q4_dot8_h2_r2(gw[i], x0_lo, x0_hi, x1_lo, x1_hi, dg0, dg1);
+            moes_q4_dot8_h2_r2(uw[i], x0_lo, x0_hi, x1_lo, x1_hi, du0, du1);
+        }
+        const float sum_x0 = (sx0.x + sx0.y) + (sx0.z + sx0.w);
+        const float sum_x1 = (sx1.x + sx1.y) + (sx1.z + sx1.w);
+        ag0 = fma(dg0, gsc, fma(sum_x0, gbi, ag0));
+        au0 = fma(du0, usc, fma(sum_x0, ubi, au0));
+        ag1 = fma(dg1, gsc, fma(sum_x1, gbi, ag1));
+        au1 = fma(du1, usc, fma(sum_x1, ubi, au1));
+    }
+    ag0 += simd_shuffle_xor(ag0, ushort(4));
+    au0 += simd_shuffle_xor(au0, ushort(4));
+    ag1 += simd_shuffle_xor(ag1, ushort(4));
+    au1 += simd_shuffle_xor(au1, ushort(4));
+    ag0 += simd_shuffle_xor(ag0, ushort(2));
+    au0 += simd_shuffle_xor(au0, ushort(2));
+    ag1 += simd_shuffle_xor(ag1, ushort(2));
+    au1 += simd_shuffle_xor(au1, ushort(2));
+    ag0 += simd_shuffle_xor(ag0, ushort(1));
+    au0 += simd_shuffle_xor(au0, ushort(1));
+    ag1 += simd_shuffle_xor(ag1, ushort(1));
+    au1 += simd_shuffle_xor(au1, ushort(1));
+    if (sub == 0u) {
+        const float act0 = moes_eval_pair(ag0, au0, p.act_kind, p.gate_softcap, p.up_softcap);
+        const float act1 = moes_eval_pair(ag1, au1, p.act_kind, p.gate_softcap, p.up_softcap);
+        const ulong base0 = ulong(row_start) * ulong(p.intermediate_size) + ulong(inter_col);
+        inter_half[base0] = half(clamp(act0, -65504.0f, 65504.0f));
+        inter_half[base0 + ulong(p.intermediate_size)] = half(clamp(act1, -65504.0f, 65504.0f));
+    }
+}
+
+// Quarter-warp (`8` lanes/pair, `16` output pairs = `32` cols per 128-thread TG)
+// register GEMV fast path for `row_count in 1..=2` on 16-byte-aligned Q4G64 w2 -> BF16.
+// Zero TG SRAM, zero barriers; reads only the tile's own live rows (`0..row_count`) of `inter_half`.
+template <typename ActPtr>
+__attribute__((noinline)) static void moes_w2_q4_gemv_r2_impl(
+    ActPtr inter_half,
+    device const uint* packed,
+    device const ushort* scales,
+    device const ushort* biases,
+    uint4 desc_row,
+    device const float* grouped_weights,
+    device bfloat* expert_y_bf16,
+    constant MoeSplitTensorExecParams& p,
+    uint col_tile_x,
+    uint tid
+) {
+    const uint eid = desc_row.x;
+    const uint row_start = desc_row.y;
+    const uint row_count = desc_row.z;
+    const uint pair_local = tid >> 3u;
+    const uint sub = tid & 7u;
+    const uint col0 = col_tile_x * 32u + pair_local * 2u;
+    if (row_count == 0u || col0 >= p.hidden_size) {
+        return;
+    }
+    const bool has_col1 = (col0 + 1u) < p.hidden_size;
+    const uint col1 = has_col1 ? (col0 + 1u) : col0;
+
+    const uint in_f = p.intermediate_size;
+    const uint chunks32 = in_f >> 5u;
+    const uint groups_per_row = in_f >> 6u;
+    const ulong words_per_row = ulong(groups_per_row) * 8ul;
+    const ulong exp_base = ulong(eid) * ulong(p.hidden_size);
+    const ulong row0 = exp_base + ulong(col0);
+    const ulong row1 = exp_base + ulong(col1);
+
+    device const uint* w0_ptr = packed + row0 * words_per_row;
+    device const ushort* s0_ptr = scales + row0 * ulong(groups_per_row);
+    device const ushort* b0_ptr = biases + row0 * ulong(groups_per_row);
+    device const uint* w1_ptr = packed + row1 * words_per_row;
+    device const ushort* s1_ptr = scales + row1 * ulong(groups_per_row);
+    device const ushort* b1_ptr = biases + row1 * ulong(groups_per_row);
+
+    ActPtr x0_row = inter_half + ulong(row_start) * ulong(in_f);
+
+    if (row_count == 1u) {
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        for (uint c32 = sub; c32 < chunks32; c32 += 8u) {
+            const uint g = c32 >> 1u;
+            const ulong w_off = ulong(c32) * 4ul;
+            const uint4 w0 = *reinterpret_cast<device const uint4*>(w0_ptr + w_off);
+            const uint4 w1 = *reinterpret_cast<device const uint4*>(w1_ptr + w_off);
+            const float sc0 = moes_bf16_to_f32(s0_ptr[g]);
+            const float bi0 = moes_bf16_to_f32(b0_ptr[g]);
+            const float sc1 = moes_bf16_to_f32(s1_ptr[g]);
+            const float bi1 = moes_bf16_to_f32(b1_ptr[g]);
+            ActPtr xp = x0_row + ulong(c32 * 32u);
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            float4 sx = float4(0.0f);
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const float4 x_lo = float4(moes_load_half4(xp + ulong(i * 8u)));
+                const float4 x_hi = float4(moes_load_half4(xp + ulong(i * 8u + 4u)));
+                sx += x_lo + x_hi;
+                d0 = moes_q4_dot8_h2(w0[i], x_lo, x_hi, d0);
+                d1 = moes_q4_dot8_h2(w1[i], x_lo, x_hi, d1);
+            }
+            const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+            a0 = fma(d0, sc0, fma(sum_x, bi0, a0));
+            a1 = fma(d1, sc1, fma(sum_x, bi1, a1));
+        }
+        a0 += simd_shuffle_xor(a0, ushort(4));
+        a1 += simd_shuffle_xor(a1, ushort(4));
+        a0 += simd_shuffle_xor(a0, ushort(2));
+        a1 += simd_shuffle_xor(a1, ushort(2));
+        a0 += simd_shuffle_xor(a0, ushort(1));
+        a1 += simd_shuffle_xor(a1, ushort(1));
+        if (sub == 0u) {
+            const float rw = grouped_weights[row_start];
+            const ulong dst = ulong(row_start) * ulong(p.hidden_size) + ulong(col0);
+            if (has_col1) {
+                *reinterpret_cast<device bfloat2*>(expert_y_bf16 + dst) =
+                    bfloat2(bfloat(a0 * rw), bfloat(a1 * rw));
+            } else {
+                expert_y_bf16[dst] = bfloat(a0 * rw);
+            }
+        }
+        return;
+    }
+
+    ActPtr x1_row = inter_half + ulong(row_start + 1u) * ulong(in_f);
+    float a00 = 0.0f;
+    float a01 = 0.0f;
+    float a10 = 0.0f;
+    float a11 = 0.0f;
+    for (uint c32 = sub; c32 < chunks32; c32 += 8u) {
+        const uint g = c32 >> 1u;
+        const ulong w_off = ulong(c32) * 4ul;
+        const uint4 w0 = *reinterpret_cast<device const uint4*>(w0_ptr + w_off);
+        const uint4 w1 = *reinterpret_cast<device const uint4*>(w1_ptr + w_off);
+        const float sc0 = moes_bf16_to_f32(s0_ptr[g]);
+        const float bi0 = moes_bf16_to_f32(b0_ptr[g]);
+        const float sc1 = moes_bf16_to_f32(s1_ptr[g]);
+        const float bi1 = moes_bf16_to_f32(b1_ptr[g]);
+        ActPtr xp0 = x0_row + ulong(c32 * 32u);
+        ActPtr xp1 = x1_row + ulong(c32 * 32u);
+        float d00 = 0.0f;
+        float d01 = 0.0f;
+        float d10 = 0.0f;
+        float d11 = 0.0f;
+        float4 sx0 = float4(0.0f);
+        float4 sx1 = float4(0.0f);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float4 x0_lo = float4(moes_load_half4(xp0 + ulong(i * 8u)));
+            const float4 x0_hi = float4(moes_load_half4(xp0 + ulong(i * 8u + 4u)));
+            const float4 x1_lo = float4(moes_load_half4(xp1 + ulong(i * 8u)));
+            const float4 x1_hi = float4(moes_load_half4(xp1 + ulong(i * 8u + 4u)));
+            sx0 += x0_lo + x0_hi;
+            sx1 += x1_lo + x1_hi;
+            moes_q4_dot8_h2_r2(w0[i], x0_lo, x0_hi, x1_lo, x1_hi, d00, d10);
+            moes_q4_dot8_h2_r2(w1[i], x0_lo, x0_hi, x1_lo, x1_hi, d01, d11);
+        }
+        const float sum_x0 = (sx0.x + sx0.y) + (sx0.z + sx0.w);
+        const float sum_x1 = (sx1.x + sx1.y) + (sx1.z + sx1.w);
+        a00 = fma(d00, sc0, fma(sum_x0, bi0, a00));
+        a01 = fma(d01, sc1, fma(sum_x0, bi1, a01));
+        a10 = fma(d10, sc0, fma(sum_x1, bi0, a10));
+        a11 = fma(d11, sc1, fma(sum_x1, bi1, a11));
+    }
+    a00 += simd_shuffle_xor(a00, ushort(4));
+    a01 += simd_shuffle_xor(a01, ushort(4));
+    a10 += simd_shuffle_xor(a10, ushort(4));
+    a11 += simd_shuffle_xor(a11, ushort(4));
+    a00 += simd_shuffle_xor(a00, ushort(2));
+    a01 += simd_shuffle_xor(a01, ushort(2));
+    a10 += simd_shuffle_xor(a10, ushort(2));
+    a11 += simd_shuffle_xor(a11, ushort(2));
+    a00 += simd_shuffle_xor(a00, ushort(1));
+    a01 += simd_shuffle_xor(a01, ushort(1));
+    a10 += simd_shuffle_xor(a10, ushort(1));
+    a11 += simd_shuffle_xor(a11, ushort(1));
+    if (sub == 0u) {
+        const float rw0 = grouped_weights[row_start];
+        const float rw1 = grouped_weights[row_start + 1u];
+        const ulong dst0 = ulong(row_start) * ulong(p.hidden_size) + ulong(col0);
+        const ulong dst1 = dst0 + ulong(p.hidden_size);
+        if (has_col1) {
+            *reinterpret_cast<device bfloat2*>(expert_y_bf16 + dst0) =
+                bfloat2(bfloat(a00 * rw0), bfloat(a01 * rw0));
+            *reinterpret_cast<device bfloat2*>(expert_y_bf16 + dst1) =
+                bfloat2(bfloat(a10 * rw1), bfloat(a11 * rw1));
+        } else {
+            expert_y_bf16[dst0] = bfloat(a00 * rw0);
+            expert_y_bf16[dst1] = bfloat(a10 * rw1);
+        }
+    }
+}
+
+template <bool IS_W13,
+          typename OutT,
+          bool IS_INDEXED,
+          bool HAS_UPPER_HALF = true,
+          bool ALIGNED = false,
+          typename ActPtr = device const half*,
+          typename OutPtr = device OutT*>
 static inline void moes_gemm_q4_tensor_sk4_m16_impl(
-    device const half* act_in,
+    ActPtr act_in,
     device const uchar* gate_packed,
     device const uchar* gate_scales,
     device const uchar* gate_biases,
@@ -1783,7 +2190,7 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
     device const uchar* up_biases,
     device const uint4* tile_descs,
     device const float* grouped_weights,
-    device OutT* out,
+    OutPtr out,
     constant MoeSplitTensorExecParams& p,
     uint2 tgpig,
     ushort lane,
@@ -1841,13 +2248,16 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
     device const uchar* b_lane_ptr = (is_up_lane ? up_biases : gate_biases) + sb_off;
 
     const bool has_r0 = (cy < row_count);
-    const bool has_r1 = (cy + 8u < row_count);
+    const bool has_r1 = HAS_UPPER_HALF && (cy + 8u < row_count);
     const uint r0 = min(cy, row_count - 1u);
-    const uint r1 = min(cy + 8u, row_count - 1u);
+    const uint r1 = HAS_UPPER_HALF ? min(cy + 8u, row_count - 1u) : 0u;
     const uint src_r0 = IS_INDEXED ? grouped_tokens[row_start + r0] : (row_start + r0);
-    const uint src_r1 = IS_INDEXED ? grouped_tokens[row_start + r1] : (row_start + r1);
-    device const half* a_ptr0 = act_in + ulong(src_r0) * ulong(in_features) + ulong(cx * 16u);
-    device const half* a_ptr1 = act_in + ulong(src_r1) * ulong(in_features) + ulong(cx * 16u);
+    const uint src_r1 = HAS_UPPER_HALF
+        ? (IS_INDEXED ? grouped_tokens[row_start + r1] : (row_start + r1))
+        : 0u;
+    ActPtr a_ptr0 = act_in + ulong(src_r0) * ulong(in_features) + ulong(cx * 16u);
+    ActPtr a_ptr1 =
+        HAS_UPPER_HALF ? (act_in + ulong(src_r1) * ulong(in_features) + ulong(cx * 16u)) : nullptr;
 
     using ct_a_t = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
     using ct_b_t = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
@@ -1871,17 +2281,28 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
             ct_b[8]  = db2.x; ct_b[9]  = db2.y; ct_b[10] = db2.z; ct_b[11] = db2.w;                               \
             ct_b[12] = db3.x; ct_b[13] = db3.y; ct_b[14] = db3.z; ct_b[15] = db3.w;                               \
             const ulong a_off = (A_BASE) + ulong((T_IDX) * 4u);                                                   \
-            const half4 a0 = has_r0 ? *reinterpret_cast<device const half4*>(a_ptr0 + a_off) : half4(0.0h);       \
-            const half4 a1 = has_r1 ? *reinterpret_cast<device const half4*>(a_ptr1 + a_off) : half4(0.0h);       \
+            const half4 a0 = has_r0 ? moes_load_half4(a_ptr0 + a_off) : half4(0.0h);                              \
             ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;                                       \
-            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;                                       \
+            if constexpr (HAS_UPPER_HALF) {                                                                       \
+                const half4 a1 = has_r1 ? moes_load_half4(a_ptr1 + a_off) : half4(0.0h);                          \
+                ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;                                   \
+            }                                                                                                     \
             op.run(ct_a, ct_b, acc);                                                                              \
         }
 
     #pragma clang loop unroll_count(2)
     for (uint g = uint(sg); g < k_groups; g += 4u) {
-        const ushort s_u16 = valid_col_lane ? moes_u8_u16(s_lane_ptr + ulong(g) * 2ul) : ushort(0u);
-        const ushort b_u16 = valid_col_lane ? moes_u8_u16(b_lane_ptr + ulong(g) * 2ul) : ushort(0u);
+        ushort s_u16 = ushort(0u);
+        ushort b_u16 = ushort(0u);
+        if (valid_col_lane) {
+            if constexpr (ALIGNED) {
+                s_u16 = *reinterpret_cast<device const ushort*>(s_lane_ptr + ulong(g) * 2ul);
+                b_u16 = *reinterpret_cast<device const ushort*>(b_lane_ptr + ulong(g) * 2ul);
+            } else {
+                s_u16 = moes_u8_u16(s_lane_ptr + ulong(g) * 2ul);
+                b_u16 = moes_u8_u16(b_lane_ptr + ulong(g) * 2ul);
+            }
+        }
         const uint sb = uint(s_u16) | (uint(b_u16) << 16u);
         const uint sb0 = simd_shuffle(sb, ushort(cy));
         const uint sb1 = simd_shuffle(sb, ushort(cy + 8u));
@@ -1897,10 +2318,18 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
         const half2 bi3 = half2(half(as_type<float>(sb3 & 0xffff0000u)));
 
         const ulong w_off = ulong(g) * 32ul;
-        const uint2 wv0 = moes_u8_u32x2(w_ptr[0] + w_off);
-        const uint2 wv1 = moes_u8_u32x2(w_ptr[1] + w_off);
-        const uint2 wv2 = moes_u8_u32x2(w_ptr[2] + w_off);
-        const uint2 wv3 = moes_u8_u32x2(w_ptr[3] + w_off);
+        uint2 wv0, wv1, wv2, wv3;
+        if constexpr (ALIGNED) {
+            wv0 = *reinterpret_cast<device const uint2*>(w_ptr[0] + w_off);
+            wv1 = *reinterpret_cast<device const uint2*>(w_ptr[1] + w_off);
+            wv2 = *reinterpret_cast<device const uint2*>(w_ptr[2] + w_off);
+            wv3 = *reinterpret_cast<device const uint2*>(w_ptr[3] + w_off);
+        } else {
+            wv0 = moes_u8_u32x2(w_ptr[0] + w_off);
+            wv1 = moes_u8_u32x2(w_ptr[1] + w_off);
+            wv2 = moes_u8_u32x2(w_ptr[2] + w_off);
+            wv3 = moes_u8_u32x2(w_ptr[3] + w_off);
+        }
 
         const ulong a_base = ulong(g * 64u);
         MOES_SK4_STEP(a_base, 0u, wv0.x & 0xffffu, wv1.x & 0xffffu, wv2.x & 0xffffu, wv3.x & 0xffffu, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
@@ -1910,30 +2339,55 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
     }
     #undef MOES_SK4_STEP
 
-    const uint sg_base = uint(sg) * 128u;
-    #pragma unroll
-    for (uint r = 0u; r < 2u; ++r) {
-        const uint r_local = r * 8u + cy;
-        if (r_local < row_count) {
+    float4 sum4;
+    uint r_out;
+    uint n0;
+    if constexpr (HAS_UPPER_HALF) {
+        const uint sg_base = uint(sg) * 128u;
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint r_local = r * 8u + cy;
+            if (r_local < row_count) {
+                #pragma unroll
+                for (uint half_n = 0u; half_n < 2u; ++half_n) {
+                    const uint c_vec = half_n * 4u + cx;
+                    const int e0 = int(half_n * 8u + r * 4u);
+                    part4[sg_base + r_local * 8u + c_vec] =
+                        float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        r_out = tid >> 3u;
+        n0 = col_base + (tid & 7u) * 4u;
+        if (r_out >= row_count || n0 >= out_features) {
+            return;
+        }
+        sum4 = (part4[tid] + part4[128u + tid]) + (part4[256u + tid] + part4[384u + tid]);
+    } else {
+        const uint sg_base = uint(sg) * 64u;
+        if (cy < row_count) {
             #pragma unroll
             for (uint half_n = 0u; half_n < 2u; ++half_n) {
                 const uint c_vec = half_n * 4u + cx;
-                const int e0 = int(half_n * 8u + r * 4u);
-                part4[sg_base + r_local * 8u + c_vec] =
+                const int e0 = int(half_n * 8u);
+                part4[sg_base + cy * 8u + c_vec] =
                     float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
             }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint r_out = tid >> 3u;
-    const uint n0 = col_base + (tid & 7u) * 4u;
-    if (r_out >= row_count || n0 >= out_features) {
-        return;
+        if (tid >= 64u) {
+            return;
+        }
+        r_out = tid >> 3u;
+        n0 = col_base + (tid & 7u) * 4u;
+        if (r_out >= row_count || n0 >= out_features) {
+            return;
+        }
+        sum4 = (part4[tid] + part4[64u + tid]) + (part4[128u + tid] + part4[192u + tid]);
     }
-
-    const float4 sum4 =
-        (part4[tid] + part4[128u + tid]) + (part4[256u + tid] + part4[384u + tid]);
     const uint gp = row_start + r_out;
 
     if constexpr (IS_W13) {
@@ -1943,9 +2397,11 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
             const float a1 = moes_eval_pair(
                 sum4.z, sum4.w, p.act_kind, p.gate_softcap, p.up_softcap);
             const ulong dst_off = ulong(gp) * ulong(p.intermediate_size) + ulong(n0 >> 1u);
-            *reinterpret_cast<device packed_half2*>(out + dst_off) = half2(
-                half(clamp(a0, -65504.0f, 65504.0f)),
-                half(clamp(a1, -65504.0f, 65504.0f)));
+            moes_store_half2(
+                out + dst_off,
+                half2(
+                    half(clamp(a0, -65504.0f, 65504.0f)),
+                    half(clamp(a1, -65504.0f, 65504.0f))));
         } else if (n0 + 1u < out_features) {
             const float a0 = moes_eval_pair(
                 sum4.x, sum4.y, p.act_kind, p.gate_softcap, p.up_softcap);
@@ -1968,6 +2424,113 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
     }
 }
 
+__attribute__((noinline)) static void moes_chained_w13_mma_r8(
+    device const half* x_half,
+    device const uchar* gate_packed,
+    device const uchar* gate_scales,
+    device const uchar* gate_biases,
+    device const uchar* up_packed,
+    device const uchar* up_scales,
+    device const uchar* up_biases,
+    device const uint4* tile_descs,
+    device const uint* grouped_tokens,
+    device coherent(device) half* inter_half,
+    constant MoeSplitTensorExecParams& p,
+    uint2 tile_xy,
+    ushort lane,
+    ushort sg,
+    threadgroup float4* part4
+) {
+    moes_gemm_q4_tensor_sk4_m16_impl<
+        true,
+        half,
+        true,
+        false,
+        true,
+        device const half*,
+        device coherent(device) half*>(
+        x_half,
+        gate_packed,
+        gate_scales,
+        gate_biases,
+        up_packed,
+        up_scales,
+        up_biases,
+        tile_descs,
+        nullptr,
+        inter_half,
+        p,
+        tile_xy,
+        lane,
+        sg,
+        part4,
+        grouped_tokens);
+}
+
+__attribute__((noinline)) static void moes_chained_w2_mma_r8(
+    device coherent(device) const half* inter_half,
+    device const uint* w2_packed,
+    device const ushort* w2_scales,
+    device const ushort* w2_biases,
+    device const uint4* tile_descs,
+    device const float* grouped_weights,
+    device bfloat* expert_y_bf16,
+    constant MoeSplitTensorExecParams& p,
+    uint2 tile_xy,
+    ushort lane,
+    ushort sg,
+    threadgroup float4* part4
+) {
+    moes_gemm_q4_tensor_sk4_m16_impl<
+        false,
+        bfloat,
+        false,
+        false,
+        true,
+        device coherent(device) const half*,
+        device bfloat*>(
+        inter_half,
+        reinterpret_cast<device const uchar*>(w2_packed),
+        reinterpret_cast<device const uchar*>(w2_scales),
+        reinterpret_cast<device const uchar*>(w2_biases),
+        nullptr,
+        nullptr,
+        nullptr,
+        tile_descs,
+        grouped_weights,
+        expert_y_bf16,
+        p,
+        tile_xy,
+        lane,
+        sg,
+        part4,
+        nullptr);
+}
+
+static inline bool moes_chained_arrive_last(device atomic_uint* counter,
+                                            uint splits,
+                                            uint tid,
+                                            threadgroup uint* arrival) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        const uint prev = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+        *arrival = prev;
+        if (prev == splits - 1u) {
+            // All `splits` W13 TGs for this expert tile have arrived; reset counter to 0 for the next layer.
+            atomic_store_explicit(counter, 0u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool is_last = (*arrival == splits - 1u);
+    if (!is_last) {
+        return false;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    return true;
+}
+
 kernel void moe_gemm_split_gate_up_situ_q4_tensor_sk4_m16(
     device const half* x_grouped_half [[buffer(0)]],
     device const uchar* gate_packed [[buffer(1)]],
@@ -1984,7 +2547,7 @@ kernel void moe_gemm_split_gate_up_situ_q4_tensor_sk4_m16(
     ushort sg [[simdgroup_index_in_threadgroup]]
 ) {
     alignas(16) threadgroup float4 part4[4u * 128u];
-    moes_gemm_q4_tensor_sk4_m16_impl<true, half, false>(
+    moes_gemm_q4_tensor_sk4_m16_impl<true, half, false, true, false>(
         x_grouped_half, gate_packed, gate_scales, gate_biases,
         up_packed, up_scales, up_biases, tile_descs, nullptr,
         inter_half, p, tgpig, lane, sg, part4);
@@ -2007,10 +2570,216 @@ kernel void moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_m16(
     ushort sg [[simdgroup_index_in_threadgroup]]
 ) {
     alignas(16) threadgroup float4 part4[4u * 128u];
-    moes_gemm_q4_tensor_sk4_m16_impl<true, half, true>(
+    moes_gemm_q4_tensor_sk4_m16_impl<true, half, true, true, false>(
         x_half, gate_packed, gate_scales, gate_biases,
         up_packed, up_scales, up_biases, tile_descs, nullptr,
         inter_half, p, tgpig, lane, sg, part4, grouped_tokens);
+}
+
+/// `_r8` (`HAS_UPPER_HALF = false`, `ALIGNED = true`, `4.0 KiB` `part4[4 * 64]` -> `8` TGs/core
+/// on Apple10) specialization of `moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_m16` for
+/// `num_tokens in 2..=8` with 8-byte-aligned packed weights and 2-byte-aligned scales/biases.
+/// Routes `row_count <= 2` active experts to the zero-SRAM quarter-warp register GEMV fast path.
+kernel void moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_r8(
+    device const half* x_half [[buffer(0)]],
+    device const uchar* gate_packed [[buffer(1)]],
+    device const uchar* gate_scales [[buffer(2)]],
+    device const uchar* gate_biases [[buffer(3)]],
+    device const uchar* up_packed [[buffer(4)]],
+    device const uchar* up_scales [[buffer(5)]],
+    device const uchar* up_biases [[buffer(6)]],
+    device const uint4* tile_descs [[buffer(7)]],
+    device const uint* grouped_tokens [[buffer(8)]],
+    device half* inter_half [[buffer(9)]],
+    constant MoeSplitTensorExecParams& p [[buffer(10)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup float4 part4[4u * 64u];
+    const uint4 desc_row = tile_descs[tgpig.y];
+    if (desc_row.z <= 2u && ((p.hidden_size & 63u) == 0u)) {
+        moes_w13_q4_gemv_r2_impl<device half*>(
+            x_half, gate_packed, gate_scales, gate_biases,
+            up_packed, up_scales, up_biases, desc_row, grouped_tokens,
+            inter_half, p, tgpig.x, uint(sg) * 32u + uint(lane));
+        return;
+    }
+    moes_gemm_q4_tensor_sk4_m16_impl<true, half, true, false, true>(
+        x_half, gate_packed, gate_scales, gate_biases,
+        up_packed, up_scales, up_biases, tile_descs, nullptr,
+        inter_half, p, tgpig, lane, sg, part4, grouped_tokens);
+}
+
+/// Single-dispatch chained `w13 -> w2` Apple10 `_r8` kernel (`4.0 KiB` TG SRAM -> `8` TGs/core,
+/// `128` threads/TG) for aligned Split-Affine `Q4G64` `w13` + aligned `Q4G64` BF16-output `w2`
+/// at `num_tokens in 2..=8`, `hidden_size % 64 == 0`, `hidden_size <= 4096`, `intermediate_size % 64 == 0`.
+///
+/// Dispatched indirectly with a strict 1D grid `((G + D) * live_tiles, 1, 1)` (emitted by the
+/// 4-bucket planner when `pad0 & 8u` is set), where `G = intermediate_size / 16` and
+/// `D = hidden_size / 32`. Using a strict 1D grid ensures Apple Silicon launches all `G * live`
+/// W13 threadgroups (`lin < G * live`) strictly before any `D * live` W2 threadgroups
+/// (`lin >= G * live`), avoiding 2D tile-block launch order that would start W2 concurrently with
+/// early W13 waves and trigger `GivenUp`. W2 then overlaps W13's tail wave with zero inter-dispatch
+/// GPU drain.
+///
+/// Deadlock-free `Ready / GivenUp` handoff with automatic self-reset:
+/// - `counters[y * (1 + D) + 0]`: W13 arrival counter (`0..G`), reset to `0` by the last W13 arrival.
+/// - `counters[y * (1 + D) + 1 + x]`: per-down-tile handoff word (`0` -> `Ready`/`GivenUp` -> `0`).
+/// - Both W13 stores and W2 loads to `inter_half` use `device coherent(device) half*` bracketed
+///   by device-scope `memory_order_seq_cst` fences.
+/// - Every `row_count <= 2` active expert runs the zero-SRAM quarter-warp register GEMV fast path;
+///   `row_count in 3..=8` runs the `4.0 KiB` `_sk4_r8` Metal 4 `matmul2d` path.
+kernel void moe_gemm_split_q4_chained_tensor_sk4_r8(
+    device const half* x_half [[buffer(0)]],
+    device const uchar* gate_packed [[buffer(1)]],
+    device const uchar* gate_scales [[buffer(2)]],
+    device const uchar* gate_biases [[buffer(3)]],
+    device const uchar* up_packed [[buffer(4)]],
+    device const uchar* up_scales [[buffer(5)]],
+    device const uchar* up_biases [[buffer(6)]],
+    device const uint* w2_packed [[buffer(7)]],
+    device const ushort* w2_scales [[buffer(8)]],
+    device const ushort* w2_biases [[buffer(9)]],
+    device const uint4* tile_descs [[buffer(10)]],
+    device const uint* grouped_tokens [[buffer(11)]],
+    device const float* grouped_weights [[buffer(12)]],
+    device coherent(device) half* inter_half [[buffer(13)]],
+    device bfloat* expert_y_bf16 [[buffer(14)]],
+    device atomic_uint* counters [[buffer(15)]],
+    constant MoeSplitTensorExecParams& p [[buffer(16)]],
+    uint tgpig_x [[threadgroup_position_in_grid]],
+    uint num_groups_x [[threadgroups_per_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup float4 part4[4u * 64u];
+    threadgroup uint* sh_u32 = reinterpret_cast<threadgroup uint*>(part4);
+
+    const uint G = p.intermediate_size >> 4u;
+    const uint D = p.hidden_size >> 5u;
+    const uint stride_gd = G + D;
+    const uint tid = uint(sg) * 32u + uint(lane);
+    if (sg >= 4u || G == 0u || D == 0u || D > 128u || num_groups_x == 0u) {
+        return;
+    }
+
+    const uint live = num_groups_x / stride_gd;
+    if (live == 0u) {
+        return;
+    }
+
+    const uint lin = tgpig_x;
+    const uint w13_total = G * live;
+    const ulong tile_stride = ulong(1u + D);
+
+    if (lin < w13_total) {
+        const uint y = lin / G;
+        const uint x = lin % G;
+        const uint4 desc_row = tile_descs[y];
+        if (desc_row.z > 0u) {
+            if (desc_row.z <= 2u) {
+                moes_w13_q4_gemv_r2_impl<device coherent(device) half*>(
+                    x_half, gate_packed, gate_scales, gate_biases,
+                    up_packed, up_scales, up_biases, desc_row, grouped_tokens,
+                    inter_half, p, x, tid);
+            } else {
+                moes_chained_w13_mma_r8(
+                    x_half, gate_packed, gate_scales, gate_biases,
+                    up_packed, up_scales, up_biases, tile_descs, grouped_tokens,
+                    inter_half, p, uint2(x, y), lane, sg, part4);
+            }
+        }
+
+        device atomic_uint* tile_ctrs = counters + ulong(y) * tile_stride;
+        if (!moes_chained_arrive_last(tile_ctrs, G, tid, &sh_u32[0])) {
+            return;
+        }
+
+        bool gave_up = false;
+        if (tid < D) {
+            device atomic_uint* mark = tile_ctrs + 1u + tid;
+            const uint old =
+                atomic_exchange_explicit(mark, MOES_CHAINED_READY, memory_order_relaxed);
+            if (old == MOES_CHAINED_GIVEN_UP) {
+                atomic_store_explicit(mark, 0u, memory_order_relaxed);
+                gave_up = true;
+            }
+        }
+        const uint sg_mask = uint(simd_vote::vote_t(simd_ballot(gave_up)));
+        if (lane == 0u) {
+            sh_u32[sg] = sg_mask;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint4 masks = uint4(sh_u32[0], sh_u32[1], sh_u32[2], sh_u32[3]);
+        if ((masks.x | masks.y | masks.z | masks.w) == 0u) {
+            return;
+        }
+
+        for (uint w = 0u; w < 4u; ++w) {
+            uint mask = masks[w];
+            while (mask != 0u) {
+                const uint bit = ctz(mask);
+                mask &= (mask - 1u);
+                const uint dx = w * 32u + bit;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (desc_row.z > 0u) {
+                    if (desc_row.z <= 2u) {
+                        moes_w2_q4_gemv_r2_impl<device coherent(device) const half*>(
+                            inter_half, w2_packed, w2_scales, w2_biases,
+                            desc_row, grouped_weights, expert_y_bf16, p, dx, tid);
+                    } else {
+                        moes_chained_w2_mma_r8(
+                            inter_half, w2_packed, w2_scales, w2_biases,
+                            tile_descs, grouped_weights, expert_y_bf16,
+                            p, uint2(dx, y), lane, sg, part4);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const uint j = lin - w13_total;
+    const uint y = j / D;
+    const uint x = j % D;
+    const uint polls = (p.pad0 != 0u) ? (p.pad0 - 1u) : MOES_CHAINED_DEFAULT_POLLS;
+    device atomic_uint* mark = counters + ulong(y) * tile_stride + 1ul + ulong(x);
+    if (tid == 0u) {
+        bool ready = false;
+        for (uint poll = 0u; poll < polls && !ready; ++poll) {
+            ready = (atomic_load_explicit(mark, memory_order_relaxed) == MOES_CHAINED_READY);
+        }
+        if (!ready) {
+            ready = (atomic_exchange_explicit(mark, MOES_CHAINED_GIVEN_UP, memory_order_relaxed)
+                     == MOES_CHAINED_READY);
+        }
+        if (ready) {
+            atomic_store_explicit(mark, 0u, memory_order_relaxed);
+        }
+        sh_u32[0] = ready ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint go = sh_u32[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (go == 0u) {
+        return;
+    }
+
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint4 desc_row = tile_descs[y];
+    if (desc_row.z > 0u) {
+        if (desc_row.z <= 2u) {
+            moes_w2_q4_gemv_r2_impl<device coherent(device) const half*>(
+                inter_half, w2_packed, w2_scales, w2_biases,
+                desc_row, grouped_weights, expert_y_bf16, p, x, tid);
+        } else {
+            moes_chained_w2_mma_r8(
+                inter_half, w2_packed, w2_scales, w2_biases,
+                tile_descs, grouped_weights, expert_y_bf16,
+                p, uint2(x, y), lane, sg, part4);
+        }
+    }
 }
 
 kernel void moe_gemm_w2_u8_q4_tensor_sk4_m16(
@@ -2027,7 +2796,7 @@ kernel void moe_gemm_w2_u8_q4_tensor_sk4_m16(
     ushort sg [[simdgroup_index_in_threadgroup]]
 ) {
     alignas(16) threadgroup float4 part4[4u * 128u];
-    moes_gemm_q4_tensor_sk4_m16_impl<false, float, false>(
+    moes_gemm_q4_tensor_sk4_m16_impl<false, float, false, true, false>(
         inter_half, packed, scales, biases, nullptr, nullptr, nullptr,
         tile_descs, grouped_weights, expert_y, p, tgpig, lane, sg, part4);
 }
@@ -2046,7 +2815,7 @@ kernel void moe_gemm_w2_u8_q4_tensor_bf16_sk4_m16(
     ushort sg [[simdgroup_index_in_threadgroup]]
 ) {
     alignas(16) threadgroup float4 part4[4u * 128u];
-    moes_gemm_q4_tensor_sk4_m16_impl<false, bfloat, false>(
+    moes_gemm_q4_tensor_sk4_m16_impl<false, bfloat, false, true, false>(
         inter_half, packed, scales, biases, nullptr, nullptr, nullptr,
         tile_descs, grouped_weights, expert_y_bf16, p, tgpig, lane, sg, part4);
 }

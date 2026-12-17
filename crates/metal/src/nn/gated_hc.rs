@@ -89,6 +89,7 @@ pub const GDN_NORM_SIGMOID_KERNEL: &str = "gdn_norm_sigmoid_f32";
 pub const GDN_NORM_SIGMOID_TO_F16_KERNEL: &str = "gdn_norm_sigmoid_to_f16";
 pub const BF16_ROUTER_SHARED_GATE_F16X_KERNEL: &str = "bf16_router_shared_gate_f16x_f32";
 pub const BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL: &str = "bf16_router_shared_gate_f16x_r16_f32";
+pub const BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL: &str = "bf16_router_shared_gate_mma_f32";
 pub const QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL: &str = "qsa_multirow_prep_bf16_batched4_f32";
 pub const QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL: &str = "qsa_multirow_prep_int8_batched4_f32";
 pub const QSA_COMPACT_TREE_KV_KERNEL: &str = "qsa_compact_tree_kv";
@@ -242,6 +243,7 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_NORM_SIGMOID_TO_F16_KERNEL,
     BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
     BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
+    BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL,
     QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
     QSA_COMPACT_TREE_KV_KERNEL,
@@ -4594,10 +4596,8 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64_into(
     Ok(dst)
 }
 
-/// Like [`encode_hc_inject_scale_add_rmsnorm_f16_g64`], writing contiguous row-major
-/// raw FP16 (`half4`) into `norm_half` for non-MXU TensorOps consumers.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_hc_inject_scale_add_rmsnorm_f16(
+fn encode_hc_inject_scale_add_rmsnorm_f16_inner(
     encoder: &Encoder<'_>,
     shape: HcInjectRmsNormShape,
     hyper_in: &Buffer,
@@ -4607,6 +4607,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16(
     hyper_out: &Buffer,
     norm_out: &Buffer,
     norm_half: &Buffer,
+    write_norm_f32: bool,
 ) -> Result<(), GpuError> {
     if !shape.hidden_size.is_multiple_of(64) || shape.hidden_size > 2048 {
         return Err(GpuError::Encode(
@@ -4650,18 +4651,22 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16(
         stream_bytes,
         "hc_inject_rmsnorm_raw_f16.hyper_out",
     )?;
-    check_min_bytes(norm_out, stream_bytes, "hc_inject_rmsnorm_raw_f16.norm_out")?;
+    if write_norm_f32 {
+        check_min_bytes(norm_out, stream_bytes, "hc_inject_rmsnorm_raw_f16.norm_out")?;
+    }
     check_min_bytes(
         norm_half,
         shape.tokens * total_cols * size_of::<u16>(),
         "hc_inject_rmsnorm_raw_f16.norm_half",
     )?;
 
+    let storage_rows_word =
+        (shape.tokens as u32) | if write_norm_f32 { 0u32 } else { 0x8000_0000u32 };
     let mut params = [0u8; 20];
     params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
     params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
     params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
-    params[12..16].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&storage_rows_word.to_le_bytes());
     params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
     encoder.bind(0, hyper_in);
     encoder.bind(1, branch);
@@ -4676,6 +4681,34 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16(
         shape.tokens * shape.num_streams,
         1,
         256,
+    )
+}
+
+/// Like [`encode_hc_inject_scale_add_rmsnorm_f16_g64`], writing contiguous row-major
+/// raw FP16 (`half4`) into `norm_half` for non-MXU TensorOps consumers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+) -> Result<(), GpuError> {
+    encode_hc_inject_scale_add_rmsnorm_f16_inner(
+        encoder,
+        shape,
+        hyper_in,
+        branch,
+        inject_w,
+        norm_weight,
+        hyper_out,
+        norm_out,
+        norm_half,
+        true,
     )
 }
 
@@ -4698,7 +4731,7 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_into(
         .checked_mul(shape.hidden_size)
         .ok_or_else(|| GpuError::Encode("hc_inject_rmsnorm_f16 cols overflow".into()))?;
     let dst = super::activation::RawF16Act::unpadded(norm_half.clone(), shape.tokens, cols)?;
-    encode_hc_inject_scale_add_rmsnorm_f16(
+    encode_hc_inject_scale_add_rmsnorm_f16_inner(
         encoder,
         shape,
         hyper_in,
@@ -4708,6 +4741,41 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_into(
         hyper_out,
         norm_out,
         norm_half,
+        true,
+    )?;
+    Ok(dst)
+}
+
+/// Like [`encode_hc_inject_scale_add_rmsnorm_f16_into`], but skips writing unused FP32 `norm_out`
+/// when downstream planar `Q8` `_r8` HC kernels consume `norm_half` directly.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16_only_into(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let cols = shape
+        .num_streams
+        .checked_mul(shape.hidden_size)
+        .ok_or_else(|| GpuError::Encode("hc_inject_rmsnorm_f16 cols overflow".into()))?;
+    let dst = super::activation::RawF16Act::unpadded(norm_half.clone(), shape.tokens, cols)?;
+    encode_hc_inject_scale_add_rmsnorm_f16_inner(
+        encoder,
+        shape,
+        hyper_in,
+        branch,
+        inject_w,
+        norm_weight,
+        hyper_out,
+        norm_out,
+        norm_half,
+        false,
     )?;
     Ok(dst)
 }
@@ -5143,6 +5211,43 @@ pub fn encode_bf16_router_shared_gate_f16x(
         rows * size_of::<f32>(),
         "bf16_router_shared_gate.shared_gate_out",
     )?;
+    if (2..=16).contains(&rows)
+        && in_features.is_multiple_of(64)
+        && x.span.start().is_multiple_of(16)
+        && router_and_shared_w_bf16.span.start().is_multiple_of(16)
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL)
+            .is_some_and(|t| t >= 256)
+    {
+        let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
+            check_min_bytes(
+                xh,
+                rows * in_features * size_of::<u16>(),
+                "bf16_router_shared_gate.x_half_out",
+            )?;
+            let tiles = (rows * in_features).div_ceil(4).div_ceil(256);
+            (1u32, xh, tiles)
+        } else {
+            (0u32, router_out, 0usize)
+        };
+        let col_tiles = total_out.div_ceil(8);
+        encoder.bind(0, x);
+        encoder.bind(1, router_and_shared_w_bf16);
+        encoder.bind(2, router_out);
+        encoder.bind(3, shared_gate_out);
+        encoder.bind(4, xh_buf);
+        encoder.set_u32x4(
+            5,
+            [rows as u32, num_experts as u32, in_features as u32, flags],
+        );
+        return encoder.dispatch_threadgroups(
+            BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL,
+            col_tiles + xh_tiles,
+            1,
+            256,
+        );
+    }
     if rows <= 32 && in_features.is_multiple_of(8) {
         if let Some(max_threads) = encoder
             .device()

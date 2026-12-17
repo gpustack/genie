@@ -51,12 +51,13 @@ use super::moe::{
     Q8_MATMUL_SG_TENSOR_SK8_R8_KERNEL,
 };
 use super::quant_tensor::{
-    encode_bf16_planar_matmul_bf16a_typed, encode_bf16_planar_matmul_f16a_typed,
-    encode_bf16_to_i8_g64_typed, encode_f16_to_i8_g64_typed, encode_f32_to_i8_g64_typed,
-    encode_q6_planar_matmul_bf16a_typed, encode_q6_planar_matmul_f16a_typed,
-    encode_q6_planar_matmul_tensor_w6a8_typed, encode_q8_matmul_tensor_w8a8_typed,
-    encode_q8_planar_matmul_bf16a_typed, encode_q8_planar_matmul_f16a_typed,
-    encode_q8_planar_matmul_tensor_w8a8_typed, PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight,
+    encode_bf16_planar_gemv_r1_f32, encode_bf16_planar_matmul_bf16a_typed,
+    encode_bf16_planar_matmul_f16a_typed, encode_bf16_to_i8_g64_typed, encode_f16_to_i8_g64_typed,
+    encode_f32_to_i8_g64_typed, encode_q6_planar_matmul_bf16a_typed,
+    encode_q6_planar_matmul_f16a_typed, encode_q6_planar_matmul_tensor_w6a8_typed,
+    encode_q8_matmul_tensor_w8a8_typed, encode_q8_planar_matmul_bf16a_typed,
+    encode_q8_planar_matmul_f16a_typed, encode_q8_planar_matmul_tensor_w8a8_typed,
+    PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight, BF16_PLANAR_GEMV_R1_F32_KERNEL,
     F16_TO_I8_G64_KERNEL, PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_M64_KERNEL,
     PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
@@ -5718,7 +5719,21 @@ fn encode_linear_bf16_planar_typed(
             Ok(LinearBackend::Bf16Tensor)
         }
         LinearInput::F32(f32_act) => {
-            if rows <= 32
+            if rows == 1
+                && !bf16_out
+                && f32_act.buf().span.start().is_multiple_of(16)
+                && encoder
+                    .device()
+                    .max_threads_per_threadgroup(BF16_PLANAR_GEMV_R1_F32_KERNEL)
+                    .is_some()
+            {
+                encode_bf16_planar_gemv_r1_f32(encoder, f32_act.buf(), planar, out)?;
+                return Ok(LinearBackend::Bf16Row);
+            }
+            // Prefer `f16a` only for schedules that have dedicated `_r8` (`2..=8`) or `_r32`
+            // (`17..=32`) kernels; for `9..=16`, `bf16a_sk8_m16` matches `f16a_sk8_m16` tile
+            // geometry while preserving full FP32 exponent range and parity with `LinearWeight::Bf16`.
+            if ((2..=8).contains(&rows) || (17..=32).contains(&rows))
                 && encoder
                     .device()
                     .max_threads_per_threadgroup(F32_TO_F16_KERNEL)

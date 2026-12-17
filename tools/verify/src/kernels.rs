@@ -3701,6 +3701,13 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
             kernels.push(k);
         }
     }
+    if local_tier == HardwareTier::TensorOps {
+        for &k in metal::nn::moe::EXTRA_SMALL_M_KERNELS {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+    }
     let device = open_device(&kernels)?;
 
     let mut ws = MoeGroupedWorkspace::allocate(&device, MAX_T, NUM_EXPERTS, TOP_K, D, INTER)
@@ -4403,6 +4410,480 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
                         return Err(
                             "moe_matrix q5g64_p4 corrupted-weight negative control unexpectedly passed"
                                 .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Apple10 `_r8` (`HAS_UPPER_HALF = false`, `ALIGNED = true`, `4.0 KiB` TG SRAM -> `8` TGs/core)
+    // Split-Affine indexed `Q4G64` w13 (`moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_r8`, aligned
+    // fast path with misaligned fallback to `sk4_m16`), aligned `Q4G64` BF16-output w2
+    // (`moe_gemm_w2_q4_tensor_bf16_sk4_r8`), and single-dispatch chained `w13 -> w2`
+    // (`moe_gemm_split_q4_chained_tensor_sk4_r8`) for `num_tokens in 2..=8`.
+    if let Some(ref ts) = tensor_scratch {
+        use metal::nn::activation::RawF16Act;
+        use metal::nn::loop_ops::MoeScoringKind;
+        use metal::nn::moe::{
+            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_chained_epilogue,
+            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue,
+            moe_chained_r8_counters_bytes, MoeCombineEpilogue, MoeW13Weights,
+        };
+
+        let (g_p, g_s, g_b, g_deq) = make_affine(4, NUM_EXPERTS * INTER, D, 9101, 0.25)?;
+        let (u_p, u_s, u_b, u_deq) = make_affine(4, NUM_EXPERTS * INTER, D, 9102, 0.25)?;
+        let (w2_p, w2_s, w2_b, w2_deq) = make_affine(4, NUM_EXPERTS * D, INTER, 9103, 0.25)?;
+
+        let mis_pad = |buf: &Buffer| -> Result<Buffer, String> {
+            let src = buf.read_bytes();
+            let mut padded = vec![0u8; src.len() + 16];
+            padded[1..1 + src.len()].copy_from_slice(&src);
+            let full = device
+                .buffer_from_bytes(&padded)
+                .map_err(|e| gpu_err("moe_sk4_r8 mis buf", e))?;
+            full.byte_slice(1, src.len())
+                .map_err(|e| gpu_err("moe_sk4_r8 mis slice", e))
+        };
+        let g_p_mis = mis_pad(&g_p)?;
+        let g_s_mis = mis_pad(&g_s)?;
+
+        for &m in &[2usize, 5, 8] {
+            let mut logits = vec![-8.0f32; m * NUM_EXPERTS];
+            let mut ids = Vec::with_capacity(m * TOP_K);
+            let mut wts = Vec::with_capacity(m * TOP_K);
+            for t in 0..m {
+                let e0 = t % NUM_EXPERTS;
+                let e1 = (t + 1) % NUM_EXPERTS;
+                let l0 = 2.4f32 + 0.05 * (t as f32);
+                let l1 = 1.3f32 + 0.03 * (t as f32);
+                logits[t * NUM_EXPERTS + e0] = l0;
+                logits[t * NUM_EXPERTS + e1] = l1;
+                let max_l = l0.max(l1);
+                let mut sum_exp = 0.0f64;
+                for &lv in &logits[t * NUM_EXPERTS..(t + 1) * NUM_EXPERTS] {
+                    sum_exp += ((lv - max_l) as f64).exp();
+                }
+                let p0 = ((l0 - max_l) as f64).exp() / sum_exp;
+                let p1 = ((l1 - max_l) as f64).exp() / sum_exp;
+                let norm = p0 + p1;
+                ids.push(e0 as u32);
+                ids.push(e1 as u32);
+                wts.push((p0 / norm) as f32);
+                wts.push((p1 / norm) as f32);
+            }
+            let logits_buf = device
+                .buffer_from_bytes(&f32_bytes(&logits))
+                .map_err(|e| gpu_err("moe_sk4_r8 logits", e))?;
+
+            let x_slice = &x_all[..m * D];
+            let x_f16_bits: Vec<u16> = x_slice
+                .iter()
+                .map(|&v| gated_hc_suites::f32_to_f16_bits(v))
+                .collect();
+            let x_f16_f32: Vec<f32> = x_f16_bits.iter().map(|&b| f16_to_f32(b)).collect();
+            let x_half_buf = device
+                .buffer_from_bytes(&u16_bytes(&x_f16_bits))
+                .map_err(|e| gpu_err("moe_sk4_r8 x_half", e))?;
+            let x_half_act = RawF16Act::unpadded(x_half_buf, m, D)
+                .map_err(|e| gpu_err("moe_sk4_r8 x_half_act", e))?;
+            let x_view = x_buf_full
+                .f32_rows(0, m, D)
+                .map_err(|e| gpu_err("moe_sk4_r8 x_view", e))?;
+            let out_view = out_buf_full
+                .f32_rows(0, m, D)
+                .map_err(|e| gpu_err("moe_sk4_r8 out_view", e))?;
+
+            let mut want = vec![0.0f32; m * D];
+            for t in 0..m {
+                let xr = &x_f16_f32[t * D..(t + 1) * D];
+                let mut acc = vec![0.0f64; D];
+                for s in 0..TOP_K {
+                    let e = ids[t * TOP_K + s] as usize;
+                    let rw = f64::from(wts[t * TOP_K + s]);
+                    let mut inter = vec![0.0f64; INTER];
+                    for c in 0..INTER {
+                        let gr = &g_deq[(e * INTER + c) * D..][..D];
+                        let ur = &u_deq[(e * INTER + c) * D..][..D];
+                        let mut gv = 0.0f64;
+                        let mut uv = 0.0f64;
+                        for k in 0..D {
+                            let xv = f64::from(xr[k]);
+                            gv += xv * f64::from(gr[k]);
+                            uv += xv * f64::from(ur[k]);
+                        }
+                        let a = (gv / (1.0 + (-gv).exp())) * uv;
+                        inter[c] =
+                            f64::from(f16_to_f32(gated_hc_suites::f32_to_f16_bits(a as f32)));
+                    }
+                    for c in 0..D {
+                        let dr = &w2_deq[(e * D + c) * INTER..][..INTER];
+                        let mut dv = 0.0f64;
+                        for k in 0..INTER {
+                            dv += inter[k] * f64::from(dr[k]);
+                        }
+                        acc[c] += rw * dv;
+                    }
+                }
+                for c in 0..D {
+                    want[t * D + c] = acc[c] as f32;
+                }
+            }
+
+            let w2_q4 = MoeExpertWeights::Affine {
+                bits: 4,
+                packed: &w2_p,
+                scales: &w2_s,
+                biases: &w2_b,
+            };
+            for &(aligned_tag, gp_ref, gs_ref) in
+                &[("aligned", &g_p, &g_s), ("misaligned", &g_p_mis, &g_s_mis)]
+            {
+                let w13_split = MoeW13Weights::SplitAffine {
+                    bits: 4,
+                    gate_packed: gp_ref,
+                    gate_scales: gs_ref,
+                    gate_biases: &g_b,
+                    up_packed: &u_p,
+                    up_scales: &u_s,
+                    up_biases: &u_b,
+                };
+                let label = format!("moe_matrix(split_q4_sk4_r8_{aligned_tag},M={m})");
+                let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue(
+                    &enc,
+                    &logits_buf,
+                    None,
+                    MoeScoringKind::Softmax,
+                    1.0,
+                    true,
+                    &x_view,
+                    Some(x_half_act.clone()),
+                    w13_split,
+                    w2_q4,
+                    &ws,
+                    ts,
+                    m,
+                    NUM_EXPERTS,
+                    TOP_K,
+                    D,
+                    INTER,
+                    MoeActivationKind::SwiGlu,
+                    MoeCombineEpilogue::PlainOut(&out_view),
+                )
+                .map_err(|e| gpu_err(&label, e))?;
+                enc.finish().map_err(|e| gpu_err(&label, e))?;
+
+                let mut got = out_view.read_f32().map_err(|e| gpu_err(&label, e))?;
+                let (a, r) = check_parity(&label, &want, &mut got, TOL_ABS, TOL_REL, false)?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+
+                if m == 8 && aligned_tag == "aligned" {
+                    let mut pert = out_view
+                        .read_f32()
+                        .map_err(|e| gpu_err("moe_sk4_r8 neg_ctrl read", e))?;
+                    if check_parity(
+                        "moe_matrix(split_q4_sk4_r8_neg_ctrl)",
+                        &want,
+                        &mut pert,
+                        TOL_ABS,
+                        TOL_REL,
+                        true,
+                    )
+                    .is_ok()
+                    {
+                        return Err(
+                            "moe_matrix split_q4_sk4_r8 negative control was not rejected".into(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Single-dispatch chained `w13 -> w2` (`moe_gemm_split_q4_chained_tensor_sk4_r8`):
+        // explicitly exercises heterogeneous per-expert `row_count in {1, 2, 3, 5, 8}` across
+        // multiple experts (`E = 8, top_k = 2, D = 256, INTER = 128`), exact parity against
+        // separate `sk4_r8` `w13 + w2`, FP64 reference parity, both normal (`polls = 4096`) and
+        // forced-`GivenUp` (`polls = 0`) handoff modes, back-to-back multi-layer counter
+        // self-reset verification, and a corrupted-weight negative control.
+        const CH_EXPERTS: usize = 8;
+        const CH_TOPK: usize = 2;
+        const CH_D: usize = 256;
+        const CH_INTER: usize = 128;
+        const CH_MAX_M: usize = 8;
+
+        let ch_ws =
+            MoeGroupedWorkspace::allocate(&device, CH_MAX_M, CH_EXPERTS, CH_TOPK, CH_D, CH_INTER)
+                .map_err(|e| gpu_err("moe_chained_r8 ws", e))?;
+        let ch_ts = MoeTensorPrefillScratch::allocate_with_inter(
+            &device, CH_MAX_M, CH_TOPK, CH_D, CH_INTER,
+        )
+        .map_err(|e| gpu_err("moe_chained_r8 scratch", e))?;
+        let ctrs_bytes = moe_chained_r8_counters_bytes(CH_EXPERTS, CH_D)
+            .ok_or_else(|| "moe_chained_r8_counters_bytes returned None".to_owned())?;
+        let mut ch_ctrs = device
+            .buffer(ctrs_bytes)
+            .map_err(|e| gpu_err("moe_chained_r8 counters", e))?;
+        ch_ctrs.zero();
+
+        let (ch_gp, ch_gs, ch_gb, ch_g_deq) =
+            make_affine(4, CH_EXPERTS * CH_INTER, CH_D, 9201, 0.25)?;
+        let (ch_up, ch_us, ch_ub, ch_u_deq) =
+            make_affine(4, CH_EXPERTS * CH_INTER, CH_D, 9202, 0.25)?;
+        let (ch_w2p, ch_w2s, ch_w2b, ch_w2_deq) =
+            make_affine(4, CH_EXPERTS * CH_D, CH_INTER, 9203, 0.25)?;
+        let ch_x_all = prng_f32(CH_MAX_M * CH_D, 9204, 0.75);
+        let ch_x_buf = device
+            .buffer_from_bytes(&f32_bytes(&ch_x_all))
+            .map_err(|e| gpu_err("moe_chained_r8 x_buf", e))?;
+        let ch_out_sep = device
+            .buffer(CH_MAX_M * CH_D * 4)
+            .map_err(|e| gpu_err("moe_chained_r8 out_sep", e))?;
+        let ch_out_chained = device
+            .buffer(CH_MAX_M * CH_D * 4)
+            .map_err(|e| gpu_err("moe_chained_r8 out_chained", e))?;
+
+        let ch_w13 = MoeW13Weights::SplitAffine {
+            bits: 4,
+            gate_packed: &ch_gp,
+            gate_scales: &ch_gs,
+            gate_biases: &ch_gb,
+            up_packed: &ch_up,
+            up_scales: &ch_us,
+            up_biases: &ch_ub,
+        };
+        let ch_w2 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &ch_w2p,
+            scales: &ch_w2s,
+            biases: &ch_w2b,
+        };
+
+        // Routing plans hitting every target `row_count in {1, 2, 3, 5, 8}`:
+        // - M=2: E0=2 (GEMV r2), E1=1, E2=1 (GEMV r1)
+        // - M=3: E0=3 (MMA r8),  E1=1, E2=1, E3=1 (GEMV r1)
+        // - M=5: E0=5 (MMA r8),  E1=2 (GEMV r2), E2=1, E3=1, E4=1 (GEMV r1)
+        // - M=8: E0=8 (MMA r8),  E1=3 (MMA r8),  E2=2 (GEMV r2), E3=1, E4=1, E5=1 (GEMV r1)
+        let ch_plans: &[(usize, &[(usize, usize)])] = &[
+            (2, &[(0, 1), (0, 2)]),
+            (3, &[(0, 1), (0, 2), (0, 3)]),
+            (5, &[(0, 1), (0, 1), (0, 2), (0, 3), (0, 4)]),
+            (
+                8,
+                &[
+                    (0, 1),
+                    (0, 1),
+                    (0, 1),
+                    (0, 2),
+                    (0, 2),
+                    (0, 3),
+                    (0, 4),
+                    (0, 5),
+                ],
+            ),
+        ];
+
+        for &(m, pairs) in ch_plans {
+            let mut logits = vec![-9.0f32; m * CH_EXPERTS];
+            let mut ids = Vec::with_capacity(m * CH_TOPK);
+            let mut wts = Vec::with_capacity(m * CH_TOPK);
+            for (t, &(e0, e1)) in pairs.iter().enumerate() {
+                let l0 = 2.6f32 + 0.04 * (t as f32);
+                let l1 = 1.4f32 + 0.03 * (t as f32);
+                logits[t * CH_EXPERTS + e0] = l0;
+                logits[t * CH_EXPERTS + e1] = l1;
+                let max_l = l0.max(l1);
+                let mut sum_exp = 0.0f64;
+                for &lv in &logits[t * CH_EXPERTS..(t + 1) * CH_EXPERTS] {
+                    sum_exp += ((lv - max_l) as f64).exp();
+                }
+                let p0 = ((l0 - max_l) as f64).exp() / sum_exp;
+                let p1 = ((l1 - max_l) as f64).exp() / sum_exp;
+                let norm = p0 + p1;
+                ids.push(e0 as u32);
+                ids.push(e1 as u32);
+                wts.push((p0 / norm) as f32);
+                wts.push((p1 / norm) as f32);
+            }
+            let logits_buf = device
+                .buffer_from_bytes(&f32_bytes(&logits))
+                .map_err(|e| gpu_err("moe_chained_r8 logits", e))?;
+            let x_f16_bits: Vec<u16> = ch_x_all[..m * CH_D]
+                .iter()
+                .map(|&v| gated_hc_suites::f32_to_f16_bits(v))
+                .collect();
+            let x_f16_f32: Vec<f32> = x_f16_bits.iter().map(|&b| f16_to_f32(b)).collect();
+            let x_half_buf = device
+                .buffer_from_bytes(&u16_bytes(&x_f16_bits))
+                .map_err(|e| gpu_err("moe_chained_r8 x_half", e))?;
+            let x_half_act = RawF16Act::unpadded(x_half_buf, m, CH_D)
+                .map_err(|e| gpu_err("moe_chained_r8 x_half_act", e))?;
+            let x_view = ch_x_buf
+                .f32_rows(0, m, CH_D)
+                .map_err(|e| gpu_err("moe_chained_r8 x_view", e))?;
+            let out_sep_view = ch_out_sep
+                .f32_rows(0, m, CH_D)
+                .map_err(|e| gpu_err("moe_chained_r8 out_sep_view", e))?;
+            let out_ch_view = ch_out_chained
+                .f32_rows(0, m, CH_D)
+                .map_err(|e| gpu_err("moe_chained_r8 out_ch_view", e))?;
+
+            let mut want = vec![0.0f32; m * CH_D];
+            for t in 0..m {
+                let xr = &x_f16_f32[t * CH_D..(t + 1) * CH_D];
+                let mut acc = vec![0.0f64; CH_D];
+                for s in 0..CH_TOPK {
+                    let e = ids[t * CH_TOPK + s] as usize;
+                    let rw = f64::from(wts[t * CH_TOPK + s]);
+                    let mut inter = vec![0.0f64; CH_INTER];
+                    for c in 0..CH_INTER {
+                        let gr = &ch_g_deq[(e * CH_INTER + c) * CH_D..][..CH_D];
+                        let ur = &ch_u_deq[(e * CH_INTER + c) * CH_D..][..CH_D];
+                        let mut gv = 0.0f64;
+                        let mut uv = 0.0f64;
+                        for k in 0..CH_D {
+                            let xv = f64::from(xr[k]);
+                            gv += xv * f64::from(gr[k]);
+                            uv += xv * f64::from(ur[k]);
+                        }
+                        let a = (gv / (1.0 + (-gv).exp())) * uv;
+                        inter[c] =
+                            f64::from(f16_to_f32(gated_hc_suites::f32_to_f16_bits(a as f32)));
+                    }
+                    for c in 0..CH_D {
+                        let dr = &ch_w2_deq[(e * CH_D + c) * CH_INTER..][..CH_INTER];
+                        let mut dv = 0.0f64;
+                        for k in 0..CH_INTER {
+                            dv += inter[k] * f64::from(dr[k]);
+                        }
+                        acc[c] += rw * dv;
+                    }
+                }
+                for c in 0..CH_D {
+                    want[t * CH_D + c] = acc[c] as f32;
+                }
+            }
+
+            // Reference separate `sk4_r8` `w13 + w2` dispatch.
+            let sep_label = format!("moe_matrix(split_q4_sep_sk4_r8,M={m})");
+            let enc_sep = device.encode().map_err(|e| gpu_err(&sep_label, e))?;
+            encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue(
+                &enc_sep,
+                &logits_buf,
+                None,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+                &x_view,
+                Some(x_half_act.clone()),
+                ch_w13,
+                ch_w2,
+                &ch_ws,
+                &ch_ts,
+                m,
+                CH_EXPERTS,
+                CH_TOPK,
+                CH_D,
+                CH_INTER,
+                MoeActivationKind::SwiGlu,
+                MoeCombineEpilogue::PlainOut(&out_sep_view),
+            )
+            .map_err(|e| gpu_err(&sep_label, e))?;
+            enc_sep.finish().map_err(|e| gpu_err(&sep_label, e))?;
+            let mut got_sep = out_sep_view
+                .read_f32()
+                .map_err(|e| gpu_err(&sep_label, e))?;
+            let (a, r) = check_parity(&sep_label, &want, &mut got_sep, TOL_ABS, TOL_REL, false)?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
+
+            // Single-dispatch chained `w13 -> w2` under BOTH normal polling (`None` -> 4096)
+            // and `Some(0)` (forcing the deadlock-free `GivenUp` fallback handoff path).
+            for &(mode_tag, polls_opt) in &[("ready", None), ("given_up", Some(0u32))] {
+                let ch_label = format!("moe_matrix(split_q4_chained_sk4_r8_{mode_tag},M={m})");
+                let enc_ch = device.encode().map_err(|e| gpu_err(&ch_label, e))?;
+                // Run two consecutive chained dispatches back-to-back in one encoder to prove
+                // zero stale counter state across layers.
+                for _layer in 0..2 {
+                    encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_chained_epilogue(
+                        &enc_ch,
+                        &logits_buf,
+                        None,
+                        MoeScoringKind::Softmax,
+                        1.0,
+                        true,
+                        &x_view,
+                        Some(x_half_act.clone()),
+                        ch_w13,
+                        ch_w2,
+                        &ch_ws,
+                        &ch_ts,
+                        Some(&ch_ctrs),
+                        polls_opt,
+                        m,
+                        CH_EXPERTS,
+                        CH_TOPK,
+                        CH_D,
+                        CH_INTER,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&out_ch_view),
+                    )
+                    .map_err(|e| gpu_err(&ch_label, e))?;
+                }
+                enc_ch.finish().map_err(|e| gpu_err(&ch_label, e))?;
+
+                // Verify planner emitted a strict 1D grid `((G + D) * live, 1, 1)` in
+                // `indirect_args[6..9]` (critical for Apple Silicon linear TG launch order).
+                let ia_bytes = ch_ws.indirect_args.read_bytes();
+                let ia6 = u32::from_le_bytes(ia_bytes[24..28].try_into().unwrap());
+                let ia7 = u32::from_le_bytes(ia_bytes[28..32].try_into().unwrap());
+                let ia8 = u32::from_le_bytes(ia_bytes[32..36].try_into().unwrap());
+                let gd = ((CH_INTER / 16) + (CH_D / 32)) as u32;
+                if ia6 == 0 || ia6 % gd != 0 || ia7 != 1 || ia8 != 1 {
+                    return Err(format!(
+                        "{ch_label}: expected strict 1D indirect grid ((G+D)*live, 1, 1) with G+D={gd}, got ({ia6}, {ia7}, {ia8})"
+                    ));
+                }
+
+                // Every handoff counter word must self-reset cleanly to 0 after the dispatch.
+                let ctr_bytes = ch_ctrs.read_bytes();
+                if ctr_bytes.iter().any(|&b| b != 0) {
+                    return Err(format!(
+                        "{ch_label}: chained handoff counters did not self-reset to 0"
+                    ));
+                }
+
+                let mut got_ch = out_ch_view.read_f32().map_err(|e| gpu_err(&ch_label, e))?;
+                // 1. Parity against FP64 CPU reference.
+                let (a_fp64, r_fp64) =
+                    check_parity(&ch_label, &want, &mut got_ch, TOL_ABS, TOL_REL, false)?;
+                worst_abs = worst_abs.max(a_fp64);
+                worst_rel = worst_rel.max(r_fp64);
+                // 2. Tight parity against separate `sk4_r8` `w13 + w2` (exact same math).
+                let vs_sep_label = format!("{ch_label}_vs_sep");
+                let _ = check_parity(&vs_sep_label, &got_sep, &mut got_ch, 1.0e-5, 1.0e-5, false)?;
+                cases += 1;
+
+                if m == 8 && mode_tag == "ready" {
+                    let mut pert = out_ch_view
+                        .read_f32()
+                        .map_err(|e| gpu_err("moe_chained_r8 neg_ctrl read", e))?;
+                    if check_parity(
+                        "moe_matrix(split_q4_chained_sk4_r8_neg_ctrl)",
+                        &want,
+                        &mut pert,
+                        TOL_ABS,
+                        TOL_REL,
+                        true,
+                    )
+                    .is_ok()
+                    {
+                        return Err(
+                            "moe_matrix split_q4_chained_sk4_r8 negative control was not rejected"
+                                .into(),
                         );
                     }
                 }

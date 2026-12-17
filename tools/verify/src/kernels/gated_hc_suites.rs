@@ -1034,6 +1034,268 @@ pub(super) fn verify_gated_hc_block_sparse(
             }
             cases += 1;
         }
+
+        // 8b. `bf16_router_shared_gate_mma_f32` (`rows in 2..=16`, `in_features % 64 == 0`,
+        //     8-col/TG register-direct `simdgroup_float8x8` exact-FP32 router + shared gate +
+        //     optional `x_half`), covering `steps < 8` (`K = 64, 128, 256`) and non-multiple-of-8
+        //     `steps = 10` (`K = 640`) across both even and odd `total_out`.
+        for &(num_experts_mma, in_features_mma) in &[
+            (37usize, 64usize),
+            (37usize, 256usize),
+            (256usize, 128usize),
+            (256usize, 640usize),
+        ] {
+            let total_out_mma = num_experts_mma + 1;
+            let w_f32_mma = prng_f32(
+                total_out_mma * in_features_mma,
+                0xA408_8B01 ^ (num_experts_mma as u64),
+                0.35,
+            );
+            let w_bf16_mma: Vec<u16> = w_f32_mma.iter().map(|&v| bf16_bits(v)).collect();
+            let w_buf_mma = device
+                .buffer_from_bytes(&u16_bytes(&w_bf16_mma))
+                .map_err(|e| gpu_err("router_mma_w", e))?;
+
+            for &rows in &[2usize, 7, 8, 9, 16] {
+                let mut x_in = prng_f32(
+                    rows * in_features_mma,
+                    0xA408_8B10 ^ ((rows as u64) << 8) ^ (num_experts_mma as u64),
+                    1.2,
+                );
+                let mut ref_router = vec![0.0f32; rows * num_experts_mma];
+                let mut ref_shared = vec![0.0f32; rows];
+                for r in 0..rows {
+                    for c in 0..total_out_mma {
+                        let mut acc = 0.0f64;
+                        for k in 0..in_features_mma {
+                            acc += f64::from(x_in[r * in_features_mma + k])
+                                * f64::from(bf16_to_f32(w_bf16_mma[c * in_features_mma + k]));
+                        }
+                        if c < num_experts_mma {
+                            ref_router[r * num_experts_mma + c] = acc as f32;
+                        } else {
+                            ref_shared[r] = acc as f32;
+                        }
+                    }
+                }
+                let x_buf = device
+                    .buffer_from_bytes(&f32_bytes(&x_in))
+                    .map_err(|e| gpu_err("router_mma_x", e))?;
+                let r_buf = device
+                    .buffer(rows * num_experts_mma * 4)
+                    .map_err(|e| gpu_err("router_mma_out", e))?;
+                let sg_buf = device
+                    .buffer(rows * 4)
+                    .map_err(|e| gpu_err("router_mma_shared", e))?;
+                let xh_buf = device
+                    .buffer(rows * in_features_mma * 2)
+                    .map_err(|e| gpu_err("router_mma_xh", e))?;
+
+                for &with_xh in &[false, true] {
+                    let enc = device
+                        .encode()
+                        .map_err(|e| gpu_err("encode router_mma", e))?;
+                    encode_bf16_router_shared_gate_f16x(
+                        &enc,
+                        rows,
+                        num_experts_mma,
+                        in_features_mma,
+                        &x_buf,
+                        &w_buf_mma,
+                        &r_buf,
+                        &sg_buf,
+                        with_xh.then_some(&xh_buf),
+                    )
+                    .map_err(|e| gpu_err("bf16_router_shared_gate_mma_f32", e))?;
+                    enc.finish().map_err(|e| gpu_err("finish router_mma", e))?;
+
+                    let mut got_router = read_f32_vec(&r_buf, rows * num_experts_mma)?;
+                    let mut got_shared = read_f32_vec(&sg_buf, rows)?;
+                    let (a1, r1) = check_parity(
+                        &format!(
+                            "bf16_router_shared_gate_mma_f32.router(E={num_experts_mma},K={in_features_mma},rows={rows},xh={with_xh})"
+                        ),
+                        &ref_router,
+                        &mut got_router,
+                        1.0e-4,
+                        1.0e-4,
+                        false,
+                    )?;
+                    let (a2, r2) = check_parity(
+                        &format!(
+                            "bf16_router_shared_gate_mma_f32.shared(E={num_experts_mma},K={in_features_mma},rows={rows},xh={with_xh})"
+                        ),
+                        &ref_shared,
+                        &mut got_shared,
+                        1.0e-4,
+                        1.0e-4,
+                        false,
+                    )?;
+                    worst_abs = worst_abs.max(a1).max(a2);
+                    worst_rel = worst_rel.max(r1).max(r2);
+                    cases += 2;
+
+                    if rows == 8 && with_xh && num_experts_mma == 256 && in_features_mma == 640 {
+                        let mut pert_router = read_f32_vec(&r_buf, rows * num_experts_mma)?;
+                        if check_parity(
+                            "bf16_router_shared_gate_mma_f32_neg_ctrl",
+                            &ref_router,
+                            &mut pert_router,
+                            1.0e-4,
+                            1.0e-4,
+                            true,
+                        )
+                        .is_ok()
+                        {
+                            return Err(
+                                "bf16_router_shared_gate_mma_f32 negative control was not rejected"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+
+                // Saturation check on `x_half_out` from `bf16_router_shared_gate_mma_f32`.
+                x_in[0] = 80_000.0;
+                x_in[1] = -80_000.0;
+                let x_sat_buf = device
+                    .buffer_from_bytes(&f32_bytes(&x_in))
+                    .map_err(|e| gpu_err("router_mma_x_sat", e))?;
+                let enc = device
+                    .encode()
+                    .map_err(|e| gpu_err("encode router_mma sat", e))?;
+                encode_bf16_router_shared_gate_f16x(
+                    &enc,
+                    rows,
+                    num_experts_mma,
+                    in_features_mma,
+                    &x_sat_buf,
+                    &w_buf_mma,
+                    &r_buf,
+                    &sg_buf,
+                    Some(&xh_buf),
+                )
+                .map_err(|e| gpu_err("bf16_router_shared_gate_mma_f32 sat", e))?;
+                enc.finish()
+                    .map_err(|e| gpu_err("finish router_mma sat", e))?;
+                let got_xh_bits = read_u16_vec(&xh_buf, rows * in_features_mma)?;
+                let v0 = f16_to_f32(got_xh_bits[0]);
+                let v1 = f16_to_f32(got_xh_bits[1]);
+                if (v0 - 65504.0).abs() > 1e-3 || (v1 + 65504.0).abs() > 1e-3 {
+                    return Err(format!(
+                        "bf16_router_shared_gate_mma_f32 x_half saturation failed: got ({v0}, {v1})"
+                    ));
+                }
+                cases += 1;
+            }
+        }
+
+        // 8c. `hc_inject_scale_add_rmsnorm_f16` single-output (`write_norm_f32 = false`):
+        //     must leave FP32 `norm_out` untouched while writing exact `hyper_out` and `norm_half`.
+        {
+            let tokens_f16 = 7usize;
+            let streams_f16 = 4usize;
+            let hidden_f16 = 128usize;
+            let eps_f16 = 1e-6f32;
+            let total_elems = tokens_f16 * streams_f16 * hidden_f16;
+            let hyper_in = prng_f32(total_elems, 0xA408_8C01, 0.7);
+            let branch = prng_f32(tokens_f16 * hidden_f16, 0xA408_8C02, 0.5);
+            let inject_w = prng_f32(tokens_f16 * streams_f16, 0xA408_8C03, 0.8);
+            let norm_w = prng_f32(streams_f16 * hidden_f16, 0xA408_8C04, 0.4);
+            let sentinel = 77.25f32;
+            let sentinel_vec = vec![sentinel; total_elems];
+
+            let h_in_buf = device
+                .buffer_from_bytes(&f32_bytes(&hyper_in))
+                .map_err(|e| gpu_err("hc_f16_only h_in", e))?;
+            let b_buf = device
+                .buffer_from_bytes(&f32_bytes(&branch))
+                .map_err(|e| gpu_err("hc_f16_only branch", e))?;
+            let iw_buf = device
+                .buffer_from_bytes(&f32_bytes(&inject_w))
+                .map_err(|e| gpu_err("hc_f16_only inject_w", e))?;
+            let nw_buf = device
+                .buffer_from_bytes(&f32_bytes(&norm_w))
+                .map_err(|e| gpu_err("hc_f16_only norm_w", e))?;
+            let h_out_buf = device
+                .buffer(total_elems * 4)
+                .map_err(|e| gpu_err("hc_f16_only h_out", e))?;
+            let n_out_buf = device
+                .buffer_from_bytes(&f32_bytes(&sentinel_vec))
+                .map_err(|e| gpu_err("hc_f16_only n_out", e))?;
+            let n_half_buf = device
+                .buffer(total_elems * 2)
+                .map_err(|e| gpu_err("hc_f16_only n_half", e))?;
+
+            let shape =
+                metal::nn::HcInjectRmsNormShape::new(tokens_f16, streams_f16, hidden_f16, eps_f16)
+                    .map_err(|e| gpu_err("hc_f16_only shape", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("hc_f16_only enc", e))?;
+            let _ = metal::nn::gated_hc::encode_hc_inject_scale_add_rmsnorm_f16_only_into(
+                &enc,
+                shape,
+                &h_in_buf,
+                &b_buf,
+                &iw_buf,
+                &nw_buf,
+                &h_out_buf,
+                &n_out_buf,
+                &n_half_buf,
+            )
+            .map_err(|e| gpu_err("hc_f16_only encode", e))?;
+            enc.finish().map_err(|e| gpu_err("hc_f16_only finish", e))?;
+
+            let got_n_out = read_f32_vec(&n_out_buf, total_elems)?;
+            if got_n_out.iter().any(|&v| v != sentinel) {
+                return Err(
+                    "hc_inject_scale_add_rmsnorm_f16_only unexpectedly wrote FP32 norm_out".into(),
+                );
+            }
+            let mut ref_hyper = vec![0.0f32; total_elems];
+            let mut ref_nh = vec![0.0f32; total_elems];
+            for t in 0..tokens_f16 {
+                for s in 0..streams_f16 {
+                    let row = t * streams_f16 + s;
+                    let w = f64::from(inject_w[row]);
+                    let mut sq = 0.0f64;
+                    for d in 0..hidden_f16 {
+                        let u = f64::from(hyper_in[row * hidden_f16 + d])
+                            + w * f64::from(branch[t * hidden_f16 + d]);
+                        ref_hyper[row * hidden_f16 + d] = u as f32;
+                        sq += u * u;
+                    }
+                    let inv_rms = 1.0 / (sq / hidden_f16 as f64 + f64::from(eps_f16)).sqrt();
+                    for d in 0..hidden_f16 {
+                        let n = f64::from(ref_hyper[row * hidden_f16 + d])
+                            * inv_rms
+                            * f64::from(norm_w[s * hidden_f16 + d]);
+                        ref_nh[row * hidden_f16 + d] = n as f32;
+                    }
+                }
+            }
+            let mut got_hyper = read_f32_vec(&h_out_buf, total_elems)?;
+            let got_nh_bits = read_u16_vec(&n_half_buf, total_elems)?;
+            let mut got_nh: Vec<f32> = got_nh_bits.into_iter().map(f16_to_f32).collect();
+            let (ah, rh) = check_parity(
+                "hc_inject_scale_add_rmsnorm_f16_only.hyper",
+                &ref_hyper,
+                &mut got_hyper,
+                1.0e-5,
+                1.0e-5,
+                false,
+            )?;
+            let (an, rn) = check_parity(
+                "hc_inject_scale_add_rmsnorm_f16_only.norm_half",
+                &ref_nh,
+                &mut got_nh,
+                2.0e-3,
+                2.0e-3,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ah).max(an);
+            worst_rel = worst_rel.max(rh).max(rn);
+            cases += 2;
+        }
     }
 
     // 9. qsa_multirow_prep_bf16_batched4_f32 (3 lanes with mixed rows = [3, 1, 4])
@@ -5957,7 +6219,7 @@ pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
     })
 }
 
-fn f32_to_f16_bits(v: f32) -> u16 {
+pub(super) fn f32_to_f16_bits(v: f32) -> u16 {
     let b = v.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xFF) as i32;

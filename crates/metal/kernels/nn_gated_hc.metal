@@ -3686,14 +3686,19 @@ kernel void hc_inject_scale_add_rmsnorm_f16(
     const uint sg_lane = lane & 31u;
     const float sum = simd_sum(sg_lane < 8u ? simd_totals[sg_lane] : 0.0f);
     const float inv_rms = rsqrt(sum / float(width) + p.eps);
+    const bool write_norm_f32 = (p.storage_rows & 0x80000000u) == 0u;
     if (lane < quads) {
         const float4 n0 = (u0 * inv_rms) * nw4[lane];
-        nd4[lane] = n0;
+        if (write_norm_f32) {
+            nd4[lane] = n0;
+        }
         nh4[lane] = half4(n0);
     }
     if (q1 < quads) {
         const float4 n1 = (u1 * inv_rms) * nw4[q1];
-        nd4[q1] = n1;
+        if (write_norm_f32) {
+            nd4[q1] = n1;
+        }
         nh4[q1] = half4(n1);
     }
 }
@@ -5175,6 +5180,230 @@ kernel void bf16_router_shared_gate_f16x_r16_f32(
         STORE_R16(15u, a15)
     }
     #undef STORE_R16
+}
+
+inline __attribute__((always_inline)) void gated_hc_sg_mma_acc_f32(
+    thread float2& c,
+    float2 a,
+    float2 b) {
+    simdgroup_matrix<float, 8, 8> ma, mb, mc, md;
+    reinterpret_cast<thread float2&>(ma.thread_elements()) = a;
+    reinterpret_cast<thread float2&>(mb.thread_elements()) = b;
+    reinterpret_cast<thread float2&>(mc.thread_elements()) = c;
+    simdgroup_multiply_accumulate(md, ma, mb, mc);
+    c = reinterpret_cast<thread float2&>(md.thread_elements());
+}
+
+inline __attribute__((always_inline)) void gated_hc_sg_mma_k64_f32(
+    uint4 w0,
+    uint4 w1,
+    float4 a0_lo,
+    float4 a0_hi,
+    float4 a1_lo,
+    float4 a1_hi,
+    thread float2& acc_even,
+    thread float2& acc_odd) {
+    gated_hc_sg_mma_acc_f32(
+        acc_even,
+        float2(a0_lo.x, a1_lo.x),
+        float2(as_type<float>(w0.x << 16u), as_type<float>(w1.x << 16u)));
+    gated_hc_sg_mma_acc_f32(
+        acc_odd,
+        float2(a0_lo.y, a1_lo.y),
+        float2(as_type<float>(w0.x & 0xFFFF0000u), as_type<float>(w1.x & 0xFFFF0000u)));
+    gated_hc_sg_mma_acc_f32(
+        acc_even,
+        float2(a0_lo.z, a1_lo.z),
+        float2(as_type<float>(w0.y << 16u), as_type<float>(w1.y << 16u)));
+    gated_hc_sg_mma_acc_f32(
+        acc_odd,
+        float2(a0_lo.w, a1_lo.w),
+        float2(as_type<float>(w0.y & 0xFFFF0000u), as_type<float>(w1.y & 0xFFFF0000u)));
+    gated_hc_sg_mma_acc_f32(
+        acc_even,
+        float2(a0_hi.x, a1_hi.x),
+        float2(as_type<float>(w0.z << 16u), as_type<float>(w1.z << 16u)));
+    gated_hc_sg_mma_acc_f32(
+        acc_odd,
+        float2(a0_hi.y, a1_hi.y),
+        float2(as_type<float>(w0.z & 0xFFFF0000u), as_type<float>(w1.z & 0xFFFF0000u)));
+    gated_hc_sg_mma_acc_f32(
+        acc_even,
+        float2(a0_hi.z, a1_hi.z),
+        float2(as_type<float>(w0.w << 16u), as_type<float>(w1.w << 16u)));
+    gated_hc_sg_mma_acc_f32(
+        acc_odd,
+        float2(a0_hi.w, a1_hi.w),
+        float2(as_type<float>(w0.w & 0xFFFF0000u), as_type<float>(w1.w & 0xFFFF0000u)));
+}
+
+// 8-col/TG register-direct `simdgroup_matrix<float, 8, 8>` (`SK = 8`, `256` threads/TG,
+// `33` TGs at `E = 256` -> `< 1` wave on 40 cores) exact-FP32 BF16 router + shared-gate GEMM
+// for `rows in 2..=16` (`in_features % 64 == 0`, 16B-aligned `x` and `w_bf16`), plus optional
+// saturated `FP32 -> FP16` (`[-65504, 65504]`) row-major `x_half_out` conversion on tail
+// threadgroups (`group_x >= col_tiles`).
+// ZERO SRAM staging and ZERO inner barriers inside the `K` loop (`kStep = 64`): each lane
+// `(fm, fn)` loads `16 B` (`uint4`, 8 BF16s) per weight column (`128 B` coalesced across
+// `fm = 0..7`) pipelined 1 step ahead, accumulates exact FP32 even/odd MMA chains in plain
+// `float2` registers, and uses `4.0 KiB` SRAM + `1` final `threadgroup_barrier` to reduce
+// across the `8` simdgroups in deterministic K order.
+kernel void bf16_router_shared_gate_mma_f32(
+    device const float* x [[buffer(0)]],
+    device const ushort* w_bf16 [[buffer(1)]],
+    device float* router_out [[buffer(2)]],
+    device float* shared_gate_out [[buffer(3)]],
+    device half* x_half_out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    uint group_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
+    uint slid [[thread_index_in_simdgroup]]) {
+    const uint rows = dims.x;
+    const uint num_experts = dims.y;
+    const uint in_features = dims.z;
+    const bool write_x_half = (dims.w & 1u) != 0u;
+    const uint total_out = num_experts + 1u;
+    const uint col_tiles = (total_out + 7u) >> 3u;
+
+    if (group_x >= col_tiles) {
+        if (!write_x_half) {
+            return;
+        }
+        const uint xh_tg = group_x - col_tiles;
+        const uint elem_off = (xh_tg * 256u + tid) * 4u;
+        const uint total_elems = rows * in_features;
+        if (elem_off >= total_elems) {
+            return;
+        }
+        const uint r = elem_off / in_features;
+        const uint c = elem_off - r * in_features;
+        const ulong off = ulong(r) * ulong(in_features) + ulong(c);
+        if (c + 3u < in_features) {
+            const float4 v = *reinterpret_cast<device const packed_float4*>(x + off);
+            *reinterpret_cast<device packed_half4*>(x_half_out + off) =
+                half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
+        } else {
+            for (uint i = 0u; i < 4u && (c + i) < in_features; ++i) {
+                x_half_out[off + i] = half(clamp(x[off + i], -65504.0f, 65504.0f));
+            }
+        }
+        return;
+    }
+
+    if (rows == 0u || rows > 16u || in_features == 0u || (in_features & 63u) != 0u || sgi >= 8u) {
+        return;
+    }
+
+    // `8` simdgroups x `2` 8-row fragments x `32` lanes x `8 B` = `4,096 B` (`4.0 KiB`).
+    alignas(16) threadgroup float2 parts[8u * 2u * 32u];
+
+    const uint qid = slid >> 2u;
+    const uint fm = (qid & 4u) | ((slid >> 1u) & 3u);         // 0..7
+    const uint fn = ((qid & 2u) << 1u) | ((slid & 1u) << 1u); // {0, 2, 4, 6}
+
+    const uint col_base = group_x * 8u;
+    const uint c0 = col_base + fn;
+    const uint c1 = c0 + 1u;
+    const bool valid_c0 = c0 < total_out;
+    const bool valid_c1 = c1 < total_out;
+    const bool valid_r0 = fm < rows;
+    const bool valid_r1 = (8u + fm) < rows;
+
+    device const ushort* w0_ptr = valid_c0 ? (w_bf16 + ulong(c0) * ulong(in_features)) : w_bf16;
+    device const ushort* w1_ptr = valid_c1 ? (w_bf16 + ulong(c1) * ulong(in_features)) : w_bf16;
+    device const float* x0_ptr = valid_r0 ? (x + ulong(fm) * ulong(in_features)) : x;
+    device const float* x1_ptr = valid_r1 ? (x + ulong(8u + fm) * ulong(in_features)) : x;
+
+    const uint steps = in_features >> 6u;
+    const uint first = (sgi * steps) >> 3u;
+    const uint last = ((sgi + 1u) * steps) >> 3u;
+
+    float2 acc0_even = float2(0.0f);
+    float2 acc0_odd = float2(0.0f);
+    float2 acc1_even = float2(0.0f);
+    float2 acc1_odd = float2(0.0f);
+
+    if (first < last) {
+        const ulong w_off0 = ulong(first * 64u + fm * 8u);
+        uint4 next_w0 = valid_c0 ? *reinterpret_cast<device const uint4*>(w0_ptr + w_off0) : uint4(0u);
+        uint4 next_w1 = valid_c1 ? *reinterpret_cast<device const uint4*>(w1_ptr + w_off0) : uint4(0u);
+
+        for (uint step = first; step < last; ++step) {
+            const uint4 cur_w0 = next_w0;
+            const uint4 cur_w1 = next_w1;
+            if (step + 1u < last) {
+                const ulong w_off_n = ulong((step + 1u) * 64u + fm * 8u);
+                next_w0 = valid_c0
+                    ? *reinterpret_cast<device const uint4*>(w0_ptr + w_off_n)
+                    : uint4(0u);
+                next_w1 = valid_c1
+                    ? *reinterpret_cast<device const uint4*>(w1_ptr + w_off_n)
+                    : uint4(0u);
+            }
+
+            const ulong k_a = ulong(step * 64u + fn * 8u);
+            float4 a0_lo = float4(0.0f);
+            float4 a0_hi = float4(0.0f);
+            float4 a1_lo = float4(0.0f);
+            float4 a1_hi = float4(0.0f);
+            if (valid_r0) {
+                device const float4* xr = reinterpret_cast<device const float4*>(x0_ptr + k_a);
+                a0_lo = xr[0];
+                a0_hi = xr[1];
+                a1_lo = xr[2];
+                a1_hi = xr[3];
+            }
+            gated_hc_sg_mma_k64_f32(
+                cur_w0, cur_w1, a0_lo, a0_hi, a1_lo, a1_hi, acc0_even, acc0_odd);
+
+            if (rows > 8u) {
+                float4 b0_lo = float4(0.0f);
+                float4 b0_hi = float4(0.0f);
+                float4 b1_lo = float4(0.0f);
+                float4 b1_hi = float4(0.0f);
+                if (valid_r1) {
+                    device const float4* xr1 = reinterpret_cast<device const float4*>(x1_ptr + k_a);
+                    b0_lo = xr1[0];
+                    b0_hi = xr1[1];
+                    b1_lo = xr1[2];
+                    b1_hi = xr1[3];
+                }
+                gated_hc_sg_mma_k64_f32(
+                    cur_w0, cur_w1, b0_lo, b0_hi, b1_lo, b1_hi, acc1_even, acc1_odd);
+            }
+        }
+    }
+
+    parts[(sgi * 2u + 0u) * 32u + slid] = acc0_even + acc0_odd;
+    if (rows > 8u) {
+        parts[(sgi * 2u + 1u) * 32u + slid] = acc1_even + acc1_odd;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgi == 0u || (sgi == 1u && rows > 8u)) {
+        const uint r = sgi * 8u + fm;
+        if (r < rows) {
+            float2 total = float2(0.0f);
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+                total += parts[(s * 2u + sgi) * 32u + slid];
+            }
+            if (valid_c0) {
+                if (c0 < num_experts) {
+                    router_out[ulong(r) * ulong(num_experts) + ulong(c0)] = total.x;
+                } else {
+                    shared_gate_out[r] = total.x;
+                }
+            }
+            if (valid_c1) {
+                if (c1 < num_experts) {
+                    router_out[ulong(r) * ulong(num_experts) + ulong(c1)] = total.y;
+                } else {
+                    shared_gate_out[r] = total.y;
+                }
+            }
+        }
+    }
 }
 
 struct QsaMultirowPrepBf16Batched4Params {

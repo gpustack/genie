@@ -7490,10 +7490,15 @@ pub const BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL: &str =
     "bf16_planar_sibling_matmul_tensor_f16a_sk4_r32";
 pub const BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL: &str =
     "bf16_planar_sibling_matmul_tensor_f16a_sk8_r8";
+pub const BF16_PLANAR_GEMV_R1_F32_KERNEL: &str = "bf16_planar_gemv_r1_f32";
+pub const BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL: &str = "bf16_planar_sibling_gemv_r1_f32";
 pub const BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL: &str =
     "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_m16_to_f16";
 pub const BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL: &str =
     "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_r32_to_f16";
+pub const HC_UP_GATED_MIX_PLANAR_Q8_R8_KERNEL: &str = "hc_up_gated_mix_planar_q8_r8";
+pub const Q8_PLANAR_HC_DOWN_SILU_INJECT_TENSOR_R8_SK8_KERNEL: &str =
+    "q8_planar_hc_down_silu_inject_tensor_r8_sk8";
 
 /// All Metal 4 planar `Q6G64`/`Q8G64`, `W8A8`, and sibling fusion kernels in `nn_linear_tensor.metal`.
 pub const PLANAR_W8A8_TENSOR_KERNELS: &[&str] = &[
@@ -7591,8 +7596,12 @@ pub const PLANAR_W8A8_TENSOR_KERNELS: &[&str] = &[
     BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_M16_KERNEL,
     BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK4_R32_KERNEL,
     BF16_PLANAR_SIBLING_MATMUL_TENSOR_F16A_SK8_R8_KERNEL,
+    BF16_PLANAR_GEMV_R1_F32_KERNEL,
+    BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL,
     BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL,
     BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL,
+    HC_UP_GATED_MIX_PLANAR_Q8_R8_KERNEL,
+    Q8_PLANAR_HC_DOWN_SILU_INJECT_TENSOR_R8_SK8_KERNEL,
 ];
 
 const fn align_up_checked(val: usize, align: usize) -> Option<usize> {
@@ -9920,6 +9929,261 @@ pub fn encode_q8_planar_matmul_f16a_m16_typed(
     Ok(kernel)
 }
 
+/// Minimum byte length of the `partials` scratch buffer required by
+/// [`encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed`].
+pub const fn q8_planar_hc_down_r8_sk8_partials_bytes(
+    rows: usize,
+    lowrank: usize,
+    num_streams: usize,
+) -> usize {
+    let n_sub_tiles = (lowrank + num_streams).div_ceil(32);
+    n_sub_tiles * 4 * rows * 32 * size_of::<f32>()
+}
+
+/// Minimum byte length of the zero-initialized `counters` buffer required by
+/// [`encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed`].
+pub const fn q8_planar_hc_down_r8_sk8_counters_bytes(lowrank: usize, num_streams: usize) -> usize {
+    let n_sub_tiles = (lowrank + num_streams).div_ceil(32);
+    n_sub_tiles * size_of::<u32>()
+}
+
+/// Encode fused 2D Split-K (`K_SPLITS = 4` x `SK = 8`, `256` threads, `8.0 KiB` TG SRAM ->
+/// single-wave `36` TGs on 40 cores at `out = 288`) planar `Q8G64` hyper-connection
+/// `down(+inject)` + `inv_scale` + `SiLU` -> raw FP16 `down_half` + optional `2 * sigmoid` ->
+/// FP32 `inject_out` (`rows in 1..=8`).
+///
+/// The last-arriving threadgroup per 32-col output tile reduces its in-register `own` partial
+/// with the other `3` splits from `coherent(device)` `partials` and resets
+/// `counters[sub_tile] = 0` before returning, so `counters` (zero-initialized once at
+/// allocation) may be reused safely across sequential HC blocks within the same command buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_planar_hc_down_silu_inject_tensor_r8_sk8_typed(
+    encoder: &Encoder<'_>,
+    lowrank: usize,
+    num_streams: usize,
+    inv_scale: f32,
+    x: &super::activation::RawF16Act,
+    weight: &PlanarQ8Weight,
+    partials: &Buffer,
+    counters: &Buffer,
+    down_half_out: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<super::activation::RawF16Act, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    let out_features = lowrank
+        .checked_add(num_streams)
+        .ok_or_else(|| GpuError::Encode("q8_planar_hc_down_r8_sk8 out_features overflow".into()))?;
+    if rows == 0
+        || rows > 8
+        || lowrank == 0
+        || !lowrank.is_multiple_of(64)
+        || num_streams > 32
+        || in_features == 0
+        || !in_features.is_multiple_of(64)
+        || weight.in_features != in_features
+        || weight.out_features != out_features
+        || !inv_scale.is_finite()
+    {
+        return Err(GpuError::Encode(format!(
+            "q8_planar_hc_down_silu_inject_tensor_r8_sk8 invalid dims: rows={rows}, lowrank={lowrank}, streams={num_streams}, in={in_features}, weight=({}, {})",
+            weight.out_features, weight.in_features
+        )));
+    }
+    if (num_streams > 0) != inject_out.is_some() {
+        return Err(GpuError::Encode(
+            "q8_planar_hc_down_silu_inject_tensor_r8_sk8 inject_out presence must match num_streams > 0"
+                .into(),
+        ));
+    }
+    if !x.buf().span.start().is_multiple_of(16)
+        || !partials.span.start().is_multiple_of(16)
+        || !counters.span.start().is_multiple_of(4)
+        || !down_half_out.span.start().is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "q8_planar_hc_down_silu_inject_tensor_r8_sk8 requires 16B-aligned x/partials/down_half and 4B-aligned counters"
+                .into(),
+        ));
+    }
+    weight.validate()?;
+
+    let partials_need = q8_planar_hc_down_r8_sk8_partials_bytes(rows, lowrank, num_streams);
+    let counters_need = q8_planar_hc_down_r8_sk8_counters_bytes(lowrank, num_streams);
+    let down_need = rows * lowrank * size_of::<u16>();
+    if partials.len() < partials_need
+        || counters.len() < counters_need
+        || down_half_out.len() < down_need
+    {
+        return Err(GpuError::Encode(
+            "q8_planar_hc_down_silu_inject_tensor_r8_sk8 buffer too small".into(),
+        ));
+    }
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", partials, "partials")?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", down_half_out, "down_half_out")?;
+    super::activation::ensure_disjoint_buffers(partials, "partials", counters, "counters")?;
+    super::activation::ensure_disjoint_buffers(
+        partials,
+        "partials",
+        down_half_out,
+        "down_half_out",
+    )?;
+    let inj_buf = if let Some(inj) = inject_out {
+        let inj_need = rows * num_streams * size_of::<f32>();
+        if inj.len() < inj_need {
+            return Err(GpuError::Encode(
+                "q8_planar_hc_down_silu_inject_tensor_r8_sk8 inject_out buffer too small".into(),
+            ));
+        }
+        super::activation::ensure_disjoint_buffers(down_half_out, "down_half_out", inj, "inject")?;
+        inj
+    } else {
+        partials
+    };
+
+    let dst = super::activation::RawF16Act::unpadded(down_half_out.clone(), rows, lowrank)?;
+    let mut params = [0u8; 32];
+    params[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(lowrank as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(num_streams as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(in_features as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&inv_scale.to_le_bytes());
+
+    let n_sub_tiles = out_features.div_ceil(32);
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind_at(2, &weight.storage, weight.meta_offset);
+    encoder.bind(3, partials);
+    encoder.bind(4, counters);
+    encoder.bind(5, down_half_out);
+    encoder.bind(6, inj_buf);
+    encoder.set_bytes(7, &params);
+    encoder.dispatch_threadgroups(
+        Q8_PLANAR_HC_DOWN_SILU_INJECT_TENSOR_R8_SK8_KERNEL,
+        n_sub_tiles,
+        4,
+        256,
+    )?;
+    Ok(dst)
+}
+
+/// Encode fused 4-stream planar `Q8G64` hyper-connection `input_mix_up` + `sigmoid`-gated stream
+/// reduction (`rows in 1..=8`, `256` threads = `4` streams x `SK = 2`, `8.0 KiB` TG SRAM,
+/// single barrier), reading `norm_half` directly and optionally emitting contiguous raw FP16
+/// `mixed_half`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_gated_mix_planar_q8_r8_typed(
+    encoder: &Encoder<'_>,
+    hidden_size: usize,
+    inv_num_streams: f32,
+    down_half: &super::activation::RawF16Act,
+    up_weight: &PlanarQ8Weight,
+    norm_half: &super::activation::RawF16Act,
+    mixed_out: &Buffer,
+    mixed_half_out: Option<&Buffer>,
+) -> Result<Option<super::activation::RawF16Act>, GpuError> {
+    let rows = down_half.rows();
+    let lowrank = down_half.cols();
+    let hc_hidden = 4usize
+        .checked_mul(hidden_size)
+        .ok_or_else(|| GpuError::Encode("hc_up_gated_mix_planar_q8_r8 hidden overflow".into()))?;
+    if rows == 0
+        || rows > 8
+        || hidden_size == 0
+        || !hidden_size.is_multiple_of(64)
+        || lowrank == 0
+        || !lowrank.is_multiple_of(64)
+        || norm_half.rows() != rows
+        || norm_half.cols() != hc_hidden
+        || up_weight.out_features != hc_hidden
+        || up_weight.in_features != lowrank
+        || !inv_num_streams.is_finite()
+    {
+        return Err(GpuError::Encode(format!(
+            "hc_up_gated_mix_planar_q8_r8 invalid dims: rows={rows}, hidden={hidden_size}, lowrank={lowrank}, norm=({}, {}), weight=({}, {})",
+            norm_half.rows(),
+            norm_half.cols(),
+            up_weight.out_features,
+            up_weight.in_features
+        )));
+    }
+    if !down_half.buf().span.start().is_multiple_of(16)
+        || !norm_half.buf().span.start().is_multiple_of(16)
+        || !mixed_out.span.start().is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "hc_up_gated_mix_planar_q8_r8 requires 16B-aligned down_half, norm_half, and mixed_out"
+                .into(),
+        ));
+    }
+    up_weight.validate()?;
+    let mixed_bytes = rows * hidden_size * size_of::<f32>();
+    if mixed_out.len() < mixed_bytes {
+        return Err(GpuError::Encode(
+            "hc_up_gated_mix_planar_q8_r8 mixed_out buffer too small".into(),
+        ));
+    }
+    super::activation::ensure_disjoint_buffers(
+        down_half.buf(),
+        "down_half",
+        mixed_out,
+        "mixed_out",
+    )?;
+    super::activation::ensure_disjoint_buffers(
+        norm_half.buf(),
+        "norm_half",
+        mixed_out,
+        "mixed_out",
+    )?;
+
+    let (flags, mixed_half_buf, mixed_act) = if let Some(mh) = mixed_half_out {
+        if !mh.span.start().is_multiple_of(16) {
+            return Err(GpuError::Encode(
+                "hc_up_gated_mix_planar_q8_r8 requires 16B-aligned mixed_half_out".into(),
+            ));
+        }
+        let mh_bytes = rows * hidden_size * size_of::<u16>();
+        if mh.len() < mh_bytes {
+            return Err(GpuError::Encode(
+                "hc_up_gated_mix_planar_q8_r8 mixed_half_out buffer too small".into(),
+            ));
+        }
+        super::activation::ensure_disjoint_buffers(
+            down_half.buf(),
+            "down_half",
+            mh,
+            "mixed_half_out",
+        )?;
+        super::activation::ensure_disjoint_buffers(
+            norm_half.buf(),
+            "norm_half",
+            mh,
+            "mixed_half_out",
+        )?;
+        super::activation::ensure_disjoint_buffers(mixed_out, "mixed_out", mh, "mixed_half_out")?;
+        let act = super::activation::RawF16Act::unpadded(mh.clone(), rows, hidden_size)?;
+        (1u32, mh, Some(act))
+    } else {
+        (0u32, mixed_out, None)
+    };
+
+    encoder.bind(0, down_half.buf());
+    encoder.bind_at(1, &up_weight.storage, up_weight.plane_offset);
+    encoder.bind_at(2, &up_weight.storage, up_weight.meta_offset);
+    encoder.bind(3, norm_half.buf());
+    encoder.bind(4, mixed_out);
+    encoder.bind(5, mixed_half_buf);
+    encoder.set_u32x4(6, [rows as u32, hidden_size as u32, lowrank as u32, flags]);
+    encoder.set_f32(7, inv_num_streams);
+    encoder.dispatch_threadgroups(
+        HC_UP_GATED_MIX_PLANAR_Q8_R8_KERNEL,
+        hidden_size / 32,
+        1,
+        256,
+    )?;
+    Ok(mixed_act)
+}
+
 /// Encode register-direct planar `Q6G64` `M16` verify matmul consuming [`super::activation::RawBf16Act`].
 pub fn encode_q6_planar_matmul_bf16a_m16_typed(
     encoder: &Encoder<'_>,
@@ -10812,6 +11076,97 @@ pub fn encode_bf16_planar_matmul_bf16a_typed(
     );
     encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
     Ok(kernel)
+}
+
+/// Encode single-token (`M = 1`) coalesced `PlanarBf16Weight` GEMV (`bf16_planar_gemv_r1_f32`)
+/// consuming FP32 `x` (`16B`-aligned) and writing FP32 `out`.
+pub fn encode_bf16_planar_gemv_r1_f32(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    weight: &PlanarBf16Weight,
+    out: &Buffer,
+) -> Result<&'static str, GpuError> {
+    weight.validate()?;
+    let in_features = weight.in_features;
+    let out_features = weight.out_features;
+    if !x.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_bf16_planar_gemv_r1_f32 activation alignment violation (requires 16B)".into(),
+        ));
+    }
+    let req_x_bytes = in_features
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| GpuError::Encode("encode_bf16_planar_gemv_r1_f32 input overflow".into()))?;
+    if x.len() < req_x_bytes {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_gemv_r1_f32 input buffer too small ({}/{req_x_bytes})",
+            x.len()
+        )));
+    }
+    validate_out_buffer_alignment(
+        "encode_bf16_planar_gemv_r1_f32",
+        out,
+        0,
+        1,
+        out_features,
+        out_features,
+        false,
+    )?;
+    super::activation::ensure_disjoint_buffers(x, "x_f32", out, "out")?;
+
+    let sub_tiles = out_features.div_ceil(32);
+    encoder.bind(0, x);
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind(2, out);
+    encoder.set_u32x4(3, [out_features as u32, in_features as u32, 0u32, 0u32]);
+    encoder.dispatch_threadgroups(BF16_PLANAR_GEMV_R1_F32_KERNEL, sub_tiles, 1, 256)?;
+    Ok(BF16_PLANAR_GEMV_R1_F32_KERNEL)
+}
+
+/// Encode fused 1..=4-leg sibling `PlanarBf16Weight` `M = 1` GEMV
+/// (`bf16_planar_sibling_gemv_r1_f32`), reading FP32 `x` (`16B`-aligned) once across all legs
+/// and writing FP32 outputs.
+pub fn encode_bf16_planar_sibling_gemv_r1_f32(
+    encoder: &Encoder<'_>,
+    in_features: usize,
+    x: &Buffer,
+    legs: &[PlanarSiblingLeg<'_>],
+) -> Result<&'static str, GpuError> {
+    if legs
+        .iter()
+        .any(|l| !matches!(l.weight, PlanarSiblingWeight::PlanarBf16(_)))
+    {
+        return Err(GpuError::Encode(
+            "encode_bf16_planar_sibling_gemv_r1_f32 requires all legs to be PlanarBf16".into(),
+        ));
+    }
+    let req_x_bytes = in_features.checked_mul(size_of::<f32>()).ok_or_else(|| {
+        GpuError::Encode("encode_bf16_planar_sibling_gemv_r1_f32 input overflow".into())
+    })?;
+    if x.len() < req_x_bytes {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_planar_sibling_gemv_r1_f32 input buffer too small ({}/{req_x_bytes})",
+            x.len()
+        )));
+    }
+    let PreparedPlanarSiblings {
+        params,
+        w_binds,
+        out_binds,
+    } = prepare_planar_siblings(x, 1, in_features, legs, false, 32)?;
+    encoder.bind(0, x);
+    for i in 0..4 {
+        encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
+        encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
+    }
+    encoder.set_bytes(9, &params.to_bytes());
+    encoder.dispatch_threadgroups(
+        BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL,
+        params.total_tiles as usize,
+        1,
+        256,
+    )?;
+    Ok(BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL)
 }
 
 /// Encode fused shared-expert `PlanarBf16` `gate + up + SwiGLU` + optional per-row scalar sigmoid

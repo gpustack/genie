@@ -3948,6 +3948,10 @@ fn fused_router_and_quantized_shared_expert_gate_q5_q6_q8_gpu_parity_vs_cpu() {
                     + total_dispatches
                         .get(metal::nn::gated_hc::BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL)
                         .copied()
+                        .unwrap_or(0)
+                    + total_dispatches
+                        .get(metal::nn::gated_hc::BF16_ROUTER_SHARED_GATE_MMA_F32_KERNEL)
+                        .copied()
                         .unwrap_or(0);
                 assert_eq!(
                     fused_dispatches,
@@ -4265,22 +4269,41 @@ fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
             }
         }
         if tokens == 1 {
-            assert!(
-                dispatches
-                    .get(metal::nn::BF16_ROW_QUAD_KERNEL)
-                    .copied()
-                    .unwrap_or(0)
-                    >= 4,
-                "M=1 BF16 trunk must fuse sibling quads via bf16_matmul_row_quad: {dispatches:?}"
-            );
-            assert!(
-                dispatches
-                    .get(metal::nn::BF16_ROW_PAIR_KERNEL)
-                    .copied()
-                    .unwrap_or(0)
-                    >= 1,
-                "M=1 BF16 PLE must fuse key/value pair via bf16_matmul_row_pair: {dispatches:?}"
-            );
+            if is_tensor_ops {
+                assert!(
+                    dispatches
+                        .get(metal::nn::quant_tensor::BF16_PLANAR_SIBLING_GEMV_R1_F32_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 9,
+                    "M=1 Apple10 PlanarBf16 trunk (GDN qkv|z|a|b, QSA q|k|v|ik, MoE shared gate|up, PLE key|value) must fuse via bf16_planar_sibling_gemv_r1_f32: {dispatches:?}"
+                );
+                assert!(
+                    dispatches
+                        .get(metal::nn::quant_tensor::BF16_PLANAR_GEMV_R1_F32_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 8,
+                    "M=1 Apple10 PlanarBf16 single projections (GDN out_proj, QSA o_proj, MoE shared_down_proj) must dispatch bf16_planar_gemv_r1_f32: {dispatches:?}"
+                );
+            } else {
+                assert!(
+                    dispatches
+                        .get(metal::nn::BF16_ROW_QUAD_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 4,
+                    "M=1 BF16 trunk must fuse sibling quads via bf16_matmul_row_quad: {dispatches:?}"
+                );
+                assert!(
+                    dispatches
+                        .get(metal::nn::BF16_ROW_PAIR_KERNEL)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 1,
+                    "M=1 BF16 PLE must fuse key/value pair via bf16_matmul_row_pair: {dispatches:?}"
+                );
+            }
         } else if is_tensor_ops {
             let planar_single = dispatches
                 .get(metal::nn::quant_tensor::BF16_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)

@@ -34,13 +34,14 @@ pub use blocks::NormWeightCentering;
 use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format, RowCacheScaleDtype};
 use metal::nn::linear_dispatch::{HardwareTier, LinearWeight};
 use metal::nn::quant_tensor::{
+    encode_bf16_repack_planar_g64, encode_q6_repack_planar_g64, encode_q8_repack_planar_g64,
     planar_bf16_layout, planar_q6_layout, planar_q8_layout, repack_bf16_planar_cpu,
     repack_bf16_to_planar, repack_q6_planar_cpu, repack_q6_to_planar, repack_q8_planar_cpu,
     repack_q8_to_planar, PlanarAffineWeight, PlanarBf16Weight, PlanarQ6Weight, PlanarQ8Weight,
-    PlanarSiblingWeight, BF16_REPACK_PLANAR_G64_KERNEL, Q6_REPACK_PLANAR_G64_KERNEL,
-    Q8_REPACK_PLANAR_G64_KERNEL,
+    PlanarSiblingWeight, BF16_PLANAR_GEMV_R1_F32_KERNEL, BF16_REPACK_PLANAR_G64_KERNEL,
+    Q6_REPACK_PLANAR_G64_KERNEL, Q8_REPACK_PLANAR_G64_KERNEL,
 };
-use metal::nn::{Buffer, Device, GpuError, MxuQ4Weight};
+use metal::nn::{Buffer, Device, Encoder, GpuError, MxuQ4Weight};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -429,7 +430,8 @@ impl fmt::Debug for GpuAffineWeight {
     }
 }
 
-/// Metal GPU weight handle for a linear projection (`BF16`, `Q{4,5,6,8}G64`, or Apple10 `MxuQ4`).
+/// Metal GPU weight handle for a linear projection (`BF16`, `Q{4,5,6,8}G64`, Apple10 `MxuQ4`,
+/// or Apple10 64-column `PlanarBf16`).
 pub enum GpuLinearWeight {
     Bf16 {
         out_features: usize,
@@ -438,6 +440,7 @@ pub enum GpuLinearWeight {
     },
     AffineG64(GpuAffineWeight),
     MxuQ4(MxuQ4Weight),
+    PlanarBf16(PlanarBf16Weight),
 }
 
 impl GpuLinearWeight {
@@ -451,6 +454,7 @@ impl GpuLinearWeight {
             } => (*out_features, *in_features),
             Self::AffineG64(aff) => (aff.out_features, aff.in_features),
             Self::MxuQ4(mxu) => (mxu.out_features, mxu.in_features),
+            Self::PlanarBf16(planar) => (planar.out_features, planar.in_features),
         }
     }
 }
@@ -478,6 +482,12 @@ impl fmt::Debug for GpuLinearWeight {
                 .field("in_features", &mxu.in_features)
                 .field("packed_bytes", &mxu.packed.len())
                 .field("meta_bytes", &mxu.meta.len())
+                .finish(),
+            Self::PlanarBf16(planar) => f
+                .debug_struct("GpuLinearWeight::PlanarBf16")
+                .field("out_features", &planar.out_features)
+                .field("in_features", &planar.in_features)
+                .field("storage_bytes", &planar.storage.len())
                 .finish(),
         }
     }
@@ -737,6 +747,7 @@ impl From<GpuLinearWeight> for GpuPlanarOrAffineWeight {
             },
             GpuLinearWeight::AffineG64(aff) => Self::AffineG64(aff),
             GpuLinearWeight::MxuQ4(mxu) => Self::MxuQ4(mxu),
+            GpuLinearWeight::PlanarBf16(planar) => Self::PlanarBf16(planar),
         }
     }
 }
@@ -2132,14 +2143,13 @@ impl<'a> Qwen4UploadContext<'a> {
                 }
                 None
             };
-            let nocache = if buf.is_none() {
-                weights
-                    .shard_paths
-                    .get(idx)
-                    .and_then(|path| open_nocache_readonly(path).ok())
-            } else {
-                None
-            };
+            // Always open an `F_NOCACHE` descriptor per shard when available so load-time
+            // streaming planar repacking (`BF16`/`Q6`/`Q8`) can `pread` raw tensor bytes into
+            // a reusable staging buffer without faulting `MAP_PRIVATE` shard pages into CPU `pmap`.
+            let nocache = weights
+                .shard_paths
+                .get(idx)
+                .and_then(|path| open_nocache_readonly(path).ok());
             shard_buffers.push(buf);
             nocache_files.push(nocache);
         }
@@ -2191,8 +2201,8 @@ impl<'a> Qwen4UploadContext<'a> {
             .is_some_and(Option::is_some)
     }
 
-    /// Read raw tensor bytes, using the `F_NOCACHE` file handle on non-zero-copy
-    /// shards so copied unaligned shards do not pollute the OS page cache.
+    /// Read raw tensor bytes, using the `F_NOCACHE` file handle whenever available
+    /// so copied or planar-repacked tensors never pollute CPU `pmap` or the OS page cache.
     pub fn read_tensor_bytes<'b>(
         &'b self,
         meta: &TensorMeta,
@@ -2214,6 +2224,51 @@ impl<'a> Qwen4UploadContext<'a> {
             return Ok(Cow::Owned(buf));
         }
         Ok(Cow::Borrowed(self.weights.read_tensor_bytes(meta)?))
+    }
+
+    /// Read raw tensor bytes directly into `dst` (which must have length `meta.byte_len`)
+    /// via `F_NOCACHE` `pread` when available, avoiding intermediate heap allocation and
+    /// `MAP_PRIVATE` page faults.
+    pub fn read_tensor_into_nocache(
+        &self,
+        meta: &TensorMeta,
+        dst: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        if dst.len() != meta.byte_len {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: meta.name.clone(),
+                reason: format!(
+                    "read_tensor_into_nocache dst len {} != tensor byte_len {}",
+                    dst.len(),
+                    meta.byte_len
+                ),
+            });
+        }
+        #[cfg(unix)]
+        if let Some(Some(file)) = self.nocache_files.get(meta.shard_index) {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(dst, meta.file_offset)
+                .map_err(|source| Qwen4WeightError::Io {
+                    path: self
+                        .weights
+                        .shard_paths
+                        .get(meta.shard_index)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| meta.name.clone()),
+                    source,
+                })?;
+            return Ok(());
+        }
+        let raw = self.weights.read_tensor_bytes(meta)?;
+        dst.copy_from_slice(raw);
+        Ok(())
+    }
+
+    /// Start a batched `F_NOCACHE` streaming planar repacker that reuses one `64 MiB`
+    /// untracked `StorageModeShared` staging buffer to encode GPU planar repacks into
+    /// `StorageModePrivate` outputs without touching `MAP_PRIVATE` shard mappings.
+    pub fn planar_repack_batch(&self) -> PlanarRepackBatch<'_> {
+        PlanarRepackBatch::new(self)
     }
 
     /// Return a zero-copy GPU buffer view over `meta` when its shard is
@@ -2716,6 +2771,786 @@ impl<'a> Qwen4UploadContext<'a> {
             out.push(self.upload_linear_planar_streaming(spec, budget)?);
         }
         Ok(out)
+    }
+}
+
+/// Batched `F_NOCACHE` streaming planar repacker reusing a single `64 MiB`
+/// untracked `StorageModeShared` staging buffer to feed GPU repack kernels
+/// (`bf16_repack_planar_g64`, `q6_repack_planar_g64`, `q8_repack_planar_g64`)
+/// into `StorageModePrivate` planar outputs without faulting `MAP_PRIVATE`
+/// safetensors pages into CPU `pmap`.
+pub struct PlanarRepackBatch<'a> {
+    ctx: &'a Qwen4UploadContext<'a>,
+    staging: Option<Buffer>,
+    cursor: usize,
+    encoder: Option<Encoder<'a>>,
+}
+
+impl<'a> PlanarRepackBatch<'a> {
+    const STAGING_BYTES: usize = 64 * 1024 * 1024;
+
+    pub fn new(ctx: &'a Qwen4UploadContext<'a>) -> Self {
+        Self {
+            ctx,
+            staging: None,
+            cursor: 0,
+            encoder: None,
+        }
+    }
+
+    #[inline]
+    fn align16(n: usize) -> usize {
+        n.max(16).next_multiple_of(16)
+    }
+
+    /// Submit and wait on any queued GPU repack kernels, resetting the staging cursor.
+    pub fn flush(&mut self) -> Result<(), Qwen4WeightError> {
+        if let Some(enc) = self.encoder.take() {
+            enc.finish()?;
+        }
+        self.cursor = 0;
+        Ok(())
+    }
+
+    /// Flush all pending GPU repacks and release the reusable staging buffer.
+    pub fn finish(mut self) -> Result<(), Qwen4WeightError> {
+        self.flush()
+    }
+
+    /// Reserve `total_aligned` bytes in the reusable `64 MiB` staging buffer.
+    /// Returns `Ok(true)` when the allocation fits inside `self.staging` starting
+    /// at `self.cursor`, or `Ok(false)` when `total_aligned > STAGING_BYTES` and the
+    /// caller should use a one-shot untracked staging buffer.
+    fn reserve_staging(&mut self, total_aligned: usize) -> Result<bool, Qwen4WeightError> {
+        if total_aligned > Self::STAGING_BYTES {
+            self.flush()?;
+            return Ok(false);
+        }
+        if self.cursor.saturating_add(total_aligned) > Self::STAGING_BYTES {
+            self.flush()?;
+        }
+        if self.staging.is_none() {
+            self.staging = Some(self.ctx.device.buffer_untracked(Self::STAGING_BYTES)?);
+        }
+        Ok(true)
+    }
+
+    fn ensure_encoder(&mut self) -> Result<&Encoder<'a>, Qwen4WeightError> {
+        if self.encoder.is_none() {
+            self.encoder = Some(self.ctx.device.encode()?);
+        }
+        Ok(self.encoder.as_ref().expect("encoder initialized"))
+    }
+
+    fn supports_bf16_planar_replacement(&self) -> bool {
+        self.ctx.device.supports_w4a8_mxu()
+            && self
+                .ctx
+                .device
+                .max_threads_per_threadgroup(BF16_REPACK_PLANAR_G64_KERNEL)
+                .is_some()
+            && self
+                .ctx
+                .device
+                .max_threads_per_threadgroup(BF16_PLANAR_GEMV_R1_F32_KERNEL)
+                .is_some()
+    }
+
+    /// Stream-repack a dense `BF16` tensor spec via `F_NOCACHE` `pread` -> reusable `64 MiB`
+    /// staging buffer -> `StorageModePrivate` [`PlanarBf16Weight`], never reading `shard_buffers`.
+    pub fn repack_bf16_spec(
+        &mut self,
+        spec: &LinearTensorSpec,
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<Option<PlanarBf16Weight>, Qwen4WeightError> {
+        if spec.format != LinearFormat::Bf16
+            || !self.supports_bf16_planar_replacement()
+            || spec.out_features < 32
+            || !spec.in_features.is_multiple_of(QUANT_GROUP_64)
+        {
+            return Ok(None);
+        }
+        let layout = planar_bf16_layout(spec.out_features, spec.in_features)?;
+        if !budget.try_reserve_owned_gpu_repack(
+            self.ctx.device,
+            layout.total_bytes,
+            spec.weight.byte_len,
+        ) {
+            return Ok(None);
+        }
+
+        let byte_len = spec.weight.byte_len;
+        let aligned = Self::align16(byte_len);
+        let fits_shared = self.reserve_staging(aligned)?;
+        let dst_storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+        let dst = PlanarBf16Weight::new(
+            dst_storage,
+            layout.plane_offset,
+            spec.out_features,
+            spec.in_features,
+        )?;
+
+        if fits_shared {
+            let off = self.cursor;
+            let staging = self.staging.as_mut().expect("staging allocated");
+            self.ctx.read_tensor_into_nocache(
+                &spec.weight,
+                &mut staging.as_mut_bytes()?[off..off + byte_len],
+            )?;
+            let src_view = self.ctx.device.buffer_view(staging, off, byte_len)?;
+            self.cursor = off + aligned;
+            let enc = self.ensure_encoder()?;
+            encode_bf16_repack_planar_g64(
+                enc,
+                spec.out_features,
+                spec.in_features,
+                &src_view,
+                &dst,
+            )?;
+        } else {
+            let mut oneshot = self.ctx.device.buffer_untracked(aligned)?;
+            self.ctx
+                .read_tensor_into_nocache(&spec.weight, &mut oneshot.as_mut_bytes()?[..byte_len])?;
+            let src_view = self.ctx.device.buffer_view(&oneshot, 0, byte_len)?;
+            let enc = self.ctx.device.encode()?;
+            encode_bf16_repack_planar_g64(
+                &enc,
+                spec.out_features,
+                spec.in_features,
+                &src_view,
+                &dst,
+            )?;
+            enc.finish()?;
+        }
+        Ok(Some(dst))
+    }
+
+    /// Stream-repack a dense `BF16` tensor spec into multiple row-sliced `StorageModePrivate`
+    /// [`PlanarBf16Weight`]s (e.g. `index_qk_proj` -> `(index_q_proj, index_k_proj)`) with a
+    /// single `F_NOCACHE` `pread` and zero `shard_buffers` reads.
+    pub fn repack_bf16_spec_sliced(
+        &mut self,
+        spec: &LinearTensorSpec,
+        slices: &[(usize, usize)],
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<Option<Vec<PlanarBf16Weight>>, Qwen4WeightError> {
+        if spec.format != LinearFormat::Bf16
+            || !self.supports_bf16_planar_replacement()
+            || !spec.in_features.is_multiple_of(QUANT_GROUP_64)
+            || slices.is_empty()
+            || slices.iter().any(|&(start, count)| {
+                count < 32 || start.saturating_add(count) > spec.out_features
+            })
+        {
+            return Ok(None);
+        }
+        let mut layouts = Vec::with_capacity(slices.len());
+        let mut total_planar_bytes = 0usize;
+        for &(_, count) in slices {
+            let layout = planar_bf16_layout(count, spec.in_features)?;
+            total_planar_bytes = total_planar_bytes.saturating_add(layout.total_bytes);
+            layouts.push(layout);
+        }
+        if !budget.try_reserve_owned_gpu_repack(
+            self.ctx.device,
+            total_planar_bytes,
+            spec.weight.byte_len,
+        ) {
+            return Ok(None);
+        }
+
+        let byte_len = spec.weight.byte_len;
+        let aligned = Self::align16(byte_len);
+        let fits_shared = self.reserve_staging(aligned)?;
+        let row_bytes = spec.in_features * size_of::<u16>();
+
+        let mut results = Vec::with_capacity(slices.len());
+        if fits_shared {
+            let off = self.cursor;
+            let staging = self.staging.as_mut().expect("staging allocated");
+            self.ctx.read_tensor_into_nocache(
+                &spec.weight,
+                &mut staging.as_mut_bytes()?[off..off + byte_len],
+            )?;
+            let src_views: Vec<Buffer> = slices
+                .iter()
+                .map(|&(start, count)| {
+                    self.ctx
+                        .device
+                        .buffer_view(staging, off + start * row_bytes, count * row_bytes)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            self.cursor = off + aligned;
+            for (&(_, count), layout) in slices.iter().zip(layouts.iter()) {
+                let storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+                let dst =
+                    PlanarBf16Weight::new(storage, layout.plane_offset, count, spec.in_features)?;
+                results.push(dst);
+            }
+            let enc = self.ensure_encoder()?;
+            for ((&(_, count), src_view), dst) in
+                slices.iter().zip(src_views.iter()).zip(results.iter())
+            {
+                encode_bf16_repack_planar_g64(enc, count, spec.in_features, src_view, dst)?;
+            }
+        } else {
+            let mut oneshot = self.ctx.device.buffer_untracked(aligned)?;
+            self.ctx
+                .read_tensor_into_nocache(&spec.weight, &mut oneshot.as_mut_bytes()?[..byte_len])?;
+            let enc = self.ctx.device.encode()?;
+            for (&(start, count), layout) in slices.iter().zip(layouts.iter()) {
+                let src_view =
+                    self.ctx
+                        .device
+                        .buffer_view(&oneshot, start * row_bytes, count * row_bytes)?;
+                let storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+                let dst =
+                    PlanarBf16Weight::new(storage, layout.plane_offset, count, spec.in_features)?;
+                encode_bf16_repack_planar_g64(&enc, count, spec.in_features, &src_view, &dst)?;
+                results.push(dst);
+            }
+            enc.finish()?;
+        }
+        Ok(Some(results))
+    }
+
+    /// Repack an in-memory BF16 weight byte slice (e.g. F32/F16-cast small projection)
+    /// into a `StorageModePrivate` [`PlanarBf16Weight`].
+    pub fn repack_bf16_bytes(
+        &mut self,
+        out_features: usize,
+        in_features: usize,
+        bf16_bytes: &[u8],
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<Option<PlanarBf16Weight>, Qwen4WeightError> {
+        if !self.supports_bf16_planar_replacement()
+            || out_features < 32
+            || !in_features.is_multiple_of(QUANT_GROUP_64)
+            || bf16_bytes.len() != out_features * in_features * size_of::<u16>()
+        {
+            return Ok(None);
+        }
+        let layout = planar_bf16_layout(out_features, in_features)?;
+        if !budget.try_reserve_owned_gpu_repack(
+            self.ctx.device,
+            layout.total_bytes,
+            bf16_bytes.len(),
+        ) {
+            return Ok(None);
+        }
+
+        let byte_len = bf16_bytes.len();
+        let aligned = Self::align16(byte_len);
+        let fits_shared = self.reserve_staging(aligned)?;
+        let dst_storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+        let dst =
+            PlanarBf16Weight::new(dst_storage, layout.plane_offset, out_features, in_features)?;
+
+        if fits_shared {
+            let off = self.cursor;
+            let staging = self.staging.as_mut().expect("staging allocated");
+            staging.as_mut_bytes()?[off..off + byte_len].copy_from_slice(bf16_bytes);
+            let src_view = self.ctx.device.buffer_view(staging, off, byte_len)?;
+            self.cursor = off + aligned;
+            let enc = self.ensure_encoder()?;
+            encode_bf16_repack_planar_g64(enc, out_features, in_features, &src_view, &dst)?;
+        } else {
+            let mut oneshot = self.ctx.device.buffer_untracked(aligned)?;
+            oneshot.as_mut_bytes()?[..byte_len].copy_from_slice(bf16_bytes);
+            let src_view = self.ctx.device.buffer_view(&oneshot, 0, byte_len)?;
+            let enc = self.ctx.device.encode()?;
+            encode_bf16_repack_planar_g64(&enc, out_features, in_features, &src_view, &dst)?;
+            enc.finish()?;
+        }
+        Ok(Some(dst))
+    }
+
+    /// Stream-repack a `Q6` or `Q8` (`group_size` 64 or 128) [`LinearTensorSpec`] via
+    /// `F_NOCACHE` `pread` -> reusable `64 MiB` staging buffer -> `StorageModePrivate`
+    /// [`PlanarAffineWeight`], never reading `shard_buffers`.
+    pub fn repack_affine_spec(
+        &mut self,
+        spec: &LinearTensorSpec,
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<Option<PlanarAffineWeight>, Qwen4WeightError> {
+        let LinearFormat::Affine {
+            bits,
+            group_size,
+            scale_dtype,
+        } = spec.format
+        else {
+            return Ok(None);
+        };
+        if !self.ctx.device.supports_w4a8_mxu()
+            || !matches!(bits, QuantBits::Q6 | QuantBits::Q8)
+            || (group_size != QUANT_GROUP_64 && group_size != QUANT_GROUP_128)
+            || spec.out_features < 32
+            || !spec.in_features.is_multiple_of(QUANT_GROUP_64)
+        {
+            return Ok(None);
+        }
+        let req_kernel = match bits {
+            QuantBits::Q6 => Q6_REPACK_PLANAR_G64_KERNEL,
+            QuantBits::Q8 => Q8_REPACK_PLANAR_G64_KERNEL,
+            _ => unreachable!(),
+        };
+        if self
+            .ctx
+            .device
+            .max_threads_per_threadgroup(req_kernel)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let s_meta = spec
+            .scales
+            .as_ref()
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}.scales", spec.module_key),
+            })?;
+        let b_meta = spec
+            .biases
+            .as_ref()
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}.biases", spec.module_key),
+            })?;
+
+        let total_bytes = match bits {
+            QuantBits::Q6 => planar_q6_layout(spec.out_features, spec.in_features)?.total_bytes,
+            QuantBits::Q8 => planar_q8_layout(spec.out_features, spec.in_features)?.total_bytes,
+            _ => unreachable!(),
+        };
+        if !budget.try_reserve_zero_copy_repack(self.ctx.device, total_bytes) {
+            return Ok(None);
+        }
+
+        let cast_meta = if scale_dtype != Dtype::Bf16 {
+            let s_raw = self.ctx.read_tensor_bytes(s_meta)?;
+            let b_raw = self.ctx.read_tensor_bytes(b_meta)?;
+            Some((
+                cast_metadata_to_bf16(&s_raw, scale_dtype, s_meta.elements())?,
+                cast_metadata_to_bf16(&b_raw, scale_dtype, b_meta.elements())?,
+            ))
+        } else {
+            None
+        };
+
+        let w_len = spec.weight.byte_len;
+        let (s_len, b_len) = match &cast_meta {
+            Some((s, b)) => (s.len(), b.len()),
+            None => (s_meta.byte_len, b_meta.byte_len),
+        };
+        let w_aligned = Self::align16(w_len);
+        let s_aligned = Self::align16(s_len);
+        let b_aligned = Self::align16(b_len);
+        let total_aligned = w_aligned + s_aligned + b_aligned;
+        let fits_shared = self.reserve_staging(total_aligned)?;
+
+        let dst = match bits {
+            QuantBits::Q6 => {
+                let layout = planar_q6_layout(spec.out_features, spec.in_features)?;
+                let storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+                PlanarAffineWeight::Q6(PlanarQ6Weight::new(
+                    storage,
+                    layout.lo_offset,
+                    layout.hi_offset,
+                    layout.meta_offset,
+                    spec.out_features,
+                    spec.in_features,
+                )?)
+            }
+            QuantBits::Q8 => {
+                let layout = planar_q8_layout(spec.out_features, spec.in_features)?;
+                let storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+                PlanarAffineWeight::Q8(PlanarQ8Weight::new(
+                    storage,
+                    layout.plane_offset,
+                    layout.meta_offset,
+                    spec.out_features,
+                    spec.in_features,
+                )?)
+            }
+            _ => unreachable!(),
+        };
+
+        if fits_shared {
+            let off = self.cursor;
+            let s_off = off + w_aligned;
+            let b_off = s_off + s_aligned;
+            let staging = self.staging.as_mut().expect("staging allocated");
+            {
+                let bytes = staging.as_mut_bytes()?;
+                self.ctx
+                    .read_tensor_into_nocache(&spec.weight, &mut bytes[off..off + w_len])?;
+                match &cast_meta {
+                    Some((s, b)) => {
+                        bytes[s_off..s_off + s_len].copy_from_slice(s);
+                        bytes[b_off..b_off + b_len].copy_from_slice(b);
+                    }
+                    None => {
+                        self.ctx
+                            .read_tensor_into_nocache(s_meta, &mut bytes[s_off..s_off + s_len])?;
+                        self.ctx
+                            .read_tensor_into_nocache(b_meta, &mut bytes[b_off..b_off + b_len])?;
+                    }
+                }
+            }
+            let w_view = self.ctx.device.buffer_view(staging, off, w_len)?;
+            let s_view = self.ctx.device.buffer_view(staging, s_off, s_len)?;
+            let b_view = self.ctx.device.buffer_view(staging, b_off, b_len)?;
+            self.cursor = off + total_aligned;
+            let enc = self.ensure_encoder()?;
+            match &dst {
+                PlanarAffineWeight::Q6(q6) => encode_q6_repack_planar_g64(
+                    enc,
+                    spec.out_features,
+                    spec.in_features,
+                    group_size,
+                    &w_view,
+                    &s_view,
+                    &b_view,
+                    q6,
+                )?,
+                PlanarAffineWeight::Q8(q8) => encode_q8_repack_planar_g64(
+                    enc,
+                    spec.out_features,
+                    spec.in_features,
+                    group_size,
+                    &w_view,
+                    &s_view,
+                    &b_view,
+                    q8,
+                )?,
+                PlanarAffineWeight::Bf16(_) => unreachable!(),
+            }
+        } else {
+            let mut oneshot = self.ctx.device.buffer_untracked(total_aligned)?;
+            let s_off = w_aligned;
+            let b_off = s_off + s_aligned;
+            {
+                let bytes = oneshot.as_mut_bytes()?;
+                self.ctx
+                    .read_tensor_into_nocache(&spec.weight, &mut bytes[..w_len])?;
+                match &cast_meta {
+                    Some((s, b)) => {
+                        bytes[s_off..s_off + s_len].copy_from_slice(s);
+                        bytes[b_off..b_off + b_len].copy_from_slice(b);
+                    }
+                    None => {
+                        self.ctx
+                            .read_tensor_into_nocache(s_meta, &mut bytes[s_off..s_off + s_len])?;
+                        self.ctx
+                            .read_tensor_into_nocache(b_meta, &mut bytes[b_off..b_off + b_len])?;
+                    }
+                }
+            }
+            let w_view = self.ctx.device.buffer_view(&oneshot, 0, w_len)?;
+            let s_view = self.ctx.device.buffer_view(&oneshot, s_off, s_len)?;
+            let b_view = self.ctx.device.buffer_view(&oneshot, b_off, b_len)?;
+            let enc = self.ctx.device.encode()?;
+            match &dst {
+                PlanarAffineWeight::Q6(q6) => encode_q6_repack_planar_g64(
+                    &enc,
+                    spec.out_features,
+                    spec.in_features,
+                    group_size,
+                    &w_view,
+                    &s_view,
+                    &b_view,
+                    q6,
+                )?,
+                PlanarAffineWeight::Q8(q8) => encode_q8_repack_planar_g64(
+                    &enc,
+                    spec.out_features,
+                    spec.in_features,
+                    group_size,
+                    &w_view,
+                    &s_view,
+                    &b_view,
+                    q8,
+                )?,
+                PlanarAffineWeight::Bf16(_) => unreachable!(),
+            }
+            enc.finish()?;
+        }
+
+        Ok(Some(dst))
+    }
+
+    /// Stream-repack row slices of a `Q6`/`Q8` (`group_size` 64 or 128) [`LinearTensorSpec`]
+    /// (e.g. `index_qk_proj` -> `(index_q_proj, index_k_proj)`) via `F_NOCACHE` `pread` into
+    /// `StorageModePrivate` [`PlanarAffineWeight`]s without reading `shard_buffers`.
+    pub fn repack_affine_spec_sliced(
+        &mut self,
+        spec: &LinearTensorSpec,
+        slices: &[(usize, usize)],
+        budget: &mut PlanarRepackBudget,
+    ) -> Result<Option<Vec<PlanarAffineWeight>>, Qwen4WeightError> {
+        let LinearFormat::Affine {
+            bits,
+            group_size,
+            scale_dtype,
+        } = spec.format
+        else {
+            return Ok(None);
+        };
+        if !self.ctx.device.supports_w4a8_mxu()
+            || !matches!(bits, QuantBits::Q6 | QuantBits::Q8)
+            || (group_size != QUANT_GROUP_64 && group_size != QUANT_GROUP_128)
+            || !spec.in_features.is_multiple_of(QUANT_GROUP_64)
+            || slices.is_empty()
+            || slices.iter().any(|&(start, count)| {
+                count < 32 || start.saturating_add(count) > spec.out_features
+            })
+        {
+            return Ok(None);
+        }
+        let w_row_bytes = bits.packed_words(spec.in_features) * size_of::<u32>();
+        let m_row_bytes = (spec.in_features / group_size) * size_of::<u16>();
+        if !w_row_bytes.is_multiple_of(16) || !m_row_bytes.is_multiple_of(4) {
+            return Ok(None);
+        }
+        let req_kernel = match bits {
+            QuantBits::Q6 => Q6_REPACK_PLANAR_G64_KERNEL,
+            QuantBits::Q8 => Q8_REPACK_PLANAR_G64_KERNEL,
+            _ => unreachable!(),
+        };
+        if self
+            .ctx
+            .device
+            .max_threads_per_threadgroup(req_kernel)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let s_meta = spec
+            .scales
+            .as_ref()
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}.scales", spec.module_key),
+            })?;
+        let b_meta = spec
+            .biases
+            .as_ref()
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}.biases", spec.module_key),
+            })?;
+
+        let mut total_bytes = 0usize;
+        for &(_, count) in slices {
+            let b = match bits {
+                QuantBits::Q6 => planar_q6_layout(count, spec.in_features)?.total_bytes,
+                QuantBits::Q8 => planar_q8_layout(count, spec.in_features)?.total_bytes,
+                _ => unreachable!(),
+            };
+            total_bytes = total_bytes.saturating_add(b);
+        }
+        if !budget.try_reserve_zero_copy_repack(self.ctx.device, total_bytes) {
+            return Ok(None);
+        }
+
+        let cast_meta = if scale_dtype != Dtype::Bf16 {
+            let s_raw = self.ctx.read_tensor_bytes(s_meta)?;
+            let b_raw = self.ctx.read_tensor_bytes(b_meta)?;
+            Some((
+                cast_metadata_to_bf16(&s_raw, scale_dtype, s_meta.elements())?,
+                cast_metadata_to_bf16(&b_raw, scale_dtype, b_meta.elements())?,
+            ))
+        } else {
+            None
+        };
+
+        let w_len = spec.weight.byte_len;
+        let (s_len, b_len) = match &cast_meta {
+            Some((s, b)) => (s.len(), b.len()),
+            None => (s_meta.byte_len, b_meta.byte_len),
+        };
+        let w_aligned = Self::align16(w_len);
+        let s_aligned = Self::align16(s_len);
+        let b_aligned = Self::align16(b_len);
+        let total_aligned = w_aligned + s_aligned + b_aligned;
+        let fits_shared = self.reserve_staging(total_aligned)?;
+
+        let mut results = Vec::with_capacity(slices.len());
+        let alloc_slice = |count: usize| -> Result<PlanarAffineWeight, Qwen4WeightError> {
+            Ok(match bits {
+                QuantBits::Q6 => {
+                    let layout = planar_q6_layout(count, spec.in_features)?;
+                    let storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+                    PlanarAffineWeight::Q6(PlanarQ6Weight::new(
+                        storage,
+                        layout.lo_offset,
+                        layout.hi_offset,
+                        layout.meta_offset,
+                        count,
+                        spec.in_features,
+                    )?)
+                }
+                QuantBits::Q8 => {
+                    let layout = planar_q8_layout(count, spec.in_features)?;
+                    let storage = self.ctx.device.buffer_private(layout.total_bytes)?;
+                    PlanarAffineWeight::Q8(PlanarQ8Weight::new(
+                        storage,
+                        layout.plane_offset,
+                        layout.meta_offset,
+                        count,
+                        spec.in_features,
+                    )?)
+                }
+                _ => unreachable!(),
+            })
+        };
+
+        if fits_shared {
+            let off = self.cursor;
+            let s_off = off + w_aligned;
+            let b_off = s_off + s_aligned;
+            let staging = self.staging.as_mut().expect("staging allocated");
+            {
+                let bytes = staging.as_mut_bytes()?;
+                self.ctx
+                    .read_tensor_into_nocache(&spec.weight, &mut bytes[off..off + w_len])?;
+                match &cast_meta {
+                    Some((s, b)) => {
+                        bytes[s_off..s_off + s_len].copy_from_slice(s);
+                        bytes[b_off..b_off + b_len].copy_from_slice(b);
+                    }
+                    None => {
+                        self.ctx
+                            .read_tensor_into_nocache(s_meta, &mut bytes[s_off..s_off + s_len])?;
+                        self.ctx
+                            .read_tensor_into_nocache(b_meta, &mut bytes[b_off..b_off + b_len])?;
+                    }
+                }
+            }
+            let slice_views: Vec<(Buffer, Buffer, Buffer)> = slices
+                .iter()
+                .map(|&(start, count)| {
+                    Ok((
+                        self.ctx.device.buffer_view(
+                            staging,
+                            off + start * w_row_bytes,
+                            count * w_row_bytes,
+                        )?,
+                        self.ctx.device.buffer_view(
+                            staging,
+                            s_off + start * m_row_bytes,
+                            count * m_row_bytes,
+                        )?,
+                        self.ctx.device.buffer_view(
+                            staging,
+                            b_off + start * m_row_bytes,
+                            count * m_row_bytes,
+                        )?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, GpuError>>()?;
+            self.cursor = off + total_aligned;
+            for &(_, count) in slices {
+                results.push(alloc_slice(count)?);
+            }
+            let enc = self.ensure_encoder()?;
+            for ((&(_, count), (w_view, s_view, b_view)), dst) in
+                slices.iter().zip(slice_views.iter()).zip(results.iter())
+            {
+                match dst {
+                    PlanarAffineWeight::Q6(q6) => encode_q6_repack_planar_g64(
+                        enc,
+                        count,
+                        spec.in_features,
+                        group_size,
+                        w_view,
+                        s_view,
+                        b_view,
+                        q6,
+                    )?,
+                    PlanarAffineWeight::Q8(q8) => encode_q8_repack_planar_g64(
+                        enc,
+                        count,
+                        spec.in_features,
+                        group_size,
+                        w_view,
+                        s_view,
+                        b_view,
+                        q8,
+                    )?,
+                    PlanarAffineWeight::Bf16(_) => unreachable!(),
+                }
+            }
+        } else {
+            let mut oneshot = self.ctx.device.buffer_untracked(total_aligned)?;
+            let s_off = w_aligned;
+            let b_off = s_off + s_aligned;
+            {
+                let bytes = oneshot.as_mut_bytes()?;
+                self.ctx
+                    .read_tensor_into_nocache(&spec.weight, &mut bytes[..w_len])?;
+                match &cast_meta {
+                    Some((s, b)) => {
+                        bytes[s_off..s_off + s_len].copy_from_slice(s);
+                        bytes[b_off..b_off + b_len].copy_from_slice(b);
+                    }
+                    None => {
+                        self.ctx
+                            .read_tensor_into_nocache(s_meta, &mut bytes[s_off..s_off + s_len])?;
+                        self.ctx
+                            .read_tensor_into_nocache(b_meta, &mut bytes[b_off..b_off + b_len])?;
+                    }
+                }
+            }
+            let enc = self.ctx.device.encode()?;
+            for &(start, count) in slices {
+                let w_view = self.ctx.device.buffer_view(
+                    &oneshot,
+                    start * w_row_bytes,
+                    count * w_row_bytes,
+                )?;
+                let s_view = self.ctx.device.buffer_view(
+                    &oneshot,
+                    s_off + start * m_row_bytes,
+                    count * m_row_bytes,
+                )?;
+                let b_view = self.ctx.device.buffer_view(
+                    &oneshot,
+                    b_off + start * m_row_bytes,
+                    count * m_row_bytes,
+                )?;
+                let dst = alloc_slice(count)?;
+                match &dst {
+                    PlanarAffineWeight::Q6(q6) => encode_q6_repack_planar_g64(
+                        &enc,
+                        count,
+                        spec.in_features,
+                        group_size,
+                        &w_view,
+                        &s_view,
+                        &b_view,
+                        q6,
+                    )?,
+                    PlanarAffineWeight::Q8(q8) => encode_q8_repack_planar_g64(
+                        &enc,
+                        count,
+                        spec.in_features,
+                        group_size,
+                        &w_view,
+                        &s_view,
+                        &b_view,
+                        q8,
+                    )?,
+                    PlanarAffineWeight::Bf16(_) => unreachable!(),
+                }
+                results.push(dst);
+            }
+            enc.finish()?;
+        }
+
+        Ok(Some(results))
+    }
+}
+
+impl Drop for PlanarRepackBatch<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 

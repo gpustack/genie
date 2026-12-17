@@ -2189,7 +2189,7 @@ inline void relpos_moe_store_w2_vec4(device bfloat* dst, float4 v) {
         bfloat4(bfloat(v.x), bfloat(v.y), bfloat(v.z), bfloat(v.w));
 }
 
-template <bool IS_W13, typename OutT, bool IS_INDEXED>
+template <bool IS_W13, typename OutT, bool IS_INDEXED, bool HAS_UPPER_HALF = true>
 inline void moe_gemm_q4_tensor_sk4_m16_impl(
     device const half* act_in,
     device const uint* packed,
@@ -2246,13 +2246,16 @@ inline void moe_gemm_q4_tensor_sk4_m16_impl(
     device const ushort* b_lane_ptr = biases + sb_off;
 
     const bool has_r0 = (cy < row_count);
-    const bool has_r1 = (cy + 8u < row_count);
+    const bool has_r1 = HAS_UPPER_HALF && (cy + 8u < row_count);
     const uint r0 = min(cy, row_count - 1u);
-    const uint r1 = min(cy + 8u, row_count - 1u);
+    const uint r1 = HAS_UPPER_HALF ? min(cy + 8u, row_count - 1u) : 0u;
     const uint src_r0 = IS_INDEXED ? grouped_tokens[row_start + r0] : (row_start + r0);
-    const uint src_r1 = IS_INDEXED ? grouped_tokens[row_start + r1] : (row_start + r1);
+    const uint src_r1 = HAS_UPPER_HALF
+        ? (IS_INDEXED ? grouped_tokens[row_start + r1] : (row_start + r1))
+        : 0u;
     device const half* a_ptr0 = act_in + ulong(src_r0) * ulong(in_features) + ulong(cx * 16u);
-    device const half* a_ptr1 = act_in + ulong(src_r1) * ulong(in_features) + ulong(cx * 16u);
+    device const half* a_ptr1 =
+        HAS_UPPER_HALF ? (act_in + ulong(src_r1) * ulong(in_features) + ulong(cx * 16u)) : nullptr;
 
     using ct_a_t = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
     using ct_b_t = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
@@ -2277,9 +2280,11 @@ inline void moe_gemm_q4_tensor_sk4_m16_impl(
             ct_b[12] = db3.x; ct_b[13] = db3.y; ct_b[14] = db3.z; ct_b[15] = db3.w;                                    \
             const ulong a_off = (A_BASE) + ulong((T_IDX) * 4u);                                                        \
             const half4 a0 = has_r0 ? *reinterpret_cast<device const half4*>(a_ptr0 + a_off) : half4(0.0h);            \
-            const half4 a1 = has_r1 ? *reinterpret_cast<device const half4*>(a_ptr1 + a_off) : half4(0.0h);            \
             ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;                                            \
-            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;                                            \
+            if constexpr (HAS_UPPER_HALF) {                                                                            \
+                const half4 a1 = has_r1 ? *reinterpret_cast<device const half4*>(a_ptr1 + a_off) : half4(0.0h);        \
+                ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;                                        \
+            }                                                                                                          \
             op.run(ct_a, ct_b, acc);                                                                                   \
         }
 
@@ -2315,28 +2320,53 @@ inline void moe_gemm_q4_tensor_sk4_m16_impl(
     }
     #undef RELPOS_MOE_SK4_STEP
 
-    const uint sg_base = uint(sg) * 128u;
-    #pragma unroll
-    for (uint r = 0u; r < 2u; ++r) {
-        const uint r_local = r * 8u + cy;
+    float4 sum4;
+    uint r_out;
+    uint n0;
+    if constexpr (HAS_UPPER_HALF) {
+        const uint sg_base = uint(sg) * 128u;
         #pragma unroll
-        for (uint half_n = 0u; half_n < 2u; ++half_n) {
-            const uint c_vec = half_n * 4u + cx;
-            const int e0 = int(half_n * 8u + r * 4u);
-            part4[sg_base + r_local * 8u + c_vec] =
-                float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint r_local = r * 8u + cy;
+            #pragma unroll
+            for (uint half_n = 0u; half_n < 2u; ++half_n) {
+                const uint c_vec = half_n * 4u + cx;
+                const int e0 = int(half_n * 8u + r * 4u);
+                part4[sg_base + r_local * 8u + c_vec] =
+                    float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint r_out = tid >> 3u;
-    const uint n0 = col_base + (tid & 7u) * 4u;
-    if (r_out >= row_count || n0 >= out_features) {
-        return;
-    }
+        r_out = tid >> 3u;
+        n0 = col_base + (tid & 7u) * 4u;
+        if (r_out >= row_count || n0 >= out_features) {
+            return;
+        }
+        sum4 = (part4[tid] + part4[128u + tid]) + (part4[256u + tid] + part4[384u + tid]);
+    } else {
+        const uint sg_base = uint(sg) * 64u;
+        if (cy < row_count) {
+            #pragma unroll
+            for (uint half_n = 0u; half_n < 2u; ++half_n) {
+                const uint c_vec = half_n * 4u + cx;
+                const int e0 = int(half_n * 8u);
+                part4[sg_base + cy * 8u + c_vec] =
+                    float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float4 sum4 =
-        (part4[tid] + part4[128u + tid]) + (part4[256u + tid] + part4[384u + tid]);
+        if (tid >= 64u) {
+            return;
+        }
+        r_out = tid >> 3u;
+        n0 = col_base + (tid & 7u) * 4u;
+        if (r_out >= row_count || n0 >= out_features) {
+            return;
+        }
+        sum4 = (part4[tid] + part4[64u + tid]) + (part4[128u + tid] + part4[192u + tid]);
+    }
     const uint gp = row_start + r_out;
 
     if constexpr (IS_W13) {
@@ -2441,7 +2471,252 @@ kernel void moe_gemm_w2_q4_tensor_bf16_sk4_m16(
     ushort sg [[simdgroup_index_in_threadgroup]]
 ) {
     alignas(16) threadgroup float4 part4[4u * 128u];
-    moe_gemm_q4_tensor_sk4_m16_impl<false, bfloat, false>(
+    moe_gemm_q4_tensor_sk4_m16_impl<false, bfloat, false, true>(
+        inter_half, packed, scales, biases, tile_descs, grouped_weights,
+        expert_y_bf16, p, tgpig, lane, sg, part4);
+}
+
+static inline float relpos_moe_q4_dot8_h2(uint bits, float4 lo, float4 hi, float acc) {
+#pragma clang fp reassociate(off) contract(off)
+    const half2 q04 = as_type<half2>((bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q15 = as_type<half2>((bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    const uint hi_bits = bits >> 8u;
+    const half2 q26 = as_type<half2>((hi_bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q37 = as_type<half2>((hi_bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    acc = fma(lo.x, float(q04.x), acc);
+    acc = fma(lo.y, float(q15.x), acc);
+    acc = fma(lo.z, float(q26.x), acc);
+    acc = fma(lo.w, float(q37.x), acc);
+    acc = fma(hi.x, float(q04.y), acc);
+    acc = fma(hi.y, float(q15.y), acc);
+    acc = fma(hi.z, float(q26.y), acc);
+    acc = fma(hi.w, float(q37.y), acc);
+    return acc;
+}
+
+static inline void relpos_moe_q4_dot8_h2_r2(uint bits,
+                                            float4 lo0,
+                                            float4 hi0,
+                                            float4 lo1,
+                                            float4 hi1,
+                                            thread float& acc0,
+                                            thread float& acc1) {
+#pragma clang fp reassociate(off) contract(off)
+    const half2 q04 = as_type<half2>((bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q15 = as_type<half2>((bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    const uint hi_bits = bits >> 8u;
+    const half2 q26 = as_type<half2>((hi_bits & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    const half2 q37 = as_type<half2>((hi_bits & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    const float f0 = float(q04.x);
+    const float f1 = float(q15.x);
+    const float f2 = float(q26.x);
+    const float f3 = float(q37.x);
+    const float f4 = float(q04.y);
+    const float f5 = float(q15.y);
+    const float f6 = float(q26.y);
+    const float f7 = float(q37.y);
+    acc0 = fma(lo0.x, f0, acc0);
+    acc0 = fma(lo0.y, f1, acc0);
+    acc0 = fma(lo0.z, f2, acc0);
+    acc0 = fma(lo0.w, f3, acc0);
+    acc0 = fma(hi0.x, f4, acc0);
+    acc0 = fma(hi0.y, f5, acc0);
+    acc0 = fma(hi0.z, f6, acc0);
+    acc0 = fma(hi0.w, f7, acc0);
+    acc1 = fma(lo1.x, f0, acc1);
+    acc1 = fma(lo1.y, f1, acc1);
+    acc1 = fma(lo1.z, f2, acc1);
+    acc1 = fma(lo1.w, f3, acc1);
+    acc1 = fma(hi1.x, f4, acc1);
+    acc1 = fma(hi1.y, f5, acc1);
+    acc1 = fma(hi1.z, f6, acc1);
+    acc1 = fma(hi1.w, f7, acc1);
+}
+
+__attribute__((noinline)) static void relpos_moe_w2_q4_gemv_r2_impl(
+    device const half* inter_half,
+    device const uint* packed,
+    device const ushort* scales,
+    device const ushort* biases,
+    uint4 desc_row,
+    device const float* grouped_weights,
+    device bfloat* expert_y_bf16,
+    constant RelPosMoeTensorExecParams& p,
+    uint col_tile_x,
+    uint tid
+) {
+    const uint eid = desc_row.x;
+    const uint row_start = desc_row.y;
+    const uint row_count = desc_row.z;
+    const uint pair_local = tid >> 3u;
+    const uint sub = tid & 7u;
+    const uint col0 = col_tile_x * 32u + pair_local * 2u;
+    if (row_count == 0u || col0 >= p.hidden_size) {
+        return;
+    }
+    const bool has_col1 = (col0 + 1u) < p.hidden_size;
+    const uint col1 = has_col1 ? (col0 + 1u) : col0;
+
+    const uint in_f = p.intermediate_size;
+    const uint chunks32 = in_f >> 5u;
+    const uint groups_per_row = in_f >> 6u;
+    const ulong words_per_row = ulong(groups_per_row) * 8ul;
+    const ulong exp_base = ulong(eid) * ulong(p.hidden_size);
+    const ulong row0 = exp_base + ulong(col0);
+    const ulong row1 = exp_base + ulong(col1);
+
+    device const uint* w0_ptr = packed + row0 * words_per_row;
+    device const ushort* s0_ptr = scales + row0 * ulong(groups_per_row);
+    device const ushort* b0_ptr = biases + row0 * ulong(groups_per_row);
+    device const uint* w1_ptr = packed + row1 * words_per_row;
+    device const ushort* s1_ptr = scales + row1 * ulong(groups_per_row);
+    device const ushort* b1_ptr = biases + row1 * ulong(groups_per_row);
+
+    device const half* x0_row = inter_half + ulong(row_start) * ulong(in_f);
+
+    if (row_count == 1u) {
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        for (uint c32 = sub; c32 < chunks32; c32 += 8u) {
+            const uint g = c32 >> 1u;
+            const ulong w_off = ulong(c32) * 4ul;
+            const uint4 w0 = *reinterpret_cast<device const uint4*>(w0_ptr + w_off);
+            const uint4 w1 = *reinterpret_cast<device const uint4*>(w1_ptr + w_off);
+            const float sc0 = as_type<float>(uint(s0_ptr[g]) << 16u);
+            const float bi0 = as_type<float>(uint(b0_ptr[g]) << 16u);
+            const float sc1 = as_type<float>(uint(s1_ptr[g]) << 16u);
+            const float bi1 = as_type<float>(uint(b1_ptr[g]) << 16u);
+            device const half4* xv =
+                reinterpret_cast<device const half4*>(x0_row + ulong(c32 * 32u));
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            float4 sx = float4(0.0f);
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const float4 x_lo = float4(xv[2u * i]);
+                const float4 x_hi = float4(xv[2u * i + 1u]);
+                sx += x_lo + x_hi;
+                d0 = relpos_moe_q4_dot8_h2(w0[i], x_lo, x_hi, d0);
+                d1 = relpos_moe_q4_dot8_h2(w1[i], x_lo, x_hi, d1);
+            }
+            const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+            a0 = fma(d0, sc0, fma(sum_x, bi0, a0));
+            a1 = fma(d1, sc1, fma(sum_x, bi1, a1));
+        }
+        a0 += simd_shuffle_xor(a0, ushort(4));
+        a1 += simd_shuffle_xor(a1, ushort(4));
+        a0 += simd_shuffle_xor(a0, ushort(2));
+        a1 += simd_shuffle_xor(a1, ushort(2));
+        a0 += simd_shuffle_xor(a0, ushort(1));
+        a1 += simd_shuffle_xor(a1, ushort(1));
+        if (sub == 0u) {
+            const float rw = grouped_weights[row_start];
+            const ulong dst = ulong(row_start) * ulong(p.hidden_size) + ulong(col0);
+            if (has_col1) {
+                *reinterpret_cast<device bfloat2*>(expert_y_bf16 + dst) =
+                    bfloat2(bfloat(a0 * rw), bfloat(a1 * rw));
+            } else {
+                expert_y_bf16[dst] = bfloat(a0 * rw);
+            }
+        }
+        return;
+    }
+
+    device const half* x1_row = inter_half + ulong(row_start + 1u) * ulong(in_f);
+    float a00 = 0.0f;
+    float a01 = 0.0f;
+    float a10 = 0.0f;
+    float a11 = 0.0f;
+    for (uint c32 = sub; c32 < chunks32; c32 += 8u) {
+        const uint g = c32 >> 1u;
+        const ulong w_off = ulong(c32) * 4ul;
+        const uint4 w0 = *reinterpret_cast<device const uint4*>(w0_ptr + w_off);
+        const uint4 w1 = *reinterpret_cast<device const uint4*>(w1_ptr + w_off);
+        const float sc0 = as_type<float>(uint(s0_ptr[g]) << 16u);
+        const float bi0 = as_type<float>(uint(b0_ptr[g]) << 16u);
+        const float sc1 = as_type<float>(uint(s1_ptr[g]) << 16u);
+        const float bi1 = as_type<float>(uint(b1_ptr[g]) << 16u);
+        device const half4* xv0 = reinterpret_cast<device const half4*>(x0_row + ulong(c32 * 32u));
+        device const half4* xv1 = reinterpret_cast<device const half4*>(x1_row + ulong(c32 * 32u));
+        float d00 = 0.0f;
+        float d01 = 0.0f;
+        float d10 = 0.0f;
+        float d11 = 0.0f;
+        float4 sx0 = float4(0.0f);
+        float4 sx1 = float4(0.0f);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float4 x0_lo = float4(xv0[2u * i]);
+            const float4 x0_hi = float4(xv0[2u * i + 1u]);
+            const float4 x1_lo = float4(xv1[2u * i]);
+            const float4 x1_hi = float4(xv1[2u * i + 1u]);
+            sx0 += x0_lo + x0_hi;
+            sx1 += x1_lo + x1_hi;
+            relpos_moe_q4_dot8_h2_r2(w0[i], x0_lo, x0_hi, x1_lo, x1_hi, d00, d10);
+            relpos_moe_q4_dot8_h2_r2(w1[i], x0_lo, x0_hi, x1_lo, x1_hi, d01, d11);
+        }
+        const float sum_x0 = (sx0.x + sx0.y) + (sx0.z + sx0.w);
+        const float sum_x1 = (sx1.x + sx1.y) + (sx1.z + sx1.w);
+        a00 = fma(d00, sc0, fma(sum_x0, bi0, a00));
+        a01 = fma(d01, sc1, fma(sum_x0, bi1, a01));
+        a10 = fma(d10, sc0, fma(sum_x1, bi0, a10));
+        a11 = fma(d11, sc1, fma(sum_x1, bi1, a11));
+    }
+    a00 += simd_shuffle_xor(a00, ushort(4));
+    a01 += simd_shuffle_xor(a01, ushort(4));
+    a10 += simd_shuffle_xor(a10, ushort(4));
+    a11 += simd_shuffle_xor(a11, ushort(4));
+    a00 += simd_shuffle_xor(a00, ushort(2));
+    a01 += simd_shuffle_xor(a01, ushort(2));
+    a10 += simd_shuffle_xor(a10, ushort(2));
+    a11 += simd_shuffle_xor(a11, ushort(2));
+    a00 += simd_shuffle_xor(a00, ushort(1));
+    a01 += simd_shuffle_xor(a01, ushort(1));
+    a10 += simd_shuffle_xor(a10, ushort(1));
+    a11 += simd_shuffle_xor(a11, ushort(1));
+    if (sub == 0u) {
+        const float rw0 = grouped_weights[row_start];
+        const float rw1 = grouped_weights[row_start + 1u];
+        const ulong dst0 = ulong(row_start) * ulong(p.hidden_size) + ulong(col0);
+        const ulong dst1 = dst0 + ulong(p.hidden_size);
+        if (has_col1) {
+            *reinterpret_cast<device bfloat2*>(expert_y_bf16 + dst0) =
+                bfloat2(bfloat(a00 * rw0), bfloat(a01 * rw0));
+            *reinterpret_cast<device bfloat2*>(expert_y_bf16 + dst1) =
+                bfloat2(bfloat(a10 * rw1), bfloat(a11 * rw1));
+        } else {
+            expert_y_bf16[dst0] = bfloat(a00 * rw0);
+            expert_y_bf16[dst1] = bfloat(a10 * rw1);
+        }
+    }
+}
+
+/// `_r8` (`HAS_UPPER_HALF = false`, `4.0 KiB` `part4[4 * 64]` -> `8` TGs/core on Apple10)
+/// specialization of `moe_gemm_w2_q4_tensor_bf16_sk4_m16` for `num_tokens in 2..=8`
+/// (`max_tile_rows <= 8`). Routes `row_count <= 2` active experts to the zero-SRAM quarter-warp
+/// register GEMV fast path.
+kernel void moe_gemm_w2_q4_tensor_bf16_sk4_r8(
+    device const half* inter_half [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]],
+    device const ushort* biases [[buffer(3)]],
+    device const uint4* tile_descs [[buffer(4)]],
+    device const float* grouped_weights [[buffer(5)]],
+    device bfloat* expert_y_bf16 [[buffer(6)]],
+    constant RelPosMoeTensorExecParams& p [[buffer(7)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup float4 part4[4u * 64u];
+    const uint4 desc_row = tile_descs[tgpig.y];
+    if (desc_row.z <= 2u && ((p.intermediate_size & 63u) == 0u)) {
+        relpos_moe_w2_q4_gemv_r2_impl(
+            inter_half, packed, scales, biases, desc_row, grouped_weights,
+            expert_y_bf16, p, tgpig.x, uint(sg) * 32u + uint(lane));
+        return;
+    }
+    moe_gemm_q4_tensor_sk4_m16_impl<false, bfloat, false, false>(
         inter_half, packed, scales, biases, tile_descs, grouped_weights,
         expert_y_bf16, p, tgpig, lane, sg, part4);
 }

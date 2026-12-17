@@ -215,6 +215,7 @@ impl KernelFamily {
             | "bf16_f32a_matmul_tensor_s16"
             | "bf16_router_shared_gate_f16x_f32"
             | "bf16_router_shared_gate_f16x_r16_f32"
+            | "bf16_router_shared_gate_mma_f32"
             | "moe_gather_x_half_f32"
             | "moe_gather_x_half_f16"
             | "moe_gemm_w13_situ_q4_tensor_m128"
@@ -318,6 +319,8 @@ impl KernelFamily {
             | "q8_planar_matmul_tensor_f16a_bf16_sk8_m16"
             | "q8_planar_matmul_tensor_bf16a_sk8_m16"
             | "q8_planar_matmul_tensor_bf16a_bf16_sk8_m16"
+            | "hc_up_gated_mix_planar_q8_r8"
+            | "q8_planar_hc_down_silu_inject_tensor_r8_sk8"
             | "planar_sibling_matmul_tensor_f16a_sk4_r8"
             | "planar_sibling_matmul_tensor_f16a_sk8_r8"
             | "planar_sibling_matmul_tensor_f16a_sk4_m16"
@@ -349,6 +352,8 @@ impl KernelFamily {
             | "bf16_planar_sibling_matmul_tensor_f16a_sk4_m16"
             | "bf16_planar_sibling_matmul_tensor_f16a_sk4_r32"
             | "bf16_planar_sibling_matmul_tensor_f16a_sk8_r8"
+            | "bf16_planar_gemv_r1_f32"
+            | "bf16_planar_sibling_gemv_r1_f32"
             | "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_m16_to_f16"
             | "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_r32_to_f16"
             | "q4_matmul_tensor_w4a8"
@@ -681,8 +686,12 @@ impl KernelFamily {
             | "moe_gemm_w2_u8_bf16_tensor_m16"
             | "moe_gemm_split_gate_up_situ_q4_tensor_sk4_m16"
             | "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_m16"
+            | "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_r8"
+            | "moe_gemm_split_q4_chained_tensor_sk4_r8"
             | "moe_gemm_w2_u8_q4_tensor_sk4_m16"
             | "moe_gemm_w2_u8_q4_tensor_bf16_sk4_m16"
+            | "moe_gemm_w2_q4_tensor_bf16_sk4_m16"
+            | "moe_gemm_w2_q4_tensor_bf16_sk4_r8"
             | "bf16_matmul_tensor"
             | "bf16_matmul_tensor_m32"
             | "bf16_matmul_tensor_bias_bf16"
@@ -2296,8 +2305,13 @@ mod tests {
             "bf16_planar_sibling_matmul_tensor_f16a_sk4_m16",
             "bf16_planar_sibling_matmul_tensor_f16a_sk4_r32",
             "bf16_planar_sibling_matmul_tensor_f16a_sk8_r8",
+            "bf16_planar_gemv_r1_f32",
+            "bf16_planar_sibling_gemv_r1_f32",
             "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_m16_to_f16",
             "bf16_planar_gate_up_swiglu_gated_tensor_f16a_sk8_r32_to_f16",
+            "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_r8",
+            "moe_gemm_split_q4_chained_tensor_sk4_r8",
+            "moe_gemm_w2_q4_tensor_bf16_sk4_r8",
         ] {
             assert_eq!(
                 KernelFamily::classify(kernel),
