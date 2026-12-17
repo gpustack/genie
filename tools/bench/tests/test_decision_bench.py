@@ -970,6 +970,65 @@ class DecisionBenchTests(unittest.TestCase):
             resolved = prepare_models(cfg, model=MODEL_CATALOG["clef-flash"])
             self.assertEqual(resolved, {"genie": ckpt.resolve()})
 
+    def test_typed_decisions_handles_malformed_rows_and_perf_suite_handles_transient_errors(self) -> None:
+        from bench.systemone_eval import run_systemone_perf_suite, run_typed_decisions_suite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = parse_config([
+                "--home", str(root / "home"),
+                "--model", "clef-flash",
+                "--engines", "genie",
+                "--reps", "1",
+                "--eval-concurrency", "2",
+            ])
+
+            malformed_rows = [
+                # Missing required "state" key
+                {"id": "bad_missing_state", "workflow": "wf_bad", "questions": "{}", "gold": "{}"},
+                # Non-dict "gold"
+                {"id": "bad_gold_list", "workflow": "wf_bad", "state": "{}", "questions": "{}", "gold": "[1, 2]"},
+                # Valid row
+                {
+                    "id": "good_row",
+                    "workflow": "wf_ok",
+                    "state": '{"text": "ok"}',
+                    "questions": '{"q1": {"type": "noul"}}',
+                    "gold": '{"q1": {"type": "noul", "probabilities": {"true": 1.0, "false": 0.0}}}',
+                },
+            ]
+
+            def _fake_send_td(*, port: int, payload: dict[str, Any], **_kwargs: Any) -> tuple[dict[str, Any], float]:
+                return ({"answers": {"q1": {"type": "noul", "noul": 0.9}}}, 5.0)
+
+            with (
+                mock.patch("bench.systemone_eval.load_pinned_dataset_rows", return_value=malformed_rows),
+                mock.patch("bench.systemone_eval.send_systemone_request", side_effect=_fake_send_td),
+            ):
+                td_metrics, td_records = run_typed_decisions_suite(port=1, model_id="clef-flash", config=cfg)
+
+            self.assertEqual(td_metrics["decision_typed_decisions_cases"], 3)
+            self.assertEqual(td_metrics["decision_typed_decisions_graded_cases"], 1)
+            self.assertEqual(td_metrics["decision_typed_decisions_errors"], 2)
+            self.assertEqual(len(td_records), 1)
+            self.assertTrue(td_records[0]["passed"])
+
+            # Perf suite tolerates transient errors without aborting remaining phases.
+            calls = {"n": 0}
+
+            def _flaky_send_perf(*, port: int, payload: dict[str, Any], **_kwargs: Any) -> tuple[dict[str, Any], float]:
+                calls["n"] += 1
+                if calls["n"] in (1, 10):
+                    raise RuntimeError("transient connection reset")
+                return ({"usage": {"input_tokens": 1200}}, 4.5)
+
+            with mock.patch("bench.systemone_eval.send_systemone_request", side_effect=_flaky_send_perf):
+                perf_metrics = run_systemone_perf_suite(port=1, model_id="clef-flash", config=cfg)
+
+            self.assertEqual(perf_metrics["systemone_errors"], 2)
+            self.assertGreater(perf_metrics["systemone_fanout_1_p50_ms"], 0.0)
+            self.assertGreater(perf_metrics["systemone_conc_8_qps"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

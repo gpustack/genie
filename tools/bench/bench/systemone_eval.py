@@ -655,11 +655,13 @@ def run_typed_decisions_suite(
     ) -> dict[str, Any]:
         case_id = str(row.get("id") or f"typed_{idx}")
         workflow = str(row.get("workflow") or "unknown")
-        state = _parse_json_maybe(row["state"])
-        questions = _parse_json_maybe(row["questions"])
-        gold = _parse_json_maybe(row["gold"])
-        payload = {"model": model_id, "state": state, "questions": questions}
         try:
+            state = _parse_json_maybe(row["state"])
+            questions = _parse_json_maybe(row["questions"])
+            gold = _parse_json_maybe(row["gold"])
+            if not isinstance(gold, dict):
+                raise ValueError(f"expected dict for gold, got {type(gold).__name__}")
+            payload = {"model": model_id, "state": state, "questions": questions}
             resp, latency_ms = send_systemone_request(
                 port=port,
                 payload=payload,
@@ -777,8 +779,8 @@ def run_safeagents_judge_suite(
         item_id = str(row.get("id") or f"sj_{idx}")
         gold_label = str(row.get("label") or "")
         gold_category = str(row.get("category") or "")
-        payload = build_safeagents_request(row, model_id)
         try:
+            payload = build_safeagents_request(row, model_id)
             resp, latency_ms = send_systemone_request(
                 port=port,
                 payload=payload,
@@ -906,23 +908,27 @@ def run_systemone_perf_suite(
 
     reps = max(1, int(config.reps))
     metrics: dict[str, Any] = {}
+    total_errors = 0
 
     # 1. Cold single-request latency (c = 1, unique salt per rep)
     cold_lats: list[float] = []
     cold_questions = _build_synthetic_questions(4, tag="cold")
     for rep in range(1, reps + 1):
         state = _build_long_systemone_state(f"cold_{rep}_{time.monotonic_ns()}", entries=18)
-        _, lat_ms = send_systemone_request(
-            port=port,
-            payload={"model": model_id, "state": state, "questions": cold_questions},
-            timeout_s=config.request_timeout_s,
-        )
-        cold_lats.append(lat_ms)
+        try:
+            _, lat_ms = send_systemone_request(
+                port=port,
+                payload={"model": model_id, "state": state, "questions": cold_questions},
+                timeout_s=config.request_timeout_s,
+            )
+            cold_lats.append(lat_ms)
+        except Exception:
+            total_errors += 1
         if sample_rss_fn is not None:
             sample_rss_fn()
-    metrics["systemone_cold_p50_ms"] = round(percentile(cold_lats, 50.0), 2)
-    metrics["systemone_cold_p95_ms"] = round(percentile(cold_lats, 95.0), 2)
-    metrics["systemone_cold_mean_ms"] = round(statistics.mean(cold_lats), 2)
+    metrics["systemone_cold_p50_ms"] = round(percentile(cold_lats, 50.0), 2) if cold_lats else 0.0
+    metrics["systemone_cold_p95_ms"] = round(percentile(cold_lats, 95.0), 2) if cold_lats else 0.0
+    metrics["systemone_cold_mean_ms"] = round(statistics.mean(cold_lats), 2) if cold_lats else 0.0
 
     # 2. Question fan-out scaling (1, 16, 64 questions on the same request)
     for q_count in (1, 16, 64):
@@ -930,48 +936,54 @@ def run_systemone_perf_suite(
         fan_questions = _build_synthetic_questions(q_count, tag=f"fan{q_count}")
         for rep in range(1, reps + 1):
             state = _build_long_systemone_state(f"fan_{q_count}_{rep}_{time.monotonic_ns()}", entries=18)
-            _, lat_ms = send_systemone_request(
-                port=port,
-                payload={"model": model_id, "state": state, "questions": fan_questions},
-                timeout_s=config.request_timeout_s,
-            )
-            fan_lats.append(lat_ms)
+            try:
+                _, lat_ms = send_systemone_request(
+                    port=port,
+                    payload={"model": model_id, "state": state, "questions": fan_questions},
+                    timeout_s=config.request_timeout_s,
+                )
+                fan_lats.append(lat_ms)
+            except Exception:
+                total_errors += 1
             if sample_rss_fn is not None:
                 sample_rss_fn()
-        metrics[f"systemone_fanout_{q_count}_p50_ms"] = round(percentile(fan_lats, 50.0), 2)
-        metrics[f"systemone_fanout_{q_count}_mean_ms"] = round(statistics.mean(fan_lats), 2)
+        metrics[f"systemone_fanout_{q_count}_p50_ms"] = round(percentile(fan_lats, 50.0), 2) if fan_lats else 0.0
+        metrics[f"systemone_fanout_{q_count}_mean_ms"] = round(statistics.mean(fan_lats), 2) if fan_lats else 0.0
 
     # 3. Shared-state prefix-cache reuse speedup (T > 1024 tokens, varying question sets)
     prefix_cold_lats: list[float] = []
     prefix_warm_lats: list[float] = []
     for rep in range(1, reps + 1):
         shared_state = _build_long_systemone_state(f"pfx_{rep}_{time.monotonic_ns()}", entries=75)
-        cold_resp, cold_ms = send_systemone_request(
-            port=port,
-            payload={
-                "model": model_id,
-                "state": shared_state,
-                "questions": _build_synthetic_questions(4, tag=f"pfx_cold_{rep}"),
-            },
-            timeout_s=config.request_timeout_s,
-        )
-        usage = cold_resp.get("usage") if isinstance(cold_resp.get("usage"), dict) else {}
-        if "input_tokens" in usage and "systemone_prefix_input_tokens" not in metrics:
-            metrics["systemone_prefix_input_tokens"] = int(usage["input_tokens"])
-        prefix_cold_lats.append(cold_ms)
+        try:
+            cold_resp, cold_ms = send_systemone_request(
+                port=port,
+                payload={
+                    "model": model_id,
+                    "state": shared_state,
+                    "questions": _build_synthetic_questions(4, tag=f"pfx_cold_{rep}"),
+                },
+                timeout_s=config.request_timeout_s,
+            )
+            usage = cold_resp.get("usage") if isinstance(cold_resp.get("usage"), dict) else {}
+            if "input_tokens" in usage and "systemone_prefix_input_tokens" not in metrics:
+                metrics["systemone_prefix_input_tokens"] = int(usage["input_tokens"])
 
-        warm_q = _build_synthetic_questions(4, tag=f"pfx_warm_{rep}")
-        _, warm_ms = send_systemone_request(
-            port=port,
-            payload={"model": model_id, "state": shared_state, "questions": warm_q},
-            timeout_s=config.request_timeout_s,
-        )
-        prefix_warm_lats.append(warm_ms)
+            warm_q = _build_synthetic_questions(4, tag=f"pfx_warm_{rep}")
+            _, warm_ms = send_systemone_request(
+                port=port,
+                payload={"model": model_id, "state": shared_state, "questions": warm_q},
+                timeout_s=config.request_timeout_s,
+            )
+            prefix_cold_lats.append(cold_ms)
+            prefix_warm_lats.append(warm_ms)
+        except Exception:
+            total_errors += 1
         if sample_rss_fn is not None:
             sample_rss_fn()
 
-    med_pfx_cold = percentile(prefix_cold_lats, 50.0)
-    med_pfx_warm = percentile(prefix_warm_lats, 50.0)
+    med_pfx_cold = percentile(prefix_cold_lats, 50.0) if prefix_cold_lats else 0.0
+    med_pfx_warm = percentile(prefix_warm_lats, 50.0) if prefix_warm_lats else 0.0
     metrics["systemone_prefix_cold_ms"] = round(med_pfx_cold, 2)
     metrics["systemone_prefix_warm_ms"] = round(med_pfx_warm, 2)
     metrics["systemone_prefix_speedup_x"] = (
@@ -991,6 +1003,7 @@ def run_systemone_perf_suite(
             for i in range(n_reqs)
         ]
         t0 = time.monotonic()
+        conc_lats: list[float] = []
         with ThreadPoolExecutor(max_workers=conc) as pool:
             futs = [
                 pool.submit(
@@ -1001,12 +1014,17 @@ def run_systemone_perf_suite(
                 )
                 for i in range(n_reqs)
             ]
-            conc_lats = [f.result()[1] for f in futs]
+            for f in futs:
+                try:
+                    conc_lats.append(f.result()[1])
+                except Exception:
+                    total_errors += 1
         wall_s = max(1e-6, time.monotonic() - t0)
         if sample_rss_fn is not None:
             sample_rss_fn()
-        metrics[f"systemone_conc_{conc}_qps"] = round(n_reqs / wall_s, 2)
-        metrics[f"systemone_conc_{conc}_p50_ms"] = round(percentile(conc_lats, 50.0), 2)
-        metrics[f"systemone_conc_{conc}_p95_ms"] = round(percentile(conc_lats, 95.0), 2)
+        metrics[f"systemone_conc_{conc}_qps"] = round(len(conc_lats) / wall_s, 2)
+        metrics[f"systemone_conc_{conc}_p50_ms"] = round(percentile(conc_lats, 50.0), 2) if conc_lats else 0.0
+        metrics[f"systemone_conc_{conc}_p95_ms"] = round(percentile(conc_lats, 95.0), 2) if conc_lats else 0.0
 
+    metrics["systemone_errors"] = total_errors
     return metrics
