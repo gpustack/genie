@@ -4236,7 +4236,8 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
         } => {
             if use_indexed_w13_q4 {
                 let xh = effective_x_pre_half.expect("checked Some above");
-                let use_sk4_r8 = use_sk4_m16
+                let use_sk4_r8 = allow_only_m16_up_to_63
+                    && use_sk4_m16
                     && w13_split_aligned
                     && (2..=8).contains(&num_tokens)
                     && encoder
@@ -4409,7 +4410,8 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
                     128,
                 )?;
             }
-            let use_w2_sk4_r8 = both_q4
+            let use_w2_sk4_r8 = allow_only_m16_up_to_63
+                && both_q4
                 && use_sk4_m16
                 && w2_aligned
                 && (2..=8).contains(&num_tokens)
@@ -6028,22 +6030,11 @@ fn encode_moe_bucketed_gemm_tensor_wave_inner(
                     128,
                 )?;
             }
-            let use_w2_sk4_r8 = both_q4
-                && use_sk4_m16
-                && (2..=8).contains(&num_tokens)
-                && encoder
-                    .device
-                    .pipelines
-                    .contains_key(MOE_W2_Q4_TENSOR_BF16_SK4_R8_KERNEL);
             let kernels: [&'static str; 3] = match bits {
                 4 if both_q4 && use_sk4_m16 => [
                     MOE_W2_Q4_TENSOR_BF16_KERNELS[0],
                     MOE_W2_Q4_TENSOR_BF16_KERNELS[1],
-                    if use_w2_sk4_r8 {
-                        MOE_W2_Q4_TENSOR_BF16_SK4_R8_KERNEL
-                    } else {
-                        super::relpos_attention_split::MOE_W2_Q4_TENSOR_BF16_SK4_M16_KERNEL
-                    },
+                    super::relpos_attention_split::MOE_W2_Q4_TENSOR_BF16_SK4_M16_KERNEL,
                 ],
                 4 if both_q4 => MOE_W2_Q4_TENSOR_BF16_KERNELS,
                 4 => [
