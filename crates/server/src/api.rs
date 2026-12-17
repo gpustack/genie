@@ -964,6 +964,9 @@ async fn systemone_handler(
     }
     // Estimate input tokens from the original wire body BEFORE inlining remote
     // image URLs so fetched image bytes are not subtracted from `body.len()`.
+    // Bounded URL validation/fetching also runs intentionally before waking so
+    // malformed URLs fail fast with 400 without triggering a GPU wake or
+    // multi-GB uncached HF snapshot download.
     let estimated_tokens = systemone::estimate_systemone_tokens(&body, &request);
     if let Err(error) = resolve_systemone_image_references(&mut request).await {
         return error.into_response();

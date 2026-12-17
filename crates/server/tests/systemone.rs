@@ -204,7 +204,7 @@ enum SleepingSlot {
 }
 
 struct TrackedSlot {
-    entry: ModelEntry,
+    entry: Mutex<ModelEntry>,
     runtime: SleepingSlot,
     wake_count: AtomicUsize,
     try_acquire_count: AtomicUsize,
@@ -236,7 +236,7 @@ impl SleepingMultiRouter {
         self.slots.lock().unwrap().insert(
             id.to_string(),
             Arc::new(TrackedSlot {
-                entry,
+                entry: Mutex::new(entry),
                 runtime: SleepingSlot::Generation(engine),
                 wake_count: AtomicUsize::new(0),
                 try_acquire_count: AtomicUsize::new(0),
@@ -249,7 +249,7 @@ impl SleepingMultiRouter {
         self.slots.lock().unwrap().insert(
             id.to_string(),
             Arc::new(TrackedSlot {
-                entry,
+                entry: Mutex::new(entry),
                 runtime: SleepingSlot::Decision(engine),
                 wake_count: AtomicUsize::new(0),
                 try_acquire_count: AtomicUsize::new(0),
@@ -266,7 +266,7 @@ impl SleepingMultiRouter {
         self.slots.lock().unwrap().insert(
             id.to_string(),
             Arc::new(TrackedSlot {
-                entry,
+                entry: Mutex::new(entry),
                 runtime: SleepingSlot::Decision(engine),
                 wake_count: AtomicUsize::new(0),
                 try_acquire_count: AtomicUsize::new(0),
@@ -307,7 +307,7 @@ impl ModelRouter for SleepingMultiRouter {
             .lock()
             .unwrap()
             .values()
-            .map(|slot| slot.entry.clone())
+            .map(|slot| slot.entry.lock().unwrap().clone())
             .collect()
     }
 
@@ -316,7 +316,7 @@ impl ModelRouter for SleepingMultiRouter {
             .lock()
             .unwrap()
             .get(model_id)
-            .map(|slot| slot.entry.clone())
+            .map(|slot| slot.entry.lock().unwrap().clone())
     }
 
     fn try_acquire_loaded(
@@ -352,20 +352,29 @@ impl ModelRouter for SleepingMultiRouter {
         slot.wake_count.fetch_add(1, Ordering::SeqCst);
         self.active_leases.fetch_add(1, Ordering::SeqCst);
         let lease: Box<dyn Send + Sync> = Box::new(LeaseGuard(Arc::clone(&self.active_leases)));
+        let entry_snapshot = {
+            let mut entry = slot.entry.lock().unwrap();
+            entry.kind = match &slot.runtime {
+                SleepingSlot::Generation(_) => ModelKind::Generation,
+                SleepingSlot::Decision(_) => ModelKind::Decision,
+            };
+            entry.kind_verified = true;
+            entry.clone()
+        };
         Ok(match &slot.runtime {
             SleepingSlot::Generation(engine) => ResolvedModel::generation(
-                slot.entry.id.clone(),
-                slot.entry.created,
+                entry_snapshot.id,
+                entry_snapshot.created,
                 Arc::clone(engine),
-                slot.entry.limits,
-                slot.entry.output_format,
+                entry_snapshot.limits,
+                entry_snapshot.output_format,
                 Some(lease),
             ),
             SleepingSlot::Decision(engine) => ResolvedModel::decision(
-                slot.entry.id.clone(),
-                slot.entry.created,
+                entry_snapshot.id,
+                entry_snapshot.created,
                 Arc::clone(engine),
-                slot.entry.limits,
+                entry_snapshot.limits,
                 Some(lease),
             ),
         })
@@ -1086,6 +1095,32 @@ async fn unverified_hf_decision_model_wakes_and_serves_systemone_on_first_reques
     assert_eq!(status, StatusCode::OK, "body={body}");
     assert_eq!(multi.wake_count("clef-hf-uncached"), 1);
     assert_eq!(body["answers"]["q"]["noul"], json!(0.92));
+
+    // Post-wake reconciliation updated `entry.kind = Decision, kind_verified = true`,
+    // so a subsequent `/v1/chat/completions` call is rejected pre-wake without waking again.
+    let reconciled = multi
+        .lookup_model("clef-hf-uncached")
+        .expect("entry exists");
+    assert_eq!(reconciled.kind, ModelKind::Decision);
+    assert!(reconciled.kind_verified);
+    let (chat_status, _, chat_body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "clef-hf-uncached",
+                    "messages": [{"role": "user", "content": "hi"}]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(chat_status, StatusCode::BAD_REQUEST, "body={chat_body}");
+    assert_eq!(multi.wake_count("clef-hf-uncached"), 1);
 }
 
 #[tokio::test]

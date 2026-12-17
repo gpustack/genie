@@ -314,7 +314,7 @@ pub fn load_persisted_registry(path: &Path) -> Result<Vec<PersistedModelSpec>, S
         let kind_verified = item
             .get("kind_verified")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         out.push(PersistedModelSpec {
             served_model_name: name.to_string(),
             arguments: args,
@@ -3745,6 +3745,17 @@ mod tests {
         let persisted_hf = load_persisted_registry(&hf_reg_path).unwrap();
         assert_eq!(persisted_hf[0].kind, ModelKind::Decision);
         assert!(persisted_hf[0].kind_verified);
+
+        // Legacy persisted registry lacking `kind_verified` defaults to `false`
+        // so upgraded uncached `hf:` Decision entries reconcile on first wake.
+        fs::write(
+            &hf_reg_path,
+            r#"{"version":1,"models":[{"served_model_name":"clef-hf","arguments":["--model-hf","org/clef-flash"],"created":1729555200,"kind":"generation"}]}"#,
+        )
+        .unwrap();
+        let legacy = load_persisted_registry(&hf_reg_path).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert!(!legacy[0].kind_verified);
         let _ = fs::remove_file(&hf_reg_path);
 
         let _ = fs::remove_file(&reg_path);
