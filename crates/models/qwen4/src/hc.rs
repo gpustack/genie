@@ -2662,13 +2662,14 @@ pub fn encode_hc_mix_prefill_with_options(
             weights.input_mix_up_planar.as_ref(),
             weights.down_and_inject_planar.as_ref(),
         ) {
+            let (inj_streams, _) = weights.planar_q8_r8_inj_streams();
             let down_spec = match &weights.layout {
                 HcGpuLayout::Folded { .. } => {
                     let dst = inject_w_out.ok_or_else(|| HcError::InvalidShape {
                         context: "encode_hc_mix",
                         detail: "Folded HC layout requires inject_w_out buffer".to_owned(),
                     })?;
-                    Some((weights.hc_count, Some(dst), None))
+                    Some((inj_streams, Some(dst), None))
                 }
                 HcGpuLayout::MixOnly { .. } => {
                     if inject_w_out.is_some() {
@@ -2677,7 +2678,7 @@ pub fn encode_hc_mix_prefill_with_options(
                             detail: "MixOnly HC layout must not receive inject_w_out".to_owned(),
                         });
                     }
-                    Some((0usize, None, None))
+                    Some((inj_streams, None, None))
                 }
                 HcGpuLayout::Separate {
                     inject:
@@ -2693,7 +2694,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         detail: "Separate HC layout requires inject_w_out buffer".to_owned(),
                     })?;
                     Some((
-                        0usize,
+                        inj_streams,
                         None,
                         Some((inject_w, inj_w, *inj_out, *inj_in, dst)),
                     ))
@@ -3690,6 +3691,23 @@ impl HcGpuWeights {
                 .is_some_and(|t| t >= 256)
     }
 
+    /// Shared layout mapping for Fast Path 2a' (`q8_planar_hc_down_silu_inject_tensor_r8_sk8`).
+    ///
+    /// Returns `(inj_streams, needs_fp32_normed)`:
+    /// - `Folded` folds `hc_count` inject streams into the planar `Q8` down kernel and consumes
+    ///   only `norm_half` (`needs_fp32_normed = false`).
+    /// - `MixOnly` has `0` inject streams and consumes only `norm_half` (`needs_fp32_normed = false`).
+    /// - `Separate` runs planar `Q8` down with `0` fused inject streams, but its separate BF16
+    ///   inject projection still reads FP32 `scratch.normed` (`needs_fp32_normed = true`), so
+    ///   `preferred_norm_target` must decline `RawF16Only`.
+    fn planar_q8_r8_inj_streams(&self) -> (usize, bool) {
+        match &self.layout {
+            HcGpuLayout::Folded { .. } => (self.hc_count, false),
+            HcGpuLayout::MixOnly { .. } => (0usize, false),
+            HcGpuLayout::Separate { .. } => (0usize, true),
+        }
+    }
+
     /// Whether `scratch` satisfies every buffer-size precondition required by
     /// Fast Path 2a' (`q8_planar_hc_down_silu_inject_tensor_r8_sk8`).
     fn planar_q8_r8_scratch_fits(
@@ -3735,21 +3753,15 @@ impl HcGpuWeights {
                 });
             }
         }
-        let r8_inj_streams = match &self.layout {
-            HcGpuLayout::Folded { .. } => Some(self.hc_count),
-            HcGpuLayout::MixOnly { .. } => Some(0usize),
-            HcGpuLayout::Separate { .. } => None,
-        };
-        if let Some(inj_streams) = r8_inj_streams {
-            if self.supports_planar_q8_r8_fast_path(tokens, encoder)
-                && self.planar_q8_r8_scratch_fits(tokens, inj_streams, scratch)
-                && scratch.linear_activation.len()
-                    >= tokens * self.hc_hidden_size() * size_of::<u16>()
-            {
-                return Some(HcNormF16Target::RawF16Only {
-                    norm_half: &scratch.linear_activation,
-                });
-            }
+        let (inj_streams, needs_fp32_normed) = self.planar_q8_r8_inj_streams();
+        if !needs_fp32_normed
+            && self.supports_planar_q8_r8_fast_path(tokens, encoder)
+            && self.planar_q8_r8_scratch_fits(tokens, inj_streams, scratch)
+            && scratch.linear_activation.len() >= tokens * self.hc_hidden_size() * size_of::<u16>()
+        {
+            return Some(HcNormF16Target::RawF16Only {
+                norm_half: &scratch.linear_activation,
+            });
         }
         self.preferred_norm_f16_target(tokens, &scratch.linear_activation, &scratch.linear_row_sums)
     }
