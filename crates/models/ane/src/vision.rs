@@ -110,13 +110,20 @@ impl VisionMapping {
     }
 }
 
-/// Map one bucket of the tower.
+/// Map one bucket of the tower using the default 27B (`5120`) merger output
+/// width.
 ///
 /// The mapping is written against the tower's own block structure: a patch
 /// projection, then the blocks, then the merger. The per-block operations
 /// are listed once and carry the block count, because the twenty-seven
 /// blocks are the same program run twenty-seven times.
 pub fn mapping(bucket: Bucket) -> VisionMapping {
+    mapping_for(bucket, tower::VISION_OUT_HIDDEN)
+}
+
+/// Map one bucket of the tower for a checkpoint declaring merger output width
+/// `out_hidden_size` (e.g. `4096` on 9B / Clef-Flash or `5120` on 27B).
+pub fn mapping_for(bucket: Bucket, out_hidden_size: usize) -> VisionMapping {
     let hidden = tower::VISION_HIDDEN as u64;
     let patches = bucket.patches as u64;
     let merged = bucket.merged_tokens() as u64;
@@ -236,7 +243,7 @@ pub fn mapping(bucket: Bucket) -> VisionMapping {
         name: "merger.fc2".into(),
         mil_ops: vec!["linear".into()],
         input: vec![merged, tower::VISION_MERGER_FC_WIDTH as u64],
-        output: vec![merged, tower::VISION_OUT_HIDDEN as u64],
+        output: vec![merged, out_hidden_size as u64],
         verdict: VisionVerdict::Representable,
     });
 
@@ -361,5 +368,26 @@ mod tests {
                 operation.name
             );
         }
+    }
+
+    #[test]
+    fn mapping_for_supports_4096_width_without_breaking_5120_default() {
+        let bucket = Bucket::single(1024, 32, 32);
+        let mapped_4096 = mapping_for(bucket, 4096);
+        let fc2_4096 = mapped_4096
+            .operations
+            .iter()
+            .find(|op| op.name == "merger.fc2")
+            .expect("the merger's second projection is mapped");
+        assert_eq!(fc2_4096.output, vec![256, 4096]);
+        assert!(mapped_4096.compiles());
+
+        let mapped_5120 = mapping(bucket);
+        let fc2_5120 = mapped_5120
+            .operations
+            .iter()
+            .find(|op| op.name == "merger.fc2")
+            .expect("the merger's second projection is mapped");
+        assert_eq!(fc2_5120.output, vec![256, tower::VISION_OUT_HIDDEN as u64]);
     }
 }

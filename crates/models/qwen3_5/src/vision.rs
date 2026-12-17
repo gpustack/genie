@@ -337,7 +337,10 @@ fn block_mlp_keys(index: usize) -> [(&'static str, &'static [usize], Dtype); 4] 
     ]
 }
 
-/// The six merger tensors.
+/// The six merger tensors for the 27B (`5120`) output width.
+///
+/// For checkpoints with a different `vision_config.out_hidden_size` (such as
+/// `4096` on 9B / Clef-Flash), use [`merger_tensor_keys_for`].
 pub fn merger_tensor_keys() -> &'static [(&'static str, &'static [usize], Dtype)] {
     &[
         (
@@ -368,6 +371,43 @@ pub fn merger_tensor_keys() -> &'static [(&'static str, &'static [usize], Dtype)
         (
             "model.visual.merger.linear_fc2.bias",
             &[VISION_OUT_HIDDEN],
+            Dtype::Bf16,
+        ),
+    ]
+}
+
+/// The six merger tensors parameterized by `out_hidden_size` (e.g. `4096` for
+/// 9B / Clef-Flash or `5120` for 27B).
+pub fn merger_tensor_keys_for(out_hidden_size: usize) -> Vec<(&'static str, Vec<usize>, Dtype)> {
+    vec![
+        (
+            "model.visual.merger.norm.weight",
+            vec![VISION_MERGER_NORM_WIDTH],
+            Dtype::Bf16,
+        ),
+        (
+            "model.visual.merger.norm.bias",
+            vec![VISION_MERGER_NORM_WIDTH],
+            Dtype::Bf16,
+        ),
+        (
+            "model.visual.merger.linear_fc1.weight",
+            vec![VISION_MERGER_FC_WIDTH, VISION_MERGER_FC_WIDTH],
+            Dtype::Bf16,
+        ),
+        (
+            "model.visual.merger.linear_fc1.bias",
+            vec![VISION_MERGER_FC_WIDTH],
+            Dtype::Bf16,
+        ),
+        (
+            "model.visual.merger.linear_fc2.weight",
+            vec![out_hidden_size, VISION_MERGER_FC_WIDTH],
+            Dtype::Bf16,
+        ),
+        (
+            "model.visual.merger.linear_fc2.bias",
+            vec![out_hidden_size],
             Dtype::Bf16,
         ),
     ]
@@ -916,8 +956,22 @@ impl VisionResolverReport {
     }
 }
 
-/// Visit every entry in the schema against the open weight directory.
+/// Visit every entry in the schema against the open weight directory using
+/// the default 27B (`5120`) merger output width.
+///
+/// For checkpoints with a different `vision_config.out_hidden_size` (such as
+/// `4096` on 9B / Clef-Flash), use [`validate_visual_schema_for`].
 pub fn validate_visual_schema(
+    weights: &Weights,
+    report: &mut VisionResolverReport,
+) -> Result<(), VisionResolverError> {
+    validate_visual_schema_for(VISION_OUT_HIDDEN, weights, report)
+}
+
+/// Visit every entry in the schema against the open weight directory for a
+/// checkpoint declaring merger output width `out_hidden_size`.
+pub fn validate_visual_schema_for(
+    out_hidden_size: usize,
     weights: &Weights,
     report: &mut VisionResolverReport,
 ) -> Result<(), VisionResolverError> {
@@ -932,8 +986,8 @@ pub fn validate_visual_schema(
             report.check_one(weights, name, shape, dtype)?;
         }
     }
-    for (name, shape, dtype) in merger_tensor_keys().iter().copied() {
-        report.check_one(weights, name, shape, dtype)?;
+    for (name, shape, dtype) in merger_tensor_keys_for(out_hidden_size) {
+        report.check_one(weights, name, &shape, dtype)?;
     }
     Ok(())
 }
@@ -1231,14 +1285,21 @@ impl Default for VisionTowerConfig {
 }
 
 impl VisionTowerConfig {
-    /// Reject any dimension outside the architectural contract.
+    /// Reject any dimension outside the architectural contract for the default
+    /// 27B (`5120`) merger output width.
     pub fn validate(&self) -> Result<(), VisionTowerError> {
+        self.validate_for(VISION_OUT_HIDDEN)
+    }
+
+    /// Reject any dimension outside the architectural contract for a checkpoint
+    /// expecting merger output width `expected_out_hidden`.
+    pub fn validate_for(&self, expected_out_hidden: usize) -> Result<(), VisionTowerError> {
         check_dim("blocks", self.blocks, VISION_BLOCK_COUNT)?;
         check_dim("hidden", self.hidden, VISION_HIDDEN)?;
         check_dim("heads", self.heads, VISION_HEADS)?;
         check_dim("head_dim", self.head_dim, VISION_HEAD_DIM)?;
         check_dim("mlp", self.mlp, VISION_MLP)?;
-        check_dim("out_hidden", self.out_hidden, VISION_OUT_HIDDEN)?;
+        check_dim("out_hidden", self.out_hidden, expected_out_hidden)?;
         check_dim("merge_size", self.merge_size, VISION_MERGE_SIZE)?;
         check_dim("temporal_patch", self.temporal_patch, VISION_TEMPORAL_PATCH)?;
         check_dim("patch_size", self.patch_size, VISION_PATCH_SIZE)?;
@@ -1903,19 +1964,39 @@ pub struct VisionTowerPlan {
     pub partial_scratch_bytes: usize,
 }
 
-/// Compute the tower plan for one forward, or refuse invalid inputs.
+/// Compute the tower plan for one forward using the default 27B (`5120`)
+/// merger output width, or refuse invalid inputs.
+///
+/// For checkpoints with a different `vision_config.out_hidden_size` (such as
+/// `4096` on 9B / Clef-Flash), use [`plan_vision_tower_for`].
+pub fn plan_vision_tower(
+    grid: VisionGrid,
+    cu_seqlens: &[u32],
+) -> Result<VisionTowerPlan, VisionPlanError> {
+    plan_vision_tower_for(VISION_OUT_HIDDEN, grid, cu_seqlens)
+}
+
+/// Compute the tower plan for one forward with merger output width
+/// `out_hidden_size` (e.g. `4096` for 9B / Clef-Flash or `5120` for 27B).
 ///
 /// Validates:
+/// * `out_hidden_size` is non-zero;
 /// * the height and width each contain complete merge blocks;
 /// * `cu_seqlens` covers the grid (`cu_seqlens.last() == t * h * w`);
 /// * every derived byte size fits.
 ///
 /// The caller allocates buffers against the `*_bytes` fields, then
 /// dispatches the encode functions against an encoder.
-pub fn plan_vision_tower(
+pub fn plan_vision_tower_for(
+    out_hidden_size: usize,
     grid: VisionGrid,
     cu_seqlens: &[u32],
 ) -> Result<VisionTowerPlan, VisionPlanError> {
+    if out_hidden_size == 0 {
+        return Err(VisionPlanError::Overflow {
+            field: "output_width",
+        });
+    }
     // Grid validity (re-runs `VisionGrid::new`'s checks so the caller
     // does not have to call both).
     if grid.t == 0 || grid.h == 0 || grid.w == 0 {
@@ -1964,7 +2045,7 @@ pub fn plan_vision_tower(
             field: "merger_intermediate_bytes",
         })?;
     let merger_output_bytes = merged_rows
-        .checked_mul(VISION_OUT_HIDDEN)
+        .checked_mul(out_hidden_size)
         .and_then(|v| v.checked_mul(4))
         .ok_or(VisionPlanError::Overflow {
             field: "merger_output_bytes",
@@ -1987,11 +2068,11 @@ pub fn plan_vision_tower(
         .ok_or(VisionPlanError::Overflow {
             field: "block_scratch_bytes",
         })?;
-    let partial_scratch_bytes = max_partial_scratch_bytes(total, merged_rows)?;
+    let partial_scratch_bytes = max_partial_scratch_bytes(total, merged_rows, out_hidden_size)?;
     Ok(VisionTowerPlan {
         patch_rows: total,
         merged_rows,
-        output_width: VISION_OUT_HIDDEN,
+        output_width: out_hidden_size,
         embed_rows: total,
         block_rows: total,
         qkv: QkvLayout::architectural(),
@@ -2017,7 +2098,11 @@ pub fn plan_vision_tower(
 /// dedicated partial buffer distinct from `x` and `out`. The caller
 /// allocates one scratch of `partial_scratch_bytes` and threads it as
 /// the `partial` argument of every matmul.
-fn max_partial_scratch_bytes(total: usize, merged_rows: usize) -> Result<usize, VisionPlanError> {
+fn max_partial_scratch_bytes(
+    total: usize,
+    merged_rows: usize,
+    out_hidden_size: usize,
+) -> Result<usize, VisionPlanError> {
     // (rows, in_features, out_features) for every matmul the tower
     // issues. The patch embed, every block QKV slice, the attn.proj,
     // and the MLP fc1/fc2 run at `total` rows; the merger fc1/fc2
@@ -2029,7 +2114,7 @@ fn max_partial_scratch_bytes(total: usize, merged_rows: usize) -> Result<usize, 
         (total, VISION_HIDDEN, VISION_MLP),                 // block MLP fc1 (4304)
         (total, VISION_MLP, VISION_HIDDEN),                 // block MLP fc2 (1152)
         (merged_rows, VISION_MERGER_FC_WIDTH, VISION_MERGER_FC_WIDTH), // merger fc1 (4608 -> 4608)
-        (merged_rows, VISION_MERGER_FC_WIDTH, VISION_OUT_HIDDEN), // merger fc2 (4608 -> 5120)
+        (merged_rows, VISION_MERGER_FC_WIDTH, out_hidden_size), // merger fc2 (4608 -> out_hidden)
     ];
     let mut max_bytes = 0usize;
     for &(rows, in_features, out_features) in shapes {
@@ -2827,7 +2912,7 @@ pub fn encode_vision_merger(
                 encoder,
                 metal::nn::VISION_BF16_TENSOR_BIAS_F32_KERNEL,
                 plan.merged_rows,
-                VISION_OUT_HIDDEN,
+                plan.output_width,
                 VISION_MERGER_FC_WIDTH,
                 intermediate,
                 fc2_weight,
@@ -2850,7 +2935,7 @@ pub fn encode_vision_merger(
                 encoder,
                 metal::nn::BF16_TENSOR_BIAS_F32_KERNEL,
                 plan.merged_rows,
-                VISION_OUT_HIDDEN,
+                plan.output_width,
                 VISION_MERGER_FC_WIDTH,
                 intermediate,
                 fc2_weight,
@@ -2904,10 +2989,10 @@ pub fn encode_vision_merger(
         intermediate,
         intermediate,
     )?;
-    // fc2: [merged_rows, 4608] -> [merged_rows, 5120]
+    // fc2: [merged_rows, 4608] -> [merged_rows, plan.output_width]
     encode_bf16_tile_matmul(
         encoder,
-        Bf16TileShape::new(plan.merged_rows, VISION_MERGER_FC_WIDTH, VISION_OUT_HIDDEN)?,
+        Bf16TileShape::new(plan.merged_rows, VISION_MERGER_FC_WIDTH, plan.output_width)?,
         intermediate,
         fc2_weight,
         partial,
@@ -2915,7 +3000,7 @@ pub fn encode_vision_merger(
     )?;
     encode_vision_bias(
         encoder,
-        VisionBiasShape::new(plan.merged_rows, VISION_OUT_HIDDEN)?,
+        VisionBiasShape::new(plan.merged_rows, plan.output_width)?,
         out,
         fc2_bias,
         out,
@@ -4882,5 +4967,215 @@ mod position_tests {
         );
         // Negative control: perturbing one output element must exceed tolerance.
         assert!((got_v2[0] + 0.1 - exp_v2[0]).abs() > 2.0e-2);
+    }
+
+    #[test]
+    fn parameterized_merger_keys_and_plan_support_4096_and_5120() {
+        use super::{
+            merger_tensor_keys, merger_tensor_keys_for, plan_vision_tower, plan_vision_tower_for,
+            VisionGrid, VisionPlanError, VisionTowerConfig, VISION_MERGER_FC_WIDTH,
+            VISION_OUT_HIDDEN,
+        };
+
+        let keys_4096 = merger_tensor_keys_for(4096);
+        assert_eq!(keys_4096.len(), merger_tensor_keys().len());
+        assert_eq!(
+            keys_4096[4],
+            (
+                "model.visual.merger.linear_fc2.weight",
+                vec![4096, VISION_MERGER_FC_WIDTH],
+                crate::safetensors::Dtype::Bf16,
+            )
+        );
+        assert_eq!(
+            keys_4096[5],
+            (
+                "model.visual.merger.linear_fc2.bias",
+                vec![4096],
+                crate::safetensors::Dtype::Bf16,
+            )
+        );
+
+        let keys_5120 = merger_tensor_keys_for(VISION_OUT_HIDDEN);
+        for ((name_a, shape_a, dt_a), &(name_b, shape_b, dt_b)) in
+            keys_5120.iter().zip(merger_tensor_keys().iter())
+        {
+            assert_eq!(*name_a, name_b);
+            assert_eq!(shape_a.as_slice(), shape_b);
+            assert_eq!(*dt_a, dt_b);
+        }
+
+        let grid = VisionGrid::new(1, 16, 16).expect("valid grid");
+        let cu = [0u32, 256];
+        let plan_4096 = plan_vision_tower_for(4096, grid, &cu).expect("4096 plan");
+        let plan_5120 = plan_vision_tower(grid, &cu).expect("5120 default plan");
+        assert_eq!(plan_4096.output_width, 4096);
+        assert_eq!(plan_4096.merged_rows, 64);
+        assert_eq!(plan_4096.merger_output_bytes, 64 * 4096 * 4);
+        assert_eq!(plan_5120.output_width, VISION_OUT_HIDDEN);
+        assert_eq!(plan_5120.merger_output_bytes, 64 * VISION_OUT_HIDDEN * 4);
+        assert!(matches!(
+            plan_vision_tower_for(0, grid, &cu),
+            Err(VisionPlanError::Overflow {
+                field: "output_width"
+            })
+        ));
+
+        let cfg_4096 = VisionTowerConfig {
+            out_hidden: 4096,
+            ..VisionTowerConfig::default()
+        };
+        assert!(cfg_4096.validate_for(4096).is_ok());
+        assert!(cfg_4096.validate().is_err());
+    }
+
+    #[test]
+    fn encode_vision_merger_executes_4096_width_on_metal_matching_reference() {
+        use super::{
+            encode_vision_merger, gelu_exact, plan_vision_tower_for, VisionGrid, VISION_HIDDEN,
+            VISION_MERGER_FC_WIDTH, VISION_NORM_EPS, VISION_TOWER_KERNELS,
+        };
+        use metal::nn::Device;
+
+        let Ok(device) = Device::open(VISION_TOWER_KERNELS) else {
+            return;
+        };
+
+        // Test both non-fast-path (`merged_rows = 4 < 64`) and Apple10 TensorOps
+        // fast path (`merged_rows = 64`) at `out_hidden_size = 4096`.
+        for (h, w) in [(4usize, 4usize), (16usize, 16usize)] {
+            let grid = VisionGrid::new(1, h, w).expect("valid grid");
+            let total = grid.patch_rows();
+            let cu = [0u32, total as u32];
+            let plan = plan_vision_tower_for(4096, grid, &cu).expect("4096 plan");
+            let merged = plan.merged_rows;
+
+            let det = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+                let mut s = seed;
+                (0..len)
+                    .map(|_| {
+                        s = s
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let u = ((s >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                        u * scale
+                    })
+                    .collect()
+            };
+            let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+                let mut out = Vec::with_capacity(vals.len() * 2);
+                for &v in vals {
+                    out.extend_from_slice(&(v.to_bits() >> 16).to_le_bytes()[..2]);
+                }
+                out
+            };
+
+            let patch_vals = det(total * VISION_HIDDEN, 101, 0.25);
+            let norm_w_vals = det(VISION_HIDDEN, 102, 0.5)
+                .into_iter()
+                .map(|v| 1.0 + v * 0.1)
+                .collect::<Vec<_>>();
+            let norm_b_vals = det(VISION_HIDDEN, 103, 0.05);
+            let fc1_w_vals = det(VISION_MERGER_FC_WIDTH * VISION_MERGER_FC_WIDTH, 104, 0.02);
+            let fc1_b_vals = det(VISION_MERGER_FC_WIDTH, 105, 0.05);
+            let fc2_w_vals = det(4096 * VISION_MERGER_FC_WIDTH, 106, 0.02);
+            let fc2_b_vals = det(4096, 107, 0.05);
+
+            // CPU FP64 reference on row 0 (enough to catch any stride/width/5120 bug).
+            let mut normed_row0 = vec![0.0f64; VISION_MERGER_FC_WIDTH];
+            for sub in 0..4 {
+                let slice = &patch_vals[sub * VISION_HIDDEN..(sub + 1) * VISION_HIDDEN];
+                let mean = slice.iter().map(|&v| f64::from(v)).sum::<f64>() / VISION_HIDDEN as f64;
+                let var = slice
+                    .iter()
+                    .map(|&v| {
+                        let d = f64::from(v) - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / VISION_HIDDEN as f64;
+                let inv = 1.0 / (var + f64::from(VISION_NORM_EPS)).sqrt();
+                for c in 0..VISION_HIDDEN {
+                    normed_row0[sub * VISION_HIDDEN + c] =
+                        (f64::from(slice[c]) - mean) * inv * f64::from(norm_w_vals[c])
+                            + f64::from(norm_b_vals[c]);
+                }
+            }
+            let mut hidden_row0 = vec![0.0f64; VISION_MERGER_FC_WIDTH];
+            for o in 0..VISION_MERGER_FC_WIDTH {
+                let w_row =
+                    &fc1_w_vals[o * VISION_MERGER_FC_WIDTH..(o + 1) * VISION_MERGER_FC_WIDTH];
+                let mut acc = f64::from(fc1_b_vals[o]);
+                for k in 0..VISION_MERGER_FC_WIDTH {
+                    let w_bf16 = f32::from_bits(w_row[k].to_bits() & 0xffff_0000);
+                    acc += normed_row0[k] * f64::from(w_bf16);
+                }
+                hidden_row0[o] = f64::from(gelu_exact(acc as f32));
+            }
+            let mut ref_out_row0 = vec![0.0f32; 4096];
+            for o in 0..4096 {
+                let w_row =
+                    &fc2_w_vals[o * VISION_MERGER_FC_WIDTH..(o + 1) * VISION_MERGER_FC_WIDTH];
+                let mut acc = f64::from(fc2_b_vals[o]);
+                for k in 0..VISION_MERGER_FC_WIDTH {
+                    let w_bf16 = f32::from_bits(w_row[k].to_bits() & 0xffff_0000);
+                    acc += hidden_row0[k] * f64::from(w_bf16);
+                }
+                ref_out_row0[o] = acc as f32;
+            }
+
+            let mut patch_buf = device.buffer(plan.block_residual_bytes).unwrap();
+            patch_buf.write_f32(&patch_vals).unwrap();
+            let mut norm_w = device.buffer(VISION_HIDDEN * 4).unwrap();
+            norm_w.write_f32(&norm_w_vals).unwrap();
+            let mut norm_b = device.buffer(VISION_HIDDEN * 4).unwrap();
+            norm_b.write_f32(&norm_b_vals).unwrap();
+            let fc1_w = device
+                .buffer_from_bytes(&to_bf16_bytes(&fc1_w_vals))
+                .unwrap();
+            let mut fc1_b = device.buffer(VISION_MERGER_FC_WIDTH * 4).unwrap();
+            fc1_b.write_f32(&fc1_b_vals).unwrap();
+            let fc2_w = device
+                .buffer_from_bytes(&to_bf16_bytes(&fc2_w_vals))
+                .unwrap();
+            let mut fc2_b = device.buffer(4096 * 4).unwrap();
+            fc2_b.write_f32(&fc2_b_vals).unwrap();
+            let intermediate = device.buffer(plan.merger_intermediate_bytes).unwrap();
+            let out = device.buffer(plan.merger_output_bytes).unwrap();
+            let partial = device.buffer(plan.partial_scratch_bytes).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_vision_merger(
+                &enc,
+                &plan,
+                &patch_buf,
+                &norm_w,
+                &norm_b,
+                &fc1_w,
+                &fc1_b,
+                &fc2_w,
+                &fc2_b,
+                &intermediate,
+                &out,
+                &partial,
+            )
+            .expect("4096-width merger encodes cleanly");
+            enc.finish().unwrap();
+
+            let got = out.read_f32().unwrap();
+            assert_eq!(got.len(), merged * 4096);
+            let max_abs =
+                got[..4096]
+                    .iter()
+                    .zip(ref_out_row0.iter())
+                    .fold(0.0f32, |m, (&a, &b)| {
+                        assert!(a.is_finite(), "non-finite output in 4096 merger");
+                        m.max((a - b).abs())
+                    });
+            assert!(
+                max_abs <= 1.5e-2,
+                "4096 merger (merged_rows={merged}) max_abs={max_abs:.4e} exceeded 1.5e-2"
+            );
+        }
     }
 }

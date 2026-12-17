@@ -47,12 +47,14 @@
 
 use std::path::{Path, PathBuf};
 
-use qwen3_5::config::Config;
+use qwen3_5::config::{Config, VisualError};
 use qwen3_5::safetensors::Dtype;
 use qwen3_5::vision::{
-    encode_vision_tower, merger_tensor_keys, plan_vision_tower, visual_tensor_count,
-    visual_tensor_keys, BlockWeights, TowerWeightSet, VisionGrid, VISION_BLOCK_COUNT,
-    VISION_FUSED_QKV_OUT, VISION_HIDDEN, VISION_MLP, VISION_OUT_HIDDEN, VISION_PATCH_INPUT_COLUMNS,
+    encode_vision_tower, merger_tensor_keys, merger_tensor_keys_for, plan_vision_tower,
+    plan_vision_tower_for, validate_visual_schema, validate_visual_schema_for, visual_tensor_count,
+    visual_tensor_keys, BlockWeights, TowerWeightSet, VisionGrid, VisionResolverError,
+    VisionResolverReport, VISION_BLOCK_COUNT, VISION_FUSED_QKV_OUT, VISION_HIDDEN,
+    VISION_MERGER_FC_WIDTH, VISION_MLP, VISION_OUT_HIDDEN, VISION_PATCH_INPUT_COLUMNS,
     VISION_TOWER_KERNELS,
 };
 
@@ -931,41 +933,131 @@ fn f32_class_converted_bytes_length_matches_prod_shape() {
     }
 }
 
-/// `Config::from_json` parses the committed fixture and exposes four
-/// vision token ids inside `[0, vocab_size)`. Static CPU; no gate.
+/// `Config::from_json` parses the committed fixture, refuses the fixture's
+/// synthetic `128 != 5120` width mismatch in `Config::visual()`, and exposes
+/// all four vision token ids + `out_hidden_size` once text and vision widths
+/// match (`5120` or `4096`). Static CPU; no gate.
 #[test]
 fn vision_config_parses_with_four_token_ids() {
     let document = std::fs::read_to_string(fixture().join("config.json"))
         .expect("the fixture config is readable");
-    let config = Config::from_json(&document).expect("the config parses");
-    let visual = config.visual().expect("the visual surface is present");
-    assert_eq!(visual.image_token_id, 260, "image_token_id is 260");
-    assert_eq!(visual.video_token_id, 261, "video_token_id is 261");
+    let mut config = Config::from_json(&document).expect("the config parses");
+
+    // The synthetic fixture pairs a 128-wide text backbone with a 5120-wide
+    // 27B vision tower, which `Config::visual()` must refuse by name.
     assert_eq!(
-        visual.vision_start_token_id, 262,
-        "vision_start_token_id is 262"
+        config
+            .visual()
+            .expect_err("mismatched vision out_hidden_size must be refused"),
+        VisualError::InvalidField {
+            field: "out_hidden_size",
+            reason: "vision_config.out_hidden_size must match text_config.hidden_size",
+        }
     );
-    assert_eq!(
-        visual.vision_end_token_id, 263,
-        "vision_end_token_id is 263"
-    );
-    let vocab = config.text.vocab_size;
-    let declared = [
-        visual.image_token_id,
-        visual.video_token_id,
-        visual.vision_start_token_id,
-        visual.vision_end_token_id,
-    ];
-    for id in declared {
-        assert!(
-            (id as usize) < vocab,
-            "each token id is below vocab: {id} < {vocab}"
+
+    // Matching 27B (`5120`) and 9B / Clef-Flash (`4096`) widths are admitted.
+    for width in [VISION_OUT_HIDDEN, 4096usize] {
+        config.text.hidden_size = width;
+        config
+            .vision
+            .as_mut()
+            .expect("vision present")
+            .out_hidden_size = width;
+        let visual = config.visual().expect("the visual surface is present");
+        assert_eq!(visual.out_hidden_size, width);
+        assert_eq!(visual.image_token_id, 260, "image_token_id is 260");
+        assert_eq!(visual.video_token_id, 261, "video_token_id is 261");
+        assert_eq!(
+            visual.vision_start_token_id, 262,
+            "vision_start_token_id is 262"
+        );
+        assert_eq!(
+            visual.vision_end_token_id, 263,
+            "vision_end_token_id is 263"
+        );
+        let vocab = config.text.vocab_size;
+        for id in [
+            visual.image_token_id,
+            visual.video_token_id,
+            visual.vision_start_token_id,
+            visual.vision_end_token_id,
+        ] {
+            assert!(
+                (id as usize) < vocab,
+                "each token id is below vocab: {id} < {vocab}"
+            );
+        }
+        assert_eq!(
+            visual.mrope_section,
+            [3, 3, 2],
+            "the mrope section is pinned"
         );
     }
+}
+
+/// Parameterized `4096`-width merger schema, plan, and validator checks
+/// alongside the committed `5120`-width fixture. Static CPU; no gate.
+#[test]
+fn parameterized_4096_width_merger_plan_and_schema_validation() {
+    let keys_4096 = merger_tensor_keys_for(4096);
+    assert_eq!(keys_4096.len(), 6);
     assert_eq!(
-        visual.mrope_section,
-        [3, 3, 2],
-        "the mrope section is pinned"
+        keys_4096[4],
+        (
+            "model.visual.merger.linear_fc2.weight",
+            vec![4096, VISION_MERGER_FC_WIDTH],
+            Dtype::Bf16
+        )
+    );
+    assert_eq!(
+        keys_4096[5],
+        (
+            "model.visual.merger.linear_fc2.bias",
+            vec![4096],
+            Dtype::Bf16
+        )
+    );
+
+    let grid = VisionGrid::new(1, 4, 4).expect("1x4x4 grid is mergeable");
+    let cu = [0u32, 16];
+    let plan_4096 = plan_vision_tower_for(4096, grid, &cu).expect("4096 tower plan builds");
+    let plan_5120 = plan_vision_tower(grid, &cu).expect("5120 default tower plan builds");
+    assert_eq!(plan_4096.output_width, 4096);
+    assert_eq!(plan_4096.merged_rows, 4);
+    assert_eq!(
+        plan_4096.merger_output_bytes,
+        4 * 4096 * std::mem::size_of::<f32>()
+    );
+    assert_eq!(plan_5120.output_width, VISION_OUT_HIDDEN);
+    assert_eq!(
+        plan_5120.merger_output_bytes,
+        4 * VISION_OUT_HIDDEN * std::mem::size_of::<f32>()
+    );
+
+    // The committed fixture carries 5120-wide merger weights: 5120 validation
+    // passes all 333 tensors, while 4096 validation refuses linear_fc2.weight
+    // with a concrete ShapeMismatch.
+    let weights = qwen3_5::weights::Weights::open(&fixture())
+        .expect("the committed fixture-q4 directory opens");
+    let mut ok_report = VisionResolverReport::default();
+    validate_visual_schema(&weights, &mut ok_report).expect("5120 fixture passes default schema");
+    assert_eq!(ok_report.visited, visual_tensor_count());
+
+    let mut mismatch_report = VisionResolverReport::default();
+    let err = validate_visual_schema_for(4096, &weights, &mut mismatch_report)
+        .expect_err("5120 fixture must fail 4096 schema validation");
+    assert!(
+        matches!(
+            err,
+            VisionResolverError::ShapeMismatch {
+                ref name,
+                ref want,
+                ref got
+            } if name == "model.visual.merger.linear_fc2.weight"
+                && want == &[4096, VISION_MERGER_FC_WIDTH]
+                && got == &[VISION_OUT_HIDDEN, VISION_MERGER_FC_WIDTH]
+        ),
+        "unexpected error: {err:?}"
     );
 }
 

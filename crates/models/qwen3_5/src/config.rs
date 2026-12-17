@@ -535,6 +535,8 @@ pub struct VisualSurface<'a> {
     pub patch_dim: usize,
     /// One side of a merged group, from [`VisionConfig::merge_side`].
     pub merge_side: usize,
+    /// The merger output width, verified equal to `text_config.hidden_size`.
+    pub out_hidden_size: usize,
 }
 
 /// A parsed and checked model configuration.
@@ -687,6 +689,12 @@ impl Config {
             ));
         }
         vision.check_values()?;
+        if vision.out_hidden_size != self.text.hidden_size {
+            return Err(VisualError::InvalidField {
+                field: "out_hidden_size",
+                reason: "vision_config.out_hidden_size must match text_config.hidden_size",
+            });
+        }
 
         let declared = [
             ("image_token_id", self.tokens.image_token_id),
@@ -733,6 +741,7 @@ impl Config {
             mrope_interleaved,
             patch_dim: vision.patch_dim()?,
             merge_side: vision.merge_side()?,
+            out_hidden_size: vision.out_hidden_size,
         })
     }
 
@@ -2061,5 +2070,41 @@ mod tests {
 
         assert!(matches!(error, ConfigError::Invalid(_)), "got {error:?}");
         assert!(error.to_string().contains("depth"), "got {error}");
+    }
+
+    #[test]
+    fn vision_out_hidden_size_4096_matching_text_hidden_size_is_admitted() {
+        let document = target_with(&[
+            ("\"hidden_size\": 5120", "\"hidden_size\": 4096"),
+            ("\"out_hidden_size\": 5120", "\"out_hidden_size\": 4096"),
+        ]);
+        let config = Config::from_json(&document).expect("9B / Clef-Flash config parses");
+        let surface = config
+            .visual()
+            .expect("matching 4096 visual width is admitted");
+        assert_eq!(surface.out_hidden_size, 4096);
+        assert_eq!(surface.vision.out_hidden_size, 4096);
+    }
+
+    #[test]
+    fn vision_out_hidden_size_mismatch_against_text_hidden_size_is_refused() {
+        let mismatch_9b_27b = target_with(&[("\"hidden_size\": 5120", "\"hidden_size\": 4096")]);
+        assert_eq!(
+            refusal(&mismatch_9b_27b),
+            VisualError::InvalidField {
+                field: "out_hidden_size",
+                reason: "vision_config.out_hidden_size must match text_config.hidden_size",
+            }
+        );
+
+        let mismatch_27b_9b =
+            target_with(&[("\"out_hidden_size\": 5120", "\"out_hidden_size\": 4096")]);
+        assert_eq!(
+            refusal(&mismatch_27b_9b),
+            VisualError::InvalidField {
+                field: "out_hidden_size",
+                reason: "vision_config.out_hidden_size must match text_config.hidden_size",
+            }
+        );
     }
 }

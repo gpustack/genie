@@ -144,12 +144,18 @@ impl TowerStage {
         }
     }
 
-    /// The width the stage writes.
+    /// The width the stage writes (using the default 27B `5120` merger width).
     pub fn output_width(self) -> usize {
+        self.output_width_for(tower::VISION_OUT_HIDDEN)
+    }
+
+    /// The width the stage writes for a checkpoint with merger output width
+    /// `merger_out_hidden` (e.g. `4096` for 9B / Clef-Flash or `5120` for 27B).
+    pub fn output_width_for(self, merger_out_hidden: usize) -> usize {
         match self {
             Self::PatchEmbed | Self::AttentionProjection | Self::BlockMlp => tower::VISION_HIDDEN,
             Self::Qkv => tower::VISION_FUSED_QKV_OUT,
-            Self::Merger => tower::VISION_OUT_HIDDEN,
+            Self::Merger => merger_out_hidden,
         }
     }
 
@@ -181,12 +187,36 @@ pub struct TowerGeometry {
     pub stage: TowerStage,
     /// The number of patch rows the bucket carries.
     pub patch_rows: usize,
+    /// Merger output width (`5120` by default; `4096` on 9B / Clef-Flash).
+    merger_out_hidden: usize,
 }
 
 impl TowerGeometry {
-    /// A geometry for one stage at one bucket.
+    /// A geometry for one stage at one bucket (default 27B `5120` merger width).
     pub fn new(stage: TowerStage, patch_rows: usize) -> Self {
-        Self { stage, patch_rows }
+        Self {
+            stage,
+            patch_rows,
+            merger_out_hidden: tower::VISION_OUT_HIDDEN,
+        }
+    }
+
+    /// Override the merger output width (e.g. `4096` for 9B / Clef-Flash).
+    pub fn with_merger_out_hidden(mut self, merger_out_hidden: usize) -> Self {
+        self.merger_out_hidden = merger_out_hidden;
+        self
+    }
+
+    /// The width this geometry writes.
+    pub fn output_width(&self) -> usize {
+        self.stage.output_width_for(self.merger_out_hidden)
+    }
+
+    /// The width the first projection writes.
+    fn first_output_width(&self) -> usize {
+        self.stage
+            .intermediate_width()
+            .unwrap_or_else(|| self.output_width())
     }
 
     /// The number of rows the stage's program reads and writes.
@@ -205,7 +235,7 @@ impl TowerGeometry {
 
     /// The shape the stage's program writes.
     pub fn output_shape(&self) -> Vec<u64> {
-        vec![self.rows() as u64, self.stage.output_width() as u64]
+        vec![self.rows() as u64, self.output_width() as u64]
     }
 }
 
@@ -241,9 +271,7 @@ impl TowerWeights {
     pub fn synthetic(geometry: &TowerGeometry, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let stage = geometry.stage;
-        let first_out = stage
-            .intermediate_width()
-            .unwrap_or_else(|| stage.output_width());
+        let first_out = geometry.first_output_width();
         let first_scale = 1.0 / (stage.input_width() as f32).sqrt();
         let second_scale = 1.0 / (first_out as f32).sqrt();
 
@@ -258,12 +286,12 @@ impl TowerWeights {
             None => (None, None),
             Some(width) => (
                 Some(
-                    (0..stage.output_width() * width)
+                    (0..geometry.output_width() * width)
                         .map(|_| to_bf16(rng.normal() * second_scale))
                         .collect(),
                 ),
                 Some(
-                    (0..stage.output_width())
+                    (0..geometry.output_width())
                         .map(|_| to_bf16(rng.normal() * second_scale))
                         .collect(),
                 ),
@@ -317,11 +345,11 @@ pub fn build_package(
     let first_tensor = TensorType::new(
         data_type,
         [
-            stage.output_width_or_first() as u64,
+            geometry.first_output_width() as u64,
             stage.input_width() as u64,
         ],
     );
-    let first_bias_tensor = TensorType::new(data_type, [stage.output_width_or_first() as u64]);
+    let first_bias_tensor = TensorType::new(data_type, [geometry.first_output_width() as u64]);
 
     let first = package.add_weight(
         "first_weight",
@@ -403,8 +431,8 @@ pub fn build_package(
             );
 
             let second_tensor =
-                TensorType::new(data_type, [stage.output_width() as u64, width as u64]);
-            let second_bias_tensor = TensorType::new(data_type, [stage.output_width() as u64]);
+                TensorType::new(data_type, [geometry.output_width() as u64, width as u64]);
+            let second_bias_tensor = TensorType::new(data_type, [geometry.output_width() as u64]);
             let second = package.add_weight(
                 "second_weight",
                 second_tensor.clone(),
@@ -458,7 +486,7 @@ pub fn build_package(
             ),
             (
                 "genie.tower.output_width".into(),
-                stage.output_width().to_string(),
+                geometry.output_width().to_string(),
             ),
             (
                 "genie.tower.intermediate_width".into(),
@@ -468,14 +496,6 @@ pub fn build_package(
         ],
     });
     Ok(package)
-}
-
-impl TowerStage {
-    /// The width the first projection writes.
-    fn output_width_or_first(self) -> usize {
-        self.intermediate_width()
-            .unwrap_or_else(|| self.output_width())
-    }
 }
 
 /// The host reference: the stage computed in `f32`.
@@ -492,7 +512,7 @@ pub fn reference(geometry: &TowerGeometry, weights: &TowerWeights, input: &[f32]
     let stage = geometry.stage;
     let rows = geometry.rows();
     let in_width = stage.input_width();
-    let first_out = stage.output_width_or_first();
+    let first_out = geometry.first_output_width();
 
     let mut first = vec![0f32; rows * first_out];
     for row in 0..rows {
@@ -514,7 +534,7 @@ pub fn reference(geometry: &TowerGeometry, weights: &TowerWeights, input: &[f32]
         };
     }
 
-    let out_width = stage.output_width();
+    let out_width = geometry.output_width();
     let second = weights
         .second
         .as_ref()
@@ -560,7 +580,7 @@ pub fn program_arithmetic(
     let stage = geometry.stage;
     let rows = geometry.rows();
     let in_width = stage.input_width();
-    let first_out = stage.output_width_or_first();
+    let first_out = geometry.first_output_width();
 
     let mut first = vec![0f32; rows * first_out];
     for row in 0..rows {
@@ -596,7 +616,7 @@ pub fn program_arithmetic(
             .expect("the stage has a second bias"),
         data_type,
     );
-    let out_width = stage.output_width();
+    let out_width = geometry.output_width();
     let mut output = vec![0f32; rows * out_width];
     for row in 0..rows {
         let x = &first[row * width..(row + 1) * width];
@@ -924,5 +944,34 @@ mod tests {
             .operations
             .iter()
             .all(|operation| operation.op != "gelu"));
+    }
+
+    #[test]
+    fn the_merger_supports_4096_width_while_preserving_5120_default() {
+        let geometry = TowerGeometry::new(TowerStage::Merger, 1024).with_merger_out_hidden(4096);
+        assert_eq!(geometry.rows(), 256);
+        assert_eq!(geometry.output_width(), 4096);
+        assert_eq!(geometry.output_shape(), vec![256, 4096]);
+        assert_eq!(TowerStage::Merger.output_width_for(4096), 4096);
+        assert_eq!(TowerStage::Merger.output_width(), tower::VISION_OUT_HIDDEN);
+
+        let small = TowerGeometry::new(TowerStage::Merger, 4).with_merger_out_hidden(4096);
+        let weights = TowerWeights::synthetic(&small, 19);
+        assert_eq!(
+            weights.second.as_ref().expect("second weight").len(),
+            4096 * tower::VISION_MERGER_FC_WIDTH
+        );
+        assert_eq!(
+            weights.second_bias.as_ref().expect("second bias").len(),
+            4096
+        );
+        let package =
+            build_package(&small, &weights, DataType::Float16).expect("4096 merger package builds");
+        let program = package.program().expect("program present");
+        assert_eq!(program.output.dims, vec![1, 4096]);
+        assert!(program
+            .metadata
+            .iter()
+            .any(|(k, v)| k == "genie.tower.output_width" && v == "4096"));
     }
 }

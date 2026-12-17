@@ -275,7 +275,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Add a model-agnostic bidirectional cross-attention kernel (`Q [N_q, H, D]` × `K/V [T, H, D]`, `Q_rows != KV_rows`, no causal mask) working on both Apple8 (Metal 3) and Apple10; add buffer-length bounds checks to `encode_bf16_matmul_tensor_epilogue`; register the kernel in `metallib.rs` and `attribution.rs`; rebuild embedded metallibs with zero warnings; add deterministic FP64/FP32 correctness and negative-control suites in `tools/verify`.
       Verify: `make build metallib && make verify && make verify negative-control`
 
-- [ ] **T2 · Prefactor `qwen3_5`: `Q5G64` TensorOps/skinny kernels, parameterized vision width (`4096`/`5120`), and chunked post-norm capture**
+- [x] **T2 · Prefactor `qwen3_5`: `Q5G64` TensorOps/skinny kernels, parameterized vision width (`4096`/`5120`), and chunked post-norm capture**
       Blocked by: None
       Owns: `crates/models/qwen3_5/src/config.rs`, `crates/models/qwen3_5/src/vision.rs`, `crates/models/qwen3_5/src/model.rs`, `crates/models/qwen3_5/tests/vision_step.rs`, `crates/models/ane/src/tower.rs`, `crates/models/ane/src/vision.rs`
       Gate: review
