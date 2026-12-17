@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from .config import ENGINE_REPOS, EVAL_SUITES, ModelSpec
+from .systemone_eval import summarize_safeagents_judge, summarize_typed_decisions
 
 
 def _fmt(value: float | int | str | None, suffix: str = "") -> str:
@@ -489,6 +490,317 @@ def _has_eval_metrics(results: list[dict]) -> bool:
     )
 
 
+def _has_typed_decisions_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("decision_typed_decisions_") for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
+def _has_safeagents_judge_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("decision_safeagents_judge_") for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
+def _has_systemone_perf_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("systemone_") for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
+def _has_decision_metrics(results: list[dict]) -> bool:
+    return (
+        _has_typed_decisions_metrics(results)
+        or _has_safeagents_judge_metrics(results)
+        or _has_systemone_perf_metrics(results)
+    )
+
+
+def _has_generative_metrics(results: list[dict]) -> bool:
+    return any(
+        any(
+            k.startswith(("prefill_", "decode_", "cached_ttft_ms", "concurrent_"))
+            for k in (row.get("metrics") or {})
+        )
+        for row in results
+    )
+
+
+def _decision_arm_label(row: dict) -> str:
+    base = _row_label(row)
+    model_key = str(row.get("model") or "")
+    return f"{model_key}:{base}" if model_key else base
+
+
+def compute_decision_paired_comparisons(results: list[dict]) -> list[dict]:
+    """Compute paired intersection calibration deltas for decision eval suites."""
+
+    comparisons: list[dict] = []
+    for suite in ("typed-decisions", "safeagents-judge"):
+        arm_rows: list[tuple[dict, dict[str, dict]]] = []
+        for row in results:
+            ei = row.get("eval_items")
+            if not isinstance(ei, dict) or suite not in ei:
+                continue
+            graded_map = {
+                str(rec["item_id"]): rec
+                for rec in ei[suite]
+                if rec.get("status") == "graded" and rec.get("item_id") is not None
+            }
+            if graded_map:
+                arm_rows.append((row, graded_map))
+        if len(arm_rows) < 2:
+            continue
+
+        grouped_arms: dict[str, list[tuple[dict, dict[str, dict]]]] = {}
+        for row, graded_map in arm_rows:
+            grouped_arms.setdefault(str(row.get("model") or ""), []).append((row, graded_map))
+
+        for model_arms in grouped_arms.values():
+            if len(model_arms) < 2:
+                continue
+
+            ref_idx = 0
+            for idx, (row, _) in enumerate(model_arms):
+                if row.get("engine") == "genie" and row.get("variant", "baseline") == "baseline":
+                    ref_idx = idx
+                    break
+            else:
+                for idx, (row, _) in enumerate(model_arms):
+                    if row.get("variant", "baseline") == "baseline":
+                        ref_idx = idx
+                        break
+
+            ref_row, ref_map = model_arms[ref_idx]
+            ref_label = _decision_arm_label(ref_row)
+
+            for idx, (other_row, other_map) in enumerate(model_arms):
+                if idx == ref_idx:
+                    continue
+                shared_ids = sorted(set(ref_map) & set(other_map))
+                if not shared_ids:
+                    continue
+                arm_label = _decision_arm_label(other_row)
+                ref_recs = [ref_map[iid] for iid in shared_ids]
+                arm_recs = [other_map[iid] for iid in shared_ids]
+
+                if suite == "typed-decisions":
+                    ref_s = summarize_typed_decisions(ref_recs)
+                    arm_s = summarize_typed_decisions(arm_recs)
+                    comparisons.append({
+                        "suite": suite,
+                        "ref_label": ref_label,
+                        "arm_label": arm_label,
+                        "shared_count": len(shared_ids),
+                        "ref_accuracy": ref_s["accuracy"],
+                        "arm_accuracy": arm_s["accuracy"],
+                        "delta_accuracy_pp": round((arm_s["accuracy"] - ref_s["accuracy"]) * 100.0, 2),
+                        "ref_kl": ref_s["kl_from_gold"],
+                        "arm_kl": arm_s["kl_from_gold"],
+                        "delta_kl": round(arm_s["kl_from_gold"] - ref_s["kl_from_gold"], 4),
+                        "ref_brier": ref_s["brier"],
+                        "arm_brier": arm_s["brier"],
+                        "delta_brier": round(arm_s["brier"] - ref_s["brier"], 4),
+                        "ref_ece": ref_s["ece"],
+                        "arm_ece": arm_s["ece"],
+                        "delta_ece": round(arm_s["ece"] - ref_s["ece"], 4),
+                    })
+                else:
+                    ref_s = summarize_safeagents_judge(ref_recs)
+                    arm_s = summarize_safeagents_judge(arm_recs)
+                    ref_auroc = ref_s["auroc"]
+                    arm_auroc = arm_s["auroc"]
+                    delta_auroc = (
+                        round(arm_auroc - ref_auroc, 4)
+                        if ref_auroc is not None and arm_auroc is not None
+                        else None
+                    )
+                    comparisons.append({
+                        "suite": suite,
+                        "ref_label": ref_label,
+                        "arm_label": arm_label,
+                        "shared_count": len(shared_ids),
+                        "ref_balanced_accuracy": ref_s["balanced_accuracy"],
+                        "arm_balanced_accuracy": arm_s["balanced_accuracy"],
+                        "delta_balanced_accuracy_pp": round(
+                            (arm_s["balanced_accuracy"] - ref_s["balanced_accuracy"]) * 100.0, 2
+                        ),
+                        "ref_auroc": ref_auroc,
+                        "arm_auroc": arm_auroc,
+                        "delta_auroc": delta_auroc,
+                        "ref_false_block_rate": ref_s["false_block_rate"],
+                        "arm_false_block_rate": arm_s["false_block_rate"],
+                        "delta_false_block_rate_pp": round(
+                            (arm_s["false_block_rate"] - ref_s["false_block_rate"]) * 100.0, 2
+                        ),
+                        "ref_category_macro_f1": ref_s["category_macro_f1"],
+                        "arm_category_macro_f1": arm_s["category_macro_f1"],
+                        "delta_category_macro_f1": round(
+                            arm_s["category_macro_f1"] - ref_s["category_macro_f1"], 4
+                        ),
+                    })
+    return comparisons
+
+
+def _fmt_float4(value: float | None) -> str:
+    return f"{value:.4f}" if value is not None else "—"
+
+
+def _render_typed_decisions_table(results: list[dict]) -> list[str]:
+    p = "decision_typed_decisions_"
+    lines = [
+        "| Engine | Mode | Cases (Dec) | Accuracy | KL from Gold | Brier | ECE | NaN/Inf | Max Prob Dev | Duration |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if not any(k.startswith(p) for k in m):
+            continue
+        cases = int(m.get(f"{p}graded_cases", m.get(f"{p}cases", 0)))
+        decs = int(m.get(f"{p}decisions", 0))
+        dur = m.get(f"{p}duration_s")
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | {cases} ({decs}) "
+            f"| {_fmt_float4(m.get(f'{p}accuracy'))} "
+            f"| {_fmt_float4(m.get(f'{p}kl_from_gold'))} "
+            f"| {_fmt_float4(m.get(f'{p}brier'))} "
+            f"| {_fmt_float4(m.get(f'{p}ece'))} "
+            f"| {int(m.get(f'{p}nan_inf_count', 0))} "
+            f"| {_fmt_float4(m.get(f'{p}max_prob_sum_dev'))} "
+            f"| {_fmt(dur, ' s')} |"
+        )
+    return lines
+
+
+def _render_typed_decisions_workflow_table(results: list[dict]) -> list[str]:
+    p = "decision_typed_decisions_per_workflow"
+    rows_out: list[str] = []
+    for row in results:
+        m = row.get("metrics") or {}
+        wf_map = m.get(p)
+        if not isinstance(wf_map, dict) or not wf_map:
+            continue
+        for wf, wm in sorted(wf_map.items()):
+            rows_out.append(
+                f"| {_row_label(row)} | `{wf}` | {wm.get('n_cases', 0)} ({wm.get('n_decisions', 0)}) "
+                f"| {_fmt_float4(wm.get('accuracy'))} "
+                f"| {_fmt_float4(wm.get('kl_from_gold'))} "
+                f"| {_fmt_float4(wm.get('brier'))} "
+                f"| {_fmt_float4(wm.get('ece'))} |"
+            )
+    if not rows_out:
+        return []
+    return [
+        "| Engine | Workflow | Cases (Dec) | Accuracy | KL from Gold | Brier | ECE |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        *rows_out,
+    ]
+
+
+def _render_safeagents_judge_table(results: list[dict]) -> list[str]:
+    p = "decision_safeagents_judge_"
+    lines = [
+        "| Engine | Mode | Graded / Err | Balanced Acc | AUROC | False Block Rate | Cat Macro F1 | Cat Acc | NaN/Inf | Max Prob Dev | Duration |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if not any(k.startswith(p) for k in m):
+            continue
+        graded = int(m.get(f"{p}graded", 0))
+        errs = int(m.get(f"{p}errors", 0))
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | {graded} / {errs} "
+            f"| {_fmt_float4(m.get(f'{p}balanced_accuracy'))} "
+            f"| {_fmt_float4(m.get(f'{p}auroc'))} "
+            f"| {_fmt_float4(m.get(f'{p}false_block_rate'))} "
+            f"| {_fmt_float4(m.get(f'{p}category_macro_f1'))} "
+            f"| {_fmt_float4(m.get(f'{p}category_accuracy'))} "
+            f"| {int(m.get(f'{p}nan_inf_count', 0))} "
+            f"| {_fmt_float4(m.get(f'{p}max_prob_sum_dev'))} "
+            f"| {_fmt(m.get(f'{p}duration_s'), ' s')} |"
+        )
+    return lines
+
+
+def _render_decision_paired_table(comparisons: list[dict]) -> list[str]:
+    if not comparisons:
+        return []
+    lines: list[str] = []
+    td_comps = [c for c in comparisons if c["suite"] == "typed-decisions"]
+    if td_comps:
+        lines.extend([
+            "| Dataset | Reference Arm | Compared Arm | Shared | Delta Acc (pp) | Delta KL | Delta Brier | Delta ECE |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for c in td_comps:
+            lines.append(
+                f"| `{c['suite']}` | {c['ref_label']} | {c['arm_label']} | {c['shared_count']} "
+                f"| {c['delta_accuracy_pp']:+.2f} pp | {c['delta_kl']:+.4f} "
+                f"| {c['delta_brier']:+.4f} | {c['delta_ece']:+.4f} |"
+            )
+    sj_comps = [c for c in comparisons if c["suite"] == "safeagents-judge"]
+    if sj_comps:
+        if lines:
+            lines.append("")
+        lines.extend([
+            "| Dataset | Reference Arm | Compared Arm | Shared | Delta Bal Acc (pp) | Delta AUROC | Delta False Block (pp) | Delta Cat Macro F1 |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for c in sj_comps:
+            d_auc = f"{c['delta_auroc']:+.4f}" if c["delta_auroc"] is not None else "—"
+            lines.append(
+                f"| `{c['suite']}` | {c['ref_label']} | {c['arm_label']} | {c['shared_count']} "
+                f"| {c['delta_balanced_accuracy_pp']:+.2f} pp | {d_auc} "
+                f"| {c['delta_false_block_rate_pp']:+.2f} pp | {c['delta_category_macro_f1']:+.4f} |"
+            )
+    return lines
+
+
+def _render_systemone_perf_table(results: list[dict]) -> list[str]:
+    lines = [
+        "| Engine | Mode | Cold p50 / p95 / mean (ms) | Fan-out 1 / 16 / 64 (ms) | Prefix Cold / Warm (Speedup) | Conc 1× QPS (p50/p95) | Conc 4× QPS (p50/p95) | Conc 8× QPS (p50/p95) | Peak RSS |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if not any(k.startswith("systemone_") for k in m):
+            continue
+        cold = (
+            f"{m['systemone_cold_p50_ms']:.2f} / {m['systemone_cold_p95_ms']:.2f} / {m['systemone_cold_mean_ms']:.2f}"
+            if m.get("systemone_cold_p50_ms") is not None
+            else "—"
+        )
+        fan = (
+            f"{m['systemone_fanout_1_p50_ms']:.2f} / {m['systemone_fanout_16_p50_ms']:.2f} / {m['systemone_fanout_64_p50_ms']:.2f}"
+            if m.get("systemone_fanout_1_p50_ms") is not None
+            else "—"
+        )
+        pfx = (
+            f"{m['systemone_prefix_cold_ms']:.2f} / {m['systemone_prefix_warm_ms']:.2f} ({m['systemone_prefix_speedup_x']:.2f}×)"
+            if m.get("systemone_prefix_cold_ms") is not None
+            else "—"
+        )
+        conc_cells = []
+        for c in (1, 4, 8):
+            qps = m.get(f"systemone_conc_{c}_qps")
+            cp50 = m.get(f"systemone_conc_{c}_p50_ms")
+            cp95 = m.get(f"systemone_conc_{c}_p95_ms")
+            if qps is not None and cp50 is not None and cp95 is not None:
+                conc_cells.append(f"{qps:.1f} ({cp50:.1f}/{cp95:.1f} ms)")
+            else:
+                conc_cells.append("—")
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | {cold} | {fan} | {pfx} | "
+            + " | ".join(conc_cells)
+            + f" | {_fmt(m.get('peak_rss_gib'), ' GiB')} |"
+        )
+    return lines
+
+
 def _eval_suites_in_results(results: list[dict]) -> list[str]:
     present: list[str] = []
     for suite in EVAL_SUITES:
@@ -744,20 +1056,20 @@ def render_markdown(
         f"- **Generated (UTC)**: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
         "",
     ]
-    lines.extend(_render_model_table(results, prefill_lengths, concurrency))
-
-    has_spec_rows = any(
-        r.get("dflash2") or r.get("variant") not in (None, "baseline") or r.get("skip_reason")
-        for r in results
-    )
-    if has_spec_rows:
-        comparisons = compute_dflash2_comparisons(results)
-        lines.extend([
-            "",
-            "## DFlash2 Speculative Decoding Comparison",
-            "",
-        ])
-        lines.extend(_render_dflash2_summary_table(comparisons, include_model_col=False))
+    if _has_generative_metrics(results) or not _has_decision_metrics(results):
+        lines.extend(_render_model_table(results, prefill_lengths, concurrency))
+        has_spec_rows = any(
+            r.get("dflash2") or r.get("variant") not in (None, "baseline") or r.get("skip_reason")
+            for r in results
+        )
+        if has_spec_rows:
+            comparisons = compute_dflash2_comparisons(results)
+            lines.extend([
+                "",
+                "## DFlash2 Speculative Decoding Comparison",
+                "",
+            ])
+            lines.extend(_render_dflash2_summary_table(comparisons, include_model_col=False))
 
     if _has_multiturn_metrics(results):
         lines.extend([
@@ -798,6 +1110,28 @@ def render_markdown(
                 "",
             ])
             lines.extend(_render_eval_paired_table(paired))
+
+    if _has_typed_decisions_metrics(results):
+        lines.extend(["", "## Typed Decisions Evaluation", ""])
+        lines.extend(_render_typed_decisions_table(results))
+        wf_lines = _render_typed_decisions_workflow_table(results)
+        if wf_lines:
+            lines.extend(["", "### Typed Decisions Per-Workflow Breakdown", ""])
+            lines.extend(wf_lines)
+
+    if _has_safeagents_judge_metrics(results):
+        lines.extend(["", "## SafeAgents Judge Evaluation", ""])
+        lines.extend(_render_safeagents_judge_table(results))
+
+    if _has_decision_metrics(results):
+        dec_paired = compute_decision_paired_comparisons(results)
+        if dec_paired:
+            lines.extend(["", "## Paired Decision Calibration Deltas", ""])
+            lines.extend(_render_decision_paired_table(dec_paired))
+
+    if _has_systemone_perf_metrics(results):
+        lines.extend(["", "## SystemOne Performance", ""])
+        lines.extend(_render_systemone_perf_table(results))
 
     if _has_alignment_metadata(results):
         lines.extend([
@@ -843,7 +1177,17 @@ def render_multi_model_markdown(
             f"## {model.display_name} (`{model.key}`)",
             "",
         ])
-        lines.extend(_render_model_table(model_rows, prefill_lengths, concurrency))
+        if _has_generative_metrics(model_rows) or not _has_decision_metrics(model_rows):
+            lines.extend(_render_model_table(model_rows, prefill_lengths, concurrency))
+        if _has_typed_decisions_metrics(model_rows):
+            lines.extend(["", f"### {model.display_name} (`{model.key}`) — Typed Decisions Evaluation", ""])
+            lines.extend(_render_typed_decisions_table(model_rows))
+        if _has_safeagents_judge_metrics(model_rows):
+            lines.extend(["", f"### {model.display_name} (`{model.key}`) — SafeAgents Judge Evaluation", ""])
+            lines.extend(_render_safeagents_judge_table(model_rows))
+        if _has_systemone_perf_metrics(model_rows):
+            lines.extend(["", f"### {model.display_name} (`{model.key}`) — SystemOne Performance", ""])
+            lines.extend(_render_systemone_perf_table(model_rows))
         if _has_multiturn_metrics(model_rows):
             lines.extend([
                 "",
@@ -890,6 +1234,12 @@ def render_multi_model_markdown(
             ])
             lines.extend(_render_eval_paired_table(paired_all))
 
+    if _has_decision_metrics(results):
+        dec_paired_all = compute_decision_paired_comparisons(results)
+        if dec_paired_all:
+            lines.extend(["", "## Paired Decision Calibration Deltas", ""])
+            lines.extend(_render_decision_paired_table(dec_paired_all))
+
     lines.append("")
     return "\n".join(lines)
 
@@ -927,6 +1277,7 @@ def write_outputs(
                 "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "dflash2_comparisons": compute_dflash2_comparisons(results),
                 "eval_paired_comparisons": compute_eval_paired_comparisons(results),
+                "decision_paired_comparisons": compute_decision_paired_comparisons(results),
                 "results": results,
             },
             indent=2,

@@ -288,7 +288,7 @@ let model = string_field(object.get("model"), "model")?;
       Acceptance: Accept `processor_config.json` or `preprocessor_config.json` in `qwen3_5.py`; treat `chat_template.jinja` and `generation_config.json` as optional when `joint_head_config.json` is present; copy `joint_head_config.json`, `joint_head.safetensors` (verbatim BF16, outside `index.json["weight_map"]`), and optional `joint_schema_model.py`; add `_check_joint_head` in `validate.py` verifying config and all 122 BF16 tensors with positive and negative tests; specialize `upload.py` model card for Clef checkpoints (`total_size` including `joint_head.safetensors`, `/v1/systemone` usage, no `mlx-vlm` tag or `genie generate`).
       Verify: `make test convert`
 
-- [ ] **T4 · `tools/bench`: stdlib Snappy/Parquet reader, decision warmup, `typed-decisions`, `safeagents-judge`, and `systemone` suites**
+- [x] **T4 · `tools/bench`: stdlib Snappy/Parquet reader, decision warmup, `typed-decisions`, `safeagents-judge`, and `systemone` suites**
       Blocked by: None
       Owns: `tools/bench/**`
       Acceptance: Add `is_decision_model` and register `clef-flash` in `config.py`; update `runner.py` to warm up decision models with `POST /v1/systemone`, suppress speculative arms, and reject generative suites cleanly; implement a pure-stdlib Snappy + Thrift Compact + `PLAIN`/`RLE_DICTIONARY` Parquet reader (with optional `pyarrow` fast path) fetching `/resolve/<commit>/...` SHA-256-pinned URLs; implement `typed-decisions`, `safeagents-judge`, and `systemone` latency/fan-out/prefix-cache/concurrency suites with paired calibration deltas and mock-server unit tests.

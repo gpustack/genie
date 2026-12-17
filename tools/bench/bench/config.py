@@ -19,7 +19,11 @@ DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
 EVAL_SUITES = ("seceval", "humaneval", "math500", "aime2024")
-ALL_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES + EVAL_SUITES
+DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge")
+DECISION_PERF_SUITES = ("systemone",)
+DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
+GENERATIVE_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES + EVAL_SUITES
+ALL_SUITES = GENERATIVE_SUITES + DECISION_SUITES
 DEFAULT_AGENTX_DATASET = "semianalysis_cc_traces_weka_062126"
 DEFAULT_AGENTX_DURATION_S = 900
 DEFAULT_AGENTX_CONCURRENCY = 2
@@ -236,6 +240,8 @@ class ModelSpec:
     # Explicit engine/architecture capability flags
     has_gdn_cached_state: bool = False
     is_sparse_moe: bool = False
+    is_decision_model: bool = False
+    default_suites: tuple[str, ...] = ()
     kapitsa_uses_mtp: bool = False
     kapitsa_default_profile: str = "precise"
 
@@ -459,6 +465,28 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             ("uzu", "uzu does not support qwen4_moe architecture"),
             ("mlx-dspark", "mlx-dspark does not support qwen4_moe architecture"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
+    ),
+    "clef-flash": ModelSpec(
+        key="clef-flash",
+        display_name="Clef-Flash",
+        gguf_repo="",
+        gguf_file="",
+        mmproj_file="",
+        mlx_repo="",
+        base_repo="Cloudflare/clef-flash",
+        uzu_model_id="",
+        splash_model="",
+        has_gdn_cached_state=True,
+        is_decision_model=True,
+        default_suites=DECISION_SUITES,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support decision models / POST /v1/systemone (clef-flash)",
+            )
+            for eng in ALL_ENGINES
+            if eng != "genie"
         ),
     ),
 }
@@ -703,7 +731,7 @@ class BenchConfig:
         model: ModelSpec | None = None,
         profile: str | None = None,
         engines: tuple[str, ...] = ALL_ENGINES,
-        suites: tuple[str, ...] = DEFAULT_TEXT_SUITES,
+        suites: tuple[str, ...] | None = None,
         prefill_lengths: tuple[int, ...] = (512, 2048),
         decode_tokens: int = 128,
         cached_prompt_tokens: int = 2048,
@@ -874,7 +902,13 @@ class BenchConfig:
             resolved_concurrency = int(concurrency)
             resolved_concurrencies = (resolved_concurrency,)
 
-        resolved_suites = tuple(suites)
+        if suites is None:
+            if all(m.is_decision_model for m in resolved_models):
+                resolved_suites = resolved_models[0].default_suites or DECISION_SUITES
+            else:
+                resolved_suites = DEFAULT_TEXT_SUITES
+        else:
+            resolved_suites = tuple(suites)
         has_eval = any(s in EVAL_SUITES for s in resolved_suites)
         is_high_reasoning = eval_reasoning_effort in HIGH_REASONING_EFFORTS
         if context_length is not None:

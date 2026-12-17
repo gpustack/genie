@@ -33,6 +33,7 @@ from typing import Any, Callable
 import urllib.request
 
 from .config import BenchConfig, BenchPaths
+from .parquet_stdlib import read_parquet_bytes
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,20 @@ DATASET_MANIFESTS: dict[str, DatasetManifest] = {
         sha256="af2b8bd2aa911b6333ad0df32f3ca05c7ae8ed10f1731f4372c8ae26990bf7ac",
         fmt="jsonl",
     ),
+    "typed-decisions": DatasetManifest(
+        name="typed-decisions",
+        url="https://huggingface.co/datasets/LocalLLaMA/typed-decisions/resolve/56e5fa72b1313a16c0b93eeda8ee101ea765583c/all/test-00000-of-00001.parquet",
+        filename="test-00000-of-00001.parquet",
+        sha256="4f294f218ea1da27f3efef936359389c62ea4d3973a41457732990f1d31b647c",
+        fmt="parquet",
+    ),
+    "safeagents-judge": DatasetManifest(
+        name="safeagents-judge",
+        url="https://huggingface.co/datasets/harness-hub/safeagents-judge-bench/resolve/c71a3e14081d683b72fd332a32e9fa253fe96a48/data/test-00000-of-00001.parquet",
+        filename="test-00000-of-00001.parquet",
+        sha256="bb09723e15ef951d5194306efc56440be5ec88af43cf3095ad95db221624b557",
+        fmt="parquet",
+    ),
 }
 
 
@@ -115,6 +130,8 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _parse_dataset_bytes(raw: bytes, fmt: str) -> list[dict[str, Any]]:
+    if fmt == "parquet":
+        return read_parquet_bytes(raw)
     if fmt == "jsonl.gz":
         text = gzip.decompress(raw).decode("utf-8")
         return [json.loads(line) for line in text.splitlines() if line.strip()]
@@ -133,6 +150,8 @@ def _parse_dataset_bytes(raw: bytes, fmt: str) -> list[dict[str, Any]]:
 
 def _infer_format(path: Path, default_fmt: str) -> str:
     name = path.name.lower()
+    if name.endswith(".parquet"):
+        return "parquet"
     if name.endswith(".jsonl.gz"):
         return "jsonl.gz"
     if name.endswith(".jsonl"):
@@ -214,15 +233,13 @@ def _build_eval_item(suite: str, idx: int, row: dict[str, Any]) -> EvalItem | No
     raise ValueError(f"unknown eval suite {suite!r}")
 
 
-def load_eval_dataset(
+def _read_dataset_rows_raw(
     suite: str,
     *,
     paths: BenchPaths,
-    seed: int = 42,
-    max_items: int | None = None,
     dataset_dir: Path | None = None,
-) -> list[EvalItem]:
-    """Load, verify SHA-256 (for pinned cache/remote), and deterministically shuffle a dataset."""
+) -> list[dict[str, Any]]:
+    """Fetch/read, SHA-256 verify, and parse raw dataset rows without shuffling."""
 
     if suite not in DATASET_MANIFESTS:
         raise ValueError(f"unknown eval suite {suite!r}; expected one of {tuple(DATASET_MANIFESTS)}")
@@ -232,6 +249,7 @@ def load_eval_dataset(
         base_dir = Path(dataset_dir).expanduser().resolve()
         candidates = (
             base_dir / spec.filename,
+            base_dir / f"{suite}.parquet",
             base_dir / f"{suite}.jsonl",
             base_dir / f"{suite}.json",
             base_dir / f"{suite}.jsonl.gz",
@@ -269,7 +287,38 @@ def load_eval_dataset(
             os.replace(tmp_path, cache_path)
         fmt = spec.fmt
 
-    rows = _parse_dataset_bytes(raw_bytes, fmt)
+    return _parse_dataset_bytes(raw_bytes, fmt)
+
+
+def load_pinned_dataset_rows(
+    suite: str,
+    *,
+    paths: BenchPaths,
+    seed: int = 42,
+    max_items: int | None = None,
+    dataset_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch/read, SHA-256 verify, parse, shuffle, and slice raw dataset rows."""
+
+    rows = _read_dataset_rows_raw(suite, paths=paths, dataset_dir=dataset_dir)
+    rng = random.Random(int(seed))
+    rng.shuffle(rows)
+    if max_items is not None:
+        rows = rows[: int(max_items)]
+    return rows
+
+
+def load_eval_dataset(
+    suite: str,
+    *,
+    paths: BenchPaths,
+    seed: int = 42,
+    max_items: int | None = None,
+    dataset_dir: Path | None = None,
+) -> list[EvalItem]:
+    """Load, verify SHA-256 (for pinned cache/remote), and deterministically shuffle a dataset."""
+
+    rows = _read_dataset_rows_raw(suite, paths=paths, dataset_dir=dataset_dir)
     items: list[EvalItem] = []
     for idx, row in enumerate(rows):
         item = _build_eval_item(suite, idx, row)

@@ -26,9 +26,24 @@ from .agentx import (
     resolve_agentx_tokenizer,
     run_agentx_suite,
 )
-from .config import BenchConfig, ENGINE_REPOS, EVAL_SUITES, MODEL_CATALOG, ModelSpec, VISION_SUITES
+from .config import (
+    BenchConfig,
+    DECISION_EVAL_SUITES,
+    DECISION_SUITES,
+    ENGINE_REPOS,
+    EVAL_SUITES,
+    MODEL_CATALOG,
+    ModelSpec,
+    VISION_SUITES,
+)
 from .engines import BuiltEngine
 from .eval_suite import run_eval_suite
+from .systemone_eval import (
+    run_safeagents_judge_suite,
+    run_systemone_perf_suite,
+    run_typed_decisions_suite,
+    warmup_systemone,
+)
 from .vision import (
     DEFAULT_VISION_FOLLOWUP_PROMPT,
     DEFAULT_VISION_PROMPT,
@@ -152,6 +167,21 @@ def make_multiturn_prompts(
     return turn1, turn2
 
 
+def partition_suites_for_model(
+    model: ModelSpec,
+    suites: tuple[str, ...],
+) -> tuple[tuple[str, ...], list[str]]:
+    """Return `(compatible_suites, incompatible_suites)` for `model`."""
+
+    if model.is_decision_model:
+        allowed = tuple(s for s in suites if s in DECISION_SUITES)
+        rejected = [s for s in suites if s not in DECISION_SUITES]
+        return allowed, rejected
+    allowed = tuple(s for s in suites if s not in DECISION_SUITES)
+    rejected = [s for s in suites if s in DECISION_SUITES]
+    return allowed, rejected
+
+
 def plan_arms(
     config: BenchConfig,
     model: ModelSpec,
@@ -163,6 +193,7 @@ def plan_arms(
     arms: list[BenchArm] = []
     spec_mode = config.speculative_mode
     vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
+    allowed_suites, rejected_suites = partition_suites_for_model(model, config.suites)
 
     for engine in config.engines:
         mpath = model_paths.get(engine)
@@ -182,6 +213,48 @@ def plan_arms(
                         model.unsupported_engine_reason(engine)
                         or f"no {engine} model configured for {model.key}"
                     ),
+                )
+            )
+            continue
+
+        if model.is_decision_model:
+            if not allowed_suites:
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="baseline",
+                        display_name=engine,
+                        dflash2=False,
+                        model_path=mpath,
+                        draft_path=None,
+                        skip_reason=(
+                            f"decision model {model.key!r} refuses generative-only suite(s) "
+                            f"{tuple(rejected_suites)}; supported: {DECISION_SUITES}"
+                        ),
+                    )
+                )
+                continue
+            if spec_mode == "on":
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="dflash2",
+                        display_name=f"{engine}+dflash2",
+                        dflash2=False,
+                        model_path=mpath,
+                        draft_path=None,
+                        skip_reason=f"decision model {model.key!r} does not support speculative decoding",
+                    )
+                )
+                continue
+            arms.append(
+                BenchArm(
+                    engine=engine,
+                    variant="baseline",
+                    display_name=engine,
+                    dflash2=False,
+                    model_path=mpath,
+                    draft_path=None,
                 )
             )
             continue
@@ -361,8 +434,10 @@ def _effective_max_concurrency(config: BenchConfig) -> int:
         candidates.extend(int(c) for c in config.concurrencies)
     if "agentx" in config.suites:
         candidates.append(int(config.agentx_concurrency))
-    if any(s in EVAL_SUITES for s in config.suites):
+    if any(s in EVAL_SUITES or s in DECISION_EVAL_SUITES for s in config.suites):
         candidates.append(int(config.eval_concurrency))
+    if "systemone" in config.suites:
+        candidates.append(8)
     if len(candidates) == 1 and config.concurrencies:
         candidates.extend(int(c) for c in config.concurrencies)
     return max(candidates)
@@ -937,7 +1012,7 @@ def describe_arm_alignment(
             "kv_format": kv,
             "state_format": state_desc,
             "activation_format": act,
-            "verify_rows": "adaptive",
+            "verify_rows": "n/a (decision)" if (model_spec and model_spec.is_decision_model) else "adaptive",
             "ane": ane,
             "prefix_cache": (
                 f"on (RAM + SSD {config.genie_prefix_cache_disk_quota})"
@@ -1391,13 +1466,34 @@ def benchmark_engine(
             "samples": [],
         }
 
+    allowed_suites, rejected_suites = partition_suites_for_model(active_model, config.suites)
+    if not active_model.is_decision_model and rejected_suites:
+        raise ValueError(
+            f"decision suite(s) {rejected_suites} are not supported on non-decision model {active_model.key!r}"
+        )
+    if active_model.is_decision_model and rejected_suites:
+        print(
+            f"[bench] skipping generative-only suite(s) {rejected_suites} for decision model {active_model.key!r}"
+        )
+        if not allowed_suites:
+            return {
+                **row_base,
+                "status": "skipped",
+                "skip_reason": (
+                    f"decision model {active_model.key!r} does not support generative-only suite(s): "
+                    f"{', '.join(rejected_suites)}"
+                ),
+                "metrics": {},
+                "samples": [],
+            }
+
     if config.prefix_cache_mode == "on":
         need_prefix_cache = True
     elif config.prefix_cache_mode == "off":
         need_prefix_cache = False
     else:
         need_prefix_cache = any(
-            s in config.suites for s in ("cached", "multiturn", "vision", "agentx")
+            s in allowed_suites for s in ("cached", "multiturn", "vision", "agentx", "systemone")
         )
     vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
     if config.dry_run:
@@ -1556,20 +1652,23 @@ def benchmark_engine(
                 return f"bench-{uuid.uuid4().hex}" if use_cache_salt else None
 
             # Warmup request (excluded from summary metrics)
-            send_chat_stream(
-                port,
-                model_id,
-                "Warmup: reply with OK.",
-                4,
-                config.request_timeout_s,
-                "warmup",
-                0,
-                include_usage=include_usage,
-                cache_salt=_next_salt(),
-            )
+            if active_model.is_decision_model:
+                warmup_systemone(port, model_id, config.request_timeout_s)
+            else:
+                send_chat_stream(
+                    port,
+                    model_id,
+                    "Warmup: reply with OK.",
+                    4,
+                    config.request_timeout_s,
+                    "warmup",
+                    0,
+                    include_usage=include_usage,
+                    cache_salt=_next_salt(),
+                )
             peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
 
-            if "prefill" in config.suites:
+            if "prefill" in allowed_suites:
                 for length in config.prefill_lengths:
                     ttfts: list[float] = []
                     rates: list[float] = []
@@ -1594,7 +1693,7 @@ def benchmark_engine(
                     metrics[f"prefill_{length}_ttft_ms"] = round(statistics.median(ttfts), 2)
                     metrics[f"prefill_{length}_tok_s"] = round(statistics.median(rates), 2)
 
-            if "decode" in config.suites:
+            if "decode" in allowed_suites:
                 dec_rates: list[float] = []
                 dec_ttfts: list[float] = []
                 prompt = (
@@ -1621,7 +1720,7 @@ def benchmark_engine(
                 metrics["decode_ttft_ms"] = round(statistics.median(dec_ttfts), 2)
                 metrics["decode_greedy_prefix"] = samples[-1].text_prefix if samples else ""
 
-            if "cached" in config.suites:
+            if "cached" in allowed_suites:
                 prompt = make_prompt(config.cached_prompt_tokens, salt="cached_replay")
                 # Prime cache once, then measure replay TTFT.
                 send_chat_stream(
@@ -1651,7 +1750,7 @@ def benchmark_engine(
                     peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
                 metrics["cached_ttft_ms"] = round(statistics.median(cached_ttfts), 2)
 
-            if "concurrent" in config.suites:
+            if "concurrent" in allowed_suites:
                 for n in config.concurrencies:
                     prompts = [
                         f"Write a short explanation of algorithm #{i} for scheduling parallel tasks."
@@ -1684,7 +1783,7 @@ def benchmark_engine(
                     )
                     peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
 
-            if "multiturn" in config.suites:
+            if "multiturn" in allowed_suites:
                 mt_conc = 8
                 for pct in MULTITURN_SIMILARITIES:
                     rates_1x: list[float] = []
@@ -1764,7 +1863,7 @@ def benchmark_engine(
                     metrics[f"multiturn_{pct}_8x_wall_s"] = round(statistics.median(walls_8x), 2)
 
             vision_skipped_reason: str | None = None
-            if "vision" in config.suites or "vision_concurrent" in config.suites:
+            if "vision" in allowed_suites or "vision_concurrent" in allowed_suites:
                 w, h = config.vision_size
                 metrics["vision_size"] = f"{w}x{h}"
                 metrics["vision_prefix_cache"] = "on" if need_prefix_cache else "off"
@@ -1773,7 +1872,7 @@ def benchmark_engine(
                     return f"bench-{uuid.uuid4().hex}" if engine.name == "splash" else None
 
                 try:
-                    if "vision" in config.suites:
+                    if "vision" in allowed_suites:
                         # 1. Cold single-stream (conc=1) with unique pixel salt per rep
                         cold_ttfts: list[float] = []
                         cold_eofs: list[float] = []
@@ -1865,7 +1964,7 @@ def benchmark_engine(
                             round(med_t1 / med_t2, 2) if med_t2 > 0 else 0.0
                         )
 
-                    if "vision_concurrent" in config.suites:
+                    if "vision_concurrent" in allowed_suites:
                         for n in config.concurrencies:
                             p50_ttfts: list[float] = []
                             max_ttfts: list[float] = []
@@ -2012,7 +2111,7 @@ def benchmark_engine(
                         f"{active_arm.display_name}: {vision_skipped_reason}"
                     )
 
-            if "agentx" in config.suites:
+            if "agentx" in allowed_suites:
                 agentx_dir = (
                     log_dir
                     / f"agentx-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
@@ -2037,7 +2136,7 @@ def benchmark_engine(
                 metrics.update(agentx_metrics)
                 peak_rss_kib = max(peak_rss_kib, agentx_peak_rss)
 
-            for eval_suite in config.suites:
+            for eval_suite in allowed_suites:
                 if eval_suite not in EVAL_SUITES:
                     continue
                 def _sample_eval_rss() -> int:
@@ -2058,6 +2157,45 @@ def benchmark_engine(
                 metrics.update(eval_metrics)
                 eval_items[eval_suite] = suite_records
                 peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+            if active_model.is_decision_model:
+                def _sample_decision_rss() -> int:
+                    nonlocal peak_rss_kib
+                    rss_val = sample_rss_kib(proc.pid)
+                    peak_rss_kib = max(peak_rss_kib, rss_val)
+                    return rss_val
+
+                if "typed-decisions" in allowed_suites:
+                    td_metrics, td_records = run_typed_decisions_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_decision_rss,
+                    )
+                    metrics.update(td_metrics)
+                    eval_items["typed-decisions"] = td_records
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+                if "safeagents-judge" in allowed_suites:
+                    sj_metrics, sj_records = run_safeagents_judge_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_decision_rss,
+                    )
+                    metrics.update(sj_metrics)
+                    eval_items["safeagents-judge"] = sj_records
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+                if "systemone" in allowed_suites:
+                    so_metrics = run_systemone_perf_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_decision_rss,
+                    )
+                    metrics.update(so_metrics)
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
 
             metrics["peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)
             if vision_only and vision_skipped_reason is not None:

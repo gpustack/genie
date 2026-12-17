@@ -21,6 +21,7 @@ from bench.config import (
     BENCH_PROFILES,
     BenchConfig,
     BenchPaths,
+    DECISION_SUITES,
     DEFAULT_AGENTX_CONCURRENCY,
     DEFAULT_AGENTX_CONTEXT_LENGTH,
     DEFAULT_AGENTX_DATASET,
@@ -483,7 +484,12 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
             parser.error(f"unknown engine {e!r}; choose from {', '.join(ALL_ENGINES)}")
 
     if args.suites is None:
-        suites = ("agentx",) if args.agentx else DEFAULT_TEXT_SUITES
+        if args.agentx:
+            suites: tuple[str, ...] = ("agentx",)
+        elif all(m.is_decision_model for m in models):
+            suites = models[0].default_suites or DECISION_SUITES
+        else:
+            suites = DEFAULT_TEXT_SUITES
     else:
         parsed_suites = [s.strip() for s in args.suites.split(",") if s.strip()]
         if args.agentx and "agentx" not in parsed_suites:
@@ -494,6 +500,20 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
     for s in suites:
         if s not in ALL_SUITES:
             parser.error(f"unknown suite {s!r}; choose from {', '.join(ALL_SUITES)}")
+    if all(m.is_decision_model for m in models):
+        bad = [s for s in suites if s not in DECISION_SUITES]
+        if bad:
+            parser.error(
+                f"decision model(s) {[m.key for m in models]} do not support generative suite(s) {bad}; "
+                f"supported: {', '.join(DECISION_SUITES)}"
+            )
+    elif all(not m.is_decision_model for m in models):
+        bad = [s for s in suites if s in DECISION_SUITES]
+        if bad:
+            parser.error(
+                f"decision suite(s) {bad} require a decision model (e.g. clef-flash), "
+                f"got {[m.key for m in models]}"
+            )
 
     if args.agentx_duration < 1:
         parser.error("--agentx-duration must be >= 1")
