@@ -2701,18 +2701,7 @@ pub fn encode_hc_mix_prefill_with_options(
                 _ => None,
             };
             if let Some((inj_streams, inj_dst, sep_bf16_inject)) = down_spec {
-                let partials_need = q8_planar_hc_down_r8_sk8_partials_bytes(
-                    tokens,
-                    weights.hc_lowrank,
-                    inj_streams,
-                );
-                let counters_need =
-                    q8_planar_hc_down_r8_sk8_counters_bytes(weights.hc_lowrank, inj_streams);
-                let down_act_need = tokens * weights.hc_lowrank * size_of::<u16>();
-                if scratch.down_raw.len() >= partials_need
-                    && scratch.down_split_counters.len() >= counters_need
-                    && scratch.down_act.len() >= down_act_need
-                {
+                if weights.planar_q8_r8_scratch_fits(tokens, inj_streams, scratch) {
                     let norm_raw = match norm_f16 {
                         Some(StagedAct::RawF16(act))
                             if normed_ready && act.rows() == tokens && act.cols() == hc_hidden =>
@@ -3701,13 +3690,30 @@ impl HcGpuWeights {
                 .is_some_and(|t| t >= 256)
     }
 
+    /// Whether `scratch` satisfies every buffer-size precondition required by
+    /// Fast Path 2a' (`q8_planar_hc_down_silu_inject_tensor_r8_sk8`).
+    fn planar_q8_r8_scratch_fits(
+        &self,
+        tokens: usize,
+        inj_streams: usize,
+        scratch: &HcGpuScratch,
+    ) -> bool {
+        let partials_need =
+            q8_planar_hc_down_r8_sk8_partials_bytes(tokens, self.hc_lowrank, inj_streams);
+        let counters_need = q8_planar_hc_down_r8_sk8_counters_bytes(self.hc_lowrank, inj_streams);
+        let down_act_need = tokens * self.hc_lowrank * size_of::<u16>();
+        scratch.down_raw.len() >= partials_need
+            && scratch.down_split_counters.len() >= counters_need
+            && scratch.down_act.len() >= down_act_need
+    }
+
     /// Preferred pre-staged activation target for this HC block:
     /// - Single-output [`HcNormF16Target::RawBf16`] (`hc_inject_scale_add_rmsnorm_bf16`)
-    ///   into `norm_bf16_buf` when `prefer_bf16_pipeline` is enabled and supported.
+    ///   into `scratch.normed` when `prefer_bf16_pipeline` is enabled and supported.
     /// - Single-output [`HcNormF16Target::RawF16Only`] when the planar `Q8` `_r8` fast path
-    ///   consumes `norm_half` directly (`Folded`/`MixOnly`, `tokens in 2..=8`).
+    ///   consumes `scratch.linear_activation` directly (`Folded`/`MixOnly`, `tokens in 2..=8`)
+    ///   and all Fast Path 2a' scratch buffers fit.
     /// - Otherwise [`Self::preferred_norm_f16_target`] (`MxuG64` or `RawF16`).
-    #[allow(clippy::too_many_arguments)]
     pub fn preferred_norm_target<'a>(
         &self,
         tokens: usize,
@@ -3715,32 +3721,37 @@ impl HcGpuWeights {
         prefer_w8a8: bool,
         has_w4a8_scratch: bool,
         encoder: &Encoder<'_>,
-        norm_bf16_buf: &'a Buffer,
-        norm_half: &'a Buffer,
-        norm_scales: &'a Buffer,
+        scratch: &'a HcGpuScratch,
     ) -> Option<HcNormF16Target<'a>> {
         if prefer_bf16_pipeline
             && self.supports_bf16_prefill(tokens, prefer_w8a8, has_w4a8_scratch, encoder)
         {
             let zero_padded_rows = tokens.div_ceil(64) * 64;
             let needed_bytes = zero_padded_rows * self.hc_hidden_size() * size_of::<u16>();
-            if norm_bf16_buf.len() >= needed_bytes {
+            if scratch.normed.len() >= needed_bytes {
                 return Some(HcNormF16Target::RawBf16 {
-                    norm_bf16: norm_bf16_buf,
+                    norm_bf16: &scratch.normed,
                     zero_padded_rows,
                 });
             }
         }
-        if self.supports_planar_q8_r8_fast_path(tokens, encoder)
-            && matches!(
-                &self.layout,
-                HcGpuLayout::Folded { .. } | HcGpuLayout::MixOnly { .. }
-            )
-            && norm_half.len() >= tokens * self.hc_hidden_size() * size_of::<u16>()
-        {
-            return Some(HcNormF16Target::RawF16Only { norm_half });
+        let r8_inj_streams = match &self.layout {
+            HcGpuLayout::Folded { .. } => Some(self.hc_count),
+            HcGpuLayout::MixOnly { .. } => Some(0usize),
+            HcGpuLayout::Separate { .. } => None,
+        };
+        if let Some(inj_streams) = r8_inj_streams {
+            if self.supports_planar_q8_r8_fast_path(tokens, encoder)
+                && self.planar_q8_r8_scratch_fits(tokens, inj_streams, scratch)
+                && scratch.linear_activation.len()
+                    >= tokens * self.hc_hidden_size() * size_of::<u16>()
+            {
+                return Some(HcNormF16Target::RawF16Only {
+                    norm_half: &scratch.linear_activation,
+                });
+            }
         }
-        self.preferred_norm_f16_target(tokens, norm_half, norm_scales)
+        self.preferred_norm_f16_target(tokens, &scratch.linear_activation, &scratch.linear_row_sums)
     }
 
     /// Preferred pre-staged FP16 activation target for this HC block (`RawF16` for
@@ -4658,16 +4669,8 @@ mod tests {
 
         for prefer_w8a8 in [false, true] {
             let enc = device.encode().unwrap();
-            let norm_target = hc_gpu.preferred_norm_target(
-                tokens,
-                true,
-                prefer_w8a8,
-                true,
-                &enc,
-                &scratch.normed,
-                &scratch.linear_activation,
-                &scratch.linear_row_sums,
-            );
+            let norm_target =
+                hc_gpu.preferred_norm_target(tokens, true, prefer_w8a8, true, &enc, &scratch);
             assert!(matches!(norm_target, Some(HcNormF16Target::RawBf16 { .. })));
             let staged_norm = encode_hc_inject_and_rmsnorm_ext(
                 &enc,
@@ -5699,19 +5702,19 @@ mod tests {
         };
         let staged = metal::attribution::with_setting(setting, || {
             let enc = device.encode().unwrap();
-            let target = gpu_w.preferred_norm_target(
-                tokens,
-                false,
-                false,
-                false,
-                &enc,
-                &scratch.normed,
-                &scratch.linear_activation,
-                &scratch.linear_row_sums,
-            );
+            let target = gpu_w.preferred_norm_target(tokens, false, false, false, &enc, &scratch);
             assert!(
                 matches!(target, Some(HcNormF16Target::RawF16Only { .. })),
                 "Folded planar Q8 at tokens=8 must select RawF16Only norm target"
+            );
+            let mut undersized = HcGpuScratch::new(&device, 1, hc_count, hidden_size, hc_lowrank)
+                .expect("undersized scratch");
+            undersized.linear_activation = scratch.linear_activation.clone();
+            let fallback_target =
+                gpu_w.preferred_norm_target(tokens, false, false, false, &enc, &undersized);
+            assert!(
+                !matches!(fallback_target, Some(HcNormF16Target::RawF16Only { .. })),
+                "undersized down_raw/down_act scratch must decline RawF16Only so FP32 normed is populated"
             );
             let norm_f16 = encode_hc_inject_and_rmsnorm_ext(
                 &enc,

@@ -9068,9 +9068,7 @@ impl Qwen4Model {
                             prefer_w4a8,
                             has_w4a8_scratch,
                             enc,
-                            &self.scratch.hc_scratch.normed,
-                            &self.scratch.hc_scratch.linear_activation,
-                            &self.scratch.hc_scratch.linear_row_sums,
+                            &self.scratch.hc_scratch,
                         )
                     })
                     .flatten();
@@ -9710,9 +9708,7 @@ impl Qwen4Model {
                     prefer_w4a8,
                     hc_w4a8_scratch.is_some(),
                     enc,
-                    &self.scratch.hc_scratch.normed,
-                    &self.scratch.hc_scratch.linear_activation,
-                    &self.scratch.hc_scratch.linear_row_sums,
+                    &self.scratch.hc_scratch,
                 )
             })
             .flatten();
@@ -9844,9 +9840,7 @@ impl Qwen4Model {
                             prefer_w4a8,
                             hc_w4a8_scratch.is_some(),
                             enc,
-                            &self.scratch.hc_scratch.normed,
-                            &self.scratch.hc_scratch.linear_activation,
-                            &self.scratch.hc_scratch.linear_row_sums,
+                            &self.scratch.hc_scratch,
                         )
                     })
                     .flatten();

@@ -2269,6 +2269,12 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
     for (ushort i = 0; i < 16; ++i) {
         acc[i] = 0.0f;
     }
+    if constexpr (!HAS_UPPER_HALF) {
+        ct_a[4] = 0.0h;
+        ct_a[5] = 0.0h;
+        ct_a[6] = 0.0h;
+        ct_a[7] = 0.0h;
+    }
 
     #define MOES_SK4_STEP(A_BASE, T_IDX, W0_H16, W1_H16, W2_H16, W3_H16, SC0, BI0, SC1, BI1, SC2, BI2, SC3, BI3) \
         {                                                                                                         \

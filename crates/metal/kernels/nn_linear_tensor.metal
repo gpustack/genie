@@ -19468,6 +19468,10 @@ kernel void hc_up_gated_mix_planar_q8_r8(
     for (ushort i = 0; i < 16; ++i) {
         acc[i] = 0.0f;
     }
+    ct_a[4] = 0.0h;
+    ct_a[5] = 0.0h;
+    ct_a[6] = 0.0h;
+    ct_a[7] = 0.0h;
 
     const ulong sub_base = ulong(stream * sub_tiles_per_stream + h_sub) * ulong(k_groups);
     for (uint g = g_begin; g < g_end; ++g) {
@@ -19642,6 +19646,10 @@ kernel void q8_planar_hc_down_silu_inject_tensor_r8_sk8(
     for (ushort i = 0; i < 16; ++i) {
         acc[i] = 0.0f;
     }
+    ct_a[4] = 0.0h;
+    ct_a[5] = 0.0h;
+    ct_a[6] = 0.0h;
+    ct_a[7] = 0.0h;
 
     const ulong sub_base = ulong(sub_tile) * ulong(k_groups);
     for (uint g = g_begin + uint(sg); g < g_end; g += SK) {
