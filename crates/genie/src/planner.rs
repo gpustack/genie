@@ -45,10 +45,16 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// Context alignment granularity (1024 tokens).
 pub const PLANNER_CONTEXT_ALIGN: usize = 1024;
 
-/// Default target context (`256K` tokens) when a model's `config.json` does not
-/// declare `max_position_embeddings` / `model_max_length` (or declares a larger
-/// upper bound such as `1M`).
+/// Default target context (`256K` tokens) for generative models when a model's
+/// `config.json` does not declare `max_position_embeddings` / `model_max_length`
+/// (or declares a larger upper bound such as `1M`).
 pub const DEFAULT_TARGET_CONTEXT: usize = 262_144;
+
+/// Default target context (`64K` tokens) for non-autoregressive decision models
+/// (matching the SystemOne/Jev per-request default window while avoiding
+/// multi-gigabyte KV over-allocation; explicit `--context` still scales up to
+/// `max_position_embeddings`).
+pub const DEFAULT_DECISION_TARGET_CONTEXT: usize = 65_536;
 
 /// Upper bound on displayed configurable context in the capacity matrix (`1M`).
 const MAX_MATRIX_CONTEXT_CAP: usize = 1_048_576;
@@ -223,14 +229,18 @@ pub struct ModelProfile {
 }
 
 impl ModelProfile {
-    /// Default target context for the planner: the model's declared
-    /// `max_position_embeddings` when `0 < max_pos <= 256K`, or `256K`
-    /// (`262_144`) when undeclared or larger than `256K`.
+    /// Default target context for the planner: capped at `64K` (`65_536`) for
+    /// [`ModelKind::Decision`] models and `256K` (`262_144`) for generative
+    /// models (or the model's declared `max_position_embeddings` when smaller).
     pub fn default_target_context(&self) -> usize {
+        let cap = match self.kind {
+            ModelKind::Decision => DEFAULT_DECISION_TARGET_CONTEXT,
+            ModelKind::Generation => DEFAULT_TARGET_CONTEXT,
+        };
         let raw = if self.max_position_embeddings == 0 {
-            DEFAULT_TARGET_CONTEXT
+            cap
         } else {
-            self.max_position_embeddings.min(DEFAULT_TARGET_CONTEXT)
+            self.max_position_embeddings.min(cap)
         };
         if raw < PLANNER_CONTEXT_ALIGN {
             raw.max(1)
@@ -2689,6 +2699,27 @@ mod tests {
         assert_eq!(
             plan.drafter_weight_bytes, 0,
             "Decision model must have zero speculator/drafter weight reserve"
+        );
+        assert_eq!(
+            plan.context, DEFAULT_DECISION_TARGET_CONTEXT,
+            "Decision model must default to 64K target context"
+        );
+        assert_eq!(
+            profile.max_configurable_context(),
+            262_144,
+            "Decision model must retain full native max_configurable_context"
+        );
+        let plan_explicit_256k = plan_runtime(
+            &host,
+            &profile,
+            &PlannerConstraints {
+                context: Some(262_144),
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            plan_explicit_256k.context, 262_144,
+            "Explicit --context 262144 must still be honored for Decision models"
         );
         assert_eq!(
             plan.activation_format,

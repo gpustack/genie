@@ -949,6 +949,27 @@ class DecisionBenchTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_prepare_models_resolves_decision_model_dir_override(self) -> None:
+        from bench.models import prepare_models
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt = root / "clef-ckpt"
+            ckpt.mkdir()
+            (ckpt / "config.json").write_text("{}", encoding="utf-8")
+            (ckpt / "model.safetensors").write_bytes(b"0")
+            (ckpt / "joint_head_config.json").write_text("{}", encoding="utf-8")
+            (ckpt / "joint_head.safetensors").write_bytes(b"0")
+
+            cfg = parse_config([
+                "--home", str(root / "home"),
+                "--model", "clef-flash",
+                "--engines", "genie",
+                "--model-dir", f"genie={ckpt}",
+            ])
+            resolved = prepare_models(cfg, model=MODEL_CATALOG["clef-flash"])
+            self.assertEqual(resolved, {"genie": ckpt.resolve()})
+
 
 if __name__ == "__main__":
     unittest.main()
