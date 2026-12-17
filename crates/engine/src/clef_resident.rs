@@ -1213,52 +1213,98 @@ impl ClefResident {
 
                         let is_tail = cursor >= tail_start_row;
                         let dst_row_offset = if is_tail { cursor - tail_start_row } else { 0 };
-                        let dst_buf = if is_tail {
-                            self.tail_hidden_f32.as_ref().expect("tail_hidden_f32")
-                        } else {
-                            self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32")
-                        };
+                        let head_width = self.head.config().width;
+                        let fuse_prefix_projection = !is_tail
+                            && ckpt_rows.is_empty()
+                            && ((cursor * head_width) & 1) == 0
+                            && ((rows * head_width) & 1) == 0;
 
                         let instrument = self.attribution.as_ref();
                         let fmt = self.cached_state_format;
-                        attributed_forward(instrument, ForwardKind::PrefillBlock, rows, || {
-                            if ckpt_rows.is_empty() {
-                                self.model
-                                    .forward_block_post_norm(tokens, dst_buf, dst_row_offset)
-                            } else {
-                                self.model.forward_block_post_norm_with_checkpoints(
-                                    tokens,
-                                    dst_buf,
-                                    dst_row_offset,
-                                    fmt,
-                                    &ckpt_rows,
-                                )
-                            }
-                        })
-                        .map_err(|error| GenerationError::Device(error.to_string()))?;
-
-                        if !ckpt_rows.is_empty() {
-                            if let Some(delta) = self.model.read_text_gdn_checkpoint(0) {
-                                captured_system_gdn = Some((system_prompt_depth, delta));
-                            }
-                        }
-
-                        // Project prefix chunks immediately into canonical BF16 memory; tail
-                        // chunks are deferred to the coalesced post-prefill setup encoder.
-                        if !is_tail {
+                        if fuse_prefix_projection {
+                            let dst_buf = self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32");
                             let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
-                            let device = self.model.device();
-                            self.head
-                                .project_hidden_slice_to_memory_into(
-                                    device,
-                                    &mut self.head_arena,
-                                    self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32"),
-                                    0,
-                                    rows,
-                                    mem_buf,
-                                    cursor,
-                                )
-                                .map_err(map_joint_schema_error)?;
+                            let head = &self.head;
+                            let head_arena = &mut self.head_arena;
+                            let model = &mut self.model;
+                            let mut tail_err: Option<JointSchemaError> = None;
+                            let res = attributed_forward(
+                                instrument,
+                                ForwardKind::PrefillBlock,
+                                rows,
+                                || {
+                                    model.forward_block_post_norm_with_tail(
+                                        tokens,
+                                        dst_buf,
+                                        0,
+                                        |enc, dst_view| {
+                                            head.encode_project_hidden_slice_to_memory(
+                                                enc, head_arena, dst_view, 0, rows, mem_buf, cursor,
+                                            )
+                                            .map_err(
+                                                |err| {
+                                                    let msg = err.to_string();
+                                                    tail_err = Some(err);
+                                                    metal::nn::GpuError::Encode(msg)
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            );
+                            if let Some(err) = tail_err {
+                                return Err(map_joint_schema_error(err));
+                            }
+                            res.map_err(|error| GenerationError::Device(error.to_string()))?;
+                        } else {
+                            let dst_buf = if is_tail {
+                                self.tail_hidden_f32.as_ref().expect("tail_hidden_f32")
+                            } else {
+                                self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32")
+                            };
+                            attributed_forward(instrument, ForwardKind::PrefillBlock, rows, || {
+                                if ckpt_rows.is_empty() {
+                                    self.model.forward_block_post_norm(
+                                        tokens,
+                                        dst_buf,
+                                        dst_row_offset,
+                                    )
+                                } else {
+                                    self.model.forward_block_post_norm_with_checkpoints(
+                                        tokens,
+                                        dst_buf,
+                                        dst_row_offset,
+                                        fmt,
+                                        &ckpt_rows,
+                                    )
+                                }
+                            })
+                            .map_err(|error| GenerationError::Device(error.to_string()))?;
+
+                            if !ckpt_rows.is_empty() {
+                                if let Some(delta) = self.model.read_text_gdn_checkpoint(0) {
+                                    captured_system_gdn = Some((system_prompt_depth, delta));
+                                }
+                            }
+
+                            // Project unfused prefix chunks (e.g. GDN checkpoint chunks or
+                            // odd-width edge cases) into canonical BF16 memory; tail chunks
+                            // are deferred to the coalesced post-prefill setup encoder.
+                            if !is_tail {
+                                let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
+                                let device = self.model.device();
+                                self.head
+                                    .project_hidden_slice_to_memory_into(
+                                        device,
+                                        &mut self.head_arena,
+                                        self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32"),
+                                        0,
+                                        rows,
+                                        mem_buf,
+                                        cursor,
+                                    )
+                                    .map_err(map_joint_schema_error)?;
+                            }
                         }
 
                         cursor = chunk_end;

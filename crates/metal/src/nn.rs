@@ -285,7 +285,8 @@ pub use quant_tensor::{
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a16_mxu_m16_sk8_part,
     encode_q4_matmul_w4a8_mxu, encode_q4_repack_w4a8_mxu_g32, encode_q4_repack_w4a8_mxu_g64,
     encode_q4_repack_w4a8_mxu_zp_g32, encode_q4_repack_w4a8_mxu_zp_g64,
-    encode_q5_matmul_tensor_w5a8_typed, encode_q6_planar_matmul_tensor_w6a8_typed,
+    encode_q5_matmul_tensor_w5a8_typed, encode_q5_planar_matmul_tensor_w5a8_typed,
+    encode_q5_repack_planar_g64, encode_q6_planar_matmul_tensor_w6a8_typed,
     encode_q8_matmul_tensor_w8a8_typed, encode_q8_planar_matmul_tensor_w8a8_typed,
     encode_qgate_split_qknorm_any_rows_f32, encode_qgate_split_qknorm_f32,
     encode_qgate_split_qknorm_rope_f32, encode_qkv_split_qgate_qknorm_bf16,
@@ -294,28 +295,30 @@ pub use quant_tensor::{
     encode_split3_bf16_to_f32, encode_split4_bf16_to_f32, encode_swiglu_bf16_to_f16_g64,
     encode_swiglu_concat_bf16_fwht32_in_to_i8_g32, encode_swiglu_concat_bf16_fwht32_in_to_i8_g64,
     encode_swiglu_concat_bf16_gated_to_f16_g64, encode_swiglu_concat_bf16_to_f16_g64,
-    encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes, repack_q4_slices_to_mxu,
-    repack_q4_zp_slices_to_mxu, repack_q6_to_planar, repack_q8_to_planar,
+    encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes, planar_q5_layout, repack_q4_slices_to_mxu,
+    repack_q4_zp_slices_to_mxu, repack_q5_to_planar, repack_q6_to_planar, repack_q8_to_planar,
     supports_gdn_wy_tensor_prefill, w4a8_g32_scales_bytes, MxuEpilogue, MxuGroupSize,
-    MxuNormShortcut, MxuQ4Weight, MxuSchedule, PlanarQ6Weight, PlanarQ8Weight,
-    CONV1D_SILU_BF16_STRIDED_KERNEL, CONV1D_SILU_PREFILL_VEC4_KERNEL,
+    MxuNormShortcut, MxuQ4Weight, MxuSchedule, PlanarQ5Layout, PlanarQ5Weight, PlanarQ6Weight,
+    PlanarQ8Weight, CONV1D_SILU_BF16_STRIDED_KERNEL, CONV1D_SILU_PREFILL_VEC4_KERNEL,
     GDN_BF16_DEFERRED_PREP_KERNEL, GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
     GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_PREP_TENSOR_C64_KERNEL,
     GDN_WY_SCAN_TENSOR_C64_KERNEL, HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL,
     MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, MXU_OUT_BLOCK, NORMALIZE_QK_WARP_KERNEL,
     Q4_GROUP32, Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL, Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
     Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_KERNEL,
-    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL,
-    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL,
-    Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL, Q6_REPACK_PLANAR_G64_KERNEL,
-    Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL, Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
-    Q8_MATMUL_TENSOR_W8A8_KERNEL, Q8_MATMUL_TENSOR_W8A8_M64_KERNEL,
-    Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
-    Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL,
-    Q8_REPACK_PLANAR_G64_KERNEL, QGATE_SPLIT_QKNORM_F32_KERNEL, QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL,
-    QUANT_TENSOR_KERNELS, QUANT_TENSOR_KERNEL_STEM, SPLIT3_BF16_TO_F32_KERNEL,
-    SPLIT4_BF16_TO_F32_KERNEL, SPLIT_Z_GDN_GATES_BF16_KERNEL,
-    SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_REPACK_PLANAR_G64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL, Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL,
+    Q6_REPACK_PLANAR_G64_KERNEL, Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL, Q8_MATMUL_TENSOR_W8A8_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL, Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL, Q8_REPACK_PLANAR_G64_KERNEL,
+    QGATE_SPLIT_QKNORM_F32_KERNEL, QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL, QUANT_TENSOR_KERNELS,
+    QUANT_TENSOR_KERNEL_STEM, SPLIT3_BF16_TO_F32_KERNEL, SPLIT4_BF16_TO_F32_KERNEL,
+    SPLIT_Z_GDN_GATES_BF16_KERNEL, SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
 };
 pub use roofline::{derive_spec_max_lanes, RooflineProfile};
 
@@ -2275,6 +2278,33 @@ impl Device {
         })
     }
 
+    /// Whether this device supports Apple10+ planar `Q5G64` `W5A8` repacking and
+    /// coalesced `32x32x32` TensorOps matmuls (`q5_repack_planar_g64` +
+    /// `q5_planar_matmul_tensor_w5a8*`).
+    pub fn supports_planar_q5(&self) -> bool {
+        let repack_ok = self
+            .pipelines
+            .get(Q5_REPACK_PLANAR_G64_KERNEL)
+            .is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup() >= 64
+            });
+        repack_ok
+            && [
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
+                Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            ]
+            .into_iter()
+            .all(|name| {
+                self.pipelines.get(name).is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= 128
+                })
+            })
+    }
+
     /// Whether this device supports Apple8 wide-M (`M >= 64`) `Q8G64` half-MMA
     /// GEMM (`mma_f32_to_f16` + `q8_matmul_mma_half_wide{,_bf16}`).
     pub fn supports_q8_wide_gemm(&self) -> bool {
@@ -3520,6 +3550,11 @@ impl Encoder<'_> {
     /// Whether this device supports two-pass pre-tiled wide-M (`M >= 320`) Q4 prefill GEMM.
     pub fn supports_tiled_wide_gemm(&self) -> bool {
         self.device.supports_tiled_wide_gemm()
+    }
+
+    /// Whether this device supports Apple10+ planar `Q5G64` `W5A8` repacking and matmuls.
+    pub fn supports_planar_q5(&self) -> bool {
+        self.device.supports_planar_q5()
     }
 
     /// Whether this device supports Apple8 wide-M (`M >= 64`) Q8 prefill GEMM.

@@ -26,30 +26,33 @@ use metal::nn::{
     encode_q4_matmul_skinny, encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_f16_bf16_out,
     encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
     encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q5_matmul_mma, encode_q5_matmul_row,
-    encode_q5_matmul_skinny, encode_q5_matmul_tensor_w5a8_typed, encode_q8_dequant_f16_tiled,
+    encode_q5_matmul_skinny, encode_q5_matmul_tensor_w5a8_typed,
+    encode_q5_planar_matmul_tensor_w5a8_typed, encode_q8_dequant_f16_tiled,
     encode_q8_matmul_mma_half_wide_f16, encode_q8_matmul_mma_half_wide_f16_bf16_out,
     encode_q8_matmul_mma_half_wide_tiled_f16, encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out,
     encode_rmsnorm, encode_swiglu_bf16_to_f16, encode_swiglu_bf16_to_i8_g64,
     encode_swiglu_f32_to_f16, encode_swiglu_f32_to_i8_g64, gdn_wy_workspace_bytes,
-    q4_tensor_padded_rows, w4a8_codes_bytes, w4a8_scales_bytes, AttentionShape, Bf16TileShape,
-    Buffer, Device, F32Act, GdnDeferredShape, GdnStepShape, GdnWyChunk, GpuError,
-    HalfMmaMatmulShape, HardwareTier, TensorMatmulShape, BF16_MMA_KERNEL, BF16_TO_I8_G64_KERNEL,
-    CONV1D_SILU_DEFERRED_KERNEL, DOWN_ADD_KERNEL, EMBED_GATHER_Q5_KERNEL,
-    F16_MATMUL_MMA_TILED_BF16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL, F32_TO_I8_G64_KERNEL,
-    GATE_UP_ACT_KERNEL, GDN_COPY_F32_KERNEL, GDN_STEP_DEFERRED_KERNEL, GDN_STEP_KERNEL,
-    MMA_F32_TO_F16_KERNEL, MUL_SIGMOID_TO_I8_G64_KERNEL, PAGED_PREFILL_MMA_KERNELS,
-    Q4_DECODE_PAIR_17408_KERNEL, Q4_DECODE_PAIR_5120_KERNEL, Q4_DECODE_PAIR_6144_KERNEL,
-    Q4_DECODE_PAIR_ROWS_PER_GROUP, Q4_DECODE_ROW_PAIR_5120_KERNEL,
+    planar_q5_layout, q4_tensor_padded_rows, repack_q5_to_planar, w4a8_codes_bytes,
+    w4a8_scales_bytes, AttentionShape, Bf16TileShape, Buffer, Device, F32Act, GdnDeferredShape,
+    GdnStepShape, GdnWyChunk, GpuError, HalfMmaMatmulShape, HardwareTier, TensorMatmulShape,
+    BF16_MMA_KERNEL, BF16_TO_I8_G64_KERNEL, CONV1D_SILU_DEFERRED_KERNEL, DOWN_ADD_KERNEL,
+    EMBED_GATHER_Q5_KERNEL, F16_MATMUL_MMA_TILED_BF16_KERNEL, F16_MATMUL_MMA_TILED_KERNEL,
+    F32_TO_I8_G64_KERNEL, GATE_UP_ACT_KERNEL, GDN_COPY_F32_KERNEL, GDN_STEP_DEFERRED_KERNEL,
+    GDN_STEP_KERNEL, MMA_F32_TO_F16_KERNEL, MUL_SIGMOID_TO_I8_G64_KERNEL,
+    PAGED_PREFILL_MMA_KERNELS, Q4_DECODE_PAIR_17408_KERNEL, Q4_DECODE_PAIR_5120_KERNEL,
+    Q4_DECODE_PAIR_6144_KERNEL, Q4_DECODE_PAIR_ROWS_PER_GROUP, Q4_DECODE_ROW_PAIR_5120_KERNEL,
     Q4_DECODE_ROW_PAIR_ROWS_PER_GROUP, Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_TENSOR_BF16_KERNEL,
     Q4_TENSOR_BF16_M32_KERNEL, Q4_TENSOR_BF16_M64_KERNEL, Q4_TENSOR_KERNEL, Q4_TENSOR_M32_KERNEL,
     Q4_TENSOR_M64_KERNEL, Q4_TENSOR_ROWS_PER_GROUP, Q4_TENSOR_W4A8_BF16_KERNEL,
     Q4_TENSOR_W4A8_BF16_M32_KERNEL, Q4_TENSOR_W4A8_BF16_M64_KERNEL, Q4_TENSOR_W4A8_KERNEL,
     Q4_TENSOR_W4A8_M32_KERNEL, Q4_TENSOR_W4A8_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
     Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_MATMUL_TENSOR_W5A8_KERNEL,
-    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_MMA_KERNEL, Q5_ROW_KERNEL, Q5_SKINNY_KERNEL,
-    Q8_DEQUANT_F16_TILED_KERNEL, Q8_HALF_MMA_WIDE_BF16_KERNEL, Q8_HALF_MMA_WIDE_KERNEL,
-    SWIGLU_BF16_TO_F16_KERNEL, SWIGLU_BF16_TO_I8_G64_KERNEL, SWIGLU_F32_TO_F16_KERNEL,
-    SWIGLU_F32_TO_I8_G64_KERNEL,
+    Q5_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_MMA_KERNEL, Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+    Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL, Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+    Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL, Q5_REPACK_PLANAR_G64_KERNEL, Q5_ROW_KERNEL,
+    Q5_SKINNY_KERNEL, Q8_DEQUANT_F16_TILED_KERNEL, Q8_HALF_MMA_WIDE_BF16_KERNEL,
+    Q8_HALF_MMA_WIDE_KERNEL, SWIGLU_BF16_TO_F16_KERNEL, SWIGLU_BF16_TO_I8_G64_KERNEL,
+    SWIGLU_F32_TO_F16_KERNEL, SWIGLU_F32_TO_I8_G64_KERNEL,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2927,11 +2930,23 @@ fn verify_q5_affine(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     if HardwareTier::from_device(&device) == HardwareTier::TensorOps {
         let w5a8_dev = open_device(&[
             F32_TO_I8_G64_KERNEL,
+            Q5_REPACK_PLANAR_G64_KERNEL,
             Q5_MATMUL_TENSOR_W5A8_KERNEL,
             Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
             Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
             Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
         ])?;
+        let layout64 = planar_q5_layout(64, 64).map_err(|e| format!("q5_planar layout64: {e}"))?;
+        if layout64.total_bytes != 2816 {
+            return Err(format!(
+                "q5_planar layout expected 2816 B (0.0% bloat), got {}",
+                layout64.total_bytes
+            ));
+        }
         // 1. 32x32x64 one-hot lane bijection probe across both K halves.
         for half_idx in 0..2usize {
             let (rows, out_f, in_f) = (32usize, 32usize, 64usize);
@@ -3009,6 +3024,54 @@ fn verify_q5_affine(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
             )?;
             max_abs = max_abs.max(a);
             max_rel = max_rel.max(r);
+            cases += 1;
+
+            // Verify PlanarQ5 bijection on the exact same 32x32x64 one-hot fixture.
+            let planar_hot =
+                repack_q5_to_planar(&w5a8_dev, out_f, in_f, 64, &p_buf, &s_buf, &b_buf)
+                    .map_err(|e| format!("q5_planar bijection repack: {e}"))?;
+            let out_planar_hot = w5a8_dev
+                .buffer(rows * out_f * 4)
+                .map_err(|e| format!("q5_planar bijection out_buf: {e}"))?;
+            let x_act2 = F32Act::new(
+                w5a8_dev
+                    .buffer_from_bytes(&f32_bytes(&x_hot))
+                    .map_err(|e| format!("q5_planar bijection x_buf2: {e}"))?,
+                rows,
+                in_f,
+            )
+            .map_err(|e| format!("q5_planar bijection act: {e}"))?;
+            let enc2 = w5a8_dev
+                .encode()
+                .map_err(|e| format!("q5_planar bijection enc: {e}"))?;
+            let w4a8_2 = metal::nn::quant_tensor::encode_f32_to_i8_g64_typed(
+                &enc2, &x_act2, &c_buf, &xs_buf,
+            )
+            .map_err(|e| format!("q5_planar bijection quant: {e}"))?;
+            encode_q5_planar_matmul_tensor_w5a8_typed(
+                &enc2,
+                &w4a8_2,
+                &planar_hot,
+                &out_planar_hot,
+                0,
+                false,
+            )
+            .map_err(|e| format!("q5_planar bijection matmul: {e}"))?;
+            enc2.finish()
+                .map_err(|e| format!("q5_planar bijection finish: {e}"))?;
+            let mut got_planar_hot = out_planar_hot
+                .read_f32()
+                .map_err(|e| format!("q5_planar bijection read: {e}"))?;
+            let (ap, rp) = check_parity(
+                &format!("q5_planar_matmul_tensor_w5a8_bijection_half{half_idx}"),
+                &expected_hot,
+                &mut got_planar_hot,
+                1.0e-4,
+                1.0e-5,
+                false,
+            )?;
+            max_abs = max_abs.max(ap);
+            max_rel = max_rel.max(rp);
             cases += 1;
         }
 
@@ -3126,6 +3189,65 @@ fn verify_q5_affine(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
             let (a, r) = check_parity(label, &expected_w5a8, &mut got, t_abs, t_rel, false)?;
             max_abs = max_abs.max(a);
             max_rel = max_rel.max(r);
+            cases += 1;
+
+            // Verify PlanarQ5 on the exact same tensor and quantized activations.
+            let planar = repack_q5_to_planar(&w5a8_dev, out_f, in_f, 64, &p_buf, &s_buf, &b_buf)
+                .map_err(|e| format!("{label} planar repack: {e}"))?;
+            let out_planar = w5a8_dev
+                .buffer(rows * out_f * if bf16_out { 2 } else { 4 })
+                .map_err(|e| format!("{label} planar out_buf: {e}"))?;
+            let x_act_p = F32Act::new(
+                w5a8_dev
+                    .buffer_from_bytes(&f32_bytes(&x))
+                    .map_err(|e| format!("{label} planar x_buf: {e}"))?,
+                rows,
+                in_f,
+            )
+            .map_err(|e| format!("{label} planar act: {e}"))?;
+            let enc_p = w5a8_dev
+                .encode()
+                .map_err(|e| format!("{label} planar enc: {e}"))?;
+            let w4a8_p = metal::nn::quant_tensor::encode_f32_to_i8_g64_typed(
+                &enc_p, &x_act_p, &c_buf, &xs_buf,
+            )
+            .map_err(|e| format!("{label} planar quant: {e}"))?;
+            encode_q5_planar_matmul_tensor_w5a8_typed(
+                &enc_p,
+                &w4a8_p,
+                &planar,
+                &out_planar,
+                0,
+                bf16_out,
+            )
+            .map_err(|e| format!("{label} planar matmul: {e}"))?;
+            enc_p
+                .finish()
+                .map_err(|e| format!("{label} planar finish: {e}"))?;
+            let mut got_planar = if bf16_out {
+                out_planar
+                    .read_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| bf16_val(u16::from_le_bytes(c)))
+                    .collect()
+            } else {
+                out_planar
+                    .read_f32()
+                    .map_err(|e| format!("{label} planar read_f32: {e}"))?
+            };
+            let planar_label = format!("planar_{label}");
+            let (ap, rp) = check_parity(
+                &planar_label,
+                &expected_w5a8,
+                &mut got_planar,
+                t_abs,
+                t_rel,
+                false,
+            )?;
+            max_abs = max_abs.max(ap);
+            max_rel = max_rel.max(rp);
             cases += 1;
         }
     }

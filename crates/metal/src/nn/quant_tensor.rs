@@ -7328,6 +7328,7 @@ pub const PLANAR_TILE_COLS: usize = 64;
 pub const PLANAR_SECTION_ALIGNMENT: usize = 256;
 
 pub const F16_TO_I8_G64_KERNEL: &str = "f16_to_i8_g64";
+pub const Q5_REPACK_PLANAR_G64_KERNEL: &str = "q5_repack_planar_g64";
 pub const Q6_REPACK_PLANAR_G64_KERNEL: &str = "q6_repack_planar_g64";
 pub const Q8_REPACK_PLANAR_G64_KERNEL: &str = "q8_repack_planar_g64";
 
@@ -7393,6 +7394,12 @@ pub const Q5_MATMUL_TENSOR_W5A8_KERNEL: &str = "q5_matmul_tensor_w5a8";
 pub const Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL: &str = "q5_matmul_tensor_w5a8_bf16";
 pub const Q5_MATMUL_TENSOR_W5A8_M64_KERNEL: &str = "q5_matmul_tensor_w5a8_m64";
 pub const Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL: &str = "q5_matmul_tensor_w5a8_bf16_m64";
+
+pub const Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL: &str = "q5_planar_matmul_tensor_w5a8";
+pub const Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL: &str = "q5_planar_matmul_tensor_w5a8_bf16";
+pub const Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL: &str = "q5_planar_matmul_tensor_w5a8_m64";
+pub const Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL: &str =
+    "q5_planar_matmul_tensor_w5a8_bf16_m64";
 
 pub const Q8_MATMUL_TENSOR_W8A8_KERNEL: &str = "q8_matmul_tensor_w8a8";
 pub const Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL: &str = "q8_matmul_tensor_w8a8_bf16";
@@ -7619,6 +7626,172 @@ const fn align_up_checked(val: usize, align: usize) -> Option<usize> {
         Some(val)
     } else {
         val.checked_add(align - rem)
+    }
+}
+
+/// Byte offsets and section sizes of a single-buffer [`PlanarQ5Weight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarQ5Layout {
+    pub out_features: usize,
+    pub in_features: usize,
+    pub n_tiles: usize,
+    pub k_groups: usize,
+    pub lo_offset: usize,
+    pub lo_bytes: usize,
+    pub hi_offset: usize,
+    pub hi_bytes: usize,
+    pub meta_offset: usize,
+    pub meta_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// Compute the 256-byte-aligned single-buffer layout for a 64-col planar `Q5G64` matrix.
+///
+/// Exact byte parity with row-major `Q5G64`: `2048 B` (`plane_lo`) + `512 B` (`plane_hi`)
+/// + `256 B` (`meta`) = `2816 B / 4096 weights = 0.6875 B/weight` (`0.0%` bloat).
+pub fn planar_q5_layout(
+    out_features: usize,
+    in_features: usize,
+) -> Result<PlanarQ5Layout, GpuError> {
+    if out_features == 0 || in_features == 0 || !in_features.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "planar_q5_layout requires non-zero out_features and {Q4_GROUP}-aligned in_features (got out={out_features}, in={in_features})"
+        )));
+    }
+    let n_tiles = out_features.div_ceil(PLANAR_TILE_COLS);
+    let k_groups = in_features / Q4_GROUP;
+    let tile_groups = n_tiles
+        .checked_mul(k_groups)
+        .ok_or_else(|| GpuError::Encode("planar_q5_layout tile_groups overflow".into()))?;
+    // plane_lo: [n_tiles * 2 (sub_tile), k_groups, 2 (hk), 32 (lane)] of uint4 (16 B) = 2048 B / tile-group
+    let lo_bytes = tile_groups
+        .checked_mul(2 * 2 * 32 * 16)
+        .ok_or_else(|| GpuError::Encode("planar_q5_layout lo_bytes overflow".into()))?;
+    let hi_offset = align_up_checked(lo_bytes, PLANAR_SECTION_ALIGNMENT)
+        .ok_or_else(|| GpuError::Encode("planar_q5_layout hi_offset overflow".into()))?;
+    // plane_hi: [n_tiles * 2 (sub_tile), k_groups, 2 (hk), 32 (lane)] of uint (4 B) = 512 B / tile-group
+    let hi_bytes = tile_groups
+        .checked_mul(2 * 2 * 32 * 4)
+        .ok_or_else(|| GpuError::Encode("planar_q5_layout hi_bytes overflow".into()))?;
+    let meta_offset = hi_offset
+        .checked_add(hi_bytes)
+        .and_then(|end| align_up_checked(end, PLANAR_SECTION_ALIGNMENT))
+        .ok_or_else(|| GpuError::Encode("planar_q5_layout meta_offset overflow".into()))?;
+    // meta: [n_tiles * 2 (sub_tile), k_groups, 32] of uint32 (4 B) = 256 B / tile-group
+    let meta_bytes = tile_groups
+        .checked_mul(PLANAR_TILE_COLS * 4)
+        .ok_or_else(|| GpuError::Encode("planar_q5_layout meta_bytes overflow".into()))?;
+    let total_bytes = meta_offset
+        .checked_add(meta_bytes)
+        .ok_or_else(|| GpuError::Encode("planar_q5_layout total_bytes overflow".into()))?;
+    Ok(PlanarQ5Layout {
+        out_features,
+        in_features,
+        n_tiles,
+        k_groups,
+        lo_offset: 0,
+        lo_bytes,
+        hi_offset,
+        hi_bytes,
+        meta_offset,
+        meta_bytes,
+        total_bytes,
+    })
+}
+
+/// Coalesced 64-column planar `Q5G64` GPU weight tensor (`plane_lo`, `plane_hi`, and packed `(scale, bias)` `meta`).
+#[derive(Clone)]
+pub struct PlanarQ5Weight {
+    pub storage: Buffer,
+    pub lo_offset: usize,
+    pub hi_offset: usize,
+    pub meta_offset: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+impl std::fmt::Debug for PlanarQ5Weight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanarQ5Weight")
+            .field("out_features", &self.out_features)
+            .field("in_features", &self.in_features)
+            .field("storage_bytes", &self.storage.len())
+            .field("lo_offset", &self.lo_offset)
+            .field("hi_offset", &self.hi_offset)
+            .field("meta_offset", &self.meta_offset)
+            .finish()
+    }
+}
+
+impl PlanarQ5Weight {
+    /// Construct and validate a [`PlanarQ5Weight`] over `storage`.
+    pub fn new(
+        storage: Buffer,
+        lo_offset: usize,
+        hi_offset: usize,
+        meta_offset: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, GpuError> {
+        let w = Self {
+            storage,
+            lo_offset,
+            hi_offset,
+            meta_offset,
+            out_features,
+            in_features,
+        };
+        w.validate()?;
+        Ok(w)
+    }
+
+    /// Total GPU buffer bytes occupied by this planar tensor.
+    pub fn resident_bytes(&self) -> u64 {
+        self.storage.len() as u64
+    }
+
+    /// Validate section bounds, non-overlap, and 16-byte vector buffer-offset alignments.
+    pub fn validate(&self) -> Result<PlanarQ5Layout, GpuError> {
+        let layout = planar_q5_layout(self.out_features, self.in_features)?;
+        let base = self.storage.span.start();
+        let lo_abs = base
+            .checked_add(self.lo_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ5Weight lo_offset overflow".into()))?;
+        let hi_abs = base
+            .checked_add(self.hi_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ5Weight hi_offset overflow".into()))?;
+        let meta_abs = base
+            .checked_add(self.meta_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ5Weight meta_offset overflow".into()))?;
+        if !lo_abs.is_multiple_of(16) || !hi_abs.is_multiple_of(16) || !meta_abs.is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(format!(
+                "PlanarQ5Weight vector alignment violation (base={base}, lo={}, hi={}, meta={})",
+                self.lo_offset, self.hi_offset, self.meta_offset
+            )));
+        }
+        let lo_end = self
+            .lo_offset
+            .checked_add(layout.lo_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ5Weight lo span overflow".into()))?;
+        let hi_end = self
+            .hi_offset
+            .checked_add(layout.hi_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ5Weight hi span overflow".into()))?;
+        let meta_end = self
+            .meta_offset
+            .checked_add(layout.meta_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ5Weight meta span overflow".into()))?;
+        if lo_end > self.hi_offset || hi_end > self.meta_offset || meta_end > self.storage.len() {
+            return Err(GpuError::Encode(format!(
+                "PlanarQ5Weight invalid section spans lo=[{}..{lo_end}), hi=[{}..{hi_end}), meta=[{}..{meta_end}), len={}",
+                self.lo_offset,
+                self.hi_offset,
+                self.meta_offset,
+                self.storage.len()
+            )));
+        }
+        Ok(layout)
     }
 }
 
@@ -8291,6 +8464,114 @@ pub fn repack_q8_planar_cpu(
 }
 
 /// Encode load-time GPU repacking of a row-major `Q6G64` (or `Q6G128`) tensor into `dst`.
+/// Encode load-time GPU repacking of a row-major `Q5G64` (or `Q5G128`) tensor into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q5_repack_planar_g64(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &Buffer,
+    src_scales: &Buffer,
+    src_biases: &Buffer,
+    dst: &PlanarQ5Weight,
+) -> Result<(), GpuError> {
+    if src_group_size != 64 && src_group_size != 128 {
+        return Err(GpuError::Encode(format!(
+            "encode_q5_repack_planar_g64 supports src_group_size 64 or 128, got {src_group_size}"
+        )));
+    }
+    if !in_features.is_multiple_of(src_group_size) {
+        return Err(GpuError::Encode(format!(
+            "encode_q5_repack_planar_g64 requires in_features ({in_features}) divisible by {src_group_size}"
+        )));
+    }
+    if dst.out_features != out_features || dst.in_features != in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q5_repack_planar_g64 dst shape ({}, {}) != ({out_features}, {in_features})",
+            dst.out_features, dst.in_features
+        )));
+    }
+    let layout = dst.validate()?;
+    if !src_packed.span.start().is_multiple_of(4)
+        || !src_scales.span.start().is_multiple_of(2)
+        || !src_biases.span.start().is_multiple_of(2)
+    {
+        return Err(GpuError::Encode(
+            "encode_q5_repack_planar_g64 source buffer alignment violation".into(),
+        ));
+    }
+    let req_packed = out_features
+        .checked_mul(layout.k_groups)
+        .and_then(|n| n.checked_mul(10 * size_of::<u32>()))
+        .ok_or_else(|| GpuError::Encode("encode_q5_repack_planar_g64 packed overflow".into()))?;
+    let req_sb = out_features
+        .checked_mul(in_features / src_group_size)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| GpuError::Encode("encode_q5_repack_planar_g64 scale overflow".into()))?;
+    if src_packed.len() < req_packed || src_scales.len() < req_sb || src_biases.len() < req_sb {
+        return Err(GpuError::Encode(
+            "encode_q5_repack_planar_g64 source buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, src_packed);
+    encoder.bind(1, src_scales);
+    encoder.bind(2, src_biases);
+    encoder.bind_at(3, &dst.storage, dst.lo_offset);
+    encoder.bind_at(4, &dst.storage, dst.hi_offset);
+    encoder.bind_at(5, &dst.storage, dst.meta_offset);
+    encoder.set_u32x4(
+        6,
+        [
+            out_features as u32,
+            in_features as u32,
+            src_group_size as u32,
+            0,
+        ],
+    );
+    encoder.dispatch_threadgroups(
+        Q5_REPACK_PLANAR_G64_KERNEL,
+        layout.k_groups,
+        layout.n_tiles * 2,
+        64,
+    )
+}
+
+/// Allocate a single [`PlanarQ5Weight`] buffer and repack `src_*` on the GPU synchronously.
+pub fn repack_q5_to_planar(
+    device: &Device,
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &Buffer,
+    src_scales: &Buffer,
+    src_biases: &Buffer,
+) -> Result<PlanarQ5Weight, GpuError> {
+    let layout = planar_q5_layout(out_features, in_features)?;
+    let storage = device.buffer(layout.total_bytes)?;
+    let dst = PlanarQ5Weight::new(
+        storage,
+        layout.lo_offset,
+        layout.hi_offset,
+        layout.meta_offset,
+        out_features,
+        in_features,
+    )?;
+    let enc = device.encode_plain()?;
+    encode_q5_repack_planar_g64(
+        &enc,
+        out_features,
+        in_features,
+        src_group_size,
+        src_packed,
+        src_scales,
+        src_biases,
+        &dst,
+    )?;
+    enc.finish()?;
+    Ok(dst)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_q6_repack_planar_g64(
     encoder: &Encoder<'_>,
@@ -9326,6 +9607,81 @@ pub fn encode_q8_planar_matmul_tensor_w8a8_typed(
         ],
     );
     encoder.set_u32(6, x.storage_rows() as u32);
+    encoder.dispatch_threadgroups(kernel, groups_x, groups_y, 128)?;
+    Ok(kernel)
+}
+
+/// Encode planar `Q5G64` centered `W5A8` (`int8 x int8 -> int32`) TensorOps prefill matmul
+/// (`q5_planar_matmul_tensor_w5a8*`) consuming [`super::activation::W4A8Int8Act`] and [`PlanarQ5Weight`].
+pub fn encode_q5_planar_matmul_tensor_w5a8_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::W4A8Int8Act,
+    weight: &PlanarQ5Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q5_planar_matmul_tensor_w5a8_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.codes().span.start().is_multiple_of(16) || !x.scales().span.start().is_multiple_of(8) {
+        return Err(GpuError::Encode(
+            "encode_q5_planar_matmul_tensor_w5a8_typed activation alignment violation".into(),
+        ));
+    }
+    weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_q5_planar_matmul_tensor_w5a8_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.codes(), "x.codes", out, "out")?;
+    super::activation::ensure_disjoint_buffers(x.scales(), "x.scales", out, "out")?;
+
+    let (kernel, bm, bn) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL, 64usize, 64usize),
+        (true, true) => (
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            64usize,
+            64usize,
+        ),
+        (false, false) => (Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL, 128usize, 32usize),
+        (false, true) => (Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL, 128usize, 32usize),
+    };
+    let total_tiles = weight.out_features.div_ceil(bn) * rows.div_ceil(bm);
+    let groups_x = total_tiles.min(16);
+    let groups_y = total_tiles.div_ceil(16);
+
+    encoder.bind(0, x.codes());
+    encoder.bind(1, x.scales());
+    encoder.bind_at(2, &weight.storage, weight.lo_offset);
+    encoder.bind_at(3, &weight.storage, weight.hi_offset);
+    encoder.bind_at(4, &weight.storage, weight.meta_offset);
+    encoder.bind(5, out);
+    encoder.set_u32x4(
+        6,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.set_u32(7, x.storage_rows() as u32);
     encoder.dispatch_threadgroups(kernel, groups_x, groups_y, 128)?;
     Ok(kernel)
 }
@@ -18721,5 +19077,304 @@ mod tests {
         assert!(planar_bf16_layout(64, 0).is_err());
         assert!(planar_bf16_layout(64, 96).is_err());
         assert!(repack_bf16_planar_cpu(32, 64, &[0u8; 64]).is_err());
+    }
+
+    fn pack_q5_words_host(values: &[u8]) -> Vec<u32> {
+        let mut bytes = Vec::with_capacity(values.len() * 5 / 8);
+        for chunk in values.as_chunks::<8>().0 {
+            let q0 = chunk[0] & 0x1F;
+            let q1 = chunk[1] & 0x1F;
+            let q2 = chunk[2] & 0x1F;
+            let q3 = chunk[3] & 0x1F;
+            let q4 = chunk[4] & 0x1F;
+            let q5 = chunk[5] & 0x1F;
+            let q6 = chunk[6] & 0x1F;
+            let q7 = chunk[7] & 0x1F;
+            bytes.push(q0 | ((q1 & 0x07) << 5));
+            bytes.push((q1 >> 3) | (q2 << 2) | ((q3 & 0x01) << 7));
+            bytes.push((q3 >> 1) | ((q4 & 0x0F) << 4));
+            bytes.push((q4 >> 4) | (q5 << 1) | ((q6 & 0x03) << 6));
+            bytes.push((q6 >> 2) | (q7 << 3));
+        }
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect()
+    }
+
+    #[test]
+    fn q5_planar_matmul_tensor_w5a8_bijection_layout_and_shapes() {
+        // 1. Verify exact 0.0% byte bloat: 2,816 B / 4,096 weights = 0.6875 B/weight.
+        let layout64 = planar_q5_layout(64, 64).unwrap();
+        assert_eq!(layout64.lo_bytes, 2048);
+        assert_eq!(layout64.hi_bytes, 512);
+        assert_eq!(layout64.meta_bytes, 256);
+        assert_eq!(layout64.total_bytes, 2816);
+        assert_eq!(layout64.hi_offset, 2048);
+        assert_eq!(layout64.meta_offset, 2560);
+        // Reject invalid layouts.
+        assert!(planar_q5_layout(0, 64).is_err());
+        assert!(planar_q5_layout(64, 0).is_err());
+        assert!(planar_q5_layout(64, 96).is_err());
+
+        let Ok(device) = Device::open(&[
+            crate::nn::F32_TO_I8_G64_KERNEL,
+            Q5_REPACK_PLANAR_G64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+        ]) else {
+            return;
+        };
+        if !device.supports_planar_q5() {
+            return;
+        }
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let u16_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let bf16_val = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+
+        // 2. 32x32x64 one-hot identity lane bijection probe across both K halves.
+        for half_idx in 0..2usize {
+            let (rows, out_f, in_f) = (32usize, 32usize, 64usize);
+            let mut x_hot = vec![0.0f32; rows * in_f];
+            for r in 0..rows {
+                x_hot[r * in_f + half_idx * 32 + r] = 1.0f32;
+            }
+            let mut q_codes = vec![0u8; out_f * in_f];
+            let mut s_u16 = vec![0u16; out_f];
+            let mut b_u16 = vec![0u16; out_f];
+            for o in 0..out_f {
+                for k in 0..in_f {
+                    q_codes[o * in_f + k] = ((o * 7 + k * 3 + 5) % 32) as u8;
+                }
+                s_u16[o] = f32_to_bf16_bits(0.25 + 0.015625 * (o as f32));
+                b_u16[o] = f32_to_bf16_bits(-0.5 + 0.03125 * ((o % 16) as f32));
+            }
+            let packed = pack_q5_words_host(&q_codes);
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x_hot)).unwrap();
+            let p_buf = device.buffer_from_bytes(&u32_bytes(&packed)).unwrap();
+            let s_buf = device.buffer_from_bytes(&u16_bytes(&s_u16)).unwrap();
+            let b_buf = device.buffer_from_bytes(&u16_bytes(&b_u16)).unwrap();
+            let planar =
+                repack_q5_to_planar(&device, out_f, in_f, 64, &p_buf, &s_buf, &b_buf).unwrap();
+
+            let c_buf = device.buffer(w4a8_codes_bytes(rows, in_f)).unwrap();
+            let xs_buf = device.buffer(w4a8_scales_bytes(rows, in_f)).unwrap();
+            let out_buf = device.buffer(rows * out_f * 4).unwrap();
+            let x_act = crate::nn::F32Act::new(x_buf, rows, in_f).unwrap();
+            let enc = device.encode().unwrap();
+            let w4a8 = encode_f32_to_i8_g64_typed(&enc, &x_act, &c_buf, &xs_buf).unwrap();
+            encode_q5_planar_matmul_tensor_w5a8_typed(&enc, &w4a8, &planar, &out_buf, 0, false)
+                .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_buf.read_f32().unwrap();
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            for r in 0..rows {
+                let k_hot = half_idx * 32 + r;
+                for o in 0..out_f {
+                    let exp = bf16_val(s_u16[o]) * f32::from(q_codes[o * in_f + k_hot])
+                        + bf16_val(b_u16[o]);
+                    let abs = (got[r * out_f + o] - exp).abs();
+                    let rel = abs / exp.abs().max(1.0);
+                    max_abs = max_abs.max(abs);
+                    max_rel = max_rel.max(rel);
+                }
+            }
+            assert!(
+                max_rel <= 1.0e-5,
+                "PlanarQ5 32x32x64 bijection half={half_idx} failed: max_abs={max_abs}, max_rel={max_rel}"
+            );
+        }
+
+        // 3. Canonical + unaligned tail shapes (`m64` & `m128`, F32 & BF16) must match
+        //    row-major `q5_matmul_tensor_w5a8` bit-for-bit / within 1e-5.
+        for &(rows, out_f, in_f, bf16_out) in &[
+            (48usize, 96usize, 192usize, false),
+            (64, 128, 128, true),
+            (131, 130, 256, false),
+            (129, 192, 128, true),
+        ] {
+            let groups = in_f / 64;
+            let mut rng = 0x5150_cafe_u64 ^ ((rows as u64) << 8) ^ (out_f as u64);
+            let mut next_u64 = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng
+            };
+            let q_codes: Vec<u8> = (0..out_f * in_f)
+                .map(|_| ((next_u64() >> 33) as u8) & 0x1F)
+                .collect();
+            let s_u16: Vec<u16> = (0..out_f * groups)
+                .map(|_| {
+                    let v = ((next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+                    f32_to_bf16_bits(0.01 + v * 0.05)
+                })
+                .collect();
+            let b_u16: Vec<u16> = (0..out_f * groups)
+                .map(|_| {
+                    let v = ((next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+                    f32_to_bf16_bits((v - 0.5) * 0.3)
+                })
+                .collect();
+            let x: Vec<f32> = (0..rows * in_f)
+                .map(|_| {
+                    let v = ((next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+                    (v - 0.5) * 1.6
+                })
+                .collect();
+
+            let packed = pack_q5_words_host(&q_codes);
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+            let p_buf = device.buffer_from_bytes(&u32_bytes(&packed)).unwrap();
+            let s_buf = device.buffer_from_bytes(&u16_bytes(&s_u16)).unwrap();
+            let b_buf = device.buffer_from_bytes(&u16_bytes(&b_u16)).unwrap();
+            let planar =
+                repack_q5_to_planar(&device, out_f, in_f, 64, &p_buf, &s_buf, &b_buf).unwrap();
+
+            let c_buf = device.buffer(w4a8_codes_bytes(rows, in_f)).unwrap();
+            let xs_buf = device.buffer(w4a8_scales_bytes(rows, in_f)).unwrap();
+            let out_bytes = rows * out_f * if bf16_out { 2 } else { 4 };
+            let out_planar = device.buffer(out_bytes).unwrap();
+            let out_row = device.buffer(out_bytes).unwrap();
+
+            let x_act = crate::nn::F32Act::new(x_buf, rows, in_f).unwrap();
+            let enc = device.encode().unwrap();
+            let w4a8 = encode_f32_to_i8_g64_typed(&enc, &x_act, &c_buf, &xs_buf).unwrap();
+            encode_q5_planar_matmul_tensor_w5a8_typed(
+                &enc,
+                &w4a8,
+                &planar,
+                &out_planar,
+                0,
+                bf16_out,
+            )
+            .unwrap();
+            encode_q5_matmul_tensor_w5a8_typed(
+                &enc, &w4a8, out_f, in_f, &p_buf, &s_buf, &b_buf, &out_row, bf16_out,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            if bf16_out {
+                assert_eq!(
+                    out_planar.read_bytes(),
+                    out_row.read_bytes(),
+                    "PlanarQ5 BF16 ({rows}x{out_f}x{in_f}) must match row-major W5A8 bit-for-bit"
+                );
+            } else {
+                let got_p = out_planar.read_f32().unwrap();
+                let got_r = out_row.read_f32().unwrap();
+                let max_diff = got_p
+                    .iter()
+                    .zip(got_r.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff <= 1.0e-5,
+                    "PlanarQ5 F32 ({rows}x{out_f}x{in_f}) diverged from row-major W5A8: max_diff={max_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Apple10 GPU microbenchmark comparing FP16, row-major W5A8, and PlanarQ5 TFLOPS"]
+    fn bench_q5_planar_matmul_tensor_w5a8_tflops() {
+        let Ok(device) = Device::open(&[
+            crate::nn::F32_TO_F16_KERNEL,
+            crate::nn::F32_TO_I8_G64_KERNEL,
+            Q5_REPACK_PLANAR_G64_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_M64_KERNEL,
+            Q5_PLANAR_MATMUL_TENSOR_W5A8_BF16_M64_KERNEL,
+            crate::nn::relpos_prefill::Q5_TENSOR_KERNEL,
+        ]) else {
+            return;
+        };
+        if !device.supports_planar_q5() {
+            return;
+        }
+        for &(m, n, k) in &[(1024usize, 12288usize, 4096usize), (1024, 4096, 12288)] {
+            let groups = k / 64;
+            let p_buf = device.buffer(n * groups * 10 * 4).unwrap();
+            let s_buf = device.buffer(n * groups * 2).unwrap();
+            let b_buf = device.buffer(n * groups * 2).unwrap();
+            let planar = repack_q5_to_planar(&device, n, k, 64, &p_buf, &s_buf, &b_buf).unwrap();
+
+            let x_f32 = device.buffer(m * k * 4).unwrap();
+            let x_f16 = device.buffer(m * k * 2).unwrap();
+            let c_buf = device.buffer(w4a8_codes_bytes(m, k)).unwrap();
+            let xs_buf = device.buffer(w4a8_scales_bytes(m, k)).unwrap();
+            let out_f32 = device.buffer(m * n * 4).unwrap();
+            let out_bf16 = device.buffer(m * n * 2).unwrap();
+
+            let x_act = crate::nn::F32Act::new(x_f32, m, k).unwrap();
+            let enc0 = device.encode().unwrap();
+            crate::nn::encode_f32_to_f16(&enc0, x_act.buf(), &x_f16, m, k).unwrap();
+            let w4a8 = encode_f32_to_i8_g64_typed(&enc0, &x_act, &c_buf, &xs_buf).unwrap();
+            enc0.finish().unwrap();
+
+            let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+            let measure = |f: &dyn Fn(&Encoder<'_>)| -> (f64, f64) {
+                for _ in 0..8 {
+                    let e = device.encode().unwrap();
+                    f(&e);
+                    e.finish().unwrap();
+                }
+                let mut times = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    let t0 = std::time::Instant::now();
+                    let e = device.encode().unwrap();
+                    for _ in 0..4 {
+                        f(&e);
+                    }
+                    e.finish().unwrap();
+                    times.push(t0.elapsed().as_secs_f64() * 1e3 / 4.0);
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let med_ms = times[times.len() / 2];
+                let tflops = flops / (med_ms * 1e-3) / 1e12;
+                (med_ms, tflops)
+            };
+
+            let (fp16_ms, fp16_tf) = measure(&|e| {
+                let shape = crate::nn::TensorMatmulShape::new(m, n, k).unwrap();
+                crate::nn::encode_q5_matmul_tensor_f16(
+                    e, shape, &x_f16, &p_buf, &s_buf, &b_buf, &out_f32,
+                )
+                .unwrap();
+            });
+            let (rm_ms, rm_tf) = measure(&|e| {
+                encode_q5_matmul_tensor_w5a8_typed(
+                    e, &w4a8, n, k, &p_buf, &s_buf, &b_buf, &out_bf16, true,
+                )
+                .unwrap();
+            });
+            let (pl_f32_ms, pl_f32_tf) = measure(&|e| {
+                encode_q5_planar_matmul_tensor_w5a8_typed(e, &w4a8, &planar, &out_f32, 0, false)
+                    .unwrap();
+            });
+            let (pl_bf16_ms, pl_bf16_tf) = measure(&|e| {
+                encode_q5_planar_matmul_tensor_w5a8_typed(e, &w4a8, &planar, &out_bf16, 0, true)
+                    .unwrap();
+            });
+            eprintln!(
+                "Q5 [{m}x{n}x{k}] FP16={fp16_ms:.3}ms ({fp16_tf:.2} TFLOPS) | RowW5A8_BF16={rm_ms:.3}ms ({rm_tf:.2} TFLOPS) | PlanarQ5_F32={pl_f32_ms:.3}ms ({pl_f32_tf:.2} TFLOPS) | PlanarQ5_BF16={pl_bf16_ms:.3}ms ({pl_bf16_tf:.2} TFLOPS)"
+            );
+        }
     }
 }

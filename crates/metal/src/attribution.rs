@@ -266,6 +266,7 @@ impl KernelFamily {
             | "f32_to_i8_g64"
             | "bf16_to_i8_g64"
             | "f16_to_i8_g64"
+            | "q5_repack_planar_g64"
             | "q6_repack_planar_g64"
             | "q8_repack_planar_g64"
             | "q6_planar_matmul_tensor_bf16a_m128"
@@ -296,6 +297,10 @@ impl KernelFamily {
             | "q6_planar_matmul_tensor_w6a8_bf16"
             | "q6_planar_matmul_tensor_w6a8_m64"
             | "q6_planar_matmul_tensor_w6a8_bf16_m64"
+            | "q5_planar_matmul_tensor_w5a8"
+            | "q5_planar_matmul_tensor_w5a8_bf16"
+            | "q5_planar_matmul_tensor_w5a8_m64"
+            | "q5_planar_matmul_tensor_w5a8_bf16_m64"
             | "planar_sibling_matmul_tensor_bf16a_m128"
             | "planar_sibling_matmul_tensor_bf16a_bf16_m128"
             | "planar_sibling_matmul_tensor_bf16a_m64"
@@ -2372,6 +2377,11 @@ mod tests {
     #[test]
     fn q5_w5a8_and_apple8_q8_half_wide_kernels_classify_under_matmul() {
         for kernel in [
+            "q5_repack_planar_g64",
+            "q5_planar_matmul_tensor_w5a8",
+            "q5_planar_matmul_tensor_w5a8_bf16",
+            "q5_planar_matmul_tensor_w5a8_m64",
+            "q5_planar_matmul_tensor_w5a8_bf16_m64",
             "q5_matmul_tensor_w5a8",
             "q5_matmul_tensor_w5a8_bf16",
             "q5_matmul_tensor_w5a8_m64",

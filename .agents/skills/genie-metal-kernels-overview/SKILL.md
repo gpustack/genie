@@ -61,7 +61,8 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
         ├── relpos_split_kv_attention.md
         ├── small_m_sk4_q6_and_moe_verify.md
         ├── skinny_s8_and_m32_verify.md
-        └── planar_w8a8_r8_sparse_and_bf16_pipeline.md
+        ├── planar_w8a8_r8_sparse_and_bf16_pipeline.md
+        └── w5a8_centered_q5g64.md
 ```
 
 ---
@@ -154,4 +155,5 @@ Follow this hardware-first, blast-radius-safe loop every time:
 | Apple10 (`M5 / M5 Max`) Split-KV GQA-shared `INT8` paged RelPos tensor attention (single-lane & `b8` batched, causal & tree) | `references/apple10/relpos_split_kv_attention.md` |
 | Apple10 (`M5 / M5 Max`) zero-sync 4-pass radix GPU top-K (`block_indexer_topk_i32`) & direct-KV (`Fp32`/`Bf16`/`Int8`) Split-KV SIMD / Metal 4 TensorOps block-sparse GQA | `references/apple10/block_sparse_gqa_and_gpu_topk.md` |
 | Apple10 (`M5 / M5 Max`) 64-col planar `Q6`/`Q8` repacking, `W8A8`/`W6A8` prefill + sibling fusion, `_r8` 8-row tile-union block-sparse GQA, `RawBf16Act` inter-op HC pipeline, bounded `HostStepGpuMode::Awake` spin, bulk `weights-cache` packing & demand-paged KV + `MTLResidencySet` | `references/apple10/planar_w8a8_r8_sparse_and_bf16_pipeline.md` |
+| Apple10 (`M5 / M5 Max`) centered `q - 16` `Q5G64` `W5A8` & `0.0%`-bloat `PlanarQ5Weight` (`88.84 TFLOPS` `PlanarQ5_BF16` vs `52.58` row-major `W5A8`) | `references/apple10/w5a8_centered_q5g64.md` |
 | Adding or updating a GPU-certified kernel/hardware recipe card | `references/TEMPLATE.md` |

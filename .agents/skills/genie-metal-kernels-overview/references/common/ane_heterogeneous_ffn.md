@@ -42,7 +42,7 @@ Partition dense SwiGLU prefill FFN channels between the Metal GPU and the Apple 
 - Only when calibration predicts at least `5%` net reduction over pure GPU (`T_layer(s*) <= 0.95 * T_gpu_alone`) AND the chunk's row count meets the per-bucket `ChunkSchedule` cutoff (`T_split(bucket) <= (1 + CHUNK_NOISE) * T_gpu_alone(rows)` with `CHUNK_NOISE = 0.02`).
 - **When NOT to use**:
   - Single-token decode or small batches (`rows < minimum_rows` or `< 512`): ANE pads up to its smallest compiled function bucket (`512`) and loses to pure GPU.
-  - Chips/shapes where pure GPU (e.g. Apple10 W4A8 TensorOps) beats the split within the `5%` gain margin: `choose_ane_units` returns `None` and leaves the GPU alone.
+  - Chips/shapes where pure GPU (e.g. Apple10 `W*A8` TensorOps: `W4A8_MXU`, `PlanarQ5`, `PlanarQ6`, `PlanarQ8`) beats the split within the `5%` gain margin: `AnePrefillLane::install_auto` short-circuits directly to `AneInstallOutcome::PureGpu` (before calibration cache lookup, unless an explicit `GENIE_ANE_SHARE` / `options.share` override is set) whenever `HardwareTier::from_device(device) == HardwareTier::TensorOps && activation_format.uses_w4a8_prefill()`, because `70–104 TFLOPS` Apple10 `W*A8` TensorOps outpaces ANE split FFN under shared UMA contention without incurring cold calibration latency `[MEASURED]`.
   - Strict `bf16` 100% greedy-parity default paths: W8A8 + Hadamard on ANE introduces `~2.5–3%` relative RMS error on the ANE's channel slice and must remain opt-in / int8-mode compatible rather than breaking default `bf16` exact greedy parity.
 
 ## Data Orchestration & Minimal Pattern
@@ -64,6 +64,8 @@ Partition dense SwiGLU prefill FFN channels between the Metal GPU and the Apple 
 3. **Hardware-keyed calibration cache (`crates/models/ane/src/calibration.rs`)**:
    - Version-tagged (`ane-ffn-calibration-v2`) JSON record keyed by `(gpu_name, gpu_family, os_build, hidden, intermediate, quant_bits, activation_format)` using FNV-1a hex digest; caches both positive and negative (`ane_units: null`) decisions plus `predicted_gain` and `decision_reason`, loading in `< 1 ms` on repeat launches and rejecting stale tags or mismatched fingerprints.
    - **W4A8 probe scratch sizing gotcha**: `swiglu_bf16_to_i8_g64` and `f32_to_i8_g64` store `float2(s_x, sum_x)` (`8` bytes per 64-element group, not `2` or `4`) in the `scales` buffer (`padded_rows * (max_width / 64) * 8`). `[MEASURED]`
+4. **In-place recurrent state snapshot reuse (`snapshot_delta_state`)**:
+   - When an ANE lane is armed on a hybrid attention + linear-recurrence architecture, snapshotting recurrent states before each prefill chunk (for GPU-only retry rollback) must reuse existing snapshot GPU buffers in-place whenever layer count and per-layer byte lengths match, avoiding per-chunk `MTLBuffer` allocations (`0` allocations after the first chunk). `[MEASURED]`
 
 ## Gotchas & Refutations
 - **Refuted on Apple9 & Apple10 — Output-Blocked Gate/Up (`GATE_UP_OUTPUT_BLOCK = 1024`)**:
