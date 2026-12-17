@@ -23,7 +23,7 @@ pub use encode::{
 };
 pub use error::JointSchemaError;
 pub use head::{
-    collect_option_token_ids, pool_lexical_option_embeddings, required_joint_schema_kernels,
-    DispatchMode, JointSchemaHead,
+    collect_option_token_ids, pool_lexical_option_embeddings, pool_lexical_option_embeddings_into,
+    required_joint_schema_kernels, DispatchMode, JointHeadArena, JointSchemaHead,
 };
 pub use weights::{bf16_to_f32, f32_to_bf16_rne};

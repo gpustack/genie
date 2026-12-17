@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use joint_schema::{
     collect_option_token_ids, detect_joint_head, encode_record, f32_to_bf16_rne,
-    joint_head_weights_size_bytes, logits_to_probabilities, pool_lexical_option_embeddings, render,
-    required_joint_schema_kernels, AssetPlaceholder, DispatchMode, EncodedQuestion,
-    JointHeadConfig, JointHeadDetection, JointSchemaError, JointSchemaHead, NoulCriteria,
-    QuestionSpec, QuestionType, RecordInput, VisualPlaceholder, VisualSpan, JOINT_HEAD_CONFIG_FILE,
-    JOINT_HEAD_WEIGHTS_FILE,
+    joint_head_weights_size_bytes, logits_to_probabilities, pool_lexical_option_embeddings,
+    pool_lexical_option_embeddings_into, render, required_joint_schema_kernels, AssetPlaceholder,
+    DispatchMode, EncodedQuestion, JointHeadArena, JointHeadConfig, JointHeadDetection,
+    JointSchemaError, JointSchemaHead, NoulCriteria, QuestionSpec, QuestionType, RecordInput,
+    VisualPlaceholder, VisualSpan, JOINT_HEAD_CONFIG_FILE, JOINT_HEAD_WEIGHTS_FILE,
 };
 use metal::nn::{Device, HardwareTier};
 use serde_json::{json, Value};
@@ -1645,6 +1645,271 @@ print(json.dumps(out))
                     (gp - ep).abs()
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn joint_head_arena_reuses_buffers_and_matches_zero_ulp() {
+    let Ok(device) = Device::open(&required_joint_schema_kernels(HardwareTier::TensorOps)) else {
+        return;
+    };
+
+    let dir = TempDir::new("arena-zero-ulp");
+    let cfg = JointHeadConfig {
+        hidden_size: 128,
+        width: 64,
+        routing_layers: 2,
+        layers: 2,
+        heads: 4,
+        feedforward: 128,
+    };
+    write_synthetic_joint_head(dir.path(), &cfg, 777, true);
+    let mut head = JointSchemaHead::open(&device, dir.path()).expect("open head");
+
+    // Exercise growing, shrinking, and steady-state shapes across both TensorOps
+    // and portable ForceTileFallback modes.
+    let shapes: &[(usize, usize, &[usize])] = &[
+        // (total_seq_len, tail_start_row, option_counts_per_question)
+        (64, 32, &[2, 4]),     // warm-up medium
+        (40, 20, &[2]),        // shrink
+        (160, 96, &[2, 5, 3]), // grow
+        (64, 32, &[2, 4]),     // shrink back
+        (160, 96, &[2, 5, 3]), // steady-state repeat at peak
+    ];
+
+    for mode in [DispatchMode::Auto, DispatchMode::ForceTileFallback] {
+        head.set_dispatch_mode(mode);
+        let mut arena = JointHeadArena::new();
+        let mut alloc_history = Vec::with_capacity(shapes.len());
+        let mut max_diff_all = 0.0_f32;
+
+        for (step, &(total_seq_len, tail_start_row, opt_counts)) in shapes.iter().enumerate() {
+            let tail_rows = total_seq_len - tail_start_row;
+            let mut rng = DetRng::new(9001 + step as u64);
+
+            let mut hidden_vals = vec![0.0_f32; total_seq_len * cfg.hidden_size];
+            for v in &mut hidden_vals {
+                *v = rng.next_f32(0.5);
+            }
+            let mut hidden_buf = device.buffer(hidden_vals.len() * 4).unwrap();
+            hidden_buf.write_f32(&hidden_vals).unwrap();
+
+            // Build valid EncodedQuestions inside `[tail_start_row..total_seq_len)`.
+            let mut cursor = tail_start_row + 1;
+            let mut questions = Vec::with_capacity(opt_counts.len());
+            let mut gather_token_counts = Vec::new();
+            for (qi, &n_opts) in opt_counts.iter().enumerate() {
+                let q_span = (cursor, cursor + 2);
+                cursor += 2;
+                let mut option_spans = Vec::with_capacity(n_opts);
+                let mut option_ids = Vec::with_capacity(n_opts);
+                for oi in 0..n_opts {
+                    let os = cursor;
+                    let oe = cursor + 1 + (oi % 2);
+                    cursor = oe;
+                    option_spans.push((os, oe));
+                    option_ids.push(format!("opt_{oi}"));
+                    gather_token_counts.push(oe - os);
+                }
+                assert!(
+                    cursor < total_seq_len,
+                    "test shape spans must stay before final token"
+                );
+                questions.push(EncodedQuestion {
+                    question_id: format!("q_{qi}"),
+                    question_type: match qi % 3 {
+                        0 => QuestionType::Noul,
+                        1 => QuestionType::Choice,
+                        _ => QuestionType::Score,
+                    },
+                    question_span: q_span,
+                    option_ids,
+                    option_spans,
+                });
+            }
+
+            let total_gathered_tokens: usize = gather_token_counts.iter().sum();
+            let mut gathered_vals = vec![0.0_f32; total_gathered_tokens * cfg.hidden_size];
+            for v in &mut gathered_vals {
+                *v = rng.next_f32(0.4);
+            }
+            let mut gathered_buf = device.buffer(gathered_vals.len() * 4).unwrap();
+            gathered_buf.write_f32(&gathered_vals).unwrap();
+
+            // Baseline: non-arena path (`project_hidden_slice_to_memory` + `pool_lexical_option_embeddings` + `forward_with_memory`).
+            let baseline_mem_bf16 = device
+                .buffer(total_seq_len * head.memory_row_bytes())
+                .unwrap();
+            head.project_hidden_slice_to_memory(
+                &device,
+                &hidden_buf,
+                0,
+                tail_start_row,
+                &baseline_mem_bf16,
+                0,
+            )
+            .unwrap();
+            head.project_hidden_slice_to_memory(
+                &device,
+                &hidden_buf,
+                tail_start_row,
+                tail_rows,
+                &baseline_mem_bf16,
+                tail_start_row,
+            )
+            .unwrap();
+            let baseline_lex = pool_lexical_option_embeddings(
+                &device,
+                &gathered_buf,
+                &gather_token_counts,
+                cfg.hidden_size,
+            )
+            .unwrap();
+            let tail_view = device
+                .buffer_view(
+                    &hidden_buf,
+                    tail_start_row * cfg.hidden_size * 4,
+                    tail_rows * cfg.hidden_size * 4,
+                )
+                .unwrap();
+            let baseline_logits = head
+                .forward_with_memory(
+                    &device,
+                    &baseline_mem_bf16,
+                    total_seq_len,
+                    &tail_view,
+                    tail_start_row,
+                    tail_rows,
+                    &baseline_lex,
+                    &questions,
+                )
+                .unwrap();
+
+            // Arena path 1: pure `forward_with_memory_into(..., None, None)` reusing `arena`.
+            let arena_logits = head
+                .forward_with_memory_into(
+                    &device,
+                    &mut arena,
+                    &baseline_mem_bf16,
+                    total_seq_len,
+                    &tail_view,
+                    tail_start_row,
+                    tail_rows,
+                    &baseline_lex,
+                    &questions,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_zero_ulp(&baseline_logits, &arena_logits, &mut max_diff_all);
+
+            // Arena path 2: pure `&Encoder` prefix projection + coalesced `encode_tail_setup`
+            // + `pool_lexical_option_embeddings_into` + `forward_with_memory_into` with precomputed buffers.
+            let coalesced_mem_bf16 = device
+                .buffer(total_seq_len * head.memory_row_bytes())
+                .unwrap();
+            {
+                let encoder = device.encode().unwrap();
+                head.encode_project_hidden_slice_to_memory(
+                    &encoder,
+                    &mut arena,
+                    &hidden_buf,
+                    0,
+                    tail_start_row,
+                    &coalesced_mem_bf16,
+                    0,
+                )
+                .unwrap();
+                encoder.finish().unwrap();
+            }
+            let (gpu_encoded, gpu_decoded) = {
+                let encoder = device.encode().unwrap();
+                let flags = head
+                    .encode_tail_setup(
+                        &encoder,
+                        &mut arena,
+                        &tail_view,
+                        tail_start_row,
+                        tail_rows,
+                        &coalesced_mem_bf16,
+                        total_seq_len,
+                    )
+                    .unwrap();
+                encoder.finish().unwrap();
+                flags
+            };
+            assert!(gpu_encoded && gpu_decoded);
+            pool_lexical_option_embeddings_into(
+                &mut arena,
+                &device,
+                &gathered_buf,
+                &gather_token_counts,
+                cfg.hidden_size,
+            )
+            .unwrap();
+            let lex_ref = arena.lexical_options_buf().unwrap().clone();
+            let norm_tail_ref = arena.norm_tail().unwrap().clone();
+            let mem_f32_ref = arena.memory_f32().unwrap().clone();
+            let coalesced_logits = head
+                .forward_with_memory_into(
+                    &device,
+                    &mut arena,
+                    &coalesced_mem_bf16,
+                    total_seq_len,
+                    &tail_view,
+                    tail_start_row,
+                    tail_rows,
+                    &lex_ref,
+                    &questions,
+                    Some(&norm_tail_ref),
+                    Some(&mem_f32_ref),
+                )
+                .unwrap();
+            assert_zero_ulp(&baseline_logits, &coalesced_logits, &mut max_diff_all);
+
+            alloc_history.push(arena.allocation_count());
+        }
+
+        // Verify allocation count grows only on new peak shapes and stabilizes at 0 deltas
+        // on shrink and steady-state calls (`alloc_history = [warm, shrink==warm, grow>warm, shrink2==grow, steady==grow]`).
+        assert!(alloc_history[0] > 0);
+        assert_eq!(
+            alloc_history[1], alloc_history[0],
+            "{mode:?}: shrink step must perform 0 new buffer allocations: {alloc_history:?}"
+        );
+        assert!(
+            alloc_history[2] > alloc_history[1],
+            "{mode:?}: grow step should expand arena buffers: {alloc_history:?}"
+        );
+        assert_eq!(
+            alloc_history[3], alloc_history[2],
+            "{mode:?}: shrink-back step must perform 0 new buffer allocations: {alloc_history:?}"
+        );
+        assert_eq!(
+            alloc_history[4], alloc_history[2],
+            "{mode:?}: steady-state step must perform 0 new buffer allocations: {alloc_history:?}"
+        );
+        assert_eq!(
+            max_diff_all, 0.0,
+            "{mode:?}: expected 0.0-ULP bit-identical logits, got max_abs_diff={max_diff_all}"
+        );
+    }
+}
+
+fn assert_zero_ulp(expected: &[Vec<f32>], actual: &[Vec<f32>], max_diff: &mut f32) {
+    assert_eq!(expected.len(), actual.len());
+    for (qi, (e_vec, a_vec)) in expected.iter().zip(actual.iter()).enumerate() {
+        assert_eq!(e_vec.len(), a_vec.len(), "question {qi} length mismatch");
+        for (oi, (&e, &a)) in e_vec.iter().zip(a_vec.iter()).enumerate() {
+            *max_diff = max_diff.max((e - a).abs());
+            assert_eq!(
+                e.to_bits(),
+                a.to_bits(),
+                "0.0-ULP mismatch at question {qi} option {oi}: expected {e} ({:#010x}), got {a} ({:#010x})",
+                e.to_bits(),
+                a.to_bits()
+            );
         }
     }
 }

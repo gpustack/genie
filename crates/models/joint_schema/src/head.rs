@@ -120,14 +120,11 @@ pub fn collect_option_token_ids(
     Ok((token_ids, counts))
 }
 
-/// Mean-pool flat gathered option token embeddings `[sum(counts), hidden_size]`
-/// (`f32`) into `[counts.len(), hidden_size]` (`f32`) for [`JointSchemaHead`].
-pub fn pool_lexical_option_embeddings(
-    device: &Device,
+fn pool_lexical_option_embeddings_host(
     gathered_f32: &Buffer,
     option_token_counts: &[usize],
     hidden_size: usize,
-) -> Result<Buffer, JointSchemaError> {
+) -> Result<Vec<f32>, JointSchemaError> {
     if hidden_size == 0 || option_token_counts.is_empty() {
         return Err(JointSchemaError::ShapeMismatch(
             "pool_lexical_option_embeddings requires non-empty options and non-zero hidden_size"
@@ -167,8 +164,137 @@ pub fn pool_lexical_option_embeddings(
         }
         token_cursor += count;
     }
+    Ok(pooled)
+}
+
+/// Mean-pool flat gathered option token embeddings `[sum(counts), hidden_size]`
+/// (`f32`) into `[counts.len(), hidden_size]` (`f32`) for [`JointSchemaHead`].
+pub fn pool_lexical_option_embeddings(
+    device: &Device,
+    gathered_f32: &Buffer,
+    option_token_counts: &[usize],
+    hidden_size: usize,
+) -> Result<Buffer, JointSchemaError> {
+    let pooled =
+        pool_lexical_option_embeddings_host(gathered_f32, option_token_counts, hidden_size)?;
     let bytes = f32_slice_to_le_bytes(&pooled);
     Ok(device.buffer_from_bytes(&bytes)?)
+}
+
+/// Mean-pool flat gathered option token embeddings `[sum(counts), hidden_size]`
+/// (`f32`) into `arena.lexical_options_buf()` (`[counts.len(), hidden_size]`
+/// `f32`) without allocating a new buffer after warm-up.
+pub fn pool_lexical_option_embeddings_into(
+    arena: &mut JointHeadArena,
+    device: &Device,
+    gathered_f32: &Buffer,
+    option_token_counts: &[usize],
+    hidden_size: usize,
+) -> Result<(), JointSchemaError> {
+    let pooled =
+        pool_lexical_option_embeddings_host(gathered_f32, option_token_counts, hidden_size)?;
+    write_f32_into_arena(
+        &mut arena.lexical_options_buf,
+        device,
+        &pooled,
+        &mut arena.allocation_count,
+    )
+}
+
+/// Reusable grow-only Metal buffer arena for [`JointSchemaHead`] and
+/// [`pool_lexical_option_embeddings_into`].
+///
+/// After the first warm-up request, steady-state and smaller requests perform
+/// zero per-request `MTLBuffer` allocations (`allocation_count()` stays flat).
+#[derive(Default)]
+pub struct JointHeadArena {
+    allocation_count: usize,
+    scratch: Option<HeadScratch>,
+    chunk_norm: Option<Buffer>,
+    chunk_tile_partial: Option<Buffer>,
+    chunk_mem_f32: Option<Buffer>,
+    memory_f32: Option<Buffer>,
+    norm_tail: Option<Buffer>,
+    lexical_options_buf: Option<Buffer>,
+    global_buf: Option<Buffer>,
+    q_vec_buf: Option<Buffer>,
+    opt_ctx_buf: Option<Buffer>,
+    opt_q_exp_buf: Option<Buffer>,
+    base_fields_buf: Option<Buffer>,
+    global_proj_buf: Option<Buffer>,
+    routed_options_buf: Option<Buffer>,
+    opt_lex_proj_buf: Option<Buffer>,
+    opt_q_proj_buf: Option<Buffer>,
+    option_summaries_buf: Option<Buffer>,
+    pre_added_fields_buf: Option<Buffer>,
+    fields_buf: Option<Buffer>,
+    normed_fields_buf: Option<Buffer>,
+    normed_options_buf: Option<Buffer>,
+    features_buf: Option<Buffer>,
+    residual_mid_buf: Option<Buffer>,
+    residual_out_buf: Option<Buffer>,
+}
+
+impl JointHeadArena {
+    /// Create an empty grow-only arena.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cumulative number of `MTLBuffer` allocations performed by this arena.
+    pub const fn allocation_count(&self) -> usize {
+        self.allocation_count
+    }
+
+    /// Reset the cumulative allocation counter (for steady-state verification).
+    pub fn reset_allocation_count(&mut self) {
+        self.allocation_count = 0;
+    }
+
+    /// Borrow the reusable normalized tail buffer `[tail_rows, hidden_size]` (`f32`).
+    pub fn norm_tail(&self) -> Option<&Buffer> {
+        self.norm_tail.as_ref()
+    }
+
+    /// Borrow the reusable decoded memory buffer `[total_seq_len, width]` (`f32`).
+    pub fn memory_f32(&self) -> Option<&Buffer> {
+        self.memory_f32.as_ref()
+    }
+
+    /// Borrow the reusable pooled lexical option embeddings buffer
+    /// `[total_options, hidden_size]` (`f32`).
+    pub fn lexical_options_buf(&self) -> Option<&Buffer> {
+        self.lexical_options_buf.as_ref()
+    }
+}
+
+fn ensure_arena_buffer<'a>(
+    slot: &'a mut Option<Buffer>,
+    device: &Device,
+    bytes: usize,
+    alloc_count: &mut usize,
+) -> Result<&'a mut Buffer, JointSchemaError> {
+    let bytes = bytes.max(16);
+    if slot.as_ref().is_none_or(|b| b.len() < bytes) {
+        *slot = Some(device.buffer_untracked(bytes)?);
+        *alloc_count += 1;
+    }
+    Ok(slot.as_mut().expect("arena buffer ensured"))
+}
+
+fn write_f32_into_arena(
+    slot: &mut Option<Buffer>,
+    device: &Device,
+    values: &[f32],
+    alloc_count: &mut usize,
+) -> Result<(), JointSchemaError> {
+    let bytes = values
+        .len()
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| JointSchemaError::ShapeMismatch("arena f32 byte count overflow".into()))?;
+    let buf = ensure_arena_buffer(slot, device, bytes, alloc_count)?;
+    buf.write_f32(values)?;
+    Ok(())
 }
 
 /// Resident Metal runtime for a Clef/SystemOne `JointSchemaHead`.
@@ -293,9 +419,211 @@ impl JointSchemaHead {
         dst_memory_bf16: &Buffer,
         dst_row_offset: usize,
     ) -> Result<(), JointSchemaError> {
+        let mut arena = JointHeadArena::default();
+        self.project_hidden_slice_to_memory_into(
+            device,
+            &mut arena,
+            hidden_f32,
+            src_row_offset,
+            rows,
+            dst_memory_bf16,
+            dst_row_offset,
+        )
+    }
+
+    /// Arena-backed variant of [`Self::project_hidden_slice_to_memory`], reusing
+    /// `arena` scratch buffers with zero per-call `MTLBuffer` allocations after
+    /// warm-up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_hidden_slice_to_memory_into(
+        &self,
+        device: &Device,
+        arena: &mut JointHeadArena,
+        hidden_f32: &Buffer,
+        src_row_offset: usize,
+        rows: usize,
+        dst_memory_bf16: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<(), JointSchemaError> {
         if rows == 0 {
             return Ok(());
         }
+        let encoder = device.encode()?;
+        let gpu_encoded = self.encode_project_hidden_slice_to_memory_inner(
+            &encoder,
+            arena,
+            hidden_f32,
+            src_row_offset,
+            rows,
+            dst_memory_bf16,
+            dst_row_offset,
+            false,
+        )?;
+        encoder.finish()?;
+
+        if !gpu_encoded {
+            let w = self.config.width;
+            let dst_offset_bytes = dst_row_offset
+                .checked_mul(w)
+                .and_then(|n| n.checked_mul(size_of::<u16>()))
+                .ok_or_else(|| JointSchemaError::ShapeMismatch("dst_row_offset overflow".into()))?;
+            let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().ok_or_else(|| {
+                JointSchemaError::ShapeMismatch("arena chunk_mem_f32 not initialized".into())
+            })?;
+            write_f32_slice_as_bf16_to_buffer(
+                device,
+                chunk_mem_f32,
+                rows * w,
+                dst_memory_bf16,
+                dst_offset_bytes,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Pure `&Encoder` encoding of `hidden_norm` + `memory_projection` +
+    /// `state_codec_f32_to_bf16` into `dst_memory_bf16`, using `arena` scratch
+    /// buffers without calling `encoder.finish()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_project_hidden_slice_to_memory(
+        &self,
+        encoder: &Encoder<'_>,
+        arena: &mut JointHeadArena,
+        hidden_f32: &Buffer,
+        src_row_offset: usize,
+        rows: usize,
+        dst_memory_bf16: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<(), JointSchemaError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let gpu_encoded = self.encode_project_hidden_slice_to_memory_inner(
+            encoder,
+            arena,
+            hidden_f32,
+            src_row_offset,
+            rows,
+            dst_memory_bf16,
+            dst_row_offset,
+            false,
+        )?;
+        if !gpu_encoded {
+            return Err(JointSchemaError::ShapeMismatch(format!(
+                "encode_project_hidden_slice_to_memory requires 4-byte aligned dst_memory_bf16 span (dst_row_offset={dst_row_offset}, rows={rows}, width={})",
+                self.config.width
+            )));
+        }
+        Ok(())
+    }
+
+    /// Encode post-prefill tail setup into `encoder` in a single command buffer:
+    /// 1. `hidden_norm` on `tail_hidden_f32 [tail_rows, hidden_size]` -> `arena.norm_tail()`,
+    /// 2. `memory_projection` + BF16 encode -> `memory_bf16[tail_start_row..total_seq_len]`,
+    /// 3. BF16 decode of full `memory_bf16[0..total_seq_len]` -> `arena.memory_f32()`.
+    ///
+    /// Returns `(gpu_encoded, gpu_decoded)`. When `gpu_encoded` is `false` (only
+    /// possible when `width` and a row count are both odd), callers must finish
+    /// the tail write with [`Self::finish_tail_memory_bf16_cpu`] after
+    /// `encoder.finish()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_tail_setup(
+        &self,
+        encoder: &Encoder<'_>,
+        arena: &mut JointHeadArena,
+        tail_hidden_f32: &Buffer,
+        tail_start_row: usize,
+        tail_rows: usize,
+        memory_bf16: &Buffer,
+        total_seq_len: usize,
+    ) -> Result<(bool, bool), JointSchemaError> {
+        if tail_rows == 0 || total_seq_len == 0 {
+            return Err(JointSchemaError::ShapeMismatch(
+                "total_seq_len and tail_rows must be greater than zero".to_owned(),
+            ));
+        }
+        let tail_end = tail_start_row.checked_add(tail_rows).ok_or_else(|| {
+            JointSchemaError::ShapeMismatch("tail_start_row + tail_rows overflow".into())
+        })?;
+        if tail_end != total_seq_len {
+            return Err(JointSchemaError::ShapeMismatch(format!(
+                "encode_tail_setup requires tail_start_row + tail_rows == total_seq_len ({tail_end} != {total_seq_len})"
+            )));
+        }
+        let gpu_encoded = self.encode_project_hidden_slice_to_memory_inner(
+            encoder,
+            arena,
+            tail_hidden_f32,
+            0,
+            tail_rows,
+            memory_bf16,
+            tail_start_row,
+            true,
+        )?;
+        let w = self.config.width;
+        let memory_f32_bytes = total_seq_len
+            .checked_mul(w)
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| JointSchemaError::ShapeMismatch("memory_f32 byte overflow".into()))?;
+        let device = encoder.device();
+        let gpu_decoded = gpu_encoded && (total_seq_len * w * 2).is_multiple_of(4);
+        if gpu_decoded {
+            let memory_f32 = ensure_arena_buffer(
+                &mut arena.memory_f32,
+                device,
+                memory_f32_bytes,
+                &mut arena.allocation_count,
+            )?;
+            let codec_shape = StateCodecShape::packed_bf16(1, total_seq_len * w)?;
+            encode_state_codec_bf16_to_f32(encoder, codec_shape, memory_bf16, 0, memory_f32, 0)?;
+        }
+        Ok((gpu_encoded, gpu_decoded))
+    }
+
+    /// CPU fallback for completing tail BF16 memory writes when
+    /// [`Self::encode_tail_setup`] returns `gpu_encoded == false`.
+    pub fn finish_tail_memory_bf16_cpu(
+        &self,
+        device: &Device,
+        arena: &JointHeadArena,
+        tail_rows: usize,
+        dst_memory_bf16: &Buffer,
+        tail_start_row: usize,
+    ) -> Result<(), JointSchemaError> {
+        let w = self.config.width;
+        let dst_offset_bytes = tail_start_row
+            .checked_mul(w)
+            .and_then(|n| n.checked_mul(size_of::<u16>()))
+            .ok_or_else(|| JointSchemaError::ShapeMismatch("tail_start_row overflow".into()))?;
+        let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().ok_or_else(|| {
+            JointSchemaError::ShapeMismatch("arena chunk_mem_f32 not initialized".into())
+        })?;
+        write_f32_slice_as_bf16_to_buffer(
+            device,
+            chunk_mem_f32,
+            tail_rows * w,
+            dst_memory_bf16,
+            dst_offset_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_project_hidden_slice_to_memory_inner(
+        &self,
+        encoder: &Encoder<'_>,
+        arena: &mut JointHeadArena,
+        hidden_f32: &Buffer,
+        src_row_offset: usize,
+        rows: usize,
+        dst_memory_bf16: &Buffer,
+        dst_row_offset: usize,
+        save_norm_f32: bool,
+    ) -> Result<bool, JointSchemaError> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        let device = encoder.device();
         let h = self.config.hidden_size;
         let w = self.config.width;
 
@@ -331,7 +659,16 @@ impl JointSchemaHead {
             )));
         }
 
-        let mem_f32 = device.buffer_untracked(rows * w * size_of::<f32>())?;
+        let mem_f32_bytes = rows
+            .checked_mul(w)
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| JointSchemaError::ShapeMismatch("chunk_mem_f32 overflow".into()))?;
+        ensure_arena_buffer(
+            &mut arena.chunk_mem_f32,
+            device,
+            mem_f32_bytes,
+            &mut arena.allocation_count,
+        )?;
         let use_gpu_codec = dst_offset_bytes.is_multiple_of(4) && (rows * w * 2).is_multiple_of(4);
 
         // Keep projection strictly row-chunk-invariant on each tier so warm-prefix
@@ -340,94 +677,165 @@ impl JointSchemaHead {
             && w >= TENSOR_MIN_OUT_FEATURES
             && h.is_multiple_of(16);
 
-        let encoder = device.encode()?;
-        // Keep every temporary buffer bound into `encoder` alive until AFTER `encoder.finish()?`.
-        let mut _keep_alive: Vec<Buffer> = Vec::with_capacity(2);
-        if use_tensor {
-            let padded_rows = rows.div_ceil(64) * 64;
-            let norm_bf16 = device.buffer_untracked(padded_rows * h * size_of::<u16>())?;
-            encode_vision_layer_norm_bf16(
-                &encoder,
+        if save_norm_f32 {
+            ensure_arena_buffer(
+                &mut arena.norm_tail,
+                device,
+                src_len_bytes,
+                &mut arena.allocation_count,
+            )?;
+            let norm_tail = arena.norm_tail.as_ref().expect("norm_tail ensured");
+            encode_vision_layer_norm(
+                encoder,
                 VisionNormShape::new(rows, h)?,
                 &src_view,
                 &self.weights.hidden_norm.weight,
                 &self.weights.hidden_norm.bias,
-                &norm_bf16,
+                norm_tail,
+                LAYER_NORM_EPS,
+            )?;
+            let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().expect("chunk_mem_f32 ensured");
+            if use_tensor {
+                let padded_rows = rows.div_ceil(64) * 64;
+                let norm_bf16 = ensure_arena_buffer(
+                    &mut arena.chunk_norm,
+                    device,
+                    padded_rows * h * size_of::<u16>(),
+                    &mut arena.allocation_count,
+                )?;
+                let norm_tail = arena.norm_tail.as_ref().expect("norm_tail ensured");
+                let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().expect("chunk_mem_f32 ensured");
+                encode_f32_to_bf16(encoder, norm_tail, norm_bf16, rows, h)?;
+                encode_bf16_matmul_tensor_strided(
+                    encoder,
+                    rows,
+                    w,
+                    h,
+                    norm_bf16,
+                    &self.weights.memory_projection,
+                    chunk_mem_f32,
+                    0,
+                    w,
+                )?;
+            } else {
+                let shape = Bf16TileShape::new(rows, h, w)?;
+                if device.supports_bf16_mma() {
+                    encode_bf16_matmul_mma(
+                        encoder,
+                        shape,
+                        norm_tail,
+                        &self.weights.memory_projection,
+                        chunk_mem_f32,
+                    )?;
+                } else {
+                    let partial = ensure_arena_buffer(
+                        &mut arena.chunk_tile_partial,
+                        device,
+                        shape.partial_bytes()?,
+                        &mut arena.allocation_count,
+                    )?;
+                    let norm_tail = arena.norm_tail.as_ref().expect("norm_tail ensured");
+                    let chunk_mem_f32 =
+                        arena.chunk_mem_f32.as_ref().expect("chunk_mem_f32 ensured");
+                    encode_bf16_tile_matmul_force_portable(
+                        encoder,
+                        shape,
+                        norm_tail,
+                        &self.weights.memory_projection,
+                        partial,
+                        chunk_mem_f32,
+                    )?;
+                }
+            }
+        } else if use_tensor {
+            let padded_rows = rows.div_ceil(64) * 64;
+            let norm_bf16 = ensure_arena_buffer(
+                &mut arena.chunk_norm,
+                device,
+                padded_rows * h * size_of::<u16>(),
+                &mut arena.allocation_count,
+            )?;
+            let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().expect("chunk_mem_f32 ensured");
+            encode_vision_layer_norm_bf16(
+                encoder,
+                VisionNormShape::new(rows, h)?,
+                &src_view,
+                &self.weights.hidden_norm.weight,
+                &self.weights.hidden_norm.bias,
+                norm_bf16,
                 LAYER_NORM_EPS,
             )?;
             encode_bf16_matmul_tensor_strided(
-                &encoder,
+                encoder,
                 rows,
                 w,
                 h,
-                &norm_bf16,
+                norm_bf16,
                 &self.weights.memory_projection,
-                &mem_f32,
+                chunk_mem_f32,
                 0,
                 w,
             )?;
-            _keep_alive.push(norm_bf16);
         } else {
-            let norm_f32 = device.buffer_untracked(rows * h * size_of::<f32>())?;
+            let norm_f32 = ensure_arena_buffer(
+                &mut arena.chunk_norm,
+                device,
+                rows * h * size_of::<f32>(),
+                &mut arena.allocation_count,
+            )?;
             encode_vision_layer_norm(
-                &encoder,
+                encoder,
                 VisionNormShape::new(rows, h)?,
                 &src_view,
                 &self.weights.hidden_norm.weight,
                 &self.weights.hidden_norm.bias,
-                &norm_f32,
+                norm_f32,
                 LAYER_NORM_EPS,
             )?;
             let shape = Bf16TileShape::new(rows, h, w)?;
+            let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().expect("chunk_mem_f32 ensured");
             if device.supports_bf16_mma() {
                 encode_bf16_matmul_mma(
-                    &encoder,
+                    encoder,
                     shape,
-                    &norm_f32,
+                    norm_f32,
                     &self.weights.memory_projection,
-                    &mem_f32,
+                    chunk_mem_f32,
                 )?;
             } else {
-                let partial = device.buffer_untracked(shape.partial_bytes()?)?;
-                encode_bf16_tile_matmul_force_portable(
-                    &encoder,
-                    shape,
-                    &norm_f32,
-                    &self.weights.memory_projection,
-                    &partial,
-                    &mem_f32,
+                let partial = ensure_arena_buffer(
+                    &mut arena.chunk_tile_partial,
+                    device,
+                    shape.partial_bytes()?,
+                    &mut arena.allocation_count,
                 )?;
-                _keep_alive.push(partial);
+                let norm_f32 = arena.chunk_norm.as_ref().expect("chunk_norm ensured");
+                let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().expect("chunk_mem_f32 ensured");
+                encode_bf16_tile_matmul_force_portable(
+                    encoder,
+                    shape,
+                    norm_f32,
+                    &self.weights.memory_projection,
+                    partial,
+                    chunk_mem_f32,
+                )?;
             }
-            _keep_alive.push(norm_f32);
         }
 
         if use_gpu_codec {
+            let chunk_mem_f32 = arena.chunk_mem_f32.as_ref().expect("chunk_mem_f32 ensured");
             let codec_shape = StateCodecShape::packed_bf16(1, rows * w)?;
             encode_state_codec_f32_to_bf16(
-                &encoder,
+                encoder,
                 codec_shape,
-                &mem_f32,
+                chunk_mem_f32,
                 0,
                 dst_memory_bf16,
                 dst_offset_bytes,
             )?;
         }
-        encoder.finish()?;
-        drop(_keep_alive);
 
-        if !use_gpu_codec {
-            let values = mem_f32.read_range_f32(0, rows * w)?;
-            let mut bf16_bytes = Vec::with_capacity(rows * w * 2);
-            for v in values {
-                bf16_bytes.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
-            }
-            let mut dst_view =
-                device.buffer_view(dst_memory_bf16, dst_offset_bytes, dst_len_bytes)?;
-            dst_view.write_bytes(&bf16_bytes)?;
-        }
-
-        Ok(())
+        Ok(use_gpu_codec)
     }
 
     /// Execute the full `JointSchemaHead` from `[total_seq_len, hidden_size]` FP32
@@ -454,7 +862,16 @@ impl JointSchemaHead {
             .and_then(|n| n.checked_mul(size_of::<u16>()))
             .ok_or_else(|| JointSchemaError::ShapeMismatch("memory_bf16 byte overflow".into()))?;
         let memory_bf16 = device.buffer_untracked(memory_bytes)?;
-        self.project_hidden_to_memory(device, hidden_f32, total_seq_len, &memory_bf16, 0)?;
+        let mut arena = JointHeadArena::default();
+        self.project_hidden_slice_to_memory_into(
+            device,
+            &mut arena,
+            hidden_f32,
+            0,
+            total_seq_len,
+            &memory_bf16,
+            0,
+        )?;
 
         // Only normalize the schema+suffix tail slice needed by `questions` + `global_vector`.
         let min_span_start = questions
@@ -470,8 +887,9 @@ impl JointSchemaHead {
         let tail_len_bytes = tail_rows * self.config.hidden_size * size_of::<f32>();
         let tail_view = device.buffer_view(hidden_f32, tail_offset_bytes, tail_len_bytes)?;
 
-        self.forward_with_memory(
+        self.forward_with_memory_into(
             device,
+            &mut arena,
             &memory_bf16,
             total_seq_len,
             &tail_view,
@@ -479,6 +897,8 @@ impl JointSchemaHead {
             tail_rows,
             lexical_options_f32,
             questions,
+            None,
+            None,
         )
     }
 
@@ -499,6 +919,45 @@ impl JointSchemaHead {
         tail_rows: usize,
         lexical_options_f32: &Buffer,
         questions: &[EncodedQuestion],
+    ) -> Result<Vec<Vec<f32>>, JointSchemaError> {
+        let mut arena = JointHeadArena::default();
+        self.forward_with_memory_into(
+            device,
+            &mut arena,
+            memory_bf16,
+            total_seq_len,
+            tail_hidden_f32,
+            tail_start_row,
+            tail_rows,
+            lexical_options_f32,
+            questions,
+            None,
+            None,
+        )
+    }
+
+    /// Arena-backed variant of [`Self::forward_with_memory`], reusing `arena`
+    /// scratch buffers across requests with zero per-request `MTLBuffer`
+    /// allocations after warm-up.
+    ///
+    /// When `precomputed_norm_tail` and/or `precomputed_memory_f32` are
+    /// supplied (for example from [`Self::encode_tail_setup`]), Stage 1 skips
+    /// the corresponding GPU dispatches and GPU sync completely when both are
+    /// present.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_memory_into(
+        &self,
+        device: &Device,
+        arena: &mut JointHeadArena,
+        memory_bf16: &Buffer,
+        total_seq_len: usize,
+        tail_hidden_f32: &Buffer,
+        tail_start_row: usize,
+        tail_rows: usize,
+        lexical_options_f32: &Buffer,
+        questions: &[EncodedQuestion],
+        precomputed_norm_tail: Option<&Buffer>,
+        precomputed_memory_f32: Option<&Buffer>,
     ) -> Result<Vec<Vec<f32>>, JointSchemaError> {
         let h = self.config.hidden_size;
         let w = self.config.width;
@@ -553,6 +1012,27 @@ impl JointSchemaHead {
             )));
         }
 
+        if let Some(norm_tail) = precomputed_norm_tail {
+            if norm_tail.len() < tail_needed {
+                return Err(JointSchemaError::ShapeMismatch(format!(
+                    "precomputed_norm_tail holds {} bytes, need at least {tail_needed}",
+                    norm_tail.len()
+                )));
+            }
+        }
+        let memory_f32_needed = total_seq_len
+            .checked_mul(w)
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| JointSchemaError::ShapeMismatch("memory_f32 byte overflow".into()))?;
+        if let Some(mem_f32) = precomputed_memory_f32 {
+            if mem_f32.len() < memory_f32_needed {
+                return Err(JointSchemaError::ShapeMismatch(format!(
+                    "precomputed_memory_f32 holds {} bytes, need at least {memory_f32_needed}",
+                    mem_f32.len()
+                )));
+            }
+        }
+
         let num_questions = questions.len();
         let mut option_counts = Vec::with_capacity(num_questions);
         let mut total_options = 0usize;
@@ -596,45 +1076,70 @@ impl JointSchemaHead {
         }
 
         // --- Stage 1: hidden_norm(tail_hidden_f32) -> pool global, question, and option contexts ---
-        let norm_tail = device.buffer_untracked(tail_needed)?;
-        let memory_f32 = device.buffer_untracked(total_seq_len * w * size_of::<f32>())?;
+        let need_norm = precomputed_norm_tail.is_none();
+        let need_mem = precomputed_memory_f32.is_none();
         let use_gpu_decode = (total_seq_len * w * 2).is_multiple_of(4);
-        {
-            let encoder = device.encode()?;
-            encode_vision_layer_norm(
-                &encoder,
-                VisionNormShape::new(tail_rows, h)?,
-                tail_hidden_f32,
-                &self.weights.hidden_norm.weight,
-                &self.weights.hidden_norm.bias,
-                &norm_tail,
-                LAYER_NORM_EPS,
+        if need_norm {
+            ensure_arena_buffer(
+                &mut arena.norm_tail,
+                device,
+                tail_needed,
+                &mut arena.allocation_count,
             )?;
-            if use_gpu_decode {
+        }
+        if need_mem {
+            ensure_arena_buffer(
+                &mut arena.memory_f32,
+                device,
+                memory_f32_needed,
+                &mut arena.allocation_count,
+            )?;
+        }
+        if need_norm || (need_mem && use_gpu_decode) {
+            let encoder = device.encode()?;
+            if need_norm {
+                let norm_tail = arena.norm_tail.as_ref().expect("norm_tail ensured");
+                encode_vision_layer_norm(
+                    &encoder,
+                    VisionNormShape::new(tail_rows, h)?,
+                    tail_hidden_f32,
+                    &self.weights.hidden_norm.weight,
+                    &self.weights.hidden_norm.bias,
+                    norm_tail,
+                    LAYER_NORM_EPS,
+                )?;
+            }
+            if need_mem && use_gpu_decode {
+                let memory_f32 = arena.memory_f32.as_ref().expect("memory_f32 ensured");
                 let codec_shape = StateCodecShape::packed_bf16(1, total_seq_len * w)?;
                 encode_state_codec_bf16_to_f32(
                     &encoder,
                     codec_shape,
                     memory_bf16,
                     0,
-                    &memory_f32,
+                    memory_f32,
                     0,
                 )?;
             }
             encoder.finish()?;
         }
-        if !use_gpu_decode {
+        if need_mem && !use_gpu_decode {
             let raw = memory_bf16.read_range(0, memory_needed)?;
             let mut decoded = Vec::with_capacity(total_seq_len * w);
             for &chunk in raw.as_chunks::<2>().0 {
                 let bits = u16::from_le_bytes(chunk);
                 decoded.push(crate::weights::bf16_to_f32(bits));
             }
-            let mut mem_mut = memory_f32.clone();
-            mem_mut.write_f32(&decoded)?;
+            arena
+                .memory_f32
+                .as_mut()
+                .expect("memory_f32 ensured")
+                .write_f32(&decoded)?;
         }
 
-        let norm_tail_host = norm_tail.read_range_f32(0, tail_rows * h)?;
+        let norm_tail_ref =
+            precomputed_norm_tail.unwrap_or_else(|| arena.norm_tail.as_ref().expect("norm_tail"));
+        let norm_tail_host = norm_tail_ref.read_range_f32(0, tail_rows * h)?;
         let global_local_row = (total_seq_len - 1) - tail_start_row;
         let global_vector = &norm_tail_host[global_local_row * h..(global_local_row + 1) * h];
 
@@ -667,26 +1172,109 @@ impl JointSchemaHead {
             }
         }
 
-        let global_buf = device.buffer_from_bytes(&f32_slice_to_le_bytes(global_vector))?;
-        let q_vec_buf = device.buffer_from_bytes(&f32_slice_to_le_bytes(&question_vectors))?;
-        let opt_ctx_buf = device.buffer_from_bytes(&f32_slice_to_le_bytes(&option_contexts))?;
-        let opt_q_exp_buf =
-            device.buffer_from_bytes(&f32_slice_to_le_bytes(&option_question_expanded))?;
+        write_f32_into_arena(
+            &mut arena.global_buf,
+            device,
+            global_vector,
+            &mut arena.allocation_count,
+        )?;
+        write_f32_into_arena(
+            &mut arena.q_vec_buf,
+            device,
+            &question_vectors,
+            &mut arena.allocation_count,
+        )?;
+        write_f32_into_arena(
+            &mut arena.opt_ctx_buf,
+            device,
+            &option_contexts,
+            &mut arena.allocation_count,
+        )?;
+        write_f32_into_arena(
+            &mut arena.opt_q_exp_buf,
+            device,
+            &option_question_expanded,
+            &mut arena.allocation_count,
+        )?;
 
         // Reusable scratch sized once for all GPU stages.
         let max_rows = total_seq_len.max(total_options).max(num_questions);
         let max_in = h.max(w * 4).max(ff);
         let max_out = ff.max(w);
-        let scratch = HeadScratch::new(device, max_rows, max_in, max_out, w, total_seq_len)?;
+        HeadScratch::ensure_grow(
+            &mut arena.scratch,
+            device,
+            max_rows,
+            max_in,
+            max_out,
+            w,
+            total_seq_len,
+            &mut arena.allocation_count,
+        )?;
 
         // --- Stage 2: initial projections + all EvidenceRoutingLayers in one command buffer ---
-        let base_fields_buf = device.buffer_untracked(num_questions * w * size_of::<f32>())?;
-        let global_proj_buf = device.buffer_untracked(w * size_of::<f32>())?;
-        let routed_options_buf = device.buffer_untracked(total_options * w * size_of::<f32>())?;
-        let opt_lex_proj_buf = device.buffer_untracked(total_options * w * size_of::<f32>())?;
-        let opt_q_proj_buf = device.buffer_untracked(total_options * w * size_of::<f32>())?;
+        ensure_arena_buffer(
+            &mut arena.base_fields_buf,
+            device,
+            num_questions * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.global_proj_buf,
+            device,
+            w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.routed_options_buf,
+            device,
+            total_options * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.opt_lex_proj_buf,
+            device,
+            total_options * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.opt_q_proj_buf,
+            device,
+            total_options * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+
+        let memory_f32_buf = precomputed_memory_f32
+            .cloned()
+            .unwrap_or_else(|| arena.memory_f32.as_ref().expect("memory_f32").clone());
 
         {
+            let scratch = arena.scratch.as_ref().expect("scratch ensured");
+            let q_vec_buf = arena.q_vec_buf.as_ref().expect("q_vec_buf ensured");
+            let base_fields_buf = arena
+                .base_fields_buf
+                .as_ref()
+                .expect("base_fields_buf ensured");
+            let global_buf = arena.global_buf.as_ref().expect("global_buf ensured");
+            let global_proj_buf = arena
+                .global_proj_buf
+                .as_ref()
+                .expect("global_proj_buf ensured");
+            let opt_ctx_buf = arena.opt_ctx_buf.as_ref().expect("opt_ctx_buf ensured");
+            let routed_options_buf = arena
+                .routed_options_buf
+                .as_ref()
+                .expect("routed_options_buf ensured");
+            let opt_lex_proj_buf = arena
+                .opt_lex_proj_buf
+                .as_ref()
+                .expect("opt_lex_proj_buf ensured");
+            let opt_q_exp_buf = arena.opt_q_exp_buf.as_ref().expect("opt_q_exp_buf ensured");
+            let opt_q_proj_buf = arena
+                .opt_q_proj_buf
+                .as_ref()
+                .expect("opt_q_proj_buf ensured");
+
             let encoder = device.encode()?;
             self.encode_linear(
                 device,
@@ -694,12 +1282,12 @@ impl JointSchemaHead {
                 num_questions,
                 w,
                 h,
-                &q_vec_buf,
+                q_vec_buf,
                 &self.weights.question_projection,
                 None,
-                &base_fields_buf,
+                base_fields_buf,
                 false,
-                &scratch,
+                scratch,
             )?;
             self.encode_linear(
                 device,
@@ -707,12 +1295,12 @@ impl JointSchemaHead {
                 1,
                 w,
                 h,
-                &global_buf,
+                global_buf,
                 &self.weights.global_projection,
                 None,
-                &global_proj_buf,
+                global_proj_buf,
                 false,
-                &scratch,
+                scratch,
             )?;
             self.encode_linear(
                 device,
@@ -720,12 +1308,12 @@ impl JointSchemaHead {
                 total_options,
                 w,
                 h,
-                &opt_ctx_buf,
+                opt_ctx_buf,
                 &self.weights.option_context_projection,
                 None,
-                &routed_options_buf,
+                routed_options_buf,
                 false,
-                &scratch,
+                scratch,
             )?;
             self.encode_linear(
                 device,
@@ -736,9 +1324,9 @@ impl JointSchemaHead {
                 lexical_options_f32,
                 &self.weights.option_lexical_projection,
                 None,
-                &opt_lex_proj_buf,
+                opt_lex_proj_buf,
                 false,
-                &scratch,
+                scratch,
             )?;
             self.encode_linear(
                 device,
@@ -746,25 +1334,25 @@ impl JointSchemaHead {
                 total_options,
                 w,
                 h,
-                &opt_q_exp_buf,
+                opt_q_exp_buf,
                 &self.weights.option_question_projection,
                 None,
-                &opt_q_proj_buf,
+                opt_q_proj_buf,
                 false,
-                &scratch,
+                scratch,
             )?;
             encode_add(
                 &encoder,
-                &routed_options_buf,
-                &opt_lex_proj_buf,
-                &routed_options_buf,
+                routed_options_buf,
+                opt_lex_proj_buf,
+                routed_options_buf,
                 total_options * w,
             )?;
             encode_add(
                 &encoder,
-                &routed_options_buf,
-                &opt_q_proj_buf,
-                &routed_options_buf,
+                routed_options_buf,
+                opt_q_proj_buf,
+                routed_options_buf,
                 total_options * w,
             )?;
 
@@ -772,26 +1360,26 @@ impl JointSchemaHead {
                 self.encode_cross_attn_block(
                     device,
                     &encoder,
-                    &routed_options_buf,
+                    routed_options_buf,
                     total_options,
-                    &memory_f32,
+                    &memory_f32_buf,
                     total_seq_len,
                     &layer.query_norm,
                     Some(&layer.memory_norm),
                     &layer.attention,
                     num_heads,
                     head_dim,
-                    &scratch,
+                    scratch,
                 )?;
                 self.encode_ffn_block(
                     device,
                     &encoder,
-                    &routed_options_buf,
+                    routed_options_buf,
                     total_options,
                     &layer.feedforward_norm,
                     &layer.ff_up,
                     &layer.ff_down,
-                    &scratch,
+                    scratch,
                 )?;
             }
 
@@ -799,9 +1387,21 @@ impl JointSchemaHead {
         }
 
         // --- Stage 3: per-question softmax-weighted option_summaries -> fields init ---
-        let routed_options_host = routed_options_buf.read_range_f32(0, total_options * w)?;
-        let base_fields_host = base_fields_buf.read_range_f32(0, num_questions * w)?;
-        let global_proj_host = global_proj_buf.read_range_f32(0, w)?;
+        let routed_options_host = arena
+            .routed_options_buf
+            .as_ref()
+            .expect("routed_options_buf")
+            .read_range_f32(0, total_options * w)?;
+        let base_fields_host = arena
+            .base_fields_buf
+            .as_ref()
+            .expect("base_fields_buf")
+            .read_range_f32(0, num_questions * w)?;
+        let global_proj_host = arena
+            .global_proj_buf
+            .as_ref()
+            .expect("global_proj_buf")
+            .read_range_f32(0, w)?;
 
         let inv_sqrt_w = 1.0_f64 / (w as f64).sqrt();
         let mut option_summaries = vec![0.0_f32; num_questions * w];
@@ -850,31 +1450,77 @@ impl JointSchemaHead {
             opt_start += n_opts;
         }
 
-        let option_summaries_buf =
-            device.buffer_from_bytes(&f32_slice_to_le_bytes(&option_summaries))?;
-        let pre_added_fields_buf =
-            device.buffer_from_bytes(&f32_slice_to_le_bytes(&pre_added_fields))?;
-        let fields_buf = device.buffer_untracked(num_questions * w * size_of::<f32>())?;
-        let normed_fields_buf = device.buffer_untracked(num_questions * w * size_of::<f32>())?;
-        let normed_options_buf = device.buffer_untracked(total_options * w * size_of::<f32>())?;
+        write_f32_into_arena(
+            &mut arena.option_summaries_buf,
+            device,
+            &option_summaries,
+            &mut arena.allocation_count,
+        )?;
+        write_f32_into_arena(
+            &mut arena.pre_added_fields_buf,
+            device,
+            &pre_added_fields,
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.fields_buf,
+            device,
+            num_questions * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.normed_fields_buf,
+            device,
+            num_questions * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.normed_options_buf,
+            device,
+            total_options * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
 
         // --- Stage 4: option_summary_norm + TransformerDecoderLayers + field_norm + option_norm ---
         {
+            let scratch = arena.scratch.as_ref().expect("scratch ensured");
+            let option_summaries_buf = arena
+                .option_summaries_buf
+                .as_ref()
+                .expect("option_summaries_buf ensured");
+            let pre_added_fields_buf = arena
+                .pre_added_fields_buf
+                .as_ref()
+                .expect("pre_added_fields_buf ensured");
+            let fields_buf = arena.fields_buf.as_ref().expect("fields_buf ensured");
+            let normed_fields_buf = arena
+                .normed_fields_buf
+                .as_ref()
+                .expect("normed_fields_buf ensured");
+            let routed_options_buf = arena
+                .routed_options_buf
+                .as_ref()
+                .expect("routed_options_buf ensured");
+            let normed_options_buf = arena
+                .normed_options_buf
+                .as_ref()
+                .expect("normed_options_buf ensured");
+
             let encoder = device.encode()?;
             encode_vision_layer_norm(
                 &encoder,
                 VisionNormShape::new(num_questions, w)?,
-                &option_summaries_buf,
+                option_summaries_buf,
                 &self.weights.option_summary_norm.weight,
                 &self.weights.option_summary_norm.bias,
-                &fields_buf,
+                fields_buf,
                 LAYER_NORM_EPS,
             )?;
             encode_add(
                 &encoder,
-                &fields_buf,
-                &pre_added_fields_buf,
-                &fields_buf,
+                fields_buf,
+                pre_added_fields_buf,
+                fields_buf,
                 num_questions * w,
             )?;
 
@@ -883,58 +1529,58 @@ impl JointSchemaHead {
                 self.encode_self_attn_block(
                     device,
                     &encoder,
-                    &fields_buf,
+                    fields_buf,
                     num_questions,
                     &layer.norm1,
                     &layer.self_attn,
                     num_heads,
                     head_dim,
-                    &scratch,
+                    scratch,
                 )?;
                 // 2. Cross-attention over full `memory` (`Q_rows = num_questions, KV_rows = total_seq_len`).
                 self.encode_cross_attn_block(
                     device,
                     &encoder,
-                    &fields_buf,
+                    fields_buf,
                     num_questions,
-                    &memory_f32,
+                    &memory_f32_buf,
                     total_seq_len,
                     &layer.norm2,
                     None,
                     &layer.multihead_attn,
                     num_heads,
                     head_dim,
-                    &scratch,
+                    scratch,
                 )?;
                 // 3. Pre-LN feed-forward with exact `GELU(erf)`.
                 self.encode_ffn_block(
                     device,
                     &encoder,
-                    &fields_buf,
+                    fields_buf,
                     num_questions,
                     &layer.norm3,
                     &layer.linear1,
                     &layer.linear2,
-                    &scratch,
+                    scratch,
                 )?;
             }
 
             encode_vision_layer_norm(
                 &encoder,
                 VisionNormShape::new(num_questions, w)?,
-                &fields_buf,
+                fields_buf,
                 &self.weights.field_norm.weight,
                 &self.weights.field_norm.bias,
-                &normed_fields_buf,
+                normed_fields_buf,
                 LAYER_NORM_EPS,
             )?;
             encode_vision_layer_norm(
                 &encoder,
                 VisionNormShape::new(total_options, w)?,
-                &routed_options_buf,
+                routed_options_buf,
                 &self.weights.option_norm.weight,
                 &self.weights.option_norm.bias,
-                &normed_options_buf,
+                normed_options_buf,
                 LAYER_NORM_EPS,
             )?;
 
@@ -942,8 +1588,16 @@ impl JointSchemaHead {
         }
 
         // --- Stage 5: residual_scorer MLP + lexical prior + cosine + gated combination ---
-        let normed_fields_host = normed_fields_buf.read_range_f32(0, num_questions * w)?;
-        let normed_options_host = normed_options_buf.read_range_f32(0, total_options * w)?;
+        let normed_fields_host = arena
+            .normed_fields_buf
+            .as_ref()
+            .expect("normed_fields_buf")
+            .read_range_f32(0, num_questions * w)?;
+        let normed_options_host = arena
+            .normed_options_buf
+            .as_ref()
+            .expect("normed_options_buf")
+            .read_range_f32(0, total_options * w)?;
         let lexical_options_host = lexical_options_f32.read_range_f32(0, total_options * h)?;
 
         let mut features = vec![0.0_f32; total_options * (w * 4)];
@@ -965,16 +1619,42 @@ impl JointSchemaHead {
             }
         }
 
-        let features_buf = device.buffer_from_bytes(&f32_slice_to_le_bytes(&features))?;
-        let residual_mid_buf = device.buffer_untracked(total_options * w * size_of::<f32>())?;
-        let residual_out_buf = device.buffer_untracked(total_options * size_of::<f32>())?;
+        write_f32_into_arena(
+            &mut arena.features_buf,
+            device,
+            &features,
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.residual_mid_buf,
+            device,
+            total_options * w * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
+        ensure_arena_buffer(
+            &mut arena.residual_out_buf,
+            device,
+            total_options * size_of::<f32>(),
+            &mut arena.allocation_count,
+        )?;
 
         {
+            let scratch = arena.scratch.as_ref().expect("scratch ensured");
+            let features_buf = arena.features_buf.as_ref().expect("features_buf ensured");
+            let residual_mid_buf = arena
+                .residual_mid_buf
+                .as_ref()
+                .expect("residual_mid_buf ensured");
+            let residual_out_buf = arena
+                .residual_out_buf
+                .as_ref()
+                .expect("residual_out_buf ensured");
+
             let encoder = device.encode()?;
             if self.use_tensor_ops(device, total_options, w, w * 4) {
                 encode_f32_to_bf16(
                     &encoder,
-                    &features_buf,
+                    features_buf,
                     &scratch.x_bf16,
                     total_options,
                     w * 4,
@@ -996,7 +1676,7 @@ impl JointSchemaHead {
                     codec_shape,
                     &scratch.ff_bf16,
                     0,
-                    &residual_mid_buf,
+                    residual_mid_buf,
                     0,
                 )?;
             } else {
@@ -1006,19 +1686,19 @@ impl JointSchemaHead {
                     total_options,
                     w,
                     w * 4,
-                    &features_buf,
+                    features_buf,
                     &self.weights.residual_scorer_in.weight,
                     Some(&self.weights.residual_scorer_in.bias),
-                    &residual_mid_buf,
+                    residual_mid_buf,
                     false,
-                    &scratch,
+                    scratch,
                 )?;
                 encode_vision_gelu(
                     &encoder,
                     VISION_GELU_EXACT_KERNEL,
                     total_options * w,
-                    &residual_mid_buf,
-                    &residual_mid_buf,
+                    residual_mid_buf,
+                    residual_mid_buf,
                 )?;
             }
             // Final scalar projection `[total_options, width] -> [total_options, 1]`.
@@ -1028,17 +1708,21 @@ impl JointSchemaHead {
                 total_options,
                 1,
                 w,
-                &residual_mid_buf,
+                residual_mid_buf,
                 &self.weights.residual_scorer_out.weight,
                 Some(&self.weights.residual_scorer_out.bias),
-                &residual_out_buf,
+                residual_out_buf,
                 false,
-                &scratch,
+                scratch,
             )?;
             encoder.finish()?;
         }
 
-        let residuals_host = residual_out_buf.read_range_f32(0, total_options)?;
+        let residuals_host = arena
+            .residual_out_buf
+            .as_ref()
+            .expect("residual_out_buf")
+            .read_range_f32(0, total_options)?;
         let prior_scale = f64::from(self.weights.prior_scale());
         let joint_scale = f64::from(self.weights.joint_scale());
         let gate = f64::from(self.weights.residual_gate_weight());
@@ -1605,6 +2289,38 @@ fn encode_bf16_tile_matmul_force_portable(
     Ok(())
 }
 
+fn write_f32_slice_as_bf16_to_buffer(
+    device: &Device,
+    src_f32: &Buffer,
+    elements: usize,
+    dst_bf16: &Buffer,
+    dst_offset_bytes: usize,
+) -> Result<(), JointSchemaError> {
+    let values = src_f32.read_range_f32(0, elements)?;
+    let mut bf16_bytes = Vec::with_capacity(elements * size_of::<u16>());
+    for v in values {
+        bf16_bytes.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+    }
+    let mut dst_view =
+        device.buffer_view(dst_bf16, dst_offset_bytes, elements * size_of::<u16>())?;
+    dst_view.write_bytes(&bf16_bytes)?;
+    Ok(())
+}
+
+fn grow_scratch_buffer(
+    buf: &mut Buffer,
+    device: &Device,
+    needed_bytes: usize,
+    alloc_count: &mut usize,
+) -> Result<(), JointSchemaError> {
+    let bytes = needed_bytes.max(16);
+    if buf.len() < bytes {
+        *buf = device.buffer_untracked(bytes)?;
+        *alloc_count += 1;
+    }
+    Ok(())
+}
+
 struct HeadScratch {
     x_bf16: Buffer,
     ff_bf16: Buffer,
@@ -1620,31 +2336,70 @@ struct HeadScratch {
 }
 
 impl HeadScratch {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_grow(
+        slot: &mut Option<Self>,
         device: &Device,
         max_rows: usize,
         max_in: usize,
         max_out: usize,
         width: usize,
         kv_rows: usize,
-    ) -> Result<Self, JointSchemaError> {
+        alloc_count: &mut usize,
+    ) -> Result<(), JointSchemaError> {
         let padded_max_rows = max_rows.div_ceil(64) * 64;
         let max_q_rows = max_rows;
         let tile_shape = Bf16TileShape::new(1, max_in, max_out)?;
         let partial_bytes = tile_shape.partial_bytes()?;
-        Ok(Self {
-            x_bf16: device.buffer_untracked(padded_max_rows * max_in * size_of::<u16>())?,
-            ff_bf16: device.buffer_untracked(padded_max_rows * max_out * size_of::<u16>())?,
-            ff_f32: device.buffer_untracked(max_q_rows * max_out * size_of::<f32>())?,
-            norm_q: device.buffer_untracked(max_q_rows * width * size_of::<f32>())?,
-            norm_kv: device.buffer_untracked(kv_rows * width * size_of::<f32>())?,
-            q: device.buffer_untracked(max_q_rows * width * size_of::<f32>())?,
-            k: device.buffer_untracked(kv_rows.max(max_q_rows) * width * size_of::<f32>())?,
-            v: device.buffer_untracked(kv_rows.max(max_q_rows) * width * size_of::<f32>())?,
-            attn_out: device.buffer_untracked(max_q_rows * width * size_of::<f32>())?,
-            tmp_out: device.buffer_untracked(max_rows * max_out * size_of::<f32>())?,
-            tile_partial: device.buffer_untracked(partial_bytes)?,
-        })
+
+        let req_x_bf16 = padded_max_rows * max_in * size_of::<u16>();
+        let req_ff_bf16 = padded_max_rows * max_out * size_of::<u16>();
+        let req_ff_f32 = max_q_rows * max_out * size_of::<f32>();
+        let req_norm_q = max_q_rows * width * size_of::<f32>();
+        let req_norm_kv = kv_rows * width * size_of::<f32>();
+        let req_q = max_q_rows * width * size_of::<f32>();
+        let req_kv = kv_rows.max(max_q_rows) * width * size_of::<f32>();
+        let req_attn_out = max_q_rows * width * size_of::<f32>();
+        let req_tmp_out = max_rows * max_out * size_of::<f32>();
+
+        if let Some(existing) = slot.as_mut() {
+            grow_scratch_buffer(&mut existing.x_bf16, device, req_x_bf16, alloc_count)?;
+            grow_scratch_buffer(&mut existing.ff_bf16, device, req_ff_bf16, alloc_count)?;
+            grow_scratch_buffer(&mut existing.ff_f32, device, req_ff_f32, alloc_count)?;
+            grow_scratch_buffer(&mut existing.norm_q, device, req_norm_q, alloc_count)?;
+            grow_scratch_buffer(&mut existing.norm_kv, device, req_norm_kv, alloc_count)?;
+            grow_scratch_buffer(&mut existing.q, device, req_q, alloc_count)?;
+            grow_scratch_buffer(&mut existing.k, device, req_kv, alloc_count)?;
+            grow_scratch_buffer(&mut existing.v, device, req_kv, alloc_count)?;
+            grow_scratch_buffer(&mut existing.attn_out, device, req_attn_out, alloc_count)?;
+            grow_scratch_buffer(&mut existing.tmp_out, device, req_tmp_out, alloc_count)?;
+            grow_scratch_buffer(
+                &mut existing.tile_partial,
+                device,
+                partial_bytes,
+                alloc_count,
+            )?;
+            return Ok(());
+        }
+
+        let mut alloc = |bytes: usize| -> Result<Buffer, JointSchemaError> {
+            *alloc_count += 1;
+            Ok(device.buffer_untracked(bytes.max(16))?)
+        };
+        *slot = Some(Self {
+            x_bf16: alloc(req_x_bf16)?,
+            ff_bf16: alloc(req_ff_bf16)?,
+            ff_f32: alloc(req_ff_f32)?,
+            norm_q: alloc(req_norm_q)?,
+            norm_kv: alloc(req_norm_kv)?,
+            q: alloc(req_q)?,
+            k: alloc(req_kv)?,
+            v: alloc(req_kv)?,
+            attn_out: alloc(req_attn_out)?,
+            tmp_out: alloc(req_tmp_out)?,
+            tile_partial: alloc(partial_bytes)?,
+        });
+        Ok(())
     }
 }
 

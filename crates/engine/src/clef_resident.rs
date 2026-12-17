@@ -20,9 +20,10 @@ use std::time::Duration;
 use cache::Namespace;
 use joint_schema::{
     collect_option_token_ids, detect_joint_head, encode_record, logits_to_probabilities,
-    pool_lexical_option_embeddings, required_joint_schema_kernels, AssetPlaceholder,
-    EncodedQuestion, EncodedRecord, JointHeadConfig, JointHeadDetection, JointSchemaError,
-    JointSchemaHead, QuestionSpec, QuestionType, RecordInput, VisualPlaceholder, VisualSpan,
+    pool_lexical_option_embeddings_into, required_joint_schema_kernels, AssetPlaceholder,
+    EncodedQuestion, EncodedRecord, JointHeadArena, JointHeadConfig, JointHeadDetection,
+    JointSchemaError, JointSchemaHead, QuestionSpec, QuestionType, RecordInput, VisualPlaceholder,
+    VisualSpan,
 };
 use metal::attribution::{ForwardKind, Instrument, Setting};
 use metal::kv_pool::KvPagePool;
@@ -811,6 +812,8 @@ fn attributed_forward<R, E>(
 struct ClefResident {
     model: Model,
     head: JointSchemaHead,
+    /// Grow-only buffer arena reused across prefix projection and `JointSchemaHead` forward.
+    head_arena: JointHeadArena,
     prefix: Option<PrefixCache>,
     memory_cache: Option<MemoryPageStore>,
     cached_state_format: CachedStateFormat,
@@ -1240,25 +1243,17 @@ impl ClefResident {
                             }
                         }
 
-                        // Project this chunk's FP32 post-norm states immediately into canonical BF16 memory.
-                        let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
-                        let device = self.model.device();
-                        if is_tail {
+                        // Project prefix chunks immediately into canonical BF16 memory; tail
+                        // chunks are deferred to the coalesced post-prefill setup encoder.
+                        if !is_tail {
+                            let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
+                            let device = self.model.device();
                             self.head
-                                .project_hidden_slice_to_memory(
+                                .project_hidden_slice_to_memory_into(
                                     device,
-                                    self.tail_hidden_f32.as_ref().expect("tail_hidden_f32"),
-                                    dst_row_offset,
-                                    rows,
-                                    mem_buf,
-                                    cursor,
-                                )
-                                .map_err(map_joint_schema_error)?;
-                        } else {
-                            self.head
-                                .project_hidden_to_memory(
-                                    device,
+                                    &mut self.head_arena,
                                     self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32"),
+                                    0,
                                     rows,
                                     mem_buf,
                                     cursor,
@@ -1376,24 +1371,15 @@ impl ClefResident {
                         })
                         .map_err(|error| GenerationError::Device(error.to_string()))?;
 
-                        let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
-                        let device = self.model.device();
-                        if is_tail {
+                        if !is_tail {
+                            let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
+                            let device = self.model.device();
                             self.head
-                                .project_hidden_slice_to_memory(
+                                .project_hidden_slice_to_memory_into(
                                     device,
-                                    self.tail_hidden_f32.as_ref().expect("tail_hidden_f32"),
-                                    dst_row_offset,
-                                    rows,
-                                    mem_buf,
-                                    cursor,
-                                )
-                                .map_err(map_joint_schema_error)?;
-                        } else {
-                            self.head
-                                .project_hidden_to_memory(
-                                    device,
+                                    &mut self.head_arena,
                                     self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32"),
+                                    0,
                                     rows,
                                     mem_buf,
                                     cursor,
@@ -1511,7 +1497,9 @@ impl ClefResident {
             }
         }
 
-        // 6. Gather lexical option embeddings directly from `lm_head` (ZERO lm_head matmul!).
+        // 6. Coalesce post-prefill setup into ONE GPU command buffer:
+        //    tail `hidden_norm` + tail `memory_projection` + `memory` BF16->F32 decode
+        //    + batched `lm_head` lexical gather (ZERO per-request MTLBuffer allocs after warmup).
         let (option_token_ids, option_token_counts) =
             collect_option_token_ids(&record.input_ids, &record.questions)
                 .map_err(map_joint_schema_error)?;
@@ -1544,24 +1532,60 @@ impl ClefResident {
         }
 
         let device = self.model.device();
-        {
-            let opt_tok_ref = self.option_tokens_u32.as_ref().expect("option_tokens_u32");
-            let gathered_ref = self
-                .gathered_options_f32
-                .as_ref()
-                .expect("gathered_options_f32");
-            let encoder = device
-                .encode()
-                .map_err(|error| GenerationError::Device(format!("encode gather: {error}")))?;
-            self.model
-                .encode_lm_head_gather(&encoder, opt_tok_ref, gathered_ref, gather_rows)
-                .map_err(|error| GenerationError::Device(format!("lm_head gather: {error}")))?;
-            encoder
-                .finish()
-                .map_err(|error| GenerationError::Device(format!("finish gather: {error}")))?;
+        let instrument = self.attribution.as_ref();
+        let (gpu_encoded, gpu_decoded) = attributed_forward(
+            instrument,
+            ForwardKind::PrefillBlock,
+            tail_rows,
+            || -> Result<(bool, bool), GenerationError> {
+                let encoder = device
+                    .encode()
+                    .map_err(|error| GenerationError::Device(format!("encode setup: {error}")))?;
+                let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
+                let tail_buf = self.tail_hidden_f32.as_ref().expect("tail_hidden_f32");
+                let (gpu_encoded, gpu_decoded) = self
+                    .head
+                    .encode_tail_setup(
+                        &encoder,
+                        &mut self.head_arena,
+                        tail_buf,
+                        tail_start_row,
+                        tail_rows,
+                        mem_buf,
+                        total_seq_len,
+                    )
+                    .map_err(map_joint_schema_error)?;
+
+                let opt_tok_ref = self.option_tokens_u32.as_ref().expect("option_tokens_u32");
+                let gathered_ref = self
+                    .gathered_options_f32
+                    .as_ref()
+                    .expect("gathered_options_f32");
+                self.model
+                    .encode_lm_head_gather(&encoder, opt_tok_ref, gathered_ref, gather_rows)
+                    .map_err(|error| GenerationError::Device(format!("lm_head gather: {error}")))?;
+                encoder
+                    .finish()
+                    .map_err(|error| GenerationError::Device(format!("finish setup: {error}")))?;
+                Ok((gpu_encoded, gpu_decoded))
+            },
+        )?;
+
+        if !gpu_encoded {
+            let mem_buf = self.memory_bf16.as_mut().expect("memory_bf16");
+            self.head
+                .finish_tail_memory_bf16_cpu(
+                    device,
+                    &self.head_arena,
+                    tail_rows,
+                    mem_buf,
+                    tail_start_row,
+                )
+                .map_err(map_joint_schema_error)?;
         }
 
-        let lexical_options_f32 = pool_lexical_option_embeddings(
+        pool_lexical_option_embeddings_into(
+            &mut self.head_arena,
             device,
             self.gathered_options_f32
                 .as_ref()
@@ -1571,18 +1595,28 @@ impl ClefResident {
         )
         .map_err(map_joint_schema_error)?;
 
-        // 7. Run JointSchemaHead forward using canonical BF16 `memory` and FP32 schema tail.
-        let instrument = self.attribution.as_ref();
+        // 7. Run JointSchemaHead forward reusing `head_arena` and precomputed `norm_tail` / `memory_f32`.
+        let lexical_buf = self
+            .head_arena
+            .lexical_options_buf()
+            .expect("lexical_options_buf")
+            .clone();
+        let norm_tail_buf = self.head_arena.norm_tail().expect("norm_tail").clone();
+        let precomputed_memory_f32 =
+            gpu_decoded.then(|| self.head_arena.memory_f32().expect("memory_f32").clone());
         let logits = attributed_forward(instrument, ForwardKind::PrefillBlock, head_width, || {
-            self.head.forward_with_memory(
+            self.head.forward_with_memory_into(
                 device,
+                &mut self.head_arena,
                 self.memory_bf16.as_ref().expect("memory_bf16"),
                 total_seq_len,
                 self.tail_hidden_f32.as_ref().expect("tail_hidden_f32"),
                 tail_start_row,
                 tail_rows,
-                &lexical_options_f32,
+                &lexical_buf,
                 &record.questions,
+                Some(&norm_tail_buf),
+                precomputed_memory_f32.as_ref(),
             )
         })
         .map_err(map_joint_schema_error)?;
@@ -2012,6 +2046,7 @@ fn load_clef_resident(
     let resident = ClefResident {
         model,
         head,
+        head_arena: JointHeadArena::default(),
         prefix,
         memory_cache,
         cached_state_format: options.cached_state_format,
