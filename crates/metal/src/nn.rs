@@ -11845,10 +11845,15 @@ fn encode_f16_matmul_mma_tiled_inner(
         .checked_mul(shape.out_features)
         .and_then(|elems| elems.checked_mul(out_elem_bytes))
         .ok_or_else(|| GpuError::Encode("f16_matmul_mma_tiled out size overflow".into()))?;
+    let out_align = if out_bf16 {
+        size_of::<[u16; 2]>()
+    } else {
+        size_of::<[f32; 2]>()
+    };
     for (buf, align, needed, label) in [
-        (x_half, size_of::<u16>(), req_half, "x_half"),
-        (w_tiled, 16, req_tiled, "w_tiled"),
-        (out, out_elem_bytes, req_out, "out"),
+        (x_half, size_of::<[u16; 8]>(), req_half, "x_half"),
+        (w_tiled, size_of::<[u16; 8]>(), req_tiled, "w_tiled"),
+        (out, out_align, req_out, "out"),
     ] {
         if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
             return Err(GpuError::Encode(format!(
@@ -23008,6 +23013,10 @@ mod affine_q6_q8_binding_tests {
             Q8_HALF_MMA_WIDE_KERNEL,
             Q8_HALF_MMA_WIDE_BF16_KERNEL,
             Q4_HALF_MMA_WIDE_BF16_KERNEL,
+            Q4_DEQUANT_F16_TILED_KERNEL,
+            Q8_DEQUANT_F16_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_KERNEL,
+            F16_MATMUL_MMA_TILED_BF16_KERNEL,
         ]) else {
             return;
         };
@@ -23120,6 +23129,90 @@ mod affine_q6_q8_binding_tests {
                 &q4_packed,
                 &q4_scales,
                 &q4_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+
+        // Pre-tiled Q4/Q8 siblings (`encode_f16_matmul_mma_tiled_inner`) must
+        // enforce the same 16B `x_half`, 8B FP32 `out`, and 4B BF16 `out` rules.
+        let w_tiled = dev
+            .buffer(shape.out_features * shape.in_features * size_of::<u16>())
+            .unwrap();
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16(
+                &enc,
+                shape,
+                &x_misaligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_f32_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16(
+                &enc,
+                shape,
+                &x_aligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_f32_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16_bf16_out(
+                &enc,
+                shape,
+                &x_misaligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q4_matmul_mma_half_wide_tiled_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &w_tiled,
+                &q4_packed,
+                &q4_scales,
+                &q4_biases,
+                &out_bf16_misaligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_tiled_f16(
+                &enc,
+                shape,
+                &x_misaligned,
+                &w_tiled,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
+                &out_f32_aligned,
+            ),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            encode_q8_matmul_mma_half_wide_tiled_f16_bf16_out(
+                &enc,
+                shape,
+                &x_aligned,
+                &w_tiled,
+                &q8_packed,
+                &q8_scales,
+                &q8_biases,
                 &out_bf16_misaligned,
             ),
             Err(GpuError::Encode(_))

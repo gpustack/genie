@@ -9383,7 +9383,7 @@ pub fn encode_q5_matmul_tensor_w5a8_typed(
         || !in_features.is_multiple_of(Q4_GROUP)
     {
         return Err(GpuError::Encode(format!(
-            "encode_q5_matmul_tensor_w5a8_typed invalid dimensions out={out_features} in={in_features} weight_in={w_in}"
+            "encode_q5_matmul_tensor_w5a8_typed invalid dimensions out={out_features} in={in_features} weight_in={w_in} (out>0, weight_in>=in, both in and weight_in must be multiples of {Q4_GROUP})"
         )));
     }
     if !x.codes().span.start().is_multiple_of(16)
