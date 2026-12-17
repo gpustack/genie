@@ -2041,24 +2041,33 @@ pub(crate) struct VisualSurfaceFacts {
 /// upstream config pipeline.
 pub(crate) fn visual_surface_facts(config: &QwenConfig) -> Result<VisualSurfaceFacts, String> {
     let surface = config.visual().map_err(|error| error.to_string())?;
+    if surface.vision.num_heads == 0
+        || !surface
+            .vision
+            .hidden_size
+            .is_multiple_of(surface.vision.num_heads)
+    {
+        return Err(format!(
+            "vision tower hidden_size ({}) must be evenly divisible by num_heads ({})",
+            surface.vision.hidden_size, surface.vision.num_heads
+        ));
+    }
+    if surface.vision.hidden_act != "gelu_pytorch_tanh" {
+        return Err(format!(
+            "unsupported vision tower hidden_act '{}': expected 'gelu_pytorch_tanh'",
+            surface.vision.hidden_act
+        ));
+    }
     let tower_cfg = qwen3_5::vision::VisionTowerConfig {
         blocks: surface.vision.depth,
         hidden: surface.vision.hidden_size,
         heads: surface.vision.num_heads,
-        head_dim: surface
-            .vision
-            .hidden_size
-            .checked_div(surface.vision.num_heads)
-            .unwrap_or(0),
+        head_dim: surface.vision.hidden_size / surface.vision.num_heads,
         mlp: surface.vision.intermediate_size,
         out_hidden: surface.out_hidden_size,
         rope_theta: surface.vision.rope_parameters.rope_theta,
         merge_size: surface.vision.spatial_merge_size,
-        hidden_act: if surface.vision.hidden_act == "gelu_pytorch_tanh" {
-            "gelu_pytorch_tanh"
-        } else {
-            "unknown"
-        },
+        hidden_act: "gelu_pytorch_tanh",
         temporal_patch: surface.vision.temporal_patch_size,
         patch_size: surface.vision.patch_size,
     };

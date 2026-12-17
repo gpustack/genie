@@ -9,7 +9,7 @@
 //! requests with zero `GROUP_WINDOW` delay, and orders concurrent bursts by Longest
 //! Prefix Match (LPM) over `input_ids[..schema_offset]`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -315,6 +315,9 @@ struct MemoryPageStore {
     roots: HashMap<Namespace, u64>,
     key_to_id: HashMap<MemoryPageKey, u64>,
     entries: HashMap<u64, MemoryPageEntry>,
+    /// Ordered index of current leaf pages `(last_access_seq, id)` for `O(log n)` LRU eviction.
+    leaves: BTreeSet<(u64, u64)>,
+    budget_warned: bool,
 }
 
 impl MemoryPageStore {
@@ -329,6 +332,8 @@ impl MemoryPageStore {
             roots: HashMap::new(),
             key_to_id: HashMap::new(),
             entries: HashMap::new(),
+            leaves: BTreeSet::new(),
+            budget_warned: false,
         }
     }
 
@@ -381,6 +386,10 @@ impl MemoryPageStore {
                 break;
             };
             if let Some(entry) = self.entries.get_mut(&id) {
+                if entry.child_count == 0 {
+                    self.leaves.remove(&(entry.last_access_seq, id));
+                    self.leaves.insert((seq, id));
+                }
                 entry.last_access_seq = seq;
                 matched.push(Arc::clone(&entry.memory_bf16));
                 parent_id = id;
@@ -395,9 +404,20 @@ impl MemoryPageStore {
     fn store_pages(&mut self, namespace: &Namespace, tokens: &[u32], memory_bytes: &[u8]) {
         let page_bytes = self.page_bytes();
         let page_count = tokens.len() / self.page_size;
+        if (page_bytes as u64) > self.max_bytes {
+            if !self.budget_warned {
+                self.budget_warned = true;
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = "clef",
+                    "Clef BF16 memory prefix cache disabled: single page ({page_bytes} B) exceeds configured budget ({} B)",
+                    self.max_bytes
+                );
+            }
+            return;
+        }
         if page_count == 0
             || page_bytes == 0
-            || (page_bytes as u64) > self.max_bytes
             || memory_bytes.len() < page_count.saturating_mul(page_bytes)
         {
             return;
@@ -415,7 +435,7 @@ impl MemoryPageStore {
 
         let seq = self.next_seq();
         let mut parent_id = root_id;
-        let mut protected: Vec<u64> = Vec::with_capacity(page_count);
+        let mut protected: HashSet<u64> = HashSet::with_capacity(page_count);
         for page_idx in 0..page_count {
             let tok_slice = &tokens[page_idx * self.page_size..(page_idx + 1) * self.page_size];
             let key = MemoryPageKey {
@@ -424,9 +444,13 @@ impl MemoryPageStore {
             };
             if let Some(&existing_id) = self.key_to_id.get(&key) {
                 if let Some(entry) = self.entries.get_mut(&existing_id) {
+                    if entry.child_count == 0 {
+                        self.leaves.remove(&(entry.last_access_seq, existing_id));
+                        self.leaves.insert((seq, existing_id));
+                    }
                     entry.last_access_seq = seq;
                 }
-                protected.push(existing_id);
+                protected.insert(existing_id);
                 parent_id = existing_id;
                 continue;
             }
@@ -443,6 +467,10 @@ impl MemoryPageStore {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
             if let Some(parent_entry) = self.entries.get_mut(&parent_id) {
+                if parent_entry.child_count == 0 {
+                    self.leaves
+                        .remove(&(parent_entry.last_access_seq, parent_id));
+                }
                 parent_entry.child_count = parent_entry.child_count.saturating_add(1);
             }
             self.key_to_id.insert(key.clone(), id);
@@ -456,22 +484,23 @@ impl MemoryPageStore {
                     child_count: 0,
                 },
             );
+            self.leaves.insert((seq, id));
             self.live_bytes = self.live_bytes.saturating_add(incoming);
-            protected.push(id);
+            protected.insert(id);
             parent_id = id;
         }
     }
 
-    fn evict_one_leaf(&mut self, protected: &[u64]) -> bool {
-        let victim_id = self
-            .entries
-            .values()
-            .filter(|entry| entry.child_count == 0 && !protected.contains(&entry.id))
-            .min_by_key(|entry| entry.last_access_seq)
-            .map(|entry| entry.id);
-        let Some(victim_id) = victim_id else {
+    fn evict_one_leaf(&mut self, protected: &HashSet<u64>) -> bool {
+        let victim = self
+            .leaves
+            .iter()
+            .copied()
+            .find(|&(_, id)| !protected.contains(&id));
+        let Some((victim_seq, victim_id)) = victim else {
             return false;
         };
+        self.leaves.remove(&(victim_seq, victim_id));
         if let Some(removed) = self.entries.remove(&victim_id) {
             self.key_to_id.remove(&removed.key);
             self.live_bytes = self
@@ -479,6 +508,9 @@ impl MemoryPageStore {
                 .saturating_sub(removed.memory_bf16.len() as u64);
             if let Some(parent) = self.entries.get_mut(&removed.key.parent_id) {
                 parent.child_count = parent.child_count.saturating_sub(1);
+                if parent.child_count == 0 {
+                    self.leaves.insert((parent.last_access_seq, parent.id));
+                }
             }
             return true;
         }
@@ -495,8 +527,9 @@ impl MemoryPageStore {
         }
         let target_reclaim = ((self.live_bytes as f64) * f64::from(fraction)).ceil() as u64;
         let target_live = self.live_bytes.saturating_sub(target_reclaim.max(1));
+        let empty = HashSet::new();
         while self.live_bytes > target_live {
-            if !self.evict_one_leaf(&[]) {
+            if !self.evict_one_leaf(&empty) {
                 break;
             }
         }
@@ -506,6 +539,7 @@ impl MemoryPageStore {
         self.roots.clear();
         self.key_to_id.clear();
         self.entries.clear();
+        self.leaves.clear();
         self.live_bytes = 0;
     }
 }
@@ -1071,7 +1105,6 @@ impl ClefResident {
                 let mem_depth = mem_pages.len() * page_size;
 
                 let prefix_match = prefix.match_with_cold(ns, cache_slice, now_ms);
-                let kv_depth = prefix_match.matched_tokens();
                 let gdn_depth = prefix_match.snapshot_depth().unwrap_or(0);
 
                 // Clamp restore depth strictly to where ALL THREE tracks (KV, GDN, memory) exist.
@@ -1101,10 +1134,8 @@ impl ClefResident {
                         if sub_gdn > 0 && sub_gdn <= mem_depth {
                             let mut guard = prefix.begin(ns, &sub_match);
                             match prefix.restore(&mut self.model, &sub_match) {
-                                Ok(mut tel) => {
+                                Ok(tel) => {
                                     let _ = guard.settle(prefix);
-                                    tel.matched = kv_depth;
-                                    tel.replayed = kv_depth.saturating_sub(tel.restored);
                                     Some((tel, tel.restored))
                                 }
                                 Err(_) => {
@@ -2468,7 +2499,7 @@ impl ClefEngine {
                 .fetch_add(1, Ordering::Relaxed);
             cvar.notify_one();
         }
-        let _ = rx.recv();
+        let _ = rx.recv_timeout(Duration::from_secs(30));
     }
 
     /// Score all questions in `request` synchronously in a single forward pass,
@@ -2586,6 +2617,27 @@ mod tests {
             2
         );
         assert_eq!(store.match_prefix(&ns, &[1, 2, 3, 4, 5, 6, 7, 8]).len(), 1);
+        assert_eq!(store.leaves.len(), 1);
+
+        // Evicting a chain cascades cleanly: once leaf [9..13] is evicted,
+        // its parent [1..5] becomes a leaf and is eligible for subsequent eviction.
+        store.evict_fraction(0.5);
+        assert_eq!(store.live_bytes, 8);
+        assert_eq!(store.leaves.len(), 1);
+        assert_eq!(
+            store.match_prefix(&ns, &[1, 2, 3, 4, 9, 10, 11, 12]).len(),
+            1
+        );
+        store.evict_fraction(0.5);
+        assert_eq!(store.live_bytes, 0);
+        assert!(store.leaves.is_empty());
+
+        // Single-page budget overflow sets the one-shot warning guard and stores nothing.
+        let mut tiny_store = MemoryPageStore::new(4, 2, 4);
+        assert!(!tiny_store.budget_warned);
+        tiny_store.store_pages(&ns, &[1, 2, 3, 4], &[1u8; 8]);
+        assert!(tiny_store.budget_warned);
+        assert_eq!(tiny_store.live_bytes, 0);
     }
 
     #[test]
