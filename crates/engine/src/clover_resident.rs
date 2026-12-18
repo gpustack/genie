@@ -560,6 +560,7 @@ struct CloverPrefixCacheStats {
     cold_hits: u64,
     cold_hit_tokens: u64,
     cold_corrupt_fallbacks: u64,
+    deferred_persist_drops: u64,
     stores: u64,
     evictions: u64,
 }
@@ -1683,14 +1684,15 @@ impl CloverPrefixCache {
             metal::log_debug!(
                 metal::log::LogDomain::Cache,
                 model = self.model_key,
-                "clover prefix cache summary: hot_hits={} ({} tok), cold_hits={} ({} tok), stores={}, evictions={}, corrupt_fallbacks={}",
+                "clover prefix cache summary: hot_hits={} ({} tok), cold_hits={} ({} tok), stores={}, evictions={}, corrupt_fallbacks={}, deferred_persist_drops={}",
                 self.stats.hot_hits,
                 self.stats.hot_hit_tokens,
                 self.stats.cold_hits,
                 self.stats.cold_hit_tokens,
                 self.stats.stores,
                 self.stats.evictions,
-                self.stats.cold_corrupt_fallbacks
+                self.stats.cold_corrupt_fallbacks,
+                self.stats.deferred_persist_drops
             );
         }
         if self.cold.is_some() {
@@ -2251,6 +2253,8 @@ impl CloverPrefixCache {
                         {
                             if state.deferred_persists.len() >= DEFERRED_PERSIST_CAP {
                                 state.deferred_persists.pop_front();
+                                self.stats.deferred_persist_drops =
+                                    self.stats.deferred_persist_drops.saturating_add(1);
                             }
                             state.deferred_persists.push_back(key_tokens.to_vec());
                         }
