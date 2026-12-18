@@ -17,6 +17,7 @@ members = [
     "crates/models/hy4_flash",
     "crates/models/minicpm5",
     "crates/models/qwen4",
+    "crates/models/clover",
     "tools/verify",
 ]
 resolver = "2"
