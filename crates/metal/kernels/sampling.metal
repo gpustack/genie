@@ -2161,3 +2161,369 @@ kernel void sample_topk32_tree_reject(device const float* logits      [[buffer(0
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Response-only penalties & single-pass online entropy/exact verify
+// ---------------------------------------------------------------------------
+
+constant uint SAMPLE_RESPONSE_MAX_ROWS = 32u;
+constant uint SAMPLE_RESPONSE_MAX_STOP_TOKENS = 16u;
+constant uint SAMPLE_VERIFY_MAX_ROWS = 16u;
+constant uint SAMPLE_VERIFY_MAX_TILES = 64u;
+constant uint SAMPLE_VERIFY_MODE_EXACT = 0u;
+constant uint SAMPLE_VERIFY_MODE_ENTROPY = 1u;
+constant uint SAMPLE_TOKEN_NONE = 0xFFFFFFFFu;
+
+struct SampleResponsePenaltyParams {
+    uint vocab_size;
+    uint rows;
+    uint has_counts;
+    uint num_stop_tokens;
+    float frequency_penalty;
+    float presence_penalty;
+    float repetition_penalty;
+    uint think_end_token_id;
+    uint banned_token_id;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint stop_token_ids[SAMPLE_RESPONSE_MAX_STOP_TOKENS];
+    float row_stop_bias[SAMPLE_RESPONSE_MAX_ROWS];
+    float row_think_bias[SAMPLE_RESPONSE_MAX_ROWS];
+};
+
+struct SampleVerifyEntropyParams {
+    SampleResponsePenaltyParams penalty;
+    uint num_tiles;
+    uint draft_len;
+    uint mode;
+    float entropy_ratio;
+    float entropy_delta;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint draft_tokens[SAMPLE_VERIFY_MAX_ROWS];
+};
+
+inline bool f32_is_nan_bits(float x) {
+    const uint u = as_type<uint>(x);
+    return ((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u);
+}
+
+inline bool f32_is_neg_inf_bits(float x) {
+    return as_type<uint>(x) == 0xFF800000u;
+}
+
+inline bool f32_is_finite_bits(float x) {
+    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+inline bool sample_is_stop_token(uint v, constant SampleResponsePenaltyParams& p) {
+    const uint stop_cnt = min(p.num_stop_tokens, SAMPLE_RESPONSE_MAX_STOP_TOKENS);
+    for (uint s = 0u; s < stop_cnt; ++s) {
+        if (v == p.stop_token_ids[s]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline float apply_response_penalty_core_f32(float raw,
+                                             uint v,
+                                             uint row,
+                                             uint count,
+                                             bool is_stop,
+                                             constant SampleResponsePenaltyParams& p) {
+    if (p.banned_token_id != SAMPLE_TOKEN_NONE && v == p.banned_token_id) {
+        return as_type<float>(0xFF800000u);
+    }
+    if (!f32_is_finite_bits(raw)) {
+        return f32_is_nan_bits(raw) ? as_type<float>(0xFF800000u) : raw;
+    }
+    float val = raw;
+    if (count > 0u) {
+        if (p.frequency_penalty != 0.0f) {
+            val -= float(count) * p.frequency_penalty;
+        }
+        if (p.presence_penalty != 0.0f) {
+            val -= p.presence_penalty;
+        }
+        if (p.repetition_penalty != 1.0f) {
+            val = (val < 0.0f) ? (val * p.repetition_penalty) : (val / p.repetition_penalty);
+        }
+    }
+    const float stop_b = p.row_stop_bias[row];
+    if (stop_b != 0.0f && is_stop) {
+        val += stop_b;
+    }
+    if (p.think_end_token_id != SAMPLE_TOKEN_NONE && v == p.think_end_token_id) {
+        val += p.row_think_bias[row];
+    }
+    return val;
+}
+
+inline float apply_response_penalty_f32(float raw,
+                                        uint v,
+                                        uint row,
+                                        uint count,
+                                        constant SampleResponsePenaltyParams& p) {
+    return apply_response_penalty_core_f32(raw, v, row, count, sample_is_stop_token(v, p), p);
+}
+
+// Vertical-tiled response-only penalty transform (`rows <= 32`), amortizing
+// one `counts[v]` load across all rows and preserving exact upstream FP32
+// order: frequency -> presence -> repetition -> stop_bias -> think_bias -> banned.
+kernel void sample_response_penalties_f32(device const float* in_logits [[buffer(0)]],
+                                          device const uint* counts [[buffer(1)]],
+                                          device float* out_logits [[buffer(2)]],
+                                          constant SampleResponsePenaltyParams& p [[buffer(3)]],
+                                          uint v [[thread_position_in_grid]]) {
+    if (v >= p.vocab_size || p.rows == 0u || p.rows > SAMPLE_RESPONSE_MAX_ROWS) {
+        return;
+    }
+    const uint count = (p.has_counts != 0u) ? counts[v] : 0u;
+    const bool is_stop = sample_is_stop_token(v, p);
+    const ulong vocab = ulong(p.vocab_size);
+    for (uint r = 0u; r < p.rows; ++r) {
+        const ulong idx = ulong(r) * vocab + ulong(v);
+        out_logits[idx] = apply_response_penalty_core_f32(in_logits[idx], v, r, count, is_stop, p);
+    }
+}
+
+inline void verify_entropy_merge(thread float& m_a,
+                                 thread uint& id_a,
+                                 thread float& z_a,
+                                 thread float& M_a,
+                                 float m_b,
+                                 uint id_b,
+                                 float z_b,
+                                 float M_b) {
+    if (z_b == 0.0f) {
+        if (z_a == 0.0f && id_b < id_a) {
+            id_a = id_b;
+        }
+        return;
+    }
+    if (z_a == 0.0f) {
+        m_a = m_b;
+        id_a = id_b;
+        z_a = z_b;
+        M_a = M_b;
+        return;
+    }
+    const float m_new = max(m_a, m_b);
+    const uint id_new = (m_a > m_b || (m_a == m_b && id_a < id_b)) ? id_a : id_b;
+    const float da = m_a - m_new;
+    const float db = m_b - m_new;
+    const float sa = (da == 0.0f) ? 1.0f : precise::exp(da);
+    const float sb = (db == 0.0f) ? 1.0f : precise::exp(db);
+    const float z_new = sa * z_a + sb * z_b;
+    const float M_new = sa * (M_a + da * z_a) + sb * (M_b + db * z_b);
+    m_a = m_new;
+    id_a = id_new;
+    z_a = z_new;
+    M_a = M_new;
+}
+
+// Pass 1: Single-pass zero-writeback fused penalty + online `(m, id, Z, M)`
+// reduction across `num_tiles <= 64` vocab tiles per row (`rows <= 16`).
+kernel void sample_verify_entropy_partial_f32(device const float* logits [[buffer(0)]],
+                                              device const uint* counts [[buffer(1)]],
+                                              device float4* partial_stats [[buffer(2)]],
+                                              constant SampleVerifyEntropyParams& p [[buffer(3)]],
+                                              uint2 tgid [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint tile = tgid.x;
+    const uint row = tgid.y;
+    const uint tiles = p.num_tiles;
+    if (tile >= tiles
+        || row >= p.penalty.rows
+        || p.penalty.rows == 0u
+        || p.penalty.rows > SAMPLE_VERIFY_MAX_ROWS
+        || tiles == 0u
+        || tiles > SAMPLE_VERIFY_MAX_TILES) {
+        return;
+    }
+
+    const uint vocab = p.penalty.vocab_size;
+    const uint elems_per_tile = (vocab + tiles - 1u) / tiles;
+    const uint begin = min(tile * elems_per_tile, vocab);
+    const uint end = min(begin + elems_per_tile, vocab);
+    device const float* row_logits = logits + ulong(row) * ulong(vocab);
+
+    float m = as_type<float>(0xFF800000u);
+    float z = 0.0f;
+    float moment = 0.0f;
+    uint best_id = 0xFFFFFFFFu;
+
+    for (uint v = begin + tid; v < end; v += 256u) {
+        const uint count = (p.penalty.has_counts != 0u) ? counts[v] : 0u;
+        const float x = apply_response_penalty_f32(row_logits[v], v, row, count, p.penalty);
+        if (!f32_is_finite_bits(x)) {
+            if (z == 0.0f && v < best_id) {
+                best_id = v;
+            }
+            continue;
+        }
+        if (z == 0.0f) {
+            m = x;
+            z = 1.0f;
+            moment = 0.0f;
+            best_id = v;
+        } else if (x > m) {
+            const float diff = m - x;
+            const float scale = precise::exp(diff);
+            moment = scale * (moment + diff * z);
+            z = z * scale + 1.0f;
+            m = x;
+            best_id = v;
+        } else {
+            const float diff = x - m;
+            const float w = precise::exp(diff);
+            z += w;
+            moment += diff * w;
+            if (x == m && v < best_id) {
+                best_id = v;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (ushort mask = 16u; mask >= 1u; mask >>= 1u) {
+        const float om = simd_shuffle_xor(m, mask);
+        const uint oid = simd_shuffle_xor(best_id, mask);
+        const float oz = simd_shuffle_xor(z, mask);
+        const float oM = simd_shuffle_xor(moment, mask);
+        verify_entropy_merge(m, best_id, z, moment, om, oid, oz, oM);
+    }
+
+    threadgroup float tg_m[8];
+    threadgroup uint tg_id[8];
+    threadgroup float tg_z[8];
+    threadgroup float tg_M[8];
+
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    if (lane == 0u) {
+        tg_m[sg] = m;
+        tg_id[sg] = best_id;
+        tg_z[sg] = z;
+        tg_M[sg] = moment;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float fm = (lane < 8u) ? tg_m[lane] : as_type<float>(0xFF800000u);
+        uint fid = (lane < 8u) ? tg_id[lane] : 0xFFFFFFFFu;
+        float fz = (lane < 8u) ? tg_z[lane] : 0.0f;
+        float fM = (lane < 8u) ? tg_M[lane] : 0.0f;
+        #pragma unroll
+        for (ushort mask = 4u; mask >= 1u; mask >>= 1u) {
+            const float om = simd_shuffle_xor(fm, mask);
+            const uint oid = simd_shuffle_xor(fid, mask);
+            const float oz = simd_shuffle_xor(fz, mask);
+            const float oM = simd_shuffle_xor(fM, mask);
+            verify_entropy_merge(fm, fid, fz, fM, om, oid, oz, oM);
+        }
+        if (lane == 0u) {
+            partial_stats[ulong(row) * ulong(tiles) + ulong(tile)] =
+                float4(fm, fz, fM, as_type<float>(fid));
+        }
+    }
+}
+
+// Pass 2: Merge tile `(m, id, Z, M)` states per row, evaluate H = max(0, log(Z) - M/Z),
+// verify candidate tokens under exact or entropy policy, and emit contiguous prefix length.
+kernel void sample_verify_entropy_final_f32(device const float* logits [[buffer(0)]],
+                                            device const uint* counts [[buffer(1)]],
+                                            device const float4* partial_stats [[buffer(2)]],
+                                            device uint* best_tokens_out [[buffer(3)]],
+                                            device uint* summary_out [[buffer(4)]],
+                                            device float4* row_stats_out [[buffer(5)]],
+                                            constant SampleVerifyEntropyParams& p [[buffer(6)]],
+                                            uint tid [[thread_index_in_threadgroup]]) {
+    if (p.penalty.rows == 0u
+        || p.penalty.rows > SAMPLE_VERIFY_MAX_ROWS
+        || p.num_tiles == 0u
+        || p.num_tiles > SAMPLE_VERIFY_MAX_TILES) {
+        return;
+    }
+
+    threadgroup uint tg_best[SAMPLE_VERIFY_MAX_ROWS];
+    threadgroup uint tg_ok[SAMPLE_VERIFY_MAX_ROWS];
+
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint vocab = p.penalty.vocab_size;
+
+    for (uint r = sg; r < p.penalty.rows; r += 8u) {
+        float m = as_type<float>(0xFF800000u);
+        uint best_id = 0xFFFFFFFFu;
+        float z = 0.0f;
+        float moment = 0.0f;
+
+        for (uint t = lane; t < p.num_tiles; t += 32u) {
+            const float4 st = partial_stats[ulong(r) * ulong(p.num_tiles) + ulong(t)];
+            verify_entropy_merge(m, best_id, z, moment, st.x, as_type<uint>(st.w), st.y, st.z);
+        }
+
+        #pragma unroll
+        for (ushort mask = 16u; mask >= 1u; mask >>= 1u) {
+            const float om = simd_shuffle_xor(m, mask);
+            const uint oid = simd_shuffle_xor(best_id, mask);
+            const float oz = simd_shuffle_xor(z, mask);
+            const float oM = simd_shuffle_xor(moment, mask);
+            verify_entropy_merge(m, best_id, z, moment, om, oid, oz, oM);
+        }
+
+        if (lane == 0u) {
+            const uint final_best = (best_id < vocab) ? best_id : 0u;
+            const float entropy = (z > 0.0f) ? max(0.0f, precise::log(z) - (moment / z)) : 0.0f;
+            const float threshold = min(p.entropy_ratio, p.entropy_delta * precise::exp(-entropy));
+            float p_cand = 0.0f;
+            bool ok = false;
+            if (r < p.draft_len) {
+                const uint cand = p.draft_tokens[r];
+                if (cand < vocab) {
+                    const uint count = (p.penalty.has_counts != 0u) ? counts[cand] : 0u;
+                    const float raw_c = logits[ulong(r) * ulong(vocab) + ulong(cand)];
+                    const float x_cand = apply_response_penalty_f32(raw_c, cand, r, count, p.penalty);
+                    p_cand = (z > 0.0f && f32_is_finite_bits(x_cand))
+                        ? (precise::exp(x_cand - m) / z)
+                        : 0.0f;
+                    ok = (p.mode == SAMPLE_VERIFY_MODE_ENTROPY)
+                        ? (p_cand >= threshold)
+                        : ((p.mode == SAMPLE_VERIFY_MODE_EXACT) && (cand == final_best));
+                }
+            }
+            best_tokens_out[r] = final_best;
+            row_stats_out[r] = float4(p_cand, entropy, threshold, m);
+            tg_best[r] = final_best;
+            tg_ok[r] = ok ? 1u : 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        const uint dlen = min(p.draft_len, p.penalty.rows);
+        uint accepted = 0u;
+        uint raw_mask = 0u;
+        bool prefix_alive = true;
+        for (uint r = 0u; r < dlen; ++r) {
+            if (tg_ok[r] != 0u) {
+                raw_mask |= (1u << r);
+                if (prefix_alive) {
+                    accepted += 1u;
+                }
+            } else {
+                prefix_alive = false;
+            }
+        }
+        const uint next_token =
+            (accepted < p.penalty.rows) ? tg_best[accepted] : tg_best[p.penalty.rows - 1u];
+        summary_out[0] = accepted;
+        summary_out[1] = next_token;
+        summary_out[2] = raw_mask;
+        summary_out[3] = 0u;
+    }
+}

@@ -1074,6 +1074,10 @@ impl KernelFamily {
             | "conv1d_state_update"
             | "conv1d_silu_deferred"
             | "conv1d_silu_tree_deferred"
+            | "bd_gdn_conv1d_silu_f32"
+            | "bd_gdn_conv1d_silu_batched8_f32"
+            | "bd_gdn_local_memory_f32"
+            | "bd_gdn_local_memory_batched8_f32"
             | "gdn_copy_f32"
             | "gdn_copy_f32_to_bf16"
             | "gdn_gather_rows_f32"
@@ -1122,7 +1126,11 @@ impl KernelFamily {
             | "dflash_draft_ahead_prepare"
             | "dflash_capture_gather_indirect"
             | "dflash_draft_context_kv_ring_ahead"
-            | "host_step_awake_spin" => Self::Other,
+            | "host_step_awake_spin"
+            | "moe_block_coreset_mask_f32"
+            | "sample_response_penalties_f32"
+            | "sample_verify_entropy_partial_f32"
+            | "sample_verify_entropy_final_f32" => Self::Other,
             _ => Self::Other,
         }
     }
@@ -2395,6 +2403,34 @@ mod tests {
                 family,
                 KernelFamily::Matmul,
                 "{kernel} must classify as KernelFamily::Matmul"
+            );
+        }
+    }
+
+    #[test]
+    fn bd_gdn_coreset_and_response_verify_kernels_classify_accurately() {
+        for kernel in [
+            "bd_gdn_conv1d_silu_f32",
+            "bd_gdn_conv1d_silu_batched8_f32",
+            "bd_gdn_local_memory_f32",
+            "bd_gdn_local_memory_batched8_f32",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::GatedDelta,
+                "{kernel} must classify as KernelFamily::GatedDelta"
+            );
+        }
+        for kernel in [
+            "moe_block_coreset_mask_f32",
+            "sample_response_penalties_f32",
+            "sample_verify_entropy_partial_f32",
+            "sample_verify_entropy_final_f32",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Other,
+                "{kernel} must classify as KernelFamily::Other"
             );
         }
     }

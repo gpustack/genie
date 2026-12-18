@@ -3059,3 +3059,604 @@ kernel void gdn_scan_prefill_f32_d128(
         conv, g_buf, beta_buf, state, out, ckpt_state, cfg,
         keys, queries, values, gates, group, tid, lane, sg);
 }
+
+// ===========================================================================
+// Bidirectional Block-Diffusion GDN (BD-GDN) Preview Primitives
+//
+// Strictly read-only over Genie's canonical `[3, channels]` conv_state and
+// `[value_heads, value_dim, key_dim]` FP32 recurrent state `S_b`.
+// ===========================================================================
+
+constant uint BD_GDN_MAX_LANES = 8u;
+constant uint BD_GDN_MAX_BLOCK_LEN = 32u;
+constant uint BD_GDN_CONV_FLAG_LEFT_F32 = 1u << 0;
+constant uint BD_GDN_CONV_FLAG_RIGHT_F32 = 1u << 1;
+
+struct BdGdnConv1dParams {
+    uint channels;
+    uint block_len;
+    uint num_lanes;
+    uint weight_dtype_flags;
+    uint lane_valid_masks[BD_GDN_MAX_LANES];
+};
+
+struct BdGdnLocalMemoryParams {
+    uint key_heads;
+    uint value_heads;
+    uint key_dim;
+    uint value_dim;
+    uint qkv_stride;
+    uint block_len;
+    uint num_lanes;
+    float rms_eps;
+    float reference_block_size;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint lane_valid_masks[BD_GDN_MAX_LANES];
+};
+
+inline uint bd_gdn_effective_mask(uint raw_mask, uint block_len) {
+    return (block_len >= 32u) ? raw_mask : (raw_mask & ((1u << block_len) - 1u));
+}
+
+inline float bd_gdn_silu(float x) {
+    if (x >= 0.0f) {
+        return x / (1.0f + exp(-x));
+    }
+    const float ex = exp(x);
+    return (x * ex) / (1.0f + ex);
+}
+
+inline float bd_gdn_load_weight(device const uchar* weight, ulong idx, bool is_f32) {
+    if (is_f32) {
+        return reinterpret_cast<device const float*>(weight)[idx];
+    }
+    return gdn_bf16_to_f32(reinterpret_cast<device const ushort*>(weight)[idx]);
+}
+
+inline void bd_gdn_conv1d_silu_impl(device const float* x,
+                                    device const float* lane_conv_state,
+                                    device const uchar* conv_weight,
+                                    device const uchar* conv_right_weight,
+                                    device float* out,
+                                    const BdGdnConv1dParams p,
+                                    uint3 gid) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint lane = gid.z;
+    if (c >= p.channels
+        || t >= p.block_len
+        || lane >= p.num_lanes
+        || p.block_len == 0u
+        || p.block_len > BD_GDN_MAX_BLOCK_LEN
+        || p.num_lanes == 0u
+        || p.num_lanes > BD_GDN_MAX_LANES) {
+        return;
+    }
+
+    const uint mask = bd_gdn_effective_mask(p.lane_valid_masks[lane], p.block_len);
+    const ulong row_stride = ulong(p.channels);
+    const ulong lane_base = ulong(lane) * ulong(p.block_len);
+    const ulong out_idx = (lane_base + ulong(t)) * row_stride + ulong(c);
+    if (((mask >> t) & 1u) == 0u) {
+        out[out_idx] = 0.0f;
+        return;
+    }
+
+    const bool left_f32 = (p.weight_dtype_flags & BD_GDN_CONV_FLAG_LEFT_F32) != 0u;
+    const bool right_f32 = (p.weight_dtype_flags & BD_GDN_CONV_FLAG_RIGHT_F32) != 0u;
+    float acc = 0.0f;
+
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        const int tau = int(t) - int(3u - k);
+        float tap = 0.0f;
+        if (tau < 0) {
+            tap = lane_conv_state[ulong(uint(tau + 3)) * row_stride + ulong(c)];
+        } else {
+            const uint u_tau = uint(tau);
+            if (((mask >> u_tau) & 1u) != 0u) {
+                tap = x[(lane_base + ulong(u_tau)) * row_stride + ulong(c)];
+            }
+        }
+        const float wk = bd_gdn_load_weight(conv_weight, ulong(c) * 4ul + ulong(k), left_f32);
+        acc = fma(wk, tap, acc);
+    }
+
+    #pragma unroll
+    for (uint r = 0u; r < 3u; ++r) {
+        const uint look = t + 1u + r;
+        if (look < p.block_len && (((mask >> look) & 1u) != 0u)) {
+            const float wr =
+                bd_gdn_load_weight(conv_right_weight, ulong(c) * 3ul + ulong(r), right_f32);
+            const float x_look = x[(lane_base + ulong(look)) * row_stride + ulong(c)];
+            acc = fma(wr, x_look, acc);
+        }
+    }
+
+    out[out_idx] = bd_gdn_silu(acc);
+}
+
+kernel void bd_gdn_conv1d_silu_f32(device const float* x [[buffer(0)]],
+                                   device const float* conv_state [[buffer(1)]],
+                                   device const uchar* conv_weight [[buffer(2)]],
+                                   device const uchar* conv_right_weight [[buffer(3)]],
+                                   device float* out [[buffer(4)]],
+                                   constant BdGdnConv1dParams& p [[buffer(5)]],
+                                   uint3 gid [[thread_position_in_grid]]) {
+    if (gid.z >= p.num_lanes || gid.z >= BD_GDN_MAX_LANES) {
+        return;
+    }
+    device const float* lane_conv_state = conv_state + ulong(gid.z) * 3ul * ulong(p.channels);
+    bd_gdn_conv1d_silu_impl(x, lane_conv_state, conv_weight, conv_right_weight, out, p, gid);
+}
+
+kernel void bd_gdn_conv1d_silu_batched8_f32(device const float* x [[buffer(0)]],
+                                            device const float* conv_state0 [[buffer(1)]],
+                                            device const float* conv_state1 [[buffer(2)]],
+                                            device const float* conv_state2 [[buffer(3)]],
+                                            device const float* conv_state3 [[buffer(4)]],
+                                            device const float* conv_state4 [[buffer(5)]],
+                                            device const float* conv_state5 [[buffer(6)]],
+                                            device const float* conv_state6 [[buffer(7)]],
+                                            device const float* conv_state7 [[buffer(8)]],
+                                            device const uchar* conv_weight [[buffer(9)]],
+                                            device const uchar* conv_right_weight [[buffer(10)]],
+                                            device float* out [[buffer(11)]],
+                                            constant BdGdnConv1dParams& p [[buffer(12)]],
+                                            uint3 gid [[thread_position_in_grid]]) {
+    if (gid.z >= p.num_lanes || gid.z >= BD_GDN_MAX_LANES) {
+        return;
+    }
+    device const float* lane_conv_state = conv_state0;
+    switch (gid.z) {
+        case 0u: lane_conv_state = conv_state0; break;
+        case 1u: lane_conv_state = conv_state1; break;
+        case 2u: lane_conv_state = conv_state2; break;
+        case 3u: lane_conv_state = conv_state3; break;
+        case 4u: lane_conv_state = conv_state4; break;
+        case 5u: lane_conv_state = conv_state5; break;
+        case 6u: lane_conv_state = conv_state6; break;
+        default: lane_conv_state = conv_state7; break;
+    }
+    bd_gdn_conv1d_silu_impl(x, lane_conv_state, conv_weight, conv_right_weight, out, p, gid);
+}
+
+inline float4 bd_gdn_load_state_row_128(device const float* lane_state,
+                                        ulong vh_off,
+                                        uint dv_r,
+                                        uint value_dim,
+                                        ushort lane,
+                                        bool aligned16) {
+    if (dv_r >= value_dim) {
+        return float4(0.0f);
+    }
+    device const float* s_row = lane_state + (vh_off + ulong(dv_r)) * 128ul;
+    if (aligned16) {
+        return reinterpret_cast<device const float4*>(s_row)[lane];
+    }
+    const uint dk0 = uint(lane) * 4u;
+    return float4(s_row[dk0], s_row[dk0 + 1u], s_row[dk0 + 2u], s_row[dk0 + 3u]);
+}
+
+inline float4 bd_gdn_load_s4(device const float* s_row,
+                             uint key_dim,
+                             uint sub_lane,
+                             uint c_base) {
+    float4 v = float4(0.0f);
+    const uint dk0 = sub_lane + c_base * 8u;
+    if (dk0 < key_dim) { v.x = s_row[dk0]; }
+    if (dk0 + 8u < key_dim) { v.y = s_row[dk0 + 8u]; }
+    if (dk0 + 16u < key_dim) { v.z = s_row[dk0 + 16u]; }
+    if (dk0 + 24u < key_dim) { v.w = s_row[dk0 + 24u]; }
+    return v;
+}
+
+inline float bd_gdn_dot_s4(float4 sv,
+                           threadgroup const float* q_row,
+                           uint key_dim,
+                           uint sub_lane,
+                           uint c_base,
+                           float acc) {
+    const uint dk0 = sub_lane + c_base * 8u;
+    if (dk0 < key_dim) { acc = fma(sv.x, q_row[dk0], acc); }
+    if (dk0 + 8u < key_dim) { acc = fma(sv.y, q_row[dk0 + 8u], acc); }
+    if (dk0 + 16u < key_dim) { acc = fma(sv.z, q_row[dk0 + 16u], acc); }
+    if (dk0 + 24u < key_dim) { acc = fma(sv.w, q_row[dk0 + 24u], acc); }
+    return acc;
+}
+
+inline __attribute__((always_inline)) void bd_gdn_local_memory_impl(
+                                     device const float* qkv,
+                                     device const float* lane_state,
+                                     device const float* logit_scale,
+                                     device const float* history_bias,
+                                     device const float* history_c,
+                                     device float* out,
+                                     constant BdGdnLocalMemoryParams& p,
+                                     threadgroup float (*tg_q_hat)[128],
+                                     threadgroup float (*tg_probs)[33],
+                                     threadgroup float (*tg_r)[16],
+                                     uint3 tgid,
+                                     uint tid,
+                                     ushort sg,
+                                     ushort lane) {
+    const uint vh = tgid.x;
+    const uint dv_base = tgid.y * 16u;
+    const uint batch_lane = tgid.z;
+    if (vh >= p.value_heads
+        || dv_base >= p.value_dim
+        || batch_lane >= p.num_lanes
+        || p.key_heads == 0u
+        || p.value_heads == 0u
+        || (p.value_heads % p.key_heads) != 0u
+        || p.key_dim == 0u
+        || p.key_dim > 128u
+        || p.block_len == 0u
+        || p.block_len > BD_GDN_MAX_BLOCK_LEN
+        || p.num_lanes == 0u
+        || p.num_lanes > BD_GDN_MAX_LANES) {
+        return;
+    }
+
+    const uint mask = bd_gdn_effective_mask(p.lane_valid_masks[batch_lane], p.block_len);
+    const uint out_stride = p.value_heads * p.value_dim;
+    const uint dv_local = tid >> 3u;
+    const uint sub_lane = tid & 7u;
+    const uint dv_global = dv_base + dv_local;
+
+    if (mask == 0u) {
+        if (sub_lane == 0u && dv_global < p.value_dim) {
+            const ulong row_head_off = ulong(vh) * ulong(p.value_dim) + ulong(dv_global);
+            for (uint i = 0u; i < p.block_len; ++i) {
+                out[(ulong(batch_lane) * ulong(p.block_len) + ulong(i)) * ulong(out_stride)
+                    + row_head_off] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const uint gqa_ratio = p.value_heads / p.key_heads;
+    const uint kh = vh / gqa_ratio;
+    const uint key_total = p.key_heads * p.key_dim;
+    const uint valid_count = max(popcount(mask), 1u);
+    const float l_scale = logit_scale[vh];
+    const float l_hist =
+        history_bias[vh] + history_c[vh] * log(float(valid_count) / p.reference_block_size);
+
+    // Step 1: Load and unit-L2-normalize raw post-conv Q (`sum_sq + rms_eps`, without 1/sqrt(d_k)).
+    if (p.key_dim == 128u) {
+        const ulong q_head_off = ulong(kh) * 128ul;
+        for (uint i = sg; i < p.block_len; i += 4u) {
+            float4 qv = float4(0.0f);
+            if (((mask >> i) & 1u) != 0u) {
+                device const float* q_ptr = qkv
+                    + ulong(batch_lane * p.block_len + i) * ulong(p.qkv_stride)
+                    + q_head_off;
+                if ((reinterpret_cast<ulong>(q_ptr) & 15ul) == 0ul) {
+                    qv = reinterpret_cast<device const float4*>(q_ptr)[lane];
+                } else {
+                    const uint dk0 = lane * 4u;
+                    qv = float4(q_ptr[dk0], q_ptr[dk0 + 1u], q_ptr[dk0 + 2u], q_ptr[dk0 + 3u]);
+                }
+                const float sq = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+                qv *= rsqrt(simd_sum(sq) + p.rms_eps);
+            }
+            *reinterpret_cast<threadgroup float4*>(&tg_q_hat[i][lane * 4u]) = qv;
+        }
+    } else {
+        const ulong q_head_off = ulong(kh) * ulong(p.key_dim);
+        for (uint i = sg; i < p.block_len; i += 4u) {
+            if (((mask >> i) & 1u) != 0u) {
+                device const float* q_ptr = qkv
+                    + ulong(batch_lane * p.block_len + i) * ulong(p.qkv_stride)
+                    + q_head_off;
+                float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+                float sq = 0.0f;
+                if (lane + 0u < p.key_dim) { q0 = q_ptr[lane + 0u]; sq = fma(q0, q0, sq); }
+                if (lane + 32u < p.key_dim) { q1 = q_ptr[lane + 32u]; sq = fma(q1, q1, sq); }
+                if (lane + 64u < p.key_dim) { q2 = q_ptr[lane + 64u]; sq = fma(q2, q2, sq); }
+                if (lane + 96u < p.key_dim) { q3 = q_ptr[lane + 96u]; sq = fma(q3, q3, sq); }
+                const float inv_norm = rsqrt(simd_sum(sq) + p.rms_eps);
+                if (lane + 0u < p.key_dim) { tg_q_hat[i][lane + 0u] = q0 * inv_norm; }
+                if (lane + 32u < p.key_dim) { tg_q_hat[i][lane + 32u] = q1 * inv_norm; }
+                if (lane + 64u < p.key_dim) { tg_q_hat[i][lane + 64u] = q2 * inv_norm; }
+                if (lane + 96u < p.key_dim) { tg_q_hat[i][lane + 96u] = q3 * inv_norm; }
+            } else {
+                if (lane + 0u < p.key_dim) { tg_q_hat[i][lane + 0u] = 0.0f; }
+                if (lane + 32u < p.key_dim) { tg_q_hat[i][lane + 32u] = 0.0f; }
+                if (lane + 64u < p.key_dim) { tg_q_hat[i][lane + 64u] = 0.0f; }
+                if (lane + 96u < p.key_dim) { tg_q_hat[i][lane + 96u] = 0.0f; }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 2: Stream read-only S_b once into registers and stage r_i = (S_b @ q_hat_i) / sqrt(d_k)
+    // in TG SRAM (`tg_r`) for `sub_lane == 0u`, avoiding runtime-indexed private-stack spills.
+    const float inv_sqrt_dk = rsqrt(float(p.key_dim));
+
+    if (p.key_dim == 128u) {
+        const ulong vh_off = ulong(vh) * ulong(p.value_dim);
+        const uint row0 = dv_base + uint(sg) * 4u;
+        const bool aligned16 = (reinterpret_cast<ulong>(lane_state) & 15ul) == 0ul;
+        const float4 s0 =
+            bd_gdn_load_state_row_128(lane_state, vh_off, row0 + 0u, p.value_dim, lane, aligned16);
+        const float4 s1 =
+            bd_gdn_load_state_row_128(lane_state, vh_off, row0 + 1u, p.value_dim, lane, aligned16);
+        const float4 s2 =
+            bd_gdn_load_state_row_128(lane_state, vh_off, row0 + 2u, p.value_dim, lane, aligned16);
+        const float4 s3 =
+            bd_gdn_load_state_row_128(lane_state, vh_off, row0 + 3u, p.value_dim, lane, aligned16);
+
+        for (uint i = 0u; i < p.block_len; ++i) {
+            if (((mask >> i) & 1u) != 0u) {
+                const float4 qv =
+                    *reinterpret_cast<threadgroup const float4*>(&tg_q_hat[i][uint(lane) * 4u]);
+                const float4 p0 = s0 * qv;
+                const float4 p1 = s1 * qv;
+                const float4 p2 = s2 * qv;
+                const float4 p3 = s3 * qv;
+                const float d0 = (p0.x + p0.y) + (p0.z + p0.w);
+                const float d1 = (p1.x + p1.y) + (p1.z + p1.w);
+                const float d2 = (p2.x + p2.y) + (p2.z + p2.w);
+                const float d3 = (p3.x + p3.y) + (p3.z + p3.w);
+
+                // Butterfly 4-row reduction across the 32 lanes: lanes 0..7 -> row 0,
+                // 8..15 -> row 1, 16..23 -> row 2, 24..31 -> row 3 (`sub_lane == 0` writes).
+                const bool hi16 = (lane & 16u) != 0u;
+                const float recv_a = simd_shuffle_xor(hi16 ? d0 : d2, ushort(16));
+                const float recv_b = simd_shuffle_xor(hi16 ? d1 : d3, ushort(16));
+                const float q0 = (hi16 ? d2 : d0) + recv_a;
+                const float q1 = (hi16 ? d3 : d1) + recv_b;
+                const bool hi8 = (lane & 8u) != 0u;
+                const float recv_c = simd_shuffle_xor(hi8 ? q0 : q1, ushort(8));
+                float acc = (hi8 ? q1 : q0) + recv_c;
+                acc += simd_shuffle_xor(acc, ushort(4));
+                acc += simd_shuffle_xor(acc, ushort(2));
+                acc += simd_shuffle_xor(acc, ushort(1));
+                if (sub_lane == 0u && dv_global < p.value_dim) {
+                    tg_r[i][dv_local] = acc * inv_sqrt_dk;
+                }
+            }
+        }
+    } else {
+        float4 sv0 = float4(0.0f);
+        float4 sv1 = float4(0.0f);
+        float4 sv2 = float4(0.0f);
+        float4 sv3 = float4(0.0f);
+        if (dv_global < p.value_dim) {
+            device const float* s_row =
+                lane_state + (ulong(vh) * ulong(p.value_dim) + ulong(dv_global)) * ulong(p.key_dim);
+            sv0 = bd_gdn_load_s4(s_row, p.key_dim, sub_lane, 0u);
+            sv1 = bd_gdn_load_s4(s_row, p.key_dim, sub_lane, 4u);
+            sv2 = bd_gdn_load_s4(s_row, p.key_dim, sub_lane, 8u);
+            sv3 = bd_gdn_load_s4(s_row, p.key_dim, sub_lane, 12u);
+        }
+        for (uint i = 0u; i < p.block_len; ++i) {
+            if (((mask >> i) & 1u) != 0u) {
+                float acc = 0.0f;
+                acc = bd_gdn_dot_s4(sv0, tg_q_hat[i], p.key_dim, sub_lane, 0u, acc);
+                acc = bd_gdn_dot_s4(sv1, tg_q_hat[i], p.key_dim, sub_lane, 4u, acc);
+                acc = bd_gdn_dot_s4(sv2, tg_q_hat[i], p.key_dim, sub_lane, 8u, acc);
+                acc = bd_gdn_dot_s4(sv3, tg_q_hat[i], p.key_dim, sub_lane, 12u, acc);
+                acc += simd_shuffle_xor(acc, ushort(1));
+                acc += simd_shuffle_xor(acc, ushort(2));
+                acc += simd_shuffle_xor(acc, ushort(4));
+                if (sub_lane == 0u && dv_global < p.value_dim) {
+                    tg_r[i][dv_local] = acc * inv_sqrt_dk;
+                }
+            }
+        }
+    }
+
+    // Step 3a: Load and L2-normalize K, compute intra-block logits l_{i,j} = logit_scale * (q_hat_i . k_hat_j).
+    const ulong k_head_off = ulong(key_total) + ulong(kh) * ulong(p.key_dim);
+    if (p.key_dim == 128u) {
+        for (uint j = sg; j < p.block_len; j += 4u) {
+            if (((mask >> j) & 1u) == 0u) {
+                if (lane < p.block_len) {
+                    tg_probs[lane][j] = as_type<float>(0xFF800000u);
+                }
+                continue;
+            }
+            device const float* k_ptr = qkv
+                + ulong(batch_lane * p.block_len + j) * ulong(p.qkv_stride)
+                + k_head_off;
+            float4 kv;
+            if ((reinterpret_cast<ulong>(k_ptr) & 15ul) == 0ul) {
+                kv = reinterpret_cast<device const float4*>(k_ptr)[lane];
+            } else {
+                const uint dk0 = lane * 4u;
+                kv = float4(k_ptr[dk0], k_ptr[dk0 + 1u], k_ptr[dk0 + 2u], k_ptr[dk0 + 3u]);
+            }
+            const float sq = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+            kv *= rsqrt(simd_sum(sq) + p.rms_eps);
+            for (uint i = 0u; i < p.block_len; ++i) {
+                if (((mask >> i) & 1u) != 0u) {
+                    const float4 qv =
+                        *reinterpret_cast<threadgroup const float4*>(&tg_q_hat[i][lane * 4u]);
+                    const float4 prod = qv * kv;
+                    const float dot_val = simd_sum((prod.x + prod.y) + (prod.z + prod.w));
+                    if (lane == 0u) {
+                        tg_probs[i][j] = l_scale * dot_val;
+                    }
+                } else if (lane == 0u) {
+                    tg_probs[i][j] = as_type<float>(0xFF800000u);
+                }
+            }
+        }
+    } else {
+        for (uint j = sg; j < p.block_len; j += 4u) {
+            if (((mask >> j) & 1u) == 0u) {
+                if (lane < p.block_len) {
+                    tg_probs[lane][j] = as_type<float>(0xFF800000u);
+                }
+                continue;
+            }
+            device const float* k_ptr = qkv
+                + ulong(batch_lane * p.block_len + j) * ulong(p.qkv_stride)
+                + k_head_off;
+            float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+            float sq = 0.0f;
+            if (lane + 0u < p.key_dim) { k0 = k_ptr[lane + 0u]; sq = fma(k0, k0, sq); }
+            if (lane + 32u < p.key_dim) { k1 = k_ptr[lane + 32u]; sq = fma(k1, k1, sq); }
+            if (lane + 64u < p.key_dim) { k2 = k_ptr[lane + 64u]; sq = fma(k2, k2, sq); }
+            if (lane + 96u < p.key_dim) { k3 = k_ptr[lane + 96u]; sq = fma(k3, k3, sq); }
+            const float inv_norm = rsqrt(simd_sum(sq) + p.rms_eps);
+            k0 *= inv_norm;
+            k1 *= inv_norm;
+            k2 *= inv_norm;
+            k3 *= inv_norm;
+            for (uint i = 0u; i < p.block_len; ++i) {
+                if (((mask >> i) & 1u) != 0u) {
+                    float part = 0.0f;
+                    if (lane + 0u < p.key_dim) { part = fma(tg_q_hat[i][lane + 0u], k0, part); }
+                    if (lane + 32u < p.key_dim) { part = fma(tg_q_hat[i][lane + 32u], k1, part); }
+                    if (lane + 64u < p.key_dim) { part = fma(tg_q_hat[i][lane + 64u], k2, part); }
+                    if (lane + 96u < p.key_dim) { part = fma(tg_q_hat[i][lane + 96u], k3, part); }
+                    const float dot_val = simd_sum(part);
+                    if (lane == 0u) {
+                        tg_probs[i][j] = l_scale * dot_val;
+                    }
+                } else if (lane == 0u) {
+                    tg_probs[i][j] = as_type<float>(0xFF800000u);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 3b: Joint (block_len + 1) softmax on tg_probs and stage V tile into dead tg_q_hat.
+    for (uint i = sg; i < p.block_len; i += 4u) {
+        if (((mask >> i) & 1u) == 0u) {
+            if (lane < p.block_len) {
+                tg_probs[i][lane] = 0.0f;
+            }
+            if (lane == 0u) {
+                tg_probs[i][32] = 0.0f;
+            }
+            continue;
+        }
+        const bool j_valid = (lane < p.block_len) && (((mask >> lane) & 1u) != 0u);
+        const float logit_j = j_valid ? tg_probs[i][lane] : l_hist;
+        const float m_i = simd_max(max(logit_j, l_hist));
+        const float e_j = j_valid ? precise::exp(logit_j - m_i) : 0.0f;
+        const float e_hist = precise::exp(l_hist - m_i);
+        const float z_i = e_hist + simd_sum(e_j);
+        const float inv_z = (z_i > 0.0f) ? (1.0f / z_i) : 0.0f;
+        if (lane < p.block_len) {
+            tg_probs[i][lane] = e_j * inv_z;
+        }
+        if (lane == 0u) {
+            tg_probs[i][32] = e_hist * inv_z;
+        }
+    }
+
+    const ulong v_head_off = ulong(2u * key_total) + ulong(vh) * ulong(p.value_dim);
+    const uint total_v_elems = p.block_len * 16u;
+    for (uint elem = tid; elem < total_v_elems; elem += 128u) {
+        const uint j = elem >> 4u;
+        const uint dv_off = elem & 15u;
+        const uint dv_idx = dv_base + dv_off;
+        float v_val = 0.0f;
+        if (dv_idx < p.value_dim && (((mask >> j) & 1u) != 0u)) {
+            v_val = qkv[ulong(batch_lane * p.block_len + j) * ulong(p.qkv_stride)
+                        + v_head_off + ulong(dv_idx)];
+        }
+        tg_q_hat[j][dv_off] = v_val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 4: Weighted sum y_i = p_hist * r_i + sum_j p_{i,j} * v_j.
+    if (dv_global < p.value_dim) {
+        const ulong row_head_off = ulong(vh) * ulong(p.value_dim) + ulong(dv_global);
+        for (uint i = 0u; i < p.block_len; ++i) {
+            const ulong out_idx =
+                (ulong(batch_lane) * ulong(p.block_len) + ulong(i)) * ulong(out_stride)
+                + row_head_off;
+            if (((mask >> i) & 1u) == 0u) {
+                if (sub_lane == 0u) {
+                    out[out_idx] = 0.0f;
+                }
+                continue;
+            }
+            float acc = 0.0f;
+            for (uint j = sub_lane; j < p.block_len; j += 8u) {
+                acc = fma(tg_probs[i][j], tg_q_hat[j][dv_local], acc);
+            }
+            acc += simd_shuffle_xor(acc, ushort(1));
+            acc += simd_shuffle_xor(acc, ushort(2));
+            acc += simd_shuffle_xor(acc, ushort(4));
+            if (sub_lane == 0u) {
+                out[out_idx] = fma(tg_probs[i][32], tg_r[i][dv_local], acc);
+            }
+        }
+    }
+}
+
+kernel void bd_gdn_local_memory_f32(device const float* qkv [[buffer(0)]],
+                                    device const float* state [[buffer(1)]],
+                                    device const float* logit_scale [[buffer(2)]],
+                                    device const float* history_bias [[buffer(3)]],
+                                    device const float* history_c [[buffer(4)]],
+                                    device float* out [[buffer(5)]],
+                                    constant BdGdnLocalMemoryParams& p [[buffer(6)]],
+                                    uint3 tgid [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    if (tgid.z >= p.num_lanes || tgid.z >= BD_GDN_MAX_LANES) {
+        return;
+    }
+    threadgroup float tg_q_hat[BD_GDN_MAX_BLOCK_LEN][128];
+    threadgroup float tg_probs[BD_GDN_MAX_BLOCK_LEN][33];
+    threadgroup float tg_r[BD_GDN_MAX_BLOCK_LEN][16];
+    const ulong lane_state_elems =
+        ulong(p.value_heads) * ulong(p.value_dim) * ulong(p.key_dim);
+    device const float* lane_state = state + ulong(tgid.z) * lane_state_elems;
+    bd_gdn_local_memory_impl(
+        qkv, lane_state, logit_scale, history_bias, history_c, out, p,
+        tg_q_hat, tg_probs, tg_r, tgid, tid, sg, lane);
+}
+
+kernel void bd_gdn_local_memory_batched8_f32(device const float* qkv [[buffer(0)]],
+                                             device const float* state0 [[buffer(1)]],
+                                             device const float* state1 [[buffer(2)]],
+                                             device const float* state2 [[buffer(3)]],
+                                             device const float* state3 [[buffer(4)]],
+                                             device const float* state4 [[buffer(5)]],
+                                             device const float* state5 [[buffer(6)]],
+                                             device const float* state6 [[buffer(7)]],
+                                             device const float* state7 [[buffer(8)]],
+                                             device const float* logit_scale [[buffer(9)]],
+                                             device const float* history_bias [[buffer(10)]],
+                                             device const float* history_c [[buffer(11)]],
+                                             device float* out [[buffer(12)]],
+                                             constant BdGdnLocalMemoryParams& p [[buffer(13)]],
+                                             uint3 tgid [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]],
+                                             ushort sg [[simdgroup_index_in_threadgroup]],
+                                             ushort lane [[thread_index_in_simdgroup]]) {
+    if (tgid.z >= p.num_lanes || tgid.z >= BD_GDN_MAX_LANES) {
+        return;
+    }
+    threadgroup float tg_q_hat[BD_GDN_MAX_BLOCK_LEN][128];
+    threadgroup float tg_probs[BD_GDN_MAX_BLOCK_LEN][33];
+    threadgroup float tg_r[BD_GDN_MAX_BLOCK_LEN][16];
+    device const float* lane_state = state0;
+    switch (tgid.z) {
+        case 0u: lane_state = state0; break;
+        case 1u: lane_state = state1; break;
+        case 2u: lane_state = state2; break;
+        case 3u: lane_state = state3; break;
+        case 4u: lane_state = state4; break;
+        case 5u: lane_state = state5; break;
+        case 6u: lane_state = state6; break;
+        default: lane_state = state7; break;
+    }
+    bd_gdn_local_memory_impl(
+        qkv, lane_state, logit_scale, history_bias, history_c, out, p,
+        tg_q_hat, tg_probs, tg_r, tgid, tid, sg, lane);
+}

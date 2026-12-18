@@ -12447,3 +12447,836 @@ kernel void moe_gemv_w2_q5_qw_p4_bf16_r8(device const float* inter_in [[buffer(0
         }
     }
 }
+
+// ===========================================================================
+// Block-Level MoE Cumulative Top-K Routing-Mass Coreset Masking
+// ===========================================================================
+
+constant uint MOE_CORESET_MAX_INLINE_BLOCKS = 8u;
+constant uint MOE_CORESET_MAX_BLOCK_LEN = 32u;
+constant uint MOE_CORESET_MAX_TOPK = 16u;
+constant uint MOE_CORESET_MAX_EXPERTS = 512u;
+constant uint MOE_CORESET_MAX_SLOTS = MOE_CORESET_MAX_BLOCK_LEN * MOE_CORESET_MAX_TOPK;
+constant uint MOE_CORESET_BITMASK_CAP_SLOTS = 128u;
+constant uint MOE_CORESET_BITMASK_WORDS_PER_EXPERT = 4u;
+constant uint MOE_CORESET_BITMASK_WORDS = 256u * MOE_CORESET_BITMASK_WORDS_PER_EXPERT;
+constant uint MOE_CORESET_FLAG_USE_MASK_BUF = 1u << 0;
+
+struct MoeBlockCoresetParams {
+    uint num_blocks;
+    uint block_len;
+    uint num_experts;
+    uint top_k;
+    float top_p;
+    float eps;
+    uint flags;
+    uint pad0;
+    uint inline_valid_masks[MOE_CORESET_MAX_INLINE_BLOCKS];
+};
+
+MOEG_INLINE bool moeg_f32_is_finite_bits(float x) {
+    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+MOEG_INLINE void moeg_coreset_bitonic_intra_sg(thread float& val,
+                                               thread uint& id,
+                                               uint idx,
+                                               uint k_start,
+                                               uint k_end) {
+    for (uint k = k_start; k <= k_end; k <<= 1u) {
+        const bool dir_asc = (idx & k) == 0u;
+        for (uint j = min(k >> 1u, 16u); j >= 1u; j >>= 1u) {
+            const float o_val = simd_shuffle_xor(val, ushort(j));
+            const uint o_id = simd_shuffle_xor(id, ushort(j));
+            const bool is_hi = (idx & j) != 0u;
+            const bool b_before_a = (o_val > val) || (o_val == val && o_id < id);
+            const bool should_swap = (dir_asc != is_hi) ? b_before_a : !b_before_a;
+            if (should_swap) {
+                val = o_val;
+                id = o_id;
+            }
+        }
+    }
+}
+
+MOEG_INLINE float4 moeg_coreset_load4(device const float* row,
+                                      bool row_aligned16,
+                                      uint base_eid,
+                                      uint num_experts,
+                                      thread uint& picked_mask,
+                                      uint chunk_bit_shift) {
+    if (row_aligned16 && base_eid + 3u < num_experts) {
+        return reinterpret_cast<device const float4*>(row)[base_eid >> 2u];
+    }
+    const float neg_inf = as_type<float>(0xFF800000u);
+    float4 out = float4(neg_inf);
+    if (base_eid + 0u < num_experts) {
+        out.x = row[base_eid + 0u];
+    } else {
+        picked_mask |= (1u << (chunk_bit_shift + 0u));
+    }
+    if (base_eid + 1u < num_experts) {
+        out.y = row[base_eid + 1u];
+    } else {
+        picked_mask |= (1u << (chunk_bit_shift + 1u));
+    }
+    if (base_eid + 2u < num_experts) {
+        out.z = row[base_eid + 2u];
+    } else {
+        picked_mask |= (1u << (chunk_bit_shift + 2u));
+    }
+    if (base_eid + 3u < num_experts) {
+        out.w = row[base_eid + 3u];
+    } else {
+        picked_mask |= (1u << (chunk_bit_shift + 3u));
+    }
+    return out;
+}
+
+MOEG_INLINE void moeg_coreset_max4(float4 z,
+                                     uint picked4,
+                                     thread float& local_max,
+                                     thread bool& has_finite) {
+    if ((picked4 & 1u) == 0u && moeg_f32_is_finite_bits(z.x)) {
+        local_max = has_finite ? max(local_max, z.x) : z.x;
+        has_finite = true;
+    }
+    if ((picked4 & 2u) == 0u && moeg_f32_is_finite_bits(z.y)) {
+        local_max = has_finite ? max(local_max, z.y) : z.y;
+        has_finite = true;
+    }
+    if ((picked4 & 4u) == 0u && moeg_f32_is_finite_bits(z.z)) {
+        local_max = has_finite ? max(local_max, z.z) : z.z;
+        has_finite = true;
+    }
+    if ((picked4 & 8u) == 0u && moeg_f32_is_finite_bits(z.w)) {
+        local_max = has_finite ? max(local_max, z.w) : z.w;
+        has_finite = true;
+    }
+}
+
+MOEG_INLINE float4 moeg_coreset_exp4(float4 z,
+                                     uint picked4,
+                                     float sg_max,
+                                     thread float& local_sum) {
+    float4 p = float4(0.0f);
+    if ((picked4 & 1u) == 0u && moeg_f32_is_finite_bits(z.x)) {
+        p.x = precise::exp(z.x - sg_max);
+        local_sum += p.x;
+    }
+    if ((picked4 & 2u) == 0u && moeg_f32_is_finite_bits(z.y)) {
+        p.y = precise::exp(z.y - sg_max);
+        local_sum += p.y;
+    }
+    if ((picked4 & 4u) == 0u && moeg_f32_is_finite_bits(z.z)) {
+        p.z = precise::exp(z.z - sg_max);
+        local_sum += p.z;
+    }
+    if ((picked4 & 8u) == 0u && moeg_f32_is_finite_bits(z.w)) {
+        p.w = precise::exp(z.w - sg_max);
+        local_sum += p.w;
+    }
+    return p;
+}
+
+MOEG_INLINE void moeg_coreset_pick4(float4 z,
+                                      uint picked4,
+                                      uint base_eid,
+                                      thread float& best_val,
+                                      thread uint& best_id,
+                                      thread bool& best_valid) {
+    if ((picked4 & 1u) == 0u) {
+        const uint eid = base_eid + 0u;
+        if (!best_valid || z.x > best_val || (z.x == best_val && eid < best_id)) {
+            best_val = z.x;
+            best_id = eid;
+            best_valid = true;
+        }
+    }
+    if ((picked4 & 2u) == 0u) {
+        const uint eid = base_eid + 1u;
+        if (!best_valid || z.y > best_val || (z.y == best_val && eid < best_id)) {
+            best_val = z.y;
+            best_id = eid;
+            best_valid = true;
+        }
+    }
+    if ((picked4 & 4u) == 0u) {
+        const uint eid = base_eid + 2u;
+        if (!best_valid || z.z > best_val || (z.z == best_val && eid < best_id)) {
+            best_val = z.z;
+            best_id = eid;
+            best_valid = true;
+        }
+    }
+    if ((picked4 & 8u) == 0u) {
+        const uint eid = base_eid + 3u;
+        if (!best_valid || z.w > best_val || (z.w == best_val && eid < best_id)) {
+            best_val = z.w;
+            best_id = eid;
+            best_valid = true;
+        }
+    }
+}
+
+MOEG_INLINE float moeg_coreset_lane_prob4(float4 p, uint q) {
+    if (q == 0u) {
+        return p.x;
+    }
+    if (q == 1u) {
+        return p.y;
+    }
+    if (q == 2u) {
+        return p.z;
+    }
+    return p.w;
+}
+
+template <uint N_SORT>
+MOEG_INLINE void moe_block_coreset_mask_impl(device const float* in_logits,
+                                             device float* out_logits,
+                                             constant MoeBlockCoresetParams& p,
+                                             threadgroup uint* tg_win_id,
+                                             threadgroup float* tg_win_prob,
+                                             threadgroup atomic_uint* tg_expert_slots,
+                                             threadgroup float* tg_vals,
+                                             threadgroup uint* tg_ids,
+                                             threadgroup uchar4* tg_allowed4,
+                                             threadgroup float* tg_simd,
+                                             threadgroup uint* tg_simd_u0,
+                                             threadgroup uint* tg_simd_u1,
+                                             uint b,
+                                             uint mask,
+                                             uint tid) {
+    constexpr uint TG_THREADS = 256u;
+    constexpr uint NUM_SGS = TG_THREADS >> 5u;
+    constexpr uint ELEMS = N_SORT / TG_THREADS;
+
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint k_sel = min(p.top_k, min(p.num_experts, MOE_CORESET_MAX_TOPK));
+    const uint valid_tokens = uint(popcount(mask));
+    const uint total_slots = valid_tokens * k_sel;
+    const bool use_bitmask = (N_SORT <= 256u) && (total_slots <= MOE_CORESET_BITMASK_CAP_SLOTS);
+    const ulong rows_base = ulong(b) * ulong(p.block_len);
+    threadgroup uchar* tg_allowed = reinterpret_cast<threadgroup uchar*>(tg_allowed4);
+
+    if (use_bitmask && tid < p.num_experts) {
+        const uint base_w = tid * MOE_CORESET_BITMASK_WORDS_PER_EXPERT;
+        #pragma unroll
+        for (uint w = 0u; w < MOE_CORESET_BITMASK_WORDS_PER_EXPERT; ++w) {
+            atomic_store_explicit(&tg_expert_slots[base_w + w], 0u, memory_order_relaxed);
+        }
+    }
+    if (use_bitmask) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Step 1: Register-resident 1-SG-per-row FP32 softmax + top-k selection (ties -> smaller eid).
+    const uint b0 = lane * 4u;
+    const uint b1 = 128u + lane * 4u;
+    const uint b2 = 256u + lane * 4u;
+    const uint b3 = 384u + lane * 4u;
+
+    for (uint v_idx = sg; v_idx < valid_tokens; v_idx += NUM_SGS) {
+        uint rem_bits = mask;
+        for (uint skip = 0u; skip < v_idx; ++skip) {
+            rem_bits &= (rem_bits - 1u);
+        }
+        const uint t = uint(ctz(rem_bits));
+        const uint slot_base = v_idx * k_sel;
+
+        device const float* row = in_logits + (rows_base + ulong(t)) * ulong(p.num_experts);
+        const bool row_aligned16 = (reinterpret_cast<ulong>(row) & 15ul) == 0ul;
+
+        uint picked_mask = 0u;
+        const float4 z0 =
+            moeg_coreset_load4(row, row_aligned16, b0, p.num_experts, picked_mask, 0u);
+        const float4 z1 =
+            moeg_coreset_load4(row, row_aligned16, b1, p.num_experts, picked_mask, 4u);
+        const float4 z2 = (N_SORT > 256u)
+            ? moeg_coreset_load4(row, row_aligned16, b2, p.num_experts, picked_mask, 8u)
+            : float4(0.0f);
+        const float4 z3 = (N_SORT > 256u)
+            ? moeg_coreset_load4(row, row_aligned16, b3, p.num_experts, picked_mask, 12u)
+            : float4(0.0f);
+
+        float local_max = as_type<float>(0xFF800000u);
+        bool has_finite = false;
+        moeg_coreset_max4(z0, picked_mask & 15u, local_max, has_finite);
+        moeg_coreset_max4(z1, (picked_mask >> 4u) & 15u, local_max, has_finite);
+        if (N_SORT > 256u) {
+            moeg_coreset_max4(z2, (picked_mask >> 8u) & 15u, local_max, has_finite);
+            moeg_coreset_max4(z3, (picked_mask >> 12u) & 15u, local_max, has_finite);
+        }
+
+        // Reduce finite maximum across the simdgroup without -ffast-math -INF collapse.
+        float sg_max = local_max;
+        bool sg_has_finite = has_finite;
+        #pragma unroll
+        for (ushort m = 16u; m >= 1u; m >>= 1u) {
+            const float o_max = simd_shuffle_xor(sg_max, m);
+            const bool o_fin = simd_shuffle_xor(sg_has_finite ? 1u : 0u, m) != 0u;
+            if (o_fin && (!sg_has_finite || o_max > sg_max)) {
+                sg_max = o_max;
+                sg_has_finite = true;
+            }
+        }
+
+        float4 p0 = float4(0.0f);
+        float4 p1 = float4(0.0f);
+        float4 p2 = float4(0.0f);
+        float4 p3 = float4(0.0f);
+        if (sg_has_finite) {
+            float local_sum = 0.0f;
+            p0 = moeg_coreset_exp4(z0, picked_mask & 15u, sg_max, local_sum);
+            p1 = moeg_coreset_exp4(z1, (picked_mask >> 4u) & 15u, sg_max, local_sum);
+            if (N_SORT > 256u) {
+                p2 = moeg_coreset_exp4(z2, (picked_mask >> 8u) & 15u, sg_max, local_sum);
+                p3 = moeg_coreset_exp4(z3, (picked_mask >> 12u) & 15u, sg_max, local_sum);
+            }
+            const float sum_exp = simd_sum(local_sum);
+            const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+            p0 *= inv_sum;
+            p1 *= inv_sum;
+            if (N_SORT > 256u) {
+                p2 *= inv_sum;
+                p3 *= inv_sum;
+            }
+        }
+
+        for (uint r = 0u; r < k_sel; ++r) {
+            float best_val = as_type<float>(0xFF800000u);
+            uint best_id = 0xFFFFFFFFu;
+            bool best_valid = false;
+            moeg_coreset_pick4(z0, picked_mask & 15u, b0, best_val, best_id, best_valid);
+            moeg_coreset_pick4(z1, (picked_mask >> 4u) & 15u, b1, best_val, best_id, best_valid);
+            if (N_SORT > 256u) {
+                moeg_coreset_pick4(
+                    z2, (picked_mask >> 8u) & 15u, b2, best_val, best_id, best_valid);
+                moeg_coreset_pick4(
+                    z3, (picked_mask >> 12u) & 15u, b3, best_val, best_id, best_valid);
+            }
+            #pragma unroll
+            for (ushort m = 16u; m >= 1u; m >>= 1u) {
+                const float o_val = simd_shuffle_xor(best_val, m);
+                const uint o_id = simd_shuffle_xor(best_id, m);
+                const bool o_valid = simd_shuffle_xor(best_valid ? 1u : 0u, m) != 0u;
+                if (o_valid
+                    && (!best_valid || o_val > best_val || (o_val == best_val && o_id < best_id))) {
+                    best_val = o_val;
+                    best_id = o_id;
+                    best_valid = true;
+                }
+            }
+
+            const uint win_lane = (best_id >> 2u) & 31u;
+            const uint win_slot = ((best_id >> 7u) << 2u) | (best_id & 3u);
+            const uint win_chunk = win_slot >> 2u;
+            const uint win_sub = win_slot & 3u;
+            float my_win_prob = 0.0f;
+            if (win_chunk == 0u) {
+                my_win_prob = moeg_coreset_lane_prob4(p0, win_sub);
+            } else if (win_chunk == 1u) {
+                my_win_prob = moeg_coreset_lane_prob4(p1, win_sub);
+            } else if (N_SORT > 256u && win_chunk == 2u) {
+                my_win_prob = moeg_coreset_lane_prob4(p2, win_sub);
+            } else if (N_SORT > 256u) {
+                my_win_prob = moeg_coreset_lane_prob4(p3, win_sub);
+            }
+            const float bcast_prob =
+                simd_broadcast(my_win_prob, ushort(best_valid ? win_lane : 0u));
+            const float win_prob = best_valid ? bcast_prob : 0.0f;
+            if (best_valid && lane == win_lane) {
+                picked_mask |= (1u << win_slot);
+            }
+            if (lane == 0u) {
+                const uint slot = slot_base + r;
+                if (use_bitmask) {
+                    tg_win_prob[slot] = win_prob;
+                    if (best_valid) {
+                        atomic_fetch_or_explicit(
+                            &tg_expert_slots[best_id * MOE_CORESET_BITMASK_WORDS_PER_EXPERT
+                                             + (slot >> 5u)],
+                            1u << (slot & 31u),
+                            memory_order_relaxed);
+                    }
+                } else {
+                    tg_win_id[slot] = best_valid ? best_id : 0xFFFFFFFFu;
+                    tg_win_prob[slot] = win_prob;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 2: Deterministic ascending-slot FP32 accumulation + active-only prefix compaction.
+    float e_total0 = 0.0f;
+    float e_total1 = 0.0f;
+    if (use_bitmask) {
+        if (tid < p.num_experts) {
+            const uint base_w = tid * MOE_CORESET_BITMASK_WORDS_PER_EXPERT;
+            #pragma unroll
+            for (uint w = 0u; w < MOE_CORESET_BITMASK_WORDS_PER_EXPERT; ++w) {
+                uint bits = atomic_load_explicit(&tg_expert_slots[base_w + w], memory_order_relaxed);
+                const uint base_slot = w * 32u;
+                while (bits != 0u) {
+                    const uint bit = uint(ctz(bits));
+                    bits &= (bits - 1u);
+                    e_total0 += tg_win_prob[base_slot + bit];
+                }
+            }
+        }
+    } else {
+        if (tid < p.num_experts) {
+            for (uint s = 0u; s < total_slots; ++s) {
+                if (tg_win_id[s] == tid) {
+                    e_total0 += tg_win_prob[s];
+                }
+            }
+        }
+        if (ELEMS > 1u && (tid + TG_THREADS) < p.num_experts) {
+            const uint eid1 = tid + TG_THREADS;
+            for (uint s = 0u; s < total_slots; ++s) {
+                if (tg_win_id[s] == eid1) {
+                    e_total1 += tg_win_prob[s];
+                }
+            }
+        }
+    }
+
+    const float sg_mass = simd_sum(e_total0 + e_total1);
+    if (lane == 0u) {
+        tg_simd[sg] = sg_mass;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float total_mass = simd_sum((lane < NUM_SGS) ? tg_simd[lane] : 0.0f);
+    const float denom = max(total_mass, p.eps);
+    const float m0 = (tid < p.num_experts) ? (e_total0 / denom) : 0.0f;
+    const bool act0 = (m0 > 0.0f);
+    const uint eid1 = tid + TG_THREADS;
+    const float m1 = (ELEMS > 1u && eid1 < p.num_experts) ? (e_total1 / denom) : 0.0f;
+    const bool act1 = (m1 > 0.0f);
+
+    if (tid < p.num_experts) {
+        tg_allowed[tid] = act0 ? uchar(0u) : uchar(2u);
+    }
+    if (ELEMS > 1u && eid1 < p.num_experts) {
+        tg_allowed[eid1] = act1 ? uchar(0u) : uchar(2u);
+    }
+
+    const uint a0_u = act0 ? 1u : 0u;
+    const uint sg_excl0 = simd_prefix_exclusive_sum(a0_u);
+    const uint sg_cnt0 = simd_sum(a0_u);
+    if (lane == 0u) {
+        tg_simd_u0[sg] = sg_cnt0;
+    }
+    uint sg_excl1 = 0u;
+    if (ELEMS > 1u) {
+        const uint a1_u = act1 ? 1u : 0u;
+        sg_excl1 = simd_prefix_exclusive_sum(a1_u);
+        const uint sg_cnt1 = simd_sum(a1_u);
+        if (lane == 0u) {
+            tg_simd_u1[sg] = sg_cnt1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint pass0_tot = 0u;
+    uint base0 = 0u;
+    #pragma unroll
+    for (uint s = 0u; s < NUM_SGS; ++s) {
+        const uint cnt = tg_simd_u0[s];
+        if (s < sg) {
+            base0 += cnt;
+        }
+        pass0_tot += cnt;
+    }
+    uint active_count = pass0_tot;
+    uint base1 = pass0_tot;
+    if (ELEMS > 1u) {
+        uint pass1_tot = 0u;
+        #pragma unroll
+        for (uint s = 0u; s < NUM_SGS; ++s) {
+            const uint cnt = tg_simd_u1[s];
+            if (s < sg) {
+                base1 += cnt;
+            }
+            pass1_tot += cnt;
+        }
+        active_count += pass1_tot;
+    }
+
+    bool allow_zero = false;
+    if (active_count == 0u) {
+        if (tid < p.num_experts) {
+            tg_allowed[tid] = (tid == 0u || 0.0f < p.top_p) ? uchar(1u) : uchar(0u);
+        }
+        if (ELEMS > 1u && eid1 < p.num_experts) {
+            tg_allowed[eid1] = (0.0f < p.top_p) ? uchar(1u) : uchar(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        uint n_active = 32u;
+        if (active_count > 256u) {
+            n_active = 512u;
+        } else if (active_count > 128u) {
+            n_active = 256u;
+        } else if (active_count > 64u) {
+            n_active = 128u;
+        } else if (active_count > 32u) {
+            n_active = 64u;
+        }
+
+        if (act0) {
+            const uint dst0 = base0 + sg_excl0;
+            tg_vals[dst0] = m0;
+            tg_ids[dst0] = tid;
+        }
+        if (ELEMS > 1u && act1) {
+            const uint dst1 = base1 + sg_excl1;
+            tg_vals[dst1] = m1;
+            tg_ids[dst1] = eid1;
+        }
+        if (tid >= active_count && tid < n_active) {
+            tg_vals[tid] = -1.0f;
+            tg_ids[tid] = p.num_experts + tid;
+        }
+        if (n_active == 512u && eid1 >= active_count) {
+            tg_vals[eid1] = -1.0f;
+            tg_ids[eid1] = p.num_experts + eid1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Step 3: Active-only stable bitonic sort on (mass DESC, eid ASC) with intra-SG shuffles.
+        float va0 = 0.0f;
+        uint ia0 = 0u;
+        float va1 = 0.0f;
+        uint ia1 = 0u;
+
+        if (tid < n_active) {
+            va0 = tg_vals[tid];
+            ia0 = tg_ids[tid];
+            moeg_coreset_bitonic_intra_sg(va0, ia0, tid, 2u, 32u);
+        }
+        if (n_active == 512u) {
+            va1 = tg_vals[eid1];
+            ia1 = tg_ids[eid1];
+            moeg_coreset_bitonic_intra_sg(va1, ia1, eid1, 2u, 32u);
+        }
+        if (n_active > 32u) {
+            if (tid < n_active) {
+                tg_vals[tid] = va0;
+                tg_ids[tid] = ia0;
+            }
+            if (n_active == 512u) {
+                tg_vals[eid1] = va1;
+                tg_ids[eid1] = ia1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint k = 64u; k <= n_active; k <<= 1u) {
+                for (uint j = k >> 1u; j >= 32u; j >>= 1u) {
+                    if (tid < n_active) {
+                        const uint ixj = tid ^ j;
+                        if (ixj > tid) {
+                            const bool ascending_dir = (tid & k) == 0u;
+                            const float va = tg_vals[tid];
+                            const uint ia = tg_ids[tid];
+                            const float vb = tg_vals[ixj];
+                            const uint ib = tg_ids[ixj];
+                            const bool b_before_a = (vb > va) || (vb == va && ib < ia);
+                            const bool should_swap = ascending_dir ? b_before_a : !b_before_a;
+                            if (should_swap) {
+                                tg_vals[tid] = vb;
+                                tg_ids[tid] = ib;
+                                tg_vals[ixj] = va;
+                                tg_ids[ixj] = ia;
+                            }
+                        }
+                    }
+                    if (n_active == 512u) {
+                        const uint ixj1 = eid1 ^ j;
+                        if (ixj1 > eid1) {
+                            const bool ascending_dir = (eid1 & k) == 0u;
+                            const float va = tg_vals[eid1];
+                            const uint ia = tg_ids[eid1];
+                            const float vb = tg_vals[ixj1];
+                            const uint ib = tg_ids[ixj1];
+                            const bool b_before_a = (vb > va) || (vb == va && ib < ia);
+                            const bool should_swap = ascending_dir ? b_before_a : !b_before_a;
+                            if (should_swap) {
+                                tg_vals[eid1] = vb;
+                                tg_ids[eid1] = ib;
+                                tg_vals[ixj1] = va;
+                                tg_ids[ixj1] = ia;
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                if (tid < n_active) {
+                    va0 = tg_vals[tid];
+                    ia0 = tg_ids[tid];
+                    moeg_coreset_bitonic_intra_sg(va0, ia0, tid, k, k);
+                }
+                if (n_active == 512u) {
+                    va1 = tg_vals[eid1];
+                    ia1 = tg_ids[eid1];
+                    moeg_coreset_bitonic_intra_sg(va1, ia1, eid1, k, k);
+                }
+                if (k < n_active) {
+                    if (tid < n_active) {
+                        tg_vals[tid] = va0;
+                        tg_ids[tid] = ia0;
+                    }
+                    if (n_active == 512u) {
+                        tg_vals[eid1] = va1;
+                        tg_ids[eid1] = ia1;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+
+        // Step 4: Exclusive cumulative mass scan over active experts + explicit rank-0 retention.
+        const float my_val0 = (tid < active_count) ? va0 : 0.0f;
+        const float sg_excl_m0 = simd_prefix_exclusive_sum(my_val0);
+        const float sg_tot_m0 = simd_sum(my_val0);
+        if (lane == 0u) {
+            tg_simd[sg] = sg_tot_m0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float prefix_base_m0 = 0.0f;
+        float total_sorted_mass = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < NUM_SGS; ++s) {
+            const float v = tg_simd[s];
+            if (s < sg) {
+                prefix_base_m0 += v;
+            }
+            total_sorted_mass += v;
+        }
+        if (tid < active_count) {
+            const float excl = prefix_base_m0 + sg_excl_m0;
+            const bool keep = (tid == 0u) || (excl < p.top_p);
+            tg_allowed[ia0] = keep ? uchar(1u) : uchar(0u);
+        }
+
+        if (active_count > TG_THREADS) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float my_val1 = (eid1 < active_count) ? va1 : 0.0f;
+            const float sg_excl_m1 = simd_prefix_exclusive_sum(my_val1);
+            const float sg_tot_m1 = simd_sum(my_val1);
+            if (lane == 0u) {
+                tg_simd[sg] = sg_tot_m1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float prefix_base_m1 = total_sorted_mass;
+            #pragma unroll
+            for (uint s = 0u; s < NUM_SGS; ++s) {
+                const float v = tg_simd[s];
+                if (s < sg) {
+                    prefix_base_m1 += v;
+                }
+                total_sorted_mass += v;
+            }
+            if (eid1 < active_count) {
+                const float excl = prefix_base_m1 + sg_excl_m1;
+                const bool keep = (excl < p.top_p);
+                tg_allowed[ia1] = keep ? uchar(1u) : uchar(0u);
+            }
+        }
+
+        allow_zero = (total_sorted_mass < p.top_p);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Step 5: Vectorized uchar4 / float4 mask write (and copy+mask when out_logits != in_logits).
+    const bool in_place = (static_cast<device const float*>(out_logits) == in_logits);
+    const float neg_inf = as_type<float>(0xFF800000u);
+    const uint vec4_count = p.num_experts >> 2u;
+    const uint vec4_end = vec4_count << 2u;
+
+    for (uint t = sg; t < p.block_len; t += NUM_SGS) {
+        const bool valid_row = ((mask >> t) & 1u) != 0u;
+        if (!valid_row && in_place) {
+            continue;
+        }
+        const ulong row_off = (rows_base + ulong(t)) * ulong(p.num_experts);
+        device const float* row_in = in_logits + row_off;
+        device float* row_out = out_logits + row_off;
+        const bool out_aligned16 = (reinterpret_cast<ulong>(row_out) & 15ul) == 0ul;
+        const bool in_aligned16 = (reinterpret_cast<ulong>(row_in) & 15ul) == 0ul;
+
+        if (!valid_row) {
+            if (out_aligned16 && in_aligned16) {
+                device const float4* in4 = reinterpret_cast<device const float4*>(row_in);
+                device float4* out4 = reinterpret_cast<device float4*>(row_out);
+                for (uint c4 = lane; c4 < vec4_count; c4 += 32u) {
+                    out4[c4] = in4[c4];
+                }
+            } else {
+                for (uint c = lane; c < vec4_end; c += 32u) {
+                    row_out[c] = row_in[c];
+                }
+            }
+            for (uint c = vec4_end + lane; c < p.num_experts; c += 32u) {
+                row_out[c] = row_in[c];
+            }
+            continue;
+        }
+
+        for (uint c4 = lane; c4 < vec4_count; c4 += 32u) {
+            const uchar4 st4 = tg_allowed4[c4];
+            const bool a0 = (st4.x == 1u) || (st4.x == 2u && allow_zero);
+            const bool a1 = (st4.y == 1u) || (st4.y == 2u && allow_zero);
+            const bool a2 = (st4.z == 1u) || (st4.z == 2u && allow_zero);
+            const bool a3 = (st4.w == 1u) || (st4.w == 2u && allow_zero);
+
+            if (in_place) {
+                if (!a0 && !a1 && !a2 && !a3 && out_aligned16) {
+                    reinterpret_cast<device float4*>(row_out)[c4] = float4(neg_inf);
+                } else if (!(a0 && a1 && a2 && a3)) {
+                    const uint c = c4 << 2u;
+                    if (!a0) {
+                        row_out[c + 0u] = neg_inf;
+                    }
+                    if (!a1) {
+                        row_out[c + 1u] = neg_inf;
+                    }
+                    if (!a2) {
+                        row_out[c + 2u] = neg_inf;
+                    }
+                    if (!a3) {
+                        row_out[c + 3u] = neg_inf;
+                    }
+                }
+            } else {
+                float4 vals;
+                if (!a0 && !a1 && !a2 && !a3) {
+                    vals = float4(neg_inf);
+                } else {
+                    if (in_aligned16) {
+                        vals = reinterpret_cast<device const float4*>(row_in)[c4];
+                    } else {
+                        const uint c = c4 << 2u;
+                        vals = float4(
+                            row_in[c + 0u], row_in[c + 1u], row_in[c + 2u], row_in[c + 3u]);
+                    }
+                    if (!a0) {
+                        vals.x = neg_inf;
+                    }
+                    if (!a1) {
+                        vals.y = neg_inf;
+                    }
+                    if (!a2) {
+                        vals.z = neg_inf;
+                    }
+                    if (!a3) {
+                        vals.w = neg_inf;
+                    }
+                }
+                if (out_aligned16) {
+                    reinterpret_cast<device float4*>(row_out)[c4] = vals;
+                } else {
+                    const uint c = c4 << 2u;
+                    row_out[c + 0u] = vals.x;
+                    row_out[c + 1u] = vals.y;
+                    row_out[c + 2u] = vals.z;
+                    row_out[c + 3u] = vals.w;
+                }
+            }
+        }
+
+        for (uint c = vec4_end + lane; c < p.num_experts; c += 32u) {
+            const uchar st = tg_allowed[c];
+            const bool allow = (st == 1u) || (st == 2u && allow_zero);
+            if (!allow) {
+                row_out[c] = neg_inf;
+            } else if (!in_place) {
+                row_out[c] = row_in[c];
+            }
+        }
+    }
+}
+
+kernel void moe_block_coreset_mask_f32(device const float* in_logits [[buffer(0)]],
+                                       device float* out_logits [[buffer(1)]],
+                                       device const uint* valid_masks_buf [[buffer(2)]],
+                                       constant MoeBlockCoresetParams& p [[buffer(3)]],
+                                       uint b [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    if (b >= p.num_blocks
+        || p.block_len == 0u
+        || p.block_len > MOE_CORESET_MAX_BLOCK_LEN
+        || p.num_experts == 0u
+        || p.num_experts > MOE_CORESET_MAX_EXPERTS
+        || p.top_k == 0u
+        || p.top_k > MOE_CORESET_MAX_TOPK) {
+        return;
+    }
+
+    const bool use_mask_buf = (p.flags & MOE_CORESET_FLAG_USE_MASK_BUF) != 0u;
+    if (!use_mask_buf && b >= MOE_CORESET_MAX_INLINE_BLOCKS) {
+        return;
+    }
+    const uint raw_mask = use_mask_buf ? valid_masks_buf[b] : p.inline_valid_masks[b];
+    const uint mask = (p.block_len >= 32u) ? raw_mask : (raw_mask & ((1u << p.block_len) - 1u));
+    const uint tg_threads = 256u;
+
+    if (mask == 0u || p.top_p >= 1.0f) {
+        if (static_cast<device const float*>(out_logits) != in_logits) {
+            const ulong rows_base = ulong(b) * ulong(p.block_len);
+            const ulong block_off = rows_base * ulong(p.num_experts);
+            device const float* blk_in = in_logits + block_off;
+            device float* blk_out = out_logits + block_off;
+            const uint elems = p.block_len * p.num_experts;
+            if (((reinterpret_cast<ulong>(blk_in) & 15ul) == 0ul)
+                && ((reinterpret_cast<ulong>(blk_out) & 15ul) == 0ul)) {
+                const uint vec4_elems = elems >> 2u;
+                device const float4* in4 = reinterpret_cast<device const float4*>(blk_in);
+                device float4* out4 = reinterpret_cast<device float4*>(blk_out);
+                for (uint idx = tid; idx < vec4_elems; idx += tg_threads) {
+                    out4[idx] = in4[idx];
+                }
+                for (uint idx = (vec4_elems << 2u) + tid; idx < elems; idx += tg_threads) {
+                    blk_out[idx] = blk_in[idx];
+                }
+            } else {
+                for (uint idx = tid; idx < elems; idx += tg_threads) {
+                    blk_out[idx] = blk_in[idx];
+                }
+            }
+        }
+        return;
+    }
+
+    threadgroup uint tg_win_id[MOE_CORESET_MAX_SLOTS];
+    threadgroup float tg_win_prob[MOE_CORESET_MAX_SLOTS];
+    threadgroup atomic_uint tg_expert_slots[MOE_CORESET_BITMASK_WORDS];
+    threadgroup float tg_vals[MOE_CORESET_MAX_EXPERTS];
+    threadgroup uint tg_ids[MOE_CORESET_MAX_EXPERTS];
+    threadgroup uchar4 tg_allowed4[MOE_CORESET_MAX_EXPERTS / 4u];
+    threadgroup float tg_simd[16];
+    threadgroup uint tg_simd_u0[16];
+    threadgroup uint tg_simd_u1[16];
+
+    if (p.num_experts <= 256u) {
+        moe_block_coreset_mask_impl<256u>(
+            in_logits, out_logits, p,
+            tg_win_id, tg_win_prob, tg_expert_slots,
+            tg_vals, tg_ids, tg_allowed4, tg_simd, tg_simd_u0, tg_simd_u1,
+            b, mask, tid);
+    } else {
+        moe_block_coreset_mask_impl<512u>(
+            in_logits, out_logits, p,
+            tg_win_id, tg_win_prob, tg_expert_slots,
+            tg_vals, tg_ids, tg_allowed4, tg_simd, tg_simd_u0, tg_simd_u1,
+            b, mask, tid);
+    }
+}

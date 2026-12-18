@@ -290,6 +290,18 @@ pub const SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_INT8_KERNEL: &str =
 /// Fused `K + V` causal-tree 4-tap `ShortConv` + `K` clip + `V` RMSNorm + paged `Bf16` KV write (`1..=4` lanes, `head_dim == 128`).
 pub const SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_BF16_KERNEL: &str =
     "shortconv_kv_pair_tree_kv_prep_paged_b4_bf16";
+/// Block-level cumulative top-k routing-mass `top_p` coreset logit mask (`nn_moe_grouped.metal`).
+pub const MOE_BLOCK_CORESET_MASK_F32_KERNEL: &str = "moe_block_coreset_mask_f32";
+/// Maximum inline per-block valid bitmasks packed into `MoeBlockCoresetParams`.
+pub const MAX_MOE_CORESET_INLINE_BLOCKS: usize = 8;
+/// Maximum uniform padded block width (`block_len`) supported by `moe_block_coreset_mask_f32`.
+pub const MAX_MOE_CORESET_BLOCK_TOKENS: usize = 32;
+/// Maximum `top_k` per token supported by `moe_block_coreset_mask_f32`.
+pub const MAX_MOE_CORESET_TOPK: usize = 16;
+/// Flag bit 0 in `MoeBlockCoresetParams::flags`: read per-block masks from `valid_masks_buf`.
+pub const MOE_CORESET_FLAG_USE_MASK_BUF: u32 = 1 << 0;
+/// Default denominator clamp `eps` for normalized coreset block routing mass.
+pub const DEFAULT_MOE_CORESET_EPS: f32 = 1.0e-9;
 
 /// Additive small-batch verify & Split-KV kernels compiled across `nn_linear_tensor.metal`,
 /// `nn_moe_grouped.metal`, and `nn_relpos_attention_split.metal`.
@@ -11634,6 +11646,169 @@ pub fn encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt(
     }
 }
 
+metal_params! {
+    /// Mirrors `struct MoeBlockCoresetParams` in `crates/metal/kernels/nn_moe_grouped.metal`.
+    pub(crate) struct MoeBlockCoresetParams {
+        pub num_blocks: u32,
+        pub block_len: u32,
+        pub num_experts: u32,
+        pub top_k: u32,
+        pub top_p: f32,
+        pub eps: f32,
+        pub flags: u32,
+        pub pad0: u32,
+        pub inline_valid_masks: [u32; MAX_MOE_CORESET_INLINE_BLOCKS],
+    }
+}
+const _: () = assert!(std::mem::size_of::<MoeBlockCoresetParams>() == 64);
+
+/// Launch descriptor and buffers for [`encode_moe_block_coreset_mask`].
+#[derive(Clone, Copy)]
+pub struct MoeBlockCoresetLaunch<'a> {
+    /// Input router logits `[num_blocks * block_len, num_experts]` `f32` (may alias `out_logits`).
+    pub in_logits: &'a Buffer,
+    /// Output masked router logits `[num_blocks * block_len, num_experts]` `f32` (may alias `in_logits`).
+    pub out_logits: &'a Buffer,
+    /// Per-block slot validity bitmasks (`num_blocks = valid_masks.len() >= 1`).
+    pub valid_masks: &'a [u32],
+    /// Optional device buffer `[num_blocks]` `u32` (required when `valid_masks.len() > 8`).
+    pub extra_valid_masks_buf: Option<&'a Buffer>,
+    /// Uniform padded block width per block (`1..=MAX_MOE_CORESET_BLOCK_TOKENS`).
+    pub block_len: usize,
+    /// Total expert count (`1..=MAX_MOE_EXPERTS`).
+    pub num_experts: usize,
+    /// Experts selected per token (`1..=min(num_experts, MAX_MOE_CORESET_TOPK)`).
+    pub top_k: usize,
+    /// Cumulative routing-mass threshold in `[0.0, 1.0]` (`>= 1.0` keeps all experts).
+    pub top_p: f32,
+    /// Denominator floor `eps > 0.0` (typically `DEFAULT_MOE_CORESET_EPS = 1e-9`).
+    pub eps: f32,
+}
+
+/// Encode block-level cumulative top-k routing-mass `top_p` coreset logit masking
+/// (`moe_block_coreset_mask_f32`), preserving at least rank-0 per block and feeding
+/// downstream `nn_moe_grouped` routers unchanged.
+pub fn encode_moe_block_coreset_mask(
+    encoder: &Encoder<'_>,
+    launch: &MoeBlockCoresetLaunch<'_>,
+) -> Result<(), GpuError> {
+    let num_blocks = launch.valid_masks.len();
+    if num_blocks == 0 || u32::try_from(num_blocks).is_err() {
+        return Err(GpuError::Encode(format!(
+            "moe_block_coreset_mask invalid num_blocks={num_blocks}"
+        )));
+    }
+    if launch.block_len == 0 || launch.block_len > MAX_MOE_CORESET_BLOCK_TOKENS {
+        return Err(GpuError::Encode(format!(
+            "moe_block_coreset_mask block_len {} must be in 1..={MAX_MOE_CORESET_BLOCK_TOKENS}",
+            launch.block_len
+        )));
+    }
+    if launch.num_experts == 0 || launch.num_experts > MAX_MOE_EXPERTS {
+        return Err(GpuError::Encode(format!(
+            "moe_block_coreset_mask num_experts {} must be in 1..={MAX_MOE_EXPERTS}",
+            launch.num_experts
+        )));
+    }
+    let max_k = launch.num_experts.min(MAX_MOE_CORESET_TOPK);
+    if launch.top_k == 0 || launch.top_k > max_k {
+        return Err(GpuError::Encode(format!(
+            "moe_block_coreset_mask top_k {} must be in 1..={max_k}",
+            launch.top_k
+        )));
+    }
+    if !launch.top_p.is_finite() || !(0.0..=1.0).contains(&launch.top_p) {
+        return Err(GpuError::Encode(format!(
+            "moe_block_coreset_mask top_p must be finite in [0.0, 1.0], got {}",
+            launch.top_p
+        )));
+    }
+    if !launch.eps.is_finite() || launch.eps <= 0.0 {
+        return Err(GpuError::Encode(format!(
+            "moe_block_coreset_mask eps must be finite and > 0, got {}",
+            launch.eps
+        )));
+    }
+
+    let total_rows = num_blocks
+        .checked_mul(launch.block_len)
+        .ok_or_else(|| GpuError::Encode("moe_block_coreset_mask total_rows overflow".to_owned()))?;
+    let logits_bytes = checked_f32_bytes(total_rows, launch.num_experts, "moe_block_coreset_mask")?;
+    for (label, buf) in [
+        ("moe_block_coreset_mask.in_logits", launch.in_logits),
+        ("moe_block_coreset_mask.out_logits", launch.out_logits),
+    ] {
+        if !buf.span_offset().is_multiple_of(std::mem::size_of::<f32>()) {
+            return Err(GpuError::Encode(format!(
+                "{label} offset ({}) must be 4-byte aligned",
+                buf.span_offset()
+            )));
+        }
+        if buf.len() < logits_bytes {
+            return Err(GpuError::RangeOutOfBounds {
+                offset: 0,
+                len: logits_bytes,
+                available: buf.len(),
+            });
+        }
+    }
+
+    let mut inline_valid_masks = [0u32; MAX_MOE_CORESET_INLINE_BLOCKS];
+    let (mask_buf, flags) = if let Some(extra) = launch.extra_valid_masks_buf {
+        let mask_bytes = num_blocks
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| GpuError::Encode("valid_masks byte length overflow".to_owned()))?;
+        if !extra
+            .span_offset()
+            .is_multiple_of(std::mem::size_of::<u32>())
+        {
+            return Err(GpuError::Encode(format!(
+                "moe_block_coreset_mask.extra_valid_masks_buf offset ({}) must be 4-byte aligned",
+                extra.span_offset()
+            )));
+        }
+        if extra.len() < mask_bytes {
+            return Err(GpuError::RangeOutOfBounds {
+                offset: 0,
+                len: mask_bytes,
+                available: extra.len(),
+            });
+        }
+        (extra, MOE_CORESET_FLAG_USE_MASK_BUF)
+    } else {
+        if num_blocks > MAX_MOE_CORESET_INLINE_BLOCKS {
+            return Err(GpuError::Encode(format!(
+                "moe_block_coreset_mask requires extra_valid_masks_buf when num_blocks={num_blocks} > {MAX_MOE_CORESET_INLINE_BLOCKS}"
+            )));
+        }
+        inline_valid_masks[..num_blocks].copy_from_slice(launch.valid_masks);
+        (launch.in_logits, 0u32)
+    };
+
+    let params = MoeBlockCoresetParams {
+        num_blocks: num_blocks as u32,
+        block_len: launch.block_len as u32,
+        num_experts: launch.num_experts as u32,
+        top_k: launch.top_k as u32,
+        top_p: launch.top_p,
+        eps: launch.eps,
+        flags,
+        pad0: 0,
+        inline_valid_masks,
+    };
+
+    // Always dispatch 256 threads (8 simdgroups): Apple8 caps register-heavy
+    // threadgroups below 512 (`maxTotalThreadsPerThreadgroup = 384`), and
+    // `moe_block_coreset_mask_impl<512>` processes 2 elements per thread.
+    let threads = MAX_MOE_EXPERTS_BASE;
+
+    encoder.bind(0, launch.in_logits);
+    encoder.bind(1, launch.out_logits);
+    encoder.bind(2, mask_buf);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(MOE_BLOCK_CORESET_MASK_F32_KERNEL, num_blocks, 1, threads)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15979,5 +16154,96 @@ mod tests {
             max_rel <= 5e-3,
             "moe fused route+plan M=32 top_k=8 max_rel={max_rel:.4e} > 5e-3"
         );
+    }
+
+    #[test]
+    fn moe_block_coreset_params_and_validation_enforced() {
+        assert_eq!(std::mem::size_of::<MoeBlockCoresetParams>(), 64);
+        let Ok(dev) = Device::open(&[MOE_BLOCK_CORESET_MASK_F32_KERNEL]) else {
+            return;
+        };
+        let block_len = 16usize;
+        let num_experts = 256usize;
+        let logits = dev
+            .buffer(block_len * num_experts * std::mem::size_of::<f32>())
+            .unwrap();
+        let tiny = dev.buffer(8).unwrap();
+        let masks_ok = [0xFFFFu32];
+        let base = MoeBlockCoresetLaunch {
+            in_logits: &logits,
+            out_logits: &logits,
+            valid_masks: &masks_ok,
+            extra_valid_masks_buf: None,
+            block_len,
+            num_experts,
+            top_k: 8,
+            top_p: 0.9,
+            eps: DEFAULT_MOE_CORESET_EPS,
+        };
+        let enc = dev.encode().unwrap();
+        assert!(encode_moe_block_coreset_mask(
+            &enc,
+            &MoeBlockCoresetLaunch {
+                valid_masks: &[],
+                ..base
+            }
+        )
+        .is_err());
+        assert!(encode_moe_block_coreset_mask(
+            &enc,
+            &MoeBlockCoresetLaunch {
+                block_len: 0,
+                ..base
+            }
+        )
+        .is_err());
+        assert!(encode_moe_block_coreset_mask(
+            &enc,
+            &MoeBlockCoresetLaunch {
+                block_len: 33,
+                ..base
+            }
+        )
+        .is_err());
+        assert!(encode_moe_block_coreset_mask(
+            &enc,
+            &MoeBlockCoresetLaunch {
+                top_p: 1.01,
+                ..base
+            }
+        )
+        .is_err());
+        assert!(encode_moe_block_coreset_mask(
+            &enc,
+            &MoeBlockCoresetLaunch {
+                top_p: f32::NAN,
+                ..base
+            }
+        )
+        .is_err());
+        assert!(encode_moe_block_coreset_mask(
+            &enc,
+            &MoeBlockCoresetLaunch {
+                valid_masks: &[0xFFFF; 9],
+                ..base
+            }
+        )
+        .is_err());
+        assert!(matches!(
+            encode_moe_block_coreset_mask(
+                &enc,
+                &MoeBlockCoresetLaunch {
+                    out_logits: &tiny,
+                    ..base
+                }
+            ),
+            Err(GpuError::RangeOutOfBounds { .. })
+        ));
+        drop(enc);
+
+        let max_tg = dev
+            .max_threads_per_threadgroup(MOE_BLOCK_CORESET_MASK_F32_KERNEL)
+            .expect("missing moe_block_coreset_mask_f32 PSO");
+        assert!(max_tg >= 256);
     }
 }

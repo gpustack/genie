@@ -936,6 +936,7 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_scatter_wave_y_f32",
     "moe_scatter_wave_y_bf16",
     "moe_interleave_w13_slots",
+    "moe_block_coreset_mask_f32",
 ];
 
 /// Zero-copy split gate/up and byte-addressed (`u8`) MoE kernels in `nn_moe_grouped.metal`.
@@ -1051,6 +1052,14 @@ pub const GDN_TREE_KERNEL_FUNCTIONS: &[&str] = &[
     "gdn_gather_rows_f32",
 ];
 
+/// Bidirectional block-diffusion GDN (`BD-GDN`) preview kernels in `nn_gdn.metal`.
+pub const BD_GDN_KERNEL_FUNCTIONS: &[&str] = &[
+    "bd_gdn_conv1d_silu_f32",
+    "bd_gdn_conv1d_silu_batched8_f32",
+    "bd_gdn_local_memory_f32",
+    "bd_gdn_local_memory_batched8_f32",
+];
+
 /// Equal-width best-first tree RoPE, attention, and KV compaction kernels in
 /// `nn_core.metal` and `nn_attn_paged.metal`.
 pub const TREE_ATTN_KERNEL_FUNCTIONS: &[&str] = &[
@@ -1116,6 +1125,16 @@ pub const CROSS_ATTN_KERNEL_STEM: &str = "nn_cross_attn";
 
 /// The MSL functions committed unconditionally in `nn_cross_attn.metal`.
 pub const CROSS_ATTN_KERNEL_FUNCTIONS: &[&str] = &["cross_attn_f32", "cross_attn_bf16"];
+
+/// The file stem whose sidecar declares the GPU sampling and verification kernels (`sampling.metal`).
+pub const SAMPLING_KERNEL_STEM: &str = "sampling";
+
+/// Response-only penalty and single-pass entropy/exact verification kernels in `sampling.metal`.
+pub const RESPONSE_VERIFY_KERNEL_FUNCTIONS: &[&str] = &[
+    "sample_response_penalties_f32",
+    "sample_verify_entropy_partial_f32",
+    "sample_verify_entropy_final_f32",
+];
 
 /// The GPU families the selection table declares for one kernel.
 ///
@@ -1607,6 +1626,7 @@ mod tests {
                 "GDN_TREE_KERNEL_FUNCTIONS",
                 super::GDN_TREE_KERNEL_FUNCTIONS,
             ),
+            ("BD_GDN_KERNEL_FUNCTIONS", super::BD_GDN_KERNEL_FUNCTIONS),
             (
                 "TREE_ATTN_KERNEL_FUNCTIONS",
                 super::TREE_ATTN_KERNEL_FUNCTIONS,
@@ -1622,6 +1642,10 @@ mod tests {
             (
                 "CROSS_ATTN_KERNEL_FUNCTIONS",
                 super::CROSS_ATTN_KERNEL_FUNCTIONS,
+            ),
+            (
+                "RESPONSE_VERIFY_KERNEL_FUNCTIONS",
+                super::RESPONSE_VERIFY_KERNEL_FUNCTIONS,
             ),
             ("GATED_HC_KERNELS", crate::nn::gated_hc::GATED_HC_KERNELS),
             (
@@ -2193,6 +2217,34 @@ mod tests {
             assert!(
                 max_err > TOLERANCE_ABS * 5.0,
                 "negative control failed: 1-bit-shifted Q5 bitstream produced max_err={max_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn bd_gdn_coreset_and_verify_kernels_exist_in_table() {
+        for stem in [
+            super::GDN_KERNEL_STEM,
+            super::MOE_GROUPED_KERNEL_STEM,
+            super::SAMPLING_KERNEL_STEM,
+        ] {
+            for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+                assert!(
+                    kernel_serves_family(stem, family),
+                    "universal stem {stem} must serve {family}"
+                );
+            }
+        }
+
+        assert!(super::MOE_GROUPED_KERNEL_FUNCTIONS.contains(&"moe_block_coreset_mask_f32"));
+        for &kernel in super::BD_GDN_KERNEL_FUNCTIONS
+            .iter()
+            .chain(super::RESPONSE_VERIFY_KERNEL_FUNCTIONS.iter())
+            .chain(std::iter::once(&"moe_block_coreset_mask_f32"))
+        {
+            assert!(
+                !super::TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
+                "Metal 3.1 kernel {kernel:?} must not be listed in TENSOR_KERNEL_FUNCTIONS"
             );
         }
     }

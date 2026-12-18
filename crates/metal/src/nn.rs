@@ -26,6 +26,7 @@
 //! and each one writes the full padded slot.
 
 pub mod activation;
+pub mod bd_gdn;
 pub mod cpu_coprefill;
 pub mod cross_attn;
 pub mod draft_select_tree;
@@ -45,12 +46,22 @@ pub mod moe_pool;
 pub mod quant_tensor;
 pub mod relpos_attention_split;
 pub mod relpos_prefill;
+pub mod response_verify;
 mod roofline;
 pub mod state_codec;
 pub use activation::{
     encode_f32_to_bf16_into, encode_f32_to_f16_g64_into, encode_f32_to_f16_into,
     encode_f32_to_i8_g64_into, encode_skinny_f32_to_f16_rowsums_into, ensure_disjoint_buffers,
     F32Act, LinearInput, MxuF16G64Act, RawBf16Act, RawF16Act, SkinnyF16Act, W4A8Int8Act,
+};
+pub use bd_gdn::{
+    encode_bd_gdn_conv1d_silu, encode_bd_gdn_conv1d_silu_batched, encode_bd_gdn_local_memory,
+    encode_bd_gdn_local_memory_batched, required_bd_gdn_kernels, BdGdnConv1dLaunch,
+    BdGdnLocalMemoryLaunch, BdGdnLocalMemoryShape, BdGdnWeightDtype,
+    BD_GDN_CONV1D_SILU_BATCHED8_F32_KERNEL, BD_GDN_CONV1D_SILU_F32_KERNEL,
+    BD_GDN_CONV_FLAG_LEFT_F32, BD_GDN_CONV_FLAG_RIGHT_F32, BD_GDN_KERNELS, BD_GDN_KERNEL_STEM,
+    BD_GDN_LOCAL_MEMORY_BATCHED8_F32_KERNEL, BD_GDN_LOCAL_MEMORY_F32_KERNEL,
+    MAX_BD_GDN_BLOCK_TOKENS, MAX_BD_GDN_KEY_DIM, MAX_BD_GDN_LANES,
 };
 pub use cross_attn::{
     encode_cross_attn_bf16, encode_cross_attn_f32, required_cross_attn_kernels, CrossAttnArgs,
@@ -328,6 +339,11 @@ pub use keepalive::{
     KEEPALIVE_MIN_BUFFER_BYTES,
 };
 pub use loop_ops::required_loop_ops_kernels;
+pub use moe::{
+    encode_moe_block_coreset_mask, MoeBlockCoresetLaunch, DEFAULT_MOE_CORESET_EPS,
+    MAX_MOE_CORESET_BLOCK_TOKENS, MAX_MOE_CORESET_INLINE_BLOCKS, MAX_MOE_CORESET_TOPK,
+    MOE_BLOCK_CORESET_MASK_F32_KERNEL, MOE_CORESET_FLAG_USE_MASK_BUF,
+};
 pub use relpos_attention_split::{
     choose_relpos_int8_tensor_splits, encode_relpos_paged_int8_tensor_gqa_split,
     encode_relpos_paged_int8_tensor_gqa_split_batched,
@@ -341,6 +357,16 @@ pub use relpos_attention_split::{
 };
 pub use relpos_prefill::{
     encode_q5_matmul_tensor, encode_q5_matmul_tensor_f16, Q5_TENSOR_KERNEL, Q5_TENSOR_M64_KERNEL,
+};
+pub use response_verify::{
+    encode_sample_response_penalties, encode_sample_verify_entropy,
+    required_response_verify_kernels, verify_entropy_partial_scratch_bytes,
+    verify_entropy_tile_count, ResponsePenaltyConfig, ResponsePenaltyLaunch, VerifyAcceptMode,
+    VerifyEntropyLaunch, DEFAULT_VERIFY_ENTROPY_DELTA, DEFAULT_VERIFY_ENTROPY_RATIO,
+    MAX_RESPONSE_PENALTY_ROWS, MAX_RESPONSE_STOP_TOKENS, MAX_VERIFY_ENTROPY_ROWS,
+    MAX_VERIFY_ENTROPY_TILES, RESPONSE_TOKEN_NONE, RESPONSE_VERIFY_KERNELS,
+    SAMPLE_RESPONSE_PENALTIES_F32_KERNEL, SAMPLE_VERIFY_ENTROPY_FINAL_F32_KERNEL,
+    SAMPLE_VERIFY_ENTROPY_PARTIAL_F32_KERNEL, SAMPLING_KERNEL_STEM, VERIFY_ENTROPY_ELEMS_PER_TILE,
 };
 pub use state_codec::{
     encode_state_codec_bf16_to_f32, encode_state_codec_dequantize_i8_b32,
@@ -1418,11 +1444,30 @@ impl Device {
                 }
             }
         }
-        if kernels.contains(&GDN_STEP_KERNEL) {
-            for &name in GDN_WY_KERNELS.iter().chain(&[
-                GDN_NORM_GATE_TO_F16_KERNEL,
-                GDN_SCAN_PREFILL_F32_D128_KERNEL,
-            ]) {
+        if kernels.contains(&GDN_STEP_KERNEL)
+            || kernels.contains(&GDN_STEP_TREE_DEFERRED_W16_KERNEL)
+        {
+            for &name in GDN_WY_KERNELS
+                .iter()
+                .chain(&[
+                    GDN_NORM_GATE_TO_F16_KERNEL,
+                    GDN_SCAN_PREFILL_F32_D128_KERNEL,
+                ])
+                .chain(BD_GDN_KERNELS.iter())
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.contains(&"moe_route_topk_f32") {
+            let name = moe::MOE_BLOCK_CORESET_MASK_F32_KERNEL;
+            if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                wrapper_fallbacks.push(name);
+            }
+        }
+        if kernels.contains(&"sample_penalties") || kernels.contains(&"argmax_partial") {
+            for &name in RESPONSE_VERIFY_KERNELS {
                 if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
                     wrapper_fallbacks.push(name);
                 }
