@@ -85,6 +85,82 @@ def build_genie(config: BenchConfig) -> BuiltEngine:
     )
 
 
+def build_dllmcpp(config: BenchConfig) -> BuiltEngine:
+    dest = config.paths.engine_dir("dllm.cpp")
+    explicit_bin = config.engine_bins.get("dllm.cpp")
+    env_bin = os.environ.get("DLLM_CPP_BIN")
+    if explicit_bin is not None or env_bin:
+        raw_bin = explicit_bin if explicit_bin is not None else Path(str(env_bin))
+        exe = raw_bin.expanduser().resolve()
+        if not config.dry_run and not exe.is_file():
+            raise RuntimeError(
+                f"dllm.cpp server binary not found at {exe}; build llama-server from DiffuSpace/dllm.cpp "
+                "or pass --engine-bin dllm.cpp=/path/to/llama-server or set DLLM_CPP_BIN."
+            )
+        src_dir = exe.parent.parent.parent if exe.parent.name == "bin" and exe.parent.parent.name == "build" else dest
+        return BuiltEngine(
+            "dllm.cpp",
+            exe,
+            src_dir,
+            _git_head(src_dir),
+            _probe_version([str(exe), "--version"], config.dry_run),
+        )
+
+    build_dir = dest / "build"
+    exe = build_dir / "bin" / "llama-server"
+    if config.skip_build and not config.dry_run and not exe.is_file():
+        raise RuntimeError(
+            f"dllm.cpp server binary not found at {exe} with --skip-build; "
+            "omit --skip-build to build DiffuSpace/dllm.cpp, or pass --engine-bin dllm.cpp=/path/to/llama-server / DLLM_CPP_BIN."
+        )
+
+    _sync_git_repo(
+        "dllm.cpp",
+        ENGINE_REPOS["dllm.cpp"].repo_url,
+        dest,
+        config.update_engines,
+        config.engine_pins.get("dllm.cpp"),
+        config.dry_run,
+    )
+    if not config.skip_build or not exe.is_file():
+        jobs = str(os.cpu_count() or 8)
+        _run(
+            [
+                "cmake",
+                "-S",
+                str(dest),
+                "-B",
+                str(build_dir),
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DLLAMA_BUILD_UI=OFF",
+            ],
+            cwd=dest,
+            dry_run=config.dry_run,
+        )
+        _run(
+            [
+                "cmake",
+                "--build",
+                str(build_dir),
+                "--config",
+                "Release",
+                "--target",
+                "llama-server",
+                "-j",
+                jobs,
+            ],
+            cwd=dest,
+            dry_run=config.dry_run,
+        )
+    return BuiltEngine(
+        name="dllm.cpp",
+        executable=exe,
+        source_dir=dest,
+        git_sha=_git_head(dest),
+        version_text=_probe_version([str(exe), "--version"], config.dry_run),
+    )
+
+
 def build_llamacpp(config: BenchConfig) -> BuiltEngine:
     dest = config.paths.engine_dir("llama.cpp")
     if "llama.cpp" in config.engine_bins:
@@ -432,6 +508,7 @@ def build_kapitsa(config: BenchConfig) -> BuiltEngine:
 
 BUILDERS = {
     "genie": build_genie,
+    "dllm.cpp": build_dllmcpp,
     "llama.cpp": build_llamacpp,
     "mlx-lm": build_mlxlm,
     "mlx-vlm": build_mlxvlm,

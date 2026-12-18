@@ -675,6 +675,141 @@ def _decode_column_chunk(
     return all_reps, all_defs, all_values
 
 
+def _collect_leaf_paths(node: _SchemaNode) -> list[tuple[str, ...]]:
+    leaf_map: dict[tuple[str, ...], _SchemaNode] = {}
+    _collect_leaves(node, leaf_map)
+    return list(leaf_map.keys())
+
+
+def _reconstruct_node(
+    node: _SchemaNode,
+    leaf_slices: dict[tuple[str, ...], list[tuple[int, int, Any]]],
+    parent_def: int = 0,
+) -> Any:
+    """Recursively reconstruct a Parquet Dremel subtree for one instance."""
+
+    if node.is_leaf:
+        entries = leaf_slices[node.path]
+        if node.repetition_type == REP_REPEATED:
+            if len(entries) == 1 and entries[0][1] < node.cur_def:
+                return None if entries[0][1] < parent_def else []
+            return [v if d == node.cur_def else None for _, d, v in entries]
+        _, d, v = entries[0]
+        return v if d == node.cur_def else None
+
+    leaf_paths = _collect_leaf_paths(node)
+    if not leaf_paths:
+        return [] if node.is_list else {}
+
+    if node.is_list:
+        list_def = node.cur_def
+        if len(node.children) == 1 and node.children[0].repetition_type == REP_REPEATED:
+            rep_node = node.children[0]
+            elem_node = rep_node.children[0] if len(rep_node.children) == 1 else rep_node
+        else:
+            rep_node = node
+            elem_node = node
+        rep_def = rep_node.cur_def
+        rep_level = rep_node.cur_rep
+        elem_def = elem_node.cur_def
+
+        first_d = leaf_slices[leaf_paths[0]][0][1]
+        if first_d < list_def:
+            return None
+        if first_d < rep_def:
+            return []
+
+        num_elems: int | None = None
+        per_leaf_groups: dict[tuple[str, ...], list[list[tuple[int, int, Any]]]] = {}
+        for lp in leaf_paths:
+            groups: list[list[tuple[int, int, Any]]] = []
+            for entry in leaf_slices[lp]:
+                if not groups or entry[0] <= rep_level:
+                    groups.append([entry])
+                else:
+                    groups[-1].append(entry)
+            if num_elems is None:
+                num_elems = len(groups)
+            elif len(groups) != num_elems:
+                raise ParquetFormatError(f"inconsistent list element counts under {node.path}")
+            per_leaf_groups[lp] = groups
+
+        out: list[Any] = []
+        for ei in range(num_elems or 0):
+            elem_slices = {lp: per_leaf_groups[lp][ei] for lp in leaf_paths}
+            if elem_node is rep_node:
+                if elem_node.is_leaf:
+                    _, d, v = elem_slices[elem_node.path][0]
+                    out.append(v if d == elem_node.cur_def else None)
+                else:
+                    out.append({
+                        ch.name: _reconstruct_node(ch, elem_slices, rep_def)
+                        for ch in elem_node.children
+                    })
+            else:
+                if elem_node.repetition_type == REP_OPTIONAL and all(
+                    elem_slices[lp][0][1] < elem_def for lp in leaf_paths
+                ):
+                    out.append(None)
+                else:
+                    out.append(_reconstruct_node(elem_node, elem_slices, rep_def))
+        return out
+
+    if node.repetition_type == REP_OPTIONAL and all(
+        leaf_slices[lp][0][1] < node.cur_def for lp in leaf_paths
+    ):
+        return None
+    return {
+        ch.name: _reconstruct_node(ch, leaf_slices, node.cur_def)
+        for ch in node.children
+    }
+
+
+def _reconstruct_column(
+    col_node: _SchemaNode,
+    col_data: dict[tuple[str, ...], tuple[list[int], list[int], list[Any]]],
+    num_rows: int,
+) -> list[Any]:
+    """Reconstruct a top-level Parquet column (scalar, nested LIST, or nested STRUCT)."""
+
+    if num_rows == 0:
+        return []
+
+    if col_node.is_leaf and col_node.repetition_type != REP_REPEATED:
+        _, defs, values = col_data[col_node.path]
+        max_def = col_node.cur_def
+        it = iter(values)
+        return [next(it) if d == max_def else None for d in defs]
+
+    leaf_map: dict[tuple[str, ...], _SchemaNode] = {}
+    _collect_leaves(col_node, leaf_map)
+    if not leaf_map:
+        return [([] if col_node.is_list else {}) for _ in range(num_rows)]
+
+    row_slices: dict[tuple[str, ...], list[list[tuple[int, int, Any]]]] = {}
+    for lp, ln in leaf_map.items():
+        reps, defs, values = col_data[lp]
+        max_def = ln.cur_def
+        it = iter(values)
+        rows_for_leaf: list[list[tuple[int, int, Any]]] = []
+        for r, d in zip(reps, defs):
+            val = next(it) if d == max_def else None
+            if r == 0 or not rows_for_leaf:
+                rows_for_leaf.append([(r, d, val)])
+            else:
+                rows_for_leaf[-1].append((r, d, val))
+        if len(rows_for_leaf) != num_rows:
+            raise ParquetFormatError(
+                f"column {lp} decoded {len(rows_for_leaf)} rows, expected {num_rows}"
+            )
+        row_slices[lp] = rows_for_leaf
+
+    return [
+        _reconstruct_node(col_node, {lp: row_slices[lp][row_idx] for lp in leaf_map})
+        for row_idx in range(num_rows)
+    ]
+
+
 def _reconstruct_leaf_rows(
     leaf: _SchemaNode,
     reps: list[int],
@@ -691,99 +826,7 @@ def _reconstruct_list_column(
     col_data: dict[tuple[str, ...], tuple[list[int], list[int], list[Any]]],
     num_rows: int,
 ) -> list[Any]:
-    """Reconstruct a top-level LIST column (scalar or struct elements) from Dremel levels."""
-
-    list_def = list_node.cur_def
-    # Determine repeated node and element node (standard 3-level or 2-level Parquet LIST).
-    if len(list_node.children) == 1 and list_node.children[0].repetition_type == REP_REPEATED:
-        rep_node = list_node.children[0]
-        rep_def = rep_node.cur_def
-        if len(rep_node.children) == 1:
-            elem_node = rep_node.children[0]
-        else:
-            elem_node = rep_node
-    else:
-        rep_node = list_node
-        rep_def = list_node.cur_def
-        elem_node = list_node
-    elem_def = elem_node.cur_def
-
-    leaf_nodes: list[_SchemaNode] = []
-    if elem_node.is_leaf:
-        leaf_nodes.append(elem_node)
-    else:
-        for ch in elem_node.children:
-            if ch.is_leaf:
-                leaf_nodes.append(ch)
-            else:
-                leaf_map: dict[tuple[str, ...], _SchemaNode] = {}
-                _collect_leaves(ch, leaf_map)
-                leaf_nodes.extend(leaf_map.values())
-
-    if not leaf_nodes:
-        return [[] for _ in range(num_rows)]
-
-    # Decode each leaf into per-row lists of (def_level, value).
-    per_leaf_lists: list[list[list[tuple[int, Any]] | None]] = []
-    for ln in leaf_nodes:
-        reps, defs, values = col_data[ln.path]
-        max_def = ln.cur_def
-        it = iter(values)
-        rows_for_leaf: list[list[tuple[int, Any]] | None] = []
-        cur_list: list[tuple[int, Any]] | None = None
-        has_started = False
-        for r, d in zip(reps, defs):
-            val = next(it) if d == max_def else None
-            if r == 0:
-                if has_started:
-                    rows_for_leaf.append(cur_list)
-                has_started = True
-                if d < list_def:
-                    cur_list = None
-                elif d < rep_def:
-                    cur_list = []
-                else:
-                    cur_list = [(d, val)]
-            else:
-                if cur_list is None:
-                    cur_list = []
-                cur_list.append((d, val))
-        if has_started:
-            rows_for_leaf.append(cur_list)
-        per_leaf_lists.append(rows_for_leaf)
-
-    if elem_node.is_leaf:
-        out_rows: list[Any] = []
-        for row_items in per_leaf_lists[0]:
-            if row_items is None:
-                out_rows.append(None)
-            else:
-                out_rows.append([val for _, val in row_items])
-        return out_rows
-
-    # Element is a struct with len(leaf_nodes) fields.
-    field_names = [ln.name for ln in leaf_nodes]
-    out_struct_rows: list[Any] = []
-    for row_idx in range(num_rows):
-        first_list = per_leaf_lists[0][row_idx]
-        if first_list is None:
-            out_struct_rows.append(None)
-            continue
-        elems: list[dict[str, Any] | None] = []
-        for elem_idx in range(len(first_list)):
-            # Check if element itself is null (all leaves below elem_def)
-            if elem_node.repetition_type == REP_OPTIONAL and all(
-                per_leaf_lists[li][row_idx][elem_idx][0] < elem_def  # type: ignore[index]
-                for li in range(len(leaf_nodes))
-            ):
-                elems.append(None)
-            else:
-                elems.append({
-                    field_names[li]: per_leaf_lists[li][row_idx][elem_idx][1]  # type: ignore[index]
-                    for li in range(len(leaf_nodes))
-                })
-        out_struct_rows.append(elems)
-    return out_struct_rows
+    return _reconstruct_column(list_node, col_data, num_rows)
 
 
 def _reconstruct_struct_column(
@@ -791,32 +834,7 @@ def _reconstruct_struct_column(
     col_data: dict[tuple[str, ...], tuple[list[int], list[int], list[Any]]],
     num_rows: int,
 ) -> list[Any]:
-    struct_def = struct_node.cur_def
-    leaf_map: dict[tuple[str, ...], _SchemaNode] = {}
-    _collect_leaves(struct_node, leaf_map)
-    leaves = list(leaf_map.values())
-    if not leaves:
-        return [{} for _ in range(num_rows)]
-
-    leaf_defs: list[list[int]] = []
-    leaf_vals: list[list[Any]] = []
-    for ln in leaves:
-        _, defs, values = col_data[ln.path]
-        leaf_defs.append(defs)
-        leaf_vals.append(_reconstruct_leaf_rows(ln, [], defs, values))
-
-    out: list[Any] = []
-    for row_idx in range(num_rows):
-        if struct_node.repetition_type == REP_OPTIONAL and all(
-            leaf_defs[li][row_idx] < struct_def for li in range(len(leaves))
-        ):
-            out.append(None)
-        else:
-            out.append({
-                leaves[li].name: leaf_vals[li][row_idx]
-                for li in range(len(leaves))
-            })
-    return out
+    return _reconstruct_column(struct_node, col_data, num_rows)
 
 
 def read_parquet_bytes_stdlib(data: bytes | bytearray | memoryview) -> list[dict[str, Any]]:

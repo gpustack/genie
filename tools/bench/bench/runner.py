@@ -319,6 +319,7 @@ def plan_arms(
             if spec_mode in ("on", "both"):
                 if (
                     dpath is not None
+                    or model.is_self_speculative
                     or engine == "strata"
                     or (engine == "omlx" and config.omlx_spec_method == "mtp")
                     or kapitsa_uses_mtp
@@ -331,7 +332,11 @@ def plan_arms(
                             dflash2=True,
                             model_path=mpath,
                             draft_path=None
-                            if ((engine == "omlx" and config.omlx_spec_method == "mtp") or kapitsa_uses_mtp)
+                            if (
+                                model.is_self_speculative
+                                or (engine == "omlx" and config.omlx_spec_method == "mtp")
+                                or kapitsa_uses_mtp
+                            )
                             else dpath,
                         )
                     )
@@ -556,6 +561,62 @@ def omlx_model_settings(
     return {"version": 3, "models": {active_model.key: entry}}
 
 
+def resolve_decoding_policy(
+    engine_name: str,
+    model: ModelSpec | None,
+    config: BenchConfig,
+    *,
+    dflash2: bool = False,
+) -> dict[str, object] | None:
+    """Resolve explicit decoding policy metadata for self-speculative diffusion models."""
+
+    if model is None or not model.is_self_speculative:
+        return None
+
+    if not dflash2:
+        width = 1 if engine_name == "genie" else 0
+        penalties = config.clover_penalties or "off"
+        label = f"AR (width={width}, exact, e=8, penalties={penalties})"
+        return {
+            "mode": "ar",
+            "width": width,
+            "acceptance": "exact",
+            "verify_experts": 8,
+            "penalties": penalties,
+            "label": label,
+        }
+
+    width = 16
+    if engine_name == "dllm.cpp":
+        acceptance = "entropy"
+        verify_experts = 6
+        penalties = config.clover_penalties or "on"
+        label = f"self-spec ({acceptance}, e={verify_experts}, penalties={penalties}, c=1, T=0)"
+        return {
+            "mode": "self-spec",
+            "width": width,
+            "acceptance": acceptance,
+            "verify_experts": verify_experts,
+            "penalties": penalties,
+            "concurrency_limit": 1,
+            "temperature": 0.0,
+            "label": label,
+        }
+
+    acceptance = config.clover_acceptance or "entropy"
+    verify_experts = config.clover_verify_experts if config.clover_verify_experts is not None else 8
+    penalties = config.clover_penalties or "on"
+    label = f"self-spec ({acceptance}, e={verify_experts}, penalties={penalties})"
+    return {
+        "mode": "self-spec",
+        "width": width,
+        "acceptance": acceptance,
+        "verify_experts": verify_experts,
+        "penalties": penalties,
+        "label": label,
+    }
+
+
 def server_command(
     engine: BuiltEngine,
     model_path: Path,
@@ -594,9 +655,10 @@ def server_command(
             str(config.context_length),
         ]
         if dflash2:
-            if draft_path is None:
+            if draft_path is not None:
+                cmd.extend(["--speculative", str(draft_path)])
+            elif not active_model.is_self_speculative:
                 raise ValueError("genie dflash2 mode requires draft_path")
-            cmd.extend(["--speculative", str(draft_path)])
         else:
             cmd.append("--no-speculative")
         if config.align_concurrency:
@@ -640,8 +702,55 @@ def server_command(
                 ])
         else:
             cmd.append("--no-prefix-cache")
-        env_overrides = {"GENIE_SPEC_FORCE": "1"} if (dflash2 and config.force_drafter) else {}
+        env_overrides: dict[str, str] = (
+            {"GENIE_SPEC_FORCE": "1"} if (dflash2 and draft_path is not None and config.force_drafter) else {}
+        )
+        if active_model.is_self_speculative:
+            if config.clover_acceptance is not None:
+                env_overrides["GENIE_CLOVER_ACCEPTANCE"] = config.clover_acceptance
+            if config.clover_verify_experts is not None:
+                env_overrides["GENIE_CLOVER_VERIFY_EXPERTS"] = str(config.clover_verify_experts)
+            if config.clover_penalties is not None:
+                env_overrides["GENIE_CLOVER_PENALTIES"] = config.clover_penalties
         return cmd, model_path.name, env_overrides
+
+    if name == "dllm.cpp":
+        if not config.dry_run and not model_path.is_file():
+            raise FileNotFoundError(
+                f"dllm.cpp requires an existing GGUF file, but {model_path} was not found. "
+                "Pass --model-dir dllm.cpp=/path/to/model.gguf or download the GGUF."
+            )
+        # llama-server --spec-type self requires one active slot (-np 1) and greedy temperature=0.
+        max_conc = 1 if dflash2 else (_effective_max_concurrency(config) if config.align_concurrency else 1)
+        llama_ctx = (
+            config.context_length
+            if dflash2
+            else (config.context_length * max_conc if config.align_concurrency else config.context_length)
+        )
+        cmd = [
+            exe,
+            "-m",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-c",
+            str(llama_ctx),
+            "-ngl",
+            "99",
+            "-fa",
+            "auto",
+            "-np",
+            str(max_conc),
+        ]
+        if dflash2:
+            cmd.extend(["--spec-type", "self"])
+            if config.clover_penalties == "off":
+                cmd.extend(["--spec-self-think-end-bias", "0", "--spec-self-length-bias", "0"])
+        if not prefix_cache:
+            cmd.extend(["-cram", "0", "-sps", "0", "--no-context-shift"])
+        return cmd, model_path.name, {}
 
     if name == "llama.cpp":
         max_conc = _effective_max_concurrency(config) if config.align_concurrency else 1
@@ -969,6 +1078,8 @@ def describe_arm_alignment(
     cmd: list[str],
     config: BenchConfig,
     prefix_cache: bool,
+    *,
+    dflash2: bool = False,
 ) -> dict[str, str]:
     """Summarize resolved precision, acceleration, cache, and concurrency alignment."""
 
@@ -978,6 +1089,7 @@ def describe_arm_alignment(
     kapitsa_default_prof = model_spec.kapitsa_default_profile if model_spec is not None else "precise"
     max_conc = _effective_max_concurrency(config)
     prefix_str = "on" if prefix_cache else "off"
+    policy = resolve_decoding_policy(engine_name, model_spec, config, dflash2=dflash2)
 
     if engine_name == "genie":
         kv = config.genie_kv_format or "bf16"
@@ -1007,7 +1119,7 @@ def describe_arm_alignment(
             if config.genie_no_ane_accelerate:
                 parts.append("GPU-only")
             basis = f"custom ({' / '.join(parts)})"
-        return {
+        out = {
             "config_basis": basis,
             "kv_format": kv,
             "state_format": state_desc,
@@ -1020,6 +1132,32 @@ def describe_arm_alignment(
                 else prefix_str
             ),
             "concurrency": conc,
+            "flags": _compact_server_flags(cmd),
+        }
+        if policy is not None:
+            out["decoding_policy"] = str(policy["label"])
+            out["config_basis"] = f"{basis} [{policy['label']}]"
+        return out
+
+    if engine_name == "dllm.cpp":
+        is_self = "--spec-type" in cmd and "self" in cmd
+        conc_desc = (
+            "1 (c=1, T=0 required for --spec-type self)"
+            if is_self
+            else (str(max_conc) if config.align_concurrency else "default (1)")
+        )
+        policy_label = str(policy["label"]) if policy is not None else ("self-spec (entropy, e=6)" if is_self else "AR")
+        basis = f"factory (f16 KV / Metal GPU / {policy_label})"
+        return {
+            "config_basis": basis,
+            "kv_format": "f16",
+            "state_format": "fp32 live (native)" if has_gdn_state else "n/a",
+            "activation_format": "default",
+            "verify_rows": policy_label,
+            "ane": "off (Metal GPU)",
+            "prefix_cache": prefix_str if prefix_cache else "off (-cram 0 -sps 0)",
+            "concurrency": conc_desc,
+            "decoding_policy": policy_label,
             "flags": _compact_server_flags(cmd),
         }
 
@@ -1191,6 +1329,9 @@ def wait_server_ready(port: int, proc: subprocess.Popen, timeout_s: float) -> st
                     hresp = hconn.getresponse()
                     hbody = hresp.read()
                     hconn.close()
+                    if hresp.status == 503:
+                        time.sleep(0.25)
+                        continue
                     if hresp.status == 200:
                         hdata = json.loads(hbody.decode("utf-8"))
                         if isinstance(hdata, dict) and (
@@ -1508,7 +1649,10 @@ def benchmark_engine(
             dflash2=active_arm.dflash2,
         )
         alignment = describe_arm_alignment(
-            engine.name, active_model.key, cmd, config, need_prefix_cache
+            engine.name, active_model.key, cmd, config, need_prefix_cache, dflash2=active_arm.dflash2
+        )
+        policy = resolve_decoding_policy(
+            engine.name, active_model, config, dflash2=active_arm.dflash2
         )
         env_prefix = " ".join(f"{k}={v}" for k, v in env_overrides.items())
         rendered = f"{env_prefix} {' '.join(cmd)}".strip()
@@ -1534,7 +1678,7 @@ def benchmark_engine(
                 f"[bench] [dry-run] [agentx] ({active_model.key}) "
                 f"{active_arm.display_name} $ {' '.join(agentx_cmd)}"
             )
-        return {
+        out_dry = {
             **row_base,
             "config_basis": alignment["config_basis"],
             "alignment": alignment,
@@ -1544,6 +1688,9 @@ def benchmark_engine(
             "metrics": {},
             "samples": [],
         }
+        if policy is not None:
+            out_dry["decoding_policy"] = policy
+        return out_dry
 
     log_dir.mkdir(parents=True, exist_ok=True)
     port = free_loopback_port()
@@ -1627,8 +1774,16 @@ def benchmark_engine(
         kapitsa_home_dir=kapitsa_home_dir,
     )
     alignment = describe_arm_alignment(
-        engine.name, active_model.key, cmd, config, need_prefix_cache
+        engine.name, active_model.key, cmd, config, need_prefix_cache, dflash2=active_arm.dflash2
     )
+    policy = resolve_decoding_policy(
+        engine.name, active_model, config, dflash2=active_arm.dflash2
+    )
+    if not engine.executable.is_file() and engine.name == "dllm.cpp":
+        raise FileNotFoundError(
+            f"dllm.cpp server binary not found at {engine.executable}; "
+            "build llama-server from DiffuSpace/dllm.cpp or pass --engine-bin dllm.cpp=/path/to/llama-server / DLLM_CPP_BIN."
+        )
     log_name = f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}-server.log"
     log_path = log_dir / log_name
     proc_env = {**os.environ, **env_overrides} if env_overrides else None
@@ -2236,6 +2391,8 @@ def benchmark_engine(
         "metrics": metrics,
         "samples": [asdict(s) for s in samples],
     }
+    if policy is not None:
+        row_out["decoding_policy"] = policy
     if eval_items:
         row_out["eval_items"] = eval_items
     return row_out

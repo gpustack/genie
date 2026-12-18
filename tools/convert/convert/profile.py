@@ -26,6 +26,13 @@ from .models import (
     resolve_model_adapter_by_architecture,
     text_config_of,
 )
+from .models.clover import (
+    CLOVER_ARCHITECTURE,
+    CLOVER_CRATE_PATH,
+    CLOVER_MODEL_TYPE,
+    CLOVER_REQUIRED_TEXT_FIELDS,
+    is_clover_config,
+)
 from .models.inkling2 import (
     INKLING2_ARCHITECTURE,
     INKLING2_CRATE_PATH,
@@ -228,6 +235,10 @@ def build_profile(
 
 __all__ = [
     "ARCHITECTURE",
+    "CLOVER_ARCHITECTURE",
+    "CLOVER_CRATE_PATH",
+    "CLOVER_MODEL_TYPE",
+    "CLOVER_REQUIRED_TEXT_FIELDS",
     "CONV_TRANSPOSE_TARGETS",
     "CRATE_PATH",
     "ConfigError",
@@ -259,6 +270,7 @@ __all__ = [
     "VISION_MODEL_TYPES",
     "build_profile",
     "classification_from_index",
+    "is_clover_config",
     "is_inkling2_config",
     "is_minicpm5_config",
     "is_qwen3_5_config",

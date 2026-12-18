@@ -22,7 +22,7 @@ import os
 import re
 from pathlib import Path
 
-from .models import QWEN3_5, resolve_model_adapter_by_type
+from .models import QWEN3_5, ConfigError, resolve_model_adapter, resolve_model_adapter_by_type
 from .models.qwen3_5 import JOINT_HEAD_CONFIG_NAME, JOINT_HEAD_WEIGHTS_NAME
 from .validate import validate_output
 
@@ -635,9 +635,25 @@ def _prepare_model_card_for_upload(out: Path, repo_id: str) -> None:
     )
     if preserve_sensitive is None:
         preserve_sensitive = meta.get("preserve_sensitive")
+    adapter = None
+    if isinstance(config_doc, dict):
+        try:
+            adapter = resolve_model_adapter(config_doc)
+        except ConfigError:
+            adapter = None
+    fallback_source = (
+        adapter.default_source_repo
+        if adapter is not None and adapter.default_source_repo is not None
+        else out.name
+    )
+    fallback_license = (
+        adapter.default_license
+        if adapter is not None and adapter.default_license is not None
+        else None
+    )
     ensure_model_card(
         out,
-        source_label=out.name,
+        source_label=fallback_source,
         quantization=quant,
         method=method,
         preserve_sensitive=preserve_sensitive,
@@ -647,6 +663,7 @@ def _prepare_model_card_for_upload(out: Path, repo_id: str) -> None:
             else None
         ),
         repo_id=repo_id,
+        source_license=fallback_license,
         model_type=(
             config_doc.get("model_type") if isinstance(config_doc, dict) else None
         ),

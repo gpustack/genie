@@ -36,6 +36,11 @@ from .models import (
     resolve_model_adapter,
     resolve_model_adapter_by_type,
 )
+from .models.clover import (
+    CLOVER_MANIFEST_PATH,
+    CLOVER_MODEL_TYPE,
+    CLOVER_QUANTIZED_CLASSES,
+)
 from .models.inkling2 import (
     INKLING2_MANIFEST_PATH,
     INKLING2_MODEL_TYPE,

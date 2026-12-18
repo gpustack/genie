@@ -1,0 +1,55 @@
+version = 1
+model_type = "clover_moe"
+mode = "affine"
+bits = 4
+group_size = 64
+
+moe_expert_projection = [
+    "model.layers.*.mlp.switch_mlp.gate_proj.weight",
+    "model.layers.*.mlp.switch_mlp.up_proj.weight",
+    "model.layers.*.mlp.switch_mlp.down_proj.weight",
+]
+
+linear_attention_projection = [
+    "model.layers.*.linear_attn.in_proj_qkv.weight",
+    "model.layers.*.linear_attn.in_proj_z.weight",
+    "model.layers.*.linear_attn.out_proj.weight",
+]
+
+full_attention_projection = [
+    "model.layers.*.self_attn.q_proj.weight",
+    "model.layers.*.self_attn.k_proj.weight",
+    "model.layers.*.self_attn.v_proj.weight",
+    "model.layers.*.self_attn.o_proj.weight",
+]
+
+shared_expert_projection = [
+    "model.layers.*.mlp.shared_expert.gate_proj.weight",
+    "model.layers.*.mlp.shared_expert.up_proj.weight",
+    "model.layers.*.mlp.shared_expert.down_proj.weight",
+]
+
+embedding_and_head = [
+    "model.embed_tokens.weight",
+    "lm_head.weight",
+]
+
+preserve = [
+    "model.norm.weight",
+    "model.layers.*.input_layernorm.weight",
+    "model.layers.*.post_attention_layernorm.weight",
+    "model.layers.*.self_attn.q_norm.weight",
+    "model.layers.*.self_attn.k_norm.weight",
+    "model.layers.*.linear_attn.conv1d.weight",
+    "model.layers.*.linear_attn.conv_right_weight",
+    "model.layers.*.linear_attn.A_log",
+    "model.layers.*.linear_attn.dt_bias",
+    "model.layers.*.linear_attn.bd_softmax_logit_scale",
+    "model.layers.*.linear_attn.bd_softmax_history_bias",
+    "model.layers.*.linear_attn.bd_softmax_history_c",
+    "model.layers.*.linear_attn.in_proj_a.weight",
+    "model.layers.*.linear_attn.in_proj_b.weight",
+    "model.layers.*.linear_attn.norm.weight",
+    "model.layers.*.mlp.gate.weight",
+    "model.layers.*.mlp.shared_expert_gate.weight",
+]

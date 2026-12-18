@@ -217,6 +217,12 @@ class ModelAdapter:
     )
     card_preserved_items: tuple[str, ...] = ("`A_log`", "`dt_bias`", "`conv1d`")
     include_mlx_framework_tag: bool = True
+    validate_output: Callable[
+        [Path, dict, dict[str, tuple[str, str, int, tuple[int, ...]]]],
+        list[tuple[str, str, str]],
+    ] | None = None
+    default_source_repo: str | None = None
+    default_license: str | None = None
 
     def matches_config(self, config: dict) -> bool:
         """Return True when `config` identifies this model architecture."""
@@ -240,18 +246,20 @@ class ModelAdapter:
         return self.runtime_files_for_config(config)
 
 
-from . import inkling2, minicpm5, qwen3_5, qwen4  # noqa: E402
+from . import clover, inkling2, minicpm5, qwen3_5, qwen4  # noqa: E402
 
 QWEN3_5 = qwen3_5.ADAPTER
 INKLING2 = inkling2.ADAPTER
 MINICPM5 = minicpm5.ADAPTER
 QWEN4 = qwen4.ADAPTER
+CLOVER = clover.ADAPTER
 
 MODEL_ADAPTERS: tuple[ModelAdapter, ...] = (
     QWEN3_5,
     INKLING2,
     MINICPM5,
     QWEN4,
+    CLOVER,
 )
 
 SUPPORTED_ARCHITECTURES: tuple[str, ...] = tuple(
@@ -310,6 +318,7 @@ def resolve_model_adapter(config: dict) -> ModelAdapter:
 
 
 __all__ = [
+    "CLOVER",
     "CONVERT_ROOT",
     "ConfigError",
     "DiscoveredSources",

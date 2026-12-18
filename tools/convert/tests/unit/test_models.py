@@ -4,6 +4,7 @@ import importlib
 import unittest
 
 from convert.convert.models import (
+    CLOVER,
     INKLING2,
     MINICPM5,
     MODEL_ADAPTERS,
@@ -16,11 +17,11 @@ from convert.convert.models import (
 
 
 class ModelAdapterRegistryTest(unittest.TestCase):
-    def test_registry_contains_all_four_architectures_symmetrically(self):
-        self.assertEqual(MODEL_ADAPTERS, (QWEN3_5, INKLING2, MINICPM5, QWEN4))
+    def test_registry_contains_all_five_architectures_symmetrically(self):
+        self.assertEqual(MODEL_ADAPTERS, (QWEN3_5, INKLING2, MINICPM5, QWEN4, CLOVER))
         self.assertEqual(
             [adapter.name for adapter in MODEL_ADAPTERS],
-            ["qwen3_5", "inkling2", "minicpm5", "qwen4"],
+            ["qwen3_5", "inkling2", "minicpm5", "qwen4", "clover"],
         )
         for adapter in MODEL_ADAPTERS:
             with self.subTest(adapter=adapter.name):
@@ -79,6 +80,14 @@ class ModelAdapterRegistryTest(unittest.TestCase):
             ),
             ({"model_type": "qwen4_moe"}, QWEN4),
             ({"model_type": "qwen4_moe_text"}, QWEN4),
+            (
+                {
+                    "architectures": ["CloverMoeModelLM"],
+                    "model_type": "clover_moe",
+                },
+                CLOVER,
+            ),
+            ({"model_type": "clover_moe"}, CLOVER),
         )
         for config, expected in cases:
             with self.subTest(config=config):
@@ -107,6 +116,7 @@ class ModelAdapterRegistryTest(unittest.TestCase):
         self.assertIs(resolve_model_adapter_by_type("minicpm5_moe"), MINICPM5)
         self.assertIs(resolve_model_adapter_by_type("qwen4_moe"), QWEN4)
         self.assertIs(resolve_model_adapter_by_type("qwen4_moe_text"), QWEN4)
+        self.assertIs(resolve_model_adapter_by_type("clover_moe"), CLOVER)
         self.assertIsNone(resolve_model_adapter_by_type("unknown"))
         self.assertIsNone(resolve_model_adapter_by_type(None))
 

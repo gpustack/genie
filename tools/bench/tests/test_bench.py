@@ -380,6 +380,7 @@ class BenchSuiteTests(unittest.TestCase):
                 [(a.display_name, a.variant, a.dflash2, a.skip_reason) for a in arms_off],
                 [
                     ("genie", "baseline", False, None),
+                    ("dllm.cpp", "baseline", False, "dllm.cpp only supports block-diffusion models (clover_moe)"),
                     ("llama.cpp", "baseline", False, None),
                     ("mlx-lm", "baseline", False, None),
                     ("mlx-vlm", "baseline", False, None),
@@ -405,6 +406,7 @@ class BenchSuiteTests(unittest.TestCase):
                 [(a.display_name, a.variant, a.dflash2, bool(a.skip_reason)) for a in arms_on],
                 [
                     ("genie+dflash2", "dflash2", True, False),
+                    ("dllm.cpp", "baseline", False, True),
                     ("llama.cpp+dflash2", "dflash2", True, False),
                     ("mlx-lm", "dflash2", False, True),
                     ("mlx-vlm", "dflash2", False, True),
@@ -427,6 +429,7 @@ class BenchSuiteTests(unittest.TestCase):
                 [
                     "genie",
                     "genie+dflash2",
+                    "dllm.cpp",
                     "llama.cpp",
                     "llama.cpp+dflash2",
                     "mlx-lm",
@@ -1713,6 +1716,7 @@ class BenchSuiteTests(unittest.TestCase):
                 [
                     "genie",
                     "genie+dflash2",
+                    "dllm.cpp",
                     "llama.cpp",
                     "llama.cpp+dflash2",
                     "mlx-lm",

@@ -137,11 +137,18 @@ def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
         print(f"[models] reuse cached GGUF: {target}")
         return target
 
+    for snap in _hf_snapshot_candidates(model.gguf_repo):
+        if is_gguf_ready(snap, model.gguf_file):
+            linked = _link_hf_snapshot(target, snap / model.gguf_file, dry_run=config.dry_run)
+            print(f"[models] reuse cached GGUF from HF Hub cache: {linked}")
+            return linked
+
     cli = _hf_cli(dry_run=config.dry_run)
     if cli is None:
         raise RuntimeError(
             "Neither `hf` nor `huggingface-cli` was found on PATH. "
-            "Install huggingface_hub (`uv tool install huggingface_hub`) or pass --model-dir llama.cpp=/path/to/model.gguf."
+            "Install huggingface_hub (`uv tool install huggingface_hub`) or pass "
+            "--model-dir llama.cpp=/path/to/model.gguf / --model-dir dllm.cpp=/path/to/model.gguf."
         )
     if not config.dry_run:
         dest.mkdir(parents=True, exist_ok=True)
@@ -189,7 +196,14 @@ def ensure_mmproj(config: BenchConfig, model: ModelSpec) -> Path | None:
 def _cached_mlx_dir(config: BenchConfig, model: ModelSpec) -> Path | None:
     """Return an existing ready MLX directory (`mlx`, `mlx-q4-dynamic`, or `q4-dynamic`)."""
 
-    for fmt_name in ("mlx", "mlx-q4-dynamic", "q4-dynamic"):
+    if config.mlx_variant:
+        for fmt_name in (f"mlx-{config.mlx_variant}", config.mlx_variant):
+            candidate = config.paths.model_format_dir(fmt_name, model.key)
+            if is_mlx_ready(candidate):
+                return candidate
+        return None
+
+    for fmt_name in ("mlx", "mlx-q4-dynamic", "q4-dynamic", "mlx-4bit-dynamic", "4bit-dynamic"):
         candidate = config.paths.model_format_dir(fmt_name, model.key)
         if is_mlx_ready(candidate):
             return candidate
@@ -214,15 +228,17 @@ def ensure_mlx(config: BenchConfig, model: ModelSpec) -> Path:
         print(f"[models] reuse cached MLX model: {cached}")
         return cached
 
-    dest = config.paths.model_format_dir("mlx", model.key)
-    if not model.mlx_repo:
+    fmt_dir = f"mlx-{config.mlx_variant}" if config.mlx_variant else "mlx"
+    dest = config.paths.model_format_dir(fmt_dir, model.key)
+    repo = model.resolve_mlx_repo(config.mlx_variant) if config.mlx_variant else model.mlx_repo
+    if not repo:
         if config.dry_run:
             return dest
         raise RuntimeError(
             f"No upstream mlx_repo configured for {model.key}; "
             f"pass --model-dir genie=/path/to/{model.key}."
         )
-    for snap in _hf_snapshot_candidates(model.mlx_repo):
+    for snap in _hf_snapshot_candidates(repo):
         if is_mlx_ready(snap):
             linked = _link_hf_snapshot(dest, snap, dry_run=config.dry_run)
             print(f"[models] reuse cached MLX model from HF Hub cache: {linked}")
@@ -235,15 +251,18 @@ def ensure_mlx(config: BenchConfig, model: ModelSpec) -> Path:
         )
     if not config.dry_run:
         dest.mkdir(parents=True, exist_ok=True)
-    _run([*cli, model.mlx_repo, "--local-dir", str(dest)], dry_run=config.dry_run)
+    _run([*cli, repo, "--local-dir", str(dest)], dry_run=config.dry_run)
     if not config.dry_run:
         if not is_mlx_ready(dest):
             raise RuntimeError(f"MLX download completed but required files are missing in {dest}")
-        _write_marker(dest, {"format": "mlx", "repo": model.mlx_repo})
+        _write_marker(dest, {"format": fmt_dir, "repo": repo})
     return dest
 
 
 def ensure_genie(config: BenchConfig, model: ModelSpec) -> Path:
+    if config.mlx_variant:
+        return ensure_mlx(config, model)
+
     dest = config.paths.model_format_dir("genie", model.key)
     if is_genie_ready(dest):
         print(f"[models] reuse cached Genie Q4G64 model: {dest}")
@@ -697,7 +716,7 @@ def prepare_drafts(
     """Ensure DFlash2 / DFly2 drafters needed by selected engines and `speculative_mode` are cached."""
 
     active_model = model or config.model
-    if active_model.is_decision_model:
+    if active_model.is_decision_model or active_model.is_self_speculative:
         return {engine: None for engine in config.engines}
     resolved: dict[str, Path | None] = {}
     memo_by_fmt: dict[str, Path | None] = {}

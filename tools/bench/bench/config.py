@@ -10,15 +10,19 @@ import subprocess
 
 
 DEFAULT_BENCH_HOME = Path.home() / ".cache" / "genie-bench"
-ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark", "uzu", "splash", "strata", "omlx", "kapitsa")
+ALL_ENGINES = ("genie", "dllm.cpp", "llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark", "uzu", "splash", "strata", "omlx", "kapitsa")
 STRATA_PRESETS = ("default", "m5-exact", "m5-fast")
 OMLX_KV_FORMATS = ("bf16", "affine8", "affine4", "turboquant")
 OMLX_SPEC_METHODS = ("dflash2", "mtp")
 KAPITSA_PROFILES = ("precise", "fast")
+MLX_DYNAMIC_VARIANTS = ("4bit-dynamic", "5bit-dynamic", "8bit-dynamic")
+CLOVER_ACCEPTANCE_POLICIES = ("entropy", "exact")
+CLOVER_VERIFY_EXPERTS_CHOICES = (6, 8)
+CLOVER_PENALTY_MODES = ("on", "off")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
-EVAL_SUITES = ("seceval", "humaneval", "math500", "aime2024")
+EVAL_SUITES = ("seceval", "humaneval", "math500", "aime2024", "gpqa-diamond", "zebralogic")
 DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge")
 DECISION_PERF_SUITES = ("systemone",)
 DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
@@ -232,8 +236,12 @@ class ModelSpec:
     dflash2_bf16_repo: str = ""
     # Bundled speculator subdirectory inside target checkpoint (e.g. "dfly" for hy_v4_flash)
     bundled_speculator_subdir: str = ""
-    # Speculative variant label used in arm names and tables ("dflash2" or "dfly2")
+    # Speculative variant label used in arm names and tables ("dflash2", "dfly2", or "self-spec")
     speculator_label: str = "dflash2"
+    # Optional named MLX dynamic checkpoint variants (`(variant_name, hf_repo)` pairs)
+    mlx_variant_repos: tuple[tuple[str, str], ...] = ()
+    # Explicit decoding policy labels keyed by `"<engine>:<variant>"`
+    default_decoding_policies: tuple[tuple[str, str], ...] = ()
     # Model-specific unsupported engines / DFlash2 modes (`(engine, reason)` pairs)
     unsupported_engines: tuple[tuple[str, str], ...] = ()
     unsupported_dflash2_engines: tuple[tuple[str, str], ...] = ()
@@ -241,6 +249,7 @@ class ModelSpec:
     has_gdn_cached_state: bool = False
     is_sparse_moe: bool = False
     is_decision_model: bool = False
+    is_self_speculative: bool = False
     default_suites: tuple[str, ...] = ()
     kapitsa_uses_mtp: bool = False
     kapitsa_default_profile: str = "precise"
@@ -255,6 +264,24 @@ class ModelSpec:
         for name, reason in self.unsupported_dflash2_engines:
             if name == engine:
                 return reason
+        return None
+
+    def resolve_mlx_repo(self, variant: str | None = None) -> str:
+        if variant is None:
+            return self.mlx_repo
+        for name, repo in self.mlx_variant_repos:
+            if name == variant:
+                return repo
+        raise ValueError(
+            f"model {self.key!r} has no MLX variant {variant!r}; "
+            f"available: {[name for name, _ in self.mlx_variant_repos]}"
+        )
+
+    def decoding_policy_for(self, engine: str, variant: str) -> str | None:
+        lookup = f"{engine}:{variant}"
+        for key, desc in self.default_decoding_policies:
+            if key == lookup:
+                return desc
         return None
 
 
@@ -279,6 +306,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         dflash2_bf16_repo="incoai/Qwen3.8-27B-DFlash2",
         has_gdn_cached_state=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
     ),
@@ -294,6 +322,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         splash_model="unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
         has_gdn_cached_state=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
     ),
@@ -309,6 +338,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         splash_model="unsloth/Qwen3.5-27B-GGUF:Q4_K_M",
         has_gdn_cached_state=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
     ),
@@ -325,6 +355,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         dflash2_bf16_repo="incoai/Qwen3.6-35B-A3B-DFlash2",
         has_gdn_cached_state=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
     ),
@@ -345,6 +376,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         is_sparse_moe=True,
         kapitsa_default_profile="fast",
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("mlx-lm", "mlx-lm does not support inkling2_loop architecture"),
             ("uzu", "uzu does not support inkling2_loop architecture"),
         ),
@@ -375,6 +407,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         speculator_label="dfly2",
         is_sparse_moe=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             (
                 "llama.cpp",
                 "llama.cpp does not support hy_v4_flash architecture (MLA + DSA + Engram)",
@@ -418,6 +451,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         splash_model="",
         is_sparse_moe=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("mlx-lm", "mlx-lm does not support minicpm5_moe architecture"),
             ("mlx-dspark", "mlx-dspark does not support minicpm5_moe architecture"),
             ("uzu", "uzu does not support minicpm5_moe architecture"),
@@ -442,6 +476,7 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         has_gdn_cached_state=True,
         kapitsa_uses_mtp=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("uzu", "uzu does not support qwen4_moe architecture"),
             ("mlx-dspark", "mlx-dspark does not support qwen4_moe architecture"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
@@ -462,9 +497,40 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         has_gdn_cached_state=True,
         kapitsa_uses_mtp=True,
         unsupported_engines=(
+            ("dllm.cpp", "dllm.cpp only supports block-diffusion models (clover_moe)"),
             ("uzu", "uzu does not support qwen4_moe architecture"),
             ("mlx-dspark", "mlx-dspark does not support qwen4_moe architecture"),
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
+    ),
+    "clover-35b-a3b": ModelSpec(
+        key="clover-35b-a3b",
+        display_name="Clover-35B-A3B-Preview (MLX dynamic)",
+        gguf_repo="Diffuspace/Clover-35B-A3B-Preview-GGUF",
+        gguf_file="Clover-35B-A3B-Preview-Q4_0.gguf",
+        mlx_repo="gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic",
+        base_repo="Diffuspace/Clover-35B-A3B-Preview",
+        mlx_variant_repos=(
+            ("4bit-dynamic", "gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic"),
+            ("5bit-dynamic", "gpustack/Clover-35B-A3B-Preview-MLX-5bit-dynamic"),
+            ("8bit-dynamic", "gpustack/Clover-35B-A3B-Preview-MLX-8bit-dynamic"),
+        ),
+        speculator_label="self-spec",
+        has_gdn_cached_state=True,
+        is_self_speculative=True,
+        default_decoding_policies=(
+            ("genie:baseline", "AR (width=1, exact, e=8, penalties=off)"),
+            ("genie:self-spec", "self-spec (width=16, entropy, e=8, coreset_top_p=0.9, penalties=on)"),
+            ("dllm.cpp:baseline", "AR (width=0, exact, e=8, penalties=off)"),
+            ("dllm.cpp:self-spec", "self-spec (width=16, entropy, e=6, coreset_top_p=0.9, penalties=on, c=1, T=0)"),
+        ),
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support clover_moe block-diffusion architecture",
+            )
+            for eng in ALL_ENGINES
+            if eng not in ("genie", "dllm.cpp")
         ),
     ),
     "clef-flash": ModelSpec(
@@ -516,6 +582,16 @@ ENGINE_REPOS: dict[str, EngineRepo] = {
         kv_cache_default="bf16/bf16 (GDN fp32)",
         default_concurrency="8 (auto batch/spec)",
         vision_support="native",
+    ),
+    "dllm.cpp": EngineRepo(
+        name="dllm.cpp",
+        repo_url="https://github.com/DiffuSpace/dllm.cpp.git",
+        model_format="gguf",
+        dflash2_mode="toggleable",
+        draft_format="",
+        kv_cache_default="f16/f16",
+        default_concurrency="1 (--spec-type self -np 1)",
+        vision_support="unsupported",
     ),
     "llama.cpp": EngineRepo(
         name="llama.cpp",
@@ -695,6 +771,10 @@ class BenchConfig:
     genie_mask_eos_on_ignore_eos: bool = False
     genie_prefix_cache_cold: bool = False
     genie_prefix_cache_disk_quota: str = "8g"
+    mlx_variant: str | None = None
+    clover_acceptance: str | None = None
+    clover_verify_experts: int | None = None
+    clover_penalties: str | None = None
     agentx_dataset: str = DEFAULT_AGENTX_DATASET
     agentx_duration_s: int = DEFAULT_AGENTX_DURATION_S
     agentx_concurrency: int = DEFAULT_AGENTX_CONCURRENCY
@@ -767,6 +847,10 @@ class BenchConfig:
         genie_mask_eos_on_ignore_eos: bool = False,
         genie_prefix_cache_cold: bool = False,
         genie_prefix_cache_disk_quota: str = "8g",
+        mlx_variant: str | None = None,
+        clover_acceptance: str | None = None,
+        clover_verify_experts: int | None = None,
+        clover_penalties: str | None = None,
         agentx_dataset: str = DEFAULT_AGENTX_DATASET,
         agentx_duration_s: int = DEFAULT_AGENTX_DURATION_S,
         agentx_concurrency: int = DEFAULT_AGENTX_CONCURRENCY,
@@ -835,6 +919,22 @@ class BenchConfig:
             raise ValueError(
                 f"invalid genie_cached_state_format {genie_cached_state_format!r}; "
                 f"expected one of {GENIE_CACHED_STATE_FORMATS}"
+            )
+        if mlx_variant is not None and mlx_variant not in MLX_DYNAMIC_VARIANTS:
+            raise ValueError(
+                f"invalid mlx_variant {mlx_variant!r}; expected one of {MLX_DYNAMIC_VARIANTS}"
+            )
+        if clover_acceptance is not None and clover_acceptance not in CLOVER_ACCEPTANCE_POLICIES:
+            raise ValueError(
+                f"invalid clover_acceptance {clover_acceptance!r}; expected one of {CLOVER_ACCEPTANCE_POLICIES}"
+            )
+        if clover_verify_experts is not None and clover_verify_experts not in CLOVER_VERIFY_EXPERTS_CHOICES:
+            raise ValueError(
+                f"invalid clover_verify_experts {clover_verify_experts!r}; expected one of {CLOVER_VERIFY_EXPERTS_CHOICES}"
+            )
+        if clover_penalties is not None and clover_penalties not in CLOVER_PENALTY_MODES:
+            raise ValueError(
+                f"invalid clover_penalties {clover_penalties!r}; expected one of {CLOVER_PENALTY_MODES}"
             )
         if strata_preset not in STRATA_PRESETS:
             raise ValueError(
@@ -973,6 +1073,10 @@ class BenchConfig:
         self.genie_mask_eos_on_ignore_eos = genie_mask_eos_on_ignore_eos
         self.genie_prefix_cache_cold = bool(genie_prefix_cache_cold)
         self.genie_prefix_cache_disk_quota = str(genie_prefix_cache_disk_quota)
+        self.mlx_variant = mlx_variant
+        self.clover_acceptance = clover_acceptance
+        self.clover_verify_experts = clover_verify_experts
+        self.clover_penalties = clover_penalties
         self.agentx_dataset = agentx_dataset
         self.agentx_duration_s = int(agentx_duration_s)
         self.agentx_concurrency = int(agentx_concurrency)

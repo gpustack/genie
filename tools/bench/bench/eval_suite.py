@@ -90,6 +90,20 @@ DATASET_MANIFESTS: dict[str, DatasetManifest] = {
         sha256="bb09723e15ef951d5194306efc56440be5ec88af43cf3095ad95db221624b557",
         fmt="parquet",
     ),
+    "gpqa-diamond": DatasetManifest(
+        name="gpqa-diamond",
+        url="https://huggingface.co/datasets/fingertap/GPQA-Diamond/resolve/68be7564497676e07a77a042fdb587deb88c51c3/test/gpqa_diamond.parquet",
+        filename="gpqa_diamond.parquet",
+        sha256="fdd6e95117cdf87075f56bf673a5bae4680b143bc2d29b486470810122c33f39",
+        fmt="parquet",
+    ),
+    "zebralogic": DatasetManifest(
+        name="zebralogic",
+        url="https://huggingface.co/datasets/WildEval/ZebraLogic/resolve/0a473f5a0054835754ed156d5a79c6ce27178bb1/grid_mode/test-00000-of-00001.parquet",
+        filename="test-00000-of-00001.parquet",
+        sha256="545cd5cce9c54575c7f74769b8f1250b8bb94f5745519c83b99b8db01f95924d",
+        fmt="parquet",
+    ),
 }
 
 
@@ -230,6 +244,50 @@ def _build_eval_item(suite: str, idx: int, row: dict[str, Any]) -> EvalItem | No
             gold=answer,
         )
 
+    if suite == "gpqa-diamond":
+        question = str(row.get("question") or "").strip()
+        answer = str(row.get("answer") or "").strip().upper()
+        if not question or answer not in ("A", "B", "C", "D"):
+            return None
+        prompt = (
+            "Answer the following multiple-choice science question step by step. "
+            'Select the single correct option letter (A, B, C, or D) and put your final answer inside \\boxed{...} or end with "Answer: <LETTER>".\n\n'
+            f"{question}"
+        )
+        return EvalItem(
+            item_id=str(row.get("id") or f"gpqa-diamond_{idx}"),
+            suite=suite,
+            prompt=prompt,
+            gold=answer,
+        )
+
+    if suite == "zebralogic":
+        puzzle = str(row.get("puzzle") or "").strip()
+        solution = row.get("solution")
+        if isinstance(solution, str):
+            solution = json.loads(solution)
+        if not puzzle or not isinstance(solution, dict):
+            return None
+        header = [str(h) for h in (solution.get("header") or [])]
+        grid_rows = [[str(c) for c in r] for r in (solution.get("rows") or [])]
+        if not header or not grid_rows:
+            return None
+        header_json = json.dumps(header)
+        prompt = (
+            "Solve the following logic grid puzzle step by step. "
+            f'Provide the final solution table as a JSON object with keys "header" and "rows" '
+            f"(using exact column headers {header_json}, with rows ordered from House 1 to House {len(grid_rows)}).\n\n"
+            f"{puzzle}"
+        )
+        sol_norm = {"header": header, "rows": grid_rows}
+        return EvalItem(
+            item_id=str(row.get("id") or f"zebralogic_{idx}"),
+            suite=suite,
+            prompt=prompt,
+            gold=json.dumps(sol_norm),
+            meta={"size": str(row.get("size") or ""), "solution": sol_norm},
+        )
+
     raise ValueError(f"unknown eval suite {suite!r}")
 
 
@@ -248,11 +306,12 @@ def _read_dataset_rows_raw(
     if dataset_dir is not None:
         base_dir = Path(dataset_dir).expanduser().resolve()
         candidates = (
-            base_dir / spec.filename,
             base_dir / f"{suite}.parquet",
             base_dir / f"{suite}.jsonl",
             base_dir / f"{suite}.json",
             base_dir / f"{suite}.jsonl.gz",
+            base_dir / suite / spec.filename,
+            base_dir / spec.filename,
         )
         chosen = next((p for p in candidates if p.is_file()), None)
         if chosen is None:
@@ -738,6 +797,226 @@ def grade_seceval(prediction: str, gold: str) -> tuple[bool, str]:
     return bool(candidate) and candidate == gold_norm, candidate
 
 
+def _extract_gpqa_letter_from_boxed(segment: str) -> str:
+    cleaned = re.sub(r"\\(?:text|mathrm|mathbf|textbf|mathit)\s*\{([^{}]*)\}", r"\1", segment)
+    cleaned = cleaned.replace("*", "").replace("_", "").replace("`", "").strip()
+    m = re.fullmatch(r"[\(\[]*([A-D])[\)\]]*\.?", cleaned, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
+    m_lead = re.match(r"^[\(\[]*([A-D])(?:[.)\]:\s].*)?$", cleaned, flags=re.IGNORECASE)
+    if m_lead:
+        return m_lead.group(1).upper()
+    return ""
+
+
+def grade_gpqa_diamond(prediction: str, gold: str) -> tuple[bool, str]:
+    """Extract and grade single-choice A/B/C/D GPQA-Diamond answers."""
+
+    gold_norm = gold.strip().upper()
+    if gold_norm not in ("A", "B", "C", "D"):
+        return False, ""
+
+    candidate = ""
+    boxed = extract_boxed(prediction)
+    if boxed is not None:
+        candidate = _extract_gpqa_letter_from_boxed(boxed)
+
+    if not candidate:
+        norm_pred = prediction.replace("*", "").replace("_", "").replace("`", "")
+        for pat in (
+            r"(?i)(?:final[ \t]+)?answer(?:[ \t]+is)?[ \t]*[:：][ \t]*[\(\[]*([A-D])[\)\]\.]*(?:[ \t]*(?:$|[.\-–—\s]))",
+            r"(?i)(?:the[ \t]+)?(?:correct|final)[ \t]+(?:answer|option|choice)[ \t]+is[ \t]*[:：]?[ \t]*[\(\[]*([A-D])[\)\]\.]*(?:[ \t]*(?:$|[.\-–—\s]))",
+            r"(?i)####[ \t]*[\(\[]*([A-D])[\)\]\.]*(?:\b|$)",
+        ):
+            matches = re.findall(pat, norm_pred)
+            if matches:
+                candidate = matches[-1].upper()
+                break
+
+    if not candidate:
+        lines = [ln.strip() for ln in prediction.splitlines() if ln.strip()]
+        if lines:
+            last = lines[-1].replace("*", "").replace("_", "").replace("`", "").strip()
+            for pat in (
+                r"^[\(\[]*([A-D])[\)\]]*\.?$",
+                r"(?i)^(?:option|choice)[ \t]+[\(\[]*([A-D])[\)\]]*\.?$",
+                r"^([A-D])\.\s+\S.*$",
+            ):
+                m = re.fullmatch(pat, last)
+                if m:
+                    candidate = m.group(1).upper()
+                    break
+
+    return bool(candidate) and candidate == gold_norm, candidate
+
+
+def _norm_zebra_cell(val: Any) -> str:
+    return " ".join(str(val).strip().split()).lower()
+
+
+def _coerce_json_grid(obj: Any) -> dict[str, Any] | None:
+    if isinstance(obj, dict) and isinstance(obj.get("solution"), dict):
+        obj = obj["solution"]
+    if isinstance(obj, dict) and isinstance(obj.get("rows"), list):
+        raw_rows = obj["rows"]
+        raw_header = obj.get("header")
+        if raw_rows and all(isinstance(r, dict) for r in raw_rows):
+            hdr = [str(h) for h in raw_header] if isinstance(raw_header, list) and raw_header else [
+                str(k) for k in raw_rows[0].keys()
+            ]
+            rows = [[str(r.get(h, "")) for h in hdr] for r in raw_rows]
+            return {"header": hdr, "rows": rows}
+        if isinstance(raw_header, list) and all(isinstance(r, list) for r in raw_rows):
+            hdr = [str(h) for h in raw_header]
+            rows = [[str(c) for c in r] for r in raw_rows]
+            return {"header": hdr, "rows": rows}
+    return None
+
+
+def _extract_last_json_grid(text: str) -> dict[str, Any] | None:
+    candidates: list[str] = []
+    blocks = re.findall(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    candidates.extend(blocks)
+    boxed = extract_boxed(text)
+    if boxed is not None:
+        candidates.append(boxed)
+
+    for cand in reversed(candidates):
+        try:
+            parsed = json.loads(cand.strip())
+            grid = _coerce_json_grid(parsed)
+            if grid is not None:
+                return grid
+        except ValueError:
+            pass
+
+    decoder = json.JSONDecoder()
+    last_grid: dict[str, Any] | None = None
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            grid = _coerce_json_grid(obj)
+            if grid is not None:
+                last_grid = grid
+            idx = end
+        except ValueError:
+            idx = pos + 1
+    return last_grid
+
+
+def _extract_last_markdown_grid(text: str) -> dict[str, Any] | None:
+    lines = text.splitlines()
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if "|" in s and (s.startswith("|") or s.count("|") >= 2):
+            cur.append(s)
+        else:
+            if cur:
+                blocks.append(cur)
+                cur = []
+    if cur:
+        blocks.append(cur)
+
+    for block in reversed(blocks):
+        parsed_rows: list[list[str]] = []
+        for row_str in block:
+            stripped = row_str.strip()
+            if stripped.startswith("|"):
+                stripped = stripped[1:]
+            if stripped.endswith("|"):
+                stripped = stripped[:-1]
+            cells = [c.strip() for c in stripped.split("|")]
+            if cells and all(re.fullmatch(r"[:\-\s]+", c) and "-" in c for c in cells):
+                continue
+            parsed_rows.append(cells)
+        if len(parsed_rows) >= 2:
+            hdr = parsed_rows[0]
+            data = [r for r in parsed_rows[1:] if len(r) == len(hdr)]
+            if data:
+                return {"header": hdr, "rows": data}
+    return None
+
+
+def extract_zebralogic_grid(prediction: str) -> dict[str, Any] | None:
+    """Extract the final JSON or Markdown solution grid from a ZebraLogic response."""
+
+    if not prediction:
+        return None
+    json_grid = _extract_last_json_grid(prediction)
+    if json_grid is not None:
+        return json_grid
+    return _extract_last_markdown_grid(prediction)
+
+
+def grade_zebralogic_detailed(prediction: str, gold: str | dict[str, Any]) -> dict[str, Any]:
+    """Grade ZebraLogic grid at both cell level and puzzle-level exact match."""
+
+    gold_obj = json.loads(gold) if isinstance(gold, str) else gold
+    gold_header = [str(h) for h in gold_obj["header"]]
+    gold_rows = [[str(c) for c in r] for r in gold_obj["rows"]]
+    total_cells = sum(len(r) for r in gold_rows)
+
+    pred_grid = extract_zebralogic_grid(prediction)
+    if pred_grid is None:
+        return {
+            "passed": False,
+            "extracted": "",
+            "matched_cells": 0,
+            "total_cells": total_cells,
+            "cell_accuracy": 0.0,
+        }
+
+    pred_header = pred_grid["header"]
+    pred_rows = pred_grid["rows"]
+    gold_norm_hdr = [_norm_zebra_cell(h) for h in gold_header]
+    pred_norm_hdr = [_norm_zebra_cell(h) for h in pred_header]
+
+    header_ok = len(pred_norm_hdr) == len(gold_norm_hdr) and sorted(pred_norm_hdr) == sorted(gold_norm_hdr)
+    col_map: list[int | None] = [
+        pred_norm_hdr.index(gh) if gh in pred_norm_hdr else None
+        for gh in gold_norm_hdr
+    ]
+
+    matched_cells = 0
+    for ri in range(min(len(gold_rows), len(pred_rows))):
+        prow = pred_rows[ri]
+        grow = gold_rows[ri]
+        for gi, gval in enumerate(grow):
+            pi = col_map[gi]
+            if pi is not None and pi < len(prow):
+                if _norm_zebra_cell(prow[pi]) == _norm_zebra_cell(gval):
+                    matched_cells += 1
+
+    passed = (
+        header_ok
+        and len(pred_rows) == len(gold_rows)
+        and total_cells > 0
+        and matched_cells == total_cells
+    )
+    cell_accuracy = round(matched_cells / total_cells, 6) if total_cells > 0 else 0.0
+    return {
+        "passed": passed,
+        "extracted": json.dumps(pred_grid),
+        "matched_cells": matched_cells,
+        "total_cells": total_cells,
+        "cell_accuracy": cell_accuracy,
+    }
+
+
+def grade_zebralogic(prediction: str, gold: str | dict[str, Any]) -> tuple[bool, str]:
+    """Grade ZebraLogic puzzle-level exact match against gold solution grid."""
+
+    res = grade_zebralogic_detailed(prediction, gold)
+    return bool(res["passed"]), str(res["extracted"])
+
+
 def extract_humaneval_code(prediction: str, prompt: str, entry_point: str) -> str:
     """Extract executable Python source combining HumanEval prompt and candidate code."""
 
@@ -1116,6 +1395,10 @@ def _grade_eval_item(item: EvalItem, answer: str) -> tuple[bool, str]:
         return grade_math(answer, item.gold, aime=False)
     if item.suite == "aime2024":
         return grade_math(answer, item.gold, aime=True)
+    if item.suite == "gpqa-diamond":
+        return grade_gpqa_diamond(answer, item.gold)
+    if item.suite == "zebralogic":
+        return grade_zebralogic(answer, item.gold)
     if item.suite == "humaneval":
         return grade_humaneval_item(
             answer,
@@ -1206,7 +1489,18 @@ def run_eval_suite(
         combined_text = "\n".join(p for p in (parsed.reasoning, parsed.answer) if p)
         rep_collapse = detect_repetition_collapse(combined_text)
         cjk = detect_cjk_drift(combined_text)
-        passed, extracted = _grade_eval_item(item, parsed.answer)
+        extra_fields: dict[str, Any] = {}
+        if item.suite == "zebralogic":
+            zres = grade_zebralogic_detailed(parsed.answer, item.gold)
+            passed = bool(zres["passed"])
+            extracted = str(zres["extracted"])
+            extra_fields = {
+                "matched_cells": int(zres["matched_cells"]),
+                "total_cells": int(zres["total_cells"]),
+                "cell_accuracy": float(zres["cell_accuracy"]),
+            }
+        else:
+            passed, extracted = _grade_eval_item(item, parsed.answer)
 
         return {
             "item_id": item.item_id,
@@ -1218,6 +1512,7 @@ def run_eval_suite(
             "truncated_thinking": parsed.truncated_thinking,
             "cjk_drift": cjk,
             "empty_answer": parsed.empty_answer,
+            **extra_fields,
         }
 
     records: list[dict[str, Any]] = []
@@ -1318,4 +1613,10 @@ def run_eval_suite(
         f"{prefix}_cjk_drift": sum(1 for r in graded_rows if r["cjk_drift"]),
         f"{prefix}_empty_answer": sum(1 for r in graded_rows if r["empty_answer"]),
     }
+    if suite == "zebralogic":
+        total_cells = sum(int(r.get("total_cells", 0)) for r in graded_rows)
+        matched_cells = sum(int(r.get("matched_cells", 0)) for r in graded_rows)
+        metrics[f"{prefix}_cell_accuracy_pct"] = (
+            round(100.0 * matched_cells / total_cells, 2) if total_cells > 0 else 0.0
+        )
     return metrics, records

@@ -122,6 +122,7 @@ def validate_output(out_dir: Path | str) -> tuple[Finding, ...]:
     findings.extend(_check_padding_figures(metadata, padding_by_file))
     findings.extend(_check_safetensors_index(out, weight_map, measured_total))
     findings.extend(_check_quantization(out, metadata, real_by_file))
+    findings.extend(_check_adapter_output(out, real_by_file))
     findings.extend(_check_qwen3_5_runtime_files(out))
     findings.extend(_check_joint_head(out, weight_map))
     findings.extend(_check_speculator(out))
@@ -896,6 +897,37 @@ def _check_speculator(out: Path, *, subdir: str = SPECULATOR_SUBDIR) -> list[Fin
                     )
                 )
     return findings
+
+
+def _check_adapter_output(
+    out: Path,
+    real_by_file: dict[str, dict[str, tuple[str, int, tuple[int, ...]]]],
+) -> list[Finding]:
+    """Run architecture-specific output validation hooks when declared by the adapter."""
+    config_path = out / CONFIG_NAME
+    if not config_path.is_file():
+        return []
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    try:
+        adapter = resolve_model_adapter(cfg)
+    except ConfigError:
+        return []
+    if adapter.validate_output is None:
+        return []
+
+    all_tensors: dict[str, tuple[str, str, int, tuple[int, ...]]] = {}
+    for shard_name, reals in real_by_file.items():
+        for name, (dtype, nbytes, shape) in reals.items():
+            all_tensors[name] = (shard_name, dtype, nbytes, shape)
+    return [
+        Finding(file, key, detail)
+        for file, key, detail in adapter.validate_output(out, cfg, all_tensors)
+    ]
 
 
 def _check_qwen3_5_runtime_files(out: Path) -> list[Finding]:

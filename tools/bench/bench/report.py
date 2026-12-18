@@ -25,6 +25,9 @@ def _row_label(row: dict) -> str:
 def _row_mode(row: dict) -> str:
     if row.get("status") == "skipped":
         return "skipped"
+    policy = row.get("decoding_policy")
+    if isinstance(policy, dict) and policy.get("label"):
+        return str(policy["label"])
     return str(row.get("variant") or "baseline")
 
 
@@ -122,7 +125,11 @@ def compute_dflash2_comparisons(results: list[dict]) -> list[dict]:
 
         baseline_row = next((r for r in rows if r.get("variant", "baseline") == "baseline"), None)
         dflash2_row = next(
-            (r for r in rows if r.get("variant") in ("dflash2", "dfly2", "mtp", "dflash2 (always-on)")),
+            (
+                r
+                for r in rows
+                if r.get("variant") in ("dflash2", "dfly2", "mtp", "self-spec", "dflash2 (always-on)")
+            ),
             None,
         )
         bundled_row = next((r for r in rows if r.get("variant") == "bundled-speculator"), None)
@@ -175,6 +182,8 @@ def compute_dflash2_comparisons(results: list[dict]) -> list[dict]:
                 note = "No bundled speculator directory detected; ran baseline"
         elif cap == "unsupported":
             note = "No DFlash2 support (hybrid Qwen3.5/3.8 ArraysCache is non-trimmable)"
+        if not note and dflash2_row is not None and isinstance(dflash2_row.get("decoding_policy"), dict):
+            note = str(dflash2_row["decoding_policy"].get("label") or "")
 
         if dflash2_row and dflash2_row.get("status") == "skipped":
             effective_mode = "skipped"
@@ -284,7 +293,7 @@ def _render_model_table(
         mode = _row_mode(row)
         comp = comp_map.get((str(row.get("model") or ""), str(row.get("engine") or "")))
         speedup_str = "—"
-        if row.get("variant") in ("dflash2", "dfly2") and comp is not None:
+        if row.get("variant") in ("dflash2", "dfly2", "self-spec") and comp is not None:
             speedup_str = _format_speedup_cell(comp["decode_speedup_x"], comp["decode_speedup_pct"])
 
         lines.append(
@@ -1019,10 +1028,20 @@ def _render_agentx_table(results: list[dict]) -> list[str]:
 
 
 def _render_alignment_table(results: list[dict]) -> list[str]:
-    lines = [
-        "| Engine | Mode | Config Basis | KV / State / Act | ANE | Prefix Cache | Concurrency | Key Server Flags |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
+    has_policy = any(
+        isinstance(row.get("alignment"), dict) and row["alignment"].get("decoding_policy")
+        for row in results
+    )
+    if has_policy:
+        lines = [
+            "| Engine | Mode | Config Basis | Decoding Policy | KV / State / Act | ANE | Prefix Cache | Concurrency | Key Server Flags |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    else:
+        lines = [
+            "| Engine | Mode | Config Basis | KV / State / Act | ANE | Prefix Cache | Concurrency | Key Server Flags |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
     for row in results:
         align = row.get("alignment")
         if not isinstance(align, dict):
@@ -1031,9 +1050,11 @@ def _render_alignment_table(results: list[dict]) -> list[str]:
         st = align.get("state_format", "—")
         act = align.get("activation_format", "—")
         flags = align.get("flags", "—")
+        policy_col = f" {align.get('decoding_policy', '—')} |" if has_policy else ""
         lines.append(
-            f"| {_row_label(row)} | {_row_mode(row)} | {align.get('config_basis', '—')} "
-            f"| `{kv}` / `{st}` / `{act}` | {align.get('ane', '—')} "
+            f"| {_row_label(row)} | {_row_mode(row)} | {align.get('config_basis', '—')} |"
+            f"{policy_col}"
+            f" `{kv}` / `{st}` / `{act}` | {align.get('ane', '—')} "
             f"| {align.get('prefix_cache', '—')} | {align.get('concurrency', '—')} "
             f"| `{flags}` |"
         )

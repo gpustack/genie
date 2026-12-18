@@ -21,6 +21,9 @@ from bench.config import (
     BENCH_PROFILES,
     BenchConfig,
     BenchPaths,
+    CLOVER_ACCEPTANCE_POLICIES,
+    CLOVER_PENALTY_MODES,
+    CLOVER_VERIFY_EXPERTS_CHOICES,
     DECISION_SUITES,
     DEFAULT_AGENTX_CONCURRENCY,
     DEFAULT_AGENTX_CONTEXT_LENGTH,
@@ -36,6 +39,7 @@ from bench.config import (
     GENIE_CACHED_STATE_FORMATS,
     GENIE_KV_FORMATS,
     KAPITSA_PROFILES,
+    MLX_DYNAMIC_VARIANTS,
     MODEL_CATALOG,
     OMLX_KV_FORMATS,
     OMLX_SPEC_METHODS,
@@ -365,6 +369,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--genie-prefix-cache-disk-quota",
         default="8g",
         help="Cold-tier SSD quota forwarded to genie serve when --genie-prefix-cache-cold is set (default: 8g).",
+    )
+    parser.add_argument(
+        "--mlx-variant",
+        default=None,
+        choices=MLX_DYNAMIC_VARIANTS,
+        help="Optional MLX dynamic checkpoint variant (e.g. 4bit-dynamic, 5bit-dynamic, 8bit-dynamic for clover-35b-a3b).",
+    )
+    parser.add_argument(
+        "--clover-acceptance",
+        default=None,
+        choices=CLOVER_ACCEPTANCE_POLICIES,
+        help="Self-speculative acceptance policy label/override for Clover (entropy or exact).",
+    )
+    parser.add_argument(
+        "--clover-verify-experts",
+        type=int,
+        default=None,
+        choices=CLOVER_VERIFY_EXPERTS_CHOICES,
+        help="Self-speculative verifier routed experts count for Clover (6 or 8).",
+    )
+    parser.add_argument(
+        "--clover-penalties",
+        default=None,
+        choices=CLOVER_PENALTY_MODES,
+        help="Clover response-only penalty mode (on or off).",
     )
     parser.add_argument(
         "--eval-duration",
@@ -708,6 +737,10 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         genie_mask_eos_on_ignore_eos=genie_mask_eos_on_ignore_eos,
         genie_prefix_cache_cold=genie_prefix_cache_cold,
         genie_prefix_cache_disk_quota=genie_prefix_cache_disk_quota,
+        mlx_variant=args.mlx_variant,
+        clover_acceptance=args.clover_acceptance,
+        clover_verify_experts=args.clover_verify_experts,
+        clover_penalties=args.clover_penalties,
         agentx_dataset=args.agentx_dataset,
         agentx_duration_s=args.agentx_duration,
         agentx_concurrency=args.agentx_concurrency,
