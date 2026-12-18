@@ -21,6 +21,7 @@ import hashlib
 import importlib
 import json
 import shutil
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1892,6 +1893,12 @@ def convert_model(
         )
         and adapter.default_source_repo is not None
     ):
+        print(
+            "warning: local source directory has no --source-repo; attributing model card "
+            f"provenance to {adapter.default_source_repo}. Pass --source-repo "
+            "<owner>/<repo> for fine-tuned or derived checkpoints.",
+            file=sys.stderr,
+        )
         source_label = adapter.default_source_repo
     text_cfg = text_config_of(config)
     num_hidden_layers = int(text_cfg["num_hidden_layers"])
@@ -2364,6 +2371,7 @@ def convert_model(
         mtp=mtp_meta,
         preserve_sensitive=preserve_sensitive,
         method=method,
+        source_repo=source_label,
     )
     (out / PROFILE_NAME).write_text(
         json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"

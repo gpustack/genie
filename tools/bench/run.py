@@ -380,14 +380,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--clover-acceptance",
         default=None,
         choices=CLOVER_ACCEPTANCE_POLICIES,
-        help="Self-speculative acceptance policy label/override for Clover (entropy or exact).",
+        help=(
+            "Self-speculative acceptance policy label/override for Clover "
+            "(entropy or exact; applies to genie — dllm.cpp fixes entropy)."
+        ),
     )
     parser.add_argument(
         "--clover-verify-experts",
         type=int,
         default=None,
         choices=CLOVER_VERIFY_EXPERTS_CHOICES,
-        help="Self-speculative verifier routed experts count for Clover (6 or 8).",
+        help=(
+            "Self-speculative verifier routed experts count for Clover "
+            "(6 or 8; applies to genie — dllm.cpp fixes 6)."
+        ),
     )
     parser.add_argument(
         "--clover-penalties",

@@ -847,6 +847,22 @@ class CloverConverterTest(unittest.TestCase):
             self.assertIn("base_model_relation: quantized", card)
             self.assertIn("conv_right_weight", card)
             self.assertNotIn(str(tmp_path), card)
+            prof = json.loads((out / "profile.json").read_text(encoding="utf-8"))
+            self.assertEqual(prof.get("source_repo"), CLOVER_SOURCE_REPO)
+
+            # Explicit --source-repo overrides default provenance in both profile.json and README.md.
+            out_ft = tmp_path / "out_ft"
+            convert_model(
+                src,
+                out_ft,
+                preset="q4-dynamic",
+                quantize_backend="stdlib",
+                source_repo="custom-org/clover-finetune",
+            )
+            prof_ft = json.loads((out_ft / "profile.json").read_text(encoding="utf-8"))
+            self.assertEqual(prof_ft.get("source_repo"), "custom-org/clover-finetune")
+            card_ft = (out_ft / "README.md").read_text(encoding="utf-8")
+            self.assertIn("base_model:\n  - custom-org/clover-finetune", card_ft)
 
             rendered = render_model_card(
                 source_label=CLOVER_SOURCE_REPO,

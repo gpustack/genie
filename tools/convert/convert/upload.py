@@ -641,11 +641,14 @@ def _prepare_model_card_for_upload(out: Path, repo_id: str) -> None:
             adapter = resolve_model_adapter(config_doc)
         except ConfigError:
             adapter = None
-    fallback_source = (
-        adapter.default_source_repo
-        if adapter is not None and adapter.default_source_repo is not None
-        else out.name
+    recorded_source = (
+        profile_doc.get("source_repo").strip()
+        if isinstance(profile_doc, dict)
+        and isinstance(profile_doc.get("source_repo"), str)
+        and profile_doc.get("source_repo").strip()
+        else None
     )
+    fallback_source = recorded_source if recorded_source is not None else out.name
     fallback_license = (
         adapter.default_license
         if adapter is not None and adapter.default_license is not None

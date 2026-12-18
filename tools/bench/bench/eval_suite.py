@@ -265,7 +265,10 @@ def _build_eval_item(suite: str, idx: int, row: dict[str, Any]) -> EvalItem | No
         puzzle = str(row.get("puzzle") or "").strip()
         solution = row.get("solution")
         if isinstance(solution, str):
-            solution = json.loads(solution)
+            try:
+                solution = json.loads(solution)
+            except json.JSONDecodeError:
+                return None
         if not puzzle or not isinstance(solution, dict):
             return None
         header = [str(h) for h in (solution.get("header") or [])]

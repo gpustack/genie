@@ -200,6 +200,7 @@ def build_profile(
     mtp: dict | None = None,
     preserve_sensitive: str | None = None,
     method: str | None = None,
+    source_repo: str | None = None,
 ) -> dict:
     """Build the CF-13 profile from the configuration and the index."""
     metadata = _metadata_of(index)
@@ -230,6 +231,8 @@ def build_profile(
     )
     if method is not None:
         profile["method"] = method
+    if source_repo is not None:
+        profile["source_repo"] = source_repo
     return profile
 
 

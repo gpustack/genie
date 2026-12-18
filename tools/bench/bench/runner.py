@@ -588,6 +588,18 @@ def resolve_decoding_policy(
 
     width = 16
     if engine_name == "dllm.cpp":
+        if config.clover_acceptance is not None and config.clover_acceptance != "entropy":
+            print(
+                f"  warning: dllm.cpp fixes Clover acceptance to 'entropy'; "
+                f"ignoring --clover-acceptance={config.clover_acceptance} for dllm.cpp",
+                file=sys.stderr,
+            )
+        if config.clover_verify_experts is not None and config.clover_verify_experts != 6:
+            print(
+                f"  warning: dllm.cpp fixes Clover verifier experts to 6; "
+                f"ignoring --clover-verify-experts={config.clover_verify_experts} for dllm.cpp",
+                file=sys.stderr,
+            )
         acceptance = "entropy"
         verify_experts = 6
         penalties = config.clover_penalties or "on"
