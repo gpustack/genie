@@ -333,7 +333,7 @@ python3 tools/bench/run.py --model <model> --engines genie   --speculative-mode 
 
 ### Clover-35B-A3B-Preview (Block-Diffusion Hybrid MoE, `clover_moe`) — Dual-Host Speed & 4-Suite Eval
 
-`Clover-35B-A3B-Preview` (`40` layers = `30` BD-GDN + `10` Full GQA, `E=256` top-8 + `1` shared expert, `256K` native context, text-only) runs native self-speculative decoding (`16`-token BD-GDN preview + `moe_block_coreset` `top_p=0.9` + causal verify) with Roofline concurrency auto-width `W*(c)` (`W=16` at `c=1`, batched AR at `c>=4` unless pinned via `--speculative-max-proposals`).
+`Clover-35B-A3B-Preview` (`40` layers = `30` BD-GDN + `10` Full GQA, `E=256` top-8 + `1` shared expert, `128K` (`131,072`) native context, text-only) runs native self-speculative decoding (`16`-token BD-GDN preview + `moe_block_coreset` `top_p=0.9` + causal verify) with Roofline concurrency auto-width `W*(c)` (`W=16` at `c=1`, batched AR at `c>=4` unless pinned via `--speculative-max-proposals`).
 
 #### 1. Clover-35B-A3B-Preview — Apple M5 Max (`64 GiB`, `apple10 / metal4`)
 

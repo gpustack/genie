@@ -336,7 +336,7 @@ pub enum Qwen4ConfigError {
       Verify: `make lint && make test && make test convert && make test harness && make verify && make verify negative-control && make verify roofline && make verify roofline-negative-control`
 
 ### Test Plan
-[ ] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
 - Extend `crates/metal` `attention_paged_tree` and `attention_multirow_paged_tree` unit tests to cover full bidirectional block visibility (`anc_masks = 0xFFFF`, `width <= 16`, `head_dim = 256`) alongside existing causal tree masks.
