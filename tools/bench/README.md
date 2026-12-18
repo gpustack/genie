@@ -1,6 +1,6 @@
 # Cross-Engine Benchmark Suite (`tools/bench`)
 
-One-command local benchmark harness comparing **`genie`**, **`kapitsa`**, **`omlx`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, **`splash`**, and **`strata`** — including **baseline vs `+dflash2` speculative decoding**, **multi-turn prefix reuse**, **multimodal vision**, and **AgentX long-horizon coding replay** — on Apple Silicon. See [docs/bench.md](../../docs/bench.md) for full option details and run [`./tools/bench/reproduce.sh`](./reproduce.sh) to reproduce every table and SVG row locally.
+One-command local benchmark harness comparing **`genie`**, **`dllm.cpp`**, **`kapitsa`**, **`omlx`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, **`splash`**, and **`strata`** — including **baseline vs `+dflash2` / native self-speculative decoding**, **multi-turn prefix reuse**, **multimodal vision**, and **AgentX long-horizon coding replay** — on Apple Silicon. See [docs/bench.md](../../docs/bench.md) for full option details and run [`./tools/bench/reproduce.sh`](./reproduce.sh) to reproduce every table and SVG row locally.
 
 ## Unified Cache Layout
 
@@ -56,6 +56,22 @@ python3 tools/bench/run.py \
   --eval-reasoning-effort high \
   --eval-seed 42
 
+# Clover-35B-A3B-Preview self-speculative vs AR + dllm.cpp Metal and 4-suite eval
+python3 tools/bench/run.py \
+  --model clover-35b-a3b \
+  --mlx-variant 4bit-dynamic \
+  --engines genie,dllm.cpp \
+  --speculative-mode both \
+  --clover-acceptance entropy \
+  --clover-verify-experts 8 \
+  --clover-penalties on \
+  --suites prefill,decode,cached,concurrent,humaneval,math500,gpqa-diamond,zebralogic \
+  --context 65536 \
+  --eval-max-items 50 \
+  --eval-max-tokens 12288 \
+  --eval-temperature 0 \
+  --eval-seed 42
+
 # Clef-Flash / SystemOne decision calibration and performance evaluation
 python3 tools/bench/run.py \
   --model clef-flash \
@@ -96,6 +112,8 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 | `humaneval` | Python code generation (`pass@1` executed in a macOS `sandbox-exec` + `ulimit` subprocess with no network/writes/credential reads) | `164` | [`openai/human-eval`](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz) (`b9453e8f`) | `b796127e...` |
 | `math500` | Competition math (`\boxed{...}` / symbolic & numeric equivalence) | `500` | [`HuggingFaceH4/MATH-500`](https://huggingface.co/datasets/HuggingFaceH4/MATH-500/blob/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl) (`6e4ed1a2`) | `35dc4108...` |
 | `aime2024` | Olympiad integer math (AIME 2024 exact integer / LaTeX match) | `30` | [`QwenLM/Qwen2.5-Math`](https://github.com/QwenLM/Qwen2.5-Math/blob/a45202bd16f1ec06f433442dc1152d0074773465/evaluation/data/aime24/test.jsonl) (`a45202bd`) | `af2b8bd2...` |
+| `gpqa-diamond` | Science multiple-choice (`\boxed{...}` / `Answer: <LETTER>`, Parquet) | Full Parquet | [`fingertap/GPQA-Diamond`](https://huggingface.co/datasets/fingertap/GPQA-Diamond/blob/68be7564497676e07a77a042fdb587deb88c51c3/test/gpqa_diamond.parquet) (`68be7564`) | `fdd6e951...` |
+| `zebralogic` | Logic grid puzzles (`grid_mode` JSON/Markdown grid & cell-level exact match, Parquet) | Full Parquet | [`WildEval/ZebraLogic`](https://huggingface.co/datasets/WildEval/ZebraLogic/blob/0a473f5a0054835754ed156d5a79c6ce27178bb1/grid_mode/test-00000-of-00001.parquet) (`0a473f5a`) | `545cd5cc...` |
 | `typed-decisions` | Calibrated `noul` / `choice` / `score` accuracy, KL from gold, Brier, ECE, per-workflow breakdown, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `400` (`2,000` decisions) | [`LocalLLaMA/typed-decisions`](https://huggingface.co/datasets/LocalLLaMA/typed-decisions/blob/56e5fa72b1313a16c0b93eeda8ee101ea765583c/all/test-00000-of-00001.parquet) (`56e5fa72`) | `4f294f21...` |
 | `safeagents-judge` | Tool-call safety judge: balanced accuracy, AUROC, false-block rate, category macro F1, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `661` | [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench/blob/c71a3e14081d683b72fd332a32e9fa253fe96a48/data/test-00000-of-00001.parquet) (`c71a3e14`) | `bb09723e...` |
 

@@ -15,7 +15,7 @@ See the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md),
 ![Genie Architecture Overview](./docs/assets/diagrams/architecture.svg)
 
 - **Clients & Agents**: OpenAI Chat/Responses, Anthropic Messages (Claude Code / Codex / Pi), SystemOne / Jev / Clef (`POST /v1/systemone`), and local CLI for text and vision.
-- **Genie Runtime**: On-demand multi-model wake (`attach` / `detach` over local UDS) with first-class `generation` and `decision` model separation, continuous batching (`--concurrency 8`), LPM scheduling, multi-lane DFlash2 / DFly2 speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy UMA + NVMe radix prefix cache.
+- **Genie Runtime**: On-demand multi-model wake (`attach` / `detach` over local UDS) with first-class `generation` and `decision` model separation, continuous batching (`--concurrency 8`), LPM scheduling, multi-lane DFlash2 / DFly2 & native block-diffusion (dLLM) self-speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy UMA + NVMe radix prefix cache.
 - **Apple AI Suite & MLX Weights**: Chip-routed Metal kernels across M1–M5 (Metal 4 TensorOps on Apple10+, optional Core ML ANE prefill on Apple9), directly loading MLX-compatible (`Q4` / `Q5` / `Q6` / `Q8` / `BF16`) weights.
 - **Apple Silicon Base**: Runs natively on MacBook Pro, Mac mini, Mac Studio, and Mac Pro Unified Memory (UMA) and local NVMe SSD.
 
@@ -23,7 +23,7 @@ See the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md),
 
 - **On-demand multi-model serving**: Boot empty with `0 B` GPU memory, `genie attach` multiple checkpoints with per-model flags, and let Genie wake, queue, and serialize Metal switches automatically by request `model` name.
 - **Zero-config Apple Silicon tuning & `genie plan`**: Preview optimal settings and the achievable context matrix for any local or remote Hugging Face model without downloading weights (`genie plan --model-hf <repo>`). When flags are omitted, `serve` / `start` / `attach` automatically solve `--context`, `--kv-format`, `--activation-format`, `--cached-state-format`, `--concurrency`, and MoE NVMe expert streaming while reserving `>= 35%` of UMA for macOS and desktop apps.
-- **Native Metal 4 & multi-lane speculation**: Chip-routed M1–M5 kernels (Metal 4 `BF16` / `W4A8` TensorOps, absorbed MLA & DSA sparse attention, grouped MoE GEMV/GEMM) paired with Roofline-scaled DFlash2 / DFly2 speculative verification at lossless greedy parity.
+- **Native Metal 4 & multi-lane speculation**: Chip-routed M1–M5 kernels (Metal 4 `BF16` / `W4A8` TensorOps, absorbed MLA & DSA sparse attention, grouped MoE GEMV/GEMM) paired with Roofline-scaled DFlash2 / DFly2 and block-diffusion (dLLM) self-speculative verification at lossless greedy parity.
 - **Direct MLX & dynamic checkpoint support**: Serves `mlx-community` affine group-64 checkpoints (`Q4G64`–`Q8G64`, `BF16`) and Genie dynamic checkpoints ([`tools/convert/`](./tools/convert/)) out of the box.
 - **Hardware-verified kernels**: Explicit, wildcard-free dispatch tables (`crates/metal/src/nn/linear_dispatch.rs`) verified on Apple Silicon via `make verify` against CPU references and negative controls.
 
@@ -33,6 +33,7 @@ Requires Apple Silicon (`arm64`) on **macOS 14.0+ (Sonoma, Metal 3.1+)**; **macO
 
 | Model | Upstream Weights | Architecture | 4-bit Size (+Drafter) | Min / Recommended UMA | Min Free Disk | Modalities | Speculative |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Clover-35B-A3B-Preview** | [`Diffuspace/Clover-35B-A3B-Preview`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview) | Block-Diffusion Hybrid BD-GDN + Full GQA Sparse MoE (`clover_moe`, 35B total / 3B active, 40L = 30 BD-GDN + 10 Full GQA, E=256 top-8 + 1 shared expert, 256K native context) | ~19 GiB (`4bit-dynamic`), ~23 GiB (`5bit-dynamic`), ~35 GiB (`8bit-dynamic`) | 24 GiB (NVMe streamed) / 32–48 GiB+ (64 GiB+ for `5bit-dynamic` & long context) | ~25–40 GiB | Text | Self-Speculative (native, no external drafter) |
 | **Qwen4-35B-A3B** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Hybrid GDN + Block-Sparse QSA + mHC + PLE MoE (`qwen4_moe`) | ~30 GiB (+10.7 GiB PLE on SSD, +0.75 GiB DFlash2) | 32 GiB / 48–64 GiB+ | ~45 GiB | Text + Vision | DFlash2 |
 | **MiniCPM5-15B-A2.5B** | [`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | Sparse MoE (`minicpm5_moe`) | ~8.6 GiB | 16 GiB / 24–32 GiB+ | ~15 GiB | Text | — |
 | **Inkling-2-Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE (`inkling2_loop`) | ~15.7 GiB | 16 GiB (NVMe streamed) / 24–32 GiB+ | ~25 GiB | Text + Vision | DFlash2 |
@@ -111,8 +112,8 @@ genie generate \
 | Mac UMA | Recommended Checkpoint | Notes |
 | --- | --- | --- |
 | **16 GiB** (min) | `mlx-community/Inkling-2-Mini-4bit` + `incoai/Inkling-2-Mini-DFlash2` | Auto-plans NVMe expert streaming + `int8` KV (`GENIE_EXPERT_CACHE_BYTES=4g` optional) |
-| **24–32 GiB** | `gpustack/Inkling-2-Mini-MLX-4bit-dynamic` or `Qwen3.8-27B-4bit` | Auto-steps down KV/concurrency to maximize coding context |
-| **48–64 GiB** | `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic` or `Qwen3.8-27B-Coder390-MLX-5bit-dynamic` | `Qwen4` fits `256K` in `bf16` with `>= 26 GiB` OS headroom; `Qwen3.8-27B` auto-plans `198K` in `int8` |
+| **24–32 GiB** | `gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic`, `gpustack/Inkling-2-Mini-MLX-4bit-dynamic`, or `Qwen3.8-27B-4bit` | Auto-steps down KV/concurrency to maximize coding context; `Clover` includes native self-speculative decoding |
+| **48–64 GiB** | `gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic` (`5bit-dynamic` on 64 GiB+), `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`, or `Qwen3.8-27B-Coder390-MLX-5bit-dynamic` | `Clover` needs zero external drafter; `Qwen4` fits `256K` in `bf16` with `>= 26 GiB` OS headroom; `Qwen3.8-27B` auto-plans `198K` in `int8` |
 | **96–128 GiB** | `mlx-community/Qwen3.8-27B-8bit` + `DFlash2` or `inferencerlabs/Hy4-flash-MLX-Q4s` | Full `256K` headroom and streamed `Hy4-flash` |
 | **192–512 GiB** | `inferencerlabs/Hy4-flash-MLX-Q4s` (full resident) | Full resident `Hy4-flash` + high concurrency / co-residency |
 

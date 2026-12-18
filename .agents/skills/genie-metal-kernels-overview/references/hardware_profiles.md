@@ -11,6 +11,8 @@ Reference sheet for sensing Apple Silicon GPU capabilities across `(MTLGPUFamily
 
 Never assume `metal4` implies Apple10 matrix units: e.g. Apple M2 Ultra on macOS 26 reports `(apple8, metal4)` — it has Metal 4 APIs (`bfloat` MMA) but **no** M5 Neural Accelerators (`nn_linear_tensor` must NOT run on `apple8`).
 
+Similarly, never assume `maxTotalThreadsPerThreadgroup == 1024` holds for register-heavy compute pipelines on `apple8`: kernels with high per-thread live state (e.g. fused TG-SRAM GDN decode, multi-row tree attention, block coreset reduction/sorts) frequently compile to `pipeline.maxTotalThreadsPerThreadgroup() == 384` on `apple8` (vs `>= 512`–`1024` on `apple10`). Keep fixed-size threadgroup reductions/sorts at `<= 256` threads/TG (power of two) or query `device.max_threads_per_threadgroup(kernel)` at runtime. `[MEASURED]`
+
 ## 2. Chip Family Profiles
 
 | Family | Chips | Key Microarchitecture | Matrix Unit | ANE Role in LLM Prefill |

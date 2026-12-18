@@ -51,6 +51,7 @@ Every benchmarked engine ships with different out-of-the-box precision, caching,
 | **`mlx-dspark`** | MLX `Q4G64` safetensors | `bf16` KV (`--kv-bits 0`; enabling 4/8-bit disables batching) | `bf16` | Unsupported | `1` (`--max-batch 1`; serialized unless raised) | **On** (2 LRU slots + 8192-tok recurrent rungs; SSD off) | `--mode auto` auto-enables DFlash2/DSpark and quantizes drafter to **`4`-bit** (`--drafter-bits 4`) | Unused (optional `--cpu-split`) |
 | **`mlx-lm`** | MLX `Q4G64` safetensors | `bf16` KV (`--kv-bits None`; enabling KV quant disables batching) | `bf16` | Processor-gated (not enabled for `Qwen3.8-27B` MLX) | `32` decode / `8` prompt (continuous batching) | **On** (`--prompt-cache-size 10` LRU) | Unsupported on hybrid models (`ArraysCache` non-trimmable) | Unused (pure GPU) |
 | **`llama.cpp`** | GGUF (`UD-Q4_K_M`, etc.) | `f16` KV (`-ctk f16 -ctv f16`); `f32` GDN | GGML Metal (`f16`/`bf16`, `-fa auto`) | `--mmproj` (`BF16`, GPU offload on) | `-1` (`auto`), continuous batching **on** | **On** (`--cache-prompt`, `-cram 8192` MiB, `-sps 0.10`) | Off by default (`-md <gguf> --spec-type draft-dflash2`, `--spec-draft-n-max` default `3`) | Unused (pure GPU) |
+| **`dllm.cpp`** | GGUF (`Q4_0`, etc., `clover_moe` only) | `f16` KV; `f32` GDN | GGML Metal (`f16`/`bf16`, `-fa auto`) | Unsupported | `1` (`--spec-type self -np 1`) | **On** (`llama-server` cache; disabled via `-cram 0 -sps 0 --no-context-shift`) | Native self-speculative (`--spec-type self`, `width=16`, `entropy`, `e=6`, `coreset_top_p=0.9`, `penalties=on`) | Unused (pure GPU) |
 | **`strata`** | Proprietary `.strt` (`SQv2-20` default; `M5 EXACT` / `M5 FAST` presets) | `fp16` KV default (`fp8` KV under `M5 FAST`) | `bf16` default (`int8` + `Q8/SF4` lossy under `M5 FAST`) | Native (`.strt` ViT) | Continuous batching **on** | No cross-request radix prefix cache | Off by default; bundled DFlash2 under `M5 FAST` (`15.0%` greedy match — lossy) | Unused (pure GPU) |
 
 ### Comparison Labeling Convention
@@ -115,11 +116,11 @@ python3 tools/bench/run.py \
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--home <dir>` | `$BENCH_HOME` or `~/.cache/genie-bench` | Unified cache root for models, drafters, engines, and results |
-| `--model <key>` | `qwen3.8-27b` | Single catalog model (`cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`) |
+| `--model <key>` | `qwen3.8-27b` | Single catalog model (`clover-35b-a3b`, `cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`) |
 | `--models <list>` | none (uses `--model`) | Comma-separated catalog models for multi-model runs (overrides `--model`) |
-| `--engines <list>` | `genie,llama.cpp,mlx-lm,mlx-dspark,uzu,splash,strata,omlx` | Comma-separated engines to benchmark |
-| `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` arms only), or `both` |
-| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, generative dataset eval suites `seceval`, `humaneval`, `math500`, `aime2024`, and SystemOne decision suites `typed-decisions`, `safeagents-judge`, `systemone`) |
+| `--engines <list>` | `genie,dllm.cpp,llama.cpp,mlx-lm,mlx-vlm,mlx-dspark,uzu,splash,strata,omlx,kapitsa` | Comma-separated engines to benchmark |
+| `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` / `+self-spec` arms only), or `both` |
+| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, generative dataset eval suites `seceval`, `humaneval`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`, and SystemOne decision suites `typed-decisions`, `safeagents-judge`, `systemone`) |
 | `--agentx` | off | Opt-in InferenceX AgentX long-horizon coding replay (`semianalysis_cc_traces_weka_062126`; defaults `--context` to `131072`) |
 | `--agentx-duration <secs>` | `900` | AgentX profiling duration in seconds (`< 900` adds `--unsafe-override` for quick local probes) |
 | `--agentx-concurrency <n>` | `2` | AgentX concurrent trajectory lanes |
@@ -174,6 +175,10 @@ python3 tools/bench/run.py \
 | `--eval-seed <n>` | `42` | Deterministic seed for dataset shuffling and sampling |
 | `--eval-max-tokens <n>` | auto (`32768` under `high`/`xhigh`) | Max output tokens per eval request |
 | `--eval-dataset-dir <dir>` | none (`None`) | Optional local directory of dataset files for offline runs (automatically caches verified datasets under `$BENCH_HOME/datasets/<suite>/`) |
+| `--mlx-variant <variant>` | none (`4bit-dynamic` for Clover) | Optional MLX dynamic checkpoint variant (`4bit-dynamic`, `5bit-dynamic`, `8bit-dynamic` for `clover-35b-a3b`) |
+| `--clover-acceptance <mode>` | none (engine default `entropy`) | Clover self-speculative acceptance policy override (`entropy` or `exact`; forwards `GENIE_CLOVER_ACCEPTANCE`) |
+| `--clover-verify-experts <n>` | none (`8` on Genie, `6` on `dllm.cpp`) | Clover self-speculative verifier routed experts count (`6` or `8`; forwards `GENIE_CLOVER_VERIFY_EXPERTS`) |
+| `--clover-penalties <on\|off>` | none (`on` for self-spec, `off` for AR) | Clover response-only penalty mode (`on` or `off`; forwards `GENIE_CLOVER_PENALTIES`) |
 
 ## Measured Metrics
 
@@ -181,7 +186,7 @@ python3 tools/bench/run.py \
 - **Steady-State Decode & DFlash2 Speedup** (`decode`): median post-TTFT decode throughput (`(tokens - 1) / (eof - ttft)`) at `temperature = 0`, plus automatic `DFlash2 Speedup` (`decode_dflash2 / decode_baseline`, formatted as `N.NN× (+P.P%)`) and TTFT delta (`ms`) for toggleable engines.
 - **Cached TTFT** (`cached`): replay TTFT (`ms`) on a repeated prompt prefix with prefix caching enabled.
 - **Concurrent Aggregate Decode** (`concurrent`): aggregate output `tok/s` across `N` simultaneous streaming clients.
-- **Generic Accuracy & Anti-Collapse Eval Suites** (`seceval`, `humaneval`, `math500`, `aime2024`): commit-pinned, SHA-256-verified datasets (`XuanwuAI/SecEval`, `openai/human-eval` in a macOS `sandbox-exec` + `ulimit` subprocess, `HuggingFaceH4/MATH-500`, `QwenLM/Qwen2.5-Math` AIME24 — see [tools/bench/README.md](../tools/bench/README.md) for exact commit SHAs) reporting accuracy, `eval_<suite>_repetition_collapse`, `eval_<suite>_truncated_thinking`, `eval_<suite>_empty_answer`, and paired `item_id` intersection `Delta pp` across arms.
+- **Generic Accuracy & Anti-Collapse Eval Suites** (`seceval`, `humaneval`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`): commit-pinned, SHA-256-verified datasets (`XuanwuAI/SecEval`, `openai/human-eval` in a macOS `sandbox-exec` + `ulimit` subprocess, `HuggingFaceH4/MATH-500`, `QwenLM/Qwen2.5-Math` AIME24, `fingertap/GPQA-Diamond` `68be7564` SHA-256 `fdd6e951...`, `WildEval/ZebraLogic` `grid_mode` `0a473f5a` SHA-256 `545cd5cc...` — see [tools/bench/README.md](../tools/bench/README.md) for exact commit SHAs) reporting accuracy, `eval_<suite>_repetition_collapse`, `eval_<suite>_truncated_thinking`, `eval_<suite>_cjk_drift`, `eval_<suite>_empty_answer`, and paired `item_id` intersection `Delta pp` across arms.
 - **Decision / SystemOne Calibration & Performance Suites** (`typed-decisions`, `safeagents-judge`, `systemone` on `--model clef-flash`): exercises `POST /v1/systemone` (auto-skipping speculative drafters and generative-only suites), decodes commit-pinned SHA-256-verified Hugging Face Parquet datasets (`LocalLLaMA/typed-decisions` `56e5fa72`, `harness-hub/safeagents-judge-bench` `c71a3e14`) with a pure-stdlib Snappy/Thrift/Dremel reader (`parquet_stdlib.py`), and reports Accuracy, KL from gold, Brier, 10-bin ECE, Balanced Accuracy, AUROC, False Block Rate, Category Macro F1, `NaN/Inf` counts, probability-sum deviation, cold/fan-out (`1`/`16`/`64`)/prefix-reuse latency, concurrent QPS (`1×`/`4×`/`8×`), Peak RSS, and paired calibration deltas across arms.
 - **Guardrails**: peak resident memory (`Peak RSS GiB`) and greedy prefix agreement against the same model's `genie` baseline.
 
@@ -195,6 +200,7 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 
 | Model | Shared MLX 4-bit (`genie`, `splash`, `omlx`, `mlx-lm`, `mlx-dspark`) | Shared DFlash2 Drafter | Native Alternative Formats |
 | --- | --- | --- | --- |
+| **Clover-35B-A3B-Preview** | [`gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` via `--mlx-variant`) | — *(native self-speculative)* | `dllm.cpp`: [`Diffuspace/Clover-35B-A3B-Preview-GGUF`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview-GGUF) (`Clover-35B-A3B-Preview-Q4_0.gguf`) |
 | **Qwen4-35B-A3B** | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) (`Q4G64`, and dynamic [`gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic) with bundled `speculator/`) | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) | `llama.cpp`: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_M`, 2-shard, `32.8 GiB`) |
 | **MiniCPM5-15B-A2.5B** | [`openbmb/MiniCPM5-15B-A2.5B-MLX`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-MLX) (`Q4G128`, expanded losslessly to `G64` at load) | — | `llama.cpp`: `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` (`8.5 GiB`) |
 | **Inkling-2-Mini** | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) (and dynamic [`gpustack/Inkling-2-Mini-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Inkling-2-Mini-MLX-4bit-dynamic) with bundled `FP8` drafter) | [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (`BF16`) | `llama.cpp`: [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (`UD-Q4_K_M` + `mmproj-BF16.gguf`)<br>`strata`: [`strata-engine/Inkling-2-Mini-Strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) (`Inkling-2-Mini-SQ-20.strata` + `Inkling-2-Mini-Vision.strata`) |
@@ -322,6 +328,40 @@ python3 tools/bench/run.py --model minicpm5-15b-a2.5b --engines genie,llama.cpp 
 # 300s Speculative AgentX probe (Inkling-2-Mini / Qwen3.8-27B)
 python3 tools/bench/run.py --model <model> --engines genie   --speculative-mode on --agentx --agentx-duration 300 --agentx-concurrency 2   --profile <profile> --concurrency 2 --cooldown-s 30 --skip-build --no-update
 ```
+
+---
+
+### Clover-35B-A3B-Preview (Block-Diffusion Hybrid MoE, `clover_moe`) — Dual-Host Speed & 4-Suite Eval
+
+`Clover-35B-A3B-Preview` (`40` layers = `30` BD-GDN + `10` Full GQA, `E=256` top-8 + `1` shared expert, `256K` native context, text-only) runs native self-speculative decoding (`16`-token BD-GDN preview + `moe_block_coreset` `top_p=0.9` + causal verify) with Roofline concurrency auto-width `W*(c)` (`W=16` at `c=1`, batched AR at `c>=4` unless pinned via `--speculative-max-proposals`).
+
+#### 1. Clover-35B-A3B-Preview — Apple M5 Max (`64 GiB`, `apple10 / metal4`)
+
+| Engine / Variant | Footprint | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Cached TTFT | AR Decode 1× (tok/s) | Self-Spec 1× `e=8` (tok/s) | Self-Spec 1× `e=6` (tok/s) | Concurrent 4× (auto `W*(c)`, `e=8` / `e=6`) | Greedy Match |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie` (`4bit-dynamic`)** | `19 GiB` | **`4,425.6`** / `201 ms` | **`5,456.4`** / `650 ms` (`2.19×` vs `dllm.cpp`) | **`64.98–66.55 ms`** (`7.14×` faster) | **`117.32`** | **`171.41`** (`1.46×` vs AR, `+68.5%` vs `dllm.cpp`) | **`166.08`** | **`238.37`** / **`250.33`** | `100.0%` |
+| **`genie` (`5bit-dynamic`)** | `23 GiB` | `3,590.3` / `248 ms` | `4,605.4` / `770 ms` | `76.52 ms` | `95.67–100.54` | `123.54` (`1.29×` vs AR) | `130.26` | `214.04` / `222.31` | `100.0%` |
+| `dllm.cpp` Metal (`Q4_0`, `e=6`) | — | `2,221` | `2,495` | `475.1 ms` | `111.06` | — | `101.73` | unsupported | — |
+
+#### 2. Clover-35B-A3B-Preview — Apple M2 Ultra (`192 GiB`, `apple8 / metal4`, `tier=half_mma`)
+
+| Engine / Variant | Footprint | Prefill 512 (tok/s) | Prefill 2048 (tok/s) | Cached TTFT | AR Decode 1× (tok/s) | Self-Spec 1× (`e=8` / `e=6`) | Concurrent 4× (`e=8` / `e=6`) | Greedy Match |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie` (`5bit-dynamic`)** | `23 GiB` | `1,624.2` | `1,913.2` | **`128.75 ms`** | **`80.46`** | **`62.44`** / **`66.73`** | **`154.75`** / **`155.35`** | `100.0%` |
+| **`genie` (`8bit-dynamic`)** | `35 GiB` | **`1,642.5`** | **`1,967.0`** | `141.50 ms` | `77.91` | `54.46` / `56.54` | `144.95` / `145.19` | `100.0%` |
+
+#### 3. Clover-35B-A3B-Preview — Dual-Host 4-Suite Paired Anti-Collapse Eval
+
+Evaluated with `50` items per suite (`--context 65536 --eval-temperature 0 --eval-seed 42 --eval-max-tokens 12288`, `entropy` acceptance, `e=8`):
+
+| Host / Variant | HumanEval | MATH-500 | GPQA-Diamond | ZebraLogic | Overall | Rep Collapse | Trunc Think | CJK | Empty |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **M2 Ultra `8bit-dynamic`** *(reference baseline)* | `96.0%` (`48/50`) | `84.0%` (`42/50`) | **`82.0%`** (`41/50`) | `74.0%` (`37/50`) | `84.0%` (`168/200`) | `1` | `12` | `0` | `0` |
+| **M2 Ultra `5bit-dynamic`** | **`98.0%`** (`49/50`) | **`86.0%`** (`43/50`) | `78.0%` (`39/50`) | **`78.0%`** (`39/50`) | **`85.0%`** (`170/200`) | `2` | `12` | `0` | `0` |
+| **M5 Max `4bit-dynamic`** | `94.0%` (`47/50`) | **`86.0%`** (`43/50`) | `78.0%` (`39/50`) | `74.0%` (`37/50`) | `83.0%` (`166/200`) | `1` | `11` | `0` | `0` |
+| **M5 Max `5bit-dynamic`** | `94.0%` (`47/50`) | `84.0%` (`42/50`) | `72.0%` (`36/50`) | `73.47%` (`36/49`)‡ | `80.9%` (`161/199`) | `3` | `15` | `0` | `0` |
+
+*‡ Note: M5 Max `5bit-dynamic` ZebraLogic encountered `1` text `malformed_tool_call` (`36/49` graded).*
 
 ---
 

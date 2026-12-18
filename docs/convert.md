@@ -45,7 +45,7 @@ PYTHONPATH=tools python3 tools/convert/cli.py convert \
 | --- | --- | --- |
 | `--source <dir\|hf-repo>` | required | Read-only local checkpoint directory or Hugging Face repo ID (`org/model`, downloaded lazily via `huggingface_hub`) |
 | `--out <dir>` | required | Output directory (must not exist or must be empty) |
-| `--manifest <toml>` | auto-selected by `model_type` | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`): [manifest.toml](../tools/convert/manifest.toml), [manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml), [manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml), or [manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml) |
+| `--manifest <toml>` | auto-selected by `model_type` | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`): [manifest.toml](../tools/convert/manifest.toml), [manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml), [manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml), [manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml), or [manifest_clover.toml](../tools/convert/manifest_clover.toml) |
 | `--preset <name>` | `q4` (or manifest default when `--manifest` is passed) | Precision preset: `q4`, `q4-dynamic`, `q5`, `q5-dynamic`, `q6`, `q6-dynamic`, `q8`, or `q8-dynamic` |
 | `--bits <4\|5\|6\|8>` | preset/manifest | Override the base bit width (`4`, `5`, `6`, or `8`) |
 | `--group-size <64>` | `64` | Quantization group size (must be `64`) |
@@ -83,6 +83,11 @@ Uniform presets (`q4`, `q5`, `q6`, `q8`) quantize all manifest-selected weights 
   - **Clef / SystemOne decision checkpoints (`Cloudflare/clef-flash`)**: pass through `processor_config.json`, tolerate absent `chat_template.jinja` / `generation_config.json`, copy `joint_head_config.json` and `joint_head.safetensors` verbatim in BF16 outside `model.safetensors.index.json` `weight_map`, validate `joint_head.*` headers and hidden-size alignment in `validate`, and generate a SystemOne `/v1/systemone` model card.
 - **`inkling2_loop`** ([manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml)):
   - **`q4-dynamic`** / **`q5-dynamic`** / **`q6-dynamic`** / **`q8-dynamic`**: routed MoE experts at base bits, attention projections promoted (`Q6G64`/`Q8G64`), boundary embed/unembed at `Q8G64` (or BF16 on `q8-dynamic`), vision tower & loop controllers preserved in BF16.
+- **`clover_moe`** ([manifest_clover.toml](../tools/convert/manifest_clover.toml), adapter [`tools/convert/convert/models/clover.py`](../tools/convert/convert/models/clover.py)):
+  - **`q4-dynamic`**: routed experts `switch_mlp.*` at `Q4G64`; BD-GDN (`linear_attn.{in_proj_qkv,in_proj_z,out_proj}`), full GQA (`self_attn.{q,k,v,o}_proj`), and `shared_expert.*` trunk at `Q6G64`; `embed_tokens` & `lm_head` at `Q8G64`.
+  - **`q5-dynamic`** / **`q6-dynamic`**: routed experts `switch_mlp.*` at `Q5G64` / `Q6G64`; BD-GDN/GQA/shared trunk and `embed_tokens` / `lm_head` at `Q8G64`.
+  - **`q8-dynamic`**: routed experts and trunk at `Q8G64`; `embed_tokens` and `lm_head` preserved in BF16.
+  - **BF16 / FP32 (preserved across all presets)**: `conv_right_weight`, `bd_softmax_logit_scale`, `bd_softmax_history_bias`, `bd_softmax_history_c`, MoE routers (`mlp.gate.weight`), `mlp.shared_expert_gate.weight`, `in_proj_a`, `in_proj_b`, `conv1d.weight`, `A_log`, `dt_bias`, and all norms.
 
 Per-tensor `--rule` flags apply in order on top of the preset, e.g.:
 
@@ -104,6 +109,15 @@ When converting `qwen4_moe` / `qwen4_moe_text` checkpoints from Hugging Face BF1
 - **Streaming MoE & PLE conversion**: splits fused `mlp.experts.gate_up_proj` and `down_proj` into `mlp.switch_mlp.{gate_proj,up_proj,down_proj}`, and streams sharded flat PLE `ngram_embedding.shard_{0..N-1}` tables into per-head `ngram_embedding.{0..H-1}` tables with bounded RAM (dropping config-rebuilt hash constants).
 - **Folded hyper-connections with oMLX alias parity**: concatenates `input_mix_weight_down` + `block_inject_weight` along axis 0 and mirrors per-module `config.json` quantization overrides onto `block_inject_weight` so `omlx`'s runtime split constructs matching bit widths.
 - **Portable tokenizer & chat template synthesis (`tiktoken.model`-only checkpoints)**: synthesizes a Hugging Face `tokenizer.json` (`ignore_merges: true`, preserving non-monotone BPE merges) when only `tiktoken.model` is present, strips `"auto_map"` and `{% generation %}` tags, and emits a pure-Jinja2 `chat_template.jinja` fallback when neither `chat_template.jinja` nor `tokenizer_config.json["chat_template"]` is provided.
+
+#### Clover MLX Sanitization
+
+When converting `clover_moe` (`CloverMoeModelLM`, e.g., `Diffuspace/Clover-35B-A3B-Preview`) checkpoints with `--method rtn` (AWQ and Hadamard are not supported on `clover_moe`, and no `--speculator` is needed because Clover is self-speculative):
+
+- **Streaming split-halves MoE conversion**: splits fused `mlp.experts.gate_up_proj` (`[E, 2*I, H]`) halves into `mlp.switch_mlp.{gate_proj,up_proj}.weight` and renames `mlp.experts.down_proj` into `mlp.switch_mlp.down_proj.weight` streamingly.
+- **Zero-centered RMSNorm sanitization**: pre-folds `+1.0` in FP32 into zero-centered backbone norms (`input_layernorm`, `post_attention_layernorm`, `q_norm`, `k_norm`, `model.norm`) when converting raw Hugging Face sources, while strictly excluding one-centered `linear_attn.norm.weight` and never double-folding already-sanitized MLX checkpoints.
+- **Conv1d & BD-GDN layout preservation**: transposes `linear_attn.conv1d.weight` from `[C, 1, K]` to MLX `[C, K, 1]`, keeps `linear_attn.conv_right_weight` in `[C, 1, K - 1]`, and preserves `bd_softmax_*`, `in_proj_{a,b}`, `A_log`, `dt_bias`, and router/shared-expert gates in BF16/FP32.
+- **Sensitive-layer preservation**: supports `--preserve-sensitive <gates|sensitive|trunk|non-expert>` on top of any preset (`q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic`).
 
 #### Proactive Sensitive-Layer Preservation (`--preserve-sensitive`)
 
@@ -176,6 +190,7 @@ Safety guarantees:
 #### Source Directory Requirements
 
 - Supported architectures:
+  - `clover_moe` (`CloverMoeModelLM`)
   - `qwen4_moe` (`Qwen4MoeForConditionalGeneration`) and `qwen4_moe_text` (`Qwen4MoeForCausalLM`)
   - `minicpm5_moe` (`MiniCPM5MoEForCausalLM`)
   - `inkling2_loop` (`Inkling2LoopForConditionalGeneration`)
