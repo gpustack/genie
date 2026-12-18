@@ -11,6 +11,25 @@ pub use inkling2::ExpertResidencyPolicy;
 use metal::kv_pool::KvFormat;
 pub use qwen3_5::CachedStateFormat;
 
+/// Acceptance policy for Clover (`clover_moe`) self-speculative verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloverAcceptanceMode {
+    /// Entropy-gated acceptance (`p(d) >= min(0.9, 0.6 * exp(-H))`, Clover default).
+    Entropy,
+    /// Lossless exact acceptance (`d == argmax p` for greedy, rejection sampling for `T > 0`).
+    Exact,
+}
+
+impl CloverAcceptanceMode {
+    /// Canonical lowercase label for logs and configuration.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Entropy => "entropy",
+            Self::Exact => "exact",
+        }
+    }
+}
+
 /// Additional startup options passed to [`Engine::open_with_options`](crate::Engine::open_with_options)
 /// without modifying existing [`EngineConfig`] struct literals.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +38,7 @@ pub struct EngineOpenOptions {
     /// (`exact` default, or `int8` compressed snapshots).
     pub cached_state_format: CachedStateFormat,
     /// Disable all automatic speculative decoding (including embedded `mtp.*`
-    /// self-speculation heads) when `--no-speculative` was passed.
+    /// and Clover self-speculation) when `--no-speculative` was passed.
     pub disable_speculative: bool,
     /// Routed MoE expert UMA residency policy (`Auto` default, `ForceResident`,
     /// or `CappedBytes`).
@@ -41,6 +60,18 @@ pub struct EngineOpenOptions {
     /// `SamplingPolicy::excludesStopTokens`. Requests with `ignore_eos = false`
     /// are unaffected.
     pub mask_eos_on_ignore_eos: bool,
+    /// Optional upper bound on draft proposals verified per self-speculative
+    /// round (`--speculative-max-proposals <N>` for `clover_moe`).
+    pub speculative_max_proposals: Option<usize>,
+    /// Optional override for Clover self-speculative acceptance mode
+    /// (beats `GENIE_CLOVER_ACCEPTANCE`).
+    pub clover_acceptance: Option<CloverAcceptanceMode>,
+    /// Optional override for Clover verifier routed experts per token
+    /// (beats `GENIE_CLOVER_VERIFY_EXPERTS`).
+    pub clover_verify_experts: Option<usize>,
+    /// Optional override enabling/disabling Clover response-only penalties and
+    /// linear ramps (beats `GENIE_CLOVER_PENALTIES`).
+    pub clover_penalties: Option<bool>,
 }
 
 impl EngineOpenOptions {
@@ -77,6 +108,30 @@ impl EngineOpenOptions {
     /// Return a copy configured with `mask_eos_on_ignore_eos`.
     pub fn with_mask_eos_on_ignore_eos(mut self, mask: bool) -> Self {
         self.mask_eos_on_ignore_eos = mask;
+        self
+    }
+
+    /// Return a copy configured with `speculative_max_proposals`.
+    pub fn with_speculative_max_proposals(mut self, max_proposals: Option<usize>) -> Self {
+        self.speculative_max_proposals = max_proposals;
+        self
+    }
+
+    /// Return a copy configured with `clover_acceptance`.
+    pub fn with_clover_acceptance(mut self, mode: CloverAcceptanceMode) -> Self {
+        self.clover_acceptance = Some(mode);
+        self
+    }
+
+    /// Return a copy configured with `clover_verify_experts`.
+    pub fn with_clover_verify_experts(mut self, experts: usize) -> Self {
+        self.clover_verify_experts = Some(experts);
+        self
+    }
+
+    /// Return a copy configured with `clover_penalties`.
+    pub fn with_clover_penalties(mut self, enabled: bool) -> Self {
+        self.clover_penalties = Some(enabled);
         self
     }
 }

@@ -51,7 +51,9 @@ impl ResidentEngine {
         mlp: engine::DecodeMlp,
         options: engine::EngineOpenOptions,
     ) -> Result<Self, String> {
-        let output_format = if engine::is_hy4_flash_directory(directory) {
+        let output_format = if engine::is_clover_directory(directory) {
+            server::parsers::OutputFormat::QwenXml
+        } else if engine::is_hy4_flash_directory(directory) {
             server::parsers::OutputFormat::Hy4Opensource
         } else if engine::is_minicpm5_directory(directory) {
             server::parsers::OutputFormat::MiniCpm5Xml
@@ -706,5 +708,32 @@ mod tests {
         let mut ignored = base_params;
         ignored.ignore_eos = true;
         assert!(build_request(ignored).ignore_eos);
+    }
+
+    #[test]
+    fn clover_directory_selects_qwen_xml_output_format() {
+        let dir =
+            std::env::temp_dir().join(format!("genie-adapter-clover-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"clover_moe","architectures":["CloverMoeModelLM"]}"#,
+        )
+        .expect("write clover config");
+        assert!(engine::is_clover_directory(&dir));
+        let fmt = if engine::is_clover_directory(&dir) {
+            server::parsers::OutputFormat::QwenXml
+        } else if engine::is_hy4_flash_directory(&dir) {
+            server::parsers::OutputFormat::Hy4Opensource
+        } else if engine::is_minicpm5_directory(&dir) {
+            server::parsers::OutputFormat::MiniCpm5Xml
+        } else if engine::is_qwen4_directory(&dir) {
+            server::parsers::OutputFormat::Qwen4
+        } else {
+            panic!("expected clover branch");
+        };
+        assert_eq!(fmt, server::parsers::OutputFormat::QwenXml);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

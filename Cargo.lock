@@ -352,6 +352,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "clover"
+version = "0.0.0"
+dependencies = [
+ "blocks",
+ "memmap2",
+ "metal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -672,6 +685,7 @@ version = "0.0.0"
 dependencies = [
  "ane",
  "cache",
+ "clover",
  "dflash2",
  "hy4_flash",
  "inkling2",
@@ -882,6 +896,7 @@ name = "genie"
 version = "0.4.0"
 dependencies = [
  "ane",
+ "clover",
  "dflash2",
  "engine",
  "hf-hub",

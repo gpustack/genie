@@ -167,6 +167,7 @@ pub enum ModelArchitecture {
     Inkling2Loop,
     Hy4Flash,
     MiniCpm5Moe,
+    CloverMoe,
 }
 
 impl ModelArchitecture {
@@ -177,6 +178,7 @@ impl ModelArchitecture {
             Self::Inkling2Loop => "inkling2_loop",
             Self::Hy4Flash => "hy_v4_flash",
             Self::MiniCpm5Moe => "minicpm5_moe",
+            Self::CloverMoe => "clover_moe",
         }
     }
 
@@ -185,11 +187,11 @@ impl ModelArchitecture {
     }
 
     pub fn has_gdn_cached_state(self) -> bool {
-        matches!(self, Self::Qwen4Moe | Self::Qwen35)
+        matches!(self, Self::Qwen4Moe | Self::Qwen35 | Self::CloverMoe)
     }
 
     pub fn supports_expert_streaming(self) -> bool {
-        matches!(self, Self::Inkling2Loop | Self::Hy4Flash)
+        matches!(self, Self::Inkling2Loop | Self::Hy4Flash | Self::CloverMoe)
     }
 }
 
@@ -212,6 +214,9 @@ pub struct ModelProfile {
     pub gdn_layers: usize,
     pub gdn_state_bytes_per_layer_bf16: u64,
     pub gdn_state_bytes_per_layer_int8: u64,
+    /// Per-lane self-speculative staging buffers (`clover_moe` deferred GDN staging
+    /// + GPU response penalty count table; `0` for non-Clover architectures).
+    pub self_spec_staging_bytes_per_lane: u64,
     /// GPU-resident model weights (excluding disk-backed PLE / NVMe Engrams,
     /// including `joint_head_weight_bytes` when `kind == ModelKind::Decision`).
     pub resident_weight_bytes: u64,
@@ -395,6 +400,18 @@ impl ModelProfile {
                     }
                 }
             }
+            ModelArchitecture::CloverMoe => {
+                if let Ok(weights) = clover::CloverWeights::open(model_dir) {
+                    resident_weight_bytes = weights.gpu_weight_bytes();
+                    if let Ok(specs) = weights.moe_stream_specs() {
+                        let expert_bytes: u64 =
+                            specs.iter().map(|s| s.total_expert_bytes as u64).sum();
+                        routed_expert_weight_bytes = Some(expert_bytes);
+                        non_expert_weight_bytes =
+                            Some(resident_weight_bytes.saturating_sub(expert_bytes));
+                    }
+                }
+            }
             ModelArchitecture::Qwen35 => {}
         }
 
@@ -521,6 +538,22 @@ impl ModelProfile {
                 let expert_bytes = sum_matching_tensor_bytes(&meta.safetensors_headers, |name| {
                     name.contains(".experts.") || name.contains("switch_mlp")
                 });
+                if expert_bytes > 0 && expert_bytes < top_safetensors {
+                    routed_expert_weight_bytes = Some(expert_bytes);
+                    non_expert_weight_bytes = Some(top_safetensors.saturating_sub(expert_bytes));
+                }
+            }
+            ModelArchitecture::CloverMoe => {
+                let header_expert_bytes =
+                    sum_matching_tensor_bytes(&meta.safetensors_headers, |name| {
+                        name.contains(".mlp.experts.") || name.contains(".switch_mlp.")
+                    });
+                let expert_bytes =
+                    if header_expert_bytes > 0 && header_expert_bytes < top_safetensors {
+                        header_expert_bytes
+                    } else {
+                        estimate_clover_routed_expert_bytes(&meta.config_json, top_safetensors)
+                    };
                 if expert_bytes > 0 && expert_bytes < top_safetensors {
                     routed_expert_weight_bytes = Some(expert_bytes);
                     non_expert_weight_bytes = Some(top_safetensors.saturating_sub(expert_bytes));
@@ -743,6 +776,7 @@ pub fn plan_runtime(
                 cached,
                 conc,
                 constraints.prefix_cache_enabled,
+                constraints.speculative_disabled,
                 constraints.mode,
                 effective_lookup_window,
                 max_cap,
@@ -817,6 +851,7 @@ pub fn plan_runtime(
         cached_state_format,
         concurrency,
         context,
+        constraints.speculative_disabled,
         constraints.mode,
         effective_lookup_window,
     );
@@ -829,6 +864,7 @@ pub fn plan_runtime(
         concurrency,
         context,
         constraints.prefix_cache_enabled,
+        constraints.speculative_disabled,
         constraints.mode,
         effective_lookup_window,
     );
@@ -871,6 +907,15 @@ pub fn plan_runtime(
     if expert_streaming_expected {
         rationale
             .push("Enabled MoE expert streaming so routed experts stay within UMA".to_string());
+    }
+    if model.architecture == ModelArchitecture::CloverMoe
+        && !constraints.speculative_disabled
+        && model.kind != ModelKind::Decision
+    {
+        rationale.push(format!(
+            "Budgeted built-in self-speculative staging ({}/lane, zero external drafter weights)",
+            hub::format_bytes(model.self_spec_staging_bytes_per_lane),
+        ));
     }
     if model.kind == ModelKind::Decision {
         rationale.push(format!(
@@ -931,6 +976,7 @@ pub fn plan_runtime(
                 m_cached,
                 m_conc,
                 constraints.prefix_cache_enabled,
+                constraints.speculative_disabled,
                 constraints.mode,
                 effective_lookup_window,
                 matrix_cap,
@@ -944,6 +990,7 @@ pub fn plan_runtime(
                 m_conc,
                 m_ctx,
                 constraints.prefix_cache_enabled,
+                constraints.speculative_disabled,
                 constraints.mode,
                 effective_lookup_window,
             );
@@ -1274,6 +1321,40 @@ fn lookup_index_bytes(lookup_window_tokens: usize, concurrency: usize, context: 
     (concurrency as u64).saturating_mul(per_slot)
 }
 
+fn self_spec_staging_bytes(
+    model: &ModelProfile,
+    concurrency: usize,
+    speculative_disabled: bool,
+) -> u64 {
+    if speculative_disabled
+        || model.kind == ModelKind::Decision
+        || model.self_spec_staging_bytes_per_lane == 0
+    {
+        0
+    } else {
+        live_state_lanes(model.kind, concurrency)
+            .saturating_mul(model.self_spec_staging_bytes_per_lane)
+    }
+}
+
+fn cached_gdn_snapshot_bytes(model: &ModelProfile, cached_state_format: CachedStateFormat) -> u64 {
+    if !model.architecture.has_gdn_cached_state() || model.gdn_layers == 0 {
+        return 0;
+    }
+    let live_per_lane =
+        (model.gdn_layers as u64).saturating_mul(model.gdn_state_bytes_per_layer_bf16);
+    match (model.architecture, cached_state_format) {
+        // Clover stores ExactF32 snapshots at 1.0x FP32 (vs 0.5x BF16 on Qwen) and
+        // Int8B32 snapshots at ~0.30x (FP32 conv + block-32 INT8 + BF16 scale SSM).
+        (ModelArchitecture::CloverMoe, CachedStateFormat::Exact) => live_per_lane,
+        (ModelArchitecture::CloverMoe, CachedStateFormat::Int8) => {
+            live_per_lane.saturating_mul(3) / 10
+        }
+        (_, CachedStateFormat::Exact) => live_per_lane / 2,
+        (_, CachedStateFormat::Int8) => live_per_lane / 4,
+    }
+}
+
 fn gdn_cache_overhead_bytes(
     model: &ModelProfile,
     cached_state_format: CachedStateFormat,
@@ -1284,16 +1365,7 @@ fn gdn_cache_overhead_bytes(
     {
         return 0;
     }
-    // Each hot prefix checkpoint stores one GDN state snapshot (BF16 = 0.5x FP32
-    // for `exact`, INT8 = 0.25x FP32 for `int8`). Reserve at least `concurrency`
-    // concurrent conversation snapshots in hot RAM.
-    let live_per_lane =
-        (model.gdn_layers as u64).saturating_mul(model.gdn_state_bytes_per_layer_bf16);
-    let snap_bytes = match cached_state_format {
-        CachedStateFormat::Exact => live_per_lane / 2,
-        CachedStateFormat::Int8 => live_per_lane / 4,
-    };
-    snap_bytes.saturating_mul(concurrency.max(1) as u64)
+    cached_gdn_snapshot_bytes(model, cached_state_format).saturating_mul(concurrency.max(1) as u64)
 }
 
 fn resolve_effective_weights(
@@ -1352,6 +1424,7 @@ fn max_context_for_config(
     cached_state_format: CachedStateFormat,
     concurrency: usize,
     prefix_cache_enabled: bool,
+    speculative_disabled: bool,
     mode: PlannerMode,
     lookup_window_tokens: usize,
     cap: usize,
@@ -1360,6 +1433,7 @@ fn max_context_for_config(
     let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
+    let lane_spec_staging = self_spec_staging_bytes(model, concurrency, speculative_disabled);
     let cached_gdn_bytes = gdn_cache_overhead_bytes(
         model,
         cached_state_format,
@@ -1369,6 +1443,7 @@ fn max_context_for_config(
     let fixed_bytes = effective_weight_bytes
         .saturating_add(drafter_weight_bytes)
         .saturating_add(live_state_bytes)
+        .saturating_add(lane_spec_staging)
         .saturating_add(cached_gdn_bytes);
     if fixed_bytes >= safe_budget {
         return 0;
@@ -1422,12 +1497,14 @@ fn estimate_peak_uma_bytes(
     concurrency: usize,
     context: usize,
     prefix_cache_enabled: bool,
+    speculative_disabled: bool,
     mode: PlannerMode,
     lookup_window_tokens: usize,
 ) -> u64 {
     let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
+    let lane_spec_staging = self_spec_staging_bytes(model, concurrency, speculative_disabled);
     let cached_gdn_bytes = gdn_cache_overhead_bytes(
         model,
         cached_state_format,
@@ -1441,6 +1518,7 @@ fn estimate_peak_uma_bytes(
     effective_weight_bytes
         .saturating_add(drafter_weight_bytes)
         .saturating_add(live_state_bytes)
+        .saturating_add(lane_spec_staging)
         .saturating_add(cached_gdn_bytes)
         .saturating_add(lookup_bytes)
         .saturating_add(kv_pool_bytes)
@@ -1457,6 +1535,7 @@ fn compute_prefix_cache_budget(
     cached_state_format: CachedStateFormat,
     concurrency: usize,
     context: usize,
+    speculative_disabled: bool,
     mode: PlannerMode,
     lookup_window_tokens: usize,
 ) -> u64 {
@@ -1464,10 +1543,12 @@ fn compute_prefix_cache_budget(
     let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));
+    let lane_spec_staging = self_spec_staging_bytes(model, concurrency, speculative_disabled);
     let lookup_bytes = lookup_index_bytes(lookup_window_tokens, concurrency, context);
     let fixed = effective_weight_bytes
         .saturating_add(drafter_weight_bytes)
         .saturating_add(live_state_bytes)
+        .saturating_add(lane_spec_staging)
         .saturating_add(lookup_bytes);
     let remaining = safe_budget.saturating_sub(fixed);
     let divisor = if mode == PlannerMode::Serve && concurrency >= 2 {
@@ -1479,16 +1560,7 @@ fn compute_prefix_cache_budget(
     let one_prefix_kv = (context.div_ceil(DEFAULT_PAGE_SIZE) as u64)
         .saturating_mul(DEFAULT_PAGE_SIZE as u64)
         .saturating_mul(model.kv_bytes_per_token(kv_format));
-    let one_prefix_state = if model.architecture.has_gdn_cached_state() {
-        let live_one =
-            (model.gdn_layers as u64).saturating_mul(model.gdn_state_bytes_per_layer_bf16);
-        match cached_state_format {
-            CachedStateFormat::Exact => live_one / 2,
-            CachedStateFormat::Int8 => live_one / 4,
-        }
-    } else {
-        0
-    };
+    let one_prefix_state = cached_gdn_snapshot_bytes(model, cached_state_format);
     base.max(one_prefix_kv.saturating_add(one_prefix_state))
 }
 
@@ -1508,6 +1580,10 @@ fn detect_architecture(config: &Value) -> Result<ModelArchitecture, String> {
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
 
+    if top_type == "clover_moe" || text_type == "clover_moe" || archs.contains(&"CloverMoeModelLM")
+    {
+        return Ok(ModelArchitecture::CloverMoe);
+    }
     if top_type == "qwen4_moe"
         || text_type == "qwen4_moe"
         || archs.iter().any(|a| a.contains("Qwen4"))
@@ -1624,6 +1700,7 @@ fn build_profile_from_config(
                 gdn_layers,
                 gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_state_bytes,
+                self_spec_staging_bytes_per_lane: 0,
                 resident_weight_bytes,
                 joint_head_weight_bytes,
                 disk_backed_weight_bytes,
@@ -1662,6 +1739,7 @@ fn build_profile_from_config(
                 gdn_layers: swa_layers,
                 gdn_state_bytes_per_layer_bf16: swa_bytes_per_layer,
                 gdn_state_bytes_per_layer_int8: swa_bytes_per_layer,
+                self_spec_staging_bytes_per_lane: 0,
                 resident_weight_bytes,
                 joint_head_weight_bytes,
                 disk_backed_weight_bytes,
@@ -1690,6 +1768,7 @@ fn build_profile_from_config(
                 gdn_layers: 0,
                 gdn_state_bytes_per_layer_bf16: 0,
                 gdn_state_bytes_per_layer_int8: 0,
+                self_spec_staging_bytes_per_lane: 0,
                 resident_weight_bytes,
                 joint_head_weight_bytes,
                 disk_backed_weight_bytes,
@@ -1749,6 +1828,7 @@ fn build_profile_from_config(
                 gdn_layers: local_visits,
                 gdn_state_bytes_per_layer_bf16: swa_bf16,
                 gdn_state_bytes_per_layer_int8: swa_int8,
+                self_spec_staging_bytes_per_lane: 0,
                 resident_weight_bytes,
                 joint_head_weight_bytes,
                 disk_backed_weight_bytes,
@@ -1792,6 +1872,68 @@ fn build_profile_from_config(
                 gdn_layers,
                 gdn_state_bytes_per_layer_bf16: gdn_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_bytes,
+                self_spec_staging_bytes_per_lane: 0,
+                resident_weight_bytes,
+                joint_head_weight_bytes,
+                disk_backed_weight_bytes,
+                disk_backed_label,
+                non_expert_weight_bytes,
+                routed_expert_weight_bytes,
+                bundled_speculator_bytes,
+                bundled_speculator_label,
+                total_download_bytes,
+            })
+        }
+        ModelArchitecture::CloverMoe => {
+            let cfg = clover::CloverMoeConfig::from_json_str(config_json)
+                .map_err(|err| format!("cannot parse Clover config: {err}"))?;
+            let full_attention_layers = cfg
+                .layer_types
+                .iter()
+                .filter(|&&t| t == clover::CloverLayerType::FullAttention)
+                .count();
+            let gdn_layers = cfg.num_hidden_layers.saturating_sub(full_attention_layers);
+            let conv_elems = cfg
+                .gdn_conv_dim()
+                .saturating_mul(cfg.linear_conv_kernel_dim.saturating_sub(1));
+            let ssm_elems = cfg
+                .linear_num_value_heads
+                .saturating_mul(cfg.linear_key_head_dim)
+                .saturating_mul(cfg.linear_value_head_dim);
+            let gdn_state_bytes = (conv_elems.saturating_add(ssm_elems) as u64).saturating_mul(4);
+
+            // Self-speculative staging per lane (mirrors `CloverSession::ensure_staging_allocated`
+            // and `counts_buf` in `crates/models/clover/src/model.rs`).
+            let spec_width = clover::MAX_SPEC_WIDTH.min(cfg.block_size);
+            let per_layer_staging = (2usize
+                .saturating_mul(spec_width)
+                .saturating_mul(cfg.gdn_conv_dim())
+                .saturating_add(
+                    2usize
+                        .saturating_mul(spec_width)
+                        .saturating_mul(cfg.linear_num_value_heads),
+                ) as u64)
+                .saturating_mul(4);
+            let counts_buf_bytes = (cfg.vocab_size as u64).saturating_mul(4);
+            let self_spec_staging_bytes_per_lane = (gdn_layers as u64)
+                .saturating_mul(per_layer_staging)
+                .saturating_add(counts_buf_bytes);
+
+            Ok(ModelProfile {
+                source_label,
+                is_remote,
+                kind,
+                architecture,
+                quant_label,
+                max_position_embeddings: cfg.max_position_embeddings,
+                full_attention_layers,
+                kv_heads: cfg.num_key_value_heads,
+                head_dim: cfg.head_dim,
+                fixed_kv_bytes_per_token: None,
+                gdn_layers,
+                gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
+                gdn_state_bytes_per_layer_int8: gdn_state_bytes,
+                self_spec_staging_bytes_per_lane,
                 resident_weight_bytes,
                 joint_head_weight_bytes,
                 disk_backed_weight_bytes,
@@ -1804,6 +1946,34 @@ fn build_profile_from_config(
             })
         }
     }
+}
+
+/// Analytical fallback estimating Clover routed-expert weight bytes from
+/// `config.json` when remote safetensors JSON headers are absent.
+fn estimate_clover_routed_expert_bytes(config_json: &str, top_safetensors: u64) -> u64 {
+    if top_safetensors <= 1 {
+        return 0;
+    }
+    let Ok(cfg) = clover::CloverMoeConfig::from_json_str(config_json) else {
+        return 0;
+    };
+    let elements = (cfg.num_hidden_layers as u128)
+        .saturating_mul(cfg.num_experts as u128)
+        .saturating_mul(3)
+        .saturating_mul(cfg.moe_intermediate_size as u128)
+        .saturating_mul(cfg.hidden_size as u128);
+    let est: u128 = match &cfg.quantization {
+        Some(q) => {
+            let group_size = q.group_size.max(1) as u128;
+            let packed_bytes = elements.saturating_mul(u128::from(q.bits)) / 8;
+            // BF16 scales + BF16 biases = 4 bytes per group.
+            let meta_bytes = (elements / group_size).saturating_mul(4);
+            packed_bytes.saturating_add(meta_bytes)
+        }
+        None => elements.saturating_mul(2),
+    };
+    let clamped = est.min(u128::from(top_safetensors.saturating_sub(1)));
+    clamped as u64
 }
 
 fn parse_index_referenced_shards(index_json: &str) -> Option<std::collections::HashSet<String>> {
@@ -2067,6 +2237,7 @@ mod tests {
             gdn_layers: 30,
             gdn_state_bytes_per_layer_bf16: 13 * MIB,
             gdn_state_bytes_per_layer_int8: 13 * MIB,
+            self_spec_staging_bytes_per_lane: 0,
             resident_weight_bytes: resident_gib * GIB,
             joint_head_weight_bytes: 0,
             disk_backed_weight_bytes: 11 * GIB,
@@ -2094,6 +2265,7 @@ mod tests {
             gdn_layers: 48,
             gdn_state_bytes_per_layer_bf16: 16 * MIB,
             gdn_state_bytes_per_layer_int8: 16 * MIB,
+            self_spec_staging_bytes_per_lane: 0,
             resident_weight_bytes: 15 * GIB,
             joint_head_weight_bytes: 0,
             disk_backed_weight_bytes: 0,
@@ -2774,5 +2946,192 @@ mod tests {
             err.contains("incomplete"),
             "expected incomplete refusal, got: {err}"
         );
+    }
+
+    #[test]
+    fn clover_35b_a3b_remote_and_local_uma_geometry_and_tight_uma_streaming() {
+        let clover_q4_cfg = r#"{
+            "model_type": "clover_moe",
+            "architectures": ["CloverMoeModelLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-6,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "num_shared_experts": 1,
+            "block_size": 32,
+            "mask_token_id": 151669,
+            "moe_block_coreset_enabled": true,
+            "moe_block_coreset_top_p": 0.9,
+            "quantization": { "bits": 4, "group_size": 64, "mode": "affine" },
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000.0,
+                "partial_rotary_factor": 0.25
+            }
+        }"#;
+
+        let spec =
+            hub::parse_hf_repo_spec("gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic").unwrap();
+        let mut headers = HashMap::new();
+        headers.insert(
+            "model-00001-of-00004.safetensors".to_string(),
+            json!({
+                "model.layers.0.mlp.experts.gate_up_proj.weight": {
+                    "dtype": "U32",
+                    "shape": [256, 1024, 256],
+                    "data_offsets": [0, 18 * GIB]
+                },
+                "model.embed_tokens.weight": {
+                    "dtype": "BF16",
+                    "shape": [248320, 2048],
+                    "data_offsets": [18 * GIB, 22 * GIB]
+                }
+            }),
+        );
+        let remote_q4 = RemoteModelMetadata {
+            spec: spec.clone(),
+            config_json: clover_q4_cfg.to_string(),
+            index_json: Some(
+                json!({
+                    "weight_map": {
+                        "model.layers.0.mlp.experts.gate_up_proj.weight": "model-00001-of-00004.safetensors",
+                        "model.embed_tokens.weight": "model-00001-of-00004.safetensors"
+                    }
+                })
+                .to_string(),
+            ),
+            files: vec![hub::RemoteRepoFile {
+                path: "model-00001-of-00004.safetensors".to_string(),
+                size_bytes: 22 * GIB,
+            }],
+            safetensors_headers: headers,
+        };
+
+        let profile = ModelProfile::from_remote_metadata(&remote_q4).expect("remote clover q4");
+        assert_eq!(profile.architecture, ModelArchitecture::CloverMoe);
+        assert_eq!(profile.architecture.as_str(), "clover_moe");
+        assert_eq!(profile.kind, ModelKind::Generation);
+        assert_eq!(profile.full_attention_layers, 10);
+        assert_eq!(profile.gdn_layers, 30);
+        // Exact FP32 GDN live state = 30 * 2,195,456 = 65,863,680 B (~62.8 MiB/lane).
+        assert_eq!(profile.gdn_state_bytes_per_layer_bf16, 2_195_456);
+        assert_eq!(
+            (profile.gdn_layers as u64) * profile.gdn_state_bytes_per_layer_bf16,
+            65_863_680
+        );
+        // Exact self-speculative staging = 30 * 1,052,672 + 993,280 = 32,573,440 B (~31.1 MiB/lane).
+        assert_eq!(profile.self_spec_staging_bytes_per_lane, 32_573_440);
+        assert_eq!(profile.routed_expert_weight_bytes, Some(18 * GIB));
+        assert_eq!(profile.non_expert_weight_bytes, Some(4 * GIB));
+
+        // (a) 64 GiB M5 Max + Q4G64 fits resident with GDN + self-spec staging budgeted.
+        let host_64g = mock_host(64, true);
+        let plan_64g = plan_runtime(&host_64g, &profile, &PlannerConstraints::default());
+        assert!(!plan_64g.expert_streaming_expected);
+        assert!(plan_64g.fits_safe_budget);
+        assert!(plan_64g
+            .rationale
+            .iter()
+            .any(|line| line.contains("self-speculative staging")));
+
+        // (c) `--no-speculative` removes the 31.1 MiB/lane staging overhead cleanly.
+        let plan_fixed_spec = plan_runtime(
+            &host_64g,
+            &profile,
+            &PlannerConstraints {
+                context: Some(65_536),
+                concurrency: Some(4),
+                kv_format: Some(KvFormat::Bf16),
+                cached_state_format: Some(CachedStateFormat::Exact),
+                speculative_disabled: false,
+                ..PlannerConstraints::default()
+            },
+        );
+        let plan_fixed_no_spec = plan_runtime(
+            &host_64g,
+            &profile,
+            &PlannerConstraints {
+                context: Some(65_536),
+                concurrency: Some(4),
+                kv_format: Some(KvFormat::Bf16),
+                cached_state_format: Some(CachedStateFormat::Exact),
+                speculative_disabled: true,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            plan_fixed_spec.estimated_peak_uma_bytes - plan_fixed_no_spec.estimated_peak_uma_bytes,
+            4 * profile.self_spec_staging_bytes_per_lane,
+            "--no-speculative must remove exactly concurrency * self_spec_staging_bytes_per_lane"
+        );
+
+        // (b) Tight 32 GiB UMA + Q4 triggers expert streaming while staying accurate.
+        let host_32g = mock_host(32, false);
+        let plan_32g = plan_runtime(&host_32g, &profile, &PlannerConstraints::default());
+        assert!(
+            plan_32g.expert_streaming_expected,
+            "tight 32 GiB UMA must trigger MoE expert streaming for 22 GiB Clover Q4"
+        );
+        assert!(plan_32g.effective_weight_bytes < 22 * GIB);
+        assert!(plan_32g.fits_safe_budget);
+
+        // Analytical remote fallback when safetensors_headers is empty still computes routed split.
+        let remote_no_headers = RemoteModelMetadata {
+            safetensors_headers: HashMap::new(),
+            ..remote_q4
+        };
+        let profile_fallback =
+            ModelProfile::from_remote_metadata(&remote_no_headers).expect("analytical fallback");
+        assert!(
+            profile_fallback
+                .routed_expert_weight_bytes
+                .is_some_and(|b| b > 15 * GIB && b < 22 * GIB),
+            "analytical fallback routed_expert_weight_bytes={:?}",
+            profile_fallback.routed_expert_weight_bytes
+        );
+
+        // Tight 32 GiB UMA + BF16 (64.58 GiB) also triggers expert streaming.
+        let clover_bf16_cfg = clover_q4_cfg.replace(
+            r#""quantization": { "bits": 4, "group_size": 64, "mode": "affine" },"#,
+            "",
+        );
+        let remote_bf16 = RemoteModelMetadata {
+            spec,
+            config_json: clover_bf16_cfg,
+            index_json: None,
+            files: vec![hub::RemoteRepoFile {
+                path: "model.safetensors".to_string(),
+                size_bytes: 69_342_247_000, // ~64.58 GiB
+            }],
+            safetensors_headers: HashMap::new(),
+        };
+        let profile_bf16 = ModelProfile::from_remote_metadata(&remote_bf16).expect("bf16 remote");
+        let plan_bf16_32g = plan_runtime(&host_32g, &profile_bf16, &PlannerConstraints::default());
+        assert!(plan_bf16_32g.expert_streaming_expected);
+
+        // detect_architecture positive & negative controls.
+        assert_eq!(
+            detect_architecture(&json!({"model_type": "clover_moe"})).unwrap(),
+            ModelArchitecture::CloverMoe
+        );
+        assert_eq!(
+            detect_architecture(&json!({"architectures": ["CloverMoeModelLM"]})).unwrap(),
+            ModelArchitecture::CloverMoe
+        );
+        assert!(detect_architecture(&json!({"model_type": "unknown_arch"})).is_err());
     }
 }

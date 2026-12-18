@@ -314,6 +314,8 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
             ));
     let speculator = if has_bundled {
         "bundled".to_string()
+    } else if engine::is_clover_directory(model_dir) {
+        "self-spec".to_string()
     } else if is_drafter {
         "drafter".to_string()
     } else {

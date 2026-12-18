@@ -122,9 +122,10 @@ Environment variables:
   Every option above (except repeatable --image and --frames) can also be
   supplied via its matching GENIE_<OPTION> environment variable.
   Runtime domain variables: GENIE_CACHE_DIR, GENIE_ANE_SHARE,
-  GENIE_EXPERT_CACHE_BYTES, GENIE_KERNEL_DISABLE, GENIE_SPEC_FORCE,
-  GENIE_TRACE_PROBE, GENIE_TRACE_ATTRIBUTION, HF_TOKEN / HF_HOME /
-  HF_HUB_CACHE / HF_ENDPOINT / HF_HUB_OFFLINE.
+  GENIE_EXPERT_CACHE_BYTES, GENIE_CLOVER_ACCEPTANCE,
+  GENIE_CLOVER_VERIFY_EXPERTS, GENIE_CLOVER_PENALTIES, GENIE_KERNEL_DISABLE,
+  GENIE_SPEC_FORCE, GENIE_TRACE_PROBE, GENIE_TRACE_ATTRIBUTION, HF_TOKEN /
+  HF_HOME / HF_HUB_CACHE / HF_ENDPOINT / HF_HUB_OFFLINE.
 ";
 
 const SERVE_USAGE: &str = "\
@@ -287,6 +288,13 @@ Environment variables:
     GENIE_EXPERT_CACHE_BYTES override routed MoE expert residency pool cap in
                              bytes (B/K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB;
                              all suffixes use binary multiples of 1024)
+    GENIE_CLOVER_ACCEPTANCE  Clover self-speculative acceptance mode: entropy
+                             (default) or exact
+    GENIE_CLOVER_VERIFY_EXPERTS
+                             Clover verifier routed experts per token
+                             (1..=num_experts; default: num_experts_per_tok)
+    GENIE_CLOVER_PENALTIES   Clover response-only penalties and linear ramps:
+                             on (default) or off
     GENIE_KERNEL_DISABLE     comma-separated kernel/path disable list
     GENIE_SPEC_FORCE         set to 1 to bypass the drafter memory gate
     GENIE_TRACE_PROBE        when set, log probe/timing/group trace to stderr
@@ -942,6 +950,11 @@ fn is_qwen4_model(directory: &Path) -> bool {
     engine::is_qwen4_directory(directory)
 }
 
+/// Detect whether `directory/config.json` declares a `Clover` (`clover_moe`) checkpoint.
+fn is_clover_model(directory: &Path) -> bool {
+    engine::is_clover_directory(directory)
+}
+
 /// Detect whether `directory/config.json` declares an `Inkling2Loop` checkpoint.
 fn is_inkling2_model(directory: &Path) -> bool {
     let Ok(doc) = std::fs::read_to_string(directory.join("config.json")) else {
@@ -987,6 +1000,96 @@ fn probe_auto_context_input(
         .ok()
         .map(|device| device.recommended_max_working_set_bytes())
         .unwrap_or_else(|| ((u128::from(total_uma_bytes) * 3) / 4) as u64);
+
+    if is_clover_model(model_dir) {
+        let cfg = clover::CloverMoeConfig::from_dir(model_dir)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let uma_three_quarters = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
+        let usable_uma_bytes = if total_uma_bytes == 0 {
+            working_set_bytes
+        } else if working_set_bytes == 0 {
+            uma_three_quarters
+        } else {
+            working_set_bytes.min(uma_three_quarters)
+        };
+        let (model_weight_bytes, expert_streaming_expected) = match clover::CloverWeights::open(
+            model_dir,
+        )
+        .and_then(|weights| {
+            let total_gpu = weights.gpu_weight_bytes();
+            let specs = weights.moe_stream_specs()?;
+            let total_expert: u64 = specs.iter().map(|s| s.total_expert_bytes as u64).sum();
+            let non_expert = total_gpu.saturating_sub(total_expert);
+            Ok((total_gpu, non_expert, total_expert))
+        }) {
+            Ok((gpu_disk_bytes, non_expert, total_expert)) => effective_moe_weight_bytes(
+                gpu_disk_bytes,
+                non_expert,
+                total_expert,
+                usable_uma_bytes,
+                total_uma_bytes,
+                expert_residency,
+            ),
+            Err(err) => {
+                metal::log_warn!(
+                        metal::log::LogDomain::Engine,
+                        model = clover::MODEL_TYPE,
+                        "could not inspect Clover MoE spans for auto-context ({err}); budgeting directory bytes"
+                    );
+                (directory_weight_bytes(model_dir), false)
+            }
+        };
+        let full_attention_layers = cfg
+            .layer_types
+            .iter()
+            .filter(|&&t| t == clover::CloverLayerType::FullAttention)
+            .count();
+        let gdn_layers = cfg.num_hidden_layers.saturating_sub(full_attention_layers);
+        let conv_elems = cfg
+            .gdn_conv_dim()
+            .saturating_mul(cfg.linear_conv_kernel_dim.saturating_sub(1));
+        let ssm_elems = cfg
+            .linear_num_value_heads
+            .saturating_mul(cfg.linear_key_head_dim)
+            .saturating_mul(cfg.linear_value_head_dim);
+        let live_gdn_per_layer = (conv_elems.saturating_add(ssm_elems) as u64).saturating_mul(4);
+        let spec_width = clover::MAX_SPEC_WIDTH.min(cfg.block_size);
+        let staging_per_layer = (2usize
+            .saturating_mul(spec_width)
+            .saturating_mul(cfg.gdn_conv_dim())
+            .saturating_add(
+                2usize
+                    .saturating_mul(spec_width)
+                    .saturating_mul(cfg.linear_num_value_heads),
+            ) as u64)
+            .saturating_mul(4);
+        let counts_share = if gdn_layers > 0 {
+            ((cfg.vocab_size as u64).saturating_mul(4)).div_ceil(gdn_layers as u64)
+        } else {
+            0
+        };
+        let gdn_state_bytes_per_layer = live_gdn_per_layer
+            .saturating_add(staging_per_layer)
+            .saturating_add(counts_share);
+        return Ok(AutoContextInput {
+            total_uma_bytes,
+            working_set_bytes,
+            model_weight_bytes,
+            drafter_weight_bytes: 0,
+            max_position_embeddings: cfg.max_position_embeddings,
+            full_attention_layers,
+            kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            kv_format,
+            gdn_layers,
+            gdn_state_bytes_per_layer,
+            concurrency,
+            prefix_cache_enabled,
+            mode,
+            expert_streaming_expected,
+            lookup_window_tokens: 0,
+        });
+    }
 
     if is_qwen4_model(model_dir) {
         let cfg = qwen4::Qwen4Config::from_dir(model_dir)
@@ -1730,7 +1833,10 @@ fn run(arguments: &[String]) -> Result<(), String> {
         return generate_via_engine(&model_dir, &options, spec_config, expert_residency);
     }
 
-    if is_hy4_flash_model(&model_dir) || is_minicpm5_model(&model_dir) {
+    if is_hy4_flash_model(&model_dir)
+        || is_minicpm5_model(&model_dir)
+        || is_clover_model(&model_dir)
+    {
         let spec_config = options
             .speculative
             .clone()
@@ -2114,6 +2220,13 @@ fn stop_tokens(directory: &std::path::Path) -> std::collections::BTreeSet<u32> {
                     ids.extend(gen_eos);
                 }
             }
+        } else if is_clover_model(directory) {
+            if let Ok(config) = clover::CloverMoeConfig::from_dir(directory) {
+                ids.extend(config.eos_token_ids);
+            }
+            if let Ok(Some(gen_cfg)) = clover::CloverGenerationConfig::from_dir(directory) {
+                ids.extend(gen_cfg.eos_token_ids);
+            }
         } else if is_qwen4_model(directory) {
             if let Ok(config) = qwen4::Qwen4Config::from_dir(directory) {
                 ids.extend(config.eos_token_ids);
@@ -2181,7 +2294,8 @@ fn generate_via_engine(
             .with_disable_speculative(options.speculative.disabled)
             .with_expert_residency(expert_residency)
             .with_disable_async_schedule(options.disable_async_schedule)
-            .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos),
+            .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos)
+            .with_speculative_max_proposals(options.speculative.max_proposals),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
     let mut req = if options.visuals.is_empty() {
@@ -3269,6 +3383,15 @@ impl SpeculativeFlags {
         model_dir: &Path,
     ) -> Result<Option<engine::SpeculativeConfig>, String> {
         self.validate_before_download(false)?;
+        if is_clover_model(model_dir) {
+            if self.drafter.is_some() || self.drafter_hf.is_some() {
+                return Err(
+                    "clover_moe uses built-in self-speculative decoding and does not accept an external --speculative drafter"
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        }
         if self.disabled {
             return Ok(None);
         }
@@ -3783,7 +3906,7 @@ fn parse_with_env(
     arguments: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Options, String> {
-    let (arguments, env_arg_count) = prepend_env_args(GENERATE_ENV_FLAGS, env, arguments)?;
+    let (arguments, env_arg_count) = prepend_env_args(GENERATE_ENV_FLAGS, &env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
     let mut prompt = None;
@@ -3952,7 +4075,12 @@ fn parse_with_env(
     if kv_pool_bytes == Some(0) {
         return Err("--kv-pool-bytes must be at least 1".to_string());
     }
-    speculative.validate_before_download(true)?;
+    let local_clover_dir = match &model {
+        ModelSource::LocalDir(dir) if is_clover_model(dir) => Some(dir.as_path()),
+        _ => None,
+    };
+    speculative.validate_before_download(local_clover_dir.is_none())?;
+    validate_clover_options(local_clover_dir, &speculative, &env)?;
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(Options {
@@ -4052,6 +4180,12 @@ fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
     if is_minicpm5_model(model) {
         return Err(
             "the model's visual surface refuses: minicpm5_moe is a text-only checkpoint without vision_config"
+                .to_string(),
+        );
+    }
+    if is_clover_model(model) {
+        return Err(
+            "the model's visual surface refuses: clover_moe is a text-only checkpoint without vision_config"
                 .to_string(),
         );
     }
@@ -4741,6 +4875,32 @@ fn materialize_per_model_arguments(
     Ok(out)
 }
 
+/// Validate Clover-specific speculative flags and `GENIE_CLOVER_*` environment variables upfront.
+fn validate_clover_options(
+    local_clover_dir: Option<&Path>,
+    speculative: &SpeculativeFlags,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    if let Some(dir) = local_clover_dir {
+        if speculative.drafter.is_some() || speculative.drafter_hf.is_some() {
+            return Err(
+                "clover_moe uses built-in self-speculative decoding and does not accept an external --speculative drafter"
+                    .to_string(),
+            );
+        }
+        let cfg = clover::CloverMoeConfig::from_dir(dir)
+            .map_err(|err| format!("cannot use the model's config: {err}"))?;
+        let open_opts = engine::EngineOpenOptions::default()
+            .with_disable_speculative(speculative.disabled)
+            .with_speculative_max_proposals(speculative.max_proposals);
+        engine::CloverEngineConfig::resolve_with_env(&cfg, &open_opts, env)
+            .map_err(|err| err.to_string())?;
+    } else {
+        engine::CloverEngineConfig::validate_env_syntax(env).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 /// Shared pre-download validation for `genie start`, `genie attach`, and
 /// `RealModelLoader::validate`.
 fn validate_model_serve_options(
@@ -4760,6 +4920,11 @@ fn validate_model_serve_options(
         }
     }
     options.speculative.validate_before_download(false)?;
+    let local_clover_dir = match &options.model {
+        Some(ModelSource::LocalDir(dir)) if is_clover_model(dir) => Some(dir.as_path()),
+        _ => None,
+    };
+    validate_clover_options(local_clover_dir, &options.speculative, env)?;
     if let Some(ref drafter) = options.speculative.drafter {
         if !drafter.is_dir() {
             return Err(format!(
@@ -5762,7 +5927,9 @@ fn guard_generate_model_dir(model_dir: &Path) -> Result<(), String> {
 }
 
 fn detect_model_output_format(directory: &Path) -> server::parsers::OutputFormat {
-    if engine::is_hy4_flash_directory(directory) {
+    if engine::is_clover_directory(directory) {
+        server::parsers::OutputFormat::QwenXml
+    } else if engine::is_hy4_flash_directory(directory) {
         server::parsers::OutputFormat::Hy4Opensource
     } else if engine::is_minicpm5_directory(directory) {
         server::parsers::OutputFormat::MiniCpm5Xml
@@ -6112,6 +6279,7 @@ impl registry::ModelLoader for RealModelLoader {
             recommended_prefix_budget,
             options.concurrency,
         )?;
+        let speculative_max_proposals = options.speculative.max_proposals;
         let speculative_config = if kind == server::engine::ModelKind::Decision {
             None
         } else {
@@ -6137,7 +6305,8 @@ impl registry::ModelLoader for RealModelLoader {
             .with_expert_residency(expert_residency)
             .with_cold_dir_optional(cold_dir_optional)
             .with_disable_async_schedule(options.disable_async_schedule)
-            .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos);
+            .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos)
+            .with_speculative_max_proposals(speculative_max_proposals);
 
         Ok(registry::PreparedModel {
             kind,

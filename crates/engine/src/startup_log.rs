@@ -199,6 +199,19 @@ pub enum SpeculativeSummary {
         /// Number of chained draft tokens proposed per verification round.
         draft_tokens: usize,
     },
+    /// Self-speculative block-diffusion decoding (`clover_moe`).
+    SelfSpec {
+        /// Acceptance policy label (`"entropy"` or `"exact"`).
+        accept_mode: String,
+        /// Block width (`2..=16`, default `16`).
+        width: usize,
+        /// Verifier routed experts per token (e.g. `8` or `6`).
+        verify_top_k: usize,
+        /// Block coreset `top_p` label (e.g. `Some("0.90")`) or `None` when disabled.
+        coreset_top_p: Option<String>,
+        /// Clover response-only penalty status (`"on"` or `"off"`).
+        penalties: String,
+    },
     /// Speculative decoding inactive with an explicit reason.
     Off {
         /// Why speculative decoding is off.
@@ -337,6 +350,18 @@ impl StartupEntryLog {
             } => format!("dfly2 (drafter={drafter}, spec_max_lanes={spec_max_lanes})"),
             SpeculativeSummary::Mtp { draft_tokens } => {
                 format!("mtp (embedded, draft_tokens={draft_tokens})")
+            }
+            SpeculativeSummary::SelfSpec {
+                accept_mode,
+                width,
+                verify_top_k,
+                coreset_top_p,
+                penalties,
+            } => {
+                let coreset_str = coreset_top_p.as_deref().unwrap_or("off");
+                format!(
+                    "self-spec (accept={accept_mode}, width={width}, e={verify_top_k}, coreset={coreset_str}, penalties={penalties})"
+                )
             }
             SpeculativeSummary::Off { reason } => format!("off (reason={reason})"),
         };
@@ -821,6 +846,80 @@ mod tests {
         assert!(
             rendered.contains("speculative=dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn formats_clover_self_spec_and_expert_residency_banners() {
+        let resident_log = StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: "clover_moe".to_string(),
+                topology: ModelTopology::SparseMoe,
+                context: 65536,
+                concurrency: 8,
+            },
+            precision: PrecisionSummary {
+                weight_format: "q4g64-dynamic".to_string(),
+                kv_format: "bf16".to_string(),
+                activation_format: "bf16".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
+            experts: Some(ExpertResidencySummary::Resident),
+            ple: None,
+            speculative: SpeculativeSummary::SelfSpec {
+                accept_mode: "entropy".to_string(),
+                width: 16,
+                verify_top_k: 8,
+                coreset_top_p: Some("0.90".to_string()),
+                penalties: "on".to_string(),
+            },
+            prefix_cache: PrefixCacheSummary::On {
+                page_size: 32,
+                hot_budget_bytes: 4 * GIB,
+                cold_tier: Some("/tmp/cold".to_string()),
+            },
+        };
+        let rendered = resident_log.format();
+        assert!(!rendered.contains('\n'), "{rendered}");
+        assert!(
+            rendered.contains("model=clover_moe (sparse-moe, context=65536, concurrency=8)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains(" | experts=resident | "), "{rendered}");
+        assert!(
+            rendered.contains(
+                "speculative=self-spec (accept=entropy, width=16, e=8, coreset=0.90, penalties=on)"
+            ),
+            "{rendered}"
+        );
+
+        let streamed_log = StartupEntryLog {
+            experts: Some(ExpertResidencySummary::Streamed {
+                resident_bytes: 6 * GIB,
+                total_expert_bytes: 18 * GIB,
+                resident_slots: 2048,
+                total_experts: 10240,
+            }),
+            speculative: SpeculativeSummary::SelfSpec {
+                accept_mode: "exact".to_string(),
+                width: 8,
+                verify_top_k: 6,
+                coreset_top_p: None,
+                penalties: "off".to_string(),
+            },
+            ..resident_log
+        };
+        let streamed_rendered = streamed_log.format();
+        assert!(
+            streamed_rendered.contains(" | experts=streamed (6.0/18.0 GiB, 20% slots) | "),
+            "{streamed_rendered}"
+        );
+        assert!(
+            streamed_rendered.contains(
+                "speculative=self-spec (accept=exact, width=8, e=6, coreset=off, penalties=off)"
+            ),
+            "{streamed_rendered}"
         );
     }
 }

@@ -445,6 +445,15 @@ impl Engine {
                     crate::EngineOpenOptions::default(),
                 );
             }
+            if crate::clover_resident::is_clover_directory(directory) {
+                return crate::clover_resident::load_clover_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
             if crate::qwen4_resident::is_qwen4_directory(directory) {
                 return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
                     directory,
@@ -493,6 +502,15 @@ impl Engine {
                     options,
                 );
             }
+            if crate::clover_resident::is_clover_directory(directory) {
+                return crate::clover_resident::load_clover_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    options,
+                );
+            }
             if crate::qwen4_resident::is_qwen4_directory(directory) {
                 return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
                     directory,
@@ -527,6 +545,15 @@ impl Engine {
             }
             if crate::minicpm5_resident::is_minicpm5_directory(directory) {
                 return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
+                    directory,
+                    config,
+                    cold,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            if crate::clover_resident::is_clover_directory(directory) {
+                return crate::clover_resident::load_clover_with_pressure_and_options(
                     directory,
                     config,
                     cold,
@@ -575,6 +602,15 @@ impl Engine {
                 }
                 if crate::minicpm5_resident::is_minicpm5_directory(directory) {
                     return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
+                        directory,
+                        config,
+                        None,
+                        pressure_for_resident,
+                        crate::EngineOpenOptions::default(),
+                    );
+                }
+                if crate::clover_resident::is_clover_directory(directory) {
+                    return crate::clover_resident::load_clover_with_pressure_and_options(
                         directory,
                         config,
                         None,

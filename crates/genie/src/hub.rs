@@ -1201,7 +1201,7 @@ pub async fn fetch_remote_repo_metadata_async(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let needs_ple_headers = model_type == "qwen4_moe";
-    let needs_expert_headers = model_type == "inkling2_loop";
+    let needs_expert_headers = matches!(model_type, "inkling2_loop" | "clover_moe");
 
     if needs_ple_headers || needs_expert_headers {
         let mut target_shards: HashSet<String> = HashSet::new();

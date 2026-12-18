@@ -73,6 +73,7 @@
 #![warn(missing_docs)]
 
 mod clef_resident;
+mod clover_resident;
 mod config;
 mod engine;
 mod error;
@@ -101,9 +102,13 @@ pub use clef_resident::{
     compute_visual_prefix_salt, detect_clef_directory, is_clef_directory, ClefEngine,
     DecisionAnswer, DecisionAsset, DecisionFailure, DecisionRequest, DecisionResponse,
 };
+pub use clover_resident::{
+    is_clover_directory, CloverEngineConfig, CLOVER_ACCEPTANCE_ENV, CLOVER_PENALTIES_ENV,
+    CLOVER_VERIFY_EXPERTS_ENV,
+};
 pub use config::{
-    CachedStateFormat, DecodeMlp, EngineConfig, EngineOpenOptions, ExpertResidencyPolicy,
-    SpeculativeConfig,
+    CachedStateFormat, CloverAcceptanceMode, DecodeMlp, EngineConfig, EngineOpenOptions,
+    ExpertResidencyPolicy, SpeculativeConfig,
 };
 pub use engine::{Engine, EVENT_QUEUE_CAPACITY, GROUP_LIMIT};
 pub use error::{EngineError, GenerationError};

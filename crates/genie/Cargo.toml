@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Tests that open a real Metal device. On by default for local `cargo test --workspace`;
+# disabled on device-free CI runners via `--no-default-features`.
+device-tests = []
+default = ["device-tests"]
+
 [dependencies]
 engine = { path = "../engine", default-features = false }
 # The version surface reports the digest of the kernel library this binary
@@ -15,6 +21,7 @@ qwen4 = { path = "../models/qwen4", default-features = false }
 inkling2 = { path = "../models/inkling2", default-features = false }
 hy4_flash = { path = "../models/hy4_flash", default-features = false }
 minicpm5 = { path = "../models/minicpm5", default-features = false }
+clover = { path = "../models/clover", default-features = false }
 dflash2 = { path = "../models/dflash2" }
 joint_schema = { path = "../models/joint_schema" }
 sampling = { path = "../sampling" }
