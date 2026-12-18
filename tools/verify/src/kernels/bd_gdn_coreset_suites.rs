@@ -997,6 +997,7 @@ fn verify_moe_coreset_subsuite(
     inject_perturbation: bool,
 ) -> Result<(usize, f32, f32), String> {
     let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
     let mut count = 0usize;
     let mut handoff_count = 0usize;
 
@@ -1205,7 +1206,12 @@ fn verify_moe_coreset_subsuite(
                 ids[0], wts[0]
             ));
         }
-        worst_abs = worst_abs.max((wts[0] - 1.0).abs());
+        let slot0_abs = (wts[0] - 1.0).abs();
+        worst_abs = worst_abs.max(slot0_abs);
+        // Expected slot-0 weight is 1.0, so its relative error equals `slot0_abs / 1.0`;
+        // all other sub-suite checks are bit-exact mask comparisons (`0.0` rel) or
+        // zero-valued filler slots where relative error is undefined.
+        worst_rel = worst_rel.max(slot0_abs);
         for (slot, &w) in wts.iter().enumerate().skip(1) {
             if !w.is_finite() || w.abs() > TOL_CORESET_WEIGHT_ABS {
                 return Err(format!(
@@ -1252,7 +1258,7 @@ fn verify_moe_coreset_subsuite(
         false,
     )?;
 
-    Ok((count + handoff_count, worst_abs, 0.0))
+    Ok((count + handoff_count, worst_abs, worst_rel))
 }
 
 // ---------------------------------------------------------------------------
@@ -2251,13 +2257,21 @@ pub(super) fn verify_bd_gdn_coreset_and_verify(
             match res {
                 Err(msg) => {
                     if first_err.is_none() {
-                        first_err = Some(msg);
+                        first_err = Some(format!("{name}: {msg}"));
                     }
                 }
                 Ok(_) => missed.push(name),
             }
         }
+        // Under `--negative-control`, `genie-verify` (see `hack/verify.sh` and
+        // `tests/test_tool_entries.rs`) asserts that every checked suite returns `Err`
+        // (process exit 1, `passed: false`). Returning `Ok(SuiteOutcome::Passed)` when
+        // any sub-suite fails to reject makes `--negative-control` exit 0 and fail the gate.
         if !missed.is_empty() {
+            eprintln!(
+                "bd_gdn_coreset_verify negative control NOT rejected by: {}",
+                missed.join(", ")
+            );
             return Ok(SuiteOutcome::Passed {
                 cases: 0,
                 max_abs: 0.0,
