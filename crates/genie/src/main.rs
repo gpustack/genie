@@ -1039,38 +1039,10 @@ fn probe_auto_context_input(
                 (directory_weight_bytes(model_dir), false)
             }
         };
-        let full_attention_layers = cfg
-            .layer_types
-            .iter()
-            .filter(|&&t| t == clover::CloverLayerType::FullAttention)
-            .count();
-        let gdn_layers = cfg.num_hidden_layers.saturating_sub(full_attention_layers);
-        let conv_elems = cfg
-            .gdn_conv_dim()
-            .saturating_mul(cfg.linear_conv_kernel_dim.saturating_sub(1));
-        let ssm_elems = cfg
-            .linear_num_value_heads
-            .saturating_mul(cfg.linear_key_head_dim)
-            .saturating_mul(cfg.linear_value_head_dim);
-        let live_gdn_per_layer = (conv_elems.saturating_add(ssm_elems) as u64).saturating_mul(4);
-        let spec_width = clover::MAX_SPEC_WIDTH.min(cfg.block_size);
-        let staging_per_layer = (2usize
-            .saturating_mul(spec_width)
-            .saturating_mul(cfg.gdn_conv_dim())
-            .saturating_add(
-                2usize
-                    .saturating_mul(spec_width)
-                    .saturating_mul(cfg.linear_num_value_heads),
-            ) as u64)
-            .saturating_mul(4);
-        let counts_share = if gdn_layers > 0 {
-            ((cfg.vocab_size as u64).saturating_mul(4)).div_ceil(gdn_layers as u64)
-        } else {
-            0
-        };
-        let gdn_state_bytes_per_layer = live_gdn_per_layer
-            .saturating_add(staging_per_layer)
-            .saturating_add(counts_share);
+        let planning = clover::planning_bytes(&cfg);
+        let full_attention_layers = planning.full_attention_layers;
+        let gdn_layers = planning.gdn_layers;
+        let gdn_state_bytes_per_layer = planning.combined_gdn_bytes_per_layer;
         return Ok(AutoContextInput {
             total_uma_bytes,
             working_set_bytes,
@@ -3376,6 +3348,14 @@ impl SpeculativeFlags {
         self.into_config_for_model(Path::new(""))
     }
 
+    /// Reject external drafter flags on `clover_moe` checkpoints (which use native self-spec).
+    fn reject_external_drafter_for_clover(&self) -> Result<(), String> {
+        if self.drafter.is_some() || self.drafter_hf.is_some() {
+            return Err(CLOVER_EXTERNAL_DRAFTER_ERR.to_string());
+        }
+        Ok(())
+    }
+
     /// The engine configuration these flags describe, including `<model>/speculator/`
     /// auto-discovery when `--no-speculative` is not set.
     fn into_config_for_model(
@@ -3384,12 +3364,7 @@ impl SpeculativeFlags {
     ) -> Result<Option<engine::SpeculativeConfig>, String> {
         self.validate_before_download(false)?;
         if is_clover_model(model_dir) {
-            if self.drafter.is_some() || self.drafter_hf.is_some() {
-                return Err(
-                    "clover_moe uses built-in self-speculative decoding and does not accept an external --speculative drafter"
-                        .to_string(),
-                );
-            }
+            self.reject_external_drafter_for_clover()?;
             return Ok(None);
         }
         if self.disabled {
@@ -4875,6 +4850,9 @@ fn materialize_per_model_arguments(
     Ok(out)
 }
 
+/// Shared error message when external `--speculative` flags are passed with a `clover_moe` model.
+const CLOVER_EXTERNAL_DRAFTER_ERR: &str = "clover_moe uses built-in self-speculative decoding and does not accept an external --speculative drafter";
+
 /// Validate Clover-specific speculative flags and `GENIE_CLOVER_*` environment variables upfront.
 fn validate_clover_options(
     local_clover_dir: Option<&Path>,
@@ -4882,12 +4860,7 @@ fn validate_clover_options(
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<(), String> {
     if let Some(dir) = local_clover_dir {
-        if speculative.drafter.is_some() || speculative.drafter_hf.is_some() {
-            return Err(
-                "clover_moe uses built-in self-speculative decoding and does not accept an external --speculative drafter"
-                    .to_string(),
-            );
-        }
+        speculative.reject_external_drafter_for_clover()?;
         let cfg = clover::CloverMoeConfig::from_dir(dir)
             .map_err(|err| format!("cannot use the model's config: {err}"))?;
         let open_opts = engine::EngineOpenOptions::default()
@@ -5927,17 +5900,7 @@ fn guard_generate_model_dir(model_dir: &Path) -> Result<(), String> {
 }
 
 fn detect_model_output_format(directory: &Path) -> server::parsers::OutputFormat {
-    if engine::is_clover_directory(directory) {
-        server::parsers::OutputFormat::QwenXml
-    } else if engine::is_hy4_flash_directory(directory) {
-        server::parsers::OutputFormat::Hy4Opensource
-    } else if engine::is_minicpm5_directory(directory) {
-        server::parsers::OutputFormat::MiniCpm5Xml
-    } else if engine::is_qwen4_directory(directory) {
-        server::parsers::OutputFormat::Qwen4
-    } else {
-        server::parsers::OutputFormat::QwenXml
-    }
+    adapter::detect_output_format(directory)
 }
 
 fn format_model_source_label(source: &ModelSource) -> String {

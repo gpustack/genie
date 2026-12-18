@@ -1887,37 +1887,11 @@ fn build_profile_from_config(
         ModelArchitecture::CloverMoe => {
             let cfg = clover::CloverMoeConfig::from_json_str(config_json)
                 .map_err(|err| format!("cannot parse Clover config: {err}"))?;
-            let full_attention_layers = cfg
-                .layer_types
-                .iter()
-                .filter(|&&t| t == clover::CloverLayerType::FullAttention)
-                .count();
-            let gdn_layers = cfg.num_hidden_layers.saturating_sub(full_attention_layers);
-            let conv_elems = cfg
-                .gdn_conv_dim()
-                .saturating_mul(cfg.linear_conv_kernel_dim.saturating_sub(1));
-            let ssm_elems = cfg
-                .linear_num_value_heads
-                .saturating_mul(cfg.linear_key_head_dim)
-                .saturating_mul(cfg.linear_value_head_dim);
-            let gdn_state_bytes = (conv_elems.saturating_add(ssm_elems) as u64).saturating_mul(4);
-
-            // Self-speculative staging per lane (mirrors `CloverSession::ensure_staging_allocated`
-            // and `counts_buf` in `crates/models/clover/src/model.rs`).
-            let spec_width = clover::MAX_SPEC_WIDTH.min(cfg.block_size);
-            let per_layer_staging = (2usize
-                .saturating_mul(spec_width)
-                .saturating_mul(cfg.gdn_conv_dim())
-                .saturating_add(
-                    2usize
-                        .saturating_mul(spec_width)
-                        .saturating_mul(cfg.linear_num_value_heads),
-                ) as u64)
-                .saturating_mul(4);
-            let counts_buf_bytes = (cfg.vocab_size as u64).saturating_mul(4);
-            let self_spec_staging_bytes_per_lane = (gdn_layers as u64)
-                .saturating_mul(per_layer_staging)
-                .saturating_add(counts_buf_bytes);
+            let planning = clover::planning_bytes(&cfg);
+            let full_attention_layers = planning.full_attention_layers;
+            let gdn_layers = planning.gdn_layers;
+            let gdn_state_bytes = planning.live_gdn_bytes_per_layer;
+            let self_spec_staging_bytes_per_lane = planning.self_spec_staging_bytes_per_lane;
 
             Ok(ModelProfile {
                 source_label,
@@ -3033,8 +3007,8 @@ mod tests {
             (profile.gdn_layers as u64) * profile.gdn_state_bytes_per_layer_bf16,
             65_863_680
         );
-        // Exact self-speculative staging = 30 * 1,052,672 + 993,280 = 32,573,440 B (~31.1 MiB/lane).
-        assert_eq!(profile.self_spec_staging_bytes_per_lane, 32_573_440);
+        // Exact self-speculative ping-pong staging = 30 * 2,105,344 + 993,280 = 64,153,600 B (~61.2 MiB/lane).
+        assert_eq!(profile.self_spec_staging_bytes_per_lane, 64_153_600);
         assert_eq!(profile.routed_expert_weight_bytes, Some(18 * GIB));
         assert_eq!(profile.non_expert_weight_bytes, Some(4 * GIB));
 
@@ -3048,7 +3022,7 @@ mod tests {
             .iter()
             .any(|line| line.contains("self-speculative staging")));
 
-        // (c) `--no-speculative` removes the 31.1 MiB/lane staging overhead cleanly.
+        // (c) `--no-speculative` removes the 61.2 MiB/lane staging overhead cleanly.
         let plan_fixed_spec = plan_runtime(
             &host_64g,
             &profile,

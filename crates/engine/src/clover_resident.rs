@@ -117,6 +117,9 @@ const COLD_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum cached `(prompt_fingerprint, tokens)` entries shared between LPM probe and admission.
 const PROMPT_TOKEN_CACHE_CAP: usize = 32;
 
+/// Maximum queued deferred cold-tier prefix persist keys before dropping the oldest entry.
+const DEFERRED_PERSIST_CAP: usize = 256;
+
 /// Detect whether `directory/config.json` declares a `clover_moe` checkpoint.
 pub fn is_clover_directory(directory: &Path) -> bool {
     clover::is_clover_directory(directory)
@@ -1050,7 +1053,7 @@ impl CloverPrefixCache {
         &mut self,
         victim: usize,
         persist_cold: bool,
-        preserve_tokens: &[u32],
+        preserve_prefixes: &[&[u32]],
     ) -> cache::evict::GcReport {
         if victim >= self.tracked_entries.len() {
             return cache::evict::GcReport::default();
@@ -1062,12 +1065,14 @@ impl CloverPrefixCache {
             .filter(|&j| j != victim)
             .collect();
         let mut leases = self.lock_entries_temporarily(&lock_indices);
-        if !preserve_tokens.is_empty() {
-            let ns = self.namespace();
-            let now_ms = self.now_ms();
-            let preserve_match = self.inner.match_prefix(&ns, preserve_tokens, now_ms);
-            if preserve_match.matched_tokens() > 0 {
-                leases.push(self.inner.lock(&preserve_match));
+        let ns = self.namespace();
+        let now_ms = self.now_ms();
+        for &preserve_tokens in preserve_prefixes {
+            if !preserve_tokens.is_empty() {
+                let preserve_match = self.inner.match_prefix(&ns, preserve_tokens, now_ms);
+                if preserve_match.matched_tokens() > 0 {
+                    leases.push(self.inner.lock(&preserve_match));
+                }
             }
         }
         let rep = self.inner.evict_fraction(1.0).unwrap_or_default();
@@ -1091,14 +1096,21 @@ impl CloverPrefixCache {
             return;
         }
 
+        let preserve_slice: [&[u32]; 1] = [preserve_tokens];
+        let mut leaves: Vec<usize> = Vec::new();
+        let mut protected: Vec<usize> = Vec::new();
+        let mut graph_dirty = true;
         for checkpoint_only in [true, false] {
             loop {
                 if has_headroom(&self.inner) {
                     return;
                 }
-                self.prune_dead_tracked_entries();
-                let leaves = self.live_leaf_indices();
-                let protected = self.select_resume_point_indices(&leaves);
+                if graph_dirty {
+                    self.prune_dead_tracked_entries();
+                    leaves = self.live_leaf_indices();
+                    protected = self.select_resume_point_indices(&leaves);
+                    graph_dirty = false;
+                }
                 let mut candidates: Vec<usize> = leaves
                     .iter()
                     .copied()
@@ -1124,10 +1136,11 @@ impl CloverPrefixCache {
                     break;
                 };
                 let persist_cold = !checkpoint_only && !self.is_superseded_sibling_leaf(victim);
-                let rep = self.evict_one_tracked_leaf(victim, persist_cold, preserve_tokens);
+                let rep = self.evict_one_tracked_leaf(victim, persist_cold, &preserve_slice);
                 if rep.evicted == 0 {
                     break;
                 }
+                graph_dirty = true;
             }
         }
 
@@ -1136,29 +1149,33 @@ impl CloverPrefixCache {
             if has_headroom(&self.inner) {
                 return;
             }
-            self.prune_dead_tracked_entries();
-            let mut leaves: Vec<usize> = self
-                .live_leaf_indices()
-                .into_iter()
+            if graph_dirty {
+                self.prune_dead_tracked_entries();
+                leaves = self.live_leaf_indices();
+            }
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
                 .filter(|&i| {
                     !Self::is_preserved_for_tokens(&self.tracked_entries[i], preserve_tokens)
                 })
                 .collect();
-            leaves.sort_by_key(|&i| {
+            candidates.sort_by_key(|&i| {
                 let e = &self.tracked_entries[i];
                 (e.last_access_ms, e.recency_seq)
             });
-            let Some(victim) = leaves
+            let Some(victim) = candidates
                 .into_iter()
                 .find(|&cand| self.entry_has_freeable_payload(cand))
             else {
                 break;
             };
             let persist_cold = !self.is_superseded_sibling_leaf(victim);
-            let rep = self.evict_one_tracked_leaf(victim, persist_cold, preserve_tokens);
+            let rep = self.evict_one_tracked_leaf(victim, persist_cold, &preserve_slice);
             if rep.evicted == 0 {
                 break;
             }
+            graph_dirty = true;
         }
 
         if !has_headroom(&self.inner) {
@@ -1188,14 +1205,21 @@ impl CloverPrefixCache {
             return;
         }
 
+        let preserve_slice: [&[u32]; 1] = [preserve_tokens];
+        let mut leaves: Vec<usize> = Vec::new();
+        let mut protected: Vec<usize> = Vec::new();
+        let mut graph_dirty = true;
         for checkpoint_only in [true, false] {
             loop {
                 if pool.free_pages() >= needed_pages {
                     return;
                 }
-                self.prune_dead_tracked_entries();
-                let leaves = self.live_leaf_indices();
-                let protected = self.select_resume_point_indices(&leaves);
+                if graph_dirty {
+                    self.prune_dead_tracked_entries();
+                    leaves = self.live_leaf_indices();
+                    protected = self.select_resume_point_indices(&leaves);
+                    graph_dirty = false;
+                }
                 let mut candidates: Vec<usize> = leaves
                     .iter()
                     .copied()
@@ -1221,10 +1245,11 @@ impl CloverPrefixCache {
                     break;
                 };
                 let persist_cold = !checkpoint_only && !self.is_superseded_sibling_leaf(victim);
-                let rep = self.evict_one_tracked_leaf(victim, persist_cold, preserve_tokens);
+                let rep = self.evict_one_tracked_leaf(victim, persist_cold, &preserve_slice);
                 if rep.evicted == 0 {
                     break;
                 }
+                graph_dirty = true;
             }
         }
 
@@ -1232,29 +1257,33 @@ impl CloverPrefixCache {
             if pool.free_pages() >= needed_pages {
                 return;
             }
-            self.prune_dead_tracked_entries();
-            let mut leaves: Vec<usize> = self
-                .live_leaf_indices()
-                .into_iter()
+            if graph_dirty {
+                self.prune_dead_tracked_entries();
+                leaves = self.live_leaf_indices();
+            }
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
                 .filter(|&i| {
                     !Self::is_preserved_for_tokens(&self.tracked_entries[i], preserve_tokens)
                 })
                 .collect();
-            leaves.sort_by_key(|&i| {
+            candidates.sort_by_key(|&i| {
                 let e = &self.tracked_entries[i];
                 (e.last_access_ms, e.recency_seq)
             });
-            let Some(victim) = leaves
+            let Some(victim) = candidates
                 .into_iter()
                 .find(|&cand| self.entry_has_freeable_payload(cand))
             else {
                 break;
             };
             let persist_cold = !self.is_superseded_sibling_leaf(victim);
-            let rep = self.evict_one_tracked_leaf(victim, persist_cold, preserve_tokens);
+            let rep = self.evict_one_tracked_leaf(victim, persist_cold, &preserve_slice);
             if rep.evicted == 0 {
                 break;
             }
+            graph_dirty = true;
         }
 
         if pool.free_pages() < needed_pages
@@ -1278,7 +1307,11 @@ impl CloverPrefixCache {
         }
     }
 
-    fn evict_warn_bytes(&mut self, max_shed_bytes: u64) -> cache::evict::GcReport {
+    fn evict_warn_bytes(
+        &mut self,
+        max_shed_bytes: u64,
+        preserve_prefixes: &[&[u32]],
+    ) -> cache::evict::GcReport {
         if !self.enabled {
             return cache::evict::GcReport::default();
         }
@@ -1303,19 +1336,28 @@ impl CloverPrefixCache {
         let mut total_freed_bytes = initial.freed_bytes;
         let mut shed_bytes = 0u64;
 
+        let mut leaves = self.live_leaf_indices();
+        let mut protected = self.select_resume_point_indices(&leaves);
+        let mut graph_dirty = false;
         for checkpoint_only in [true, false] {
             loop {
                 if shed_bytes >= cap_bytes {
                     break;
                 }
-                self.prune_dead_tracked_entries();
-                let leaves = self.live_leaf_indices();
-                let protected = self.select_resume_point_indices(&leaves);
+                if graph_dirty {
+                    self.prune_dead_tracked_entries();
+                    leaves = self.live_leaf_indices();
+                    protected = self.select_resume_point_indices(&leaves);
+                    graph_dirty = false;
+                }
                 let mut candidates: Vec<usize> = leaves
                     .iter()
                     .copied()
                     .filter(|&i| {
                         !protected.contains(&i)
+                            && !preserve_prefixes
+                                .iter()
+                                .any(|p| Self::is_preserved_for_tokens(&self.tracked_entries[i], p))
                             && (!checkpoint_only
                                 || self.tracked_entries[i].kind
                                     == CloverPrefixEntryKind::Checkpoint)
@@ -1339,10 +1381,11 @@ impl CloverPrefixCache {
                     break;
                 }
                 let persist_cold = !checkpoint_only && !self.is_superseded_sibling_leaf(victim);
-                let rep = self.evict_one_tracked_leaf(victim, persist_cold, &[]);
+                let rep = self.evict_one_tracked_leaf(victim, persist_cold, preserve_prefixes);
                 if rep.evicted == 0 {
                     break;
                 }
+                graph_dirty = true;
                 shed_bytes = shed_bytes.saturating_add(rep.evicted_bytes);
                 total_evicted += rep.evicted;
                 total_evicted_bytes = total_evicted_bytes.saturating_add(rep.evicted_bytes);
@@ -1350,7 +1393,9 @@ impl CloverPrefixCache {
             }
         }
 
-        self.prune_dead_tracked_entries();
+        if graph_dirty {
+            self.prune_dead_tracked_entries();
+        }
         cache::evict::GcReport {
             evicted: total_evicted,
             evicted_bytes: total_evicted_bytes,
@@ -2204,6 +2249,9 @@ impl CloverPrefixCache {
                             .iter()
                             .any(|t| t.as_slice() == key_tokens)
                         {
+                            if state.deferred_persists.len() >= DEFERRED_PERSIST_CAP {
+                                state.deferred_persists.pop_front();
+                            }
                             state.deferred_persists.push_back(key_tokens.to_vec());
                         }
                     }
@@ -3177,6 +3225,10 @@ impl CloverResident {
             let mut issued = false;
             let pool = Arc::clone(self.model.kv_pool());
             let cold_hit = loop {
+                if job.is_cancelled() {
+                    job.finish(Outcome::new(FinishReason::Cancelled, 0, 0, None));
+                    return None;
+                }
                 match self.prefix_cache.poll_async_cold_adopt(
                     &prompt_tokens,
                     ram_depth,
@@ -4153,11 +4205,22 @@ impl CloverResident {
 
             let vocab = self.info.vocab_size;
             match batch_res {
-                Ok(all_logits) => {
+                Ok(mut all_logits) => {
                     for (i, mut lane) in ar_lanes.into_iter().enumerate() {
-                        let mut row = all_logits[i * vocab..(i + 1) * vocab].to_vec();
+                        let start = i.saturating_mul(vocab);
+                        let end = start.saturating_add(vocab);
+                        let Some(row) = all_logits.get_mut(start..end) else {
+                            let events = Arc::clone(&lane.job.events);
+                            lane.job.fail(GenerationError::Device(format!(
+                                "AR batch logits slice {start}..{end} out of bounds (len={})",
+                                all_logits.len()
+                            )));
+                            self.recycle_session(lane.session);
+                            intake.forget_job(&events);
+                            continue;
+                        };
                         match Self::sample_ar_token(
-                            &mut row,
+                            row,
                             &lane.penalty,
                             lane.params,
                             &lane.effective_banned,
@@ -4198,13 +4261,15 @@ impl CloverResident {
         active.extend(survivors);
     }
 
-    fn apply_memory_pressure(&mut self) {
+    fn apply_memory_pressure(&mut self, preserve_prefixes: &[&[u32]]) {
         let Some(action) = self.memory_guard.enforce(None) else {
             return;
         };
         match action {
             ShedAction::TrimWarn(_) => {
-                let _ = self.prefix_cache.evict_warn_bytes(WARN_MAX_SHED_BYTES);
+                let _ = self
+                    .prefix_cache
+                    .evict_warn_bytes(WARN_MAX_SHED_BYTES, preserve_prefixes);
             }
             ShedAction::ClearCritical(_) => {
                 self.prefix_cache.clear_critical();
@@ -4267,7 +4332,7 @@ impl Resident for CloverResident {
     }
 
     fn on_memory_pressure(&mut self) {
-        self.apply_memory_pressure();
+        self.apply_memory_pressure(&[]);
     }
 
     fn run_continuous(&mut self, first_batch: Vec<Job>, intake: &mut ContinuousIntake<'_>) {
@@ -4286,7 +4351,14 @@ impl Resident for CloverResident {
         }
 
         while !prefilling.is_empty() || !active.is_empty() {
-            self.apply_memory_pressure();
+            let preserve_prefixes: Vec<&[u32]> = prefilling
+                .iter()
+                .map(|slot| match slot {
+                    PrefillSlot::PendingColdAdopt(p) => p.prompt_tokens.as_slice(),
+                    PrefillSlot::Running(p) => p.prompt_tokens.as_slice(),
+                })
+                .collect();
+            self.apply_memory_pressure(&preserve_prefixes);
             self.prefix_cache.poll_cold(cold_unix_ms());
 
             // Admit waiting jobs up to `max_slots` capacity.
@@ -4405,12 +4477,27 @@ fn fingerprint_request_prompt(request: &GenerationRequest) -> u64 {
         for tc in &m.tool_calls {
             tc.id.hash(&mut hasher);
             tc.name.hash(&mut hasher);
+            tc.arguments.to_string().hash(&mut hasher);
         }
     }
     request.tools.len().hash(&mut hasher);
     for t in &request.tools {
         t.name.hash(&mut hasher);
         t.description.hash(&mut hasher);
+        t.parameters
+            .as_ref()
+            .map(ToString::to_string)
+            .hash(&mut hasher);
+    }
+    match &request.tool_choice {
+        None => 0u8.hash(&mut hasher),
+        Some(ToolChoice::Auto) => 1u8.hash(&mut hasher),
+        Some(ToolChoice::None) => 2u8.hash(&mut hasher),
+        Some(ToolChoice::Required) => 3u8.hash(&mut hasher),
+        Some(ToolChoice::Named(name)) => {
+            4u8.hash(&mut hasher);
+            name.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -4561,5 +4648,65 @@ mod tests {
         assert!((scale_tau_from_16(8.5, 8) - 4.5).abs() < 1e-9);
         assert!((scale_tau_from_16(4.8, 16) - 4.8).abs() < 1e-9);
         assert!((scale_tau_from_16(4.8, 1) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_tool_arguments_parameters_and_tool_choice() {
+        use crate::request::{Message, Tool, ToolCall};
+        use serde_json::json;
+
+        let mut base = GenerationRequest::from_user("call a tool");
+        base.tools = vec![Tool {
+            name: "lookup".to_string(),
+            description: Some("find record".to_string()),
+            parameters: Some(json!({"type": "object", "properties": {"id": {"type": "string"}}})),
+        }];
+        base.tool_choice = Some(ToolChoice::Auto);
+
+        let mut diff_params = base.clone();
+        diff_params.tools[0].parameters =
+            Some(json!({"type": "object", "properties": {"key": {"type": "integer"}}}));
+        assert_ne!(
+            fingerprint_request_prompt(&base),
+            fingerprint_request_prompt(&diff_params),
+            "different tool JSON schema parameters must not share a prompt fingerprint"
+        );
+
+        let mut diff_choice_req = base.clone();
+        diff_choice_req.tool_choice = Some(ToolChoice::Required);
+        let mut diff_choice_named_a = base.clone();
+        diff_choice_named_a.tool_choice = Some(ToolChoice::Named("lookup".to_string()));
+        let mut diff_choice_named_b = base.clone();
+        diff_choice_named_b.tool_choice = Some(ToolChoice::Named("other".to_string()));
+        assert_ne!(
+            fingerprint_request_prompt(&base),
+            fingerprint_request_prompt(&diff_choice_req)
+        );
+        assert_ne!(
+            fingerprint_request_prompt(&diff_choice_named_a),
+            fingerprint_request_prompt(&diff_choice_named_b)
+        );
+
+        let mut call_a = base.clone();
+        let mut msg_a = Message::new(Role::Assistant, "");
+        msg_a.tool_calls.push(ToolCall {
+            id: "c1".to_string(),
+            name: "lookup".to_string(),
+            arguments: json!({"id": "alpha"}),
+        });
+        call_a.messages.push(msg_a);
+        let mut call_b = base;
+        let mut msg_b = Message::new(Role::Assistant, "");
+        msg_b.tool_calls.push(ToolCall {
+            id: "c1".to_string(),
+            name: "lookup".to_string(),
+            arguments: json!({"id": "beta"}),
+        });
+        call_b.messages.push(msg_b);
+        assert_ne!(
+            fingerprint_request_prompt(&call_a),
+            fingerprint_request_prompt(&call_b),
+            "different tool call arguments must not share a prompt fingerprint"
+        );
     }
 }

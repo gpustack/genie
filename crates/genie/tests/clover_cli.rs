@@ -888,20 +888,29 @@ mod gpu_cli_tests {
         out
     }
 
-    fn wait_for_server_ready(port: u16, timeout: Duration, child: &mut Child, stderr_log: &Path) {
+    fn wait_for_server_ready(
+        port: u16,
+        timeout: Duration,
+        child: &mut Child,
+        stderr_log: &Path,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Ok((200, _)) = http_request(port, "GET", "/v1/models", None) {
-                return;
+                return Ok(());
             }
             if let Some(status) = child.try_wait().expect("try_wait genie serve") {
                 let stderr = fs::read_to_string(stderr_log).unwrap_or_default();
-                panic!("genie serve exited early with {status} before becoming ready:\n{stderr}");
+                return Err(format!(
+                    "genie serve exited early with {status} before becoming ready:\n{stderr}"
+                ));
             }
             thread::sleep(Duration::from_millis(50));
         }
         let stderr = fs::read_to_string(stderr_log).unwrap_or_default();
-        panic!("genie serve on port {port} did not become ready within {timeout:?}:\n{stderr}");
+        Err(format!(
+            "genie serve on port {port} did not become ready within {timeout:?}:\n{stderr}"
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -996,46 +1005,61 @@ mod gpu_cli_tests {
         let sock_path = runtime_dir.path().join("control.sock");
         let reg_path = runtime_dir.path().join("registry.json");
         let cold_dir = runtime_dir.path().join("cold-cache");
-        let port = pick_ephemeral_port();
-
-        let stderr_path = runtime_dir.path().join("serve.stderr.log");
-        let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
-        let child = Command::new(genie_bin())
-            .env("GENIE_CLOVER_ACCEPTANCE", "exact")
-            .args([
-                "serve",
-                "--model",
-                model_dir.path().to_str().unwrap(),
-                "--served-model-name",
-                "clover",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--control-socket",
-                sock_path.to_str().unwrap(),
-                "--registry",
-                reg_path.to_str().unwrap(),
-                "--prefix-cache-cold-dir",
-                cold_dir.to_str().unwrap(),
-                "--context",
-                "1024",
-                "--concurrency",
-                "2",
-                "--no-gpu-keepalive",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .expect("spawn genie serve");
-        let mut guard = ChildGuard { child };
-
-        wait_for_server_ready(
-            port,
-            Duration::from_secs(60),
-            &mut guard.child,
-            &stderr_path,
-        );
+        // Retry ephemeral port selection up to 3 times to absorb bind-then-close TOCTOU
+        // races when other processes run in parallel.
+        let mut last_err = String::new();
+        let mut ready: Option<(u16, ChildGuard)> = None;
+        for attempt in 0..3 {
+            let port = pick_ephemeral_port();
+            let stderr_path = runtime_dir
+                .path()
+                .join(format!("serve-{attempt}.stderr.log"));
+            let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+            let child = Command::new(genie_bin())
+                .env("GENIE_CLOVER_ACCEPTANCE", "exact")
+                .args([
+                    "serve",
+                    "--model",
+                    model_dir.path().to_str().unwrap(),
+                    "--served-model-name",
+                    "clover",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                    "--control-socket",
+                    sock_path.to_str().unwrap(),
+                    "--registry",
+                    reg_path.to_str().unwrap(),
+                    "--prefix-cache-cold-dir",
+                    cold_dir.to_str().unwrap(),
+                    "--context",
+                    "1024",
+                    "--concurrency",
+                    "2",
+                    "--no-gpu-keepalive",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .expect("spawn genie serve");
+            let mut guard = ChildGuard { child };
+            match wait_for_server_ready(
+                port,
+                Duration::from_secs(60),
+                &mut guard.child,
+                &stderr_path,
+            ) {
+                Ok(()) => {
+                    ready = Some((port, guard));
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+        let (port, mut guard) = ready.unwrap_or_else(|| panic!("{last_err}"));
 
         // (a) GET /v1/models lists "clover" with kind == "generation".
         let (code, body) = http_request(port, "GET", "/v1/models", None).expect("GET /v1/models");
