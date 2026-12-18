@@ -1255,13 +1255,14 @@ result = {
 print(json.dumps(result))
 "#;
 
-    let output = std::process::Command::new("/usr/bin/python3")
+    let py = std::env::var("CLOVER_PYTORCH_ORACLE_PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let output = std::process::Command::new(&py)
         .arg("-c")
         .arg(py_script)
         .arg(&oracle_dir)
         .arg(dir.path())
         .output()
-        .expect("failed to invoke /usr/bin/python3 for PyTorch oracle");
+        .unwrap_or_else(|err| panic!("failed to invoke {py} for PyTorch oracle: {err}"));
     assert!(
         output.status.success(),
         "PyTorch oracle script failed (status {:?}):\nstderr:\n{}\nstdout:\n{}",

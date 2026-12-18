@@ -16,9 +16,9 @@ use crate::config::{CloverConfigError, CloverLayerType, CloverMoeConfig, QUANT_G
 use crate::penalty::CloverPenaltyState;
 use crate::weights::{
     bf16_to_f32, cast_metadata_to_bf16, dequantize_affine_row_f32,
-    expand_g128_metadata_to_g64_bf16, f16_to_f32, CloverLayerAttnSpec, CloverMoeExpertLayout,
-    CloverWeights, CloverWeightsError, Dtype, GateUpSplitMode, LinearFormat, LinearTensorSpec,
-    LoadedLinearBytes, NormWeightCentering, StackedLinearSpec, TensorMeta,
+    expand_g128_metadata_to_g64_bf16, CloverLayerAttnSpec, CloverMoeExpertLayout, CloverWeights,
+    CloverWeightsError, Dtype, GateUpSplitMode, LinearFormat, LinearTensorSpec, LoadedLinearBytes,
+    NormWeightCentering, StackedLinearSpec, TensorMeta,
 };
 
 /// Errors produced by the CPU reference oracle.
@@ -853,6 +853,8 @@ impl CloverCpuModel {
         }
 
         // BD-GDN local memory softmax preview (read-only over clean_ssm_state).
+        // Upstream `modeling_clover_moe.py` hardcodes `/ 32.0` in the history log-ratio
+        // regardless of block width (verified by PyTorch oracle parity across block_size 8/16).
         let valid_count = valid.iter().filter(|&&v| v).count().max(1) as f64;
         let log_ratio = (valid_count / 32.0f64).ln();
         let inv_sqrt_kd = 1.0f64 / (kd as f64).sqrt();
@@ -1732,10 +1734,4 @@ fn softmax_prob_at(logits: &[f32], idx: usize) -> f32 {
         return 0.0;
     }
     ((f64::from(logits[idx]) - max_v).exp() / sum) as f32
-}
-
-/// Keep `f16_to_f32` import live in case future reference helpers decode F16 weights directly.
-#[allow(dead_code)]
-fn _decode_f16_unused(bits: u16) -> f32 {
-    f16_to_f32(bits)
 }

@@ -958,10 +958,24 @@ impl<'a> CloverUploadContext<'a> {
                 None
             };
 
-            let nocache = weights
-                .shard_paths
-                .get(idx)
-                .and_then(|path| open_nocache_readonly(path).ok());
+            let nocache = weights.shard_paths.get(idx).and_then(|path| {
+                match open_nocache_readonly(path) {
+                    Ok(file) => Some(file),
+                    Err(err) => {
+                        let msg = format!(
+                            "genie: warning: could not open '{}' with F_NOCACHE ({err}); falling back to plain file reads",
+                            path.display()
+                        );
+                        metal::log_warn!(
+                            metal::log::LogDomain::Metal,
+                            model = crate::MODEL_TYPE,
+                            "{msg}"
+                        );
+                        warnings.push(msg);
+                        None
+                    }
+                }
+            });
             shard_buffers.push(buf);
             nocache_files.push(nocache);
         }

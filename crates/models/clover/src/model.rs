@@ -386,6 +386,74 @@ impl Default for CloverRuntimeOptions {
     }
 }
 
+/// Per-layer GDN state and per-lane self-speculative staging byte geometry used
+/// by both `genie plan` and auto-context budgeting, matching `CloverSession::ensure_staging_allocated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloverPlanningBytes {
+    pub full_attention_layers: usize,
+    pub gdn_layers: usize,
+    pub live_gdn_bytes_per_layer: u64,
+    pub staging_bytes_per_gdn_layer: u64,
+    pub counts_buf_bytes_per_lane: u64,
+    pub self_spec_staging_bytes_per_lane: u64,
+    pub combined_gdn_bytes_per_layer: u64,
+}
+
+/// Compute exact Clover GDN live state and self-speculative staging budgets from `config`.
+///
+/// Always sizes staging for `MAX_SPEC_WIDTH` ping-pong deferred slabs (`gdn_deferred_slab_bytes`)
+/// matching `CloverSession::ensure_staging_allocated` so planner budgets never underestimate GPU
+/// residency even when `config.block_size < MAX_SPEC_WIDTH`.
+pub fn planning_bytes(config: &CloverMoeConfig) -> CloverPlanningBytes {
+    let full_attention_layers = config
+        .layer_types
+        .iter()
+        .filter(|&&t| t == CloverLayerType::FullAttention)
+        .count();
+    let gdn_layers = config
+        .num_hidden_layers
+        .saturating_sub(full_attention_layers);
+    let conv_elems = config
+        .gdn_conv_dim()
+        .saturating_mul(config.linear_conv_kernel_dim.saturating_sub(1));
+    let ssm_elems = config
+        .linear_num_value_heads
+        .saturating_mul(config.linear_key_head_dim)
+        .saturating_mul(config.linear_value_head_dim);
+    let live_gdn_bytes_per_layer =
+        (conv_elems.saturating_add(ssm_elems) as u64).saturating_mul(size_of::<f32>() as u64);
+
+    // Ping-pong batched8 slab is the upper bound across both batched8 and legacy staging paths.
+    let staging_bytes_per_gdn_layer = gdn_deferred_slab_bytes(
+        MAX_SPEC_WIDTH,
+        config.gdn_conv_dim(),
+        config.linear_num_value_heads,
+    ) as u64;
+    let counts_buf_bytes_per_lane =
+        (config.vocab_size as u64).saturating_mul(size_of::<u32>() as u64);
+    let self_spec_staging_bytes_per_lane = (gdn_layers as u64)
+        .saturating_mul(staging_bytes_per_gdn_layer)
+        .saturating_add(counts_buf_bytes_per_lane);
+    let counts_share = if gdn_layers > 0 {
+        counts_buf_bytes_per_lane.div_ceil(gdn_layers as u64)
+    } else {
+        0
+    };
+    let combined_gdn_bytes_per_layer = live_gdn_bytes_per_layer
+        .saturating_add(staging_bytes_per_gdn_layer)
+        .saturating_add(counts_share);
+
+    CloverPlanningBytes {
+        full_attention_layers,
+        gdn_layers,
+        live_gdn_bytes_per_layer,
+        staging_bytes_per_gdn_layer,
+        counts_buf_bytes_per_lane,
+        self_spec_staging_bytes_per_lane,
+        combined_gdn_bytes_per_layer,
+    }
+}
+
 /// Resident device memory accounting for [`CloverModel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CloverResidentBytes {
@@ -2439,10 +2507,7 @@ impl CloverModel {
         if logits_rows == 0 {
             Ok(Vec::new())
         } else {
-            Ok(read_f32_prefix(
-                &ws.logits_buf,
-                logits_rows * self.config.vocab_size,
-            ))
+            read_f32_prefix(&ws.logits_buf, logits_rows * self.config.vocab_size)
         }
     }
 
@@ -2590,10 +2655,7 @@ impl CloverModel {
             lane.session.pending_commit_count = 0;
             lane.session.committed_len += 1;
         }
-        Ok(read_f32_prefix(
-            &ws.logits_buf,
-            num_lanes * self.config.vocab_size,
-        ))
+        read_f32_prefix(&ws.logits_buf, num_lanes * self.config.vocab_size)
     }
 
     /// Read-only `BD-GDN` block preview (`preview = true`, `1 <= block_tokens.len() <= 32`)
@@ -2677,8 +2739,8 @@ impl CloverModel {
         // Release any temporary scratch tail pages allocated strictly beyond committed_len.
         sessions_arr[0].truncate_unused_tail_pages()?;
 
-        let final_hidden = read_f32_prefix(&ws.final_norm_out, block_len * h);
-        let logits = read_f32_prefix(&ws.logits_buf, block_len * self.config.vocab_size);
+        let final_hidden = read_f32_prefix(&ws.final_norm_out, block_len * h)?;
+        let logits = read_f32_prefix(&ws.logits_buf, block_len * self.config.vocab_size)?;
         Ok((final_hidden, logits))
     }
 
@@ -2872,7 +2934,7 @@ impl CloverModel {
                 for lane in lanes.iter_mut() {
                     lane.session.pending_commit_count = 0;
                 }
-                let all_logits = read_f32_prefix(&ws.logits_buf, draft_total_rows * vocab);
+                let all_logits = read_f32_prefix(&ws.logits_buf, draft_total_rows * vocab)?;
                 let mut row_scratch = vec![0.0f32; vocab];
                 for (l, lane) in lanes.iter().enumerate() {
                     let vis_close = lane
@@ -3245,7 +3307,8 @@ impl CloverModel {
             }
 
             let all_summaries = read_u32_prefix(&ws.verify_summary, num_lanes * 4);
-            let all_row_stats = read_f32x4_prefix(&ws.verify_row_stats, num_lanes * MAX_SPEC_WIDTH);
+            let all_row_stats =
+                read_f32x4_prefix(&ws.verify_row_stats, num_lanes * MAX_SPEC_WIDTH)?;
             let mut outcomes = Vec::with_capacity(num_lanes);
             for (l, lane) in lanes.iter_mut().enumerate() {
                 let width = lane_widths[l];
@@ -3262,7 +3325,7 @@ impl CloverModel {
                     } => {
                         let row_bytes_off =
                             (lane_offsets[l] + accepted_count) * vocab * size_of::<f32>();
-                        let pen_row = read_f32_slice(&ws.logits_buf, row_bytes_off, vocab);
+                        let pen_row = read_f32_slice(&ws.logits_buf, row_bytes_off, vocab)?;
                         let dist = filtered_softmax(&pen_row, temperature, top_k, top_p);
                         let mut rng = SplitMix64::new(rng_seed);
                         sample_categorical(&dist, rng.next_f32())
@@ -3289,7 +3352,7 @@ impl CloverModel {
         for lane in lanes.iter_mut() {
             lane.session.pending_commit_count = 0;
         }
-        let all_logits = read_f32_prefix(&ws.logits_buf, total_rows * vocab);
+        let all_logits = read_f32_prefix(&ws.logits_buf, total_rows * vocab)?;
 
         let mut outcomes = Vec::with_capacity(num_lanes);
         for (l, lane) in lanes.iter_mut().enumerate() {
@@ -8719,17 +8782,35 @@ impl SplitMix64 {
     }
 }
 
-fn read_f32_prefix(buf: &Buffer, count: usize) -> Vec<f32> {
+fn read_f32_prefix(buf: &Buffer, count: usize) -> Result<Vec<f32>, CloverModelError> {
     read_f32_slice(buf, 0, count)
 }
 
-fn read_f32_slice(buf: &Buffer, byte_offset: usize, count: usize) -> Vec<f32> {
-    let bytes = &buf.as_bytes()[byte_offset..byte_offset + count * size_of::<f32>()];
+fn read_f32_slice(
+    buf: &Buffer,
+    byte_offset: usize,
+    count: usize,
+) -> Result<Vec<f32>, CloverModelError> {
+    let byte_len = count.checked_mul(size_of::<f32>()).ok_or_else(|| {
+        CloverModelError::InvalidState(format!("f32 readback length overflow ({count} elems)"))
+    })?;
+    let end = byte_offset.checked_add(byte_len).ok_or_else(|| {
+        CloverModelError::InvalidState(format!(
+            "f32 readback offset overflow ({byte_offset} + {byte_len})"
+        ))
+    })?;
+    let raw = buf.as_bytes();
+    let bytes = raw.get(byte_offset..end).ok_or_else(|| {
+        CloverModelError::InvalidState(format!(
+            "f32 readback slice [{byte_offset}..{end}) out of bounds for buffer len {}",
+            raw.len()
+        ))
+    })?;
     let mut out = Vec::with_capacity(count);
     for &chunk in bytes.as_chunks::<4>().0 {
         out.push(f32::from_le_bytes(chunk));
     }
-    out
+    Ok(out)
 }
 
 fn read_u32_prefix(buf: &Buffer, count: usize) -> Vec<u32> {
@@ -8741,7 +8822,7 @@ fn read_u32_prefix(buf: &Buffer, count: usize) -> Vec<u32> {
     out
 }
 
-fn read_f32x4_prefix(buf: &Buffer, count: usize) -> Vec<[f32; 4]> {
-    let flat = read_f32_prefix(buf, count * 4);
-    flat.as_chunks::<4>().0.to_vec()
+fn read_f32x4_prefix(buf: &Buffer, count: usize) -> Result<Vec<[f32; 4]>, CloverModelError> {
+    let flat = read_f32_prefix(buf, count * 4)?;
+    Ok(flat.as_chunks::<4>().0.to_vec())
 }

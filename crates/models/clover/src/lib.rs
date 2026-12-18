@@ -25,10 +25,10 @@ pub use config::{
     QUANT_GROUP_128, QUANT_GROUP_64, QUANT_MODE,
 };
 pub use model::{
-    required_clover_kernels, CloverArLane, CloverLogitMode, CloverModel, CloverModelError,
-    CloverModelGeometry, CloverPrefillLane, CloverResidentBytes, CloverRuntimeOptions,
-    CloverSession, CloverSpecConfig, CloverSpecLane, CloverVerifyOutcome, CloverVerifySampling,
-    MAX_BATCH_LANES, MAX_SPEC_WIDTH,
+    planning_bytes, required_clover_kernels, CloverArLane, CloverLogitMode, CloverModel,
+    CloverModelError, CloverModelGeometry, CloverPlanningBytes, CloverPrefillLane,
+    CloverResidentBytes, CloverRuntimeOptions, CloverSession, CloverSpecConfig, CloverSpecLane,
+    CloverVerifyOutcome, CloverVerifySampling, MAX_BATCH_LANES, MAX_SPEC_WIDTH,
 };
 pub use penalty::{CloverPenaltyParams, CloverPenaltyState};
 pub use prefix::{

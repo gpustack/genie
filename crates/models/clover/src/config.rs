@@ -322,9 +322,17 @@ impl CloverQuantizationConfig {
         for (key, entry) in obj {
             if matches!(
                 key.as_str(),
-                "bits" | "group_size" | "mode" | "quant_method"
+                "bits" | "group_size" | "mode" | "quant_method" | "modules_to_not_convert"
             ) {
                 continue;
+            }
+            if !key.contains('.') {
+                return Err(CloverConfigError::Invalid {
+                    field: format!("quantization.{key}"),
+                    reason:
+                        "unknown quantization key; expected a module path or a recognized field"
+                            .to_owned(),
+                });
             }
             match entry {
                 Value::Bool(false) | Value::Null => {
@@ -820,9 +828,12 @@ impl CloverMoeConfig {
         self.linear_conv_kernel_dim.saturating_sub(1)
     }
 
-    /// Partial rotary dimension (`head_dim * partial_rotary_factor`).
+    /// Partial rotary dimension (`head_dim * partial_rotary_factor`), validated at parse time.
     pub fn rotary_dim(&self) -> usize {
-        ((self.head_dim as f64) * self.rope_parameters.partial_rotary_factor).round() as usize
+        let dim =
+            ((self.head_dim as f64) * self.rope_parameters.partial_rotary_factor).round() as usize;
+        debug_assert!(dim > 0 && dim <= self.head_dim && dim.is_multiple_of(2));
+        dim
     }
 
     /// Denoising confidence threshold (`denoising_config.threshold`).
@@ -1151,6 +1162,9 @@ fn default_full_attention_interval() -> usize {
 fn default_block_size() -> usize {
     DEFAULT_BLOCK_SIZE
 }
+fn default_mask_token_id() -> u32 {
+    DEFAULT_MASK_TOKEN_ID
+}
 fn default_hidden_act() -> String {
     "silu".to_owned()
 }
@@ -1208,6 +1222,7 @@ struct RawCloverMoeConfig {
     tie_word_embeddings: bool,
     #[serde(default = "default_block_size")]
     block_size: usize,
+    #[serde(default = "default_mask_token_id")]
     mask_token_id: u32,
     #[serde(default = "default_true")]
     moe_block_coreset_enabled: bool,
