@@ -16246,4 +16246,193 @@ mod tests {
             .expect("missing moe_block_coreset_mask_f32 PSO");
         assert!(max_tg >= 256);
     }
+
+    #[test]
+    fn test_moe_w4a8_m64_m128_bit_exact_determinism() {
+        const NUM_EXPERTS: usize = 256;
+        const TOP_K: usize = 8;
+        const HIDDEN_SIZE: usize = 2048;
+        const INTER_SIZE: usize = 512;
+        const MAX_TOKENS: usize = 2048;
+        const ITERS: usize = 32;
+
+        let Ok(device) = Device::open(&required_loop_ops_kernels()) else {
+            return;
+        };
+        if !device.supports_moe_tensor_gemm() || !device.supports_w4a8_tensor_matmul() {
+            return;
+        }
+
+        let make_q4_bufs = |rows: usize, in_f: usize, seed: u64, scale_amp: f32| {
+            let groups = in_f / 64;
+            let mut packed = vec![0u32; rows * groups * 8];
+            let mut scales = vec![0u16; rows * groups];
+            let mut biases = vec![0u16; rows * groups];
+            let mut st = seed ^ 0x9E37_79B9_7F4A_7C15u64;
+            for r in 0..rows {
+                for g in 0..groups {
+                    st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let sc = scale_amp * (0.5 + (((st >> 32) & 0xFF) as f32) / 255.0);
+                    scales[r * groups + g] = f32_to_bf16_bits(sc);
+                    biases[r * groups + g] = f32_to_bf16_bits(-7.5 * sc);
+                    let p_base = (r * groups + g) * 8;
+                    for w in 0..8 {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        packed[p_base + w] = (st >> 16) as u32;
+                    }
+                }
+            }
+            (
+                buf_u32(&device, &packed),
+                buf_u16(&device, &scales),
+                buf_u16(&device, &biases),
+            )
+        };
+
+        let (w2_p, w2_s, w2_b) = make_q4_bufs(NUM_EXPERTS * HIDDEN_SIZE, INTER_SIZE, 0x33, 0.03);
+        let w2 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w2_p,
+            scales: &w2_s,
+            biases: &w2_b,
+        };
+
+        let mut ws = MoeGroupedWorkspace::allocate(
+            &device,
+            MAX_TOKENS,
+            NUM_EXPERTS,
+            TOP_K,
+            HIDDEN_SIZE,
+            INTER_SIZE,
+        )
+        .unwrap();
+        let scratch = MoeTensorPrefillScratch::allocate_with_inter(
+            &device,
+            MAX_TOKENS,
+            TOP_K,
+            HIDDEN_SIZE,
+            INTER_SIZE,
+        )
+        .unwrap();
+
+        let mut x_host = vec![0.0f32; MAX_TOKENS * HIDDEN_SIZE];
+        let mut st = 0xD1B5_4A32_D192_ED03u64;
+        for v in &mut x_host {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let unit = (((st >> 40) & 0xFF_FFFF) as f32) / ((1u32 << 24) as f32);
+            *v = (unit * 2.0 - 1.0) * 1.5;
+        }
+        let x_buf = buf_f32(&device, &x_host);
+        let out_buf = device.buffer(MAX_TOKENS * HIDDEN_SIZE * 4).unwrap();
+
+        // Cover m64_partial (40 rows/expert x 256 tiles), m64_full (64 rows/expert x 256 tiles),
+        // m128_partial (80 rows/expert x 128 tiles), and m128_full (128 rows/expert x 128 tiles).
+        let regimes: &[(&str, usize, usize)] = &[
+            ("m64_partial", 1280, 256),
+            ("m64_full", 2048, 256),
+            ("m128_partial", 1280, 128),
+            ("m128_full", 2048, 128),
+        ];
+
+        let mut run_determinism = |layout_name: &str, w13: MoeW13Weights<'_>| {
+            for &(regime_name, num_tokens, active_experts) in regimes {
+                let total_assign = num_tokens * TOP_K;
+                let mut topk_ids = vec![0u32; total_assign];
+                let mut topk_wts = vec![0.0f32; total_assign];
+                for tok in 0..num_tokens {
+                    for k in 0..TOP_K {
+                        topk_ids[tok * TOP_K + k] = ((tok * TOP_K + k) % active_experts) as u32;
+                        topk_wts[tok * TOP_K + k] = 1.0 / (TOP_K as f32);
+                    }
+                }
+                let ids_bytes: Vec<u8> = topk_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let wts_bytes: Vec<u8> = topk_wts.iter().flat_map(|v| v.to_le_bytes()).collect();
+                ws.topk_ids.write_range(0, &ids_bytes).unwrap();
+                ws.topk_weights.write_range(0, &wts_bytes).unwrap();
+
+                let out_bytes = num_tokens * HIDDEN_SIZE * 4;
+                let inter_bytes = total_assign * INTER_SIZE * 2;
+                let mut ref_out: Vec<u8> = Vec::new();
+                let mut ref_inter: Vec<u8> = Vec::new();
+
+                for iter in 0..ITERS {
+                    let enc = device.encode().unwrap();
+                    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                        &enc,
+                        &x_buf,
+                        w13,
+                        w2,
+                        &ws,
+                        &scratch,
+                        num_tokens,
+                        NUM_EXPERTS,
+                        TOP_K,
+                        HIDDEN_SIZE,
+                        INTER_SIZE,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&out_buf),
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+
+                    let cur_inter = ws.inter_buf.read_range(0, inter_bytes).unwrap();
+                    let cur_out = out_buf.read_range(0, out_bytes).unwrap();
+                    if iter == 0 {
+                        ref_inter = cur_inter;
+                        ref_out = cur_out;
+                    } else {
+                        if cur_inter != ref_inter {
+                            let diff_bytes = cur_inter
+                                .iter()
+                                .zip(ref_inter.iter())
+                                .filter(|(a, b)| a != b)
+                                .count();
+                            panic!(
+                                "{layout_name} {regime_name} (M={num_tokens}) non-deterministic inter_buf on iter {iter}: {diff_bytes}/{} bytes differ",
+                                ref_inter.len()
+                            );
+                        }
+                        if cur_out != ref_out {
+                            let diff_bytes = cur_out
+                                .iter()
+                                .zip(ref_out.iter())
+                                .filter(|(a, b)| a != b)
+                                .count();
+                            panic!(
+                                "{layout_name} {regime_name} (M={num_tokens}) non-deterministic out on iter {iter}: {diff_bytes}/{} bytes differ",
+                                ref_out.len()
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        {
+            let (gp, gs, gb) = make_q4_bufs(NUM_EXPERTS * INTER_SIZE, HIDDEN_SIZE, 0x11, 0.04);
+            let (up, us, ub) = make_q4_bufs(NUM_EXPERTS * INTER_SIZE, HIDDEN_SIZE, 0x22, 0.04);
+            let w13_split = MoeW13Weights::SplitAffine {
+                bits: 4,
+                gate_packed: &gp,
+                gate_scales: &gs,
+                gate_biases: &gb,
+                up_packed: &up,
+                up_scales: &us,
+                up_biases: &ub,
+            };
+            run_determinism("SplitAffine", w13_split);
+        }
+
+        {
+            let (w13_p, w13_s, w13_b) =
+                make_q4_bufs(NUM_EXPERTS * 2 * INTER_SIZE, HIDDEN_SIZE, 0x44, 0.04);
+            let w13_inter = MoeW13Weights::Interleaved(MoeExpertWeights::Affine {
+                bits: 4,
+                packed: &w13_p,
+                scales: &w13_s,
+                biases: &w13_b,
+            });
+            run_determinism("Interleaved", w13_inter);
+        }
+    }
 }

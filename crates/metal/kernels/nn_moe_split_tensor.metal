@@ -1037,8 +1037,8 @@ static inline void moes_gemm_q4_tensor_sg_impl(device const half* act_grouped,
 // 4. Zero-SRAM W4A8 (`int8 x int8 -> int32`) Q4G64 Grouped MoE GEMM
 // ---------------------------------------------------------------------------
 
-template <uint SG_M, uint SG_N, bool TWO_HF, bool PIPE_2G, bool IS_W13>
-static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes,
+template <bool ACT_TWO_HF, bool PIPE_2G, bool IS_W13>
+static inline void moes_gemm_q4_w4a8_tensor_sg_body(device const char* act_codes,
                                                     device const float2* act_scales,
                                                     device const uchar* gate_packed,
                                                     device const uchar* gate_scales,
@@ -1046,35 +1046,19 @@ static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes
                                                     device const uchar* up_packed,
                                                     device const uchar* up_scales,
                                                     device const uchar* up_biases,
-                                                    device const uint4* tile_descs,
                                                     device const uint* grouped_tokens,
                                                     device const float* grouped_weights,
                                                     device bfloat* out,
                                                     constant MoeSplitTensorExecParams& p,
-                                                    uint2 tgpig,
-                                                    ushort lane,
-                                                    ushort sg) {
-    const uint4 desc_row = tile_descs[tgpig.y];
-    const uint eid = desc_row.x;
-    const uint row_start = desc_row.y;
-    const uint row_count = desc_row.z;
-
-    const uint out_features = IS_W13 ? (2u * p.intermediate_size) : p.hidden_size;
-    const uint in_features = IS_W13 ? p.hidden_size : p.intermediate_size;
-    const uint storage_rows = IS_W13 ? p.pad0 : p.pad1;
-
-    const uint sg_m = (SG_N == 1u) ? uint(sg) : (uint(sg) % SG_M);
-    const uint sg_n = (SG_N == 1u) ? 0u : (uint(sg) / SG_M);
-    if (sg_m >= SG_M || sg_n >= SG_N || row_count == 0u) {
-        return;
-    }
-    constexpr uint ROWS_PER_SG = TWO_HF ? 32u : 16u;
-    const uint local_row_base = sg_m * ROWS_PER_SG;
-    const uint col_base = tgpig.x * (SG_N * 32u) + sg_n * 32u;
-    if (local_row_base >= row_count || col_base >= out_features) {
-        return;
-    }
-
+                                                    uint eid,
+                                                    uint row_start,
+                                                    uint row_count,
+                                                    uint out_features,
+                                                    uint in_features,
+                                                    uint storage_rows,
+                                                    uint local_row_base,
+                                                    uint col_base,
+                                                    ushort lane) {
     const uint groups_per_row = in_features >> 6u;
     const uint k_groups = groups_per_row;
     const ulong bytes_per_row = ulong(groups_per_row) * 32ul;
@@ -1142,7 +1126,62 @@ static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes
     device const char* a_ptr00 = act_codes + ulong(m00) * ulong(in_features) + ulong(cx * 16u);
     device const char* a_ptr01 = act_codes + ulong(m01) * ulong(in_features) + ulong(cx * 16u);
 
-    if constexpr (!TWO_HF) {
+    #define MOES_W4A8_STORE_HF(ROW_OFF, CF_ARR) \
+        { \
+            _Pragma("unroll") \
+            for (int r = 0; r < 2; ++r) { \
+                const uint r_local = local_row_base + (ROW_OFF) + uint(r * 8) + cy; \
+                if (r_local >= row_count) { \
+                    continue; \
+                } \
+                const uint gp = row_start + r_local; \
+                if constexpr (IS_W13) { \
+                    _Pragma("unroll") \
+                    for (int half_n = 0; half_n < 2; ++half_n) { \
+                        const uint n0 = col_base + uint(coord.x) + uint(half_n * 16); \
+                        const int e0 = half_n * 8 + r * 4; \
+                        if (n0 + 3u < out_features) { \
+                            const float a0 = moes_eval_pair( \
+                                (CF_ARR)[e0 + 0], (CF_ARR)[e0 + 1], p.act_kind, p.gate_softcap, p.up_softcap); \
+                            const float a1 = moes_eval_pair( \
+                                (CF_ARR)[e0 + 2], (CF_ARR)[e0 + 3], p.act_kind, p.gate_softcap, p.up_softcap); \
+                            const ulong dst_off = ulong(gp) * ulong(p.intermediate_size) + ulong(n0 >> 1u); \
+                            out[dst_off] = bfloat(a0); \
+                            out[dst_off + 1ul] = bfloat(a1); \
+                        } else if (n0 + 1u < out_features) { \
+                            const float a0 = moes_eval_pair( \
+                                (CF_ARR)[e0 + 0], (CF_ARR)[e0 + 1], p.act_kind, p.gate_softcap, p.up_softcap); \
+                            out[ulong(gp) * ulong(p.intermediate_size) + ulong(n0 >> 1u)] = bfloat(a0); \
+                        } \
+                    } \
+                } else { \
+                    const float rw = grouped_weights[gp]; \
+                    _Pragma("unroll") \
+                    for (int half_n = 0; half_n < 2; ++half_n) { \
+                        const uint n0 = col_base + uint(coord.x) + uint(half_n * 16); \
+                        const int e0 = half_n * 8 + r * 4; \
+                        if (((out_features & 3u) == 0u) && (n0 + 3u < out_features)) { \
+                            *reinterpret_cast<device bfloat4*>(out + ulong(gp) * ulong(out_features) + ulong(n0)) = \
+                                bfloat4( \
+                                    bfloat((CF_ARR)[e0 + 0] * rw), \
+                                    bfloat((CF_ARR)[e0 + 1] * rw), \
+                                    bfloat((CF_ARR)[e0 + 2] * rw), \
+                                    bfloat((CF_ARR)[e0 + 3] * rw)); \
+                        } else { \
+                            _Pragma("unroll") \
+                            for (uint j = 0u; j < 4u; ++j) { \
+                                if (n0 + j < out_features) { \
+                                    out[ulong(gp) * ulong(out_features) + ulong(n0 + j)] = \
+                                        bfloat((CF_ARR)[e0 + int(j)] * rw); \
+                                } \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+        }
+
+    if constexpr (!ACT_TWO_HF) {
         #define MOES_W4A8_RUN_G1(G_IDX, SB_VAL, WV_ARR) \
             { \
                 const ulong a_base = ulong((G_IDX) * 64u); \
@@ -1249,57 +1288,7 @@ static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes
         }
         #undef MOES_W4A8_RUN_G1
 
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const uint r_local = local_row_base + uint(r * 8) + cy;
-            if (r_local >= row_count) {
-                continue;
-            }
-            const uint gp = row_start + r_local;
-            if constexpr (IS_W13) {
-                #pragma unroll
-                for (int half_n = 0; half_n < 2; ++half_n) {
-                    const uint n0 = col_base + uint(coord.x) + uint(half_n * 16);
-                    const int e0 = half_n * 8 + r * 4;
-                    if (n0 + 3u < out_features) {
-                        const float a0 = moes_eval_pair(
-                            cf0[e0 + 0], cf0[e0 + 1], p.act_kind, p.gate_softcap, p.up_softcap);
-                        const float a1 = moes_eval_pair(
-                            cf0[e0 + 2], cf0[e0 + 3], p.act_kind, p.gate_softcap, p.up_softcap);
-                        const ulong dst_off = ulong(gp) * ulong(p.intermediate_size) + ulong(n0 >> 1u);
-                        out[dst_off] = bfloat(a0);
-                        out[dst_off + 1ul] = bfloat(a1);
-                    } else if (n0 + 1u < out_features) {
-                        const float a0 = moes_eval_pair(
-                            cf0[e0 + 0], cf0[e0 + 1], p.act_kind, p.gate_softcap, p.up_softcap);
-                        out[ulong(gp) * ulong(p.intermediate_size) + ulong(n0 >> 1u)] = bfloat(a0);
-                    }
-                }
-            } else {
-                const float rw = grouped_weights[gp];
-                #pragma unroll
-                for (int half_n = 0; half_n < 2; ++half_n) {
-                    const uint n0 = col_base + uint(coord.x) + uint(half_n * 16);
-                    const int e0 = half_n * 8 + r * 4;
-                    if (((out_features & 3u) == 0u) && (n0 + 3u < out_features)) {
-                        *reinterpret_cast<device bfloat4*>(out + ulong(gp) * ulong(out_features) + ulong(n0)) =
-                            bfloat4(
-                                bfloat(cf0[e0 + 0] * rw),
-                                bfloat(cf0[e0 + 1] * rw),
-                                bfloat(cf0[e0 + 2] * rw),
-                                bfloat(cf0[e0 + 3] * rw));
-                    } else {
-                        #pragma unroll
-                        for (uint j = 0u; j < 4u; ++j) {
-                            if (n0 + j < out_features) {
-                                out[ulong(gp) * ulong(out_features) + ulong(n0 + j)] =
-                                    bfloat(cf0[e0 + int(j)] * rw);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        MOES_W4A8_STORE_HF(0u, cf0)
         return;
     }
 
@@ -1310,7 +1299,8 @@ static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes
         cf1[e] = 0.0f;
     }
 
-    const bool has_hf1 = (local_row_base + 16u < row_count);
+    // `ACT_TWO_HF == true` is dispatched only when `local_row_base + 16u < row_count`,
+    // keeping `acc1` and `cf1` 100% unconditional inside the K-group loop.
     const uint gp10 = row_start + min(local_row_base + 16u + cy, row_count - 1u);
     const uint gp11 = row_start + min(local_row_base + 24u + cy, row_count - 1u);
     const uint m10 = IS_W13 ? grouped_tokens[gp10] : gp10;
@@ -1374,7 +1364,7 @@ static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes
                     op.run(ct_a, ct_b, acc0);
                 }
             }
-            if (has_hf1) {
+            {
                 const char4 qa0 = as_type<char4>(*reinterpret_cast<device const uint*>(a_ptr10 + a_off));
                 const char4 qa1 = as_type<char4>(*reinterpret_cast<device const uint*>(a_ptr11 + a_off));
                 ct_a[0] = qa0.x; ct_a[1] = qa0.y; ct_a[2] = qa0.z; ct_a[3] = qa0.w;
@@ -1408,75 +1398,79 @@ static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes
             const int c_idx = (e & 3) + ((e >> 3) << 2);
             cf0[e] = fma(sa.x * sw[c_idx], float(acc0[e]), fma(bw[c_idx], sa.y, cf0[e]));
         }
-        if (has_hf1) {
-            const float2 sa10 = act_scales[sc_base + ulong(m10)];
-            const float2 sa11 = act_scales[sc_base + ulong(m11)];
-            #pragma unroll
-            for (int e = 0; e < MOES_W4A8_ELEMENTS; ++e) {
-                const float2 sa = (((e & 7) >> 2) == 0) ? sa10 : sa11;
-                const int c_idx = (e & 3) + ((e >> 3) << 2);
-                cf1[e] = fma(sa.x * sw[c_idx], float(acc1[e]), fma(bw[c_idx], sa.y, cf1[e]));
-            }
+        const float2 sa10 = act_scales[sc_base + ulong(m10)];
+        const float2 sa11 = act_scales[sc_base + ulong(m11)];
+        #pragma unroll
+        for (int e = 0; e < MOES_W4A8_ELEMENTS; ++e) {
+            const float2 sa = (((e & 7) >> 2) == 0) ? sa10 : sa11;
+            const int c_idx = (e & 3) + ((e >> 3) << 2);
+            cf1[e] = fma(sa.x * sw[c_idx], float(acc1[e]), fma(bw[c_idx], sa.y, cf1[e]));
         }
     }
 
-    #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        if (i == 1 && !has_hf1) {
-            continue;
+    MOES_W4A8_STORE_HF(0u, cf0)
+    MOES_W4A8_STORE_HF(16u, cf1)
+    #undef MOES_W4A8_STORE_HF
+}
+
+template <uint SG_M, uint SG_N, bool TWO_HF, bool PIPE_2G, bool IS_W13>
+static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes,
+                                                    device const float2* act_scales,
+                                                    device const uchar* gate_packed,
+                                                    device const uchar* gate_scales,
+                                                    device const uchar* gate_biases,
+                                                    device const uchar* up_packed,
+                                                    device const uchar* up_scales,
+                                                    device const uchar* up_biases,
+                                                    device const uint4* tile_descs,
+                                                    device const uint* grouped_tokens,
+                                                    device const float* grouped_weights,
+                                                    device bfloat* out,
+                                                    constant MoeSplitTensorExecParams& p,
+                                                    uint2 tgpig,
+                                                    ushort lane,
+                                                    ushort sg) {
+    const uint4 desc_row = tile_descs[tgpig.y];
+    const uint eid = desc_row.x;
+    const uint row_start = desc_row.y;
+    const uint row_count = desc_row.z;
+
+    const uint out_features = IS_W13 ? (2u * p.intermediate_size) : p.hidden_size;
+    const uint in_features = IS_W13 ? p.hidden_size : p.intermediate_size;
+    const uint storage_rows = IS_W13 ? p.pad0 : p.pad1;
+
+    const uint sg_m = (SG_N == 1u) ? uint(sg) : (uint(sg) % SG_M);
+    const uint sg_n = (SG_N == 1u) ? 0u : (uint(sg) / SG_M);
+    if (sg_m >= SG_M || sg_n >= SG_N || row_count == 0u) {
+        return;
+    }
+    constexpr uint ROWS_PER_SG = TWO_HF ? 32u : 16u;
+    const uint local_row_base = sg_m * ROWS_PER_SG;
+    const uint col_base = tgpig.x * (SG_N * 32u) + sg_n * 32u;
+    if (local_row_base >= row_count || col_base >= out_features) {
+        return;
+    }
+
+    if constexpr (TWO_HF) {
+        if (local_row_base + 16u < row_count) {
+            moes_gemm_q4_w4a8_tensor_sg_body<true, PIPE_2G, IS_W13>(
+                act_codes, act_scales, gate_packed, gate_scales, gate_biases,
+                up_packed, up_scales, up_biases, grouped_tokens, grouped_weights,
+                out, p, eid, row_start, row_count, out_features, in_features,
+                storage_rows, local_row_base, col_base, lane);
+        } else {
+            moes_gemm_q4_w4a8_tensor_sg_body<false, true, IS_W13>(
+                act_codes, act_scales, gate_packed, gate_scales, gate_biases,
+                up_packed, up_scales, up_biases, grouped_tokens, grouped_weights,
+                out, p, eid, row_start, row_count, out_features, in_features,
+                storage_rows, local_row_base, col_base, lane);
         }
-        thread const float* cfi = (i == 0) ? cf0 : cf1;
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const uint r_local = local_row_base + uint(i * 16 + r * 8) + cy;
-            if (r_local >= row_count) {
-                continue;
-            }
-            const uint gp = row_start + r_local;
-            if constexpr (IS_W13) {
-                #pragma unroll
-                for (int half_n = 0; half_n < 2; ++half_n) {
-                    const uint n0 = col_base + uint(coord.x) + uint(half_n * 16);
-                    const int e0 = half_n * 8 + r * 4;
-                    if (n0 + 3u < out_features) {
-                        const float a0 = moes_eval_pair(
-                            cfi[e0 + 0], cfi[e0 + 1], p.act_kind, p.gate_softcap, p.up_softcap);
-                        const float a1 = moes_eval_pair(
-                            cfi[e0 + 2], cfi[e0 + 3], p.act_kind, p.gate_softcap, p.up_softcap);
-                        const ulong dst_off = ulong(gp) * ulong(p.intermediate_size) + ulong(n0 >> 1u);
-                        out[dst_off] = bfloat(a0);
-                        out[dst_off + 1ul] = bfloat(a1);
-                    } else if (n0 + 1u < out_features) {
-                        const float a0 = moes_eval_pair(
-                            cfi[e0 + 0], cfi[e0 + 1], p.act_kind, p.gate_softcap, p.up_softcap);
-                        out[ulong(gp) * ulong(p.intermediate_size) + ulong(n0 >> 1u)] = bfloat(a0);
-                    }
-                }
-            } else {
-                const float rw = grouped_weights[gp];
-                #pragma unroll
-                for (int half_n = 0; half_n < 2; ++half_n) {
-                    const uint n0 = col_base + uint(coord.x) + uint(half_n * 16);
-                    const int e0 = half_n * 8 + r * 4;
-                    if (((out_features & 3u) == 0u) && (n0 + 3u < out_features)) {
-                        *reinterpret_cast<device bfloat4*>(out + ulong(gp) * ulong(out_features) + ulong(n0)) =
-                            bfloat4(
-                                bfloat(cfi[e0 + 0] * rw),
-                                bfloat(cfi[e0 + 1] * rw),
-                                bfloat(cfi[e0 + 2] * rw),
-                                bfloat(cfi[e0 + 3] * rw));
-                    } else {
-                        #pragma unroll
-                        for (uint j = 0u; j < 4u; ++j) {
-                            if (n0 + j < out_features) {
-                                out[ulong(gp) * ulong(out_features) + ulong(n0 + j)] =
-                                    bfloat(cfi[e0 + int(j)] * rw);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    } else {
+        moes_gemm_q4_w4a8_tensor_sg_body<false, PIPE_2G, IS_W13>(
+            act_codes, act_scales, gate_packed, gate_scales, gate_biases,
+            up_packed, up_scales, up_biases, grouped_tokens, grouped_weights,
+            out, p, eid, row_start, row_count, out_features, in_features,
+            storage_rows, local_row_base, col_base, lane);
     }
 }
 

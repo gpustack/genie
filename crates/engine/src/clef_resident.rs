@@ -96,6 +96,7 @@ const DEFAULT_QWEN4_CLEF_PAGE_SIZE: usize = 32;
 /// crossover (`64` tokens): interior partial-prefix checkpoints align to
 /// multiples of this boundary to keep partial-prefix replay within `<= 1e-4`.
 const QWEN4_GDN_WY_CHUNK_ROWS: usize = 64;
+const QWEN4_MOE_W4A8_MIN_ROWS: usize = 128;
 
 /// Minimum post-weight + KV UMA headroom (`2 GiB`) required to keep
 /// [`DEFAULT_PLE_CACHE_ROWS`] (`2,097,152`) resident in `PleGpuSlab`.
@@ -2281,14 +2282,18 @@ impl Qwen4ClefResident {
                         prefix.match_at_or_below_in(ns, *ns_hash, &cache_slice[..mem_depth])
                     {
                         // Guard partial-prefix replay against `M <= 64` vs `M > 64`
-                        // `RawBf16Act` regime flip and 64-token GDN WY phase shift.
+                        // `RawBf16Act` / GDN WY phase flips and the `>= 128` MoE W4A8 cutoff.
                         let cold_first_chunk = tail_start_row.min(QWEN4_PREFILL_CHUNK_TOKENS);
                         let rem_first_chunk =
                             (tail_start_row - depth).min(QWEN4_PREFILL_CHUNK_TOKENS);
+                        let w4a8_moe_safe = !self.model.activation_format().uses_w4a8_prefill()
+                            || (rem_first_chunk >= QWEN4_MOE_W4A8_MIN_ROWS)
+                                == (cold_first_chunk >= QWEN4_MOE_W4A8_MIN_ROWS);
                         let regime_safe = depth == tail_start_row
                             || (depth.is_multiple_of(QWEN4_GDN_WY_CHUNK_ROWS)
                                 && (rem_first_chunk > QWEN4_GDN_WY_CHUNK_ROWS)
-                                    == (cold_first_chunk > QWEN4_GDN_WY_CHUNK_ROWS));
+                                    == (cold_first_chunk > QWEN4_GDN_WY_CHUNK_ROWS)
+                                && w4a8_moe_safe);
 
                         if depth > 0 && depth <= mem_depth && regime_safe {
                             let restore_ok = self.session.restore_chunked(&ckpt.base, None).is_ok();

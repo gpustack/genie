@@ -35,9 +35,10 @@ use metal::nn::mla::{
     MLA_FAST_QK_ROPE,
 };
 use metal::nn::moe::{
+    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
     encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue,
     encode_moe_bucketed_gemm_tensor_with_epilogue,
-    encode_moe_route_and_indirect_gemv_with_epilogue, MoeCombineEpilogue,
+    encode_moe_route_and_indirect_gemv_with_epilogue, MoeCombineEpilogue, MoeW13Weights,
 };
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::Buffer;
@@ -3283,6 +3284,405 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
                 )?;
                 worst_abs = worst_abs.max(aw);
                 worst_rel = worst_rel.max(rw);
+                cases += 1;
+            }
+        }
+    }
+
+    // 4. Apple10 W4A8 high-occupancy `m64`/`m128` bit-exact determinism & accuracy gate
+    //    covering both `SplitAffine` (`nn_moe_split_tensor.metal`) and `Interleaved`
+    //    (`nn_linear_tensor.metal`) across partial and full tiles.
+    if device.supports_moe_tensor_gemm() && device.supports_w4a8_tensor_matmul() {
+        const DET_E: usize = 64;
+        const DET_TOP_K: usize = 8;
+        const DET_D: usize = 512;
+        const DET_INTER: usize = 256;
+        const DET_MAX_T: usize = 1024;
+        const DET_ITERS: usize = 32;
+
+        let make_det_q4 = |out_f: usize,
+                           in_f: usize,
+                           scale_amp: f32,
+                           seed_xor: u64|
+         -> Result<(Buffer, Buffer, Buffer, Vec<f64>), String> {
+            let groups = in_f / 64;
+            let total_rows = DET_E * out_f;
+            let mut packed = vec![0u32; total_rows * groups * 8];
+            let mut scales_u16 = vec![0u16; total_rows * groups];
+            let mut biases_u16 = vec![0u16; total_rows * groups];
+            let mut dequant = vec![0.0f64; total_rows * in_f];
+            let mut st = seed_xor ^ 0x5A5A_A5A5_2468_1357u64;
+            for r in 0..total_rows {
+                for g in 0..groups {
+                    st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let sc_raw = scale_amp * (0.5 + (((st >> 32) & 0xFF) as f32) / 255.0);
+                    let sc_b = f32_to_bf16_rne(sc_raw);
+                    let bi_b = f32_to_bf16_rne(-7.5 * sc_raw);
+                    scales_u16[r * groups + g] = sc_b;
+                    biases_u16[r * groups + g] = bi_b;
+                    let sc = bf16_to_f64(sc_b);
+                    let bi = bf16_to_f64(bi_b);
+                    for w in 0..8 {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let word = (st >> 16) as u32;
+                        packed[(r * groups + g) * 8 + w] = word;
+                        for n in 0..8 {
+                            let q = ((word >> (n * 4)) & 0xF) as f64;
+                            dequant[r * in_f + g * 64 + w * 8 + n] = q * sc + bi;
+                        }
+                    }
+                }
+            }
+            let bp = device
+                .buffer_from_bytes(&u32_bytes(&packed))
+                .map_err(|e| gpu_err("det_q4 packed", e))?;
+            let bs = device
+                .buffer_from_bytes(&u16_bytes(&scales_u16))
+                .map_err(|e| gpu_err("det_q4 scales", e))?;
+            let bb = device
+                .buffer_from_bytes(&u16_bytes(&biases_u16))
+                .map_err(|e| gpu_err("det_q4 biases", e))?;
+            Ok((bp, bs, bb, dequant))
+        };
+
+        let (g_p, g_s, g_b, g_ref) = make_det_q4(DET_INTER, DET_D, 0.05, 0x101)?;
+        let (u_p, u_s, u_b, u_ref) = make_det_q4(DET_INTER, DET_D, 0.05, 0x202)?;
+        let (w13i_p, w13i_s, w13i_b, w13i_ref) = make_det_q4(2 * DET_INTER, DET_D, 0.05, 0x303)?;
+        let (w2d_p, w2d_s, w2d_b, w2d_ref) = make_det_q4(DET_D, DET_INTER, 0.03, 0x404)?;
+
+        let w2_det = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w2d_p,
+            scales: &w2d_s,
+            biases: &w2d_b,
+        };
+        let mut ws_det =
+            MoeGroupedWorkspace::allocate(&device, DET_MAX_T, DET_E, DET_TOP_K, DET_D, DET_INTER)
+                .map_err(|e| gpu_err("det ws", e))?;
+        let scratch_det = MoeTensorPrefillScratch::allocate_with_inter(
+            &device, DET_MAX_T, DET_TOP_K, DET_D, DET_INTER,
+        )
+        .map_err(|e| gpu_err("det scratch", e))?;
+
+        let x_det_host: Vec<f32> = (0..DET_MAX_T * DET_D).map(|_| next_f32(1.5)).collect();
+        let x_det_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_det_host))
+            .map_err(|e| gpu_err("x_det_buf", e))?;
+        let out_det = device
+            .buffer(DET_MAX_T * DET_D * 4)
+            .map_err(|e| gpu_err("out_det", e))?;
+
+        // Deterministically populate all 64 experts in each tile regime:
+        // M=320 -> 40/expert (m64_partial), M=512 -> 64/expert (m64_full),
+        // M=640 -> 80/expert (m128_partial), M=1024 -> 128/expert (m128_full).
+        let layouts: [(&str, MoeW13Weights<'_>, bool); 2] = [
+            (
+                "split_affine",
+                MoeW13Weights::SplitAffine {
+                    bits: 4,
+                    gate_packed: &g_p,
+                    gate_scales: &g_s,
+                    gate_biases: &g_b,
+                    up_packed: &u_p,
+                    up_scales: &u_s,
+                    up_biases: &u_b,
+                },
+                true,
+            ),
+            (
+                "interleaved",
+                MoeW13Weights::Interleaved(MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w13i_p,
+                    scales: &w13i_s,
+                    biases: &w13i_b,
+                }),
+                false,
+            ),
+        ];
+
+        for &(layout_name, w13_det, is_split) in &layouts {
+            for &(regime_name, tokens) in &[
+                ("m64_partial", 320usize),
+                ("m64_full", 512usize),
+                ("m128_partial", 640usize),
+                ("m128_full", 1024usize),
+            ] {
+                let total_assign = tokens * DET_TOP_K;
+                let mut topk_ids = vec![0u32; total_assign];
+                let mut topk_wts = vec![0.0f32; total_assign];
+                let wt_val = 1.0f32 / (DET_TOP_K as f32);
+                for tok in 0..tokens {
+                    for k in 0..DET_TOP_K {
+                        topk_ids[tok * DET_TOP_K + k] = ((tok * DET_TOP_K + k) % DET_E) as u32;
+                        topk_wts[tok * DET_TOP_K + k] = wt_val;
+                    }
+                }
+                ws_det
+                    .topk_ids
+                    .write_range(0, &u32_bytes(&topk_ids))
+                    .map_err(|e| gpu_err("write det topk_ids", e))?;
+                ws_det
+                    .topk_weights
+                    .write_range(0, &f32_bytes(&topk_wts))
+                    .map_err(|e| gpu_err("write det topk_weights", e))?;
+
+                let out_bytes = tokens * DET_D * 4;
+                let inter_bytes = total_assign * DET_INTER * 2;
+                let mut ref_out_bytes: Vec<u8> = Vec::new();
+                let mut ref_inter_bytes: Vec<u8> = Vec::new();
+
+                for iter in 0..DET_ITERS {
+                    let enc = device.encode().map_err(|e| gpu_err("encode w4a8 det", e))?;
+                    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                        &enc,
+                        &x_det_buf,
+                        w13_det,
+                        w2_det,
+                        &ws_det,
+                        &scratch_det,
+                        tokens,
+                        DET_E,
+                        DET_TOP_K,
+                        DET_D,
+                        DET_INTER,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&out_det),
+                    )
+                    .map_err(|e| gpu_err("w4a8 det dispatch", e))?;
+                    enc.finish().map_err(|e| gpu_err("finish w4a8 det", e))?;
+
+                    let cur_inter = ws_det
+                        .inter_buf
+                        .read_range(0, inter_bytes)
+                        .map_err(|e| gpu_err("read det inter", e))?;
+                    let cur_out = out_det
+                        .read_range(0, out_bytes)
+                        .map_err(|e| gpu_err("read det out", e))?;
+                    if iter == 0 {
+                        ref_inter_bytes = cur_inter;
+                        ref_out_bytes = cur_out;
+                    } else {
+                        if cur_inter != ref_inter_bytes {
+                            return Err(format!(
+                                "moe_w4a8_{layout_name}_{regime_name}(M={tokens}) non-deterministic inter_buf on iter {iter}"
+                            ));
+                        }
+                        if cur_out != ref_out_bytes {
+                            return Err(format!(
+                                "moe_w4a8_{layout_name}_{regime_name}(M={tokens}) non-deterministic out on iter {iter}"
+                            ));
+                        }
+                    }
+                }
+
+                // FP64 reference parity across all `tok % 8 == 0` tokens (covers every row 0..cnt
+                // of experts 0..7 across all simdgroups and both half-tiles `acc0`/`acc1`).
+                let got_all = read_f32_vec(&out_det, tokens * DET_D)?;
+                let sample_tokens: Vec<usize> = (0..tokens).step_by(8).collect();
+                let mut ref_sample = Vec::with_capacity(sample_tokens.len() * DET_D);
+                let mut got_sample = Vec::with_capacity(sample_tokens.len() * DET_D);
+                let wt_f64 = f64::from(wt_val);
+                let mut h = vec![0.0f64; DET_INTER];
+                for &tok in &sample_tokens {
+                    let mut tok_acc = vec![0.0f64; DET_D];
+                    let x_row = &x_det_host[tok * DET_D..(tok + 1) * DET_D];
+                    for k in 0..DET_TOP_K {
+                        let eid = topk_ids[tok * DET_TOP_K + k] as usize;
+                        for (c, hc) in h.iter_mut().enumerate() {
+                            let (rg_slice, ru_slice) = if is_split {
+                                let off = (eid * DET_INTER + c) * DET_D;
+                                (&g_ref[off..off + DET_D], &u_ref[off..off + DET_D])
+                            } else {
+                                let off = (eid * 2 * DET_INTER + 2 * c) * DET_D;
+                                (
+                                    &w13i_ref[off..off + DET_D],
+                                    &w13i_ref[off + DET_D..off + 2 * DET_D],
+                                )
+                            };
+                            let mut g_acc = 0.0f64;
+                            let mut u_acc = 0.0f64;
+                            for d_idx in 0..DET_D {
+                                let xv = f64::from(x_row[d_idx]);
+                                g_acc += xv * rg_slice[d_idx];
+                                u_acc += xv * ru_slice[d_idx];
+                            }
+                            let silu = g_acc / (1.0 + (-g_acc).exp());
+                            *hc = silu * u_acc;
+                        }
+                        for (col, acc_col) in tok_acc.iter_mut().enumerate() {
+                            let r2 = (eid * DET_D + col) * DET_INTER;
+                            let w2_row = &w2d_ref[r2..r2 + DET_INTER];
+                            let mut acc = 0.0f64;
+                            for c in 0..DET_INTER {
+                                acc += h[c] * w2_row[c];
+                            }
+                            *acc_col += acc * wt_f64;
+                        }
+                    }
+                    for col in 0..DET_D {
+                        ref_sample.push(tok_acc[col] as f32);
+                        got_sample.push(got_all[tok * DET_D + col]);
+                    }
+                }
+                let (ad, rd) = check_rel_l2_cos(
+                    &format!("moe_w4a8_{layout_name}_{regime_name}(M={tokens})"),
+                    &ref_sample,
+                    &got_sample,
+                    6.0e-2,
+                    0.995,
+                )?;
+                worst_abs = worst_abs.max(ad);
+                worst_rel = worst_rel.max(rd);
+                cases += 1;
+            }
+        }
+
+        // High-occupancy 256-tile W4A8 determinism stress (`E=256, D=2048, INTER=512, M=1280`):
+        // saturates all 40 GPU cores with 32 K-groups so AGX register-spill hazards in `m64`/`m128`
+        // cannot hide behind low threadgroup occupancy.
+        {
+            const HI_E: usize = 256;
+            const HI_TOP_K: usize = 8;
+            const HI_D: usize = 2048;
+            const HI_INTER: usize = 512;
+            const HI_T: usize = 1280;
+            const HI_ITERS: usize = 32;
+
+            let make_hi_q4 = |rows: usize,
+                              in_f: usize,
+                              seed: u64,
+                              scale_amp: f32|
+             -> Result<(Buffer, Buffer, Buffer), String> {
+                let groups = in_f / 64;
+                let mut packed = vec![0u32; rows * groups * 8];
+                let mut scales = vec![0u16; rows * groups];
+                let mut biases = vec![0u16; rows * groups];
+                let mut st = seed ^ 0x9E37_79B9_7F4A_7C15u64;
+                for r in 0..rows {
+                    for g in 0..groups {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let sc = scale_amp * (0.5 + (((st >> 32) & 0xFF) as f32) / 255.0);
+                        scales[r * groups + g] = f32_to_bf16_rne(sc);
+                        biases[r * groups + g] = f32_to_bf16_rne(-7.5 * sc);
+                        let p_base = (r * groups + g) * 8;
+                        for w in 0..8 {
+                            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                            packed[p_base + w] = (st >> 16) as u32;
+                        }
+                    }
+                }
+                Ok((
+                    device
+                        .buffer_from_bytes(&u32_bytes(&packed))
+                        .map_err(|e| gpu_err("hi_q4 p", e))?,
+                    device
+                        .buffer_from_bytes(&u16_bytes(&scales))
+                        .map_err(|e| gpu_err("hi_q4 s", e))?,
+                    device
+                        .buffer_from_bytes(&u16_bytes(&biases))
+                        .map_err(|e| gpu_err("hi_q4 b", e))?,
+                ))
+            };
+
+            let (hg_p, hg_s, hg_b) = make_hi_q4(HI_E * HI_INTER, HI_D, 0x511, 0.04)?;
+            let (hu_p, hu_s, hu_b) = make_hi_q4(HI_E * HI_INTER, HI_D, 0x522, 0.04)?;
+            let (hw2_p, hw2_s, hw2_b) = make_hi_q4(HI_E * HI_D, HI_INTER, 0x533, 0.03)?;
+            let hi_w13 = MoeW13Weights::SplitAffine {
+                bits: 4,
+                gate_packed: &hg_p,
+                gate_scales: &hg_s,
+                gate_biases: &hg_b,
+                up_packed: &hu_p,
+                up_scales: &hu_s,
+                up_biases: &hu_b,
+            };
+            let hi_w2 = MoeExpertWeights::Affine {
+                bits: 4,
+                packed: &hw2_p,
+                scales: &hw2_s,
+                biases: &hw2_b,
+            };
+            let mut hi_ws =
+                MoeGroupedWorkspace::allocate(&device, HI_T, HI_E, HI_TOP_K, HI_D, HI_INTER)
+                    .map_err(|e| gpu_err("hi ws", e))?;
+            let hi_scratch = MoeTensorPrefillScratch::allocate_with_inter(
+                &device, HI_T, HI_TOP_K, HI_D, HI_INTER,
+            )
+            .map_err(|e| gpu_err("hi scratch", e))?;
+            let hi_x_host: Vec<f32> = (0..HI_T * HI_D).map(|_| next_f32(1.5)).collect();
+            let hi_x = device
+                .buffer_from_bytes(&f32_bytes(&hi_x_host))
+                .map_err(|e| gpu_err("hi x", e))?;
+            let hi_out = device
+                .buffer(HI_T * HI_D * 4)
+                .map_err(|e| gpu_err("hi out", e))?;
+
+            for &(regime_name, active_e) in
+                &[("hi_m64_partial", 256usize), ("hi_m128_partial", 128usize)]
+            {
+                let total_assign = HI_T * HI_TOP_K;
+                let mut topk_ids = vec![0u32; total_assign];
+                let topk_wts = vec![1.0f32 / (HI_TOP_K as f32); total_assign];
+                for tok in 0..HI_T {
+                    for k in 0..HI_TOP_K {
+                        topk_ids[tok * HI_TOP_K + k] = ((tok * HI_TOP_K + k) % active_e) as u32;
+                    }
+                }
+                hi_ws
+                    .topk_ids
+                    .write_range(0, &u32_bytes(&topk_ids))
+                    .map_err(|e| gpu_err("write hi ids", e))?;
+                hi_ws
+                    .topk_weights
+                    .write_range(0, &f32_bytes(&topk_wts))
+                    .map_err(|e| gpu_err("write hi wts", e))?;
+                let inter_bytes = total_assign * HI_INTER * 2;
+                let out_bytes = HI_T * HI_D * 4;
+                let mut ref_inter = Vec::new();
+                let mut ref_out = Vec::new();
+                for iter in 0..HI_ITERS {
+                    let enc = device.encode().map_err(|e| gpu_err("encode hi", e))?;
+                    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                        &enc,
+                        &hi_x,
+                        hi_w13,
+                        hi_w2,
+                        &hi_ws,
+                        &hi_scratch,
+                        HI_T,
+                        HI_E,
+                        HI_TOP_K,
+                        HI_D,
+                        HI_INTER,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::PlainOut(&hi_out),
+                    )
+                    .map_err(|e| gpu_err("hi w4a8 dispatch", e))?;
+                    enc.finish().map_err(|e| gpu_err("finish hi", e))?;
+                    let cur_inter = hi_ws
+                        .inter_buf
+                        .read_range(0, inter_bytes)
+                        .map_err(|e| gpu_err("read hi inter", e))?;
+                    let cur_out = hi_out
+                        .read_range(0, out_bytes)
+                        .map_err(|e| gpu_err("read hi out", e))?;
+                    if iter == 0 {
+                        ref_inter = cur_inter;
+                        ref_out = cur_out;
+                    } else {
+                        if cur_inter != ref_inter {
+                            return Err(format!(
+                                "moe_w4a8_split_affine_{regime_name}(M={HI_T}) non-deterministic inter_buf on iter {iter}"
+                            ));
+                        }
+                        if cur_out != ref_out {
+                            return Err(format!(
+                                "moe_w4a8_split_affine_{regime_name}(M={HI_T}) non-deterministic out on iter {iter}"
+                            ));
+                        }
+                    }
+                }
                 cases += 1;
             }
         }
