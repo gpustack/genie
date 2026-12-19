@@ -5,6 +5,7 @@ members = [
     "crates/cache",
     "crates/spec",
     "crates/vision",
+    "crates/audio",
     "crates/sampling",
     "crates/server",
     "crates/genie",

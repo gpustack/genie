@@ -1,0 +1,28 @@
+[package]
+name = "audio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Pure-Rust `#![forbid(unsafe_code)]` audio container demuxing and decoding
+# without external ffmpeg/sox. Default features are disabled so only the
+# required containers, codecs, and tag readers (ID3/APE) are compiled.
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "all-meta",
+    "wav",
+    "pcm",
+    "flac",
+    "mp3",
+    "isomp4",
+    "aac",
+    "ogg",
+    "vorbis",
+] }
+# Pure-Rust `#![forbid(unsafe_code)]` RFC 6716/7845/8251 Opus decoder for Symphonia 0.6.
+symphonia-opus = "0.1.3"
+thiserror = "2.0"
+
+[lints]
+workspace = true
