@@ -3321,7 +3321,12 @@ fn load_qwen_resident_with_options(
                     facts.spatial_merge_size,
                 )
                 .map_or_else(
-                    |_| RequestLimits::default(),
+                    |_| {
+                        RequestLimits::new(
+                            resident.max_images as u64,
+                            vision::limits::MAX_MERGED_TOKENS,
+                        )
+                    },
                     |geom| {
                         RequestLimits::for_geometry(
                             resident.max_images as u64,

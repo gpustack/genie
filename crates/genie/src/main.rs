@@ -1084,7 +1084,18 @@ fn probe_auto_context_input(
         };
         let joint_head_bytes = match joint_schema::detect_joint_head(model_dir) {
             Ok(joint_schema::JointHeadDetection::Present(_)) => {
-                joint_schema::joint_head_weights_size_bytes(model_dir).unwrap_or(0)
+                match joint_schema::joint_head_weights_size_bytes(model_dir) {
+                    Some(bytes) => bytes,
+                    None => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Engine,
+                            model = "qwen4_moe",
+                            "could not stat {} for auto-context; budgeting without it",
+                            joint_schema::JOINT_HEAD_WEIGHTS_FILE
+                        );
+                        0
+                    }
+                }
             }
             _ => 0,
         };
@@ -2266,7 +2277,12 @@ fn generate_via_engine(
         kv_pool_bytes: options.kv_pool_bytes,
         activation_format: options.activation_format,
         gpu_keepalive: false,
-        max_images: engine::DEFAULT_MAX_IMAGES,
+        max_images: options
+            .visuals
+            .iter()
+            .filter(|v| matches!(v.kind, VisualInputKind::Image))
+            .count()
+            .max(engine::DEFAULT_MAX_IMAGES),
     };
     let eng = engine::Engine::open_with_options(
         model_dir,

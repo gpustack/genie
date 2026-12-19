@@ -753,7 +753,8 @@ fn prepare_decision_request(
         .map_err(|error| {
             GenerationError::Device(format!("invalid visual patch geometry: {error}"))
         })?;
-        request_limits = RequestLimits::for_geometry(max_images as u64, context as u64, geometry);
+        request_limits =
+            RequestLimits::for_geometry(max_images as u64, effective_max_length as u64, geometry);
 
         let mut decode_one = |bytes: &[u8]| -> Result<(usize, Vec<u32>), GenerationError> {
             let (width, height, rgb) = decode_to_rgb(bytes).map_err(|error| {
@@ -1878,7 +1879,7 @@ fn resolve_qwen4_clef_ple_cache_rows(
         .map(|d| d.recommended_max_working_set_bytes())
         .unwrap_or(0);
     if working_set == 0 {
-        return DEFAULT_PLE_CACHE_ROWS;
+        return TIGHT_UMA_PLE_CACHE_ROWS;
     }
     let gpu_weights = Qwen4Weights::open(directory)
         .map(|w| w.gpu_weight_bytes())
@@ -2481,7 +2482,17 @@ impl Qwen4ClefResident {
                                 && w4a8_moe_safe);
 
                         if depth > 0 && depth <= mem_depth && regime_safe {
-                            let restore_ok = self.session.restore_chunked(&ckpt.base, None).is_ok();
+                            let restore_ok = self
+                                .session
+                                .restore_chunked(&ckpt.base, None)
+                                .map_err(|err| {
+                                    metal::log_warn!(
+                                        metal::log::LogDomain::Cache,
+                                        model = "clef",
+                                        "qwen4 prefix-cache restore failed at depth {depth}, falling back to cold prefill: {err}"
+                                    );
+                                })
+                                .is_ok();
                             if restore_ok {
                                 let mem_buf =
                                     self.memory_bf16.as_mut().expect("memory_bf16 allocated");
@@ -2542,7 +2553,16 @@ impl Qwen4ClefResident {
         let mut captured_full: Option<(usize, Qwen4ChunkedSnapshot)> = None;
 
         if want_system_ckpt && self.interior_state_capture.is_none() {
-            self.interior_state_capture = self.model.allocate_gpu_state_capture().ok();
+            match self.model.allocate_gpu_state_capture() {
+                Ok(cap) => self.interior_state_capture = Some(cap),
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "clef",
+                        "qwen4 interior state capture allocation failed: {err}"
+                    );
+                }
+            }
         }
 
         let text_cfg = &self.model.config().text;
@@ -2674,16 +2694,20 @@ impl Qwen4ClefResident {
                             idx_fmt,
                             system_prompt_depth,
                         );
-                        if cap_slot
-                            .prepare_qsa_capture(
-                                device,
-                                &self.session,
-                                qsa_start_tok,
-                                system_prompt_depth,
-                            )
-                            .is_ok()
-                        {
-                            sys_armed = Some((chunk_ids, existing_full));
+                        match cap_slot.prepare_qsa_capture(
+                            device,
+                            &self.session,
+                            qsa_start_tok,
+                            system_prompt_depth,
+                        ) {
+                            Ok(()) => sys_armed = Some((chunk_ids, existing_full)),
+                            Err(err) => {
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "clef",
+                                    "qwen4 interior QSA capture prepare failed at depth {system_prompt_depth}: {err}"
+                                );
+                            }
                         }
                     }
                 }
@@ -2702,16 +2726,20 @@ impl Qwen4ClefResident {
                             idx_fmt,
                             max_cacheable_depth,
                         );
-                        if cap_slot
-                            .prepare_qsa_capture(
-                                device,
-                                &self.session,
-                                qsa_start_tok,
-                                max_cacheable_depth,
-                            )
-                            .is_ok()
-                        {
-                            full_armed = Some((chunk_ids, existing_full));
+                        match cap_slot.prepare_qsa_capture(
+                            device,
+                            &self.session,
+                            qsa_start_tok,
+                            max_cacheable_depth,
+                        ) {
+                            Ok(()) => full_armed = Some((chunk_ids, existing_full)),
+                            Err(err) => {
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "clef",
+                                    "qwen4 full QSA capture prepare failed at depth {max_cacheable_depth}: {err}"
+                                );
+                            }
                         }
                     }
                 }
@@ -2799,34 +2827,66 @@ impl Qwen4ClefResident {
 
             if let Some((chunk_ids, existing_full)) = sys_armed {
                 if let Some(cap_slot) = self.interior_state_capture.as_ref() {
-                    if let Ok(meta) = self.session.capture_gpu_host_meta_at(
+                    match self.session.capture_gpu_host_meta_at(
                         system_prompt_depth,
                         &record.input_ids[..system_prompt_depth],
                         chunk_ids,
                         existing_full,
                     ) {
-                        if let Ok((snap, _)) = cap_slot.materialize_chunked(&meta) {
-                            if snap.full_chunks.len() > restored_full_chunks.len() {
-                                restored_full_chunks = snap.full_chunks.clone();
+                        Ok(meta) => match cap_slot.materialize_chunked(&meta) {
+                            Ok((snap, _)) => {
+                                if snap.full_chunks.len() > restored_full_chunks.len() {
+                                    restored_full_chunks = snap.full_chunks.clone();
+                                }
+                                captured_system = Some((system_prompt_depth, snap));
                             }
-                            captured_system = Some((system_prompt_depth, snap));
+                            Err(err) => {
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "clef",
+                                    "qwen4 interior checkpoint materialize failed at depth {system_prompt_depth}: {err}"
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = "clef",
+                                "qwen4 interior checkpoint host-meta capture failed at depth {system_prompt_depth}: {err}"
+                            );
                         }
                     }
                 }
             }
             if let Some((chunk_ids, existing_full)) = full_armed {
                 if let Some(cap_slot) = self.full_state_capture.as_ref() {
-                    if let Ok(meta) = self.session.capture_gpu_host_meta_at(
+                    match self.session.capture_gpu_host_meta_at(
                         max_cacheable_depth,
                         &record.input_ids[..max_cacheable_depth],
                         chunk_ids,
                         existing_full,
                     ) {
-                        if let Ok((snap, _)) = cap_slot.materialize_chunked(&meta) {
-                            if snap.full_chunks.len() > restored_full_chunks.len() {
-                                restored_full_chunks = snap.full_chunks.clone();
+                        Ok(meta) => match cap_slot.materialize_chunked(&meta) {
+                            Ok((snap, _)) => {
+                                if snap.full_chunks.len() > restored_full_chunks.len() {
+                                    restored_full_chunks = snap.full_chunks.clone();
+                                }
+                                captured_full = Some((max_cacheable_depth, snap));
                             }
-                            captured_full = Some((max_cacheable_depth, snap));
+                            Err(err) => {
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "clef",
+                                    "qwen4 full checkpoint materialize failed at depth {max_cacheable_depth}: {err}"
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = "clef",
+                                "qwen4 full checkpoint host-meta capture failed at depth {max_cacheable_depth}: {err}"
+                            );
                         }
                     }
                 }
@@ -2844,7 +2904,22 @@ impl Qwen4ClefResident {
             self.prefix.as_mut(),
             self.memory_cache.as_mut(),
         ) {
-            if let Some((depth, snap)) = captured_full {
+            if let Some((sys_depth, sys_snap)) = captured_system {
+                let sys_ckpt = Arc::new(Qwen4CachedCheckpoint::from_parts(
+                    sys_snap,
+                    CachedStateFormat::Exact,
+                    None,
+                ));
+                if prefix.insert_in(
+                    ns,
+                    *ns_hash,
+                    record.input_ids[..sys_depth].to_vec(),
+                    sys_ckpt,
+                ) {
+                    reuse.stored = reuse.stored.max(sys_depth);
+                }
+            }
+            let mem_depth_to_store = if let Some((depth, snap)) = captured_full {
                 let prefix_tokens = &record.input_ids[..depth];
                 let ckpt = Arc::new(Qwen4CachedCheckpoint::from_parts(
                     snap,
@@ -2852,34 +2927,21 @@ impl Qwen4ClefResident {
                     None,
                 ));
                 if prefix.insert_in(ns, *ns_hash, prefix_tokens.to_vec(), ckpt) {
-                    reuse.stored = depth;
+                    reuse.stored = reuse.stored.max(depth);
                 }
-                if let Some((sys_depth, sys_snap)) = captured_system {
-                    let sys_ckpt = Arc::new(Qwen4CachedCheckpoint::from_parts(
-                        sys_snap,
-                        CachedStateFormat::Exact,
-                        None,
-                    ));
-                    let _ = prefix.insert_in(
-                        ns,
-                        *ns_hash,
-                        record.input_ids[..sys_depth].to_vec(),
-                        sys_ckpt,
-                    );
-                }
+                depth
+            } else {
+                // Re-populate `memory_store` after forced memory eviction or when only the
+                // interior system-prompt checkpoint landed while Tracks 1-3 were hot/partial.
+                max_cacheable_depth
+            };
+            if mem_depth_to_store > 0 {
                 let mem_bytes = self.memory_bf16.as_ref().expect("memory_bf16").as_bytes();
-                let slice_len = depth * mem_row_bytes;
-                if mem_bytes.len() >= slice_len {
-                    memory_store.store_pages(ns, prefix_tokens, &mem_bytes[..slice_len]);
-                }
-            } else if max_cacheable_depth > 0 {
-                // Re-populate `memory_store` after forced memory eviction when Tracks 1-3 were hot.
-                let mem_bytes = self.memory_bf16.as_ref().expect("memory_bf16").as_bytes();
-                let slice_len = max_cacheable_depth * mem_row_bytes;
+                let slice_len = mem_depth_to_store * mem_row_bytes;
                 if mem_bytes.len() >= slice_len {
                     memory_store.store_pages(
                         ns,
-                        &record.input_ids[..max_cacheable_depth],
+                        &record.input_ids[..mem_depth_to_store],
                         &mem_bytes[..slice_len],
                     );
                 }
@@ -4540,6 +4602,42 @@ mod tests {
                 assert!(
                     msg.contains("cannot build visual position table"),
                     "unexpected invalid request message: {msg}"
+                );
+            }
+            other => panic!("expected GenerationError::InvalidRequest (HTTP 400), got {other:?}"),
+        }
+
+        // Also verify `request.max_length` (below server `context`) bounds visual limits.
+        let req_capped = DecisionRequest {
+            model: "clef-test".to_owned(),
+            state: serde_json::json!({"ok": true}),
+            questions: vec![(
+                "q0".to_owned(),
+                QuestionSpec::Noul {
+                    instructions: Some(serde_json::Value::String("ok".to_owned())),
+                    criteria: None,
+                },
+            )],
+            assets: Vec::new(),
+            images: vec![make_solid_png(1024, 1024); 2],
+            max_length: Some(1_024),
+            max_state_tokens: None,
+        };
+        let err_capped = prepare_decision_request(
+            req_capped,
+            &tokenizer,
+            &facts,
+            65_536,
+            crate::DEFAULT_MAX_IMAGES,
+            "clef-test",
+        )
+        .err()
+        .expect("2x 1024-token images exceed caller max_length=1024 visual token budget");
+        match err_capped {
+            GenerationError::InvalidRequest(msg) => {
+                assert!(
+                    msg.contains("visual request exceeds limits"),
+                    "expected visual request limit refusal under max_length=1024, got: {msg}"
                 );
             }
             other => panic!("expected GenerationError::InvalidRequest (HTTP 400), got {other:?}"),
