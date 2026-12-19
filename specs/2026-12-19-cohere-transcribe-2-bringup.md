@@ -1,6 +1,6 @@
 # Spec: Cohere Transcribe 2.0 and 2.0 Nano ASR Bring-Up
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -183,7 +183,7 @@ As an evaluation and performance engineer, I want `tools/bench` to evaluate BF16
   - Relaxing an anti-collapse WER/CER or timestamp F1 tolerance if a `4bit-dynamic` checkpoint cannot meet target accuracy even after `--preserve-sensitive` sweeps.
   - Adding a non-pure-Rust or C-linked system library dependency for audio decoding.
 - **Never:**
-  - Commit model weights, audio files, benchmark caches, `HF_TOKEN`, hostnames, IP addresses, or local report paths into Git.
+  - Commit model weights, audio datasets or real speech recordings, benchmark caches, `HF_TOKEN`, hostnames, IP addresses, or local report paths into Git.
   - Put model brand names (`cohere*`) or `_m1`–`_m15` row suffixes into `crates/metal` kernel identifiers.
   - Mutate tuned existing Metal kernels in place without regression verification on shipped LLM/VLM shapes.
   - Upload unverified or failing quantized checkpoints to public Hugging Face repositories or `gpustack/genie`.
@@ -366,7 +366,7 @@ pub enum ModelKind {
       Acceptance: Run `tools/bench` (`asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf`) on Apple M5 Max across all 8 variants (native BF16 + `8bit`/`5bit`/`4bit-dynamic` for Nano and 2.0); confirm every quantized variant meets paired anti-collapse tolerances vs BF16 (running `--preserve-sensitive` A/B sweeps and re-validating if any variant drifts); profile `GENIE_TRACE_ATTRIBUTION=kernel:<path>` across BF16 and quantized runs (short, long, timestamped, forced-alignment, and `c = 1/4/8`), land hardware-grounded optimizations (Metal 4 TensorOps encoder projections, shared input quantization, fused Conformer Conv, `head_dim = 96/160` fast attention, single-encoder decode loop, multi-chunk batching), verify zero regressions on shipped models and all `make verify*` gates, and record clean un-instrumented RTFx, latency, concurrency, and Peak RSS.
       Verify: `make build metallib && make verify && make verify negative-control && make verify roofline && make verify roofline-negative-control` + clean `tools/bench/run.py --models cohere-transcribe-2.0-nano,cohere-transcribe-2.0 --engines genie --suites asr-samples,open-asr,fleurs,asr-silence,asr-perf` passing all anti-collapse gates.
 
-- [ ] **T10 · Documentation alignment, Living Metal KB back-propagation, full CI gates & public Hub release into `gpustack/genie`**
+- [x] **T10 · Documentation alignment, Living Metal KB back-propagation, full CI gates & public Hub release into `gpustack/genie`**
       Blocked by: T9
       Owns: `docs/**`, `README.md`, `tools/convert/README.md`, `tools/bench/README.md`, `.agents/skills/genie-metal-kernels-overview/**`, `specs/2026-12-19-cohere-transcribe-2-bringup.md`
       Agent: `gemini-4-helium` (`high`, docs & CI checks) + coordinator (Hub publication)
@@ -376,7 +376,7 @@ pub enum ModelKind {
 
 ### Test Plan
 
-[ ] I/we understand the owners of the involved components may require updates to existing tests to make this
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this
 code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates

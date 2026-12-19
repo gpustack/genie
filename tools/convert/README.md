@@ -41,9 +41,10 @@ Source companion scale tensors (`*_scale_inv`, `*_scale`, `*_scales`, `*_amax`, 
 | :--- | :--- | :--- |
 | **Quantized bit widths** | `Q4`, `Q5`, `Q6`, `Q8` (affine `group_size=64`) | Emits MLX-compatible `U32` packed weights + `BF16` `.scales`/`.biases` (or `_scales`/`_biases` for 3D MoE) |
 | **Unquantized / promoted** | `BF16` | Preserved tensors + `--rule <pattern>:bf16` overrides (recorded as `false` in `config.json`) |
-| **Presets** | `q4`, `q5`, `q6`, `q8`, `q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic` | Uniform or sensitivity-tiered mixed precision (`qwen3_5`, `inkling2_loop`, `minicpm5`, `qwen4_moe`, and `clover_moe`) |
+| **Presets** | `q4`, `q5`, `q6`, `q8`, `q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic` | Uniform or sensitivity-tiered mixed precision (`qwen3_5`, `inkling2_loop`, `minicpm5`, `qwen4_moe`, `clover_moe`, and `cohere_asr_v2`) |
 | **Sensitive-layer preservation** | `--preserve-sensitive <gates\|sensitive\|trunk\|non-expert>` | Proactively keeps sensitive layers in native `BF16` (`false` override in `config.json`) to prevent quantization collapse (`non-expert` is refused on dense models) |
 | **Quantization methods** | `--method rtn`, `--method awq`, `--hadamard` | RTN (stdlib-only), offline AWQ calibration + norm folding, offline R1 block-Hadamard pre-rotation (`clover_moe` supports `--method rtn` only) |
+| **Cohere ASR v2 packaging** | Automatic (`cohere_asr_v2` / `CohereAsrV2ForConditionalGeneration`) | Squeezes 3D `[out, in, 1]` `pointwise_conv{1,2}.weight` to 2D via `VirtualTensorSpec` with coexisting 1D `.bias` + 2D `.biases`, protects CTC-stem `0..=word_timestamp_layer` (`Q5G64`) + final encoder FFN (`Q6G64`) on compact `D <= 1024` encoders in `q4-dynamic`, preserves acoustic frontends/norms/`aux_ctc.*`/tied embeddings/`encoder_bridge` in `BF16`, excludes `fp8_scales.safetensors`, and packages/validates `alignment_tokenizer/{tokenizer,tokenizer_config}.json` |
 | **Clover MLX sanitization** | Automatic (`clover_moe` / `CloverMoeModelLM`) | Streaming split-halves of `experts.gate_up_proj` into `switch_mlp.{gate_proj,up_proj}`, zero-centered RMSNorm `+1.0` fold (strictly excluding `linear_attn.norm.weight`), `[C, 1, K] -> [C, K, 1]` `conv1d` transpose, and BF16/FP32 preservation of `conv_right_weight`, `bd_softmax_*`, `in_proj_{a,b}`, and router/shared gates |
 | **Speculative drafters & MTP** | `--speculator`, `--bundle-drafter`, `--no-mtp` | Bundles DFlash2 drafters into `<out>/speculator/` or `<out>/dflash2/`; auto-retains native `mtp.*` heads when no drafter is bundled (`--no-mtp` drops them) |
 | **Tokenizer & chat template** | Automatic (`qwen4_moe`, `clef-flash`, `clef-2`) | Synthesizes portable Hugging Face `tokenizer.json` (`ignore_merges: true`) from `tiktoken.model`-only checkpoints, strips `auto_map` / `{% generation %}`, emits pure-Jinja2 `chat_template.jinja` when absent, and passes through + validates `processor_config.json` (allowing optional `chat_template.jinja` / `generation_config.json` on non-autoregressive decision checkpoints) |
@@ -59,13 +60,14 @@ tools/convert/
 ├── README.md
 ├── manifest.toml             # committed Qwen3.5 quantization manifest
 ├── manifest_clover.toml      # committed Clover MoE quantization manifest
+├── manifest_cohere_asr_v2.toml # committed Cohere Transcribe 2.0 ASR quantization manifest
 ├── manifest_inkling2.toml    # committed Inkling-2-Mini quantization manifest
 ├── manifest_minicpm5.toml    # committed MiniCPM5 quantization manifest
 ├── manifest_qwen4.toml       # committed Qwen4 MoE quantization manifest
 ├── cli.py                    # command entry: convert, validate, upload, profile, dwq
 ├── convert/                  # the converter package
 │   ├── __init__.py
-│   ├── models/               # per-architecture adapters (qwen3_5, inkling2, minicpm5, qwen4, clover)
+│   ├── models/               # per-architecture adapters (qwen3_5, inkling2, minicpm5, qwen4, clover, cohere_asr_v2)
 │   ├── manifest.py           # parse, digest, pattern semantics, presets, preserve-sensitive & rules
 │   ├── classify.py           # exclusion first, then one class per key
 │   ├── reader.py             # header-only and per-tensor source reads

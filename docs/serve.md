@@ -78,7 +78,7 @@ genie ps --watch --interval 500ms
 - `genie model rm (<name>... | --all) [-y|--yes] [--control-socket <path>]` deletes selected (or all) cached models and prunes unreferenced shared HF blobs while strictly preserving `datasets--*` and other cached models. It refuses to delete models or drafters referenced by a running Genie service or `attached-models.json` and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie cache ls [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]` (`list`) inspects `~/.cache/genie/prefix-cache` (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing each scoped prefix cache's short ID, model label, entry count, chunk count, disk usage, and last update time (with optional live refresh until Ctrl-C).
 - `genie cache rm (<id|model>... | --all) [-y|--yes] [--prefix-cache-cold-dir <path>] [--control-socket <path>]` removes selected (or all) SSD cold-tier prefix caches. It accepts a full cache ID, unique ID prefix, or unique model label, refuses removal while a loaded model actively holds the cache directory, and prompts for confirmation unless `-y` / `--yes` is passed.
-- `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its kind (`generation` / `decision`) and live wake state (`loaded` / `loading` / `sleeping`).
+- `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its kind (`generation` / `decision` / `transcription`) and live wake state (`loaded` / `loading` / `sleeping`).
 
 ## On-Demand Model Wake (`genie attach` / `genie detach`)
 
@@ -105,7 +105,7 @@ genie detach --all
 
 - **Local-only UDS control plane**: All management calls (`status`, `attach`, `detach`) use `--control-socket` (default `~/.cache/genie/control.sock`, env `GENIE_CONTROL_SOCKET`). External inference ports (`0.0.0.0:8000`) never expose admin endpoints.
 - **Persistent sleeping registry**: Attached specifications are saved atomically to `--registry` (default `~/.cache/genie/attached-models.json`, env `GENIE_REGISTRY`) and restored in `sleeping` state on restart.
-- **Two-level token-aware scheduling, model-kind separation, serialized transitions & UMA budgeting**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), and SystemOne (`/v1/systemone`) requests route dynamically by `model`. Every attached model records its `kind` (`generation` or `decision`) persistently in `attached-models.json`; mismatched endpoints (such as sending `/v1/chat/completions` to a `decision` model or `/v1/systemone` to a `generation` model) return `400` immediately **before waking a sleeping model**. Single-model and uncontended warm traffic takes an inline O(1) fast path with zero queueing or `spawn_blocking` overhead. Metal load/unload transitions are globally serialized so an evicted model finishes shutting down (spilling live hot prefix leaves to SSD cold tier) before the next model opens. `--max-loaded-models` defaults to `1` (pass `2` or `auto` on large-UMA Macs for co-residency, e.g., keeping one generative model and one Clef decision model warm simultaneously). Un-drained resident models keep a `5s` post-active idle grace window to bridge multi-turn agent tool-execution gaps, while already-idle (`>= 5s`) or drained models switch immediately (`0 ms`). Under concurrent multi-model traffic, requests queue per model, resident models amortize the round-trip switch cost (`max(2 × T_resident, T_resident + T_waiting)`, capped at `60s`) before entering anchor-based Smart Drain (admitting only short piggybacks that fit inside remaining in-flight time), cold queues are elected by starvation guard + prefill/decode amortization + batch fill + aging score, and up to `max_concurrency` waiting requests cohort-admit together into L2 continuous batching. Any idle loaded model sleeps after `--idle-timeout` (default `10m`, or `off` to keep resident), releasing Metal memory (and spilling live prefix leaves to the SSD cold tier) until the next matching request wakes it on demand.
+- **Two-level token-aware scheduling, model-kind separation, serialized transitions & UMA budgeting**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), SystemOne (`/v1/systemone`), and Audio (`/v1/audio/transcriptions`, `/v1/audio/alignments`) requests route dynamically by `model`. Every attached model records its `kind` (`generation`, `decision`, or `transcription`) persistently in `attached-models.json`; mismatched endpoints (such as sending `/v1/chat/completions` to a `decision` or `transcription` model, or `/v1/audio/*` to a `generation` model) return `400` immediately **before waking a sleeping model**. Single-model and uncontended warm traffic takes an inline O(1) fast path with zero queueing or `spawn_blocking` overhead. Metal load/unload transitions are globally serialized so an evicted model finishes shutting down (spilling live hot prefix leaves to SSD cold tier) before the next model opens. `--max-loaded-models` defaults to `1` (pass `2` or `auto` on large-UMA Macs for co-residency, e.g., keeping one generative model and one Clef decision model warm simultaneously). Un-drained resident models keep a `5s` post-active idle grace window to bridge multi-turn agent tool-execution gaps, while already-idle (`>= 5s`) or drained models switch immediately (`0 ms`). Under concurrent multi-model traffic, requests queue per model, resident models amortize the round-trip switch cost (`max(2 × T_resident, T_resident + T_waiting)`, capped at `60s`) before entering anchor-based Smart Drain (admitting only short piggybacks that fit inside remaining in-flight time), cold queues are elected by starvation guard + prefill/decode amortization + batch fill + aging score, and up to `max_concurrency` waiting requests cohort-admit together into L2 continuous batching. Any idle loaded model sleeps after `--idle-timeout` (default `10m`, or `off` to keep resident), releasing Metal memory (and spilling live prefix leaves to the SSD cold tier) until the next matching request wakes it on demand.
 
 ## Background Service (`genie start` / `ps` / `logs` / `stop`)
 
@@ -182,6 +182,7 @@ All byte-size flags (`--kv-pool-bytes`, `--prefix-cache-hot-bytes`, `--prefix-ca
 | `--no-async-schedule` | off | Disable asynchronous CPU/GPU/ANE pipeline scheduling across all overlap paths (1-step GPU lookahead double-buffered decode, ANE FFN co-prefill, background mid-GDN checkpoint assembly, background visual preprocessing / ViT tower prefetch, `Hy4-flash` background `EngramPrefetcher` workers, and mid-forward non-blocking command-buffer splits) and fall back to strict synchronous step-by-step execution (`GENIE_NO_ASYNC_SCHEDULE=1`) |
 | `--no-private-image-urls` | off | Reject remote `http(s)://` image URLs resolving to loopback, private, link-local, CGNAT, or cloud-metadata IP addresses (with IP pinning and per-hop redirect validation) across `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, and `/v1/systemone` (`GENIE_NO_PRIVATE_IMAGE_URLS=1`) |
 | `--max-images <n>` | `16` | Maximum images admitted per request (`>= 1`, env: `GENIE_MAX_IMAGES`). Configurable (e.g., `--max-images 32`) and synchronized across vision planning, server validation, engine dispatch, and `--context` visual token budgets |
+| `--max-audio-bytes <size>` | `100m` (`100 MiB`) | Maximum multipart upload body size for `/v1/audio/*` (bytes or `k`/`m`/`g`/`t` suffix, env: `GENIE_MAX_AUDIO_BYTES`) |
 | `--no-generation-config` | off | Skip the model's `generation_config.json` and use neutral sampling defaults |
 
 #### Flag Relationships & Local Desktop Tuning
@@ -295,7 +296,7 @@ Non-CLI runtime environment variables are grouped by domain:
 
 ## HTTP API
 
-`genie serve` exposes HTTP endpoints covering OpenAI Models & Chat Completions, Anthropic Models & Messages (Claude Code compatible), stateless OpenAI Responses (Codex CLI compatible), and SystemOne / Jev / Clef single-pass structured decisions (`POST /v1/systemone`). Generative models including `clover_moe` reuse `/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/messages/count_tokens` with zero new HTTP routes (and QwenXml `<think>` / `<tool_call>` streaming on `clover_moe`, which is text-only and rejects image/frame inputs). Maximum request body size is `1048576` bytes (`1 MiB`) on generative endpoints and `33554432` bytes (`32 MiB`) on `/v1/systemone` (to carry inline base64 images), and requests execute via continuous batching up to `--concurrency` (default `8`) concurrent generations:
+`genie serve` exposes HTTP endpoints covering OpenAI Models & Chat Completions, Anthropic Models & Messages (Claude Code compatible), stateless OpenAI Responses (Codex CLI compatible), SystemOne / Jev / Clef single-pass structured decisions (`POST /v1/systemone`), and OpenAI-compatible Audio ASR & forced alignment (`POST /v1/audio/transcriptions`, `POST /v1/audio/alignments`). Generative models including `clover_moe` reuse `/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/messages/count_tokens` with zero new HTTP routes (and QwenXml `<think>` / `<tool_call>` streaming on `clover_moe`, which is text-only and rejects image/frame inputs). Maximum request body size is `1048576` bytes (`1 MiB`) on generative endpoints, `33554432` bytes (`32 MiB`) on `/v1/systemone` (to carry inline base64 images), and `104857600` bytes (`100 MiB`, configurable via `--max-audio-bytes` / `GENIE_MAX_AUDIO_BYTES`) on `/v1/audio/*`. Requests execute via continuous batching up to `--concurrency` (default `8`) concurrent generations:
 
 | Method | Path | Protocol |
 | --- | --- | --- |
@@ -306,6 +307,8 @@ Non-CLI runtime environment variables are grouped by domain:
 | `POST` | `/v1/messages/count_tokens` | Anthropic input token estimation |
 | `POST` | `/v1/responses` | Stateless OpenAI Responses API (Codex CLI compatible: `instructions`, `input`, flat `tools`/`function_call`/`function_call_output`, `reasoning`, SSE streams) |
 | `POST` | `/v1/systemone` | SystemOne / Jev / Clef single-pass calibrated `noul`, `choice`, and `score` decisions (text & inline base64 images) |
+| `POST` | `/v1/audio/transcriptions` | OpenAI-compatible offline ASR transcription (`multipart/form-data`, `json`/`text`/`verbose_json`/`srt`/`vtt`, `10ms`/`80ms` timestamps) |
+| `POST` | `/v1/audio/alignments` | Standalone encoder-only forced word alignment (`multipart/form-data`, skips decoder via early exit) |
 
 ### `GET /v1/models` & `GET /v1/models/{model_id}`
 
@@ -313,7 +316,7 @@ Aligned with both the OpenAI Models API and Anthropic Models API:
 
 - `GET /v1/models` returns `{"object": "list", "data": [<model>...], "first_id": "<first>"|null, "last_id": "<last>"|null, "has_more": false}` covering zero, one, or many attached models (returning `"data": []` on an empty boot before `genie attach`).
 - `GET /v1/models/{model_id}` returns `<model>` when `{model_id}` matches any attached model, or `404` (`model_not_found`, wrapped in Anthropic's `not_found_error` envelope when the `anthropic-version` header is present).
-- Each model object reports `id`, `object` (`"model"`), `type` (`"model"`), `created` (Unix seconds), `created_at` (RFC-3339 UTC), `owned_by` (`"genie"`), `display_name`, `kind` (`"generation"` or `"decision"`), `capabilities` (`["chat", "responses", "messages"]` for generation models; `["systemone"]` for decision models), and the resolved startup `--context` via `context_length`, `max_model_len`, `max_input_tokens`, and `max_tokens`.
+- Each model object reports `id`, `object` (`"model"`), `type` (`"model"`), `created` (Unix seconds), `created_at` (RFC-3339 UTC), `owned_by` (`"genie"`), `display_name`, `kind` (`"generation"`, `"decision"`, or `"transcription"`), `capabilities` (`["chat", "responses", "messages"]` for generation models; `["systemone"]` for decision models; `["audio_transcriptions", "audio_alignments"]` for transcription models), and the resolved startup `--context` via `context_length`, `max_model_len`, `max_input_tokens`, and `max_tokens`.
 
 ### `POST /v1/chat/completions`
 
@@ -388,6 +391,43 @@ curl -s http://127.0.0.1:8000/v1/systemone \
     }
   }'
 ```
+
+### `POST /v1/audio/transcriptions` (OpenAI Audio Transcription API)
+
+Offline speech-to-text endpoint for `ModelKind::Transcription` (`"transcription"`) checkpoints such as `CohereLabs/cohere-transcribe-2.0` and `CohereLabs/cohere-transcribe-2.0-nano` (`cohere_asr_v2`, 14 supported languages: `ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`). Multipart parsing is streaming and field-order-independent (uploading `file` before `model` is supported), bounded by `--max-audio-bytes` / `GENIE_MAX_AUDIO_BYTES` (default `100 MiB`) before model wake.
+
+- **Pure-Rust audio decoding (zero `ffmpeg`)**: Decodes `WAV` (PCM16/24/F32), `FLAC`, `MP3`, `M4A/AAC-LC`, and `OGG` (Vorbis & Opus) in-binary with `#![forbid(unsafe_code)]`, downmixing stereo to mono before group-delay-compensated 16 kHz resampling. Streaming PCM limits enforce a maximum duration (`7,200 s` / `2 h`, returning HTTP `413` on decompression bombs) and a minimum length of `320` samples (`2` Mel frames, returning HTTP `400`).
+- **Multipart form fields (`multipart/form-data`, non-multipart returns `415`)**:
+  - `file` (required): non-empty audio file bytes.
+  - `model` (required): served model ID (`kind == "transcription"`; mismatched model kinds return `400` before waking sleeping models).
+  - `language` (optional): case-insensitive ISO-639-1 code (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`), or omitted / `""` / `"auto"` for automatic language detection (`"unknown"` in `verbose_json`).
+  - `response_format` (optional, default `json`): `json` (`application/json`, `{"text": "..."}`), `text` (`text/plain; charset=utf-8`), `verbose_json` (`application/json`, returning `task`, `language`, `duration`, `text`, `words`, `segments`), `srt` (`text/plain; charset=utf-8`, 1-based cues with `,` ms separator), or `vtt` (`text/vtt; charset=utf-8`, `WEBVTT\n\n` header with `.` ms separator).
+  - `timestamp_granularities[]` or `timestamp_granularities` (optional): `word` and/or `segment`; requires `response_format = verbose_json` (otherwise returns HTTP `400`). Defaults to `["segment"]` for `verbose_json`.
+  - `temperature` (optional, default `0.0`): finite number in `[0.0, 1.0]` (out-of-range or `NaN` returns HTTP `400`).
+  - `prompt` (optional): empty/whitespace `""` is accepted as a no-op; non-empty `prompt` returns HTTP `400 unsupported_parameter`.
+  - `stream` (optional): `false` is accepted; `stream = true` returns HTTP `400 unsupported_parameter`.
+  - `transcript_mode` (optional extension, default `verbatim`): `verbatim` (preserves spoken fillers/disfluencies) or `clean`.
+  - `timestamp_resolution` (optional extension, default `10ms`): `10ms` (dilated Conv1d + GroupNorm boundary head) or `80ms` (CTC encoder frames).
+- **Default acoustic dither**: `genie serve` and `genie transcribe` default feature-extraction dither to the model's `processor_config.json` value (`1e-5`, deterministic seeded Gaussian dither), suppressing digital-silence hallucinations (`0.0%` across all shipped checkpoints).
+- **Known upstream limitations**: Offline disjoint chunking only (splits audio `> 35 s` at minimum-energy quiet points inside `[30 s, 35 s]`, zero live streaming); no speaker diarization; no free-form custom prompting or vocabulary boosting; automatic language detection degrades on clips under `3–4 s` and does not emit a detected language label.
+
+Example request:
+
+```sh
+curl -s http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F model=cohere-asr \
+  -F file=@sample.wav \
+  -F response_format=verbose_json \
+  -F 'timestamp_granularities[]=word' \
+  -F timestamp_resolution=10ms
+```
+
+### `POST /v1/audio/alignments` (Forced Word Alignment API)
+
+Standalone encoder-only forced alignment for `ModelKind::Transcription` checkpoints. Runs only the FastConformer encoder (early-exiting after layer `8` for `80ms` or layer `18`/`24` for `10ms`) plus alignment heads and skips the autoregressive decoder completely.
+
+- **Multipart form fields (`multipart/form-data`)**: `file` (required), `model` (required), `text` (required transcript to align, capped at `1 MiB`), `language` (optional ISO-639-1 code or `auto`), and `timestamp_resolution` (`10ms` default or `80ms`).
+- **Response JSON (`application/json`)**: `{"words": [{"word": "...", "start": 0.12, "end": 0.45}], "unaligned_words": [...], "alignment_error": null, "duration": 4.2}`. If dense `10ms` boundary alignment falls back to `80ms` CTC timing, `alignment_error` carries the reason.
 
 ### Error Codes
 
@@ -512,7 +552,33 @@ Example:
 genie generate --model /path/to/converted-model --prompt "The quick brown fox" --max-tokens 32
 ```
 
-Passing `--image` on `hy_v4_flash` models runs native multimodal inference through the SigLIP2 + Perceive vision tower (with `--frames` still refused). On other architectures or when `--frames` is passed, `genie generate` plans the visual inputs from file headers (`<= 16` images, `<= 64` sampled frames, `<= 8192` merged tokens), prints the plan to stderr, and exits refusing inference because their visual inference runs through `genie serve`. Passing a non-autoregressive `decision` checkpoint (containing `joint_head_config.json` + `joint_head.safetensors`) to `genie generate` is refused immediately with guidance to serve it via `genie serve` and `POST /v1/systemone`.
+Passing `--image` on `hy_v4_flash` models runs native multimodal inference through the SigLIP2 + Perceive vision tower (with `--frames` still refused). On other architectures or when `--frames` is passed, `genie generate` plans the visual inputs from file headers (`<= 16` images, `<= 64` sampled frames, `<= 8192` merged tokens), prints the plan to stderr, and exits refusing inference because their visual inference runs through `genie serve`. Passing a non-autoregressive `decision` checkpoint (containing `joint_head_config.json` + `joint_head.safetensors`) to `genie generate` is refused immediately with guidance to serve it via `genie serve` and `POST /v1/systemone`. Passing a `cohere_asr_v2` transcription checkpoint to `genie generate` is refused immediately with guidance to use `genie transcribe` or `genie serve`.
+
+## `genie transcribe`
+
+Run offline speech transcription or standalone encoder-only forced alignment on a `cohere_asr_v2` checkpoint:
+
+```sh
+genie transcribe (--model <dir-or-repo> | --model-hf <owner/repo[/subdir][@rev]>) \
+                 <audio-path> [--language <iso|auto>] \
+                 [--transcript-mode <verbatim|clean>] \
+                 [--response-format <json|text|verbose_json|srt|vtt>] \
+                 [--timestamps <none|word|segment>] \
+                 [--timestamp-resolution <10ms|80ms>] \
+                 [--align <text>]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `<audio-path>` | required | Audio file (`WAV`, `FLAC`, `MP3`, `M4A/AAC-LC`, `OGG` Vorbis & Opus) |
+| `--model <dir-or-repo>` | required (or `--model-hf`) | Local ASR checkpoint directory or Hugging Face repo spec |
+| `--model-hf <repo>` | required (or `--model`) | Hugging Face Hub repo (`owner/repo[/subdir][@rev]`); mutually exclusive with `--model` |
+| `--language <iso\|auto>` | `auto` | Optional ISO-639-1 language code (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`) or `auto` |
+| `--transcript-mode <mode>` | `verbatim` | Transcript style: `verbatim` or `clean` |
+| `--response-format <fmt>` | `text` (or `verbose_json` with `--timestamps`) | Output format: `json`, `text`, `verbose_json`, `srt`, or `vtt` |
+| `--timestamps <mode>` | `none` | Timestamp granularity: `none`, `word`, or `segment` |
+| `--timestamp-resolution <res>` | `10ms` | Alignment head resolution: `10ms` or `80ms` |
+| `--align <text>` | none | Run standalone encoder-only forced alignment for `<text>` and emit JSON (skips the decoder) |
 
 
 ## Startup Entry Log

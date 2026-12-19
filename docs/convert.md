@@ -45,7 +45,7 @@ PYTHONPATH=tools python3 tools/convert/cli.py convert \
 | --- | --- | --- |
 | `--source <dir\|hf-repo>` | required | Read-only local checkpoint directory or Hugging Face repo ID (`org/model`, downloaded lazily via `huggingface_hub`) |
 | `--out <dir>` | required | Output directory (must not exist or must be empty) |
-| `--manifest <toml>` | auto-selected by `model_type` | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`): [manifest.toml](../tools/convert/manifest.toml), [manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml), [manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml), [manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml), or [manifest_clover.toml](../tools/convert/manifest_clover.toml) |
+| `--manifest <toml>` | auto-selected by `model_type` | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`): [manifest.toml](../tools/convert/manifest.toml), [manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml), [manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml), [manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml), [manifest_clover.toml](../tools/convert/manifest_clover.toml), or [manifest_cohere_asr_v2.toml](../tools/convert/manifest_cohere_asr_v2.toml) |
 | `--preset <name>` | `q4` (or manifest default when `--manifest` is passed) | Precision preset: `q4`, `q4-dynamic`, `q5`, `q5-dynamic`, `q6`, `q6-dynamic`, `q8`, or `q8-dynamic` |
 | `--bits <4\|5\|6\|8>` | preset/manifest | Override the base bit width (`4`, `5`, `6`, or `8`) |
 | `--group-size <64>` | `64` | Quantization group size (must be `64`) |
@@ -89,6 +89,12 @@ Uniform presets (`q4`, `q5`, `q6`, `q8`) quantize all manifest-selected weights 
   - **`q5-dynamic`** / **`q6-dynamic`**: routed experts `switch_mlp.*` at `Q5G64` / `Q6G64`; BD-GDN/GQA/shared trunk and `embed_tokens` / `lm_head` at `Q8G64`.
   - **`q8-dynamic`**: routed experts and trunk at `Q8G64`; `embed_tokens` and `lm_head` preserved in BF16.
   - **BF16 / FP32 (preserved across all presets)**: `conv_right_weight`, `bd_softmax_logit_scale`, `bd_softmax_history_bias`, `bd_softmax_history_c`, MoE routers (`mlp.gate.weight`), `mlp.shared_expert_gate.weight`, `in_proj_a`, `in_proj_b`, `conv1d.weight`, `A_log`, `dt_bias`, and all norms.
+- **`cohere_asr_v2`** ([manifest_cohere_asr_v2.toml](../tools/convert/manifest_cohere_asr_v2.toml), adapter [`tools/convert/convert/models/cohere_asr_v2.py`](../tools/convert/convert/models/cohere_asr_v2.py)):
+  - **`q4-dynamic`**: encoder Macaron FFNs at `Q4G64`; encoder self-attention and pointwise convolutions (`pointwise_conv{1,2}.weight`) at `Q6G64`; decoder trunk at `Q8G64`. On compact encoders (`encoder_config.hidden_size <= 1024`, such as 24-layer `cohere-transcribe-2.0-nano`), CTC-stem Macaron FFNs (`encoder.layers.0..=word_timestamp_layer.feed_forward*.*_proj.weight`) are promoted to `Q5G64` and the final encoder FFN (`num_hidden_layers - 1`) to `Q6G64` to preserve CJK 10 ms frame peaks and prevent zero-Mel silence loops (`+13.9 MiB` over uniform `q4-dynamic`).
+  - **`q5-dynamic`** / **`q6-dynamic`**: encoder Macaron FFNs at `Q5G64` / `Q6G64`; encoder attention, pointwise convolutions, and decoder trunk at `Q8G64`.
+  - **`q8-dynamic`**: all quantized encoder and decoder projections at `Q8G64`.
+  - **BF16 (preserved across all presets)**: `preprocessor.featurizer.*`, `encoder.pre_encode.*`, `conv.depthwise_conv.*`, `conv.batch_norm.*` (including 0D `I64` `num_batches_tracked`), all `*norm*` weights and 1D biases, `aux_ctc.*` alignment heads, tied `token_embedding.weight`, and `encoder_bridge.weight`.
+  - **3D pointwise Conv1d & runtime packaging**: squeezes 3D `[out, in, 1]` `pointwise_conv{1,2}.weight` to 2D `[out, in]` via `VirtualTensorSpec` for affine group-64 quantization while preserving coexisting 1D additive `.bias` verbatim alongside quantized 2D `.biases`. Excludes sibling `fp8_scales.safetensors` during shard discovery, packages nested `alignment_tokenizer/{tokenizer,tokenizer_config}.json` alongside `config.json`, `generation_config.json`, `processor_config.json`, `tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`, and `chat_template.jinja`, and supports `--preserve-sensitive <gates|sensitive|trunk>` (`sensitive` promotes `0..=word_timestamp_layer` + final encoder FFN to `6`-bit; `trunk` promotes them to `8`-bit; `non-expert` is refused on this dense model).
 
 Per-tensor `--rule` flags apply in order on top of the preset, e.g.:
 
@@ -192,6 +198,7 @@ Safety guarantees:
 #### Source Directory Requirements
 
 - Supported architectures:
+  - `cohere_asr_v2` (`CohereAsrV2ForConditionalGeneration`, e.g., `cohere-transcribe-2.0-nano` and `cohere-transcribe-2.0`)
   - `clover_moe` (`CloverMoeModelLM`)
   - `qwen4_moe` (`Qwen4MoeForConditionalGeneration`) and `qwen4_moe_text` (`Qwen4MoeForCausalLM`)
   - `minicpm5_moe` (`MiniCPM5MoEForCausalLM`)
@@ -203,7 +210,7 @@ Safety guarantees:
 
 ### `validate`
 
-Verify the pure MLX 64B-header-padded layout (zero `__genie_align_*` keys, `data_base % 64 == 0`, GPU weight `file_offset % 16 == 0`), `model.safetensors.index.json`, quantization shapes, MLX `config.json` agreement (including Qwen4 `block_inject_weight` aliases), generalized `processor_config.json` / `preprocessor_config.json` JSON-object checks on VLM and decision checkpoints, optional `speculator/` bundle, optional Clef/SystemOne BF16 `joint_head_config.json` + `joint_head.safetensors` integrity (for both `qwen3_5` `clef-flash` and `qwen4_moe` `clef-2`), and index invariants of a converted output directory:
+Verify the pure MLX 64B-header-padded layout (zero `__genie_align_*` keys, `data_base % 64 == 0`, GPU weight `file_offset % 16 == 0`), `model.safetensors.index.json`, quantization shapes, MLX `config.json` agreement (including Qwen4 `block_inject_weight` aliases), generalized `processor_config.json` / `preprocessor_config.json` JSON-object checks on VLM and decision checkpoints, `cohere_asr_v2` nested `alignment_tokenizer/` packaging plus squeezed 2D pointwise Conv1d `.bias`/`.biases` invariants and `fp8_scales.safetensors` exclusion, optional `speculator/` bundle, optional Clef/SystemOne BF16 `joint_head_config.json` + `joint_head.safetensors` integrity (for both `qwen3_5` `clef-flash` and `qwen4_moe` `clef-2`), and index invariants of a converted output directory:
 
 ```sh
 PYTHONPATH=tools python3 tools/convert/cli.py validate --out <output-dir>

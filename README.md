@@ -14,8 +14,8 @@ See the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md),
 
 ![Genie Architecture Overview](./docs/assets/diagrams/architecture.svg)
 
-- **Clients & Agents**: OpenAI Chat/Responses, Anthropic Messages (Claude Code / Codex / Pi), SystemOne / Jev / Clef (`POST /v1/systemone`), and local CLI for text and vision.
-- **Genie Runtime**: On-demand multi-model wake (`attach` / `detach` over local UDS) with first-class `generation` and `decision` model separation, continuous batching (`--concurrency 8`), LPM scheduling, multi-lane DFlash2 / DFly2 & native block-diffusion (dLLM) self-speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy UMA + NVMe radix prefix cache.
+- **Clients & Agents**: OpenAI Chat/Responses, Anthropic Messages (Claude Code / Codex / Pi), SystemOne / Jev / Clef (`POST /v1/systemone`), OpenAI Audio (`POST /v1/audio/transcriptions` and `POST /v1/audio/alignments`), and local CLI for text, vision, and speech.
+- **Genie Runtime**: On-demand multi-model wake (`attach` / `detach` over local UDS) with first-class `generation`, `decision`, and `transcription` model separation, continuous batching (`--concurrency 8`), LPM scheduling, multi-lane DFlash2 / DFly2 & native block-diffusion (dLLM) self-speculative decoding, pure-Rust multi-format audio decoding (`ffmpeg`-free), UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy UMA + NVMe radix prefix cache.
 - **Apple AI Suite & MLX Weights**: Chip-routed Metal kernels across M1–M5 (Metal 4 TensorOps on Apple10+, optional Core ML ANE prefill on Apple9), directly loading MLX-compatible (`Q4` / `Q5` / `Q6` / `Q8` / `BF16`) weights.
 - **Apple Silicon Base**: Runs natively on MacBook Pro, Mac mini, Mac Studio, and Mac Pro Unified Memory (UMA) and local NVMe SSD.
 
@@ -41,8 +41,10 @@ Requires Apple Silicon (`arm64`) on **macOS 14.0+ (Sonoma, Metal 3.1+)**; **macO
 | **Clover-35B-A3B-Preview** *(dLLM)* | [`Diffuspace/Clover-35B-A3B-Preview`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview) | Block-Diffusion Hybrid BD-GDN + Full GQA Sparse MoE (`clover_moe`, 35B total / 3B active, 40L = 30 BD-GDN + 10 Full GQA, E=256 top-8 + 1 shared expert, 128K native context) | ~19 GiB (`4bit-dynamic`), ~23 GiB (`5bit-dynamic`), ~35 GiB (`8bit-dynamic`) | 24 GiB (NVMe streamed) / 32–48 GiB+ (64 GiB+ for `5bit-dynamic` & long context) | ~25–40 GiB | Text | Self-Speculative (native, no external drafter) |
 | **Clef-Flash** *(decision)* | [`Cloudflare/clef-flash`](https://huggingface.co/Cloudflare/clef-flash) | Hybrid GDN + Full Attn + `JointSchemaHead` (`qwen3_5` + `joint_schema`) | ~7.0 GiB (4-bit) / ~7.8 GiB (5-bit, incl. 232 MiB BF16 head) | 16 GiB / 24–32 GiB+ | ~12 GiB | Text + Vision (`POST /v1/systemone`) | N/A (single-pass) |
 | **Qwen3.8-27B** | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense Hybrid GDN + Full Attn (`qwen3_5`) | ~19.2 GiB | 32 GiB / 48–64 GiB+ | ~30 GiB | Text + Vision | DFlash2 |
+| **Cohere Transcribe 2.0** *(transcription)* | [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | FastConformer Encoder-Decoder (`cohere_asr_v2`, 2B: 48L enc / 8L dec, `10ms`/`80ms` alignment heads) | `1.24 GiB` (`4bit-dynamic`), `1.51 GiB` (`5bit-dynamic`), `2.18 GiB` (`8bit-dynamic`) | 16 GiB / 16 GiB+ | ~3–5 GiB | Audio ASR + Forced Alignment (`POST /v1/audio/{transcriptions,alignments}`) | N/A (offline chunked) |
+| **Cohere Transcribe 2.0 Nano** *(transcription)* | [`CohereLabs/cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | FastConformer Encoder-Decoder (`cohere_asr_v2`, 450M: 24L enc / 4L dec, `10ms`/`80ms` alignment heads) | `362 MiB` (`4bit-dynamic`), `402 MiB` (`5bit-dynamic`), `540 MiB` (`8bit-dynamic`) | 16 GiB / 16 GiB+ | ~1–2 GiB | Audio ASR + Forced Alignment (`POST /v1/audio/{transcriptions,alignments}`) | N/A (offline chunked) |
 
-> Ready-to-run dynamic checkpoints (with bundled `speculator/` weights) are hosted in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Standard `mlx-community` group-64 checkpoints also work directly; see [Checkpoint Selection](./docs/bench.md#checkpoint-selection) for precision trade-offs.
+> Ready-to-run dynamic checkpoints (including bundled `speculator/` weights and `gpustack/Cohere-Transcribe-2.0[-Nano]-MLX-{4,5,8}bit-dynamic` ASR checkpoints) are hosted in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Standard `mlx-community` group-64 checkpoints also work directly; see [Checkpoint Selection](./docs/bench.md#checkpoint-selection) for precision trade-offs.
 
 ## [Don't Lie with tok/s](https://x.com/theahmadosman/status/2127291450861683018)
 
@@ -101,6 +103,24 @@ genie generate \
   --prompt "Explain Metal simdgroups:" \
   --max-tokens 128
 ```
+
+### Transcribe & Forced Alignment
+
+Run offline speech-to-text transcription or encoder-only forced alignment (`WAV`, `FLAC`, `MP3`, `M4A/AAC-LC`, `OGG` Vorbis & Opus — pure Rust, no `ffmpeg` required):
+
+```sh
+genie transcribe \
+  --model-hf gpustack/Cohere-Transcribe-2.0-Nano-MLX-4bit-dynamic \
+  sample.wav \
+  --timestamps word
+
+genie transcribe \
+  --model-hf gpustack/Cohere-Transcribe-2.0-MLX-4bit-dynamic \
+  sample.wav \
+  --align "reference transcript"
+```
+
+When serving via `genie serve` / `genie start` / `genie attach`, ASR checkpoints expose `POST /v1/audio/transcriptions` and `POST /v1/audio/alignments`. See [docs/serve.md](./docs/serve.md#post-v1audiotranscriptions-openai-audio-transcription-api) for all fields and formats.
 
 ### Configuration
 

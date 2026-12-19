@@ -84,6 +84,13 @@ python3 tools/bench/run.py \
   --suites workflow-evals,typed-decisions,safeagents-judge,systemone \
   --eval-concurrency 4
 
+# Cohere Transcribe 2.0 / Nano ASR accuracy, alignment, silence & RTFx perf
+python3 tools/bench/run.py \
+  --models cohere-transcribe-2.0-nano,cohere-transcribe-2.0 \
+  --engines genie \
+  --suites asr-samples,open-asr,fleurs,asr-silence,asr-perf \
+  --eval-seed 42
+
 # Dry-run planned build, download, and server commands
 python3 tools/bench/run.py \
   --models qwen3.8-27b,qwen3.5-9b \
@@ -121,6 +128,11 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 | `workflow-evals` | Batched `(case_id, node_id)` calibrated `noul` / `choice` / `score` accuracy (micro & macro), KL from gold, Brier, ECE, per-workflow breakdown, & NaN/Inf checks (`POST /v1/systemone`, zero-third-party-dep ZSTD `CODEC_ZSTD = 6` Parquet reader) | `705` cases / `1,372` nodes (`13,104` decisions) | `typesafeAI/evalsafe-invoice-processing` (`6beeb2d2`), `typesafeAI/evalsafe-customer-service` (`b1342f5a`), `typesafeAI/evalsafe-security-incidents` (`fbe1ea5c`), `typesafeAI/evalsafe-agent-trace-observability` (`86355409`) | `416db987...`, `06fdb2f4...`, `2de7a62c...`, `4faad8d1...` |
 | `typed-decisions` | Calibrated `noul` / `choice` / `score` accuracy, KL from gold, Brier, ECE, per-workflow breakdown, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `400` (`2,000` decisions) | [`LocalLLaMA/typed-decisions`](https://huggingface.co/datasets/LocalLLaMA/typed-decisions/blob/56e5fa72b1313a16c0b93eeda8ee101ea765583c/all/test-00000-of-00001.parquet) (`56e5fa72`) | `4f294f21...` |
 | `safeagents-judge` | Tool-call safety judge: balanced accuracy, AUROC, false-block rate, category macro F1, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `661` | [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench/blob/c71a3e14081d683b72fd332a32e9fa253fe96a48/data/test-00000-of-00001.parquet) (`c71a3e14`) | `bb09723e...` |
+| `asr-samples` | Official ASR WER/CER, `10ms` & `80ms` word-timestamp boundary F1 (`20ms`/`50ms`), and forced alignment (`POST /v1/audio/{transcriptions,alignments}`) | `28` (14 languages) | `CohereLabs/cohere-transcribe-2.0[-nano]` `tests/samples.json` + `tests/audio/*.wav` | per-model manifest |
+| `open-asr` | Public Open ASR Leaderboard subsets (`ami`, `earnings22`, `gigaspeech`, `spgispeech`, `urgent2024`, `voxpopuli`), seek-based row-group Parquet streaming stratified across shards | configurable | [`hf-audio/esb-datasets-test-only-sorted`](https://huggingface.co/datasets/hf-audio/esb-datasets-test-only-sorted/tree/de79e57adf9983993bcc72586d7313460825f5eb) (`de79e57a`) | commit-pinned |
+| `fleurs` | 14-language multilingual WER (CER for `zh`, `ja`, `ko`) via explicit locale-to-ISO map (`ar_eg->ar`, `de_de->de`, `el_gr->el`, `en_us->en`, `es_419->es`, `fr_fr->fr`, `it_it->it`, `ja_jp->ja`, `ko_kr->ko`, `nl_nl->nl`, `pl_pl->pl`, `pt_br->pt`, `vi_vn->vi`, `cmn_hans_cn->zh`), row-group Parquet streaming | configurable | [`google/fleurs`](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd) (`70bb2e84`) | commit-pinned |
+| `asr-silence` | Deterministic digital-silence and `-60 dBFS` noise clips (`1 s`, `5 s`, `15 s`, `30 s`) verifying non-speech hallucination rate `<= 1.0%` | `8` | Synthetic WAV generator (`asr_eval.py`) | deterministic |
+| `asr-perf` | Short-form (`5 s`), long-form (`65 s`), `10ms`/`80ms` timestamped, forced-alignment, and concurrent (`c = 1, 4, 8`) latency `p50`, `RTFx`, and Peak RSS | synthetic | Synthetic WAV generator (`asr_eval.py`) | deterministic |
 
 *(Parquet reader note: `bench/parquet_stdlib.py` supports `UNCOMPRESSED`, `SNAPPY`, and `ZSTD` (`CODEC_ZSTD = 6`) with zero required third-party dependencies — using Python 3.14+ `compression.zstd`, optional `zstandard`, `ctypes` `libzstd`, or the `zstd` CLI as fallbacks.)*
 

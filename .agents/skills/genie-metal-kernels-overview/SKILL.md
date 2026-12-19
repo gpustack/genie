@@ -62,7 +62,8 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
         ├── small_m_sk4_q6_and_moe_verify.md
         ├── skinny_s8_and_m32_verify.md
         ├── planar_w8a8_r8_sparse_and_bf16_pipeline.md
-        └── w5a8_centered_q5g64.md
+        ├── w5a8_centered_q5g64.md
+        └── conformer_bidir_attn_and_groupnorm.md
 ```
 
 ---
@@ -85,6 +86,7 @@ All Metal shaders live under `crates/metal/kernels/` and are routed from `crates
 | **Sparse MoE Grouped GEMV/GEMM** | `nn_moe_grouped.metal` | Zero-atomic GPU-indirect Grouped MoE GEMV (`M <= 16`, up to `512` experts `16`-SG routers/planners, fused `moe_route_topk_plan_indirect_gemv_e512_f32`), single-wave `only_m16` & `{128, 64, 32, 16}` Bucketed Grouped MoE GEMM (`ClampedSwiGlu` + `moe_combine_shortconv_batched_bf16`) across `Q4/Q5/Q6/Q8/BF16/F32` |
 | **Attention, MLA, Indexer, HC & Recurrence** | `nn_attn.metal`, `nn_attn_paged.metal`, `nn_mla.metal`, `nn_dsa_indexer.metal`, `nn_ihc_engram.metal`, `nn_gated_hc.metal`, `nn_gdn.metal`, `nn_mrope.metal`, `nn_loop_ops.metal`, `nn_attn_relpos_prefill.metal`, `nn_state_codec.metal` | Paged/decode/prefill/SWA/RelPos/Absorbed MLA (`576`-dim latent KV + tree masks), compressed sparse top-K indexer (`-ffast-math`-safe radix keys), 4-stream hyper-connection reductions (`Split-K` wide float4) + N-gram table gating, grouped RMSNorm + gated multi-stream HC mix/inject + signed-sqrt broadcast gate + dilated causal Conv1d + compressed block-sparse GQA (`nn_gated_hc.metal`, `8.1 KiB` TG SRAM), FP32 WY-chunked linear-attention recurrence, multi-axis RoPE/MRoPE, 4-tap `ShortConv`, softcapped gated activations, 3-way batched `R=64` loop controllers, block-32 `INT8`/`BF16` dormant state codec |
 | **Speculative Draft & Verify** | `dflash.metal` | Parallel block-diffusion draft attention (8-simdgroup split-K online softmax), block-strided conv/gather, two-range subset top-K, and 8-simdgroup coalesced edge scoring |
+| **Encoder-Decoder, Conv2d & Bidirectional Attention** | `nn_conv2d.metal`, `nn_conformer.metal`, `nn_bidir_attn.metal`, `nn_bidir_attn_tensor.{metal,tensor}` | Zero-transpose depthwise-separable Conv2d subsampling (`12.38 KiB` SRAM), bias SwiGLU + `swiglu_bias_to_f16`, Conformer GLU + valid-frame-masked depthwise Conv1d, per-head QK-RMSNorm + NeoX RoPE (`head_dim ∈ 1..=256`), dense dilated Conv1d (`12.25 KiB` SRAM), division-free multi-TG `GroupNorm(1, C)`, GPU `log_softmax_gather_cols_f32`, 1-pass `float4` online-softmax GQA causal decode, & `head_dim ∈ {96, 128, 160}` bidirectional attention (Metal 3 HMMA + Metal 4 10-bit `half`-staged `matmul2d`) |
 | **Core, Vision, Sampling & ANE** | `nn_core.metal`, `nn_vision.metal`, `sampling.metal`, `ane_ffn.metal`, `pattern.metal`, `scale.metal` | RMSNorm, activation/quant fusion, ViT ops, GPU sampling, heterogeneous ANE FFN handoff |
 
 ---
@@ -156,4 +158,5 @@ Follow this hardware-first, blast-radius-safe loop every time:
 | Apple10 (`M5 / M5 Max`) zero-sync 4-pass radix GPU top-K (`block_indexer_topk_i32`) & direct-KV (`Fp32`/`Bf16`/`Int8`) Split-KV SIMD / Metal 4 TensorOps block-sparse GQA | `references/apple10/block_sparse_gqa_and_gpu_topk.md` |
 | Apple10 (`M5 / M5 Max`) 64-col planar `Q6`/`Q8` repacking, `W8A8`/`W6A8` prefill + sibling fusion, `_r8` 8-row tile-union block-sparse GQA, `RawBf16Act` inter-op HC pipeline, bounded `HostStepGpuMode::Awake` spin, bulk `weights-cache` packing & demand-paged KV + `MTLResidencySet` | `references/apple10/planar_w8a8_r8_sparse_and_bf16_pipeline.md` |
 | Apple10 (`M5 / M5 Max`) centered `q - 16` `Q5G64` `W5A8` & `0.0%`-bloat `PlanarQ5Weight` (`88.84 TFLOPS` `PlanarQ5_BF16` vs `52.58` row-major `W5A8`) | `references/apple10/w5a8_centered_q5g64.md` |
+| Apple10 (`M5 / M5 Max`) bidirectional FlashAttention-2 (`head_dim ∈ {96, 128, 160}`, 10-bit `half` vs 7-bit `bfloat`), `bf16_f16a` SwiGLU `down_proj` precision boundary, multi-TG `GroupNorm(1, C)`, 1-pass `float4` GQA causal decode, GPU `log_softmax_gather_cols_f32`, & ANE/4-bit stem refutations | `references/apple10/conformer_bidir_attn_and_groupnorm.md` |
 | Adding or updating a GPU-certified kernel/hardware recipe card | `references/TEMPLATE.md` |
