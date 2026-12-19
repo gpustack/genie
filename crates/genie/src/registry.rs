@@ -556,11 +556,16 @@ impl ManagedModelSlot {
         let mut count = 0usize;
         let mut total_prefill = 0usize;
         let mut total_decode = 0usize;
+        let mut untokenized_count = 0usize;
         for entry in &self.waiting {
             if !entry.admitted {
                 count += 1;
-                total_prefill = total_prefill.saturating_add(entry.estimate.prefill_tokens);
-                total_decode = total_decode.saturating_add(entry.estimate.decode_tokens);
+                if entry.estimate.prefill_tokens == 0 && entry.estimate.decode_tokens == 0 {
+                    untokenized_count += 1;
+                } else {
+                    total_prefill = total_prefill.saturating_add(entry.estimate.prefill_tokens);
+                    total_decode = total_decode.saturating_add(entry.estimate.decode_tokens);
+                }
             }
         }
         if count == 0 {
@@ -569,7 +574,13 @@ impl ManagedModelSlot {
         let eff_lanes = count.min(self.max_concurrency.max(1)) as f64;
         let prefill_ms = (total_prefill as f64) * PREFILL_MS_PER_TOKEN;
         let decode_ms = ((total_decode as f64) / eff_lanes) * DECODE_MS_PER_TOKEN;
-        prefill_ms + decode_ms
+        let per_untokenized_ms = if self.has_measured_request {
+            self.ewma_request_ms
+        } else {
+            INITIAL_REQUEST_MS_PRIOR
+        };
+        let untokenized_ms = ((untokenized_count as f64) / eff_lanes) * per_untokenized_ms;
+        prefill_ms + decode_ms + untokenized_ms
     }
 
     fn amortize_quantum(&self, max_waiting_switch_ms: f64, max_epoch: Duration) -> Duration {
@@ -598,6 +609,11 @@ impl ManagedModelSlot {
                 self.output_format,
             ),
             ModelKind::Decision => ModelEntry::decision(
+                self.spec.served_model_name.clone(),
+                self.spec.created,
+                limits,
+            ),
+            ModelKind::Transcription => ModelEntry::transcription(
                 self.spec.served_model_name.clone(),
                 self.spec.created,
                 limits,
@@ -2368,9 +2384,40 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use server::engine::{
-        CancelToken, DecisionEngine, Engine, EngineError, GenerateParams, Job, Overloaded,
-        SamplingDefaults, SystemOneRequest, SystemOneResponse, SystemOneUsage,
+        AudioAlignmentRequest, AudioAlignmentResponse, AudioEngine, AudioTranscriptionRequest,
+        AudioTranscriptionResponse, CancelToken, DecisionEngine, Engine, EngineError,
+        GenerateParams, Job, Overloaded, SamplingDefaults, SystemOneRequest, SystemOneResponse,
+        SystemOneUsage,
     };
+
+    struct DummyAudioEngine;
+    impl AudioEngine for DummyAudioEngine {
+        fn transcribe(
+            &self,
+            request: AudioTranscriptionRequest,
+            _cancel: CancelToken,
+        ) -> Result<AudioTranscriptionResponse, EngineError> {
+            Ok(AudioTranscriptionResponse {
+                text: "ok".to_string(),
+                language: request.language,
+                duration: 1.0,
+                words: Vec::new(),
+                segments: Vec::new(),
+            })
+        }
+        fn align(
+            &self,
+            _request: AudioAlignmentRequest,
+            _cancel: CancelToken,
+        ) -> Result<AudioAlignmentResponse, EngineError> {
+            Ok(AudioAlignmentResponse {
+                words: Vec::new(),
+                unaligned_words: Vec::new(),
+                alignment_error: None,
+                duration: 1.0,
+            })
+        }
+    }
 
     struct DummyDecisionEngine;
     impl DecisionEngine for DummyDecisionEngine {
@@ -2565,6 +2612,9 @@ mod tests {
                         ModelKind::Generation => ModelRuntime::Generation(Arc::new(DummyEngine)),
                         ModelKind::Decision => {
                             ModelRuntime::Decision(Arc::new(DummyDecisionEngine))
+                        }
+                        ModelKind::Transcription => {
+                            ModelRuntime::Transcription(Arc::new(DummyAudioEngine))
                         }
                     };
                     Ok(LoadedModelHandle {
@@ -3868,6 +3918,219 @@ mod tests {
         assert_eq!(loaded.kind, ModelKind::Decision);
         assert_eq!(loaded.limits.max_images, 32);
 
+        let _ = fs::remove_file(&reg_path);
+    }
+
+    #[test]
+    fn transcription_model_persists_sleeps_wakes_and_enforces_six_way_pre_wake_http_400() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let reg_path = temp_registry_path("three-way-sleep-wake-400");
+        let _ = fs::remove_file(&reg_path);
+
+        let loader = Arc::new(MockLoader::new(Duration::ZERO));
+        loader.set_kind("gen-model", ModelKind::Generation);
+        loader.set_kind("dec-model", ModelKind::Decision);
+        loader.set_kind("asr-model", ModelKind::Transcription);
+
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:0".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        for (name, path) in [
+            ("gen-model", "/tmp/gen-model"),
+            ("dec-model", "/tmp/dec-model"),
+            ("asr-model", "/tmp/asr-model"),
+        ] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), path.to_string()],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // Persisted registry preserves all three ModelKind variants across restart.
+        let persisted = load_persisted_registry(&reg_path).unwrap();
+        assert_eq!(persisted.len(), 3);
+        let persisted_asr = persisted
+            .iter()
+            .find(|s| s.served_model_name == "asr-model")
+            .expect("asr-model persisted");
+        assert_eq!(persisted_asr.kind, ModelKind::Transcription);
+        assert!(persisted_asr.kind_verified);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let shared_router = Arc::new(SharedModelManager(Arc::clone(&mgr)));
+        let (addr, shutdown, server_handle) = rt.block_on(async {
+            let bound = server::serve::bind_router(
+                shared_router as Arc<dyn server::engine::ModelRouter>,
+                &server::serve::RouterServeConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    max_body_bytes: server::Limits::default().max_body_bytes,
+                    max_audio_body_bytes: server::Limits::default().max_audio_body_bytes,
+                    block_private_image_urls: false,
+                },
+            )
+            .await
+            .expect("bind router");
+            let addr = bound.addr;
+            let token = tokio_util::sync::CancellationToken::new();
+            let handle = tokio::spawn(server::serve::run(bound, token.clone()));
+            (addr, token, handle)
+        });
+
+        let send_http = |path: &str, content_type: &str, body: &[u8]| -> (u16, String) {
+            let mut stream = TcpStream::connect(addr).expect("connect test server");
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            (status, text)
+        };
+
+        let chat_body = |model: &str| {
+            format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#)
+                .into_bytes()
+        };
+        let sys1_body = |model: &str| {
+            format!(
+                r#"{{"model":"{model}","state":"hello","questions":{{"q1":{{"type":"noul"}}}}}}"#
+            )
+            .into_bytes()
+        };
+        let audio_multipart = |model: &str, extra_text: Option<&str>| {
+            let b = "genie-boundary";
+            let mut out = Vec::new();
+            out.extend_from_slice(
+                format!(
+                    "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFfake\r\n\
+                     --{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+                )
+                .as_bytes(),
+            );
+            if let Some(txt) = extra_text {
+                out.extend_from_slice(
+                    format!(
+                        "--{b}\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\n{txt}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            out.extend_from_slice(format!("--{b}--\r\n").as_bytes());
+            out
+        };
+
+        // All 6 cross-endpoint mismatches MUST fail fast with HTTP 400 without waking any model.
+        let cases: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "/v1/chat/completions",
+                "application/json",
+                chat_body("dec-model"),
+            ),
+            (
+                "/v1/chat/completions",
+                "application/json",
+                chat_body("asr-model"),
+            ),
+            ("/v1/systemone", "application/json", sys1_body("gen-model")),
+            ("/v1/systemone", "application/json", sys1_body("asr-model")),
+            (
+                "/v1/audio/transcriptions",
+                "multipart/form-data; boundary=genie-boundary",
+                audio_multipart("gen-model", None),
+            ),
+            (
+                "/v1/audio/transcriptions",
+                "multipart/form-data; boundary=genie-boundary",
+                audio_multipart("dec-model", None),
+            ),
+            (
+                "/v1/audio/alignments",
+                "multipart/form-data; boundary=genie-boundary",
+                audio_multipart("gen-model", Some("hello")),
+            ),
+            (
+                "/v1/audio/alignments",
+                "multipart/form-data; boundary=genie-boundary",
+                audio_multipart("dec-model", Some("hello")),
+            ),
+        ];
+        for (path, ct, body) in cases {
+            let (status, resp) = send_http(path, ct, &body);
+            assert_eq!(status, 400, "path={path} expected 400, got {resp}");
+        }
+        assert_eq!(
+            loader.loads.load(Ordering::SeqCst),
+            0,
+            "pre-wake 400 guards must never wake sleeping models"
+        );
+
+        // Wake `asr-model` via POST /v1/audio/transcriptions and POST /v1/audio/alignments.
+        let (st_tr, body_tr) = send_http(
+            "/v1/audio/transcriptions",
+            "multipart/form-data; boundary=genie-boundary",
+            &audio_multipart("asr-model", None),
+        );
+        assert_eq!(st_tr, 200, "transcriptions failed: {body_tr}");
+        let (st_al, body_al) = send_http(
+            "/v1/audio/alignments",
+            "multipart/form-data; boundary=genie-boundary",
+            &audio_multipart("asr-model", Some("ok")),
+        );
+        assert_eq!(st_al, 200, "alignments failed: {body_al}");
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
+
+        // Wake `dec-model` under `--max-loaded-models 1`: evicts `asr-model` cleanly.
+        let (st_dec, body_dec) =
+            send_http("/v1/systemone", "application/json", &sys1_body("dec-model"));
+        assert_eq!(st_dec, 200, "systemone failed: {body_dec}");
+        assert_eq!(loader.peak_live_engines.load(Ordering::SeqCst), 1);
+        assert_eq!(loader.shutdowns.load(Ordering::SeqCst), 1);
+
+        // Re-wake `asr-model` after eviction.
+        let (st_tr2, body_tr2) = send_http(
+            "/v1/audio/transcriptions",
+            "multipart/form-data; boundary=genie-boundary",
+            &audio_multipart("asr-model", None),
+        );
+        assert_eq!(st_tr2, 200, "re-wake transcriptions failed: {body_tr2}");
+        assert_eq!(loader.peak_live_engines.load(Ordering::SeqCst), 1);
+
+        shutdown.cancel();
+        rt.block_on(async {
+            let _ = server_handle.await;
+        });
+        mgr.shutdown_all();
         let _ = fs::remove_file(&reg_path);
     }
 }

@@ -16,10 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use server::engine::{
-    CancelToken, DecisionEngine, Engine, EngineError, EngineErrorKind, FinishReason,
-    GenerateParams, Job, Overloaded, Role as ServerRole, SamplingDefaults, StreamEvent,
-    SystemOneAnswer, SystemOneImageInput, SystemOneQuestion, SystemOneRequest, SystemOneResponse,
-    SystemOneUsage, ToolChoiceDirective, Usage,
+    AudioAlignmentRequest, AudioAlignmentResponse, AudioEngine, AudioSegment,
+    AudioTranscriptionRequest, AudioTranscriptionResponse, AudioWord, CancelToken, DecisionEngine,
+    Engine, EngineError, EngineErrorKind, FinishReason, GenerateParams, Job, Overloaded,
+    Role as ServerRole, SamplingDefaults, StreamEvent, SystemOneAnswer, SystemOneImageInput,
+    SystemOneQuestion, SystemOneRequest, SystemOneResponse, SystemOneUsage, TimestampGranularity,
+    TimestampResolution as ServerTimestampResolution, ToolChoiceDirective,
+    TranscriptMode as ServerTranscriptMode, Usage,
 };
 
 /// Detect the structured output parser format for a local model directory.
@@ -78,6 +81,193 @@ impl ResidentEngine {
     /// Shut down the underlying [`engine::Engine`] and join its execution thread.
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+/// A resident speech-to-text and forced-alignment ASR engine behind the server seam.
+#[derive(Debug, Clone)]
+pub struct ResidentAsrEngine {
+    inner: engine::AsrEngine,
+}
+
+impl ResidentAsrEngine {
+    /// Open a `cohere_asr_v2` ASR checkpoint directory with the given [`engine::AsrEngineConfig`].
+    pub fn open(
+        directory: &std::path::Path,
+        config: engine::AsrEngineConfig,
+    ) -> Result<Self, String> {
+        let inner =
+            engine::AsrEngine::open(directory, config).map_err(|error| error.to_string())?;
+        Ok(Self { inner })
+    }
+
+    /// Shut down the underlying [`engine::AsrEngine`] and join its execution thread.
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+}
+
+impl AudioEngine for ResidentAsrEngine {
+    fn transcribe(
+        &self,
+        request: AudioTranscriptionRequest,
+        cancel: CancelToken,
+    ) -> Result<AudioTranscriptionResponse, EngineError> {
+        let include_timestamps = request
+            .timestamp_granularities
+            .contains(&TimestampGranularity::Word);
+        let include_segments = request
+            .timestamp_granularities
+            .contains(&TimestampGranularity::Segment);
+        let asr_request = engine::AsrTranscribeRequest {
+            audio: request.audio,
+            filename: request.filename,
+            language: request.language,
+            transcript_mode: map_transcript_mode(request.transcript_mode),
+            temperature: request.temperature,
+            seed: 0,
+            include_timestamps,
+            include_segments,
+            timestamp_resolution: map_timestamp_resolution(request.timestamp_resolution),
+            dither: 0.0,
+        };
+        let result = self
+            .inner
+            .transcribe(asr_request, cancel)
+            .map_err(asr_error_to_engine_error)?;
+        Ok(map_transcription_result(result))
+    }
+
+    fn align(
+        &self,
+        request: AudioAlignmentRequest,
+        cancel: CancelToken,
+    ) -> Result<AudioAlignmentResponse, EngineError> {
+        let asr_request = engine::AsrAlignRequest {
+            audio: request.audio,
+            filename: request.filename,
+            text: request.text,
+            language: request.language,
+            timestamp_resolution: map_timestamp_resolution(request.timestamp_resolution),
+            dither: 0.0,
+        };
+        let result = self
+            .inner
+            .align(asr_request, cancel)
+            .map_err(asr_error_to_engine_error)?;
+        Ok(map_alignment_result(result))
+    }
+}
+
+pub(crate) fn map_transcript_mode(mode: ServerTranscriptMode) -> engine::TranscriptMode {
+    match mode {
+        ServerTranscriptMode::Verbatim => engine::TranscriptMode::Verbatim,
+        ServerTranscriptMode::Clean => engine::TranscriptMode::Clean,
+    }
+}
+
+pub(crate) fn map_timestamp_resolution(
+    res: ServerTimestampResolution,
+) -> engine::TimestampResolution {
+    match res {
+        ServerTimestampResolution::Ms10 => engine::TimestampResolution::Ms10,
+        ServerTimestampResolution::Ms80 => engine::TimestampResolution::Ms80,
+    }
+}
+
+pub(crate) fn map_transcription_result(
+    result: engine::TranscriptionResult,
+) -> AudioTranscriptionResponse {
+    AudioTranscriptionResponse {
+        text: result.text,
+        language: result.language,
+        duration: result.duration_secs,
+        words: result
+            .words
+            .into_iter()
+            .map(|w| AudioWord {
+                word: w.word,
+                start: w.start,
+                end: w.end,
+            })
+            .collect(),
+        segments: result
+            .segments
+            .into_iter()
+            .map(|s| AudioSegment {
+                id: s.id,
+                start: s.start,
+                end: s.end,
+                text: s.text,
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn map_alignment_result(result: engine::AlignmentResult) -> AudioAlignmentResponse {
+    AudioAlignmentResponse {
+        words: result
+            .words
+            .into_iter()
+            .map(|w| AudioWord {
+                word: w.word,
+                start: w.start,
+                end: w.end,
+            })
+            .collect(),
+        unaligned_words: result.unaligned_words,
+        alignment_error: result.alignment_error,
+        duration: result.duration_secs,
+    }
+}
+
+fn asr_error_to_engine_error(error: engine::AsrError) -> EngineError {
+    match error {
+        engine::AsrError::Engine(engine::EngineError::QueueFull { capacity }) => {
+            EngineError::overloaded(format!(
+                "the audio engine queue holds {capacity} waiting requests and is full"
+            ))
+        }
+        engine::AsrError::Engine(engine::EngineError::Overloaded(reason)) => {
+            EngineError::overloaded(reason)
+        }
+        engine::AsrError::Engine(engine::EngineError::WorkerGone) => {
+            EngineError::overloaded("the audio engine execution thread has stopped")
+        }
+        engine::AsrError::Engine(other) => EngineError {
+            kind: EngineErrorKind::Device,
+            message: other.to_string(),
+        },
+        engine::AsrError::Audio(err) => match err {
+            engine::AudioError::TooLong { .. } => EngineError {
+                kind: EngineErrorKind::PayloadTooLarge,
+                message: err.to_string(),
+            },
+            engine::AudioError::UnsupportedFormat { .. } => EngineError {
+                kind: EngineErrorKind::UnsupportedMediaType,
+                message: err.to_string(),
+            },
+            engine::AudioError::EmptyInput
+            | engine::AudioError::CorruptStream { .. }
+            | engine::AudioError::TooShort { .. }
+            | engine::AudioError::InvalidConfig { .. } => EngineError {
+                kind: EngineErrorKind::InvalidRequest,
+                message: err.to_string(),
+            },
+        },
+        engine::AsrError::InvalidRequest(message) => EngineError {
+            kind: EngineErrorKind::InvalidRequest,
+            message,
+        },
+        engine::AsrError::Tokenizer(message) => EngineError {
+            kind: EngineErrorKind::Tokenizer,
+            message,
+        },
+        engine::AsrError::Device(message) => EngineError {
+            kind: EngineErrorKind::Device,
+            message,
+        },
+        engine::AsrError::Cancelled => EngineError::cancelled(),
     }
 }
 
@@ -734,5 +924,50 @@ mod tests {
             server::parsers::OutputFormat::QwenXml
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asr_error_maps_audio_and_engine_errors_to_exact_server_kinds() {
+        let too_long =
+            asr_error_to_engine_error(engine::AsrError::Audio(engine::AudioError::TooLong {
+                max_duration_secs: 7200,
+                max_samples: 7200 * 16_000,
+                sample_rate_hz: 16_000,
+            }));
+        assert_eq!(too_long.kind, EngineErrorKind::PayloadTooLarge);
+
+        let unsupported = asr_error_to_engine_error(engine::AsrError::Audio(
+            engine::AudioError::UnsupportedFormat {
+                reason: "bad container".to_string(),
+            },
+        ));
+        assert_eq!(unsupported.kind, EngineErrorKind::UnsupportedMediaType);
+
+        for audio_err in [
+            engine::AudioError::EmptyInput,
+            engine::AudioError::CorruptStream {
+                reason: "truncated".to_string(),
+            },
+            engine::AudioError::TooShort {
+                actual_samples: 100,
+                min_samples: 320,
+                sample_rate_hz: 16_000,
+            },
+            engine::AudioError::InvalidConfig {
+                reason: "bad".to_string(),
+            },
+        ] {
+            let mapped = asr_error_to_engine_error(engine::AsrError::Audio(audio_err));
+            assert_eq!(mapped.kind, EngineErrorKind::InvalidRequest);
+        }
+
+        let cancelled = asr_error_to_engine_error(engine::AsrError::Cancelled);
+        assert_eq!(cancelled.kind, EngineErrorKind::Cancelled);
+
+        let queue_full =
+            asr_error_to_engine_error(engine::AsrError::Engine(engine::EngineError::QueueFull {
+                capacity: 16,
+            }));
+        assert_eq!(queue_full.kind, EngineErrorKind::Overloaded);
     }
 }

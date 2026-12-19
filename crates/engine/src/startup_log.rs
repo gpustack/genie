@@ -50,13 +50,15 @@ impl DeviceSummary {
     }
 }
 
-/// Model FFN topology for startup reporting.
+/// Model FFN / encoder-decoder topology for startup reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelTopology {
     /// Dense feed-forward backbone (e.g. `qwen3_5`).
     Dense,
     /// Sparse Mixture-of-Experts backbone (e.g. `inkling2_loop`).
     SparseMoe,
+    /// Encoder-decoder speech/sequence architecture (e.g. `cohere_asr_v2`).
+    EncoderDecoder,
 }
 
 impl ModelTopology {
@@ -65,6 +67,7 @@ impl ModelTopology {
         match self {
             Self::Dense => "dense",
             Self::SparseMoe => "sparse-moe",
+            Self::EncoderDecoder => "encoder-decoder",
         }
     }
 }
@@ -921,5 +924,41 @@ mod tests {
             ),
             "{streamed_rendered}"
         );
+    }
+
+    #[test]
+    fn formats_encoder_decoder_asr_startup_banner() {
+        let log = StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: "cohere_asr_v2".to_string(),
+                topology: ModelTopology::EncoderDecoder,
+                context: 512,
+                concurrency: 4,
+            },
+            precision: PrecisionSummary {
+                weight_format: "q4g64-dynamic".to_string(),
+                kv_format: "fp32".to_string(),
+                activation_format: "fp32".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::gpu_reason("encoder-decoder ASR"),
+            experts: None,
+            ple: None,
+            speculative: SpeculativeSummary::Off {
+                reason: "encoder-decoder ASR".to_string(),
+            },
+            prefix_cache: PrefixCacheSummary::Off,
+        };
+        let rendered = log.format();
+        assert!(!rendered.contains('\n'), "{rendered}");
+        assert!(
+            rendered.contains("model=cohere_asr_v2 (encoder-decoder, context=512, concurrency=4)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("prefill=gpu (reason=encoder-decoder ASR)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("prefix_cache=off"), "{rendered}");
     }
 }

@@ -44,6 +44,7 @@ Usage: genie <command> [options]
 Commands:
   plan       Inspect host UMA and recommend optimal model runtime config
   generate   Run a single text or multimodal completion
+  transcribe Run offline speech transcription or forced alignment
   serve      Serve OpenAI and Anthropic HTTP APIs (supports empty boot)
   start      Install and start Genie as a background macOS LaunchAgent
   attach     Attach a model to a running Genie service for on-demand wake
@@ -204,6 +205,9 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
                      defaults to 8)
   --max-images       maximum images admitted per request (>= 1; defaults to 16;
                      env: GENIE_MAX_IMAGES)
+  --max-audio-bytes  maximum multipart upload body size for /v1/audio/* in bytes
+                     (optional K/M/G suffix; defaults to 100 MiB; env:
+                     GENIE_MAX_AUDIO_BYTES)
   --log-level <lvl>  server log verbosity: error, warn, info (default), debug
                      (env: GENIE_LOG_LEVEL)
   --no-generation-config
@@ -514,10 +518,39 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
   --json                      emit machine-readable JSON instead of the report
 ";
 
+const TRANSCRIBE_USAGE: &str = "\
+genie transcribe (--model <dir-or-repo> | --model-hf <owner/repo[/subdir][@rev]>)
+                 <audio-path> [--language <iso|auto>]
+                 [--transcript-mode <verbatim|clean>]
+                 [--response-format <json|text|verbose_json|srt|vtt>]
+                 [--timestamps <none|word|segment>]
+                 [--timestamp-resolution <10ms|80ms>]
+                 [--align <text>]
+
+  Run offline speech-to-text transcription or standalone encoder-only forced
+  alignment on an Apple Silicon Metal GPU using a `cohere_asr_v2` checkpoint.
+
+  <audio-path>             path to an audio file (WAV, FLAC, MP3, M4A/AAC, OGG)
+  --model <dir-or-repo>    local ASR model directory or Hugging Face repo spec
+  --model-hf <repo>        Hugging Face Hub repo (`owner/repo[/subdir][@rev]`);
+                           mutually exclusive with --model
+  --language <iso|auto>    optional ISO-639-1 language code (ar, de, el, en, es,
+                           fr, it, ja, ko, nl, pl, pt, vi, zh) or `auto`
+  --transcript-mode <mode> verbatim (default) or clean
+  --response-format <fmt>  json, text (default without --timestamps),
+                           verbose_json (default with --timestamps), srt, or vtt
+  --timestamps <mode>      none (default), word, or segment
+  --timestamp-resolution <res>
+                           10ms (default) or 80ms
+  --align <text>           run standalone encoder-only forced alignment for
+                           <text> and emit alignment JSON (skips the decoder)
+";
+
 fn subcommand_usage(name: &str) -> Option<&'static str> {
     match name {
         "plan" => Some(PLAN_USAGE),
         "generate" => Some(GENERATE_USAGE),
+        "transcribe" => Some(TRANSCRIBE_USAGE),
         "serve" => Some(SERVE_USAGE),
         "start" => Some(START_USAGE),
         "attach" => Some(ATTACH_USAGE),
@@ -1732,6 +1765,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
     }
     if first == "plan" {
         return plan_command(&arguments[1..]);
+    }
+    if first == "transcribe" {
+        return transcribe_command(&arguments[1..]);
     }
     if first == "serve" {
         return serve_command(&arguments[1..]);
@@ -3715,6 +3751,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--max-audio-bytes",
+        env_var: "GENIE_MAX_AUDIO_BYTES",
+        is_bool: false,
+    },
+    EnvFlagSpec {
         flag: "--no-generation-config",
         env_var: "GENIE_NO_GENERATION_CONFIG",
         is_bool: true,
@@ -4488,6 +4529,7 @@ struct ServeOptions {
     concurrency: usize,
     concurrency_explicit: bool,
     max_images: usize,
+    max_audio_bytes: usize,
     log_level: oslog::LogLevel,
     ignore_model_generation_config: bool,
     overrides: engine::SamplingOverrides,
@@ -4854,6 +4896,7 @@ fn is_server_only_flag(flag: &str) -> bool {
             | "--log-level"
             | "--served-model-name"
             | "--max-loaded-models"
+            | "--max-audio-bytes"
     )
 }
 
@@ -5062,7 +5105,12 @@ fn parse_attach_cli(
                 control_socket = Some(parse_control_socket_arg(arguments, i)?);
                 i += 2;
             }
-            "--host" | "--port" | "--registry" | "--log-level" | "--max-loaded-models" => {
+            "--host"
+            | "--port"
+            | "--registry"
+            | "--log-level"
+            | "--max-loaded-models"
+            | "--max-audio-bytes" => {
                 return Err(format!(
                     "{} is a server startup flag, not valid for `genie attach`",
                     arguments[i]
@@ -5894,6 +5942,9 @@ fn cache_command(arguments: &[String]) -> Result<(), String> {
 }
 
 fn detect_model_kind(directory: &Path) -> Result<server::engine::ModelKind, String> {
+    if cohere_asr_v2::is_cohere_asr_v2_directory(directory) {
+        return Ok(server::engine::ModelKind::Transcription);
+    }
     match joint_schema::detect_joint_head(directory).map_err(|err| {
         format!(
             "invalid Clef decision head in '{}': {err}",
@@ -5919,16 +5970,333 @@ fn detect_model_kind(directory: &Path) -> Result<server::engine::ModelKind, Stri
 }
 
 fn guard_generate_model_dir(model_dir: &Path) -> Result<(), String> {
-    if detect_model_kind(model_dir)? == server::engine::ModelKind::Decision {
-        return Err(format!(
+    match detect_model_kind(model_dir)? {
+        server::engine::ModelKind::Decision => Err(format!(
             "'{}' is a non-autoregressive Decision model (JointSchemaHead); \
              `genie generate` only supports text generation models. \
              Start the server with `genie serve --model {}` (or `genie attach`) \
              and send requests to `POST /v1/systemone`.",
             model_dir.display(),
             model_dir.display()
+        )),
+        server::engine::ModelKind::Transcription => Err(format!(
+            "'{}' is a speech Transcription/ASR model (cohere_asr_v2); \
+             `genie generate` only supports text generation models. \
+             Use `genie transcribe --model {} <audio-path>` for CLI transcription, \
+             or start the server with `genie serve --model {}` and call `POST /v1/audio/transcriptions`.",
+            model_dir.display(),
+            model_dir.display(),
+            model_dir.display()
+        )),
+        server::engine::ModelKind::Generation => Ok(()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliTimestamps {
+    None,
+    Word,
+    Segment,
+}
+
+#[derive(Debug)]
+struct CliTranscribeOptions {
+    model: ModelSource,
+    audio_path: PathBuf,
+    language: Option<String>,
+    transcript_mode: engine::TranscriptMode,
+    response_format: server::audio::AudioResponseFormat,
+    timestamps: CliTimestamps,
+    timestamp_resolution: engine::TimestampResolution,
+    align_text: Option<String>,
+}
+
+fn parse_cli_response_format(raw: &str) -> Result<server::audio::AudioResponseFormat, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok(server::audio::AudioResponseFormat::Json),
+        "text" => Ok(server::audio::AudioResponseFormat::Text),
+        "verbose_json" => Ok(server::audio::AudioResponseFormat::VerboseJson),
+        "srt" => Ok(server::audio::AudioResponseFormat::Srt),
+        "vtt" => Ok(server::audio::AudioResponseFormat::Vtt),
+        _ => Err(format!(
+            "unsupported --response-format '{raw}'; expected one of: json, text, verbose_json, srt, vtt"
+        )),
+    }
+}
+
+fn parse_transcribe_cli(arguments: &[String]) -> Result<CliTranscribeOptions, String> {
+    let mut model_sources = ExclusiveSource::default();
+    let mut audio_path: Option<PathBuf> = None;
+    let mut language_raw: Option<String> = None;
+    let mut transcript_mode_raw: Option<String> = None;
+    let mut response_format_explicit: Option<server::audio::AudioResponseFormat> = None;
+    let mut timestamps = CliTimestamps::None;
+    let mut saw_timestamps = false;
+    let mut timestamp_resolution_raw: Option<String> = None;
+    let mut align_text: Option<String> = None;
+
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let flag = arguments[index].as_str();
+        let value = || {
+            arguments
+                .get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--model" => {
+                let raw = value()?;
+                let path = PathBuf::from(&raw);
+                if path.is_dir()
+                    || raw.starts_with('/')
+                    || raw.starts_with('.')
+                    || raw.starts_with('~')
+                    || !raw.contains('/')
+                {
+                    model_sources.set_local(path, true);
+                } else {
+                    model_sources.set_hf(raw, true);
+                }
+                index += 2;
+            }
+            "--model-hf" => {
+                model_sources.set_hf(value()?, true);
+                index += 2;
+            }
+            "--language" => {
+                language_raw = Some(value()?);
+                index += 2;
+            }
+            "--transcript-mode" => {
+                transcript_mode_raw = Some(value()?);
+                index += 2;
+            }
+            "--response-format" => {
+                response_format_explicit = Some(parse_cli_response_format(&value()?)?);
+                index += 2;
+            }
+            "--timestamps" => {
+                let raw = value()?;
+                saw_timestamps = true;
+                timestamps = match raw.trim().to_ascii_lowercase().as_str() {
+                    "none" => CliTimestamps::None,
+                    "word" => CliTimestamps::Word,
+                    "segment" => CliTimestamps::Segment,
+                    _ => {
+                        return Err(format!(
+                            "unsupported --timestamps '{raw}'; expected one of: none, word, segment"
+                        ));
+                    }
+                };
+                index += 2;
+            }
+            "--timestamp-resolution" => {
+                timestamp_resolution_raw = Some(value()?);
+                index += 2;
+            }
+            "--align" => {
+                let text = value()?;
+                if text.trim().is_empty() {
+                    return Err("--align text must not be empty".to_string());
+                }
+                align_text = Some(text);
+                index += 2;
+            }
+            other if !other.starts_with('-') => {
+                if audio_path.is_some() {
+                    return Err(format!(
+                        "unexpected extra positional argument '{other}'\n\n{TRANSCRIBE_USAGE}"
+                    ));
+                }
+                audio_path = Some(PathBuf::from(other));
+                index += 1;
+            }
+            other => return Err(format!("unknown option '{other}'\n\n{TRANSCRIBE_USAGE}")),
+        }
+    }
+
+    let model = model_sources
+        .resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
+        .ok_or_else(|| format!("--model <dir-or-repo> is required\n\n{TRANSCRIBE_USAGE}"))?;
+    let audio_path =
+        audio_path.ok_or_else(|| format!("<audio-path> is required\n\n{TRANSCRIBE_USAGE}"))?;
+
+    let language =
+        server::audio::parse_language(language_raw.as_deref()).map_err(|err| err.message)?;
+    let server_mode = server::audio::parse_transcript_mode(transcript_mode_raw.as_deref())
+        .map_err(|err| err.message)?;
+    let transcript_mode = adapter::map_transcript_mode(server_mode);
+    let server_res = server::audio::parse_timestamp_resolution(timestamp_resolution_raw.as_deref())
+        .map_err(|err| err.message)?;
+    let timestamp_resolution = adapter::map_timestamp_resolution(server_res);
+
+    if align_text.is_some() {
+        if response_format_explicit.is_some() {
+            return Err(
+                "--response-format cannot be combined with --align (alignment always outputs JSON)"
+                    .to_string(),
+            );
+        }
+        if saw_timestamps {
+            return Err("--timestamps cannot be combined with --align".to_string());
+        }
+        if transcript_mode_raw.is_some() {
+            return Err("--transcript-mode cannot be combined with --align".to_string());
+        }
+    }
+
+    let response_format = match response_format_explicit {
+        Some(fmt) => {
+            if timestamps != CliTimestamps::None
+                && fmt != server::audio::AudioResponseFormat::VerboseJson
+            {
+                return Err(
+                    "--timestamps requires --response-format verbose_json (or omit --response-format)"
+                        .to_string(),
+                );
+            }
+            fmt
+        }
+        None => match timestamps {
+            CliTimestamps::None => server::audio::AudioResponseFormat::Text,
+            CliTimestamps::Word | CliTimestamps::Segment => {
+                server::audio::AudioResponseFormat::VerboseJson
+            }
+        },
+    };
+
+    Ok(CliTranscribeOptions {
+        model,
+        audio_path,
+        language,
+        transcript_mode,
+        response_format,
+        timestamps,
+        timestamp_resolution,
+        align_text,
+    })
+}
+
+fn transcribe_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{TRANSCRIBE_USAGE}");
+        return Ok(());
+    }
+    let options = parse_transcribe_cli(arguments)?;
+    let audio_bytes = std::fs::read(&options.audio_path).map_err(|err| {
+        format!(
+            "cannot read audio file '{}': {err}",
+            options.audio_path.display()
+        )
+    })?;
+    let filename = options
+        .audio_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+
+    let (downloaded_model, _) = hub::download_hf_specs_blocking(options.model.hf_spec(), None)
+        .map_err(|err| err.to_string())?;
+    let model_dir = match (&options.model, downloaded_model) {
+        (ModelSource::LocalDir(path), _) => path.clone(),
+        (ModelSource::HfRepo(_), Some(path)) => path,
+        (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
+    };
+    if !cohere_asr_v2::is_cohere_asr_v2_directory(&model_dir) {
+        return Err(format!(
+            "'{}' is not a cohere_asr_v2 ASR model directory",
+            model_dir.display()
         ));
     }
+
+    let asr = engine::AsrEngine::open(
+        &model_dir,
+        engine::AsrEngineConfig {
+            queue_capacity: 4,
+            max_concurrency: 1,
+            decode_options: audio::DecodeOptions::default(),
+        },
+    )
+    .map_err(|err| err.to_string())?;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let rendered = if let Some(text) = options.align_text {
+        let result = asr
+            .align(
+                engine::AsrAlignRequest {
+                    audio: audio_bytes,
+                    filename,
+                    text,
+                    language: options.language,
+                    timestamp_resolution: options.timestamp_resolution,
+                    dither: 0.0,
+                },
+                cancel,
+            )
+            .map_err(|err| err.to_string());
+        asr.shutdown();
+        let aligned = adapter::map_alignment_result(result?);
+        format!("{}\n", server::audio::format_alignment_response(&aligned))
+    } else {
+        let (include_timestamps, include_segments, verbose_granularities) = match options.timestamps
+        {
+            CliTimestamps::Word => (
+                true,
+                false,
+                vec![server::engine::TimestampGranularity::Word],
+            ),
+            CliTimestamps::Segment => (
+                false,
+                true,
+                vec![server::engine::TimestampGranularity::Segment],
+            ),
+            CliTimestamps::None => match options.response_format {
+                server::audio::AudioResponseFormat::VerboseJson => (
+                    false,
+                    true,
+                    vec![server::engine::TimestampGranularity::Segment],
+                ),
+                server::audio::AudioResponseFormat::Srt
+                | server::audio::AudioResponseFormat::Vtt => (false, true, Vec::new()),
+                server::audio::AudioResponseFormat::Json
+                | server::audio::AudioResponseFormat::Text => (false, false, Vec::new()),
+            },
+        };
+        let result = asr
+            .transcribe(
+                engine::AsrTranscribeRequest {
+                    audio: audio_bytes,
+                    filename,
+                    language: options.language,
+                    transcript_mode: options.transcript_mode,
+                    temperature: 0.0,
+                    seed: 0,
+                    include_timestamps,
+                    include_segments,
+                    timestamp_resolution: options.timestamp_resolution,
+                    dither: 0.0,
+                },
+                cancel,
+            )
+            .map_err(|err| err.to_string());
+        asr.shutdown();
+        let response = adapter::map_transcription_result(result?);
+        let body = server::audio::format_transcription_response(
+            &response,
+            options.response_format,
+            &verbose_granularities,
+        );
+        if body.ends_with('\n') {
+            body
+        } else {
+            format!("{body}\n")
+        }
+    };
+
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(rendered.as_bytes())
+        .map_err(|err| format!("failed to write stdout: {err}"))?;
     Ok(())
 }
 
@@ -6193,8 +6561,14 @@ impl registry::ModelLoader for RealModelLoader {
             .speculative
             .effective_lookup_window(drafter_dir.is_some());
         let prefix_cache_enabled = !options.prefix_cache.disabled;
-        let (context, recommended_prefix_budget, estimated_uma_bytes) = if let Ok(profile) =
-            planner::ModelProfile::from_local_dir(&model_dir)
+        let is_asr = cohere_asr_v2::is_cohere_asr_v2_directory(&model_dir);
+        let profile = match planner::ModelProfile::from_local_dir(&model_dir) {
+            Ok(profile) => Some(profile),
+            Err(err) if is_asr => return Err(err),
+            Err(_) => None,
+        };
+        let (context, recommended_prefix_budget, estimated_uma_bytes) = if let Some(profile) =
+            profile
         {
             let host = planner::HostProfile::probe_current();
             let external_drafter_bytes = match drafter_dir {
@@ -6269,16 +6643,26 @@ impl registry::ModelLoader for RealModelLoader {
         let max_concurrency = options.concurrency;
         let max_images = options.max_images;
 
-        let disable_speculative =
-            options.speculative.disabled || kind == server::engine::ModelKind::Decision;
+        let disable_speculative = options.speculative.disabled
+            || matches!(
+                kind,
+                server::engine::ModelKind::Decision | server::engine::ModelKind::Transcription
+            );
         let cold_dir_optional = options.prefix_cache.uses_default_cold_dir();
-        let prefix_cache_config = options.prefix_cache.into_config_for_concurrency(
-            context,
-            recommended_prefix_budget,
-            options.concurrency,
-        )?;
+        let prefix_cache_config = if kind == server::engine::ModelKind::Transcription {
+            None
+        } else {
+            options.prefix_cache.into_config_for_concurrency(
+                context,
+                recommended_prefix_budget,
+                options.concurrency,
+            )?
+        };
         let speculative_max_proposals = options.speculative.max_proposals;
-        let speculative_config = if kind == server::engine::ModelKind::Decision {
+        let speculative_config = if matches!(
+            kind,
+            server::engine::ModelKind::Decision | server::engine::ModelKind::Transcription
+        ) {
             None
         } else {
             options.speculative.into_config_for_model(&model_dir)?
@@ -6325,6 +6709,25 @@ impl registry::ModelLoader for RealModelLoader {
                     let shutdown_handle = Arc::clone(&resident);
                     Ok(registry::LoadedModelHandle {
                         runtime: server::engine::ModelRuntime::Decision(resident),
+                        shutdown: Box::new(move || shutdown_handle.shutdown()),
+                        context,
+                        max_concurrency,
+                        max_images,
+                        output_format,
+                        estimated_uma_bytes,
+                    })
+                }
+                server::engine::ModelKind::Transcription => {
+                    let asr_config = engine::AsrEngineConfig {
+                        queue_capacity: serve_queue_capacity(max_concurrency),
+                        max_concurrency,
+                        decode_options: audio::DecodeOptions::default(),
+                    };
+                    let resident = adapter::ResidentAsrEngine::open(&model_dir, asr_config)?;
+                    let resident = Arc::new(resident);
+                    let shutdown_handle = Arc::clone(&resident);
+                    Ok(registry::LoadedModelHandle {
+                        runtime: server::engine::ModelRuntime::Transcription(resident),
                         shutdown: Box::new(move || shutdown_handle.shutdown()),
                         context,
                         max_concurrency,
@@ -6487,6 +6890,7 @@ async fn serve_async(options: ServeOptions, startup_model_args: Vec<String>) -> 
                 host: options.host,
                 port: options.port,
                 max_body_bytes: server::Limits::default().max_body_bytes,
+                max_audio_body_bytes: options.max_audio_bytes,
                 block_private_image_urls: options.block_private_image_urls,
             },
             token.clone(),
@@ -6545,6 +6949,7 @@ fn parse_serve_with_env(
     let mut concurrency = engine::GROUP_LIMIT;
     let mut concurrency_explicit = false;
     let mut max_images = engine::DEFAULT_MAX_IMAGES;
+    let mut max_audio_bytes = server::DEFAULT_AUDIO_MAX_BODY_BYTES;
     let mut log_level = oslog::LogLevel::Info;
     let mut ignore_model_generation_config = false;
     let mut prefix_cache = PrefixCacheFlags {
@@ -6744,6 +7149,11 @@ fn parse_serve_with_env(
                 max_images = integer("--max-images")?;
                 index += 2;
             }
+            "--max-audio-bytes" => {
+                max_audio_bytes = parse_byte_size(&value()?)
+                    .map_err(|error| format!("--max-audio-bytes: {error}"))?;
+                index += 2;
+            }
             "--no-generation-config" => {
                 ignore_model_generation_config = true;
                 index += 1;
@@ -6869,6 +7279,7 @@ fn parse_serve_with_env(
         concurrency,
         concurrency_explicit,
         max_images,
+        max_audio_bytes,
         log_level,
         ignore_model_generation_config,
         overrides,
@@ -10926,8 +11337,18 @@ mod tests {
     #[test]
     fn top_level_help_lists_only_subcommands_and_subcommand_help_is_scoped() {
         for sub in [
-            "plan", "generate", "serve", "start", "attach", "detach", "stop", "ps", "logs",
-            "model", "cache",
+            "plan",
+            "generate",
+            "transcribe",
+            "serve",
+            "start",
+            "attach",
+            "detach",
+            "stop",
+            "ps",
+            "logs",
+            "model",
+            "cache",
         ] {
             assert!(
                 TOP_LEVEL_USAGE.contains(sub),
@@ -11518,6 +11939,235 @@ mod tests {
             input.model_weight_bytes,
             (gpu_bytes + head_payload.len()) as u64,
             "Qwen4 decision auto-context must include joint_head.safetensors and exclude PLE disk bytes"
+        );
+    }
+
+    #[test]
+    fn max_audio_bytes_cli_and_env_parsing_defaults_overrides_and_rejects_invalid() {
+        let default_opts = parse_serve_with_env(&[], |_| None).expect("default serve parses");
+        assert_eq!(
+            default_opts.max_audio_bytes,
+            server::DEFAULT_AUDIO_MAX_BODY_BYTES
+        );
+        assert_eq!(default_opts.max_audio_bytes, 100 * 1024 * 1024);
+
+        let cli_200m = parse_serve_with_env(&arguments(&["--max-audio-bytes", "200M"]), |_| None)
+            .expect("--max-audio-bytes 200M parses");
+        assert_eq!(cli_200m.max_audio_bytes, 200 * 1024 * 1024);
+
+        let env_50m = parse_serve_with_env(&[], |key| match key {
+            "GENIE_MAX_AUDIO_BYTES" => Some("50MiB".to_string()),
+            _ => None,
+        })
+        .expect("GENIE_MAX_AUDIO_BYTES=50MiB parses");
+        assert_eq!(env_50m.max_audio_bytes, 50 * 1024 * 1024);
+
+        let cli_over_env =
+            parse_serve_with_env(&arguments(&["--max-audio-bytes", "64M"]), |key| match key {
+                "GENIE_MAX_AUDIO_BYTES" => Some("50MiB".to_string()),
+                _ => None,
+            })
+            .expect("CLI --max-audio-bytes overrides GENIE_MAX_AUDIO_BYTES");
+        assert_eq!(cli_over_env.max_audio_bytes, 64 * 1024 * 1024);
+
+        parse_serve_with_env(&[], |key| match key {
+            "GENIE_MAX_AUDIO_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .expect_err("GENIE_MAX_AUDIO_BYTES=0 must fail");
+
+        parse_serve_with_env(&arguments(&["--max-audio-bytes", "nope"]), |_| None)
+            .expect_err("--max-audio-bytes nope must fail");
+
+        // `genie attach` must reject `--max-audio-bytes` as a server-startup flag, and
+        // `materialize_per_model_arguments` must strip it from persisted model specs.
+        let attach_err = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "asr",
+                "--model-hf",
+                "CohereLabs/cohere-transcribe-2.0-nano",
+                "--max-audio-bytes",
+                "50M",
+            ]),
+            Path::new("/tmp"),
+            |_| None,
+        )
+        .expect_err("genie attach must reject --max-audio-bytes");
+        assert!(
+            attach_err.contains("--max-audio-bytes") && attach_err.contains("server startup flag"),
+            "unexpected attach refusal: {attach_err}"
+        );
+
+        let materialized = materialize_per_model_arguments(
+            &arguments(&[
+                "--model-hf",
+                "CohereLabs/cohere-transcribe-2.0-nano",
+                "--max-audio-bytes",
+                "50M",
+            ]),
+            Path::new("/tmp"),
+            |_| None,
+        )
+        .expect("materialize strips --max-audio-bytes");
+        assert!(
+            !materialized.iter().any(|arg| arg == "--max-audio-bytes"),
+            "materialized per-model args must strip --max-audio-bytes: {materialized:?}"
+        );
+    }
+
+    #[test]
+    fn transcribe_cli_parsing_covers_flags_defaults_align_and_rejections() {
+        // Defaults without --timestamps -> plain text, verbatim, 10ms, auto language.
+        let basic = parse_transcribe_cli(&arguments(&["--model", "/tmp/cohere-asr", "clip.wav"]))
+            .expect("basic transcribe parses");
+        assert_eq!(
+            basic.model,
+            ModelSource::LocalDir(PathBuf::from("/tmp/cohere-asr"))
+        );
+        assert_eq!(basic.audio_path, PathBuf::from("clip.wav"));
+        assert_eq!(basic.language, None);
+        assert_eq!(basic.transcript_mode, engine::TranscriptMode::Verbatim);
+        assert_eq!(
+            basic.response_format,
+            server::audio::AudioResponseFormat::Text
+        );
+        assert_eq!(basic.timestamps, CliTimestamps::None);
+        assert_eq!(
+            basic.timestamp_resolution,
+            engine::TimestampResolution::Ms10
+        );
+        assert_eq!(basic.align_text, None);
+
+        // --timestamps word without explicit --response-format promotes default to verbose_json.
+        let with_ts = parse_transcribe_cli(&arguments(&[
+            "--model",
+            "CohereLabs/cohere-transcribe-2.0-nano",
+            "clip.flac",
+            "--language",
+            "EN",
+            "--transcript-mode",
+            "clean",
+            "--timestamps",
+            "word",
+            "--timestamp-resolution",
+            "80ms",
+        ]))
+        .expect("timestamped transcribe parses");
+        assert!(matches!(with_ts.model, ModelSource::HfRepo(_)));
+        assert_eq!(with_ts.language.as_deref(), Some("en"));
+        assert_eq!(with_ts.transcript_mode, engine::TranscriptMode::Clean);
+        assert_eq!(
+            with_ts.response_format,
+            server::audio::AudioResponseFormat::VerboseJson
+        );
+        assert_eq!(with_ts.timestamps, CliTimestamps::Word);
+        assert_eq!(
+            with_ts.timestamp_resolution,
+            engine::TimestampResolution::Ms80
+        );
+
+        // Explicit --response-format srt / vtt / json.
+        for (flag_val, expected) in [
+            ("json", server::audio::AudioResponseFormat::Json),
+            ("srt", server::audio::AudioResponseFormat::Srt),
+            ("vtt", server::audio::AudioResponseFormat::Vtt),
+        ] {
+            let parsed = parse_transcribe_cli(&arguments(&[
+                "--model",
+                "/tmp/asr",
+                "a.mp3",
+                "--response-format",
+                flag_val,
+            ]))
+            .expect("explicit response_format parses");
+            assert_eq!(parsed.response_format, expected);
+        }
+
+        // --align <text> mode.
+        let align = parse_transcribe_cli(&arguments(&[
+            "--model",
+            "/tmp/asr",
+            "a.ogg",
+            "--align",
+            "hello world",
+            "--timestamp-resolution",
+            "10ms",
+            "--language",
+            "auto",
+        ]))
+        .expect("align parses");
+        assert_eq!(align.align_text.as_deref(), Some("hello world"));
+        assert_eq!(align.language, None);
+
+        // Negative controls: invalid language, invalid timestamps + json conflict, empty align, missing audio.
+        parse_transcribe_cli(&arguments(&[
+            "--model",
+            "/tmp/asr",
+            "a.wav",
+            "--language",
+            "xx",
+        ]))
+        .expect_err("unsupported language must fail");
+
+        for bad_fmt in ["text", "json", "srt", "vtt"] {
+            parse_transcribe_cli(&arguments(&[
+                "--model",
+                "/tmp/asr",
+                "a.wav",
+                "--timestamps",
+                "word",
+                "--response-format",
+                bad_fmt,
+            ]))
+            .expect_err(&format!(
+                "--timestamps word with --response-format {bad_fmt} must fail"
+            ));
+        }
+
+        // Transcription-only flags must be rejected when `--align` is set.
+        for conflict in [
+            vec!["--response-format", "srt"],
+            vec!["--timestamps", "word"],
+            vec!["--timestamps", "none"],
+            vec!["--transcript-mode", "clean"],
+        ] {
+            let mut argv = vec!["--model", "/tmp/asr", "a.wav", "--align", "hello world"];
+            argv.extend(conflict.iter().copied());
+            parse_transcribe_cli(&arguments(&argv))
+                .expect_err(&format!("--align with {:?} must fail", conflict));
+        }
+
+        parse_transcribe_cli(&arguments(&[
+            "--model", "/tmp/asr", "a.wav", "--align", "   ",
+        ]))
+        .expect_err("blank --align must fail");
+
+        parse_transcribe_cli(&arguments(&["--model", "/tmp/asr"]))
+            .expect_err("missing audio path must fail");
+    }
+
+    #[test]
+    fn generate_refuses_cohere_asr_v2_directory_and_hints_genie_transcribe() {
+        let dir = TempDir::new("genie-asr-generate-refusal");
+        dir.write(
+            "config.json",
+            br#"{"model_type":"cohere_asr_v2","architectures":["CohereAsrV2ForConditionalGeneration"]}"#,
+        );
+
+        assert_eq!(
+            detect_model_kind(dir.path()).expect("detect cohere_asr_v2 kind"),
+            server::engine::ModelKind::Transcription
+        );
+        let err = guard_generate_model_dir(dir.path())
+            .expect_err("genie generate must refuse cohere_asr_v2 directory");
+        assert!(
+            err.contains("genie transcribe"),
+            "refusal must hint `genie transcribe`, got: {err}"
+        );
+        assert!(
+            err.contains("/v1/audio/transcriptions"),
+            "refusal must mention HTTP endpoint, got: {err}"
         );
     }
 }

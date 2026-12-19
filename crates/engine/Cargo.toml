@@ -34,6 +34,9 @@ inkling2 = { path = "../models/inkling2", default-features = false }
 hy4_flash = { path = "../models/hy4_flash", default-features = false }
 minicpm5 = { path = "../models/minicpm5", default-features = false }
 clover = { path = "../models/clover", default-features = false }
+cohere_asr_v2 = { path = "../models/cohere_asr_v2", default-features = false }
+# Pure-Rust audio ingress, 16 kHz resampling, FP32 log-Mel, and 35 s chunking.
+audio = { path = "../audio" }
 # The visual front end. Decoding, geometry and the position table live here;
 # the tower that executes a plan is model logic and stays in `qwen3_5`. The
 # engine depends on both, so the graph stays acyclic and the seam is plain data.

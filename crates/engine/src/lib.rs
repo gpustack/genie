@@ -73,6 +73,7 @@
 
 #![warn(missing_docs)]
 
+mod asr_resident;
 mod clef_resident;
 mod clover_resident;
 mod config;
@@ -99,6 +100,12 @@ mod visual_cache;
 /// The cold-restore session: the verification kit for the cold tier's wiring.
 pub mod cold_session;
 
+pub use asr_resident::{
+    compute_max_batch_chunks, is_cohere_asr_v2_directory, AsrAlignRequest, AsrEngine,
+    AsrEngineConfig, AsrEngineInfo, AsrError, AsrTranscribeRequest,
+};
+/// Audio decoding error re-exported so `genie` maps `AudioError` without direct codec coupling.
+pub use audio::AudioError;
 pub use clef_resident::{
     compute_visual_prefix_salt, detect_clef_directory, is_clef_directory, ClefEngine,
     DecisionAnswer, DecisionAsset, DecisionFailure, DecisionRequest, DecisionResponse,
@@ -106,6 +113,11 @@ pub use clef_resident::{
 pub use clover_resident::{
     is_clover_directory, CloverEngineConfig, CLOVER_ACCEPTANCE_ENV, CLOVER_PENALTIES_ENV,
     CLOVER_VERIFY_EXPERTS_ENV,
+};
+/// Speech transcription/alignment types re-exported for `genie` adapters and CLI.
+pub use cohere_asr_v2::{
+    AlignmentResult, SegmentTimestamp, TimestampResolution, TranscriptMode, TranscriptionResult,
+    WordTimestamp,
 };
 pub use config::{
     CachedStateFormat, CloverAcceptanceMode, DecodeMlp, EngineConfig, EngineOpenOptions,

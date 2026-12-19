@@ -130,6 +130,7 @@ pub struct RouterServeConfig {
     pub host: String,
     pub port: u16,
     pub max_body_bytes: usize,
+    pub max_audio_body_bytes: usize,
     pub block_private_image_urls: bool,
 }
 
@@ -140,6 +141,7 @@ pub async fn bind_router(
 ) -> Result<Bound, String> {
     let shared = Arc::new(
         Shared::with_router(router, config.max_body_bytes)
+            .with_max_audio_body_bytes(config.max_audio_body_bytes)
             .with_block_private_image_urls(config.block_private_image_urls),
     );
     bind_shared(shared, &config.host, config.port).await

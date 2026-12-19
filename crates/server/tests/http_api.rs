@@ -2291,6 +2291,7 @@ async fn empty_boot_and_multi_model_router_dispatches_openai_and_anthropic() {
             host: "127.0.0.1".to_string(),
             port: 0,
             max_body_bytes: Limits::default().max_body_bytes,
+            max_audio_body_bytes: Limits::default().max_audio_body_bytes,
             block_private_image_urls: false,
         },
     )

@@ -711,8 +711,10 @@ name = "engine"
 version = "0.0.0"
 dependencies = [
  "ane",
+ "audio",
  "cache",
  "clover",
+ "cohere_asr_v2",
  "dflash2",
  "hy4_flash",
  "inkling2",
@@ -929,7 +931,9 @@ name = "genie"
 version = "0.5.1"
 dependencies = [
  "ane",
+ "audio",
  "clover",
+ "cohere_asr_v2",
  "dflash2",
  "engine",
  "hf-hub",

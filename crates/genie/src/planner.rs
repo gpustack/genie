@@ -168,6 +168,7 @@ pub enum ModelArchitecture {
     Hy4Flash,
     MiniCpm5Moe,
     CloverMoe,
+    CohereAsrV2,
 }
 
 impl ModelArchitecture {
@@ -179,11 +180,12 @@ impl ModelArchitecture {
             Self::Hy4Flash => "hy_v4_flash",
             Self::MiniCpm5Moe => "minicpm5_moe",
             Self::CloverMoe => "clover_moe",
+            Self::CohereAsrV2 => "cohere_asr_v2",
         }
     }
 
     pub fn supports_int8_kv(self) -> bool {
-        !matches!(self, Self::Hy4Flash)
+        !matches!(self, Self::Hy4Flash | Self::CohereAsrV2)
     }
 
     pub fn has_gdn_cached_state(self) -> bool {
@@ -231,16 +233,29 @@ pub struct ModelProfile {
     pub bundled_speculator_bytes: u64,
     pub bundled_speculator_label: Option<String>,
     pub total_download_bytes: u64,
+    /// Per-chunk FastConformer encoder + alignment workspace bytes (`0` for non-ASR models).
+    pub asr_per_chunk_workspace_bytes: u64,
+    /// Per-stream ASR decoder self-KV + static cross-KV bytes (`0` for non-ASR models).
+    pub asr_per_stream_decoder_bytes: u64,
 }
 
 impl ModelProfile {
     /// Default target context for the planner: capped at `64K` (`65_536`) for
-    /// [`ModelKind::Decision`] models and `256K` (`262_144`) for generative
+    /// [`ModelKind::Decision`] models, `DEFAULT_MAX_LENGTH` (`512`) for
+    /// [`ModelKind::Transcription`] models, and `256K` (`262_144`) for generative
     /// models (or the model's declared `max_position_embeddings` when smaller).
     pub fn default_target_context(&self) -> usize {
+        if self.kind == ModelKind::Transcription {
+            return if self.max_position_embeddings > 0 {
+                self.max_position_embeddings
+            } else {
+                cohere_asr_v2::DEFAULT_MAX_LENGTH
+            };
+        }
         let cap = match self.kind {
             ModelKind::Decision => DEFAULT_DECISION_TARGET_CONTEXT,
             ModelKind::Generation => DEFAULT_TARGET_CONTEXT,
+            ModelKind::Transcription => cohere_asr_v2::DEFAULT_MAX_LENGTH,
         };
         let raw = if self.max_position_embeddings == 0 {
             cap
@@ -310,41 +325,48 @@ impl ModelProfile {
         let arch = detect_architecture(&parsed)?;
         let quant_label = detect_quant_label(&parsed);
 
-        let (kind, joint_head_weight_bytes) = match detect_joint_head(model_dir) {
-            Ok(JointHeadDetection::Absent) => (ModelKind::Generation, 0u64),
-            Ok(JointHeadDetection::Present(head_cfg)) => {
-                head_cfg
-                    .validate_against_backbone_config(&parsed)
-                    .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
-                let head_bytes = joint_head_weights_size_bytes(model_dir).ok_or_else(|| {
-                    format!(
-                        "cannot stat '{}' in '{}'",
-                        joint_schema::JOINT_HEAD_WEIGHTS_FILE,
-                        model_dir.display()
-                    )
-                })?;
-                (ModelKind::Decision, head_bytes)
-            }
-            Ok(JointHeadDetection::Incomplete(reason)) => {
-                return Err(format!("incomplete Clef decision checkpoint: {reason}"));
-            }
-            Err(err) => {
-                return Err(format!("invalid Clef decision head: {err}"));
+        let (kind, joint_head_weight_bytes) = if arch == ModelArchitecture::CohereAsrV2 {
+            (ModelKind::Transcription, 0u64)
+        } else {
+            match detect_joint_head(model_dir) {
+                Ok(JointHeadDetection::Absent) => (ModelKind::Generation, 0u64),
+                Ok(JointHeadDetection::Present(head_cfg)) => {
+                    head_cfg
+                        .validate_against_backbone_config(&parsed)
+                        .map_err(|err| format!("invalid Clef decision checkpoint: {err}"))?;
+                    let head_bytes = joint_head_weights_size_bytes(model_dir).ok_or_else(|| {
+                        format!(
+                            "cannot stat '{}' in '{}'",
+                            joint_schema::JOINT_HEAD_WEIGHTS_FILE,
+                            model_dir.display()
+                        )
+                    })?;
+                    (ModelKind::Decision, head_bytes)
+                }
+                Ok(JointHeadDetection::Incomplete(reason)) => {
+                    return Err(format!("incomplete Clef decision checkpoint: {reason}"));
+                }
+                Err(err) => {
+                    return Err(format!("invalid Clef decision head: {err}"));
+                }
             }
         };
 
-        let top_safetensors = local_safetensors_bytes(model_dir);
-        let (bundled_spec_bytes, bundled_spec_label) = if kind == ModelKind::Decision {
-            (0u64, None)
-        } else {
-            detect_local_bundled_speculator(model_dir)
-        };
+        let top_safetensors = local_safetensors_bytes_for_arch(model_dir, arch);
+        let (bundled_spec_bytes, bundled_spec_label) =
+            if matches!(kind, ModelKind::Decision | ModelKind::Transcription) {
+                (0u64, None)
+            } else {
+                detect_local_bundled_speculator(model_dir)
+            };
 
         let mut resident_weight_bytes = top_safetensors;
         let mut disk_backed_weight_bytes = 0u64;
         let mut disk_backed_label = None;
         let mut non_expert_weight_bytes = None;
         let mut routed_expert_weight_bytes = None;
+        let mut asr_per_chunk_workspace_bytes = 0u64;
+        let mut asr_per_stream_decoder_bytes = 0u64;
 
         match arch {
             ModelArchitecture::Qwen4Moe => {
@@ -412,6 +434,13 @@ impl ModelProfile {
                     }
                 }
             }
+            ModelArchitecture::CohereAsrV2 => {
+                let planning = cohere_asr_v2::planning_bytes(model_dir)
+                    .map_err(|err| format!("cannot inspect cohere_asr_v2 weights: {err}"))?;
+                resident_weight_bytes = planning.weight_bytes;
+                asr_per_chunk_workspace_bytes = planning.per_chunk_workspace_bytes;
+                asr_per_stream_decoder_bytes = planning.per_stream_decoder_bytes;
+            }
             ModelArchitecture::Qwen35 => {}
         }
 
@@ -442,6 +471,8 @@ impl ModelProfile {
             bundled_spec_bytes,
             bundled_spec_label,
             total_download_bytes,
+            asr_per_chunk_workspace_bytes,
+            asr_per_stream_decoder_bytes,
         )
     }
 
@@ -477,6 +508,11 @@ impl ModelProfile {
                 continue;
             }
             if !f.path.contains('/') {
+                if arch == ModelArchitecture::CohereAsrV2
+                    && f.path == cohere_asr_v2::IGNORED_FP8_SCALES_FILENAME
+                {
+                    continue;
+                }
                 if active_top_shards
                     .as_ref()
                     .is_none_or(|set| set.contains(&f.path))
@@ -488,34 +524,41 @@ impl ModelProfile {
             }
         }
 
-        let (kind, joint_head_weight_bytes) = match (has_joint_head_config, joint_head_file_bytes) {
-            (false, None) => (ModelKind::Generation, 0u64),
-            (true, Some(bytes)) => (ModelKind::Decision, bytes),
-            (true, None) => {
-                return Err(format!(
-                    "incomplete remote Clef decision checkpoint '{}': found {JOINT_HEAD_CONFIG_FILE} without {JOINT_HEAD_WEIGHTS_FILE}",
-                    meta.spec
-                ));
-            }
-            (false, Some(_)) => {
-                return Err(format!(
-                    "incomplete remote Clef decision checkpoint '{}': found {JOINT_HEAD_WEIGHTS_FILE} without {JOINT_HEAD_CONFIG_FILE}",
-                    meta.spec
-                ));
+        let (kind, joint_head_weight_bytes) = if arch == ModelArchitecture::CohereAsrV2 {
+            (ModelKind::Transcription, 0u64)
+        } else {
+            match (has_joint_head_config, joint_head_file_bytes) {
+                (false, None) => (ModelKind::Generation, 0u64),
+                (true, Some(bytes)) => (ModelKind::Decision, bytes),
+                (true, None) => {
+                    return Err(format!(
+                        "incomplete remote Clef decision checkpoint '{}': found {JOINT_HEAD_CONFIG_FILE} without {JOINT_HEAD_WEIGHTS_FILE}",
+                        meta.spec
+                    ));
+                }
+                (false, Some(_)) => {
+                    return Err(format!(
+                        "incomplete remote Clef decision checkpoint '{}': found {JOINT_HEAD_WEIGHTS_FILE} without {JOINT_HEAD_CONFIG_FILE}",
+                        meta.spec
+                    ));
+                }
             }
         };
 
-        let (bundled_spec_bytes, bundled_spec_label) = if kind == ModelKind::Decision {
-            (0u64, None)
-        } else {
-            detect_remote_bundled_speculator(meta, &parsed, arch)
-        };
+        let (bundled_spec_bytes, bundled_spec_label) =
+            if matches!(kind, ModelKind::Decision | ModelKind::Transcription) {
+                (0u64, None)
+            } else {
+                detect_remote_bundled_speculator(meta, &parsed, arch)
+            };
 
         let mut resident_weight_bytes = top_safetensors;
         let mut disk_backed_weight_bytes = 0u64;
         let mut disk_backed_label = None;
         let mut non_expert_weight_bytes = None;
         let mut routed_expert_weight_bytes = None;
+        let mut asr_per_chunk_workspace_bytes = 0u64;
+        let mut asr_per_stream_decoder_bytes = 0u64;
 
         match arch {
             ModelArchitecture::Qwen4Moe => {
@@ -559,6 +602,34 @@ impl ModelProfile {
                     non_expert_weight_bytes = Some(top_safetensors.saturating_sub(expert_bytes));
                 }
             }
+            ModelArchitecture::CohereAsrV2 => {
+                if let Ok(cfg) = cohere_asr_v2::CohereAsrV2Config::from_json_str(
+                    &meta.config_json,
+                    "config.json",
+                ) {
+                    let enc_d = cfg.encoder_config.hidden_size as u64;
+                    let aln_h = cfg.alignment_head_config.hidden_size as u64;
+                    // Account for the 8x pre-tiled `aux_ctc.boundary_head.enc_proj` BF16 table (+7 copies).
+                    resident_weight_bytes = resident_weight_bytes.saturating_add(
+                        7u64.saturating_mul(aln_h)
+                            .saturating_mul(enc_d)
+                            .saturating_mul(2),
+                    );
+                    let fe = cohere_asr_v2::CohereFeatureExtractorConfig::default();
+                    let max_mel_frames = ((fe.max_audio_clip_s * f64::from(fe.sampling_rate))
+                        / (fe.hop_length as f64))
+                        .ceil()
+                        .max(8.0) as usize;
+                    let max_mel_t = max_mel_frames.div_ceil(8).saturating_mul(8);
+                    let max_enc_t = max_mel_t / 8;
+                    asr_per_chunk_workspace_bytes =
+                        cohere_asr_v2::encoder_workspace_bytes(&cfg, 1, max_mel_t, true, true);
+                    let max_len = cohere_asr_v2::DEFAULT_MAX_LENGTH
+                        .min(cfg.decoder_config.max_position_embeddings);
+                    asr_per_stream_decoder_bytes =
+                        cohere_asr_v2::decoder_workspace_bytes(&cfg, max_enc_t, max_len);
+                }
+            }
             ModelArchitecture::MiniCpm5Moe | ModelArchitecture::Qwen35 => {}
         }
 
@@ -585,6 +656,8 @@ impl ModelProfile {
             bundled_spec_bytes,
             bundled_spec_label,
             total_download_bytes,
+            asr_per_chunk_workspace_bytes,
+            asr_per_stream_decoder_bytes,
         )
     }
 
@@ -685,6 +758,9 @@ pub fn plan_runtime(
     model: &ModelProfile,
     constraints: &PlannerConstraints,
 ) -> RuntimePlan {
+    if model.kind == ModelKind::Transcription {
+        return plan_asr_runtime(host, model, constraints);
+    }
     let is_decision = model.kind == ModelKind::Decision;
     let target_context = constraints
         .context
@@ -1032,6 +1108,116 @@ pub fn plan_runtime(
     }
 }
 
+/// Exact UMA planner for encoder-decoder ASR models (`cohere_asr_v2`).
+///
+/// Accounts directly for resident weights (excluding `fp8_scales.safetensors`
+/// and CPU Mel buffers), batched 35 s FastConformer encoder + alignment
+/// scratch (`batch_chunks × per_chunk_workspace_bytes`), and static decoder
+/// self-KV + cross-KV (`per_stream_decoder_bytes`), with `prefix_cache_budget = 0`
+/// and `lookup_window = 0`.
+fn plan_asr_runtime(
+    host: &HostProfile,
+    model: &ModelProfile,
+    constraints: &PlannerConstraints,
+) -> RuntimePlan {
+    let target_context = constraints
+        .context
+        .unwrap_or_else(|| model.default_target_context());
+    let context = target_context.max(1);
+    let safe_budget = host.safe_budget_bytes();
+    let effective_weight_bytes = model.resident_weight_bytes;
+    let planning = cohere_asr_v2::CohereAsrV2PlanningBytes {
+        weight_bytes: effective_weight_bytes,
+        per_chunk_workspace_bytes: model.asr_per_chunk_workspace_bytes,
+        per_stream_decoder_bytes: model.asr_per_stream_decoder_bytes,
+    };
+
+    let requested_conc = constraints.concurrency.unwrap_or(match constraints.mode {
+        PlannerMode::Generate => 1,
+        PlannerMode::Serve => cohere_asr_v2::DEFAULT_MAX_BATCH_CHUNKS,
+    });
+    let post_os_uma_budget = safe_budget.saturating_add(SCRATCH_RESERVE_BYTES);
+    let max_batch_chunks =
+        engine::compute_max_batch_chunks(post_os_uma_budget, planning, requested_conc);
+    let concurrency = if let Some(explicit) = constraints.concurrency {
+        explicit.max(1)
+    } else {
+        max_batch_chunks.min(requested_conc).max(1)
+    };
+
+    let encoder_scratch_bytes =
+        (max_batch_chunks as u64).saturating_mul(model.asr_per_chunk_workspace_bytes);
+    let decoder_static_kv_bytes = model.asr_per_stream_decoder_bytes;
+    let estimated_peak_uma_bytes = effective_weight_bytes
+        .saturating_add(encoder_scratch_bytes)
+        .saturating_add(decoder_static_kv_bytes);
+    let fits_safe_budget =
+        estimated_peak_uma_bytes <= post_os_uma_budget && effective_weight_bytes <= safe_budget;
+    let remaining_system_uma_bytes = host
+        .total_uma_bytes
+        .saturating_sub(estimated_peak_uma_bytes);
+
+    let mut rationale = vec![
+        format!(
+            "ASR encoder-decoder: {} weights + {} encoder/alignment scratch ({}x 35s chunks) + {} static cross-KV/decoder workspace",
+            hub::format_bytes(effective_weight_bytes),
+            hub::format_bytes(encoder_scratch_bytes),
+            max_batch_chunks,
+            hub::format_bytes(decoder_static_kv_bytes),
+        ),
+        "Prefix cache disabled (prefix_cache_budget = 0) and speculative lookup disabled (lookup_window = 0)".to_string(),
+    ];
+    if fits_safe_budget {
+        rationale.push(format!(
+            "Fits comfortably within safe UMA budget (leaves {} for macOS & other apps)",
+            hub::format_bytes(remaining_system_uma_bytes),
+        ));
+    }
+
+    let warning = if effective_weight_bytes > safe_budget {
+        let shortfall = effective_weight_bytes.saturating_sub(safe_budget);
+        Some(format!(
+            "Resident ASR weights ({}) exceed safe UMA budget ({}) by {}; running this model will pressure macOS memory.",
+            hub::format_bytes(effective_weight_bytes),
+            hub::format_bytes(safe_budget),
+            hub::format_bytes(shortfall),
+        ))
+    } else if !fits_safe_budget {
+        Some(format!(
+            "Estimated peak ASR UMA ({}) exceeds safe UMA budget ({}).",
+            hub::format_bytes(estimated_peak_uma_bytes),
+            hub::format_bytes(safe_budget.saturating_add(SCRATCH_RESERVE_BYTES)),
+        ))
+    } else {
+        None
+    };
+
+    RuntimePlan {
+        host: host.clone(),
+        model: model.clone(),
+        target_context,
+        context,
+        kv_format: constraints.kv_format.unwrap_or(KvFormat::Fp32),
+        activation_format: constraints
+            .activation_format
+            .unwrap_or(ActivationFormat::Fp32),
+        cached_state_format: CachedStateFormat::Exact,
+        concurrency,
+        expert_streaming_expected: false,
+        effective_weight_bytes,
+        drafter_weight_bytes: 0,
+        kv_bytes_per_token: 0,
+        prefix_cache_budget_bytes: 0,
+        estimated_peak_uma_bytes,
+        remaining_system_uma_bytes,
+        fits_safe_budget,
+        hits_target_context: fits_safe_budget,
+        rationale,
+        warning,
+        context_matrix: Vec::new(),
+    }
+}
+
 /// Format a human-readable `genie plan` dashboard showing host budget, model
 /// footprint, recommended settings, achievable context matrix, and copy-ready
 /// `genie attach` / `genie start` commands.
@@ -1122,6 +1308,53 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
 
     // Recommended config block
     out.push_str("\n  RECOMMENDED CONFIGURATION\n");
+    if plan.model.kind == ModelKind::Transcription {
+        out.push_str(&format!(
+            "    decoder max-length  : {} tokens\n",
+            plan.context,
+        ));
+        out.push_str(&format!(
+            "    concurrency         : {} (multi-chunk encoder batching)\n",
+            plan.concurrency
+        ));
+        out.push_str(&format!(
+            "    encoder scratch     : {} / 35s chunk\n",
+            hub::format_bytes(plan.model.asr_per_chunk_workspace_bytes),
+        ));
+        out.push_str(&format!(
+            "    decoder + cross-KV  : {} (static FP32)\n",
+            hub::format_bytes(plan.model.asr_per_stream_decoder_bytes),
+        ));
+        out.push_str(&format!(
+            "    prefix-cache hot    : {}\n",
+            hub::format_bytes(plan.prefix_cache_budget_bytes),
+        ));
+        out.push_str(&format!(
+            "    est. peak UMA       : {}  (leaves {} free for macOS/apps)\n",
+            hub::format_bytes(plan.estimated_peak_uma_bytes),
+            hub::format_bytes(plan.remaining_system_uma_bytes),
+        ));
+        for line in &plan.rationale {
+            out.push_str(&format!("    • {line}\n"));
+        }
+
+        out.push_str("\n  READY COMMANDS\n");
+        out.push_str(&format!(
+            "    genie transcribe {cli_source_flags} <audio-file>\n"
+        ));
+        out.push_str(&format!(
+            "    genie attach --served-model-name <name> {cli_source_flags} --concurrency {}\n",
+            plan.concurrency
+        ));
+        out.push_str(&format!(
+            "    genie start {cli_source_flags} --concurrency {}\n",
+            plan.concurrency
+        ));
+        out.push_str(&rule);
+        out.push('\n');
+        return out;
+    }
+
     out.push_str(&format!(
         "    context             : {} ({} tokens)\n",
         format_context_tokens(plan.context),
@@ -1580,6 +1813,9 @@ fn detect_architecture(config: &Value) -> Result<ModelArchitecture, String> {
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
 
+    if top_type == cohere_asr_v2::MODEL_TYPE || archs.contains(&cohere_asr_v2::ARCHITECTURE) {
+        return Ok(ModelArchitecture::CohereAsrV2);
+    }
     if top_type == "clover_moe" || text_type == "clover_moe" || archs.contains(&"CloverMoeModelLM")
     {
         return Ok(ModelArchitecture::CloverMoe);
@@ -1659,6 +1895,8 @@ fn build_profile_from_config(
     bundled_speculator_bytes: u64,
     bundled_speculator_label: Option<String>,
     total_download_bytes: u64,
+    asr_per_chunk_workspace_bytes: u64,
+    asr_per_stream_decoder_bytes: u64,
 ) -> Result<ModelProfile, String> {
     match architecture {
         ModelArchitecture::Qwen4Moe => {
@@ -1710,6 +1948,8 @@ fn build_profile_from_config(
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
             })
         }
         ModelArchitecture::Hy4Flash => {
@@ -1749,6 +1989,8 @@ fn build_profile_from_config(
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
             })
         }
         ModelArchitecture::MiniCpm5Moe => {
@@ -1778,6 +2020,8 @@ fn build_profile_from_config(
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
             })
         }
         ModelArchitecture::Inkling2Loop => {
@@ -1838,6 +2082,8 @@ fn build_profile_from_config(
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
             })
         }
         ModelArchitecture::Qwen35 => {
@@ -1882,6 +2128,8 @@ fn build_profile_from_config(
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
             })
         }
         ModelArchitecture::CloverMoe => {
@@ -1917,6 +2165,41 @@ fn build_profile_from_config(
                 bundled_speculator_bytes,
                 bundled_speculator_label,
                 total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
+            })
+        }
+        ModelArchitecture::CohereAsrV2 => {
+            let cfg = cohere_asr_v2::CohereAsrV2Config::from_json_str(config_json, &source_label)
+                .map_err(|err| format!("cannot parse cohere_asr_v2 config: {err}"))?;
+            let max_len =
+                cohere_asr_v2::DEFAULT_MAX_LENGTH.min(cfg.decoder_config.max_position_embeddings);
+            Ok(ModelProfile {
+                source_label,
+                is_remote,
+                kind,
+                architecture,
+                quant_label,
+                max_position_embeddings: max_len,
+                full_attention_layers: 0,
+                kv_heads: cfg.decoder_config.num_key_value_heads,
+                head_dim: cfg.decoder_config.head_dim,
+                fixed_kv_bytes_per_token: Some(0),
+                gdn_layers: 0,
+                gdn_state_bytes_per_layer_bf16: 0,
+                gdn_state_bytes_per_layer_int8: 0,
+                self_spec_staging_bytes_per_lane: 0,
+                resident_weight_bytes,
+                joint_head_weight_bytes: 0,
+                disk_backed_weight_bytes: 0,
+                disk_backed_label: None,
+                non_expert_weight_bytes: None,
+                routed_expert_weight_bytes: None,
+                bundled_speculator_bytes: 0,
+                bundled_speculator_label: None,
+                total_download_bytes,
+                asr_per_chunk_workspace_bytes,
+                asr_per_stream_decoder_bytes,
             })
         }
     }
@@ -1967,6 +2250,14 @@ fn parse_index_referenced_shards(index_json: &str) -> Option<std::collections::H
 }
 
 fn local_safetensors_bytes(dir: &Path) -> u64 {
+    local_safetensors_bytes_inner(dir, false)
+}
+
+fn local_safetensors_bytes_for_arch(dir: &Path, arch: ModelArchitecture) -> u64 {
+    local_safetensors_bytes_inner(dir, arch == ModelArchitecture::CohereAsrV2)
+}
+
+fn local_safetensors_bytes_inner(dir: &Path, ignore_fp8_scales: bool) -> u64 {
     let active_shards = std::fs::read_to_string(dir.join("model.safetensors.index.json"))
         .ok()
         .and_then(|raw| parse_index_referenced_shards(&raw));
@@ -1986,6 +2277,9 @@ fn local_safetensors_bytes(dir: &Path) -> u64 {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             if fname == JOINT_HEAD_WEIGHTS_FILE {
+                continue;
+            }
+            if ignore_fp8_scales && fname == cohere_asr_v2::IGNORED_FP8_SCALES_FILENAME {
                 continue;
             }
             if let Some(ref set) = active_shards {
@@ -2221,6 +2515,8 @@ mod tests {
             bundled_speculator_bytes: 750 * MIB,
             bundled_speculator_label: Some("speculator/".to_string()),
             total_download_bytes: (resident_gib + 11) * GIB + 750 * MIB,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
         }
     }
 
@@ -2249,6 +2545,8 @@ mod tests {
             bundled_speculator_bytes: 0,
             bundled_speculator_label: None,
             total_download_bytes: 15 * GIB,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
         }
     }
 
@@ -3107,5 +3405,174 @@ mod tests {
             ModelArchitecture::CloverMoe
         );
         assert!(detect_architecture(&json!({"model_type": "unknown_arch"})).is_err());
+    }
+
+    #[test]
+    fn cohere_asr_v2_planner_excludes_fp8_scales_and_sets_zero_prefix_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("genie-plan-cohere-asr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp asr dir");
+
+        let nano_cfg = r#"{
+            "model_type": "cohere_asr_v2",
+            "architectures": ["CohereAsrV2ForConditionalGeneration"],
+            "vocab_size": 16384,
+            "tie_word_embeddings": true,
+            "is_encoder_decoder": true,
+            "pad_token_id": 2,
+            "bos_token_id": 4,
+            "eos_token_id": 3,
+            "decoder_start_token_id": 13764,
+            "encoder_config": {
+                "model_type": "cohere_asr_v2_encoder",
+                "hidden_size": 768,
+                "intermediate_size": 2304,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 8,
+                "num_mel_bins": 128,
+                "subsampling_conv_channels": 256,
+                "conv_kernel_size": 9
+            },
+            "decoder_config": {
+                "model_type": "cohere_asr_v2_decoder",
+                "vocab_size": 16384,
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "max_position_embeddings": 4096,
+                "pad_token_id": 2,
+                "bos_token_id": 4,
+                "eos_token_id": 3,
+                "encoder_hidden_size": 768
+            },
+            "alignment_head_config": {
+                "model_type": "cohere_asr_v2_alignment_head",
+                "hidden_size": 256,
+                "vocab_size": 14965,
+                "word_timestamp_layer": 8,
+                "word_boundary_layer": 18,
+                "kernel_size": 5,
+                "word_boundary_dilations": [1, 2, 4, 8]
+            }
+        }"#;
+        std::fs::write(dir.join("config.json"), nano_cfg).expect("write config.json");
+
+        // Write a tiny valid safetensors file containing one weight tensor (`4096` bytes).
+        let header = r#"{"encoder.final_norm.weight":{"dtype":"BF16","shape":[2048],"data_offsets":[0,4096]}}"#;
+        let mut st_bytes = Vec::new();
+        st_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(header.as_bytes());
+        st_bytes.resize(st_bytes.len() + 4096, 0u8);
+        std::fs::write(dir.join("model.safetensors"), &st_bytes).expect("write model.safetensors");
+
+        // Write a huge sibling `fp8_scales.safetensors` that MUST be ignored by planner accounting.
+        std::fs::write(
+            dir.join("fp8_scales.safetensors"),
+            vec![0u8; 4 * 1024 * 1024],
+        )
+        .expect("write fp8_scales.safetensors");
+
+        let profile = ModelProfile::from_local_dir(&dir).expect("cohere_asr_v2 local profile");
+        assert_eq!(profile.architecture, ModelArchitecture::CohereAsrV2);
+        assert_eq!(profile.kind, ModelKind::Transcription);
+        assert_eq!(
+            profile.max_position_embeddings,
+            cohere_asr_v2::DEFAULT_MAX_LENGTH
+        );
+        assert!(profile.asr_per_chunk_workspace_bytes > 0);
+        assert!(profile.asr_per_stream_decoder_bytes > 0);
+        assert_eq!(
+            profile.total_download_bytes,
+            st_bytes.len() as u64,
+            "fp8_scales.safetensors must be excluded from total_download_bytes"
+        );
+        assert!(
+            profile.resident_weight_bytes < 4 * 1024 * 1024,
+            "fp8_scales.safetensors must be excluded from resident_weight_bytes"
+        );
+
+        let host = mock_host(64, true);
+        let plan = plan_runtime(&host, &profile, &PlannerConstraints::default());
+        assert_eq!(plan.prefix_cache_budget_bytes, 0);
+        assert_eq!(plan.drafter_weight_bytes, 0);
+        assert_eq!(plan.kv_bytes_per_token, 0);
+        assert!(plan.fits_safe_budget);
+        assert!(plan.estimated_peak_uma_bytes > profile.resident_weight_bytes);
+        assert!(
+            plan.rationale
+                .iter()
+                .any(|r| r.contains("lookup_window = 0")),
+            "expected lookup_window = 0 rationale, got {:?}",
+            plan.rationale
+        );
+
+        let rendered = format_plan_report(&plan, "--model /tmp/asr");
+        assert!(rendered.contains("cohere_asr_v2"), "{rendered}");
+        assert!(rendered.contains("transcription"), "{rendered}");
+        assert!(
+            rendered.contains("genie transcribe --model /tmp/asr"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("prefix-cache hot    : 0 B"), "{rendered}");
+
+        // Remote metadata also ignores `fp8_scales.safetensors` and detects Transcription.
+        let spec = hub::parse_hf_repo_spec("CohereLabs/cohere-transcribe-2.0-nano").unwrap();
+        let remote = RemoteModelMetadata {
+            spec,
+            config_json: nano_cfg.to_string(),
+            index_json: None,
+            files: vec![
+                hub::RemoteRepoFile {
+                    path: "model.safetensors".to_string(),
+                    size_bytes: 900 * MIB,
+                },
+                hub::RemoteRepoFile {
+                    path: "fp8_scales.safetensors".to_string(),
+                    size_bytes: 50 * MIB,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+        let remote_profile =
+            ModelProfile::from_remote_metadata(&remote).expect("cohere_asr_v2 remote profile");
+        assert_eq!(remote_profile.architecture, ModelArchitecture::CohereAsrV2);
+        assert_eq!(remote_profile.kind, ModelKind::Transcription);
+        assert_eq!(remote_profile.total_download_bytes, 900 * MIB);
+        let remote_plan = plan_runtime(&host, &remote_profile, &PlannerConstraints::default());
+        assert_eq!(remote_plan.prefix_cache_budget_bytes, 0);
+        assert!(remote_plan.fits_safe_budget);
+
+        // Tight 8 GiB Mac: OS reserve is 2 GiB (usable = 6 GiB, post_os = 4 GiB, safe = 3.5 GiB).
+        // Auto-selected batch size for a 2.8 GiB ASR model must scale down so `fits_safe_budget` holds.
+        let tight_8g_host = mock_host(8, false);
+        let mut tight_asr = remote_profile.clone();
+        tight_asr.resident_weight_bytes = 2800 * MIB;
+        let tight_plan = plan_runtime(&tight_8g_host, &tight_asr, &PlannerConstraints::default());
+        assert!(
+            tight_plan.fits_safe_budget,
+            "8 GiB tight-UMA auto batch selection must never violate fits_safe_budget (peak={}, budget={})",
+            tight_plan.estimated_peak_uma_bytes,
+            tight_8g_host
+                .safe_budget_bytes()
+                .saturating_add(SCRATCH_RESERVE_BYTES),
+        );
+        assert!(
+            tight_plan.concurrency < cohere_asr_v2::DEFAULT_MAX_BATCH_CHUNKS,
+            "tight 8 GiB Mac should scale down auto batch concurrency below default {}, got {}",
+            cohere_asr_v2::DEFAULT_MAX_BATCH_CHUNKS,
+            tight_plan.concurrency
+        );
+        assert!(
+            tight_plan.estimated_peak_uma_bytes
+                <= tight_8g_host
+                    .safe_budget_bytes()
+                    .saturating_add(SCRATCH_RESERVE_BYTES)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
