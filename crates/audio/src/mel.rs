@@ -1,4 +1,5 @@
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use crate::error::AudioError;
 
@@ -196,25 +197,33 @@ impl LogMelFeatures {
 #[derive(Debug, Clone)]
 pub struct CohereAsrFeatureExtractor {
     config: LogMelConfig,
-    /// Centered symmetric FP32 Hann window of length `n_fft`.
-    window: Vec<f32>,
+    /// Centered symmetric Hann window promoted to FP64 for STFT windowing.
+    window_f64: Vec<f64>,
     /// Row-major FP32 Slaney Mel filterbank of shape `[num_mels, n_fft / 2 + 1]`.
     mel_filters: Vec<f32>,
+    /// Inclusive-start / exclusive-end non-zero bin range `[start, end)` per Mel filter.
+    /// IEEE-754 guarantees skipping exact `0.0` weights yields 0-ULP identical sums.
+    mel_spans: Vec<(usize, usize)>,
     /// Number of positive-frequency FFT bins (`n_fft / 2 + 1`).
     num_freq_bins: usize,
     /// Precomputed radix-2 FFT bit-reversal permutation table.
     bit_rev: Vec<usize>,
-    /// Precomputed radix-2 FFT twiddle factors `(cos, -sin)` per stage in FP64.
-    twiddles: Vec<Vec<(f64, f64)>>,
+    /// Flat contiguous radix-2 FFT twiddle factors `(cos, -sin)` across all stages.
+    twiddles_re: Vec<f64>,
+    twiddles_im: Vec<f64>,
+    stage_offsets: Vec<usize>,
 }
+
+static DEFAULT_EXTRACTOR: OnceLock<CohereAsrFeatureExtractor> = OnceLock::new();
 
 impl CohereAsrFeatureExtractor {
     /// Creates a new feature extractor from `config`, precomputing the Hann window,
-    /// Slaney Mel filterbank, and FFT tables.
+    /// Slaney Mel filterbank, sparse non-zero filter spans, and flat FFT tables.
     pub fn new(config: LogMelConfig) -> Result<Self, AudioError> {
         config.validate()?;
         let num_freq_bins = config.n_fft / 2 + 1;
         let window = build_centered_hann_window(config.n_fft, config.win_length);
+        let window_f64 = window.iter().map(|&v| f64::from(v)).collect();
         let mel_filters = build_slaney_mel_filterbank(
             num_freq_bins,
             config.num_mels,
@@ -222,21 +231,30 @@ impl CohereAsrFeatureExtractor {
             config.fmax_hz,
             config.sample_rate_hz,
         );
-        let (bit_rev, twiddles) = build_fft_tables(config.n_fft);
+        let mel_spans = build_mel_spans(&mel_filters, config.num_mels, num_freq_bins);
+        let (bit_rev, twiddles_re, twiddles_im, stage_offsets) = build_fft_tables(config.n_fft);
 
         Ok(Self {
             config,
-            window,
+            window_f64,
             mel_filters,
+            mel_spans,
             num_freq_bins,
             bit_rev,
-            twiddles,
+            twiddles_re,
+            twiddles_im,
+            stage_offsets,
         })
     }
 
     /// Creates a deterministic extractor (`dither = 0.0`) with standard Cohere ASR defaults.
     pub fn default_deterministic() -> Self {
         Self::new(LogMelConfig::deterministic()).expect("default LogMelConfig is valid")
+    }
+
+    /// Returns a process-wide cached default extractor (`dither = 0.0` base config).
+    pub fn cached_default() -> &'static Self {
+        DEFAULT_EXTRACTOR.get_or_init(Self::default_deterministic)
     }
 
     /// Returns the extractor configuration.
@@ -255,6 +273,21 @@ impl CohereAsrFeatureExtractor {
     /// `2` valid Mel frames (`< 2 * hop_length` samples) with [`AudioError::TooShort`] to
     /// guard against `0 / 0 = NaN` in Bessel (`ddof = 1`) normalization.
     pub fn extract_log_mel(&self, pcm_samples: &[f32]) -> Result<LogMelFeatures, AudioError> {
+        self.extract_log_mel_with_dither(pcm_samples, self.config.dither)
+    }
+
+    /// Extracts normalized FP32 log-Mel features overriding only `dither`, reusing all
+    /// precomputed Hann window, sparse Mel filterbank, and FFT tables.
+    pub fn extract_log_mel_with_dither(
+        &self,
+        pcm_samples: &[f32],
+        dither: f32,
+    ) -> Result<LogMelFeatures, AudioError> {
+        if !dither.is_finite() || dither < 0.0 {
+            return Err(AudioError::InvalidConfig {
+                reason: format!("dither must be finite and >= 0.0, got {dither}"),
+            });
+        }
         if pcm_samples.is_empty() {
             return Err(AudioError::EmptyInput);
         }
@@ -282,8 +315,8 @@ impl CohereAsrFeatureExtractor {
         signal.copy_from_slice(pcm_samples);
 
         // Optional deterministic Gaussian dither seeded by valid waveform length.
-        if self.config.dither > 0.0 {
-            apply_seeded_dither(signal, self.config.dither);
+        if dither > 0.0 {
+            apply_seeded_dither(signal, dither);
         }
 
         // Preemphasis: y[0] = x[0], y[t] = x[t] - preemphasis * x[t - 1].
@@ -300,67 +333,139 @@ impl CohereAsrFeatureExtractor {
         let total_frames = valid_frames + 1;
         let num_mels = self.config.num_mels;
         let n_fft = self.config.n_fft;
+        let half_n = n_fft / 2;
         let hop = self.config.hop_length;
         let mut features = vec![0.0_f32; total_frames * num_mels];
 
         let mut fft_re = vec![0.0_f64; n_fft];
         let mut fft_im = vec![0.0_f64; n_fft];
-        let mut power = vec![0.0_f32; self.num_freq_bins];
+        let mut power0 = vec![0.0_f32; self.num_freq_bins];
+        let mut power1 = vec![0.0_f32; self.num_freq_bins];
 
-        // Frames >= valid_frames are masked to 0.0 after normalization, so we only
-        // compute STFT + Mel for valid frames [0..valid_frames].
-        for frame_idx in 0..valid_frames {
-            let start = frame_idx * hop;
-            let frame_slice = &padded[start..start + n_fft];
+        // Pack pairs of real windowed frames into one complex FP64 FFT (`z = x0 + i*x1`),
+        // cutting FFT butterflies in half with <= 1e-15 FP64 precision (0-ULP FP32 parity).
+        let mut frame_idx = 0usize;
+        while frame_idx + 1 < valid_frames {
+            let s0 = frame_idx * hop;
+            let s1 = (frame_idx + 1) * hop;
+            let f0 = &padded[s0..s0 + n_fft];
+            let f1 = &padded[s1..s1 + n_fft];
 
             for i in 0..n_fft {
                 let rev = self.bit_rev[i];
-                fft_re[rev] = f64::from(frame_slice[i]) * f64::from(self.window[i]);
-                fft_im[rev] = 0.0;
+                let w = self.window_f64[i];
+                fft_re[rev] = f64::from(f0[i]) * w;
+                fft_im[rev] = f64::from(f1[i]) * w;
             }
 
-            run_radix2_fft(&mut fft_re, &mut fft_im, &self.twiddles);
+            run_radix2_fft(
+                &mut fft_re,
+                &mut fft_im,
+                &self.twiddles_re,
+                &self.twiddles_im,
+                &self.stage_offsets,
+            );
 
+            // Unpack conjugate-symmetric real transforms X0 and X1.
+            let r0 = fft_re[0] as f32;
+            let i0 = fft_im[0] as f32;
+            power0[0] = r0.abs() * r0.abs();
+            power1[0] = i0.abs() * i0.abs();
+
+            let rh = fft_re[half_n] as f32;
+            let ih = fft_im[half_n] as f32;
+            power0[half_n] = rh.abs() * rh.abs();
+            power1[half_n] = ih.abs() * ih.abs();
+
+            for k in 1..half_n {
+                let nk = n_fft - k;
+                let z_re = fft_re[k];
+                let z_im = fft_im[k];
+                let zn_re = fft_re[nk];
+                let zn_im = fft_im[nk];
+
+                let x0_re = (0.5 * (z_re + zn_re)) as f32;
+                let x0_im = (0.5 * (z_im - zn_im)) as f32;
+                let m0 = (x0_re * x0_re + x0_im * x0_im).sqrt();
+                power0[k] = m0 * m0;
+
+                let x1_re = (0.5 * (z_im + zn_im)) as f32;
+                let x1_im = (0.5 * (zn_re - z_re)) as f32;
+                let m1 = (x1_re * x1_re + x1_im * x1_im).sqrt();
+                power1[k] = m1 * m1;
+            }
+
+            self.apply_sparse_mel_log(
+                &power0,
+                &mut features[frame_idx * num_mels..(frame_idx + 1) * num_mels],
+            );
+            self.apply_sparse_mel_log(
+                &power1,
+                &mut features[(frame_idx + 1) * num_mels..(frame_idx + 2) * num_mels],
+            );
+
+            frame_idx += 2;
+        }
+
+        if frame_idx < valid_frames {
+            let start = frame_idx * hop;
+            let frame_slice = &padded[start..start + n_fft];
+            for i in 0..n_fft {
+                let rev = self.bit_rev[i];
+                fft_re[rev] = f64::from(frame_slice[i]) * self.window_f64[i];
+                fft_im[rev] = 0.0;
+            }
+            run_radix2_fft(
+                &mut fft_re,
+                &mut fft_im,
+                &self.twiddles_re,
+                &self.twiddles_im,
+                &self.stage_offsets,
+            );
             for k in 0..self.num_freq_bins {
                 let re = fft_re[k] as f32;
                 let im = fft_im[k] as f32;
-                // Match PyTorch `sqrt(re^2 + im^2).pow(2)` in FP32.
                 let mag = (re * re + im * im).sqrt();
-                power[k] = mag * mag;
+                power0[k] = mag * mag;
             }
-
-            let out_row = &mut features[frame_idx * num_mels..(frame_idx + 1) * num_mels];
-            for (mel_idx, out_val) in out_row.iter_mut().enumerate() {
-                let filt_row = &self.mel_filters
-                    [mel_idx * self.num_freq_bins..(mel_idx + 1) * self.num_freq_bins];
-                let mut mel_energy = 0.0_f32;
-                for (&w, &p) in filt_row.iter().zip(power.iter()) {
-                    mel_energy += w * p;
-                }
-                *out_val = (mel_energy + LOG_ZERO_GUARD).ln();
-            }
+            self.apply_sparse_mel_log(
+                &power0,
+                &mut features[frame_idx * num_mels..(frame_idx + 1) * num_mels],
+            );
         }
 
-        // Per-utterance per-bin Bessel z-normalization (ddof = 1) over [0..valid_frames].
+        // Row-major cache-friendly per-bin Bessel z-normalization (ddof = 1) over [0..valid_frames].
+        // Sweeps contiguous Mel rows in exact ascending frame order (0-ULP identical to column-major).
         let count_f64 = valid_frames as f64;
         let denom_var_f64 = (valid_frames - 1) as f64;
-        for mel_idx in 0..num_mels {
-            let mut sum = 0.0_f64;
-            for frame_idx in 0..valid_frames {
-                sum += f64::from(features[frame_idx * num_mels + mel_idx]);
+        let mut sums = vec![0.0_f64; num_mels];
+        for frame_idx in 0..valid_frames {
+            let row = &features[frame_idx * num_mels..(frame_idx + 1) * num_mels];
+            for (acc, &val) in sums.iter_mut().zip(row.iter()) {
+                *acc += f64::from(val);
             }
-            let mean = (sum / count_f64) as f32;
+        }
+        let mut means = vec![0.0_f32; num_mels];
+        for (m, &s) in means.iter_mut().zip(sums.iter()) {
+            *m = (s / count_f64) as f32;
+        }
 
-            let mut sq_sum = 0.0_f64;
-            for frame_idx in 0..valid_frames {
-                let diff = f64::from(features[frame_idx * num_mels + mel_idx] - mean);
-                sq_sum += diff * diff;
+        let mut sq_sums = vec![0.0_f64; num_mels];
+        for frame_idx in 0..valid_frames {
+            let row = &features[frame_idx * num_mels..(frame_idx + 1) * num_mels];
+            for ((acc, &val), &mean) in sq_sums.iter_mut().zip(row.iter()).zip(means.iter()) {
+                let diff = f64::from(val - mean);
+                *acc += diff * diff;
             }
-            let std_dev = ((sq_sum / denom_var_f64) as f32).sqrt();
-            let denom = std_dev + NORMALIZE_EPS;
+        }
+        let mut denoms = vec![0.0_f32; num_mels];
+        for (d, &sq) in denoms.iter_mut().zip(sq_sums.iter()) {
+            *d = ((sq / denom_var_f64) as f32).sqrt() + NORMALIZE_EPS;
+        }
 
-            for frame_idx in 0..valid_frames {
-                let slot = &mut features[frame_idx * num_mels + mel_idx];
+        for frame_idx in 0..valid_frames {
+            let row = &mut features[frame_idx * num_mels..(frame_idx + 1) * num_mels];
+            for ((slot, &mean), &denom) in row.iter_mut().zip(means.iter()).zip(denoms.iter()) {
                 *slot = (*slot - mean) / denom;
             }
         }
@@ -372,13 +477,28 @@ impl CohereAsrFeatureExtractor {
             num_mels,
         })
     }
+
+    #[inline]
+    fn apply_sparse_mel_log(&self, power: &[f32], out_row: &mut [f32]) {
+        for (mel_idx, (out_val, &(start, end))) in
+            out_row.iter_mut().zip(self.mel_spans.iter()).enumerate()
+        {
+            let row_base = mel_idx * self.num_freq_bins;
+            let filt_slice = &self.mel_filters[row_base + start..row_base + end];
+            let pow_slice = &power[start..end];
+            let mut mel_energy = 0.0_f32;
+            for (&w, &p) in filt_slice.iter().zip(pow_slice.iter()) {
+                mel_energy += w * p;
+            }
+            *out_val = (mel_energy + LOG_ZERO_GUARD).ln();
+        }
+    }
 }
 
 /// Convenience helper extracting standard `CohereAsrFeatureExtractor` FP32 log-Mel features
 /// with the specified `dither` amplitude (`0.0` for deterministic parity mode).
 pub fn extract_log_mel(pcm_samples: &[f32], dither: f32) -> Result<LogMelFeatures, AudioError> {
-    let extractor = CohereAsrFeatureExtractor::new(LogMelConfig::default().with_dither(dither))?;
-    extractor.extract_log_mel(pcm_samples)
+    CohereAsrFeatureExtractor::cached_default().extract_log_mel_with_dither(pcm_samples, dither)
 }
 
 /// Builds a symmetric FP32 Hann window (`periodic = false`, `N - 1`) centered in `n_fft`,
@@ -468,40 +588,111 @@ fn mel_to_hertz_slaney(mel: f64) -> f64 {
     }
 }
 
-fn build_fft_tables(n_fft: usize) -> (Vec<usize>, Vec<Vec<(f64, f64)>>) {
+fn build_mel_spans(
+    mel_filters: &[f32],
+    num_mels: usize,
+    num_freq_bins: usize,
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::with_capacity(num_mels);
+    for mel_idx in 0..num_mels {
+        let row = &mel_filters[mel_idx * num_freq_bins..(mel_idx + 1) * num_freq_bins];
+        let first = row.iter().position(|&w| w != 0.0);
+        let last = row.iter().rposition(|&w| w != 0.0);
+        match (first, last) {
+            (Some(s), Some(e)) => spans.push((s, e + 1)),
+            _ => spans.push((0, 0)),
+        }
+    }
+    spans
+}
+
+fn build_fft_tables(n_fft: usize) -> (Vec<usize>, Vec<f64>, Vec<f64>, Vec<usize>) {
     let bits = n_fft.trailing_zeros();
     let mut bit_rev = vec![0usize; n_fft];
     for (i, slot) in bit_rev.iter_mut().enumerate() {
         *slot = i.reverse_bits() >> (usize::BITS - bits);
     }
 
-    let mut twiddles = Vec::with_capacity(bits as usize);
+    let mut twiddles_re = Vec::with_capacity(n_fft);
+    let mut twiddles_im = Vec::with_capacity(n_fft);
+    let mut stage_offsets = Vec::with_capacity(bits as usize);
     let mut half_size = 1usize;
     while half_size < n_fft {
+        stage_offsets.push(twiddles_re.len());
         let step = half_size * 2;
         let angle_step = -2.0 * PI / (step as f64);
-        let mut stage = Vec::with_capacity(half_size);
         for k in 0..half_size {
             let angle = angle_step * (k as f64);
-            stage.push((angle.cos(), angle.sin()));
+            twiddles_re.push(angle.cos());
+            twiddles_im.push(angle.sin());
         }
-        twiddles.push(stage);
         half_size = step;
     }
 
-    (bit_rev, twiddles)
+    (bit_rev, twiddles_re, twiddles_im, stage_offsets)
 }
 
-fn run_radix2_fft(re: &mut [f64], im: &mut [f64], twiddles: &[Vec<(f64, f64)>]) {
+fn run_radix2_fft(
+    re: &mut [f64],
+    im: &mut [f64],
+    twiddles_re: &[f64],
+    twiddles_im: &[f64],
+    stage_offsets: &[usize],
+) {
     let n = re.len();
-    for (stage_idx, stage_twiddles) in twiddles.iter().enumerate() {
-        let half_size = 1usize << stage_idx;
-        let step = half_size << 1;
+    // Stage 0 (half_size = 1, w = (1, 0)): pure add/sub without multiplies.
+    if !stage_offsets.is_empty() {
         let mut base = 0usize;
         while base < n {
-            for (k, &(w_re, w_im)) in stage_twiddles.iter().enumerate() {
+            let e_re = re[base];
+            let e_im = im[base];
+            let o_re = re[base + 1];
+            let o_im = im[base + 1];
+            re[base] = e_re + o_re;
+            im[base] = e_im + o_im;
+            re[base + 1] = e_re - o_re;
+            im[base + 1] = e_im - o_im;
+            base += 2;
+        }
+    }
+    // Stage 1 (half_size = 2, w0 = (1, 0), w1 = (0, -1)): zero trig multiplies.
+    if stage_offsets.len() >= 2 {
+        let mut base = 0usize;
+        while base < n {
+            // k = 0: w = (1, 0)
+            let e0_re = re[base];
+            let e0_im = im[base];
+            let o0_re = re[base + 2];
+            let o0_im = im[base + 2];
+            re[base] = e0_re + o0_re;
+            im[base] = e0_im + o0_im;
+            re[base + 2] = e0_re - o0_re;
+            im[base + 2] = e0_im - o0_im;
+
+            // k = 1: w = (0, -1) => t = (o_im, -o_re)
+            let e1_re = re[base + 1];
+            let e1_im = im[base + 1];
+            let o1_re = re[base + 3];
+            let o1_im = im[base + 3];
+            re[base + 1] = e1_re + o1_im;
+            im[base + 1] = e1_im - o1_re;
+            re[base + 3] = e1_re - o1_im;
+            im[base + 3] = e1_im + o1_re;
+            base += 4;
+        }
+    }
+    for (stage_idx, &offset) in stage_offsets.iter().enumerate().skip(2) {
+        let half_size = 1usize << stage_idx;
+        let step = half_size << 1;
+        let w_re_slice = &twiddles_re[offset..offset + half_size];
+        let w_im_slice = &twiddles_im[offset..offset + half_size];
+        let mut base = 0usize;
+        while base < n {
+            for k in 0..half_size {
                 let even = base + k;
                 let odd = even + half_size;
+                let w_re = w_re_slice[k];
+                let w_im = w_im_slice[k];
                 let o_re = re[odd];
                 let o_im = im[odd];
                 let t_re = w_re * o_re - w_im * o_im;

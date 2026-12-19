@@ -622,12 +622,15 @@ impl ModelProfile {
                         .max(8.0) as usize;
                     let max_mel_t = max_mel_frames.div_ceil(8).saturating_mul(8);
                     let max_enc_t = max_mel_t / 8;
-                    asr_per_chunk_workspace_bytes =
-                        cohere_asr_v2::encoder_workspace_bytes(&cfg, 1, max_mel_t, true, true);
                     let max_len = cohere_asr_v2::DEFAULT_MAX_LENGTH
                         .min(cfg.decoder_config.max_position_embeddings);
+                    asr_per_chunk_workspace_bytes =
+                        cohere_asr_v2::encoder_workspace_bytes(&cfg, 1, max_mel_t, true, true)
+                            .saturating_add(cohere_asr_v2::decoder_per_chunk_workspace_bytes(
+                                &cfg, max_enc_t, max_len,
+                            ));
                     asr_per_stream_decoder_bytes =
-                        cohere_asr_v2::decoder_workspace_bytes(&cfg, max_enc_t, max_len);
+                        cohere_asr_v2::decoder_fixed_overhead_bytes(&cfg);
                 }
             }
             ModelArchitecture::MiniCpm5Moe | ModelArchitecture::Qwen35 => {}
@@ -1145,12 +1148,12 @@ fn plan_asr_runtime(
         max_batch_chunks.min(requested_conc).max(1)
     };
 
-    let encoder_scratch_bytes =
+    let batch_workspace_bytes =
         (max_batch_chunks as u64).saturating_mul(model.asr_per_chunk_workspace_bytes);
-    let decoder_static_kv_bytes = model.asr_per_stream_decoder_bytes;
+    let decoder_fixed_bytes = model.asr_per_stream_decoder_bytes;
     let estimated_peak_uma_bytes = effective_weight_bytes
-        .saturating_add(encoder_scratch_bytes)
-        .saturating_add(decoder_static_kv_bytes);
+        .saturating_add(batch_workspace_bytes)
+        .saturating_add(decoder_fixed_bytes);
     let fits_safe_budget =
         estimated_peak_uma_bytes <= post_os_uma_budget && effective_weight_bytes <= safe_budget;
     let remaining_system_uma_bytes = host
@@ -1159,11 +1162,11 @@ fn plan_asr_runtime(
 
     let mut rationale = vec![
         format!(
-            "ASR encoder-decoder: {} weights + {} encoder/alignment scratch ({}x 35s chunks) + {} static cross-KV/decoder workspace",
+            "ASR encoder-decoder: {} weights + {} batched workspace ({}x 35s chunks) + {} fixed decoder scratch",
             hub::format_bytes(effective_weight_bytes),
-            hub::format_bytes(encoder_scratch_bytes),
+            hub::format_bytes(batch_workspace_bytes),
             max_batch_chunks,
-            hub::format_bytes(decoder_static_kv_bytes),
+            hub::format_bytes(decoder_fixed_bytes),
         ),
         "Prefix cache disabled (prefix_cache_budget = 0) and speculative lookup disabled (lookup_window = 0)".to_string(),
     ];

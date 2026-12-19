@@ -15,16 +15,21 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use audio::{decode_audio_owned_with_hint, AudioError, DecodeOptions};
+use audio::{
+    decode_audio_owned_with_hint, split_audio_chunks_with_config, AudioError, ChunkConfig,
+    CohereAsrFeatureExtractor, DecodeOptions,
+};
 use cohere_asr_v2::{
-    AlignOptions, AlignmentResult, CohereAsrV2Model, CohereAsrV2PlanningBytes, CohereModelError,
-    CohereRuntimeOptions, TimestampResolution, TranscribeOptions, TranscriptMode,
-    TranscriptionResult, DEFAULT_MAX_BATCH_CHUNKS, SUPPORTED_LANGUAGES,
+    prepare_audio_chunks_with_extractor, AlignOptions, AlignmentResult, CohereAsrV2Model,
+    CohereAsrV2PlanningBytes, CohereModelError, CohereRuntimeOptions, PreparedAudioChunk,
+    TimestampResolution, TranscribeOptions, TranscriptMode, TranscriptionResult,
+    DEFAULT_MAX_BATCH_CHUNKS, SUPPORTED_LANGUAGES,
 };
 
 use crate::error::EngineError;
@@ -34,6 +39,11 @@ use crate::startup_log::{
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
+/// Upper bound on how long the GPU worker waits for sibling `Transcribe`
+/// requests that are already inside fast log-Mel extraction (`~1-3 ms` per
+/// `<= 35 s` chunk) to join a coalesced batch. Ensures an unexpected CPU stall
+/// can never hold up an idle GPU.
+const MAX_MEL_COALESCE_TIMEOUT: Duration = Duration::from_millis(8);
 
 /// Return `true` when `directory` contains a `cohere_asr_v2` checkpoint.
 pub fn is_cohere_asr_v2_directory(directory: &Path) -> bool {
@@ -293,6 +303,7 @@ fn map_model_error_for_caller(
 
 struct TranscribeWork {
     pcm: Vec<f32>,
+    prepared: Option<Vec<PreparedAudioChunk>>,
     estimated_chunks: usize,
     options: TranscribeOptions,
     cancel: Arc<AtomicBool>,
@@ -301,6 +312,7 @@ struct TranscribeWork {
 
 struct AlignWork {
     pcm: Vec<f32>,
+    prepared: Option<Vec<PreparedAudioChunk>>,
     text: String,
     options: AlignOptions,
     cancel: Arc<AtomicBool>,
@@ -355,10 +367,56 @@ struct AsrQueue {
 
 struct AsrEngineInner {
     info: AsrEngineInfo,
+    default_dither: f32,
     decode_options: DecodeOptions,
+    chunk_config: ChunkConfig,
+    extractor: Option<Arc<CohereAsrFeatureExtractor>>,
+    preparing_count: Arc<AtomicUsize>,
     intake: Arc<(Mutex<AsrQueue>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
     closed: Arc<AtomicBool>,
+}
+
+/// RAII guard tracking concurrent caller threads actively decoding audio and
+/// extracting log-Mel features so the GPU worker can coalesce in-flight bursts
+/// without any idle sleep or magic timer.
+struct PreparingGuard<'a> {
+    counter: &'a AtomicUsize,
+    intake: &'a (Mutex<AsrQueue>, Condvar),
+    active: bool,
+}
+
+impl<'a> PreparingGuard<'a> {
+    fn enter(counter: &'a AtomicUsize, intake: &'a (Mutex<AsrQueue>, Condvar)) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter,
+            intake,
+            active: true,
+        }
+    }
+
+    fn finish_under_lock(mut self, cvar: &Condvar) {
+        if self.active {
+            self.active = false;
+            if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for PreparingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let (lock, cvar) = self.intake;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+                cvar.notify_one();
+            }
+        }
+    }
 }
 
 /// Cloneable, thread-safe handle to a resident `cohere_asr_v2` speech engine.
@@ -426,8 +484,16 @@ impl AsrEngine {
         let intake_for_worker = Arc::clone(&intake);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_for_worker = Arc::clone(&closed);
+        let preparing_count = Arc::new(AtomicUsize::new(0));
+        let preparing_for_worker = Arc::clone(&preparing_count);
 
-        let (ready_tx, ready_rx) = sync_channel::<Result<AsrEngineInfo, EngineError>>(1);
+        type ReadyPayload = (
+            AsrEngineInfo,
+            f32,
+            ChunkConfig,
+            Arc<CohereAsrFeatureExtractor>,
+        );
+        let (ready_tx, ready_rx) = sync_channel::<Result<ReadyPayload, EngineError>>(1);
 
         let worker = std::thread::Builder::new()
             .name("genie-asr".to_string())
@@ -454,6 +520,19 @@ impl AsrEngine {
                 }
 
                 let fe = &model.processor_config().feature_extractor;
+                let default_dither = if fe.dither.is_finite() && fe.dither >= 0.0 {
+                    fe.dither
+                } else {
+                    0.0
+                };
+                let chunk_config = model.chunk_config();
+                let extractor = match CohereAsrFeatureExtractor::new(model.log_mel_config()) {
+                    Ok(ext) => Arc::new(ext),
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(EngineError::Model(err.to_string())));
+                        return;
+                    }
+                };
                 let max_chunk_samples = ((fe.max_audio_clip_s * f64::from(fe.sampling_rate))
                     .round()
                     .max(1.0)) as usize;
@@ -490,7 +569,10 @@ impl AsrEngine {
                 }
                 .emit();
 
-                if ready_tx.send(Ok(info)).is_err() {
+                if ready_tx
+                    .send(Ok((info, default_dither, chunk_config, extractor)))
+                    .is_err()
+                {
                     return;
                 }
 
@@ -498,6 +580,7 @@ impl AsrEngine {
                     model,
                     max_batch_chunks,
                     intake_for_worker,
+                    &preparing_for_worker,
                     &closed_for_worker,
                 );
             })
@@ -505,8 +588,8 @@ impl AsrEngine {
                 EngineError::Device(format!("cannot start the ASR execution thread: {error}"))
             })?;
 
-        let info = match ready_rx.recv() {
-            Ok(Ok(info)) => info,
+        let (info, default_dither, chunk_config, extractor) = match ready_rx.recv() {
+            Ok(Ok(ready)) => ready,
             Ok(Err(error)) => {
                 let _ = worker.join();
                 return Err(error);
@@ -520,7 +603,11 @@ impl AsrEngine {
         Ok(Self {
             inner: Arc::new(AsrEngineInner {
                 info,
+                default_dither,
                 decode_options,
+                chunk_config,
+                extractor: Some(extractor),
+                preparing_count,
                 intake,
                 worker: Mutex::new(Some(worker)),
                 closed,
@@ -533,8 +620,15 @@ impl AsrEngine {
         &self.inner.info
     }
 
-    /// Decode encoded audio bytes on the caller thread, enqueue onto the
-    /// serialized Metal worker, and return the completed transcription.
+    /// Default feature-extractor dither read from `processor_config.json`
+    /// (`1e-5` on Cohere Transcribe 2.0 / Nano).
+    pub fn default_dither(&self) -> f32 {
+        self.inner.default_dither
+    }
+
+    /// Decode encoded audio bytes and extract log-Mel features on the caller
+    /// thread, enqueue onto the serialized Metal worker, and return the
+    /// completed transcription.
     pub fn transcribe(
         &self,
         request: AsrTranscribeRequest,
@@ -547,6 +641,11 @@ impl AsrEngine {
         validate_dither(request.dither)?;
         let language = validate_language_opt(request.language.as_deref())?;
         let ext_hint = extension_hint_from_filename(request.filename.as_deref());
+
+        // Decode audio and split into quiet-point chunks BEFORE entering
+        // `PreparingGuard`, so a slow multi-second MP3/M4A decode or a long
+        // multi-chunk recording never signals `preparing_count` to the GPU
+        // worker or stalls a ready short request.
         let decoded =
             decode_audio_owned_with_hint(request.audio, ext_hint, &self.inner.decode_options)
                 .map_err(AsrError::Audio)?;
@@ -554,14 +653,50 @@ impl AsrEngine {
             return Err(AsrError::Cancelled);
         }
 
-        let estimated_chunks = decoded
-            .samples
-            .len()
-            .div_ceil(self.inner.info.max_chunk_samples.max(1))
-            .max(1);
+        let (pcm, prepared, estimated_chunks, prep_guard) = if let Some(extractor) =
+            &self.inner.extractor
+        {
+            let audio_chunks =
+                split_audio_chunks_with_config(&decoded.samples, self.inner.chunk_config)
+                    .map_err(AsrError::Audio)?;
+            let chunk_count = audio_chunks.len();
+            let prep_guard = if chunk_count > 0 && chunk_count < self.inner.info.max_batch_chunks {
+                Some(PreparingGuard::enter(
+                    &self.inner.preparing_count,
+                    &self.inner.intake,
+                ))
+            } else {
+                None
+            };
+            let mut prepared_chunks = Vec::with_capacity(chunk_count);
+            for chunk in audio_chunks {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(AsrError::Cancelled);
+                }
+                let features = extractor
+                    .extract_log_mel_with_dither(chunk.samples, request.dither)
+                    .map_err(AsrError::Audio)?;
+                prepared_chunks.push(PreparedAudioChunk {
+                    features,
+                    sample_count: chunk.samples.len(),
+                    timestamp_offset_secs: chunk.timestamp_offset_secs,
+                });
+            }
+            let count = prepared_chunks.len().max(1);
+            (Vec::new(), Some(prepared_chunks), count, prep_guard)
+        } else {
+            let count = decoded
+                .samples
+                .len()
+                .div_ceil(self.inner.info.max_chunk_samples.max(1))
+                .max(1);
+            (decoded.samples, None, count, None)
+        };
+
         let (reply_tx, reply_rx) = sync_channel(1);
         let work = AsrWorkItem::Transcribe(TranscribeWork {
-            pcm: decoded.samples,
+            pcm,
+            prepared,
             estimated_chunks,
             options: TranscribeOptions {
                 language,
@@ -576,15 +711,16 @@ impl AsrEngine {
             cancel,
             reply: reply_tx,
         });
-        self.enqueue(work)?;
+        self.enqueue_with_prep(work, prep_guard)?;
         reply_rx
             .recv()
             .unwrap_or(Err(AsrError::Engine(EngineError::WorkerGone)))
     }
 
-    /// Decode encoded audio bytes on the caller thread, enqueue onto the
-    /// serialized Metal worker, and run standalone encoder-only forced alignment
-    /// (early-exiting at layer `8` for `80ms` or layer `18`/`24` for `10ms`).
+    /// Decode encoded audio bytes and extract log-Mel features on the caller
+    /// thread, enqueue onto the serialized Metal worker, and run standalone
+    /// encoder-only forced alignment (early-exiting at layer `8` for `80ms` or
+    /// layer `18`/`24` for `10ms`).
     pub fn align(
         &self,
         request: AsrAlignRequest,
@@ -601,6 +737,9 @@ impl AsrEngine {
         validate_dither(request.dither)?;
         let language = validate_language_opt(request.language.as_deref())?;
         let ext_hint = extension_hint_from_filename(request.filename.as_deref());
+
+        // `Align` items are never coalesced into `Transcribe` batches, so do
+        // not touch `preparing_count` while preparing an alignment request.
         let decoded =
             decode_audio_owned_with_hint(request.audio, ext_hint, &self.inner.decode_options)
                 .map_err(AsrError::Audio)?;
@@ -608,9 +747,25 @@ impl AsrEngine {
             return Err(AsrError::Cancelled);
         }
 
+        let (pcm, prepared) = if let Some(extractor) = &self.inner.extractor {
+            let mut is_cancelled = || cancel.load(Ordering::SeqCst);
+            let chunks = prepare_audio_chunks_with_extractor(
+                &decoded.samples,
+                self.inner.chunk_config,
+                extractor,
+                request.dither,
+                &mut is_cancelled,
+            )
+            .map_err(map_model_error)?;
+            (Vec::new(), Some(chunks))
+        } else {
+            (decoded.samples, None)
+        };
+
         let (reply_tx, reply_rx) = sync_channel(1);
         let work = AsrWorkItem::Align(AlignWork {
-            pcm: decoded.samples,
+            pcm,
+            prepared,
             text: request.text,
             options: AlignOptions {
                 language,
@@ -620,15 +775,22 @@ impl AsrEngine {
             cancel,
             reply: reply_tx,
         });
-        self.enqueue(work)?;
+        self.enqueue_with_prep(work, None)?;
         reply_rx
             .recv()
             .unwrap_or(Err(AsrError::Engine(EngineError::WorkerGone)))
     }
 
-    fn enqueue(&self, item: AsrWorkItem) -> Result<(), AsrError> {
+    fn enqueue_with_prep(
+        &self,
+        item: AsrWorkItem,
+        prep_guard: Option<PreparingGuard<'_>>,
+    ) -> Result<(), AsrError> {
         let (lock, cvar) = &*self.inner.intake;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prep_guard) = prep_guard {
+            prep_guard.finish_under_lock(cvar);
+        }
         if guard.closed || self.inner.closed.load(Ordering::SeqCst) {
             return Err(AsrError::Engine(EngineError::WorkerGone));
         }
@@ -707,6 +869,42 @@ trait AsrExecutor {
         opts: &AlignOptions,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<AlignmentResult, CohereModelError>;
+
+    fn transcribe_prepared_single(
+        &mut self,
+        chunks: &[PreparedAudioChunk],
+        opts: &TranscribeOptions,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<TranscriptionResult, CohereModelError> {
+        let _ = (chunks, opts, is_cancelled);
+        Err(CohereModelError::InvalidArgument {
+            reason: "prepared transcription unsupported by executor".to_string(),
+        })
+    }
+
+    fn transcribe_prepared_batch(
+        &mut self,
+        batch: &[(&[PreparedAudioChunk], &TranscribeOptions)],
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<TranscriptionResult>, CohereModelError> {
+        let _ = (batch, is_cancelled);
+        Err(CohereModelError::InvalidArgument {
+            reason: "prepared batch transcription unsupported by executor".to_string(),
+        })
+    }
+
+    fn align_prepared_single(
+        &mut self,
+        chunks: &[PreparedAudioChunk],
+        text: &str,
+        opts: &AlignOptions,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<AlignmentResult, CohereModelError> {
+        let _ = (chunks, text, opts, is_cancelled);
+        Err(CohereModelError::InvalidArgument {
+            reason: "prepared alignment unsupported by executor".to_string(),
+        })
+    }
 }
 
 impl AsrExecutor for CohereAsrV2Model {
@@ -736,21 +934,50 @@ impl AsrExecutor for CohereAsrV2Model {
     ) -> Result<AlignmentResult, CohereModelError> {
         self.align_pcm(pcm, text, opts, is_cancelled)
     }
+
+    fn transcribe_prepared_single(
+        &mut self,
+        chunks: &[PreparedAudioChunk],
+        opts: &TranscribeOptions,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<TranscriptionResult, CohereModelError> {
+        self.transcribe_prepared_chunks(chunks, opts, is_cancelled)
+    }
+
+    fn transcribe_prepared_batch(
+        &mut self,
+        batch: &[(&[PreparedAudioChunk], &TranscribeOptions)],
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<TranscriptionResult>, CohereModelError> {
+        self.transcribe_batch_prepared(batch, is_cancelled)
+    }
+
+    fn align_prepared_single(
+        &mut self,
+        chunks: &[PreparedAudioChunk],
+        text: &str,
+        opts: &AlignOptions,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<AlignmentResult, CohereModelError> {
+        self.align_prepared_chunks(chunks, text, opts, is_cancelled)
+    }
 }
 
 fn serve_asr(
     model: CohereAsrV2Model,
     max_batch_chunks: usize,
     intake: Arc<(Mutex<AsrQueue>, Condvar)>,
+    preparing_count: &AtomicUsize,
     closed: &AtomicBool,
 ) {
-    serve_asr_with_executor(model, max_batch_chunks, intake, closed);
+    serve_asr_with_executor(model, max_batch_chunks, intake, preparing_count, closed);
 }
 
 fn serve_asr_with_executor<E: AsrExecutor>(
     mut executor: E,
     max_batch_chunks: usize,
     intake: Arc<(Mutex<AsrQueue>, Condvar)>,
+    preparing_count: &AtomicUsize,
     closed: &AtomicBool,
 ) {
     struct CloseOnDrop<'a> {
@@ -800,44 +1027,82 @@ fn serve_asr_with_executor<E: AsrExecutor>(
             AsrWorkItem::Align(work) => {
                 let mut is_cancelled =
                     || work.cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst);
-                let result = executor
-                    .align_single(&work.pcm, &work.text, &work.options, &mut is_cancelled)
-                    .map_err(|err| map_model_error_for_caller(err, &work.cancel, closed));
+                let result = if let Some(prepared) = work.prepared.as_deref() {
+                    executor.align_prepared_single(
+                        prepared,
+                        &work.text,
+                        &work.options,
+                        &mut is_cancelled,
+                    )
+                } else {
+                    executor.align_single(&work.pcm, &work.text, &work.options, &mut is_cancelled)
+                }
+                .map_err(|err| map_model_error_for_caller(err, &work.cancel, closed));
                 let _ = work.reply.send(result);
             }
             AsrWorkItem::Transcribe(first_work) => {
-                // Opportunistically batch additional already-queued transcription
-                // requests up to `max_batch_chunks` so concurrent bursts share one
-                // batched FastConformer encoder pass without adding artificial wait.
+                // Coalesce already-queued transcription requests — and when sibling
+                // caller threads are actively finishing fast Mel extraction
+                // (`preparing_count > 0` for `< max_batch_chunks` requests), wait
+                // on the condvar up to `MAX_MEL_COALESCE_TIMEOUT` (zero idle sleep
+                // when `preparing_count == 0`) so concurrent bursts enter one
+                // batched GPU pass without ever risking head-of-line GPU stalls.
                 let mut batch = vec![first_work];
                 let mut batch_chunks = batch[0].estimated_chunks;
                 {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while batch_chunks < max_batch_chunks {
-                        let Some(front) = guard.entries.front() else {
-                            break;
-                        };
-                        if front.is_cancelled() {
-                            if let Some(cancelled) = guard.entries.pop_front() {
-                                cancelled.finish_cancelled();
+                    let mut coalesce_deadline: Option<Instant> = None;
+                    loop {
+                        while batch_chunks < max_batch_chunks {
+                            let Some(front) = guard.entries.front() else {
+                                break;
+                            };
+                            if front.is_cancelled() {
+                                if let Some(cancelled) = guard.entries.pop_front() {
+                                    cancelled.finish_cancelled();
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        match front {
-                            AsrWorkItem::Transcribe(next_work)
-                                if batch_chunks.saturating_add(next_work.estimated_chunks)
-                                    <= max_batch_chunks =>
-                            {
-                                if let Some(AsrWorkItem::Transcribe(work)) =
-                                    guard.entries.pop_front()
+                            match front {
+                                AsrWorkItem::Transcribe(next_work)
+                                    if batch_chunks.saturating_add(next_work.estimated_chunks)
+                                        <= max_batch_chunks =>
                                 {
-                                    batch_chunks =
-                                        batch_chunks.saturating_add(work.estimated_chunks);
-                                    batch.push(work);
+                                    if let Some(AsrWorkItem::Transcribe(work)) =
+                                        guard.entries.pop_front()
+                                    {
+                                        batch_chunks =
+                                            batch_chunks.saturating_add(work.estimated_chunks);
+                                        batch.push(work);
+                                    }
+                                }
+                                _ => {
+                                    // Non-transcribe or oversized item at head: stop coalescing.
+                                    batch_chunks = max_batch_chunks;
+                                    break;
                                 }
                             }
-                            _ => break,
                         }
+                        if batch_chunks >= max_batch_chunks
+                            || preparing_count.load(Ordering::Acquire) == 0
+                            || guard.closed
+                            || closed.load(Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        let deadline = *coalesce_deadline
+                            .get_or_insert_with(|| Instant::now() + MAX_MEL_COALESCE_TIMEOUT);
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next_guard, _) = cvar
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
                     }
                 }
 
@@ -845,22 +1110,44 @@ fn serve_asr_with_executor<E: AsrExecutor>(
                     let work = batch.pop().expect("single work item");
                     let mut is_cancelled =
                         || work.cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst);
-                    let result = executor
-                        .transcribe_single(&work.pcm, &work.options, &mut is_cancelled)
-                        .map_err(|err| map_model_error_for_caller(err, &work.cancel, closed));
+                    let result = if let Some(prepared) = work.prepared.as_deref() {
+                        executor.transcribe_prepared_single(
+                            prepared,
+                            &work.options,
+                            &mut is_cancelled,
+                        )
+                    } else {
+                        executor.transcribe_single(&work.pcm, &work.options, &mut is_cancelled)
+                    }
+                    .map_err(|err| map_model_error_for_caller(err, &work.cancel, closed));
                     let _ = work.reply.send(result);
                 } else {
-                    let batch_refs: Vec<(&[f32], &TranscribeOptions)> = batch
-                        .iter()
-                        .map(|w| (w.pcm.as_slice(), &w.options))
-                        .collect();
+                    let all_prepared = batch.iter().all(|w| w.prepared.is_some());
                     let cancels: Vec<Arc<AtomicBool>> =
                         batch.iter().map(|w| Arc::clone(&w.cancel)).collect();
                     let mut is_cancelled = || {
                         closed.load(Ordering::SeqCst)
                             || cancels.iter().all(|c| c.load(Ordering::SeqCst))
                     };
-                    match executor.transcribe_batch(&batch_refs, &mut is_cancelled) {
+                    let batch_outcome = if all_prepared {
+                        let prep_refs: Vec<(&[PreparedAudioChunk], &TranscribeOptions)> = batch
+                            .iter()
+                            .map(|w| {
+                                (
+                                    w.prepared.as_deref().expect("all_prepared checked"),
+                                    &w.options,
+                                )
+                            })
+                            .collect();
+                        executor.transcribe_prepared_batch(&prep_refs, &mut is_cancelled)
+                    } else {
+                        let batch_refs: Vec<(&[f32], &TranscribeOptions)> = batch
+                            .iter()
+                            .map(|w| (w.pcm.as_slice(), &w.options))
+                            .collect();
+                        executor.transcribe_batch(&batch_refs, &mut is_cancelled)
+                    };
+                    match batch_outcome {
                         Ok(results) => {
                             for (work, res) in batch.into_iter().zip(results) {
                                 if work.cancel.load(Ordering::SeqCst) {
@@ -951,10 +1238,18 @@ mod tests {
             Condvar::new(),
         ));
         let closed = Arc::new(AtomicBool::new(false));
+        let preparing_count = Arc::new(AtomicUsize::new(0));
         let intake_worker = Arc::clone(&intake);
+        let preparing_worker = Arc::clone(&preparing_count);
         let closed_worker = Arc::clone(&closed);
         let worker = std::thread::spawn(move || {
-            serve_asr_with_executor(executor, max_batch_chunks, intake_worker, &closed_worker);
+            serve_asr_with_executor(
+                executor,
+                max_batch_chunks,
+                intake_worker,
+                &preparing_worker,
+                &closed_worker,
+            );
         });
         AsrEngine {
             inner: Arc::new(AsrEngineInner {
@@ -964,7 +1259,11 @@ mod tests {
                     max_concurrency: max_batch_chunks,
                     max_chunk_samples: 560_000,
                 },
+                default_dither: 0.0,
                 decode_options: DecodeOptions::default(),
+                chunk_config: ChunkConfig::default(),
+                extractor: None,
+                preparing_count,
                 intake,
                 worker: Mutex::new(Some(worker)),
                 closed,
@@ -1426,6 +1725,187 @@ mod tests {
             Err(AsrError::Audio(AudioError::TooLong { .. }))
         ));
 
+        engine.shutdown();
+    }
+
+    #[test]
+    fn slow_prep_and_align_do_not_stall_ready_transcribe() {
+        struct ImmediateExecutor;
+        impl AsrExecutor for ImmediateExecutor {
+            fn transcribe_single(
+                &mut self,
+                _pcm: &[f32],
+                _opts: &TranscribeOptions,
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<TranscriptionResult, CohereModelError> {
+                Ok(TranscriptionResult {
+                    text: "ready".to_string(),
+                    language: Some("en".to_string()),
+                    duration_secs: 0.1,
+                    words: Vec::new(),
+                    segments: Vec::new(),
+                    alignment_error: None,
+                })
+            }
+            fn transcribe_batch(
+                &mut self,
+                batch: &[(&[f32], &TranscribeOptions)],
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<Vec<TranscriptionResult>, CohereModelError> {
+                Ok(batch
+                    .iter()
+                    .map(|_| TranscriptionResult {
+                        text: "batch".to_string(),
+                        language: Some("en".to_string()),
+                        duration_secs: 0.1,
+                        words: Vec::new(),
+                        segments: Vec::new(),
+                        alignment_error: None,
+                    })
+                    .collect())
+            }
+            fn align_single(
+                &mut self,
+                _pcm: &[f32],
+                _text: &str,
+                _opts: &AlignOptions,
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<AlignmentResult, CohereModelError> {
+                Ok(AlignmentResult {
+                    words: Vec::new(),
+                    unaligned_words: Vec::new(),
+                    alignment_error: None,
+                    duration_secs: 0.1,
+                })
+            }
+            fn transcribe_prepared_single(
+                &mut self,
+                _chunks: &[PreparedAudioChunk],
+                _opts: &TranscribeOptions,
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<TranscriptionResult, CohereModelError> {
+                Ok(TranscriptionResult {
+                    text: "prepared-ready".to_string(),
+                    language: Some("en".to_string()),
+                    duration_secs: 0.1,
+                    words: Vec::new(),
+                    segments: Vec::new(),
+                    alignment_error: None,
+                })
+            }
+            fn align_prepared_single(
+                &mut self,
+                _chunks: &[PreparedAudioChunk],
+                _text: &str,
+                _opts: &AlignOptions,
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<AlignmentResult, CohereModelError> {
+                Ok(AlignmentResult {
+                    words: Vec::new(),
+                    unaligned_words: Vec::new(),
+                    alignment_error: None,
+                    duration_secs: 0.1,
+                })
+            }
+        }
+
+        let engine = spawn_test_engine(ImmediateExecutor, 4, 4);
+
+        // 1. Even if a sibling holds `preparing_count > 0` indefinitely (e.g. a
+        //    stalled CPU thread), `serve_asr_with_executor` MUST bound the wait
+        //    by `MAX_MEL_COALESCE_TIMEOUT` and run a ready short transcription.
+        engine.inner.preparing_count.store(1, Ordering::Release);
+        let start = Instant::now();
+        let res = engine
+            .transcribe(sample_transcribe_req(), Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(res.text, "ready");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "ready transcribe stalled behind preparing_count for {elapsed:?}"
+        );
+        engine.inner.preparing_count.store(0, Ordering::Release);
+
+        // 2. Align requests never touch `preparing_count`, and multi-chunk
+        //    transcribe requests (`chunks.len() >= max_batch_chunks`) do not
+        //    enter `PreparingGuard` either.
+        let extractor = Arc::new(
+            CohereAsrFeatureExtractor::new(audio::LogMelConfig::default())
+                .expect("default log-mel config"),
+        );
+        let intake = Arc::new((
+            Mutex::new(AsrQueue {
+                entries: VecDeque::with_capacity(4),
+                capacity: 4,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let closed = Arc::new(AtomicBool::new(false));
+        let preparing_count = Arc::new(AtomicUsize::new(0));
+        let intake_worker = Arc::clone(&intake);
+        let preparing_worker = Arc::clone(&preparing_count);
+        let closed_worker = Arc::clone(&closed);
+        let worker = std::thread::spawn(move || {
+            serve_asr_with_executor(
+                ImmediateExecutor,
+                2, // max_batch_chunks = 2
+                intake_worker,
+                &preparing_worker,
+                &closed_worker,
+            );
+        });
+        let ext_engine = AsrEngine {
+            inner: Arc::new(AsrEngineInner {
+                info: AsrEngineInfo {
+                    max_length: 512,
+                    max_batch_chunks: 2,
+                    max_concurrency: 2,
+                    max_chunk_samples: 1_600,
+                },
+                default_dither: 0.0,
+                decode_options: DecodeOptions::default(),
+                chunk_config: ChunkConfig {
+                    max_audio_clip_secs: 0.1, // 1600 samples per chunk
+                    overlap_chunk_secs: 0.02,
+                    ..ChunkConfig::default()
+                },
+                extractor: Some(extractor),
+                preparing_count: Arc::clone(&preparing_count),
+                intake,
+                worker: Mutex::new(Some(worker)),
+                closed,
+            }),
+        };
+
+        // Run align and a 3-chunk transcribe (`3 >= max_batch_chunks = 2`) and
+        // verify `preparing_count` remains 0 after both complete cleanly.
+        let align_res = ext_engine
+            .align(
+                AsrAlignRequest {
+                    audio: synthetic_wav(4800),
+                    filename: Some("clip.wav".to_string()),
+                    text: "hello world".to_string(),
+                    language: Some("en".to_string()),
+                    timestamp_resolution: TimestampResolution::Ms10,
+                    dither: 0.0,
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        assert!(align_res.alignment_error.is_none());
+        assert_eq!(preparing_count.load(Ordering::Acquire), 0);
+
+        let mut multi_chunk_req = sample_transcribe_req();
+        multi_chunk_req.audio = synthetic_wav(4800); // 3 chunks at 0.1s/chunk >= max_batch_chunks(2)
+        let multi_res = ext_engine
+            .transcribe(multi_chunk_req, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(multi_res.text, "prepared-ready");
+        assert_eq!(preparing_count.load(Ordering::Acquire), 0);
+
+        ext_engine.shutdown();
         engine.shutdown();
     }
 }

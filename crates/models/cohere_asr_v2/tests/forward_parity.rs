@@ -386,7 +386,7 @@ fn live_bf16_oracle_parity_and_quantized_smoke_gate() {
         assert_eq!(layers_80, 9);
         assert_eq!(layers_10, expected_boundary_layer + 1);
 
-        // Real-checkpoint [4s, 34s] mask-bleed check on Nano!
+        // Real-checkpoint [4s, 34s] mask-bleed & batched B=1 vs B=4 exact equivalence check on Nano!
         if *expected_boundary_layer == 18 {
             let clip_4s = &first_decoded.samples[..64_000.min(first_decoded.samples.len())];
             let mut clip_34s = Vec::with_capacity(34 * 16_000);
@@ -413,6 +413,45 @@ fn live_bf16_oracle_parity_and_quantized_smoke_gate() {
             assert!(
                 bleed_diff <= 1e-3,
                 "{label} real mask-bleed diff={bleed_diff}"
+            );
+
+            // Batched M=4 vs serial B=1 exact greedy transcript equivalence across 4 unequal clips.
+            let batch_n = 4usize.min(samples.len());
+            let mut batch_pcms = Vec::with_capacity(batch_n);
+            let mut batch_opts = Vec::with_capacity(batch_n);
+            let mut serial_texts = Vec::with_capacity(batch_n);
+            for s in samples.iter().take(batch_n) {
+                let ap = model_dir.join("tests").join(s["audio"].as_str().unwrap());
+                let raw = std::fs::read(&ap).unwrap();
+                let dec = audio::decode_audio(&raw, Some("clip.wav")).unwrap();
+                let opt = TranscribeOptions {
+                    language: s["language"].as_str().map(ToOwned::to_owned),
+                    transcript_mode: TranscriptMode::Verbatim,
+                    ..TranscribeOptions::default()
+                };
+                let serial = model
+                    .transcribe_pcm(&dec.samples, &opt, &mut || false)
+                    .unwrap();
+                serial_texts.push(serial.text);
+                batch_pcms.push(dec.samples);
+                batch_opts.push(opt);
+            }
+            let batch_items: Vec<(&[f32], &TranscribeOptions)> = batch_pcms
+                .iter()
+                .zip(batch_opts.iter())
+                .map(|(p, o)| (p.as_slice(), o))
+                .collect();
+            let batched_results = model
+                .transcribe_batch_pcm(&batch_items, &mut || false)
+                .unwrap();
+            for (i, (ser, bat)) in serial_texts.iter().zip(batched_results.iter()).enumerate() {
+                assert_eq!(
+                    ser, &bat.text,
+                    "{label} batched M={batch_n} item {i} diverged from serial B=1"
+                );
+            }
+            eprintln!(
+                "  [{label}] batched M={batch_n} vs serial B=1 greedy parity = {batch_n}/{batch_n}"
             );
         }
 

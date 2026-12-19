@@ -12,11 +12,12 @@ from convert.convert.classify import classify_keys
 from convert.convert.drive import DriveError, _discover_num_hidden_layers, convert_model
 from convert.convert.layout import ALIGNMENT, WEIGHT_ALIGNMENT
 from convert.convert.manifest import load as load_manifest
-from convert.convert.manifest import validate_against_keys
+from convert.convert.manifest import resolve_precision_plan, validate_against_keys
 from convert.convert.models.cohere_asr_v2 import (
     COHERE_ASR_V2_MANIFEST_PATH,
     COHERE_ASR_V2_REQUIRED_RUNTIME_FILES,
     ConfigError,
+    build_dynamic_preset_rules,
     check_emitted_tensors,
     validate_cohere_asr_v2_config,
 )
@@ -549,10 +550,16 @@ class CohereAsrV2ConvertValidateAndCardTest(unittest.TestCase):
             self.assertEqual(pw_b.dtype, "BF16")
             self.assertEqual(pw_b.shape, (128,))
 
-            # Encoder FFN at 4-bit, encoder attn at 6-bit, decoder at 8-bit.
+            # Compact encoder (`enc_hidden=64 <= 1024`, 2L, `word_timestamp_layer=0`):
+            # Candidate D promotes CTC stem layer 0 to 5-bit (`64*5//32 = 10`) and final
+            # layer 1 to 6-bit (`64*6//32 = 12`); encoder attn at 6-bit, decoder at 8-bit.
             self.assertEqual(
                 by_name["encoder.layers.0.feed_forward1.gate_proj.weight"].shape,
-                (128, 8),  # 64 * 4 // 32 = 8
+                (128, 10),  # 64 * 5 // 32 = 10
+            )
+            self.assertEqual(
+                by_name["encoder.layers.1.feed_forward1.gate_proj.weight"].shape,
+                (128, 12),  # 64 * 6 // 32 = 12
             )
             self.assertEqual(
                 by_name["encoder.layers.0.self_attn.linear_q.weight"].shape,
@@ -648,6 +655,8 @@ class CohereAsrV2ConvertValidateAndCardTest(unittest.TestCase):
             self.assertEqual(hs["encoder.layers.0.conv.pointwise_conv1.weight"].dtype, "BF16")
             self.assertEqual(hs["transf_decoder._decoder.layers.0.ffn.gate_proj.weight"].dtype, "BF16")
             self.assertEqual(hs["encoder.layers.0.self_attn.linear_q.weight"].dtype, "U32")
+            # CTC-stem FFN (layer 0 <= word_timestamp_layer) promoted to 6-bit (64 * 6 // 32 = 12).
+            self.assertEqual(hs["encoder.layers.0.feed_forward1.gate_proj.weight"].shape, (128, 12))
 
             out_trunk = Path(tmp) / "out_trunk"
             st = convert_model(
@@ -661,6 +670,8 @@ class CohereAsrV2ConvertValidateAndCardTest(unittest.TestCase):
             ht = {e.name: e for e in read_header(out_trunk / st["shards"][0]["output"]).entries}
             self.assertEqual(ht["encoder.layers.0.self_attn.linear_q.weight"].dtype, "BF16")
             self.assertEqual(ht["encoder.layers.0.feed_forward1.gate_proj.weight"].dtype, "U32")
+            # CTC-stem FFN promoted to 8-bit under trunk tier (64 * 8 // 32 = 16).
+            self.assertEqual(ht["encoder.layers.0.feed_forward1.gate_proj.weight"].shape, (128, 16))
 
             with self.assertRaises(DriveError):
                 convert_model(
@@ -670,6 +681,139 @@ class CohereAsrV2ConvertValidateAndCardTest(unittest.TestCase):
                     preserve_sensitive="non-expert",
                     quantize_backend="stdlib",
                 )
+
+    def test_q4_dynamic_nano_candidate_d_and_2b_preservation(self):
+        manifest = load_manifest(COHERE_ASR_V2_MANIFEST_PATH)
+
+        # Nano (24L encoder + 4L decoder = 28): CTC stem 0..=8 -> 5b, middle 9..=22 -> 4b, final 23 -> 6b.
+        nano_keys = _inventory_keys(24, 4)
+        nano_cls = classify_keys(nano_keys, manifest)
+        nano_plan = resolve_precision_plan(
+            nano_cls, manifest, preset="q4-dynamic", num_hidden_layers=28
+        )
+        for layer_idx in range(24):
+            expected_bits = 5 if layer_idx <= 8 else (6 if layer_idx == 23 else 4)
+            for sub in ("feed_forward1", "feed_forward2"):
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    key = f"encoder.layers.{layer_idx}.{sub}.{proj}.weight"
+                    self.assertEqual(
+                        nano_plan.bits_by_key[key],
+                        expected_bits,
+                        f"unexpected bits for Nano {key}",
+                    )
+        self.assertEqual(nano_plan.bits_by_key["encoder.layers.0.self_attn.linear_q.weight"], 6)
+        self.assertEqual(nano_plan.bits_by_key["transf_decoder._decoder.layers.0.ffn.gate_proj.weight"], 8)
+
+        # 2.0 (48L encoder + 8L decoder = 56): keeps all encoder FFNs at 4b.
+        v2_keys = _inventory_keys(48, 8)
+        v2_cls = classify_keys(v2_keys, manifest)
+        v2_plan = resolve_precision_plan(
+            v2_cls, manifest, preset="q4-dynamic", num_hidden_layers=56
+        )
+        for layer_idx in (0, 8, 23, 47):
+            key = f"encoder.layers.{layer_idx}.feed_forward1.gate_proj.weight"
+            self.assertEqual(v2_plan.bits_by_key[key], 4, f"unexpected bits for 2.0 {key}")
+
+        # Explicit encoder_hidden_size <= 1024 gate and custom word_timestamp_layer.
+        base_bits, compact_rules = build_dynamic_preset_rules(
+            "q4-dynamic",
+            encoder_num_layers=16,
+            encoder_hidden_size=768,
+            word_timestamp_layer=6,
+        )
+        self.assertEqual(base_bits, 4)
+        rule_map = {r.pattern: r.bits for r in compact_rules}
+        self.assertEqual(rule_map["encoder.layers.6.feed_forward*.*_proj.weight"], 5)
+        self.assertNotIn("encoder.layers.7.feed_forward*.*_proj.weight", rule_map)
+        self.assertEqual(rule_map["encoder.layers.15.feed_forward*.*_proj.weight"], 6)
+
+        _, large_rules = build_dynamic_preset_rules(
+            "q4-dynamic",
+            encoder_num_layers=48,
+            encoder_hidden_size=1280,
+            word_timestamp_layer=8,
+        )
+        self.assertFalse(
+            any("feed_forward" in r.pattern for r in large_rules),
+            "large encoder (D > 1024) should not receive compact CTC-stem FFN overrides",
+        )
+
+        # Verify --preserve-sensitive sensitive / trunk protect CTC stem and ONLY the
+        # real final encoder layer from config (layer 23 on 24L Nano, layer 47 on 48L 2.0;
+        # interior layer 23 on 48L 2.0 must NOT be spuriously promoted!).
+        nano_cfg = _make_config(
+            enc_layers=24, enc_hidden=768, dec_layers=4, word_timestamp_layer=8
+        )
+        v2_cfg = _make_config(
+            enc_layers=48, enc_hidden=1280, dec_layers=8, word_timestamp_layer=8
+        )
+
+        # Compact non-Nano geometry (e.g. 16L, D=768, word_timestamp_layer=6) via config.
+        compact_16_cfg = _make_config(
+            enc_layers=16, enc_hidden=768, dec_layers=2, word_timestamp_layer=6
+        )
+        compact_16_cls = classify_keys(_inventory_keys(16, 2), manifest)
+        compact_16_plan = resolve_precision_plan(
+            compact_16_cls,
+            manifest,
+            preset="q4-dynamic",
+            num_hidden_layers=18,
+            config=compact_16_cfg,
+        )
+        self.assertEqual(
+            compact_16_plan.bits_by_key["encoder.layers.6.feed_forward1.gate_proj.weight"], 5
+        )
+        self.assertEqual(
+            compact_16_plan.bits_by_key["encoder.layers.7.feed_forward1.gate_proj.weight"], 4
+        )
+        self.assertEqual(
+            compact_16_plan.bits_by_key["encoder.layers.15.feed_forward1.gate_proj.weight"], 6
+        )
+
+        sens_plan = resolve_precision_plan(
+            nano_cls,
+            manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="sensitive",
+            num_hidden_layers=28,
+            config=nano_cfg,
+        )
+        self.assertEqual(sens_plan.bits_by_key["encoder.layers.8.feed_forward1.down_proj.weight"], 6)
+        self.assertEqual(sens_plan.bits_by_key["encoder.layers.23.feed_forward2.down_proj.weight"], 6)
+        self.assertEqual(sens_plan.bits_by_key["encoder.layers.12.feed_forward1.down_proj.weight"], 4)
+
+        v2_sens_plan = resolve_precision_plan(
+            v2_cls,
+            manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="sensitive",
+            num_hidden_layers=56,
+            config=v2_cfg,
+        )
+        self.assertEqual(v2_sens_plan.bits_by_key["encoder.layers.8.feed_forward1.down_proj.weight"], 6)
+        self.assertEqual(v2_sens_plan.bits_by_key["encoder.layers.47.feed_forward2.down_proj.weight"], 6)
+        self.assertEqual(
+            v2_sens_plan.bits_by_key["encoder.layers.23.feed_forward2.down_proj.weight"],
+            4,
+            "interior layer 23 on 48-layer 2.0 must NOT be promoted by --preserve-sensitive sensitive",
+        )
+
+        trunk_plan = resolve_precision_plan(
+            v2_cls,
+            manifest,
+            preset="q4-dynamic",
+            preserve_sensitive="trunk",
+            num_hidden_layers=56,
+            config=v2_cfg,
+        )
+        self.assertEqual(trunk_plan.bits_by_key["encoder.layers.8.feed_forward1.down_proj.weight"], 8)
+        self.assertEqual(trunk_plan.bits_by_key["encoder.layers.47.feed_forward2.down_proj.weight"], 8)
+        self.assertEqual(
+            trunk_plan.bits_by_key["encoder.layers.23.feed_forward2.down_proj.weight"],
+            4,
+            "interior layer 23 on 48-layer 2.0 must NOT be promoted by --preserve-sensitive trunk",
+        )
+        self.assertEqual(trunk_plan.bits_by_key["encoder.layers.20.feed_forward1.down_proj.weight"], 4)
 
     def test_validate_negative_controls(self):
         with tempfile.TemporaryDirectory() as tmp:

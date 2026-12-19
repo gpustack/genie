@@ -6229,7 +6229,7 @@ fn transcribe_command(arguments: &[String]) -> Result<(), String> {
                     text,
                     language: options.language,
                     timestamp_resolution: options.timestamp_resolution,
-                    dither: 0.0,
+                    dither: asr.default_dither(),
                 },
                 cancel,
             )
@@ -6274,7 +6274,7 @@ fn transcribe_command(arguments: &[String]) -> Result<(), String> {
                     include_timestamps,
                     include_segments,
                     timestamp_resolution: options.timestamp_resolution,
-                    dither: 0.0,
+                    dither: asr.default_dither(),
                 },
                 cancel,
             )

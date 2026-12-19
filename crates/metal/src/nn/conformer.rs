@@ -33,6 +33,17 @@ pub const QK_RMSNORM_ROPE_F32_KERNEL: &str = "qk_rmsnorm_rope_f32";
 pub const QK_RMSNORM_ROPE_BF16_KERNEL: &str = "qk_rmsnorm_rope_bf16";
 pub const CONV1D_DILATED_DENSE_F32_KERNEL: &str = "conv1d_dilated_dense_f32";
 pub const MASKED_GROUP_NORM_F32_KERNEL: &str = "masked_group_norm_f32";
+pub const MASKED_GROUP_NORM_SUM_F32_KERNEL: &str = "masked_group_norm_sum_f32";
+pub const MASKED_GROUP_NORM_VAR_F32_KERNEL: &str = "masked_group_norm_var_f32";
+pub const MASKED_GROUP_NORM_SCALE_F32_KERNEL: &str = "masked_group_norm_scale_f32";
+pub const LOG_SOFTMAX_GATHER_COLS_F32_KERNEL: &str = "log_softmax_gather_cols_f32";
+pub const SELF_KV_CACHE_WRITE_F32_KERNEL: &str = "self_kv_cache_write_f32";
+pub const DECODE_CAUSAL_ATTN_ONLINE_F32_KERNEL: &str = "decode_causal_attn_online_f32";
+pub const DECODE_CROSS_ATTN_BATCHED_F32_KERNEL: &str = "decode_cross_attn_batched_f32";
+pub const GATHER_STRIDED_ROWS_F32_KERNEL: &str = "gather_strided_rows_f32";
+pub const QKV_SPLIT_QK_RMSNORM_ROPE_F32_KERNEL: &str = "qkv_split_qk_rmsnorm_rope_f32";
+pub const DECODER_SELF_QKV_PREP_F32_KERNEL: &str = "decoder_self_qkv_prep_f32";
+pub const MASKED_GROUP_NORM_T_BLOCK: usize = 32;
 pub const CONFORMER_KERNELS: &[&str] = &[
     SWIGLU_BIAS_F32_KERNEL,
     SWIGLU_BIAS_TO_F16_KERNEL,
@@ -42,6 +53,16 @@ pub const CONFORMER_KERNELS: &[&str] = &[
     QK_RMSNORM_ROPE_BF16_KERNEL,
     CONV1D_DILATED_DENSE_F32_KERNEL,
     MASKED_GROUP_NORM_F32_KERNEL,
+    MASKED_GROUP_NORM_SUM_F32_KERNEL,
+    MASKED_GROUP_NORM_VAR_F32_KERNEL,
+    MASKED_GROUP_NORM_SCALE_F32_KERNEL,
+    LOG_SOFTMAX_GATHER_COLS_F32_KERNEL,
+    SELF_KV_CACHE_WRITE_F32_KERNEL,
+    DECODE_CAUSAL_ATTN_ONLINE_F32_KERNEL,
+    DECODE_CROSS_ATTN_BATCHED_F32_KERNEL,
+    GATHER_STRIDED_ROWS_F32_KERNEL,
+    QKV_SPLIT_QK_RMSNORM_ROPE_F32_KERNEL,
+    DECODER_SELF_QKV_PREP_F32_KERNEL,
 ];
 
 pub const BIDIR_ATTN_KERNEL_STEM: &str = "nn_bidir_attn";
@@ -119,6 +140,11 @@ const SWIGLU_BIAS_FLAG_GATE_BIAS: u32 = 1 << 0;
 const SWIGLU_BIAS_FLAG_UP_BIAS: u32 = 1 << 1;
 const SWIGLU_BIAS_FLAG_GATE_BIAS_F32: u32 = 1 << 2;
 const SWIGLU_BIAS_FLAG_UP_BIAS_F32: u32 = 1 << 3;
+const SWIGLU_BIAS_FLAG_INTERLEAVED_GATE_UP: u32 = 1 << 4;
+
+const QKV_SPLIT_FLAG_HAS_VALID_LEN: u32 = 1 << 0;
+const QKV_SPLIT_FLAG_HAS_QKV_BIAS: u32 = 1 << 1;
+const QKV_SPLIT_FLAG_BIAS_F32: u32 = 1 << 2;
 
 const BIAS_RES_FLAG_HAS_BIAS: u32 = 1 << 0;
 const BIAS_RES_FLAG_BIAS_F32: u32 = 1 << 1;
@@ -288,7 +314,7 @@ metal_params! {
         num_groups: u32,
         eps: f32,
         flags: u32,
-        pad0: u32,
+        t_blocks: u32,
         pad1: u32,
     }
 }
@@ -742,12 +768,38 @@ pub struct SwigluBiasToF16Launch<'a> {
     pub out: &'a Buffer,
 }
 
+/// Launch descriptor for interleaved `[rows, 2 * cols]` `swiglu_bias_f32`.
+pub struct SwigluBiasInterleavedLaunch<'a> {
+    pub rows: usize,
+    pub cols: usize,
+    pub gate_bias_dtype: ParamDtype,
+    pub up_bias_dtype: ParamDtype,
+    pub gate_up: &'a Buffer,
+    pub gate_bias: Option<&'a Buffer>,
+    pub up_bias: Option<&'a Buffer>,
+    pub out: &'a Buffer,
+}
+
+/// Launch descriptor for interleaved `[rows, 2 * cols]` `swiglu_bias_to_f16`.
+pub struct SwigluBiasInterleavedToF16Launch<'a> {
+    pub rows: usize,
+    pub cols: usize,
+    pub padded_rows: usize,
+    pub gate_bias_dtype: ParamDtype,
+    pub up_bias_dtype: ParamDtype,
+    pub gate_up: &'a Buffer,
+    pub gate_bias: Option<&'a Buffer>,
+    pub up_bias: Option<&'a Buffer>,
+    pub out: &'a Buffer,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_swiglu_bias_common(
     op: &str,
     rows: usize,
     cols: usize,
     padded_rows: usize,
+    interleaved: bool,
     gate_bias_dtype: ParamDtype,
     up_bias_dtype: ParamDtype,
     gate: &Buffer,
@@ -762,11 +814,20 @@ fn validate_swiglu_bias_common(
             "{op} requires padded_rows ({padded_rows}) >= rows ({rows})"
         )));
     }
-    let io_bytes = checked_mul_bytes(op, "gate/up", &[rows, cols], size_of::<f32>())?;
-    check_buf_range(op, "gate", gate, 0, io_bytes, size_of::<f32>())?;
-    check_buf_range(op, "up", up, 0, io_bytes, size_of::<f32>())?;
+    if interleaved {
+        let io_bytes = checked_mul_bytes(op, "gate_up", &[rows, cols, 2], size_of::<f32>())?;
+        check_buf_range(op, "gate_up", gate, 0, io_bytes, size_of::<f32>())?;
+    } else {
+        let io_bytes = checked_mul_bytes(op, "gate/up", &[rows, cols], size_of::<f32>())?;
+        check_buf_range(op, "gate", gate, 0, io_bytes, size_of::<f32>())?;
+        check_buf_range(op, "up", up, 0, io_bytes, size_of::<f32>())?;
+    }
 
-    let mut flags = 0u32;
+    let mut flags = if interleaved {
+        SWIGLU_BIAS_FLAG_INTERLEAVED_GATE_UP
+    } else {
+        0u32
+    };
     if gate_bias_dtype == ParamDtype::F32 {
         flags |= SWIGLU_BIAS_FLAG_GATE_BIAS_F32;
     }
@@ -803,6 +864,7 @@ pub fn encode_swiglu_bias_f32(
         launch.rows,
         launch.cols,
         launch.rows,
+        false,
         launch.gate_bias_dtype,
         launch.up_bias_dtype,
         launch.gate,
@@ -822,6 +884,38 @@ pub fn encode_swiglu_bias_f32(
     encoder.dispatch_threadgroups(op, launch.cols.div_ceil(256), launch.rows, 64)
 }
 
+/// Dispatch `swiglu_bias_f32` on stacked `[rows, 2 * cols]` `gate_up` (`out` must be disjoint).
+pub fn encode_swiglu_bias_interleaved_f32(
+    encoder: &Encoder<'_>,
+    launch: &SwigluBiasInterleavedLaunch<'_>,
+) -> Result<(), GpuError> {
+    let op = SWIGLU_BIAS_F32_KERNEL;
+    let params = validate_swiglu_bias_common(
+        op,
+        launch.rows,
+        launch.cols,
+        launch.rows,
+        true,
+        launch.gate_bias_dtype,
+        launch.up_bias_dtype,
+        launch.gate_up,
+        launch.gate_up,
+        launch.gate_bias,
+        launch.up_bias,
+    )?;
+    ensure_disjoint_buffers(launch.gate_up, "gate_up", launch.out, "out")?;
+    let out_bytes = checked_mul_bytes(op, "out", &[launch.rows, launch.cols], size_of::<f32>())?;
+    check_buf_range(op, "out", launch.out, 0, out_bytes, size_of::<f32>())?;
+
+    encoder.bind(0, launch.gate_up);
+    encoder.bind(1, launch.gate_up);
+    encoder.bind(2, launch.gate_bias.unwrap_or(launch.gate_up));
+    encoder.bind(3, launch.up_bias.unwrap_or(launch.gate_up));
+    encoder.bind(4, launch.out);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(op, launch.cols.div_ceil(256), launch.rows, 64)
+}
+
 /// Dispatch `swiglu_bias_to_f16` (`out` must be disjoint from `gate` and `up`).
 pub fn encode_swiglu_bias_to_f16(
     encoder: &Encoder<'_>,
@@ -833,6 +927,7 @@ pub fn encode_swiglu_bias_to_f16(
         launch.rows,
         launch.cols,
         launch.padded_rows,
+        false,
         launch.gate_bias_dtype,
         launch.up_bias_dtype,
         launch.gate,
@@ -854,6 +949,43 @@ pub fn encode_swiglu_bias_to_f16(
     encoder.bind(1, launch.up);
     encoder.bind(2, launch.gate_bias.unwrap_or(launch.gate));
     encoder.bind(3, launch.up_bias.unwrap_or(launch.gate));
+    encoder.bind(4, launch.out);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(op, launch.cols.div_ceil(256), launch.padded_rows, 64)
+}
+
+/// Dispatch `swiglu_bias_to_f16` on stacked `[rows, 2 * cols]` `gate_up` (`out` must be disjoint).
+pub fn encode_swiglu_bias_interleaved_to_f16(
+    encoder: &Encoder<'_>,
+    launch: &SwigluBiasInterleavedToF16Launch<'_>,
+) -> Result<(), GpuError> {
+    let op = SWIGLU_BIAS_TO_F16_KERNEL;
+    let params = validate_swiglu_bias_common(
+        op,
+        launch.rows,
+        launch.cols,
+        launch.padded_rows,
+        true,
+        launch.gate_bias_dtype,
+        launch.up_bias_dtype,
+        launch.gate_up,
+        launch.gate_up,
+        launch.gate_bias,
+        launch.up_bias,
+    )?;
+    ensure_disjoint_buffers(launch.gate_up, "gate_up", launch.out, "out")?;
+    let out_bytes = checked_mul_bytes(
+        op,
+        "out",
+        &[launch.padded_rows, launch.cols],
+        size_of::<u16>(),
+    )?;
+    check_buf_range(op, "out", launch.out, 0, out_bytes, size_of::<u16>())?;
+
+    encoder.bind(0, launch.gate_up);
+    encoder.bind(1, launch.gate_up);
+    encoder.bind(2, launch.gate_bias.unwrap_or(launch.gate_up));
+    encoder.bind(3, launch.up_bias.unwrap_or(launch.gate_up));
     encoder.bind(4, launch.out);
     encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(op, launch.cols.div_ceil(256), launch.padded_rows, 64)
@@ -1764,6 +1896,10 @@ pub fn encode_conv1d_dilated_dense_f32(
 }
 
 /// Launch descriptor for `masked_group_norm_f32` (`[B, T, C]`).
+///
+/// When `scratch` is `Some` (at least [`masked_group_norm_scratch_bytes`] bytes),
+/// dispatches the multi-TG 3-stage parallel two-pass path (`sum` -> `var` -> `scale`)
+/// that saturates all GPU cores even when `num_groups == 1, batch_size == 1`.
 pub struct MaskedGroupNormLaunch<'a> {
     pub batch_size: usize,
     pub seq_len: usize,
@@ -1776,7 +1912,24 @@ pub struct MaskedGroupNormLaunch<'a> {
     pub weight: Option<&'a Buffer>,
     pub bias: Option<&'a Buffer>,
     pub valid_lens: Option<&'a Buffer>,
+    pub scratch: Option<&'a Buffer>,
     pub out: &'a Buffer,
+}
+
+/// Minimum scratch buffer byte size required by multi-TG parallel
+/// [`encode_masked_group_norm_f32`].
+pub fn masked_group_norm_scratch_bytes(
+    batch_size: usize,
+    seq_len: usize,
+    num_groups: usize,
+) -> Result<usize, GpuError> {
+    let t_blocks = seq_len.div_ceil(MASKED_GROUP_NORM_T_BLOCK).max(1);
+    checked_mul_bytes(
+        MASKED_GROUP_NORM_SUM_F32_KERNEL,
+        "scratch",
+        &[2, batch_size, num_groups, t_blocks],
+        size_of::<f32>(),
+    )
 }
 
 /// Dispatch `masked_group_norm_f32` (`out` may alias `x`).
@@ -1857,6 +2010,7 @@ pub fn encode_masked_group_norm_f32(
         flags |= MASKED_GN_FLAG_HAS_VALID_LEN;
     }
 
+    let t_blocks = launch.seq_len.div_ceil(MASKED_GROUP_NORM_T_BLOCK).max(1);
     let params = MaskedGroupNormParams {
         batch_size: checked_u32(op, "batch_size", launch.batch_size)?,
         seq_len: checked_u32(op, "seq_len", launch.seq_len)?,
@@ -1864,9 +2018,57 @@ pub fn encode_masked_group_norm_f32(
         num_groups: checked_u32(op, "num_groups", launch.num_groups)?,
         eps: launch.eps,
         flags,
-        pad0: 0,
+        t_blocks: checked_u32(op, "t_blocks", t_blocks)?,
         pad1: 0,
     };
+
+    if let Some(scratch) = launch.scratch {
+        let scratch_bytes =
+            masked_group_norm_scratch_bytes(launch.batch_size, launch.seq_len, launch.num_groups)?;
+        check_buf_range(op, "scratch", scratch, 0, scratch_bytes, size_of::<f32>())?;
+        ensure_disjoint_buffers(scratch, "scratch", launch.x, "x")?;
+        ensure_disjoint_buffers(scratch, "scratch", launch.out, "out")?;
+        let valid_buf = launch.valid_lens.unwrap_or(launch.x);
+
+        encoder.bind(0, launch.x);
+        encoder.bind(1, valid_buf);
+        encoder.bind(2, scratch);
+        encoder.set_bytes(3, params.as_bytes());
+        encoder.dispatch_threadgroups_3d(
+            MASKED_GROUP_NORM_SUM_F32_KERNEL,
+            t_blocks,
+            launch.num_groups,
+            launch.batch_size,
+            256,
+        )?;
+
+        encoder.bind(0, launch.x);
+        encoder.bind(1, valid_buf);
+        encoder.bind(2, scratch);
+        encoder.set_bytes(3, params.as_bytes());
+        encoder.dispatch_threadgroups_3d(
+            MASKED_GROUP_NORM_VAR_F32_KERNEL,
+            t_blocks,
+            launch.num_groups,
+            launch.batch_size,
+            256,
+        )?;
+
+        encoder.bind(0, launch.x);
+        encoder.bind(1, launch.weight.unwrap_or(launch.x));
+        encoder.bind(2, launch.bias.unwrap_or(launch.x));
+        encoder.bind(3, valid_buf);
+        encoder.bind(4, scratch);
+        encoder.bind(5, launch.out);
+        encoder.set_bytes(6, params.as_bytes());
+        return encoder.dispatch_threadgroups_3d(
+            MASKED_GROUP_NORM_SCALE_F32_KERNEL,
+            t_blocks,
+            launch.num_groups,
+            launch.batch_size,
+            256,
+        );
+    }
 
     encoder.bind(0, launch.x);
     encoder.bind(1, launch.weight.unwrap_or(launch.x));
@@ -1875,6 +2077,908 @@ pub fn encode_masked_group_norm_f32(
     encoder.bind(4, launch.out);
     encoder.set_bytes(5, params.as_bytes());
     encoder.dispatch_threadgroups(op, launch.num_groups, launch.batch_size, 256)
+}
+
+metal_params! {
+    /// Mirrors `struct LogSoftmaxGatherParams` in `crates/metal/kernels/nn_conformer.metal`.
+    struct LogSoftmaxGatherParams {
+        rows: u32,
+        vocab_size: u32,
+        num_cols: u32,
+        pad0: u32,
+    }
+}
+const _: () = assert!(size_of::<LogSoftmaxGatherParams>() == 16);
+
+/// Launch descriptor for `log_softmax_gather_cols_f32`.
+pub struct LogSoftmaxGatherLaunch<'a> {
+    pub rows: usize,
+    pub vocab_size: usize,
+    pub num_cols: usize,
+    pub logits: &'a Buffer,
+    pub logits_offset_bytes: usize,
+    pub col_ids: &'a Buffer,
+    pub out: &'a Buffer,
+    pub out_offset_bytes: usize,
+}
+
+/// Dispatch `log_softmax_gather_cols_f32`: full-vocabulary row-wise `log_softmax`
+/// writing only the `num_cols` target columns listed in `col_ids`.
+pub fn encode_log_softmax_gather_cols_f32(
+    encoder: &Encoder<'_>,
+    launch: &LogSoftmaxGatherLaunch<'_>,
+) -> Result<(), GpuError> {
+    let op = LOG_SOFTMAX_GATHER_COLS_F32_KERNEL;
+    require_nonzero(op, "rows", launch.rows)?;
+    require_nonzero(op, "vocab_size", launch.vocab_size)?;
+    require_nonzero(op, "num_cols", launch.num_cols)?;
+
+    let logits_bytes = checked_mul_bytes(
+        op,
+        "logits",
+        &[launch.rows, launch.vocab_size],
+        size_of::<f32>(),
+    )?;
+    let col_ids_bytes = checked_mul_bytes(op, "col_ids", &[launch.num_cols], size_of::<u32>())?;
+    let out_bytes =
+        checked_mul_bytes(op, "out", &[launch.rows, launch.num_cols], size_of::<f32>())?;
+
+    check_buf_range(
+        op,
+        "logits",
+        launch.logits,
+        launch.logits_offset_bytes,
+        logits_bytes,
+        size_of::<f32>(),
+    )?;
+    check_buf_range(
+        op,
+        "col_ids",
+        launch.col_ids,
+        0,
+        col_ids_bytes,
+        size_of::<u32>(),
+    )?;
+    check_buf_range(
+        op,
+        "out",
+        launch.out,
+        launch.out_offset_bytes,
+        out_bytes,
+        size_of::<f32>(),
+    )?;
+    ensure_disjoint_buffers(launch.logits, "logits", launch.out, "out")?;
+    ensure_disjoint_buffers(launch.col_ids, "col_ids", launch.out, "out")?;
+
+    let params = LogSoftmaxGatherParams {
+        rows: checked_u32(op, "rows", launch.rows)?,
+        vocab_size: checked_u32(op, "vocab_size", launch.vocab_size)?,
+        num_cols: checked_u32(op, "num_cols", launch.num_cols)?,
+        pad0: 0,
+    };
+
+    encoder.bind_at(0, launch.logits, launch.logits_offset_bytes);
+    encoder.bind(1, launch.col_ids);
+    encoder.bind_at(2, launch.out, launch.out_offset_bytes);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(op, launch.rows, 1, 256)
+}
+
+metal_params! {
+    /// Mirrors `struct SelfKvCacheWriteParams` in `crates/metal/kernels/nn_conformer.metal`.
+    struct SelfKvCacheWriteParams {
+        batch_size: u32,
+        q_len: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        pos: u32,
+        max_seq: u32,
+        eps: f32,
+        rope_theta: f32,
+    }
+}
+const _: () = assert!(size_of::<SelfKvCacheWriteParams>() == 32);
+
+/// Launch descriptor for `self_kv_cache_write_f32`.
+pub struct SelfKvCacheWriteLaunch<'a> {
+    pub batch_size: usize,
+    pub q_len: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub pos: usize,
+    pub max_seq: usize,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub k_in: &'a Buffer,
+    pub v_in: &'a Buffer,
+    pub k_norm_weight: &'a Buffer,
+    pub k_cache: &'a Buffer,
+    pub v_cache: &'a Buffer,
+}
+
+/// Dispatch `self_kv_cache_write_f32`: fused per-head RMSNorm + NeoX RoPE on K
+/// and batched scatter of K and V into `[B, max_seq, num_kv_heads, head_dim]`.
+pub fn encode_self_kv_cache_write_f32(
+    encoder: &Encoder<'_>,
+    launch: &SelfKvCacheWriteLaunch<'_>,
+) -> Result<(), GpuError> {
+    let op = SELF_KV_CACHE_WRITE_F32_KERNEL;
+    for (name, val) in [
+        ("batch_size", launch.batch_size),
+        ("q_len", launch.q_len),
+        ("num_kv_heads", launch.num_kv_heads),
+        ("head_dim", launch.head_dim),
+        ("max_seq", launch.max_seq),
+    ] {
+        require_nonzero(op, name, val)?;
+    }
+    if !launch.head_dim.is_multiple_of(2) {
+        return Err(GpuError::Encode(format!(
+            "{op} head_dim ({}) must be even",
+            launch.head_dim
+        )));
+    }
+    if launch.pos.saturating_add(launch.q_len) > launch.max_seq {
+        return Err(GpuError::Encode(format!(
+            "{op} pos ({}) + q_len ({}) exceeds max_seq ({})",
+            launch.pos, launch.q_len, launch.max_seq
+        )));
+    }
+    if !launch.eps.is_finite() || launch.eps <= 0.0 {
+        return Err(GpuError::Encode(format!(
+            "{op} eps must be finite and > 0, got {}",
+            launch.eps
+        )));
+    }
+    if !launch.rope_theta.is_finite() || launch.rope_theta <= 0.0 {
+        return Err(GpuError::Encode(format!(
+            "{op} rope_theta must be finite and > 0, got {}",
+            launch.rope_theta
+        )));
+    }
+    let in_bytes = checked_mul_bytes(
+        op,
+        "k_in/v_in",
+        &[
+            launch.batch_size,
+            launch.q_len,
+            launch.num_kv_heads,
+            launch.head_dim,
+        ],
+        size_of::<f32>(),
+    )?;
+    let w_bytes = checked_mul_bytes(op, "k_norm_weight", &[launch.head_dim], size_of::<f32>())?;
+    let cache_bytes = checked_mul_bytes(
+        op,
+        "k_cache/v_cache",
+        &[
+            launch.batch_size,
+            launch.max_seq,
+            launch.num_kv_heads,
+            launch.head_dim,
+        ],
+        size_of::<f32>(),
+    )?;
+    check_buf_range(op, "k_in", launch.k_in, 0, in_bytes, size_of::<f32>())?;
+    check_buf_range(op, "v_in", launch.v_in, 0, in_bytes, size_of::<f32>())?;
+    check_buf_range(
+        op,
+        "k_norm_weight",
+        launch.k_norm_weight,
+        0,
+        w_bytes,
+        size_of::<f32>(),
+    )?;
+    check_buf_range(
+        op,
+        "k_cache",
+        launch.k_cache,
+        0,
+        cache_bytes,
+        size_of::<f32>(),
+    )?;
+    check_buf_range(
+        op,
+        "v_cache",
+        launch.v_cache,
+        0,
+        cache_bytes,
+        size_of::<f32>(),
+    )?;
+    ensure_disjoint_buffers(launch.k_in, "k_in", launch.k_cache, "k_cache")?;
+    ensure_disjoint_buffers(launch.k_in, "k_in", launch.v_cache, "v_cache")?;
+    ensure_disjoint_buffers(launch.v_in, "v_in", launch.k_cache, "k_cache")?;
+    ensure_disjoint_buffers(launch.v_in, "v_in", launch.v_cache, "v_cache")?;
+    ensure_disjoint_buffers(launch.k_cache, "k_cache", launch.v_cache, "v_cache")?;
+
+    let params = SelfKvCacheWriteParams {
+        batch_size: checked_u32(op, "batch_size", launch.batch_size)?,
+        q_len: checked_u32(op, "q_len", launch.q_len)?,
+        num_kv_heads: checked_u32(op, "num_kv_heads", launch.num_kv_heads)?,
+        head_dim: checked_u32(op, "head_dim", launch.head_dim)?,
+        pos: checked_u32(op, "pos", launch.pos)?,
+        max_seq: checked_u32(op, "max_seq", launch.max_seq)?,
+        eps: launch.eps,
+        rope_theta: launch.rope_theta,
+    };
+
+    encoder.bind(0, launch.k_in);
+    encoder.bind(1, launch.v_in);
+    encoder.bind(2, launch.k_norm_weight);
+    encoder.bind(3, launch.k_cache);
+    encoder.bind(4, launch.v_cache);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(op, launch.num_kv_heads, launch.q_len, launch.batch_size, 32)
+}
+
+metal_params! {
+    /// Mirrors `struct DecodeCausalAttnParams` in `crates/metal/kernels/nn_conformer.metal`.
+    struct DecodeCausalAttnParams {
+        batch_size: u32,
+        q_len: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        pos: u32,
+        max_seq: u32,
+        scale: f32,
+    }
+}
+const _: () = assert!(size_of::<DecodeCausalAttnParams>() == 32);
+
+/// Launch descriptor for `decode_causal_attn_online_f32`.
+pub struct DecodeCausalAttnLaunch<'a> {
+    pub batch_size: usize,
+    pub q_len: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub pos: usize,
+    pub max_seq: usize,
+    pub scale: f32,
+    pub q: &'a Buffer,
+    pub k_cache: &'a Buffer,
+    pub v_cache: &'a Buffer,
+    pub out: &'a Buffer,
+}
+
+/// Dispatch `decode_causal_attn_online_f32`: 1-pass 4-SG register-resident GQA causal attention.
+pub fn encode_decode_causal_attn_online_f32(
+    encoder: &Encoder<'_>,
+    launch: &DecodeCausalAttnLaunch<'_>,
+) -> Result<(), GpuError> {
+    let op = DECODE_CAUSAL_ATTN_ONLINE_F32_KERNEL;
+    for (name, val) in [
+        ("batch_size", launch.batch_size),
+        ("q_len", launch.q_len),
+        ("num_q_heads", launch.num_q_heads),
+        ("num_kv_heads", launch.num_kv_heads),
+        ("head_dim", launch.head_dim),
+        ("max_seq", launch.max_seq),
+    ] {
+        require_nonzero(op, name, val)?;
+    }
+    if !launch.num_q_heads.is_multiple_of(launch.num_kv_heads) {
+        return Err(GpuError::Encode(format!(
+            "{op} num_q_heads ({}) must be divisible by num_kv_heads ({})",
+            launch.num_q_heads, launch.num_kv_heads
+        )));
+    }
+    if launch.head_dim > 256 {
+        return Err(GpuError::Encode(format!(
+            "{op} head_dim ({}) exceeds 256",
+            launch.head_dim
+        )));
+    }
+    if launch.pos.saturating_add(launch.q_len) > launch.max_seq {
+        return Err(GpuError::Encode(format!(
+            "{op} pos ({}) + q_len ({}) exceeds max_seq ({})",
+            launch.pos, launch.q_len, launch.max_seq
+        )));
+    }
+    if !launch.scale.is_finite() {
+        return Err(GpuError::Encode(format!(
+            "{op} scale must be finite, got {}",
+            launch.scale
+        )));
+    }
+
+    let q_bytes = checked_mul_bytes(
+        op,
+        "q/out",
+        &[
+            launch.batch_size,
+            launch.q_len,
+            launch.num_q_heads,
+            launch.head_dim,
+        ],
+        size_of::<f32>(),
+    )?;
+    let kv_bytes = checked_mul_bytes(
+        op,
+        "k_cache/v_cache",
+        &[
+            launch.batch_size,
+            launch.max_seq,
+            launch.num_kv_heads,
+            launch.head_dim,
+        ],
+        size_of::<f32>(),
+    )?;
+    check_buf_range(op, "q", launch.q, 0, q_bytes, size_of::<f32>())?;
+    check_buf_range(op, "k_cache", launch.k_cache, 0, kv_bytes, size_of::<f32>())?;
+    check_buf_range(op, "v_cache", launch.v_cache, 0, kv_bytes, size_of::<f32>())?;
+    check_buf_range(op, "out", launch.out, 0, q_bytes, size_of::<f32>())?;
+    ensure_disjoint_buffers(launch.q, "q", launch.out, "out")?;
+    ensure_disjoint_buffers(launch.k_cache, "k_cache", launch.out, "out")?;
+    ensure_disjoint_buffers(launch.v_cache, "v_cache", launch.out, "out")?;
+
+    let params = DecodeCausalAttnParams {
+        batch_size: checked_u32(op, "batch_size", launch.batch_size)?,
+        q_len: checked_u32(op, "q_len", launch.q_len)?,
+        num_q_heads: checked_u32(op, "num_q_heads", launch.num_q_heads)?,
+        num_kv_heads: checked_u32(op, "num_kv_heads", launch.num_kv_heads)?,
+        head_dim: checked_u32(op, "head_dim", launch.head_dim)?,
+        pos: checked_u32(op, "pos", launch.pos)?,
+        max_seq: checked_u32(op, "max_seq", launch.max_seq)?,
+        scale: launch.scale,
+    };
+
+    encoder.bind(0, launch.q);
+    encoder.bind(1, launch.k_cache);
+    encoder.bind(2, launch.v_cache);
+    encoder.bind(3, launch.out);
+    encoder.set_bytes(4, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(op, launch.num_q_heads, launch.q_len, launch.batch_size, 128)
+}
+
+metal_params! {
+    /// Mirrors `struct DecodeCrossAttnParams` in `crates/metal/kernels/nn_conformer.metal`.
+    struct DecodeCrossAttnParams {
+        batch_size: u32,
+        q_len: u32,
+        enc_seq_len: u32,
+        num_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+const _: () = assert!(size_of::<DecodeCrossAttnParams>() == 32);
+
+/// Launch descriptor for `decode_cross_attn_batched_f32`.
+pub struct DecodeCrossAttnLaunch<'a> {
+    pub batch_size: usize,
+    pub q_len: usize,
+    pub enc_seq_len: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub scale: f32,
+    pub q: &'a Buffer,
+    pub k_cache: &'a Buffer,
+    pub v_cache: &'a Buffer,
+    pub valid_kv_lens: &'a Buffer,
+    pub out: &'a Buffer,
+}
+
+/// Dispatch `decode_cross_attn_batched_f32`: batched 1-pass 4-SG online-softmax cross-attention.
+pub fn encode_decode_cross_attn_batched_f32(
+    encoder: &Encoder<'_>,
+    launch: &DecodeCrossAttnLaunch<'_>,
+) -> Result<(), GpuError> {
+    let op = DECODE_CROSS_ATTN_BATCHED_F32_KERNEL;
+    for (name, val) in [
+        ("batch_size", launch.batch_size),
+        ("q_len", launch.q_len),
+        ("enc_seq_len", launch.enc_seq_len),
+        ("num_heads", launch.num_heads),
+        ("head_dim", launch.head_dim),
+    ] {
+        require_nonzero(op, name, val)?;
+    }
+    if launch.head_dim > 256 {
+        return Err(GpuError::Encode(format!(
+            "{op} head_dim ({}) exceeds 256",
+            launch.head_dim
+        )));
+    }
+    if !launch.scale.is_finite() {
+        return Err(GpuError::Encode(format!(
+            "{op} scale must be finite, got {}",
+            launch.scale
+        )));
+    }
+    let q_bytes = checked_mul_bytes(
+        op,
+        "q/out",
+        &[
+            launch.batch_size,
+            launch.q_len,
+            launch.num_heads,
+            launch.head_dim,
+        ],
+        size_of::<f32>(),
+    )?;
+    let kv_bytes = checked_mul_bytes(
+        op,
+        "k_cache/v_cache",
+        &[
+            launch.batch_size,
+            launch.enc_seq_len,
+            launch.num_heads,
+            launch.head_dim,
+        ],
+        size_of::<f32>(),
+    )?;
+    let vl_bytes = checked_mul_bytes(op, "valid_kv_lens", &[launch.batch_size], size_of::<u32>())?;
+    check_buf_range(op, "q", launch.q, 0, q_bytes, size_of::<f32>())?;
+    check_buf_range(op, "k_cache", launch.k_cache, 0, kv_bytes, size_of::<f32>())?;
+    check_buf_range(op, "v_cache", launch.v_cache, 0, kv_bytes, size_of::<f32>())?;
+    check_buf_range(
+        op,
+        "valid_kv_lens",
+        launch.valid_kv_lens,
+        0,
+        vl_bytes,
+        size_of::<u32>(),
+    )?;
+    check_buf_range(op, "out", launch.out, 0, q_bytes, size_of::<f32>())?;
+    ensure_disjoint_buffers(launch.q, "q", launch.out, "out")?;
+    ensure_disjoint_buffers(launch.k_cache, "k_cache", launch.out, "out")?;
+    ensure_disjoint_buffers(launch.v_cache, "v_cache", launch.out, "out")?;
+
+    let params = DecodeCrossAttnParams {
+        batch_size: checked_u32(op, "batch_size", launch.batch_size)?,
+        q_len: checked_u32(op, "q_len", launch.q_len)?,
+        enc_seq_len: checked_u32(op, "enc_seq_len", launch.enc_seq_len)?,
+        num_heads: checked_u32(op, "num_heads", launch.num_heads)?,
+        head_dim: checked_u32(op, "head_dim", launch.head_dim)?,
+        scale: launch.scale,
+        pad0: 0,
+        pad1: 0,
+    };
+
+    encoder.bind(0, launch.q);
+    encoder.bind(1, launch.k_cache);
+    encoder.bind(2, launch.v_cache);
+    encoder.bind(3, launch.valid_kv_lens);
+    encoder.bind(4, launch.out);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(op, launch.num_heads, launch.q_len, launch.batch_size, 128)
+}
+
+metal_params! {
+    /// Mirrors `struct GatherStridedRowsParams` in `crates/metal/kernels/nn_conformer.metal`.
+    struct GatherStridedRowsParams {
+        batch_size: u32,
+        stride_rows: u32,
+        row_offset: u32,
+        cols: u32,
+    }
+}
+const _: () = assert!(size_of::<GatherStridedRowsParams>() == 16);
+
+/// Dispatch `gather_strided_rows_f32`: copy row `b * stride_rows + row_offset` for each
+/// `b in 0..batch_size` from `src` into contiguous `[batch_size, cols]` in `dst`.
+pub fn encode_gather_strided_rows_f32(
+    encoder: &Encoder<'_>,
+    batch_size: usize,
+    stride_rows: usize,
+    row_offset: usize,
+    cols: usize,
+    src: &Buffer,
+    dst: &Buffer,
+) -> Result<(), GpuError> {
+    let op = GATHER_STRIDED_ROWS_F32_KERNEL;
+    require_nonzero(op, "batch_size", batch_size)?;
+    require_nonzero(op, "stride_rows", stride_rows)?;
+    require_nonzero(op, "cols", cols)?;
+    if row_offset >= stride_rows {
+        return Err(GpuError::Encode(format!(
+            "{op} row_offset ({row_offset}) >= stride_rows ({stride_rows})"
+        )));
+    }
+    let src_bytes = checked_mul_bytes(
+        op,
+        "src",
+        &[batch_size, stride_rows, cols],
+        size_of::<f32>(),
+    )?;
+    let dst_bytes = checked_mul_bytes(op, "dst", &[batch_size, cols], size_of::<f32>())?;
+    check_buf_range(op, "src", src, 0, src_bytes, size_of::<f32>())?;
+    check_buf_range(op, "dst", dst, 0, dst_bytes, size_of::<f32>())?;
+    ensure_disjoint_buffers(src, "src", dst, "dst")?;
+
+    let params = GatherStridedRowsParams {
+        batch_size: checked_u32(op, "batch_size", batch_size)?,
+        stride_rows: checked_u32(op, "stride_rows", stride_rows)?,
+        row_offset: checked_u32(op, "row_offset", row_offset)?,
+        cols: checked_u32(op, "cols", cols)?,
+    };
+
+    encoder.bind(0, src);
+    encoder.bind(1, dst);
+    encoder.set_bytes(2, params.as_bytes());
+    encoder.dispatch_threadgroups(op, batch_size, 1, 256)
+}
+
+// ---------------------------------------------------------------------------
+// 9. Fused Stacked QKV / Cross-KV Split & Decoder Self-QKV Prep (`nn_conformer.metal`)
+// ---------------------------------------------------------------------------
+
+metal_params! {
+    /// Mirrors `struct QkvSplitQkRmsNormRopeParams` in `crates/metal/kernels/nn_conformer.metal`.
+    struct QkvSplitQkRmsNormRopeParams {
+        batch_size: u32,
+        seq_len: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        pos_offset: u32,
+        eps: f32,
+        rope_theta: f32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+const _: () = assert!(size_of::<QkvSplitQkRmsNormRopeParams>() == 48);
+
+metal_params! {
+    /// Mirrors `struct DecoderSelfQkvPrepParams` in `crates/metal/kernels/nn_conformer.metal`.
+    struct DecoderSelfQkvPrepParams {
+        batch_size: u32,
+        q_len: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        pos: u32,
+        max_seq: u32,
+        eps: f32,
+        rope_theta: f32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+const _: () = assert!(size_of::<DecoderSelfQkvPrepParams>() == 48);
+
+/// Launch descriptor for `qkv_split_qk_rmsnorm_rope_f32`.
+///
+/// Setting `num_q_heads = 0`, `rotary_dim = 0`, `q_norm_weight = None`, `q_out = None`
+/// handles stacked cross-attention `[K, V]` split + per-head K-RMSNorm in one dispatch.
+pub struct QkvSplitQkRmsNormRopeLaunch<'a> {
+    pub batch_size: usize,
+    pub seq_len: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub pos_offset: usize,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub bias_dtype: ParamDtype,
+    pub qkv: &'a Buffer,
+    pub qkv_bias: Option<&'a Buffer>,
+    pub q_norm_weight: Option<&'a Buffer>,
+    pub k_norm_weight: &'a Buffer,
+    pub valid_lens: Option<&'a Buffer>,
+    pub q_out: Option<&'a Buffer>,
+    pub k_out: &'a Buffer,
+    pub v_out: &'a Buffer,
+}
+
+/// Dispatch `qkv_split_qk_rmsnorm_rope_f32`.
+pub fn encode_qkv_split_qk_rmsnorm_rope_f32(
+    encoder: &Encoder<'_>,
+    launch: &QkvSplitQkRmsNormRopeLaunch<'_>,
+) -> Result<(), GpuError> {
+    let op = QKV_SPLIT_QK_RMSNORM_ROPE_F32_KERNEL;
+    require_nonzero(op, "batch_size", launch.batch_size)?;
+    require_nonzero(op, "seq_len", launch.seq_len)?;
+    require_nonzero(op, "num_kv_heads", launch.num_kv_heads)?;
+    require_nonzero(op, "head_dim", launch.head_dim)?;
+    if launch.head_dim > MAX_QK_HEAD_DIM {
+        return Err(GpuError::Encode(format!(
+            "{op} head_dim {} exceeds max {MAX_QK_HEAD_DIM}",
+            launch.head_dim
+        )));
+    }
+    if launch.rotary_dim > launch.head_dim || !launch.rotary_dim.is_multiple_of(2) {
+        return Err(GpuError::Encode(format!(
+            "{op} rotary_dim ({}) must be even and <= head_dim ({})",
+            launch.rotary_dim, launch.head_dim
+        )));
+    }
+    if !launch.eps.is_finite() || launch.eps <= 0.0 {
+        return Err(GpuError::Encode(format!(
+            "{op} eps must be finite and > 0, got {}",
+            launch.eps
+        )));
+    }
+    if launch.rotary_dim > 0 && (!launch.rope_theta.is_finite() || launch.rope_theta <= 0.0) {
+        return Err(GpuError::Encode(format!(
+            "{op} rope_theta must be finite and > 0, got {}",
+            launch.rope_theta
+        )));
+    }
+
+    let total_heads = launch
+        .num_q_heads
+        .checked_add(launch.num_kv_heads.saturating_mul(2))
+        .ok_or_else(|| GpuError::Encode(format!("{op} head count overflow")))?;
+    let total_rows = launch
+        .batch_size
+        .checked_mul(launch.seq_len)
+        .ok_or_else(|| GpuError::Encode(format!("{op} row count overflow")))?;
+    let qkv_cols = total_heads
+        .checked_mul(launch.head_dim)
+        .ok_or_else(|| GpuError::Encode(format!("{op} qkv_cols overflow")))?;
+    let qkv_bytes = checked_mul_bytes(op, "qkv", &[total_rows, qkv_cols], size_of::<f32>())?;
+    check_buf_range(op, "qkv", launch.qkv, 0, qkv_bytes, size_of::<f32>())?;
+
+    let w_bytes = checked_mul_bytes(op, "norm_weight", &[launch.head_dim], size_of::<f32>())?;
+    check_buf_range(
+        op,
+        "k_norm_weight",
+        launch.k_norm_weight,
+        0,
+        w_bytes,
+        size_of::<f32>(),
+    )?;
+
+    let kv_bytes = checked_mul_bytes(
+        op,
+        "k_out/v_out",
+        &[total_rows, launch.num_kv_heads, launch.head_dim],
+        size_of::<f32>(),
+    )?;
+    check_buf_range(op, "k_out", launch.k_out, 0, kv_bytes, size_of::<f32>())?;
+    check_buf_range(op, "v_out", launch.v_out, 0, kv_bytes, size_of::<f32>())?;
+    ensure_disjoint_buffers(launch.qkv, "qkv", launch.k_out, "k_out")?;
+    ensure_disjoint_buffers(launch.qkv, "qkv", launch.v_out, "v_out")?;
+    ensure_disjoint_buffers(launch.k_out, "k_out", launch.v_out, "v_out")?;
+
+    let (q_norm_buf, q_out_buf) = if launch.num_q_heads > 0 {
+        let qnw = launch.q_norm_weight.ok_or_else(|| {
+            GpuError::Encode(format!("{op} requires q_norm_weight when num_q_heads > 0"))
+        })?;
+        let qo = launch
+            .q_out
+            .ok_or_else(|| GpuError::Encode(format!("{op} requires q_out when num_q_heads > 0")))?;
+        check_buf_range(op, "q_norm_weight", qnw, 0, w_bytes, size_of::<f32>())?;
+        let q_bytes = checked_mul_bytes(
+            op,
+            "q_out",
+            &[total_rows, launch.num_q_heads, launch.head_dim],
+            size_of::<f32>(),
+        )?;
+        check_buf_range(op, "q_out", qo, 0, q_bytes, size_of::<f32>())?;
+        ensure_disjoint_buffers(launch.qkv, "qkv", qo, "q_out")?;
+        ensure_disjoint_buffers(qo, "q_out", launch.k_out, "k_out")?;
+        ensure_disjoint_buffers(qo, "q_out", launch.v_out, "v_out")?;
+        (qnw, qo)
+    } else {
+        (launch.k_norm_weight, launch.k_out)
+    };
+
+    let mut flags = 0u32;
+    if let Some(valid) = launch.valid_lens {
+        let vl_bytes = checked_mul_bytes(op, "valid_lens", &[launch.batch_size], size_of::<u32>())?;
+        check_buf_range(op, "valid_lens", valid, 0, vl_bytes, size_of::<u32>())?;
+        flags |= QKV_SPLIT_FLAG_HAS_VALID_LEN;
+    }
+    if let Some(bias) = launch.qkv_bias {
+        let b_bytes =
+            checked_mul_bytes(op, "qkv_bias", &[qkv_cols], launch.bias_dtype.elem_bytes())?;
+        check_buf_range(
+            op,
+            "qkv_bias",
+            bias,
+            0,
+            b_bytes,
+            launch.bias_dtype.elem_bytes(),
+        )?;
+        flags |= QKV_SPLIT_FLAG_HAS_QKV_BIAS;
+        if launch.bias_dtype == ParamDtype::F32 {
+            flags |= QKV_SPLIT_FLAG_BIAS_F32;
+        }
+    }
+
+    let params = QkvSplitQkRmsNormRopeParams {
+        batch_size: checked_u32(op, "batch_size", launch.batch_size)?,
+        seq_len: checked_u32(op, "seq_len", launch.seq_len)?,
+        num_q_heads: checked_u32(op, "num_q_heads", launch.num_q_heads)?,
+        num_kv_heads: checked_u32(op, "num_kv_heads", launch.num_kv_heads)?,
+        head_dim: checked_u32(op, "head_dim", launch.head_dim)?,
+        rotary_dim: checked_u32(op, "rotary_dim", launch.rotary_dim)?,
+        pos_offset: checked_u32(op, "pos_offset", launch.pos_offset)?,
+        eps: launch.eps,
+        rope_theta: launch.rope_theta,
+        flags,
+        pad0: 0,
+        pad1: 0,
+    };
+
+    encoder.bind(0, launch.qkv);
+    encoder.bind(1, launch.qkv_bias.unwrap_or(launch.qkv));
+    encoder.bind(2, q_norm_buf);
+    encoder.bind(3, launch.k_norm_weight);
+    encoder.bind(4, launch.valid_lens.unwrap_or(launch.qkv));
+    encoder.bind(5, q_out_buf);
+    encoder.bind(6, launch.k_out);
+    encoder.bind(7, launch.v_out);
+    encoder.set_bytes(8, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(
+        op,
+        total_heads.div_ceil(8),
+        launch.seq_len,
+        launch.batch_size,
+        256,
+    )
+}
+
+/// Launch descriptor for `decoder_self_qkv_prep_f32`.
+pub struct DecoderSelfQkvPrepLaunch<'a> {
+    pub batch_size: usize,
+    pub q_len: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub pos: usize,
+    pub max_seq: usize,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub qkv: &'a Buffer,
+    pub q_norm_weight: &'a Buffer,
+    pub k_norm_weight: &'a Buffer,
+    pub q_out: &'a Buffer,
+    pub k_cache: &'a Buffer,
+    pub v_cache: &'a Buffer,
+}
+
+/// Dispatch `decoder_self_qkv_prep_f32`.
+pub fn encode_decoder_self_qkv_prep_f32(
+    encoder: &Encoder<'_>,
+    launch: &DecoderSelfQkvPrepLaunch<'_>,
+) -> Result<(), GpuError> {
+    let op = DECODER_SELF_QKV_PREP_F32_KERNEL;
+    require_nonzero(op, "batch_size", launch.batch_size)?;
+    require_nonzero(op, "q_len", launch.q_len)?;
+    require_nonzero(op, "num_q_heads", launch.num_q_heads)?;
+    require_nonzero(op, "num_kv_heads", launch.num_kv_heads)?;
+    require_nonzero(op, "head_dim", launch.head_dim)?;
+    require_nonzero(op, "max_seq", launch.max_seq)?;
+    if launch.head_dim > MAX_QK_HEAD_DIM || !launch.head_dim.is_multiple_of(2) {
+        return Err(GpuError::Encode(format!(
+            "{op} head_dim ({}) must be even and <= {MAX_QK_HEAD_DIM}",
+            launch.head_dim
+        )));
+    }
+    if launch.pos.saturating_add(launch.q_len) > launch.max_seq {
+        return Err(GpuError::Encode(format!(
+            "{op} pos ({}) + q_len ({}) exceeds max_seq ({})",
+            launch.pos, launch.q_len, launch.max_seq
+        )));
+    }
+    if !launch.eps.is_finite() || launch.eps <= 0.0 {
+        return Err(GpuError::Encode(format!(
+            "{op} eps must be finite and > 0, got {}",
+            launch.eps
+        )));
+    }
+    if !launch.rope_theta.is_finite() || launch.rope_theta <= 0.0 {
+        return Err(GpuError::Encode(format!(
+            "{op} rope_theta must be finite and > 0, got {}",
+            launch.rope_theta
+        )));
+    }
+
+    let total_heads = launch
+        .num_q_heads
+        .checked_add(launch.num_kv_heads.saturating_mul(2))
+        .ok_or_else(|| GpuError::Encode(format!("{op} head count overflow")))?;
+    let total_rows = launch
+        .batch_size
+        .checked_mul(launch.q_len)
+        .ok_or_else(|| GpuError::Encode(format!("{op} row count overflow")))?;
+    let qkv_bytes = checked_mul_bytes(
+        op,
+        "qkv",
+        &[total_rows, total_heads, launch.head_dim],
+        size_of::<f32>(),
+    )?;
+    let w_bytes = checked_mul_bytes(op, "norm_weight", &[launch.head_dim], size_of::<f32>())?;
+    let q_bytes = checked_mul_bytes(
+        op,
+        "q_out",
+        &[total_rows, launch.num_q_heads, launch.head_dim],
+        size_of::<f32>(),
+    )?;
+    let cache_bytes = checked_mul_bytes(
+        op,
+        "kv_cache",
+        &[
+            launch.batch_size,
+            launch.max_seq,
+            launch.num_kv_heads,
+            launch.head_dim,
+        ],
+        size_of::<f32>(),
+    )?;
+
+    check_buf_range(op, "qkv", launch.qkv, 0, qkv_bytes, size_of::<f32>())?;
+    check_buf_range(
+        op,
+        "q_norm_weight",
+        launch.q_norm_weight,
+        0,
+        w_bytes,
+        size_of::<f32>(),
+    )?;
+    check_buf_range(
+        op,
+        "k_norm_weight",
+        launch.k_norm_weight,
+        0,
+        w_bytes,
+        size_of::<f32>(),
+    )?;
+    check_buf_range(op, "q_out", launch.q_out, 0, q_bytes, size_of::<f32>())?;
+    check_buf_range(
+        op,
+        "k_cache",
+        launch.k_cache,
+        0,
+        cache_bytes,
+        size_of::<f32>(),
+    )?;
+    check_buf_range(
+        op,
+        "v_cache",
+        launch.v_cache,
+        0,
+        cache_bytes,
+        size_of::<f32>(),
+    )?;
+    ensure_disjoint_buffers(launch.qkv, "qkv", launch.q_out, "q_out")?;
+    ensure_disjoint_buffers(launch.qkv, "qkv", launch.k_cache, "k_cache")?;
+    ensure_disjoint_buffers(launch.qkv, "qkv", launch.v_cache, "v_cache")?;
+    ensure_disjoint_buffers(launch.q_out, "q_out", launch.k_cache, "k_cache")?;
+    ensure_disjoint_buffers(launch.q_out, "q_out", launch.v_cache, "v_cache")?;
+    ensure_disjoint_buffers(launch.k_cache, "k_cache", launch.v_cache, "v_cache")?;
+
+    let params = DecoderSelfQkvPrepParams {
+        batch_size: checked_u32(op, "batch_size", launch.batch_size)?,
+        q_len: checked_u32(op, "q_len", launch.q_len)?,
+        num_q_heads: checked_u32(op, "num_q_heads", launch.num_q_heads)?,
+        num_kv_heads: checked_u32(op, "num_kv_heads", launch.num_kv_heads)?,
+        head_dim: checked_u32(op, "head_dim", launch.head_dim)?,
+        pos: checked_u32(op, "pos", launch.pos)?,
+        max_seq: checked_u32(op, "max_seq", launch.max_seq)?,
+        eps: launch.eps,
+        rope_theta: launch.rope_theta,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
+
+    encoder.bind(0, launch.qkv);
+    encoder.bind(1, launch.q_norm_weight);
+    encoder.bind(2, launch.k_norm_weight);
+    encoder.bind(3, launch.q_out);
+    encoder.bind(4, launch.k_cache);
+    encoder.bind(5, launch.v_cache);
+    encoder.set_bytes(6, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(
+        op,
+        total_heads.div_ceil(8),
+        launch.q_len,
+        launch.batch_size,
+        256,
+    )
 }
 
 #[cfg(test)]
@@ -1892,6 +2996,13 @@ mod tests {
         assert_eq!(size_of::<BidirAttnParams>(), 32);
         assert_eq!(size_of::<DilatedDenseConv1dParams>(), 48);
         assert_eq!(size_of::<MaskedGroupNormParams>(), 32);
+        assert_eq!(size_of::<LogSoftmaxGatherParams>(), 16);
+        assert_eq!(size_of::<SelfKvCacheWriteParams>(), 32);
+        assert_eq!(size_of::<DecodeCausalAttnParams>(), 32);
+        assert_eq!(size_of::<DecodeCrossAttnParams>(), 32);
+        assert_eq!(size_of::<GatherStridedRowsParams>(), 16);
+        assert_eq!(size_of::<QkvSplitQkRmsNormRopeParams>(), 48);
+        assert_eq!(size_of::<DecoderSelfQkvPrepParams>(), 48);
     }
 
     #[test]
@@ -1976,6 +3087,7 @@ mod tests {
                 weight: None,
                 bias: None,
                 valid_lens: None,
+                scratch: None,
                 out: &out_f32,
             },
         )
@@ -2095,6 +3207,7 @@ mod tests {
                 weight: None,
                 bias: None,
                 valid_lens: Some(&buf_u32),
+                scratch: None,
                 out: &out_f32,
             },
         )

@@ -220,21 +220,111 @@ def _decoder_rules(bits: int | None) -> list[PrecisionRule]:
     ]
 
 
+_COHERE_ASR_V2_NANO_TOTAL_LAYERS = 28
+_COHERE_ASR_V2_NANO_ENCODER_LAYERS = 24
+_DEFAULT_WORD_TIMESTAMP_LAYER = 8
+_COMPACT_ENCODER_MAX_HIDDEN_SIZE = 1024
+_FINAL_ENCODER_LAYER_INDICES = (23, 47)
+
+
+def _encoder_ffn_layer_rules(
+    layer_indices: tuple[int, ...] | range, bits: int | None
+) -> list[PrecisionRule]:
+    """Rules for FastConformer Macaron FFN projections on specific encoder layers."""
+    return [
+        PrecisionRule(f"encoder.layers.{idx}.feed_forward*.*_proj.weight", bits)
+        for idx in layer_indices
+    ]
+
+
+def _extract_encoder_geometry(
+    config: dict[str, Any] | None,
+) -> tuple[int | None, int | None, int | None]:
+    """Extract `(encoder_hidden_size, encoder_num_layers, word_timestamp_layer)` from `config`."""
+    if not isinstance(config, dict):
+        return None, None, None
+    enc = config.get("encoder_config")
+    enc_hidden: int | None = None
+    enc_layers: int | None = None
+    if isinstance(enc, dict):
+        raw_h = enc.get("hidden_size")
+        if isinstance(raw_h, int) and not isinstance(raw_h, bool) and raw_h > 0:
+            enc_hidden = raw_h
+        raw_l = enc.get("num_hidden_layers")
+        if isinstance(raw_l, int) and not isinstance(raw_l, bool) and raw_l > 0:
+            enc_layers = raw_l
+
+    word_ts_layer: int | None = None
+    for section_key in ("alignment_head_config", "aux_ctc"):
+        section = config.get(section_key)
+        if isinstance(section, dict) and "word_timestamp_layer" in section:
+            raw_ts = section["word_timestamp_layer"]
+            if (
+                isinstance(raw_ts, int)
+                and not isinstance(raw_ts, bool)
+                and raw_ts >= 0
+            ):
+                word_ts_layer = raw_ts
+                break
+    return enc_hidden, enc_layers, word_ts_layer
+
+
 def build_dynamic_preset_rules(
-    preset: str, num_hidden_layers: int | None = None
+    preset: str,
+    num_hidden_layers: int | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+    encoder_hidden_size: int | None = None,
+    encoder_num_layers: int | None = None,
+    word_timestamp_layer: int | None = None,
 ) -> tuple[int, tuple[PrecisionRule, ...]]:
     """Return `(base_bits, rules)` for a `cohere_asr_v2` dynamic precision preset."""
-    del num_hidden_layers
     if preset == "q4-dynamic":
         # Encoder FFNs at Q4G64; encoder attn & pointwise convs at Q6G64;
         # compact decoder trunk at Q8G64 to guard transcript/silence stability.
-        return 4, tuple(
-            [
-                *_encoder_attention_rules(6),
-                *_pointwise_conv_rules(6),
-                *_decoder_rules(8),
-            ]
+        rules: list[PrecisionRule] = [
+            *_encoder_attention_rules(6),
+            *_pointwise_conv_rules(6),
+            *_decoder_rules(8),
+        ]
+        cfg_hidden, cfg_layers, cfg_ts_layer = _extract_encoder_geometry(config)
+        eff_hidden = (
+            encoder_hidden_size if encoder_hidden_size is not None else cfg_hidden
         )
+        eff_enc_layers = (
+            encoder_num_layers if encoder_num_layers is not None else cfg_layers
+        )
+        eff_ts_layer = (
+            word_timestamp_layer
+            if word_timestamp_layer is not None
+            else (
+                cfg_ts_layer
+                if cfg_ts_layer is not None
+                else _DEFAULT_WORD_TIMESTAMP_LAYER
+            )
+        )
+        # Compact encoders (D <= 1024, e.g. Nano 24L+4L=28 or synthetic D=64)
+        # need 5-bit CTC-stem Macaron FFNs (layers 0..=word_timestamp_layer) to
+        # preserve CJK 10 ms frame peaks and a 6-bit final encoder FFN to
+        # prevent zero-Mel silence loops.
+        is_compact_encoder = (
+            eff_hidden <= _COMPACT_ENCODER_MAX_HIDDEN_SIZE
+            if eff_hidden is not None
+            else num_hidden_layers == _COHERE_ASR_V2_NANO_TOTAL_LAYERS
+        )
+        if is_compact_encoder:
+            if eff_enc_layers is not None and eff_enc_layers > 0:
+                last_enc_layer = eff_enc_layers - 1
+            elif num_hidden_layers == _COHERE_ASR_V2_NANO_TOTAL_LAYERS:
+                last_enc_layer = _COHERE_ASR_V2_NANO_ENCODER_LAYERS - 1
+            elif num_hidden_layers is not None and num_hidden_layers > 0:
+                last_enc_layer = num_hidden_layers - 1
+            else:
+                last_enc_layer = _COHERE_ASR_V2_NANO_ENCODER_LAYERS - 1
+            ctc_stem_end = min(eff_ts_layer, last_enc_layer)
+            rules.extend(_encoder_ffn_layer_rules(range(0, ctc_stem_end + 1), 5))
+            rules.extend(_encoder_ffn_layer_rules((last_enc_layer,), 6))
+        return 4, tuple(rules)
     if preset == "q5-dynamic":
         # Encoder FFNs at Q5G64; encoder attn, pointwise convs & decoder at Q8G64.
         return 5, tuple(
@@ -258,18 +348,58 @@ def build_dynamic_preset_rules(
     return 8, ()
 
 
-def build_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
-    """Return BF16 (`bits=None`) rules for a `cohere_asr_v2` `--preserve-sensitive` tier."""
+def build_preserve_sensitive_rules(
+    tier: str,
+    *,
+    config: dict[str, Any] | None = None,
+    word_timestamp_layer: int | None = None,
+    last_encoder_layers: tuple[int, ...] | None = None,
+) -> tuple[PrecisionRule, ...]:
+    """Return high-precision/BF16 rules for a `cohere_asr_v2` `--preserve-sensitive` tier."""
     if tier == "gates":
         return tuple(_pointwise_conv_rules(None))
+    _, cfg_layers, cfg_ts_layer = _extract_encoder_geometry(config)
+    eff_ts_layer = (
+        word_timestamp_layer
+        if word_timestamp_layer is not None
+        else (
+            cfg_ts_layer
+            if cfg_ts_layer is not None
+            else _DEFAULT_WORD_TIMESTAMP_LAYER
+        )
+    )
+    if cfg_layers is not None and cfg_layers > 0:
+        ctc_stem_end = min(eff_ts_layer, cfg_layers - 1)
+        eff_last_layers = (
+            last_encoder_layers
+            if last_encoder_layers is not None
+            else (cfg_layers - 1,)
+        )
+    else:
+        ctc_stem_end = eff_ts_layer
+        eff_last_layers = (
+            last_encoder_layers
+            if last_encoder_layers is not None
+            else _FINAL_ENCODER_LAYER_INDICES
+        )
+
     if tier == "sensitive":
-        return tuple([*_pointwise_conv_rules(None), *_decoder_rules(None)])
+        return tuple(
+            [
+                *_pointwise_conv_rules(None),
+                *_decoder_rules(None),
+                *_encoder_ffn_layer_rules(range(0, ctc_stem_end + 1), 6),
+                *_encoder_ffn_layer_rules(eff_last_layers, 6),
+            ]
+        )
     if tier == "trunk":
         return tuple(
             [
                 *_pointwise_conv_rules(None),
                 *_decoder_rules(None),
                 *_encoder_attention_rules(None),
+                *_encoder_ffn_layer_rules(range(0, ctc_stem_end + 1), 8),
+                *_encoder_ffn_layer_rules(eff_last_layers, 8),
             ]
         )
     if tier == "non-expert":

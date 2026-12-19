@@ -37,7 +37,7 @@ use crate::config::{
     CohereAsrV2Config, CohereAsrV2GenerationConfig, CohereAsrV2ProcessorConfig, CohereConfigError,
     MODEL_TYPE, QUANT_GROUP_128, QUANT_GROUP_64,
 };
-use crate::decoder::decoder_workspace_bytes;
+use crate::decoder::{decoder_fixed_overhead_bytes, decoder_per_chunk_workspace_bytes};
 use crate::encoder::encoder_workspace_bytes;
 use crate::mmap::{open_nocache_readonly, MappedShard};
 
@@ -220,9 +220,9 @@ pub struct ShardAlignmentSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CohereAsrV2PlanningBytes {
     pub weight_bytes: u64,
-    /// Per-chunk encoder + alignment activation workspace bytes (`max_mel_t = 3504`).
+    /// Per-chunk encoder + alignment + batch-scaled decoder workspace bytes (`max_mel_t = 3504`).
     pub per_chunk_workspace_bytes: u64,
-    /// Per-stream decoder KV + static cross-KV bytes (`max_length = 512`, `max_enc_t = 438`).
+    /// Fixed batch-independent single-stream decoder overhead bytes.
     pub per_stream_decoder_bytes: u64,
 }
 
@@ -310,6 +310,34 @@ fn validate_relative_shard_path(rel: &str, source_path: &Path) -> Result<(), Coh
         });
     }
     Ok(())
+}
+
+/// Whether `name` belongs to one of the tiny decoder sibling projections that
+/// `ShardUploader` stacks into contiguous GPU buffers (`self_qkv`, `cross_kv`,
+/// `ffn_gate_up`) even when the underlying shard is zero-copy `mmap`-backed.
+fn is_stacked_decoder_tensor(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("transf_decoder._decoder.layers.") else {
+        return false;
+    };
+    let Some((_, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    let Some((proj, leaf)) = tail.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(leaf, "weight" | "scales" | "biases") {
+        return false;
+    }
+    matches!(
+        proj,
+        "self_attention.q_proj"
+            | "self_attention.k_proj"
+            | "self_attention.v_proj"
+            | "cross_attention.k_proj"
+            | "cross_attention.v_proj"
+            | "ffn.gate_proj"
+            | "ffn.up_proj"
+    )
 }
 
 /// Whether `meta` is CPU-folded or ignored rather than bound directly from the shard to GPU.
@@ -774,8 +802,10 @@ impl CohereAsrV2Weights {
 
     /// Compute static UMA planning byte breakdown without opening Metal.
     ///
-    /// Uses the exact same sizing formulas as [`crate::encoder::EncoderWorkspace::allocate`]
-    /// and [`crate::decoder::DecoderWorkspace::allocate`] at max clip length (`1` chunk).
+    /// Covers weights (plus the 8x pre-tiled boundary `enc_proj` and any stacked
+    /// decoder sibling buffers allocated on top of zero-copy shards), per-chunk
+    /// batch-scaled encoder + decoder workspace bytes, and fixed single-stream
+    /// decoder scratch overhead.
     pub fn planning_bytes(&self) -> CohereAsrV2PlanningBytes {
         let mut weight_bytes = 0u64;
         for (name, meta) in &self.tensors {
@@ -783,6 +813,17 @@ impl CohereAsrV2Weights {
                 continue;
             }
             weight_bytes = weight_bytes.saturating_add(meta.byte_len as u64);
+            // Tiny decoder sibling projections (`self_qkv`, `cross_kv`, `ffn_gate_up`)
+            // are stacked into contiguous GPU buffers even when the underlying shard is
+            // zero-copy mmap-backed; include their extra resident bytes explicitly.
+            if self
+                .shard_alignments
+                .get(meta.shard_index)
+                .is_some_and(|a| a.zero_copy_eligible)
+                && is_stacked_decoder_tensor(name)
+            {
+                weight_bytes = weight_bytes.saturating_add(meta.byte_len as u64);
+            }
         }
         // Account for the 8x pre-tiled `aux_ctc.boundary_head.enc_proj` BF16 table (+7 copies).
         let enc_d = self.config.encoder_config.hidden_size as u64;
@@ -801,14 +842,15 @@ impl CohereAsrV2Weights {
         let max_mel_t = max_mel_frames.div_ceil(8).saturating_mul(8);
         let max_enc_t = max_mel_t / 8;
 
-        let per_chunk_workspace_bytes =
-            encoder_workspace_bytes(&self.config, 1, max_mel_t, true, true);
         let clamped_max_len = self
             .generation_config
             .max_length
             .min(self.config.decoder_config.max_position_embeddings);
-        let per_stream_decoder_bytes =
-            decoder_workspace_bytes(&self.config, max_enc_t, clamped_max_len);
+        let per_chunk_workspace_bytes =
+            encoder_workspace_bytes(&self.config, 1, max_mel_t, true, true).saturating_add(
+                decoder_per_chunk_workspace_bytes(&self.config, max_enc_t, clamped_max_len),
+            );
+        let per_stream_decoder_bytes = decoder_fixed_overhead_bytes(&self.config);
 
         CohereAsrV2PlanningBytes {
             weight_bytes,
@@ -865,20 +907,21 @@ impl CohereAsrV2Weights {
                 enc_cfg.conv_kernel_size,
                 enc_cfg.convolution_bias,
             )?;
+            let ffn1_gate_p = format!("{p}.feed_forward1.gate_proj");
+            let ffn1_up_p = format!("{p}.feed_forward1.up_proj");
+            let attn_q_p = format!("{p}.self_attn.linear_q");
+            let attn_k_p = format!("{p}.self_attn.linear_k");
+            let attn_v_p = format!("{p}.self_attn.linear_v");
+            let ffn2_gate_p = format!("{p}.feed_forward2.gate_proj");
+            let ffn2_up_p = format!("{p}.feed_forward2.up_proj");
             encoder_layers.push(EncoderLayerGpuWeights {
                 norm_ffn1: uploader
                     .load_norm_f32(&format!("{p}.norm_feed_forward1.weight"), enc_d)?,
-                ffn1_gate: uploader.load_linear(
-                    &format!("{p}.feed_forward1.gate_proj"),
-                    enc_i,
+                ffn1_gate_up: uploader.load_stacked_linears(
+                    &[(&ffn1_gate_p, enc_i), (&ffn1_up_p, enc_i)],
                     enc_d,
                     enc_cfg.mlp_bias,
-                )?,
-                ffn1_up: uploader.load_linear(
-                    &format!("{p}.feed_forward1.up_proj"),
-                    enc_i,
-                    enc_d,
-                    enc_cfg.mlp_bias,
+                    false,
                 )?,
                 ffn1_down: uploader.load_linear(
                     &format!("{p}.feed_forward1.down_proj"),
@@ -888,23 +931,11 @@ impl CohereAsrV2Weights {
                 )?,
                 norm_self_att: uploader
                     .load_norm_f32(&format!("{p}.norm_self_att.weight"), enc_d)?,
-                attn_q: uploader.load_linear(
-                    &format!("{p}.self_attn.linear_q"),
-                    enc_d,
-                    enc_d,
-                    enc_cfg.attention_bias,
-                )?,
-                attn_k: uploader.load_linear(
-                    &format!("{p}.self_attn.linear_k"),
-                    enc_d,
+                attn_qkv: uploader.load_stacked_linears(
+                    &[(&attn_q_p, enc_d), (&attn_k_p, enc_d), (&attn_v_p, enc_d)],
                     enc_d,
                     enc_cfg.attention_bias,
-                )?,
-                attn_v: uploader.load_linear(
-                    &format!("{p}.self_attn.linear_v"),
-                    enc_d,
-                    enc_d,
-                    enc_cfg.attention_bias,
+                    false,
                 )?,
                 attn_q_norm: uploader
                     .load_norm_f32(&format!("{p}.self_attn.q_norm.weight"), enc_hd)?,
@@ -933,17 +964,11 @@ impl CohereAsrV2Weights {
                 )?,
                 norm_ffn2: uploader
                     .load_norm_f32(&format!("{p}.norm_feed_forward2.weight"), enc_d)?,
-                ffn2_gate: uploader.load_linear(
-                    &format!("{p}.feed_forward2.gate_proj"),
-                    enc_i,
+                ffn2_gate_up: uploader.load_stacked_linears(
+                    &[(&ffn2_gate_p, enc_i), (&ffn2_up_p, enc_i)],
                     enc_d,
                     enc_cfg.mlp_bias,
-                )?,
-                ffn2_up: uploader.load_linear(
-                    &format!("{p}.feed_forward2.up_proj"),
-                    enc_i,
-                    enc_d,
-                    enc_cfg.mlp_bias,
+                    false,
                 )?,
                 ffn2_down: uploader.load_linear(
                     &format!("{p}.feed_forward2.down_proj"),
@@ -968,25 +993,20 @@ impl CohereAsrV2Weights {
         let mut decoder_layers = Vec::with_capacity(dec_cfg.num_hidden_layers);
         for l in 0..dec_cfg.num_hidden_layers {
             let p = format!("{dec_prefix}.layers.{l}");
+            let self_q_p = format!("{p}.self_attention.q_proj");
+            let self_k_p = format!("{p}.self_attention.k_proj");
+            let self_v_p = format!("{p}.self_attention.v_proj");
+            let cross_k_p = format!("{p}.cross_attention.k_proj");
+            let cross_v_p = format!("{p}.cross_attention.v_proj");
+            let ffn_gate_p = format!("{p}.ffn.gate_proj");
+            let ffn_up_p = format!("{p}.ffn.up_proj");
             decoder_layers.push(DecoderLayerGpuWeights {
                 self_norm: uploader.load_norm_f32(&format!("{p}.self_norm.weight"), dec_d)?,
-                self_q: uploader.load_linear(
-                    &format!("{p}.self_attention.q_proj"),
-                    dec_d,
-                    dec_d,
-                    dec_cfg.attention_bias,
-                )?,
-                self_k: uploader.load_linear(
-                    &format!("{p}.self_attention.k_proj"),
-                    dec_kv,
+                self_qkv: uploader.load_stacked_linears(
+                    &[(&self_q_p, dec_d), (&self_k_p, dec_kv), (&self_v_p, dec_kv)],
                     dec_d,
                     dec_cfg.attention_bias,
-                )?,
-                self_v: uploader.load_linear(
-                    &format!("{p}.self_attention.v_proj"),
-                    dec_kv,
-                    dec_d,
-                    dec_cfg.attention_bias,
+                    true,
                 )?,
                 self_o: uploader.load_linear(
                     &format!("{p}.self_attention.o_proj"),
@@ -1005,17 +1025,11 @@ impl CohereAsrV2Weights {
                     dec_d,
                     dec_cfg.attention_bias,
                 )?,
-                cross_k: uploader.load_linear(
-                    &format!("{p}.cross_attention.k_proj"),
-                    dec_d,
-                    dec_d,
-                    dec_cfg.attention_bias,
-                )?,
-                cross_v: uploader.load_linear(
-                    &format!("{p}.cross_attention.v_proj"),
-                    dec_d,
+                cross_kv: uploader.load_stacked_linears(
+                    &[(&cross_k_p, dec_d), (&cross_v_p, dec_d)],
                     dec_d,
                     dec_cfg.attention_bias,
+                    true,
                 )?,
                 cross_o: uploader.load_linear(
                     &format!("{p}.cross_attention.o_proj"),
@@ -1028,17 +1042,11 @@ impl CohereAsrV2Weights {
                 cross_k_norm: uploader
                     .load_norm_f32(&format!("{p}.cross_attention.k_norm.weight"), dec_hd)?,
                 ffn_norm: uploader.load_norm_f32(&format!("{p}.ffn_norm.weight"), dec_d)?,
-                ffn_gate: uploader.load_linear(
-                    &format!("{p}.ffn.gate_proj"),
-                    dec_i,
+                ffn_gate_up: uploader.load_stacked_linears(
+                    &[(&ffn_gate_p, dec_i), (&ffn_up_p, dec_i)],
                     dec_d,
                     dec_cfg.mlp_bias,
-                )?,
-                ffn_up: uploader.load_linear(
-                    &format!("{p}.ffn.up_proj"),
-                    dec_i,
-                    dec_d,
-                    dec_cfg.mlp_bias,
+                    true,
                 )?,
                 ffn_down: uploader.load_linear(
                     &format!("{p}.ffn.down_proj"),
@@ -1262,6 +1270,21 @@ impl CohereLinear {
     }
 }
 
+/// Either one load-time concatenated projection (`[sum(out_dims), in_features]`)
+/// with sibling additive biases, or separate fallback projections when siblings
+/// use mixed storage formats (e.g., a custom mixed-precision checkpoint).
+pub enum StackedCohereLinear {
+    Stacked {
+        linear: CohereLinear,
+        /// Per-sibling optional 1D additive bias (for `swiglu_bias`).
+        sibling_biases: Vec<Option<(Buffer, ParamDtype)>>,
+        /// Concatenated 1D F32 bias across all siblings when at least one sibling
+        /// has an additive bias (for `qkv_split_qk_rmsnorm_rope_f32`).
+        combined_bias_f32: Option<Buffer>,
+    },
+    Separate(Vec<CohereLinear>),
+}
+
 /// GPU weight + bias pair for Conv2d or dense Conv1d.
 pub struct ConvParamGpu {
     pub weight: Buffer,
@@ -1281,13 +1304,10 @@ pub struct PreEncodeGpuWeights {
 
 pub struct EncoderLayerGpuWeights {
     pub norm_ffn1: Buffer,
-    pub ffn1_gate: CohereLinear,
-    pub ffn1_up: CohereLinear,
+    pub ffn1_gate_up: StackedCohereLinear,
     pub ffn1_down: CohereLinear,
     pub norm_self_att: Buffer,
-    pub attn_q: CohereLinear,
-    pub attn_k: CohereLinear,
-    pub attn_v: CohereLinear,
+    pub attn_qkv: StackedCohereLinear,
     pub attn_q_norm: Buffer,
     pub attn_k_norm: Buffer,
     pub attn_out: CohereLinear,
@@ -1297,29 +1317,24 @@ pub struct EncoderLayerGpuWeights {
     pub conv_folded_dw_bias: Buffer,
     pub conv_pw2: CohereLinear,
     pub norm_ffn2: Buffer,
-    pub ffn2_gate: CohereLinear,
-    pub ffn2_up: CohereLinear,
+    pub ffn2_gate_up: StackedCohereLinear,
     pub ffn2_down: CohereLinear,
 }
 
 pub struct DecoderLayerGpuWeights {
     pub self_norm: Buffer,
-    pub self_q: CohereLinear,
-    pub self_k: CohereLinear,
-    pub self_v: CohereLinear,
+    pub self_qkv: StackedCohereLinear,
     pub self_o: CohereLinear,
     pub self_q_norm: Buffer,
     pub self_k_norm: Buffer,
     pub cross_norm: Buffer,
     pub cross_q: CohereLinear,
-    pub cross_k: CohereLinear,
-    pub cross_v: CohereLinear,
+    pub cross_kv: StackedCohereLinear,
     pub cross_o: CohereLinear,
     pub cross_q_norm: Buffer,
     pub cross_k_norm: Buffer,
     pub ffn_norm: Buffer,
-    pub ffn_gate: CohereLinear,
-    pub ffn_up: CohereLinear,
+    pub ffn_gate_up: StackedCohereLinear,
     pub ffn_down: CohereLinear,
 }
 
@@ -1782,6 +1797,301 @@ impl<'a> ShardUploader<'a> {
             weight: storage,
             bias,
         })
+    }
+
+    /// Load sibling projections sharing the same input width as a single contiguous
+    /// concatenated GPU weight matrix (`[sum(out_features), in_features]`) when all
+    /// siblings share the exact same storage format (`Bf16`, `F32`, or identical
+    /// `AffineG64` bit width) AND either the backing shard is not zero-copy `mmap`
+    /// (avoiding double-residency of large encoder weights) or `allow_copy_on_zero_copy`
+    /// is explicitly `true` (tiny decoder projections).
+    fn load_stacked_linears(
+        &mut self,
+        specs: &[(&str, usize)],
+        in_features: usize,
+        require_bias: bool,
+        allow_copy_on_zero_copy: bool,
+    ) -> Result<StackedCohereLinear, CohereWeightsError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WeightKind {
+            Bf16,
+            F32,
+            Affine(QuantBits),
+        }
+
+        // Inspect all siblings first to validate shapes and check if storage kinds match.
+        let mut kinds = Vec::with_capacity(specs.len());
+        let mut metas = Vec::with_capacity(specs.len());
+        for &(prefix, out_features) in specs {
+            let w_name = format!("{prefix}.weight");
+            let w_meta = self.weights.tensor(&w_name)?.clone();
+            let kind = match w_meta.dtype {
+                Dtype::Bf16 => WeightKind::Bf16,
+                Dtype::F32 => WeightKind::F32,
+                Dtype::U32 => {
+                    if w_meta.shape.len() != 2 || w_meta.shape[0] != out_features {
+                        return Err(CohereWeightsError::ShapeMismatch {
+                            name: w_name,
+                            expected: format!("[{out_features}, packed_words]"),
+                            actual: w_meta.shape,
+                        });
+                    }
+                    let packed_words = w_meta.shape[1];
+                    if in_features == 0 || !(packed_words * 32).is_multiple_of(in_features) {
+                        return Err(CohereWeightsError::InvalidTensor {
+                            name: w_name,
+                            reason: format!(
+                                "packed_words ({packed_words}) * 32 is not divisible by in_features ({in_features})"
+                            ),
+                        });
+                    }
+                    let bits_u32 = ((packed_words * 32) / in_features) as u32;
+                    let bits = QuantBits::from_u32(bits_u32).ok_or_else(|| {
+                        CohereWeightsError::InvalidTensor {
+                            name: w_name.clone(),
+                            reason: format!("unsupported inferred quant bits {bits_u32}"),
+                        }
+                    })?;
+                    WeightKind::Affine(bits)
+                }
+                other => {
+                    return Err(CohereWeightsError::DtypeMismatch {
+                        name: w_name,
+                        expected: "BF16, F32, or U32".to_owned(),
+                        actual: other,
+                    });
+                }
+            };
+            kinds.push(kind);
+            metas.push(w_meta);
+        }
+
+        let all_match = !kinds.is_empty() && kinds.iter().all(|&k| k == kinds[0]);
+        let any_zero_copy_shard = metas.iter().any(|m| {
+            self.shard_buffers
+                .get(m.shard_index)
+                .is_some_and(Option::is_some)
+        });
+        if !all_match || (any_zero_copy_shard && !allow_copy_on_zero_copy) {
+            let mut separate = Vec::with_capacity(specs.len());
+            for &(prefix, out_features) in specs {
+                separate.push(self.load_linear(prefix, out_features, in_features, require_bias)?);
+            }
+            return Ok(StackedCohereLinear::Separate(separate));
+        }
+
+        let total_out: usize = specs.iter().map(|&(_, out)| out).sum();
+        let storage = match kinds[0] {
+            WeightKind::Bf16 | WeightKind::F32 => {
+                let total_bytes: usize = metas.iter().map(|m| m.byte_len).sum();
+                let mut combined = self.device.buffer(total_bytes)?;
+                let mut offset = 0usize;
+                for (&(prefix, out_features), w_meta) in specs.iter().zip(&metas) {
+                    let shape_ok = w_meta.shape == [out_features, in_features]
+                        || w_meta.shape == [out_features, in_features, 1]
+                        || w_meta.shape == [out_features, in_features, 1, 1];
+                    if !shape_ok {
+                        return Err(CohereWeightsError::ShapeMismatch {
+                            name: w_meta.name.clone(),
+                            expected: format!("[{out_features}, {in_features}] (or trailing 1s)"),
+                            actual: w_meta.shape.clone(),
+                        });
+                    }
+                    let scales_name = format!("{prefix}.scales");
+                    let biases_name = format!("{prefix}.biases");
+                    if self.weights.tensors.contains_key(&scales_name)
+                        || self.weights.tensors.contains_key(&biases_name)
+                    {
+                        return Err(CohereWeightsError::InvalidTensor {
+                            name: w_meta.name.clone(),
+                            reason: "dense BF16/F32 weight must not coexist with .scales/.biases"
+                                .to_owned(),
+                        });
+                    }
+                    let bytes = self.read_raw_bytes(w_meta)?;
+                    combined.write_range(offset, bytes)?;
+                    offset += w_meta.byte_len;
+                }
+                match kinds[0] {
+                    WeightKind::Bf16 => GpuLinearStorage::Bf16(combined),
+                    WeightKind::F32 => GpuLinearStorage::F32(combined),
+                    _ => unreachable!(),
+                }
+            }
+            WeightKind::Affine(bits) => {
+                if !in_features.is_multiple_of(QUANT_GROUP_64) {
+                    return Err(CohereWeightsError::InvalidTensor {
+                        name: metas[0].name.clone(),
+                        reason: format!(
+                            "quantized in_features ({in_features}) must be a multiple of {QUANT_GROUP_64}"
+                        ),
+                    });
+                }
+                let groups_g64 = in_features / QUANT_GROUP_64;
+                let total_packed_bytes: usize = metas.iter().map(|m| m.byte_len).sum();
+                let total_meta_bytes = total_out * groups_g64 * 2;
+                let mut packed_buf = self.device.buffer(total_packed_bytes)?;
+                let mut scales_buf = self.device.buffer(total_meta_bytes)?;
+                let mut biases_buf = self.device.buffer(total_meta_bytes)?;
+
+                let mut packed_off = 0usize;
+                let mut meta_off = 0usize;
+                for (&(prefix, out_features), w_meta) in specs.iter().zip(&metas) {
+                    let scales_name = format!("{prefix}.scales");
+                    let biases_name = format!("{prefix}.biases");
+                    let s_meta = self.weights.tensor(&scales_name)?.clone();
+                    let z_meta = self.weights.tensor(&biases_name)?.clone();
+                    if s_meta.shape != z_meta.shape
+                        || s_meta.shape.len() != 2
+                        || s_meta.shape[0] != out_features
+                    {
+                        return Err(CohereWeightsError::ShapeMismatch {
+                            name: scales_name,
+                            expected: format!("[{out_features}, in_features / group_size]"),
+                            actual: s_meta.shape,
+                        });
+                    }
+                    let groups = s_meta.shape[1];
+                    let group_size = if groups == groups_g64 {
+                        QUANT_GROUP_64
+                    } else if in_features.is_multiple_of(QUANT_GROUP_128)
+                        && groups == in_features / QUANT_GROUP_128
+                    {
+                        QUANT_GROUP_128
+                    } else {
+                        return Err(CohereWeightsError::ShapeMismatch {
+                            name: scales_name,
+                            expected: format!(
+                                "[{out_features}, {groups_g64}] (g64) or [{out_features}, {}] (g128)",
+                                in_features / QUANT_GROUP_128
+                            ),
+                            actual: s_meta.shape,
+                        });
+                    };
+
+                    if let Some(qcfg) = &self.weights.config.quantization {
+                        if let Some(None) = qcfg.overrides.get(prefix) {
+                            return Err(CohereWeightsError::InvalidTensor {
+                                name: w_meta.name.clone(),
+                                reason: format!(
+                                    "config marks '{prefix}' as unquantized (false), but safetensors contains U32 quantized weights"
+                                ),
+                            });
+                        }
+                        if let Some(spec) = qcfg.for_module(prefix) {
+                            if spec.bits != bits.bits() || spec.group_size != group_size {
+                                return Err(CohereWeightsError::InvalidTensor {
+                                    name: w_meta.name.clone(),
+                                    reason: format!(
+                                        "config quantization mismatch for '{prefix}': config says {}-bit g{}, safetensors has {}-bit g{group_size}",
+                                        spec.bits, spec.group_size, bits.bits()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+
+                    let packed_bytes = self.read_raw_bytes(w_meta)?;
+                    packed_buf.write_range(packed_off, packed_bytes)?;
+                    packed_off += w_meta.byte_len;
+
+                    let slice_meta_bytes = out_features * groups_g64 * 2;
+                    let s_bytes =
+                        self.read_quant_meta_bf16_bytes(&s_meta, out_features, group_size)?;
+                    let z_bytes =
+                        self.read_quant_meta_bf16_bytes(&z_meta, out_features, group_size)?;
+                    scales_buf.write_range(meta_off, &s_bytes)?;
+                    biases_buf.write_range(meta_off, &z_bytes)?;
+                    meta_off += slice_meta_bytes;
+                }
+                GpuLinearStorage::AffineG64 {
+                    bits,
+                    packed: packed_buf,
+                    scales: scales_buf,
+                    biases: biases_buf,
+                }
+            }
+        };
+
+        // Load individual optional 1D additive `.bias` buffers plus a combined F32 bias when present.
+        let mut sibling_biases = Vec::with_capacity(specs.len());
+        let mut any_bias = false;
+        let mut combined_bias_vals = Vec::new();
+        for &(prefix, out_features) in specs {
+            let bias_name = format!("{prefix}.bias");
+            if let Some(b_meta) = self.weights.tensors.get(&bias_name).cloned() {
+                if b_meta.shape != [out_features] {
+                    return Err(CohereWeightsError::ShapeMismatch {
+                        name: bias_name,
+                        expected: format!("[{out_features}]"),
+                        actual: b_meta.shape,
+                    });
+                }
+                let dt = dtype_to_param_dtype(&b_meta)?;
+                let buf = self.upload_gpu_tensor(&b_meta, WEIGHT_BUFFER_ALIGNMENT)?;
+                sibling_biases.push(Some((buf, dt)));
+                if !any_bias {
+                    let prev_out: usize = specs
+                        .iter()
+                        .take(sibling_biases.len() - 1)
+                        .map(|&(_, o)| o)
+                        .sum();
+                    combined_bias_vals.resize(prev_out, 0.0_f32);
+                    any_bias = true;
+                }
+                combined_bias_vals.extend(self.read_f32_vec(&b_meta)?);
+            } else if require_bias {
+                return Err(CohereWeightsError::MissingTensor { name: bias_name });
+            } else {
+                sibling_biases.push(None);
+                if any_bias {
+                    combined_bias_vals.resize(combined_bias_vals.len() + out_features, 0.0_f32);
+                }
+            }
+        }
+        let combined_bias_f32 = if any_bias {
+            Some(upload_f32_slice(self.device, &combined_bias_vals)?)
+        } else {
+            None
+        };
+
+        Ok(StackedCohereLinear::Stacked {
+            linear: CohereLinear {
+                out_features: total_out,
+                in_features,
+                weight: storage,
+                bias: None,
+            },
+            sibling_biases,
+            combined_bias_f32,
+        })
+    }
+
+    fn read_quant_meta_bf16_bytes(
+        &mut self,
+        meta: &TensorMeta,
+        rows: usize,
+        group_size: usize,
+    ) -> Result<Vec<u8>, CohereWeightsError> {
+        if group_size == QUANT_GROUP_64 && meta.dtype == Dtype::Bf16 {
+            return Ok(self.read_raw_bytes(meta)?.to_vec());
+        }
+        let vals = self.read_f32_vec(meta)?;
+        if group_size == QUANT_GROUP_64 {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                bytes.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            Ok(bytes)
+        } else {
+            let mut bytes = Vec::with_capacity(rows * meta.shape[1] * 4);
+            for v in vals {
+                let bits = f32_to_bf16(v).to_le_bytes();
+                bytes.extend_from_slice(&bits);
+                bytes.extend_from_slice(&bits);
+            }
+            Ok(bytes)
+        }
     }
 
     fn upload_quant_meta_bf16(&mut self, meta: &TensorMeta) -> Result<Buffer, CohereWeightsError> {

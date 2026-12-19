@@ -428,6 +428,18 @@ impl CohereAsrV2DecoderConfig {
                 ),
             });
         }
+        if self.attention_bias {
+            return Err(CohereConfigError::Invalid {
+                field: "decoder_config.attention_bias".to_owned(),
+                reason: "decoder attention_bias = true is not supported".to_owned(),
+            });
+        }
+        if self.mlp_bias {
+            return Err(CohereConfigError::Invalid {
+                field: "decoder_config.mlp_bias".to_owned(),
+                reason: "decoder mlp_bias = true is not supported".to_owned(),
+            });
+        }
         if self.encoder_hidden_size != encoder_hidden_size {
             return Err(CohereConfigError::Invalid {
                 field: "decoder_config.encoder_hidden_size".to_owned(),

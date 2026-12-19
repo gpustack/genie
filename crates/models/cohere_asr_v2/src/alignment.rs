@@ -228,6 +228,7 @@ pub fn encode_boundary_head(
                 weight: Some(&block.norm_weight),
                 bias: Some(&block.norm_bias),
                 valid_lens: Some(valid_mel_lens),
+                scratch: Some(scratch.bnd_a),
                 out: scratch.bnd_norm,
             },
         )?;
@@ -571,6 +572,402 @@ pub fn align_chunk(
         valid_mel_frames,
         boundary_logits,
     ))
+}
+
+/// Collect the sorted unique CTC class IDs `{mapped.labels} ∪ {blank_id}` needed
+/// for Viterbi forced alignment, along with `blank_local` and `local_labels`
+/// remapped into `0..classes.len()`.
+pub fn collect_unique_ctc_classes(
+    mapped: &MappedCtcLabels,
+    blank_id: u32,
+    ctc_vocab_size: usize,
+) -> Result<(Vec<u32>, u32, Vec<u32>), CohereAlignmentError> {
+    let mut class_set: BTreeSet<u32> = mapped.labels.iter().copied().collect();
+    class_set.insert(blank_id);
+    let classes: Vec<u32> = class_set.into_iter().collect();
+    if let Some(&bad) = classes.iter().find(|&&c| (c as usize) >= ctc_vocab_size) {
+        return Err(CohereAlignmentError::InvalidClassId {
+            id: bad,
+            num_classes: ctc_vocab_size,
+        });
+    }
+    let blank_local = classes
+        .binary_search(&blank_id)
+        .expect("blank_id inserted into class_set") as u32;
+    let local_labels: Vec<u32> = mapped
+        .labels
+        .iter()
+        .map(|tok| {
+            classes
+                .binary_search(tok)
+                .expect("mapped label inserted into class_set") as u32
+        })
+        .collect();
+    Ok((classes, blank_local, local_labels))
+}
+
+/// Align one chunk using compact GPU-gathered log-probabilities (`[num_frames, num_cols]`)
+/// computed for `classes = sorted({mapped.labels} ∪ {blank_id})`.
+#[allow(clippy::too_many_arguments)]
+pub fn align_chunk_mapped_gathered(
+    mapped: &MappedCtcLabels,
+    blank_id: u32,
+    processor_cfg: &CohereAsrV2ProcessorConfig,
+    classes: &[u32],
+    gathered_log_probs: &[f32],
+    valid_mel_frames: usize,
+    boundary_logits: Option<&[f32]>,
+) -> AlignmentOutcome {
+    if mapped.labels.is_empty() {
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words: Vec::new(),
+            alignment_error: None,
+        };
+    }
+
+    let num_frames = valid_mel_frames.div_ceil(8);
+    let num_cols = classes.len();
+    let needed = mapped.labels.len() + mapped.repeats;
+    let split = if num_frames >= needed {
+        1usize
+    } else if num_frames * 2 >= needed {
+        2usize
+    } else {
+        let unaligned_words = timeable_words(mapped, 0);
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words,
+            alignment_error: Some(format!(
+                "{num_frames} frames are too few for {} CTC labels with {} adjacent repeats, even with each frame split in two.",
+                mapped.labels.len(),
+                mapped.repeats
+            )),
+        };
+    };
+
+    if gathered_log_probs.len() < num_frames * num_cols || num_cols == 0 {
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words: timeable_words(mapped, 0),
+            alignment_error: Some(format!(
+                "gathered log_probs too short: got {}, expected {}",
+                gathered_log_probs.len(),
+                num_frames * num_cols
+            )),
+        };
+    }
+
+    let Some(blank_local) = classes.binary_search(&blank_id).ok().map(|i| i as u32) else {
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words: timeable_words(mapped, 0),
+            alignment_error: Some(format!("blank_id {blank_id} missing from gathered classes")),
+        };
+    };
+    let mut local_labels = Vec::with_capacity(mapped.labels.len());
+    for &tok in &mapped.labels {
+        match classes.binary_search(&tok) {
+            Ok(idx) => local_labels.push(idx as u32),
+            Err(_) => {
+                return AlignmentOutcome {
+                    words: Vec::new(),
+                    unaligned_words: timeable_words(mapped, 0),
+                    alignment_error: Some(format!("label {tok} missing from gathered classes")),
+                };
+            }
+        }
+    }
+
+    let doubled_storage;
+    let (eff_log_probs, eff_frames) = if split == 1 {
+        (&gathered_log_probs[..num_frames * num_cols], num_frames)
+    } else {
+        let mut doubled = Vec::with_capacity(num_frames * 2 * num_cols);
+        for t in 0..num_frames {
+            let row = &gathered_log_probs[t * num_cols..(t + 1) * num_cols];
+            doubled.extend_from_slice(row);
+            doubled.extend_from_slice(row);
+        }
+        doubled_storage = doubled;
+        (doubled_storage.as_slice(), num_frames * 2)
+    };
+
+    let frame_labels = match ctc_forced_align(
+        eff_log_probs,
+        eff_frames,
+        num_cols,
+        &local_labels,
+        blank_local,
+    ) {
+        Ok(fl) => fl,
+        Err(err) => {
+            return AlignmentOutcome {
+                words: Vec::new(),
+                unaligned_words: timeable_words(mapped, 0),
+                alignment_error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let step = 8 / split;
+    let label_spans: Vec<(usize, usize)> = merge_ctc_tokens(&frame_labels, blank_local)
+        .into_iter()
+        .map(|(s, e)| (s * step, e * step))
+        .collect();
+
+    let (words, alignment_error) = time_words(
+        mapped,
+        &label_spans,
+        valid_mel_frames,
+        boundary_logits,
+        processor_cfg,
+    );
+    AlignmentOutcome {
+        words,
+        unaligned_words: Vec::new(),
+        alignment_error,
+    }
+}
+
+/// Multi-chunk reference forced alignment using compact GPU-gathered log-probabilities
+/// (`[chunk_enc_frames[c], classes.len()]` per chunk).
+#[allow(clippy::too_many_arguments)]
+pub fn align_text_across_chunks_mapped_gathered(
+    mapped: &MappedCtcLabels,
+    blank_id: u32,
+    processor_cfg: &CohereAsrV2ProcessorConfig,
+    classes: &[u32],
+    chunk_gathered_log_probs: &[&[f32]],
+    chunk_valid_mel_frames: &[usize],
+    chunk_boundary_logits: Option<&[&[f32]]>,
+) -> AlignmentOutcome {
+    if mapped.labels.is_empty() || chunk_gathered_log_probs.is_empty() {
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words: Vec::new(),
+            alignment_error: None,
+        };
+    }
+    if chunk_gathered_log_probs.len() == 1 {
+        return align_chunk_mapped_gathered(
+            mapped,
+            blank_id,
+            processor_cfg,
+            classes,
+            chunk_gathered_log_probs[0],
+            chunk_valid_mel_frames[0],
+            chunk_boundary_logits.map(|b| b[0]),
+        );
+    }
+
+    let num_chunks = chunk_gathered_log_probs.len();
+    let num_cols = classes.len();
+    let chunk_enc_frames: Vec<usize> = chunk_valid_mel_frames
+        .iter()
+        .map(|&m| m.div_ceil(8))
+        .collect();
+
+    let Some(blank_local_global) = classes.binary_search(&blank_id).ok().map(|i| i as u32) else {
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words: timeable_words(mapped, 0),
+            alignment_error: Some(format!("blank_id {blank_id} missing from gathered classes")),
+        };
+    };
+
+    let mut enc_label_spans: Vec<(usize, usize)> = Vec::new();
+    let mut first_chunk = 0usize;
+    let mut first_label = 0usize;
+
+    for cut in 1..=num_chunks {
+        if first_label >= mapped.labels.len() {
+            break;
+        }
+        let win_end_chunk = (cut + 2).min(num_chunks);
+        let reaches_end = win_end_chunk == num_chunks;
+        let window_frames: usize = chunk_enc_frames[first_chunk..win_end_chunk].iter().sum();
+        let cut_frames: usize = chunk_enc_frames[first_chunk..cut].iter().sum();
+
+        let end_label = first_label
+            .saturating_add(window_frames)
+            .saturating_add(1)
+            .min(mapped.labels.len());
+        let piece_labels = &mapped.labels[first_label..end_label];
+        if piece_labels.is_empty() {
+            break;
+        }
+        let piece_repeats = piece_labels.windows(2).filter(|w| w[0] == w[1]).count();
+
+        let mut sub_cols_set: BTreeSet<usize> = BTreeSet::new();
+        sub_cols_set.insert(blank_local_global as usize);
+        for &tok in piece_labels {
+            match classes.binary_search(&tok) {
+                Ok(idx) => {
+                    sub_cols_set.insert(idx);
+                }
+                Err(_) => {
+                    return AlignmentOutcome {
+                        words: Vec::new(),
+                        unaligned_words: timeable_words(mapped, first_label),
+                        alignment_error: Some(format!(
+                            "CTC class id {tok} missing from gathered classes"
+                        )),
+                    };
+                }
+            }
+        }
+        let sub_cols: Vec<usize> = sub_cols_set.into_iter().collect();
+        let num_cls = sub_cols.len();
+        let blank_local = sub_cols
+            .binary_search(&(blank_local_global as usize))
+            .expect("blank_local_global inserted") as u32;
+        let local_targets: Vec<u32> = piece_labels
+            .iter()
+            .map(|tok| {
+                let gidx = classes.binary_search(tok).expect("label present");
+                sub_cols.binary_search(&gidx).expect("sub_col inserted") as u32
+            })
+            .collect();
+
+        let free_frames = if !reaches_end
+            || end_label < mapped.labels.len()
+            || window_frames < piece_labels.len() + piece_repeats
+        {
+            piece_labels.len() + piece_repeats
+        } else {
+            0
+        };
+        let total_t = window_frames + free_frames;
+        let mut reduced = vec![0.0_f32; total_t * num_cls];
+        let mut row_cursor = 0usize;
+        for c_idx in first_chunk..win_end_chunk {
+            let nf = chunk_enc_frames[c_idx];
+            let lp = chunk_gathered_log_probs[c_idx];
+            for t in 0..nf {
+                let src = &lp[t * num_cols..(t + 1) * num_cols];
+                let dst = &mut reduced[row_cursor * num_cls..(row_cursor + 1) * num_cls];
+                for (j, &col_pos) in sub_cols.iter().enumerate() {
+                    dst[j] = src[col_pos];
+                }
+                row_cursor += 1;
+            }
+        }
+
+        let Ok(frame_labels) =
+            ctc_forced_align(&reduced, total_t, num_cls, &local_targets, blank_local)
+        else {
+            continue;
+        };
+
+        let end_frame = cut_frames;
+        if cut < num_chunks
+            && !(end_frame > 0
+                && end_frame < frame_labels.len()
+                && frame_labels[end_frame - 1] == blank_local
+                && frame_labels[end_frame] == blank_local)
+        {
+            continue;
+        }
+
+        let offset: usize = chunk_enc_frames[..first_chunk].iter().sum();
+        let kept = merge_ctc_tokens(&frame_labels[..end_frame.min(window_frames)], blank_local);
+        for (s, e) in &kept {
+            enc_label_spans.push((offset + *s, offset + *e));
+        }
+        first_chunk = cut;
+        first_label += kept.len();
+    }
+
+    finalize_multi_chunk_spans(
+        mapped,
+        &enc_label_spans,
+        &chunk_enc_frames,
+        chunk_valid_mel_frames,
+        chunk_boundary_logits,
+        processor_cfg,
+    )
+}
+
+fn finalize_multi_chunk_spans(
+    mapped: &MappedCtcLabels,
+    enc_label_spans: &[(usize, usize)],
+    chunk_enc_frames: &[usize],
+    chunk_valid_mel_frames: &[usize],
+    chunk_boundary_logits: Option<&[&[f32]]>,
+    processor_cfg: &CohereAsrV2ProcessorConfig,
+) -> AlignmentOutcome {
+    let mut frame_starts = Vec::new();
+    let mut chunk_ends = Vec::new();
+    let mut mel_offset = 0usize;
+    for (&mel_len, &enc_len) in chunk_valid_mel_frames.iter().zip(chunk_enc_frames.iter()) {
+        let chunk_end = mel_offset + mel_len;
+        for f in 0..enc_len {
+            frame_starts.push(mel_offset + 8 * f);
+            chunk_ends.push(chunk_end);
+        }
+        mel_offset = chunk_end;
+    }
+
+    let spec_spans: Vec<(usize, usize)> = enc_label_spans
+        .iter()
+        .map(|&(s, e)| {
+            let start_mel = frame_starts[s];
+            let last_f = e.saturating_sub(1);
+            let end_mel = (frame_starts[last_f] + 8).min(chunk_ends[last_f]);
+            (start_mel, end_mel)
+        })
+        .collect();
+
+    let mut aligned_label_count = 0usize;
+    let mut aligned_word_prefix = 0usize;
+    for w_labels in &mapped.word_labels {
+        if aligned_label_count + w_labels.len() > spec_spans.len() {
+            break;
+        }
+        aligned_label_count += w_labels.len();
+        aligned_word_prefix += 1;
+    }
+
+    let aligned_mapped = MappedCtcLabels {
+        words: mapped.words[..aligned_word_prefix].to_vec(),
+        word_labels: mapped.word_labels[..aligned_word_prefix].to_vec(),
+        labels: mapped.labels[..aligned_label_count].to_vec(),
+        repeats: 0,
+    };
+    let unaligned_words = timeable_words(mapped, aligned_word_prefix);
+
+    let total_mel_frames: usize = chunk_valid_mel_frames.iter().sum();
+    let concat_boundary: Option<Vec<f32>> = chunk_boundary_logits.map(|chunks| {
+        let mut all = Vec::with_capacity(total_mel_frames * 2);
+        for (logits, &mel_len) in chunks.iter().zip(chunk_valid_mel_frames.iter()) {
+            all.extend_from_slice(&logits[..mel_len * 2]);
+        }
+        all
+    });
+
+    let (words, boundary_err) = time_words(
+        &aligned_mapped,
+        &spec_spans[..aligned_label_count],
+        total_mel_frames,
+        concat_boundary.as_deref(),
+        processor_cfg,
+    );
+
+    let alignment_error = if !unaligned_words.is_empty() {
+        Some(format!(
+            "The last {} words of the text could not be aligned; it may not match the audio.",
+            unaligned_words.len()
+        ))
+    } else {
+        boundary_err
+    };
+
+    AlignmentOutcome {
+        words,
+        unaligned_words,
+        alignment_error,
+    }
 }
 
 /// Lower-level single-chunk aligner taking pre-mapped CTC labels (directly unit-testable

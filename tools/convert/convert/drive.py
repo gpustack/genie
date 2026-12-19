@@ -61,6 +61,8 @@ from .manifest import (
     MANIFEST_PATH,
     PRESERVE_SENSITIVE_TIERS,
     Manifest,
+    ManifestError,
+    build_preserve_sensitive_rules,
     load as load_manifest,
     manifest_for_text_only,
     manifest_with_mtp,
@@ -1946,8 +1948,10 @@ def convert_model(
         )
     if preserve_sensitive is not None:
         try:
-            adapter.build_preserve_sensitive_rules(preserve_sensitive)
-        except ValueError as exc:
+            build_preserve_sensitive_rules(
+                preserve_sensitive, model_type=adapter.model_type, config=config
+            )
+        except (ManifestError, ValueError) as exc:
             raise DriveError(str(exc)) from None
 
     resolved_manifest_path = (
@@ -2084,6 +2088,7 @@ def convert_model(
         rules=rules,
         num_hidden_layers=num_hidden_layers,
         allow_mtp=effective_keep_mtp,
+        config=config,
     )
     classification = precision_plan.classification
     excluded = set(classification.excluded)

@@ -773,10 +773,13 @@ impl KernelFamily {
             | "bf16_tile_matmul_partial"
             | "bf16_tile_matmul_reduce"
             | "bf16_matmul_row"
+            | "bf16_matmul_row_f32"
             | "bf16_matmul_row_pair"
             | "bf16_matmul_row_triple"
             | "bf16_matmul_row_quad"
             | "bf16_matmul_mma"
+            | "bf16_matmul_f32_mma"
+            | "bf16_matmul_f32_mma_r8"
             | "bf16_matmul_splitk_partial"
             | "bf16_matmul_splitk_reduce"
             | "f8e4m3_block_matmul"
@@ -1041,7 +1044,12 @@ impl KernelFamily {
             | "bidir_attn_tensor_d160_bf16"
             | "bidir_attn_tensor_d96_f32"
             | "bidir_attn_tensor_d128_f32"
-            | "bidir_attn_tensor_d160_f32" => Self::Attention,
+            | "bidir_attn_tensor_d160_f32"
+            | "self_kv_cache_write_f32"
+            | "decode_causal_attn_online_f32"
+            | "decode_cross_attn_batched_f32"
+            | "qkv_split_qk_rmsnorm_rope_f32"
+            | "decoder_self_qkv_prep_f32" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -1155,7 +1163,12 @@ impl KernelFamily {
             | "swiglu_bias_f32"
             | "bias_add_scale_residual_f32"
             | "conformer_glu_dwconv1d_silu_f32"
-            | "masked_group_norm_f32" => Self::Other,
+            | "masked_group_norm_f32"
+            | "masked_group_norm_sum_f32"
+            | "masked_group_norm_var_f32"
+            | "masked_group_norm_scale_f32"
+            | "log_softmax_gather_cols_f32"
+            | "gather_strided_rows_f32" => Self::Other,
             _ => Self::Other,
         }
     }
@@ -2490,6 +2503,11 @@ mod tests {
             "bidir_attn_tensor_d96_f32",
             "bidir_attn_tensor_d128_f32",
             "bidir_attn_tensor_d160_f32",
+            "self_kv_cache_write_f32",
+            "decode_causal_attn_online_f32",
+            "decode_cross_attn_batched_f32",
+            "qkv_split_qk_rmsnorm_rope_f32",
+            "decoder_self_qkv_prep_f32",
         ] {
             assert_eq!(
                 KernelFamily::classify(kernel),
@@ -2504,6 +2522,11 @@ mod tests {
             "bias_add_scale_residual_f32",
             "conformer_glu_dwconv1d_silu_f32",
             "masked_group_norm_f32",
+            "masked_group_norm_sum_f32",
+            "masked_group_norm_var_f32",
+            "masked_group_norm_scale_f32",
+            "log_softmax_gather_cols_f32",
+            "gather_strided_rows_f32",
         ] {
             assert_eq!(
                 KernelFamily::classify(kernel),

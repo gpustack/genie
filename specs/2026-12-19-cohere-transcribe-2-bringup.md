@@ -358,7 +358,7 @@ pub enum ModelKind {
       Acceptance: Convert `CohereLabs/cohere-transcribe-2.0-nano` and `CohereLabs/cohere-transcribe-2.0` on local Apple M5 Max into `q4-dynamic`, `q5-dynamic`, and `q8-dynamic` checkpoints (6 outputs total) via `tools/convert/cli.py convert`, and confirm `tools/convert/cli.py validate` reports `0` findings on all 6 outputs with 16B-aligned GPU weight offsets and intact `alignment_tokenizer/*`.
       Verify: `python3 tools/convert/cli.py validate <out-dir>` returns `0` findings for all 6 outputs.
 
-- [ ] **T9 · Local Apple M5 Max 8-variant evaluation (BF16 + 8/5/4-bit × Nano & 2.0), anti-collapse gating & `GENIE_TRACE_ATTRIBUTION` Metal optimization**
+- [x] **T9 · Local Apple M5 Max 8-variant evaluation (BF16 + 8/5/4-bit × Nano & 2.0), anti-collapse gating & `GENIE_TRACE_ATTRIBUTION` Metal optimization**
       Blocked by: T5, T7, T8
       Owns: `crates/metal/**`, `crates/models/cohere_asr_v2/**`, `crates/engine/**`, `tools/verify/**` (scoped strictly to attribution-verified hotspots)
       Agent: `gemini-4-carbon` (`high`, bottleneck & kernel direction) + `gemini-4-neon` (`high`, optimization & verification)

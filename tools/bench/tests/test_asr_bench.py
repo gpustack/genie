@@ -38,6 +38,7 @@ from bench.asr_eval import (  # noqa: E402
     edit_distance,
     generate_silence_probes,
     iter_stratified_parquet_rows,
+    load_asr_samples,
     make_noise_wav_bytes,
     make_silence_wav_bytes,
     normalize_asr_text,
@@ -46,6 +47,8 @@ from bench.asr_eval import (  # noqa: E402
     run_asr_perf_suite,
     run_asr_samples_suite,
     run_asr_silence_suite,
+    run_fleurs_suite,
+    run_open_asr_suite,
     score_asr_error_rate,
     score_word_timestamps,
     select_stratified_row_groups,
@@ -775,6 +778,158 @@ class TestMockServerAndCliWiring(unittest.TestCase):
                     send_audio_transcription(
                         port=port, model_id="m", audio_bytes=wav, response_format="json"
                     )
+                state["force_status"] = None
+
+                # Verify fail-closed guard when ANY item has empty reference_text
+                # across all 3 accuracy suites (asr-samples, open-asr, fleurs).
+                empty_ref_items = [
+                    {
+                        "item_id": "ok_ref",
+                        "language": "en",
+                        "audio_bytes": wav,
+                        "filename": "ok_ref.wav",
+                        "reference_text": "hello world",
+                    },
+                    {
+                        "item_id": "empty_ref",
+                        "language": "en",
+                        "audio_bytes": wav,
+                        "filename": "empty_ref.wav",
+                        "reference_text": "",
+                    },
+                ]
+                with self.assertRaisesRegex(RuntimeError, "empty reference_text"):
+                    run_asr_samples_suite(
+                        port=port, model_id="m", config=cfg, samples_override=empty_ref_items
+                    )
+
+                empty_open_asr_shard = Path(tmp) / "open_asr_empty.parquet"
+                empty_open_asr_shard.write_bytes(b"fake")
+                with patch(
+                    "bench.asr_eval.iter_stratified_parquet_rows",
+                    return_value=iter(
+                        [{"id": "e0", "audio": {"bytes": wav, "path": "e0.wav"}, "text": ""}]
+                    ),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "empty reference_text"):
+                        run_open_asr_suite(
+                            port=port,
+                            model_id="m",
+                            config=cfg,
+                            subset_shards={"ami": [empty_open_asr_shard]},
+                        )
+
+                empty_fleurs_shard = Path(tmp) / "fleurs_empty.parquet"
+                empty_fleurs_shard.write_bytes(b"fake")
+                with patch(
+                    "bench.asr_eval.iter_stratified_parquet_rows",
+                    return_value=iter(
+                        [{"id": "f0", "audio": {"bytes": wav, "path": "f0.wav"}, "transcription": "   "}]
+                    ),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "empty reference_text"):
+                        run_fleurs_suite(
+                            port=port,
+                            model_id="m",
+                            config=cfg,
+                            locale_shards={"en_us": [empty_fleurs_shard]},
+                        )
+
+                # Verify BENCH_MODELS_DIR resolution works without hardcoded home paths.
+                env_models_root = Path(tmp) / "env_models"
+                env_manifest_dir = env_models_root / "CohereLabs" / "cohere-transcribe-2.0" / "tests"
+                (env_manifest_dir / "audio").mkdir(parents=True, exist_ok=True)
+                (env_manifest_dir / "audio" / "env_clip.wav").write_bytes(wav)
+                (env_manifest_dir / "samples.json").write_text(
+                    json.dumps({
+                        "samples": [{
+                            "sample_id": "env_sample_01",
+                            "language": "en",
+                            "audio": "audio/env_clip.wav",
+                            "reference": "hello world",
+                        }]
+                    }),
+                    encoding="utf-8",
+                )
+                cfg_env = BenchConfig(
+                    paths=BenchPaths(home=Path(tmp) / "bench_env", repo_root=Path(tmp)),
+                    models=(MODEL_CATALOG["cohere-transcribe-2.0"],),
+                    engines=("genie",),
+                    suites=ASR_SUITES,
+                    reps=1,
+                    cooldown_s=0.0,
+                )
+                with patch.dict("os.environ", {"BENCH_MODELS_DIR": str(env_models_root)}, clear=False):
+                    env_loaded = load_asr_samples(cfg_env, model_id="cohere-transcribe-2.0")
+                self.assertEqual(len(env_loaded), 1)
+                self.assertEqual(env_loaded[0]["item_id"], "env_sample_01")
+
+                # Verify real nested `outputs.verbatim.{nemo_transcript, words, ctc_words}`
+                # schema, 3-element `[word, start, end]` lists, top-level `reference` / `sample_id`,
+                # and per-model Nano vs 2.0 `samples.json` resolution.
+                ds_root = Path(tmp) / "datasets"
+                for sub, label, ref_val, oracle_val in (
+                    ("asr-samples", "v2_sample_01", "hello world", "hello world"),
+                    ("asr-samples-nano", "nano_sample_01", "hello world", "hello world"),
+                ):
+                    tdir = ds_root / sub / "tests"
+                    (tdir / "audio").mkdir(parents=True, exist_ok=True)
+                    (tdir / "audio" / f"{label}.wav").write_bytes(wav)
+                    (tdir / "samples.json").write_text(
+                        json.dumps({
+                            "samples": [{
+                                "sample_id": label,
+                                "language": "en",
+                                "audio": f"audio/{label}.wav",
+                                "reference": ref_val,
+                                "outputs": {
+                                    "verbatim": {
+                                        "nemo_transcript": oracle_val,
+                                        "transcript": oracle_val,
+                                        "words": [["hello", 0.10, 0.50], ["world", 0.52, 0.90]],
+                                        "ctc_words": [["hello", 0.08, 0.48], ["world", 0.52, 0.92]],
+                                    }
+                                },
+                            }]
+                        }),
+                        encoding="utf-8",
+                    )
+
+                cfg_nested = BenchConfig(
+                    paths=BenchPaths(home=Path(tmp) / "bench2", repo_root=Path(tmp)),
+                    models=(MODEL_CATALOG["cohere-transcribe-2.0-nano"],),
+                    engines=("genie",),
+                    suites=ASR_SUITES,
+                    eval_dataset_dir=ds_root,
+                    reps=1,
+                    cooldown_s=0.0,
+                )
+                nano_loaded = load_asr_samples(cfg_nested, model_id="cohere-transcribe-2.0-nano")
+                self.assertEqual(len(nano_loaded), 1)
+                self.assertEqual(nano_loaded[0]["item_id"], "nano_sample_01")
+                self.assertEqual(nano_loaded[0]["reference_text"], "hello world")
+                self.assertEqual(nano_loaded[0]["oracle_text"], "hello world")
+                self.assertEqual(
+                    nano_loaded[0]["reference_words_10ms"],
+                    [
+                        {"word": "hello", "start": 0.10, "end": 0.50},
+                        {"word": "world", "start": 0.52, "end": 0.90},
+                    ],
+                )
+                self.assertEqual(len(nano_loaded[0]["reference_words_80ms"]), 2)
+
+                v2_loaded = load_asr_samples(cfg_nested, model_id="cohere-transcribe-2.0")
+                self.assertEqual(v2_loaded[0]["item_id"], "v2_sample_01")
+
+                nested_m, nested_recs = run_asr_samples_suite(
+                    port=port,
+                    model_id="cohere-transcribe-2.0-nano",
+                    config=cfg_nested,
+                )
+                self.assertEqual(nested_m["asr_samples_error_rate_pct"], 0.0)
+                self.assertEqual(nested_m["asr_samples_oracle_error_rate_pct"], 0.0)
+                self.assertEqual(nested_m["asr_samples_10ms_f1_20ms_pct"], 100.0)
+                self.assertEqual(nested_recs[0]["item_id"], "nano_sample_01")
         finally:
             server.shutdown()
             server.server_close()

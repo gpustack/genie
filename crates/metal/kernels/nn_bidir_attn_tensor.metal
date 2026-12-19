@@ -50,10 +50,22 @@ struct BidirAttnParams {
         BIDIR_CT40(M)              \
     }
 
-template <ushort D>
+template <typename IoT>
+struct BidirStageType {
+    using type = bfloat;
+    using vec4_type = bfloat4;
+};
+
+template <>
+struct BidirStageType<float> {
+    using type = half;
+    using vec4_type = half4;
+};
+
+template <ushort D, typename StageT>
 union BidirTensorStage {
     alignas(16) float score_storage[32u * 64u]; // 8,192 B
-    alignas(16) bfloat kv_stage[32u * uint(D)]; // 6,144 / 8,192 / 10,240 B
+    alignas(16) StageT kv_stage[32u * uint(D)]; // 6,144 / 8,192 / 10,240 B
 };
 
 template <ushort D, typename IoT>
@@ -66,11 +78,17 @@ kernel void bidir_attn_tensor_impl(device const IoT* q [[buffer(0)]],
                                    constant BidirAttnParams& p [[buffer(6)]],
                                    uint3 group [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
+    using StageT = typename BidirStageType<IoT>::type;
+    using Stage4T = typename BidirStageType<IoT>::vec4_type;
+
     constexpr ushort M = 32u;
     constexpr ushort N_FULL = 64u;
     constexpr ushort N_HALF = 32u;
     constexpr ushort SIMDG = 4u;
     constexpr ushort LANES_PER_ROW = 4u;
+    constexpr uint D4 = uint(D) >> 2u;
+    const uint stage_row0 = tid >> 5u;
+    const uint stage_c4_0 = tid & 31u;
 
     const uint q_head = group.x;
     const uint q_start = group.y * uint(M);
@@ -120,24 +138,36 @@ kernel void bidir_attn_tensor_impl(device const IoT* q [[buffer(0)]],
         return;
     }
 
-    alignas(16) threadgroup bfloat q_stage[uint(M) * uint(D)];
-    threadgroup BidirTensorStage<D> stage;
-    alignas(16) threadgroup bfloat probs[uint(M) * uint(N_FULL)];
+    alignas(16) threadgroup StageT q_stage[uint(M) * uint(D)];
+    threadgroup BidirTensorStage<D, StageT> stage;
+    alignas(16) threadgroup StageT probs[uint(M) * uint(N_FULL)];
     threadgroup float row_sum[M];
     threadgroup float prev_scale[M];
     threadgroup uint any_rescale;
 
-    // Stage Q [32, D] into threadgroup SRAM once (zero-filling tail rows).
+    // Stage Q [32, D] into threadgroup SRAM once (zero-filling tail rows, division-free vec4).
     const uint q_valid_rows = min(uint(M), valid_len - q_start);
-    for (uint idx = tid; idx < uint(M) * uint(D); idx += 128u) {
-        const uint r = idx / uint(D);
-        const uint d = idx % uint(D);
-        bfloat val = bfloat(0.0f);
+    for (uint r = stage_row0; r < uint(M); r += 4u) {
+        threadgroup Stage4T* dst4 = reinterpret_cast<threadgroup Stage4T*>(q_stage + r * uint(D));
         if (r < q_valid_rows) {
-            const ulong row_idx = ulong(seg_start) + ulong(q_start + r);
-            val = bfloat(float(q[row_idx * ulong(q_row_stride) + ulong(q_head) * ulong(D) + ulong(d)]));
+            const ulong row_off = (ulong(seg_start) + ulong(q_start + r)) * ulong(q_row_stride)
+                + ulong(q_head) * ulong(D);
+            if constexpr (is_same_v<IoT, float>) {
+                device const float4* src4 = reinterpret_cast<device const float4*>(q + row_off);
+                for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                    dst4[c4] = Stage4T(clamp(src4[c4], -65504.0f, 65504.0f));
+                }
+            } else {
+                device const bfloat4* src4 = reinterpret_cast<device const bfloat4*>(q + row_off);
+                for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                    dst4[c4] = src4[c4];
+                }
+            }
+        } else {
+            for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                dst4[c4] = Stage4T(StageT(0.0f));
+            }
         }
-        q_stage[idx] = val;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -279,25 +309,38 @@ kernel void bidir_attn_tensor_impl(device const IoT* q [[buffer(0)]],
         }
     }
 
-    // Staged 32-key loop (handles boundary keys for BF16 and all tiles for F32).
+    // Staged 32-key loop (handles boundary keys for BF16 and all tiles for F32 in 10-bit half).
     threadgroup const float4* row_scores32 =
         reinterpret_cast<threadgroup const float4*>(stage.score_storage + uint(row) * uint(N_HALF));
-    threadgroup bfloat4* row_probs32 =
-        reinterpret_cast<threadgroup bfloat4*>(probs + uint(row) * uint(N_HALF));
+    threadgroup Stage4T* row_probs32 =
+        reinterpret_cast<threadgroup Stage4T*>(probs + uint(row) * uint(N_HALF));
 
     for (; kt < valid_len; kt += uint(N_HALF)) {
         const uint tile_len = min(uint(N_HALF), valid_len - kt);
 
-        // Cooperatively stage K [32, D], zero-filling r >= tile_len.
-        for (uint idx = tid; idx < uint(N_HALF) * uint(D); idx += 128u) {
-            const uint r = idx / uint(D);
-            const uint d = idx % uint(D);
-            bfloat val = bfloat(0.0f);
+        // Cooperatively stage K [32, D], zero-filling r >= tile_len (division-free vec4).
+        for (uint r = stage_row0; r < uint(N_HALF); r += 4u) {
+            threadgroup Stage4T* dst4 =
+                reinterpret_cast<threadgroup Stage4T*>(stage.kv_stage + r * uint(D));
             if (r < tile_len) {
-                const ulong row_idx = ulong(seg_start) + ulong(kt + r);
-                val = bfloat(float(k[row_idx * ulong(kv_row_stride) + ulong(kv_head) * ulong(D) + ulong(d)]));
+                const ulong row_off = (ulong(seg_start) + ulong(kt + r)) * ulong(kv_row_stride)
+                    + ulong(kv_head) * ulong(D);
+                if constexpr (is_same_v<IoT, float>) {
+                    device const float4* src4 = reinterpret_cast<device const float4*>(k + row_off);
+                    for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                        dst4[c4] = Stage4T(clamp(src4[c4], -65504.0f, 65504.0f));
+                    }
+                } else {
+                    device const bfloat4* src4 = reinterpret_cast<device const bfloat4*>(k + row_off);
+                    for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                        dst4[c4] = src4[c4];
+                    }
+                }
+            } else {
+                for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                    dst4[c4] = Stage4T(StageT(0.0f));
+                }
             }
-            stage.kv_stage[idx] = val;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -346,8 +389,8 @@ kernel void bidir_attn_tensor_impl(device const IoT* q [[buffer(0)]],
             (l1.y == -INFINITY) ? 0.0f : fast::exp2(l1.y - safe_max),
             (l1.z == -INFINITY) ? 0.0f : fast::exp2(l1.z - safe_max),
             (l1.w == -INFINITY) ? 0.0f : fast::exp2(l1.w - safe_max));
-        row_probs32[part] = bfloat4(exps0);
-        row_probs32[LANES_PER_ROW + part] = bfloat4(exps1);
+        row_probs32[part] = Stage4T(exps0);
+        row_probs32[LANES_PER_ROW + part] = Stage4T(exps1);
         float tile_sum = ((exps0.x + exps0.y) + (exps0.z + exps0.w))
                        + ((exps1.x + exps1.y) + (exps1.z + exps1.w));
         tile_sum += simd_shuffle_xor(tile_sum, 1);
@@ -364,16 +407,29 @@ kernel void bidir_attn_tensor_impl(device const IoT* q [[buffer(0)]],
         // Separate reading `stage.score_storage` from writing `stage.kv_stage`.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Cooperatively stage V [32, D], zero-filling r >= tile_len.
-        for (uint idx = tid; idx < uint(N_HALF) * uint(D); idx += 128u) {
-            const uint r = idx / uint(D);
-            const uint d = idx % uint(D);
-            bfloat val = bfloat(0.0f);
+        // Cooperatively stage V [32, D], zero-filling r >= tile_len (division-free vec4).
+        for (uint r = stage_row0; r < uint(N_HALF); r += 4u) {
+            threadgroup Stage4T* dst4 =
+                reinterpret_cast<threadgroup Stage4T*>(stage.kv_stage + r * uint(D));
             if (r < tile_len) {
-                const ulong row_idx = ulong(seg_start) + ulong(kt + r);
-                val = bfloat(float(v[row_idx * ulong(kv_row_stride) + ulong(kv_head) * ulong(D) + ulong(d)]));
+                const ulong row_off = (ulong(seg_start) + ulong(kt + r)) * ulong(kv_row_stride)
+                    + ulong(kv_head) * ulong(D);
+                if constexpr (is_same_v<IoT, float>) {
+                    device const float4* src4 = reinterpret_cast<device const float4*>(v + row_off);
+                    for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                        dst4[c4] = Stage4T(clamp(src4[c4], -65504.0f, 65504.0f));
+                    }
+                } else {
+                    device const bfloat4* src4 = reinterpret_cast<device const bfloat4*>(v + row_off);
+                    for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                        dst4[c4] = src4[c4];
+                    }
+                }
+            } else {
+                for (uint c4 = stage_c4_0; c4 < D4; c4 += 32u) {
+                    dst4[c4] = Stage4T(StageT(0.0f));
+                }
             }
-            stage.kv_stage[idx] = val;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

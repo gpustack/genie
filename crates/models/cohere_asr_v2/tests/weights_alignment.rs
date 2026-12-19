@@ -246,7 +246,7 @@ fn rejects_malformed_1d_scales_cross_config_mel_mismatch_and_false_quant_overrid
 
 #[cfg(feature = "device-tests")]
 #[test]
-fn planning_bytes_matches_allocated_encoder_and_decoder_workspaces_exactly() {
+fn planning_bytes_covers_allocated_encoder_and_decoder_workspaces_at_b1_and_b4() {
     let dir = tempdir().unwrap();
     write_synthetic_checkpoint(dir.path(), ShardLayout::AlignedBf16);
 
@@ -265,11 +265,68 @@ fn planning_bytes_matches_allocated_encoder_and_decoder_workspaces_exactly() {
         .min(weights.config.decoder_config.max_position_embeddings);
 
     let device = metal::nn::Device::open(&[metal::nn::RMSNORM_KERNEL]).unwrap();
-    let enc_ws =
-        EncoderWorkspace::allocate(&device, &weights.config, 1, max_mel_t, true, true).unwrap();
-    let dec_ws =
-        DecoderWorkspace::allocate(&device, &weights.config, max_enc_t, clamped_max_len).unwrap();
 
-    assert_eq!(plan.per_chunk_workspace_bytes, enc_ws.allocated_bytes());
-    assert_eq!(plan.per_stream_decoder_bytes, dec_ws.allocated_bytes());
+    // Verify both B = 1 and B = 4 (after `ensure_cross_capacity` and `ensure_batch_capacity`).
+    for batch_size in [1usize, 4usize] {
+        let enc_ws =
+            EncoderWorkspace::allocate(&device, &weights.config, batch_size, max_mel_t, true, true)
+                .unwrap();
+        let mut dec_ws =
+            DecoderWorkspace::allocate(&device, &weights.config, max_enc_t, clamped_max_len)
+                .unwrap();
+        dec_ws
+            .ensure_cross_capacity(&device, &weights.config, batch_size * max_enc_t)
+            .unwrap();
+        dec_ws
+            .ensure_batch_capacity(&device, &weights.config, batch_size)
+            .unwrap();
+
+        let planned_workspace = (batch_size as u64)
+            .saturating_mul(plan.per_chunk_workspace_bytes)
+            .saturating_add(plan.per_stream_decoder_bytes);
+        let actual_workspace = enc_ws
+            .allocated_bytes()
+            .saturating_add(dec_ws.allocated_bytes());
+        assert!(
+            planned_workspace >= actual_workspace,
+            "B={batch_size}: planned workspace ({planned_workspace}) < actual ({actual_workspace})"
+        );
+        // Tightness check: planned budget stays within 25% of actual allocated bytes.
+        assert!(
+            planned_workspace <= actual_workspace.saturating_mul(5) / 4,
+            "B={batch_size}: planned workspace ({planned_workspace}) overly exceeds actual ({actual_workspace})"
+        );
+    }
+
+    // Verify zero double-residency on zero-copy aligned shard: encoder projections
+    // remain `Separate` mmap views while tiny decoder projections remain stacked.
+    let gpu = weights.upload(&device).unwrap();
+    for layer in &gpu.encoder_layers {
+        assert!(matches!(
+            layer.ffn1_gate_up,
+            cohere_asr_v2::weights::StackedCohereLinear::Separate(_)
+        ));
+        assert!(matches!(
+            layer.attn_qkv,
+            cohere_asr_v2::weights::StackedCohereLinear::Separate(_)
+        ));
+        assert!(matches!(
+            layer.ffn2_gate_up,
+            cohere_asr_v2::weights::StackedCohereLinear::Separate(_)
+        ));
+    }
+    for layer in &gpu.decoder_layers {
+        assert!(matches!(
+            layer.self_qkv,
+            cohere_asr_v2::weights::StackedCohereLinear::Stacked { .. }
+        ));
+        assert!(matches!(
+            layer.cross_kv,
+            cohere_asr_v2::weights::StackedCohereLinear::Stacked { .. }
+        ));
+        assert!(matches!(
+            layer.ffn_gate_up,
+            cohere_asr_v2::weights::StackedCohereLinear::Stacked { .. }
+        ));
+    }
 }

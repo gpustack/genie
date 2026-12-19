@@ -10,12 +10,19 @@ use metal::nn::{
     conv2d_k3s2p1_out_dim, encode_bias_add_scale_residual_f32, encode_bidir_attn_bf16,
     encode_bidir_attn_f32, encode_conformer_glu_dwconv1d_silu_f32, encode_conv1d_dilated_dense_f32,
     encode_conv2d_dw_k3s2p1_f32, encode_conv2d_pw_k1s1_f32, encode_conv2d_sub_k3s2p1_f32,
-    encode_masked_group_norm_f32, encode_qk_rmsnorm_rope_bf16, encode_qk_rmsnorm_rope_f32,
-    encode_swiglu_bias_f32, encode_swiglu_bias_to_f16, required_conformer_kernels,
-    BiasResidualLaunch, BidirAttnLaunch, BidirAttnSchedule, Buffer, ConformerConvLaunch,
-    Conv2dPwLaunch, Conv2dSubLaunch, ConvActivation, Device, DilatedDenseConv1dLaunch,
-    MaskedGroupNormLaunch, ParamDtype, QkRmsNormRopeLaunch, SwigluBiasLaunch,
-    SwigluBiasToF16Launch,
+    encode_decode_causal_attn_online_f32, encode_decode_cross_attn_batched_f32,
+    encode_decoder_self_qkv_prep_f32, encode_gather_strided_rows_f32,
+    encode_log_softmax_gather_cols_f32, encode_masked_group_norm_f32, encode_qk_rmsnorm_rope_bf16,
+    encode_qk_rmsnorm_rope_f32, encode_qkv_split_qk_rmsnorm_rope_f32,
+    encode_self_kv_cache_write_f32, encode_swiglu_bias_f32, encode_swiglu_bias_interleaved_f32,
+    encode_swiglu_bias_interleaved_to_f16, encode_swiglu_bias_to_f16,
+    masked_group_norm_scratch_bytes, required_conformer_kernels, BiasResidualLaunch,
+    BidirAttnLaunch, BidirAttnSchedule, Buffer, ConformerConvLaunch, Conv2dPwLaunch,
+    Conv2dSubLaunch, ConvActivation, DecodeCausalAttnLaunch, DecodeCrossAttnLaunch,
+    DecoderSelfQkvPrepLaunch, Device, DilatedDenseConv1dLaunch, LogSoftmaxGatherLaunch,
+    MaskedGroupNormLaunch, ParamDtype, QkRmsNormRopeLaunch, QkvSplitQkRmsNormRopeLaunch,
+    SelfKvCacheWriteLaunch, SwigluBiasInterleavedLaunch, SwigluBiasInterleavedToF16Launch,
+    SwigluBiasLaunch, SwigluBiasToF16Launch,
 };
 
 use super::{check_parity, f32_bytes, open_device, prng_f32, u16_bytes, u32_bytes, SuiteOutcome};
@@ -1918,11 +1925,19 @@ fn verify_dilated_conv1d_and_masked_gn(device: &Device, stats: &mut Stats) -> Re
         let bx = device
             .buffer_from_bytes(&f32_bytes(&x))
             .map_err(|e| gpu_err("gn x", e))?;
+        let bx_par = device
+            .buffer_from_bytes(&f32_bytes(&x))
+            .map_err(|e| gpu_err("gn x par", e))?;
         let (bw, w_ref) = upload_param(device, &w, ParamDtype::Bf16)?;
         let (bb, b_ref) = upload_param(device, &bias, ParamDtype::F32)?;
         let bv = device
             .buffer_from_bytes(&u32_bytes(valid_slice))
             .map_err(|e| gpu_err("gn v", e))?;
+        let scratch_bytes = masked_group_norm_scratch_bytes(b, seq, groups)
+            .map_err(|e| gpu_err("gn scratch", e))?;
+        let b_scratch = device
+            .buffer(scratch_bytes)
+            .map_err(|e| gpu_err("gn scratch alloc", e))?;
 
         let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
         encode_masked_group_norm_f32(
@@ -1939,10 +1954,30 @@ fn verify_dilated_conv1d_and_masked_gn(device: &Device, stats: &mut Stats) -> Re
                 weight: Some(&bw),
                 bias: Some(&bb),
                 valid_lens: Some(&bv),
-                out: &bx, // in-place
+                scratch: None,
+                out: &bx, // in-place single-TG
             },
         )
         .map_err(|e| gpu_err("masked_gn", e))?;
+        encode_masked_group_norm_f32(
+            &enc,
+            &MaskedGroupNormLaunch {
+                batch_size: b,
+                seq_len: seq,
+                channels: c,
+                num_groups: groups,
+                eps,
+                weight_dtype: ParamDtype::Bf16,
+                bias_dtype: ParamDtype::F32,
+                x: &bx_par,
+                weight: Some(&bw),
+                bias: Some(&bb),
+                valid_lens: Some(&bv),
+                scratch: Some(&b_scratch),
+                out: &bx_par, // in-place multi-TG
+            },
+        )
+        .map_err(|e| gpu_err("masked_gn_par", e))?;
         enc.finish().map_err(|e| gpu_err("finish", e))?;
 
         let want = cpu_masked_group_norm_f64(
@@ -1968,6 +2003,18 @@ fn verify_dilated_conv1d_and_masked_gn(device: &Device, stats: &mut Stats) -> Re
         )?;
         stats.record(a, r, TOL_DILATED_ABS, TOL_DILATED_REL);
 
+        let mut got_par = bx_par.read_f32().map_err(|e| gpu_err("read gn par", e))?;
+        let label_par = format!("masked_group_norm_parallel(B={b},T={seq},C={c},G={groups})");
+        let (ap, rp) = check_parity(
+            &label_par,
+            &want,
+            &mut got_par,
+            TOL_DILATED_ABS,
+            TOL_DILATED_REL,
+            false,
+        )?;
+        stats.record(ap, rp, TOL_DILATED_ABS, TOL_DILATED_REL);
+
         // Verify utterance-wide reduction differs from per-frame LayerNorm on shifted valid batch.
         if groups == 1 && b == 2 && valid_slice[0] > 10 {
             let t0_mean: f64 = (0..c).map(|ch| f64::from(x[ch])).sum::<f64>() / c as f64;
@@ -1983,6 +2030,792 @@ fn verify_dilated_conv1d_and_masked_gn(device: &Device, stats: &mut Stats) -> Re
             }
         }
     }
+
+    // C. Row-wise exact log-softmax with sparse target-column gather (odd vocab=14965 + aligned vocab=256).
+    for &(rows, vocab, num_cols) in &[(13usize, 14_965usize, 67usize), (7, 256, 32)] {
+        let logits = prng_f32(rows * vocab, 5301 + vocab as u64, 4.0);
+        let col_ids: Vec<u32> = (0..num_cols)
+            .map(|j| ((j * 211 + 17) % vocab) as u32)
+            .collect();
+        let b_logits = device
+            .buffer_from_bytes(&f32_bytes(&logits))
+            .map_err(|e| gpu_err("lsm logits", e))?;
+        let b_cols = device
+            .buffer_from_bytes(&u32_bytes(&col_ids))
+            .map_err(|e| gpu_err("lsm cols", e))?;
+        let b_out = device
+            .buffer(rows * num_cols * size_of::<f32>())
+            .map_err(|e| gpu_err("lsm out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_log_softmax_gather_cols_f32(
+            &enc,
+            &LogSoftmaxGatherLaunch {
+                rows,
+                vocab_size: vocab,
+                num_cols,
+                logits: &b_logits,
+                logits_offset_bytes: 0,
+                col_ids: &b_cols,
+                out: &b_out,
+                out_offset_bytes: 0,
+            },
+        )
+        .map_err(|e| gpu_err("log_softmax_gather", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut want = vec![0.0f32; rows * num_cols];
+        for r in 0..rows {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let max_v = row
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, |a, x| a.max(f64::from(x)));
+            let sum_exp: f64 = row.iter().map(|&x| (f64::from(x) - max_v).exp()).sum();
+            let lse = max_v + sum_exp.ln();
+            for (j, &c) in col_ids.iter().enumerate() {
+                want[r * num_cols + j] = (f64::from(row[c as usize]) - lse) as f32;
+            }
+        }
+        let mut got = b_out.read_f32().map_err(|e| gpu_err("read lsm", e))?;
+        let label = format!("log_softmax_gather_cols(R={rows},V={vocab},C={num_cols})");
+        let (a, r) = check_parity(&label, &want, &mut got, TOL_F32_ABS, TOL_F32_REL, false)?;
+        stats.record(a, r, TOL_F32_ABS, TOL_F32_REL);
+    }
+
+    // D. Batched decoder fused self-KV write, 1-pass GQA causal attn, batched cross-attn, & strided gather.
+    for &(b, q_len, pos, max_seq, n_qh, n_kvh, hd) in &[
+        (3usize, 6usize, 0usize, 32usize, 8usize, 4usize, 128usize),
+        (3, 1, 19, 32, 8, 4, 128),
+        (2, 1, 11, 24, 4, 2, 96),
+    ] {
+        let eps = 2.44140625e-10_f64 as f32;
+        let theta = 10_000.0_f32;
+        let scale = 1.0_f32 / (hd as f32).sqrt();
+        let k_in = prng_f32(b * q_len * n_kvh * hd, 5401 + hd as u64, 0.7);
+        let v_in = prng_f32(b * q_len * n_kvh * hd, 5402 + hd as u64, 0.7);
+        let k_norm_w = prng_f32(hd, 5403 + hd as u64, 0.9);
+        let mut k_cache_ref = prng_f32(b * max_seq * n_kvh * hd, 5404 + hd as u64, 0.5);
+        let mut v_cache_ref = prng_f32(b * max_seq * n_kvh * hd, 5405 + hd as u64, 0.5);
+
+        let b_kin = device
+            .buffer_from_bytes(&f32_bytes(&k_in))
+            .map_err(|e| gpu_err("kv kin", e))?;
+        let b_vin = device
+            .buffer_from_bytes(&f32_bytes(&v_in))
+            .map_err(|e| gpu_err("kv vin", e))?;
+        let b_kw = device
+            .buffer_from_bytes(&f32_bytes(&k_norm_w))
+            .map_err(|e| gpu_err("kv kw", e))?;
+        let b_kc = device
+            .buffer_from_bytes(&f32_bytes(&k_cache_ref))
+            .map_err(|e| gpu_err("kv kc", e))?;
+        let b_vc = device
+            .buffer_from_bytes(&f32_bytes(&v_cache_ref))
+            .map_err(|e| gpu_err("kv vc", e))?;
+
+        let q_vec = prng_f32(b * q_len * n_qh * hd, 5406 + hd as u64, 0.6);
+        let b_q = device
+            .buffer_from_bytes(&f32_bytes(&q_vec))
+            .map_err(|e| gpu_err("causal q", e))?;
+        let b_attn_out = device
+            .buffer(b * q_len * n_qh * hd * size_of::<f32>())
+            .map_err(|e| gpu_err("causal out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_self_kv_cache_write_f32(
+            &enc,
+            &SelfKvCacheWriteLaunch {
+                batch_size: b,
+                q_len,
+                num_kv_heads: n_kvh,
+                head_dim: hd,
+                pos,
+                max_seq,
+                eps,
+                rope_theta: theta,
+                k_in: &b_kin,
+                v_in: &b_vin,
+                k_norm_weight: &b_kw,
+                k_cache: &b_kc,
+                v_cache: &b_vc,
+            },
+        )
+        .map_err(|e| gpu_err("self_kv_write", e))?;
+        encode_decode_causal_attn_online_f32(
+            &enc,
+            &DecodeCausalAttnLaunch {
+                batch_size: b,
+                q_len,
+                num_q_heads: n_qh,
+                num_kv_heads: n_kvh,
+                head_dim: hd,
+                pos,
+                max_seq,
+                scale,
+                q: &b_q,
+                k_cache: &b_kc,
+                v_cache: &b_vc,
+                out: &b_attn_out,
+            },
+        )
+        .map_err(|e| gpu_err("decode_causal_attn", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        // FP64 reference for self_kv_cache_write_f32.
+        let half_d = hd / 2;
+        for bi in 0..b {
+            for t in 0..q_len {
+                for h in 0..n_kvh {
+                    let s_off = ((bi * q_len + t) * n_kvh + h) * hd;
+                    let d_off = ((bi * max_seq + pos + t) * n_kvh + h) * hd;
+                    let ss: f64 = (0..hd).map(|d| f64::from(k_in[s_off + d]).powi(2)).sum();
+                    let rrms = 1.0 / (ss / hd as f64 + f64::from(eps)).sqrt();
+                    let p_f = (pos + t) as f64;
+                    for i in 0..half_d {
+                        let x0 = f64::from(k_in[s_off + i]) * rrms * f64::from(k_norm_w[i]);
+                        let x1 = f64::from(k_in[s_off + i + half_d])
+                            * rrms
+                            * f64::from(k_norm_w[i + half_d]);
+                        let inv_f = 1.0 / f64::from(theta).powf((2 * i) as f64 / hd as f64);
+                        let ang = p_f * inv_f;
+                        let (s, c) = ang.sin_cos();
+                        k_cache_ref[d_off + i] = (x0 * c - x1 * s) as f32;
+                        k_cache_ref[d_off + i + half_d] = (x1 * c + x0 * s) as f32;
+                        v_cache_ref[d_off + i] = v_in[s_off + i];
+                        v_cache_ref[d_off + i + half_d] = v_in[s_off + i + half_d];
+                    }
+                }
+            }
+        }
+        let mut got_kc = b_kc.read_f32().map_err(|e| gpu_err("read kc", e))?;
+        let (ak, rk) = check_parity(
+            &format!("self_kv_write_k(B={b},Q={q_len},D={hd})"),
+            &k_cache_ref,
+            &mut got_kc,
+            TOL_F32_ABS,
+            TOL_F32_REL,
+            false,
+        )?;
+        stats.record(ak, rk, TOL_F32_ABS, TOL_F32_REL);
+
+        // FP64 reference for decode_causal_attn_online_f32.
+        let mut want_attn = vec![0.0f32; b * q_len * n_qh * hd];
+        let gqa = n_qh / n_kvh;
+        for bi in 0..b {
+            for qi in 0..q_len {
+                let kv_len = pos + qi + 1;
+                for qh in 0..n_qh {
+                    let kvh = qh / gqa;
+                    let q_off = ((bi * q_len + qi) * n_qh + qh) * hd;
+                    let mut scores = vec![0.0f64; kv_len];
+                    let mut max_s = f64::NEG_INFINITY;
+                    for (t, score_slot) in scores.iter_mut().enumerate().take(kv_len) {
+                        let k_off = ((bi * max_seq + t) * n_kvh + kvh) * hd;
+                        let dot: f64 = (0..hd)
+                            .map(|d| {
+                                f64::from(q_vec[q_off + d]) * f64::from(k_cache_ref[k_off + d])
+                            })
+                            .sum();
+                        let s = dot * f64::from(scale);
+                        *score_slot = s;
+                        max_s = max_s.max(s);
+                    }
+                    let mut sum_e = 0.0f64;
+                    for s in &mut scores {
+                        *s = (*s - max_s).exp();
+                        sum_e += *s;
+                    }
+                    for d in 0..hd {
+                        let mut acc = 0.0f64;
+                        for (t, &score_w) in scores.iter().enumerate().take(kv_len) {
+                            let v_off = ((bi * max_seq + t) * n_kvh + kvh) * hd;
+                            acc += (score_w / sum_e) * f64::from(v_cache_ref[v_off + d]);
+                        }
+                        want_attn[q_off + d] = acc as f32;
+                    }
+                }
+            }
+        }
+        let mut got_attn = b_attn_out
+            .read_f32()
+            .map_err(|e| gpu_err("read causal", e))?;
+        let (aa, ra) = check_parity(
+            &format!("decode_causal_attn_online(B={b},Q={q_len},pos={pos},D={hd})"),
+            &want_attn,
+            &mut got_attn,
+            TOL_F32_ABS,
+            TOL_F32_REL,
+            false,
+        )?;
+        stats.record(aa, ra, TOL_F32_ABS, TOL_F32_REL);
+    }
+
+    // E. Batched cross-attention with unequal valid_kv_lens (including valid_len == 0) + strided gather.
+    {
+        let (b, q_len, enc_seq, n_h, hd) = (3usize, 6usize, 29usize, 8usize, 128usize);
+        let scale = 1.0_f32 / (hd as f32).sqrt();
+        let valid_lens = [0u32, 13u32, 29u32];
+        let q_vec = prng_f32(b * q_len * n_h * hd, 5501, 0.5);
+        let k_vec = prng_f32(b * enc_seq * n_h * hd, 5502, 0.5);
+        let v_vec = prng_f32(b * enc_seq * n_h * hd, 5503, 0.5);
+        let b_q = device
+            .buffer_from_bytes(&f32_bytes(&q_vec))
+            .map_err(|e| gpu_err("xattn q", e))?;
+        let b_k = device
+            .buffer_from_bytes(&f32_bytes(&k_vec))
+            .map_err(|e| gpu_err("xattn k", e))?;
+        let b_v = device
+            .buffer_from_bytes(&f32_bytes(&v_vec))
+            .map_err(|e| gpu_err("xattn v", e))?;
+        let b_vl = device
+            .buffer_from_bytes(&u32_bytes(&valid_lens))
+            .map_err(|e| gpu_err("xattn vl", e))?;
+        let b_out = device
+            .buffer(b * q_len * n_h * hd * size_of::<f32>())
+            .map_err(|e| gpu_err("xattn out", e))?;
+        let b_gathered = device
+            .buffer(b * n_h * hd * size_of::<f32>())
+            .map_err(|e| gpu_err("gather out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_decode_cross_attn_batched_f32(
+            &enc,
+            &DecodeCrossAttnLaunch {
+                batch_size: b,
+                q_len,
+                enc_seq_len: enc_seq,
+                num_heads: n_h,
+                head_dim: hd,
+                scale,
+                q: &b_q,
+                k_cache: &b_k,
+                v_cache: &b_v,
+                valid_kv_lens: &b_vl,
+                out: &b_out,
+            },
+        )
+        .map_err(|e| gpu_err("decode_cross_attn", e))?;
+        encode_gather_strided_rows_f32(&enc, b, q_len, q_len - 1, n_h * hd, &b_out, &b_gathered)
+            .map_err(|e| gpu_err("gather_strided", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut want_x = vec![0.0f32; b * q_len * n_h * hd];
+        for (bi, &vl_raw) in valid_lens.iter().enumerate().take(b) {
+            let vl = vl_raw as usize;
+            if vl == 0 {
+                continue;
+            }
+            for qi in 0..q_len {
+                for h in 0..n_h {
+                    let q_off = ((bi * q_len + qi) * n_h + h) * hd;
+                    let mut scores = vec![0.0f64; vl];
+                    let mut max_s = f64::NEG_INFINITY;
+                    for (t, score_slot) in scores.iter_mut().enumerate().take(vl) {
+                        let k_off = ((bi * enc_seq + t) * n_h + h) * hd;
+                        let dot: f64 = (0..hd)
+                            .map(|d| f64::from(q_vec[q_off + d]) * f64::from(k_vec[k_off + d]))
+                            .sum();
+                        let s = dot * f64::from(scale);
+                        *score_slot = s;
+                        max_s = max_s.max(s);
+                    }
+                    let mut sum_e = 0.0f64;
+                    for s in &mut scores {
+                        *s = (*s - max_s).exp();
+                        sum_e += *s;
+                    }
+                    for d in 0..hd {
+                        let mut acc = 0.0f64;
+                        for (t, &score_w) in scores.iter().enumerate().take(vl) {
+                            let v_off = ((bi * enc_seq + t) * n_h + h) * hd;
+                            acc += (score_w / sum_e) * f64::from(v_vec[v_off + d]);
+                        }
+                        want_x[q_off + d] = acc as f32;
+                    }
+                }
+            }
+        }
+        let mut got_x = b_out.read_f32().map_err(|e| gpu_err("read xattn", e))?;
+        let (ax, rx) = check_parity(
+            "decode_cross_attn_batched(B=3,Q=6,T=29,D=128)",
+            &want_x,
+            &mut got_x,
+            TOL_F32_ABS,
+            TOL_F32_REL,
+            false,
+        )?;
+        stats.record(ax, rx, TOL_F32_ABS, TOL_F32_REL);
+
+        let mut want_g = vec![0.0f32; b * n_h * hd];
+        for bi in 0..b {
+            let src_start = (bi * q_len + (q_len - 1)) * n_h * hd;
+            want_g[bi * n_h * hd..(bi + 1) * n_h * hd]
+                .copy_from_slice(&want_x[src_start..src_start + n_h * hd]);
+        }
+        let mut got_g = b_gathered
+            .read_f32()
+            .map_err(|e| gpu_err("read gather", e))?;
+        let (ag, rg) = check_parity(
+            "gather_strided_rows(B=3,stride=6,off=5,cols=1024)",
+            &want_g,
+            &mut got_g,
+            TOL_F32_ABS,
+            TOL_F32_REL,
+            false,
+        )?;
+        stats.record(ag, rg, TOL_F32_ABS, TOL_F32_REL);
+    }
+
+    // Verify P1.3 stacked/interleaved SwiGLU (F32 + F16), qkv_split_qk_rmsnorm_rope_f32
+    // (full QKV + cross-KV), and decoder_self_qkv_prep_f32 against FP64 references.
+    verify_stacked_qkv_and_swiglu(device, stats)?;
+    Ok(())
+}
+
+fn verify_stacked_qkv_and_swiglu(device: &Device, stats: &mut Stats) -> Result<(), String> {
+    // 1. Interleaved SwiGLU (`[rows, 2 * cols]`) for F32 and F16 (with padded tail rows).
+    {
+        let rows = 5usize;
+        let padded_rows = 8usize;
+        let cols = 128usize;
+        let gate_up = prng_f32(rows * 2 * cols, 6101, 1.5);
+        let gb = prng_f32(cols, 6102, 0.3);
+        let ub = prng_f32(cols, 6103, 0.3);
+
+        let b_gu = device
+            .buffer_from_bytes(&f32_bytes(&gate_up))
+            .map_err(|e| gpu_err("swiglu_inter gu", e))?;
+        let b_gb = device
+            .buffer_from_bytes(&f32_bytes(&gb))
+            .map_err(|e| gpu_err("swiglu_inter gb", e))?;
+        let b_ub = device
+            .buffer_from_bytes(&f32_bytes(&ub))
+            .map_err(|e| gpu_err("swiglu_inter ub", e))?;
+        let b_out_f32 = device
+            .buffer(rows * cols * size_of::<f32>())
+            .map_err(|e| gpu_err("swiglu_inter out_f32", e))?;
+        let b_out_f16 = device
+            .buffer(padded_rows * cols * size_of::<u16>())
+            .map_err(|e| gpu_err("swiglu_inter out_f16", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_swiglu_bias_interleaved_f32(
+            &enc,
+            &SwigluBiasInterleavedLaunch {
+                rows,
+                cols,
+                gate_bias_dtype: ParamDtype::F32,
+                up_bias_dtype: ParamDtype::F32,
+                gate_up: &b_gu,
+                gate_bias: Some(&b_gb),
+                up_bias: Some(&b_ub),
+                out: &b_out_f32,
+            },
+        )
+        .map_err(|e| gpu_err("swiglu_inter_f32", e))?;
+        encode_swiglu_bias_interleaved_to_f16(
+            &enc,
+            &SwigluBiasInterleavedToF16Launch {
+                rows,
+                cols,
+                padded_rows,
+                gate_bias_dtype: ParamDtype::F32,
+                up_bias_dtype: ParamDtype::F32,
+                gate_up: &b_gu,
+                gate_bias: Some(&b_gb),
+                up_bias: Some(&b_ub),
+                out: &b_out_f16,
+            },
+        )
+        .map_err(|e| gpu_err("swiglu_inter_f16", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut want_f32 = vec![0.0f32; rows * cols];
+        let mut want_f16 = vec![0.0f32; padded_rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let g = f64::from(gate_up[r * 2 * cols + c]) + f64::from(gb[c]);
+                let u = f64::from(gate_up[r * 2 * cols + cols + c]) + f64::from(ub[c]);
+                let v = (g / (1.0 + (-g).exp())) * u;
+                want_f32[r * cols + c] = v as f32;
+                want_f16[r * cols + c] = (v as f32).clamp(-65504.0, 65504.0);
+            }
+        }
+        let mut got_f32 = b_out_f32
+            .read_f32()
+            .map_err(|e| gpu_err("read swiglu_inter_f32", e))?;
+        let (a32, r32) = check_parity(
+            "swiglu_bias_interleaved_f32(5x128)",
+            &want_f32,
+            &mut got_f32,
+            TOL_F32_ABS,
+            TOL_F32_REL,
+            false,
+        )?;
+        stats.record(a32, r32, TOL_F32_ABS, TOL_F32_REL);
+
+        let mut got_f16 = read_f16_as_f32(&b_out_f16, padded_rows * cols)?;
+        let (a16, r16) = check_parity(
+            "swiglu_bias_interleaved_to_f16(5->8x128)",
+            &want_f16,
+            &mut got_f16,
+            TOL_F16_ABS,
+            TOL_F16_REL,
+            false,
+        )?;
+        stats.record(a16, r16, TOL_F16_ABS, TOL_F16_REL);
+    }
+
+    // 2. `qkv_split_qk_rmsnorm_rope_f32`: full encoder QKV (with valid_lens + bias) + cross-KV.
+    {
+        let b = 2usize;
+        let t = 7usize;
+        let qh = 8usize;
+        let kvh = 8usize;
+        let hd = 128usize;
+        let q_dim = qh * hd;
+        let kv_dim = kvh * hd;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let eps = 1e-5_f32;
+        let theta = 10000.0_f32;
+        let valid_lens = [5u32, 7u32];
+
+        let qkv = prng_f32(b * t * qkv_dim, 6201, 0.8);
+        let qkv_bias = prng_f32(qkv_dim, 6202, 0.2);
+        let qnw = prng_f32(hd, 6203, 0.5);
+        let knw = prng_f32(hd, 6204, 0.5);
+
+        let b_qkv = device
+            .buffer_from_bytes(&f32_bytes(&qkv))
+            .map_err(|e| gpu_err("qkv_split qkv", e))?;
+        let b_bias = device
+            .buffer_from_bytes(&f32_bytes(&qkv_bias))
+            .map_err(|e| gpu_err("qkv_split bias", e))?;
+        let b_qnw = device
+            .buffer_from_bytes(&f32_bytes(&qnw))
+            .map_err(|e| gpu_err("qkv_split qnw", e))?;
+        let b_knw = device
+            .buffer_from_bytes(&f32_bytes(&knw))
+            .map_err(|e| gpu_err("qkv_split knw", e))?;
+        let b_vl = device
+            .buffer_from_bytes(&u32_bytes(&valid_lens))
+            .map_err(|e| gpu_err("qkv_split vl", e))?;
+        let b_q = device
+            .buffer(b * t * q_dim * size_of::<f32>())
+            .map_err(|e| gpu_err("qkv_split q_out", e))?;
+        let b_k = device
+            .buffer(b * t * kv_dim * size_of::<f32>())
+            .map_err(|e| gpu_err("qkv_split k_out", e))?;
+        let b_v = device
+            .buffer(b * t * kv_dim * size_of::<f32>())
+            .map_err(|e| gpu_err("qkv_split v_out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_qkv_split_qk_rmsnorm_rope_f32(
+            &enc,
+            &QkvSplitQkRmsNormRopeLaunch {
+                batch_size: b,
+                seq_len: t,
+                num_q_heads: qh,
+                num_kv_heads: kvh,
+                head_dim: hd,
+                rotary_dim: hd,
+                pos_offset: 0,
+                eps,
+                rope_theta: theta,
+                bias_dtype: ParamDtype::F32,
+                qkv: &b_qkv,
+                qkv_bias: Some(&b_bias),
+                q_norm_weight: Some(&b_qnw),
+                k_norm_weight: &b_knw,
+                valid_lens: Some(&b_vl),
+                q_out: Some(&b_q),
+                k_out: &b_k,
+                v_out: &b_v,
+            },
+        )
+        .map_err(|e| gpu_err("qkv_split", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut q_pre = vec![0.0f32; b * t * q_dim];
+        let mut k_pre = vec![0.0f32; b * t * kv_dim];
+        let mut want_v = vec![0.0f32; b * t * kv_dim];
+        for (bi, &vl_raw) in valid_lens.iter().enumerate().take(b) {
+            let vl = vl_raw as usize;
+            for ti in 0..t {
+                let row = bi * t + ti;
+                for c in 0..q_dim {
+                    q_pre[row * q_dim + c] = qkv[row * qkv_dim + c] + qkv_bias[c];
+                }
+                for c in 0..kv_dim {
+                    k_pre[row * kv_dim + c] = qkv[row * qkv_dim + q_dim + c] + qkv_bias[q_dim + c];
+                    if ti < vl {
+                        want_v[row * kv_dim + c] =
+                            qkv[row * qkv_dim + q_dim + kv_dim + c] + qkv_bias[q_dim + kv_dim + c];
+                    }
+                }
+            }
+        }
+        let want_q = cpu_qk_rmsnorm_rope_f64(
+            &q_pre,
+            &qnw,
+            b,
+            t,
+            qh,
+            hd,
+            hd,
+            f64::from(eps),
+            f64::from(theta),
+            0,
+            None,
+            Some(&valid_lens),
+            None,
+        );
+        let want_k = cpu_qk_rmsnorm_rope_f64(
+            &k_pre,
+            &knw,
+            b,
+            t,
+            kvh,
+            hd,
+            hd,
+            f64::from(eps),
+            f64::from(theta),
+            0,
+            None,
+            Some(&valid_lens),
+            None,
+        );
+
+        let mut got_q = b_q.read_f32().map_err(|e| gpu_err("read q", e))?;
+        let mut got_k = b_k.read_f32().map_err(|e| gpu_err("read k", e))?;
+        let mut got_v = b_v.read_f32().map_err(|e| gpu_err("read v", e))?;
+        for (lbl, want, got) in [
+            ("qkv_split_q(B=2,T=7,H=8,D=128)", &want_q, &mut got_q),
+            ("qkv_split_k(B=2,T=7,H=8,D=128)", &want_k, &mut got_k),
+            ("qkv_split_v(B=2,T=7,H=8,D=128)", &want_v, &mut got_v),
+        ] {
+            let (a, r) = check_parity(lbl, want, got, TOL_F32_ABS, TOL_F32_REL, false)?;
+            stats.record(a, r, TOL_F32_ABS, TOL_F32_REL);
+        }
+
+        // Cross-KV mode (`num_q_heads == 0, rotary_dim == 0`).
+        let kv_stacked = prng_f32(b * t * 2 * kv_dim, 6211, 0.8);
+        let b_kv_s = device
+            .buffer_from_bytes(&f32_bytes(&kv_stacked))
+            .map_err(|e| gpu_err("cross_kv_split in", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_qkv_split_qk_rmsnorm_rope_f32(
+            &enc,
+            &QkvSplitQkRmsNormRopeLaunch {
+                batch_size: b,
+                seq_len: t,
+                num_q_heads: 0,
+                num_kv_heads: kvh,
+                head_dim: hd,
+                rotary_dim: 0,
+                pos_offset: 0,
+                eps,
+                rope_theta: theta,
+                bias_dtype: ParamDtype::F32,
+                qkv: &b_kv_s,
+                qkv_bias: None,
+                q_norm_weight: None,
+                k_norm_weight: &b_knw,
+                valid_lens: None,
+                q_out: None,
+                k_out: &b_k,
+                v_out: &b_v,
+            },
+        )
+        .map_err(|e| gpu_err("cross_kv_split", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut ck_pre = vec![0.0f32; b * t * kv_dim];
+        let mut want_cv = vec![0.0f32; b * t * kv_dim];
+        for row in 0..(b * t) {
+            ck_pre[row * kv_dim..(row + 1) * kv_dim]
+                .copy_from_slice(&kv_stacked[row * 2 * kv_dim..row * 2 * kv_dim + kv_dim]);
+            want_cv[row * kv_dim..(row + 1) * kv_dim]
+                .copy_from_slice(&kv_stacked[row * 2 * kv_dim + kv_dim..(row + 1) * 2 * kv_dim]);
+        }
+        let want_ck = cpu_qk_rmsnorm_rope_f64(
+            &ck_pre,
+            &knw,
+            b,
+            t,
+            kvh,
+            hd,
+            0,
+            f64::from(eps),
+            f64::from(theta),
+            0,
+            None,
+            None,
+            None,
+        );
+        let mut got_ck = b_k.read_f32().map_err(|e| gpu_err("read ck", e))?;
+        let mut got_cv = b_v.read_f32().map_err(|e| gpu_err("read cv", e))?;
+        let (ack, rck) = check_parity(
+            "cross_kv_split_k(B=2,T=7,H=8,D=128)",
+            &want_ck,
+            &mut got_ck,
+            TOL_F32_ABS,
+            TOL_F32_REL,
+            false,
+        )?;
+        stats.record(ack, rck, TOL_F32_ABS, TOL_F32_REL);
+        let (acv, rcv) = check_parity(
+            "cross_kv_split_v(B=2,T=7,H=8,D=128)",
+            &want_cv,
+            &mut got_cv,
+            TOL_F32_ABS,
+            TOL_F32_REL,
+            false,
+        )?;
+        stats.record(acv, rcv, TOL_F32_ABS, TOL_F32_REL);
+    }
+
+    // 3. `decoder_self_qkv_prep_f32` (batched GQA 8:4, `pos = 6, q_len = 3, max_seq = 16`).
+    {
+        let b = 3usize;
+        let q_len = 3usize;
+        let pos = 6usize;
+        let max_seq = 16usize;
+        let qh = 8usize;
+        let kvh = 4usize;
+        let hd = 128usize;
+        let q_dim = qh * hd;
+        let kv_dim = kvh * hd;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let eps = 1e-5_f32;
+        let theta = 10000.0_f32;
+
+        let qkv = prng_f32(b * q_len * qkv_dim, 6301, 0.7);
+        let qnw = prng_f32(hd, 6302, 0.5);
+        let knw = prng_f32(hd, 6303, 0.5);
+
+        let b_qkv = device
+            .buffer_from_bytes(&f32_bytes(&qkv))
+            .map_err(|e| gpu_err("dec_qkv_prep in", e))?;
+        let b_qnw = device
+            .buffer_from_bytes(&f32_bytes(&qnw))
+            .map_err(|e| gpu_err("dec_qkv_prep qnw", e))?;
+        let b_knw = device
+            .buffer_from_bytes(&f32_bytes(&knw))
+            .map_err(|e| gpu_err("dec_qkv_prep knw", e))?;
+        let b_q = device
+            .buffer(b * q_len * q_dim * size_of::<f32>())
+            .map_err(|e| gpu_err("dec_qkv_prep q", e))?;
+        let zeros = vec![0.0f32; b * max_seq * kv_dim];
+        let b_kc = device
+            .buffer_from_bytes(&f32_bytes(&zeros))
+            .map_err(|e| gpu_err("dec_qkv_prep kc", e))?;
+        let b_vc = device
+            .buffer_from_bytes(&f32_bytes(&zeros))
+            .map_err(|e| gpu_err("dec_qkv_prep vc", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_decoder_self_qkv_prep_f32(
+            &enc,
+            &DecoderSelfQkvPrepLaunch {
+                batch_size: b,
+                q_len,
+                num_q_heads: qh,
+                num_kv_heads: kvh,
+                head_dim: hd,
+                pos,
+                max_seq,
+                eps,
+                rope_theta: theta,
+                qkv: &b_qkv,
+                q_norm_weight: &b_qnw,
+                k_norm_weight: &b_knw,
+                q_out: &b_q,
+                k_cache: &b_kc,
+                v_cache: &b_vc,
+            },
+        )
+        .map_err(|e| gpu_err("decoder_self_qkv_prep", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut q_pre = vec![0.0f32; b * q_len * q_dim];
+        let mut k_pre = vec![0.0f32; b * q_len * kv_dim];
+        let mut want_vc = vec![0.0f32; b * max_seq * kv_dim];
+        for bi in 0..b {
+            for qi in 0..q_len {
+                let row = bi * q_len + qi;
+                q_pre[row * q_dim..(row + 1) * q_dim]
+                    .copy_from_slice(&qkv[row * qkv_dim..row * qkv_dim + q_dim]);
+                k_pre[row * kv_dim..(row + 1) * kv_dim]
+                    .copy_from_slice(&qkv[row * qkv_dim + q_dim..row * qkv_dim + q_dim + kv_dim]);
+                let dst_row = bi * max_seq + pos + qi;
+                want_vc[dst_row * kv_dim..(dst_row + 1) * kv_dim]
+                    .copy_from_slice(&qkv[row * qkv_dim + q_dim + kv_dim..(row + 1) * qkv_dim]);
+            }
+        }
+        let want_q = cpu_qk_rmsnorm_rope_f64(
+            &q_pre,
+            &qnw,
+            b,
+            q_len,
+            qh,
+            hd,
+            hd,
+            f64::from(eps),
+            f64::from(theta),
+            pos as u32,
+            None,
+            None,
+            None,
+        );
+        let k_normed = cpu_qk_rmsnorm_rope_f64(
+            &k_pre,
+            &knw,
+            b,
+            q_len,
+            kvh,
+            hd,
+            hd,
+            f64::from(eps),
+            f64::from(theta),
+            pos as u32,
+            None,
+            None,
+            None,
+        );
+        let mut want_kc = vec![0.0f32; b * max_seq * kv_dim];
+        for bi in 0..b {
+            for qi in 0..q_len {
+                let row = bi * q_len + qi;
+                let dst_row = bi * max_seq + pos + qi;
+                want_kc[dst_row * kv_dim..(dst_row + 1) * kv_dim]
+                    .copy_from_slice(&k_normed[row * kv_dim..(row + 1) * kv_dim]);
+            }
+        }
+
+        let mut got_q = b_q.read_f32().map_err(|e| gpu_err("read dec q", e))?;
+        let mut got_kc = b_kc.read_f32().map_err(|e| gpu_err("read dec kc", e))?;
+        let mut got_vc = b_vc.read_f32().map_err(|e| gpu_err("read dec vc", e))?;
+        for (lbl, want, got) in [
+            ("decoder_self_qkv_prep_q(B=3,Q=3,8:4)", &want_q, &mut got_q),
+            (
+                "decoder_self_qkv_prep_kc(B=3,Q=3,8:4)",
+                &want_kc,
+                &mut got_kc,
+            ),
+            (
+                "decoder_self_qkv_prep_vc(B=3,Q=3,8:4)",
+                &want_vc,
+                &mut got_vc,
+            ),
+        ] {
+            let (a, r) = check_parity(lbl, want, got, TOL_F32_ABS, TOL_F32_REL, false)?;
+            stats.record(a, r, TOL_F32_ABS, TOL_F32_REL);
+        }
+    }
+
     Ok(())
 }
 

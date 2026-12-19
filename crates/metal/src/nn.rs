@@ -68,23 +68,36 @@ pub use conformer::{
     conv2d_k3s2p1_out_dim, encode_bias_add_scale_residual_f32, encode_bidir_attn_bf16,
     encode_bidir_attn_f32, encode_conformer_glu_dwconv1d_silu_f32, encode_conv1d_dilated_dense_f32,
     encode_conv2d_dw_k3s2p1_f32, encode_conv2d_pw_k1s1_f32, encode_conv2d_sub_k3s2p1_f32,
-    encode_masked_group_norm_f32, encode_qk_rmsnorm_rope_bf16, encode_qk_rmsnorm_rope_f32,
-    encode_swiglu_bias_f32, encode_swiglu_bias_to_f16, required_conformer_kernels,
-    BiasResidualLaunch, BidirAttnLaunch, BidirAttnSchedule, ConformerConvLaunch, Conv2dPwLaunch,
-    Conv2dSubLaunch, ConvActivation, DilatedDenseConv1dLaunch, MaskedGroupNormLaunch, ParamDtype,
-    QkRmsNormRopeLaunch, SwigluBiasLaunch, SwigluBiasToF16Launch,
-    BIAS_ADD_SCALE_RESIDUAL_F32_KERNEL, BIDIR_ATTN_BF16_KERNEL, BIDIR_ATTN_F32_KERNEL,
-    BIDIR_ATTN_KERNELS, BIDIR_ATTN_KERNEL_STEM, BIDIR_ATTN_MMA_D128_BF16_KERNEL,
-    BIDIR_ATTN_MMA_D128_F32_KERNEL, BIDIR_ATTN_MMA_D160_BF16_KERNEL,
-    BIDIR_ATTN_MMA_D160_F32_KERNEL, BIDIR_ATTN_MMA_D96_BF16_KERNEL, BIDIR_ATTN_MMA_D96_F32_KERNEL,
-    BIDIR_ATTN_MMA_KERNELS, BIDIR_ATTN_TENSOR_D128_BF16_KERNEL, BIDIR_ATTN_TENSOR_D128_F32_KERNEL,
+    encode_decode_causal_attn_online_f32, encode_decode_cross_attn_batched_f32,
+    encode_decoder_self_qkv_prep_f32, encode_gather_strided_rows_f32,
+    encode_log_softmax_gather_cols_f32, encode_masked_group_norm_f32, encode_qk_rmsnorm_rope_bf16,
+    encode_qk_rmsnorm_rope_f32, encode_qkv_split_qk_rmsnorm_rope_f32,
+    encode_self_kv_cache_write_f32, encode_swiglu_bias_f32, encode_swiglu_bias_interleaved_f32,
+    encode_swiglu_bias_interleaved_to_f16, encode_swiglu_bias_to_f16,
+    masked_group_norm_scratch_bytes, required_conformer_kernels, BiasResidualLaunch,
+    BidirAttnLaunch, BidirAttnSchedule, ConformerConvLaunch, Conv2dPwLaunch, Conv2dSubLaunch,
+    ConvActivation, DecodeCausalAttnLaunch, DecodeCrossAttnLaunch, DecoderSelfQkvPrepLaunch,
+    DilatedDenseConv1dLaunch, LogSoftmaxGatherLaunch, MaskedGroupNormLaunch, ParamDtype,
+    QkRmsNormRopeLaunch, QkvSplitQkRmsNormRopeLaunch, SelfKvCacheWriteLaunch,
+    SwigluBiasInterleavedLaunch, SwigluBiasInterleavedToF16Launch, SwigluBiasLaunch,
+    SwigluBiasToF16Launch, BIAS_ADD_SCALE_RESIDUAL_F32_KERNEL, BIDIR_ATTN_BF16_KERNEL,
+    BIDIR_ATTN_F32_KERNEL, BIDIR_ATTN_KERNELS, BIDIR_ATTN_KERNEL_STEM,
+    BIDIR_ATTN_MMA_D128_BF16_KERNEL, BIDIR_ATTN_MMA_D128_F32_KERNEL,
+    BIDIR_ATTN_MMA_D160_BF16_KERNEL, BIDIR_ATTN_MMA_D160_F32_KERNEL,
+    BIDIR_ATTN_MMA_D96_BF16_KERNEL, BIDIR_ATTN_MMA_D96_F32_KERNEL, BIDIR_ATTN_MMA_KERNELS,
+    BIDIR_ATTN_TENSOR_D128_BF16_KERNEL, BIDIR_ATTN_TENSOR_D128_F32_KERNEL,
     BIDIR_ATTN_TENSOR_D160_BF16_KERNEL, BIDIR_ATTN_TENSOR_D160_F32_KERNEL,
     BIDIR_ATTN_TENSOR_D96_BF16_KERNEL, BIDIR_ATTN_TENSOR_D96_F32_KERNEL, BIDIR_ATTN_TENSOR_KERNELS,
     BIDIR_ATTN_TENSOR_KERNEL_STEM, CONFORMER_GLU_DWCONV1D_SILU_F32_KERNEL, CONFORMER_KERNELS,
     CONFORMER_KERNEL_STEM, CONV1D_DILATED_DENSE_F32_KERNEL, CONV2D_DW_K3S2P1_F32_KERNEL,
     CONV2D_KERNELS, CONV2D_KERNEL_STEM, CONV2D_PW_K1S1_F32_KERNEL, CONV2D_SUB_K3S2P1_F32_KERNEL,
-    MASKED_GROUP_NORM_F32_KERNEL, QK_RMSNORM_ROPE_BF16_KERNEL, QK_RMSNORM_ROPE_F32_KERNEL,
-    SWIGLU_BIAS_F32_KERNEL, SWIGLU_BIAS_TO_F16_KERNEL,
+    DECODER_SELF_QKV_PREP_F32_KERNEL, DECODE_CAUSAL_ATTN_ONLINE_F32_KERNEL,
+    DECODE_CROSS_ATTN_BATCHED_F32_KERNEL, GATHER_STRIDED_ROWS_F32_KERNEL,
+    LOG_SOFTMAX_GATHER_COLS_F32_KERNEL, MASKED_GROUP_NORM_F32_KERNEL,
+    MASKED_GROUP_NORM_SCALE_F32_KERNEL, MASKED_GROUP_NORM_SUM_F32_KERNEL,
+    MASKED_GROUP_NORM_T_BLOCK, MASKED_GROUP_NORM_VAR_F32_KERNEL,
+    QKV_SPLIT_QK_RMSNORM_ROPE_F32_KERNEL, QK_RMSNORM_ROPE_BF16_KERNEL, QK_RMSNORM_ROPE_F32_KERNEL,
+    SELF_KV_CACHE_WRITE_F32_KERNEL, SWIGLU_BIAS_F32_KERNEL, SWIGLU_BIAS_TO_F16_KERNEL,
 };
 pub use cross_attn::{
     encode_cross_attn_bf16, encode_cross_attn_f32, required_cross_attn_kernels, CrossAttnArgs,
@@ -3475,6 +3488,11 @@ impl Encoder<'_> {
     /// Whether this device runs the zero-staging Metal 4 BF16 tensor matmul.
     pub fn supports_bf16_tensor_matmul(&self) -> bool {
         self.device.supports_bf16_tensor_matmul()
+    }
+
+    /// Whether this device runs the zero-staging Metal 4 10-bit FP16-activation BF16 tensor matmul.
+    pub fn supports_bf16_f16a_tensor_matmul(&self) -> bool {
+        self.device.supports_bf16_f16a_tensor_matmul()
     }
 
     /// Whether this device compiled the fused Metal 4 ViT BF16 pipeline.

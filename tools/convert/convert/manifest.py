@@ -301,11 +301,24 @@ def parse_rule(spec: str) -> PrecisionRule:
     )
 
 
+def _supports_kwarg(fn: object, name: str) -> bool:
+    """Return True when callable `fn` accepts keyword argument `name`."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return False
+    # `CO_VARKEYWORDS = 0x08` (`**kwargs`)
+    if code.co_flags & 0x08:
+        return True
+    param_count = code.co_argcount + code.co_kwonlyargcount
+    return name in code.co_varnames[:param_count]
+
+
 def build_preset_rules(
     preset: str,
     *,
     num_hidden_layers: int | None = None,
     model_type: str = "qwen3_5",
+    config: dict | None = None,
 ) -> tuple[int, tuple[PrecisionRule, ...]]:
     """Return `(base_bits, rules)` for a named precision preset."""
     if preset not in PRESETS:
@@ -322,11 +335,18 @@ def build_preset_rules(
         return 8, ()
 
     adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
+    if _supports_kwarg(adapter.build_dynamic_preset_rules, "config"):
+        return adapter.build_dynamic_preset_rules(
+            preset, num_hidden_layers, config=config
+        )
     return adapter.build_dynamic_preset_rules(preset, num_hidden_layers)
 
 
 def build_preserve_sensitive_rules(
-    tier: str, *, model_type: str = "qwen3_5"
+    tier: str,
+    *,
+    model_type: str = "qwen3_5",
+    config: dict | None = None,
 ) -> tuple[PrecisionRule, ...]:
     """Return BF16 (`bits=None`) precision rules for `--preserve-sensitive <tier>`."""
     if tier not in PRESERVE_SENSITIVE_TIERS:
@@ -336,6 +356,8 @@ def build_preserve_sensitive_rules(
         )
     adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
     try:
+        if _supports_kwarg(adapter.build_preserve_sensitive_rules, "config"):
+            return adapter.build_preserve_sensitive_rules(tier, config=config)
         return adapter.build_preserve_sensitive_rules(tier)
     except ValueError as exc:
         raise ManifestError(str(exc)) from None
@@ -368,6 +390,7 @@ def resolve_precision_plan(
     rules: Sequence[str | PrecisionRule] = (),
     num_hidden_layers: int | None = None,
     allow_mtp: bool = False,
+    config: dict | None = None,
 ) -> PrecisionPlan:
     """Resolve per-tensor bit widths and overrides from manifest + preset + preserve-sensitive + rules.
 
@@ -392,6 +415,7 @@ def resolve_precision_plan(
             preset,
             num_hidden_layers=num_hidden_layers,
             model_type=manifest.model_type,
+            config=config,
         )
     else:
         base_bits = manifest.bits
@@ -399,7 +423,9 @@ def resolve_precision_plan(
     preserve_sensitive_rules: tuple[PrecisionRule, ...] = ()
     if preserve_sensitive is not None:
         preserve_sensitive_rules = build_preserve_sensitive_rules(
-            preserve_sensitive, model_type=manifest.model_type
+            preserve_sensitive,
+            model_type=manifest.model_type,
+            config=config,
         )
 
     if bits is not None:

@@ -27,6 +27,7 @@ import http.client
 import io
 import json
 import math
+import os
 from pathlib import Path
 import random
 import resource
@@ -56,6 +57,7 @@ from .parquet_stdlib import (
 # ---------------------------------------------------------------------------
 
 ASR_SAMPLES_REPO = "CohereLabs/cohere-transcribe-2.0"
+ASR_SAMPLES_NANO_REPO = "CohereLabs/cohere-transcribe-2.0-nano"
 ASR_SAMPLES_MANIFEST_PATH = "tests/samples.json"
 
 OPEN_ASR_DATASET_REPO = "hf-audio/esb-datasets-test-only-sorted"
@@ -1137,23 +1139,136 @@ def _extract_audio_bytes_and_name(row: dict[str, Any], fallback_name: str) -> tu
     raise ValueError(f"row missing readable audio bytes: keys={sorted(row)}")
 
 
-def load_asr_samples(config: BenchConfig) -> list[dict[str, Any]]:
+def _normalize_ref_words(raw_words: Any) -> list[dict[str, Any]]:
+    """Normalize word timestamps from either `[word, start, end]` lists or dicts."""
+
+    if not isinstance(raw_words, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw_words:
+        if isinstance(entry, dict):
+            word = str(entry.get("word") or entry.get("text") or "")
+            if word:
+                out.append({
+                    "word": word,
+                    "start": float(entry.get("start", 0.0)),
+                    "end": float(entry.get("end", entry.get("start", 0.0))),
+                })
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 3:
+            word = str(entry[0] or "")
+            if word:
+                out.append({
+                    "word": word,
+                    "start": float(entry[1]),
+                    "end": float(entry[2]),
+                })
+    return out
+
+
+def _is_nano_model_hint(model_id: str | None, config: BenchConfig | None = None) -> bool:
+    if model_id:
+        low = model_id.lower()
+        if "nano" in low:
+            return True
+        if "cohere-transcribe-2.0" in low or "cohere_asr" in low:
+            return False
+    if config is not None:
+        if any("nano" in str(m).lower() for m in getattr(config, "models", ())):
+            return True
+        for path in getattr(config, "model_dirs", {}).values():
+            if "nano" in str(path).lower():
+                return True
+    return False
+
+
+def _resolve_samples_json_path(config: BenchConfig, model_id: str | None) -> tuple[Path, str]:
+    """Resolve per-model `tests/samples.json` path and its upstream repo ID."""
+
+    is_nano = _is_nano_model_hint(model_id, config)
+    repo_id = ASR_SAMPLES_NANO_REPO if is_nano else ASR_SAMPLES_REPO
+    model_subdir = "asr-samples-nano" if is_nano else "asr-samples"
+
+    # 1. Explicit `--eval-dataset-dir` (check model-specific subdir first).
+    if config.eval_dataset_dir is not None:
+        if is_nano:
+            for rel in (
+                Path("asr-samples-nano") / "tests" / "samples.json",
+                Path("asr-samples-nano") / "samples.json",
+                Path("cohere-transcribe-2.0-nano") / "tests" / "samples.json",
+                Path("nano") / "tests" / "samples.json",
+            ):
+                cand = config.eval_dataset_dir / rel
+                if cand.is_file():
+                    return cand, repo_id
+        else:
+            found = _find_samples_json(config.eval_dataset_dir)
+            if found is not None:
+                return found, repo_id
+
+    # 2. Local model checkpoint directory (explicit `--model-dir` / `model_overrides`),
+    #    configured `models_dir`, or `BENCH_MODELS_DIR` / `HF_HOME` environment roots.
+    local_dirs: list[Path] = []
+    if model_id:
+        p = Path(model_id)
+        if p.is_dir():
+            local_dirs.append(p)
+    for ov in config.model_overrides.values():
+        ov_path = Path(ov)
+        if ov_path.is_dir():
+            local_dirs.append(ov_path)
+    for local_dir in local_dirs:
+        for cand in (
+            local_dir / "tests" / "samples.json",
+            local_dir.parent.parent / repo_id / "tests" / "samples.json",
+        ):
+            if cand.is_file():
+                return cand, repo_id
+
+    search_roots: list[Path] = [config.paths.models_dir]
+    for env_var in ("BENCH_MODELS_DIR", "HF_HOME"):
+        raw_root = os.environ.get(env_var)
+        if raw_root:
+            search_roots.append(Path(raw_root).expanduser())
+    for base in search_roots:
+        cand = base / repo_id / "tests" / "samples.json"
+        if cand.is_file():
+            return cand, repo_id
+        hub_snapshots = base / "hub" / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+        if hub_snapshots.is_dir():
+            for snap in sorted(hub_snapshots.iterdir(), reverse=True):
+                cand = snap / "tests" / "samples.json"
+                if cand.is_file():
+                    return cand, repo_id
+
+    # 2b. Fallback to generic `--eval-dataset-dir` for Nano only if no Nano manifest exists locally.
+    if is_nano and config.eval_dataset_dir is not None:
+        found = _find_samples_json(config.eval_dataset_dir)
+        if found is not None:
+            return found, repo_id
+
+    # 3. Cached dataset directory (per-model cache dir for Nano vs 2.0).
+    cache_dir = config.paths.datasets_dir / model_subdir
+    found = _find_samples_json(cache_dir)
+    if found is not None:
+        return found, repo_id
+    if is_nano:
+        # Also allow shared `asr-samples` cache if audio is present, but prefer Nano manifest.
+        url = f"https://huggingface.co/{repo_id}/resolve/main/{ASR_SAMPLES_MANIFEST_PATH}"
+        return _download_file(url, cache_dir / ASR_SAMPLES_MANIFEST_PATH), repo_id
+
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{ASR_SAMPLES_MANIFEST_PATH}"
+    return _download_file(url, cache_dir / ASR_SAMPLES_MANIFEST_PATH), repo_id
+
+
+def load_asr_samples(config: BenchConfig, *, model_id: str | None = None) -> list[dict[str, Any]]:
     """Load official `tests/samples.json` + audio clips from local dir or cached HF repo."""
 
-    samples_path: Path | None = None
-    if config.eval_dataset_dir is not None:
-        samples_path = _find_samples_json(config.eval_dataset_dir)
-    if samples_path is None:
-        cache_dir = config.paths.datasets_dir / "asr-samples"
-        samples_path = _find_samples_json(cache_dir)
-        if samples_path is None:
-            url = f"https://huggingface.co/{ASR_SAMPLES_REPO}/resolve/main/{ASR_SAMPLES_MANIFEST_PATH}"
-            samples_path = _download_file(url, cache_dir / ASR_SAMPLES_MANIFEST_PATH)
-
+    samples_path, repo_id = _resolve_samples_json_path(config, model_id)
     raw_data = json.loads(samples_path.read_text(encoding="utf-8"))
     entries = raw_data if isinstance(raw_data, list) else raw_data.get("samples", [])
     base_dir = samples_path.parent
     repo_root = base_dir.parent if base_dir.name == "tests" else base_dir
+    shared_audio_dir = config.paths.datasets_dir / "asr-samples" / "tests"
     out: list[dict[str, Any]] = []
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -1162,26 +1277,56 @@ def load_asr_samples(config: BenchConfig) -> list[dict[str, Any]]:
         if not rel_audio:
             continue
         audio_path: Path | None = None
-        for cand in (base_dir / rel_audio, repo_root / rel_audio, base_dir / "audio" / Path(rel_audio).name):
+        for cand in (
+            base_dir / rel_audio,
+            repo_root / rel_audio,
+            base_dir / "audio" / Path(rel_audio).name,
+            shared_audio_dir / rel_audio,
+            shared_audio_dir / "audio" / Path(rel_audio).name,
+        ):
             if cand.is_file():
                 audio_path = cand
                 break
         if audio_path is None:
             cache_dest = repo_root / rel_audio if rel_audio.startswith("tests/") else base_dir / rel_audio
             url = (
-                f"https://huggingface.co/{ASR_SAMPLES_REPO}/resolve/main/"
+                f"https://huggingface.co/{repo_id}/resolve/main/"
                 + (rel_audio if rel_audio.startswith("tests/") else f"tests/{rel_audio.lstrip('./')}")
             )
             audio_path = _download_file(url, cache_dest)
-        ref_text = str(entry.get("nemo_transcript") or entry.get("transcript") or entry.get("text") or "")
+
+        outputs = entry.get("outputs")
+        verbatim = outputs.get("verbatim") if isinstance(outputs, dict) else None
+        if not isinstance(verbatim, dict):
+            verbatim = {}
+
+        oracle_text = str(
+            verbatim.get("nemo_transcript")
+            or verbatim.get("transcript")
+            or entry.get("nemo_transcript")
+            or entry.get("transcript")
+            or entry.get("text")
+            or ""
+        )
+        gt_text = str(entry.get("reference") or "")
+        ref_text = gt_text or oracle_text
+        ref_words_10ms = _normalize_ref_words(
+            verbatim.get("words") or entry.get("words_10ms") or entry.get("words") or []
+        )
+        ref_words_80ms = _normalize_ref_words(
+            verbatim.get("ctc_words") or entry.get("words_80ms") or []
+        )
         lang = str(entry.get("language") or entry.get("lang") or "en").lower()
         out.append({
-            "item_id": str(entry.get("id") or Path(rel_audio).stem or f"sample_{idx}"),
+            "item_id": str(
+                entry.get("sample_id") or entry.get("id") or Path(rel_audio).stem or f"sample_{idx}"
+            ),
             "language": lang,
             "audio_path": audio_path,
             "reference_text": ref_text,
-            "reference_words_10ms": entry.get("words_10ms") or entry.get("words") or [],
-            "reference_words_80ms": entry.get("words_80ms") or [],
+            "oracle_text": oracle_text,
+            "reference_words_10ms": ref_words_10ms,
+            "reference_words_80ms": ref_words_80ms,
         })
     return out
 
@@ -1201,11 +1346,22 @@ def run_asr_samples_suite(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run `asr-samples` (WER/CER, 10 ms / 80 ms word-timestamp F1, and forced alignment)."""
 
-    items = list(samples_override) if samples_override is not None else load_asr_samples(config)
+    items = (
+        list(samples_override)
+        if samples_override is not None
+        else load_asr_samples(config, model_id=model_id)
+    )
     if config.eval_max_items is not None:
         items = items[: config.eval_max_items]
+    for it in items:
+        if not str(it.get("reference_text") or "").strip():
+            raise RuntimeError(
+                f"asr-samples item '{it.get('item_id', '<unknown>')}' has empty "
+                "reference_text (refusing to grade or report 0.0% WER)"
+            )
 
     records: list[dict[str, Any]] = []
+    oracle_records: list[dict[str, Any]] = []
     ts10_scores: list[dict[str, Any]] = []
     ts80_scores: list[dict[str, Any]] = []
     align_scores: list[dict[str, Any]] = []
@@ -1217,6 +1373,7 @@ def run_asr_samples_suite(
         item_id = str(item["item_id"])
         lang = str(item.get("language") or "en").lower()
         ref_text = str(item.get("reference_text") or "")
+        oracle_text = str(item.get("oracle_text") or "")
         audio_bytes = (
             bytes(item["audio_bytes"])
             if "audio_bytes" in item
@@ -1258,7 +1415,21 @@ def run_asr_samples_suite(
                 "duration_s": round(dur_s, 3),
             }
 
-            ref_w10 = list(item.get("reference_words_10ms") or [])
+            if oracle_text.strip():
+                oracle_info = score_asr_error_rate(oracle_text, hyp_text, language=lang)
+                rec["oracle_errors"] = oracle_info["errors"]
+                rec["oracle_ref_len"] = oracle_info["ref_len"]
+                rec["oracle_error_rate_pct"] = oracle_info["rate_pct"]
+                oracle_records.append({
+                    "item_id": item_id,
+                    "status": "graded",
+                    "language": lang,
+                    "metric": oracle_info["metric"],
+                    "errors": oracle_info["errors"],
+                    "ref_len": oracle_info["ref_len"],
+                })
+
+            ref_w10 = _normalize_ref_words(list(item.get("reference_words_10ms") or []))
             hyp_w10 = list(resp10.get("words") or [])
             if ref_w10:
                 s10 = score_word_timestamps(ref_w10, hyp_w10, language=lang)
@@ -1268,7 +1439,7 @@ def run_asr_samples_suite(
                 rec["mean_boundary_err_ms"] = s10["mean_boundary_err_ms"]
                 rec["max_boundary_err_ms"] = s10["max_boundary_err_ms"]
 
-            ref_w80 = list(item.get("reference_words_80ms") or ref_w10)
+            ref_w80 = _normalize_ref_words(list(item.get("reference_words_80ms") or [])) or ref_w10
             if ref_w80:
                 resp80, lat80_ms = send_audio_transcription(
                     port=port,
@@ -1288,13 +1459,14 @@ def run_asr_samples_suite(
                 rec["f1_80ms_50ms_pct"] = s80["f1_50ms_pct"]
                 rec["latency_80ms_ms"] = round(lat80_ms, 2)
 
-            if ref_text.strip():
+            align_text = oracle_text.strip() or ref_text.strip()
+            if align_text:
                 align_resp, align_ms = send_audio_alignment(
                     port=port,
                     model_id=model_id,
                     audio_bytes=audio_bytes,
                     filename=filename,
-                    text=ref_text,
+                    text=align_text,
                     language=lang,
                     timestamp_resolution="10ms",
                     timeout_s=config.request_timeout_s,
@@ -1321,12 +1493,20 @@ def run_asr_samples_suite(
         _read_server_rss_kib(sample_rss_fn)
 
     summary = summarize_asr_error_rates(records)
+    if summary["count"] > 0 and summary["total_ref_len"] == 0:
+        raise RuntimeError(
+            "asr-samples produced total_ref_len == 0 across graded items "
+            "(refusing to report 0.0% WER)"
+        )
     metrics: dict[str, Any] = {
         "asr_samples_count": summary["count"],
         "asr_samples_errors": errors,
         "asr_samples_error_rate_pct": summary["error_rate_pct"],
         "asr_samples_rtfx": round(total_audio_s / total_wall_s, 2) if total_wall_s > 0.0 else 0.0,
     }
+    if oracle_records:
+        oracle_sum = summarize_asr_error_rates(oracle_records)
+        metrics["asr_samples_oracle_error_rate_pct"] = oracle_sum["error_rate_pct"]
     if ts10_scores:
         s10_sum = summarize_word_timestamp_scores(ts10_scores)
         metrics["asr_samples_10ms_f1_20ms_pct"] = s10_sum["f1_20ms_pct"]
@@ -1394,6 +1574,11 @@ def run_open_asr_suite(
         ):
             item_id = f"{subset}:{row.get('id') or idx}"
             ref_text = str(row.get("text") or row.get("transcript") or "")
+            if not ref_text.strip():
+                raise RuntimeError(
+                    f"open-asr item '{item_id}' has empty reference_text "
+                    "(refusing to grade or report 0.0% WER)"
+                )
             try:
                 audio_bytes, filename = _extract_audio_bytes_and_name(row, f"{subset}_{idx}.wav")
                 resp, lat_ms = send_audio_transcription(
@@ -1438,6 +1623,11 @@ def run_open_asr_suite(
         }
 
     overall = summarize_asr_error_rates(records)
+    if overall["count"] > 0 and overall["total_ref_len"] == 0:
+        raise RuntimeError(
+            "open-asr produced total_ref_len == 0 across graded items "
+            "(refusing to report 0.0% WER)"
+        )
     metrics: dict[str, Any] = {
         "asr_open_asr_commit": OPEN_ASR_DATASET_COMMIT,
         "asr_open_asr_count": overall["count"],
@@ -1493,6 +1683,11 @@ def run_fleurs_suite(
         ):
             item_id = f"{locale}:{row.get('id') or idx}"
             ref_text = str(row.get("transcription") or row.get("raw_transcription") or "")
+            if not ref_text.strip():
+                raise RuntimeError(
+                    f"fleurs item '{item_id}' has empty reference_text "
+                    "(refusing to grade or report 0.0% WER)"
+                )
             try:
                 audio_bytes, filename = _extract_audio_bytes_and_name(row, f"{locale}_{idx}.wav")
                 resp, lat_ms = send_audio_transcription(
@@ -1529,6 +1724,11 @@ def run_fleurs_suite(
             _read_server_rss_kib(sample_rss_fn)
 
     overall = summarize_asr_error_rates(records)
+    if overall["count"] > 0 and overall["total_ref_len"] == 0:
+        raise RuntimeError(
+            "fleurs produced total_ref_len == 0 across graded items "
+            "(refusing to report 0.0% WER)"
+        )
     metrics: dict[str, Any] = {
         "asr_fleurs_commit": FLEURS_DATASET_COMMIT,
         "asr_fleurs_count": overall["count"],

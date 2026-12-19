@@ -129,7 +129,7 @@ impl AudioEngine for ResidentAsrEngine {
             include_timestamps,
             include_segments,
             timestamp_resolution: map_timestamp_resolution(request.timestamp_resolution),
-            dither: 0.0,
+            dither: self.inner.default_dither(),
         };
         let result = self
             .inner
@@ -149,7 +149,7 @@ impl AudioEngine for ResidentAsrEngine {
             text: request.text,
             language: request.language,
             timestamp_resolution: map_timestamp_resolution(request.timestamp_resolution),
-            dither: 0.0,
+            dither: self.inner.default_dither(),
         };
         let result = self
             .inner

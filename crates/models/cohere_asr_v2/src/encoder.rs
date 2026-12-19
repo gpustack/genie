@@ -8,18 +8,25 @@ use std::mem::size_of;
 use audio::LogMelFeatures;
 use metal::nn::loop_ops::encode_bf16_matmul_f32_mma;
 use metal::nn::{
-    conv2d_k3s2p1_out_dim, encode_bias_add_scale_residual_f32, encode_bidir_attn_f32,
-    encode_conformer_glu_dwconv1d_silu_f32, encode_conv2d_dw_k3s2p1_f32, encode_conv2d_pw_k1s1_f32,
-    encode_conv2d_sub_k3s2p1_f32, encode_linear, encode_qk_rmsnorm_rope_f32, encode_rmsnorm,
-    encode_swiglu_bias_f32, skinny_row_sums_bytes, w4a8_codes_bytes, w4a8_scales_bytes,
-    BiasResidualLaunch, BidirAttnLaunch, BidirAttnSchedule, Buffer, ConformerConvLaunch,
-    Conv2dPwLaunch, Conv2dSubLaunch, Device, Encoder, GpuError, LinearParams, LinearScratch,
-    ParamDtype, QkRmsNormRopeLaunch, SwigluBiasLaunch,
+    conv2d_k3s2p1_out_dim, encode_bf16_f16a_matmul_tensor_f16, encode_bias_add_scale_residual_f32,
+    encode_bidir_attn_f32, encode_conformer_glu_dwconv1d_silu_f32, encode_conv2d_dw_k3s2p1_f32,
+    encode_conv2d_pw_k1s1_f32, encode_conv2d_sub_k3s2p1_f32, encode_f32_to_f16,
+    encode_f32_to_f16_into, encode_linear, encode_linear_typed, encode_qk_rmsnorm_rope_f32,
+    encode_qkv_split_qk_rmsnorm_rope_f32, encode_rmsnorm, encode_swiglu_bias_f32,
+    encode_swiglu_bias_interleaved_f32, encode_swiglu_bias_interleaved_to_f16,
+    encode_swiglu_bias_to_f16, q4_tensor_padded_rows, skinny_row_sums_bytes, w4a8_codes_bytes,
+    w4a8_scales_bytes, BiasResidualLaunch, BidirAttnLaunch, BidirAttnSchedule, Buffer,
+    ConformerConvLaunch, Conv2dPwLaunch, Conv2dSubLaunch, Device, Encoder, GpuError, LinearInput,
+    LinearParams, LinearScratch, ParamDtype, QkRmsNormRopeLaunch, QkvSplitQkRmsNormRopeLaunch,
+    RawF16Act, SwigluBiasInterleavedLaunch, SwigluBiasInterleavedToF16Launch, SwigluBiasLaunch,
+    SwigluBiasToF16Launch,
 };
 
 use crate::alignment::{encode_boundary_head, encode_ctc_head, BoundaryHeadScratch};
 use crate::config::{CohereAsrV2Config, TimestampResolution};
-use crate::weights::{CohereAsrV2GpuWeights, CohereLinear, GpuLinearStorage};
+use crate::weights::{
+    CohereAsrV2GpuWeights, CohereLinear, GpuLinearStorage, QuantBits, StackedCohereLinear,
+};
 
 /// Encoder execution mode controlling intermediate alignment taps and early exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +47,7 @@ pub fn linear_scratch_bytes(
     max_out_features: usize,
     max_in_features: usize,
 ) -> usize {
-    let padded_rows = max_rows.div_ceil(64).saturating_mul(64);
+    let padded_rows = q4_tensor_padded_rows(max_rows.max(1));
     let act_bytes = padded_rows
         .saturating_mul(max_in_features)
         .saturating_mul(size_of::<u16>())
@@ -105,8 +112,8 @@ pub fn encoder_workspace_bytes(
         .max(cfg.decoder_config.intermediate_size);
     let max_lin_out = ctc_v
         .max(cfg.vocab_size)
-        .max(enc_d.saturating_mul(2))
-        .max(enc_i)
+        .max(enc_d.saturating_mul(3))
+        .max(enc_i.saturating_mul(2))
         .max(aln_h.saturating_mul(8));
     let scratch_bytes = linear_scratch_bytes(max_lin_rows, max_lin_out, max_lin_in) as u64;
 
@@ -126,16 +133,18 @@ pub fn encoder_workspace_bytes(
         16
     };
 
+    let gate_up_width = enc_i.saturating_mul(2).max(enc_d.saturating_mul(3));
     let mut total = 0u64;
     total = total.saturating_add(f32_bytes(mel_rows.saturating_mul(mel_bins)));
     total = total.saturating_add(4u64.saturating_mul(u32_bytes(b)));
     total = total.saturating_add(f32_bytes(sub_a_elems));
     total = total.saturating_add(f32_bytes(sub_b_elems));
-    // 9 × `[enc_rows, enc_d]` buffers + 1 × `[enc_rows, 2 * enc_d]` (`pw1_buf`) = `11 * enc_d`.
+    // 9 × `[enc_rows, enc_d]` buffers + 1 × `[enc_rows, 2 * enc_d]` (`pw1_buf`).
     total = total.saturating_add(9u64.saturating_mul(f32_bytes(enc_rows.saturating_mul(enc_d))));
     total = total.saturating_add(f32_bytes(enc_rows.saturating_mul(enc_d.saturating_mul(2))));
-    // 3 × `[enc_rows, enc_i]` buffers (`ff_gate`, `ff_up`, `ff_act`).
-    total = total.saturating_add(3u64.saturating_mul(f32_bytes(enc_rows.saturating_mul(enc_i))));
+    // `ff_gate_up` (`[enc_rows, max(2 * enc_i, 3 * enc_d)]`) + `ff_act` (`[enc_rows, enc_i]`).
+    total = total.saturating_add(f32_bytes(enc_rows.saturating_mul(gate_up_width)));
+    total = total.saturating_add(f32_bytes(enc_rows.saturating_mul(enc_i)));
     total = total.saturating_add(f32_bytes(ctc_elems));
     // 5 × `[mel_rows, aln_h]` boundary buffers + `boundary_logits`.
     total = total.saturating_add(5u64.saturating_mul(f32_bytes(bnd_elems)));
@@ -169,7 +178,7 @@ impl LinearScratchPool {
         max_out_features: usize,
         max_in_features: usize,
     ) -> Result<(), GpuError> {
-        let padded_rows = max_rows.div_ceil(64) * 64;
+        let padded_rows = q4_tensor_padded_rows(max_rows.max(1));
         // Covers BF16/F16 activation staging AND `rows <= 16` split-K partials (`4 * 16 * out * 4`).
         let act_bytes = (padded_rows * max_in_features * size_of::<u16>())
             .max(4 * 16 * max_out_features * size_of::<f32>())
@@ -195,6 +204,20 @@ impl LinearScratchPool {
             .with_mxu_or_w4a8_scales(self.mxu_or_w4a8_scales.as_ref())
     }
 
+    /// Borrow a [`LinearScratch`] without `activation` (for `LinearInput::RawF16` callers
+    /// that already wrote their pre-converted FP16 activations into `activation`).
+    pub fn as_linear_scratch_without_activation(&self) -> LinearScratch<'_> {
+        LinearScratch::new()
+            .with_skinny_row_sums(self.skinny_row_sums.as_ref())
+            .with_w4a8_codes(self.w4a8_codes.as_ref())
+            .with_mxu_or_w4a8_scales(self.mxu_or_w4a8_scales.as_ref())
+    }
+
+    /// Borrow the activation staging buffer (`padded_rows * max_in_features * 2` bytes).
+    pub fn activation_buf(&self) -> Option<&Buffer> {
+        self.activation.as_ref()
+    }
+
     /// Total GPU bytes currently owned by this scratch pool.
     pub fn allocated_bytes(&self) -> u64 {
         [
@@ -217,10 +240,13 @@ impl Default for LinearScratchPool {
 
 /// Dispatch one 2D linear projection for [`CohereLinear`].
 ///
-/// When `allow_bf16_tensor_act == false` and `linear` is `BF16`, routes through
-/// `encode_bf16_matmul_f32_mma` (`simdgroup_float8x8` / `bf16_matmul_row_f32`),
-/// keeping full 24-bit FP32 activation precision (no `half`/`bfloat` truncation),
-/// matching `transformers` `dtype=torch.float32` 100.0%.
+/// When `allow_bf16_tensor_act == false` and `linear` is `BF16`:
+/// - For `rows >= 2`, `in_features % 32 == 0`, and Apple10 `bf16_f16a_matmul_tensor*`
+///   support: converts activations to 10-bit `half` (`f32_to_f16`) and runs zero-staging
+///   Metal 4 Neural Accelerator `bf16_f16a_matmul_tensor` (`3–5×` faster than FP32 MMA,
+///   preserving 10-bit mantissa vs 7-bit BF16).
+/// - For `rows == 1` or non-TensorOps devices: routes through `encode_bf16_matmul_f32_mma`
+///   (`bf16_matmul_row_f32` / `simdgroup_float8x8`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_cohere_linear(
     encoder: &Encoder<'_>,
@@ -233,6 +259,27 @@ pub(crate) fn encode_cohere_linear(
 ) -> Result<(), GpuError> {
     if !allow_bf16_tensor_act {
         if let GpuLinearStorage::Bf16(weight) = &linear.weight {
+            if rows >= 2
+                && linear.in_features.is_multiple_of(32)
+                && encoder.supports_bf16_f16a_tensor_matmul()
+            {
+                if let Some(act_buf) = scratch.activation {
+                    let needed_bytes =
+                        q4_tensor_padded_rows(rows) * linear.in_features * size_of::<u16>();
+                    if act_buf.len() >= needed_bytes {
+                        encode_f32_to_f16(encoder, input, act_buf, rows, linear.in_features)?;
+                        return encode_bf16_f16a_matmul_tensor_f16(
+                            encoder,
+                            rows,
+                            linear.out_features,
+                            linear.in_features,
+                            act_buf,
+                            weight,
+                            out,
+                        );
+                    }
+                }
+            }
             return encode_bf16_matmul_f32_mma(
                 encoder,
                 rows,
@@ -255,6 +302,322 @@ pub(crate) fn encode_cohere_linear(
     Ok(())
 }
 
+/// Whether `linear` at `rows` can directly consume a pre-converted zero-padded [`RawF16Act`]
+/// produced by `swiglu_bias_to_f16` (skipping the FP32 intermediate write and `f32_to_f16` cast).
+fn can_consume_raw_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    linear: &CohereLinear,
+    _allow_bf16_tensor_act: bool,
+) -> bool {
+    if rows < 2 {
+        return false;
+    }
+    match &linear.weight {
+        // For native `BF16` weights, SwiGLU `down_proj` takes an unnormalized quadratic
+        // product (`SiLU(gate) * up`) whose wide dynamic range requires full 24-bit FP32
+        // activations (`bf16_matmul_f32_mma`) to preserve 56/56 greedy and 0.000s 80ms
+        // parity across 48 Macaron Conformer layers. Quantized `Q4/Q5/Q6/Q8` weights
+        // natively consume 10-bit FP16 activations and use the direct `swiglu_bias_to_f16`
+        // -> `RawF16Act` path.
+        GpuLinearStorage::Bf16(_) | GpuLinearStorage::F32(_) => false,
+        GpuLinearStorage::AffineG64 { bits, .. } => match bits {
+            QuantBits::Q4 => encoder.supports_tensor_matmul(),
+            QuantBits::Q5 => encoder.supports_q5_tensor_matmul(),
+            QuantBits::Q6 => encoder.supports_q6_tensor_matmul(),
+            QuantBits::Q8 => encoder.supports_q8_tensor_matmul(),
+        },
+    }
+}
+
+/// Whether `linear` at `rows` can directly consume a shared pre-converted
+/// zero-padded [`RawF16Act`] buffer for separate sibling projections (`gate`+`up`
+/// or `q`+`k`+`v`), eliminating redundant `f32_to_f16` dispatches while keeping
+/// zero-copy `mmap` weight views.
+fn can_share_input_raw_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    linear: &CohereLinear,
+    allow_bf16_tensor_act: bool,
+) -> bool {
+    if rows < 2 {
+        return false;
+    }
+    match &linear.weight {
+        GpuLinearStorage::Bf16(_) => {
+            !allow_bf16_tensor_act
+                && linear.in_features.is_multiple_of(32)
+                && encoder.supports_bf16_f16a_tensor_matmul()
+        }
+        GpuLinearStorage::F32(_) => false,
+        GpuLinearStorage::AffineG64 { bits, .. } => match bits {
+            QuantBits::Q4 => encoder.supports_tensor_matmul(),
+            QuantBits::Q5 => encoder.supports_q5_tensor_matmul(),
+            QuantBits::Q6 => encoder.supports_q6_tensor_matmul(),
+            QuantBits::Q8 => encoder.supports_q8_tensor_matmul(),
+        },
+    }
+}
+
+/// Dispatch sibling linear projections sharing `input`. When all siblings consume
+/// 10-bit `RawF16Act` at `rows >= 2`, converts `input` once via `f32_to_f16` and
+/// reuses that staging buffer across all siblings (zero redundant conversions and
+/// zero weight copying on zero-copy `mmap` shards).
+#[allow(clippy::too_many_arguments)]
+fn encode_cohere_siblings_shared_input(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    input: &Buffer,
+    siblings: &[(&CohereLinear, &Buffer)],
+    scratch_pool: &LinearScratchPool,
+    allow_bf16_tensor_act: bool,
+) -> Result<(), GpuError> {
+    if siblings.is_empty() {
+        return Ok(());
+    }
+    let in_features = siblings[0].0.in_features;
+    let padded_rows = q4_tensor_padded_rows(rows);
+    let f16_bytes = padded_rows * in_features * size_of::<u16>();
+    let all_share_f16 = siblings.len() >= 2
+        && siblings.iter().all(|(lin, _)| {
+            lin.in_features == in_features
+                && can_share_input_raw_f16(encoder, rows, lin, allow_bf16_tensor_act)
+        })
+        && scratch_pool
+            .activation_buf()
+            .is_some_and(|b| b.len() >= f16_bytes);
+
+    if all_share_f16 {
+        let act_buf = scratch_pool
+            .activation_buf()
+            .expect("checked activation_buf len");
+        let raw_f16 = encode_f32_to_f16_into(encoder, input, act_buf, rows, in_features)?;
+        let scratch_no_act = scratch_pool.as_linear_scratch_without_activation();
+        for &(lin, out) in siblings {
+            encode_cohere_linear_raw_f16(encoder, rows, raw_f16.clone(), lin, out, scratch_no_act)?;
+        }
+        return Ok(());
+    }
+
+    let scratch = scratch_pool.as_linear_scratch();
+    for &(lin, out) in siblings {
+        encode_cohere_linear(
+            encoder,
+            rows,
+            input,
+            lin,
+            out,
+            scratch,
+            allow_bf16_tensor_act,
+        )?;
+    }
+    Ok(())
+}
+
+/// Dispatch `linear` directly on a pre-converted zero-padded [`RawF16Act`].
+fn encode_cohere_linear_raw_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    raw_f16: RawF16Act,
+    linear: &CohereLinear,
+    out: &Buffer,
+    scratch_no_act: LinearScratch<'_>,
+) -> Result<(), GpuError> {
+    if let GpuLinearStorage::Bf16(weight) = &linear.weight {
+        return encode_bf16_f16a_matmul_tensor_f16(
+            encoder,
+            rows,
+            linear.out_features,
+            linear.in_features,
+            raw_f16.buf(),
+            weight,
+            out,
+        );
+    }
+    let _ = encode_linear_typed(
+        encoder,
+        LinearParams::f32_out(rows, linear.out_features, linear.in_features),
+        LinearInput::RawF16(raw_f16),
+        linear.as_linear_weight(),
+        out,
+        scratch_no_act,
+    )?;
+    Ok(())
+}
+
+/// Execute `gate_up -> SwiGLU(+bias) -> down_proj`, exploiting stacked `gate_up` and direct
+/// `swiglu_bias_to_f16 -> RawF16Act -> down_proj` whenever `down_proj` natively consumes FP16.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_cohere_swiglu_down(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    inter: usize,
+    input: &Buffer,
+    gate_up: &StackedCohereLinear,
+    down_proj: &CohereLinear,
+    gate_up_buf: &Buffer,
+    ff_act_buf: &Buffer,
+    out: &Buffer,
+    scratch_pool: &LinearScratchPool,
+    allow_bf16_tensor_act: bool,
+) -> Result<(), GpuError> {
+    let scratch = scratch_pool.as_linear_scratch();
+    let padded_rows = q4_tensor_padded_rows(rows);
+    let f16_bytes = padded_rows * inter * size_of::<u16>();
+    let use_f16_pipe = can_consume_raw_f16(encoder, rows, down_proj, allow_bf16_tensor_act)
+        && scratch_pool
+            .activation_buf()
+            .is_some_and(|b| b.len() >= f16_bytes);
+
+    match gate_up {
+        StackedCohereLinear::Stacked {
+            linear,
+            sibling_biases,
+            ..
+        } => {
+            encode_cohere_linear(
+                encoder,
+                rows,
+                input,
+                linear,
+                gate_up_buf,
+                scratch,
+                allow_bf16_tensor_act,
+            )?;
+            let (gb, gdt) = sibling_biases
+                .first()
+                .and_then(|o| o.as_ref())
+                .map_or((None, ParamDtype::F32), |(b, dt)| (Some(b), *dt));
+            let (ub, udt) = sibling_biases
+                .get(1)
+                .and_then(|o| o.as_ref())
+                .map_or((None, ParamDtype::F32), |(b, dt)| (Some(b), *dt));
+            if use_f16_pipe {
+                let act_buf = scratch_pool
+                    .activation_buf()
+                    .expect("checked activation_buf len");
+                encode_swiglu_bias_interleaved_to_f16(
+                    encoder,
+                    &SwigluBiasInterleavedToF16Launch {
+                        rows,
+                        cols: inter,
+                        padded_rows,
+                        gate_bias_dtype: gdt,
+                        up_bias_dtype: udt,
+                        gate_up: gate_up_buf,
+                        gate_bias: gb,
+                        up_bias: ub,
+                        out: act_buf,
+                    },
+                )?;
+                let raw_f16 = RawF16Act::new(act_buf.clone(), rows, padded_rows, inter)?;
+                encode_cohere_linear_raw_f16(
+                    encoder,
+                    rows,
+                    raw_f16,
+                    down_proj,
+                    out,
+                    scratch_pool.as_linear_scratch_without_activation(),
+                )?;
+            } else {
+                encode_swiglu_bias_interleaved_f32(
+                    encoder,
+                    &SwigluBiasInterleavedLaunch {
+                        rows,
+                        cols: inter,
+                        gate_bias_dtype: gdt,
+                        up_bias_dtype: udt,
+                        gate_up: gate_up_buf,
+                        gate_bias: gb,
+                        up_bias: ub,
+                        out: ff_act_buf,
+                    },
+                )?;
+                encode_cohere_linear(
+                    encoder,
+                    rows,
+                    ff_act_buf,
+                    down_proj,
+                    out,
+                    scratch_pool.as_linear_scratch_without_activation(),
+                    allow_bf16_tensor_act,
+                )?;
+            }
+        }
+        StackedCohereLinear::Separate(parts) => {
+            let gate_lin = &parts[0];
+            let up_lin = &parts[1];
+            let half_bytes = rows * inter * size_of::<f32>();
+            let gate_view = gate_up_buf.byte_slice(0, half_bytes)?;
+            let up_view = gate_up_buf.byte_slice(half_bytes, half_bytes)?;
+            encode_cohere_siblings_shared_input(
+                encoder,
+                rows,
+                input,
+                &[(gate_lin, &gate_view), (up_lin, &up_view)],
+                scratch_pool,
+                allow_bf16_tensor_act,
+            )?;
+            let (gb, gdt) = gate_lin.bias_parts();
+            let (ub, udt) = up_lin.bias_parts();
+            if use_f16_pipe {
+                let act_buf = scratch_pool
+                    .activation_buf()
+                    .expect("checked activation_buf len");
+                encode_swiglu_bias_to_f16(
+                    encoder,
+                    &SwigluBiasToF16Launch {
+                        rows,
+                        cols: inter,
+                        padded_rows,
+                        gate_bias_dtype: gdt,
+                        up_bias_dtype: udt,
+                        gate: &gate_view,
+                        up: &up_view,
+                        gate_bias: gb,
+                        up_bias: ub,
+                        out: act_buf,
+                    },
+                )?;
+                let raw_f16 = RawF16Act::new(act_buf.clone(), rows, padded_rows, inter)?;
+                encode_cohere_linear_raw_f16(
+                    encoder,
+                    rows,
+                    raw_f16,
+                    down_proj,
+                    out,
+                    scratch_pool.as_linear_scratch_without_activation(),
+                )?;
+            } else {
+                encode_swiglu_bias_f32(
+                    encoder,
+                    &SwigluBiasLaunch {
+                        rows,
+                        cols: inter,
+                        gate_bias_dtype: gdt,
+                        up_bias_dtype: udt,
+                        gate: &gate_view,
+                        up: &up_view,
+                        gate_bias: gb,
+                        up_bias: ub,
+                        out: ff_act_buf,
+                    },
+                )?;
+                encode_cohere_linear(
+                    encoder,
+                    rows,
+                    ff_act_buf,
+                    down_proj,
+                    out,
+                    scratch_pool.as_linear_scratch_without_activation(),
+                    allow_bf16_tensor_act,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reusable GPU workspace for batched FastConformer encoding and dual alignment heads.
 pub struct EncoderWorkspace {
     pub mel_buf: Buffer,
@@ -267,8 +630,9 @@ pub struct EncoderWorkspace {
     pub enc_hidden: Buffer,
     pub enc_final: Buffer,
     pub normed: Buffer,
-    pub ff_gate: Buffer,
-    pub ff_up: Buffer,
+    /// Shared scratch for stacked FFN `gate_up` (`[enc_rows, 2 * enc_i]`) and stacked
+    /// self-attention `qkv` (`[enc_rows, 3 * enc_d]`), sized to the larger width.
+    pub ff_gate_up: Buffer,
     pub ff_act: Buffer,
     pub proj_tmp: Buffer,
     pub q_buf: Buffer,
@@ -331,14 +695,15 @@ impl EncoderWorkspace {
             .max(cfg.decoder_config.intermediate_size);
         let max_lin_out = ctc_v
             .max(cfg.vocab_size)
-            .max(2 * enc_d)
-            .max(enc_i)
+            .max(3 * enc_d)
+            .max(2 * enc_i)
             .max(8 * aln_h);
         linear_scratch.ensure_capacity(device, max_lin_rows, max_lin_out, max_lin_in)?;
 
         let ctc_elems = if need_ctc { enc_rows * ctc_v } else { 16 };
         let bnd_elems = if need_boundary { mel_rows * aln_h } else { 16 };
         let bnd_out_elems = if need_boundary { mel_rows * 2 } else { 16 };
+        let gate_up_width = (2 * enc_i).max(3 * enc_d);
 
         Ok(Self {
             mel_buf: device.buffer(f32_bytes(mel_rows * mel_bins))?,
@@ -351,8 +716,7 @@ impl EncoderWorkspace {
             enc_hidden: device.buffer(f32_bytes(enc_rows * enc_d))?,
             enc_final: device.buffer(f32_bytes(enc_rows * enc_d))?,
             normed: device.buffer(f32_bytes(enc_rows * enc_d))?,
-            ff_gate: device.buffer(f32_bytes(enc_rows * enc_i))?,
-            ff_up: device.buffer(f32_bytes(enc_rows * enc_i))?,
+            ff_gate_up: device.buffer(f32_bytes(enc_rows * gate_up_width))?,
             ff_act: device.buffer(f32_bytes(enc_rows * enc_i))?,
             proj_tmp: device.buffer(f32_bytes(enc_rows * enc_d))?,
             q_buf: device.buffer(f32_bytes(enc_rows * enc_d))?,
@@ -376,7 +740,7 @@ impl EncoderWorkspace {
 
     /// Total GPU bytes currently owned by all buffers in this workspace.
     pub fn allocated_bytes(&self) -> u64 {
-        let bufs: [&Buffer; 27] = [
+        let bufs: [&Buffer; 26] = [
             &self.mel_buf,
             &self.valid_t0,
             &self.valid_t1,
@@ -387,8 +751,7 @@ impl EncoderWorkspace {
             &self.enc_hidden,
             &self.enc_final,
             &self.normed,
-            &self.ff_gate,
-            &self.ff_up,
+            &self.ff_gate_up,
             &self.ff_act,
             &self.proj_tmp,
             &self.q_buf,
@@ -710,47 +1073,17 @@ pub fn encode_fastconformer_batch(
             rows,
             eps,
         )?;
-        encode_cohere_linear(
+        encode_cohere_swiglu_down(
             encoder,
             rows,
+            inter,
             &ws.normed,
-            &layer.ffn1_gate,
-            &ws.ff_gate,
-            linear_scratch,
-            allow_bf16_tensor_act,
-        )?;
-        encode_cohere_linear(
-            encoder,
-            rows,
-            &ws.normed,
-            &layer.ffn1_up,
-            &ws.ff_up,
-            linear_scratch,
-            allow_bf16_tensor_act,
-        )?;
-        let (g1_b, g1_dt) = layer.ffn1_gate.bias_parts();
-        let (u1_b, u1_dt) = layer.ffn1_up.bias_parts();
-        encode_swiglu_bias_f32(
-            encoder,
-            &SwigluBiasLaunch {
-                rows,
-                cols: inter,
-                gate_bias_dtype: g1_dt,
-                up_bias_dtype: u1_dt,
-                gate: &ws.ff_gate,
-                up: &ws.ff_up,
-                gate_bias: g1_b,
-                up_bias: u1_b,
-                out: &ws.ff_act,
-            },
-        )?;
-        encode_cohere_linear(
-            encoder,
-            rows,
-            &ws.ff_act,
+            &layer.ffn1_gate_up,
             &layer.ffn1_down,
+            &ws.ff_gate_up,
+            &ws.ff_act,
             &ws.proj_tmp,
-            linear_scratch,
+            &ws.linear_scratch,
             allow_bf16_tensor_act,
         )?;
         let (d1_b, d1_dt) = layer.ffn1_down.bias_parts();
@@ -780,127 +1113,125 @@ pub fn encode_fastconformer_batch(
             rows,
             eps,
         )?;
-        encode_cohere_linear(
-            encoder,
-            rows,
-            &ws.normed,
-            &layer.attn_q,
-            &ws.q_buf,
-            linear_scratch,
-            allow_bf16_tensor_act,
-        )?;
-        encode_cohere_linear(
-            encoder,
-            rows,
-            &ws.normed,
-            &layer.attn_k,
-            &ws.k_buf,
-            linear_scratch,
-            allow_bf16_tensor_act,
-        )?;
-        encode_cohere_linear(
-            encoder,
-            rows,
-            &ws.normed,
-            &layer.attn_v,
-            &ws.v_buf,
-            linear_scratch,
-            allow_bf16_tensor_act,
-        )?;
-        if let (Some(qb), qdt) = layer.attn_q.bias_parts() {
-            encode_bias_add_scale_residual_f32(
-                encoder,
-                &BiasResidualLaunch {
-                    batch_size,
-                    seq_len: t3,
-                    cols: d,
-                    bias_dtype: qdt,
-                    scale: 1.0,
-                    x: &ws.q_buf,
-                    bias: Some(qb),
-                    residual: None,
-                    valid_lens: None,
-                    out: &ws.q_buf,
-                },
-            )?;
+        match &layer.attn_qkv {
+            StackedCohereLinear::Stacked {
+                linear,
+                combined_bias_f32,
+                ..
+            } => {
+                encode_cohere_linear(
+                    encoder,
+                    rows,
+                    &ws.normed,
+                    linear,
+                    &ws.ff_gate_up,
+                    linear_scratch,
+                    allow_bf16_tensor_act,
+                )?;
+                encode_qkv_split_qk_rmsnorm_rope_f32(
+                    encoder,
+                    &QkvSplitQkRmsNormRopeLaunch {
+                        batch_size,
+                        seq_len: t3,
+                        num_q_heads: num_heads,
+                        num_kv_heads: num_heads,
+                        head_dim,
+                        rotary_dim: head_dim,
+                        pos_offset: 0,
+                        eps,
+                        rope_theta,
+                        bias_dtype: ParamDtype::F32,
+                        qkv: &ws.ff_gate_up,
+                        qkv_bias: combined_bias_f32.as_ref(),
+                        q_norm_weight: Some(&layer.attn_q_norm),
+                        k_norm_weight: &layer.attn_k_norm,
+                        valid_lens: Some(&ws.valid_t3),
+                        q_out: Some(&ws.q_buf),
+                        k_out: &ws.k_buf,
+                        v_out: &ws.v_buf,
+                    },
+                )?;
+            }
+            StackedCohereLinear::Separate(parts) => {
+                encode_cohere_siblings_shared_input(
+                    encoder,
+                    rows,
+                    &ws.normed,
+                    &[
+                        (&parts[0], &ws.q_buf),
+                        (&parts[1], &ws.k_buf),
+                        (&parts[2], &ws.v_buf),
+                    ],
+                    &ws.linear_scratch,
+                    allow_bf16_tensor_act,
+                )?;
+                for (lin, dst) in [
+                    (&parts[0], &ws.q_buf),
+                    (&parts[1], &ws.k_buf),
+                    (&parts[2], &ws.v_buf),
+                ] {
+                    if let (Some(b), dt) = lin.bias_parts() {
+                        encode_bias_add_scale_residual_f32(
+                            encoder,
+                            &BiasResidualLaunch {
+                                batch_size,
+                                seq_len: t3,
+                                cols: d,
+                                bias_dtype: dt,
+                                scale: 1.0,
+                                x: dst,
+                                bias: Some(b),
+                                residual: None,
+                                valid_lens: None,
+                                out: dst,
+                            },
+                        )?;
+                    }
+                }
+                encode_qk_rmsnorm_rope_f32(
+                    encoder,
+                    &QkRmsNormRopeLaunch {
+                        batch_size,
+                        seq_len: t3,
+                        num_heads,
+                        head_dim,
+                        rotary_dim: head_dim,
+                        pos_offset: 0,
+                        eps,
+                        rope_theta,
+                        input_dtype: ParamDtype::F32,
+                        weight_dtype: ParamDtype::F32,
+                        x: &ws.q_buf,
+                        weight: &layer.attn_q_norm,
+                        valid_lens: Some(&ws.valid_t3),
+                        cu_seqlens: None,
+                        pos_offsets: None,
+                        out: &ws.q_buf,
+                    },
+                )?;
+                encode_qk_rmsnorm_rope_f32(
+                    encoder,
+                    &QkRmsNormRopeLaunch {
+                        batch_size,
+                        seq_len: t3,
+                        num_heads,
+                        head_dim,
+                        rotary_dim: head_dim,
+                        pos_offset: 0,
+                        eps,
+                        rope_theta,
+                        input_dtype: ParamDtype::F32,
+                        weight_dtype: ParamDtype::F32,
+                        x: &ws.k_buf,
+                        weight: &layer.attn_k_norm,
+                        valid_lens: Some(&ws.valid_t3),
+                        cu_seqlens: None,
+                        pos_offsets: None,
+                        out: &ws.k_buf,
+                    },
+                )?;
+            }
         }
-        if let (Some(kb), kdt) = layer.attn_k.bias_parts() {
-            encode_bias_add_scale_residual_f32(
-                encoder,
-                &BiasResidualLaunch {
-                    batch_size,
-                    seq_len: t3,
-                    cols: d,
-                    bias_dtype: kdt,
-                    scale: 1.0,
-                    x: &ws.k_buf,
-                    bias: Some(kb),
-                    residual: None,
-                    valid_lens: None,
-                    out: &ws.k_buf,
-                },
-            )?;
-        }
-        if let (Some(vb), vdt) = layer.attn_v.bias_parts() {
-            encode_bias_add_scale_residual_f32(
-                encoder,
-                &BiasResidualLaunch {
-                    batch_size,
-                    seq_len: t3,
-                    cols: d,
-                    bias_dtype: vdt,
-                    scale: 1.0,
-                    x: &ws.v_buf,
-                    bias: Some(vb),
-                    residual: None,
-                    valid_lens: None,
-                    out: &ws.v_buf,
-                },
-            )?;
-        }
-
-        encode_qk_rmsnorm_rope_f32(
-            encoder,
-            &QkRmsNormRopeLaunch {
-                batch_size,
-                seq_len: t3,
-                num_heads,
-                head_dim,
-                rotary_dim: head_dim,
-                pos_offset: 0,
-                eps,
-                rope_theta,
-                input_dtype: ParamDtype::F32,
-                weight_dtype: ParamDtype::F32,
-                x: &ws.q_buf,
-                weight: &layer.attn_q_norm,
-                valid_lens: Some(&ws.valid_t3),
-                cu_seqlens: None,
-                pos_offsets: None,
-                out: &ws.q_buf,
-            },
-        )?;
-        encode_qk_rmsnorm_rope_f32(
-            encoder,
-            &QkRmsNormRopeLaunch {
-                batch_size,
-                seq_len: t3,
-                num_heads,
-                head_dim,
-                rotary_dim: head_dim,
-                pos_offset: 0,
-                eps,
-                rope_theta,
-                input_dtype: ParamDtype::F32,
-                weight_dtype: ParamDtype::F32,
-                x: &ws.k_buf,
-                weight: &layer.attn_k_norm,
-                valid_lens: Some(&ws.valid_t3),
-                cu_seqlens: None,
-                pos_offsets: None,
-                out: &ws.k_buf,
-            },
-        )?;
         encode_bidir_attn_f32(
             encoder,
             &BidirAttnLaunch {
@@ -1026,47 +1357,17 @@ pub fn encode_fastconformer_batch(
             rows,
             eps,
         )?;
-        encode_cohere_linear(
+        encode_cohere_swiglu_down(
             encoder,
             rows,
+            inter,
             &ws.normed,
-            &layer.ffn2_gate,
-            &ws.ff_gate,
-            linear_scratch,
-            allow_bf16_tensor_act,
-        )?;
-        encode_cohere_linear(
-            encoder,
-            rows,
-            &ws.normed,
-            &layer.ffn2_up,
-            &ws.ff_up,
-            linear_scratch,
-            allow_bf16_tensor_act,
-        )?;
-        let (g2_b, g2_dt) = layer.ffn2_gate.bias_parts();
-        let (u2_b, u2_dt) = layer.ffn2_up.bias_parts();
-        encode_swiglu_bias_f32(
-            encoder,
-            &SwigluBiasLaunch {
-                rows,
-                cols: inter,
-                gate_bias_dtype: g2_dt,
-                up_bias_dtype: u2_dt,
-                gate: &ws.ff_gate,
-                up: &ws.ff_up,
-                gate_bias: g2_b,
-                up_bias: u2_b,
-                out: &ws.ff_act,
-            },
-        )?;
-        encode_cohere_linear(
-            encoder,
-            rows,
-            &ws.ff_act,
+            &layer.ffn2_gate_up,
             &layer.ffn2_down,
+            &ws.ff_gate_up,
+            &ws.ff_act,
             &ws.proj_tmp,
-            linear_scratch,
+            &ws.linear_scratch,
             allow_bf16_tensor_act,
         )?;
         let (d2_b, d2_dt) = layer.ffn2_down.bias_parts();
