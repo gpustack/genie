@@ -1289,3 +1289,446 @@ async fn no_private_image_urls_blocks_loopback_and_smuggled_urls_across_endpoint
         "expected --no-private-image-urls error detail, got {body}"
     );
 }
+
+async fn spawn_multi_fixture_http(
+    status_line: &'static str,
+    content_type: &'static str,
+    body: Vec<u8>,
+    max_requests: usize,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let head = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://127.0.0.1:{}/img.png", addr.port()), handle)
+}
+
+#[tokio::test]
+async fn limits_max_images_enforces_default_16_and_raised_32() {
+    assert_eq!(server::DEFAULT_MAX_IMAGES, 16);
+    assert_eq!(Limits::default().max_images, 16);
+
+    let png = valid_png_bytes();
+    let b64_png = format!("data:image/png;base64,{}", encode_base64(&png));
+
+    // Default limit (16): 16 inline allowed, 17 inline rejected before wake.
+    let (default_app, _shared, default_multi, default_dec) = setup_router();
+    let inline_16: Vec<String> = vec![b64_png.clone(); 16];
+    let inline_17: Vec<String> = vec![b64_png.clone(); 17];
+
+    let (status, _, body) = send(
+        &default_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "16 inline images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": inline_16
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(default_dec.last_request().unwrap().images.len(), 16);
+
+    let wakes_before = default_multi.wake_count(DEC_MODEL);
+    let (status, _, body) = send(
+        &default_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "17 inline images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": inline_17
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        body["detail"].as_str().is_some_and(|s| s.contains("16")),
+        "expected limit 16 in detail, got {body}"
+    );
+    assert_eq!(default_multi.wake_count(DEC_MODEL), wakes_before);
+
+    // Mixed 10 inline + 7 URL (17 total) rejected before wake or fetch.
+    let mut mixed_17: Vec<String> = vec![b64_png.clone(); 10];
+    mixed_17.extend((0..7).map(|i| format!("http://127.0.0.1:9/img_{i}.png")));
+    let (status, _, body) = send(
+        &default_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "mixed 17 images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": mixed_17
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        body["detail"].as_str().is_some_and(|s| s.contains("16")),
+        "expected limit 16 in detail, got {body}"
+    );
+    assert_eq!(default_multi.wake_count(DEC_MODEL), wakes_before);
+
+    // Default limit (16): 16 remote URLs succeed.
+    let (url_16_base, url_16_handle) =
+        spawn_multi_fixture_http("200 OK", "image/png", png.clone(), 16).await;
+    let urls_16: Vec<String> = (0..16).map(|i| format!("{url_16_base}?i={i}")).collect();
+    let (status, _, body) = send(
+        &default_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "16 url images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": urls_16
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(default_dec.last_request().unwrap().images.len(), 16);
+    url_16_handle.await.unwrap();
+
+    // Raised limit (32): 32 URL images allowed, 33 URL images rejected with 400.
+    let raised_limits = Limits {
+        max_images: 32,
+        ..Limits::default()
+    };
+    let raised_dec = Arc::new(StubDecisionEngine::new());
+    let raised_app = api::router(Arc::new(Shared::new_decision(
+        Arc::clone(&raised_dec) as Arc<dyn DecisionEngine>,
+        DEC_MODEL.to_string(),
+        raised_limits,
+    )));
+
+    let (url_32_base, url_32_handle) =
+        spawn_multi_fixture_http("200 OK", "image/png", png, 32).await;
+    let urls_32: Vec<String> = (0..32).map(|i| format!("{url_32_base}?i={i}")).collect();
+    let (status, _, body) = send(
+        &raised_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "32 url images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": urls_32
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(raised_dec.last_request().unwrap().images.len(), 32);
+    url_32_handle.await.unwrap();
+
+    let urls_33: Vec<String> = (0..33)
+        .map(|i| format!("http://127.0.0.1:9/img_{i}.png"))
+        .collect();
+    let (status, _, body) = send(
+        &raised_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "33 url images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": urls_33
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("too many remote image URLs") && s.contains("32")),
+        "expected cap 32 detail, got {body}"
+    );
+
+    // Raised limit (32): 32 inline allowed, 33 inline rejected.
+    let inline_32: Vec<String> = vec![b64_png.clone(); 32];
+    let inline_33: Vec<String> = vec![b64_png; 33];
+    let (status, _, body) = send(
+        &raised_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "32 inline images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": inline_32
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(raised_dec.last_request().unwrap().images.len(), 32);
+
+    let (status, _, body) = send(
+        &raised_app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "33 inline images",
+                    "questions": {"q": {"type": "noul"}},
+                    "images": inline_33
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        body["detail"].as_str().is_some_and(|s| s.contains("32")),
+        "expected limit 32 in detail, got {body}"
+    );
+}
+
+#[tokio::test]
+async fn systemone_parses_and_validates_max_length_and_max_state_tokens() {
+    let dec = Arc::new(StubDecisionEngine::new());
+    let app = api::router(Arc::new(Shared::new_decision(
+        Arc::clone(&dec) as Arc<dyn DecisionEngine>,
+        DEC_MODEL.to_string(),
+        Limits::default(),
+    )));
+
+    // Omitted -> None, None.
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "omitted bounds",
+                    "questions": {"q": {"type": "noul"}},
+                    "future_unknown_field": {"nested": [1, 2, 3]}
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let captured = dec.last_request().unwrap();
+    assert_eq!(captured.max_length, None);
+    assert_eq!(captured.max_state_tokens, None);
+
+    // Explicit null -> None, None.
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "null bounds",
+                    "questions": {"q": {"type": "noul"}},
+                    "max_length": null,
+                    "max_state_tokens": null
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let captured = dec.last_request().unwrap();
+    assert_eq!(captured.max_length, None);
+    assert_eq!(captured.max_state_tokens, None);
+
+    // Valid positive max_length and zero max_state_tokens.
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "valid bounds zero state",
+                    "questions": {"q": {"type": "noul"}},
+                    "max_length": 4096,
+                    "max_state_tokens": 0
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let captured = dec.last_request().unwrap();
+    assert_eq!(captured.max_length, Some(4096));
+    assert_eq!(captured.max_state_tokens, Some(0));
+
+    // Valid minimal max_length (1) and positive max_state_tokens.
+    let (status, _, body) = send(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/systemone")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": DEC_MODEL,
+                    "state": "valid positive bounds",
+                    "questions": {"q": {"type": "noul"}},
+                    "max_length": 1,
+                    "max_state_tokens": 2048
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let captured = dec.last_request().unwrap();
+    assert_eq!(captured.max_length, Some(1));
+    assert_eq!(captured.max_state_tokens, Some(2048));
+
+    // Invalid max_length values -> HTTP 400 with {"detail": "..."}.
+    for bad in [
+        json!(0),
+        json!(-1),
+        json!("128"),
+        json!(1.5),
+        json!(1.0),
+        json!(true),
+        json!({}),
+        json!([]),
+    ] {
+        let (status, _, body) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/systemone")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": DEC_MODEL,
+                        "state": "bad max_length",
+                        "questions": {"q": {"type": "noul"}},
+                        "max_length": bad
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad={bad} body={body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|s| s.contains("max_length")),
+            "bad={bad} body={body}"
+        );
+    }
+
+    // Invalid max_state_tokens values -> HTTP 400 with {"detail": "..."}.
+    for bad in [
+        json!(-1),
+        json!("64"),
+        json!(1.5),
+        json!(1.0),
+        json!(true),
+        json!({}),
+        json!([]),
+    ] {
+        let (status, _, body) = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/systemone")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": DEC_MODEL,
+                        "state": "bad max_state_tokens",
+                        "questions": {"q": {"type": "noul"}},
+                        "max_state_tokens": bad
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad={bad} body={body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|s| s.contains("max_state_tokens")),
+            "bad={bad} body={body}"
+        );
+    }
+}

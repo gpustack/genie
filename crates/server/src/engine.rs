@@ -527,6 +527,10 @@ pub struct SystemOneRequest {
     pub assets: Vec<SystemOneAsset>,
     /// Positional Clef image inputs in request order.
     pub images: Vec<SystemOneImageInput>,
+    /// Optional per-request maximum total sequence length in tokens.
+    pub max_length: Option<usize>,
+    /// Optional per-request maximum state token budget.
+    pub max_state_tokens: Option<usize>,
 }
 
 /// Token accounting for one `POST /v1/systemone` evaluation.

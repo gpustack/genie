@@ -984,8 +984,12 @@ async fn systemone_handler(
     // malformed URLs fail fast with 400 without triggering a GPU wake or
     // multi-GB uncached HF snapshot download.
     let estimated_tokens = systemone::estimate_systemone_tokens(&body, &request);
-    if let Err(error) =
-        resolve_systemone_image_references(&mut request, shared.blocks_private_image_urls()).await
+    if let Err(error) = resolve_systemone_image_references(
+        &mut request,
+        shared.blocks_private_image_urls(),
+        entry.limits.max_images,
+    )
+    .await
     {
         return error.into_response();
     }
@@ -1046,9 +1050,6 @@ enum SystemOneImageSlot {
     Image(usize),
 }
 
-/// Maximum number of remote `http(s)://` image references allowed in a single
-/// `/v1/systemone` request.
-const MAX_SYSTEMONE_URL_IMAGES: usize = 16;
 /// Aggregate wall-clock budget across all remote image URL fetches in one
 /// `/v1/systemone` request.
 const SYSTEMONE_URL_FETCH_DEADLINE: Duration = Duration::from_secs(30);
@@ -1056,6 +1057,7 @@ const SYSTEMONE_URL_FETCH_DEADLINE: Duration = Duration::from_secs(30);
 async fn resolve_systemone_image_references(
     request: &mut SystemOneRequest,
     block_private_image_urls: bool,
+    max_images: usize,
 ) -> Result<(), SystemOneError> {
     let mut refs: Vec<(SystemOneImageSlot, String, String)> = Vec::new();
     for (idx, asset) in request.assets.iter().enumerate() {
@@ -1076,14 +1078,20 @@ async fn resolve_systemone_image_references(
             ));
         }
     }
-    if refs.is_empty() {
-        return Ok(());
-    }
-    if refs.len() > MAX_SYSTEMONE_URL_IMAGES {
+    if refs.len() > max_images {
         return Err(SystemOneError::bad_request(format!(
-            "too many remote image URLs ({}); at most {MAX_SYSTEMONE_URL_IMAGES} per request",
+            "too many remote image URLs ({}); at most {max_images} per request",
             refs.len()
         )));
+    }
+    let total_images = request.assets.len().saturating_add(request.images.len());
+    if total_images > max_images {
+        return Err(SystemOneError::bad_request(format!(
+            "too many images ({total_images}); at most {max_images} per request"
+        )));
+    }
+    if refs.is_empty() {
+        return Ok(());
     }
 
     let fetched = tokio::task::spawn_blocking(move || {

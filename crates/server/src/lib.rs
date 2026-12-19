@@ -26,6 +26,9 @@ pub mod systemone;
 pub mod thinking;
 pub mod timing;
 
+/// Default maximum number of images accepted per request.
+pub const DEFAULT_MAX_IMAGES: usize = 16;
+
 /// Capacity bounds resolved at startup and applied everywhere.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -43,6 +46,8 @@ pub struct Limits {
     /// progress together. The models metadata reports it, so a caller reads
     /// the engine's real concurrency instead of guessing it.
     pub max_concurrency: usize,
+    /// How many images one request may carry.
+    pub max_images: usize,
 }
 
 impl Default for Limits {
@@ -52,6 +57,7 @@ impl Default for Limits {
             max_body_bytes: 1024 * 1024,
             max_stop_strings: 4,
             max_concurrency: 1,
+            max_images: DEFAULT_MAX_IMAGES,
         }
     }
 }

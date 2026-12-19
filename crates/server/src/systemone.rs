@@ -607,6 +607,8 @@ struct RawRootObject {
     assets: Option<RawValueOrOrderedObject>,
     images: Option<Value>,
     videos: Option<Value>,
+    max_length: Option<Value>,
+    max_state_tokens: Option<Value>,
 }
 
 enum RawRoot {
@@ -656,6 +658,8 @@ impl<'de> Deserialize<'de> for RawRoot {
                 let mut assets = None;
                 let mut images = None;
                 let mut videos = None;
+                let mut max_length = None;
+                let mut max_state_tokens = None;
                 while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     match key.as_ref() {
                         "model" => model = Some(map.next_value::<Value>()?),
@@ -664,6 +668,8 @@ impl<'de> Deserialize<'de> for RawRoot {
                         "assets" => assets = Some(map.next_value::<RawValueOrOrderedObject>()?),
                         "images" => images = Some(map.next_value::<Value>()?),
                         "videos" => videos = Some(map.next_value::<Value>()?),
+                        "max_length" => max_length = Some(map.next_value::<Value>()?),
+                        "max_state_tokens" => max_state_tokens = Some(map.next_value::<Value>()?),
                         _ => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
@@ -676,6 +682,8 @@ impl<'de> Deserialize<'de> for RawRoot {
                     assets,
                     images,
                     videos,
+                    max_length,
+                    max_state_tokens,
                 })))
             }
         }
@@ -846,6 +854,40 @@ fn parse_question(
     }
 }
 
+fn parse_optional_usize(
+    field: &str,
+    value: Option<Value>,
+    allow_zero: bool,
+) -> Result<Option<usize>, SystemOneError> {
+    let expected = if allow_zero {
+        "a non-negative integer"
+    } else {
+        "a positive integer"
+    };
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => {
+            let Some(raw) = num.as_u64() else {
+                return Err(SystemOneError::bad_request(format!(
+                    "'{field}' must be {expected}"
+                )));
+            };
+            let parsed = usize::try_from(raw).map_err(|_| {
+                SystemOneError::bad_request(format!("'{field}' must be {expected}"))
+            })?;
+            if !allow_zero && parsed == 0 {
+                return Err(SystemOneError::bad_request(format!(
+                    "'{field}' must be {expected}"
+                )));
+            }
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(SystemOneError::bad_request(format!(
+            "'{field}' must be {expected}"
+        ))),
+    }
+}
+
 /// Parse and validate a `POST /v1/systemone` JSON request body tolerantly.
 pub fn parse_systemone_request(body: &[u8]) -> Result<SystemOneRequest, SystemOneError> {
     let root: RawRoot = serde_json::from_slice(body).map_err(|error| {
@@ -863,6 +905,8 @@ pub fn parse_systemone_request(body: &[u8]) -> Result<SystemOneRequest, SystemOn
         assets,
         images,
         videos,
+        max_length,
+        max_state_tokens,
     } = *raw;
 
     let model = match model {
@@ -960,12 +1004,17 @@ pub fn parse_systemone_request(body: &[u8]) -> Result<SystemOneRequest, SystemOn
         }
     }
 
+    let max_length = parse_optional_usize("max_length", max_length, false)?;
+    let max_state_tokens = parse_optional_usize("max_state_tokens", max_state_tokens, true)?;
+
     Ok(SystemOneRequest {
         model,
         state,
         questions: parsed_questions,
         assets: parsed_assets,
         images: parsed_images,
+        max_length,
+        max_state_tokens,
     })
 }
 
