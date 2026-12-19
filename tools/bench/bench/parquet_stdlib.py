@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 from dataclasses import dataclass, field
+import functools
 import importlib
 from pathlib import Path
 import shutil
@@ -166,6 +167,7 @@ def snappy_decompress(src: bytes | bytearray | memoryview) -> bytes:
     return bytes(out)
 
 
+@functools.lru_cache(maxsize=1)
 def _resolve_stdlib_zstd() -> Callable[[bytes], bytes] | None:
     try:
         mod = importlib.import_module("compression.zstd")
@@ -175,6 +177,7 @@ def _resolve_stdlib_zstd() -> Callable[[bytes], bytes] | None:
     return dec if callable(dec) else None
 
 
+@functools.lru_cache(maxsize=1)
 def _resolve_zstandard_pkg() -> Callable[[bytes, int | None], bytes] | None:
     try:
         mod = importlib.import_module("zstandard")
@@ -219,6 +222,7 @@ def _load_libzstd() -> Any | None:
     return None
 
 
+@functools.lru_cache(maxsize=1)
 def _resolve_libzstd_fn() -> Callable[[bytes, int | None], bytes] | None:
     lib = _load_libzstd()
     if lib is None:
@@ -259,6 +263,7 @@ def _find_zstd_cli() -> str | None:
     return None
 
 
+@functools.lru_cache(maxsize=1)
 def _resolve_zstd_cli_fn() -> Callable[[bytes, int | None], bytes] | None:
     zstd_bin = _find_zstd_cli()
     if zstd_bin is None:

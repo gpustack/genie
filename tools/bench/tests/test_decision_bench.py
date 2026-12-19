@@ -42,6 +42,7 @@ from bench.parquet_stdlib import (
     PTYPE_INT64,
     ParquetFormatError,
     UnsupportedParquetCodecError,
+    _load_libzstd,
     _resolve_libzstd_fn,
     _resolve_zstd_cli_fn,
     read_parquet_bytes,
@@ -625,6 +626,22 @@ class DecisionBenchTests(unittest.TestCase):
         payload = b"clef-2 zstd round-trip payload " * 64
         compressed = _zstd_compress_test(payload)
         self.assertEqual(zstd_decompress(compressed, expected_len=len(payload)), payload)
+
+        # Verify backend resolution is memoized across repeated pages.
+        _resolve_libzstd_fn.cache_clear()
+        with (
+            mock.patch("bench.parquet_stdlib._resolve_stdlib_zstd", return_value=None),
+            mock.patch("bench.parquet_stdlib._resolve_zstandard_pkg", return_value=None),
+            mock.patch(
+                "bench.parquet_stdlib._load_libzstd",
+                wraps=_load_libzstd,
+            ) as load_spy,
+        ):
+            if _resolve_libzstd_fn() is not None:
+                self.assertEqual(zstd_decompress(compressed, expected_len=len(payload)), payload)
+                self.assertEqual(zstd_decompress(compressed, expected_len=len(payload)), payload)
+                self.assertEqual(load_spy.call_count, 1)
+        _resolve_libzstd_fn.cache_clear()
 
         if _resolve_libzstd_fn() is not None:
             with (
@@ -1342,6 +1359,8 @@ class DecisionBenchTests(unittest.TestCase):
                 self.assertAlmostEqual(wf_metrics["decision_workflow_evals_brier"], 0.0, places=5)
                 self.assertEqual(wf_metrics["decision_workflow_evals_nan_inf_count"], 0)
                 self.assertAlmostEqual(wf_metrics["decision_workflow_evals_max_prob_sum_dev"], 0.0, places=6)
+                self.assertIn("decision_workflow_evals_expected_score_mae", wf_metrics)
+                self.assertTrue(all("expected_score_err" in r for r in wf_records))
                 self.assertEqual(len(wf_metrics["decision_workflow_evals_per_workflow"]), 4)
 
                 # Paired delta calculation + Markdown report output.

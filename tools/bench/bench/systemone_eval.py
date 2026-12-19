@@ -526,6 +526,7 @@ def summarize_workflow_evals(records: list[dict[str, Any]]) -> dict[str, Any]:
             "macro_ece": 0.0,
             "nan_inf_count": 0,
             "max_prob_sum_dev": 0.0,
+            "expected_score_mae": None,
             "per_workflow": {},
         }
 
@@ -535,6 +536,11 @@ def summarize_workflow_evals(records: list[dict[str, Any]]) -> dict[str, Any]:
     confs = [float(r["conf"]) for r in graded]
     nan_inf = sum(int(r.get("nan_inf_count", 0)) for r in graded)
     max_dev = max(float(r.get("prob_sum_dev", 0.0)) for r in graded)
+    score_errs = [
+        float(r["expected_score_err"])
+        for r in graded
+        if r.get("expected_score_err") is not None
+    ]
 
     by_wf: dict[str, list[dict[str, Any]]] = {}
     for rec in graded:
@@ -587,6 +593,9 @@ def summarize_workflow_evals(records: list[dict[str, Any]]) -> dict[str, Any]:
         "macro_ece": round(sum(wf_eces) / len(wf_eces), 4),
         "nan_inf_count": nan_inf,
         "max_prob_sum_dev": round(max_dev, 6),
+        "expected_score_mae": (
+            round(sum(score_errs) / len(score_errs), 4) if score_errs else None
+        ),
         "per_workflow": per_workflow,
     }
 
@@ -762,6 +771,7 @@ def run_workflow_evals_suite(
                 "conf": scored["conf"],
                 "nan_inf_count": scored["nan_inf_count"],
                 "prob_sum_dev": scored["prob_sum_dev"],
+                "expected_score_err": scored["expected_score_err"],
                 "latency_ms": round(latency_ms, 2),
             })
         return {"workflow": wf, "case_id": case_id, "node_id": node_id, "status": "graded", "decisions": decisions}
@@ -814,6 +824,7 @@ def run_workflow_evals_suite(
         f"{prefix}macro_ece": summary["macro_ece"],
         f"{prefix}nan_inf_count": summary["nan_inf_count"],
         f"{prefix}max_prob_sum_dev": summary["max_prob_sum_dev"],
+        f"{prefix}expected_score_mae": summary["expected_score_mae"],
         f"{prefix}duration_s": wall_s,
         f"{prefix}per_workflow": summary["per_workflow"],
     }
