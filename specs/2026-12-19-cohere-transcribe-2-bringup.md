@@ -312,7 +312,7 @@ pub enum ModelKind {
       Acceptance: Add strictly model-agnostic Metal 3 (and Metal 4 `*_tensor.metal` + `*_tensor.tensor`) primitives without mutating tuned LLM/VLM kernels: mask-zeroing depthwise-separable Conv2d subsampling (`k = 3, s = 2` + `1x1` + SiLU), additive-bias SwiGLU, Conformer Conv module (bias + GLU + valid-frame mask zeroing + symmetric depthwise Conv1d `k = 9, pad = 4` + SiLU), per-head QK-RMSNorm (`width ∈ {96, 128, 160}`, `eps = 2^-32`, never routing through `nn_core.metal`'s `width % 64` no-op) + NeoX `rotate_half` RoPE, mask-aware/ragged bidirectional multi-head attention covering `head_dim ∈ {96, 128, 160}` (Metal 4 `matmul2d` where `96 = 6x16` / `160 = 10x16` + Metal 3 fallback), and dense dilated Conv1d (`[256, C_in, 5]`, `dilation ∈ {1, 2, 4, 8}`) + utterance-wide masked `GroupNorm(1, 256, eps = 1e-5)` over `(C, T_valid)`. Register all kernels in `metallib.rs`, `attribution.rs`, and `tools/verify` with FP64 CPU reference checks and `--negative-control` rejection.
       Verify: `make build metallib && cargo test -p metal && make verify && make verify negative-control`
 
-- [ ] **T3 · `crates/server` audio endpoints (`POST /v1/audio/transcriptions`, `POST /v1/audio/alignments`) & `ModelKind::Transcription` / `AudioEngine` seam**
+- [x] **T3 · `crates/server` audio endpoints (`POST /v1/audio/transcriptions`, `POST /v1/audio/alignments`) & `ModelKind::Transcription` / `AudioEngine` seam**
       Blocked by: None
       Owns: `crates/server/Cargo.toml`, `crates/server/src/**`, `crates/server/tests/**`
       Agent: `gemini-4-helium` (`high`)

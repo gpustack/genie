@@ -26,7 +26,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::multipart::MultipartRejection;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive};
@@ -36,10 +37,11 @@ use axum::Router;
 use tokio_stream::Stream;
 
 use crate::anthropic::{self, AnthropicError, AnthropicSseState};
+use crate::audio::{self, DEFAULT_AUDIO_MAX_BODY_BYTES};
 use crate::engine::{
-    CancelToken, DecisionEngine, Engine, EngineError, EngineErrorKind, GenerateParams, Job,
-    ModelKind, ModelRouter, Overloaded, RequestTokenEstimate, ResolveModelError, ResolvedModel,
-    SingleModelRouter, SystemOneImageInput, SystemOneRequest, Usage,
+    AudioEngine, CancelToken, DecisionEngine, Engine, EngineError, EngineErrorKind, GenerateParams,
+    Job, ModelKind, ModelRouter, Overloaded, RequestTokenEstimate, ResolveModelError,
+    ResolvedModel, SingleModelRouter, SystemOneImageInput, SystemOneRequest, Usage,
 };
 use crate::error::ApiError;
 use crate::parsers::{self, Assembler, OutEvent, ToolError};
@@ -64,6 +66,8 @@ pub struct Shared {
     pub router: Arc<dyn ModelRouter>,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_body_bytes: usize,
+    /// Maximum accepted multipart audio upload body size in bytes (`/v1/audio/*`).
+    pub max_audio_body_bytes: usize,
     /// Optional parser output-format override (used by single-model tests).
     output_format_override: Option<parsers::OutputFormat>,
     /// When `true`, reject remote image URLs that resolve to loopback, private,
@@ -94,6 +98,7 @@ impl Shared {
             output_format,
         ));
         Self::with_router(router, limits.max_body_bytes)
+            .with_max_audio_body_bytes(limits.max_audio_body_bytes)
     }
 
     /// Construct shared HTTP state backed by a single [`DecisionEngine`].
@@ -106,6 +111,20 @@ impl Shared {
             engine, model_id, created, limits,
         ));
         Self::with_router(router, limits.max_body_bytes)
+            .with_max_audio_body_bytes(limits.max_audio_body_bytes)
+    }
+
+    /// Construct shared HTTP state backed by a single [`AudioEngine`].
+    pub fn new_audio(engine: Arc<dyn AudioEngine>, model_id: String, limits: Limits) -> Self {
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let router: Arc<dyn ModelRouter> = Arc::new(SingleModelRouter::new_audio(
+            engine, model_id, created, limits,
+        ));
+        Self::with_router(router, limits.max_body_bytes)
+            .with_max_audio_body_bytes(limits.max_audio_body_bytes)
     }
 
     /// Construct shared HTTP state backed by a dynamic multi-model [`ModelRouter`].
@@ -113,12 +132,19 @@ impl Shared {
         Self {
             router,
             max_body_bytes,
+            max_audio_body_bytes: DEFAULT_AUDIO_MAX_BODY_BYTES,
             output_format_override: None,
             block_private_image_urls: false,
             shutdown: AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
         }
+    }
+
+    /// Override the maximum accepted multipart body size for `/v1/audio/*`.
+    pub fn with_max_audio_body_bytes(mut self, max_audio_body_bytes: usize) -> Self {
+        self.max_audio_body_bytes = max_audio_body_bytes;
+        self
     }
 
     /// Reject remote `http(s)://` image URLs resolving to non-public IPs.
@@ -168,6 +194,7 @@ impl Shared {
 /// The router for the text API.
 pub fn router(shared: Arc<Shared>) -> Router {
     let max_body_bytes = shared.max_body_bytes;
+    let max_audio_body_bytes = shared.max_audio_body_bytes;
     let systemone_max_body_bytes = max_body_bytes.max(SYSTEMONE_MAX_BODY_BYTES);
     Router::new()
         .route(
@@ -200,6 +227,18 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 .fallback(systemone_method_not_allowed)
                 .layer(DefaultBodyLimit::max(systemone_max_body_bytes)),
         )
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcriptions_handler)
+                .fallback(audio_method_not_allowed)
+                .layer(DefaultBodyLimit::max(max_audio_body_bytes)),
+        )
+        .route(
+            "/v1/audio/alignments",
+            post(audio_alignments_handler)
+                .fallback(audio_method_not_allowed)
+                .layer(DefaultBodyLimit::max(max_audio_body_bytes)),
+        )
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(
@@ -207,9 +246,36 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 let path = req.uri().path();
                 let is_anthropic = path.starts_with("/v1/messages");
                 let is_systemone = path == "/v1/systemone";
+                let is_audio = path == "/v1/audio/transcriptions" || path == "/v1/audio/alignments";
+                if is_audio {
+                    if let Some(content_length) = req
+                        .headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|text| text.trim().parse::<u64>().ok())
+                    {
+                        if content_length > max_audio_body_bytes as u64 {
+                            return error_response(&ApiError::body_too_large(max_audio_body_bytes));
+                        }
+                    }
+                }
                 let response = next.run(req).await;
-                if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                    if is_systemone {
+                let already_json = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|text| {
+                        text.split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("application/json")
+                    })
+                    .unwrap_or(false);
+                if response.status() == StatusCode::PAYLOAD_TOO_LARGE && !already_json {
+                    if is_audio {
+                        error_response(&ApiError::body_too_large(max_audio_body_bytes))
+                    } else if is_systemone {
                         SystemOneError::body_too_large(systemone_max_body_bytes).into_response()
                     } else {
                         let err = ApiError::body_too_large(max_body_bytes);
@@ -511,6 +577,7 @@ fn model_kind_mismatch_error(model_id: &str, actual: ModelKind, expected: ModelK
     let supported = match actual {
         ModelKind::Generation => "/v1/chat/completions, /v1/responses, or /v1/messages",
         ModelKind::Decision => "/v1/systemone",
+        ModelKind::Transcription => "/v1/audio/transcriptions or /v1/audio/alignments",
     };
     ApiError::invalid_value(
         "model",
@@ -672,12 +739,15 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let starts_in_thinking = request_starts_in_thinking(&params);
     let model_id = resolved.id;
     let created = resolved.created;
-    let Ok(engine) = resolved.runtime.into_generation() else {
-        return error_response(&model_kind_mismatch_error(
-            &model_id,
-            ModelKind::Decision,
-            ModelKind::Generation,
-        ));
+    let engine = match resolved.runtime.into_generation() {
+        Ok(engine) => engine,
+        Err(other) => {
+            return error_response(&model_kind_mismatch_error(
+                &model_id,
+                other.kind(),
+                ModelKind::Generation,
+            ));
+        }
     };
 
     let (receiver, cancel) = match start_generation(
@@ -752,13 +822,16 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let params = request.into_generate();
     let starts_in_thinking = request_starts_in_thinking(&params);
     let model = resolved.id;
-    let Ok(engine) = resolved.runtime.into_generation() else {
-        return AnthropicError::from_api_error(&model_kind_mismatch_error(
-            &model,
-            ModelKind::Decision,
-            ModelKind::Generation,
-        ))
-        .into_response();
+    let engine = match resolved.runtime.into_generation() {
+        Ok(engine) => engine,
+        Err(other) => {
+            return AnthropicError::from_api_error(&model_kind_mismatch_error(
+                &model,
+                other.kind(),
+                ModelKind::Generation,
+            ))
+            .into_response();
+        }
     };
 
     let (receiver, cancel) = match start_generation(
@@ -891,12 +964,15 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     let starts_in_thinking = request_starts_in_thinking(&params);
     let created_at = resolved.created;
     let model = resolved.id;
-    let Ok(engine) = resolved.runtime.into_generation() else {
-        return error_response(&model_kind_mismatch_error(
-            &model,
-            ModelKind::Decision,
-            ModelKind::Generation,
-        ));
+    let engine = match resolved.runtime.into_generation() {
+        Ok(engine) => engine,
+        Err(other) => {
+            return error_response(&model_kind_mismatch_error(
+                &model,
+                other.kind(),
+                ModelKind::Generation,
+            ));
+        }
     };
 
     let (receiver, cancel) = match start_generation(
@@ -1003,13 +1079,16 @@ async fn systemone_handler(
             Err(error) => return SystemOneError::from_api_error(&error).into_response(),
         };
     let model_id = resolved.id;
-    let Ok(decision_engine) = resolved.runtime.into_decision() else {
-        return SystemOneError::from_api_error(&model_kind_mismatch_error(
-            &model_id,
-            ModelKind::Generation,
-            ModelKind::Decision,
-        ))
-        .into_response();
+    let decision_engine = match resolved.runtime.into_decision() {
+        Ok(engine) => engine,
+        Err(other) => {
+            return SystemOneError::from_api_error(&model_kind_mismatch_error(
+                &model_id,
+                other.kind(),
+                ModelKind::Decision,
+            ))
+            .into_response();
+        }
     };
 
     let cancel: CancelToken = Arc::new(AtomicBool::new(false));
@@ -2285,6 +2364,176 @@ async fn messages_method_not_allowed(method: Method, uri: Uri) -> Response {
         response.headers_mut().insert(header::ALLOW, value);
     }
     response
+}
+
+async fn audio_transcriptions_handler(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Response {
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return error_response(&ApiError::shutting_down());
+    }
+    if let Err(error) = audio::validate_multipart_content_type(&headers) {
+        return error_response(&error);
+    }
+    let mut multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(rejection) => {
+            return error_response(&audio::multipart_rejection_to_api_error(
+                rejection,
+                shared.max_audio_body_bytes,
+            ));
+        }
+    };
+    let parsed =
+        match audio::parse_transcription_multipart(&mut multipart, shared.max_audio_body_bytes)
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(error) => return error_response(&error),
+        };
+    let resolved = match acquire_model_async(
+        &shared,
+        &parsed.request.model,
+        ModelKind::Transcription,
+        RequestTokenEstimate::default,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return error_response(&error),
+    };
+    let model_id = resolved.id;
+    let audio_engine = match resolved.runtime.into_transcription() {
+        Ok(engine) => engine,
+        Err(other) => {
+            return error_response(&model_kind_mismatch_error(
+                &model_id,
+                other.kind(),
+                ModelKind::Transcription,
+            ));
+        }
+    };
+
+    let cancel: CancelToken = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = match WakeCancelGuard::register(Arc::clone(&shared), Arc::clone(&cancel))
+    {
+        Ok(guard) => guard,
+        Err(error) => return error_response(&error),
+    };
+    let lease = resolved.lease;
+    let request = parsed.request;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        audio_engine.transcribe(request, cancel)
+    })
+    .await;
+    cancel_guard.disarm();
+
+    match outcome {
+        Ok(Ok(response)) => {
+            let body = audio::format_transcription_response(
+                &response,
+                parsed.response_format,
+                &parsed.verbose_granularities,
+            );
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, parsed.response_format.content_type())],
+                body,
+            )
+                .into_response()
+        }
+        Ok(Err(engine_err)) => {
+            let shutting_down = shared.shutdown.load(Ordering::SeqCst);
+            error_response(&audio::failure_to_api_error(engine_err, shutting_down))
+        }
+        Err(join_err) => error_response(&ApiError::internal(format!(
+            "the audio engine task failed: {join_err}"
+        ))),
+    }
+}
+
+async fn audio_alignments_handler(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Response {
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return error_response(&ApiError::shutting_down());
+    }
+    if let Err(error) = audio::validate_multipart_content_type(&headers) {
+        return error_response(&error);
+    }
+    let mut multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(rejection) => {
+            return error_response(&audio::multipart_rejection_to_api_error(
+                rejection,
+                shared.max_audio_body_bytes,
+            ));
+        }
+    };
+    let parsed =
+        match audio::parse_alignment_multipart(&mut multipart, shared.max_audio_body_bytes).await {
+            Ok(parsed) => parsed,
+            Err(error) => return error_response(&error),
+        };
+    let resolved = match acquire_model_async(
+        &shared,
+        &parsed.request.model,
+        ModelKind::Transcription,
+        RequestTokenEstimate::default,
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return error_response(&error),
+    };
+    let model_id = resolved.id;
+    let audio_engine = match resolved.runtime.into_transcription() {
+        Ok(engine) => engine,
+        Err(other) => {
+            return error_response(&model_kind_mismatch_error(
+                &model_id,
+                other.kind(),
+                ModelKind::Transcription,
+            ));
+        }
+    };
+
+    let cancel: CancelToken = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = match WakeCancelGuard::register(Arc::clone(&shared), Arc::clone(&cancel))
+    {
+        Ok(guard) => guard,
+        Err(error) => return error_response(&error),
+    };
+    let lease = resolved.lease;
+    let request = parsed.request;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        audio_engine.align(request, cancel)
+    })
+    .await;
+    cancel_guard.disarm();
+
+    match outcome {
+        Ok(Ok(response)) => {
+            json_response(StatusCode::OK, audio::format_alignment_response(&response))
+        }
+        Ok(Err(engine_err)) => {
+            let shutting_down = shared.shutdown.load(Ordering::SeqCst);
+            error_response(&audio::failure_to_api_error(engine_err, shutting_down))
+        }
+        Err(join_err) => error_response(&ApiError::internal(format!(
+            "the audio engine task failed: {join_err}"
+        ))),
+    }
+}
+
+async fn audio_method_not_allowed(method: Method, uri: Uri) -> Response {
+    method_not_allowed(method, uri, "POST").await
 }
 
 async fn systemone_method_not_allowed(method: Method, uri: Uri) -> Response {

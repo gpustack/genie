@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{self, Shared};
-use crate::engine::{DecisionEngine, Engine, ModelRouter};
+use crate::engine::{AudioEngine, DecisionEngine, Engine, ModelRouter};
 use crate::Limits;
 
 /// How long shutdown waits for in-flight requests before abandoning them.
@@ -50,6 +50,19 @@ pub async fn bind_decision(
     config: &ServeConfig,
 ) -> Result<Bound, String> {
     let shared = Arc::new(Shared::new_decision(
+        engine,
+        config.model_id.clone(),
+        config.limits,
+    ));
+    bind_shared(shared, &config.host, config.port).await
+}
+
+/// Bind a listener serving a single [`AudioEngine`] on `/v1/audio/*`.
+pub async fn bind_audio(
+    engine: Arc<dyn AudioEngine>,
+    config: &ServeConfig,
+) -> Result<Bound, String> {
+    let shared = Arc::new(Shared::new_audio(
         engine,
         config.model_id.clone(),
         config.limits,
@@ -161,6 +174,17 @@ pub async fn serve_decision(
     shutdown: CancellationToken,
 ) -> Result<(), String> {
     let bound = bind_decision(engine, config).await?;
+    run(bound, shutdown).await;
+    Ok(())
+}
+
+/// Bind, serve, and tear down a single [`AudioEngine`].
+pub async fn serve_audio(
+    engine: Arc<dyn AudioEngine>,
+    config: &ServeConfig,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
+    let bound = bind_audio(engine, config).await?;
     run(bound, shutdown).await;
     Ok(())
 }

@@ -112,6 +112,10 @@ pub fn failure_to_systemone_error(error: EngineError, shutting_down: bool) -> Sy
         EngineErrorKind::InvalidRequest
         | EngineErrorKind::Unsupported
         | EngineErrorKind::PromptTooLong => SystemOneError::bad_request(error.message),
+        EngineErrorKind::PayloadTooLarge => SystemOneError::new(413, error.message),
+        EngineErrorKind::UnsupportedMediaType => {
+            SystemOneError::unsupported_media_type(error.message)
+        }
         EngineErrorKind::Overloaded => {
             let detail = if error.message.is_empty() {
                 "The server is overloaded or not ready yet.".to_string()

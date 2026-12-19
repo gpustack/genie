@@ -14,6 +14,7 @@
 
 pub mod anthropic;
 pub mod api;
+pub mod audio;
 pub mod control;
 pub mod engine;
 pub mod error;
@@ -26,6 +27,8 @@ pub mod systemone;
 pub mod thinking;
 pub mod timing;
 
+pub use audio::DEFAULT_AUDIO_MAX_BODY_BYTES;
+
 /// Default maximum number of images accepted per request.
 pub const DEFAULT_MAX_IMAGES: usize = 16;
 
@@ -37,6 +40,8 @@ pub struct Limits {
     pub context: usize,
     /// The largest accepted request body in bytes.
     pub max_body_bytes: usize,
+    /// The largest accepted multipart audio upload body in bytes.
+    pub max_audio_body_bytes: usize,
     /// How many stop strings one request may carry.
     pub max_stop_strings: usize,
     /// How many generations the engine runs at once.
@@ -55,6 +60,7 @@ impl Default for Limits {
         Self {
             context: 512,
             max_body_bytes: 1024 * 1024,
+            max_audio_body_bytes: DEFAULT_AUDIO_MAX_BODY_BYTES,
             max_stop_strings: 4,
             max_concurrency: 1,
             max_images: DEFAULT_MAX_IMAGES,

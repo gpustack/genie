@@ -322,11 +322,12 @@ pub struct EngineError {
     pub message: String,
 }
 
-/// The variant of `engine::GenerationError` that triggered a failure.
+/// Categorized engine failure kind returned across generation, decision, and
+/// audio seams.
 ///
-/// The seven variants are a 1:1 mirror of `GenerationError`, so the
-/// adapter can do a structural conversion without string inspection. A
-/// future refactor of `GenerationError` must mirror here.
+/// The core generation variants mirror `engine::GenerationError` so adapters
+/// can convert structurally without string inspection, and the trailing
+/// variants cover admission overload and audio payload/media-type limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EngineErrorKind {
     /// A field is outside the range the engine accepts. Server maps to 400.
@@ -349,6 +350,11 @@ pub enum EngineErrorKind {
     /// The engine queue is full and cannot admit this request right now.
     /// Server maps to 503.
     Overloaded,
+    /// An audio payload exceeded a server or decoder limit (e.g. decoded PCM cap).
+    /// Server maps to 413.
+    PayloadTooLarge,
+    /// An audio container or codec is unsupported. Server maps to 415.
+    UnsupportedMediaType,
 }
 
 impl EngineError {
@@ -432,14 +438,17 @@ pub enum ModelKind {
     Generation,
     /// Non-autoregressive structured decision scoring (`/v1/systemone`).
     Decision,
+    /// Speech-to-text transcription and forced alignment (`/v1/audio/transcriptions`, `/v1/audio/alignments`).
+    Transcription,
 }
 
 impl ModelKind {
-    /// Stable wire identifier (`"generation"` or `"decision"`).
+    /// Stable wire identifier (`"generation"`, `"decision"`, or `"transcription"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Generation => "generation",
             Self::Decision => "decision",
+            Self::Transcription => "transcription",
         }
     }
 
@@ -448,6 +457,7 @@ impl ModelKind {
         match self {
             Self::Generation => &["chat", "responses", "messages"],
             Self::Decision => &["systemone"],
+            Self::Transcription => &["audio_transcriptions", "audio_alignments"],
         }
     }
 }
@@ -599,6 +609,154 @@ pub trait DecisionEngine: Send + Sync {
     fn context_size(&self) -> usize;
 }
 
+/// Transcript formatting style for speech transcription.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptMode {
+    /// Preserve exact spoken form including fillers and disfluencies.
+    #[default]
+    Verbatim,
+    /// Clean normalized transcript text.
+    Clean,
+}
+
+impl TranscriptMode {
+    /// Stable wire identifier (`"verbatim"` or `"clean"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verbatim => "verbatim",
+            Self::Clean => "clean",
+        }
+    }
+}
+
+/// Requested alignment timestamp resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TimestampResolution {
+    /// Fine 10 ms boundary resolution.
+    #[default]
+    #[serde(rename = "10ms")]
+    Ms10,
+    /// Coarse 80 ms encoder-frame resolution.
+    #[serde(rename = "80ms")]
+    Ms80,
+}
+
+impl TimestampResolution {
+    /// Stable wire identifier (`"10ms"` or `"80ms"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ms10 => "10ms",
+            Self::Ms80 => "80ms",
+        }
+    }
+}
+
+/// Granularity of timestamps requested on `POST /v1/audio/transcriptions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimestampGranularity {
+    Word,
+    Segment,
+}
+
+impl TimestampGranularity {
+    /// Stable wire identifier (`"word"` or `"segment"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Word => "word",
+            Self::Segment => "segment",
+        }
+    }
+}
+
+/// One timed word returned by transcription or forced alignment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioWord {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// One timed transcript segment returned by transcription.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioSegment {
+    pub id: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// Validated `POST /v1/audio/transcriptions` request passed to [`AudioEngine::transcribe`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTranscriptionRequest {
+    pub model: String,
+    pub audio: Vec<u8>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    /// Optional ISO-639-1 language code; `None` requests automatic detection.
+    pub language: Option<String>,
+    pub transcript_mode: TranscriptMode,
+    pub temperature: f64,
+    pub timestamp_granularities: Vec<TimestampGranularity>,
+    pub timestamp_resolution: TimestampResolution,
+}
+
+/// Complete response returned by [`AudioEngine::transcribe`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTranscriptionResponse {
+    pub text: String,
+    /// Detected or requested ISO-639-1 language code; `None` renders as `"unknown"`.
+    pub language: Option<String>,
+    pub duration: f64,
+    pub words: Vec<AudioWord>,
+    pub segments: Vec<AudioSegment>,
+}
+
+/// Validated `POST /v1/audio/alignments` request passed to [`AudioEngine::align`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioAlignmentRequest {
+    pub model: String,
+    pub audio: Vec<u8>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub text: String,
+    /// Optional ISO-639-1 language code; `None` requests automatic detection.
+    pub language: Option<String>,
+    pub timestamp_resolution: TimestampResolution,
+}
+
+/// Complete response returned by [`AudioEngine::align`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioAlignmentResponse {
+    pub words: Vec<AudioWord>,
+    pub unaligned_words: Vec<String>,
+    pub alignment_error: Option<String>,
+    pub duration: f64,
+}
+
+/// A resident speech-to-text and forced-alignment model serving `/v1/audio/*`.
+///
+/// Follows [`DecisionEngine`]'s synchronous blocking-thread seam: HTTP handlers
+/// run [`AudioEngine::transcribe`] and [`AudioEngine::align`] inside
+/// `tokio::task::spawn_blocking` and propagate client disconnect or server
+/// shutdown via [`CancelToken`].
+pub trait AudioEngine: Send + Sync {
+    /// Transcribe audio bytes in `request`.
+    fn transcribe(
+        &self,
+        request: AudioTranscriptionRequest,
+        cancel: CancelToken,
+    ) -> Result<AudioTranscriptionResponse, EngineError>;
+
+    /// Force-align `request.text` against audio bytes without running the decoder.
+    fn align(
+        &self,
+        request: AudioAlignmentRequest,
+        cancel: CancelToken,
+    ) -> Result<AudioAlignmentResponse, EngineError>;
+}
+
 /// Typed runtime handle for a resolved, awake model.
 #[derive(Clone)]
 pub enum ModelRuntime {
@@ -606,6 +764,8 @@ pub enum ModelRuntime {
     Generation(Arc<dyn Engine>),
     /// Non-autoregressive decision runtime (`/v1/systemone`).
     Decision(Arc<dyn DecisionEngine>),
+    /// Speech transcription and forced-alignment runtime (`/v1/audio/transcriptions`, `/v1/audio/alignments`).
+    Transcription(Arc<dyn AudioEngine>),
 }
 
 impl ModelRuntime {
@@ -614,6 +774,7 @@ impl ModelRuntime {
         match self {
             Self::Generation(_) => ModelKind::Generation,
             Self::Decision(_) => ModelKind::Decision,
+            Self::Transcription(_) => ModelKind::Transcription,
         }
     }
 
@@ -621,7 +782,7 @@ impl ModelRuntime {
     pub fn as_generation(&self) -> Option<&Arc<dyn Engine>> {
         match self {
             Self::Generation(engine) => Some(engine),
-            Self::Decision(_) => None,
+            Self::Decision(_) | Self::Transcription(_) => None,
         }
     }
 
@@ -629,7 +790,15 @@ impl ModelRuntime {
     pub fn as_decision(&self) -> Option<&Arc<dyn DecisionEngine>> {
         match self {
             Self::Decision(engine) => Some(engine),
-            Self::Generation(_) => None,
+            Self::Generation(_) | Self::Transcription(_) => None,
+        }
+    }
+
+    /// Borrow the [`AudioEngine`] when this handle is [`ModelRuntime::Transcription`].
+    pub fn as_transcription(&self) -> Option<&Arc<dyn AudioEngine>> {
+        match self {
+            Self::Transcription(engine) => Some(engine),
+            Self::Generation(_) | Self::Decision(_) => None,
         }
     }
 
@@ -645,6 +814,14 @@ impl ModelRuntime {
     pub fn into_decision(self) -> Result<Arc<dyn DecisionEngine>, Self> {
         match self {
             Self::Decision(engine) => Ok(engine),
+            other => Err(other),
+        }
+    }
+
+    /// Extract the [`AudioEngine`] when this handle is [`ModelRuntime::Transcription`].
+    pub fn into_transcription(self) -> Result<Arc<dyn AudioEngine>, Self> {
+        match self {
+            Self::Transcription(engine) => Ok(engine),
             other => Err(other),
         }
     }
@@ -688,6 +865,18 @@ impl ModelEntry {
             id: id.into(),
             created,
             kind: ModelKind::Decision,
+            kind_verified: true,
+            limits,
+            output_format: crate::parsers::OutputFormat::QwenXml,
+        }
+    }
+
+    /// Construct metadata for a transcription/alignment model (`/v1/audio/*`).
+    pub fn transcription(id: impl Into<String>, created: u64, limits: crate::Limits) -> Self {
+        Self {
+            id: id.into(),
+            created,
+            kind: ModelKind::Transcription,
             kind_verified: true,
             limits,
             output_format: crate::parsers::OutputFormat::QwenXml,
@@ -751,6 +940,24 @@ impl ResolvedModel {
             id: id.into(),
             created,
             runtime: ModelRuntime::Decision(engine),
+            limits,
+            output_format: crate::parsers::OutputFormat::QwenXml,
+            lease,
+        }
+    }
+
+    /// Construct a resolved transcription/alignment model handle.
+    pub fn transcription(
+        id: impl Into<String>,
+        created: u64,
+        engine: Arc<dyn AudioEngine>,
+        limits: crate::Limits,
+        lease: Option<Box<dyn Send + Sync>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            created,
+            runtime: ModelRuntime::Transcription(engine),
             limits,
             output_format: crate::parsers::OutputFormat::QwenXml,
             lease,
@@ -838,8 +1045,8 @@ pub trait ModelRouter: Send + Sync {
     ) -> Result<ResolvedModel, ResolveModelError>;
 }
 
-/// Static single-model [`ModelRouter`] wrapping either a [`ModelRuntime::Generation`]
-/// or [`ModelRuntime::Decision`] runtime.
+/// Static single-model [`ModelRouter`] wrapping a [`ModelRuntime::Generation`],
+/// [`ModelRuntime::Decision`], or [`ModelRuntime::Transcription`] runtime.
 pub struct SingleModelRouter {
     entry: ModelEntry,
     runtime: ModelRuntime,
@@ -870,6 +1077,19 @@ impl SingleModelRouter {
         Self {
             entry: ModelEntry::decision(model_id, created, limits),
             runtime: ModelRuntime::Decision(engine),
+        }
+    }
+
+    /// Create a static router for one [`AudioEngine`].
+    pub fn new_audio(
+        engine: Arc<dyn AudioEngine>,
+        model_id: String,
+        created: u64,
+        limits: crate::Limits,
+    ) -> Self {
+        Self {
+            entry: ModelEntry::transcription(model_id, created, limits),
+            runtime: ModelRuntime::Transcription(engine),
         }
     }
 }

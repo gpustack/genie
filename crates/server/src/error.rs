@@ -148,6 +148,24 @@ impl ApiError {
         )
     }
 
+    pub fn payload_too_large(detail: impl Into<String>) -> Self {
+        Self::new(
+            413,
+            "invalid_request_error",
+            "request_too_large",
+            detail.into(),
+        )
+    }
+
+    pub fn unsupported_media_type(detail: impl Into<String>) -> Self {
+        Self::new(
+            415,
+            "invalid_request_error",
+            "unsupported_media_type",
+            detail.into(),
+        )
+    }
+
     pub fn headers_too_large() -> Self {
         Self::new(
             431,
