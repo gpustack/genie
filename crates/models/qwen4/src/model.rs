@@ -5806,6 +5806,31 @@ impl Qwen4Model {
     }
 
     /// Encode visual patches through the loaded 27-layer ViT vision tower using
+    /// a reusable [`Qwen4VisionScratchArena`], writing `[merged_rows, out_hidden_size]`
+    /// FP32 visual features into `dst_out` starting at row `dst_row_offset`
+    /// without copying visual features back to host memory.
+    pub fn encode_vision_patches_into_with_arena(
+        &self,
+        arena: &mut Qwen4VisionScratchArena,
+        patches: &[f32],
+        grids: &[VisionGrid],
+        dst_out: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<usize, Qwen4ModelError> {
+        let tower = self.vision.as_ref().ok_or_else(|| {
+            Qwen4ModelError::InvalidSession("vision tower is not loaded".to_owned())
+        })?;
+        Ok(tower.encode_patches_into_with_arena(
+            &self.device,
+            arena,
+            patches,
+            grids,
+            dst_out,
+            dst_row_offset,
+        )?)
+    }
+
+    /// Encode visual patches through the loaded 27-layer ViT vision tower using
     /// a reusable [`Qwen4VisionScratchArena`], returning a freshly allocated
     /// tight GPU [`Buffer`] (`[merged_rows, out_hidden_size]` FP32) and
     /// `merged_rows` without copying visual features back to host memory.
@@ -10650,6 +10675,25 @@ impl Qwen4Model {
     /// `[seg_start .. seg_start + seg_rows)` from strided BF16 `gdn_qzba_bf16`
     /// into FP32 `gdn_delta_out`, handling both `seg_rows >= 16` (direct BF16
     /// strided prep) and short `1 <= seg_rows < 16` segments (`split4 + conv1d + gdn_step`).
+    /// Return `true` when every non-empty segment in `0..total_rows`
+    /// partitioned by `in_loop_checkpoints` has `seg_rows >= 64` (the physical
+    /// `gdn_wy_scan_tensor_c64` block width), allowing segmented in-loop GDN
+    /// prefill to write BF16 `gdn_delta_out` identically to unsplit prefill.
+    fn all_in_loop_gdn_segments_support_wy_bf16(
+        total_rows: usize,
+        in_loop_checkpoints: &[Qwen4InLoopCheckpoint<'_>],
+    ) -> bool {
+        let mut seg_start = 0usize;
+        for ckpt in in_loop_checkpoints {
+            let seg_rows = ckpt.row_end.saturating_sub(seg_start);
+            if seg_rows < 64 {
+                return false;
+            }
+            seg_start = ckpt.row_end;
+        }
+        seg_start == total_rows || (total_rows - seg_start) >= 64
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_gdn_bf16_strided_segment_prep_and_step(
         &self,
@@ -10659,6 +10703,7 @@ impl Qwen4Model {
         seg_start: usize,
         seg_rows: usize,
         qzba_cols: usize,
+        wy_bf16_out: bool,
     ) -> Result<(), Qwen4ModelError> {
         let text = &self.config.text;
         let hk = text.linear_num_key_heads;
@@ -10673,6 +10718,12 @@ impl Qwen4Model {
         let conv_row_bytes = conv_dim * size_of::<f32>();
         let gate_row_bytes = hv * size_of::<f32>();
         let val_row_bytes = val_dim * size_of::<f32>();
+        let delta_elem_bytes = if wy_bf16_out {
+            size_of::<u16>()
+        } else {
+            size_of::<f32>()
+        };
+        let delta_row_bytes = val_dim * delta_elem_bytes;
 
         let qzba_v = self.device.buffer_view(
             &self.scratch.gdn_qzba_bf16,
@@ -10696,8 +10747,8 @@ impl Qwen4Model {
         )?;
         let delta_v = self.device.buffer_view(
             &self.scratch.gdn_delta_out,
-            seg_start * val_row_bytes,
-            seg_rows * val_row_bytes,
+            seg_start * delta_row_bytes,
+            seg_rows * delta_row_bytes,
         )?;
 
         if seg_rows >= 16 {
@@ -10783,6 +10834,14 @@ impl Qwen4Model {
         }
 
         let seg_shape = GdnStepShape::new(seg_rows, hv, dv, dk, hk, key_dim)?;
+        if wy_bf16_out && (seg_rows < 64 || !supports_gdn_wy_tensor_prefill(seg_shape)) {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "encode_gdn_bf16_strided_segment_prep_and_step",
+                detail: format!(
+                    "wy_bf16_out requires seg_rows >= 64 and WY tensor prefill support, got seg_rows={seg_rows}"
+                ),
+            });
+        }
         if seg_rows >= 64 && supports_gdn_wy_tensor_prefill(seg_shape) {
             encode_gdn_wy_tensor_prefill_ext(
                 enc,
@@ -10792,7 +10851,7 @@ impl Qwen4Model {
                 &b_v,
                 &gdn_state.recurrent_state,
                 &delta_v,
-                false,
+                wy_bf16_out,
                 &self.scratch.gdn_wy_workspace,
             )?;
         } else {
@@ -11482,12 +11541,16 @@ impl Qwen4Model {
                             MxuEpilogue::Bf16,
                         )?;
                     }
-                    let single_wy_bf16 =
-                        !has_in_loop && lane_specs.len() == 1 && total_rows >= 48 && {
-                            let full_shape =
-                                GdnStepShape::new(total_rows, hv, dv, dk, hk, key_dim)?;
-                            supports_gdn_wy_tensor_prefill(full_shape)
-                        };
+                    let wy_tensor_supported = lane_specs.len() == 1 && total_rows >= 48 && {
+                        let full_shape = GdnStepShape::new(total_rows, hv, dv, dk, hk, key_dim)?;
+                        supports_gdn_wy_tensor_prefill(full_shape)
+                    };
+                    let wy_bf16_out = wy_tensor_supported
+                        && (!has_in_loop
+                            || Self::all_in_loop_gdn_segments_support_wy_bf16(
+                                total_rows,
+                                in_loop_checkpoints,
+                            ));
                     let qzba_row_bytes = qzba_cols * size_of::<u16>();
                     let conv_row_bytes = conv_dim * size_of::<f32>();
                     let gate_row_bytes = hv * size_of::<f32>();
@@ -11506,7 +11569,13 @@ impl Qwen4Model {
                         for ckpt in in_loop_checkpoints {
                             let seg_rows = ckpt.row_end - seg_start;
                             self.encode_gdn_bf16_strided_segment_prep_and_step(
-                                enc, gdn, gdn_state, seg_start, seg_rows, qzba_cols,
+                                enc,
+                                gdn,
+                                gdn_state,
+                                seg_start,
+                                seg_rows,
+                                qzba_cols,
+                                wy_bf16_out,
                             )?;
                             sessions[spec.lane_idx].encode_gpu_gdn_layer_capture_at(
                                 enc,
@@ -11523,6 +11592,7 @@ impl Qwen4Model {
                                 seg_start,
                                 total_rows - seg_start,
                                 qzba_cols,
+                                wy_bf16_out,
                             )?;
                         }
                     } else {
@@ -11579,7 +11649,7 @@ impl Qwen4Model {
                                 });
                             }
                             let lane_shape = GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?;
-                            if single_wy_bf16 {
+                            if wy_bf16_out {
                                 encode_gdn_wy_tensor_prefill_ext(
                                     enc,
                                     lane_shape,
@@ -11623,7 +11693,7 @@ impl Qwen4Model {
                             }
                         }
                     }
-                    let delta_bf16 = single_wy_bf16;
+                    let delta_bf16 = wy_bf16_out;
                     let out_epilogue = if want_bf16_branch {
                         MxuEpilogue::Bf16
                     } else {
@@ -11820,12 +11890,18 @@ impl Qwen4Model {
                                     true,
                                 )?;
                             }
-                            let single_wy_bf16 =
-                                !has_in_loop && lane_specs.len() == 1 && total_rows >= 48 && {
+                            let wy_tensor_supported =
+                                lane_specs.len() == 1 && total_rows >= 48 && {
                                     let full_shape =
                                         GdnStepShape::new(total_rows, hv, dv, dk, hk, key_dim)?;
                                     supports_gdn_wy_tensor_prefill(full_shape)
                                 };
+                            let wy_bf16_out = wy_tensor_supported
+                                && (!has_in_loop
+                                    || Self::all_in_loop_gdn_segments_support_wy_bf16(
+                                        total_rows,
+                                        in_loop_checkpoints,
+                                    ));
                             let qzba_row_bytes = qzba_cols * size_of::<u16>();
                             let conv_row_bytes = conv_dim * size_of::<f32>();
                             let gate_row_bytes = hv * size_of::<f32>();
@@ -11844,7 +11920,13 @@ impl Qwen4Model {
                                 for ckpt in in_loop_checkpoints {
                                     let seg_rows = ckpt.row_end - seg_start;
                                     self.encode_gdn_bf16_strided_segment_prep_and_step(
-                                        enc, gdn, gdn_state, seg_start, seg_rows, qzba_cols,
+                                        enc,
+                                        gdn,
+                                        gdn_state,
+                                        seg_start,
+                                        seg_rows,
+                                        qzba_cols,
+                                        wy_bf16_out,
                                     )?;
                                     sessions[spec.lane_idx].encode_gpu_gdn_layer_capture_at(
                                         enc,
@@ -11861,6 +11943,7 @@ impl Qwen4Model {
                                         seg_start,
                                         total_rows - seg_start,
                                         qzba_cols,
+                                        wy_bf16_out,
                                     )?;
                                 }
                             } else {
@@ -11920,7 +12003,7 @@ impl Qwen4Model {
                                     }
                                     let lane_shape =
                                         GdnStepShape::new(spec.rows, hv, dv, dk, hk, key_dim)?;
-                                    if single_wy_bf16 {
+                                    if wy_bf16_out {
                                         encode_gdn_wy_tensor_prefill_ext(
                                             enc,
                                             lane_shape,
@@ -11975,7 +12058,7 @@ impl Qwen4Model {
                                 dv,
                                 text.rms_norm_eps,
                                 &self.scratch.gdn_delta_out,
-                                single_wy_bf16,
+                                wy_bf16_out,
                                 &self.scratch.gdn_qzba_bf16,
                                 Some((conv_dim, qzba_cols)),
                                 &gdn.norm_weight,

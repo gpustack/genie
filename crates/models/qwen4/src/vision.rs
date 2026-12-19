@@ -14,12 +14,19 @@ use std::mem::size_of;
 
 use metal::nn::loop_ops::{encode_add_f32, ADD_VEC4_F32_KERNEL};
 use metal::nn::{
-    encode_vision_axial_rope, encode_vision_bias, encode_vision_gelu, encode_vision_layer_norm,
-    encode_vision_segment_attention, required_linear_kernels, Buffer, Device, GpuError,
+    encode_bf16_matmul_tensor_epilogue, encode_f32_to_bf16, encode_vision_axial_rope,
+    encode_vision_bias, encode_vision_gelu, encode_vision_layer_norm,
+    encode_vision_layer_norm_bf16, encode_vision_qkv_rope_bf16, encode_vision_segment_attention,
+    encode_vision_segment_attention_tensor_fast, required_linear_kernels, Buffer, Device, GpuError,
     HardwareTier, VisionAttentionShape, VisionBiasShape, VisionError as MetalVisionError,
-    VisionNormShape, VisionRopeShape, WeightFormat, VISION_AXIAL_ROPE_KERNEL, VISION_BIAS_KERNEL,
-    VISION_GELU_EXACT_KERNEL, VISION_GELU_TANH_KERNEL, VISION_LAYER_NORM_KERNEL,
-    VISION_SEG_ATTENTION_KERNEL,
+    VisionNormShape, VisionRopeShape, WeightFormat, BF16_TENSOR_BIAS_BF16_KERNEL,
+    BF16_TENSOR_BIAS_F32_KERNEL, BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL,
+    BF16_TENSOR_BIAS_GELU_TANH_BF16_KERNEL, BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL,
+    F32_TO_BF16_KERNEL, VISION_AXIAL_ROPE_KERNEL, VISION_BIAS_KERNEL, VISION_GELU_EXACT_KERNEL,
+    VISION_GELU_TANH_KERNEL, VISION_LAYER_NORM_BF16_KERNEL, VISION_LAYER_NORM_KERNEL,
+    VISION_QKV_ROPE_BF16_KERNEL, VISION_ROPE_THETA, VISION_SEG_ATTENTION_KERNEL,
+    VISION_SEG_ATTENTION_TENSOR_FAST_D64_KERNEL, VISION_SEG_ATTENTION_TENSOR_FAST_D72_KERNEL,
+    VISION_SEG_ATTENTION_TENSOR_KERNELS,
 };
 
 use crate::config::Qwen4VisionConfig;
@@ -749,17 +756,48 @@ pub fn required_vision_kernels(tier: HardwareTier) -> Vec<&'static str> {
         ADD_F32_KERNEL,
         ADD_VEC4_F32_KERNEL,
     ];
-    for k in required_linear_kernels(&[WeightFormat::Bf16], tier, false) {
+    let mut push_unique = |k: &'static str| {
         if !kernels.contains(&k) {
             kernels.push(k);
+        }
+    };
+    for k in required_linear_kernels(&[WeightFormat::Bf16], tier, false) {
+        push_unique(k);
+    }
+    if matches!(tier, HardwareTier::TensorOps) {
+        for &k in VISION_SEG_ATTENTION_TENSOR_KERNELS {
+            push_unique(k);
+        }
+        for k in [
+            VISION_LAYER_NORM_BF16_KERNEL,
+            VISION_QKV_ROPE_BF16_KERNEL,
+            VISION_SEG_ATTENTION_TENSOR_FAST_D64_KERNEL,
+            VISION_SEG_ATTENTION_TENSOR_FAST_D72_KERNEL,
+            BF16_TENSOR_BIAS_BF16_KERNEL,
+            BF16_TENSOR_BIAS_F32_KERNEL,
+            BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL,
+            BF16_TENSOR_BIAS_GELU_TANH_BF16_KERNEL,
+            BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL,
+            F32_TO_BF16_KERNEL,
+        ] {
+            push_unique(k);
         }
     }
     kernels
 }
 
+fn bf16_weight_buffer(weight: &GpuLinearWeight) -> Option<&Buffer> {
+    match weight {
+        GpuLinearWeight::Bf16 { weight, .. } => Some(weight),
+        _ => None,
+    }
+}
+
 struct VisionBlockGpuWeights {
     norm1_weight: Buffer,
     norm1_bias: Buffer,
+    qkv_weight: Buffer,
+    qkv_bias: Buffer,
     q_weight: GpuLinearWeight,
     k_weight: GpuLinearWeight,
     v_weight: GpuLinearWeight,
@@ -857,6 +895,7 @@ pub struct Qwen4VisionScratchArena {
     patch_buf: Option<Buffer>,
     pos_embed_buf: Option<Buffer>,
     pos_coord_buf: Option<Buffer>,
+    cu_seqlens_buf: Option<Buffer>,
     // GPU ViT block & spatial-merger intermediate buffers
     x_buf: Option<Buffer>,
     norm_buf: Option<Buffer>,
@@ -907,6 +946,7 @@ impl Qwen4VisionScratchArena {
             &self.patch_buf,
             &self.pos_embed_buf,
             &self.pos_coord_buf,
+            &self.cu_seqlens_buf,
             &self.x_buf,
             &self.norm_buf,
             &self.q_buf,
@@ -1004,6 +1044,10 @@ impl Qwen4VisionTower {
             let (_, fc2_bytes) =
                 read_vision_bf16_bytes(weights, &format!("{p}.mlp.linear_fc2.weight"))?;
 
+            let qkv_weight_buf = device.buffer_from_bytes(&qkv_bytes)?;
+            let qkv_bias_buf = buffer_from_f32(device, &qkv_bias)?;
+            let bias_arm_bytes = hidden * size_of::<f32>();
+
             blocks.push(VisionBlockGpuWeights {
                 norm1_weight: buffer_from_f32(
                     device,
@@ -1016,21 +1060,23 @@ impl Qwen4VisionTower {
                 q_weight: GpuLinearWeight::Bf16 {
                     out_features: hidden,
                     in_features: hidden,
-                    weight: device.buffer_from_bytes(&qkv_bytes[0..arm_bytes])?,
+                    weight: device.buffer_view(&qkv_weight_buf, 0, arm_bytes)?,
                 },
                 k_weight: GpuLinearWeight::Bf16 {
                     out_features: hidden,
                     in_features: hidden,
-                    weight: device.buffer_from_bytes(&qkv_bytes[arm_bytes..2 * arm_bytes])?,
+                    weight: device.buffer_view(&qkv_weight_buf, arm_bytes, arm_bytes)?,
                 },
                 v_weight: GpuLinearWeight::Bf16 {
                     out_features: hidden,
                     in_features: hidden,
-                    weight: device.buffer_from_bytes(&qkv_bytes[2 * arm_bytes..3 * arm_bytes])?,
+                    weight: device.buffer_view(&qkv_weight_buf, 2 * arm_bytes, arm_bytes)?,
                 },
-                q_bias: buffer_from_f32(device, &qkv_bias[0..hidden])?,
-                k_bias: buffer_from_f32(device, &qkv_bias[hidden..2 * hidden])?,
-                v_bias: buffer_from_f32(device, &qkv_bias[2 * hidden..3 * hidden])?,
+                q_bias: device.buffer_view(&qkv_bias_buf, 0, bias_arm_bytes)?,
+                k_bias: device.buffer_view(&qkv_bias_buf, bias_arm_bytes, bias_arm_bytes)?,
+                v_bias: device.buffer_view(&qkv_bias_buf, 2 * bias_arm_bytes, bias_arm_bytes)?,
+                qkv_weight: qkv_weight_buf,
+                qkv_bias: qkv_bias_buf,
                 proj_weight: GpuLinearWeight::Bf16 {
                     out_features: hidden,
                     in_features: hidden,
@@ -1133,25 +1179,36 @@ impl Qwen4VisionTower {
                 })
             };
 
+        let arm_bytes = hidden * hidden * size_of::<u16>();
+        let bias_arm_bytes = hidden * size_of::<f32>();
         let mut blocks = Vec::with_capacity(weights.blocks.len());
         for b in &weights.blocks {
+            let qkv_weight_buf =
+                device.buffer_from_bytes(&f32_slice_to_bf16_bytes(&b.qkv_weight))?;
+            let qkv_bias_buf = buffer_from_f32(device, &b.qkv_bias)?;
             blocks.push(VisionBlockGpuWeights {
                 norm1_weight: buffer_from_f32(device, &b.norm1_weight)?,
                 norm1_bias: buffer_from_f32(device, &b.norm1_bias)?,
-                q_weight: upload_bf16(hidden, hidden, &b.qkv_weight[0..hidden * hidden])?,
-                k_weight: upload_bf16(
-                    hidden,
-                    hidden,
-                    &b.qkv_weight[hidden * hidden..2 * hidden * hidden],
-                )?,
-                v_weight: upload_bf16(
-                    hidden,
-                    hidden,
-                    &b.qkv_weight[2 * hidden * hidden..3 * hidden * hidden],
-                )?,
-                q_bias: buffer_from_f32(device, &b.qkv_bias[0..hidden])?,
-                k_bias: buffer_from_f32(device, &b.qkv_bias[hidden..2 * hidden])?,
-                v_bias: buffer_from_f32(device, &b.qkv_bias[2 * hidden..3 * hidden])?,
+                q_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: hidden,
+                    weight: device.buffer_view(&qkv_weight_buf, 0, arm_bytes)?,
+                },
+                k_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: hidden,
+                    weight: device.buffer_view(&qkv_weight_buf, arm_bytes, arm_bytes)?,
+                },
+                v_weight: GpuLinearWeight::Bf16 {
+                    out_features: hidden,
+                    in_features: hidden,
+                    weight: device.buffer_view(&qkv_weight_buf, 2 * arm_bytes, arm_bytes)?,
+                },
+                q_bias: device.buffer_view(&qkv_bias_buf, 0, bias_arm_bytes)?,
+                k_bias: device.buffer_view(&qkv_bias_buf, bias_arm_bytes, bias_arm_bytes)?,
+                v_bias: device.buffer_view(&qkv_bias_buf, 2 * bias_arm_bytes, bias_arm_bytes)?,
+                qkv_weight: qkv_weight_buf,
+                qkv_bias: qkv_bias_buf,
                 proj_weight: upload_bf16(hidden, hidden, &b.proj_weight)?,
                 proj_bias: buffer_from_f32(device, &b.proj_bias)?,
                 norm2_weight: buffer_from_f32(device, &b.norm2_weight)?,
@@ -1317,6 +1374,277 @@ impl Qwen4VisionTower {
         build_2d_axial_positions_u32_into(&self.config, grids, &mut arena.pos_coord_host);
         let cu_seqlens = build_cu_seqlens(grids);
         let segments = cu_seqlens.len() - 1;
+
+        let fast_attn_kernel = match head_dim {
+            64 => Some((VISION_SEG_ATTENTION_TENSOR_FAST_D64_KERNEL, 64usize)),
+            72 => Some((VISION_SEG_ATTENTION_TENSOR_FAST_D72_KERNEL, 80usize)),
+            _ => None,
+        };
+        let use_metal4_fused = device.supports_vision_tensor_fast_path()
+            && fast_attn_kernel
+                .is_some_and(|(k, _)| device.max_threads_per_threadgroup(k).is_some())
+            && (self.config.rope_theta - f64::from(VISION_ROPE_THETA)).abs() <= 1e-3
+            && patch_dim.is_multiple_of(16)
+            && hidden.is_multiple_of(16)
+            && inter.is_multiple_of(16)
+            && merger_width.is_multiple_of(16)
+            && out_hidden.is_multiple_of(16)
+            && bf16_weight_buffer(&self.patch_weight).is_some()
+            && bf16_weight_buffer(&self.merger_fc1_weight).is_some()
+            && bf16_weight_buffer(&self.merger_fc2_weight).is_some()
+            && self.blocks.iter().all(|b| {
+                bf16_weight_buffer(&b.proj_weight).is_some()
+                    && bf16_weight_buffer(&b.fc1_weight).is_some()
+                    && bf16_weight_buffer(&b.fc2_weight).is_some()
+            });
+
+        if use_metal4_fused {
+            let dq = fast_attn_kernel.expect("checked above").1;
+            let padded_64 = rows.next_multiple_of(64);
+            let padded_128 = rows.next_multiple_of(128);
+            let merged_padded_64 = merged_rows.next_multiple_of(64);
+            let hidden_bytes = rows * hidden * size_of::<f32>();
+            let act_bytes = padded_64.max(merged_padded_64)
+                * patch_dim.max(3 * hidden).max(inter).max(merger_width)
+                * size_of::<u16>();
+            let norm_bytes = (padded_64 * hidden * size_of::<u16>())
+                .max(merged_padded_64 * merger_width * size_of::<u16>())
+                .max(hidden_bytes);
+            let qkv_plane_bytes = heads * padded_128 * dq * size_of::<u16>();
+            let fc1_bf16_bytes = padded_64 * (3 * hidden).max(inter) * size_of::<u16>();
+
+            let alloc_cnt = &mut arena.allocation_count;
+            let patch_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.patch_buf,
+                alloc_cnt,
+                device,
+                rows * patch_dim * size_of::<f32>(),
+            )?;
+            patch_buf.write_f32(patches)?;
+            let pos_coord_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.pos_coord_buf,
+                alloc_cnt,
+                device,
+                rows * 2 * size_of::<u32>(),
+            )?;
+            pos_coord_buf.write_u32(&arena.pos_coord_host)?;
+            let cu_seqlens_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.cu_seqlens_buf,
+                alloc_cnt,
+                device,
+                cu_seqlens.len() * size_of::<u32>(),
+            )?;
+            cu_seqlens_buf.write_u32(&cu_seqlens)?;
+            let x_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.x_buf,
+                alloc_cnt,
+                device,
+                hidden_bytes,
+            )?;
+            x_buf.write_f32(&arena.pos_embed_host)?;
+            let norm_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.norm_buf,
+                alloc_cnt,
+                device,
+                norm_bytes,
+            )?;
+            let q_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.q_buf,
+                alloc_cnt,
+                device,
+                qkv_plane_bytes,
+            )?;
+            let k_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.k_buf,
+                alloc_cnt,
+                device,
+                qkv_plane_bytes,
+            )?;
+            let v_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.v_buf,
+                alloc_cnt,
+                device,
+                qkv_plane_bytes,
+            )?;
+            let proj_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.proj_buf,
+                alloc_cnt,
+                device,
+                hidden_bytes,
+            )?;
+            let fc1_buf = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.fc1_buf,
+                alloc_cnt,
+                device,
+                fc1_bf16_bytes,
+            )?;
+            let act_scratch = Qwen4VisionScratchArena::ensure_slot(
+                &mut arena.act_scratch,
+                alloc_cnt,
+                device,
+                act_bytes,
+            )?;
+
+            let norm_shape = VisionNormShape::new(rows, hidden)?;
+            let attn_shape = VisionAttentionShape::new(rows, heads, head_dim, segments)?;
+            let patch_w_buf = bf16_weight_buffer(&self.patch_weight).expect("checked above");
+            let m_fc1_w_buf = bf16_weight_buffer(&self.merger_fc1_weight).expect("checked above");
+            let m_fc2_w_buf = bf16_weight_buffer(&self.merger_fc2_weight).expect("checked above");
+
+            let enc = device.encode()?;
+            // 1. Patch embed + bias + residual add onto uploaded `pos_embed` in `x_buf`.
+            encode_f32_to_bf16(&enc, patch_buf, act_scratch, rows, patch_dim)?;
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL,
+                rows,
+                hidden,
+                patch_dim,
+                act_scratch,
+                patch_w_buf,
+                &self.patch_bias,
+                x_buf,
+            )?;
+
+            // 2. ViT blocks (8 fused Metal 4 dispatches per block).
+            for block in &self.blocks {
+                let proj_w_buf = bf16_weight_buffer(&block.proj_weight).expect("checked above");
+                let fc1_w_buf = bf16_weight_buffer(&block.fc1_weight).expect("checked above");
+                let fc2_w_buf = bf16_weight_buffer(&block.fc2_weight).expect("checked above");
+
+                encode_vision_layer_norm_bf16(
+                    &enc,
+                    norm_shape,
+                    x_buf,
+                    &block.norm1_weight,
+                    &block.norm1_bias,
+                    norm_buf,
+                    VISION_NORM_EPS,
+                )?;
+                encode_bf16_matmul_tensor_epilogue(
+                    &enc,
+                    BF16_TENSOR_BIAS_BF16_KERNEL,
+                    rows,
+                    3 * hidden,
+                    hidden,
+                    norm_buf,
+                    &block.qkv_weight,
+                    &block.qkv_bias,
+                    fc1_buf,
+                )?;
+                encode_vision_qkv_rope_bf16(
+                    &enc,
+                    rows,
+                    heads,
+                    head_dim,
+                    fc1_buf,
+                    pos_coord_buf,
+                    q_buf,
+                    k_buf,
+                    v_buf,
+                )?;
+                encode_vision_segment_attention_tensor_fast(
+                    &enc,
+                    attn_shape,
+                    q_buf,
+                    k_buf,
+                    v_buf,
+                    cu_seqlens_buf,
+                    fc1_buf,
+                )?;
+                encode_bf16_matmul_tensor_epilogue(
+                    &enc,
+                    BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL,
+                    rows,
+                    hidden,
+                    hidden,
+                    fc1_buf,
+                    proj_w_buf,
+                    &block.proj_bias,
+                    x_buf,
+                )?;
+
+                encode_vision_layer_norm_bf16(
+                    &enc,
+                    norm_shape,
+                    x_buf,
+                    &block.norm2_weight,
+                    &block.norm2_bias,
+                    norm_buf,
+                    VISION_NORM_EPS,
+                )?;
+                encode_bf16_matmul_tensor_epilogue(
+                    &enc,
+                    BF16_TENSOR_BIAS_GELU_TANH_BF16_KERNEL,
+                    rows,
+                    inter,
+                    hidden,
+                    norm_buf,
+                    fc1_w_buf,
+                    &block.fc1_bias,
+                    fc1_buf,
+                )?;
+                encode_bf16_matmul_tensor_epilogue(
+                    &enc,
+                    BF16_TENSOR_BIAS_RESIDUAL_F32_KERNEL,
+                    rows,
+                    hidden,
+                    inter,
+                    fc1_buf,
+                    fc2_w_buf,
+                    &block.fc2_bias,
+                    x_buf,
+                )?;
+            }
+
+            // 3. Spatial 2x2 merger honoring `merged_rows % 64` zero-padding invariant.
+            if merged_rows.is_multiple_of(64) {
+                encode_vision_layer_norm_bf16(
+                    &enc,
+                    norm_shape,
+                    x_buf,
+                    &self.merger_norm_weight,
+                    &self.merger_norm_bias,
+                    norm_buf,
+                    VISION_NORM_EPS,
+                )?;
+            } else {
+                encode_vision_layer_norm(
+                    &enc,
+                    norm_shape,
+                    x_buf,
+                    &self.merger_norm_weight,
+                    &self.merger_norm_bias,
+                    proj_buf,
+                    VISION_NORM_EPS,
+                )?;
+                encode_f32_to_bf16(&enc, proj_buf, norm_buf, merged_rows, merger_width)?;
+            }
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_GELU_ERF_BF16_KERNEL,
+                merged_rows,
+                merger_width,
+                merger_width,
+                norm_buf,
+                m_fc1_w_buf,
+                &self.merger_fc1_bias,
+                act_scratch,
+            )?;
+            encode_bf16_matmul_tensor_epilogue(
+                &enc,
+                BF16_TENSOR_BIAS_F32_KERNEL,
+                merged_rows,
+                out_hidden,
+                merger_width,
+                act_scratch,
+                m_fc2_w_buf,
+                &self.merger_fc2_bias,
+                &out_view,
+            )?;
+            enc.finish()?;
+            return Ok(merged_rows);
+        }
 
         let max_k = patch_dim.max(hidden).max(inter).max(merger_width);
         let max_rows = rows.max(merged_rows);
@@ -1941,5 +2269,164 @@ mod tests {
             ),
             0.0
         );
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_metal4_fused_vit_d64_and_d72_multi_image_parity_and_zero_alloc() {
+        let probe = Device::open(&[]).expect("open metal device");
+        let tier = HardwareTier::from_device(&probe);
+        let device = Device::open(&required_vision_kernels(tier)).expect("open vision device");
+
+        for &head_dim in &[64usize, 72usize] {
+            let cfg = Qwen4VisionConfig {
+                model_type: "qwen4_moe_vision".to_owned(),
+                depth: 2,
+                hidden_size: 2 * head_dim,
+                num_heads: 2,
+                intermediate_size: 4 * head_dim,
+                out_hidden_size: 64,
+                patch_size: 4,
+                temporal_patch_size: 2,
+                spatial_merge_size: 2,
+                in_channels: 3,
+                num_position_embeddings: 16,
+                hidden_act: "gelu_pytorch_tanh".to_owned(),
+                rope_theta: 10_000.0,
+            };
+            let weights = tiny_vision_weights(&cfg);
+            let patch_dim = cfg.patch_dim().unwrap();
+            let out_hidden = cfg.out_hidden_size;
+            let tower = Qwen4VisionTower::from_cpu_weights(&device, cfg.clone(), &weights).unwrap();
+
+            // 1. Multi-image batch with `merged_rows == 64` (multiple of 64) + 3 segments.
+            let grids_aligned = [
+                VisionGrid::new(1, 8, 16, cfg.spatial_merge_size).unwrap(),
+                VisionGrid::new(1, 8, 8, cfg.spatial_merge_size).unwrap(),
+                VisionGrid::new(1, 8, 8, cfg.spatial_merge_size).unwrap(),
+            ];
+            let rows_aligned: usize = grids_aligned.iter().map(|g| g.patch_rows()).sum();
+            let merged_aligned: usize = grids_aligned
+                .iter()
+                .map(|g| g.merged_rows(cfg.spatial_merge_size))
+                .sum();
+            assert_eq!(merged_aligned, 64);
+            let patches_aligned = det_vec(rows_aligned * patch_dim, 2100 + head_dim as u64, 0.45);
+            let cpu_aligned =
+                vision_forward_cpu(&cfg, &weights, &patches_aligned, &grids_aligned).unwrap();
+
+            let mut arena = Qwen4VisionScratchArena::new();
+            let (gpu_aligned_buf, n_aligned) = tower
+                .encode_patches_to_buffer_with_arena(
+                    &device,
+                    &mut arena,
+                    &patches_aligned,
+                    &grids_aligned,
+                )
+                .unwrap();
+            assert_eq!(n_aligned, merged_aligned);
+            let gpu_aligned = read_buffer_f32(&gpu_aligned_buf, n_aligned * out_hidden).unwrap();
+            let diff_aligned = max_abs_diff(&gpu_aligned, &cpu_aligned);
+            let max_ref_aligned = cpu_aligned.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let cos_aligned = {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&a, &b) in gpu_aligned.iter().zip(&cpu_aligned) {
+                    dot += f64::from(a) * f64::from(b);
+                    na += f64::from(a) * f64::from(a);
+                    nb += f64::from(b) * f64::from(b);
+                }
+                dot / (na.sqrt() * nb.sqrt())
+            };
+            assert!(
+                cos_aligned >= 0.9999 && diff_aligned <= (max_ref_aligned * 0.015).max(1e-2),
+                "Metal 4 fused ViT d={head_dim} aligned (64 merged) CPU vs GPU: diff={diff_aligned}, max_ref={max_ref_aligned}, cos={cos_aligned}"
+            );
+
+            // Reset allocation count after warming on the largest batch (`256` patch rows, `3` segments).
+            arena.reset_allocation_count();
+
+            // 2. Multi-image batch with `merged_rows == 24` (`!merged_rows.is_multiple_of(64)`).
+            let grids_unaligned = [
+                VisionGrid::new(1, 8, 8, cfg.spatial_merge_size).unwrap(),
+                VisionGrid::new(1, 4, 8, cfg.spatial_merge_size).unwrap(),
+            ];
+            let p0 = det_vec(
+                grids_unaligned[0].patch_rows() * patch_dim,
+                2200 + head_dim as u64,
+                0.45,
+            );
+            let p1 = det_vec(
+                grids_unaligned[1].patch_rows() * patch_dim,
+                2300 + head_dim as u64,
+                0.45,
+            );
+            let mut patches_unaligned = p0.clone();
+            patches_unaligned.extend_from_slice(&p1);
+            let cpu_unaligned =
+                vision_forward_cpu(&cfg, &weights, &patches_unaligned, &grids_unaligned).unwrap();
+
+            let (gpu_unaligned_buf, n_unaligned) = tower
+                .encode_patches_to_buffer_with_arena(
+                    &device,
+                    &mut arena,
+                    &patches_unaligned,
+                    &grids_unaligned,
+                )
+                .unwrap();
+            assert_eq!(n_unaligned, 24);
+            assert_eq!(
+                arena.allocation_count(),
+                0,
+                "steady-state smaller unaligned batch must incur 0 arena allocations (d={head_dim})"
+            );
+            let gpu_unaligned =
+                read_buffer_f32(&gpu_unaligned_buf, n_unaligned * out_hidden).unwrap();
+            let diff_unaligned = max_abs_diff(&gpu_unaligned, &cpu_unaligned);
+            let max_ref_unaligned = cpu_unaligned.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let cos_unaligned = {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&a, &b) in gpu_unaligned.iter().zip(&cpu_unaligned) {
+                    dot += f64::from(a) * f64::from(b);
+                    na += f64::from(a) * f64::from(a);
+                    nb += f64::from(b) * f64::from(b);
+                }
+                dot / (na.sqrt() * nb.sqrt())
+            };
+            assert!(
+                cos_unaligned >= 0.9999 && diff_unaligned <= (max_ref_unaligned * 0.015).max(1e-2),
+                "Metal 4 fused ViT d={head_dim} unaligned (24 merged) CPU vs GPU: diff={diff_unaligned}, max_ref={max_ref_unaligned}, cos={cos_unaligned}"
+            );
+
+            // 3. Multi-image batched segments must isolate and match single-image GPU runs.
+            let (gpu_s0_buf, n0) = tower
+                .encode_patches_to_buffer_with_arena(
+                    &device,
+                    &mut arena,
+                    &p0,
+                    &[grids_unaligned[0]],
+                )
+                .unwrap();
+            let (gpu_s1_buf, n1) = tower
+                .encode_patches_to_buffer_with_arena(
+                    &device,
+                    &mut arena,
+                    &p1,
+                    &[grids_unaligned[1]],
+                )
+                .unwrap();
+            assert_eq!(arena.allocation_count(), 0);
+            let gpu_s0 = read_buffer_f32(&gpu_s0_buf, n0 * out_hidden).unwrap();
+            let gpu_s1 = read_buffer_f32(&gpu_s1_buf, n1 * out_hidden).unwrap();
+            let diff_s0 = max_abs_diff(&gpu_unaligned[..n0 * out_hidden], &gpu_s0);
+            let diff_s1 = max_abs_diff(&gpu_unaligned[n0 * out_hidden..], &gpu_s1);
+            assert!(
+                diff_s0 <= 1e-4 && diff_s1 <= 1e-4,
+                "multi-image segment isolation drift (d={head_dim}): seg0={diff_s0:.6e}, seg1={diff_s1:.6e}"
+            );
+        }
     }
 }

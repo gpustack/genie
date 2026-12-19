@@ -1638,9 +1638,16 @@ fn qwen4_clef_4track_prefix_cache_coherence_eviction_and_ssd_cold_tier() {
     let warm_q1 = cached_engine
         .decide(req_q1, Arc::clone(&no_cancel))
         .expect("warm q4 q1");
-    let expected_depth = (cold_q1.schema_offset / 32) * 32;
+    let expected_depth = warm_q1.reuse.stored;
     assert!(!warm_q1.reuse.hit);
-    assert_eq!(warm_q1.reuse.stored, expected_depth);
+    assert!(
+        expected_depth >= 128
+            && expected_depth <= cold_q1.schema_offset
+            && expected_depth.is_multiple_of(64)
+            && cold_q1.schema_offset - expected_depth < 128,
+        "expected hardware-aligned stored depth near schema_offset={}, got {expected_depth}",
+        cold_q1.schema_offset
+    );
     let diff_first = max_abs_logit_diff(&cold_q1.logits, &warm_q1.logits);
     assert!(
         diff_first <= 1e-4,
@@ -2224,4 +2231,350 @@ fn qwen4_clef_c8_burst_and_mid_chunk_cancellation_zero_qsa_leaks() {
 
     cached_engine.shutdown();
     no_cache_engine.shutdown();
+}
+
+#[test]
+fn qwen4_clef_coalesced_tail_and_split_fallback_parity() {
+    let model_dir = build_synthetic_qwen4_clef_dir("q4-coalesce-parity");
+    let no_cancel = Arc::new(AtomicBool::new(false));
+
+    // Cold engine (`DEFAULT_QWEN4_CLEF_PAGE_SIZE = 64`), page_size=64 cached engine,
+    // and explicit page_size=32 cached engine (backward-compatible split fallback).
+    let cold_engine = ClefEngine::open(model_dir.path(), clef_engine_config(4096, None, 4))
+        .expect("open cold Qwen4 ClefEngine");
+    let mut cfg_p64 = default_prefix_config(None);
+    cfg_p64.page_size = 64;
+    let cached_p64 = ClefEngine::open(model_dir.path(), clef_engine_config(4096, Some(cfg_p64), 4))
+        .expect("open page_size=64 cached Qwen4 ClefEngine");
+    let cached_p32 = ClefEngine::open(
+        model_dir.path(),
+        clef_engine_config(4096, Some(default_prefix_config(None)), 4),
+    )
+    .expect("open page_size=32 cached Qwen4 ClefEngine");
+
+    let shared_state = long_state_text("coalescestate", 28);
+
+    // 1. Coalesced regime: large schema (`tail_rows >= 160`, `page_size = 64`, `tail_start_row % 64 == 0`).
+    let mut large_questions_a = Vec::new();
+    let mut large_questions_b = Vec::new();
+    for idx in 0..4 {
+        large_questions_a.push((
+            format!("qa_{idx}"),
+            QuestionSpec::Choice {
+                instructions: Some(json!(format!(
+                    "Classify incident dimension {idx} with detailed routing rationale."
+                ))),
+                criteria: vec![
+                    ("alpha".to_string(), json!("Route to alpha responder")),
+                    ("beta".to_string(), json!("Route to beta responder")),
+                    ("gamma".to_string(), json!("Route to gamma responder")),
+                ],
+            },
+        ));
+        large_questions_b.push((
+            format!("qb_{idx}"),
+            QuestionSpec::Choice {
+                instructions: Some(json!(format!(
+                    "Evaluate escalation tier {idx} for this incident state."
+                ))),
+                criteria: vec![
+                    ("low".to_string(), json!("Low priority queue")),
+                    ("med".to_string(), json!("Standard SLA queue")),
+                    ("high".to_string(), json!("Immediate page")),
+                ],
+            },
+        ));
+    }
+
+    let req_coal_a = DecisionRequest {
+        model: "clef-2-coal".to_string(),
+        state: shared_state.clone(),
+        questions: large_questions_a,
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_coal_b = DecisionRequest {
+        model: "clef-2-coal".to_string(),
+        state: shared_state.clone(),
+        questions: large_questions_b,
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+
+    let cold_a = cold_engine
+        .decide(req_coal_a.clone(), Arc::clone(&no_cancel))
+        .expect("cold coalesced a");
+    let cold_b = cold_engine
+        .decide(req_coal_b.clone(), Arc::clone(&no_cancel))
+        .expect("cold coalesced b");
+    let expected_depth_64 = (cold_a.schema_offset / 64) * 64;
+    let tail_rows_a = cold_a.input_tokens - expected_depth_64;
+    assert!(
+        expected_depth_64 >= 128 && tail_rows_a >= 160,
+        "expected coalesced geometry depth={expected_depth_64} >= 128, tail_rows={tail_rows_a} >= 160"
+    );
+
+    let first_p64_a = cached_p64
+        .decide(req_coal_a, Arc::clone(&no_cancel))
+        .expect("first p64 coalesced a");
+    assert!(!first_p64_a.reuse.hit);
+    let stored_depth = first_p64_a.reuse.stored;
+    assert!(
+        stored_depth >= 128
+            && stored_depth <= expected_depth_64
+            && stored_depth.is_multiple_of(64)
+            && cold_a.schema_offset - stored_depth < 128,
+        "expected hardware-aligned stored depth near {}, got {stored_depth}",
+        cold_a.schema_offset
+    );
+    let diff_first_p64 = max_abs_logit_diff(&cold_a.logits, &first_p64_a.logits);
+    assert!(
+        diff_first_p64 <= 1e-4,
+        "coalesced first-store diff vs cold {diff_first_p64:.6e} > 1e-4"
+    );
+
+    let warm_p64_b = cached_p64
+        .decide(req_coal_b, Arc::clone(&no_cancel))
+        .expect("warm p64 coalesced b");
+    assert!(warm_p64_b.reuse.hit);
+    assert_eq!(warm_p64_b.reuse.restored, stored_depth);
+    let diff_warm_p64 = max_abs_logit_diff(&cold_b.logits, &warm_p64_b.logits);
+    assert!(
+        diff_warm_p64 <= 1e-4,
+        "coalesced warm 4-track replay diff vs cold {diff_warm_p64:.6e} > 1e-4"
+    );
+
+    // 2. Split-fallback regime A: `page_size = 64` with `total_seq_len > 2048`
+    //    and `tail_start_row <= 2048` (`rem_total > QWEN4_PREFILL_CHUNK_TOKENS`),
+    //    forcing split Phase A + Phase B execution while preserving <= 1e-4 parity.
+    let long_split_state = long_state_text("splitfallback2048", 38);
+    let req_split_a = DecisionRequest {
+        model: "clef-2-split".to_string(),
+        state: long_split_state.clone(),
+        questions: sample_questions("sp1"),
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_split_b = DecisionRequest {
+        model: "clef-2-split".to_string(),
+        state: long_split_state,
+        questions: sample_questions("sp2"),
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let cold_split_a = cold_engine
+        .decide(req_split_a.clone(), Arc::clone(&no_cancel))
+        .expect("cold split a");
+    let cold_split_b = cold_engine
+        .decide(req_split_b.clone(), Arc::clone(&no_cancel))
+        .expect("cold split b");
+    assert!(
+        cold_split_a.input_tokens > 2048,
+        "expected > 2048 tokens for split-fallback test, got {}",
+        cold_split_a.input_tokens
+    );
+
+    let p64_split_first = cached_p64
+        .decide(req_split_a, Arc::clone(&no_cancel))
+        .expect("p64 split first");
+    let expected_split_depth = p64_split_first.reuse.stored;
+    assert!(
+        expected_split_depth >= 128
+            && expected_split_depth <= cold_split_a.schema_offset
+            && expected_split_depth.is_multiple_of(64)
+            && cold_split_a.schema_offset - expected_split_depth < 128,
+        "expected hardware-aligned split depth near {}, got {expected_split_depth}",
+        cold_split_a.schema_offset
+    );
+    assert!(
+        p64_split_first.reuse.restored < expected_split_depth,
+        "first >2048 request should not have a full prefix hit (restored={}, expected={expected_split_depth})",
+        p64_split_first.reuse.restored
+    );
+    assert!(
+        max_abs_logit_diff(&cold_split_a.logits, &p64_split_first.logits) <= 1e-4,
+        "page_size=64 >2048 split-fallback first diff > 1e-4"
+    );
+    let p64_split_warm = cached_p64
+        .decide(req_split_b, Arc::clone(&no_cancel))
+        .expect("p64 split warm");
+    assert!(p64_split_warm.reuse.hit);
+    assert_eq!(p64_split_warm.reuse.restored, expected_split_depth);
+    assert!(
+        max_abs_logit_diff(&cold_split_b.logits, &p64_split_warm.logits) <= 1e-4,
+        "page_size=64 >2048 split-fallback warm diff > 1e-4"
+    );
+
+    // 3. Explicit `page_size = 32` config remains accepted and coherent with `--no-prefix-cache`.
+    let p32_state = Value::String("y".repeat(220));
+    let req_p32_a = DecisionRequest {
+        model: "clef-2-p32".to_string(),
+        state: p32_state.clone(),
+        questions: vec![(
+            "a".to_string(),
+            QuestionSpec::Noul {
+                instructions: None,
+                criteria: None,
+            },
+        )],
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_p32_b = DecisionRequest {
+        model: "clef-2-p32".to_string(),
+        state: p32_state,
+        questions: vec![(
+            "b".to_string(),
+            QuestionSpec::Noul {
+                instructions: None,
+                criteria: None,
+            },
+        )],
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let cold_p32_a = cold_engine
+        .decide(req_p32_a.clone(), Arc::clone(&no_cancel))
+        .expect("cold p32 a");
+    let cold_p32_b = cold_engine
+        .decide(req_p32_b.clone(), Arc::clone(&no_cancel))
+        .expect("cold p32 b");
+    let p32_first = cached_p32
+        .decide(req_p32_a, Arc::clone(&no_cancel))
+        .expect("p32 short first");
+    assert!(!p32_first.reuse.hit);
+    assert!(
+        p32_first.reuse.stored > 0 && p32_first.reuse.stored.is_multiple_of(64),
+        "page_size=32 stored depth {} must align to hardware tile boundary",
+        p32_first.reuse.stored
+    );
+    assert!(
+        max_abs_logit_diff(&cold_p32_a.logits, &p32_first.logits) <= 1e-4,
+        "page_size=32 first diff > 1e-4"
+    );
+    let p32_warm = cached_p32
+        .decide(req_p32_b, Arc::clone(&no_cancel))
+        .expect("p32 short warm");
+    assert!(p32_warm.reuse.hit);
+    assert_eq!(p32_warm.reuse.restored, p32_first.reuse.stored);
+    assert!(
+        max_abs_logit_diff(&cold_p32_b.logits, &p32_warm.logits) <= 1e-4,
+        "page_size=32 warm diff > 1e-4"
+    );
+
+    cached_p32.shutdown();
+    cached_p64.shutdown();
+    cold_engine.shutdown();
+}
+
+#[test]
+fn qwen4_clef_multi_image_batched_uncached_and_partial_cache_hit_parity() {
+    let model_dir = build_synthetic_qwen4_clef_dir("q4-vit-batch-parity");
+    let no_cancel = Arc::new(AtomicBool::new(false));
+
+    let mut cfg_cold = clef_engine_config(4096, None, 4);
+    cfg_cold.max_images = 16;
+    let cold_engine =
+        ClefEngine::open(model_dir.path(), cfg_cold).expect("open cold multi-image engine");
+
+    let mut prefix_cfg = default_prefix_config(None);
+    prefix_cfg.page_size = 64;
+    let mut cfg_cached = clef_engine_config(4096, Some(prefix_cfg), 4);
+    cfg_cached.max_images = 16;
+    let cached_engine =
+        ClefEngine::open(model_dir.path(), cfg_cached).expect("open cached multi-image engine");
+
+    let imgs_a: Vec<Vec<u8>> = (0..8u8)
+        .map(|i| {
+            make_rgb_png(
+                32,
+                32,
+                25 + i.wrapping_mul(27),
+                40 + i.wrapping_mul(19),
+                210 - i.wrapping_mul(21),
+            )
+        })
+        .collect();
+
+    // 1. Warm VisualEngineCache with images `0..4` one-by-one (single-image encoding).
+    for (idx, img) in imgs_a.iter().take(4).enumerate() {
+        let _ = cached_engine
+            .decide(
+                DecisionRequest {
+                    model: "clef-2-warm-single".to_string(),
+                    state: Value::String(format!("warmup single image {idx}")),
+                    questions: sample_questions("w"),
+                    assets: Vec::new(),
+                    images: vec![img.clone()],
+                    max_length: None,
+                    max_state_tokens: None,
+                },
+                Arc::clone(&no_cancel),
+            )
+            .expect("single-image warmup");
+    }
+
+    // 2. Partial cache hit (`4` cached single-image views + `4` fresh batched images -> 8 images)
+    //    compared against cold engine (which encodes all `8` fresh in 1 `cu_seqlens` ViT batch).
+    let req_8_q1 = DecisionRequest {
+        model: "clef-2-img8".to_string(),
+        state: long_state_text("imgbatchstate", 18),
+        questions: sample_questions("mb1"),
+        assets: Vec::new(),
+        images: imgs_a.clone(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_8_q2 = DecisionRequest {
+        model: "clef-2-img8".to_string(),
+        state: long_state_text("imgbatchstate", 18),
+        questions: sample_questions("mb2"),
+        assets: Vec::new(),
+        images: imgs_a,
+        max_length: None,
+        max_state_tokens: None,
+    };
+
+    let cold_8_q1 = cold_engine
+        .decide(req_8_q1.clone(), Arc::clone(&no_cancel))
+        .expect("cold 8-image batched");
+    let cold_8_q2 = cold_engine
+        .decide(req_8_q2.clone(), Arc::clone(&no_cancel))
+        .expect("cold 8-image batched q2");
+
+    let partial_hit_8_q1 = cached_engine
+        .decide(req_8_q1, Arc::clone(&no_cancel))
+        .expect("partial-cache-hit 8-image");
+    assert!(!partial_hit_8_q1.reuse.hit);
+    let diff_partial = max_abs_logit_diff(&cold_8_q1.logits, &partial_hit_8_q1.logits);
+    assert!(
+        diff_partial <= 1e-4,
+        "partial-cache-hit vs full-batch 8-image logit diff {diff_partial:.6e} > 1e-4"
+    );
+
+    // 3. Warm 4-track prefix replay over the same 8 images (`req_8_q2`) matches cold <= 1e-4.
+    let warm_8_q2 = cached_engine
+        .decide(req_8_q2, Arc::clone(&no_cancel))
+        .expect("warm 8-image 4-track replay");
+    assert!(warm_8_q2.reuse.hit);
+    let diff_warm = max_abs_logit_diff(&cold_8_q2.logits, &warm_8_q2.logits);
+    assert!(
+        diff_warm <= 1e-4,
+        "warm 8-image 4-track replay diff {diff_warm:.6e} > 1e-4"
+    );
+
+    cached_engine.shutdown();
+    cold_engine.shutdown();
 }

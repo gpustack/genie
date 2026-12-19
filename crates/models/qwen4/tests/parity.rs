@@ -5598,3 +5598,184 @@ fn model_vision_scratch_arena_zero_alloc_reuse_and_isolation() {
         0.0
     );
 }
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn qwen4_in_loop_gdn_wy_bf16_segmented_parity_and_host_meta_slicing() {
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+    let fixture = build_synthetic_checkpoint_inner(
+        "in-loop-wy-bf16-parity",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+        0,
+        64,
+        true,
+        &[2],
+        512,
+        false,
+        SyntheticMlpOverrides {
+            num_experts: Some(16),
+            num_experts_per_tok: Some(4),
+            moe_intermediate_size: Some(128),
+            shared_expert_intermediate_size: Some(128),
+            routed_expert_mode: Some(q4_mode),
+            router_and_shared_gate_mode: None,
+            shared_expert_gate_mode: None,
+            separate_hc_bf16_inject: false,
+            ple_affine_bits: Some(QuantBits::Q4),
+            bf16_trunk_large_geometry: true,
+        },
+    );
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_activation_format(ActivationFormat::Auto)
+            .with_load_vision(false),
+    )
+    .expect("open large-geometry Qwen4Model for wy_bf16_out in-loop parity");
+
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let hidden = model.config().text.hidden_size;
+    let total_rows = 256usize;
+    let split_depth = 128usize;
+    let prompt: Vec<u32> = (0..total_rows)
+        .map(|i| ((i * 19 + 7) % vocab) as u32)
+        .collect();
+    let hidden_bytes = total_rows * hidden * std::mem::size_of::<f32>();
+
+    // 1. Unsplit reference `[0..256)` with zero in-loop checkpoints.
+    let unsplit_dst = model.device().buffer(hidden_bytes).unwrap();
+    let mut unsplit_sess = model.create_session(256).unwrap();
+    model
+        .forward_prefill_post_hc_with_checkpoints_and_tail(
+            &mut unsplit_sess,
+            &prompt,
+            None,
+            None,
+            &unsplit_dst,
+            0,
+            &[],
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let unsplit_hidden = read_buffer_f32(&unsplit_dst, total_rows * hidden).unwrap();
+
+    // 2. Single-pass segmented in-loop `[0..256)` capturing checkpoints at `64` and `128`
+    //    (all segments `64, 64, 128 >= 64` -> enables `wy_bf16_out = true`).
+    let seg_dst = model.device().buffer(hidden_bytes).unwrap();
+    let mut seg_sess = model.create_session(256).unwrap();
+    let mut cap_64 = model.allocate_gpu_state_capture().unwrap();
+    let mut cap_128 = model.allocate_gpu_state_capture().unwrap();
+    cap_64
+        .prepare_qsa_capture(model.device(), &seg_sess, 0, 64)
+        .unwrap();
+    cap_128
+        .prepare_qsa_capture(model.device(), &seg_sess, 0, split_depth)
+        .unwrap();
+    let in_loop_ckpts = [
+        Qwen4InLoopCheckpoint {
+            row_end: 64,
+            capture: &cap_64,
+        },
+        Qwen4InLoopCheckpoint {
+            row_end: split_depth,
+            capture: &cap_128,
+        },
+    ];
+    model
+        .forward_prefill_post_hc_with_checkpoints_and_tail(
+            &mut seg_sess,
+            &prompt,
+            None,
+            None,
+            &seg_dst,
+            0,
+            &in_loop_ckpts,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let seg_hidden = read_buffer_f32(&seg_dst, total_rows * hidden).unwrap();
+
+    let diff_seg_vs_unsplit = max_abs_diff_f32(&seg_hidden, &unsplit_hidden);
+    assert!(
+        diff_seg_vs_unsplit <= 1e-5,
+        "segmented in-loop wy_bf16_out post-HC hidden diff vs unsplit = {diff_seg_vs_unsplit:.6e} > 1e-5"
+    );
+
+    // 3. Split reference `[0..128)` -> terminal capture -> compare `capture_gpu_host_meta_at(128)`
+    //    and replay `[128..256)` from the interior checkpoint captured during step 2.
+    let split_prefix_dst = model
+        .device()
+        .buffer(split_depth * hidden * std::mem::size_of::<f32>())
+        .unwrap();
+    let mut split_sess = model.create_session(256).unwrap();
+    let mut split_cap = model.allocate_gpu_state_capture().unwrap();
+    split_cap
+        .prepare_qsa_capture(model.device(), &split_sess, 0, split_depth)
+        .unwrap();
+    model
+        .forward_prefill_post_hc_with_tail(
+            &mut split_sess,
+            &prompt[..split_depth],
+            None,
+            None,
+            &split_prefix_dst,
+            0,
+            Some(&split_cap),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let split_meta = split_sess
+        .capture_gpu_host_meta(Vec::new(), Vec::new())
+        .unwrap();
+    let (split_snap, _) = split_cap.materialize_chunked(&split_meta).unwrap();
+
+    let interior_meta = seg_sess
+        .capture_gpu_host_meta_at(split_depth, &prompt[..split_depth], Vec::new(), Vec::new())
+        .unwrap();
+    assert_eq!(interior_meta.seq_len, split_depth);
+    assert_eq!(interior_meta.positions, split_meta.positions);
+    assert_eq!(
+        interior_meta.ple_token_contexts,
+        split_meta.ple_token_contexts
+    );
+    let (interior_snap, _) = cap_128.materialize_chunked(&interior_meta).unwrap();
+    assert_eq!(interior_snap.seq_len, split_snap.seq_len);
+    assert_eq!(interior_snap.positions, split_snap.positions);
+
+    let tail_rows = total_rows - split_depth;
+    let tail_dst = model
+        .device()
+        .buffer(tail_rows * hidden * std::mem::size_of::<f32>())
+        .unwrap();
+    let mut replay_sess = model.create_session(256).unwrap();
+    replay_sess.restore_chunked(&interior_snap, None).unwrap();
+    model
+        .forward_prefill_post_hc_with_tail(
+            &mut replay_sess,
+            &prompt[split_depth..],
+            None,
+            None,
+            &tail_dst,
+            0,
+            None,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let replay_tail_hidden = read_buffer_f32(&tail_dst, tail_rows * hidden).unwrap();
+    let seg_tail_hidden = &seg_hidden[split_depth * hidden..];
+    let diff_replay_vs_seg = max_abs_diff_f32(&replay_tail_hidden, seg_tail_hidden);
+    let diff_replay_vs_unsplit =
+        max_abs_diff_f32(&replay_tail_hidden, &unsplit_hidden[split_depth * hidden..]);
+    assert!(
+        diff_replay_vs_seg <= 1e-5 && diff_replay_vs_unsplit <= 1e-5,
+        "replayed interior checkpoint tail diff: vs_seg={diff_replay_vs_seg:.6e}, vs_unsplit={diff_replay_vs_unsplit:.6e} (> 1e-5)"
+    );
+}

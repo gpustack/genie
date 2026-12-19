@@ -88,15 +88,23 @@ const MIN_MEMORY_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// BF16 projected `memory` page store.
 const MEMORY_CACHE_BUDGET_DIVISOR: u64 = 4;
 
-/// Default page alignment (`32` tokens = `8 * indexer_compress_ratio`) used to
-/// split cold and cached Qwen4 Clef prefix vs schema-tail chunks identically.
-const DEFAULT_QWEN4_CLEF_PAGE_SIZE: usize = 32;
+/// Default page alignment (`64` tokens = `16 * indexer_compress_ratio`,
+/// matching `genie serve`'s `DEFAULT_KV_PAGE_SIZE = 64` and GDN WY block size)
+/// used to align Qwen4 Clef prefix vs schema-tail boundaries.
+const DEFAULT_QWEN4_CLEF_PAGE_SIZE: usize = 64;
 
 /// Physical GDN WY block width and `use_bf16_pipeline` (`RawBf16Act`) row
 /// crossover (`64` tokens): interior partial-prefix checkpoints align to
 /// multiples of this boundary to keep partial-prefix replay within `<= 1e-4`.
 const QWEN4_GDN_WY_CHUNK_ROWS: usize = 64;
 const QWEN4_MOE_W4A8_MIN_ROWS: usize = 128;
+
+/// Apple10 Metal 4 `_r8` block-sparse GQA single-wave target threadgroups
+/// (`1` TG/core × `40` cores) and query-tile width (`8` rows) mirroring
+/// `metal::nn::gated_hc::plan_block_sparse_splits_r8`.
+const QWEN4_APPLE10_QSA_R8_WAVE_TGS: usize = 40;
+const QWEN4_APPLE10_QSA_R8_TILE_ROWS: usize = 8;
+const QWEN4_APPLE10_QSA_R8_GQA_GROUP: usize = 8;
 
 /// Minimum post-weight + KV UMA headroom (`2 GiB`) required to keep
 /// [`DEFAULT_PLE_CACHE_ROWS`] (`2,097,152`) resident in `PleGpuSlab`.
@@ -856,7 +864,7 @@ fn prepare_decision_request(
             request_limits.max_merged_tokens,
         )
         .map_err(|error| {
-            GenerationError::Device(format!("cannot build visual position table: {error}"))
+            GenerationError::InvalidRequest(format!("cannot build visual position table: {error}"))
         })?;
 
         let salt_inputs: Vec<(VisualPlan, u32, u32, &[u8])> = prepared_images
@@ -2002,6 +2010,7 @@ struct Qwen4ClefResident {
     visual_facts: Result<VisualSurfaceFacts, String>,
     visual_engine_cache: Option<VisualEngineCache>,
     vision_scratch: Qwen4VisionScratchArena,
+    vision_batch_patches: Vec<f32>,
     chunk_hidden_f32: Option<Buffer>,
     tail_hidden_f32: Option<Buffer>,
     memory_bf16: Option<Buffer>,
@@ -2061,16 +2070,35 @@ impl Qwen4ClefResident {
         }
     }
 
+    /// Physical hardware prefix/tail alignment for Qwen4 Clef:
+    /// - Apple10 TensorOps (`supports_w4a8_mxu`): `lcm(page_size, 128)` aligning
+    ///   to cooperative `matmul_tensor` `BM = 128` tail-split boundaries, `64`-row
+    ///   GDN `c64` WY blocks, `8`-row `_r8` QSA tiles, and `4`-token indexer blocks.
+    /// - Non-TensorOps (`Apple8` HalfMma): `lcm(page_size, 64)` aligning to
+    ///   `Q4_WIDE_GEMM_MIN_ROWS = 64` and `64`-row GDN WY blocks.
+    ///
+    /// Keeping `--no-prefix-cache` and cached `genie serve` (`page_size = 32` or `64`)
+    /// on the identical hardware-aligned boundary guarantees 100% coalescing eligibility
+    /// and `<= 1e-4` cold-vs-warm parity.
+    fn tail_align(&self, page_size: usize) -> usize {
+        let hw_tile = if self.model.device().supports_w4a8_mxu() {
+            QWEN4_MOE_W4A8_MIN_ROWS
+        } else {
+            QWEN4_GDN_WY_CHUNK_ROWS
+        };
+        lcm_usize(page_size, hw_tile)
+    }
+
     fn prefix_matched_tokens_hint(&self, job: &PreparedDecision) -> usize {
         let (Some(prefix), Some(memory)) = (&self.prefix, &self.memory_cache) else {
             return 0;
         };
-        let page_size = prefix.page_size();
+        let align = self.tail_align(prefix.page_size());
         let cap = job
             .record
             .schema_offset
             .min(job.record.input_ids.len().saturating_sub(1));
-        let max_depth = (cap / page_size) * page_size;
+        let max_depth = (cap / align) * align;
         if max_depth == 0 {
             return 0;
         }
@@ -2084,80 +2112,236 @@ impl Qwen4ClefResident {
         q4_hint.min(mem_hint)
     }
 
-    fn encode_or_cached_visual_features(
+    fn resolve_visual_buffers_batched(
         &mut self,
-        image: &PreparedImage,
-    ) -> Result<Buffer, GenerationError> {
-        let facts = self.visual_facts.as_ref().map_err(|reason| {
+        prepared: &PreparedDecision,
+        applied_depth: usize,
+        cancel: &AtomicBool,
+    ) -> Result<HashMap<usize, Buffer>, GenerationError> {
+        let mut unique_image_indices: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        for &(_pad_start, pad_end, image_index) in &prepared.visual_pad_spans {
+            if pad_end <= applied_depth || !seen.insert(image_index) {
+                continue;
+            }
+            unique_image_indices.push(image_index);
+        }
+        if unique_image_indices.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let facts = self.visual_facts.clone().map_err(|reason| {
             GenerationError::Unsupported(format!(
                 "visual tower is unavailable on this Qwen4 decision resident: {reason}"
             ))
         })?;
-
-        if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
-            let now_ms = cold_unix_ms();
-            let key = qwen4_visual_cache_key(engine_cache, facts, &image.plan, &image.rgb);
-            if let Some(lease) = engine_cache.lookup(&key, now_ms) {
-                let cloned = engine_cache
-                    .acquire_buffer(&lease)
-                    .and_then(|buffer| buffer.as_metal_buffer().cloned());
-                engine_cache.release(&lease);
-                if let Some(buffer) = cloned {
-                    return Ok(buffer);
-                }
-            }
-        }
-
         let in_channels = self
             .model
             .config()
             .vision
             .as_ref()
             .map_or(3, |vc| vc.in_channels);
-        let patch_tensor = vision::compose(
-            &image.rgb.rgb,
-            image.rgb.width,
-            image.rgb.height,
-            in_channels,
-            &image.plan,
-            &PROCESSOR_MEAN,
-            &PROCESSOR_STD,
-        )
-        .map_err(|err| GenerationError::InvalidRequest(format!("cannot compose patches: {err}")))?;
-
         let merge_size = facts.spatial_merge_size as usize;
-        let grid = Qwen4VisionGrid::new(
-            patch_tensor.grid_t as usize,
-            patch_tensor.grid_h as usize,
-            patch_tensor.grid_w as usize,
-            merge_size,
-        )
-        .map_err(|err| GenerationError::InvalidRequest(format!("invalid Qwen4 grid: {err}")))?;
+        let out_row_bytes = facts
+            .out_hidden_size
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| GenerationError::Device("visual out_row_bytes overflow".to_string()))?;
+        let patch_area = (facts.patch_size as usize)
+            .saturating_mul(facts.patch_size as usize)
+            .max(1);
+        let max_batch_patch_rows =
+            ((vision::limits::MAX_PLANNED_AREA as usize) / patch_area).max(1);
 
-        let (features, merged_rows) = self
-            .model
-            .encode_vision_patches_to_buffer_with_arena(
-                &mut self.vision_scratch,
-                &patch_tensor.data,
-                &[grid],
-            )
-            .map_err(map_qwen4_model_error)?;
-
-        if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
-            let bytes_in = (merged_rows as u64)
-                .saturating_mul(facts.out_hidden_size as u64)
-                .saturating_mul(std::mem::size_of::<f32>() as u64);
-            let key = qwen4_visual_cache_key(engine_cache, facts, &image.plan, &image.rgb);
-            let buf_arc: Arc<dyn crate::visual_cache::VisualFeatureBuffer> =
-                Arc::new(MetalVisualFeatureBuffer::new(
-                    bytes_in,
-                    key.identity.clone(),
-                    Arc::new(features.clone()),
-                ));
-            let _ = engine_cache.try_publish(key, buf_arc, bytes_in, cold_unix_ms());
+        struct PendingVisualImage {
+            image_index: usize,
+            patch_data: Vec<f32>,
+            grid: Qwen4VisionGrid,
+            merged_rows: usize,
         }
 
-        Ok(features)
+        let mut resolved: HashMap<usize, Buffer> =
+            HashMap::with_capacity(unique_image_indices.len());
+        let mut pending: Vec<PendingVisualImage> = Vec::new();
+
+        for image_index in unique_image_indices {
+            if cancel.load(Ordering::Acquire) {
+                return Err(GenerationError::Cancelled);
+            }
+            let image = prepared.images.get(image_index).ok_or_else(|| {
+                GenerationError::Device(format!(
+                    "missing PreparedImage for image_index {image_index}"
+                ))
+            })?;
+
+            if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
+                let now_ms = cold_unix_ms();
+                let key = qwen4_visual_cache_key(engine_cache, &facts, &image.plan, &image.rgb);
+                if let Some(lease) = engine_cache.lookup(&key, now_ms) {
+                    let cloned = engine_cache
+                        .acquire_buffer(&lease)
+                        .and_then(|buffer| buffer.as_metal_buffer().cloned());
+                    engine_cache.release(&lease);
+                    if let Some(buffer) = cloned {
+                        resolved.insert(image_index, buffer);
+                        continue;
+                    }
+                }
+            }
+
+            let patch_tensor = vision::compose(
+                &image.rgb.rgb,
+                image.rgb.width,
+                image.rgb.height,
+                in_channels,
+                &image.plan,
+                &PROCESSOR_MEAN,
+                &PROCESSOR_STD,
+            )
+            .map_err(|err| {
+                GenerationError::InvalidRequest(format!("cannot compose patches: {err}"))
+            })?;
+            let grid = Qwen4VisionGrid::new(
+                patch_tensor.grid_t as usize,
+                patch_tensor.grid_h as usize,
+                patch_tensor.grid_w as usize,
+                merge_size,
+            )
+            .map_err(|err| GenerationError::InvalidRequest(format!("invalid Qwen4 grid: {err}")))?;
+            let merged_rows = grid.merged_rows(merge_size);
+            pending.push(PendingVisualImage {
+                image_index,
+                patch_data: patch_tensor.data,
+                grid,
+                merged_rows,
+            });
+        }
+
+        let mut batch_start = 0usize;
+        while batch_start < pending.len() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(GenerationError::Cancelled);
+            }
+            let mut batch_end = batch_start;
+            let mut batch_patch_rows = 0usize;
+            let mut batch_merged_rows = 0usize;
+            let mut batch_patch_elems = 0usize;
+            while batch_end < pending.len() {
+                let rows = pending[batch_end].grid.patch_rows();
+                if batch_end > batch_start
+                    && batch_patch_rows.saturating_add(rows) > max_batch_patch_rows
+                {
+                    break;
+                }
+                batch_patch_rows += rows;
+                batch_merged_rows += pending[batch_end].merged_rows;
+                batch_patch_elems += pending[batch_end].patch_data.len();
+                batch_end += 1;
+            }
+            let batch = &pending[batch_start..batch_end];
+
+            if batch.len() == 1 {
+                let item = &batch[0];
+                let model = &self.model;
+                let vision_scratch = &mut self.vision_scratch;
+                let instrument = self.attribution.as_ref();
+                let (features, merged_rows) =
+                    attributed_forward(instrument, ForwardKind::Other, batch_patch_rows, || {
+                        model.encode_vision_patches_to_buffer_with_arena(
+                            vision_scratch,
+                            &item.patch_data,
+                            &[item.grid],
+                        )
+                    })
+                    .map_err(map_qwen4_model_error)?;
+
+                if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
+                    let image = &prepared.images[item.image_index];
+                    let bytes_in = (merged_rows as u64).saturating_mul(out_row_bytes as u64);
+                    let key = qwen4_visual_cache_key(engine_cache, &facts, &image.plan, &image.rgb);
+                    let buf_arc: Arc<dyn crate::visual_cache::VisualFeatureBuffer> =
+                        Arc::new(MetalVisualFeatureBuffer::new(
+                            bytes_in,
+                            key.identity.clone(),
+                            Arc::new(features.clone()),
+                        ));
+                    let _ = engine_cache.try_publish(key, buf_arc, bytes_in, cold_unix_ms());
+                }
+                resolved.insert(item.image_index, features);
+            } else {
+                self.vision_batch_patches.clear();
+                self.vision_batch_patches.reserve(batch_patch_elems);
+                let mut batch_grids = Vec::with_capacity(batch.len());
+                for item in batch {
+                    self.vision_batch_patches
+                        .extend_from_slice(&item.patch_data);
+                    batch_grids.push(item.grid);
+                }
+
+                let batch_out_bytes =
+                    batch_merged_rows
+                        .checked_mul(out_row_bytes)
+                        .ok_or_else(|| {
+                            GenerationError::Device("visual batch_out byte overflow".to_string())
+                        })?;
+                let batch_out = self.model.device().buffer(batch_out_bytes).map_err(|err| {
+                    GenerationError::Device(format!("allocate visual batch_out: {err}"))
+                })?;
+
+                let model = &self.model;
+                let vision_scratch = &mut self.vision_scratch;
+                let batch_patches = self.vision_batch_patches.as_slice();
+                let instrument = self.attribution.as_ref();
+                let encoded_merged_rows =
+                    attributed_forward(instrument, ForwardKind::Other, batch_patch_rows, || {
+                        model.encode_vision_patches_into_with_arena(
+                            vision_scratch,
+                            batch_patches,
+                            &batch_grids,
+                            &batch_out,
+                            0,
+                        )
+                    })
+                    .map_err(map_qwen4_model_error)?;
+                if encoded_merged_rows != batch_merged_rows {
+                    return Err(GenerationError::Device(format!(
+                        "batched vision encode returned {encoded_merged_rows} merged rows, expected {batch_merged_rows}"
+                    )));
+                }
+
+                let mut merged_row_offset = 0usize;
+                for item in batch {
+                    let view_bytes = item.merged_rows * out_row_bytes;
+                    let view = self
+                        .model
+                        .device()
+                        .buffer_view(&batch_out, merged_row_offset * out_row_bytes, view_bytes)
+                        .map_err(|err| {
+                            GenerationError::Device(format!(
+                                "slice visual batch_out view for image {}: {err}",
+                                item.image_index
+                            ))
+                        })?;
+                    if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
+                        let image = &prepared.images[item.image_index];
+                        let bytes_in = view_bytes as u64;
+                        let key =
+                            qwen4_visual_cache_key(engine_cache, &facts, &image.plan, &image.rgb);
+                        let buf_arc: Arc<dyn crate::visual_cache::VisualFeatureBuffer> =
+                            Arc::new(MetalVisualFeatureBuffer::new(
+                                bytes_in,
+                                key.identity.clone(),
+                                Arc::new(view.clone()),
+                            ));
+                        let _ = engine_cache.try_publish(key, buf_arc, bytes_in, cold_unix_ms());
+                    }
+                    resolved.insert(item.image_index, view);
+                    merged_row_offset += item.merged_rows;
+                }
+            }
+            batch_start = batch_end;
+        }
+
+        Ok(resolved)
     }
 
     fn execute(
@@ -2200,14 +2384,15 @@ impl Qwen4ClefResident {
         self.model.cancel_ple_chunk_readahead();
         self.session.reset();
 
-        // 1. Determine cacheable boundaries strictly <= floor_to_page(schema_offset),
-        //    splitting cold and cached paths at the exact same `tail_start_row`.
+        // 1. Determine cacheable boundaries strictly <= floor_to_align(schema_offset),
+        //    splitting cold and cached paths at the exact same hardware-aligned `tail_start_row`.
         let page_size = self
             .prefix
             .as_ref()
             .map_or(DEFAULT_QWEN4_CLEF_PAGE_SIZE, Qwen4PrefixCache::page_size);
+        let tail_align = self.tail_align(page_size);
         let cap = record.schema_offset.min(total_seq_len.saturating_sub(1));
-        let tail_start_row = (cap / page_size) * page_size;
+        let tail_start_row = (cap / tail_align) * tail_align;
         let max_cacheable_depth = if self.prefix.is_some() {
             tail_start_row
         } else {
@@ -2225,7 +2410,7 @@ impl Qwen4ClefResident {
             .ok_or_else(|| {
                 GenerationError::Device("tail_hidden_f32 byte size overflow".to_string())
             })?;
-        let chunk_rows_cap = tail_start_row.clamp(1, QWEN4_PREFILL_CHUNK_TOKENS);
+        let chunk_rows_cap = total_seq_len.clamp(1, QWEN4_PREFILL_CHUNK_TOKENS);
         let chunk_bytes_needed = chunk_rows_cap
             .checked_mul(hidden_size)
             .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
@@ -2328,23 +2513,9 @@ impl Qwen4ClefResident {
         }
 
         // 4. Encode any visual spans overlapping `[applied_depth..total_seq_len)` on GPU
-        //    via `VisualEngineCache` + reusable `Qwen4VisionScratchArena`.
-        let mut resolved_visual_buffers: HashMap<usize, Buffer> = HashMap::new();
-        for &(_pad_start, pad_end, image_index) in &prepared.visual_pad_spans {
-            if pad_end <= applied_depth || resolved_visual_buffers.contains_key(&image_index) {
-                continue;
-            }
-            if cancel.load(Ordering::Acquire) {
-                return Err(GenerationError::Cancelled);
-            }
-            let image = prepared.images.get(image_index).ok_or_else(|| {
-                GenerationError::Device(format!(
-                    "missing PreparedImage for image_index {image_index}"
-                ))
-            })?;
-            let buf = self.encode_or_cached_visual_features(image)?;
-            resolved_visual_buffers.insert(image_index, buf);
-        }
+        //    via `VisualEngineCache` + geometry-derived multi-image ViT batching.
+        let resolved_visual_buffers =
+            self.resolve_visual_buffers_batched(prepared, applied_depth, cancel)?;
 
         let positions_i32: Option<Vec<[i32; 3]>> = prepared.position_table.as_ref().map(|table| {
             table
@@ -2374,13 +2545,79 @@ impl Qwen4ClefResident {
             self.interior_state_capture = self.model.allocate_gpu_state_capture().ok();
         }
 
+        let text_cfg = &self.model.config().text;
+        let has_qsa = text_cfg
+            .layer_types
+            .contains(&Qwen4LayerType::QwenSparseAttention);
+        let apple10_r8_single_split_min_rows = {
+            let num_kv_heads = text_cfg.num_key_value_heads.max(1);
+            let gqa = (text_cfg.num_attention_heads / num_kv_heads).max(1);
+            let q_groups = gqa.div_ceil(QWEN4_APPLE10_QSA_R8_GQA_GROUP);
+            let tgs_per_tile = num_kv_heads.saturating_mul(q_groups).max(1);
+            let tiles_for_wave = QWEN4_APPLE10_QSA_R8_WAVE_TGS.div_ceil(tgs_per_tile);
+            tiles_for_wave
+                .saturating_sub(1)
+                .saturating_mul(QWEN4_APPLE10_QSA_R8_TILE_ROWS)
+                .saturating_add(1)
+        };
+        let mut coalesced_tail_prefix_rows: Option<usize> = None;
+
         let mut cursor = applied_depth;
         while cursor < tail_start_row {
             if cancel.load(Ordering::Acquire) {
                 return Err(GenerationError::Cancelled);
             }
-            let rows = (tail_start_row - cursor).min(QWEN4_PREFILL_CHUNK_TOKENS);
+            let rem_total = total_seq_len - cursor;
+            let prefix_rem = tail_start_row - cursor;
+            // Hardware boundaries for cold-vs-warm regime invariance:
+            // 1. `prefix_rem >= 64 && prefix_rem % 64 == 0`: aligns `tail_start_row`
+            //    to GDN `c64` WY blocks, 64-row Planar/BF16 tiles, 8-row `_r8` QSA
+            //    tiles, and 4-token QSA indexer blocks.
+            // 2. `tail_rows > 64`: keeps both unsplit cold and warm tail in
+            //    `RawBf16Act` (`total_rows > 64`), GDN `wy_bf16_out` (`>= 64`),
+            //    and above Apple8 `Q4_WIDE_GEMM_MIN_ROWS` (`64`).
+            // 3. `w4a8_moe_safe`: on Apple10, requires W4A8 MoE (`uses_w4a8_prefill`
+            //    with `(tail_rows >= 128) == (rem_total >= 128)`) because W4A8
+            //    `m16/m32/m64/m128` is 0-ULP invariant across buckets whereas W4A16
+            //    (`--activation-format bf16`) switches between `COOP` and `SG` kernels.
+            // 4. `affine_tail_split_safe`: on Apple10, `encode_affine_g64_matmul_tensor_f16_fast`
+            //    splits `1..=32` trailing rows mod `128` onto `sg_tensor_sk4` (`out >= 4096`,
+            //    e.g., PLE `key_proj`); matching `prefix_rem % 128 == 0` (or both outside
+            //    `1..=32 mod 128`) keeps cooperative vs `sk4` dispatch identical.
+            // 5. `qsa_splits_safe`: on Apple10 `_r8` sparse GQA, matches
+            //    single-split (`base_tgs >= WAVE_TGS`) vs multi-split reduction.
+            let is_apple10_mxu = self.model.device().supports_w4a8_mxu();
+            let w4a8_moe_safe = !is_apple10_mxu
+                || (self.model.activation_format().uses_w4a8_prefill()
+                    && (tail_rows >= QWEN4_MOE_W4A8_MIN_ROWS)
+                        == (rem_total >= QWEN4_MOE_W4A8_MIN_ROWS));
+            let rem_tail_split = rem_total > QWEN4_MOE_W4A8_MIN_ROWS
+                && (1..=32).contains(&(rem_total % QWEN4_MOE_W4A8_MIN_ROWS));
+            let warm_tail_split = tail_rows > QWEN4_MOE_W4A8_MIN_ROWS
+                && (1..=32).contains(&(tail_rows % QWEN4_MOE_W4A8_MIN_ROWS));
+            let affine_tail_split_safe = !is_apple10_mxu
+                || prefix_rem.is_multiple_of(QWEN4_MOE_W4A8_MIN_ROWS)
+                || (!rem_tail_split && !warm_tail_split);
+            let qsa_splits_safe = !has_qsa
+                || !self.model.device().supports_block_sparse_tensor()
+                || (tail_rows >= apple10_r8_single_split_min_rows)
+                    == (rem_total >= apple10_r8_single_split_min_rows);
+            let coalesce_tail = rem_total <= QWEN4_PREFILL_CHUNK_TOKENS
+                && prefix_rem >= QWEN4_GDN_WY_CHUNK_ROWS
+                && prefix_rem.is_multiple_of(QWEN4_GDN_WY_CHUNK_ROWS)
+                && tail_rows > QWEN4_GDN_WY_CHUNK_ROWS
+                && w4a8_moe_safe
+                && affine_tail_split_safe
+                && qsa_splits_safe;
+
+            let rows = if coalesce_tail {
+                rem_total
+            } else {
+                prefix_rem.min(QWEN4_PREFILL_CHUNK_TOKENS)
+            };
             let chunk_end = cursor + rows;
+            let prefix_rows = if coalesce_tail { prefix_rem } else { rows };
+            let prefix_end = cursor + prefix_rows;
 
             // Overlap next chunk's PLE NVMe read-ahead with Layers 2..39 of this chunk.
             if chunk_end < total_seq_len {
@@ -2419,7 +2656,10 @@ impl Qwen4ClefResident {
                 if want_system_ckpt
                     && captured_system.is_none()
                     && system_prompt_depth > cursor
-                    && system_prompt_depth <= chunk_end
+                    && system_prompt_depth <= prefix_end
+                    && (!coalesce_tail
+                        || (system_prompt_depth - cursor >= QWEN4_GDN_WY_CHUNK_ROWS
+                            && prefix_end - system_prompt_depth >= QWEN4_GDN_WY_CHUNK_ROWS))
                 {
                     if let Some(cap_slot) = self.interior_state_capture.as_mut() {
                         let chunk_ids = compute_chunk_prefix_ids(
@@ -2448,7 +2688,7 @@ impl Qwen4ClefResident {
                     }
                 }
 
-                if want_full_ckpt && captured_full.is_none() && chunk_end == max_cacheable_depth {
+                if want_full_ckpt && captured_full.is_none() && prefix_end == max_cacheable_depth {
                     if let Some(cap_slot) = self.full_state_capture.as_mut() {
                         let chunk_ids = compute_chunk_prefix_ids(
                             *ns_hash,
@@ -2478,7 +2718,7 @@ impl Qwen4ClefResident {
             }
 
             let fuse_prefix_projection =
-                ((cursor * head_width) & 1) == 0 && ((rows * head_width) & 1) == 0;
+                ((cursor * head_width) & 1) == 0 && ((prefix_rows * head_width) & 1) == 0;
             let dst_buf = self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32");
             let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
             let head = &self.head;
@@ -2499,7 +2739,7 @@ impl Qwen4ClefResident {
             if full_armed.is_some() {
                 if let Some(cap_slot) = self.full_state_capture.as_ref() {
                     in_loop_ckpts.push(Qwen4InLoopCheckpoint {
-                        row_end: rows,
+                        row_end: prefix_rows,
                         capture: cap_slot,
                     });
                 }
@@ -2518,7 +2758,13 @@ impl Qwen4ClefResident {
                     |enc, dst_view| {
                         if fuse_prefix_projection {
                             head.encode_project_hidden_slice_to_memory(
-                                enc, head_arena, dst_view, 0, rows, mem_buf, cursor,
+                                enc,
+                                head_arena,
+                                dst_view,
+                                0,
+                                prefix_rows,
+                                mem_buf,
+                                cursor,
                             )
                             .map_err(|err| {
                                 let msg = err.to_string();
@@ -2544,7 +2790,7 @@ impl Qwen4ClefResident {
                         &mut self.head_arena,
                         self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32"),
                         0,
-                        rows,
+                        prefix_rows,
                         self.memory_bf16.as_ref().expect("memory_bf16"),
                         cursor,
                     )
@@ -2586,6 +2832,9 @@ impl Qwen4ClefResident {
                 }
             }
 
+            if coalesce_tail {
+                coalesced_tail_prefix_rows = Some(prefix_rows);
+            }
             cursor = chunk_end;
         }
 
@@ -2640,7 +2889,12 @@ impl Qwen4ClefResident {
 
         // 7. Phase B: Schema tail `[tail_start_row .. total_seq_len)` (chunks <= 2048),
         //    writing `[tail_rows, hidden_size]` FP32 directly into `tail_hidden_f32`.
-        let mut tail_cursor = tail_start_row;
+        //    Skipped completely when Phase A coalesced the final prefix + schema tail.
+        let mut tail_cursor = if coalesced_tail_prefix_rows.is_some() {
+            total_seq_len
+        } else {
+            tail_start_row
+        };
         while tail_cursor < total_seq_len {
             if cancel.load(Ordering::Acquire) {
                 return Err(GenerationError::Cancelled);
@@ -2729,6 +2983,26 @@ impl Qwen4ClefResident {
         }
 
         let device = self.model.device();
+        let coalesced_tail_view: Option<Buffer> =
+            if let Some(prefix_rows) = coalesced_tail_prefix_rows {
+                let row_bytes = hidden_size * std::mem::size_of::<f32>();
+                Some(
+                    device
+                        .buffer_view(
+                            self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32"),
+                            prefix_rows * row_bytes,
+                            tail_rows * row_bytes,
+                        )
+                        .map_err(|error| {
+                            GenerationError::Device(format!("coalesced tail view: {error}"))
+                        })?,
+                )
+            } else {
+                None
+            };
+        let tail_buf_ref = coalesced_tail_view
+            .as_ref()
+            .unwrap_or_else(|| self.tail_hidden_f32.as_ref().expect("tail_hidden_f32"));
         let instrument = self.attribution.as_ref();
         let (gpu_encoded, gpu_decoded) = attributed_forward(
             instrument,
@@ -2739,13 +3013,12 @@ impl Qwen4ClefResident {
                     .encode()
                     .map_err(|error| GenerationError::Device(format!("encode setup: {error}")))?;
                 let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
-                let tail_buf = self.tail_hidden_f32.as_ref().expect("tail_hidden_f32");
                 let (gpu_encoded, gpu_decoded) = self
                     .head
                     .encode_tail_setup(
                         &encoder,
                         &mut self.head_arena,
-                        tail_buf,
+                        tail_buf_ref,
                         tail_start_row,
                         tail_rows,
                         mem_buf,
@@ -2807,7 +3080,7 @@ impl Qwen4ClefResident {
                 &mut self.head_arena,
                 self.memory_bf16.as_ref().expect("memory_bf16"),
                 total_seq_len,
-                self.tail_hidden_f32.as_ref().expect("tail_hidden_f32"),
+                tail_buf_ref,
                 tail_start_row,
                 tail_rows,
                 &lexical_buf,
@@ -3299,6 +3572,7 @@ fn load_clef_qwen4_resident(
         visual_facts: visual_facts.clone(),
         visual_engine_cache,
         vision_scratch: Qwen4VisionScratchArena::new(),
+        vision_batch_patches: Vec::new(),
         chunk_hidden_f32: None,
         tail_hidden_f32: None,
         memory_bf16: None,
@@ -4137,5 +4411,138 @@ mod tests {
         let salt_diff =
             compute_visual_prefix_salt("base", &prefix_only, 64, &imgs_diff, &positions);
         assert_ne!(salt_a, salt_diff);
+    }
+
+    #[test]
+    fn repeated_asset_placeholder_over_max_merged_tokens_returns_invalid_request() {
+        fn make_solid_png(width: u32, height: u32) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut crc = 0xffff_ffffu32;
+                for &b in data {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        let mask = (crc & 1).wrapping_neg();
+                        crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                    }
+                }
+                !crc
+            }
+            fn adler32(data: &[u8]) -> u32 {
+                let (mut s1, mut s2) = (1u32, 0u32);
+                for &b in data {
+                    s1 = (s1 + u32::from(b)) % 65_521;
+                    s2 = (s2 + s1) % 65_521;
+                }
+                (s2 << 16) | s1
+            }
+            fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                let start = out.len();
+                out.extend_from_slice(tag);
+                out.extend_from_slice(payload);
+                out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
+            }
+            let row_len = 1 + (width as usize) * 3;
+            let mut raw = vec![128u8; (height as usize) * row_len];
+            for y in 0..height as usize {
+                raw[y * row_len] = 0; // filter None
+            }
+            let mut zlib = vec![0x78, 0x01];
+            let mut pos = 0;
+            while pos < raw.len() {
+                let take = (raw.len() - pos).min(65_535);
+                zlib.push(u8::from(pos + take == raw.len()));
+                let len = take as u16;
+                zlib.extend_from_slice(&len.to_le_bytes());
+                zlib.extend_from_slice(&(!len).to_le_bytes());
+                zlib.extend_from_slice(&raw[pos..pos + take]);
+                pos += take;
+            }
+            zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+            let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&width.to_be_bytes());
+            ihdr.extend_from_slice(&height.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+            chunk(&mut out, b"IHDR", &ihdr);
+            chunk(&mut out, b"IDAT", &zlib);
+            chunk(&mut out, b"IEND", &[]);
+            out
+        }
+        let png_bytes = make_solid_png(1024, 1024);
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0x20u8..=0x7eu8 {
+            vocab.insert((b as char).to_string(), serde_json::json!(u32::from(b)));
+        }
+        vocab.insert("Ċ".to_owned(), serde_json::json!(200));
+        vocab.insert("Ġ".to_owned(), serde_json::json!(201));
+        vocab.insert("ĉ".to_owned(), serde_json::json!(202));
+        let tok_json = serde_json::json!({
+            "added_tokens": [
+                {"id": 250, "content": "<|im_start|>", "special": true},
+                {"id": 251, "content": "<|im_end|>", "special": true},
+                {"id": 252, "content": "<|vision_start|>", "special": true},
+                {"id": 253, "content": "<|vision_end|>", "special": true},
+                {"id": 254, "content": "<|image_pad|>", "special": true},
+                {"id": 255, "content": "<think>", "special": true},
+                {"id": 256, "content": "</think>", "special": true},
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Split", "pattern": {"Regex": ".|\\n"}},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let tokenizer = ClefTokenizer::Qwen3_5(
+            Tokenizer::from_json(&tok_json.to_string()).expect("synthetic tokenizer"),
+        );
+        let facts = Ok(VisualSurfaceFacts {
+            patch_size: 16,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            image_token_id: 254,
+            video_token_id: 254,
+            vision_start_token_id: 252,
+            vision_end_token_id: 253,
+            out_hidden_size: 2048,
+        });
+        let req = DecisionRequest {
+            model: "clef-test".to_owned(),
+            state: serde_json::json!({
+                "refs": ["IMG", "IMG", "IMG", "IMG", "IMG", "IMG", "IMG", "IMG", "IMG"]
+            }),
+            questions: vec![(
+                "q0".to_owned(),
+                QuestionSpec::Noul {
+                    instructions: Some(serde_json::Value::String("ok".to_owned())),
+                    criteria: None,
+                },
+            )],
+            assets: vec![DecisionAsset {
+                key: "IMG".to_owned(),
+                image_bytes: png_bytes,
+            }],
+            images: Vec::new(),
+            max_length: None,
+            max_state_tokens: None,
+        };
+        let err = prepare_decision_request(
+            req,
+            &tokenizer,
+            &facts,
+            65_536,
+            crate::DEFAULT_MAX_IMAGES,
+            "clef-test",
+        )
+        .err()
+        .expect("9x repeated 1024-token asset exceeds default 8192 merged token limit");
+        match err {
+            GenerationError::InvalidRequest(msg) => {
+                assert!(
+                    msg.contains("cannot build visual position table"),
+                    "unexpected invalid request message: {msg}"
+                );
+            }
+            other => panic!("expected GenerationError::InvalidRequest (HTTP 400), got {other:?}"),
+        }
     }
 }
