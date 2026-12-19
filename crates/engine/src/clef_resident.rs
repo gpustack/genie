@@ -99,13 +99,6 @@ const DEFAULT_QWEN4_CLEF_PAGE_SIZE: usize = 64;
 const QWEN4_GDN_WY_CHUNK_ROWS: usize = 64;
 const QWEN4_MOE_W4A8_MIN_ROWS: usize = 128;
 
-/// Apple10 Metal 4 `_r8` block-sparse GQA single-wave target threadgroups
-/// (`1` TG/core × `40` cores) and query-tile width (`8` rows) mirroring
-/// `metal::nn::gated_hc::plan_block_sparse_splits_r8`.
-const QWEN4_APPLE10_QSA_R8_WAVE_TGS: usize = 40;
-const QWEN4_APPLE10_QSA_R8_TILE_ROWS: usize = 8;
-const QWEN4_APPLE10_QSA_R8_GQA_GROUP: usize = 8;
-
 /// Minimum post-weight + KV UMA headroom (`2 GiB`) required to keep
 /// [`DEFAULT_PLE_CACHE_ROWS`] (`2,097,152`) resident in `PleGpuSlab`.
 const PLE_FULL_CACHE_MIN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -2569,17 +2562,11 @@ impl Qwen4ClefResident {
         let has_qsa = text_cfg
             .layer_types
             .contains(&Qwen4LayerType::QwenSparseAttention);
-        let apple10_r8_single_split_min_rows = {
-            let num_kv_heads = text_cfg.num_key_value_heads.max(1);
-            let gqa = (text_cfg.num_attention_heads / num_kv_heads).max(1);
-            let q_groups = gqa.div_ceil(QWEN4_APPLE10_QSA_R8_GQA_GROUP);
-            let tgs_per_tile = num_kv_heads.saturating_mul(q_groups).max(1);
-            let tiles_for_wave = QWEN4_APPLE10_QSA_R8_WAVE_TGS.div_ceil(tgs_per_tile);
-            tiles_for_wave
-                .saturating_sub(1)
-                .saturating_mul(QWEN4_APPLE10_QSA_R8_TILE_ROWS)
-                .saturating_add(1)
-        };
+        let apple10_r8_single_split_min_rows =
+            metal::nn::gated_hc::block_sparse_r8_single_split_min_rows(
+                text_cfg.num_attention_heads,
+                text_cfg.num_key_value_heads,
+            );
         let mut coalesced_tail_prefix_rows: Option<usize> = None;
 
         let mut cursor = applied_depth;

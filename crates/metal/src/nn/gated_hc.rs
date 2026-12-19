@@ -164,6 +164,10 @@ pub const BLOCK_SPARSE_TENSOR_R8_STEP_KEYS: usize = 32;
 /// (`28.31 KiB` static SRAM, `~74` VGPRs with `device bfloat` tile `Q`).
 pub const BLOCK_SPARSE_TENSOR_R8_TGS_PER_CORE: usize = 1;
 
+/// Single-wave threadgroup target (`40` cores x `BLOCK_SPARSE_TENSOR_R8_TGS_PER_CORE`)
+/// for Apple10 8-row tile-union block-sparse GQA Split-KV planning.
+pub const BLOCK_SPARSE_TENSOR_R8_WAVE_TGS: usize = BLOCK_SPARSE_TENSOR_R8_TGS_PER_CORE * 40;
+
 /// Exact byte-geometry Split-KV floor (`128` keys x `256` BF16 = `64 KiB` KV ==
 /// `64` fused Q-rows x `256` FP32 = `64 KiB` partial output; finer splits move
 /// more partial bytes than KV bytes).
@@ -1134,6 +1138,21 @@ pub fn plan_block_sparse_splits(
     (splits, blocks_per_split)
 }
 
+/// Minimum query-row count at which [`plan_block_sparse_splits_r8`] saturates
+/// one Apple10 wave (`base_tgs >= BLOCK_SPARSE_TENSOR_R8_WAVE_TGS`) and
+/// executes single-split (`splits == 1`) with zero combine overhead.
+pub fn block_sparse_r8_single_split_min_rows(num_q_heads: usize, num_kv_heads: usize) -> usize {
+    let kv_heads = num_kv_heads.max(1);
+    let gqa = (num_q_heads / kv_heads).max(1);
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let tgs_per_tile = kv_heads.saturating_mul(q_groups).max(1);
+    let tiles_for_wave = BLOCK_SPARSE_TENSOR_R8_WAVE_TGS.div_ceil(tgs_per_tile);
+    tiles_for_wave
+        .saturating_sub(1)
+        .saturating_mul(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS)
+        .saturating_add(1)
+}
+
 /// Plan Split-KV split count and step-count hint for 8-row tile-union Metal 4
 /// TensorOps block-sparse GQA (`block_sparse_gqa_tensor_hd256_{bf16,int8}_r8`).
 ///
@@ -1145,9 +1164,6 @@ pub fn plan_block_sparse_splits_r8(
     shape: BlockSparseGqaDirectShape,
     max_splits: usize,
 ) -> (usize, usize) {
-    const APPLE10_MAX_CORES: usize = 40;
-    const WAVE_TGS: usize = BLOCK_SPARSE_TENSOR_R8_TGS_PER_CORE * APPLE10_MAX_CORES;
-
     let gqa = shape.num_q_heads / shape.num_kv_heads;
     let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
     let num_tiles = shape.tokens.div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
@@ -1161,10 +1177,10 @@ pub fn plan_block_sparse_splits_r8(
         .div_ceil(BLOCK_SPARSE_TENSOR_R8_STEP_KEYS)
         .max(1);
     let max_by_byte_crossover = expected_tile_keys / BLOCK_SPARSE_TENSOR_R8_MIN_SPLIT_KEYS;
-    if base_tgs >= WAVE_TGS || split_cap <= 1 || max_by_byte_crossover <= 1 {
+    if base_tgs >= BLOCK_SPARSE_TENSOR_R8_WAVE_TGS || split_cap <= 1 || max_by_byte_crossover <= 1 {
         return (1, expected_steps);
     }
-    let desired = WAVE_TGS.div_ceil(base_tgs);
+    let desired = BLOCK_SPARSE_TENSOR_R8_WAVE_TGS.div_ceil(base_tgs);
     let splits = desired.min(max_by_byte_crossover).min(split_cap).max(1);
     let steps_per_split = expected_steps.div_ceil(splits).max(1);
     (splits, steps_per_split)
