@@ -315,7 +315,7 @@ fn validate_relative_shard_path(rel: &str, source_path: &Path) -> Result<(), Coh
 /// Whether `name` belongs to one of the tiny decoder sibling projections that
 /// `ShardUploader` stacks into contiguous GPU buffers (`self_qkv`, `cross_kv`,
 /// `ffn_gate_up`) even when the underlying shard is zero-copy `mmap`-backed.
-fn is_stacked_decoder_tensor(name: &str) -> bool {
+pub fn is_stacked_decoder_tensor(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("transf_decoder._decoder.layers.") else {
         return false;
     };

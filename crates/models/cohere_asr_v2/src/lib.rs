@@ -14,11 +14,10 @@ pub mod tokenizer;
 pub mod weights;
 
 pub use alignment::{
-    align_chunk, align_chunk_mapped, align_chunk_mapped_gathered, align_text_across_chunks,
-    align_text_across_chunks_mapped, align_text_across_chunks_mapped_gathered, build_segments,
-    collect_unique_ctc_classes, ctc_forced_align, log_softmax_rows, merge_ctc_tokens,
-    place_word_boundaries, round_2dp, AlignmentOutcome, CohereAlignmentError, SegmentTimestamp,
-    WordTimestamp, MAX_CTC_BACKPTR_CELLS,
+    align_chunk_mapped, align_chunk_mapped_gathered, align_text_across_chunks_mapped,
+    align_text_across_chunks_mapped_gathered, build_segments, collect_unique_ctc_classes,
+    ctc_forced_align, log_softmax_rows, merge_ctc_tokens, place_word_boundaries, round_2dp,
+    AlignmentOutcome, CohereAlignmentError, SegmentTimestamp, WordTimestamp, MAX_CTC_BACKPTR_CELLS,
 };
 pub use config::{
     deserialize_clamped_max_length, is_cohere_asr_v2_directory, CohereAsrV2AlignmentHeadConfig,
@@ -48,8 +47,8 @@ pub use tokenizer::{
     MappedCtcLabels, PrecompiledNormalizer, SUPPORTED_LANGUAGES,
 };
 pub use weights::{
-    bf16_to_f32, discover_shards, f16_to_f32, f32_to_bf16, fold_batch_norm_1d_fp64, planning_bytes,
-    CohereAsrV2PlanningBytes, CohereAsrV2Weights, CohereWeightsError, Dtype, QuantBits,
-    ShardAlignmentSummary, TensorMeta, BATCH_NORM_EPS, IGNORED_FP8_SCALES_FILENAME, PAD_PREFIX,
-    WEIGHT_BUFFER_ALIGNMENT,
+    bf16_to_f32, discover_shards, f16_to_f32, f32_to_bf16, fold_batch_norm_1d_fp64,
+    is_stacked_decoder_tensor, planning_bytes, CohereAsrV2PlanningBytes, CohereAsrV2Weights,
+    CohereWeightsError, Dtype, QuantBits, ShardAlignmentSummary, TensorMeta, BATCH_NORM_EPS,
+    IGNORED_FP8_SCALES_FILENAME, PAD_PREFIX, WEIGHT_BUFFER_ALIGNMENT,
 };

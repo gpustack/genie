@@ -23,7 +23,6 @@ hy4_flash = { path = "../models/hy4_flash", default-features = false }
 minicpm5 = { path = "../models/minicpm5", default-features = false }
 clover = { path = "../models/clover", default-features = false }
 cohere_asr_v2 = { path = "../models/cohere_asr_v2", default-features = false }
-audio = { path = "../audio" }
 dflash2 = { path = "../models/dflash2" }
 joint_schema = { path = "../models/joint_schema" }
 sampling = { path = "../sampling" }

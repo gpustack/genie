@@ -6214,7 +6214,7 @@ fn transcribe_command(arguments: &[String]) -> Result<(), String> {
         engine::AsrEngineConfig {
             queue_capacity: 4,
             max_concurrency: 1,
-            decode_options: audio::DecodeOptions::default(),
+            ..engine::AsrEngineConfig::default()
         },
     )
     .map_err(|err| err.to_string())?;
@@ -6721,7 +6721,7 @@ impl registry::ModelLoader for RealModelLoader {
                     let asr_config = engine::AsrEngineConfig {
                         queue_capacity: serve_queue_capacity(max_concurrency),
                         max_concurrency,
-                        decode_options: audio::DecodeOptions::default(),
+                        ..engine::AsrEngineConfig::default()
                     };
                     let resident = adapter::ResidentAsrEngine::open(&model_dir, asr_config)?;
                     let resident = Arc::new(resident);

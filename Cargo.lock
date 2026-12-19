@@ -931,7 +931,6 @@ name = "genie"
 version = "0.5.1"
 dependencies = [
  "ane",
- "audio",
  "clover",
  "cohere_asr_v2",
  "dflash2",

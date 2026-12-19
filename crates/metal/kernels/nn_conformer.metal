@@ -1769,7 +1769,7 @@ kernel void gather_strided_rows_f32(device const float* src [[buffer(0)]],
     if (b >= p.batch_size || p.row_offset >= p.stride_rows) {
         return;
     }
-    const ulong src_off = ulong(b * p.stride_rows + p.row_offset) * ulong(p.cols);
+    const ulong src_off = (ulong(b) * ulong(p.stride_rows) + ulong(p.row_offset)) * ulong(p.cols);
     const ulong dst_off = ulong(b) * ulong(p.cols);
     if ((p.cols & 3u) == 0u) {
         const uint c4 = p.cols >> 2u;

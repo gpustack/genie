@@ -615,6 +615,16 @@ impl ModelProfile {
                             .saturating_mul(enc_d)
                             .saturating_mul(2),
                     );
+                    // On zero-copy quantized shards, tiny decoder sibling projections are stacked
+                    // into contiguous GPU buffers on load; mirror `CohereAsrV2Weights::planning_bytes`.
+                    if cfg.quantization.is_some() {
+                        let stacked_decoder_bytes = sum_matching_tensor_bytes(
+                            &meta.safetensors_headers,
+                            cohere_asr_v2::is_stacked_decoder_tensor,
+                        );
+                        resident_weight_bytes =
+                            resident_weight_bytes.saturating_add(stacked_decoder_bytes);
+                    }
                     let fe = cohere_asr_v2::CohereFeatureExtractorConfig::default();
                     let max_mel_frames = ((fe.max_audio_clip_s * f64::from(fe.sampling_rate))
                         / (fe.hop_length as f64))
