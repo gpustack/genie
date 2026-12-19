@@ -12,6 +12,16 @@
 //! capacity (`compute_max_batch_chunks`). Cancellation is honored before audio
 //! decode, after audio decode, while waiting in the queue, between audio chunks,
 //! and on every autoregressive decoder token step.
+//!
+//! In a coalesced multi-request batch:
+//! - Cancelling a single member does **not** abort healthy sibling requests;
+//!   the cancelled caller receives [`AsrError::Cancelled`] once the batch
+//!   finishes, and GPU execution aborts mid-batch only once every member
+//!   cancels or the engine closes.
+//! - Pre-GPU / device batch errors are all-or-nothing across the batch, so all
+//!   per-request input validation (`dither`, `temperature`, `language`) and
+//!   audio decoding / log-Mel extraction run upfront on caller threads before
+//!   batch admission.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -188,6 +198,11 @@ pub fn compute_max_batch_chunks(
 
 /// Physical host UMA budget after subtracting macOS's OS reserve
 /// (`max(10% total UMA, 2 GiB)`), matching `planner::HostProfile`.
+///
+/// Intentionally computes `usable.saturating_sub(os_reserve)` so runtime
+/// `compute_max_batch_chunks` matches `crates/genie/src/planner.rs`
+/// (`safe_budget_bytes() + SCRATCH_RESERVE_BYTES`) on 8 GiB Macs
+/// (`usable = 6 GiB`, `os_reserve = 2 GiB`, `post_os = 4 GiB`).
 fn host_post_os_uma_budget_bytes() -> u64 {
     let total = metal::os::total_memory_bytes().unwrap_or(0);
     let three_quarters = ((u128::from(total) * 3) / 4) as u64;
@@ -200,6 +215,12 @@ fn host_post_os_uma_budget_bytes() -> u64 {
         (t, 0) => t,
         (t, w) => t.min(w),
     };
+    if total == 0 || usable == 0 {
+        metal::log_warn!(
+            metal::log::LogDomain::Engine,
+            "asr_resident: unable to query host UMA budget (total={total}, usable={usable}); falling back to conservative single-chunk batching"
+        );
+    }
     let os_reserve = (total / 10).max(2 * GIB);
     usable.saturating_sub(os_reserve)
 }
@@ -1106,73 +1127,132 @@ fn serve_asr_with_executor<E: AsrExecutor>(
                     }
                 }
 
-                if batch.len() == 1 {
-                    let work = batch.pop().expect("single work item");
-                    let mut is_cancelled =
-                        || work.cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst);
-                    let result = if let Some(prepared) = work.prepared.as_deref() {
-                        executor.transcribe_prepared_single(
-                            prepared,
-                            &work.options,
-                            &mut is_cancelled,
-                        )
-                    } else {
-                        executor.transcribe_single(&work.pcm, &work.options, &mut is_cancelled)
-                    }
-                    .map_err(|err| map_model_error_for_caller(err, &work.cancel, closed));
-                    let _ = work.reply.send(result);
+                execute_transcribe_batch(&mut executor, batch, closed);
+            }
+        }
+    }
+}
+
+fn execute_transcribe_batch<E: AsrExecutor>(
+    executor: &mut E,
+    batch: Vec<TranscribeWork>,
+    closed: &AtomicBool,
+) {
+    // Partition prepared vs raw-PCM work so mixed batches never pass an empty
+    // `w.pcm` buffer from a prepared item into `transcribe_batch`.
+    let (prepared_batch, raw_batch): (Vec<TranscribeWork>, Vec<TranscribeWork>) =
+        batch.into_iter().partition(|w| w.prepared.is_some());
+
+    if !prepared_batch.is_empty() {
+        execute_prepared_group(executor, prepared_batch, closed);
+    }
+    if !raw_batch.is_empty() {
+        execute_raw_group(executor, raw_batch, closed);
+    }
+}
+
+fn execute_prepared_group<E: AsrExecutor>(
+    executor: &mut E,
+    mut batch: Vec<TranscribeWork>,
+    closed: &AtomicBool,
+) {
+    if batch.len() == 1 {
+        let work = batch.pop().expect("single prepared work item");
+        let mut is_cancelled =
+            || work.cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst);
+        let prepared = work
+            .prepared
+            .as_deref()
+            .expect("prepared_batch items always carry prepared chunks");
+        let result = executor
+            .transcribe_prepared_single(prepared, &work.options, &mut is_cancelled)
+            .map_err(|err| map_model_error_for_caller(err, &work.cancel, closed));
+        let _ = work.reply.send(result);
+        return;
+    }
+
+    // Single-member cancellation in a multi-request batch does not abort healthy
+    // sibling requests: GPU execution aborts only once every member cancels or the
+    // engine closes; individual cancelled callers still receive `AsrError::Cancelled`.
+    let cancels: Vec<Arc<AtomicBool>> = batch.iter().map(|w| Arc::clone(&w.cancel)).collect();
+    let mut is_cancelled =
+        || closed.load(Ordering::SeqCst) || cancels.iter().all(|c| c.load(Ordering::SeqCst));
+    let prep_refs: Vec<(&[PreparedAudioChunk], &TranscribeOptions)> = batch
+        .iter()
+        .map(|w| {
+            (
+                w.prepared
+                    .as_deref()
+                    .expect("prepared_batch items always carry prepared chunks"),
+                &w.options,
+            )
+        })
+        .collect();
+    let batch_outcome = executor.transcribe_prepared_batch(&prep_refs, &mut is_cancelled);
+    deliver_batch_outcome(batch, batch_outcome, closed);
+}
+
+fn execute_raw_group<E: AsrExecutor>(
+    executor: &mut E,
+    mut batch: Vec<TranscribeWork>,
+    closed: &AtomicBool,
+) {
+    if batch.len() == 1 {
+        let work = batch.pop().expect("single raw work item");
+        let mut is_cancelled =
+            || work.cancel.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst);
+        let result = executor
+            .transcribe_single(&work.pcm, &work.options, &mut is_cancelled)
+            .map_err(|err| map_model_error_for_caller(err, &work.cancel, closed));
+        let _ = work.reply.send(result);
+        return;
+    }
+
+    // Single-member cancellation in a multi-request batch does not abort healthy
+    // sibling requests: GPU execution aborts only once every member cancels or the
+    // engine closes; individual cancelled callers still receive `AsrError::Cancelled`.
+    let cancels: Vec<Arc<AtomicBool>> = batch.iter().map(|w| Arc::clone(&w.cancel)).collect();
+    let mut is_cancelled =
+        || closed.load(Ordering::SeqCst) || cancels.iter().all(|c| c.load(Ordering::SeqCst));
+    let batch_refs: Vec<(&[f32], &TranscribeOptions)> = batch
+        .iter()
+        .map(|w| (w.pcm.as_slice(), &w.options))
+        .collect();
+    let batch_outcome = executor.transcribe_batch(&batch_refs, &mut is_cancelled);
+    deliver_batch_outcome(batch, batch_outcome, closed);
+}
+
+fn deliver_batch_outcome(
+    batch: Vec<TranscribeWork>,
+    batch_outcome: Result<Vec<TranscriptionResult>, CohereModelError>,
+    closed: &AtomicBool,
+) {
+    match batch_outcome {
+        Ok(results) => {
+            for (work, res) in batch.into_iter().zip(results) {
+                if work.cancel.load(Ordering::SeqCst) {
+                    let _ = work.reply.send(Err(AsrError::Cancelled));
                 } else {
-                    let all_prepared = batch.iter().all(|w| w.prepared.is_some());
-                    let cancels: Vec<Arc<AtomicBool>> =
-                        batch.iter().map(|w| Arc::clone(&w.cancel)).collect();
-                    let mut is_cancelled = || {
-                        closed.load(Ordering::SeqCst)
-                            || cancels.iter().all(|c| c.load(Ordering::SeqCst))
-                    };
-                    let batch_outcome = if all_prepared {
-                        let prep_refs: Vec<(&[PreparedAudioChunk], &TranscribeOptions)> = batch
-                            .iter()
-                            .map(|w| {
-                                (
-                                    w.prepared.as_deref().expect("all_prepared checked"),
-                                    &w.options,
-                                )
-                            })
-                            .collect();
-                        executor.transcribe_prepared_batch(&prep_refs, &mut is_cancelled)
-                    } else {
-                        let batch_refs: Vec<(&[f32], &TranscribeOptions)> = batch
-                            .iter()
-                            .map(|w| (w.pcm.as_slice(), &w.options))
-                            .collect();
-                        executor.transcribe_batch(&batch_refs, &mut is_cancelled)
-                    };
-                    match batch_outcome {
-                        Ok(results) => {
-                            for (work, res) in batch.into_iter().zip(results) {
-                                if work.cancel.load(Ordering::SeqCst) {
-                                    let _ = work.reply.send(Err(AsrError::Cancelled));
-                                } else {
-                                    let _ = work.reply.send(Ok(res));
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let is_model_cancel = matches!(err, CohereModelError::Cancelled);
-                            let mapped = map_model_error(err);
-                            for work in batch {
-                                let reply_err = if work.cancel.load(Ordering::SeqCst) {
-                                    AsrError::Cancelled
-                                } else if is_model_cancel && closed.load(Ordering::SeqCst) {
-                                    AsrError::Engine(EngineError::WorkerGone)
-                                } else {
-                                    clone_batch_error(&mapped)
-                                };
-                                let _ = work.reply.send(Err(reply_err));
-                            }
-                        }
-                    }
+                    let _ = work.reply.send(Ok(res));
                 }
+            }
+        }
+        Err(err) => {
+            // Batch execution errors (device/OOM/cancel) are all-or-nothing across
+            // the group; per-request validation (`dither`, `temperature`, `language`)
+            // and audio decoding/Mel extraction are already validated upfront on
+            // caller threads prior to batch admission.
+            let is_model_cancel = matches!(err, CohereModelError::Cancelled);
+            let mapped = map_model_error(err);
+            for work in batch {
+                let reply_err = if work.cancel.load(Ordering::SeqCst) {
+                    AsrError::Cancelled
+                } else if is_model_cancel && closed.load(Ordering::SeqCst) {
+                    AsrError::Engine(EngineError::WorkerGone)
+                } else {
+                    clone_batch_error(&mapped)
+                };
+                let _ = work.reply.send(Err(reply_err));
             }
         }
     }
@@ -1907,5 +1987,105 @@ mod tests {
 
         ext_engine.shutdown();
         engine.shutdown();
+    }
+
+    #[test]
+    fn mixed_prepared_and_raw_batch_dispatches_each_item_safely() {
+        struct StrictMixedExecutor;
+        impl AsrExecutor for StrictMixedExecutor {
+            fn transcribe_single(
+                &mut self,
+                pcm: &[f32],
+                _options: &TranscribeOptions,
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<TranscriptionResult, CohereModelError> {
+                assert!(
+                    !pcm.is_empty(),
+                    "raw transcribe_single must never receive empty PCM from a prepared item"
+                );
+                Ok(TranscriptionResult {
+                    text: format!("raw:{}", pcm.len()),
+                    language: Some("en".to_string()),
+                    duration_secs: 0.1,
+                    words: Vec::new(),
+                    segments: Vec::new(),
+                    alignment_error: None,
+                })
+            }
+
+            fn transcribe_prepared_single(
+                &mut self,
+                chunks: &[PreparedAudioChunk],
+                _options: &TranscribeOptions,
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<TranscriptionResult, CohereModelError> {
+                Ok(TranscriptionResult {
+                    text: format!("prepared:{}", chunks.len()),
+                    language: Some("en".to_string()),
+                    duration_secs: 0.1,
+                    words: Vec::new(),
+                    segments: Vec::new(),
+                    alignment_error: None,
+                })
+            }
+
+            fn transcribe_batch(
+                &mut self,
+                items: &[(&[f32], &TranscribeOptions)],
+                is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<Vec<TranscriptionResult>, CohereModelError> {
+                items
+                    .iter()
+                    .map(|(pcm, opts)| self.transcribe_single(pcm, opts, is_cancelled))
+                    .collect()
+            }
+
+            fn align_single(
+                &mut self,
+                _pcm: &[f32],
+                _text: &str,
+                _options: &AlignOptions,
+                _is_cancelled: &mut dyn FnMut() -> bool,
+            ) -> Result<AlignmentResult, CohereModelError> {
+                unreachable!()
+            }
+        }
+
+        let extractor =
+            CohereAsrFeatureExtractor::new(audio::LogMelConfig::deterministic()).unwrap();
+        let pcm_samples = vec![0.1_f32; 1_600];
+        let feats = extractor.extract_log_mel(&pcm_samples).unwrap();
+
+        let (tx_prep, rx_prep) = sync_channel(1);
+        let (tx_raw, rx_raw) = sync_channel(1);
+        let batch = vec![
+            TranscribeWork {
+                pcm: Vec::new(), // Empty PCM, as produced by prepared path
+                prepared: Some(vec![PreparedAudioChunk {
+                    features: feats,
+                    sample_count: pcm_samples.len(),
+                    timestamp_offset_secs: 0.0,
+                }]),
+                estimated_chunks: 1,
+                options: TranscribeOptions::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx_prep,
+            },
+            TranscribeWork {
+                pcm: pcm_samples,
+                prepared: None,
+                estimated_chunks: 1,
+                options: TranscribeOptions::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx_raw,
+            },
+        ];
+
+        let closed = AtomicBool::new(false);
+        let mut executor = StrictMixedExecutor;
+        execute_transcribe_batch(&mut executor, batch, &closed);
+
+        assert_eq!(rx_prep.recv().unwrap().unwrap().text, "prepared:1");
+        assert_eq!(rx_raw.recv().unwrap().unwrap().text, "raw:1600");
     }
 }

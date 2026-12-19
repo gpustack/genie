@@ -559,7 +559,7 @@ Passing `--image` on `hy_v4_flash` models runs native multimodal inference throu
 Run offline speech transcription or standalone encoder-only forced alignment on a `cohere_asr_v2` checkpoint:
 
 ```sh
-genie transcribe (--model <dir-or-repo> | --model-hf <owner/repo[/subdir][@rev]>) \
+genie transcribe (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>) \
                  <audio-path> [--language <iso|auto>] \
                  [--transcript-mode <verbatim|clean>] \
                  [--response-format <json|text|verbose_json|srt|vtt>] \
@@ -571,7 +571,7 @@ genie transcribe (--model <dir-or-repo> | --model-hf <owner/repo[/subdir][@rev]>
 | Flag | Default | Description |
 | --- | --- | --- |
 | `<audio-path>` | required | Audio file (`WAV`, `FLAC`, `MP3`, `M4A/AAC-LC`, `OGG` Vorbis & Opus) |
-| `--model <dir-or-repo>` | required (or `--model-hf`) | Local ASR checkpoint directory or Hugging Face repo spec |
+| `--model <directory>` | required (or `--model-hf`) | Local ASR checkpoint directory |
 | `--model-hf <repo>` | required (or `--model`) | Hugging Face Hub repo (`owner/repo[/subdir][@rev]`); mutually exclusive with `--model` |
 | `--language <iso\|auto>` | `auto` | Optional ISO-639-1 language code (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`) or `auto` |
 | `--transcript-mode <mode>` | `verbatim` | Transcript style: `verbatim` or `clean` |

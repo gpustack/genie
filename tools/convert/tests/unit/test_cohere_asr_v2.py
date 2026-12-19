@@ -973,6 +973,40 @@ class CohereAsrV2ConvertValidateAndCardTest(unittest.TestCase):
         self.assertNotIn("/home/", card)
         self.assertNotIn("/tmp/", card)
 
+    def test_check_emitted_tensors_rejects_quantized_norms_and_preserved_biases(self):
+        # Negative controls matching manifest_cohere_asr_v2.toml preserve rules:
+        # all *norm*.weight, feed_forward{1,2}.*.bias, self_attn.linear_out.bias,
+        # and conv.pointwise_conv{1,2}.bias must remain BF16/F32 without quant companions.
+        protected_tensors = [
+            "encoder.layers.0.norm_self_att.weight",
+            "encoder.layers.0.self_attn.q_norm.weight",
+            "encoder.layers.0.self_attn.k_norm.weight",
+            "transf_decoder._decoder.layers.0.self_norm.weight",
+            "transf_decoder._decoder.layers.0.cross_attention.q_norm.weight",
+            "encoder.layers.0.feed_forward1.down_proj.bias",
+            "encoder.layers.0.feed_forward2.gate_proj.bias",
+            "encoder.layers.0.self_attn.linear_out.bias",
+            "encoder.layers.0.conv.pointwise_conv1.bias",
+        ]
+        for key in protected_tensors:
+            findings = check_emitted_tensors(
+                {key: ("model-00001.safetensors", "U32", 128, (32,))}
+            )
+            self.assertTrue(
+                any(key in str(f) and "BF16 or F32" in str(f) for f in findings),
+                f"expected BF16 preservation rejection for quantized '{key}', got {findings}",
+            )
+
+        # Quantized companions (.scales/.biases) on a BF16 norm weight must also be rejected.
+        companion_findings = check_emitted_tensors({
+            "encoder.layers.0.norm_conv.weight": ("model-00001.safetensors", "BF16", 128, (64,)),
+            "encoder.layers.0.norm_conv.scales": ("model-00001.safetensors", "BF16", 2, (1,)),
+        })
+        self.assertTrue(
+            any("unexpected quantized companion" in str(f) for f in companion_findings),
+            f"expected companion rejection, got {companion_findings}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

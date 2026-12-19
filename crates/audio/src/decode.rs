@@ -24,6 +24,10 @@ pub const DEFAULT_MAX_AUDIO_SECS: u64 = 7_200;
 /// Minimum required decoded output samples at `16 kHz` (`2` Mel frames = `320` samples).
 pub const MIN_AUDIO_SAMPLES: usize = MIN_VALID_MEL_FRAMES * DEFAULT_HOP_LENGTH;
 
+/// Maximum consecutive `ResetRequired` retries permitted without decoding a packet,
+/// guarding against crafted chained-Ogg streams triggering infinite loops.
+const MAX_CONSECUTIVE_RESETS: usize = 16;
+
 /// Options controlling audio decoding limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeOptions {
@@ -97,6 +101,9 @@ pub fn decode_audio(
 /// Multi-channel streams are downmixed to mono via exact channel arithmetic mean
 /// **before** resampling. A streaming decoded sample cap is enforced on every packet
 /// so compressed silence bombs are rejected before unbounded memory allocation.
+///
+/// This helper clones `bytes` into an owned buffer; callers that already hold an owned
+/// `Vec<u8>` should prefer the zero-clone [`decode_audio_owned_with_hint`].
 pub fn decode_audio_with_options(
     bytes: &[u8],
     file_extension_hint: Option<&str>,
@@ -182,12 +189,21 @@ pub fn decode_audio_owned_with_hint(
     let mut mono_source: Vec<f32> = Vec::new();
     let mut planar_scratch: Vec<Vec<f32>> = Vec::new();
     let mut decoded_packets: usize = 0;
+    let mut consecutive_resets: usize = 0;
 
     loop {
         let packet = match format.next_packet() {
             Ok(Some(pkt)) => pkt,
             Ok(None) => break,
             Err(SymphoniaError::ResetRequired) => {
+                consecutive_resets += 1;
+                if consecutive_resets > MAX_CONSECUTIVE_RESETS {
+                    return Err(AudioError::CorruptStream {
+                        reason: format!(
+                            "stream exceeded maximum consecutive reset retries ({MAX_CONSECUTIVE_RESETS})"
+                        ),
+                    });
+                }
                 decoder.reset();
                 continue;
             }
@@ -220,6 +236,14 @@ pub fn decode_audio_owned_with_hint(
                 });
             }
             Err(SymphoniaError::ResetRequired) => {
+                consecutive_resets += 1;
+                if consecutive_resets > MAX_CONSECUTIVE_RESETS {
+                    return Err(AudioError::CorruptStream {
+                        reason: format!(
+                            "decoder exceeded maximum consecutive reset retries ({MAX_CONSECUTIVE_RESETS})"
+                        ),
+                    });
+                }
                 decoder.reset();
                 continue;
             }
@@ -239,6 +263,7 @@ pub fn decode_audio_owned_with_hint(
         if total_frames == 0 {
             continue;
         }
+        consecutive_resets = 0;
         decoded_packets += 1;
 
         let spec = decoded.spec();
@@ -284,7 +309,6 @@ pub fn decode_audio_owned_with_hint(
             total_frames,
             packet.trim_start.get(),
             packet.trim_end.get(),
-            packet.block_dur().get(),
         );
         let kept_frames = frame_end.saturating_sub(frame_start);
         if kept_frames == 0 {
@@ -363,15 +387,15 @@ fn compute_packet_frame_range(
     decoded_frames: usize,
     trim_start: u64,
     trim_end: u64,
-    block_dur: u64,
 ) -> (usize, usize) {
-    if (trim_start > 0 || trim_end > 0) && decoded_frames as u64 == block_dur {
-        let start = (trim_start as usize).min(decoded_frames);
-        let end = decoded_frames.saturating_sub(trim_end as usize);
-        if start <= end {
-            return (start, end);
-        }
-        return (0, 0);
+    if trim_start > 0 || trim_end > 0 {
+        let start = usize::try_from(trim_start)
+            .unwrap_or(usize::MAX)
+            .min(decoded_frames);
+        let end = decoded_frames
+            .saturating_sub(usize::try_from(trim_end).unwrap_or(usize::MAX))
+            .max(start);
+        return (start, end);
     }
     (0, decoded_frames)
 }
@@ -444,4 +468,25 @@ fn looks_like_known_container_magic(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"OggS")
         || bytes.starts_with(b"ID3")
         || (bytes.len() >= 8 && &bytes[4..8] == b"ftyp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_packet_frame_range;
+
+    #[test]
+    fn compute_packet_frame_range_trims_short_final_and_zero_block_dur_packets() {
+        // Short final packet (e.g. decoded_frames < block_dur or block_dur == 0):
+        // trimming must still apply and clamp safely.
+        assert_eq!(compute_packet_frame_range(480, 0, 120), (0, 360));
+        assert_eq!(compute_packet_frame_range(480, 60, 120), (60, 360));
+
+        // Trim values larger than decoded_frames collapse cleanly to an empty slice.
+        assert_eq!(compute_packet_frame_range(100, 80, 50), (80, 80));
+        assert_eq!(compute_packet_frame_range(100, 200, 0), (100, 100));
+        assert_eq!(compute_packet_frame_range(100, 0, 200), (0, 0));
+
+        // Zero trim preserves the full packet.
+        assert_eq!(compute_packet_frame_range(960, 0, 0), (0, 960));
+    }
 }

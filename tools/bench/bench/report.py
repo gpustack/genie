@@ -605,16 +605,23 @@ def _render_asr_perf_table(results: list[dict]) -> list[str]:
         m = row.get("metrics") or {}
         if not any(k.startswith("asr_perf_") for k in m):
             continue
+        def _fmt_opt_1f(val: Any) -> str:
+            return f"{val:.1f}" if isinstance(val, (int, float)) else "—"
+
+        align_vals = (m.get("asr_perf_short_align_rtfx"), m.get("asr_perf_long_align_rtfx"))
         align = (
-            f"{m.get('asr_perf_short_align_rtfx', 0.0):.1f} / {m.get('asr_perf_long_align_rtfx', 0.0):.1f}"
-            if m.get("asr_perf_short_align_rtfx") is not None
+            f"{_fmt_opt_1f(align_vals[0])} / {_fmt_opt_1f(align_vals[1])}"
+            if any(v is not None for v in align_vals)
             else "—"
         )
+        conc_vals = (
+            m.get("asr_perf_conc_1_rtfx"),
+            m.get("asr_perf_conc_4_rtfx"),
+            m.get("asr_perf_conc_8_rtfx"),
+        )
         conc = (
-            f"{m.get('asr_perf_conc_1_rtfx', 0.0):.1f} / "
-            f"{m.get('asr_perf_conc_4_rtfx', 0.0):.1f} / "
-            f"{m.get('asr_perf_conc_8_rtfx', 0.0):.1f}"
-            if m.get("asr_perf_conc_1_rtfx") is not None
+            f"{_fmt_opt_1f(conc_vals[0])} / {_fmt_opt_1f(conc_vals[1])} / {_fmt_opt_1f(conc_vals[2])}"
+            if any(v is not None for v in conc_vals)
             else "—"
         )
         lines.append(

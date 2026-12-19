@@ -721,6 +721,30 @@ pub fn align_text_across_chunks_mapped_gathered(
             alignment_error: None,
         };
     }
+    if chunk_valid_mel_frames.len() != chunk_gathered_log_probs.len() {
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words: timeable_words(mapped, 0),
+            alignment_error: Some(format!(
+                "chunk_valid_mel_frames length ({}) does not match chunk_gathered_log_probs length ({})",
+                chunk_valid_mel_frames.len(),
+                chunk_gathered_log_probs.len()
+            )),
+        };
+    }
+    if let Some(boundary) = chunk_boundary_logits {
+        if boundary.len() != chunk_gathered_log_probs.len() {
+            return AlignmentOutcome {
+                words: Vec::new(),
+                unaligned_words: timeable_words(mapped, 0),
+                alignment_error: Some(format!(
+                    "chunk_boundary_logits length ({}) does not match chunk_gathered_log_probs length ({})",
+                    boundary.len(),
+                    chunk_gathered_log_probs.len()
+                )),
+            };
+        }
+    }
     if chunk_gathered_log_probs.len() == 1 {
         return align_chunk_mapped_gathered(
             mapped,
@@ -779,9 +803,10 @@ pub fn align_text_across_chunks_mapped_gathered(
                     sub_cols_set.insert(idx);
                 }
                 Err(_) => {
+                    let first_word = aligned_word_prefix_for_labels(mapped, first_label);
                     return AlignmentOutcome {
                         words: Vec::new(),
-                        unaligned_words: timeable_words(mapped, first_label),
+                        unaligned_words: timeable_words(mapped, first_word),
                         alignment_error: Some(format!(
                             "CTC class id {tok} missing from gathered classes"
                         )),
@@ -910,12 +935,17 @@ fn finalize_multi_chunk_spans(
     let unaligned_words = timeable_words(mapped, aligned_word_prefix);
 
     let total_mel_frames: usize = chunk_valid_mel_frames.iter().sum();
-    let concat_boundary: Option<Vec<f32>> = chunk_boundary_logits.map(|chunks| {
-        let mut all = Vec::with_capacity(total_mel_frames * 2);
-        for (logits, &mel_len) in chunks.iter().zip(chunk_valid_mel_frames.iter()) {
-            all.extend_from_slice(&logits[..mel_len * 2]);
+    let concat_boundary: Option<Vec<f32>> = chunk_boundary_logits.and_then(|chunks| {
+        if chunks.len() != chunk_valid_mel_frames.len() {
+            return None;
         }
-        all
+        let mut all = Vec::with_capacity(total_mel_frames.saturating_mul(2));
+        for (logits, &mel_len) in chunks.iter().zip(chunk_valid_mel_frames.iter()) {
+            let needed = mel_len.checked_mul(2)?;
+            let slice = logits.get(..needed)?;
+            all.extend_from_slice(slice);
+        }
+        Some(all)
     });
 
     let (words, boundary_err) = time_words(
@@ -1031,6 +1061,30 @@ pub fn align_text_across_chunks_mapped(
             alignment_error: None,
         };
     }
+    if chunk_valid_mel_frames.len() != chunk_ctc_logits.len() {
+        return AlignmentOutcome {
+            words: Vec::new(),
+            unaligned_words: timeable_words(mapped, 0),
+            alignment_error: Some(format!(
+                "chunk_valid_mel_frames length ({}) does not match chunk_ctc_logits length ({})",
+                chunk_valid_mel_frames.len(),
+                chunk_ctc_logits.len()
+            )),
+        };
+    }
+    if let Some(boundary) = chunk_boundary_logits {
+        if boundary.len() != chunk_ctc_logits.len() {
+            return AlignmentOutcome {
+                words: Vec::new(),
+                unaligned_words: timeable_words(mapped, 0),
+                alignment_error: Some(format!(
+                    "chunk_boundary_logits length ({}) does not match chunk_ctc_logits length ({})",
+                    boundary.len(),
+                    chunk_ctc_logits.len()
+                )),
+            };
+        }
+    }
     let (classes, _, _) = match collect_unique_ctc_classes(mapped, blank_id, ctc_vocab_size) {
         Ok(v) => v,
         Err(err) => {
@@ -1065,6 +1119,19 @@ pub fn align_text_across_chunks_mapped(
         chunk_valid_mel_frames,
         chunk_boundary_logits,
     )
+}
+
+fn aligned_word_prefix_for_labels(mapped: &MappedCtcLabels, label_count: usize) -> usize {
+    let mut aligned_labels = 0usize;
+    let mut aligned_words = 0usize;
+    for w_labels in &mapped.word_labels {
+        if aligned_labels + w_labels.len() > label_count {
+            break;
+        }
+        aligned_labels += w_labels.len();
+        aligned_words += 1;
+    }
+    aligned_words
 }
 
 fn timeable_words(mapped: &MappedCtcLabels, start_word_idx: usize) -> Vec<String> {
@@ -1747,5 +1814,151 @@ mod tests {
                 assert!(long_res[2 * w] >= long_res[2 * (w - 1) + 1]);
             }
         }
+    }
+
+    #[test]
+    fn align_across_chunks_rejects_mismatched_slice_lengths_without_panicking() {
+        let cfg = CohereAsrV2ProcessorConfig::default();
+        let mapped = MappedCtcLabels {
+            words: vec!["hello".to_owned(), "world".to_owned()],
+            word_labels: vec![vec![1, 2], vec![3]],
+            labels: vec![1, 2, 3],
+            repeats: 0,
+        };
+        let classes = [0u32, 1, 2, 3];
+        let chunk0 = vec![0.0_f32; 4 * classes.len()];
+        let chunk1 = vec![0.0_f32; 4 * classes.len()];
+        let chunks = [chunk0.as_slice(), chunk1.as_slice()];
+
+        // Mismatched chunk_valid_mel_frames on gathered entry point.
+        let res_mel = align_text_across_chunks_mapped_gathered(
+            &mapped,
+            0,
+            &cfg,
+            &classes,
+            &chunks,
+            &[32],
+            None,
+        );
+        assert!(res_mel.words.is_empty());
+        assert_eq!(res_mel.unaligned_words, vec!["hello", "world"]);
+        assert!(res_mel
+            .alignment_error
+            .as_deref()
+            .is_some_and(|e| e.contains("chunk_valid_mel_frames")));
+
+        // Mismatched chunk_boundary_logits on gathered entry point.
+        let b0 = vec![0.0_f32; 64];
+        let res_b = align_text_across_chunks_mapped_gathered(
+            &mapped,
+            0,
+            &cfg,
+            &classes,
+            &chunks,
+            &[32, 32],
+            Some(&[b0.as_slice()]),
+        );
+        assert!(res_b.words.is_empty());
+        assert_eq!(res_b.unaligned_words, vec!["hello", "world"]);
+        assert!(res_b
+            .alignment_error
+            .as_deref()
+            .is_some_and(|e| e.contains("chunk_boundary_logits")));
+
+        // Mismatched lengths on full-logit entry point too.
+        let res_full = align_text_across_chunks_mapped(&mapped, 0, &cfg, &chunks, 4, &[32], None);
+        assert!(res_full.words.is_empty());
+        assert_eq!(res_full.unaligned_words, vec!["hello", "world"]);
+        assert!(res_full.alignment_error.is_some());
+    }
+
+    #[test]
+    fn align_across_chunks_missing_class_with_first_label_gt_word_count_does_not_panic() {
+        let cfg = CohereAsrV2ProcessorConfig::default();
+        // 2 words total, word 0 has 3 labels [1, 2, 3], word 1 has 12 labels ending in missing class 99.
+        // After chunk 0 aligns word 0, first_label == 3 > mapped.words.len() == 2.
+        let mapped = MappedCtcLabels {
+            words: vec!["alpha".to_owned(), "beta".to_owned()],
+            word_labels: vec![vec![1, 2, 3], vec![1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 99]],
+            labels: vec![1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 99],
+            repeats: 0,
+        };
+        let classes = [0u32, 1, 2, 3]; // 0 = blank; 99 intentionally absent
+        let num_cols = classes.len();
+        let make_chunk = |pattern: &[usize]| -> Vec<f32> {
+            let mut lp = vec![-10.0_f32; pattern.len() * num_cols];
+            for (t, &cls_idx) in pattern.iter().enumerate() {
+                lp[t * num_cols + cls_idx] = -0.01;
+            }
+            lp
+        };
+
+        // 4 chunks: cut=1 has win_end_chunk=3 (window_frames=12 -> end_label=13, excludes index 14=99).
+        // Chunk 0 emits labels 1,2,3 then blank; chunk 1 starts with blank so cut=1 commits 3 labels.
+        // Then cut=2 has first_label=3 (> words.len()==2) and window_frames=16 -> reaches label 99!
+        let c0 = make_chunk(&[1, 2, 3, 0]);
+        let c1 = make_chunk(&[0, 1, 2, 1]);
+        let c2 = make_chunk(&[2, 1, 2, 1]);
+        let c3 = make_chunk(&[2, 1, 2, 1, 2, 1, 2, 1]);
+        let chunks = [c0.as_slice(), c1.as_slice(), c2.as_slice(), c3.as_slice()];
+        let mel_frames = [32usize, 32, 32, 64];
+
+        let outcome = align_text_across_chunks_mapped_gathered(
+            &mapped,
+            0,
+            &cfg,
+            &classes,
+            &chunks,
+            &mel_frames,
+            None,
+        );
+        assert!(outcome.words.is_empty());
+        assert_eq!(outcome.unaligned_words, vec!["beta"]);
+        assert!(outcome
+            .alignment_error
+            .as_deref()
+            .is_some_and(|e| e.contains("99")));
+    }
+
+    #[test]
+    fn align_across_chunks_short_boundary_logits_falls_back_to_80ms_without_panicking() {
+        let cfg = CohereAsrV2ProcessorConfig::default();
+        let mapped = MappedCtcLabels {
+            words: vec!["hi".to_owned(), "there".to_owned()],
+            word_labels: vec![vec![1], vec![2]],
+            labels: vec![1, 2],
+            repeats: 0,
+        };
+        let classes = [0u32, 1, 2];
+        let num_cols = classes.len();
+        let make_chunk = |pattern: &[usize]| -> Vec<f32> {
+            let mut lp = vec![-10.0_f32; pattern.len() * num_cols];
+            for (t, &cls_idx) in pattern.iter().enumerate() {
+                lp[t * num_cols + cls_idx] = -0.01;
+            }
+            lp
+        };
+        let c0 = make_chunk(&[1, 0, 0]);
+        let c1 = make_chunk(&[0, 2, 0]);
+        let chunks = [c0.as_slice(), c1.as_slice()];
+        let mel_frames = [24usize, 24];
+        // Truncated boundary logits (needs 24 * 2 = 48 floats per chunk, provide only 4).
+        let short_b0 = vec![0.0_f32; 4];
+        let short_b1 = vec![0.0_f32; 4];
+
+        let outcome = align_text_across_chunks_mapped_gathered(
+            &mapped,
+            0,
+            &cfg,
+            &classes,
+            &chunks,
+            &mel_frames,
+            Some(&[short_b0.as_slice(), short_b1.as_slice()]),
+        );
+        assert_eq!(outcome.words.len(), 2);
+        assert_eq!(outcome.words[0].word, "hi");
+        assert_eq!(outcome.words[1].word, "there");
+        assert!(outcome.unaligned_words.is_empty());
+        assert!(outcome.alignment_error.is_none());
     }
 }

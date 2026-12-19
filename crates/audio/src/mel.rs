@@ -351,11 +351,15 @@ impl CohereAsrFeatureExtractor {
             let f0 = &padded[s0..s0 + n_fft];
             let f1 = &padded[s1..s1 + n_fft];
 
-            for i in 0..n_fft {
-                let rev = self.bit_rev[i];
-                let w = self.window_f64[i];
-                fft_re[rev] = f64::from(f0[i]) * w;
-                fft_im[rev] = f64::from(f1[i]) * w;
+            for (((&rev, &w), &x0), &x1) in self
+                .bit_rev
+                .iter()
+                .zip(self.window_f64.iter())
+                .zip(f0.iter())
+                .zip(f1.iter())
+            {
+                fft_re[rev] = f64::from(x0) * w;
+                fft_im[rev] = f64::from(x1) * w;
             }
 
             run_radix2_fft(
@@ -410,9 +414,13 @@ impl CohereAsrFeatureExtractor {
         if frame_idx < valid_frames {
             let start = frame_idx * hop;
             let frame_slice = &padded[start..start + n_fft];
-            for i in 0..n_fft {
-                let rev = self.bit_rev[i];
-                fft_re[rev] = f64::from(frame_slice[i]) * self.window_f64[i];
+            for ((&rev, &w), &sample) in self
+                .bit_rev
+                .iter()
+                .zip(self.window_f64.iter())
+                .zip(frame_slice.iter())
+            {
+                fft_re[rev] = f64::from(sample) * w;
                 fft_im[rev] = 0.0;
             }
             run_radix2_fft(
@@ -422,11 +430,13 @@ impl CohereAsrFeatureExtractor {
                 &self.twiddles_im,
                 &self.stage_offsets,
             );
-            for k in 0..self.num_freq_bins {
-                let re = fft_re[k] as f32;
-                let im = fft_im[k] as f32;
+            for ((out_p, &re_f64), &im_f64) in
+                power0.iter_mut().zip(fft_re.iter()).zip(fft_im.iter())
+            {
+                let re = re_f64 as f32;
+                let im = im_f64 as f32;
                 let mag = (re * re + im * im).sqrt();
-                power0[k] = mag * mag;
+                *out_p = mag * mag;
             }
             self.apply_sparse_mel_log(
                 &power0,
@@ -511,8 +521,11 @@ fn build_centered_hann_window(n_fft: usize, win_length: usize) -> Vec<f32> {
         return window;
     }
     let step = ((2.0 * PI) / ((win_length - 1) as f64)) as f32;
-    for n in 0..win_length {
-        window[pad_left + n] = 0.5_f32 * (1.0_f32 - (step * (n as f32)).cos());
+    for (n, slot) in window[pad_left..pad_left + win_length]
+        .iter_mut()
+        .enumerate()
+    {
+        *slot = 0.5_f32 * (1.0_f32 - (step * (n as f32)).cos());
     }
     window
 }
@@ -711,6 +724,10 @@ fn run_radix2_fft(
 
 /// Applies deterministic Gaussian dither seeded by the waveform's valid sample length,
 /// matching `CohereAsrFeatureExtractor`'s batch-composition-invariant seeding contract.
+///
+/// Note: this uses a deterministic Rust-side `splitmix64` PRNG rather than PyTorch's RNG
+/// stream, so non-zero dither is reproducible across Rust runs but not bit-identical to
+/// PyTorch; upstream oracle parity mode uses `dither = 0.0`.
 fn apply_seeded_dither(signal: &mut [f32], dither: f32) {
     let mut state = signal.len() as u64;
     let mut i = 0usize;

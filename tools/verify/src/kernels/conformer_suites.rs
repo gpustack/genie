@@ -1585,38 +1585,40 @@ fn verify_bidir_attn(device: &Device, stats: &mut Stats) -> Result<(), String> {
         .buffer_from_bytes(&f32_bytes(&v))
         .map_err(|e| gpu_err("bv", e))?;
     let bo = device.buffer(q.len() * 4).map_err(|e| gpu_err("bo", e))?;
-    let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
-    encode_bidir_attn_f32(
-        &enc,
-        &BidirAttnLaunch {
-            batch_size: batch,
-            seq_len,
-            max_seq_len: seq_len,
-            num_q_heads: heads,
-            num_kv_heads: heads,
-            head_dim: hd,
-            scale,
-            schedule: BidirAttnSchedule::ExactOnline,
-            q: &bq,
-            k: &bk,
-            v: &bv,
-            valid_lens: None,
-            cu_seqlens: None,
-            out: &bo,
-            q_offset_bytes: 0,
-            k_offset_bytes: 0,
-            v_offset_bytes: 0,
-            out_offset_bytes: 0,
-        },
-    )
-    .map_err(|e| gpu_err("bidir_unmasked", e))?;
-    enc.finish().map_err(|e| gpu_err("finish", e))?;
-    let mut got_unmasked = bo.read_f32().map_err(|e| gpu_err("read unmasked", e))?;
-    if check_parity("mask_neg", &want_masked, &mut got_unmasked, 1.0, 1.0, false).is_ok() {
-        return Err(
-            "bidir_attn mask-bleed negative control failed to reject unmasked poisoned batch"
-                .to_owned(),
-        );
+    for &sched in schedules {
+        let enc = device.encode().map_err(|e| gpu_err("enc", e))?;
+        encode_bidir_attn_f32(
+            &enc,
+            &BidirAttnLaunch {
+                batch_size: batch,
+                seq_len,
+                max_seq_len: seq_len,
+                num_q_heads: heads,
+                num_kv_heads: heads,
+                head_dim: hd,
+                scale,
+                schedule: sched,
+                q: &bq,
+                k: &bk,
+                v: &bv,
+                valid_lens: None,
+                cu_seqlens: None,
+                out: &bo,
+                q_offset_bytes: 0,
+                k_offset_bytes: 0,
+                v_offset_bytes: 0,
+                out_offset_bytes: 0,
+            },
+        )
+        .map_err(|e| gpu_err("bidir_unmasked", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+        let mut got_unmasked = bo.read_f32().map_err(|e| gpu_err("read unmasked", e))?;
+        let label = format!("mask_neg({sched:?})");
+        if check_parity(&label, &want_masked, &mut got_unmasked, 1.0, 1.0, false).is_ok() {
+            return Err(format!(
+                "bidir_attn mask-bleed negative control ({sched:?}) failed to reject unmasked poisoned batch"
+            ));
+        }
     }
 
     Ok(())

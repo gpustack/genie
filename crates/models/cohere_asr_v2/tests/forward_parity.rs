@@ -528,7 +528,7 @@ fn live_bf16_oracle_parity_and_quantized_smoke_gate() {
             "  [QUANT SMOKE] {rel}: len={} words={} text={:?}",
             res.text.len(),
             res.words.len(),
-            &res.text[..res.text.len().min(90)]
+            res.text.chars().take(90).collect::<String>()
         );
         assert!(!res.text.is_empty(), "{rel} produced empty transcript");
         assert!(

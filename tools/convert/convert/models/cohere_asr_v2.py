@@ -87,6 +87,14 @@ COHERE_ASR_V2_OPTIONAL_RUNTIME_FILES: tuple[str, ...] = ()
 _POINTWISE_CONV_WEIGHT_RE = re.compile(
     r"^encoder\.layers\.(\d+)\.conv\.pointwise_conv([12])\.weight$"
 )
+_ALWAYS_PRESERVED_NORM_RE = re.compile(r"(?:^|\.)[^.]*norm[^.]*\.(?:weight|bias)$")
+_ALWAYS_PRESERVED_BIAS_RE = re.compile(
+    r"^encoder\.layers\.\d+\.(?:"
+    r"conv\.pointwise_conv[12]\.bias"
+    r"|feed_forward[12]\.[^.]+\.bias"
+    r"|self_attn\.linear_out\.bias"
+    r")$"
+)
 
 _ALWAYS_PRESERVED_PREFIXES = (
     "preprocessor.featurizer.",
@@ -425,6 +433,10 @@ def _is_always_preserved(name: str) -> bool:
     if name.startswith(_ALWAYS_PRESERVED_PREFIXES):
         return True
     if ".conv.depthwise_conv." in name or ".conv.batch_norm." in name:
+        return True
+    if _ALWAYS_PRESERVED_NORM_RE.search(name) is not None:
+        return True
+    if _ALWAYS_PRESERVED_BIAS_RE.match(name) is not None:
         return True
     return False
 

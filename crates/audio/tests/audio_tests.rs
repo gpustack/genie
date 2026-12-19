@@ -536,6 +536,17 @@ fn resample_bounds_and_tiny_length_edge_cases() {
             "expected InvalidConfig for {src_hz} -> {dst_hz}"
         );
     }
+
+    // Valid resampling ratio whose output length exceeds MAX_RESAMPLE_OUTPUT_SAMPLES
+    // returns AudioError::TooLong (not InvalidConfig).
+    let long_input = vec![0.0_f32; 1_800_001]; // * 64x = 115_200_064 > 115_200_000
+    assert!(matches!(
+        resample_mono(&long_input, 1_000, 64_000),
+        Err(AudioError::TooLong {
+            sample_rate_hz: 64_000,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -867,6 +878,32 @@ fn quiet_point_chunker_is_disjoint_and_tracks_frame_exact_offsets() {
         4_000
     );
     assert_eq!(small_chunks[0].end_sample, 2_000); // midpoint of [1600, 2400]
+
+    // Pathological config where overlap_chunk_secs == max_audio_clip_secs and the quietest
+    // window starts at idx: chunk length must still be clamped to >= min_energy_window_samples.
+    let mut pathological = vec![0.5_f32; 10_000];
+    for s in &mut pathological[..1_600] {
+        *s = 0.0;
+    }
+    let pathological_chunks = split_audio_chunks_with_config(
+        &pathological,
+        ChunkConfig {
+            sample_rate_hz: 16_000,
+            hop_length: 160,
+            max_audio_clip_secs: 0.3, // 4800 samples
+            overlap_chunk_secs: 0.3,  // search_start == idx
+            min_energy_window_samples: 1_600,
+        },
+    )
+    .expect("pathological chunk config should succeed");
+    assert!(pathological_chunks[0].samples.len() >= 1_600);
+    assert_eq!(
+        pathological_chunks
+            .iter()
+            .map(|c| c.samples.len())
+            .sum::<usize>(),
+        pathological.len()
+    );
 
     // Invalid chunk config rejections.
     let invalid_chunk_cfgs = [

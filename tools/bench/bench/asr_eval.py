@@ -57,7 +57,13 @@ from .parquet_stdlib import (
 # ---------------------------------------------------------------------------
 
 ASR_SAMPLES_REPO = "CohereLabs/cohere-transcribe-2.0"
+ASR_SAMPLES_COMMIT = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
 ASR_SAMPLES_NANO_REPO = "CohereLabs/cohere-transcribe-2.0-nano"
+ASR_SAMPLES_NANO_COMMIT = "d99838e261282b5198596c33d7a106ca66230ff0"
+ASR_SAMPLES_REVISIONS: dict[str, str] = {
+    ASR_SAMPLES_REPO: ASR_SAMPLES_COMMIT,
+    ASR_SAMPLES_NANO_REPO: ASR_SAMPLES_NANO_COMMIT,
+}
 ASR_SAMPLES_MANIFEST_PATH = "tests/samples.json"
 
 OPEN_ASR_DATASET_REPO = "hf-audio/esb-datasets-test-only-sorted"
@@ -137,7 +143,7 @@ PINNED_ASR_DATASETS: dict[str, PinnedAsrDataset] = {
     "asr-samples": PinnedAsrDataset(
         name="asr-samples",
         repo_id=ASR_SAMPLES_REPO,
-        revision="main",
+        revision=ASR_SAMPLES_COMMIT,
         subsets=ASR_SUPPORTED_LANGUAGES,
     ),
     "open-asr": PinnedAsrDataset(
@@ -358,44 +364,53 @@ def iter_stratified_parquet_rows(
             factory = None
 
     open_files: list[Any] = []
-    metas: list[ParquetFileMeta] = []
-    if factory is not None:
-        for p in paths:
-            pf = factory(p)
-            open_files.append(pf)
-            metas.append(_parquet_meta_from_pyarrow_file(pf))
-    else:
-        for p in paths:
-            metas.append(read_parquet_metadata(p, force_stdlib=True))
-
-    plan = select_stratified_row_groups(metas, max_items=max_items, seed=seed)
-    col_list = list(columns) if columns is not None else None
-    yielded = 0
-
-    for shard_idx, rg_idx, rg_budget in plan:
-        if max_items is not None and yielded >= max_items:
-            break
+    try:
+        metas: list[ParquetFileMeta] = []
         if factory is not None:
-            table = open_files[shard_idx].read_row_group(rg_idx, columns=col_list)
-            rows = table.to_pylist()
+            for p in paths:
+                pf = factory(p)
+                open_files.append(pf)
+                metas.append(_parquet_meta_from_pyarrow_file(pf))
         else:
-            rows = read_parquet_row_group(
-                paths[shard_idx],
-                rg_idx,
-                columns=col_list,
-                force_stdlib=True,
-            )
-        rng = random.Random(f"{seed}:{shard_idx}:{rg_idx}")
-        if rg_budget < len(rows):
-            picked_indices = sorted(rng.sample(range(len(rows)), rg_budget))
-            selected_rows = [rows[i] for i in picked_indices]
-        else:
-            selected_rows = rows
-        for row in selected_rows:
+            for p in paths:
+                metas.append(read_parquet_metadata(p, force_stdlib=True))
+
+        plan = select_stratified_row_groups(metas, max_items=max_items, seed=seed)
+        col_list = list(columns) if columns is not None else None
+        yielded = 0
+
+        for shard_idx, rg_idx, rg_budget in plan:
             if max_items is not None and yielded >= max_items:
-                return
-            yielded += 1
-            yield row
+                break
+            if factory is not None:
+                table = open_files[shard_idx].read_row_group(rg_idx, columns=col_list)
+                rows = table.to_pylist()
+            else:
+                rows = read_parquet_row_group(
+                    paths[shard_idx],
+                    rg_idx,
+                    columns=col_list,
+                    force_stdlib=True,
+                )
+            rng = random.Random(f"{seed}:{shard_idx}:{rg_idx}")
+            if rg_budget < len(rows):
+                picked_indices = sorted(rng.sample(range(len(rows)), rg_budget))
+                selected_rows = [rows[i] for i in picked_indices]
+            else:
+                selected_rows = rows
+            for row in selected_rows:
+                if max_items is not None and yielded >= max_items:
+                    return
+                yielded += 1
+                yield row
+    finally:
+        for pf in open_files:
+            close_fn = getattr(pf, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -1251,12 +1266,8 @@ def _resolve_samples_json_path(config: BenchConfig, model_id: str | None) -> tup
     found = _find_samples_json(cache_dir)
     if found is not None:
         return found, repo_id
-    if is_nano:
-        # Also allow shared `asr-samples` cache if audio is present, but prefer Nano manifest.
-        url = f"https://huggingface.co/{repo_id}/resolve/main/{ASR_SAMPLES_MANIFEST_PATH}"
-        return _download_file(url, cache_dir / ASR_SAMPLES_MANIFEST_PATH), repo_id
-
-    url = f"https://huggingface.co/{repo_id}/resolve/main/{ASR_SAMPLES_MANIFEST_PATH}"
+    rev = ASR_SAMPLES_REVISIONS[repo_id]
+    url = f"https://huggingface.co/{repo_id}/resolve/{rev}/{ASR_SAMPLES_MANIFEST_PATH}"
     return _download_file(url, cache_dir / ASR_SAMPLES_MANIFEST_PATH), repo_id
 
 
@@ -1289,8 +1300,9 @@ def load_asr_samples(config: BenchConfig, *, model_id: str | None = None) -> lis
                 break
         if audio_path is None:
             cache_dest = repo_root / rel_audio if rel_audio.startswith("tests/") else base_dir / rel_audio
+            rev = ASR_SAMPLES_REVISIONS[repo_id]
             url = (
-                f"https://huggingface.co/{repo_id}/resolve/main/"
+                f"https://huggingface.co/{repo_id}/resolve/{rev}/"
                 + (rel_audio if rel_audio.startswith("tests/") else f"tests/{rel_audio.lstrip('./')}")
             )
             audio_path = _download_file(url, cache_dest)
@@ -1439,7 +1451,7 @@ def run_asr_samples_suite(
                 rec["mean_boundary_err_ms"] = s10["mean_boundary_err_ms"]
                 rec["max_boundary_err_ms"] = s10["max_boundary_err_ms"]
 
-            ref_w80 = _normalize_ref_words(list(item.get("reference_words_80ms") or [])) or ref_w10
+            ref_w80 = _normalize_ref_words(list(item.get("reference_words_80ms") or []))
             if ref_w80:
                 resp80, lat80_ms = send_audio_transcription(
                     port=port,
@@ -1846,13 +1858,14 @@ def run_asr_perf_suite(
     long_clip = (long_duration_s, make_probe_speech_wav_bytes(long_duration_s, seed=config.eval_seed))
     peak_rss_kib = _read_server_rss_kib(sample_rss_fn)
     total_errors = 0
+    total_successes = 0
 
     def _measure_mode(
         clips: list[tuple[float, bytes]],
         fn: Callable[[bytes, str], tuple[Any, float]],
         prefix: str,
     ) -> None:
-        nonlocal peak_rss_kib, total_errors
+        nonlocal peak_rss_kib, total_errors, total_successes
         lats_ms: list[float] = []
         audio_s = 0.0
         wall_s = 0.0
@@ -1863,12 +1876,22 @@ def run_asr_perf_suite(
                     lats_ms.append(lat_ms)
                     audio_s += dur_s
                     wall_s += lat_ms / 1000.0
-                except Exception:
+                    total_successes += 1
+                except Exception as exc:
                     total_errors += 1
+                    print(
+                        f"  [asr-perf] {prefix} ({dur_s:.1f}s rep={rep}) failed: {exc}",
+                        file=sys.stderr,
+                    )
                 peak_rss_kib = max(peak_rss_kib, _read_server_rss_kib(sample_rss_fn))
-        metrics[f"{prefix}_p50_ms"] = round(_percentile(lats_ms, 50.0), 2) if lats_ms else 0.0
-        metrics[f"{prefix}_p95_ms"] = round(_percentile(lats_ms, 95.0), 2) if lats_ms else 0.0
-        metrics[f"{prefix}_rtfx"] = round(audio_s / wall_s, 2) if wall_s > 0.0 else 0.0
+        if lats_ms:
+            metrics[f"{prefix}_p50_ms"] = round(_percentile(lats_ms, 50.0), 2)
+            metrics[f"{prefix}_p95_ms"] = round(_percentile(lats_ms, 95.0), 2)
+            metrics[f"{prefix}_rtfx"] = round(audio_s / wall_s, 2) if wall_s > 0.0 else None
+        else:
+            metrics[f"{prefix}_p50_ms"] = None
+            metrics[f"{prefix}_p95_ms"] = None
+            metrics[f"{prefix}_rtfx"] = None
 
     metrics: dict[str, Any] = {}
 
@@ -1971,13 +1994,28 @@ def run_asr_perf_suite(
                 try:
                     _, lat_ms = fut.result()
                     conc_lats.append(lat_ms)
-                except Exception:
+                    total_successes += 1
+                except Exception as exc:
                     total_errors += 1
+                    print(
+                        f"  [asr-perf] asr_perf_conc_{conc} failed: {exc}",
+                        file=sys.stderr,
+                    )
         wall_s = max(1e-9, time.perf_counter() - t0)
         peak_rss_kib = max(peak_rss_kib, _read_server_rss_kib(sample_rss_fn))
-        metrics[f"asr_perf_conc_{conc}_rtfx"] = round((len(conc_lats) * conc_dur) / wall_s, 2)
-        metrics[f"asr_perf_conc_{conc}_p50_ms"] = round(_percentile(conc_lats, 50.0), 2) if conc_lats else 0.0
-        metrics[f"asr_perf_conc_{conc}_p95_ms"] = round(_percentile(conc_lats, 95.0), 2) if conc_lats else 0.0
+        if conc_lats:
+            metrics[f"asr_perf_conc_{conc}_rtfx"] = round((len(conc_lats) * conc_dur) / wall_s, 2)
+            metrics[f"asr_perf_conc_{conc}_p50_ms"] = round(_percentile(conc_lats, 50.0), 2)
+            metrics[f"asr_perf_conc_{conc}_p95_ms"] = round(_percentile(conc_lats, 95.0), 2)
+        else:
+            metrics[f"asr_perf_conc_{conc}_rtfx"] = None
+            metrics[f"asr_perf_conc_{conc}_p50_ms"] = None
+            metrics[f"asr_perf_conc_{conc}_p95_ms"] = None
+
+    if total_successes == 0 and total_errors > 0:
+        raise RuntimeError(
+            f"asr-perf failed: all {total_errors} requests across every mode errored"
+        )
 
     metrics["asr_perf_peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)
     metrics["asr_perf_errors"] = total_errors

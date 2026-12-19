@@ -233,9 +233,11 @@ pub struct ModelProfile {
     pub bundled_speculator_bytes: u64,
     pub bundled_speculator_label: Option<String>,
     pub total_download_bytes: u64,
-    /// Per-chunk FastConformer encoder + alignment workspace bytes (`0` for non-ASR models).
+    /// Per-chunk FastConformer encoder, alignment, and decoder self/cross-KV workspace bytes
+    /// (`0` for non-ASR models).
     pub asr_per_chunk_workspace_bytes: u64,
-    /// Per-stream ASR decoder self-KV + static cross-KV bytes (`0` for non-ASR models).
+    /// Fixed single-stream ASR decoder scratch bytes (`0` for non-ASR models;
+    /// self-KV and cross-KV scale per chunk in `asr_per_chunk_workspace_bytes`).
     pub asr_per_stream_decoder_bytes: u64,
 }
 
@@ -245,27 +247,31 @@ impl ModelProfile {
     /// [`ModelKind::Transcription`] models, and `256K` (`262_144`) for generative
     /// models (or the model's declared `max_position_embeddings` when smaller).
     pub fn default_target_context(&self) -> usize {
-        if self.kind == ModelKind::Transcription {
-            return if self.max_position_embeddings > 0 {
-                self.max_position_embeddings
-            } else {
-                cohere_asr_v2::DEFAULT_MAX_LENGTH
-            };
-        }
-        let cap = match self.kind {
-            ModelKind::Decision => DEFAULT_DECISION_TARGET_CONTEXT,
-            ModelKind::Generation => DEFAULT_TARGET_CONTEXT,
-            ModelKind::Transcription => cohere_asr_v2::DEFAULT_MAX_LENGTH,
-        };
-        let raw = if self.max_position_embeddings == 0 {
-            cap
-        } else {
-            self.max_position_embeddings.min(cap)
-        };
-        if raw < PLANNER_CONTEXT_ALIGN {
-            raw.max(1)
-        } else {
-            (raw / PLANNER_CONTEXT_ALIGN) * PLANNER_CONTEXT_ALIGN
+        match self.kind {
+            ModelKind::Transcription => {
+                if self.max_position_embeddings > 0 {
+                    self.max_position_embeddings
+                } else {
+                    cohere_asr_v2::DEFAULT_MAX_LENGTH
+                }
+            }
+            ModelKind::Decision | ModelKind::Generation => {
+                let cap = if self.kind == ModelKind::Decision {
+                    DEFAULT_DECISION_TARGET_CONTEXT
+                } else {
+                    DEFAULT_TARGET_CONTEXT
+                };
+                let raw = if self.max_position_embeddings == 0 {
+                    cap
+                } else {
+                    self.max_position_embeddings.min(cap)
+                };
+                if raw < PLANNER_CONTEXT_ALIGN {
+                    raw.max(1)
+                } else {
+                    (raw / PLANNER_CONTEXT_ALIGN) * PLANNER_CONTEXT_ALIGN
+                }
+            }
         }
     }
 
@@ -603,45 +609,44 @@ impl ModelProfile {
                 }
             }
             ModelArchitecture::CohereAsrV2 => {
-                if let Ok(cfg) = cohere_asr_v2::CohereAsrV2Config::from_json_str(
+                let cfg = cohere_asr_v2::CohereAsrV2Config::from_json_str(
                     &meta.config_json,
                     "config.json",
-                ) {
-                    let enc_d = cfg.encoder_config.hidden_size as u64;
-                    let aln_h = cfg.alignment_head_config.hidden_size as u64;
-                    // Account for the 8x pre-tiled `aux_ctc.boundary_head.enc_proj` BF16 table (+7 copies).
-                    resident_weight_bytes = resident_weight_bytes.saturating_add(
-                        7u64.saturating_mul(aln_h)
-                            .saturating_mul(enc_d)
-                            .saturating_mul(2),
+                )
+                .map_err(|err| format!("invalid cohere_asr_v2 remote config.json: {err}"))?;
+                let enc_d = cfg.encoder_config.hidden_size as u64;
+                let aln_h = cfg.alignment_head_config.hidden_size as u64;
+                // Account for the 8x pre-tiled `aux_ctc.boundary_head.enc_proj` BF16 table (+7 copies).
+                resident_weight_bytes = resident_weight_bytes.saturating_add(
+                    7u64.saturating_mul(aln_h)
+                        .saturating_mul(enc_d)
+                        .saturating_mul(2),
+                );
+                // On zero-copy quantized shards, tiny decoder sibling projections are stacked
+                // into contiguous GPU buffers on load; mirror `CohereAsrV2Weights::planning_bytes`.
+                if cfg.quantization.is_some() {
+                    let stacked_decoder_bytes = sum_matching_tensor_bytes(
+                        &meta.safetensors_headers,
+                        cohere_asr_v2::is_stacked_decoder_tensor,
                     );
-                    // On zero-copy quantized shards, tiny decoder sibling projections are stacked
-                    // into contiguous GPU buffers on load; mirror `CohereAsrV2Weights::planning_bytes`.
-                    if cfg.quantization.is_some() {
-                        let stacked_decoder_bytes = sum_matching_tensor_bytes(
-                            &meta.safetensors_headers,
-                            cohere_asr_v2::is_stacked_decoder_tensor,
-                        );
-                        resident_weight_bytes =
-                            resident_weight_bytes.saturating_add(stacked_decoder_bytes);
-                    }
-                    let fe = cohere_asr_v2::CohereFeatureExtractorConfig::default();
-                    let max_mel_frames = ((fe.max_audio_clip_s * f64::from(fe.sampling_rate))
-                        / (fe.hop_length as f64))
-                        .ceil()
-                        .max(8.0) as usize;
-                    let max_mel_t = max_mel_frames.div_ceil(8).saturating_mul(8);
-                    let max_enc_t = max_mel_t / 8;
-                    let max_len = cohere_asr_v2::DEFAULT_MAX_LENGTH
-                        .min(cfg.decoder_config.max_position_embeddings);
-                    asr_per_chunk_workspace_bytes =
-                        cohere_asr_v2::encoder_workspace_bytes(&cfg, 1, max_mel_t, true, true)
-                            .saturating_add(cohere_asr_v2::decoder_per_chunk_workspace_bytes(
-                                &cfg, max_enc_t, max_len,
-                            ));
-                    asr_per_stream_decoder_bytes =
-                        cohere_asr_v2::decoder_fixed_overhead_bytes(&cfg);
+                    resident_weight_bytes =
+                        resident_weight_bytes.saturating_add(stacked_decoder_bytes);
                 }
+                let fe = cohere_asr_v2::CohereFeatureExtractorConfig::default();
+                let max_mel_frames = ((fe.max_audio_clip_s * f64::from(fe.sampling_rate))
+                    / (fe.hop_length as f64))
+                    .ceil()
+                    .max(8.0) as usize;
+                let max_mel_t = max_mel_frames.div_ceil(8).saturating_mul(8);
+                let max_enc_t = max_mel_t / 8;
+                let max_len = cohere_asr_v2::DEFAULT_MAX_LENGTH
+                    .min(cfg.decoder_config.max_position_embeddings);
+                asr_per_chunk_workspace_bytes =
+                    cohere_asr_v2::encoder_workspace_bytes(&cfg, 1, max_mel_t, true, true)
+                        .saturating_add(cohere_asr_v2::decoder_per_chunk_workspace_bytes(
+                            &cfg, max_enc_t, max_len,
+                        ));
+                asr_per_stream_decoder_bytes = cohere_asr_v2::decoder_fixed_overhead_bytes(&cfg);
             }
             ModelArchitecture::MiniCpm5Moe | ModelArchitecture::Qwen35 => {}
         }
@@ -1335,7 +1340,7 @@ pub fn format_plan_report(plan: &RuntimePlan, cli_source_flags: &str) -> String 
             hub::format_bytes(plan.model.asr_per_chunk_workspace_bytes),
         ));
         out.push_str(&format!(
-            "    decoder + cross-KV  : {} (static FP32)\n",
+            "    decoder scratch     : {} (fixed FP32; self/cross-KV in per-chunk workspace)\n",
             hub::format_bytes(plan.model.asr_per_stream_decoder_bytes),
         ));
         out.push_str(&format!(
@@ -3587,5 +3592,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_cohere_asr_v2_rejects_malformed_config_instead_of_zero_workspace() {
+        let spec = hub::parse_hf_repo_spec("CohereLabs/cohere-transcribe-2.0-nano").unwrap();
+        // Valid top-level architecture detection, but missing required encoder/decoder/alignment blocks.
+        let malformed = RemoteModelMetadata {
+            spec,
+            config_json: r#"{"model_type":"cohere_asr_v2","architectures":["CohereAsrV2ForConditionalGeneration"]}"#.to_string(),
+            index_json: None,
+            files: vec![hub::RemoteRepoFile {
+                path: "model.safetensors".to_string(),
+                size_bytes: 900 * MIB,
+            }],
+            safetensors_headers: HashMap::new(),
+        };
+        let err = ModelProfile::from_remote_metadata(&malformed).expect_err(
+            "malformed cohere_asr_v2 remote config.json must fail instead of returning 0 workspace",
+        );
+        assert!(
+            err.contains("cohere_asr_v2"),
+            "unexpected error message: {err}"
+        );
     }
 }

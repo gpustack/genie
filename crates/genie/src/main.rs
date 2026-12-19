@@ -519,7 +519,7 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
 ";
 
 const TRANSCRIBE_USAGE: &str = "\
-genie transcribe (--model <dir-or-repo> | --model-hf <owner/repo[/subdir][@rev]>)
+genie transcribe (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                  <audio-path> [--language <iso|auto>]
                  [--transcript-mode <verbatim|clean>]
                  [--response-format <json|text|verbose_json|srt|vtt>]
@@ -531,7 +531,7 @@ genie transcribe (--model <dir-or-repo> | --model-hf <owner/repo[/subdir][@rev]>
   alignment on an Apple Silicon Metal GPU using a `cohere_asr_v2` checkpoint.
 
   <audio-path>             path to an audio file (WAV, FLAC, MP3, M4A/AAC, OGG)
-  --model <dir-or-repo>    local ASR model directory or Hugging Face repo spec
+  --model <directory>      local ASR model directory
   --model-hf <repo>        Hugging Face Hub repo (`owner/repo[/subdir][@rev]`);
                            mutually exclusive with --model
   --language <iso|auto>    optional ISO-639-1 language code (ar, de, el, en, es,
@@ -6046,18 +6046,7 @@ fn parse_transcribe_cli(arguments: &[String]) -> Result<CliTranscribeOptions, St
         };
         match flag {
             "--model" => {
-                let raw = value()?;
-                let path = PathBuf::from(&raw);
-                if path.is_dir()
-                    || raw.starts_with('/')
-                    || raw.starts_with('.')
-                    || raw.starts_with('~')
-                    || !raw.contains('/')
-                {
-                    model_sources.set_local(path, true);
-                } else {
-                    model_sources.set_hf(raw, true);
-                }
+                model_sources.set_local(PathBuf::from(value()?), true);
                 index += 2;
             }
             "--model-hf" => {
@@ -6118,7 +6107,11 @@ fn parse_transcribe_cli(arguments: &[String]) -> Result<CliTranscribeOptions, St
 
     let model = model_sources
         .resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
-        .ok_or_else(|| format!("--model <dir-or-repo> is required\n\n{TRANSCRIBE_USAGE}"))?;
+        .ok_or_else(|| {
+            format!(
+                "either --model <directory> or --model-hf <owner/repo> is required\n\n{TRANSCRIBE_USAGE}"
+            )
+        })?;
     let audio_path =
         audio_path.ok_or_else(|| format!("<audio-path> is required\n\n{TRANSCRIBE_USAGE}"))?;
 
@@ -12039,9 +12032,18 @@ mod tests {
         );
         assert_eq!(basic.align_text, None);
 
+        // Relative paths containing `/` on `--model` stay strictly local (never hijacked as HF repo).
+        let rel_local =
+            parse_transcribe_cli(&arguments(&["--model", "models/cohere-asr", "clip.wav"]))
+                .expect("relative local --model path parses");
+        assert_eq!(
+            rel_local.model,
+            ModelSource::LocalDir(PathBuf::from("models/cohere-asr"))
+        );
+
         // --timestamps word without explicit --response-format promotes default to verbose_json.
         let with_ts = parse_transcribe_cli(&arguments(&[
-            "--model",
+            "--model-hf",
             "CohereLabs/cohere-transcribe-2.0-nano",
             "clip.flac",
             "--language",

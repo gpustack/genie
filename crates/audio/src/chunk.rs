@@ -155,7 +155,10 @@ pub fn split_audio_chunks_with_config(
                     config.min_energy_window_samples,
                 )
             };
-            split_point.clamp(idx + 1, total_samples)
+            let min_chunk = idx
+                .saturating_add(config.min_energy_window_samples)
+                .min(total_samples);
+            split_point.clamp(min_chunk, total_samples)
         };
 
         let slice = &pcm_samples[idx..end];

@@ -2366,18 +2366,29 @@ async fn messages_method_not_allowed(method: Method, uri: Uri) -> Response {
     response
 }
 
-async fn audio_transcriptions_handler(
-    State(shared): State<Arc<Shared>>,
+async fn run_audio_request<T, ParseFut, ParseFn, ExecFn>(
+    shared: Arc<Shared>,
     headers: HeaderMap,
     multipart: Result<Multipart, MultipartRejection>,
-) -> Response {
+    parse: ParseFn,
+    model_name: impl FnOnce(&T) -> &str,
+    execute: ExecFn,
+) -> Response
+where
+    T: Send + 'static,
+    ParseFut: std::future::Future<Output = Result<T, ApiError>>,
+    ParseFn: FnOnce(Multipart, usize) -> ParseFut,
+    ExecFn: FnOnce(Arc<dyn AudioEngine>, T, CancelToken) -> Result<Response, EngineError>
+        + Send
+        + 'static,
+{
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
     }
     if let Err(error) = audio::validate_multipart_content_type(&headers) {
         return error_response(&error);
     }
-    let mut multipart = match multipart {
+    let multipart = match multipart {
         Ok(multipart) => multipart,
         Err(rejection) => {
             return error_response(&audio::multipart_rejection_to_api_error(
@@ -2386,16 +2397,13 @@ async fn audio_transcriptions_handler(
             ));
         }
     };
-    let parsed =
-        match audio::parse_transcription_multipart(&mut multipart, shared.max_audio_body_bytes)
-            .await
-        {
-            Ok(parsed) => parsed,
-            Err(error) => return error_response(&error),
-        };
+    let parsed = match parse(multipart, shared.max_audio_body_bytes).await {
+        Ok(parsed) => parsed,
+        Err(error) => return error_response(&error),
+    };
     let resolved = match acquire_model_async(
         &shared,
-        &parsed.request.model,
+        model_name(&parsed),
         ModelKind::Transcription,
         RequestTokenEstimate::default,
     )
@@ -2423,28 +2431,15 @@ async fn audio_transcriptions_handler(
         Err(error) => return error_response(&error),
     };
     let lease = resolved.lease;
-    let request = parsed.request;
     let outcome = tokio::task::spawn_blocking(move || {
         let _lease = lease;
-        audio_engine.transcribe(request, cancel)
+        execute(audio_engine, parsed, cancel)
     })
     .await;
     cancel_guard.disarm();
 
     match outcome {
-        Ok(Ok(response)) => {
-            let body = audio::format_transcription_response(
-                &response,
-                parsed.response_format,
-                &parsed.verbose_granularities,
-            );
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, parsed.response_format.content_type())],
-                body,
-            )
-                .into_response()
-        }
+        Ok(Ok(response)) => response,
         Ok(Err(engine_err)) => {
             let shutting_down = shared.shutdown.load(Ordering::SeqCst);
             error_response(&audio::failure_to_api_error(engine_err, shutting_down))
@@ -2455,81 +2450,59 @@ async fn audio_transcriptions_handler(
     }
 }
 
+async fn audio_transcriptions_handler(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Response {
+    run_audio_request(
+        shared,
+        headers,
+        multipart,
+        |mut mp, max_bytes| async move {
+            audio::parse_transcription_multipart(&mut mp, max_bytes).await
+        },
+        |parsed| parsed.request.model.as_str(),
+        |audio_engine, parsed, cancel| {
+            let response = audio_engine.transcribe(parsed.request, cancel)?;
+            let body = audio::format_transcription_response(
+                &response,
+                parsed.response_format,
+                &parsed.verbose_granularities,
+            );
+            Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, parsed.response_format.content_type())],
+                body,
+            )
+                .into_response())
+        },
+    )
+    .await
+}
+
 async fn audio_alignments_handler(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Response {
-    if shared.shutdown.load(Ordering::SeqCst) {
-        return error_response(&ApiError::shutting_down());
-    }
-    if let Err(error) = audio::validate_multipart_content_type(&headers) {
-        return error_response(&error);
-    }
-    let mut multipart = match multipart {
-        Ok(multipart) => multipart,
-        Err(rejection) => {
-            return error_response(&audio::multipart_rejection_to_api_error(
-                rejection,
-                shared.max_audio_body_bytes,
-            ));
-        }
-    };
-    let parsed =
-        match audio::parse_alignment_multipart(&mut multipart, shared.max_audio_body_bytes).await {
-            Ok(parsed) => parsed,
-            Err(error) => return error_response(&error),
-        };
-    let resolved = match acquire_model_async(
-        &shared,
-        &parsed.request.model,
-        ModelKind::Transcription,
-        RequestTokenEstimate::default,
+    run_audio_request(
+        shared,
+        headers,
+        multipart,
+        |mut mp, max_bytes| async move {
+            audio::parse_alignment_multipart(&mut mp, max_bytes).await
+        },
+        |parsed| parsed.request.model.as_str(),
+        |audio_engine, parsed, cancel| {
+            let response = audio_engine.align(parsed.request, cancel)?;
+            Ok(json_response(
+                StatusCode::OK,
+                audio::format_alignment_response(&response),
+            ))
+        },
     )
     .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => return error_response(&error),
-    };
-    let model_id = resolved.id;
-    let audio_engine = match resolved.runtime.into_transcription() {
-        Ok(engine) => engine,
-        Err(other) => {
-            return error_response(&model_kind_mismatch_error(
-                &model_id,
-                other.kind(),
-                ModelKind::Transcription,
-            ));
-        }
-    };
-
-    let cancel: CancelToken = Arc::new(AtomicBool::new(false));
-    let mut cancel_guard = match WakeCancelGuard::register(Arc::clone(&shared), Arc::clone(&cancel))
-    {
-        Ok(guard) => guard,
-        Err(error) => return error_response(&error),
-    };
-    let lease = resolved.lease;
-    let request = parsed.request;
-    let outcome = tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        audio_engine.align(request, cancel)
-    })
-    .await;
-    cancel_guard.disarm();
-
-    match outcome {
-        Ok(Ok(response)) => {
-            json_response(StatusCode::OK, audio::format_alignment_response(&response))
-        }
-        Ok(Err(engine_err)) => {
-            let shutting_down = shared.shutdown.load(Ordering::SeqCst);
-            error_response(&audio::failure_to_api_error(engine_err, shutting_down))
-        }
-        Err(join_err) => error_response(&ApiError::internal(format!(
-            "the audio engine task failed: {join_err}"
-        ))),
-    }
 }
 
 async fn audio_method_not_allowed(method: Method, uri: Uri) -> Response {

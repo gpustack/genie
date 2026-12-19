@@ -24,6 +24,8 @@ if str(BENCH_ROOT) not in sys.path:
 import run as bench_run  # noqa: E402
 from bench.asr_eval import (  # noqa: E402
     ASR_ANTI_COLLAPSE_TOLERANCES,
+    ASR_SAMPLES_COMMIT,
+    ASR_SAMPLES_NANO_COMMIT,
     ASR_SAMPLES_REPO,
     ASR_SUPPORTED_LANGUAGES,
     CJK_CER_LANGUAGES,
@@ -415,14 +417,63 @@ class TestAsrCatalogAndManifests(unittest.TestCase):
 
     def test_pinned_manifest_commits(self) -> None:
         self.assertEqual(ASR_SAMPLES_REPO, "CohereLabs/cohere-transcribe-2.0")
+        self.assertEqual(ASR_SAMPLES_COMMIT, "e7a14c47621a0b2f905fe22e42f601ac0e218201")
+        self.assertEqual(ASR_SAMPLES_NANO_COMMIT, "d99838e261282b5198596c33d7a106ca66230ff0")
         self.assertEqual(OPEN_ASR_DATASET_COMMIT, "de79e57adf9983993bcc72586d7313460825f5eb")
         self.assertEqual(FLEURS_DATASET_COMMIT, "70bb2e84b976b7e960aa89f1c648e09c59f894dd")
         self.assertEqual(
             OPEN_ASR_SUBSETS,
             ("ami", "earnings22", "gigaspeech", "spgispeech", "urgent2024", "voxpopuli"),
         )
+        self.assertEqual(PINNED_ASR_DATASETS["asr-samples"].revision, ASR_SAMPLES_COMMIT)
         self.assertEqual(PINNED_ASR_DATASETS["open-asr"].revision, OPEN_ASR_DATASET_COMMIT)
         self.assertEqual(PINNED_ASR_DATASETS["fleurs"].revision, FLEURS_DATASET_COMMIT)
+
+        # Download URLs must use pinned commit SHAs, never mutable `/resolve/main/`.
+        with tempfile.TemporaryDirectory() as tmp:
+            downloaded_urls: list[str] = []
+
+            def fake_download(url: str, dest: Path) -> Path:
+                downloaded_urls.append(url)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.name == "samples.json":
+                    dest.write_text(
+                        json.dumps({
+                            "samples": [{
+                                "sample_id": "s0",
+                                "language": "en",
+                                "audio": "audio/s0.wav",
+                                "reference": "hello",
+                            }]
+                        }),
+                        encoding="utf-8",
+                    )
+                else:
+                    dest.write_bytes(make_silence_wav_bytes(0.1))
+                return dest
+
+            for model_key, expected_sha in (
+                ("cohere-transcribe-2.0", ASR_SAMPLES_COMMIT),
+                ("cohere-transcribe-2.0-nano", ASR_SAMPLES_NANO_COMMIT),
+            ):
+                downloaded_urls.clear()
+                cfg_dl = BenchConfig(
+                    paths=BenchPaths(home=Path(tmp) / f"dl_{model_key}", repo_root=Path(tmp)),
+                    models=(MODEL_CATALOG[model_key],),
+                    engines=("genie",),
+                    suites=ASR_SUITES,
+                    reps=1,
+                    cooldown_s=0.0,
+                )
+                with patch.dict("os.environ", {"BENCH_MODELS_DIR": "", "HF_HOME": ""}, clear=False), patch(
+                    "bench.asr_eval._download_file", side_effect=fake_download
+                ):
+                    loaded = load_asr_samples(cfg_dl, model_id=model_key)
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(len(downloaded_urls), 2)
+                for u in downloaded_urls:
+                    self.assertIn(f"/resolve/{expected_sha}/", u)
+                    self.assertNotIn("/resolve/main/", u)
 
     def test_fleurs_14_language_round_trip(self) -> None:
         expected_pairs = {
@@ -736,6 +787,10 @@ class TestMockServerAndCliWiring(unittest.TestCase):
                         {"word": "hello", "start": 0.10, "end": 0.50},
                         {"word": "world", "start": 0.52, "end": 0.90},
                     ],
+                    "reference_words_80ms": [
+                        {"word": "hello", "start": 0.10, "end": 0.50},
+                        {"word": "world", "start": 0.52, "end": 0.90},
+                    ],
                 }]
                 sm_m, sm_recs = run_asr_samples_suite(
                     port=port, model_id="m", config=cfg, samples_override=sample_items
@@ -745,6 +800,25 @@ class TestMockServerAndCliWiring(unittest.TestCase):
                 self.assertEqual(sm_m["asr_samples_80ms_f1_20ms_pct"], 100.0)
                 self.assertEqual(sm_m["asr_samples_align_f1_20ms_pct"], 100.0)
                 self.assertEqual(len(sm_recs), 1)
+
+                # Omitting reference_words_80ms must NOT silently fall back to reference_words_10ms.
+                no_80_items = [{
+                    "item_id": "en_02",
+                    "language": "en",
+                    "audio_bytes": wav,
+                    "filename": "en_02.wav",
+                    "reference_text": "hello world",
+                    "reference_words_10ms": [
+                        {"word": "hello", "start": 0.10, "end": 0.50},
+                        {"word": "world", "start": 0.52, "end": 0.90},
+                    ],
+                }]
+                sm_no80, sm_no80_recs = run_asr_samples_suite(
+                    port=port, model_id="m", config=cfg, samples_override=no_80_items
+                )
+                self.assertEqual(sm_no80["asr_samples_10ms_f1_20ms_pct"], 100.0)
+                self.assertNotIn("asr_samples_80ms_f1_20ms_pct", sm_no80)
+                self.assertNotIn("f1_80ms_20ms_pct", sm_no80_recs[0])
 
                 sil_m, _ = run_asr_silence_suite(port=port, model_id="m", config=cfg)
                 self.assertTrue(sil_m["asr_silence_passed"])
@@ -778,7 +852,41 @@ class TestMockServerAndCliWiring(unittest.TestCase):
                     send_audio_transcription(
                         port=port, model_id="m", audio_bytes=wav, response_format="json"
                     )
+                # When ALL modes fail in asr-perf, raise instead of reporting fake 0.0 metrics.
+                with patch("sys.stderr", io.StringIO()), self.assertRaisesRegex(
+                    RuntimeError, "all .* requests across every mode errored"
+                ):
+                    run_asr_perf_suite(
+                        port=port,
+                        model_id="m",
+                        config=cfg,
+                        short_durations_s=(0.2,),
+                        long_duration_s=0.4,
+                        concurrencies=(1,),
+                        reps=1,
+                    )
                 state["force_status"] = None
+
+                # Partial failure in one asr-perf mode emits None (not 0.0) for that mode.
+                with patch("sys.stderr", io.StringIO()), patch(
+                    "bench.asr_eval.send_audio_alignment",
+                    side_effect=RuntimeError("simulated alignment failure"),
+                ):
+                    partial_m = run_asr_perf_suite(
+                        port=port,
+                        model_id="m",
+                        config=cfg,
+                        short_durations_s=(0.2,),
+                        long_duration_s=0.4,
+                        concurrencies=(1,),
+                        reps=1,
+                    )
+                self.assertGreater(partial_m["asr_perf_errors"], 0)
+                self.assertGreater(partial_m["asr_perf_short_json_rtfx"], 0.0)
+                self.assertIsNone(partial_m["asr_perf_short_align_rtfx"])
+                self.assertIsNone(partial_m["asr_perf_short_align_p50_ms"])
+                self.assertIsNone(partial_m["asr_perf_short_align_p95_ms"])
+                self.assertIsNone(partial_m["asr_perf_long_align_rtfx"])
 
                 # Verify fail-closed guard when ANY item has empty reference_text
                 # across all 3 accuracy suites (asr-samples, open-asr, fleurs).
@@ -951,11 +1059,21 @@ class TestMockServerAndCliWiring(unittest.TestCase):
         ])
         self.assertEqual(cfg_default.suites, ASR_SUITES)
 
-        # Reject invalid cross-family suite combinations.
+        # Reject invalid cross-family suite combinations (both single and mixed model kinds).
         with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             bench_run.parse_config(["--model", "cohere-transcribe-2.0-nano", "--suites", "prefill"])
         with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             bench_run.parse_config(["--model", "qwen3.8-27b", "--suites", "asr-samples"])
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            bench_run.parse_config([
+                "--models", "qwen3.8-27b,cohere-transcribe-2.0-nano",
+                "--suites", "asr-samples",
+            ])
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            bench_run.parse_config([
+                "--models", "qwen3.8-27b,cohere-transcribe-2.0-nano",
+                "--suites", "prefill",
+            ])
 
         # Drafts are skipped for ASR models.
         self.assertEqual(prepare_drafts(cfg_default), {"genie": None})
@@ -1023,6 +1141,71 @@ class TestMockServerAndCliWiring(unittest.TestCase):
         )
         self.assertIn("ASR Evaluation", multi_md)
         self.assertIn("ASR Performance", multi_md)
+
+    def test_iter_stratified_parquet_rows_closes_handles_on_exhaustion_and_early_exit(self) -> None:
+        class _FakeRgMeta:
+            def __init__(self, num_rows: int) -> None:
+                self.num_rows = num_rows
+                self.total_byte_size = 64
+
+        class _FakeSchema:
+            names = ["id", "text"]
+
+        class _FakeMeta:
+            def __init__(self) -> None:
+                self.num_rows = 4
+                self.num_row_groups = 2
+                self.schema = _FakeSchema()
+
+            def row_group(self, idx: int) -> _FakeRgMeta:
+                return _FakeRgMeta(2)
+
+        class _FakeTable:
+            def __init__(self, rows: list[dict]) -> None:
+                self._rows = rows
+
+            def to_pylist(self) -> list[dict]:
+                return list(self._rows)
+
+        opened: list[object] = []
+
+        class _FakeParquetFile:
+            def __init__(self, path: Path) -> None:
+                self.path = path
+                self.metadata = _FakeMeta()
+                self.closed = False
+                opened.append(self)
+
+            def read_row_group(self, rg_idx: int, columns: list[str] | None = None) -> _FakeTable:
+                return _FakeTable([{"id": f"{self.path.name}:{rg_idx}:{i}", "text": "hi"} for i in range(2)])
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1. Exhaustion closes all handles.
+        rows = list(
+            iter_stratified_parquet_rows(
+                [Path("a.parquet"), Path("b.parquet")],
+                max_items=4,
+                parquet_file_factory=_FakeParquetFile,
+            )
+        )
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(opened), 2)
+        self.assertTrue(all(f.closed for f in opened))
+
+        # 2. Early generator close (GeneratorExit) also closes all handles.
+        opened.clear()
+        gen = iter_stratified_parquet_rows(
+            [Path("a.parquet"), Path("b.parquet")],
+            max_items=4,
+            parquet_file_factory=_FakeParquetFile,
+        )
+        first = next(gen)
+        self.assertIn("id", first)
+        gen.close()
+        self.assertEqual(len(opened), 2)
+        self.assertTrue(all(f.closed for f in opened))
 
 
 if __name__ == "__main__":

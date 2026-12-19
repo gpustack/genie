@@ -809,7 +809,23 @@ impl CohereAsrV2Weights {
     pub fn planning_bytes(&self) -> CohereAsrV2PlanningBytes {
         let mut weight_bytes = 0u64;
         for (name, meta) in &self.tensors {
-            if name.starts_with(PAD_PREFIX) || name.starts_with("preprocessor.featurizer.") {
+            if name.starts_with(PAD_PREFIX)
+                || name.starts_with("preprocessor.featurizer.")
+                || name.contains(".conv.batch_norm.")
+                || name == "aux_ctc.boundary_head.sub"
+                || name.starts_with("aux_ctc.boundary_head.enc_proj.")
+            {
+                continue;
+            }
+            if is_host_folded_or_ignored(meta) {
+                // Folded `depthwise_conv` and 1D norm tensors are promoted to FP32 on CPU
+                // and uploaded as standalone F32 GPU buffers.
+                let elem_count = meta
+                    .shape
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+                    .unwrap_or(0);
+                weight_bytes = weight_bytes.saturating_add(elem_count.saturating_mul(4));
                 continue;
             }
             weight_bytes = weight_bytes.saturating_add(meta.byte_len as u64);
@@ -825,14 +841,17 @@ impl CohereAsrV2Weights {
                 weight_bytes = weight_bytes.saturating_add(meta.byte_len as u64);
             }
         }
-        // Account for the 8x pre-tiled `aux_ctc.boundary_head.enc_proj` BF16 table (+7 copies).
+        // Account for the 8x pre-tiled `aux_ctc.boundary_head.enc_proj` BF16 weight
+        // and F32 bias tables (`sub` is folded into the bias on CPU).
         let enc_d = self.config.encoder_config.hidden_size as u64;
         let aln_h = self.config.alignment_head_config.hidden_size as u64;
-        weight_bytes = weight_bytes.saturating_add(
-            7u64.saturating_mul(aln_h)
-                .saturating_mul(enc_d)
-                .saturating_mul(2),
-        );
+        weight_bytes = weight_bytes
+            .saturating_add(
+                8u64.saturating_mul(aln_h)
+                    .saturating_mul(enc_d)
+                    .saturating_mul(2),
+            )
+            .saturating_add(8u64.saturating_mul(aln_h).saturating_mul(4));
 
         let fe = &self.processor_config.feature_extractor;
         let max_mel_frames = ((fe.max_audio_clip_s * f64::from(fe.sampling_rate))

@@ -554,34 +554,33 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
     for s in suites:
         if s not in ALL_SUITES:
             parser.error(f"unknown suite {s!r}; choose from {', '.join(ALL_SUITES)}")
-    if all(m.is_decision_model for m in models):
-        bad = [s for s in suites if s not in DECISION_SUITES]
-        if bad:
-            parser.error(
-                f"decision model(s) {[m.key for m in models]} do not support generative suite(s) {bad}; "
-                f"supported: {', '.join(DECISION_SUITES)}"
-            )
-    elif all(m.is_asr_model for m in models):
-        bad = [s for s in suites if s not in ASR_SUITES]
-        if bad:
-            parser.error(
-                f"ASR model(s) {[m.key for m in models]} do not support non-ASR suite(s) {bad}; "
-                f"supported: {', '.join(ASR_SUITES)}"
-            )
-    else:
-        if all(not m.is_decision_model for m in models):
-            bad = [s for s in suites if s in DECISION_SUITES]
+    for m in models:
+        if m.is_decision_model:
+            bad = [s for s in suites if s not in DECISION_SUITES]
             if bad:
                 parser.error(
-                    f"decision suite(s) {bad} require a decision model (e.g. clef-flash, clef-2), "
-                    f"got {[m.key for m in models]}"
+                    f"decision model {m.key!r} does not support non-decision suite(s) {bad}; "
+                    f"supported: {', '.join(DECISION_SUITES)}"
                 )
-        if all(not m.is_asr_model for m in models):
-            bad = [s for s in suites if s in ASR_SUITES]
+        elif m.is_asr_model:
+            bad = [s for s in suites if s not in ASR_SUITES]
             if bad:
                 parser.error(
-                    f"ASR suite(s) {bad} require an ASR model (e.g. cohere-transcribe-2.0-nano, "
-                    f"cohere-transcribe-2.0), got {[m.key for m in models]}"
+                    f"ASR model {m.key!r} does not support non-ASR suite(s) {bad}; "
+                    f"supported: {', '.join(ASR_SUITES)}"
+                )
+        else:
+            bad_dec = [s for s in suites if s in DECISION_SUITES]
+            if bad_dec:
+                parser.error(
+                    f"decision suite(s) {bad_dec} require a decision model (e.g. clef-flash, clef-2), "
+                    f"got {m.key!r}"
+                )
+            bad_asr = [s for s in suites if s in ASR_SUITES]
+            if bad_asr:
+                parser.error(
+                    f"ASR suite(s) {bad_asr} require an ASR model (e.g. cohere-transcribe-2.0-nano, "
+                    f"cohere-transcribe-2.0), got {m.key!r}"
                 )
 
     if args.agentx_duration < 1:
