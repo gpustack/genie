@@ -1229,12 +1229,29 @@ fn deliver_batch_outcome(
 ) {
     match batch_outcome {
         Ok(results) => {
-            for (work, res) in batch.into_iter().zip(results) {
-                if work.cancel.load(Ordering::SeqCst) {
-                    let _ = work.reply.send(Err(AsrError::Cancelled));
-                } else {
-                    let _ = work.reply.send(Ok(res));
-                }
+            let batch_len = batch.len();
+            let result_count = results.len();
+            let mut results_iter = results.into_iter();
+            for work in batch {
+                let outcome = match results_iter.next() {
+                    Some(res) => {
+                        if work.cancel.load(Ordering::SeqCst) {
+                            Err(AsrError::Cancelled)
+                        } else {
+                            Ok(res)
+                        }
+                    }
+                    None => {
+                        if work.cancel.load(Ordering::SeqCst) {
+                            Err(AsrError::Cancelled)
+                        } else {
+                            Err(AsrError::Engine(EngineError::Model(format!(
+                                "ASR batch executor returned {result_count} results for {batch_len} requests"
+                            ))))
+                        }
+                    }
+                };
+                let _ = work.reply.send(outcome);
             }
         }
         Err(err) => {
@@ -2087,5 +2104,50 @@ mod tests {
 
         assert_eq!(rx_prep.recv().unwrap().unwrap().text, "prepared:1");
         assert_eq!(rx_raw.recv().unwrap().unwrap().text, "raw:1600");
+    }
+
+    #[test]
+    fn deliver_batch_outcome_replies_error_for_missing_trailing_results() {
+        let (tx_first, rx_first) = sync_channel(1);
+        let (tx_second, rx_second) = sync_channel(1);
+        let batch = vec![
+            TranscribeWork {
+                pcm: vec![0.0_f32; 320],
+                prepared: None,
+                estimated_chunks: 1,
+                options: TranscribeOptions::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx_first,
+            },
+            TranscribeWork {
+                pcm: vec![0.0_f32; 320],
+                prepared: None,
+                estimated_chunks: 1,
+                options: TranscribeOptions::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx_second,
+            },
+        ];
+
+        let closed = AtomicBool::new(false);
+        let short_results = vec![TranscriptionResult {
+            text: "only-one".to_string(),
+            language: Some("en".to_string()),
+            duration_secs: 0.02,
+            words: Vec::new(),
+            segments: Vec::new(),
+            alignment_error: None,
+        }];
+        deliver_batch_outcome(batch, Ok(short_results), &closed);
+
+        assert_eq!(rx_first.recv().unwrap().unwrap().text, "only-one");
+        let trailing_err = rx_second
+            .recv()
+            .expect("trailing caller must receive a reply instead of hanging")
+            .expect_err("missing result must map to an engine error");
+        assert!(
+            matches!(trailing_err, AsrError::Engine(EngineError::Model(_))),
+            "expected EngineError::Model, got {trailing_err:?}"
+        );
     }
 }

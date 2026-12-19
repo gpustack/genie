@@ -259,11 +259,11 @@ pub fn decode_audio_owned_with_hint(
             }
         };
 
+        consecutive_resets = 0;
         let total_frames = decoded.frames();
         if total_frames == 0 {
             continue;
         }
-        consecutive_resets = 0;
         decoded_packets += 1;
 
         let spec = decoded.spec();

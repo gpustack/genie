@@ -927,6 +927,10 @@ fn quiet_point_chunker_is_disjoint_and_tracks_frame_exact_offsets() {
             min_energy_window_samples: 0,
             ..ChunkConfig::default()
         },
+        ChunkConfig {
+            max_audio_clip_secs: 0.05, // 800 samples < 1600 min_energy_window_samples
+            ..ChunkConfig::default()
+        },
     ];
     for cfg in invalid_chunk_cfgs {
         assert!(

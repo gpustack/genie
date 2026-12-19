@@ -38,6 +38,8 @@ const PHASE_STEPS: usize = 256;
 const MAX_CACHED_POLYPHASE_TABLES: usize = 16;
 
 struct PolyphaseTable {
+    half_width: usize,
+    num_taps: usize,
     weights: Vec<f32>,
 }
 
@@ -48,10 +50,7 @@ static POLYPHASE_TABLE_CACHE: OnceLock<Mutex<PolyphaseTableMap>> = OnceLock::new
 fn cached_polyphase_table(
     source_rate_hz: u32,
     target_rate_hz: u32,
-    cutoff: f64,
-    half_width: usize,
-    num_taps: usize,
-) -> Arc<PolyphaseTable> {
+) -> Result<Arc<PolyphaseTable>, AudioError> {
     let cache = POLYPHASE_TABLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (source_rate_hz, target_rate_hz);
     if let Some(existing) = cache
@@ -60,10 +59,28 @@ fn cached_polyphase_table(
         .get(&key)
         .cloned()
     {
-        return existing;
+        return Ok(existing);
     }
 
+    let ratio = f64::from(target_rate_hz) / f64::from(source_rate_hz);
+    let cutoff = FILTER_ROLLOFF * ratio.min(1.0);
+    let half_width_f64 = ((HALF_ZERO_CROSSINGS as f64) / cutoff).ceil();
+    if !half_width_f64.is_finite()
+        || half_width_f64 < 1.0
+        || half_width_f64 > (MAX_RESAMPLE_HALF_WIDTH as f64)
+    {
+        return Err(AudioError::InvalidConfig {
+            reason: format!(
+                "resampler filter half-width ({half_width_f64}) exceeds cap {MAX_RESAMPLE_HALF_WIDTH}"
+            ),
+        });
+    }
+    let half_width = half_width_f64 as usize;
+    let num_taps = 2 * half_width + 1;
+
     let built = Arc::new(PolyphaseTable {
+        half_width,
+        num_taps,
         weights: build_polyphase_table(cutoff, half_width, num_taps),
     });
 
@@ -71,12 +88,12 @@ fn cached_polyphase_table(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(existing) = guard.get(&key) {
-        return Arc::clone(existing);
+        return Ok(Arc::clone(existing));
     }
     if guard.len() < MAX_CACHED_POLYPHASE_TABLES {
         guard.insert(key, Arc::clone(&built));
     }
-    built
+    Ok(built)
 }
 
 /// Resamples mono FP32 PCM audio to `16_000 Hz` with zero filter group delay.
@@ -156,22 +173,9 @@ pub fn resample_mono(
         return Ok(Vec::new());
     }
 
-    let cutoff = FILTER_ROLLOFF * ratio.min(1.0);
-    let half_width_f64 = ((HALF_ZERO_CROSSINGS as f64) / cutoff).ceil();
-    if !half_width_f64.is_finite()
-        || half_width_f64 < 1.0
-        || half_width_f64 > (MAX_RESAMPLE_HALF_WIDTH as f64)
-    {
-        return Err(AudioError::InvalidConfig {
-            reason: format!(
-                "resampler filter half-width ({half_width_f64}) exceeds cap {MAX_RESAMPLE_HALF_WIDTH}"
-            ),
-        });
-    }
-    let half_width = half_width_f64 as usize;
-    let num_taps = 2 * half_width + 1;
-    let table_arc =
-        cached_polyphase_table(source_rate_hz, target_rate_hz, cutoff, half_width, num_taps);
+    let table_arc = cached_polyphase_table(source_rate_hz, target_rate_hz)?;
+    let half_width = table_arc.half_width;
+    let num_taps = table_arc.num_taps;
     let table = &table_arc.weights;
 
     let mut output = Vec::with_capacity(out_len);
@@ -286,27 +290,19 @@ fn bessel_i0(x: f64) -> f64 {
 mod tests {
     use std::sync::Arc;
 
-    use super::{
-        cached_polyphase_table, FILTER_ROLLOFF, HALF_ZERO_CROSSINGS, MAX_CACHED_POLYPHASE_TABLES,
-        POLYPHASE_TABLE_CACHE,
-    };
+    use super::{cached_polyphase_table, MAX_CACHED_POLYPHASE_TABLES, POLYPHASE_TABLE_CACHE};
 
     #[test]
     fn polyphase_table_cache_reuses_entries_and_bounds_size() {
-        let cutoff = FILTER_ROLLOFF * (16_000.0_f64 / 48_000.0_f64);
-        let half_width = ((HALF_ZERO_CROSSINGS as f64) / cutoff).ceil() as usize;
-        let num_taps = 2 * half_width + 1;
-
-        let t1 = cached_polyphase_table(48_000, 16_000, cutoff, half_width, num_taps);
-        let t2 = cached_polyphase_table(48_000, 16_000, cutoff, half_width, num_taps);
+        let t1 = cached_polyphase_table(48_000, 16_000).expect("valid rate pair");
+        let t2 = cached_polyphase_table(48_000, 16_000).expect("valid rate pair");
         assert!(Arc::ptr_eq(&t1, &t2));
+        assert_eq!(t1.num_taps, 2 * t1.half_width + 1);
 
         // Exercising more than MAX_CACHED_POLYPHASE_TABLES distinct pairs must not exceed cap.
         for offset in 0..(MAX_CACHED_POLYPHASE_TABLES + 8) {
             let src = 20_000 + (offset as u32) * 100;
-            let c = FILTER_ROLLOFF * (16_000.0_f64 / f64::from(src));
-            let hw = ((HALF_ZERO_CROSSINGS as f64) / c).ceil() as usize;
-            let _ = cached_polyphase_table(src, 16_000, c, hw, 2 * hw + 1);
+            let _ = cached_polyphase_table(src, 16_000).expect("valid rate pair");
         }
         let len = POLYPHASE_TABLE_CACHE
             .get()

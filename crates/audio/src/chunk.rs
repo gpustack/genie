@@ -75,6 +75,19 @@ impl ChunkConfig {
                 reason: "min_energy_window_samples must be non-zero".to_string(),
             });
         }
+        let max_chunk_samples = (self.max_audio_clip_secs * f64::from(self.sample_rate_hz)).round();
+        if !max_chunk_samples.is_finite()
+            || max_chunk_samples < (self.min_energy_window_samples as f64)
+        {
+            return Err(AudioError::InvalidConfig {
+                reason: format!(
+                    "max_audio_clip_secs ({}) at {} Hz yields fewer samples than min_energy_window_samples ({})",
+                    self.max_audio_clip_secs,
+                    self.sample_rate_hz,
+                    self.min_energy_window_samples
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -157,8 +170,8 @@ pub fn split_audio_chunks_with_config(
             };
             let min_chunk = idx
                 .saturating_add(config.min_energy_window_samples)
-                .min(total_samples);
-            split_point.clamp(min_chunk, total_samples)
+                .min(search_end);
+            split_point.clamp(min_chunk, search_end)
         };
 
         let slice = &pcm_samples[idx..end];
