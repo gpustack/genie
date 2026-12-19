@@ -935,7 +935,7 @@ def _check_adapter_output(
 
 
 def _check_runtime_files(out: Path) -> list[Finding]:
-    """Validate required runtime files for Qwen3.5 and Qwen4 VLM/Clef checkpoints."""
+    """Validate required runtime files for Qwen3.5, Qwen4, and Cohere ASR v2 checkpoints."""
     config_path = out / CONFIG_NAME
     if not config_path.is_file():
         return []
@@ -949,7 +949,7 @@ def _check_runtime_files(out: Path) -> list[Finding]:
         adapter = resolve_model_adapter(cfg)
     except ConfigError:
         return []
-    if adapter.name not in ("qwen3_5", "qwen4"):
+    if adapter.name not in ("qwen3_5", "qwen4", "cohere_asr_v2"):
         return []
 
     findings: list[Finding] = []

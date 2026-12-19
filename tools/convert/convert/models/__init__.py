@@ -341,13 +341,14 @@ class ModelAdapter:
         return self.runtime_files_for_config(config)
 
 
-from . import clover, inkling2, minicpm5, qwen3_5, qwen4  # noqa: E402
+from . import clover, cohere_asr_v2, inkling2, minicpm5, qwen3_5, qwen4  # noqa: E402
 
 QWEN3_5 = qwen3_5.ADAPTER
 INKLING2 = inkling2.ADAPTER
 MINICPM5 = minicpm5.ADAPTER
 QWEN4 = qwen4.ADAPTER
 CLOVER = clover.ADAPTER
+COHERE_ASR_V2 = cohere_asr_v2.ADAPTER
 
 MODEL_ADAPTERS: tuple[ModelAdapter, ...] = (
     QWEN3_5,
@@ -355,6 +356,7 @@ MODEL_ADAPTERS: tuple[ModelAdapter, ...] = (
     MINICPM5,
     QWEN4,
     CLOVER,
+    COHERE_ASR_V2,
 )
 
 SUPPORTED_ARCHITECTURES: tuple[str, ...] = tuple(
@@ -414,6 +416,7 @@ def resolve_model_adapter(config: dict) -> ModelAdapter:
 
 __all__ = [
     "CLOVER",
+    "COHERE_ASR_V2",
     "CONVERT_ROOT",
     "ConfigError",
     "DiscoveredSources",

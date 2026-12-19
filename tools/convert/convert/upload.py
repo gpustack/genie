@@ -303,7 +303,13 @@ def render_model_card(
     )
 
     adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
-    pipeline_tag = "image-text-to-text" if is_vlm else "text-generation"
+    is_asr = adapter.model_type == "cohere_asr_v2"
+    if is_asr:
+        pipeline_tag = "automatic-speech-recognition"
+    elif is_vlm:
+        pipeline_tag = "image-text-to-text"
+    else:
+        pipeline_tag = "text-generation"
     tags: list[str] = ["gpustack", "genie", "mlx"]
     if adapter.include_mlx_framework_tag and not effective_decision:
         tags.append("mlx-vlm" if is_vlm else "mlx-lm")
@@ -319,6 +325,8 @@ def render_model_card(
         tags.append("dflash2")
     if is_vlm:
         tags.append("multimodal")
+    if is_asr:
+        tags.extend(("asr", "speech-recognition"))
     if effective_decision:
         tags.extend(("decision-model", "systemone"))
 
@@ -492,6 +500,33 @@ def render_model_card(
             '      "is_ready": {"type": "noul", "instructions": "Is the state ready?"}',
             "    }",
             "  }'",
+            "```",
+            "",
+        ]
+    elif is_asr:
+        usage_intro = (
+            "We recommend running this checkpoint with [Genie](https://github.com/gpustack/genie), "
+            "a single-binary Apple Silicon speech recognition engine with hardware-routed "
+            "Metal / Metal 4 kernels, pure-Rust audio ingress, word-level timestamps, "
+            "and OpenAI-compatible `POST /v1/audio/transcriptions` plus encoder-only "
+            "`POST /v1/audio/alignments` endpoints."
+        )
+        asr_model_id = (Path(repo_id).name if repo_id else Path(source_label).name) or "cohere-transcribe-2.0"
+        invocation_section = [
+            "### Transcribe (One-Shot)",
+            "",
+            "```sh",
+            f"genie transcribe {model_flag} sample.wav --timestamps word",
+            "```",
+            "",
+            "### Transcribe (`POST /v1/audio/transcriptions`)",
+            "",
+            "```sh",
+            "curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \\",
+            f'  -F "model={asr_model_id}" \\',
+            '  -F "file=@sample.wav" \\',
+            '  -F "response_format=verbose_json" \\',
+            '  -F "timestamp_granularities[]=word"',
             "```",
             "",
         ]

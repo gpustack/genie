@@ -320,7 +320,7 @@ pub enum ModelKind {
       Acceptance: Enable `axum` `multipart`; add `ModelKind::Transcription` (`"transcription"`, capabilities `&["audio_transcriptions", "audio_alignments"]`), `AudioEngine` trait (`transcribe`, `align`), and `ModelRuntime::Transcription(Arc<dyn AudioEngine>)` with pre-wake HTTP `400` mismatch checks across all 6 cross-endpoint pairs; wire configurable `DEFAULT_AUDIO_MAX_BODY_BYTES = 100 MiB` into route `DefaultBodyLimit`, outer `PAYLOAD_TOO_LARGE` middleware in `api.rs`, and `MultipartError::status()`; implement field-order-independent multipart parsing (`file` before `model`) with bounded text-field limits; enforce OpenAI/Cohere contracts (`timestamp_granularities[]` and `timestamp_granularities`, requiring `verbose_json` or `400`; empty `prompt = ""` no-op vs non-empty `prompt` / `stream = true` -> `400`; `transcript_mode`; `timestamp_resolution`; `"language": "unknown"` for auto-detect `verbose_json`; exact `Content-Type` for `json`/`verbose_json`/`text`/`srt` `,`/`vtt` `.`; `alignment_error` on `/v1/audio/alignments`); add unit and fake-engine integration tests.
       Verify: `cargo test -p server`
 
-- [ ] **T4 · `tools/convert` `cohere_asr_v2` adapter, 3D pointwise Conv1d quantization, validation & card packaging (PoC-verified)**
+- [x] **T4 · `tools/convert` `cohere_asr_v2` adapter, 3D pointwise Conv1d quantization, validation & card packaging (PoC-verified)**
       Blocked by: None
       Owns: `tools/convert/**`
       Agent: `gemini-4-helium` (`high`)

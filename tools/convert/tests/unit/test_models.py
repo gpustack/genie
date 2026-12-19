@@ -5,6 +5,7 @@ import unittest
 
 from convert.convert.models import (
     CLOVER,
+    COHERE_ASR_V2,
     INKLING2,
     MINICPM5,
     MODEL_ADAPTERS,
@@ -17,11 +18,14 @@ from convert.convert.models import (
 
 
 class ModelAdapterRegistryTest(unittest.TestCase):
-    def test_registry_contains_all_five_architectures_symmetrically(self):
-        self.assertEqual(MODEL_ADAPTERS, (QWEN3_5, INKLING2, MINICPM5, QWEN4, CLOVER))
+    def test_registry_contains_all_six_architectures_symmetrically(self):
+        self.assertEqual(
+            MODEL_ADAPTERS,
+            (QWEN3_5, INKLING2, MINICPM5, QWEN4, CLOVER, COHERE_ASR_V2),
+        )
         self.assertEqual(
             [adapter.name for adapter in MODEL_ADAPTERS],
-            ["qwen3_5", "inkling2", "minicpm5", "qwen4", "clover"],
+            ["qwen3_5", "inkling2", "minicpm5", "qwen4", "clover", "cohere_asr_v2"],
         )
         for adapter in MODEL_ADAPTERS:
             with self.subTest(adapter=adapter.name):
@@ -88,6 +92,14 @@ class ModelAdapterRegistryTest(unittest.TestCase):
                 CLOVER,
             ),
             ({"model_type": "clover_moe"}, CLOVER),
+            (
+                {
+                    "architectures": ["CohereAsrV2ForConditionalGeneration"],
+                    "model_type": "cohere_asr_v2",
+                },
+                COHERE_ASR_V2,
+            ),
+            ({"model_type": "cohere_asr_v2"}, COHERE_ASR_V2),
         )
         for config, expected in cases:
             with self.subTest(config=config):
@@ -117,6 +129,7 @@ class ModelAdapterRegistryTest(unittest.TestCase):
         self.assertIs(resolve_model_adapter_by_type("qwen4_moe"), QWEN4)
         self.assertIs(resolve_model_adapter_by_type("qwen4_moe_text"), QWEN4)
         self.assertIs(resolve_model_adapter_by_type("clover_moe"), CLOVER)
+        self.assertIs(resolve_model_adapter_by_type("cohere_asr_v2"), COHERE_ASR_V2)
         self.assertIsNone(resolve_model_adapter_by_type("unknown"))
         self.assertIsNone(resolve_model_adapter_by_type(None))
 

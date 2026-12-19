@@ -1,0 +1,70 @@
+version = 1
+model_type = "cohere_asr_v2"
+mode = "affine"
+bits = 4
+group_size = 64
+
+encoder_attention_projection = [
+    "encoder.layers.*.self_attn.linear_q.weight",
+    "encoder.layers.*.self_attn.linear_k.weight",
+    "encoder.layers.*.self_attn.linear_v.weight",
+    "encoder.layers.*.self_attn.linear_out.weight",
+]
+
+encoder_ffn_projection = [
+    "encoder.layers.*.feed_forward1.gate_proj.weight",
+    "encoder.layers.*.feed_forward1.up_proj.weight",
+    "encoder.layers.*.feed_forward1.down_proj.weight",
+    "encoder.layers.*.feed_forward2.gate_proj.weight",
+    "encoder.layers.*.feed_forward2.up_proj.weight",
+    "encoder.layers.*.feed_forward2.down_proj.weight",
+]
+
+encoder_conv_projection = [
+    "encoder.layers.*.conv.pointwise_conv1.weight",
+    "encoder.layers.*.conv.pointwise_conv2.weight",
+]
+
+decoder_attention_projection = [
+    "transf_decoder._decoder.layers.*.self_attention.q_proj.weight",
+    "transf_decoder._decoder.layers.*.self_attention.k_proj.weight",
+    "transf_decoder._decoder.layers.*.self_attention.v_proj.weight",
+    "transf_decoder._decoder.layers.*.self_attention.o_proj.weight",
+    "transf_decoder._decoder.layers.*.cross_attention.q_proj.weight",
+    "transf_decoder._decoder.layers.*.cross_attention.k_proj.weight",
+    "transf_decoder._decoder.layers.*.cross_attention.v_proj.weight",
+    "transf_decoder._decoder.layers.*.cross_attention.o_proj.weight",
+]
+
+decoder_ffn_projection = [
+    "transf_decoder._decoder.layers.*.ffn.gate_proj.weight",
+    "transf_decoder._decoder.layers.*.ffn.up_proj.weight",
+    "transf_decoder._decoder.layers.*.ffn.down_proj.weight",
+]
+
+preserve = [
+    "preprocessor.featurizer.*",
+    "encoder.pre_encode.*",
+    "encoder.final_norm.weight",
+    "encoder.layers.*.conv.depthwise_conv.*",
+    "encoder.layers.*.conv.batch_norm.*",
+    "encoder.layers.*.conv.pointwise_conv1.bias",
+    "encoder.layers.*.conv.pointwise_conv2.bias",
+    "encoder.layers.*.feed_forward1.*.bias",
+    "encoder.layers.*.feed_forward2.*.bias",
+    "encoder.layers.*.self_attn.linear_out.bias",
+    "encoder.layers.*.self_attn.q_norm.weight",
+    "encoder.layers.*.self_attn.k_norm.weight",
+    "encoder.layers.*.norm_*",
+    "aux_ctc.*",
+    "transf_decoder._decoder.embedding.token_embedding.weight",
+    "transf_decoder._decoder.encoder_bridge.weight",
+    "transf_decoder._decoder.final_norm.weight",
+    "transf_decoder._decoder.layers.*.self_attention.q_norm.weight",
+    "transf_decoder._decoder.layers.*.self_attention.k_norm.weight",
+    "transf_decoder._decoder.layers.*.cross_attention.q_norm.weight",
+    "transf_decoder._decoder.layers.*.cross_attention.k_norm.weight",
+    "transf_decoder._decoder.layers.*.self_norm.weight",
+    "transf_decoder._decoder.layers.*.cross_norm.weight",
+    "transf_decoder._decoder.layers.*.ffn_norm.weight",
+]
