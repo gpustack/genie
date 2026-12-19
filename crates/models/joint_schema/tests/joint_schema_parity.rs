@@ -11,9 +11,10 @@ use joint_schema::{
     collect_option_token_ids, detect_joint_head, encode_record, f32_to_bf16_rne,
     joint_head_weights_size_bytes, logits_to_probabilities, pool_lexical_option_embeddings,
     pool_lexical_option_embeddings_into, render, required_joint_schema_kernels, AssetPlaceholder,
-    DispatchMode, EncodedQuestion, JointHeadArena, JointHeadConfig, JointHeadDetection,
-    JointSchemaError, JointSchemaHead, NoulCriteria, QuestionSpec, QuestionType, RecordInput,
-    VisualPlaceholder, VisualSpan, JOINT_HEAD_CONFIG_FILE, JOINT_HEAD_WEIGHTS_FILE,
+    DispatchMode, EncodedQuestion, HeadScratchBytes, JointHeadArena, JointHeadConfig,
+    JointHeadDetection, JointSchemaError, JointSchemaHead, NoulCriteria, QuestionSpec,
+    QuestionType, RecordInput, VisualPlaceholder, VisualSpan, JOINT_HEAD_CONFIG_FILE,
+    JOINT_HEAD_WEIGHTS_FILE,
 };
 use metal::nn::{Device, HardwareTier};
 use serde_json::{json, Value};
@@ -2074,5 +2075,368 @@ fn joint_head_config_validate_against_backbone_config_checks_hidden_size() {
     assert!(
         matches!(non_int, JointSchemaError::InvalidConfig(ref msg) if msg.contains("non-negative integer") && msg.contains("4096.0")),
         "expected InvalidConfig naming non-integer value, got {non_int:?}"
+    );
+}
+
+#[test]
+fn clef_2_config_parses_with_dropout_and_loads_odd_offset_safetensors() {
+    let clef2_json = r#"{
+        "hidden_size": 2048,
+        "width": 1024,
+        "routing_layers": 2,
+        "layers": 4,
+        "heads": 16,
+        "feedforward": 4096,
+        "dropout": 0.1
+    }"#;
+    let clef2_cfg = JointHeadConfig::from_json_str(clef2_json).expect("parse clef-2 config");
+    assert_eq!(clef2_cfg.hidden_size, 2048);
+    assert_eq!(clef2_cfg.width, 1024);
+    assert_eq!(clef2_cfg.routing_layers, 2);
+    assert_eq!(clef2_cfg.layers, 4);
+    assert_eq!(clef2_cfg.heads, 16);
+    assert_eq!(clef2_cfg.feedforward, 4096);
+    assert_eq!(clef2_cfg.head_dim(), 64);
+    assert_eq!(clef2_cfg.expected_tensors().len(), 122);
+
+    clef2_cfg
+        .validate_against_backbone_config(&json!({
+            "text_config": { "hidden_size": 2048 }
+        }))
+        .expect("clef-2 hidden_size 2048 matches");
+    assert!(clef2_cfg
+        .validate_against_backbone_config(&json!({
+            "text_config": { "hidden_size": 4096 }
+        }))
+        .is_err());
+
+    // Verify odd `offset % 4 == 2` safetensors loading with clef-2's hidden_size = 2048.
+    let odd_cfg = JointHeadConfig {
+        hidden_size: 2048,
+        width: 128,
+        routing_layers: 1,
+        layers: 1,
+        heads: 4,
+        feedforward: 256,
+    };
+    let dir = TempDir::new("clef2-odd-offset");
+    let (data_base, offsets) = write_synthetic_joint_head(dir.path(), &odd_cfg, 2026, true);
+    assert_eq!(data_base % 16, 8);
+    assert!(offsets
+        .iter()
+        .any(|(name, off)| name == "memory_projection.weight" && off % 4 == 2));
+    assert_eq!(
+        detect_joint_head(dir.path()).expect("detect clef-2 head"),
+        JointHeadDetection::Present(odd_cfg)
+    );
+
+    let kernels = required_joint_schema_kernels(HardwareTier::TensorOps);
+    let device = Device::open(&kernels).expect("open Metal device");
+    let mut head = JointSchemaHead::open(&device, dir.path()).expect("load clef-2 odd head");
+
+    let seq_len = 40usize;
+    let mut rng = DetRng::new(77);
+    let hidden_data: Vec<f32> = (0..seq_len * odd_cfg.hidden_size)
+        .map(|_| rng.next_f32(0.4))
+        .collect();
+    let lex_data: Vec<f32> = (0..3 * odd_cfg.hidden_size)
+        .map(|_| rng.next_f32(0.4))
+        .collect();
+    let mut hidden_buf = device
+        .buffer_untracked(hidden_data.len() * std::mem::size_of::<f32>())
+        .expect("hidden buf");
+    hidden_buf.write_f32(&hidden_data).expect("write hidden");
+    let mut lex_buf = device
+        .buffer_untracked(lex_data.len() * std::mem::size_of::<f32>())
+        .expect("lex buf");
+    lex_buf.write_f32(&lex_data).expect("write lex");
+
+    let questions = vec![EncodedQuestion {
+        question_id: "q0".to_owned(),
+        question_type: QuestionType::Choice,
+        question_span: (20, 24),
+        option_ids: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+        option_spans: vec![(24, 28), (28, 32), (32, 36)],
+    }];
+
+    let auto_logits = head
+        .forward_full(&device, &hidden_buf, seq_len, &lex_buf, &questions)
+        .expect("auto forward");
+    head.set_dispatch_mode(DispatchMode::ForceTileFallback);
+    let fallback_logits = head
+        .forward_full(&device, &hidden_buf, seq_len, &lex_buf, &questions)
+        .expect("fallback forward");
+
+    assert_eq!(auto_logits.len(), 1);
+    assert_eq!(auto_logits[0].len(), 3);
+    assert!(auto_logits[0].iter().all(|v| v.is_finite()));
+    let diff = max_nested_diff(&auto_logits, &fallback_logits);
+    assert!(
+        diff <= 2e-3,
+        "clef-2 hidden_size=2048 Auto vs ForceTileFallback diff {diff} > 2e-3"
+    );
+}
+
+#[test]
+fn head_scratch_decoupled_memory_bound_at_64k_context() {
+    let clef2_cfg = JointHeadConfig {
+        hidden_size: 2048,
+        width: 1024,
+        routing_layers: 2,
+        layers: 4,
+        heads: 16,
+        feedforward: 4096,
+    };
+    let kv_rows = 65_536usize;
+    let mib = 1024usize * 1024;
+    let max_total_bytes = 560 * mib;
+    let max_non_kv_bytes = 48 * mib;
+    let expected_kv_bytes = 2 * kv_rows * clef2_cfg.width * std::mem::size_of::<f32>();
+    assert_eq!(expected_kv_bytes, 512 * mib);
+
+    let kernels = required_joint_schema_kernels(HardwareTier::TensorOps);
+    let device = Device::open(&kernels).expect("open Metal device");
+
+    for query_rows in [64usize, 256usize] {
+        let planned: HeadScratchBytes =
+            JointHeadArena::planned_scratch_bytes(&clef2_cfg, kv_rows, query_rows)
+                .expect("planned scratch bytes");
+        let mut arena = JointHeadArena::new();
+        let actual: HeadScratchBytes = arena
+            .ensure_scratch(&device, &clef2_cfg, kv_rows, query_rows)
+            .expect("ensure scratch on GPU");
+        assert_eq!(actual, planned);
+        assert_eq!(arena.scratch_bytes(), actual);
+        assert_eq!(actual.kv_bytes, expected_kv_bytes);
+        assert!(
+            actual.non_kv_bytes <= max_non_kv_bytes,
+            "query_rows={query_rows}: non-KV scratch {} MiB exceeds 48 MiB",
+            actual.non_kv_bytes as f64 / mib as f64
+        );
+        assert!(
+            actual.total_bytes() <= max_total_bytes,
+            "query_rows={query_rows}: total HeadScratch {} MiB exceeds 560 MiB",
+            actual.total_bytes() as f64 / mib as f64
+        );
+    }
+}
+
+#[test]
+fn head_scratch_chunked_kv_and_query_gt_kv_edge_cases() {
+    let cfg = JointHeadConfig {
+        hidden_size: 64,
+        width: 32,
+        routing_layers: 1,
+        layers: 1,
+        heads: 4,
+        feedforward: 128,
+    };
+    let dir = TempDir::new("head-scratch-edge");
+    write_synthetic_joint_head(dir.path(), &cfg, 999, false);
+
+    let kernels = required_joint_schema_kernels(HardwareTier::TensorOps);
+    let device = Device::open(&kernels).expect("open Metal device");
+    let mut head = JointSchemaHead::open(&device, dir.path()).expect("open head");
+    let mut arena = JointHeadArena::new();
+
+    // Case 1: kv_rows > KV_PROJ_CHUNK_ROWS (4096) with a small tail chunk (5 rows < 32),
+    // exercising multi-chunk memory_norm + K/V projection on both Auto and ForceTileFallback.
+    let kv_rows_long = 4101usize;
+    let tail_rows_long = 16usize;
+    let tail_start_long = kv_rows_long - tail_rows_long;
+    let mut rng = DetRng::new(4101);
+    let mem_bf16_long: Vec<u8> = (0..kv_rows_long * cfg.width)
+        .flat_map(|_| f32_to_bf16_rne(rng.next_f32(0.3)).to_le_bytes())
+        .collect();
+    let tail_long: Vec<f32> = (0..tail_rows_long * cfg.hidden_size)
+        .map(|_| rng.next_f32(0.3))
+        .collect();
+    let lex_long: Vec<f32> = (0..4 * cfg.hidden_size)
+        .map(|_| rng.next_f32(0.3))
+        .collect();
+    let mem_buf_long = device
+        .buffer_from_bytes(&mem_bf16_long)
+        .expect("mem buf long");
+    let mut tail_buf_long = device
+        .buffer_untracked(tail_long.len() * std::mem::size_of::<f32>())
+        .expect("tail buf long");
+    tail_buf_long.write_f32(&tail_long).expect("write tail");
+    let mut lex_buf_long = device
+        .buffer_untracked(lex_long.len() * std::mem::size_of::<f32>())
+        .expect("lex buf long");
+    lex_buf_long.write_f32(&lex_long).expect("write lex");
+
+    let q_long = vec![
+        EncodedQuestion {
+            question_id: "q0".to_owned(),
+            question_type: QuestionType::Noul,
+            question_span: (tail_start_long, tail_start_long + 3),
+            option_ids: vec!["false".to_owned(), "true".to_owned()],
+            option_spans: vec![
+                (tail_start_long + 3, tail_start_long + 5),
+                (tail_start_long + 5, tail_start_long + 7),
+            ],
+        },
+        EncodedQuestion {
+            question_id: "q1".to_owned(),
+            question_type: QuestionType::Choice,
+            question_span: (tail_start_long + 7, tail_start_long + 10),
+            option_ids: vec!["x".to_owned(), "y".to_owned()],
+            option_spans: vec![
+                (tail_start_long + 10, tail_start_long + 12),
+                (tail_start_long + 12, tail_start_long + 14),
+            ],
+        },
+    ];
+
+    head.set_dispatch_mode(DispatchMode::Auto);
+    let long_auto = head
+        .forward_with_memory_into(
+            &device,
+            &mut arena,
+            &mem_buf_long,
+            kv_rows_long,
+            &tail_buf_long,
+            tail_start_long,
+            tail_rows_long,
+            &lex_buf_long,
+            &q_long,
+            None,
+            None,
+        )
+        .expect("long kv auto");
+    head.set_dispatch_mode(DispatchMode::ForceTileFallback);
+    let long_fallback = head
+        .forward_with_memory_into(
+            &device,
+            &mut arena,
+            &mem_buf_long,
+            kv_rows_long,
+            &tail_buf_long,
+            tail_start_long,
+            tail_rows_long,
+            &lex_buf_long,
+            &q_long,
+            None,
+            None,
+        )
+        .expect("long kv fallback");
+    assert!(long_auto.iter().flatten().all(|v| v.is_finite()));
+    let long_diff = max_nested_diff(&long_auto, &long_fallback);
+    assert!(
+        long_diff <= 2e-3,
+        "chunked kv_rows={kv_rows_long} Auto vs ForceTileFallback diff {long_diff} > 2e-3"
+    );
+
+    // Case 2: query_rows > kv_rows (num_questions = 20, total_options = 64, kv_rows = 16).
+    let kv_rows_short = 16usize;
+    let num_questions_big = 20usize;
+    let total_options_big = 64usize;
+    let mem_bf16_short: Vec<u8> = (0..kv_rows_short * cfg.width)
+        .flat_map(|_| f32_to_bf16_rne(rng.next_f32(0.3)).to_le_bytes())
+        .collect();
+    let tail_short: Vec<f32> = (0..kv_rows_short * cfg.hidden_size)
+        .map(|_| rng.next_f32(0.3))
+        .collect();
+    let lex_big: Vec<f32> = (0..total_options_big * cfg.hidden_size)
+        .map(|_| rng.next_f32(0.3))
+        .collect();
+    let mem_buf_short = device
+        .buffer_from_bytes(&mem_bf16_short)
+        .expect("mem buf short");
+    let mut tail_buf_short = device
+        .buffer_untracked(tail_short.len() * std::mem::size_of::<f32>())
+        .expect("tail buf short");
+    tail_buf_short.write_f32(&tail_short).expect("write tail");
+    let mut lex_buf_big = device
+        .buffer_untracked(lex_big.len() * std::mem::size_of::<f32>())
+        .expect("lex buf big");
+    lex_buf_big.write_f32(&lex_big).expect("write lex big");
+
+    // 20 questions totaling 64 options (first 4 questions have 4 options, next 16 have 3 options: 16 + 48 = 64).
+    let mut q_big = Vec::with_capacity(num_questions_big);
+    for qi in 0..num_questions_big {
+        let n_opts = if qi < 4 { 4 } else { 3 };
+        let opt_ids: Vec<String> = (0..n_opts).map(|oi| format!("o{oi}")).collect();
+        let opt_spans: Vec<(usize, usize)> = (0..n_opts)
+            .map(|oi| {
+                let s = (qi + oi) % (kv_rows_short - 2);
+                (s, s + 2)
+            })
+            .collect();
+        q_big.push(EncodedQuestion {
+            question_id: format!("q{qi}"),
+            question_type: QuestionType::Choice,
+            question_span: (0, 3),
+            option_ids: opt_ids,
+            option_spans: opt_spans,
+        });
+    }
+    assert_eq!(
+        q_big.iter().map(|q| q.option_spans.len()).sum::<usize>(),
+        total_options_big
+    );
+
+    head.set_dispatch_mode(DispatchMode::Auto);
+    let big_auto = head
+        .forward_with_memory_into(
+            &device,
+            &mut arena,
+            &mem_buf_short,
+            kv_rows_short,
+            &tail_buf_short,
+            0,
+            kv_rows_short,
+            &lex_buf_big,
+            &q_big,
+            None,
+            None,
+        )
+        .expect("query_rows > kv_rows auto");
+    head.set_dispatch_mode(DispatchMode::ForceTileFallback);
+    let big_fallback = head
+        .forward_with_memory_into(
+            &device,
+            &mut arena,
+            &mem_buf_short,
+            kv_rows_short,
+            &tail_buf_short,
+            0,
+            kv_rows_short,
+            &lex_buf_big,
+            &q_big,
+            None,
+            None,
+        )
+        .expect("query_rows > kv_rows fallback");
+    assert_eq!(big_auto.len(), num_questions_big);
+    assert!(big_auto.iter().flatten().all(|v| v.is_finite()));
+    let big_diff = max_nested_diff(&big_auto, &big_fallback);
+    assert!(
+        big_diff <= 2e-3,
+        "query_rows > kv_rows Auto vs ForceTileFallback diff {big_diff} > 2e-3"
+    );
+
+    // Case 3: steady-state reuse after arena has seen both max kv_rows and max query_rows -> 0 allocations.
+    arena.reset_allocation_count();
+    let _repeat = head
+        .forward_with_memory_into(
+            &device,
+            &mut arena,
+            &mem_buf_long,
+            kv_rows_long,
+            &tail_buf_long,
+            tail_start_long,
+            tail_rows_long,
+            &lex_buf_long,
+            &q_long,
+            None,
+            None,
+        )
+        .expect("steady-state repeat");
+    assert_eq!(
+        arena.allocation_count(),
+        0,
+        "steady-state repeat must perform zero MTLBuffer allocations"
     );
 }

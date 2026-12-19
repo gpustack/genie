@@ -227,14 +227,20 @@ pub enum PositionError {
     },
     /// A frame grid asks for more spans than one request could ever hold.
     ///
-    /// Every valid span contributes at least one merged token, and
-    /// [`crate::limits::MAX_MERGED_TOKENS`] caps those per request, so a span
-    /// count above that limit cannot describe an admitted request. The check
-    /// runs before any allocation.
+    /// Every valid span contributes at least one merged token, so a span count
+    /// above the configured merged-token ceiling cannot describe an admitted
+    /// request. The check runs before any allocation.
     TooManySpans {
         /// The span ceiling.
         limit: u64,
         /// The count the grid asked for.
+        demand: u64,
+    },
+    /// Aggregate merged visual tokens across all spans exceed the configured ceiling.
+    TooManyMergedTokens {
+        /// The configured merged visual token ceiling.
+        limit: u64,
+        /// Total merged visual tokens demanded across all spans.
         demand: u64,
     },
 }
@@ -292,13 +298,20 @@ impl fmt::Display for PositionError {
             Self::TooManySpans { limit, demand } => {
                 write!(f, "a frame grid asks for {demand} spans, limit {limit}")
             }
+            Self::TooManyMergedTokens { limit, demand } => {
+                write!(
+                    f,
+                    "merged visual tokens per request limit {limit} exceeded by demand {demand}"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for PositionError {}
 
-/// Builds the position table for one rendered request row.
+/// Builds the position table for one rendered request row under the default
+/// [`crate::limits::MAX_MERGED_TOKENS`] ceiling.
 ///
 /// `row` is the rendered stream; `spans` are the vision blocks in the order
 /// they appear; `merge_size` is the checkpoint's spatial merge size, supplied
@@ -311,8 +324,63 @@ pub fn build_position_table(
     spans: &[VisionSpan],
     merge_size: u32,
 ) -> Result<PositionTable, PositionError> {
+    build_position_table_with_max_tokens(row, spans, merge_size, crate::limits::MAX_MERGED_TOKENS)
+}
+
+/// Builds the position table for one rendered request row with a caller-configured
+/// `max_merged_tokens` ceiling.
+///
+/// Validates span geometry and checks aggregate merged visual tokens against
+/// `max_merged_tokens` before allocating the output table, so an over-budget
+/// request is refused by name (`PositionError::TooManyMergedTokens`) reporting
+/// the configured ceiling and total demand.
+pub fn build_position_table_with_max_tokens(
+    row: &[RowToken],
+    spans: &[VisionSpan],
+    merge_size: u32,
+    max_merged_tokens: u64,
+) -> Result<PositionTable, PositionError> {
     if merge_size == 0 {
         return Err(PositionError::ZeroMergeSize);
+    }
+
+    // Validate every span's merged geometry and check the aggregate merged-token
+    // bound before allocating the full position table.
+    let mut total_merged_tokens: u64 = 0;
+    for (index, span) in spans.iter().enumerate() {
+        for (axis, extent) in [("t", span.grid.t), ("h", span.grid.h), ("w", span.grid.w)] {
+            if extent == 0 {
+                return Err(PositionError::ZeroExtent { span: index, axis });
+            }
+        }
+        for (axis, extent) in [("h", span.grid.h), ("w", span.grid.w)] {
+            if !extent.is_multiple_of(merge_size) {
+                return Err(PositionError::GridNotDivisible {
+                    span: index,
+                    axis,
+                    grid: extent,
+                    merge: merge_size,
+                });
+            }
+        }
+        let span_tokens = u64::from(span.grid.t)
+            .checked_mul(u64::from(span.grid.h / merge_size))
+            .and_then(|value| value.checked_mul(u64::from(span.grid.w / merge_size)))
+            .ok_or(PositionError::Overflow {
+                quantity: "llm_grid_t * llm_grid_h * llm_grid_w",
+            })?;
+        total_merged_tokens =
+            total_merged_tokens
+                .checked_add(span_tokens)
+                .ok_or(PositionError::Overflow {
+                    quantity: "aggregate merged tokens",
+                })?;
+    }
+    if total_merged_tokens > max_merged_tokens {
+        return Err(PositionError::TooManyMergedTokens {
+            limit: max_merged_tokens,
+            demand: total_merged_tokens,
+        });
     }
 
     let mut positions: Vec<[u32; AXES]> = Vec::with_capacity(row.len());
@@ -529,7 +597,8 @@ fn push(positions: &mut Vec<[u32; AXES]>, running_max: &mut Option<u32>, positio
     positions.push(position);
 }
 
-/// Expands one frame-sequence grid into the spans a renderer emits.
+/// Expands one frame-sequence grid into the spans a renderer emits under the
+/// default [`crate::limits::MAX_MERGED_TOKENS`] ceiling.
 ///
 /// The processor emits **one vision block per temporal patch group**, so a grid
 /// of `t` becomes `t` spans of `t = 1`. This mirrors the expansion the pinned
@@ -539,6 +608,16 @@ pub fn expand_frame_grid(
     kind: PlaceholderKind,
     grid: VisionGrid,
 ) -> Result<Vec<VisionSpan>, PositionError> {
+    expand_frame_grid_with_max_tokens(kind, grid, crate::limits::MAX_MERGED_TOKENS)
+}
+
+/// Expands one frame-sequence grid into spans using a caller-configured
+/// `max_merged_tokens` ceiling.
+pub fn expand_frame_grid_with_max_tokens(
+    kind: PlaceholderKind,
+    grid: VisionGrid,
+    max_merged_tokens: u64,
+) -> Result<Vec<VisionSpan>, PositionError> {
     // Geometry is validated before a single span is built. A zero extent
     // describes a block that cannot hold a merged token at all.
     for (axis, extent) in [("t", grid.t), ("h", grid.h), ("w", grid.w)] {
@@ -547,15 +626,15 @@ pub fn expand_frame_grid(
         }
     }
     // Every span carries at least one merged token and a request admits at
-    // most `MAX_MERGED_TOKENS` of them, so a larger span count cannot describe
+    // most `max_merged_tokens` of them, so a larger span count cannot describe
     // an admitted request. The bound is checked before the spans are
     // collected, so an absurd `t` costs one comparison rather than an
     // allocation sized by it. This does not relax the request bound: it
     // refuses strictly more than that bound could ever admit.
     let demand = u64::from(grid.t);
-    if demand > crate::limits::MAX_MERGED_TOKENS {
+    if demand > max_merged_tokens {
         return Err(PositionError::TooManySpans {
-            limit: crate::limits::MAX_MERGED_TOKENS,
+            limit: max_merged_tokens,
             demand,
         });
     }
@@ -1329,5 +1408,97 @@ mod tests {
             "the maximum compact coordinate is the second span's max"
         );
         assert_eq!(table.offset(), -4, "offset = compact_max + 1 − row_len");
+    }
+
+    #[test]
+    fn build_position_table_with_max_tokens_enforces_and_reports_custom_limit() {
+        // 32 images at 1024x1024 (patch=16, merge=2 -> grid 1x64x64 -> 1024 merged tokens each)
+        // yield 32,768 merged visual tokens.
+        let num_images = 32usize;
+        let tokens_per_image = 1024usize;
+        let total_visual = (num_images * tokens_per_image) as u64;
+        let spans = vec![
+            VisionSpan {
+                kind: PlaceholderKind::Image,
+                grid: VisionGrid { t: 1, h: 64, w: 64 },
+            };
+            num_images
+        ];
+        let mut row = Vec::with_capacity(num_images * (tokens_per_image + 2));
+        for _ in 0..num_images {
+            row.push(RowToken::Text);
+            row.extend(std::iter::repeat_n(
+                RowToken::Placeholder(PlaceholderKind::Image),
+                tokens_per_image,
+            ));
+            row.push(RowToken::Text);
+        }
+
+        // Default build_position_table enforces MAX_MERGED_TOKENS (8192).
+        let default_err = build_position_table(&row, &spans, MERGE).expect_err("over 8192");
+        assert_eq!(
+            default_err,
+            PositionError::TooManyMergedTokens {
+                limit: crate::limits::MAX_MERGED_TOKENS,
+                demand: total_visual,
+            }
+        );
+        assert!(default_err
+            .to_string()
+            .contains("limit 8192 exceeded by demand 32768"));
+
+        // Custom limit 32,768 admits all 32 images.
+        let table =
+            build_position_table_with_max_tokens(&row, &spans, MERGE, 32_768).expect("admitted");
+        assert_eq!(table.len(), row.len());
+
+        // Custom limit 16,384 refuses and names 16384 (not 8192).
+        let custom_err =
+            build_position_table_with_max_tokens(&row, &spans, MERGE, 16_384).expect_err("refused");
+        assert_eq!(
+            custom_err,
+            PositionError::TooManyMergedTokens {
+                limit: 16_384,
+                demand: total_visual,
+            }
+        );
+        assert!(custom_err
+            .to_string()
+            .contains("limit 16384 exceeded by demand 32768"));
+    }
+
+    #[test]
+    fn expand_frame_grid_with_max_tokens_honors_custom_limit() {
+        let custom_limit = 16_384u64;
+        let spans = expand_frame_grid_with_max_tokens(
+            PlaceholderKind::Video,
+            VisionGrid {
+                t: custom_limit as u32,
+                h: 4,
+                w: 4,
+            },
+            custom_limit,
+        )
+        .expect("admitted at custom limit");
+        assert_eq!(spans.len(), custom_limit as usize);
+
+        let err = expand_frame_grid_with_max_tokens(
+            PlaceholderKind::Video,
+            VisionGrid {
+                t: custom_limit as u32 + 1,
+                h: 4,
+                w: 4,
+            },
+            custom_limit,
+        )
+        .expect_err("refused above custom limit");
+        assert_eq!(
+            err,
+            PositionError::TooManySpans {
+                limit: custom_limit,
+                demand: custom_limit + 1,
+            }
+        );
+        assert!(err.to_string().contains("limit 16384"));
     }
 }

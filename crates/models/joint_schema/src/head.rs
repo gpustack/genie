@@ -42,6 +42,32 @@ use crate::weights::{
 /// (matches the 16-wide Neural Accelerator matrix tile boundary).
 const TENSOR_MIN_OUT_FEATURES: usize = 16;
 
+/// Row chunk size for `memory_norm` + K/V projection inside
+/// `encode_cross_attn_block`.
+///
+/// Power-of-two multiple of the 64-row Metal 4 TensorOps tile boundary
+/// (`4096 = 64 * 64`): requests with `kv_rows <= 4096` execute in one chunk
+/// (zero extra dispatches), while 64K–128K requests bound `norm_kv` and
+/// `x_bf16` to 4096 rows instead of scaling linearly with `total_seq_len`.
+const KV_PROJ_CHUNK_ROWS: usize = 4096;
+
+/// Byte-size breakdown of [`JointHeadArena`]'s `HeadScratch` GPU buffers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeadScratchBytes {
+    /// Combined bytes of the sequence-length cross-attention `K` and `V` buffers.
+    pub kv_bytes: usize,
+    /// Combined bytes of all non-KV scratch buffers (`x_bf16`, `ff_bf16`,
+    /// `ff_f32`, `norm_q`, `norm_kv`, `q`, `attn_out`, `tmp_out`, `tile_partial`).
+    pub non_kv_bytes: usize,
+}
+
+impl HeadScratchBytes {
+    /// Total allocated bytes across all `HeadScratch` buffers.
+    pub const fn total_bytes(&self) -> usize {
+        self.kv_bytes + self.non_kv_bytes
+    }
+}
+
 /// Hardware dispatch policy for [`JointSchemaHead`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DispatchMode {
@@ -269,6 +295,46 @@ impl JointHeadArena {
     /// `[total_options, hidden_size]` (`f32`).
     pub fn lexical_options_buf(&self) -> Option<&Buffer> {
         self.lexical_options_buf.as_ref()
+    }
+
+    /// Compute the exact `HeadScratch` byte breakdown required for `config`,
+    /// `kv_rows` (`total_seq_len`), and `query_rows`
+    /// (`num_questions.max(total_options)`).
+    pub fn planned_scratch_bytes(
+        config: &JointHeadConfig,
+        kv_rows: usize,
+        query_rows: usize,
+    ) -> Result<HeadScratchBytes, JointSchemaError> {
+        Ok(HeadScratchLayout::compute(config, kv_rows, query_rows)?.bytes())
+    }
+
+    /// Byte-size breakdown of the currently allocated `HeadScratch` GPU buffers
+    /// inside this arena (zero before first allocation).
+    pub fn scratch_bytes(&self) -> HeadScratchBytes {
+        self.scratch
+            .as_ref()
+            .map(HeadScratch::bytes)
+            .unwrap_or_default()
+    }
+
+    /// Ensure `HeadScratch` GPU buffers are allocated/grown for `config`,
+    /// `kv_rows` (`total_seq_len`), and `query_rows`
+    /// (`num_questions.max(total_options)`), returning the live byte breakdown.
+    pub fn ensure_scratch(
+        &mut self,
+        device: &Device,
+        config: &JointHeadConfig,
+        kv_rows: usize,
+        query_rows: usize,
+    ) -> Result<HeadScratchBytes, JointSchemaError> {
+        let layout = HeadScratchLayout::compute(config, kv_rows, query_rows)?;
+        HeadScratch::ensure_grow(
+            &mut self.scratch,
+            device,
+            layout,
+            &mut self.allocation_count,
+        )?;
+        Ok(self.scratch_bytes())
     }
 }
 
@@ -965,7 +1031,6 @@ impl JointSchemaHead {
     ) -> Result<Vec<Vec<f32>>, JointSchemaError> {
         let h = self.config.hidden_size;
         let w = self.config.width;
-        let ff = self.config.feedforward;
         let num_heads = self.config.heads;
         let head_dim = self.config.head_dim();
 
@@ -1201,20 +1266,10 @@ impl JointSchemaHead {
             &mut arena.allocation_count,
         )?;
 
-        // Reusable scratch sized once for all GPU stages.
-        let max_rows = total_seq_len.max(total_options).max(num_questions);
-        let max_in = h.max(w * 4).max(ff);
-        let max_out = ff.max(w);
-        HeadScratch::ensure_grow(
-            &mut arena.scratch,
-            device,
-            max_rows,
-            max_in,
-            max_out,
-            w,
-            total_seq_len,
-            &mut arena.allocation_count,
-        )?;
+        // Reusable scratch sized with decoupled sequence (`kv_rows`) vs
+        // question/option (`query_rows`) dimensions.
+        let query_rows = num_questions.max(total_options);
+        arena.ensure_scratch(device, &self.config, total_seq_len, query_rows)?;
 
         // --- Stage 2: initial projections + all EvidenceRoutingLayers in one command buffer ---
         ensure_arena_buffer(
@@ -2057,81 +2112,113 @@ impl JointSchemaHead {
             )?;
         }
 
-        // Project K and V from `memory_norm(memory_f32)` (or raw `memory_f32` in decoder layers).
-        if self.use_tensor_ops(device, kv_rows, w, w) {
-            if let Some(m_norm) = memory_norm {
-                encode_vision_layer_norm_bf16(
-                    encoder,
-                    VisionNormShape::new(kv_rows, w)?,
-                    memory_f32,
-                    &m_norm.weight,
-                    &m_norm.bias,
-                    &scratch.x_bf16,
-                    LAYER_NORM_EPS,
-                )?;
+        // Project K and V from `memory_norm(memory_f32)` (or raw `memory_f32` in decoder layers)
+        // in `KV_PROJ_CHUNK_ROWS` row chunks so `norm_kv` and `x_bf16` stay bounded at long
+        // context while requests with `kv_rows <= KV_PROJ_CHUNK_ROWS` run in one chunk.
+        let kv_use_tensor = self.use_tensor_ops(device, kv_rows, w, w);
+        let mut row_start = 0usize;
+        while row_start < kv_rows {
+            let chunk_rows = (kv_rows - row_start).min(KV_PROJ_CHUNK_ROWS);
+            let single_chunk = row_start == 0 && chunk_rows == kv_rows;
+            let chunk_offset_bytes = row_start * w * size_of::<f32>();
+            let chunk_len_bytes = chunk_rows * w * size_of::<f32>();
+
+            let mem_view = if single_chunk {
+                None
             } else {
-                encode_f32_to_bf16(encoder, memory_f32, &scratch.x_bf16, kv_rows, w)?;
-            }
-            encode_bf16_matmul_tensor_epilogue(
-                encoder,
-                BF16_TENSOR_BIAS_F32_KERNEL,
-                kv_rows,
-                w,
-                w,
-                &scratch.x_bf16,
-                &attn.k.weight,
-                &attn.k.bias,
-                &scratch.k,
-            )?;
-            encode_bf16_matmul_tensor_epilogue(
-                encoder,
-                BF16_TENSOR_BIAS_F32_KERNEL,
-                kv_rows,
-                w,
-                w,
-                &scratch.x_bf16,
-                &attn.v.weight,
-                &attn.v.bias,
-                &scratch.v,
-            )?;
-        } else {
-            let kv_src = if let Some(m_norm) = memory_norm {
-                encode_vision_layer_norm(
-                    encoder,
-                    VisionNormShape::new(kv_rows, w)?,
-                    memory_f32,
-                    &m_norm.weight,
-                    &m_norm.bias,
-                    &scratch.norm_kv,
-                    LAYER_NORM_EPS,
-                )?;
-                &scratch.norm_kv
-            } else {
-                memory_f32
+                Some(device.buffer_view(memory_f32, chunk_offset_bytes, chunk_len_bytes)?)
             };
-            let shape = Bf16TileShape::new(kv_rows, w, w)?;
-            let use_mma = kv_rows >= BF16_MMA_MIN_ROWS && device.supports_bf16_mma();
-            for (proj, dst) in [(&attn.k, &scratch.k), (&attn.v, &scratch.v)] {
-                if use_mma {
-                    encode_bf16_matmul_mma(encoder, shape, kv_src, &proj.weight, dst)?;
-                } else {
-                    encode_bf16_tile_matmul_force_portable(
+            let k_view = if single_chunk {
+                None
+            } else {
+                Some(device.buffer_view(&scratch.k, chunk_offset_bytes, chunk_len_bytes)?)
+            };
+            let v_view = if single_chunk {
+                None
+            } else {
+                Some(device.buffer_view(&scratch.v, chunk_offset_bytes, chunk_len_bytes)?)
+            };
+            let mem_chunk = mem_view.as_ref().unwrap_or(memory_f32);
+            let k_dst = k_view.as_ref().unwrap_or(&scratch.k);
+            let v_dst = v_view.as_ref().unwrap_or(&scratch.v);
+
+            if kv_use_tensor {
+                if let Some(m_norm) = memory_norm {
+                    encode_vision_layer_norm_bf16(
                         encoder,
-                        shape,
-                        kv_src,
-                        &proj.weight,
-                        &scratch.tile_partial,
+                        VisionNormShape::new(chunk_rows, w)?,
+                        mem_chunk,
+                        &m_norm.weight,
+                        &m_norm.bias,
+                        &scratch.x_bf16,
+                        LAYER_NORM_EPS,
+                    )?;
+                } else {
+                    encode_f32_to_bf16(encoder, mem_chunk, &scratch.x_bf16, chunk_rows, w)?;
+                }
+                encode_bf16_matmul_tensor_epilogue(
+                    encoder,
+                    BF16_TENSOR_BIAS_F32_KERNEL,
+                    chunk_rows,
+                    w,
+                    w,
+                    &scratch.x_bf16,
+                    &attn.k.weight,
+                    &attn.k.bias,
+                    k_dst,
+                )?;
+                encode_bf16_matmul_tensor_epilogue(
+                    encoder,
+                    BF16_TENSOR_BIAS_F32_KERNEL,
+                    chunk_rows,
+                    w,
+                    w,
+                    &scratch.x_bf16,
+                    &attn.v.weight,
+                    &attn.v.bias,
+                    v_dst,
+                )?;
+            } else {
+                let kv_src = if let Some(m_norm) = memory_norm {
+                    encode_vision_layer_norm(
+                        encoder,
+                        VisionNormShape::new(chunk_rows, w)?,
+                        mem_chunk,
+                        &m_norm.weight,
+                        &m_norm.bias,
+                        &scratch.norm_kv,
+                        LAYER_NORM_EPS,
+                    )?;
+                    &scratch.norm_kv
+                } else {
+                    mem_chunk
+                };
+                let shape = Bf16TileShape::new(chunk_rows, w, w)?;
+                let use_mma = chunk_rows >= BF16_MMA_MIN_ROWS && device.supports_bf16_mma();
+                for (proj, dst) in [(&attn.k, k_dst), (&attn.v, v_dst)] {
+                    if use_mma {
+                        encode_bf16_matmul_mma(encoder, shape, kv_src, &proj.weight, dst)?;
+                    } else {
+                        encode_bf16_tile_matmul_force_portable(
+                            encoder,
+                            shape,
+                            kv_src,
+                            &proj.weight,
+                            &scratch.tile_partial,
+                            dst,
+                        )?;
+                    }
+                    encode_vision_bias(
+                        encoder,
+                        VisionBiasShape::new(chunk_rows, w)?,
+                        dst,
+                        &proj.bias,
                         dst,
                     )?;
                 }
-                encode_vision_bias(
-                    encoder,
-                    VisionBiasShape::new(kv_rows, w)?,
-                    dst,
-                    &proj.bias,
-                    dst,
-                )?;
             }
+
+            row_start += chunk_rows;
         }
 
         // Unmasked bidirectional cross-attention `[q_rows, num_heads, head_dim] x [kv_rows, num_heads, head_dim]`.
@@ -2325,6 +2412,111 @@ fn grow_scratch_buffer(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HeadScratchLayout {
+    x_bf16: usize,
+    ff_bf16: usize,
+    ff_f32: usize,
+    norm_q: usize,
+    norm_kv: usize,
+    q: usize,
+    kv: usize,
+    attn_out: usize,
+    tmp_out: usize,
+    tile_partial: usize,
+}
+
+impl HeadScratchLayout {
+    fn compute(
+        config: &JointHeadConfig,
+        kv_rows: usize,
+        query_rows: usize,
+    ) -> Result<Self, JointSchemaError> {
+        config.validate()?;
+        if kv_rows == 0 || query_rows == 0 {
+            return Err(JointSchemaError::ShapeMismatch(
+                "HeadScratch requires kv_rows > 0 and query_rows > 0".to_owned(),
+            ));
+        }
+        let checked_bytes = |rows: usize, cols: usize, elem_bytes: usize, label: &str| {
+            rows.checked_mul(cols)
+                .and_then(|n| n.checked_mul(elem_bytes))
+                .map(|bytes| bytes.max(16))
+                .ok_or_else(|| JointSchemaError::ShapeMismatch(format!("{label} byte overflow")))
+        };
+
+        let h = config.hidden_size;
+        let w = config.width;
+        let ff = config.feedforward;
+        let query_max_in = h.max(w * 4).max(ff);
+        let query_max_out = ff.max(w);
+
+        let padded_query_rows = query_rows.checked_next_multiple_of(64).ok_or_else(|| {
+            JointSchemaError::ShapeMismatch("padded_query_rows overflow".to_owned())
+        })?;
+        let kv_proj_chunk_rows = kv_rows.min(KV_PROJ_CHUNK_ROWS);
+        let padded_kv_chunk_rows =
+            kv_proj_chunk_rows
+                .checked_next_multiple_of(64)
+                .ok_or_else(|| {
+                    JointSchemaError::ShapeMismatch("padded_kv_chunk_rows overflow".to_owned())
+                })?;
+
+        let x_bf16_query =
+            checked_bytes(padded_query_rows, query_max_in, size_of::<u16>(), "x_bf16")?;
+        let x_bf16_kv = checked_bytes(padded_kv_chunk_rows, w, size_of::<u16>(), "x_bf16_kv")?;
+        let x_bf16 = x_bf16_query.max(x_bf16_kv);
+
+        let ff_bf16 = checked_bytes(
+            padded_query_rows,
+            query_max_out,
+            size_of::<u16>(),
+            "ff_bf16",
+        )?;
+        let ff_f32 = checked_bytes(query_rows, query_max_out, size_of::<f32>(), "ff_f32")?;
+        let norm_q = checked_bytes(query_rows, w, size_of::<f32>(), "norm_q")?;
+        let norm_kv = checked_bytes(kv_proj_chunk_rows, w, size_of::<f32>(), "norm_kv")?;
+        let q = checked_bytes(query_rows, w, size_of::<f32>(), "q")?;
+        let kv = checked_bytes(kv_rows.max(query_rows), w, size_of::<f32>(), "kv")?;
+        let attn_out = checked_bytes(query_rows, w, size_of::<f32>(), "attn_out")?;
+        // `tmp_out` is used exclusively by `add_residual = true` projections, all of
+        // which write width-sized `[query_rows, width]` outputs.
+        let tmp_out = checked_bytes(query_rows, w, size_of::<f32>(), "tmp_out")?;
+        let mut tile_partial = 16usize;
+        for (in_f, out_f) in [(h, w), (w, w), (w, ff), (ff, w), (w * 4, w), (w, 1)] {
+            tile_partial = tile_partial.max(Bf16TileShape::new(1, in_f, out_f)?.partial_bytes()?);
+        }
+
+        Ok(Self {
+            x_bf16,
+            ff_bf16,
+            ff_f32,
+            norm_q,
+            norm_kv,
+            q,
+            kv,
+            attn_out,
+            tmp_out,
+            tile_partial,
+        })
+    }
+
+    const fn bytes(&self) -> HeadScratchBytes {
+        HeadScratchBytes {
+            kv_bytes: self.kv * 2,
+            non_kv_bytes: self.x_bf16
+                + self.ff_bf16
+                + self.ff_f32
+                + self.norm_q
+                + self.norm_kv
+                + self.q
+                + self.attn_out
+                + self.tmp_out
+                + self.tile_partial,
+        }
+    }
+}
+
 struct HeadScratch {
     x_bf16: Buffer,
     ff_bf16: Buffer,
@@ -2340,47 +2532,27 @@ struct HeadScratch {
 }
 
 impl HeadScratch {
-    #[allow(clippy::too_many_arguments)]
     fn ensure_grow(
         slot: &mut Option<Self>,
         device: &Device,
-        max_rows: usize,
-        max_in: usize,
-        max_out: usize,
-        width: usize,
-        kv_rows: usize,
+        layout: HeadScratchLayout,
         alloc_count: &mut usize,
     ) -> Result<(), JointSchemaError> {
-        let padded_max_rows = max_rows.div_ceil(64) * 64;
-        let max_q_rows = max_rows;
-        let tile_shape = Bf16TileShape::new(1, max_in, max_out)?;
-        let partial_bytes = tile_shape.partial_bytes()?;
-
-        let req_x_bf16 = padded_max_rows * max_in * size_of::<u16>();
-        let req_ff_bf16 = padded_max_rows * max_out * size_of::<u16>();
-        let req_ff_f32 = max_q_rows * max_out * size_of::<f32>();
-        let req_norm_q = max_q_rows * width * size_of::<f32>();
-        let req_norm_kv = kv_rows * width * size_of::<f32>();
-        let req_q = max_q_rows * width * size_of::<f32>();
-        let req_kv = kv_rows.max(max_q_rows) * width * size_of::<f32>();
-        let req_attn_out = max_q_rows * width * size_of::<f32>();
-        let req_tmp_out = max_rows * max_out * size_of::<f32>();
-
         if let Some(existing) = slot.as_mut() {
-            grow_scratch_buffer(&mut existing.x_bf16, device, req_x_bf16, alloc_count)?;
-            grow_scratch_buffer(&mut existing.ff_bf16, device, req_ff_bf16, alloc_count)?;
-            grow_scratch_buffer(&mut existing.ff_f32, device, req_ff_f32, alloc_count)?;
-            grow_scratch_buffer(&mut existing.norm_q, device, req_norm_q, alloc_count)?;
-            grow_scratch_buffer(&mut existing.norm_kv, device, req_norm_kv, alloc_count)?;
-            grow_scratch_buffer(&mut existing.q, device, req_q, alloc_count)?;
-            grow_scratch_buffer(&mut existing.k, device, req_kv, alloc_count)?;
-            grow_scratch_buffer(&mut existing.v, device, req_kv, alloc_count)?;
-            grow_scratch_buffer(&mut existing.attn_out, device, req_attn_out, alloc_count)?;
-            grow_scratch_buffer(&mut existing.tmp_out, device, req_tmp_out, alloc_count)?;
+            grow_scratch_buffer(&mut existing.x_bf16, device, layout.x_bf16, alloc_count)?;
+            grow_scratch_buffer(&mut existing.ff_bf16, device, layout.ff_bf16, alloc_count)?;
+            grow_scratch_buffer(&mut existing.ff_f32, device, layout.ff_f32, alloc_count)?;
+            grow_scratch_buffer(&mut existing.norm_q, device, layout.norm_q, alloc_count)?;
+            grow_scratch_buffer(&mut existing.norm_kv, device, layout.norm_kv, alloc_count)?;
+            grow_scratch_buffer(&mut existing.q, device, layout.q, alloc_count)?;
+            grow_scratch_buffer(&mut existing.k, device, layout.kv, alloc_count)?;
+            grow_scratch_buffer(&mut existing.v, device, layout.kv, alloc_count)?;
+            grow_scratch_buffer(&mut existing.attn_out, device, layout.attn_out, alloc_count)?;
+            grow_scratch_buffer(&mut existing.tmp_out, device, layout.tmp_out, alloc_count)?;
             grow_scratch_buffer(
                 &mut existing.tile_partial,
                 device,
-                partial_bytes,
+                layout.tile_partial,
                 alloc_count,
             )?;
             return Ok(());
@@ -2391,19 +2563,34 @@ impl HeadScratch {
             Ok(device.buffer_untracked(bytes.max(16))?)
         };
         *slot = Some(Self {
-            x_bf16: alloc(req_x_bf16)?,
-            ff_bf16: alloc(req_ff_bf16)?,
-            ff_f32: alloc(req_ff_f32)?,
-            norm_q: alloc(req_norm_q)?,
-            norm_kv: alloc(req_norm_kv)?,
-            q: alloc(req_q)?,
-            k: alloc(req_kv)?,
-            v: alloc(req_kv)?,
-            attn_out: alloc(req_attn_out)?,
-            tmp_out: alloc(req_tmp_out)?,
-            tile_partial: alloc(partial_bytes)?,
+            x_bf16: alloc(layout.x_bf16)?,
+            ff_bf16: alloc(layout.ff_bf16)?,
+            ff_f32: alloc(layout.ff_f32)?,
+            norm_q: alloc(layout.norm_q)?,
+            norm_kv: alloc(layout.norm_kv)?,
+            q: alloc(layout.q)?,
+            k: alloc(layout.kv)?,
+            v: alloc(layout.kv)?,
+            attn_out: alloc(layout.attn_out)?,
+            tmp_out: alloc(layout.tmp_out)?,
+            tile_partial: alloc(layout.tile_partial)?,
         });
         Ok(())
+    }
+
+    fn bytes(&self) -> HeadScratchBytes {
+        HeadScratchBytes {
+            kv_bytes: self.k.len() + self.v.len(),
+            non_kv_bytes: self.x_bf16.len()
+                + self.ff_bf16.len()
+                + self.ff_f32.len()
+                + self.norm_q.len()
+                + self.norm_kv.len()
+                + self.q.len()
+                + self.attn_out.len()
+                + self.tmp_out.len()
+                + self.tile_partial.len(),
+        }
     }
 }
 

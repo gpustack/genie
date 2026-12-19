@@ -63,28 +63,28 @@ impl PatchGeometry {
     }
 
     /// Patch edge in source pixels.
-    pub fn patch_size(&self) -> u32 {
+    pub const fn patch_size(&self) -> u32 {
         self.patch_size
     }
 
     /// Source frames folded into one temporal patch.
-    pub fn temporal_patch_size(&self) -> u32 {
+    pub const fn temporal_patch_size(&self) -> u32 {
         self.temporal_patch_size
     }
 
     /// Patches merged into one decoder token, per spatial axis.
-    pub fn spatial_merge_size(&self) -> u32 {
+    pub const fn spatial_merge_size(&self) -> u32 {
         self.spatial_merge_size
     }
 
     /// `patch_size * spatial_merge_size`: the granularity both resizers round
     /// to, checked once so it can never overflow at use.
-    pub fn factor(&self) -> u32 {
+    pub const fn factor(&self) -> u32 {
         self.factor
     }
 
     /// Tokens a spatial merge folds into one, across both axes.
-    pub fn merge_area(&self) -> u64 {
+    pub const fn merge_area(&self) -> u64 {
         self.merge_area
     }
 }

@@ -43,6 +43,89 @@ const FRAME_MOMENT_TOLERANCE: f64 = 1e-9;
 /// Merged visual tokens admitted per request, counting temporal padding.
 pub const MAX_MERGED_TOKENS: u64 = 8192;
 
+/// Request-level visual bounds derived from `--max-images` and `--context`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestLimits {
+    /// Images admitted per request (defaults to [`MAX_IMAGES`]).
+    pub max_images: u64,
+    /// Aggregate merged visual tokens admitted per request (defaults to
+    /// [`MAX_MERGED_TOKENS`]).
+    pub max_merged_tokens: u64,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            max_images: MAX_IMAGES,
+            max_merged_tokens: MAX_MERGED_TOKENS,
+        }
+    }
+}
+
+impl RequestLimits {
+    /// Construct explicit request-level visual bounds.
+    pub const fn new(max_images: u64, max_merged_tokens: u64) -> Self {
+        Self {
+            max_images,
+            max_merged_tokens,
+        }
+    }
+
+    /// Derive request-level visual bounds from `max_images`, `context_tokens`,
+    /// and the per-image merged-token ceiling (`max_tokens_per_image`).
+    ///
+    /// - When `max_images <= MAX_IMAGES` (including the default `16`), keeps
+    ///   [`MAX_MERGED_TOKENS`] (`8192`) bounded by `context_tokens`.
+    /// - When `max_images > MAX_IMAGES`, allows up to
+    ///   `max(MAX_MERGED_TOKENS, max_images * max_tokens_per_image)` bounded by
+    ///   `context_tokens`, while per-image [`MAX_PLANNED_AREA`] remains intact.
+    pub const fn for_context(
+        max_images: u64,
+        context_tokens: u64,
+        max_tokens_per_image: u64,
+    ) -> Self {
+        let visual_budget = if max_images > MAX_IMAGES {
+            let scaled = max_images.saturating_mul(max_tokens_per_image);
+            if scaled > MAX_MERGED_TOKENS {
+                scaled
+            } else {
+                MAX_MERGED_TOKENS
+            }
+        } else {
+            MAX_MERGED_TOKENS
+        };
+        let max_merged_tokens = if visual_budget < context_tokens {
+            visual_budget
+        } else {
+            context_tokens
+        };
+        Self {
+            max_images,
+            max_merged_tokens,
+        }
+    }
+
+    /// Derive request-level visual bounds from `max_images`, `context_tokens`,
+    /// and a checkpoint's [`PatchGeometry`].
+    ///
+    /// Computes `max_tokens_per_image` directly from [`MAX_PLANNED_AREA`] and
+    /// `geometry.factor()^2` (for example `1_048_576 / 32^2 = 1024` for
+    /// `patch_size = 16, spatial_merge_size = 2`).
+    pub const fn for_geometry(
+        max_images: u64,
+        context_tokens: u64,
+        geometry: PatchGeometry,
+    ) -> Self {
+        let factor = geometry.factor() as u64;
+        let pixels_per_merged_token = factor.saturating_mul(factor);
+        let max_tokens_per_image = match MAX_PLANNED_AREA.checked_div(pixels_per_merged_token) {
+            Some(tokens) => tokens,
+            None => 0,
+        };
+        Self::for_context(max_images, context_tokens, max_tokens_per_image)
+    }
+}
+
 /// Which input a plan came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {
@@ -189,7 +272,16 @@ fn refuse(name: &'static str, value: u64, demand: u64) -> LimitError {
 /// The refusal order is fixed and is stated here because a caller acts on the
 /// first one: a single oversized item, then the image count, then the sampled
 /// frames, then the merged tokens.
+#[cfg(test)]
 pub(crate) fn validate(items: &[PlanItem]) -> Result<u64, LimitError> {
+    validate_with_limits(items, RequestLimits::default())
+}
+
+/// Checks a set of computed plans against caller-configured request-level bounds.
+pub(crate) fn validate_with_limits(
+    items: &[PlanItem],
+    limits: RequestLimits,
+) -> Result<u64, LimitError> {
     // The per-item area check runs first and in order, because it is about one
     // plan rather than about the request as a whole: the caller can fix that one
     // image without rethinking the request.
@@ -229,8 +321,8 @@ pub(crate) fn validate(items: &[PlanItem]) -> Result<u64, LimitError> {
             })?;
     }
 
-    if images > MAX_IMAGES {
-        return Err(refuse("images per request", MAX_IMAGES, images));
+    if images > limits.max_images {
+        return Err(refuse("images per request", limits.max_images, images));
     }
     if sampled_frames > MAX_SAMPLED_FRAMES {
         return Err(refuse(
@@ -239,10 +331,10 @@ pub(crate) fn validate(items: &[PlanItem]) -> Result<u64, LimitError> {
             sampled_frames,
         ));
     }
-    if merged > MAX_MERGED_TOKENS {
+    if merged > limits.max_merged_tokens {
         return Err(refuse(
             "merged visual tokens per request",
-            MAX_MERGED_TOKENS,
+            limits.max_merged_tokens,
             merged,
         ));
     }
@@ -989,5 +1081,95 @@ mod tests {
             }
         }
         assert_eq!(checked, 6 * 12 * 4, "every generated sequence was checked");
+    }
+
+    #[test]
+    fn request_limits_defaults_and_context_alignment() {
+        assert_eq!(
+            RequestLimits::default(),
+            RequestLimits {
+                max_images: MAX_IMAGES,
+                max_merged_tokens: MAX_MERGED_TOKENS,
+            }
+        );
+
+        // Default image count keeps 8192 capped by context.
+        assert_eq!(
+            RequestLimits::for_context(16, 65_536, 1024),
+            RequestLimits::new(16, 8192)
+        );
+        assert_eq!(
+            RequestLimits::for_context(16, 4096, 1024),
+            RequestLimits::new(16, 4096)
+        );
+        assert_eq!(
+            RequestLimits::for_context(8, 65_536, 1024),
+            RequestLimits::new(8, 8192)
+        );
+
+        // Raising max_images above 16 scales with max_tokens_per_image bounded by context.
+        assert_eq!(
+            RequestLimits::for_context(32, 65_536, 1024),
+            RequestLimits::new(32, 32_768)
+        );
+        assert_eq!(
+            RequestLimits::for_context(32, 16_384, 1024),
+            RequestLimits::new(32, 16_384)
+        );
+        assert_eq!(
+            RequestLimits::for_context(u64::MAX, 65_536, 1024),
+            RequestLimits::new(u64::MAX, 65_536)
+        );
+
+        // Geometry-derived helper yields 1024 tokens/image for 16x2x2 (factor 32).
+        assert_eq!(
+            RequestLimits::for_geometry(32, 65_536, target()),
+            RequestLimits::new(32, 32_768)
+        );
+        assert_eq!(
+            RequestLimits::for_geometry(16, 65_536, target()),
+            RequestLimits::new(16, 8192)
+        );
+    }
+
+    #[test]
+    fn validate_with_limits_enforces_configured_bounds_and_names_them() {
+        let limits = RequestLimits::for_context(32, 65_536, 1024);
+        let thirty_two: Vec<PlanItem> = (0..32).map(|_| image(MAX_PLANNED_AREA, 1024)).collect();
+        assert_eq!(
+            validate_with_limits(&thirty_two, limits).expect("32 full-cap images admitted"),
+            32_768
+        );
+
+        let thirty_three: Vec<PlanItem> = (0..33).map(|_| image(1024, 64)).collect();
+        let img_err =
+            validate_with_limits(&thirty_three, limits).expect_err("33 images refused at limit 32");
+        assert_eq!(img_err, refuse("images per request", 32, 33));
+        assert!(img_err
+            .to_string()
+            .contains("limit 32 exceeded by demand 33"));
+
+        let tight_ctx = RequestLimits::for_context(32, 16_384, 1024);
+        let tok_err = validate_with_limits(&thirty_two, tight_ctx)
+            .expect_err("32768 tokens refused at 16384 context");
+        assert_eq!(
+            tok_err,
+            refuse("merged visual tokens per request", 16_384, 32_768)
+        );
+        assert!(tok_err
+            .to_string()
+            .contains("limit 16384 exceeded by demand 32768"));
+
+        // Per-image area cap remains intact regardless of elevated RequestLimits.
+        let area_err = validate_with_limits(&[image(MAX_PLANNED_AREA + 1, 1)], limits)
+            .expect_err("per-image area cap still enforced");
+        assert_eq!(
+            area_err,
+            refuse(
+                "planned spatial area",
+                MAX_PLANNED_AREA,
+                MAX_PLANNED_AREA + 1
+            )
+        );
     }
 }

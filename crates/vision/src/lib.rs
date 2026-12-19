@@ -26,6 +26,9 @@ use geometry::{Grid, PatchGeometry, TemporalPadding};
 use limits::{InputKind, LimitError, PlanItem, SAMPLE_FPS};
 use resize::{frame_size, image_size, ResizedSize};
 
+pub use limits::RequestLimits;
+pub use positions::{build_position_table_with_max_tokens, expand_frame_grid_with_max_tokens};
+
 /// A computed plan for one image or one frame sequence.
 ///
 /// Every count is derived from the planned geometry, never the raw extent.
@@ -169,23 +172,36 @@ impl VisualPlan {
     }
 }
 
-/// Checks a whole request's plans and returns its aggregate merged tokens.
+/// Checks a whole request's plans against the default [`RequestLimits`] and
+/// returns its aggregate merged tokens.
 ///
 /// Planning and checking are separate steps on purpose: the processor's bounds
 /// are never lowered to make a request fit, so an over-budget plan is refused
 /// rather than silently rescaled or truncated.
 ///
-/// This is the only entry point to the request bounds. It takes real
-/// [`VisualPlan`] values, so a caller cannot hand the validator a demand it
-/// wrote itself; the reduction to counted quantities happens inside, and a
-/// refusal names the whole request rather than the prefix that first crossed a
-/// bound.
+/// It takes real [`VisualPlan`] values, so a caller cannot hand the validator a
+/// demand it wrote itself; the reduction to counted quantities happens inside,
+/// and a refusal names the whole request rather than the prefix that first
+/// crossed a bound.
 pub fn plan_request(plans: &[VisualPlan]) -> Result<u64, LimitError> {
+    plan_request_with_limits(plans, RequestLimits::default())
+}
+
+/// Checks a whole request's plans against caller-configured [`RequestLimits`]
+/// and returns its aggregate merged tokens.
+///
+/// Per-image [`limits::MAX_PLANNED_AREA`] and request-wide
+/// [`limits::MAX_SAMPLED_FRAMES`] remain enforced alongside `limits.max_images`
+/// and `limits.max_merged_tokens`.
+pub fn plan_request_with_limits(
+    plans: &[VisualPlan],
+    limits: RequestLimits,
+) -> Result<u64, LimitError> {
     let items = plans
         .iter()
         .map(VisualPlan::item)
         .collect::<Result<Vec<_>, _>>()?;
-    limits::validate(&items)
+    limits::validate_with_limits(&items, limits)
 }
 
 use crate::decode::{DecodeError, RGB_BYTES_PER_PIXEL};
@@ -1394,6 +1410,56 @@ mod guard_tests {
                 expected: 256 * 256 * 3,
                 found: 0,
             }
+        );
+    }
+
+    #[test]
+    fn plan_request_with_limits_admits_32_images_at_64k_context() {
+        let limits = RequestLimits::for_geometry(32, 65_536, tower());
+        assert_eq!(limits, RequestLimits::new(32, 32_768));
+
+        let thirty_two: Vec<VisualPlan> = (0..32)
+            .map(|_| VisualPlan::image(tower(), 1024, 1024).expect("planned"))
+            .collect();
+        assert_eq!(
+            plan_request_with_limits(&thirty_two, limits).expect("32 images fit in 64k context"),
+            32_768
+        );
+
+        // Default plan_request still refuses at 16 images.
+        assert_eq!(
+            plan_request(&thirty_two),
+            Err(LimitError::Limit(limits::Limit {
+                name: "images per request",
+                value: limits::MAX_IMAGES,
+                demand: 32,
+            }))
+        );
+
+        // 33 images refused naming configured limit 32 (not hardcoded 16).
+        let thirty_three: Vec<VisualPlan> = (0..33)
+            .map(|_| VisualPlan::image(tower(), 256, 256).expect("planned"))
+            .collect();
+        let err = plan_request_with_limits(&thirty_three, limits).expect_err("33 refused");
+        assert_eq!(
+            err,
+            LimitError::Limit(limits::Limit {
+                name: "images per request",
+                value: 32,
+                demand: 33,
+            })
+        );
+        assert!(err.to_string().contains("limit 32 exceeded by demand 33"));
+
+        // Per-image area cap still enforced even with raised limits.
+        let oversized = VisualPlan::image(tower(), 4000, 4000).expect("planned");
+        assert_eq!(
+            plan_request_with_limits(&[oversized], limits),
+            Err(LimitError::Limit(limits::Limit {
+                name: "planned spatial area",
+                value: limits::MAX_PLANNED_AREA,
+                demand: 4000 * 4000,
+            }))
         );
     }
 }
