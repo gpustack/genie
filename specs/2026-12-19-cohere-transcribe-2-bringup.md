@@ -335,7 +335,7 @@ pub enum ModelKind {
       Acceptance: Register `cohere-transcribe-2.0-nano` and `cohere-transcribe-2.0` (`is_asr_model = True`) in `config.py`; add pinned manifests for `hf-audio/esb-datasets-test-only-sorted` (`de79e57adf9983993bcc72586d7313460825f5eb`) and `google/fleurs` (`70bb2e84b976b7e960aa89f1c648e09c59f894dd`) with explicit 14-language locale-to-ISO mapping (`cmn_hans_cn <-> zh`, `ar_eg <-> ar`, `es_419 <-> es`, `pt_br <-> pt`, `en_us <-> en`, etc.) and streaming/row-group Parquet iteration stratified across shards; implement `asr_eval.py` scoring WER/CER (Open ASR normalizer), 10 ms / 80 ms word-timestamp F1 & boundary error against `tests/samples.json`, silence hallucination rate, and RTFx/latency/concurrency/Peak RSS over `POST /v1/audio/{transcriptions,alignments}` with mock-server unit tests.
       Verify: `make test harness`
 
-- [ ] **T6 · `crates/models/cohere_asr_v2` SentencePiece/alignment tokenizers, aligned loader, FastConformer encoder-decoder & dual alignment heads (Oracle Parity Gate)**
+- [x] **T6 · `crates/models/cohere_asr_v2` SentencePiece/alignment tokenizers, aligned loader, FastConformer encoder-decoder & dual alignment heads (Oracle Parity Gate)**
       Blocked by: T1, T2
       Owns: `Cargo.toml` (adding `crates/models/cohere_asr_v2`), `crates/models/cohere_asr_v2/**`
       Agent: `gemini-4-carbon` (`medium`, tokenizer/alignment numerical review) + `gemini-4-neon` (`high`, implementation)

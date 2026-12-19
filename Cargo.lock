@@ -384,6 +384,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cohere_asr_v2"
+version = "0.0.0"
+dependencies = [
+ "audio",
+ "base64 0.22.1",
+ "memmap2",
+ "metal",
+ "regex",
+ "sampling",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "colored"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
