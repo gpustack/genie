@@ -11,6 +11,10 @@ pub use inkling2::ExpertResidencyPolicy;
 use metal::kv_pool::KvFormat;
 pub use qwen3_5::CachedStateFormat;
 
+/// Default maximum number of images admitted per request (`16`), matching
+/// [`vision::limits::MAX_IMAGES`].
+pub const DEFAULT_MAX_IMAGES: usize = vision::limits::MAX_IMAGES as usize;
+
 /// Acceptance policy for Clover (`clover_moe`) self-speculative verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloverAcceptanceMode {
@@ -215,6 +219,10 @@ pub struct EngineConfig {
     /// Enabled by default in `genie serve` (disabled via `--no-gpu-keepalive`
     /// or `GENIE_NO_GPU_KEEPALIVE=1`); `false` for one-shot CLI runs and tests.
     pub gpu_keepalive: bool,
+    /// Maximum number of images admitted in one request (`>= 1`, default
+    /// [`DEFAULT_MAX_IMAGES`] = 16). Synchronized with [`vision::RequestLimits`]
+    /// and `server::Limits::max_images`.
+    pub max_images: usize,
 }
 
 /// How one engine's speculative decoding is configured.
@@ -375,6 +383,11 @@ impl EngineConfig {
                 "EngineConfig.kv_pool_bytes must be at least 1".to_string(),
             ));
         }
+        if self.max_images == 0 {
+            return Err(EngineError::InvalidConfig(
+                "EngineConfig.max_images must be at least 1".to_string(),
+            ));
+        }
         self.overrides
             .validate("EngineConfig.overrides")
             .map_err(|error: GenerationError| EngineError::InvalidConfig(error.to_string()))
@@ -399,7 +412,28 @@ mod tests {
             activation_format: metal::nn::ActivationFormat::default(),
             kv_pool_bytes: None,
             gpu_keepalive: false,
+            max_images: DEFAULT_MAX_IMAGES,
         }
+    }
+
+    #[test]
+    fn zero_max_images_is_rejected_and_raised_value_validates() {
+        let zero = EngineConfig {
+            max_images: 0,
+            ..config()
+        }
+        .validate()
+        .expect_err("zero max_images");
+        assert!(
+            zero.to_string().contains("EngineConfig.max_images"),
+            "got {zero:?}"
+        );
+        assert!(EngineConfig {
+            max_images: 32,
+            ..config()
+        }
+        .validate()
+        .is_ok());
     }
 
     #[test]

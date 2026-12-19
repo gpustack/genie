@@ -116,6 +116,7 @@ fn engine_opens_with_fake_or_real_visual_config() {
         activation_format: Default::default(),
         kv_pool_bytes: None,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     };
     let engine = Engine::open(&fixture, config).expect("the engine opens on the fixture");
     let info = engine.info();
@@ -151,6 +152,7 @@ fn engine_drives_a_visual_request_to_first_token() {
         activation_format: Default::default(),
         kv_pool_bytes: None,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     };
     let engine = Engine::open(&fixture, config).expect("the engine opens");
     let visual = one_by_one_visual();
@@ -199,6 +201,7 @@ fn engine_streams_text_after_visual_block() {
         activation_format: Default::default(),
         kv_pool_bytes: None,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     };
     let engine = Engine::open(&fixture, config).expect("the engine opens");
     let visual = one_by_one_visual();

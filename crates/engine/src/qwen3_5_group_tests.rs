@@ -125,6 +125,7 @@ fn config() -> EngineConfig {
         activation_format: Default::default(),
         kv_pool_bytes: None,
         gpu_keepalive: false,
+        max_images: crate::config::DEFAULT_MAX_IMAGES,
     }
 }
 

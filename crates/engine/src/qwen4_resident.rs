@@ -65,10 +65,11 @@ use spec::{LaneVerifyInput, VerifyBudget, VerifyBudgetConfig, VerifyCostRegime};
 use vision::decode::decode_to_rgb;
 use vision::geometry::PatchGeometry;
 use vision::positions::{
-    build_position_table, PlaceholderKind, RowToken, VisionGrid as PositionVisionGrid, VisionSpan,
+    build_position_table_with_max_tokens, PlaceholderKind, RowToken,
+    VisionGrid as PositionVisionGrid, VisionSpan,
 };
 use vision::resample::{PROCESSOR_MEAN, PROCESSOR_STD};
-use vision::{plan_request, VisualPlan};
+use vision::{plan_request_with_limits, RequestLimits, VisualPlan};
 
 use crate::config::{EngineConfig, EngineOpenOptions, SpeculativeConfig};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
@@ -202,7 +203,7 @@ const MIN_QWEN4_AUTO_HOT_CACHE_BYTES: usize = 512 * 1024 * 1024;
 /// prefix checkpoint (`QSA` KV + `QSA` pooled/tail indexer keys + `GDN` cached
 /// state + optional DFlash2 drafter KV ring) used to size the auto hot RAM budget
 /// from real tensor geometry rather than a fixed magic byte count.
-fn qwen4_full_context_checkpoint_bytes(
+pub(crate) fn qwen4_full_context_checkpoint_bytes(
     cfg: &Qwen4Config,
     max_context: usize,
     kv_format: metal::kv_pool::KvFormat,
@@ -465,7 +466,12 @@ fn read_generation_sampling_overrides(directory: &Path) -> SamplingOverrides {
 // Prefix cache + SSD ColdTier (`Qwen4SessionSnapshot`)
 // ---------------------------------------------------------------------------
 
-fn stable_hash64(salt: &str, model_key: &str, weights_key: &str, layout_key: &str) -> u64 {
+pub(crate) fn stable_hash64(
+    salt: &str,
+    model_key: &str,
+    weights_key: &str,
+    layout_key: &str,
+) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     salt.hash(&mut hasher);
     model_key.hash(&mut hasher);
@@ -523,14 +529,14 @@ struct StoredGdnEntry {
 }
 
 #[derive(Debug, Clone)]
-struct Qwen4CachedCheckpoint {
-    base: Qwen4ChunkedSnapshot,
+pub(crate) struct Qwen4CachedCheckpoint {
+    pub(crate) base: Qwen4ChunkedSnapshot,
     int8_gdn: Option<Vec<StoredGdnEntry>>,
     drafter: Option<DrafterContextSnapshot>,
 }
 
 impl Qwen4CachedCheckpoint {
-    fn from_parts(
+    pub(crate) fn from_parts(
         mut snap: Qwen4ChunkedSnapshot,
         format: CachedStateFormat,
         drafter: Option<DrafterContextSnapshot>,
@@ -702,7 +708,7 @@ fn decode_drafter_snapshot_opt(bytes: &[u8]) -> Result<Option<DrafterContextSnap
 /// Content-addressed SSD store for immutable [`QsaKvChunk`] files so multi-turn
 /// continuations and shared-prefix conversations persist each 1024-token QSA KV
 /// chunk once instead of rewriting multi-gigabyte monolithic checkpoints every turn.
-struct Qwen4ColdChunkStore {
+pub(crate) struct Qwen4ColdChunkStore {
     dir: PathBuf,
     quota_bytes: u64,
     state: Mutex<ColdChunkStoreState>,
@@ -1382,7 +1388,7 @@ impl Drop for Qwen4ColdChunkStore {
     }
 }
 
-trait Qwen4CheckpointCodec: Sized + Send + Sync + 'static {
+pub(crate) trait Qwen4CheckpointCodec: Sized + Send + Sync + 'static {
     fn byte_len(&self) -> usize;
     fn non_shared_byte_len(&self) -> usize {
         self.byte_len()
@@ -1864,7 +1870,7 @@ fn resolve_qwen4_prefix_budget_bytes(
 }
 
 #[derive(Debug)]
-enum Qwen4PrefixOpenError {
+pub(crate) enum Qwen4PrefixOpenError {
     InvalidConfig(String),
     Cold(ColdError),
 }
@@ -2017,6 +2023,7 @@ fn chunk_checkpoint_into_pages(mut bytes: Vec<u8>, page_count: usize) -> Vec<Pag
 }
 
 struct CachedQwen4PrefixEntry<C = Qwen4SessionSnapshot> {
+    namespace: Namespace,
     namespace_hash: u64,
     tokens: Vec<u32>,
     checkpoint: Arc<C>,
@@ -2024,16 +2031,20 @@ struct CachedQwen4PrefixEntry<C = Qwen4SessionSnapshot> {
 }
 
 type EvictedQwen4PrefixEntry<C> = (Vec<u32>, Arc<C>);
+type EvictedQwen4PrefixWithNs<C> = (Namespace, Vec<u32>, Arc<C>);
 
 /// Bounded LRU host-RAM chunk-shared prefix cache with TTL expiry,
 /// reverse-attached checkpoint preservation, non-destructive oversized-entry
 /// hot-budget guard, macOS VM memory-pressure shedding, and async SSD
 /// [`ColdTier`] backing.
-struct Qwen4PrefixCache<C = Qwen4SessionSnapshot> {
+pub(crate) struct Qwen4PrefixCache<C = Qwen4SessionSnapshot> {
     page_size: usize,
     hot_budget_bytes: usize,
     session_admission_bytes: usize,
     ttl: Duration,
+    model_key: String,
+    weights_key: String,
+    layout_key: String,
     namespace: Namespace,
     namespace_hash: u64,
     live_bytes: usize,
@@ -2044,11 +2055,30 @@ struct Qwen4PrefixCache<C = Qwen4SessionSnapshot> {
 }
 
 impl<C> Qwen4PrefixCache<C> {
+    pub(crate) fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub(crate) fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    pub(crate) fn hot_budget_bytes(&self) -> usize {
+        self.hot_budget_bytes
+    }
+
+    pub(crate) fn derive_namespace(&self, salt: &str) -> (Namespace, u64) {
+        let ns =
+            Namespace::new(&self.model_key, &self.weights_key, &self.layout_key).with_salt(salt);
+        let ns_hash = stable_hash64(salt, &self.model_key, &self.weights_key, &self.layout_key);
+        (ns, ns_hash)
+    }
+
     fn cold_root(&self) -> Option<&Path> {
         self.cold.as_ref().and_then(|state| state.tier.root())
     }
 
-    fn has_cold_tier(&self) -> bool {
+    pub(crate) fn has_cold_tier(&self) -> bool {
         self.cold.is_some()
     }
 
@@ -2120,7 +2150,7 @@ impl<C> Qwen4PrefixCache<C> {
                 continue;
             }
             let entry_ns = cold_record_namespace(
-                &self.namespace,
+                &entry.namespace,
                 &entry.tokens,
                 cache::cold::MIN_RESTORE_TOKENS,
             );
@@ -2201,13 +2231,13 @@ impl<C> Qwen4PrefixCache<C> {
         }
     }
 
-    fn poll_cold(&mut self, now_ms: u64) {
+    pub(crate) fn poll_cold(&mut self, now_ms: u64) {
         self.submit_encoded_cold_payloads(now_ms);
         self.drain_cold_events(now_ms);
         self.dispatch_pending_cold_encode();
     }
 
-    fn shutdown_cold(&mut self) {
+    pub(crate) fn shutdown_cold(&mut self) {
         // Flush any coalesced pending encode, close the channel, and wait for
         // the encoder worker so restart/persistence tests observe all queued
         // checkpoints cleanly.
@@ -2483,7 +2513,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         inc
     }
 
-    fn open(
+    pub(crate) fn open(
         cfg: &PrefixCacheConfig,
         model_key: &str,
         weights_key: &str,
@@ -2629,6 +2659,9 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             hot_budget_bytes,
             session_admission_bytes,
             ttl: Duration::from_millis(cfg.ttl_ms.max(1)),
+            model_key: model_key.to_string(),
+            weights_key: weights_key.to_string(),
+            layout_key: layout_key.to_string(),
             namespace,
             namespace_hash,
             live_bytes: 0,
@@ -2676,13 +2709,26 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
     }
 
     fn promote_decoded_cold(&mut self, tokens: Vec<u32>, ckpt_arc: Arc<C>, now: Instant) {
-        let (_, evicted) = self.insert_hot_only(tokens, ckpt_arc, now);
-        for (evicted_tokens, evicted_ckpt) in evicted {
-            self.persist_to_cold_async(&evicted_tokens, &evicted_ckpt, false);
+        let ns = self.namespace.clone();
+        let ns_hash = self.namespace_hash;
+        self.promote_decoded_cold_in(&ns, ns_hash, tokens, ckpt_arc, now);
+    }
+
+    fn promote_decoded_cold_in(
+        &mut self,
+        ns: &Namespace,
+        ns_hash: u64,
+        tokens: Vec<u32>,
+        ckpt_arc: Arc<C>,
+        now: Instant,
+    ) {
+        let (_, evicted) = self.insert_hot_only_in(ns, ns_hash, tokens, ckpt_arc, now);
+        for (evicted_ns, evicted_tokens, evicted_ckpt) in evicted {
+            self.persist_to_cold_async_in(&evicted_ns, &evicted_tokens, &evicted_ckpt, false);
         }
     }
 
-    fn find_hot_chunks(&self, ids: &[[u64; 2]]) -> HashMap<[u64; 2], Arc<QsaKvChunk>> {
+    pub(crate) fn find_hot_chunks(&self, ids: &[[u64; 2]]) -> HashMap<[u64; 2], Arc<QsaKvChunk>> {
         if ids.is_empty() {
             return HashMap::new();
         }
@@ -2748,9 +2794,11 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         (best_lcp >= min_anchor).then_some(best_lcp)
     }
 
-    #[cfg(test)]
-    fn decode_and_promote_cold(
+    #[allow(clippy::too_many_arguments)]
+    fn decode_and_promote_cold_in(
         &mut self,
+        ns: &Namespace,
+        ns_hash: u64,
         ready: ColdRestore,
         expected_record_ns: &Namespace,
         query_tokens: &[u32],
@@ -2759,22 +2807,25 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
     ) -> Option<(usize, Arc<C>)> {
         let job = self.prepare_cold_decode(ready, expected_record_ns, min_useful_depth);
         let (matched_depth, ckpt_arc) = decode_ready_cold::<C>(&job, query_tokens)?;
-        self.promote_decoded_cold(job.ready.tokens().to_vec(), Arc::clone(&ckpt_arc), now);
+        self.promote_decoded_cold_in(
+            ns,
+            ns_hash,
+            job.ready.tokens().to_vec(),
+            Arc::clone(&ckpt_arc),
+            now,
+        );
         Some((matched_depth, ckpt_arc))
     }
 
-    #[cfg(test)]
-    fn adopt_from_cold(
+    fn adopt_from_cold_in(
         &mut self,
+        ns: &Namespace,
+        ns_hash: u64,
         query_tokens: &[u32],
         min_useful_depth: usize,
         now: Instant,
     ) -> Option<(usize, Arc<C>)> {
-        let cold_ns = cold_record_namespace(
-            &self.namespace,
-            query_tokens,
-            cache::cold::MIN_RESTORE_TOKENS,
-        );
+        let cold_ns = cold_record_namespace(ns, query_tokens, cache::cold::MIN_RESTORE_TOKENS);
         let query_len = (query_tokens.len() / self.page_size) * self.page_size;
         let (suggested, has_ready, has_outstanding) = self.cold.as_ref().map(|state| {
             (
@@ -2794,9 +2845,15 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             .as_mut()
             .and_then(|state| state.ready_restore.take())
         {
-            if let Some(hit) =
-                self.decode_and_promote_cold(ready, &cold_ns, query_tokens, min_useful_depth, now)
-            {
+            if let Some(hit) = self.decode_and_promote_cold_in(
+                ns,
+                ns_hash,
+                ready,
+                &cold_ns,
+                query_tokens,
+                min_useful_depth,
+                now,
+            ) {
                 return Some(hit);
             }
         }
@@ -2866,7 +2923,9 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 .as_mut()
                 .and_then(|state| state.ready_restore.take())
             {
-                if let Some(hit) = self.decode_and_promote_cold(
+                if let Some(hit) = self.decode_and_promote_cold_in(
+                    ns,
+                    ns_hash,
                     ready,
                     &cold_ns,
                     query_tokens,
@@ -2899,26 +2958,54 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         }
     }
 
-    /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
-    #[cfg(test)]
-    fn match_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<C>)> {
+    /// Read-only LPM probe matching entries up to `tokens.len()` inclusive in `ns_hash`.
+    pub(crate) fn match_depth_hint_in(&self, ns_hash: u64, tokens: &[u32]) -> usize {
+        if tokens.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut best_len = 0usize;
+        for entry in &self.entries {
+            if now.saturating_duration_since(entry.last_used_at) > self.ttl {
+                continue;
+            }
+            let depth = entry.tokens.len();
+            if entry.namespace_hash == ns_hash
+                && depth > best_len
+                && depth <= tokens.len()
+                && tokens[..depth] == entry.tokens[..]
+            {
+                best_len = depth;
+            }
+        }
+        best_len
+    }
+
+    /// Match the longest valid cached prefix at or below `max_tokens.len()` (inclusive)
+    /// under `(ns, ns_hash)`, consulting both hot RAM and SSD [`ColdTier`].
+    ///
+    /// Returns `(matched_depth, checkpoint, restored_from_cold)`.
+    pub(crate) fn match_at_or_below_in(
+        &mut self,
+        ns: &Namespace,
+        ns_hash: u64,
+        max_tokens: &[u32],
+    ) -> Option<(usize, Arc<C>, bool)> {
         self.poll_cold(cold_unix_ms());
-        if prompt_tokens.len() < 2 {
+        if max_tokens.is_empty() {
             return None;
         }
         let now = Instant::now();
         self.purge_expired(now);
-        let max_reusable = prompt_tokens.len() - 1;
-        let ns = self.namespace_hash;
 
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         for (idx, entry) in self.entries.iter().enumerate() {
             let depth = entry.tokens.len();
-            if entry.namespace_hash == ns
+            if entry.namespace_hash == ns_hash
                 && depth > best_len
-                && depth <= max_reusable
-                && prompt_tokens[..depth] == entry.tokens[..]
+                && depth <= max_tokens.len()
+                && max_tokens[..depth] == entry.tokens[..]
             {
                 best_len = depth;
                 best_idx = Some(idx);
@@ -2930,12 +3017,12 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             .as_ref()
             .map(|state| state.tier.config().min_tokens())
         {
-            let max_cold_depth = (max_reusable / self.page_size) * self.page_size;
+            let max_cold_depth = (max_tokens.len() / self.page_size) * self.page_size;
             if max_cold_depth >= min_cold_tokens && best_len < max_cold_depth {
-                if let Some(cold_hit) =
-                    self.adopt_from_cold(&prompt_tokens[..max_reusable], best_len, now)
+                if let Some((cold_depth, cold_ckpt)) =
+                    self.adopt_from_cold_in(ns, ns_hash, max_tokens, best_len, now)
                 {
-                    return Some(cold_hit);
+                    return Some((cold_depth, cold_ckpt, true));
                 }
             }
         }
@@ -2948,7 +3035,20 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             store.touch_chunks(ckpt.shared_chunks().into_iter().map(|(id, _)| id));
         }
         self.entries.push_back(hit);
-        Some((best_len, ckpt))
+        Some((best_len, ckpt, false))
+    }
+
+    /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
+    #[cfg(test)]
+    fn match_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<C>)> {
+        if prompt_tokens.len() < 2 {
+            self.poll_cold(cold_unix_ms());
+            return None;
+        }
+        let ns = self.namespace.clone();
+        let ns_hash = self.namespace_hash;
+        self.match_at_or_below_in(&ns, ns_hash, &prompt_tokens[..prompt_tokens.len() - 1])
+            .map(|(depth, ckpt, _)| (depth, ckpt))
     }
 
     /// Non-blocking prefix match that returns any hot RAM hit (plus any
@@ -3288,12 +3388,34 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
     /// 2. Safe reverse-attached checkpoint preservation (a shallower checkpoint
     ///    attached after a deeper continuation along the same token chain never
     ///    evicts or strips the deeper checkpoint).
+    #[cfg(test)]
     fn insert_hot_only(
         &mut self,
         prefix_tokens: Vec<u32>,
         checkpoint: Arc<C>,
         now: Instant,
     ) -> (bool, Vec<EvictedQwen4PrefixEntry<C>>) {
+        let ns = self.namespace.clone();
+        let ns_hash = self.namespace_hash;
+        let (inserted, evicted) =
+            self.insert_hot_only_in(&ns, ns_hash, prefix_tokens, checkpoint, now);
+        (
+            inserted,
+            evicted
+                .into_iter()
+                .map(|(_, tokens, ckpt)| (tokens, ckpt))
+                .collect(),
+        )
+    }
+
+    fn insert_hot_only_in(
+        &mut self,
+        entry_namespace: &Namespace,
+        ns: u64,
+        prefix_tokens: Vec<u32>,
+        checkpoint: Arc<C>,
+        now: Instant,
+    ) -> (bool, Vec<EvictedQwen4PrefixWithNs<C>>) {
         let total_bytes = checkpoint.byte_len();
         if prefix_tokens.is_empty() || total_bytes == 0 {
             return (false, Vec::new());
@@ -3303,7 +3425,6 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         if inc_bytes > self.hot_budget_bytes || inc_bytes > self.session_admission_bytes {
             return (false, Vec::new());
         }
-        let ns = self.namespace_hash;
 
         // Replace exact duplicate entries in the same namespace.
         let mut idx = 0usize;
@@ -3406,7 +3527,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 let bucket = old_len / QWEN4_COLD_CONTINUATION_STRIDE;
                 let already_cold = self.cold.as_ref().is_some_and(|state| {
                     let record_ns = cold_record_namespace(
-                        &self.namespace,
+                        &self.entries[idx].namespace,
                         &self.entries[idx].tokens,
                         cache::cold::MIN_RESTORE_TOKENS,
                     );
@@ -3447,7 +3568,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             }
             if let Some(evicted) = self.entries.remove(cursor) {
                 self.account_remove(&evicted.checkpoint);
-                evicted_entries.push((evicted.tokens, evicted.checkpoint));
+                evicted_entries.push((evicted.namespace, evicted.tokens, evicted.checkpoint));
             }
         }
 
@@ -3463,6 +3584,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
 
         self.account_insert(&checkpoint);
         self.entries.push_back(CachedQwen4PrefixEntry {
+            namespace: entry_namespace.clone(),
             namespace_hash: ns,
             tokens: prefix_tokens,
             checkpoint,
@@ -3471,8 +3593,9 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         (true, evicted_entries)
     }
 
-    fn persist_to_cold_async(
+    fn persist_to_cold_async_in(
         &mut self,
+        entry_namespace: &Namespace,
         prefix_tokens: &[u32],
         checkpoint: &Arc<C>,
         hot_resident: bool,
@@ -3490,7 +3613,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             return;
         }
         let record_ns = cold_record_namespace(
-            &self.namespace,
+            entry_namespace,
             prefix_tokens,
             cache::cold::MIN_RESTORE_TOKENS,
         );
@@ -3573,7 +3696,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 continue;
             }
             let entry_ns = cold_record_namespace(
-                &self.namespace,
+                &entry.namespace,
                 &entry.tokens,
                 cache::cold::MIN_RESTORE_TOKENS,
             );
@@ -3621,17 +3744,34 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
     }
 
     fn insert(&mut self, prefix_tokens: Vec<u32>, checkpoint: Arc<C>) -> bool {
+        let ns = self.namespace.clone();
+        let ns_hash = self.namespace_hash;
+        self.insert_in(&ns, ns_hash, prefix_tokens, checkpoint)
+    }
+
+    pub(crate) fn insert_in(
+        &mut self,
+        ns: &Namespace,
+        ns_hash: u64,
+        prefix_tokens: Vec<u32>,
+        checkpoint: Arc<C>,
+    ) -> bool {
         let now = Instant::now();
-        let (inserted, evicted) =
-            self.insert_hot_only(prefix_tokens.clone(), Arc::clone(&checkpoint), now);
+        let (inserted, evicted) = self.insert_hot_only_in(
+            ns,
+            ns_hash,
+            prefix_tokens.clone(),
+            Arc::clone(&checkpoint),
+            now,
+        );
         // Spill any evicted page-aligned entries to cold SSD before persisting
         // the newly inserted hot entry so dormant conversations survive hot eviction.
-        for (evicted_tokens, evicted_ckpt) in evicted {
-            self.persist_to_cold_async(&evicted_tokens, &evicted_ckpt, false);
+        for (evicted_ns, evicted_tokens, evicted_ckpt) in evicted {
+            self.persist_to_cold_async_in(&evicted_ns, &evicted_tokens, &evicted_ckpt, false);
         }
         // Even if hot RAM declined due to a deeper continuation or tight RAM cap,
         // still allow eligible page-aligned checkpoints to persist to cold SSD.
-        self.persist_to_cold_async(&prefix_tokens, &checkpoint, inserted);
+        self.persist_to_cold_async_in(ns, &prefix_tokens, &checkpoint, inserted);
         inserted
     }
 
@@ -3643,7 +3783,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
     /// 3. Spill every evicted page-aligned entry to Cold Tier via
     ///    `persist_to_cold_async` and return the evicted entries so the caller
     ///    can drop their `Arc` allocations off the main decode thread.
-    fn evict_warn_bytes(
+    pub(crate) fn evict_warn_bytes(
         &mut self,
         target_bytes: usize,
         max_protected_branches: usize,
@@ -3711,7 +3851,6 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
 
         let mut remove_mask = vec![false; len];
         let mut freed_bytes = 0usize;
-        let mut evicted: Vec<EvictedQwen4PrefixEntry<C>> = Vec::new();
         for idx in candidate_order {
             if freed_bytes >= target_bytes {
                 break;
@@ -3726,38 +3865,45 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             return Vec::new();
         }
         let mut retained = VecDeque::with_capacity(len);
+        let mut evicted_with_ns: Vec<EvictedQwen4PrefixWithNs<C>> = Vec::new();
         for (entry, should_remove) in self.entries.drain(..).zip(remove_mask) {
             if should_remove {
-                evicted.push((entry.tokens, entry.checkpoint));
+                evicted_with_ns.push((entry.namespace, entry.tokens, entry.checkpoint));
             } else {
                 retained.push_back(entry);
             }
         }
         self.entries = retained;
-        for (evicted_tokens, evicted_ckpt) in &evicted {
-            self.persist_to_cold_async(evicted_tokens, evicted_ckpt, false);
+        for (evicted_ns, evicted_tokens, evicted_ckpt) in &evicted_with_ns {
+            self.persist_to_cold_async_in(evicted_ns, evicted_tokens, evicted_ckpt, false);
         }
-        evicted
+        evicted_with_ns
+            .into_iter()
+            .map(|(_, tokens, ckpt)| (tokens, ckpt))
+            .collect()
     }
 
     /// Evict 100% of hot entries under `MemoryPressureLevel::Critical`, spilling
     /// page-aligned checkpoints to Cold Tier and returning evicted entries for
     /// off-thread drop.
-    fn evict_all_for_critical(&mut self) -> Vec<EvictedQwen4PrefixEntry<C>> {
+    pub(crate) fn evict_all_for_critical(&mut self) -> Vec<EvictedQwen4PrefixEntry<C>> {
         if self.entries.is_empty() {
             return Vec::new();
         }
-        let evicted: Vec<EvictedQwen4PrefixEntry<C>> = self
+        let evicted_with_ns: Vec<EvictedQwen4PrefixWithNs<C>> = self
             .entries
             .drain(..)
-            .map(|e| (e.tokens, e.checkpoint))
+            .map(|e| (e.namespace, e.tokens, e.checkpoint))
             .collect();
         self.chunk_refcounts.clear();
         self.live_bytes = 0;
-        for (evicted_tokens, evicted_ckpt) in &evicted {
-            self.persist_to_cold_async(evicted_tokens, evicted_ckpt, false);
+        for (evicted_ns, evicted_tokens, evicted_ckpt) in &evicted_with_ns {
+            self.persist_to_cold_async_in(evicted_ns, evicted_tokens, evicted_ckpt, false);
         }
-        evicted
+        evicted_with_ns
+            .into_iter()
+            .map(|(_, tokens, ckpt)| (tokens, ckpt))
+            .collect()
     }
 }
 
@@ -4634,6 +4780,7 @@ impl Qwen4RenderedPromptTokenCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_qwen4_prompt(
     tokenizer: &Qwen4Tokenizer,
     template: &Qwen4ChatTemplate,
@@ -4641,6 +4788,8 @@ fn render_qwen4_prompt(
     config: &Qwen4Config,
     request: &GenerationRequest,
     token_cache: Option<&Mutex<Qwen4RenderedPromptTokenCache>>,
+    max_images: usize,
+    context: usize,
 ) -> Result<RenderedQwen4Prompt, GenerationError> {
     let effort = resolve_qwen4_reasoning_effort(request)?;
 
@@ -4723,7 +4872,11 @@ fn render_qwen4_prompt(
 
     // Enforce request-wide visual limits before invoking the ViT tower.
     let plans: Vec<VisualPlan> = prepared_visuals.iter().map(|v| v.plan.clone()).collect();
-    plan_request(&plans).map_err(|err| invalid(format!("request visuals refused: {err}")))?;
+    let limits = geometry.map_or_else(RequestLimits::default, |geom| {
+        RequestLimits::for_geometry(max_images as u64, context as u64, geom)
+    });
+    plan_request_with_limits(&plans, limits)
+        .map_err(|err| invalid(format!("request visuals refused: {err}")))?;
 
     let ExpandedVisualPrompt {
         tokens,
@@ -4750,8 +4903,13 @@ fn render_qwen4_prompt(
             },
         })
         .collect();
-    let pos_table = build_position_table(&row_tokens, &spans, vc.spatial_merge_size as u32)
-        .map_err(|err| invalid(format!("cannot build 3D MRoPE position table: {err}")))?;
+    let pos_table = build_position_table_with_max_tokens(
+        &row_tokens,
+        &spans,
+        vc.spatial_merge_size as u32,
+        limits.max_merged_tokens,
+    )
+    .map_err(|err| invalid(format!("cannot build 3D MRoPE position table: {err}")))?;
     let positions: Vec<[i32; 3]> = pos_table
         .positions()
         .iter()
@@ -8531,6 +8689,7 @@ impl Qwen4AdmissionWorker {
         template: Arc<Qwen4ChatTemplate>,
         config: Arc<Qwen4Config>,
         context: usize,
+        max_images: usize,
         rendered_prompt_cache: RenderedPromptHandoffCache,
         rendered_token_cache: Arc<Mutex<Qwen4RenderedPromptTokenCache>>,
         prefix_cache: Option<Arc<Mutex<Qwen4PrefixCache<Qwen4CachedCheckpoint>>>>,
@@ -8565,6 +8724,8 @@ impl Qwen4AdmissionWorker {
                             &config,
                             &job.request,
                             Some(&rendered_token_cache),
+                            max_images,
+                            context,
                         ) {
                             Ok(rendered) => rendered,
                             Err(err) => {
@@ -8711,6 +8872,7 @@ pub(crate) struct Qwen4Resident {
     prefill_tracker: PrefillLatencyTracker,
     time_debt: TimeDebtController,
     info: EngineInfo,
+    max_images: usize,
     next_prefill_enqueue_seq: u64,
     next_lane_id: u64,
     spec_total_cycles: u64,
@@ -9172,6 +9334,7 @@ pub(crate) fn load_qwen4_resident(
         Arc::clone(&template),
         Arc::new(qwen4_cfg.clone()),
         config.context,
+        config.max_images,
         Arc::clone(&rendered_prompt_cache),
         Arc::clone(&rendered_token_cache),
         prefix_cache.as_ref().map(Arc::clone),
@@ -9213,6 +9376,7 @@ pub(crate) fn load_qwen4_resident(
             .with_long_kv_min_contended_rows(QWEN4_LONG_KV_MIN_CONTENDED_CHUNK_ROWS),
         time_debt: TimeDebtController::new(DEFAULT_DECODE_SHARE),
         info,
+        max_images: config.max_images,
         next_prefill_enqueue_seq: 0,
         next_lane_id: 1,
         spec_total_cycles: 0,
@@ -10155,6 +10319,8 @@ impl Qwen4Resident {
                 self.model.config(),
                 &job.request,
                 Some(&self.rendered_token_cache),
+                self.max_images,
+                self.info.context,
             ) {
                 Ok(rendered) => rendered,
                 Err(err) => {
@@ -15532,6 +15698,8 @@ impl Resident for Qwen4Resident {
             self.model.config(),
             request,
             Some(&self.rendered_token_cache),
+            self.max_images,
+            self.info.context,
         ) else {
             return PrefixAffinity::default();
         };
@@ -18583,6 +18751,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Bf16,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             }
         }
 
@@ -18749,10 +18918,28 @@ mod tests {
             probe_off.reasoning_effort = Some("off".to_string());
             let mut probe_high = GenerationRequest::from_user("hello");
             probe_high.reasoning_effort = Some("high".to_string());
-            let rendered_off =
-                render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_off, None).unwrap();
-            let rendered_high =
-                render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_high, None).unwrap();
+            let rendered_off = render_qwen4_prompt(
+                &tok,
+                &tpl,
+                None,
+                &cfg,
+                &probe_off,
+                None,
+                crate::config::DEFAULT_MAX_IMAGES,
+                256,
+            )
+            .unwrap();
+            let rendered_high = render_qwen4_prompt(
+                &tok,
+                &tpl,
+                None,
+                &cfg,
+                &probe_high,
+                None,
+                crate::config::DEFAULT_MAX_IMAGES,
+                256,
+            )
+            .unwrap();
             let think_open_id = tok.id_of(TOK_THINK_OPEN).unwrap();
             let think_close_id = tok.id_of(TOK_THINK_CLOSE).unwrap();
             assert_eq!(

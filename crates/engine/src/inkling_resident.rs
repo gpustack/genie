@@ -16267,6 +16267,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Fp32,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             },
         )
         .expect("Engine opens Inkling2 checkpoint via auto-detection");
@@ -16328,6 +16329,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Fp32,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             },
         )
         .expect("Engine opens Inkling2 + DFlash2 drafter");
@@ -16414,6 +16416,7 @@ mod tests {
             kv_pool_bytes: None,
             activation_format: ActivationFormat::Fp32,
             gpu_keepalive: false,
+            max_images: crate::config::DEFAULT_MAX_IMAGES,
         };
 
         // 1. Serial 1x greedy oracle across all 8 prompts (`max_tokens = 12`).
@@ -16627,6 +16630,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Fp32,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             },
         )
         .expect("opens 1x baseline oracle");
@@ -16678,6 +16682,7 @@ mod tests {
                     kv_pool_bytes: None,
                     activation_format: ActivationFormat::Fp32,
                     gpu_keepalive: false,
+                    max_images: crate::config::DEFAULT_MAX_IMAGES,
                 },
             )
             .expect("opens 8x +DFlash2 engine");
@@ -17054,6 +17059,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Fp32,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             }
         };
 
@@ -17174,6 +17180,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Fp32,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             },
         )
         .expect("open text-only Inkling2 engine");
@@ -17653,6 +17660,7 @@ mod tests {
             kv_pool_bytes: None,
             activation_format: ActivationFormat::Fp32,
             gpu_keepalive: false,
+            max_images: crate::config::DEFAULT_MAX_IMAGES,
         };
 
         // 1. FullResident + cold_dir=Some(...) must keep expert_hotset=None and NEVER create expert-hotset.json.
@@ -17829,6 +17837,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Fp32,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             },
             Arc::new(NormalPressure),
         )
@@ -17988,6 +17997,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Int8,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             },
         )
         .expect("Engine opens Inkling2 with KvFormat::Int8 + ActivationFormat::Int8");
@@ -18022,6 +18032,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Int8,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             },
         )
         .expect("Engine opens Inkling2+DFlash2 with KvFormat::Int8 + ActivationFormat::Int8");
@@ -18127,6 +18138,7 @@ mod tests {
             kv_pool_bytes: None,
             activation_format: ActivationFormat::Bf16,
             gpu_keepalive: false,
+            max_images: crate::config::DEFAULT_MAX_IMAGES,
         };
         let mut plain_res = super::load_inkling_resident(
             &model_dir,
@@ -21107,6 +21119,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Bf16,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             }
         };
 

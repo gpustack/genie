@@ -228,6 +228,7 @@ pub struct ValidatedModelSpec {
     pub kind: Option<ModelKind>,
     pub default_context: Option<usize>,
     pub max_concurrency: usize,
+    pub max_images: usize,
     pub output_format: OutputFormat,
     /// `Some(Some(d))` = explicit per-model idle timeout; `Some(None)` = explicitly disabled;
     /// `None` = inherit server default.
@@ -240,6 +241,7 @@ pub struct PreparedModel {
     pub estimated_uma_bytes: u64,
     pub context: usize,
     pub max_concurrency: usize,
+    pub max_images: usize,
     pub output_format: OutputFormat,
     pub opener: Box<dyn FnOnce() -> Result<LoadedModelHandle, String> + Send>,
 }
@@ -250,6 +252,7 @@ pub struct LoadedModelHandle {
     pub shutdown: Box<dyn FnOnce() + Send>,
     pub context: usize,
     pub max_concurrency: usize,
+    pub max_images: usize,
     pub output_format: OutputFormat,
     pub estimated_uma_bytes: u64,
 }
@@ -431,6 +434,7 @@ struct ManagedModelSlot {
     shutdown: Option<Box<dyn FnOnce() + Send>>,
     context: Option<usize>,
     max_concurrency: usize,
+    max_images: usize,
     output_format: OutputFormat,
     /// Current resident UMA footprint (`0` when sleeping so `genie ps` shows `-`).
     estimated_uma_bytes: u64,
@@ -473,6 +477,7 @@ impl ManagedModelSlot {
             shutdown: None,
             context: valid.default_context,
             max_concurrency,
+            max_images: valid.max_images.max(1),
             output_format: valid.output_format,
             estimated_uma_bytes: 0,
             last_known_uma_bytes: 0,
@@ -582,6 +587,7 @@ impl ManagedModelSlot {
         let limits = Limits {
             context: self.context.unwrap_or(Limits::default().context),
             max_concurrency: self.max_concurrency.max(1),
+            max_images: self.max_images.max(1),
             ..Limits::default()
         };
         let entry = match self.kind {
@@ -1764,6 +1770,7 @@ impl ModelManager {
                     slot.last_known_uma_bytes = prepared.estimated_uma_bytes;
                     slot.context = Some(prepared.context);
                     slot.max_concurrency = prepared.max_concurrency.max(1);
+                    slot.max_images = prepared.max_images.max(1);
                     slot.output_format = prepared.output_format;
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
@@ -2208,6 +2215,7 @@ impl ModelManager {
             slot.shutdown = Some(loaded.shutdown);
             slot.context = Some(loaded.context);
             slot.max_concurrency = loaded.max_concurrency.max(1);
+            slot.max_images = loaded.max_images.max(1);
             slot.output_format = loaded.output_format;
             slot.estimated_uma_bytes = loaded.estimated_uma_bytes;
             slot.last_known_uma_bytes = loaded.estimated_uma_bytes;
@@ -2502,6 +2510,7 @@ mod tests {
                 kind,
                 default_context: Some(4096),
                 max_concurrency: self.max_concurrency,
+                max_images: server::DEFAULT_MAX_IMAGES,
                 output_format: OutputFormat::QwenXml,
                 idle_timeout_override: None,
             })
@@ -2540,6 +2549,7 @@ mod tests {
                 estimated_uma_bytes: bytes,
                 context: 4096,
                 max_concurrency,
+                max_images: server::DEFAULT_MAX_IMAGES,
                 output_format: OutputFormat::QwenXml,
                 opener: Box::new(move || {
                     let current = live.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2568,6 +2578,7 @@ mod tests {
                         }),
                         context: 4096,
                         max_concurrency,
+                        max_images: server::DEFAULT_MAX_IMAGES,
                         output_format: OutputFormat::QwenXml,
                         estimated_uma_bytes: bytes,
                     })
@@ -3757,6 +3768,105 @@ mod tests {
         assert_eq!(legacy.len(), 1);
         assert!(!legacy[0].kind_verified);
         let _ = fs::remove_file(&hf_reg_path);
+
+        let _ = fs::remove_file(&reg_path);
+    }
+
+    #[test]
+    fn decision_model_propagates_max_images_across_sleep_and_wake() {
+        struct MaxImagesLoader {
+            max_images: usize,
+        }
+        impl ModelLoader for MaxImagesLoader {
+            fn validate(
+                &self,
+                _served_model_name: &str,
+                arguments: &[String],
+            ) -> Result<ValidatedModelSpec, String> {
+                Ok(ValidatedModelSpec {
+                    source_label: arguments.join(" "),
+                    kind: Some(ModelKind::Decision),
+                    default_context: Some(65_536),
+                    max_concurrency: 4,
+                    max_images: self.max_images,
+                    output_format: OutputFormat::Qwen4,
+                    idle_timeout_override: None,
+                })
+            }
+
+            fn prepare(
+                &self,
+                _served_model_name: &str,
+                _arguments: &[String],
+            ) -> Result<PreparedModel, String> {
+                let max_images = self.max_images;
+                Ok(PreparedModel {
+                    kind: ModelKind::Decision,
+                    estimated_uma_bytes: 16 * 1024 * 1024 * 1024,
+                    context: 65_536,
+                    max_concurrency: 4,
+                    max_images,
+                    output_format: OutputFormat::Qwen4,
+                    opener: Box::new(move || {
+                        Ok(LoadedModelHandle {
+                            runtime: ModelRuntime::Decision(Arc::new(DummyDecisionEngine)),
+                            shutdown: Box::new(|| {}),
+                            context: 65_536,
+                            max_concurrency: 4,
+                            max_images,
+                            output_format: OutputFormat::Qwen4,
+                            estimated_uma_bytes: 16 * 1024 * 1024 * 1024,
+                        })
+                    }),
+                })
+            }
+        }
+
+        let reg_path = temp_registry_path("max-images-prop");
+        let _ = fs::remove_file(&reg_path);
+        let mgr = ModelManager::new(
+            Arc::new(MaxImagesLoader { max_images: 32 }),
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64 * 1024 * 1024 * 1024),
+                uma_budget_bytes: Some(48 * 1024 * 1024 * 1024),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        mgr.attach_model(AttachRequest {
+            served_model_name: "clef-2".to_string(),
+            arguments: vec![
+                "--model".to_string(),
+                "/tmp/clef-2".to_string(),
+                "--max-images".to_string(),
+                "32".to_string(),
+            ],
+            preload: false,
+            replace: false,
+        })
+        .unwrap();
+
+        let shared = SharedModelManager(Arc::clone(&mgr));
+        // Sleeping pre-wake ModelEntry advertises Decision + max_images=32.
+        let sleeping = shared.lookup_model("clef-2").expect("sleeping entry");
+        assert_eq!(sleeping.kind, ModelKind::Decision);
+        assert_eq!(sleeping.limits.max_images, 32);
+
+        // Waking preserves Decision + max_images=32.
+        let lease = mgr
+            .acquire_model("clef-2", RequestTokenEstimate::default(), no_cancel())
+            .expect("wake clef-2");
+        assert_eq!(lease.kind(), ModelKind::Decision);
+        drop(lease);
+        let loaded = shared.lookup_model("clef-2").expect("loaded entry");
+        assert_eq!(loaded.kind, ModelKind::Decision);
+        assert_eq!(loaded.limits.max_images, 32);
 
         let _ = fs::remove_file(&reg_path);
     }

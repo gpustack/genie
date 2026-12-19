@@ -748,6 +748,7 @@ mod gpu_tests {
             kv_pool_bytes: None,
             activation_format: ActivationFormat::Bf16,
             gpu_keepalive: false,
+            max_images: engine::DEFAULT_MAX_IMAGES,
         }
     }
 

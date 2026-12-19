@@ -202,6 +202,8 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
                      GENIE_MASK_EOS_ON_IGNORE_EOS=1)
   --concurrency      maximum concurrent active/prefilling requests (>= 1;
                      defaults to 8)
+  --max-images       maximum images admitted per request (>= 1; defaults to 16;
+                     env: GENIE_MAX_IMAGES)
   --log-level <lvl>  server log verbosity: error, warn, info (default), debug
                      (env: GENIE_LOG_LEVEL)
   --no-generation-config
@@ -1067,8 +1069,9 @@ fn probe_auto_context_input(
         let cfg = qwen4::Qwen4Config::from_dir(model_dir)
             .map_err(|error| format!("cannot use the model's config: {error}"))?;
         // Strictly exclude offloaded mmap PLE tables (`ple_disk_bytes`) from
-        // GPU UMA auto-context budgeting; only GPU-resident weights count.
-        let model_weight_bytes = match qwen4::Qwen4Weights::open(model_dir) {
+        // GPU UMA auto-context budgeting; only GPU-resident weights (plus
+        // verbatim BF16 `joint_head.safetensors` for decision checkpoints) count.
+        let base_weight_bytes = match qwen4::Qwen4Weights::open(model_dir) {
             Ok(weights) => weights.gpu_weight_bytes(),
             Err(err) => {
                 metal::log_warn!(
@@ -1079,6 +1082,13 @@ fn probe_auto_context_input(
                 directory_weight_bytes(model_dir)
             }
         };
+        let joint_head_bytes = match joint_schema::detect_joint_head(model_dir) {
+            Ok(joint_schema::JointHeadDetection::Present(_)) => {
+                joint_schema::joint_head_weights_size_bytes(model_dir).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        let model_weight_bytes = base_weight_bytes.saturating_add(joint_head_bytes);
         let qsa_layers = cfg
             .text
             .layer_types
@@ -2256,6 +2266,7 @@ fn generate_via_engine(
         kv_pool_bytes: options.kv_pool_bytes,
         activation_format: options.activation_format,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     };
     let eng = engine::Engine::open_with_options(
         model_dir,
@@ -3683,6 +3694,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--max-images",
+        env_var: "GENIE_MAX_IMAGES",
+        is_bool: false,
+    },
+    EnvFlagSpec {
         flag: "--no-generation-config",
         env_var: "GENIE_NO_GENERATION_CONFIG",
         is_bool: true,
@@ -4455,6 +4471,7 @@ struct ServeOptions {
     kv_pool_bytes: Option<u64>,
     concurrency: usize,
     concurrency_explicit: bool,
+    max_images: usize,
     log_level: oslog::LogLevel,
     ignore_model_generation_config: bool,
     overrides: engine::SamplingOverrides,
@@ -6082,6 +6099,7 @@ impl registry::ModelLoader for RealModelLoader {
             kind,
             default_context,
             max_concurrency,
+            max_images: options.max_images,
             output_format,
             idle_timeout_override: options.idle_timeout_override,
         })
@@ -6233,6 +6251,7 @@ impl registry::ModelLoader for RealModelLoader {
         let kind = detect_model_kind(&model_dir)?;
         let output_format = detect_model_output_format(&model_dir);
         let max_concurrency = options.concurrency;
+        let max_images = options.max_images;
 
         let disable_speculative =
             options.speculative.disabled || kind == server::engine::ModelKind::Decision;
@@ -6261,6 +6280,7 @@ impl registry::ModelLoader for RealModelLoader {
             activation_format: options.activation_format,
             kv_pool_bytes: options.kv_pool_bytes,
             gpu_keepalive: options.gpu_keepalive,
+            max_images,
         };
         let open_options = engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
@@ -6276,6 +6296,7 @@ impl registry::ModelLoader for RealModelLoader {
             estimated_uma_bytes,
             context,
             max_concurrency,
+            max_images,
             output_format,
             opener: Box::new(move || match kind {
                 server::engine::ModelKind::Decision => {
@@ -6291,6 +6312,7 @@ impl registry::ModelLoader for RealModelLoader {
                         shutdown: Box::new(move || shutdown_handle.shutdown()),
                         context,
                         max_concurrency,
+                        max_images,
                         output_format,
                         estimated_uma_bytes,
                     })
@@ -6309,6 +6331,7 @@ impl registry::ModelLoader for RealModelLoader {
                         shutdown: Box::new(move || shutdown_handle.shutdown()),
                         context,
                         max_concurrency,
+                        max_images,
                         output_format,
                         estimated_uma_bytes,
                     })
@@ -6505,6 +6528,7 @@ fn parse_serve_with_env(
     let mut kv_pool_bytes = None;
     let mut concurrency = engine::GROUP_LIMIT;
     let mut concurrency_explicit = false;
+    let mut max_images = engine::DEFAULT_MAX_IMAGES;
     let mut log_level = oslog::LogLevel::Info;
     let mut ignore_model_generation_config = false;
     let mut prefix_cache = PrefixCacheFlags {
@@ -6700,6 +6724,10 @@ fn parse_serve_with_env(
                 concurrency_explicit = true;
                 index += 2;
             }
+            "--max-images" => {
+                max_images = integer("--max-images")?;
+                index += 2;
+            }
             "--no-generation-config" => {
                 ignore_model_generation_config = true;
                 index += 1;
@@ -6791,6 +6819,9 @@ fn parse_serve_with_env(
     if concurrency == 0 {
         return Err("--concurrency must be at least 1 (got 0)".to_string());
     }
+    if max_images == 0 {
+        return Err("--max-images must be at least 1 (got 0)".to_string());
+    }
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(ServeOptions {
@@ -6821,6 +6852,7 @@ fn parse_serve_with_env(
         kv_pool_bytes,
         concurrency,
         concurrency_explicit,
+        max_images,
         log_level,
         ignore_model_generation_config,
         overrides,
@@ -11235,5 +11267,241 @@ mod tests {
             engine::CachedStateFormat::Exact
         );
         assert_eq!(explicit.concurrency, 4);
+    }
+
+    #[test]
+    fn max_images_cli_and_env_parsing_defaults_overrides_and_rejects_invalid() {
+        // Default is 16 (`engine::DEFAULT_MAX_IMAGES`).
+        let default_opts =
+            parse_serve(&arguments(&["--model", "m"])).expect("default serve options parse");
+        assert_eq!(default_opts.max_images, engine::DEFAULT_MAX_IMAGES);
+        assert_eq!(default_opts.max_images, 16);
+
+        // Explicit CLI `--max-images 32` is accepted.
+        let cli_32 = parse_serve(&arguments(&["--model", "m", "--max-images", "32"]))
+            .expect("--max-images 32 parses");
+        assert_eq!(cli_32.max_images, 32);
+
+        // `GENIE_MAX_IMAGES=24` populates `max_images`, and CLI overrides env.
+        let env_24 = parse_serve_with_env(&arguments(&["--model", "m"]), |k| match k {
+            "GENIE_MAX_IMAGES" => Some("24".to_string()),
+            _ => None,
+        })
+        .expect("GENIE_MAX_IMAGES=24 parses");
+        assert_eq!(env_24.max_images, 24);
+
+        let cli_over_env = parse_serve_with_env(
+            &arguments(&["--model", "m", "--max-images", "40"]),
+            |k| match k {
+                "GENIE_MAX_IMAGES" => Some("24".to_string()),
+                _ => None,
+            },
+        )
+        .expect("CLI --max-images overrides GENIE_MAX_IMAGES");
+        assert_eq!(cli_over_env.max_images, 40);
+
+        // `0` and non-numeric values are rejected with clear errors naming `--max-images`.
+        let err_zero = parse_serve(&arguments(&["--model", "m", "--max-images", "0"]))
+            .expect_err("--max-images 0 must fail");
+        assert!(
+            err_zero.contains("--max-images") && err_zero.contains("at least 1"),
+            "unexpected zero error: {err_zero}"
+        );
+
+        let err_env_zero = parse_serve_with_env(&arguments(&["--model", "m"]), |k| match k {
+            "GENIE_MAX_IMAGES" => Some("0".to_string()),
+            _ => None,
+        })
+        .expect_err("GENIE_MAX_IMAGES=0 must fail");
+        assert!(
+            err_env_zero.contains("--max-images"),
+            "unexpected env zero error: {err_env_zero}"
+        );
+
+        let err_nan = parse_serve(&arguments(&["--model", "m", "--max-images", "abc"]))
+            .expect_err("--max-images abc must fail");
+        assert!(
+            err_nan.contains("--max-images") && err_nan.contains("number"),
+            "unexpected non-numeric error: {err_nan}"
+        );
+
+        let err_env_nan = parse_serve_with_env(&arguments(&["--model", "m"]), |k| match k {
+            "GENIE_MAX_IMAGES" => Some("nope".to_string()),
+            _ => None,
+        })
+        .expect_err("GENIE_MAX_IMAGES=nope must fail");
+        assert!(
+            err_env_nan.contains("--max-images"),
+            "unexpected env non-numeric error: {err_env_nan}"
+        );
+
+        // `genie attach` accepts and materializes `--max-images 32` cleanly.
+        let attach = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "clef-2",
+                "--model-hf",
+                "Cloudflare/clef-2",
+                "--max-images",
+                "32",
+            ]),
+            Path::new("/tmp"),
+            |_| None,
+        )
+        .expect("genie attach with --max-images 32 parses");
+        let reparsed = parse_serve(&attach.model_arguments).expect("reparse attach args");
+        assert_eq!(reparsed.max_images, 32);
+    }
+
+    #[test]
+    fn qwen4_decision_auto_context_includes_joint_head_and_excludes_ple_and_refuses_generate() {
+        let model_dir = TempDir::new("qwen4-clef-autocontext");
+        let cfg = r#"{
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "eos_token_id": [248044, 248046],
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 248320,
+                "max_position_embeddings": 1048576,
+                "rms_norm_eps": 1e-6,
+                "full_attention_interval": 4,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "indexer_num_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": 1024,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 4,
+                "ngram_vocab_size_base": 128,
+                "make_ngram_vocab_size_divisible_by": 16,
+                "split_ngram_parts": 1,
+                "seed": 42,
+                "output_gate_type": "sigmoid",
+                "eos_token_id": [248044, 248046],
+                "rope_parameters": {
+                    "rope_theta": 10000000.0,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_section": [11, 11, 10],
+                    "mrope_interleaved": true
+                }
+            }
+        }"#;
+        model_dir.write("config.json", cfg.as_bytes());
+
+        // Write backbone shard with 16 KiB GPU weight + 2 MiB offloaded PLE table.
+        let mut header_map = serde_json::Map::new();
+        let gpu_bytes = 16 * 1024usize;
+        let ple_bytes = 2 * 1024 * 1024usize;
+        header_map.insert(
+            "model.language_model.embed_tokens.weight".to_string(),
+            serde_json::json!({
+                "dtype": "BF16",
+                "shape": [16, 512],
+                "data_offsets": [0, gpu_bytes],
+            }),
+        );
+        header_map.insert(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight".to_string(),
+            serde_json::json!({
+                "dtype": "BF16",
+                "shape": [1024, 1024],
+                "data_offsets": [gpu_bytes, gpu_bytes + ple_bytes],
+            }),
+        );
+        let header_bytes = serde_json::Value::Object(header_map)
+            .to_string()
+            .into_bytes();
+        let mut st_bytes = Vec::with_capacity(8 + header_bytes.len() + gpu_bytes + ple_bytes);
+        st_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&header_bytes);
+        st_bytes.resize(8 + header_bytes.len() + gpu_bytes + ple_bytes, 0u8);
+        model_dir.write("model.safetensors", &st_bytes);
+
+        // Attach `joint_head_config.json` (hidden_size=2048) + valid `joint_head.safetensors`.
+        let head_cfg = joint_schema::JointHeadConfig {
+            hidden_size: 2048,
+            width: 16,
+            routing_layers: 1,
+            layers: 1,
+            heads: 2,
+            feedforward: 32,
+        };
+        model_dir.write(
+            joint_schema::JOINT_HEAD_CONFIG_FILE,
+            serde_json::to_string(&head_cfg).unwrap().as_bytes(),
+        );
+        let mut jh_header = serde_json::Map::new();
+        let mut jh_offset = 0usize;
+        for (name, shape) in head_cfg.expected_tensors() {
+            let elems: usize = shape.iter().product::<usize>().max(1);
+            let byte_len = elems * 2;
+            jh_header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [jh_offset, jh_offset + byte_len],
+                }),
+            );
+            jh_offset += byte_len;
+        }
+        let jh_header_bytes = serde_json::Value::Object(jh_header)
+            .to_string()
+            .into_bytes();
+        let mut head_payload = Vec::with_capacity(8 + jh_header_bytes.len() + jh_offset);
+        head_payload.extend_from_slice(&(jh_header_bytes.len() as u64).to_le_bytes());
+        head_payload.extend_from_slice(&jh_header_bytes);
+        head_payload.resize(8 + jh_header_bytes.len() + jh_offset, 0u8);
+        model_dir.write(joint_schema::JOINT_HEAD_WEIGHTS_FILE, &head_payload);
+
+        // 1. Pre-wake `detect_model_kind` identifies Decision and `guard_generate_model_dir` refuses.
+        assert_eq!(
+            detect_model_kind(model_dir.path()).expect("detect qwen4 decision kind"),
+            server::engine::ModelKind::Decision
+        );
+        let gen_err = guard_generate_model_dir(model_dir.path())
+            .expect_err("genie generate must refuse Qwen4 Decision checkpoint");
+        assert!(
+            gen_err.contains("Decision") && gen_err.contains("/v1/systemone"),
+            "unexpected generate refusal: {gen_err}"
+        );
+
+        // 2. `probe_auto_context_input` includes `joint_head.safetensors` while excluding `ple_disk_bytes`.
+        let input = probe_auto_context_input(
+            model_dir.path(),
+            None,
+            KvFormat::Bf16,
+            2,
+            true,
+            AutoContextMode::Serve,
+            inkling2::ExpertResidencyPolicy::ForceResident,
+            0,
+        )
+        .expect("probe Qwen4 decision auto-context");
+        assert_eq!(
+            input.model_weight_bytes,
+            (gpu_bytes + head_payload.len()) as u64,
+            "Qwen4 decision auto-context must include joint_head.safetensors and exclude PLE disk bytes"
+        );
     }
 }

@@ -30,6 +30,7 @@
 //!         kv_pool_bytes: None,
 //!         activation_format: engine::ActivationFormat::Bf16,
 //!         gpu_keepalive: false,
+//!         max_images: engine::DEFAULT_MAX_IMAGES,
 //!     },
 //! )?;
 //!
@@ -108,7 +109,7 @@ pub use clover_resident::{
 };
 pub use config::{
     CachedStateFormat, CloverAcceptanceMode, DecodeMlp, EngineConfig, EngineOpenOptions,
-    ExpertResidencyPolicy, SpeculativeConfig,
+    ExpertResidencyPolicy, SpeculativeConfig, DEFAULT_MAX_IMAGES,
 };
 pub use engine::{Engine, EVENT_QUEUE_CAPACITY, GROUP_LIMIT};
 pub use error::{EngineError, GenerationError};
@@ -130,9 +131,9 @@ pub use prefix_cache::{
 };
 pub use qwen4_resident::is_qwen4_directory;
 pub use request::{
-    prepare_visuals, Content, ContentPart, GenerationRequest, Message, PlannedAsset,
-    PreparedVisuals, RawFrame, Role, TextPart, Tool, ToolCall, ToolChoice, VisualKind, VisualPart,
-    VisualSlot, VisualSource, REASONING_EFFORTS,
+    prepare_visuals, prepare_visuals_with_limits, Content, ContentPart, GenerationRequest, Message,
+    PlannedAsset, PreparedVisuals, RawFrame, Role, TextPart, Tool, ToolCall, ToolChoice,
+    VisualKind, VisualPart, VisualSlot, VisualSource, REASONING_EFFORTS,
 };
 pub use sampling::{
     SamplingOverrides, SamplingParams, SamplingResolution, NEUTRAL, SUFFIX_REPETITION_ALL,

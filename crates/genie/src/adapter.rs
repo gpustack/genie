@@ -215,6 +215,8 @@ fn build_decision_request(
         questions,
         assets,
         images,
+        max_length: request.max_length,
+        max_state_tokens: request.max_state_tokens,
     })
 }
 

@@ -1,17 +1,19 @@
-//! Resident non-autoregressive Clef / SystemOne decision model (`Qwen3.5` backbone
-//! + [`joint_schema::JointSchemaHead`]).
+//! Resident non-autoregressive Clef / SystemOne decision model (`Qwen3.5` and
+//! `Qwen4-MoE` backbones + [`joint_schema::JointSchemaHead`]).
 //!
-//! Runs a single chunked post-`final_norm` forward pass without `lm_head` matmuls
-//! or MXU `lm_head` repacking, projects prefix chunks strictly below `schema_offset`
-//! immediately into canonical BF16 `memory [T, width]`, pairs Genie's [`PrefixCache`]
-//! (`KV` + `GDN` + optional SSD `ColdTier`) with a bounded page-aligned BF16
-//! [`MemoryPageStore`] for coherent 3-track prefix caching, dispatches idle `c = 1`
-//! requests with zero `GROUP_WINDOW` delay, and orders concurrent bursts by Longest
-//! Prefix Match (LPM) over `input_ids[..schema_offset]`.
+//! Runs a single chunked post-norm / post-HC forward pass without `lm_head`
+//! matmuls or MXU `lm_head` repacking, projects prefix chunks strictly below
+//! `schema_offset` immediately into canonical BF16 `memory [T, width]`, pairs
+//! Genie's prefix cache (`KV` + `GDN` for `qwen3_5`, or `QSA KV+Indexer` +
+//! `GDN` + `PLE` for `qwen4_moe`, plus optional SSD `ColdTier`) with a bounded
+//! page-aligned BF16 [`MemoryPageStore`] for coherent multi-track prefix
+//! caching, dispatches idle `c = 1` requests with zero `GROUP_WINDOW` delay,
+//! and orders concurrent bursts by Longest Prefix Match (LPM) over
+//! `input_ids[..schema_offset]`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -31,13 +33,22 @@ use metal::nn::{Buffer, Device, HardwareTier};
 use qwen3_5::config::Config as QwenConfig;
 use qwen3_5::model::{Model, OpenOptions, BLOCK_ROWS_LIMIT};
 use qwen3_5::tokenizer::Tokenizer;
+use qwen4::{
+    compute_chunk_prefix_ids, GpuVisionSpan, QsaKvChunk, Qwen4ChunkedSnapshot, Qwen4Config,
+    Qwen4GpuStateCapture, Qwen4InLoopCheckpoint, Qwen4LayerType, Qwen4Model, Qwen4ModelError,
+    Qwen4RuntimeOptions, Qwen4Session, Qwen4Tokenizer, Qwen4VisionInput, Qwen4VisionScratchArena,
+    Qwen4Weights, VisionGrid as Qwen4VisionGrid, DEFAULT_PLE_CACHE_ROWS, QWEN4_KV_CHUNK_TOKENS,
+    QWEN4_PREFILL_CHUNK_TOKENS,
+};
 use serde_json::Value;
 use vision::decode::decode_to_rgb;
 use vision::geometry::PatchGeometry;
 use vision::positions::{
-    build_position_table, PlaceholderKind, PositionTable, RowToken, VisionGrid, VisionSpan,
+    build_position_table_with_max_tokens, PlaceholderKind, PositionTable, RowToken, VisionGrid,
+    VisionSpan,
 };
-use vision::VisualPlan;
+use vision::resample::{PROCESSOR_MEAN, PROCESSOR_STD};
+use vision::{RequestLimits, VisualPlan};
 
 use crate::config::{CachedStateFormat, EngineConfig, EngineOpenOptions};
 use crate::engine::LPM_STARVATION_ROUNDS;
@@ -45,16 +56,21 @@ use crate::error::{EngineError, GenerationError};
 use crate::info::EngineInfo;
 use crate::memory_guard::{
     MacOsMemoryPressure, MemoryGuard, MemoryPressureLevel, MemoryPressureSource, ShedAction,
+    WARN_DEFICIT_SHED_FRACTION, WARN_MAX_SHED_BYTES,
 };
 use crate::prefix_cache::{
     cold_refusal_is_ordinary, cold_unix_ms, ColdCacheConfig, NamespaceFacts, PrefixCache,
-    ReuseTelemetry,
+    PrefixCacheConfig, ReuseTelemetry,
 };
 use crate::qwen3_5_resident::{
     checkpoint_rotary_offset_at, load_tower_weights, produce_visual_features_with_arena,
     text_run_rotary_offset, tower_device_kernels, upload_tower_weights, visual_cache_key,
     visual_surface_facts, DecodedRgb, TowerWeights, UploadedWeights, VisionScratchArena,
     VisualSurfaceFacts,
+};
+use crate::qwen4_resident::{
+    qwen4_full_context_checkpoint_bytes, Qwen4CachedCheckpoint, Qwen4PrefixCache,
+    Qwen4PrefixOpenError,
 };
 use crate::sampling::NEUTRAL;
 use crate::visual_cache::{
@@ -71,6 +87,27 @@ const MIN_MEMORY_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum RAM share (`1 / 4` of `prefix_cache.hot_bytes`) assigned to the
 /// BF16 projected `memory` page store.
 const MEMORY_CACHE_BUDGET_DIVISOR: u64 = 4;
+
+/// Default page alignment (`32` tokens = `8 * indexer_compress_ratio`) used to
+/// split cold and cached Qwen4 Clef prefix vs schema-tail chunks identically.
+const DEFAULT_QWEN4_CLEF_PAGE_SIZE: usize = 32;
+
+/// Physical GDN WY block width and `use_bf16_pipeline` (`RawBf16Act`) row
+/// crossover (`64` tokens): interior partial-prefix checkpoints align to
+/// multiples of this boundary to keep partial-prefix replay within `<= 1e-4`.
+const QWEN4_GDN_WY_CHUNK_ROWS: usize = 64;
+
+/// Minimum post-weight + KV UMA headroom (`2 GiB`) required to keep
+/// [`DEFAULT_PLE_CACHE_ROWS`] (`2,097,152`) resident in `PleGpuSlab`.
+const PLE_FULL_CACHE_MIN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Graceful reduced `PleGpuSlab` row capacity (`262,144`) used when post-weight
+/// + KV UMA headroom is below `2 GiB`.
+const TIGHT_UMA_PLE_CACHE_ROWS: usize = 262_144;
+
+/// Fallback auto host-RAM hot cache floor (`512 MiB`) for Qwen4 Clef prefix
+/// caching before clamping to post-weight UMA headroom (`uma_remaining / 4`).
+const MIN_QWEN4_CLEF_AUTO_HOT_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Return `true` when `directory` contains a valid Clef / SystemOne decision
 /// head (`joint_head_config.json` and `joint_head.safetensors`).
@@ -113,6 +150,12 @@ pub struct DecisionRequest {
     pub assets: Vec<DecisionAsset>,
     /// Optional positional Clef image byte payloads.
     pub images: Vec<Vec<u8>>,
+    /// Optional caller-requested total token ceiling, clamped to the server's
+    /// configured `--context`.
+    pub max_length: Option<usize>,
+    /// Optional caller-requested token ceiling for rendered `state` tokens
+    /// (forwarded verbatim to [`joint_schema::encode_record`]).
+    pub max_state_tokens: Option<usize>,
 }
 
 /// One typed answer produced by [`ClefEngine::decide`].
@@ -625,11 +668,30 @@ fn map_joint_schema_error(error: JointSchemaError) -> GenerationError {
     }
 }
 
+enum ClefTokenizer {
+    Qwen3_5(Tokenizer),
+    Qwen4(Qwen4Tokenizer),
+}
+
+impl ClefTokenizer {
+    /// Encode a prompt fragment for `joint_schema::encode_record`, matching
+    /// Hugging Face `tokenizer(text, add_special_tokens=False)` (recognizing
+    /// added/special control tokens such as `<|im_start|>`, `<|im_end|>`,
+    /// `<think>`, and `</think>` without injecting BOS/EOS).
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Qwen3_5(tok) => tok.encode(text).map_err(|err| err.to_string()),
+            Self::Qwen4(tok) => tok.encode(text).map_err(|err| err.to_string()),
+        }
+    }
+}
+
 fn prepare_decision_request(
     request: DecisionRequest,
-    tokenizer: &Tokenizer,
+    tokenizer: &ClefTokenizer,
     visual_facts: &Result<VisualSurfaceFacts, String>,
     context: usize,
+    max_images: usize,
     base_salt: &str,
 ) -> Result<PreparedDecision, GenerationError> {
     if request.questions.is_empty() {
@@ -637,6 +699,16 @@ fn prepare_decision_request(
             "questions must contain at least one entry".to_string(),
         ));
     }
+
+    let effective_max_length = match request.max_length {
+        Some(0) => {
+            return Err(GenerationError::InvalidRequest(
+                "max_length must be greater than zero".to_string(),
+            ));
+        }
+        Some(requested) => requested.min(context),
+        None => context,
+    };
 
     let score_legends: Vec<Option<Vec<(String, Value)>>> = request
         .questions
@@ -656,6 +728,7 @@ fn prepare_decision_request(
     let mut prepared_images = Vec::new();
     let mut image_placeholders = Vec::with_capacity(request.images.len());
     let mut asset_placeholders = Vec::with_capacity(request.assets.len());
+    let mut request_limits = RequestLimits::default();
 
     if !request.images.is_empty() || !request.assets.is_empty() {
         let facts = visual_facts.as_ref().map_err(|reason| {
@@ -671,6 +744,7 @@ fn prepare_decision_request(
         .map_err(|error| {
             GenerationError::Device(format!("invalid visual patch geometry: {error}"))
         })?;
+        request_limits = RequestLimits::for_geometry(max_images as u64, context as u64, geometry);
 
         let mut decode_one = |bytes: &[u8]| -> Result<(usize, Vec<u32>), GenerationError> {
             let (width, height, rgb) = decode_to_rgb(bytes).map_err(|error| {
@@ -713,7 +787,7 @@ fn prepare_decision_request(
         }
 
         let plans: Vec<VisualPlan> = prepared_images.iter().map(|img| img.plan.clone()).collect();
-        vision::plan_request(&plans).map_err(|error| {
+        vision::plan_request_with_limits(&plans, request_limits).map_err(|error| {
             GenerationError::InvalidRequest(format!("visual request exceeds limits: {error}"))
         })?;
     }
@@ -724,8 +798,8 @@ fn prepare_decision_request(
             questions: &request.questions,
             assets: &asset_placeholders,
             images: &image_placeholders,
-            max_length: context,
-            max_state_tokens: None,
+            max_length: effective_max_length,
+            max_state_tokens: request.max_state_tokens,
         },
         |text| tokenizer.encode(text),
     )
@@ -774,10 +848,15 @@ fn prepare_decision_request(
             pad_spans.push((pad_start, pad_end, span.image_index));
         }
 
-        let table = build_position_table(&row_tokens, &pos_spans, facts.spatial_merge_size)
-            .map_err(|error| {
-                GenerationError::Device(format!("cannot build visual position table: {error}"))
-            })?;
+        let table = build_position_table_with_max_tokens(
+            &row_tokens,
+            &pos_spans,
+            facts.spatial_merge_size,
+            request_limits.max_merged_tokens,
+        )
+        .map_err(|error| {
+            GenerationError::Device(format!("cannot build visual position table: {error}"))
+        })?;
 
         let salt_inputs: Vec<(VisualPlan, u32, u32, &[u8])> = prepared_images
             .iter()
@@ -843,7 +922,7 @@ fn attributed_forward<R, E>(
     result
 }
 
-struct ClefResident {
+struct Qwen3_5ClefResident {
     model: Model,
     head: JointSchemaHead,
     /// Grow-only buffer arena reused across prefix projection and `JointSchemaHead` forward.
@@ -870,7 +949,7 @@ struct ClefResident {
     attribution: Option<Arc<Instrument>>,
 }
 
-impl ClefResident {
+impl Qwen3_5ClefResident {
     fn ensure_buffer<'a>(
         slot: &'a mut Option<Buffer>,
         device: &Device,
@@ -1713,6 +1792,1092 @@ impl ClefResident {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Qwen4-MoE Clef Resident (`qwen4_moe` + `JointSchemaHead` + 4-track cache)
+// ---------------------------------------------------------------------------
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn lcm_usize(a: usize, b: usize) -> usize {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    (a / gcd_usize(a, b)).saturating_mul(b)
+}
+
+fn qwen4_visual_surface_facts(cfg: &Qwen4Config) -> Result<VisualSurfaceFacts, String> {
+    let vc = cfg
+        .vision
+        .as_ref()
+        .ok_or_else(|| "Qwen4 checkpoint has no vision_config".to_string())?;
+    let to_u32 = |name: &str, value: usize| {
+        u32::try_from(value).map_err(|_| format!("vision_config.{name} ({value}) exceeds u32"))
+    };
+    Ok(VisualSurfaceFacts {
+        patch_size: to_u32("patch_size", vc.patch_size)?,
+        temporal_patch_size: to_u32("temporal_patch_size", vc.temporal_patch_size)?,
+        spatial_merge_size: to_u32("spatial_merge_size", vc.spatial_merge_size)?,
+        image_token_id: cfg.image_token_id,
+        video_token_id: cfg.video_token_id,
+        vision_start_token_id: cfg.vision_start_token_id,
+        vision_end_token_id: cfg.vision_end_token_id,
+        out_hidden_size: vc.out_hidden_size,
+    })
+}
+
+fn qwen4_visual_cache_key(
+    engine_cache: &VisualEngineCache,
+    facts: &VisualSurfaceFacts,
+    plan: &VisualPlan,
+    rgb: &DecodedRgb,
+) -> cache::visual::VisualCacheKey {
+    let grid = plan.grid();
+    let geometry = cache::visual::VisualGeometrySummary {
+        rgb_width: rgb.width,
+        rgb_height: rgb.height,
+        grid_t: grid.t,
+        grid_h: grid.h,
+        grid_w: grid.w,
+    };
+    let preprocessing = cache::visual::VisualPreprocessing {
+        patch_size: facts.patch_size,
+        temporal_patch_size: facts.temporal_patch_size,
+        spatial_merge_size: facts.spatial_merge_size,
+        image_token_id: facts.image_token_id,
+        video_token_id: facts.video_token_id,
+        vision_start_token_id: facts.vision_start_token_id,
+        vision_end_token_id: facts.vision_end_token_id,
+    };
+    engine_cache.make_key(qwen4::MODEL_TYPE, &preprocessing, geometry, &rgb.rgb)
+}
+
+fn resolve_qwen4_clef_ple_cache_rows(
+    directory: &Path,
+    cfg: &Qwen4Config,
+    context: usize,
+    kv_format: metal::kv_pool::KvFormat,
+) -> usize {
+    let working_set = Device::open(&[])
+        .ok()
+        .map(|d| d.recommended_max_working_set_bytes())
+        .unwrap_or(0);
+    if working_set == 0 {
+        return DEFAULT_PLE_CACHE_ROWS;
+    }
+    let gpu_weights = Qwen4Weights::open(directory)
+        .map(|w| w.gpu_weight_bytes())
+        .unwrap_or(0);
+    let joint_head_bytes = joint_schema::joint_head_weights_size_bytes(directory).unwrap_or(0);
+    let qsa_layers = cfg
+        .text
+        .layer_types
+        .iter()
+        .filter(|&&t| t == Qwen4LayerType::QwenSparseAttention)
+        .count() as u64;
+    let kv_dim = (cfg.text.num_key_value_heads as u64).saturating_mul(cfg.text.head_dim as u64);
+    let kv_bytes_per_tok = qsa_layers
+        .saturating_mul(2)
+        .saturating_mul(kv_dim)
+        .saturating_mul(kv_format.element_bytes() as u64);
+    let kv_bytes = kv_bytes_per_tok.saturating_mul(context as u64);
+    let committed = gpu_weights
+        .saturating_add(joint_head_bytes)
+        .saturating_add(kv_bytes);
+    let headroom = working_set.saturating_sub(committed);
+    if headroom >= PLE_FULL_CACHE_MIN_HEADROOM_BYTES {
+        DEFAULT_PLE_CACHE_ROWS
+    } else {
+        TIGHT_UMA_PLE_CACHE_ROWS
+    }
+}
+
+fn map_qwen4_model_error(error: Qwen4ModelError) -> GenerationError {
+    match error {
+        Qwen4ModelError::InvalidShape { context, detail } => {
+            GenerationError::InvalidRequest(format!("{context}: {detail}"))
+        }
+        other => GenerationError::Device(other.to_string()),
+    }
+}
+
+fn collect_chunk_gpu_vision_spans<'a>(
+    cursor: usize,
+    chunk_end: usize,
+    visual_pad_spans: &[(usize, usize, usize)],
+    resolved_visual_buffers: &'a HashMap<usize, Buffer>,
+) -> Result<Vec<GpuVisionSpan<'a>>, GenerationError> {
+    let mut spans = Vec::new();
+    for &(pad_start, pad_end, image_index) in visual_pad_spans {
+        let ov_start = pad_start.max(cursor);
+        let ov_end = pad_end.min(chunk_end);
+        if ov_start >= ov_end {
+            continue;
+        }
+        let features = resolved_visual_buffers.get(&image_index).ok_or_else(|| {
+            GenerationError::Device(format!(
+                "missing GPU visual feature buffer for image_index {image_index}"
+            ))
+        })?;
+        spans.push(GpuVisionSpan {
+            features,
+            feature_row_offset: ov_start - pad_start,
+            dst_token_offset: ov_start - cursor,
+            rows: ov_end - ov_start,
+        });
+    }
+    Ok(spans)
+}
+
+type QsaFullChunkEntry = ([u64; 2], Arc<QsaKvChunk>);
+type ArmedQwen4Capture = (Vec<[u64; 2]>, Vec<QsaFullChunkEntry>);
+
+fn resolve_qwen4_existing_full_chunks(
+    prefix: &Qwen4PrefixCache<Qwen4CachedCheckpoint>,
+    restored_full_chunks: &[QsaFullChunkEntry],
+    chunk_ids: &[[u64; 2]],
+    kv_format: metal::kv_pool::KvFormat,
+    indexer_format: qwen4::QsaIndexerFormat,
+    depth: usize,
+) -> (Vec<QsaFullChunkEntry>, usize) {
+    let full_count = depth / QWEN4_KV_CHUNK_TOKENS;
+    if full_count == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut existing_full = Vec::with_capacity(full_count);
+    let mut matched_full = 0usize;
+    while matched_full < full_count {
+        if let Some((ex_id, ex_arc)) = restored_full_chunks.get(matched_full) {
+            if *ex_id == chunk_ids[matched_full]
+                && ex_arc.token_count == QWEN4_KV_CHUNK_TOKENS
+                && ex_arc.kv_format == kv_format
+                && ex_arc.indexer_format == indexer_format
+            {
+                existing_full.push((*ex_id, Arc::clone(ex_arc)));
+                matched_full += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if matched_full < full_count {
+        let hot_map = prefix.find_hot_chunks(&chunk_ids[matched_full..full_count]);
+        while matched_full < full_count {
+            let cid = chunk_ids[matched_full];
+            if let Some(hot_arc) = hot_map.get(&cid) {
+                if hot_arc.token_count == QWEN4_KV_CHUNK_TOKENS
+                    && hot_arc.kv_format == kv_format
+                    && hot_arc.indexer_format == indexer_format
+                {
+                    existing_full.push((cid, Arc::clone(hot_arc)));
+                    matched_full += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    (existing_full, matched_full * QWEN4_KV_CHUNK_TOKENS)
+}
+
+struct Qwen4ClefResident {
+    model: Qwen4Model,
+    session: Qwen4Session,
+    qsa_committed_pages: Arc<AtomicUsize>,
+    head: JointSchemaHead,
+    head_arena: JointHeadArena,
+    prefix: Option<Qwen4PrefixCache<Qwen4CachedCheckpoint>>,
+    memory_cache: Option<MemoryPageStore>,
+    /// Exact FP32 GDN + PLE + QSA capture slot for terminal `max_cacheable_depth`.
+    full_state_capture: Option<Qwen4GpuStateCapture>,
+    /// Lazily allocated exact FP32 capture slot for aligned interior `system_prompt_depth`.
+    interior_state_capture: Option<Qwen4GpuStateCapture>,
+    visual_facts: Result<VisualSurfaceFacts, String>,
+    visual_engine_cache: Option<VisualEngineCache>,
+    vision_scratch: Qwen4VisionScratchArena,
+    chunk_hidden_f32: Option<Buffer>,
+    tail_hidden_f32: Option<Buffer>,
+    memory_bf16: Option<Buffer>,
+    option_tokens_u32: Option<Buffer>,
+    gathered_options_f32: Option<Buffer>,
+    memory_guard: MemoryGuard,
+    max_concurrency: usize,
+    attribution: Option<Arc<Instrument>>,
+}
+
+impl Qwen4ClefResident {
+    fn on_memory_pressure(&mut self) {
+        let stats = self
+            .prefix
+            .as_ref()
+            .map(|cache| crate::memory_guard::HotCacheStats {
+                live_bytes: cache.live_bytes() as u64,
+                hot_bytes: cache.hot_budget_bytes() as u64,
+            });
+        let Some(level) = self.memory_guard.should_shed(stats) else {
+            return;
+        };
+        let is_critical = level == MemoryPressureLevel::Critical;
+        if let Some(cache) = self.prefix.as_mut() {
+            let evicted = if is_critical {
+                cache.evict_all_for_critical()
+            } else {
+                let live = cache.live_bytes() as u64;
+                let target_bytes = if live == 0 {
+                    0
+                } else {
+                    ((live as f64 * WARN_DEFICIT_SHED_FRACTION).floor() as u64)
+                        .clamp(1, WARN_MAX_SHED_BYTES) as usize
+                };
+                cache.evict_warn_bytes(target_bytes, self.max_concurrency.max(1) + 1)
+            };
+            drop(evicted);
+        }
+        if let Some(mem) = self.memory_cache.as_mut() {
+            if is_critical {
+                mem.evict_all();
+            } else {
+                mem.evict_fraction(0.25);
+            }
+        }
+    }
+
+    fn clear_memory_cache(&mut self) {
+        if let Some(mem) = self.memory_cache.as_mut() {
+            mem.evict_all();
+        }
+    }
+
+    fn shutdown_cold(&mut self) {
+        if let Some(prefix) = self.prefix.as_mut() {
+            prefix.shutdown_cold();
+        }
+    }
+
+    fn prefix_matched_tokens_hint(&self, job: &PreparedDecision) -> usize {
+        let (Some(prefix), Some(memory)) = (&self.prefix, &self.memory_cache) else {
+            return 0;
+        };
+        let page_size = prefix.page_size();
+        let cap = job
+            .record
+            .schema_offset
+            .min(job.record.input_ids.len().saturating_sub(1));
+        let max_depth = (cap / page_size) * page_size;
+        if max_depth == 0 {
+            return 0;
+        }
+        let (ns, ns_hash) = prefix.derive_namespace(&job.namespace_salt);
+        let slice = &job.record.input_ids[..max_depth];
+        let mem_hint = memory.match_depth_hint(&ns, slice);
+        if mem_hint == 0 {
+            return 0;
+        }
+        let q4_hint = prefix.match_depth_hint_in(ns_hash, &slice[..mem_hint]);
+        q4_hint.min(mem_hint)
+    }
+
+    fn encode_or_cached_visual_features(
+        &mut self,
+        image: &PreparedImage,
+    ) -> Result<Buffer, GenerationError> {
+        let facts = self.visual_facts.as_ref().map_err(|reason| {
+            GenerationError::Unsupported(format!(
+                "visual tower is unavailable on this Qwen4 decision resident: {reason}"
+            ))
+        })?;
+
+        if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
+            let now_ms = cold_unix_ms();
+            let key = qwen4_visual_cache_key(engine_cache, facts, &image.plan, &image.rgb);
+            if let Some(lease) = engine_cache.lookup(&key, now_ms) {
+                let cloned = engine_cache
+                    .acquire_buffer(&lease)
+                    .and_then(|buffer| buffer.as_metal_buffer().cloned());
+                engine_cache.release(&lease);
+                if let Some(buffer) = cloned {
+                    return Ok(buffer);
+                }
+            }
+        }
+
+        let in_channels = self
+            .model
+            .config()
+            .vision
+            .as_ref()
+            .map_or(3, |vc| vc.in_channels);
+        let patch_tensor = vision::compose(
+            &image.rgb.rgb,
+            image.rgb.width,
+            image.rgb.height,
+            in_channels,
+            &image.plan,
+            &PROCESSOR_MEAN,
+            &PROCESSOR_STD,
+        )
+        .map_err(|err| GenerationError::InvalidRequest(format!("cannot compose patches: {err}")))?;
+
+        let merge_size = facts.spatial_merge_size as usize;
+        let grid = Qwen4VisionGrid::new(
+            patch_tensor.grid_t as usize,
+            patch_tensor.grid_h as usize,
+            patch_tensor.grid_w as usize,
+            merge_size,
+        )
+        .map_err(|err| GenerationError::InvalidRequest(format!("invalid Qwen4 grid: {err}")))?;
+
+        let (features, merged_rows) = self
+            .model
+            .encode_vision_patches_to_buffer_with_arena(
+                &mut self.vision_scratch,
+                &patch_tensor.data,
+                &[grid],
+            )
+            .map_err(map_qwen4_model_error)?;
+
+        if let Some(engine_cache) = self.visual_engine_cache.as_mut() {
+            let bytes_in = (merged_rows as u64)
+                .saturating_mul(facts.out_hidden_size as u64)
+                .saturating_mul(std::mem::size_of::<f32>() as u64);
+            let key = qwen4_visual_cache_key(engine_cache, facts, &image.plan, &image.rgb);
+            let buf_arc: Arc<dyn crate::visual_cache::VisualFeatureBuffer> =
+                Arc::new(MetalVisualFeatureBuffer::new(
+                    bytes_in,
+                    key.identity.clone(),
+                    Arc::new(features.clone()),
+                ));
+            let _ = engine_cache.try_publish(key, buf_arc, bytes_in, cold_unix_ms());
+        }
+
+        Ok(features)
+    }
+
+    fn execute(
+        &mut self,
+        prepared: PreparedDecision,
+        cancel: &AtomicBool,
+    ) -> Result<DecisionResponse, GenerationError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(GenerationError::Cancelled);
+        }
+
+        // Unconditional cleanup guard: always cancel PLE read-ahead and release
+        // all QSA KV pages back to `PagedArenaPool` on completion, error, or
+        // mid-chunk cancellation so zero QSA KV pages or PLE tickets leak.
+        let result = self.execute_inner(&prepared, cancel);
+        self.model.cancel_ple_chunk_readahead();
+        self.session.reset();
+        self.qsa_committed_pages
+            .store(self.model.qsa_kv_pool_stats().used_pages, Ordering::Release);
+        result
+    }
+
+    fn execute_inner(
+        &mut self,
+        prepared: &PreparedDecision,
+        cancel: &AtomicBool,
+    ) -> Result<DecisionResponse, GenerationError> {
+        let record = &prepared.record;
+        let total_seq_len = record.input_ids.len();
+        let hidden_size = self.model.config().text.hidden_size;
+        let head_width = self.head.config().width;
+        let mem_row_bytes = self.head.memory_row_bytes();
+
+        if total_seq_len == 0 {
+            return Err(GenerationError::InvalidRequest(
+                "encoded decision record is empty".to_string(),
+            ));
+        }
+
+        self.model.cancel_ple_chunk_readahead();
+        self.session.reset();
+
+        // 1. Determine cacheable boundaries strictly <= floor_to_page(schema_offset),
+        //    splitting cold and cached paths at the exact same `tail_start_row`.
+        let page_size = self
+            .prefix
+            .as_ref()
+            .map_or(DEFAULT_QWEN4_CLEF_PAGE_SIZE, Qwen4PrefixCache::page_size);
+        let cap = record.schema_offset.min(total_seq_len.saturating_sub(1));
+        let tail_start_row = (cap / page_size) * page_size;
+        let max_cacheable_depth = if self.prefix.is_some() {
+            tail_start_row
+        } else {
+            0
+        };
+        let tail_rows = total_seq_len - tail_start_row;
+
+        // 2. Allocate / reuse canonical BF16 memory and FP32 tail + chunk scratch buffers.
+        let memory_bytes_needed = total_seq_len
+            .checked_mul(mem_row_bytes)
+            .ok_or_else(|| GenerationError::Device("memory_bf16 byte size overflow".to_string()))?;
+        let tail_bytes_needed = tail_rows
+            .checked_mul(hidden_size)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| {
+                GenerationError::Device("tail_hidden_f32 byte size overflow".to_string())
+            })?;
+        let chunk_rows_cap = tail_start_row.clamp(1, QWEN4_PREFILL_CHUNK_TOKENS);
+        let chunk_bytes_needed = chunk_rows_cap
+            .checked_mul(hidden_size)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| {
+                GenerationError::Device("chunk_hidden_f32 byte size overflow".to_string())
+            })?;
+
+        {
+            let device = self.model.device();
+            Qwen3_5ClefResident::ensure_buffer(
+                &mut self.memory_bf16,
+                device,
+                memory_bytes_needed,
+                "memory_bf16",
+            )?;
+            Qwen3_5ClefResident::ensure_buffer(
+                &mut self.tail_hidden_f32,
+                device,
+                tail_bytes_needed,
+                "tail_hidden_f32",
+            )?;
+            Qwen3_5ClefResident::ensure_buffer(
+                &mut self.chunk_hidden_f32,
+                device,
+                chunk_bytes_needed,
+                "chunk_hidden_f32",
+            )?;
+        }
+
+        // 3. Coherent 4-track (`QSA KV+Indexer`, `GDN`, `PLE`, `BF16 memory`) lookup & restore.
+        let mut reuse = ReuseTelemetry::default();
+        let mut applied_depth = 0usize;
+        let mut restored_full_chunks: Vec<([u64; 2], Arc<QsaKvChunk>)> = Vec::new();
+        let ns_pair = self
+            .prefix
+            .as_ref()
+            .map(|p| p.derive_namespace(&prepared.namespace_salt));
+
+        if let (Some((ns, ns_hash)), Some(prefix), Some(memory_store)) = (
+            ns_pair.as_ref(),
+            self.prefix.as_mut(),
+            self.memory_cache.as_mut(),
+        ) {
+            if max_cacheable_depth > 0 {
+                let cache_slice = &record.input_ids[..max_cacheable_depth];
+                // Always query Track 4 (`MemoryPageStore`) first!
+                // If `mem_depth == 0`, do NOT restore `Qwen4Session` even if
+                // `Qwen4PrefixCache` or SSD `ColdTier` holds a snapshot.
+                let mem_pages = memory_store.match_prefix(ns, cache_slice);
+                let mem_depth = mem_pages.len() * page_size;
+
+                if mem_depth > 0 {
+                    if let Some((depth, ckpt, _from_cold)) =
+                        prefix.match_at_or_below_in(ns, *ns_hash, &cache_slice[..mem_depth])
+                    {
+                        // Guard partial-prefix replay against `M <= 64` vs `M > 64`
+                        // `RawBf16Act` regime flip and 64-token GDN WY phase shift.
+                        let cold_first_chunk = tail_start_row.min(QWEN4_PREFILL_CHUNK_TOKENS);
+                        let rem_first_chunk =
+                            (tail_start_row - depth).min(QWEN4_PREFILL_CHUNK_TOKENS);
+                        let regime_safe = depth == tail_start_row
+                            || (depth.is_multiple_of(QWEN4_GDN_WY_CHUNK_ROWS)
+                                && (rem_first_chunk > QWEN4_GDN_WY_CHUNK_ROWS)
+                                    == (cold_first_chunk > QWEN4_GDN_WY_CHUNK_ROWS));
+
+                        if depth > 0 && depth <= mem_depth && regime_safe {
+                            let restore_ok = self.session.restore_chunked(&ckpt.base, None).is_ok();
+                            if restore_ok {
+                                let mem_buf =
+                                    self.memory_bf16.as_mut().expect("memory_bf16 allocated");
+                                let page_bytes = page_size * mem_row_bytes;
+                                let pages_needed = depth / page_size;
+                                for (page_idx, page_bytes_arc) in
+                                    mem_pages.iter().take(pages_needed).enumerate()
+                                {
+                                    mem_buf
+                                        .write_range(page_idx * page_bytes, page_bytes_arc)
+                                        .map_err(|error| {
+                                            GenerationError::Device(format!(
+                                                "cannot copy cached BF16 memory page {page_idx}: {error}"
+                                            ))
+                                        })?;
+                                }
+                                applied_depth = depth;
+                                reuse.hit = true;
+                                reuse.matched = depth;
+                                reuse.restored = depth;
+                                restored_full_chunks = ckpt.base.full_chunks.clone();
+                            } else {
+                                self.session.reset();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Encode any visual spans overlapping `[applied_depth..total_seq_len)` on GPU
+        //    via `VisualEngineCache` + reusable `Qwen4VisionScratchArena`.
+        let mut resolved_visual_buffers: HashMap<usize, Buffer> = HashMap::new();
+        for &(_pad_start, pad_end, image_index) in &prepared.visual_pad_spans {
+            if pad_end <= applied_depth || resolved_visual_buffers.contains_key(&image_index) {
+                continue;
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(GenerationError::Cancelled);
+            }
+            let image = prepared.images.get(image_index).ok_or_else(|| {
+                GenerationError::Device(format!(
+                    "missing PreparedImage for image_index {image_index}"
+                ))
+            })?;
+            let buf = self.encode_or_cached_visual_features(image)?;
+            resolved_visual_buffers.insert(image_index, buf);
+        }
+
+        let positions_i32: Option<Vec<[i32; 3]>> = prepared.position_table.as_ref().map(|table| {
+            table
+                .positions()
+                .iter()
+                .map(|&[t, h, w]| [t as i32, h as i32, w as i32])
+                .collect()
+        });
+
+        // 5. Phase A: Prefix chunks `[applied_depth .. tail_start_row)` (chunks <= 2048)
+        //    with fused `hyper_connection_mixer` -> `Qwen4GpuStateCapture` -> BF16 `memory`.
+        let interior_align = lcm_usize(page_size, QWEN4_GDN_WY_CHUNK_ROWS);
+        let system_prompt_depth = record
+            .prefix_len
+            .checked_div(interior_align)
+            .map_or(0, |q| q * interior_align);
+        let want_system_ckpt = self.prefix.is_some()
+            && system_prompt_depth > applied_depth
+            && system_prompt_depth < max_cacheable_depth
+            && max_cacheable_depth.saturating_sub(system_prompt_depth) > QWEN4_GDN_WY_CHUNK_ROWS;
+        let want_full_ckpt = self.prefix.is_some() && max_cacheable_depth > applied_depth;
+
+        let mut captured_system: Option<(usize, Qwen4ChunkedSnapshot)> = None;
+        let mut captured_full: Option<(usize, Qwen4ChunkedSnapshot)> = None;
+
+        if want_system_ckpt && self.interior_state_capture.is_none() {
+            self.interior_state_capture = self.model.allocate_gpu_state_capture().ok();
+        }
+
+        let mut cursor = applied_depth;
+        while cursor < tail_start_row {
+            if cancel.load(Ordering::Acquire) {
+                return Err(GenerationError::Cancelled);
+            }
+            let rows = (tail_start_row - cursor).min(QWEN4_PREFILL_CHUNK_TOKENS);
+            let chunk_end = cursor + rows;
+
+            // Overlap next chunk's PLE NVMe read-ahead with Layers 2..39 of this chunk.
+            if chunk_end < total_seq_len {
+                let next_cap = if chunk_end < tail_start_row {
+                    tail_start_row
+                } else {
+                    total_seq_len
+                };
+                let next_end = (chunk_end + QWEN4_PREFILL_CHUNK_TOKENS).min(next_cap);
+                self.model
+                    .schedule_next_chunk_ple_readahead(&record.input_ids[chunk_end..next_end]);
+            } else {
+                self.model.cancel_ple_chunk_readahead();
+            }
+
+            let tokens = &record.input_ids[cursor..chunk_end];
+            let pos_slice = positions_i32.as_deref().map(|p| &p[cursor..chunk_end]);
+            let chunk_spans = collect_chunk_gpu_vision_spans(
+                cursor,
+                chunk_end,
+                &prepared.visual_pad_spans,
+                &resolved_visual_buffers,
+            )?;
+            let vision_input =
+                (!chunk_spans.is_empty()).then_some(Qwen4VisionInput::GpuSpans(&chunk_spans));
+
+            // Arm in-loop / terminal exact-FP32 GPU state captures if reached in this chunk.
+            let mut sys_armed: Option<ArmedQwen4Capture> = None;
+            let mut full_armed: Option<ArmedQwen4Capture> = None;
+
+            if let (Some((_, ns_hash)), Some(prefix)) = (ns_pair.as_ref(), self.prefix.as_ref()) {
+                let device = self.model.device();
+                let kv_fmt = self.session.kv_format();
+                let idx_fmt = self.session.indexer_format();
+
+                if want_system_ckpt
+                    && captured_system.is_none()
+                    && system_prompt_depth > cursor
+                    && system_prompt_depth <= chunk_end
+                {
+                    if let Some(cap_slot) = self.interior_state_capture.as_mut() {
+                        let chunk_ids = compute_chunk_prefix_ids(
+                            *ns_hash,
+                            &record.input_ids[..system_prompt_depth],
+                        );
+                        let (existing_full, qsa_start_tok) = resolve_qwen4_existing_full_chunks(
+                            prefix,
+                            &restored_full_chunks,
+                            &chunk_ids,
+                            kv_fmt,
+                            idx_fmt,
+                            system_prompt_depth,
+                        );
+                        if cap_slot
+                            .prepare_qsa_capture(
+                                device,
+                                &self.session,
+                                qsa_start_tok,
+                                system_prompt_depth,
+                            )
+                            .is_ok()
+                        {
+                            sys_armed = Some((chunk_ids, existing_full));
+                        }
+                    }
+                }
+
+                if want_full_ckpt && captured_full.is_none() && chunk_end == max_cacheable_depth {
+                    if let Some(cap_slot) = self.full_state_capture.as_mut() {
+                        let chunk_ids = compute_chunk_prefix_ids(
+                            *ns_hash,
+                            &record.input_ids[..max_cacheable_depth],
+                        );
+                        let (existing_full, qsa_start_tok) = resolve_qwen4_existing_full_chunks(
+                            prefix,
+                            &restored_full_chunks,
+                            &chunk_ids,
+                            kv_fmt,
+                            idx_fmt,
+                            max_cacheable_depth,
+                        );
+                        if cap_slot
+                            .prepare_qsa_capture(
+                                device,
+                                &self.session,
+                                qsa_start_tok,
+                                max_cacheable_depth,
+                            )
+                            .is_ok()
+                        {
+                            full_armed = Some((chunk_ids, existing_full));
+                        }
+                    }
+                }
+            }
+
+            let fuse_prefix_projection =
+                ((cursor * head_width) & 1) == 0 && ((rows * head_width) & 1) == 0;
+            let dst_buf = self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32");
+            let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
+            let head = &self.head;
+            let head_arena = &mut self.head_arena;
+            let model = &mut self.model;
+            let session = &mut self.session;
+            let instrument = self.attribution.as_ref();
+
+            let mut in_loop_ckpts = Vec::with_capacity(2);
+            if sys_armed.is_some() {
+                if let Some(cap_slot) = self.interior_state_capture.as_ref() {
+                    in_loop_ckpts.push(Qwen4InLoopCheckpoint {
+                        row_end: system_prompt_depth - cursor,
+                        capture: cap_slot,
+                    });
+                }
+            }
+            if full_armed.is_some() {
+                if let Some(cap_slot) = self.full_state_capture.as_ref() {
+                    in_loop_ckpts.push(Qwen4InLoopCheckpoint {
+                        row_end: rows,
+                        capture: cap_slot,
+                    });
+                }
+            }
+
+            let mut tail_err: Option<JointSchemaError> = None;
+            let res = attributed_forward(instrument, ForwardKind::PrefillBlock, rows, || {
+                model.forward_prefill_post_hc_with_checkpoints_and_tail(
+                    session,
+                    tokens,
+                    pos_slice,
+                    vision_input,
+                    dst_buf,
+                    0,
+                    &in_loop_ckpts,
+                    |enc, dst_view| {
+                        if fuse_prefix_projection {
+                            head.encode_project_hidden_slice_to_memory(
+                                enc, head_arena, dst_view, 0, rows, mem_buf, cursor,
+                            )
+                            .map_err(|err| {
+                                let msg = err.to_string();
+                                tail_err = Some(err);
+                                metal::nn::GpuError::Encode(msg)
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            });
+            if let Some(err) = tail_err {
+                return Err(map_joint_schema_error(err));
+            }
+            res.map_err(map_qwen4_model_error)?;
+
+            if !fuse_prefix_projection {
+                let device = self.model.device();
+                self.head
+                    .project_hidden_slice_to_memory_into(
+                        device,
+                        &mut self.head_arena,
+                        self.chunk_hidden_f32.as_ref().expect("chunk_hidden_f32"),
+                        0,
+                        rows,
+                        self.memory_bf16.as_ref().expect("memory_bf16"),
+                        cursor,
+                    )
+                    .map_err(map_joint_schema_error)?;
+            }
+
+            if let Some((chunk_ids, existing_full)) = sys_armed {
+                if let Some(cap_slot) = self.interior_state_capture.as_ref() {
+                    if let Ok(meta) = self.session.capture_gpu_host_meta_at(
+                        system_prompt_depth,
+                        &record.input_ids[..system_prompt_depth],
+                        chunk_ids,
+                        existing_full,
+                    ) {
+                        if let Ok((snap, _)) = cap_slot.materialize_chunked(&meta) {
+                            if snap.full_chunks.len() > restored_full_chunks.len() {
+                                restored_full_chunks = snap.full_chunks.clone();
+                            }
+                            captured_system = Some((system_prompt_depth, snap));
+                        }
+                    }
+                }
+            }
+            if let Some((chunk_ids, existing_full)) = full_armed {
+                if let Some(cap_slot) = self.full_state_capture.as_ref() {
+                    if let Ok(meta) = self.session.capture_gpu_host_meta_at(
+                        max_cacheable_depth,
+                        &record.input_ids[..max_cacheable_depth],
+                        chunk_ids,
+                        existing_full,
+                    ) {
+                        if let Ok((snap, _)) = cap_slot.materialize_chunked(&meta) {
+                            if snap.full_chunks.len() > restored_full_chunks.len() {
+                                restored_full_chunks = snap.full_chunks.clone();
+                            }
+                            captured_full = Some((max_cacheable_depth, snap));
+                        }
+                    }
+                }
+            }
+
+            cursor = chunk_end;
+        }
+
+        // 6. Store captured 4-track checkpoints coherently into `(Qwen4PrefixCache, MemoryPageStore)`.
+        if let (Some((ns, ns_hash)), Some(prefix), Some(memory_store)) = (
+            ns_pair.as_ref(),
+            self.prefix.as_mut(),
+            self.memory_cache.as_mut(),
+        ) {
+            if let Some((depth, snap)) = captured_full {
+                let prefix_tokens = &record.input_ids[..depth];
+                let ckpt = Arc::new(Qwen4CachedCheckpoint::from_parts(
+                    snap,
+                    CachedStateFormat::Exact,
+                    None,
+                ));
+                if prefix.insert_in(ns, *ns_hash, prefix_tokens.to_vec(), ckpt) {
+                    reuse.stored = depth;
+                }
+                if let Some((sys_depth, sys_snap)) = captured_system {
+                    let sys_ckpt = Arc::new(Qwen4CachedCheckpoint::from_parts(
+                        sys_snap,
+                        CachedStateFormat::Exact,
+                        None,
+                    ));
+                    let _ = prefix.insert_in(
+                        ns,
+                        *ns_hash,
+                        record.input_ids[..sys_depth].to_vec(),
+                        sys_ckpt,
+                    );
+                }
+                let mem_bytes = self.memory_bf16.as_ref().expect("memory_bf16").as_bytes();
+                let slice_len = depth * mem_row_bytes;
+                if mem_bytes.len() >= slice_len {
+                    memory_store.store_pages(ns, prefix_tokens, &mem_bytes[..slice_len]);
+                }
+            } else if max_cacheable_depth > 0 {
+                // Re-populate `memory_store` after forced memory eviction when Tracks 1-3 were hot.
+                let mem_bytes = self.memory_bf16.as_ref().expect("memory_bf16").as_bytes();
+                let slice_len = max_cacheable_depth * mem_row_bytes;
+                if mem_bytes.len() >= slice_len {
+                    memory_store.store_pages(
+                        ns,
+                        &record.input_ids[..max_cacheable_depth],
+                        &mem_bytes[..slice_len],
+                    );
+                }
+            }
+            prefix.poll_cold(cold_unix_ms());
+        }
+
+        // 7. Phase B: Schema tail `[tail_start_row .. total_seq_len)` (chunks <= 2048),
+        //    writing `[tail_rows, hidden_size]` FP32 directly into `tail_hidden_f32`.
+        let mut tail_cursor = tail_start_row;
+        while tail_cursor < total_seq_len {
+            if cancel.load(Ordering::Acquire) {
+                return Err(GenerationError::Cancelled);
+            }
+            let rows = (total_seq_len - tail_cursor).min(QWEN4_PREFILL_CHUNK_TOKENS);
+            let chunk_end = tail_cursor + rows;
+
+            if chunk_end < total_seq_len {
+                let next_end = (chunk_end + QWEN4_PREFILL_CHUNK_TOKENS).min(total_seq_len);
+                self.model
+                    .schedule_next_chunk_ple_readahead(&record.input_ids[chunk_end..next_end]);
+            } else {
+                self.model.cancel_ple_chunk_readahead();
+            }
+
+            let tokens = &record.input_ids[tail_cursor..chunk_end];
+            let pos_slice = positions_i32.as_deref().map(|p| &p[tail_cursor..chunk_end]);
+            let chunk_spans = collect_chunk_gpu_vision_spans(
+                tail_cursor,
+                chunk_end,
+                &prepared.visual_pad_spans,
+                &resolved_visual_buffers,
+            )?;
+            let vision_input =
+                (!chunk_spans.is_empty()).then_some(Qwen4VisionInput::GpuSpans(&chunk_spans));
+
+            let dst_row_offset = tail_cursor - tail_start_row;
+            let dst_buf = self.tail_hidden_f32.as_ref().expect("tail_hidden_f32");
+            let model = &mut self.model;
+            let session = &mut self.session;
+            let instrument = self.attribution.as_ref();
+
+            attributed_forward(instrument, ForwardKind::PrefillBlock, rows, || {
+                model.forward_prefill_post_hc_with_tail(
+                    session,
+                    tokens,
+                    pos_slice,
+                    vision_input,
+                    dst_buf,
+                    dst_row_offset,
+                    None,
+                    |_enc, _dst_view| Ok(()),
+                )
+            })
+            .map_err(map_qwen4_model_error)?;
+
+            tail_cursor = chunk_end;
+        }
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(GenerationError::Cancelled);
+        }
+
+        // 8. Coalesced post-prefill setup CB:
+        //    tail `hidden_norm` + tail `memory_projection` + `memory` BF16->F32 decode
+        //    + batched `lm_head` lexical gather (`Qwen4Model::encode_lm_head_gather`).
+        let (option_token_ids, option_token_counts) =
+            collect_option_token_ids(&record.input_ids, &record.questions)
+                .map_err(map_joint_schema_error)?;
+        let gather_rows = option_token_ids.len();
+        let opt_tok_bytes = gather_rows
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| GenerationError::Device("option_tokens byte overflow".to_string()))?;
+        let gathered_bytes = gather_rows
+            .checked_mul(hidden_size)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| GenerationError::Device("gathered_options byte overflow".to_string()))?;
+
+        {
+            let device = self.model.device();
+            let opt_tok_buf = Qwen3_5ClefResident::ensure_buffer(
+                &mut self.option_tokens_u32,
+                device,
+                opt_tok_bytes,
+                "option_tokens_u32",
+            )?;
+            opt_tok_buf.write_u32(&option_token_ids).map_err(|error| {
+                GenerationError::Device(format!("write option tokens: {error}"))
+            })?;
+            Qwen3_5ClefResident::ensure_buffer(
+                &mut self.gathered_options_f32,
+                device,
+                gathered_bytes,
+                "gathered_options_f32",
+            )?;
+        }
+
+        let device = self.model.device();
+        let instrument = self.attribution.as_ref();
+        let (gpu_encoded, gpu_decoded) = attributed_forward(
+            instrument,
+            ForwardKind::PrefillBlock,
+            tail_rows,
+            || -> Result<(bool, bool), GenerationError> {
+                let encoder = device
+                    .encode()
+                    .map_err(|error| GenerationError::Device(format!("encode setup: {error}")))?;
+                let mem_buf = self.memory_bf16.as_ref().expect("memory_bf16");
+                let tail_buf = self.tail_hidden_f32.as_ref().expect("tail_hidden_f32");
+                let (gpu_encoded, gpu_decoded) = self
+                    .head
+                    .encode_tail_setup(
+                        &encoder,
+                        &mut self.head_arena,
+                        tail_buf,
+                        tail_start_row,
+                        tail_rows,
+                        mem_buf,
+                        total_seq_len,
+                    )
+                    .map_err(map_joint_schema_error)?;
+
+                let opt_tok_ref = self.option_tokens_u32.as_ref().expect("option_tokens_u32");
+                let gathered_ref = self
+                    .gathered_options_f32
+                    .as_ref()
+                    .expect("gathered_options_f32");
+                self.model
+                    .encode_lm_head_gather(&encoder, opt_tok_ref, gathered_ref, gather_rows)
+                    .map_err(|error| GenerationError::Device(format!("lm_head gather: {error}")))?;
+                encoder
+                    .finish()
+                    .map_err(|error| GenerationError::Device(format!("finish setup: {error}")))?;
+                Ok((gpu_encoded, gpu_decoded))
+            },
+        )?;
+
+        if !gpu_encoded {
+            let mem_buf = self.memory_bf16.as_mut().expect("memory_bf16");
+            self.head
+                .finish_tail_memory_bf16_cpu(
+                    device,
+                    &self.head_arena,
+                    tail_rows,
+                    mem_buf,
+                    tail_start_row,
+                )
+                .map_err(map_joint_schema_error)?;
+        }
+
+        pool_lexical_option_embeddings_into(
+            &mut self.head_arena,
+            device,
+            self.gathered_options_f32
+                .as_ref()
+                .expect("gathered_options_f32"),
+            &option_token_counts,
+            hidden_size,
+        )
+        .map_err(map_joint_schema_error)?;
+
+        // 9. Run JointSchemaHead forward reusing `head_arena` and precomputed `norm_tail` / `memory_f32`.
+        let lexical_buf = self
+            .head_arena
+            .lexical_options_buf()
+            .expect("lexical_options_buf")
+            .clone();
+        let norm_tail_buf = self.head_arena.norm_tail().expect("norm_tail").clone();
+        let precomputed_memory_f32 =
+            gpu_decoded.then(|| self.head_arena.memory_f32().expect("memory_f32").clone());
+        let logits = attributed_forward(instrument, ForwardKind::PrefillBlock, head_width, || {
+            self.head.forward_with_memory_into(
+                device,
+                &mut self.head_arena,
+                self.memory_bf16.as_ref().expect("memory_bf16"),
+                total_seq_len,
+                self.tail_hidden_f32.as_ref().expect("tail_hidden_f32"),
+                tail_start_row,
+                tail_rows,
+                &lexical_buf,
+                &record.questions,
+                Some(&norm_tail_buf),
+                precomputed_memory_f32.as_ref(),
+            )
+        })
+        .map_err(map_joint_schema_error)?;
+
+        // 10. Convert raw logits -> full-precision FP64 probabilities -> typed answers.
+        let answers = build_decision_answers(&record.questions, &logits, &prepared.score_legends)?;
+
+        Ok(DecisionResponse {
+            model: prepared.model_name.clone(),
+            answers,
+            input_tokens: total_seq_len,
+            output_tokens: 0,
+            logits,
+            reuse,
+            schema_offset: record.schema_offset,
+        })
+    }
+}
+
+enum ClefResident {
+    Qwen3_5(Box<Qwen3_5ClefResident>),
+    Qwen4(Box<Qwen4ClefResident>),
+}
+
+impl ClefResident {
+    fn on_memory_pressure(&mut self) {
+        match self {
+            Self::Qwen3_5(r) => r.on_memory_pressure(),
+            Self::Qwen4(r) => r.on_memory_pressure(),
+        }
+    }
+
+    fn clear_memory_cache(&mut self) {
+        match self {
+            Self::Qwen3_5(r) => r.clear_memory_cache(),
+            Self::Qwen4(r) => r.clear_memory_cache(),
+        }
+    }
+
+    fn prefix_matched_tokens_hint(&self, job: &PreparedDecision) -> usize {
+        match self {
+            Self::Qwen3_5(r) => r.prefix_matched_tokens_hint(job),
+            Self::Qwen4(r) => r.prefix_matched_tokens_hint(job),
+        }
+    }
+
+    fn execute(
+        &mut self,
+        prepared: PreparedDecision,
+        cancel: &AtomicBool,
+    ) -> Result<DecisionResponse, GenerationError> {
+        match self {
+            Self::Qwen3_5(r) => r.execute(prepared, cancel),
+            Self::Qwen4(r) => r.execute(prepared, cancel),
+        }
+    }
+
+    fn shutdown_cold(&mut self) {
+        match self {
+            Self::Qwen3_5(r) => {
+                if let Some(prefix) = r.prefix.as_mut() {
+                    prefix.shutdown_cold();
+                }
+            }
+            Self::Qwen4(r) => r.shutdown_cold(),
+        }
+    }
+}
+
 fn build_decision_answers(
     questions: &[EncodedQuestion],
     logits: &[Vec<f32>],
@@ -1819,13 +2984,28 @@ struct DecisionQueue {
     closed: bool,
 }
 
+enum ClefKvPagesProbe {
+    Qwen3_5(Arc<KvPagePool>),
+    Qwen4(Arc<AtomicUsize>),
+}
+
+impl ClefKvPagesProbe {
+    fn used_pages(&self) -> usize {
+        match self {
+            Self::Qwen3_5(pool) => pool.used_pages(),
+            Self::Qwen4(pages) => pages.load(Ordering::Acquire),
+        }
+    }
+}
+
 struct ClefEngineInner {
     info: EngineInfo,
     head_config: JointHeadConfig,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<ClefTokenizer>,
     visual_facts: Result<VisualSurfaceFacts, String>,
+    max_images: usize,
     base_salt: String,
-    kv_pool: Arc<KvPagePool>,
+    kv_pages: ClefKvPagesProbe,
     intake: Arc<(Mutex<DecisionQueue>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
     closed: Arc<AtomicBool>,
@@ -1859,10 +3039,10 @@ struct LoadOutput {
     resident: ClefResident,
     info: EngineInfo,
     head_config: JointHeadConfig,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<ClefTokenizer>,
     visual_facts: Result<VisualSurfaceFacts, String>,
     base_salt: String,
-    kv_pool: Arc<KvPagePool>,
+    kv_pages: ClefKvPagesProbe,
 }
 
 fn load_clef_resident(
@@ -1889,6 +3069,260 @@ fn load_clef_resident(
         }
     };
 
+    if qwen4::is_qwen4_directory(directory) {
+        load_clef_qwen4_resident(directory, head_cfg, config, cold, pressure, options)
+    } else {
+        load_clef_qwen3_5_resident(directory, head_cfg, config, cold, pressure, options)
+    }
+}
+
+fn load_clef_qwen4_resident(
+    directory: &Path,
+    head_cfg: JointHeadConfig,
+    config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
+) -> Result<LoadOutput, EngineError> {
+    let qwen4_cfg = Qwen4Config::from_dir(directory)
+        .map_err(|error| EngineError::Model(format!("{CONFIG_FILE}: {error}")))?;
+    head_cfg
+        .validate_hidden_size(qwen4_cfg.text.hidden_size)
+        .map_err(|error| EngineError::Model(error.to_string()))?;
+
+    let compress_ratio = qwen4_cfg.text.indexer_compress_ratio.max(1);
+    let min_page_size = compress_ratio.max(4);
+    if let Some(pcfg) = config.prefix_cache.as_ref() {
+        if pcfg.page_size < min_page_size || !pcfg.page_size.is_multiple_of(compress_ratio) {
+            return Err(EngineError::InvalidConfig(format!(
+                "EngineConfig.prefix_cache.page_size ({}) must be >= {min_page_size} and a multiple of indexer_compress_ratio ({compress_ratio}) for qwen4_moe",
+                pcfg.page_size
+            )));
+        }
+    }
+
+    let visual_facts = qwen4_visual_surface_facts(&qwen4_cfg);
+    let tokenizer = Arc::new(ClefTokenizer::Qwen4(
+        Qwen4Tokenizer::open_dir(directory)
+            .map_err(|error| EngineError::Model(format!("cannot open Qwen4 tokenizer: {error}")))?,
+    ));
+
+    let ple_cache_rows =
+        resolve_qwen4_clef_ple_cache_rows(directory, &qwen4_cfg, config.context, config.kv_format);
+    let extra_kernels = required_joint_schema_kernels(HardwareTier::TensorOps);
+    let runtime_options = Qwen4RuntimeOptions::default()
+        .with_kv_format(config.kv_format)
+        .with_activation_format(config.activation_format)
+        .with_disable_async_schedule(options.disable_async_schedule)
+        .with_skip_lm_head_repack(true)
+        .with_ple_cache_rows(ple_cache_rows);
+
+    let model = Qwen4Model::open_with_kernels(directory, runtime_options, &extra_kernels).map_err(
+        |err| match err {
+            Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+            other => EngineError::Model(other.to_string()),
+        },
+    )?;
+    let session = model
+        .create_session(config.context)
+        .map_err(|err| EngineError::Device(err.to_string()))?;
+    let head = JointSchemaHead::open(model.device(), directory)
+        .map_err(|error| EngineError::Model(format!("cannot open JointSchemaHead: {error}")))?;
+
+    let effective_prefix_cfg: Option<PrefixCacheConfig> = match (&config.prefix_cache, cold) {
+        (Some(pcfg), Some(cold_cfg)) => {
+            let mut merged = pcfg.clone();
+            if merged.cold_dir.is_none() {
+                merged.cold_dir = Some(cold_cfg.root);
+                merged.cold_disk_quota = Some(cold_cfg.disk_quota);
+            }
+            Some(merged)
+        }
+        (Some(pcfg), None) => Some(pcfg.clone()),
+        (None, Some(cold_cfg)) => Some(PrefixCacheConfig {
+            page_size: DEFAULT_QWEN4_CLEF_PAGE_SIZE,
+            gdn_chunk: 1,
+            hot_bytes: 0,
+            ttl_ms: 300_000,
+            admission_total_bytes: 1 << 31,
+            admission_session_bytes: 1 << 30,
+            salt: "clef-qwen4".to_string(),
+            cold_dir: Some(cold_cfg.root),
+            cold_disk_quota: Some(cold_cfg.disk_quota),
+        }),
+        (None, None) => None,
+    };
+
+    let (prefix, memory_cache, caller_salt, full_state_capture) = match effective_prefix_cfg {
+        Some(prefix_config) => {
+            let resident_stats = model.resident_bytes();
+            let working_set = usize::try_from(model.device().recommended_max_working_set_bytes())
+                .unwrap_or(usize::MAX);
+            // Exclude offloaded `ple_disk_bytes` from GPU UMA prefix-cache budgeting.
+            let gpu_resident = usize::try_from(resident_stats.gpu_total()).unwrap_or(usize::MAX);
+            let uma_remaining = working_set.saturating_sub(gpu_resident);
+            let single_ckpt_bytes = qwen4_full_context_checkpoint_bytes(
+                &qwen4_cfg,
+                config.context,
+                config.kv_format,
+                CachedStateFormat::Exact,
+                None,
+            );
+            let geometry_target = single_ckpt_bytes
+                .saturating_mul(config.max_concurrency.max(1).saturating_add(1))
+                .max(MIN_QWEN4_CLEF_AUTO_HOT_CACHE_BYTES);
+            let uma_safe_cap = Some((uma_remaining / 4).min(geometry_target).max(16 << 20));
+
+            let model_key = format!(
+                "clef_qwen4/{}/w{}",
+                qwen4_cfg.text.num_hidden_layers,
+                head.config().width
+            );
+            let weights_key = model.weight_identity().to_string();
+            let layout_key = format!(
+                "kv-{}-idx-bf16-gdn-exact-p{}",
+                config.kv_format, prefix_config.page_size
+            );
+
+            let q4_cache = match Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+                &prefix_config,
+                &model_key,
+                &weights_key,
+                &layout_key,
+                uma_safe_cap,
+            ) {
+                Ok(cache) => cache,
+                Err(Qwen4PrefixOpenError::Cold(error)) if options.cold_dir_optional => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "clef",
+                        "default cold prefix cache directory unavailable ({error}); continuing with hot cache only"
+                    );
+                    let mut fallback = prefix_config.clone();
+                    fallback.cold_dir = None;
+                    fallback.cold_disk_quota = None;
+                    Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+                        &fallback,
+                        &model_key,
+                        &weights_key,
+                        &layout_key,
+                        uma_safe_cap,
+                    )
+                    .map_err(|err| EngineError::Model(err.to_string()))?
+                }
+                Err(error) => return Err(EngineError::Model(error.to_string())),
+            };
+
+            let mem_budget =
+                (prefix_config.hot_bytes / MEMORY_CACHE_BUDGET_DIVISOR).max(MIN_MEMORY_CACHE_BYTES);
+            let mem_store =
+                MemoryPageStore::new(q4_cache.page_size(), head.memory_row_bytes(), mem_budget);
+            // Exact FP32 GDN + PLE capture (`quantize_gdn_i8 = false`) for <= 1e-4 parity.
+            let capture = model
+                .allocate_gpu_state_capture()
+                .map_err(|err| EngineError::Device(err.to_string()))?;
+            (
+                Some(q4_cache),
+                Some(mem_store),
+                prefix_config.salt.clone(),
+                Some(capture),
+            )
+        }
+        None => (None, None, String::new(), None),
+    };
+
+    let visual_engine_cache = if let Ok(ref facts) = visual_facts {
+        let out_hidden_u32 = u32::try_from(facts.out_hidden_size).map_err(|_| {
+            EngineError::Model(format!(
+                "visual out_hidden_size {} does not fit u32",
+                facts.out_hidden_size
+            ))
+        })?;
+        let vcfg = VisualCacheConfig {
+            max_bytes: 512 << 20,
+            out_hidden_size: out_hidden_u32,
+        };
+        let admission = cache::admission::Admission::new(1 << 30, 1 << 30)
+            .map_err(|error| EngineError::Model(format!("visual admission: {error}")))?;
+        Some(VisualEngineCache::new(
+            vcfg,
+            Box::new(MetalVisualFeatureStorage::new()),
+            admission,
+            cache::admission::SessionId(1),
+        ))
+    } else {
+        None
+    };
+
+    if config.gpu_keepalive {
+        let _ = model.device().start_gpu_keepalive();
+    }
+
+    let qsa_layers = qwen4_cfg
+        .text
+        .layer_types
+        .iter()
+        .filter(|&&t| t == Qwen4LayerType::QwenSparseAttention)
+        .count();
+    let info = EngineInfo {
+        hidden_size: qwen4_cfg.text.hidden_size,
+        num_hidden_layers: qwen4_cfg.text.num_hidden_layers,
+        full_attention_layers: qsa_layers,
+        vocab_size: qwen4_cfg.text.vocab_size,
+        context: config.context,
+        max_context: qwen4_cfg.text.max_position_embeddings,
+        queue_capacity: config.queue_capacity,
+        max_concurrency: config.max_concurrency,
+        sampling: NEUTRAL,
+        eos_token_ids: Vec::new(),
+        device_name: model.device().name(),
+    };
+    let head_config = *head.config();
+    let qsa_committed_pages = Arc::new(AtomicUsize::new(model.qsa_kv_pool_stats().used_pages));
+    let attribution = metal::attribution::instrument();
+
+    let resident = ClefResident::Qwen4(Box::new(Qwen4ClefResident {
+        model,
+        session,
+        qsa_committed_pages: Arc::clone(&qsa_committed_pages),
+        head,
+        head_arena: JointHeadArena::default(),
+        prefix,
+        memory_cache,
+        full_state_capture,
+        interior_state_capture: None,
+        visual_facts: visual_facts.clone(),
+        visual_engine_cache,
+        vision_scratch: Qwen4VisionScratchArena::new(),
+        chunk_hidden_f32: None,
+        tail_hidden_f32: None,
+        memory_bf16: None,
+        option_tokens_u32: None,
+        gathered_options_f32: None,
+        memory_guard: MemoryGuard::new(pressure),
+        max_concurrency: config.max_concurrency,
+        attribution,
+    }));
+
+    Ok(LoadOutput {
+        resident,
+        info,
+        head_config,
+        tokenizer,
+        visual_facts,
+        base_salt: caller_salt,
+        kv_pages: ClefKvPagesProbe::Qwen4(qsa_committed_pages),
+    })
+}
+
+fn load_clef_qwen3_5_resident(
+    directory: &Path,
+    head_cfg: JointHeadConfig,
+    config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
+) -> Result<LoadOutput, EngineError> {
     let config_document = std::fs::read_to_string(directory.join(CONFIG_FILE))
         .map_err(|error| EngineError::Model(format!("cannot read {CONFIG_FILE}: {error}")))?;
     let qwen_config = QwenConfig::from_json(&config_document)
@@ -1901,10 +3335,10 @@ fn load_clef_resident(
 
     let tokenizer_document = std::fs::read_to_string(directory.join(TOKENIZER_FILE))
         .map_err(|error| EngineError::Model(format!("cannot read {TOKENIZER_FILE}: {error}")))?;
-    let tokenizer = Arc::new(
+    let tokenizer = Arc::new(ClefTokenizer::Qwen3_5(
         Tokenizer::from_json(&tokenizer_document)
             .map_err(|error| EngineError::Model(format!("{TOKENIZER_FILE}: {error}")))?,
-    );
+    ));
 
     let page_size = config
         .prefix_cache
@@ -2120,7 +3554,7 @@ fn load_clef_resident(
     let head_config = *head.config();
     let attribution = metal::attribution::instrument();
 
-    let resident = ClefResident {
+    let resident = ClefResident::Qwen3_5(Box::new(Qwen3_5ClefResident {
         model,
         head,
         head_arena: JointHeadArena::default(),
@@ -2139,7 +3573,7 @@ fn load_clef_resident(
         gathered_options_f32: None,
         memory_guard: MemoryGuard::new(pressure),
         attribution,
-    };
+    }));
 
     Ok(LoadOutput {
         resident,
@@ -2148,7 +3582,7 @@ fn load_clef_resident(
         tokenizer,
         visual_facts,
         base_salt: caller_salt,
-        kv_pool,
+        kv_pages: ClefKvPagesProbe::Qwen3_5(kv_pool),
     })
 }
 
@@ -2322,9 +3756,7 @@ fn serve_clef(
         let _ = job.reply.send(outcome);
     }
 
-    if let Some(prefix) = resident.prefix.as_mut() {
-        prefix.shutdown_cold();
-    }
+    resident.shutdown_cold();
 }
 
 impl ClefEngine {
@@ -2372,6 +3804,7 @@ impl ClefEngine {
 
         let dir_owned = directory.to_path_buf();
         let queue_capacity = config.queue_capacity;
+        let max_images = config.max_images;
         let pressure_for_worker = Arc::clone(&pressure);
         let intake = Arc::new((
             Mutex::new(DecisionQueue {
@@ -2389,10 +3822,10 @@ impl ClefEngine {
         type ReadyPayload = (
             EngineInfo,
             JointHeadConfig,
-            Arc<Tokenizer>,
+            Arc<ClefTokenizer>,
             Result<VisualSurfaceFacts, String>,
             String,
-            Arc<KvPagePool>,
+            ClefKvPagesProbe,
         );
         let (ready_tx, ready_rx) = sync_channel::<Result<ReadyPayload, EngineError>>(1);
 
@@ -2420,7 +3853,7 @@ impl ClefEngine {
                         loaded.tokenizer,
                         loaded.visual_facts,
                         loaded.base_salt,
-                        loaded.kv_pool,
+                        loaded.kv_pages,
                     )))
                     .is_err()
                 {
@@ -2432,18 +3865,18 @@ impl ClefEngine {
                 EngineError::Device(format!("cannot start the clef execution thread: {error}"))
             })?;
 
-        let (info, head_config, tokenizer, visual_facts, base_salt, kv_pool) = match ready_rx.recv()
-        {
-            Ok(Ok(payload)) => payload,
-            Ok(Err(error)) => {
-                let _ = worker.join();
-                return Err(error);
-            }
-            Err(_) => {
-                let _ = worker.join();
-                return Err(EngineError::WorkerGone);
-            }
-        };
+        let (info, head_config, tokenizer, visual_facts, base_salt, kv_pages) =
+            match ready_rx.recv() {
+                Ok(Ok(payload)) => payload,
+                Ok(Err(error)) => {
+                    let _ = worker.join();
+                    return Err(error);
+                }
+                Err(_) => {
+                    let _ = worker.join();
+                    return Err(EngineError::WorkerGone);
+                }
+            };
 
         Ok(Self {
             inner: Arc::new(ClefEngineInner {
@@ -2451,8 +3884,9 @@ impl ClefEngine {
                 head_config,
                 tokenizer,
                 visual_facts,
+                max_images,
                 base_salt,
-                kv_pool,
+                kv_pages,
                 intake,
                 worker: Mutex::new(Some(worker)),
                 closed,
@@ -2476,7 +3910,7 @@ impl ClefEngine {
     /// Number of physical KV pages currently held in use (active requests plus
     /// retained hot prefix-cache pages).
     pub fn kv_used_pages(&self) -> usize {
-        self.inner.kv_pool.used_pages()
+        self.inner.kv_pages.used_pages()
     }
 
     /// Synchronously evict all BF16 `memory` pages while leaving `(KV, GDN)`
@@ -2536,6 +3970,7 @@ impl ClefEngine {
             &self.inner.tokenizer,
             &self.inner.visual_facts,
             self.inner.info.context,
+            self.inner.max_images,
             &self.inner.base_salt,
         )
         .map_err(DecisionFailure::Request)?;

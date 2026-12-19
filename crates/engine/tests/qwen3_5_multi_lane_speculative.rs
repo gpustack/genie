@@ -870,6 +870,7 @@ fn concurrent_2x_4x_8x_batched_dflash2_preserves_exact_greedy_parity_with_and_wi
         activation_format: Default::default(),
         kv_pool_bytes: None,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     };
 
     // 1. Serial single-request plain greedy ground truth.

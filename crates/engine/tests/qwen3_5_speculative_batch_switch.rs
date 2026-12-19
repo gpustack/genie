@@ -430,6 +430,7 @@ fn single_stream_dflash2_uncapped_prefill_and_deferred_gdn_match_plain_engine() 
         activation_format: Default::default(),
         kv_pool_bytes: None,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     };
 
     let mut spec_cfg = base_cfg.clone();
@@ -509,6 +510,7 @@ fn dynamic_switch_between_dflash2_and_continuous_batching_preserves_parity_and_r
         activation_format: Default::default(),
         kv_pool_bytes: Some(tight_pool_bytes),
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     };
 
     let prompt_a = "AlphaStreamSwitchToBat";

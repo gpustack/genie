@@ -134,6 +134,7 @@ fn outcome_reports_zero_cache_usage_when_prefix_cache_is_disabled() {
             activation_format: Default::default(),
             kv_pool_bytes: None,
             gpu_keepalive: false,
+            max_images: engine::DEFAULT_MAX_IMAGES,
         },
     )
     .expect("open engine");
@@ -176,6 +177,7 @@ fn outcome_reports_cache_creation_hit_and_partial_hit_counts() {
             activation_format: Default::default(),
             kv_pool_bytes: None,
             gpu_keepalive: false,
+            max_images: engine::DEFAULT_MAX_IMAGES,
         },
     )
     .expect("open engine");

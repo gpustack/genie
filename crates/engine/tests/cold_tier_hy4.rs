@@ -793,6 +793,7 @@ fn make_engine_config(prefix_cache: Option<PrefixCacheConfig>) -> EngineConfig {
         activation_format: Default::default(),
         kv_pool_bytes: None,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     }
 }
 

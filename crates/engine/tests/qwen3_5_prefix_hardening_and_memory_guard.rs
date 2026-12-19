@@ -292,6 +292,7 @@ fn engine_rejects_critical_pressure_with_overloaded_and_resumes_on_normal() {
             activation_format: Default::default(),
             kv_pool_bytes: None,
             gpu_keepalive: false,
+            max_images: engine::DEFAULT_MAX_IMAGES,
         },
         src.clone(),
     )

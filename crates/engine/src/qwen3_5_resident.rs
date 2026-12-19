@@ -33,10 +33,13 @@ use sampling::Sampler;
 use spec::{Decision, Enabler, LookupIndex, LookupWindow, Policy, Sample};
 use vision::decode::decode_to_rgb;
 use vision::geometry::PatchGeometry;
+#[cfg(test)]
+use vision::positions::build_position_table;
 use vision::positions::{
-    build_position_table, expand_frame_grid, PositionTable, VisionGrid, VisionSpan,
+    build_position_table_with_max_tokens, expand_frame_grid_with_max_tokens, PositionTable,
+    VisionGrid, VisionSpan,
 };
-use vision::VisualPlan;
+use vision::{RequestLimits, VisualPlan};
 
 use crate::config::SpeculativeConfig;
 use crate::speculative::{
@@ -57,7 +60,7 @@ use crate::prefix_cache::{
     cold_refusal_is_ordinary, cold_unix_ms, ColdCacheConfig, NamespaceFacts, PrefixCache,
     PrefixCacheError, ReuseTelemetry,
 };
-use crate::request::{prepare_visuals, PreparedVisuals};
+use crate::request::{prepare_visuals_with_limits, PreparedVisuals};
 use crate::request::{
     ContentPart, GenerationRequest, PlannedAsset, Role, ToolChoice, VisualKind, VisualSource,
 };
@@ -1467,6 +1470,7 @@ struct VisualPreprocessPool {
     tx: Option<std::sync::mpsc::SyncSender<PreprocessWorkItem>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     geometry: PatchGeometry,
+    limits: RequestLimits,
     token_ids: VisionTokenIds,
     spellings: VisionTokens,
     tower_weights: Option<Arc<TowerWeights>>,
@@ -1484,7 +1488,13 @@ impl VisualPreprocessPool {
         spellings: VisionTokens,
         tower_weights: Option<Arc<TowerWeights>>,
     ) -> Result<Self, GenerationError> {
-        Self::with_gpu_patchify(facts, spellings, tower_weights, false)
+        Self::with_gpu_patchify(
+            facts,
+            spellings,
+            tower_weights,
+            false,
+            RequestLimits::default(),
+        )
     }
 
     fn with_gpu_patchify(
@@ -1492,6 +1502,7 @@ impl VisualPreprocessPool {
         spellings: VisionTokens,
         tower_weights: Option<Arc<TowerWeights>>,
         gpu_patchify: bool,
+        limits: RequestLimits,
     ) -> Result<Self, GenerationError> {
         let geometry = PatchGeometry::new(
             facts.patch_size,
@@ -1551,6 +1562,7 @@ impl VisualPreprocessPool {
                     let outcome = preprocess_visual_request_cpu(
                         &work.job.request,
                         geom,
+                        limits,
                         ids,
                         &sp,
                         tw.as_deref(),
@@ -1570,6 +1582,7 @@ impl VisualPreprocessPool {
             tx: Some(tx),
             workers,
             geometry,
+            limits,
             token_ids,
             spellings,
             tower_weights,
@@ -1650,9 +1663,10 @@ impl VisualPreprocessPool {
         }
         let prepared = {
             let prepared =
-                prepare_visuals(&request.messages, &planned_assets).map_err(|error| {
-                    GenerationError::InvalidRequest(format!("prepare_visuals refused: {error}"))
-                })?;
+                prepare_visuals_with_limits(&request.messages, &planned_assets, self.limits)
+                    .map_err(|error| {
+                        GenerationError::InvalidRequest(format!("prepare_visuals refused: {error}"))
+                    })?;
             drop(planned_assets);
             prepared
         };
@@ -1664,6 +1678,7 @@ impl VisualPreprocessPool {
             spellings: self.spellings.clone(),
             token_ids: self.token_ids,
             geometry: self.geometry,
+            max_merged_tokens: self.limits.max_merged_tokens,
         };
         let image_group_key = visual_admission_image_key(&admission);
         Ok(Some(PreprocessedVisualAdmission {
@@ -1680,6 +1695,7 @@ impl VisualPreprocessPool {
         preprocess_visual_request_cpu(
             request,
             self.geometry,
+            self.limits,
             self.token_ids,
             &self.spellings,
             self.tower_weights.as_deref(),
@@ -2245,6 +2261,8 @@ pub(crate) struct QwenResident {
     checkpoint_meta_cache: PrefixCheckpointMetaCache,
     /// Bounded background CPU thread pool for image decode, bicubic resample, and patchify.
     visual_preprocess_pool: Option<VisualPreprocessPool>,
+    /// Maximum number of images admitted per request (`EngineConfig::max_images`).
+    max_images: usize,
     /// The block's surviving input rows: the anchor plus the accepted
     /// proposals.
     ///
@@ -3164,6 +3182,7 @@ fn load_qwen_resident_with_options(
         mtp_owner_id: None,
         mtp_drafts: Vec::new(),
         verify_rounds_observed: 0,
+        max_images: config.max_images,
     };
     if let Some(speculative) = config.speculative.clone() {
         if speculative.loads_drafter() {
@@ -3296,11 +3315,27 @@ fn load_qwen_resident_with_options(
                 |id| resident.tokenizer.decode(&[id]).ok(),
                 |spelling| resident.tokenizer.id_of(spelling),
             ) {
+                let limits = PatchGeometry::new(
+                    facts.patch_size,
+                    facts.temporal_patch_size,
+                    facts.spatial_merge_size,
+                )
+                .map_or_else(
+                    |_| RequestLimits::default(),
+                    |geom| {
+                        RequestLimits::for_geometry(
+                            resident.max_images as u64,
+                            resident.model.context() as u64,
+                            geom,
+                        )
+                    },
+                );
                 if let Ok(pool) = VisualPreprocessPool::with_gpu_patchify(
                     &facts,
                     spellings,
                     resident.tower_weights.clone(),
                     gpu_patchify,
+                    limits,
                 ) {
                     resident.visual_preprocess_pool = Some(pool);
                 }
@@ -4726,9 +4761,15 @@ impl QwenResident {
                     image_pad: facts.image_token_id,
                     video_pad: facts.video_token_id,
                 };
-                let admission = admit_visuals(
+                let limits = RequestLimits::for_geometry(
+                    self.max_images as u64,
+                    self.model.context() as u64,
+                    geometry,
+                );
+                let admission = admit_visuals_with_limits(
                     request,
                     geometry,
+                    limits,
                     token_ids,
                     |id| self.tokenizer.decode(&[id]).ok(),
                     |spelling| self.tokenizer.id_of(spelling),
@@ -12434,18 +12475,25 @@ impl QwenResident {
                     let prep = pool.preprocess_sync(request)?;
                     (prep.admission, prep.slots)
                 } else {
-                    let adm = admit_visuals(
+                    let geometry = PatchGeometry::new(
+                        facts.patch_size,
+                        facts.temporal_patch_size,
+                        facts.spatial_merge_size,
+                    )
+                    .map_err(|error| {
+                        GenerationError::InvalidRequest(format!(
+                            "the surface's patch geometry refuses: {error:?}"
+                        ))
+                    })?;
+                    let limits = RequestLimits::for_geometry(
+                        self.max_images as u64,
+                        self.model.context() as u64,
+                        geometry,
+                    );
+                    let adm = admit_visuals_with_limits(
                         request,
-                        PatchGeometry::new(
-                            facts.patch_size,
-                            facts.temporal_patch_size,
-                            facts.spatial_merge_size,
-                        )
-                        .map_err(|error| {
-                            GenerationError::InvalidRequest(format!(
-                                "the surface's patch geometry refuses: {error:?}"
-                            ))
-                        })?,
+                        geometry,
+                        limits,
                         VisionTokenIds {
                             vision_start: facts.vision_start_token_id,
                             vision_end: facts.vision_end_token_id,
@@ -16286,6 +16334,8 @@ pub(crate) struct VisualAdmission {
     /// different bit pattern than any real time — a regression that
     /// silently drops timestamps surfaces as a hash mismatch.
     timestamps: Vec<Vec<f64>>,
+    /// Configured aggregate merged visual token ceiling for this admission.
+    max_merged_tokens: u64,
 }
 
 /// One slot's decoded image (R5b W1).
@@ -16519,7 +16569,11 @@ fn spans_for_admission(admission: &VisualAdmission) -> Result<Vec<VisionSpan>, G
                     h: plan.grid().h,
                     w: plan.grid().w,
                 };
-                let expanded = expand_frame_grid(kind_for_plan(plan.kind()), grid)
+                let expanded = expand_frame_grid_with_max_tokens(
+                    kind_for_plan(plan.kind()),
+                    grid,
+                    admission.max_merged_tokens,
+                )
                     .map_err(|error| GenerationError::InvalidRequest(format!(
                         "visual plan {plan_index} (frame sequence) refuses to expand into spans: {error:?}"
                     )))?;
@@ -16731,10 +16785,15 @@ fn build_position_table_for_admission(
         }
     }
     let spans = spans_for_admission(admission)?;
-    let table = build_position_table(&row, &spans, admission.geometry.spatial_merge_size())
-        .map_err(|error| {
-            GenerationError::InvalidRequest(format!("build_position_table refused: {error:?}"))
-        })?;
+    let table = build_position_table_with_max_tokens(
+        &row,
+        &spans,
+        admission.geometry.spatial_merge_size(),
+        admission.max_merged_tokens,
+    )
+    .map_err(|error| {
+        GenerationError::InvalidRequest(format!("build_position_table refused: {error:?}"))
+    })?;
     if table.len() != prompt_tokens.len() {
         return Err(GenerationError::InvalidRequest(format!(
             "build_position_table returned {} rows for a {} token prompt; the \
@@ -19126,9 +19185,28 @@ fn decode_frame_with_rgb(
 /// reconstructed a `PatchGeometry::new(merge_side, merge_side,
 /// merge_side)` here would feed `merge_side` into every geometry slot
 /// and let the patch partition drift from the planner.
+#[cfg(test)]
 fn admit_visuals(
     request: &GenerationRequest,
     geometry: PatchGeometry,
+    surface_token_ids: VisionTokenIds,
+    decode: impl Fn(u32) -> Option<String>,
+    encode: impl Fn(&str) -> Option<u32>,
+) -> Result<Option<VisualAdmission>, GenerationError> {
+    admit_visuals_with_limits(
+        request,
+        geometry,
+        RequestLimits::default(),
+        surface_token_ids,
+        decode,
+        encode,
+    )
+}
+
+fn admit_visuals_with_limits(
+    request: &GenerationRequest,
+    geometry: PatchGeometry,
+    limits: RequestLimits,
     surface_token_ids: VisionTokenIds,
     decode: impl Fn(u32) -> Option<String>,
     encode: impl Fn(&str) -> Option<u32>,
@@ -19244,9 +19322,10 @@ fn admit_visuals(
     }
 
     let prepared = {
-        let prepared = prepare_visuals(&request.messages, &planned_assets).map_err(|error| {
-            GenerationError::InvalidRequest(format!("prepare_visuals refused: {error}"))
-        })?;
+        let prepared = prepare_visuals_with_limits(&request.messages, &planned_assets, limits)
+            .map_err(|error| {
+                GenerationError::InvalidRequest(format!("prepare_visuals refused: {error}"))
+            })?;
         // `planned_assets` borrowed from `plans_storage`; once
         // `prepare_visuals` returns, drop the views so the storage can
         // move into the admission.
@@ -19270,15 +19349,18 @@ fn admit_visuals(
         geometry,
         rgbs: rgbs_storage,
         timestamps: timestamps_storage,
+        max_merged_tokens: limits.max_merged_tokens,
     }))
 }
 
 /// CPU-only visual request admission + patch composition executed on background
 /// `VisualPreprocessPool` worker threads (or synchronously on fallback) without
 /// touching the resident GPU thread or tokenizer.
+#[allow(clippy::too_many_arguments)]
 fn preprocess_visual_request_cpu(
     request: &GenerationRequest,
     geometry: PatchGeometry,
+    limits: RequestLimits,
     surface_token_ids: VisionTokenIds,
     spellings: &VisionTokens,
     tower_weights: Option<&TowerWeights>,
@@ -19415,9 +19497,10 @@ fn preprocess_visual_request_cpu(
         planned_assets.push(PlannedAsset { slot: *slot, plan });
     }
     let prepared = {
-        let prepared = prepare_visuals(&request.messages, &planned_assets).map_err(|error| {
-            GenerationError::InvalidRequest(format!("prepare_visuals refused: {error}"))
-        })?;
+        let prepared = prepare_visuals_with_limits(&request.messages, &planned_assets, limits)
+            .map_err(|error| {
+                GenerationError::InvalidRequest(format!("prepare_visuals refused: {error}"))
+            })?;
         drop(planned_assets);
         prepared
     };
@@ -19436,6 +19519,7 @@ fn preprocess_visual_request_cpu(
         geometry,
         rgbs: rgbs_storage,
         timestamps: timestamps_storage,
+        max_merged_tokens: limits.max_merged_tokens,
     };
     let image_group_key = visual_admission_image_key(&admission);
     Ok(PreprocessedVisualAdmission {
@@ -26103,6 +26187,7 @@ mod vision_tests {
             kv_pool_bytes: None,
             activation_format: crate::ActivationFormat::Fp32,
             gpu_keepalive: false,
+            max_images: crate::config::DEFAULT_MAX_IMAGES,
         };
 
         let mut resident = load_qwen_resident_with_options(
@@ -27045,6 +27130,7 @@ mod vision_tests {
             kv_pool_bytes: None,
             activation_format: crate::ActivationFormat::Fp32,
             gpu_keepalive: false,
+            max_images: crate::config::DEFAULT_MAX_IMAGES,
         };
 
         let mut resident = load_qwen_resident_with_options(
@@ -28130,6 +28216,7 @@ mod vision_tests {
             kv_pool_bytes: None,
             activation_format: crate::ActivationFormat::Fp32,
             gpu_keepalive: false,
+            max_images: crate::config::DEFAULT_MAX_IMAGES,
         };
 
         // Pin `max_proposals = Some(7)` (`W = 8`) so 1-sync GPU-tree and 2-sync CPU-tree

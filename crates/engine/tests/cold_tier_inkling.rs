@@ -603,6 +603,7 @@ fn build_engine_config(
         kv_pool_bytes: None,
         activation_format: ActivationFormat::Fp32,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     }
 }
 

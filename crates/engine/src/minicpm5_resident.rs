@@ -5418,6 +5418,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Auto,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             };
 
             let engine = Engine::open(&dir, cfg).expect("open minicpm5 engine");
@@ -5502,6 +5503,7 @@ mod tests {
                 kv_pool_bytes: None,
                 activation_format: ActivationFormat::Bf16,
                 gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
             };
 
             // 1. Run a >= 2048-token prompt so full pages reach ColdTier MIN_RESTORE_TOKENS (2048).

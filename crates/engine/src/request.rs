@@ -290,6 +290,16 @@ pub fn prepare_visuals<'a>(
     messages: &[Message],
     assets: &[PlannedAsset<'a>],
 ) -> Result<PreparedVisuals, GenerationError> {
+    prepare_visuals_with_limits(messages, assets, ::vision::RequestLimits::default())
+}
+
+/// Admit every visual of one request against explicit [`vision::RequestLimits`]
+/// and derive what each renders.
+pub fn prepare_visuals_with_limits<'a>(
+    messages: &[Message],
+    assets: &[PlannedAsset<'a>],
+    limits: ::vision::RequestLimits,
+) -> Result<PreparedVisuals, GenerationError> {
     // Every visual part the request holds, in order. This is what the caller
     // has to have planned for, exactly and in this order.
     let expected = Content::visual_slots(messages);
@@ -310,10 +320,10 @@ pub fn prepare_visuals<'a>(
         }
     }
 
-    // The whole request at once, so the 16-image, 64-frame and merged-token
+    // The whole request at once, so the image, frame and merged-token
     // bounds cannot be earned one message at a time.
     let plans: Vec<::vision::VisualPlan> = assets.iter().map(|asset| asset.plan.clone()).collect();
-    let total = ::vision::plan_request(&plans)
+    let total = ::vision::plan_request_with_limits(&plans, limits)
         .map_err(|refusal| invalid(format!("the request's visual plans are refused: {refusal}")))?;
 
     // The raw content is checked here as well as in `GenerationRequest::validate`.

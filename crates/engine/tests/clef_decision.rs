@@ -252,6 +252,7 @@ fn clef_engine_config(
         kv_pool_bytes: None,
         activation_format: ActivationFormat::Bf16,
         gpu_keepalive: false,
+        max_images: engine::DEFAULT_MAX_IMAGES,
     }
 }
 
@@ -378,6 +379,8 @@ fn clef_3track_prefix_cache_coherence_eviction_and_gdn_replay() {
         questions: sample_questions("q1"),
         assets: Vec::new(),
         images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
     };
     let req_q2 = DecisionRequest {
         model: "clef-test".to_string(),
@@ -385,6 +388,8 @@ fn clef_3track_prefix_cache_coherence_eviction_and_gdn_replay() {
         questions: sample_questions("q2"),
         assets: Vec::new(),
         images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
     };
 
     let no_cancel = Arc::new(AtomicBool::new(false));
@@ -515,6 +520,8 @@ fn clef_3track_prefix_cache_coherence_eviction_and_gdn_replay() {
         questions: sample_questions("short"),
         assets: Vec::new(),
         images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
     };
     let cold_short = cold_engine
         .decide(req_short.clone(), Arc::clone(&no_cancel))
@@ -550,6 +557,8 @@ fn clef_3track_prefix_cache_coherence_eviction_and_gdn_replay() {
         questions: sample_questions("ssd"),
         assets: Vec::new(),
         images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
     };
     let cold_ref_ssd = cold_engine
         .decide(req_cold_ssd.clone(), Arc::clone(&no_cancel))
@@ -687,6 +696,8 @@ fn clef_concurrent_c8_burst_and_mid_chunk_cancellation_zero_leaks() {
                 questions: sample_questions("a1"),
                 assets: Vec::new(),
                 images: Vec::new(),
+                max_length: None,
+                max_state_tokens: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -706,6 +717,8 @@ fn clef_concurrent_c8_burst_and_mid_chunk_cancellation_zero_leaks() {
                 questions: sample_questions("b1"),
                 assets: Vec::new(),
                 images: Vec::new(),
+                max_length: None,
+                max_state_tokens: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -721,6 +734,8 @@ fn clef_concurrent_c8_burst_and_mid_chunk_cancellation_zero_leaks() {
             questions: sample_questions("precancel"),
             assets: Vec::new(),
             images: Vec::new(),
+            max_length: None,
+            max_state_tokens: None,
         },
         pre_cancel,
     );
@@ -743,6 +758,8 @@ fn clef_concurrent_c8_burst_and_mid_chunk_cancellation_zero_leaks() {
                 questions: sample_questions("midcancel"),
                 assets: Vec::new(),
                 images: Vec::new(),
+                max_length: None,
+                max_state_tokens: None,
             },
             mid_cancel,
         )
@@ -783,6 +800,8 @@ fn clef_concurrent_c8_burst_and_mid_chunk_cancellation_zero_leaks() {
             questions: sample_questions(if is_cohort_a { "a1" } else { "b1" }),
             assets: Vec::new(),
             images: Vec::new(),
+            max_length: None,
+            max_state_tokens: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_flip = Arc::clone(&cancel);
@@ -840,6 +859,1367 @@ fn clef_concurrent_c8_burst_and_mid_chunk_cancellation_zero_leaks() {
     );
     eprintln!(
         "clef_c8_burst: elapsed_ms={elapsed_ms:.1}, live_hits={live_hits}/6, max_burst_logit_diff={max_burst_diff:.6e}"
+    );
+
+    cached_engine.shutdown();
+    no_cache_engine.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4-MoE + ViT + JointSchemaHead synthetic fixture & T6 integration tests
+// ---------------------------------------------------------------------------
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    let mut crc_in = Vec::with_capacity(4 + payload.len());
+    crc_in.extend_from_slice(tag);
+    crc_in.extend_from_slice(payload);
+    out.extend_from_slice(&crc32_ieee(&crc_in).to_be_bytes());
+}
+
+/// Build a valid uncompressed RGB PNG image with deterministic solid/patterned pixels.
+fn make_rgb_png(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((height as usize) * (1 + (width as usize) * 3));
+    for y in 0..height {
+        raw.push(0u8); // filter type None
+        for x in 0..width {
+            raw.push(r.wrapping_add((x as u8).wrapping_mul(3)));
+            raw.push(g.wrapping_add((y as u8).wrapping_mul(5)));
+            raw.push(b);
+        }
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let take = (raw.len() - pos).min(65535);
+        let is_final = u8::from(pos + take == raw.len());
+        zlib.push(is_final);
+        let len = take as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + take]);
+        pos += take;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(2); // color type RGB
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &zlib);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+struct SafetensorsBuilder {
+    entries: Vec<(String, String, Vec<usize>, Vec<u8>)>,
+}
+
+impl SafetensorsBuilder {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            bytes.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+        }
+        self.entries
+            .push((name.into(), "BF16".into(), shape, bytes));
+    }
+
+    fn f32(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.entries.push((name.into(), "F32".into(), shape, bytes));
+    }
+
+    fn write(&self, path: &Path) {
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, bytes) in &self.entries {
+            while !payload.len().is_multiple_of(16) {
+                payload.push(0);
+            }
+            let start = payload.len();
+            payload.extend_from_slice(bytes);
+            let end = payload.len();
+            header.insert(
+                name.clone(),
+                json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+        while !(8 + header_bytes.len()).is_multiple_of(16) {
+            header_bytes.push(b' ');
+        }
+        let mut file = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        file.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file.extend_from_slice(&header_bytes);
+        file.extend_from_slice(&payload);
+        fs::write(path, file).expect("write model.safetensors");
+    }
+}
+
+fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut rng = DetRng::new(seed);
+    (0..len).map(|_| rng.next_f32(scale)).collect()
+}
+
+/// Build a synthetic `qwen4_moe` + ViT + `JointSchemaHead` checkpoint directory
+/// (3 layers: 2 GDN + 1 QSA + Layer-1 PLE + 4-stream HC + 4-expert MoE + 1-block ViT).
+fn build_synthetic_qwen4_clef_dir(tag: &str) -> TempDir {
+    let dir = TempDir::new(tag);
+    let h = 128usize;
+    let hc_count = 4usize;
+    let hc_hidden = hc_count * h;
+    let hc_lowrank = 16usize;
+    let vocab = 320usize;
+    let num_experts = 4usize;
+    let moe_inter = 64usize;
+    let shared_inter = 64usize;
+    let ple_dim = 16usize;
+    let ple_kernel = 3usize;
+    let ple_vocab = 64usize;
+    let gdn_kh = 2usize;
+    let gdn_vh = 2usize;
+    let gdn_kd = 32usize;
+    let gdn_vd = 32usize;
+    let gdn_conv_k = 4usize;
+    let qsa_hd = 32usize;
+    let qsa_qh = 4usize;
+    let qsa_kvh = 1usize;
+    let idx_heads = 2usize;
+    let idx_hd = 16usize;
+    let num_layers = 3usize;
+
+    let image_token_id = 260u32;
+    let video_token_id = 261u32;
+    let vision_start_token_id = 262u32;
+    let vision_end_token_id = 263u32;
+
+    let vh = 64usize;
+    let vi = 128usize;
+    let v_depth = 1usize;
+    let patch_size = 16usize;
+    let temporal_patch_size = 2usize;
+    let spatial_merge_size = 2usize;
+    let in_channels = 3usize;
+    let num_pos_embed = 16usize; // 4x4 grid
+
+    let mut text_cfg = serde_json::Map::new();
+    text_cfg.insert("model_type".into(), json!("qwen4_moe_text"));
+    text_cfg.insert("hidden_size".into(), json!(h));
+    text_cfg.insert("num_hidden_layers".into(), json!(num_layers));
+    text_cfg.insert("num_attention_heads".into(), json!(qsa_qh));
+    text_cfg.insert("num_key_value_heads".into(), json!(qsa_kvh));
+    text_cfg.insert("head_dim".into(), json!(qsa_hd));
+    text_cfg.insert("vocab_size".into(), json!(vocab));
+    text_cfg.insert("max_position_embeddings".into(), json!(8192));
+    text_cfg.insert("rms_norm_eps".into(), json!(1e-6));
+    text_cfg.insert("full_attention_interval".into(), json!(num_layers));
+    text_cfg.insert(
+        "layer_types".into(),
+        json!(["linear_attention", "linear_attention", "full_attention"]),
+    );
+    text_cfg.insert("linear_num_key_heads".into(), json!(gdn_kh));
+    text_cfg.insert("linear_num_value_heads".into(), json!(gdn_vh));
+    text_cfg.insert("linear_key_head_dim".into(), json!(gdn_kd));
+    text_cfg.insert("linear_value_head_dim".into(), json!(gdn_vd));
+    text_cfg.insert("linear_conv_kernel_dim".into(), json!(gdn_conv_k));
+    text_cfg.insert("indexer_num_heads".into(), json!(idx_heads));
+    text_cfg.insert("indexer_kv_heads".into(), json!(1));
+    text_cfg.insert("indexer_head_dim".into(), json!(idx_hd));
+    text_cfg.insert("indexer_budget".into(), json!(16));
+    text_cfg.insert("indexer_compress_ratio".into(), json!(4));
+    text_cfg.insert("num_experts".into(), json!(num_experts));
+    text_cfg.insert("num_experts_per_tok".into(), json!(2));
+    text_cfg.insert("moe_intermediate_size".into(), json!(moe_inter));
+    text_cfg.insert(
+        "shared_expert_intermediate_size".into(),
+        json!(shared_inter),
+    );
+    text_cfg.insert("norm_topk_prob".into(), json!(true));
+    text_cfg.insert("hc_count".into(), json!(hc_count));
+    text_cfg.insert("hc_lowrank".into(), json!(hc_lowrank));
+    text_cfg.insert("ple_layer_ids".into(), json!([2]));
+    text_cfg.insert("ple_embed_dim".into(), json!(ple_dim));
+    text_cfg.insert("ple_conv_kernel_size".into(), json!(ple_kernel));
+    text_cfg.insert("ngram_size".into(), json!(2));
+    text_cfg.insert("heads_per_ngram".into(), json!(1));
+    text_cfg.insert("ngram_vocab_size_base".into(), json!(ple_vocab));
+    text_cfg.insert("make_ngram_vocab_size_divisible_by".into(), json!(16));
+    text_cfg.insert("split_ngram_parts".into(), json!(1));
+    text_cfg.insert("seed".into(), json!(42));
+    text_cfg.insert("output_gate_type".into(), json!("sigmoid"));
+    text_cfg.insert("hidden_act".into(), json!("silu"));
+    text_cfg.insert("tie_word_embeddings".into(), json!(false));
+    text_cfg.insert("attention_bias".into(), json!(false));
+    text_cfg.insert("eos_token_id".into(), json!([264, 265]));
+    text_cfg.insert(
+        "rope_parameters".into(),
+        json!({
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+            "mrope_section": [4, 2, 2],
+            "mrope_interleaved": true
+        }),
+    );
+    let text_config = Value::Object(text_cfg);
+    let vision_config = json!({
+        "model_type": "qwen4_moe_vision",
+        "depth": v_depth,
+        "hidden_size": vh,
+        "intermediate_size": vi,
+        "num_heads": 4,
+        "in_channels": in_channels,
+        "patch_size": patch_size,
+        "temporal_patch_size": temporal_patch_size,
+        "spatial_merge_size": spatial_merge_size,
+        "out_hidden_size": h,
+        "num_position_embeddings": num_pos_embed,
+        "hidden_act": "gelu_pytorch_tanh"
+    });
+    let config = json!({
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "eos_token_id": [264, 265],
+        "image_token_id": image_token_id,
+        "video_token_id": video_token_id,
+        "vision_start_token_id": vision_start_token_id,
+        "vision_end_token_id": vision_end_token_id,
+        "text_config": text_config,
+        "vision_config": vision_config
+    });
+    fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .expect("write qwen4 config.json");
+
+    // ByteLevel 256-byte tokenizer with Qwen4 control & vision tokens inside vocab=320.
+    let mut vocab_map = serde_json::Map::new();
+    let mut extra = 0u32;
+    for b in 0u16..=255 {
+        let byte = b as u8;
+        let ch = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+            char::from(byte)
+        } else {
+            let c = char::from_u32(256 + extra).expect("valid unicode");
+            extra += 1;
+            c
+        };
+        vocab_map.insert(ch.to_string(), json!(b));
+    }
+    let added = [
+        (image_token_id, "<|image_pad|>"),
+        (video_token_id, "<|video_pad|>"),
+        (vision_start_token_id, "<|vision_start|>"),
+        (vision_end_token_id, "<|vision_end|>"),
+        (264, "<|im_start|>"),
+        (265, "<|im_end|>"),
+        (266, "<think>"),
+        (267, "</think>"),
+        (268, "<|endoftext|>"),
+    ];
+    let mut added_tokens = Vec::with_capacity(added.len());
+    for (id, lit) in added {
+        vocab_map.insert(lit.to_string(), json!(id));
+        added_tokens.push(json!({"id": id, "content": lit, "special": true, "normalized": false}));
+    }
+    let tok_doc = json!({
+        "version": "1.0",
+        "added_tokens": added_tokens,
+        "model": {
+            "type": "BPE",
+            "vocab": vocab_map,
+            "merges": []
+        }
+    });
+    fs::write(
+        dir.path().join("tokenizer.json"),
+        serde_json::to_vec(&tok_doc).unwrap(),
+    )
+    .expect("write qwen4 tokenizer.json");
+
+    let parsed_cfg = qwen4::Qwen4Config::from_dir(dir.path()).expect("parse qwen4 cfg");
+    let ple_layer_idx = 1usize;
+    let ple_hash_spec = qwen4::PleHashSpec::from_config(&parsed_cfg.text, ple_layer_idx).unwrap();
+
+    let mut tb = SafetensorsBuilder::new();
+    let p = "model.language_model";
+    tb.bf16(
+        format!("{p}.embed_tokens.weight"),
+        vec![vocab, h],
+        &det_vec(vocab * h, 1001, 0.05),
+    );
+    tb.bf16(
+        "lm_head.weight",
+        vec![vocab, h],
+        &det_vec(vocab * h, 1002, 0.05),
+    );
+    tb.bf16(
+        format!("{p}.hyper_connection_mixer.hc_norm.weight"),
+        vec![hc_hidden],
+        &vec![0.0f32; hc_hidden],
+    );
+    tb.bf16(
+        format!("{p}.hyper_connection_mixer.input_mix_weight_down.weight"),
+        vec![hc_lowrank, hc_hidden],
+        &det_vec(hc_lowrank * hc_hidden, 1003, 0.04),
+    );
+    tb.bf16(
+        format!("{p}.hyper_connection_mixer.input_mix_weight_up.weight"),
+        vec![hc_hidden, hc_lowrank],
+        &det_vec(hc_hidden * hc_lowrank, 1004, 0.04),
+    );
+
+    for layer_idx in 0..num_layers {
+        let lp = format!("{p}.layers.{layer_idx}");
+        for (slot, salt) in [
+            ("attn_hyper_connection", 1100u64 + layer_idx as u64 * 100),
+            ("mlp_hyper_connection", 1120u64 + layer_idx as u64 * 100),
+        ] {
+            tb.bf16(
+                format!("{lp}.{slot}.hc_norm.weight"),
+                vec![hc_hidden],
+                &vec![0.0f32; hc_hidden],
+            );
+            tb.bf16(
+                format!("{lp}.{slot}.input_mix_weight_down.weight"),
+                vec![hc_lowrank, hc_hidden],
+                &det_vec(hc_lowrank * hc_hidden, salt + 1, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.{slot}.input_mix_weight_up.weight"),
+                vec![hc_hidden, hc_lowrank],
+                &det_vec(hc_hidden * hc_lowrank, salt + 2, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.{slot}.block_inject_weight.weight"),
+                vec![hc_count, hc_hidden],
+                &det_vec(hc_count * hc_hidden, salt + 3, 0.04),
+            );
+        }
+        tb.bf16(
+            format!("{lp}.input_layernorm.weight"),
+            vec![h],
+            &vec![0.0f32; h],
+        );
+        tb.bf16(
+            format!("{lp}.post_attention_layernorm.weight"),
+            vec![h],
+            &vec![0.0f32; h],
+        );
+
+        if layer_idx + 1 < num_layers {
+            let qkv_dim = gdn_kh * gdn_kd * 2 + gdn_vh * gdn_vd;
+            let val_dim = gdn_vh * gdn_vd;
+            let s = 2000u64 + layer_idx as u64 * 50;
+            tb.bf16(
+                format!("{lp}.linear_attn.in_proj_qkv.weight"),
+                vec![qkv_dim, h],
+                &det_vec(qkv_dim * h, s + 1, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.linear_attn.in_proj_z.weight"),
+                vec![val_dim, h],
+                &det_vec(val_dim * h, s + 2, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.linear_attn.in_proj_b.weight"),
+                vec![gdn_vh, h],
+                &det_vec(gdn_vh * h, s + 3, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.linear_attn.in_proj_a.weight"),
+                vec![gdn_vh, h],
+                &det_vec(gdn_vh * h, s + 4, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.linear_attn.conv1d.weight"),
+                vec![qkv_dim, 1, gdn_conv_k],
+                &det_vec(qkv_dim * gdn_conv_k, s + 5, 0.04),
+            );
+            tb.f32(
+                format!("{lp}.linear_attn.A_log"),
+                vec![gdn_vh],
+                &vec![-1.0f32; gdn_vh],
+            );
+            tb.f32(
+                format!("{lp}.linear_attn.dt_bias"),
+                vec![gdn_vh],
+                &vec![0.1f32; gdn_vh],
+            );
+            tb.f32(
+                format!("{lp}.linear_attn.norm.weight"),
+                vec![gdn_vd],
+                &vec![1.0f32; gdn_vd],
+            );
+            tb.bf16(
+                format!("{lp}.linear_attn.out_proj.weight"),
+                vec![h, val_dim],
+                &det_vec(h * val_dim, s + 6, 0.04),
+            );
+        } else {
+            let q_dim = qsa_qh * qsa_hd;
+            let kv_dim = qsa_kvh * qsa_hd;
+            tb.bf16(
+                format!("{lp}.self_attn.q_proj.weight"),
+                vec![q_dim * 2, h],
+                &det_vec(q_dim * 2 * h, 3001, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.self_attn.k_proj.weight"),
+                vec![kv_dim, h],
+                &det_vec(kv_dim * h, 3002, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.self_attn.v_proj.weight"),
+                vec![kv_dim, h],
+                &det_vec(kv_dim * h, 3003, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.self_attn.o_proj.weight"),
+                vec![h, q_dim],
+                &det_vec(h * q_dim, 3004, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.self_attn.q_norm.weight"),
+                vec![qsa_hd],
+                &vec![0.0f32; qsa_hd],
+            );
+            tb.bf16(
+                format!("{lp}.self_attn.k_norm.weight"),
+                vec![qsa_hd],
+                &vec![0.0f32; qsa_hd],
+            );
+            let idx_out = (parsed_cfg.text.indexer_num_heads + parsed_cfg.text.indexer_kv_heads)
+                * parsed_cfg.text.indexer_head_dim;
+            tb.bf16(
+                format!("{lp}.self_attn.indexer.index_qk_proj.weight"),
+                vec![idx_out, h],
+                &det_vec(idx_out * h, 3005, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.self_attn.indexer.q_layernorm.weight"),
+                vec![parsed_cfg.text.indexer_head_dim],
+                &vec![0.0f32; parsed_cfg.text.indexer_head_dim],
+            );
+            tb.bf16(
+                format!("{lp}.self_attn.indexer.k_layernorm.weight"),
+                vec![parsed_cfg.text.indexer_head_dim],
+                &vec![0.0f32; parsed_cfg.text.indexer_head_dim],
+            );
+        }
+
+        if layer_idx == ple_layer_idx {
+            tb.bf16(
+                format!("{lp}.ple.ple_embedding.ngram_embedding.weight"),
+                vec![ple_hash_spec.padded_vocab_size, ple_hash_spec.ple_head_dim],
+                &det_vec(
+                    ple_hash_spec.padded_vocab_size * ple_hash_spec.ple_head_dim,
+                    4001,
+                    0.05,
+                ),
+            );
+            tb.bf16(
+                format!("{lp}.ple.key_proj.weight"),
+                vec![hc_hidden, ple_dim],
+                &det_vec(hc_hidden * ple_dim, 4002, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.ple.value_proj.weight"),
+                vec![h, ple_dim],
+                &det_vec(h * ple_dim, 4003, 0.04),
+            );
+            tb.bf16(
+                format!("{lp}.ple.norm_key.weight"),
+                vec![hc_hidden],
+                &vec![0.0f32; hc_hidden],
+            );
+            tb.bf16(
+                format!("{lp}.ple.norm_query.weight"),
+                vec![hc_hidden],
+                &vec![0.0f32; hc_hidden],
+            );
+            tb.bf16(
+                format!("{lp}.ple.norm_conv.weight"),
+                vec![hc_hidden],
+                &vec![0.0f32; hc_hidden],
+            );
+            tb.bf16(
+                format!("{lp}.ple.conv1d.weight"),
+                vec![hc_hidden, 1, ple_kernel],
+                &det_vec(hc_hidden * ple_kernel, 4004, 0.04),
+            );
+        }
+
+        let ms = 5000u64 + layer_idx as u64 * 50;
+        tb.bf16(
+            format!("{lp}.mlp.gate.weight"),
+            vec![num_experts, h],
+            &det_vec(num_experts * h, ms + 1, 0.05),
+        );
+        tb.bf16(
+            format!("{lp}.mlp.switch_mlp.gate_proj.weight"),
+            vec![num_experts, moe_inter, h],
+            &det_vec(num_experts * moe_inter * h, ms + 2, 0.04),
+        );
+        tb.bf16(
+            format!("{lp}.mlp.switch_mlp.up_proj.weight"),
+            vec![num_experts, moe_inter, h],
+            &det_vec(num_experts * moe_inter * h, ms + 3, 0.04),
+        );
+        tb.bf16(
+            format!("{lp}.mlp.switch_mlp.down_proj.weight"),
+            vec![num_experts, h, moe_inter],
+            &det_vec(num_experts * h * moe_inter, ms + 4, 0.04),
+        );
+        tb.bf16(
+            format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+            vec![shared_inter, h],
+            &det_vec(shared_inter * h, ms + 5, 0.04),
+        );
+        tb.bf16(
+            format!("{lp}.mlp.shared_expert.up_proj.weight"),
+            vec![shared_inter, h],
+            &det_vec(shared_inter * h, ms + 6, 0.04),
+        );
+        tb.bf16(
+            format!("{lp}.mlp.shared_expert.down_proj.weight"),
+            vec![h, shared_inter],
+            &det_vec(h * shared_inter, ms + 7, 0.04),
+        );
+        tb.bf16(
+            format!("{lp}.mlp.shared_expert_gate.weight"),
+            vec![1, h],
+            &det_vec(h, ms + 8, 0.04),
+        );
+    }
+
+    // Synthetic ViT vision tower (`model.visual.*`).
+    let vp = "model.visual.";
+    let patch_dim = in_channels * temporal_patch_size * patch_size * patch_size;
+    let merge_area = spatial_merge_size * spatial_merge_size;
+    let merger_w = merge_area * vh;
+    tb.bf16(
+        format!("{vp}patch_embed.proj.weight"),
+        vec![vh, patch_dim],
+        &det_vec(vh * patch_dim, 9001, 0.08),
+    );
+    tb.bf16(
+        format!("{vp}patch_embed.proj.bias"),
+        vec![vh],
+        &det_vec(vh, 9002, 0.05),
+    );
+    tb.bf16(
+        format!("{vp}pos_embed.weight"),
+        vec![num_pos_embed, vh],
+        &det_vec(num_pos_embed * vh, 9003, 0.1),
+    );
+    for b_idx in 0..v_depth {
+        let bp = format!("{vp}blocks.{b_idx}");
+        let s = 9100 + (b_idx as u64) * 30;
+        tb.bf16(
+            format!("{bp}.norm1.weight"),
+            vec![vh],
+            &det_vec(vh, s + 1, 0.1)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+        );
+        tb.bf16(
+            format!("{bp}.norm1.bias"),
+            vec![vh],
+            &det_vec(vh, s + 2, 0.05),
+        );
+        tb.bf16(
+            format!("{bp}.attn.qkv.weight"),
+            vec![3 * vh, vh],
+            &det_vec(3 * vh * vh, s + 3, 0.08),
+        );
+        tb.bf16(
+            format!("{bp}.attn.qkv.bias"),
+            vec![3 * vh],
+            &det_vec(3 * vh, s + 4, 0.05),
+        );
+        tb.bf16(
+            format!("{bp}.attn.proj.weight"),
+            vec![vh, vh],
+            &det_vec(vh * vh, s + 5, 0.08),
+        );
+        tb.bf16(
+            format!("{bp}.attn.proj.bias"),
+            vec![vh],
+            &det_vec(vh, s + 6, 0.05),
+        );
+        tb.bf16(
+            format!("{bp}.norm2.weight"),
+            vec![vh],
+            &det_vec(vh, s + 7, 0.1)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+        );
+        tb.bf16(
+            format!("{bp}.norm2.bias"),
+            vec![vh],
+            &det_vec(vh, s + 8, 0.05),
+        );
+        tb.bf16(
+            format!("{bp}.mlp.linear_fc1.weight"),
+            vec![vi, vh],
+            &det_vec(vi * vh, s + 9, 0.08),
+        );
+        tb.bf16(
+            format!("{bp}.mlp.linear_fc1.bias"),
+            vec![vi],
+            &det_vec(vi, s + 10, 0.05),
+        );
+        tb.bf16(
+            format!("{bp}.mlp.linear_fc2.weight"),
+            vec![vh, vi],
+            &det_vec(vh * vi, s + 11, 0.08),
+        );
+        tb.bf16(
+            format!("{bp}.mlp.linear_fc2.bias"),
+            vec![vh],
+            &det_vec(vh, s + 12, 0.05),
+        );
+    }
+    tb.bf16(
+        format!("{vp}merger.norm.weight"),
+        vec![vh],
+        &det_vec(vh, 9501, 0.1)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>(),
+    );
+    tb.bf16(
+        format!("{vp}merger.norm.bias"),
+        vec![vh],
+        &det_vec(vh, 9502, 0.05),
+    );
+    tb.bf16(
+        format!("{vp}merger.linear_fc1.weight"),
+        vec![merger_w, merger_w],
+        &det_vec(merger_w * merger_w, 9503, 0.06),
+    );
+    tb.bf16(
+        format!("{vp}merger.linear_fc1.bias"),
+        vec![merger_w],
+        &det_vec(merger_w, 9504, 0.05),
+    );
+    tb.bf16(
+        format!("{vp}merger.linear_fc2.weight"),
+        vec![h, merger_w],
+        &det_vec(h * merger_w, 9505, 0.06),
+    );
+    tb.bf16(
+        format!("{vp}merger.linear_fc2.bias"),
+        vec![h],
+        &det_vec(h, 9506, 0.05),
+    );
+
+    tb.write(&dir.path().join("model.safetensors"));
+
+    let head_cfg = JointHeadConfig {
+        hidden_size: h,
+        width: 64,
+        routing_layers: 2,
+        layers: 2,
+        heads: 4,
+        feedforward: 128,
+    };
+    write_synthetic_joint_head(dir.path(), &head_cfg, 20261219);
+    dir
+}
+
+#[test]
+fn qwen4_clef_4track_prefix_cache_coherence_eviction_and_ssd_cold_tier() {
+    let model_dir = build_synthetic_qwen4_clef_dir("q4-coherence");
+    assert!(is_clef_directory(model_dir.path()));
+    assert!(engine::is_qwen4_directory(model_dir.path()));
+
+    // Invalid page_size (not a multiple of indexer_compress_ratio = 4) must be refused at open.
+    let mut bad_prefix = default_prefix_config(None);
+    bad_prefix.page_size = 6;
+    assert!(
+        ClefEngine::open(
+            model_dir.path(),
+            clef_engine_config(4096, Some(bad_prefix), 8)
+        )
+        .is_err(),
+        "qwen4 ClefEngine must refuse page_size not divisible by indexer_compress_ratio"
+    );
+
+    let cold_engine = ClefEngine::open(model_dir.path(), clef_engine_config(4096, None, 8))
+        .expect("open cold Qwen4 ClefEngine");
+    let cached_engine = ClefEngine::open(
+        model_dir.path(),
+        clef_engine_config(4096, Some(default_prefix_config(None)), 8),
+    )
+    .expect("open cached Qwen4 ClefEngine");
+
+    let shared_state = long_state_text("q4alpha", 36);
+    let req_q1 = DecisionRequest {
+        model: "clef-2-test".to_string(),
+        state: shared_state.clone(),
+        questions: sample_questions("q1"),
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_q2 = DecisionRequest {
+        model: "clef-2-test".to_string(),
+        state: shared_state,
+        questions: sample_questions("q2"),
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let no_cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. Cold baseline vs first run on cached engine.
+    let cold_q1 = cold_engine
+        .decide(req_q1.clone(), Arc::clone(&no_cancel))
+        .expect("cold q4 q1");
+    let cold_q2 = cold_engine
+        .decide(req_q2.clone(), Arc::clone(&no_cancel))
+        .expect("cold q4 q2");
+    assert_eq!(cold_q1.output_tokens, 0);
+    assert!(cold_q1.schema_offset >= 128);
+
+    let warm_q1 = cached_engine
+        .decide(req_q1, Arc::clone(&no_cancel))
+        .expect("warm q4 q1");
+    let expected_depth = (cold_q1.schema_offset / 32) * 32;
+    assert!(!warm_q1.reuse.hit);
+    assert_eq!(warm_q1.reuse.stored, expected_depth);
+    let diff_first = max_abs_logit_diff(&cold_q1.logits, &warm_q1.logits);
+    assert!(
+        diff_first <= 1e-4,
+        "qwen4 first-store logit diff {diff_first:.6e} > 1e-4"
+    );
+
+    // 2. Shared-state 4-track cache hit on distinct schema (`req_q2`).
+    let cached_q2 = cached_engine
+        .decide(req_q2.clone(), Arc::clone(&no_cancel))
+        .expect("cached q4 q2");
+    assert!(cached_q2.reuse.hit, "expected 4-track hit on shared state");
+    assert_eq!(cached_q2.reuse.restored, expected_depth);
+    let diff_hit = max_abs_logit_diff(&cold_q2.logits, &cached_q2.logits);
+    assert!(
+        diff_hit <= 1e-4,
+        "qwen4 4-track cached replay logit diff {diff_hit:.6e} > 1e-4"
+    );
+    eprintln!("qwen4_clef_4track_hit: depth={expected_depth}, max_abs_logit_diff={diff_hit:.6e}");
+
+    // 3. Forced `MemoryPageStore` eviction while Tracks 1-3 remain hot:
+    //    must clamp to 0 (do NOT restore Qwen4Session), match cold <= 1e-4, and repopulate.
+    cached_engine.clear_memory_prefix_cache();
+    let after_evict = cached_engine
+        .decide(req_q2.clone(), Arc::clone(&no_cancel))
+        .expect("q4 after memory eviction");
+    assert!(!after_evict.reuse.hit);
+    assert_eq!(after_evict.reuse.restored, 0);
+    let diff_evict = max_abs_logit_diff(&cold_q2.logits, &after_evict.logits);
+    assert!(
+        diff_evict <= 1e-4,
+        "qwen4 post-memory-eviction logit diff {diff_evict:.6e} > 1e-4"
+    );
+
+    let repopulated = cached_engine
+        .decide(req_q2, Arc::clone(&no_cancel))
+        .expect("q4 repopulated hit");
+    assert!(repopulated.reuse.hit);
+    assert_eq!(repopulated.reuse.restored, expected_depth);
+    let diff_repop = max_abs_logit_diff(&cold_q2.logits, &repopulated.logits);
+    assert!(
+        diff_repop <= 1e-4,
+        "qwen4 repopulated hit logit diff {diff_repop:.6e} > 1e-4"
+    );
+
+    // 3b. Partial-prefix interior `system_prompt_depth` checkpoint replay (aligned to 64
+    //     so remaining prefix > 64 avoids RawBf16Act / GDN WY regime crossover).
+    let req_divergent = DecisionRequest {
+        model: "clef-2-test".to_string(),
+        state: long_state_text("completely_different_state", 30),
+        questions: sample_questions("div"),
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let cold_div = cold_engine
+        .decide(req_divergent.clone(), Arc::clone(&no_cancel))
+        .expect("cold q4 divergent");
+    let partial_hit = cached_engine
+        .decide(req_divergent, Arc::clone(&no_cancel))
+        .expect("cached q4 interior system prompt hit");
+    assert!(
+        partial_hit.reuse.hit
+            && partial_hit.reuse.restored > 0
+            && partial_hit.reuse.restored < expected_depth
+            && partial_hit.reuse.restored.is_multiple_of(64),
+        "expected 64-aligned interior system_prompt_depth hit (restored={}, full={expected_depth})",
+        partial_hit.reuse.restored
+    );
+    let diff_partial = max_abs_logit_diff(&cold_div.logits, &partial_hit.logits);
+    assert!(
+        diff_partial <= 1e-4,
+        "qwen4 interior partial-prefix replay logit diff {diff_partial:.6e} > 1e-4"
+    );
+    eprintln!(
+        "qwen4_clef_partial_hit: restored={}, full={expected_depth}, max_abs_logit_diff={diff_partial:.6e}",
+        partial_hit.reuse.restored
+    );
+
+    // 4. SSD ColdTier restart without hot `memory`: cold dir survives shutdown/reopen.
+    let cold_dir = TempDir::new("q4-cold-tier");
+    let cold_state = long_state_text("q4coldssd", 44);
+    let req_cold_ssd = DecisionRequest {
+        model: "clef-2-test".to_string(),
+        state: cold_state,
+        questions: sample_questions("ssd"),
+        assets: Vec::new(),
+        images: Vec::new(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let cold_ref_ssd = cold_engine
+        .decide(req_cold_ssd.clone(), Arc::clone(&no_cancel))
+        .expect("q4 cold ssd ref");
+
+    let ssd_engine_1 = ClefEngine::open_with_options(
+        model_dir.path(),
+        clef_engine_config(
+            4096,
+            Some(default_prefix_config(Some(cold_dir.path().to_path_buf()))),
+            8,
+        ),
+        EngineOpenOptions::default(),
+    )
+    .expect("open q4 ssd engine 1");
+    let ssd_first = ssd_engine_1
+        .decide(req_cold_ssd.clone(), Arc::clone(&no_cancel))
+        .expect("q4 ssd engine 1 first");
+    assert!(max_abs_logit_diff(&cold_ref_ssd.logits, &ssd_first.logits) <= 1e-4);
+    ssd_engine_1.shutdown();
+
+    let ssd_engine_2 = ClefEngine::open_with_options(
+        model_dir.path(),
+        clef_engine_config(
+            4096,
+            Some(default_prefix_config(Some(cold_dir.path().to_path_buf()))),
+            8,
+        ),
+        EngineOpenOptions::default(),
+    )
+    .expect("open q4 ssd engine 2");
+    let ssd_after_restart = ssd_engine_2
+        .decide(req_cold_ssd.clone(), Arc::clone(&no_cancel))
+        .expect("q4 ssd engine 2 restart");
+    assert_eq!(
+        ssd_after_restart.reuse.restored, 0,
+        "empty hot MemoryPageStore after restart must prevent uncoupled Qwen4Session restore"
+    );
+    assert!(max_abs_logit_diff(&cold_ref_ssd.logits, &ssd_after_restart.logits) <= 1e-4);
+
+    let ssd_warm = ssd_engine_2
+        .decide(req_cold_ssd, Arc::clone(&no_cancel))
+        .expect("q4 ssd engine 2 warm");
+    assert!(ssd_warm.reuse.hit);
+    assert!(max_abs_logit_diff(&cold_ref_ssd.logits, &ssd_warm.logits) <= 1e-4);
+
+    ssd_engine_2.shutdown();
+    cached_engine.shutdown();
+    cold_engine.shutdown();
+}
+
+#[test]
+fn qwen4_clef_distinct_prefix_images_never_collide_and_hit_own_salted_namespace() {
+    let model_dir = build_synthetic_qwen4_clef_dir("q4-vis-salt");
+    let cold_engine = ClefEngine::open(model_dir.path(), clef_engine_config(4096, None, 8))
+        .expect("open cold Qwen4 ClefEngine");
+    let cached_engine = ClefEngine::open(
+        model_dir.path(),
+        clef_engine_config(4096, Some(default_prefix_config(None)), 8),
+    )
+    .expect("open cached Qwen4 ClefEngine");
+
+    let img_a = make_rgb_png(32, 32, 20, 40, 220);
+    let img_b = make_rgb_png(32, 32, 230, 180, 15);
+    let shared_state = long_state_text("visstate", 24);
+    let no_cancel = Arc::new(AtomicBool::new(false));
+
+    let req_a_q1 = DecisionRequest {
+        model: "clef-2-vis".to_string(),
+        state: shared_state.clone(),
+        questions: sample_questions("va1"),
+        assets: Vec::new(),
+        images: vec![img_a.clone()],
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_b_q1 = DecisionRequest {
+        model: "clef-2-vis".to_string(),
+        state: shared_state.clone(),
+        questions: sample_questions("va1"),
+        assets: Vec::new(),
+        images: vec![img_b],
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_a_q2 = DecisionRequest {
+        model: "clef-2-vis".to_string(),
+        state: shared_state,
+        questions: sample_questions("va2"),
+        assets: Vec::new(),
+        images: vec![img_a],
+        max_length: None,
+        max_state_tokens: None,
+    };
+
+    let cold_a_q1 = cold_engine
+        .decide(req_a_q1.clone(), Arc::clone(&no_cancel))
+        .expect("cold img A q1");
+    let cold_b_q1 = cold_engine
+        .decide(req_b_q1.clone(), Arc::clone(&no_cancel))
+        .expect("cold img B q1");
+    let cold_a_q2 = cold_engine
+        .decide(req_a_q2.clone(), Arc::clone(&no_cancel))
+        .expect("cold img A q2");
+
+    // Distinct prefix images of identical dimensions must produce distinct logits.
+    let diff_ab = max_abs_logit_diff(&cold_a_q1.logits, &cold_b_q1.logits);
+    assert!(
+        diff_ab > 1e-5,
+        "distinct prefix images must produce distinct logits (got diff {diff_ab:.6e})"
+    );
+
+    // Warm Image A, then send Image B (identical `input_ids[..schema_offset]`!):
+    // Image B MUST miss Image A's namespace and match cold Image B <= 1e-4!
+    let cached_a_q1 = cached_engine
+        .decide(req_a_q1, Arc::clone(&no_cancel))
+        .expect("cached img A q1");
+    assert!(!cached_a_q1.reuse.hit);
+    assert!(max_abs_logit_diff(&cold_a_q1.logits, &cached_a_q1.logits) <= 1e-4);
+
+    let cached_b_q1 = cached_engine
+        .decide(req_b_q1, Arc::clone(&no_cancel))
+        .expect("cached img B q1");
+    assert!(
+        !cached_b_q1.reuse.hit,
+        "distinct same-size prefix image MUST NOT collide with Image A's cached prefix"
+    );
+    let diff_b = max_abs_logit_diff(&cold_b_q1.logits, &cached_b_q1.logits);
+    assert!(
+        diff_b <= 1e-4,
+        "Image B cached engine diff vs cold {diff_b:.6e} > 1e-4"
+    );
+
+    // Image A with a new question set hits Image A's visual-salted prefix cache cleanly!
+    let cached_a_q2 = cached_engine
+        .decide(req_a_q2, Arc::clone(&no_cancel))
+        .expect("cached img A q2");
+    assert!(
+        cached_a_q2.reuse.hit,
+        "Image A must hit its own salted prefix"
+    );
+    let diff_a2 = max_abs_logit_diff(&cold_a_q2.logits, &cached_a_q2.logits);
+    assert!(
+        diff_a2 <= 1e-4,
+        "Image A warm multimodal replay diff {diff_a2:.6e} > 1e-4"
+    );
+    eprintln!("qwen4_clef_visual_salt: img_ab_diff={diff_ab:.6e}, warm_a2_diff={diff_a2:.6e}");
+
+    cached_engine.shutdown();
+    cold_engine.shutdown();
+}
+
+#[test]
+fn qwen4_clef_max_images_32_and_clamped_max_length_max_state_tokens() {
+    let model_dir = build_synthetic_qwen4_clef_dir("q4-max-imgs");
+    let no_cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. Default max_images=16 refuses 17 images cleanly before GPU execution.
+    let default_engine = ClefEngine::open(model_dir.path(), clef_engine_config(4096, None, 4))
+        .expect("open default max_images=16 Qwen4 ClefEngine");
+    let img_17: Vec<Vec<u8>> = (0..17u8)
+        .map(|i| make_rgb_png(32, 32, i * 11, i * 7, 100))
+        .collect();
+    let refused_17 = default_engine.decide(
+        DecisionRequest {
+            model: "clef-2-img17".to_string(),
+            state: Value::String("inspect 17 images".to_string()),
+            questions: sample_questions("img17"),
+            assets: Vec::new(),
+            images: img_17,
+            max_length: None,
+            max_state_tokens: None,
+        },
+        Arc::clone(&no_cancel),
+    );
+    assert!(
+        matches!(
+            refused_17,
+            Err(DecisionFailure::Request(GenerationError::InvalidRequest(_)))
+        ),
+        "default max_images=16 must reject 17 images, got {refused_17:?}"
+    );
+    default_engine.shutdown();
+
+    // 2. Raised max_images=32 admits 32 images in one Qwen4 Clef forward pass.
+    let mut cfg_32 = clef_engine_config(4096, None, 4);
+    cfg_32.max_images = 32;
+    let engine_32 =
+        ClefEngine::open(model_dir.path(), cfg_32).expect("open max_images=32 Qwen4 ClefEngine");
+
+    let imgs_32: Vec<Vec<u8>> = (0..32u8)
+        .map(|i| make_rgb_png(32, 32, i.wrapping_mul(7), i.wrapping_mul(13), 80))
+        .collect();
+    let resp_32 = engine_32
+        .decide(
+            DecisionRequest {
+                model: "clef-2-img32".to_string(),
+                state: Value::String("inspect 32 images".to_string()),
+                questions: sample_questions("img32"),
+                assets: Vec::new(),
+                images: imgs_32,
+                max_length: None,
+                max_state_tokens: None,
+            },
+            Arc::clone(&no_cancel),
+        )
+        .expect("max_images=32 engine must admit 32 images");
+    assert_eq!(resp_32.answers.len(), 3);
+    assert_eq!(resp_32.output_tokens, 0);
+
+    // 3. Clamped `max_length` and `max_state_tokens` truncation.
+    let long_state = long_state_text("truncate", 40);
+    let uncapped = engine_32
+        .decide(
+            DecisionRequest {
+                model: "clef-2-trunc".to_string(),
+                state: long_state.clone(),
+                questions: sample_questions("tr"),
+                assets: Vec::new(),
+                images: Vec::new(),
+                max_length: None,
+                max_state_tokens: None,
+            },
+            Arc::clone(&no_cancel),
+        )
+        .expect("uncapped");
+    let state_capped = engine_32
+        .decide(
+            DecisionRequest {
+                model: "clef-2-trunc".to_string(),
+                state: long_state.clone(),
+                questions: sample_questions("tr"),
+                assets: Vec::new(),
+                images: Vec::new(),
+                max_length: None,
+                max_state_tokens: Some(48),
+            },
+            Arc::clone(&no_cancel),
+        )
+        .expect("max_state_tokens=48");
+    assert!(
+        state_capped.input_tokens < uncapped.input_tokens,
+        "max_state_tokens=48 must truncate state ({} < {})",
+        state_capped.input_tokens,
+        uncapped.input_tokens
+    );
+
+    let len_capped = engine_32
+        .decide(
+            DecisionRequest {
+                model: "clef-2-trunc".to_string(),
+                state: long_state.clone(),
+                questions: sample_questions("tr"),
+                assets: Vec::new(),
+                images: Vec::new(),
+                max_length: Some(uncapped.input_tokens - 64),
+                max_state_tokens: None,
+            },
+            Arc::clone(&no_cancel),
+        )
+        .expect("clamped max_length");
+    assert!(len_capped.input_tokens <= uncapped.input_tokens - 64);
+
+    // Caller `max_length` > server context clamps cleanly to server context.
+    let over_context = engine_32
+        .decide(
+            DecisionRequest {
+                model: "clef-2-trunc".to_string(),
+                state: long_state.clone(),
+                questions: sample_questions("tr"),
+                assets: Vec::new(),
+                images: Vec::new(),
+                max_length: Some(999_999),
+                max_state_tokens: None,
+            },
+            Arc::clone(&no_cancel),
+        )
+        .expect("max_length above server context clamps cleanly");
+    assert_eq!(over_context.input_tokens, uncapped.input_tokens);
+
+    // `max_length = Some(0)` is rejected cleanly.
+    let zero_len = engine_32.decide(
+        DecisionRequest {
+            model: "clef-2-trunc".to_string(),
+            state: long_state,
+            questions: sample_questions("tr"),
+            assets: Vec::new(),
+            images: Vec::new(),
+            max_length: Some(0),
+            max_state_tokens: None,
+        },
+        Arc::clone(&no_cancel),
+    );
+    assert!(matches!(
+        zero_len,
+        Err(DecisionFailure::Request(GenerationError::InvalidRequest(_)))
+    ));
+
+    engine_32.shutdown();
+}
+
+#[test]
+fn qwen4_clef_c8_burst_and_mid_chunk_cancellation_zero_qsa_leaks() {
+    let model_dir = build_synthetic_qwen4_clef_dir("q4-burst-cancel");
+
+    let no_cache_engine = ClefEngine::open(model_dir.path(), clef_engine_config(4096, None, 16))
+        .expect("open no-cache Qwen4 ClefEngine");
+    assert_eq!(no_cache_engine.kv_used_pages(), 0);
+
+    // T > 2048 so Qwen4 exercises multi-chunk prefill (`QWEN4_PREFILL_CHUNK_TOKENS = 2048`)
+    // and cross-chunk PLE read-ahead + cancellation cleanup!
+    let state_a = long_state_text("q4cohortA", 42);
+    let state_b = long_state_text("q4cohortB", 26);
+
+    let ref_a_1 = no_cache_engine
+        .decide(
+            DecisionRequest {
+                model: "clef-2-burst".to_string(),
+                state: state_a.clone(),
+                questions: sample_questions("a1"),
+                assets: Vec::new(),
+                images: Vec::new(),
+                max_length: None,
+                max_state_tokens: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("q4 ref a1");
+    assert!(
+        ref_a_1.input_tokens > 2048,
+        "expected multi-chunk Qwen4 prompt > 2048 tokens, got {}",
+        ref_a_1.input_tokens
+    );
+    assert_eq!(
+        no_cache_engine.kv_used_pages(),
+        0,
+        "Qwen4 ClefEngine must release all QSA KV pages after completion"
+    );
+
+    let ref_b_1 = no_cache_engine
+        .decide(
+            DecisionRequest {
+                model: "clef-2-burst".to_string(),
+                state: state_b.clone(),
+                questions: sample_questions("b1"),
+                assets: Vec::new(),
+                images: Vec::new(),
+                max_length: None,
+                max_state_tokens: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("q4 ref b1");
+    assert_eq!(no_cache_engine.kv_used_pages(), 0);
+
+    // Pre-cancelled request -> Cancelled + 0 leaked QSA pages.
+    let pre_res = no_cache_engine.decide(
+        DecisionRequest {
+            model: "clef-2-burst".to_string(),
+            state: state_a.clone(),
+            questions: sample_questions("precancel"),
+            assets: Vec::new(),
+            images: Vec::new(),
+            max_length: None,
+            max_state_tokens: None,
+        },
+        Arc::new(AtomicBool::new(true)),
+    );
+    assert!(matches!(
+        pre_res,
+        Err(DecisionFailure::Request(GenerationError::Cancelled))
+    ));
+    assert_eq!(no_cache_engine.kv_used_pages(), 0);
+
+    // Mid-chunk cancellation across > 2048 chunks -> 0 leaked QSA pages.
+    let mid_cancel = Arc::new(AtomicBool::new(false));
+    let mid_cancel_trigger = Arc::clone(&mid_cancel);
+    let eng_for_cancel = no_cache_engine.clone();
+    let state_for_cancel = state_a.clone();
+    let cancel_thread = thread::spawn(move || {
+        eng_for_cancel.decide(
+            DecisionRequest {
+                model: "clef-2-burst".to_string(),
+                state: state_for_cancel,
+                questions: sample_questions("midcancel"),
+                assets: Vec::new(),
+                images: Vec::new(),
+                max_length: None,
+                max_state_tokens: None,
+            },
+            mid_cancel,
+        )
+    });
+    thread::sleep(Duration::from_millis(1));
+    mid_cancel_trigger.store(true, Ordering::Release);
+    let mid_res = cancel_thread.join().expect("mid-cancel thread joined");
+    match mid_res {
+        Ok(_) | Err(DecisionFailure::Request(GenerationError::Cancelled)) => {}
+        Err(other) => panic!("unexpected error during Qwen4 mid-chunk cancel: {other}"),
+    }
+    assert_eq!(
+        no_cache_engine.kv_used_pages(),
+        0,
+        "mid-chunk cancellation must leak ZERO QSA KV pages"
+    );
+
+    // Concurrent `c = 8` mixed-cohort burst on cached Qwen4 ClefEngine (6 live + 2 cancelled).
+    let cached_engine = ClefEngine::open(
+        model_dir.path(),
+        clef_engine_config(4096, Some(default_prefix_config(None)), 16),
+    )
+    .expect("open cached Qwen4 ClefEngine");
+
+    let mut handles = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        let eng = cached_engine.clone();
+        let is_cancel = idx == 3 || idx == 6;
+        let is_cohort_a = idx % 2 == 0;
+        let req = DecisionRequest {
+            model: "clef-2-burst".to_string(),
+            state: if is_cohort_a {
+                state_a.clone()
+            } else {
+                state_b.clone()
+            },
+            questions: sample_questions(if is_cohort_a { "a1" } else { "b1" }),
+            assets: Vec::new(),
+            images: Vec::new(),
+            max_length: None,
+            max_state_tokens: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flip = Arc::clone(&cancel);
+        if is_cancel {
+            if idx == 3 {
+                cancel_flip.store(true, Ordering::Release);
+            } else {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(2));
+                    cancel_flip.store(true, Ordering::Release);
+                });
+            }
+        }
+        handles.push((
+            idx,
+            is_cancel,
+            is_cohort_a,
+            thread::spawn(move || eng.decide(req, cancel)),
+        ));
+    }
+
+    let mut live_hits = 0usize;
+    let mut max_burst_diff = 0.0_f32;
+    for (idx, is_cancel, is_cohort_a, handle) in handles {
+        let res = handle.join().expect("worker thread must not panic");
+        if is_cancel {
+            match res {
+                Ok(resp) => {
+                    let expected = if is_cohort_a { &ref_a_1 } else { &ref_b_1 };
+                    assert!(max_abs_logit_diff(&expected.logits, &resp.logits) <= 1e-4);
+                }
+                Err(DecisionFailure::Request(GenerationError::Cancelled)) => {}
+                Err(other) => panic!("cancelled slot {idx} unexpected error: {other}"),
+            }
+        } else {
+            let resp = res.unwrap_or_else(|e| panic!("live slot {idx} failed: {e}"));
+            let expected = if is_cohort_a { &ref_a_1 } else { &ref_b_1 };
+            let diff = max_abs_logit_diff(&expected.logits, &resp.logits);
+            max_burst_diff = max_burst_diff.max(diff);
+            assert!(
+                diff <= 1e-4,
+                "live slot {idx} Qwen4 burst logit diff {diff:.6e} > 1e-4"
+            );
+            if resp.reuse.hit {
+                live_hits += 1;
+            }
+        }
+    }
+    assert!(
+        live_hits >= 4,
+        "expected >= 4 shared-state 4-track hits across Qwen4 c=8 burst, got {live_hits}"
+    );
+    assert_eq!(
+        cached_engine.kv_used_pages(),
+        0,
+        "cached Qwen4 ClefEngine must leak ZERO QSA KV pages after c=8 burst"
+    );
+    eprintln!(
+        "qwen4_clef_c8_burst: live_hits={live_hits}/6, max_burst_logit_diff={max_burst_diff:.6e}"
     );
 
     cached_engine.shutdown();
