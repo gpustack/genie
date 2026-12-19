@@ -39,11 +39,12 @@ pub use hc::{
 };
 pub use model::{
     compute_chunk_prefix_ids, required_qwen4_kernels, GdnInt8SnapshotEntry, GdnSnapshotEntry,
-    PleSnapshotEntry, QsaIndexerFormat, QsaIndexerSnapshotState, QsaKvChunk, QsaSnapshotEntry,
-    Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4GpuCaptureHostMeta, Qwen4GpuStateCapture,
-    Qwen4GpuTreeBuffers, Qwen4Model, Qwen4ModelError, Qwen4ResidentBytes, Qwen4RuntimeOptions,
-    Qwen4Session, Qwen4SessionSnapshot, Qwen4Spec1SyncLane, Qwen4SpecLaneInput, Qwen4SpecTreeSpec,
-    Qwen4VocabHead, Qwen4VocabularyParts, VisionInjection, QWEN4_KV_CHUNK_TOKENS,
+    GpuVisionSpan, PleSnapshotEntry, QsaIndexerFormat, QsaIndexerSnapshotState, QsaKvChunk,
+    QsaSnapshotEntry, Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4GpuCaptureHostMeta,
+    Qwen4GpuStateCapture, Qwen4GpuTreeBuffers, Qwen4InLoopCheckpoint, Qwen4Model, Qwen4ModelError,
+    Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot,
+    Qwen4Spec1SyncLane, Qwen4SpecLaneInput, Qwen4SpecTreeSpec, Qwen4VisionInput, Qwen4VocabHead,
+    Qwen4VocabularyParts, VisionInjection, QWEN4_KV_CHUNK_TOKENS, QWEN4_PREFILL_CHUNK_TOKENS,
 };
 pub use ple::{
     build_layer_multipliers, encode_ple_residual_gpu, find_nth_prime_after, is_prime,
@@ -72,7 +73,8 @@ pub use vision::{
     build_2d_axial_positions, build_cu_seqlens, gelu_exact, gelu_tanh,
     interpolate_position_embedding, normalize_patch_embed_weight, required_vision_kernels,
     transpose_conv3d_channels_last_bf16, vision_forward_cpu, Qwen4VisionCpuWeights,
-    Qwen4VisionError, Qwen4VisionTower, VisionBlockCpuWeights, VisionGrid, VISION_NORM_EPS,
+    Qwen4VisionError, Qwen4VisionScratchArena, Qwen4VisionTower, VisionBlockCpuWeights, VisionGrid,
+    VISION_NORM_EPS,
 };
 pub use weights::{
     bf16_to_f32, cast_metadata_to_bf16, expand_g128_metadata_to_g64_bf16, f16_to_f32,

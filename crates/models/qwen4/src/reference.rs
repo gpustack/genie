@@ -717,6 +717,35 @@ impl Qwen4CpuModel {
         cache: &mut Qwen4CpuCache,
     ) -> Result<Vec<f32>, ReferenceError> {
         let tokens = input_ids.len();
+        let h = self.config.hidden_size;
+        let final_hidden = self.forward_post_hc_with_vision_embeddings(
+            input_ids,
+            positions,
+            vision_overrides,
+            cache,
+        )?;
+        let logits = matmul_nt_cpu(
+            &final_hidden,
+            &self.lm_head,
+            tokens,
+            self.config.vocab_size,
+            h,
+        );
+        Ok(logits)
+    }
+
+    /// Execute a full prefill or incremental decode forward pass through all
+    /// decoder layers and the final `MixOnly` `hyper_connection_mixer`,
+    /// advancing `cache` in place and returning `[tokens, hidden_size]` FP32
+    /// post-HC hidden states without projecting `lm_head`.
+    pub fn forward_post_hc_with_vision_embeddings(
+        &self,
+        input_ids: &[u32],
+        positions: Option<&[[i32; 3]]>,
+        vision_overrides: Option<(&[usize], &[f32])>,
+        cache: &mut Qwen4CpuCache,
+    ) -> Result<Vec<f32>, ReferenceError> {
+        let tokens = input_ids.len();
         if tokens == 0 {
             return Err(ReferenceError::InvalidShape {
                 context: "Qwen4CpuModel::forward",
@@ -843,18 +872,10 @@ impl Qwen4CpuModel {
             hyper = hc_inject_cpu(&hyper, &mlp_branch, &mlp_inject, tokens, hc_count, h)?;
         }
 
-        // 3. Final MixOnly hyper-connection mixer -> lm_head.
+        // 3. Final MixOnly hyper-connection mixer.
         let final_hidden = hc_mix_cpu(&self.hyper_connection_mixer, &hyper, tokens)?.mixed;
         cache.position_offset += tokens;
-
-        let logits = matmul_nt_cpu(
-            &final_hidden,
-            &self.lm_head,
-            tokens,
-            self.config.vocab_size,
-            h,
-        );
-        Ok(logits)
+        Ok(final_hidden)
     }
 }
 

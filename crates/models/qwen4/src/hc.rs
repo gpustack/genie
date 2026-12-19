@@ -548,6 +548,7 @@ pub(crate) fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
+#[cfg(all(test, feature = "device-tests"))]
 pub(crate) fn u32_to_le_bytes(vals: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -560,6 +561,7 @@ pub(crate) fn buffer_from_f32(device: &Device, vals: &[f32]) -> Result<Buffer, G
     device.buffer_from_bytes(&f32_to_le_bytes(vals))
 }
 
+#[cfg(all(test, feature = "device-tests"))]
 pub(crate) fn buffer_from_u32(device: &Device, vals: &[u32]) -> Result<Buffer, GpuError> {
     device.buffer_from_bytes(&u32_to_le_bytes(vals))
 }

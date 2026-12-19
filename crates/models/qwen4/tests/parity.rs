@@ -35,16 +35,19 @@ use serde_json::{json, Map, Value};
 #[cfg(feature = "device-tests")]
 use metal::kv_pool::KvFormat;
 #[cfg(feature = "device-tests")]
-use metal::nn::ActivationFormat;
+use metal::nn::loop_ops::encode_copy_f32;
 #[cfg(feature = "device-tests")]
-use qwen4::model::{
-    QsaIndexerFormat, QsaIndexerSnapshotState, Qwen4ChunkedSnapshot, Qwen4InLoopCheckpoint,
-    Qwen4Model, Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection,
-};
+use metal::nn::{ActivationFormat, Buffer, GpuError};
 #[cfg(feature = "device-tests")]
 use qwen4::reference::compare_logits;
 #[cfg(feature = "device-tests")]
 use qwen4::vision::{vision_forward_cpu, VisionGrid};
+#[cfg(feature = "device-tests")]
+use qwen4::{
+    GpuVisionSpan, QsaIndexerFormat, QsaIndexerSnapshotState, Qwen4ChunkedSnapshot,
+    Qwen4InLoopCheckpoint, Qwen4Model, Qwen4ModelError, Qwen4RuntimeOptions, Qwen4SessionSnapshot,
+    Qwen4VisionInput, Qwen4VisionScratchArena, VisionInjection, QWEN4_PREFILL_CHUNK_TOKENS,
+};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -4657,4 +4660,941 @@ fn zero_split_multi_checkpoint_prefill_matches_split_passes_and_cpu() {
             }
         }
     }
+}
+
+#[cfg(feature = "device-tests")]
+fn read_buffer_f32(buf: &Buffer, count: usize) -> Result<Vec<f32>, GpuError> {
+    buf.read_range_f32(0, count)
+}
+
+#[cfg(feature = "device-tests")]
+fn max_abs_diff_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[cfg(feature = "device-tests")]
+fn cpu_matmul_nt(x: &[f32], w: &[f32], rows: usize, out_f: usize, in_f: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * out_f];
+    for r in 0..rows {
+        let xr = &x[r * in_f..(r + 1) * in_f];
+        for o in 0..out_f {
+            let wr = &w[o * in_f..(o + 1) * in_f];
+            let mut acc = 0.0f64;
+            for c in 0..in_f {
+                acc += f64::from(xr[c]) * f64::from(wr[c]);
+            }
+            out[r * out_f + o] = acc as f32;
+        }
+    }
+    out
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn skip_lm_head_repack_preserves_row_major_lm_head_and_saves_mxu_bytes() {
+    let fx = build_synthetic_checkpoint(
+        "skip_lm_head_repack_q4g64",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q4,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        true,
+        false,
+    );
+    let h = fx.cpu_model.config.hidden_size;
+    let vocab = fx.cpu_model.config.vocab_size;
+
+    let mut model_default =
+        Qwen4Model::open(fx.dir.path(), Qwen4RuntimeOptions::default()).unwrap();
+    let model_decision = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default().with_skip_lm_head_repack(true),
+    )
+    .unwrap();
+
+    let supports_mxu = model_default.device().supports_w4a8_mxu();
+    if supports_mxu {
+        assert!(
+            model_default.is_lm_head_repacked(),
+            "default Q4G64 Qwen4Model must MXU-repack lm_head on Apple10"
+        );
+        assert!(
+            !model_decision.is_lm_head_repacked(),
+            "skip_lm_head_repack=true must keep lm_head in row-major storage"
+        );
+        assert!(
+            model_default.is_hyper_connection_mixer_mxu(),
+            "default model must MXU-repack hyper_connection_mixer"
+        );
+        assert!(
+            model_decision.is_hyper_connection_mixer_mxu(),
+            "skip_lm_head_repack=true must NOT skip hyper_connection_mixer MXU repacking"
+        );
+    } else {
+        assert!(!model_default.is_lm_head_repacked());
+        assert!(!model_decision.is_lm_head_repacked());
+    }
+
+    let gather_tokens: [u32; 4] = [0, (vocab - 1) as u32, 7, 42];
+    let mut tok_buf_default = model_default
+        .device()
+        .buffer(gather_tokens.len() * std::mem::size_of::<u32>())
+        .unwrap();
+    tok_buf_default.write_u32(&gather_tokens).unwrap();
+    let out_buf_default = model_default
+        .device()
+        .buffer(gather_tokens.len() * h * std::mem::size_of::<f32>())
+        .unwrap();
+
+    let default_gather_res = {
+        let enc = model_default.device().encode().unwrap();
+        let res = model_default.encode_lm_head_gather(
+            &enc,
+            &tok_buf_default,
+            &out_buf_default,
+            gather_tokens.len(),
+        );
+        if res.is_ok() {
+            enc.finish().unwrap();
+        }
+        res
+    };
+    if supports_mxu {
+        assert!(
+            matches!(default_gather_res, Err(GpuError::Encode(_))),
+            "encode_lm_head_gather on MXU-repacked lm_head must return Err(GpuError::Encode), got {default_gather_res:?}"
+        );
+    } else {
+        assert!(default_gather_res.is_ok());
+    }
+
+    let mut tok_buf_dec = model_decision
+        .device()
+        .buffer(gather_tokens.len() * std::mem::size_of::<u32>())
+        .unwrap();
+    tok_buf_dec.write_u32(&gather_tokens).unwrap();
+    let out_buf_dec = model_decision
+        .device()
+        .buffer(gather_tokens.len() * h * std::mem::size_of::<f32>())
+        .unwrap();
+    {
+        let enc = model_decision.device().encode().unwrap();
+        model_decision
+            .encode_lm_head_gather(&enc, &tok_buf_dec, &out_buf_dec, gather_tokens.len())
+            .expect("decision mode encode_lm_head_gather must succeed");
+        enc.finish().unwrap();
+    }
+    let gathered = read_buffer_f32(&out_buf_dec, gather_tokens.len() * h).unwrap();
+    let mut expected = Vec::with_capacity(gather_tokens.len() * h);
+    for &t in &gather_tokens {
+        let idx = t as usize;
+        expected.extend_from_slice(&fx.cpu_model.lm_head[idx * h..(idx + 1) * h]);
+    }
+    let diff = max_abs_diff_f32(&gathered, &expected);
+    assert!(
+        diff <= 1e-6,
+        "decision mode Q4G64 lm_head gather max_abs_diff={diff}"
+    );
+
+    // Generative backward compatibility check on model_default.
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 5 + 3) % vocab as u32).collect();
+    let mut sess = model_default.create_session(64).unwrap();
+    let gpu_logits = model_default
+        .forward_prefill_last(&mut sess, &prompt, None, None)
+        .unwrap();
+    let mut cpu_cache = Qwen4CpuCache::new(&fx.cpu_model.config).unwrap();
+    let cpu_logits = fx.cpu_model.forward(&prompt, None, &mut cpu_cache).unwrap();
+    let cpu_last = &cpu_logits[(prompt.len() - 1) * vocab..];
+    let (logit_diff, argmax_ok) = compare_logits(&gpu_logits, cpu_last, vocab);
+    assert!(
+        argmax_ok && logit_diff < 0.05,
+        "default generative forward_prefill_last regression: max_diff={logit_diff}, argmax_ok={argmax_ok}"
+    );
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn encode_lm_head_gather_all_five_dtypes_exact_parity() {
+    let cases: [(&str, LinearWeightMode); 6] = [
+        ("bf16", LinearWeightMode::Bf16),
+        (
+            "q4g64",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q4,
+                group_size: 64,
+            },
+        ),
+        (
+            "q5g64",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q5,
+                group_size: 64,
+            },
+        ),
+        (
+            "q6g64",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q6,
+                group_size: 64,
+            },
+        ),
+        (
+            "q8g64",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q8,
+                group_size: 64,
+            },
+        ),
+        (
+            "q8g128",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q8,
+                group_size: 128,
+            },
+        ),
+    ];
+
+    for (label, mode) in cases {
+        let fx = build_synthetic_checkpoint(
+            &format!("lm_head_gather_{label}"),
+            mode,
+            MoeStorageKind::SwitchMlp,
+            true,
+            false,
+        );
+        let h = fx.cpu_model.config.hidden_size;
+        let vocab = fx.cpu_model.config.vocab_size;
+
+        let model = Qwen4Model::open(
+            fx.dir.path(),
+            Qwen4RuntimeOptions::default().with_skip_lm_head_repack(true),
+        )
+        .unwrap();
+        assert!(
+            !model.is_lm_head_repacked(),
+            "{label}: lm_head must stay row-major with skip_lm_head_repack=true"
+        );
+
+        let tokens: [u32; 6] = [0, (vocab - 1) as u32, 7, 7, 13, 42];
+        let mut tok_buf = model
+            .device()
+            .buffer(tokens.len() * std::mem::size_of::<u32>())
+            .unwrap();
+        tok_buf.write_u32(&tokens).unwrap();
+        let out_buf = model
+            .device()
+            .buffer(tokens.len() * h * std::mem::size_of::<f32>())
+            .unwrap();
+
+        {
+            let enc = model.device().encode().unwrap();
+            model
+                .encode_lm_head_gather(&enc, &tok_buf, &out_buf, tokens.len())
+                .unwrap_or_else(|e| panic!("{label}: encode_lm_head_gather failed: {e}"));
+            enc.finish().unwrap();
+        }
+        let gathered = read_buffer_f32(&out_buf, tokens.len() * h).unwrap();
+
+        let mut expected_lm_head = Vec::with_capacity(tokens.len() * h);
+        let mut embed_rows = Vec::with_capacity(tokens.len() * h);
+        for &tok in &tokens {
+            let idx = tok as usize;
+            expected_lm_head.extend_from_slice(&fx.cpu_model.lm_head[idx * h..(idx + 1) * h]);
+            embed_rows.extend_from_slice(&fx.cpu_model.embed_tokens[idx * h..(idx + 1) * h]);
+        }
+
+        let diff_lm_head = max_abs_diff_f32(&gathered, &expected_lm_head);
+        assert!(
+            diff_lm_head <= 1e-6,
+            "{label}: gathered lm_head max_abs_diff={diff_lm_head} (expected <= 1e-6)"
+        );
+        let diff_embed = max_abs_diff_f32(&gathered, &embed_rows);
+        assert!(
+            diff_embed > 0.05,
+            "{label}: gathered rows too close to embed_tokens (diff={diff_embed}); expected distinct lm_head"
+        );
+
+        // Negative assertions: rows == 0 and undersized output buffer return Err(GpuError::Encode).
+        let short_out = model
+            .device()
+            .buffer((tokens.len() * h - 1) * std::mem::size_of::<f32>())
+            .unwrap();
+        let enc = model.device().encode().unwrap();
+        let err_zero = model.encode_lm_head_gather(&enc, &tok_buf, &out_buf, 0);
+        assert!(
+            matches!(err_zero, Err(GpuError::Encode(_))),
+            "{label}: rows=0 must return Err(GpuError::Encode), got {err_zero:?}"
+        );
+        let err_short = model.encode_lm_head_gather(&enc, &tok_buf, &short_out, tokens.len());
+        assert!(
+            matches!(
+                err_short,
+                Err(GpuError::RangeOutOfBounds { .. } | GpuError::Encode(_))
+            ),
+            "{label}: short out buffer must return Err(RangeOutOfBounds|Encode), got {err_short:?}"
+        );
+        drop(enc);
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn forward_prefill_post_hc_with_tail_matches_cpu_and_full_forward_across_regimes() {
+    assert_eq!(QWEN4_PREFILL_CHUNK_TOKENS, 2048);
+
+    for (label, mode) in [
+        ("bf16", LinearWeightMode::Bf16),
+        (
+            "q4g64",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q4,
+                group_size: 64,
+            },
+        ),
+    ] {
+        let fx = build_synthetic_checkpoint(
+            &format!("post_hc_regimes_{label}"),
+            mode,
+            MoeStorageKind::SwitchMlp,
+            true,
+            false,
+        );
+        let h = fx.cpu_model.config.hidden_size;
+        let vocab = fx.cpu_model.config.vocab_size;
+
+        let mut model_decision = Qwen4Model::open(
+            fx.dir.path(),
+            Qwen4RuntimeOptions::default().with_skip_lm_head_repack(true),
+        )
+        .unwrap();
+        let mut model_full =
+            Qwen4Model::open(fx.dir.path(), Qwen4RuntimeOptions::default()).unwrap();
+        let initial_logit_rows = model_decision.scratch_logit_rows();
+        assert_eq!(initial_logit_rows, 16);
+
+        // Regime sweep covering M=1, M<=16, M<=64 W4A16 HC, and M>64 Apple10 RawBf16Act BF16 pipeline.
+        for &rows in &[1usize, 7, 32, 64, 96] {
+            let tokens: Vec<u32> = (0..rows).map(|i| ((i * 11 + 5) % vocab) as u32).collect();
+
+            let mut cpu_cache = Qwen4CpuCache::new(&fx.cpu_model.config).unwrap();
+            let cpu_hidden = fx
+                .cpu_model
+                .forward_post_hc_with_vision_embeddings(&tokens, None, None, &mut cpu_cache)
+                .unwrap();
+
+            let mut sess_dec = model_decision.create_session(256).unwrap();
+            let dst_buf = model_decision
+                .device()
+                .buffer(rows * h * std::mem::size_of::<f32>())
+                .unwrap();
+            let tail_copy_buf = model_decision
+                .device()
+                .buffer(rows * h * std::mem::size_of::<f32>())
+                .unwrap();
+
+            model_decision
+                .forward_prefill_post_hc_with_tail(
+                    &mut sess_dec,
+                    &tokens,
+                    None,
+                    None,
+                    &dst_buf,
+                    0,
+                    None,
+                    |enc, dst_view| {
+                        encode_copy_f32(enc, dst_view, &tail_copy_buf, rows * h)?;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(sess_dec.seq_len(), rows);
+            assert_eq!(
+                model_decision.scratch_logit_rows(),
+                initial_logit_rows,
+                "{label} rows={rows}: skip_lm_head must NOT grow logits_out scratch"
+            );
+
+            let gpu_hidden = read_buffer_f32(&dst_buf, rows * h).unwrap();
+            let tail_copied = read_buffer_f32(&tail_copy_buf, rows * h).unwrap();
+            assert_eq!(
+                max_abs_diff_f32(&gpu_hidden, &tail_copied),
+                0.0,
+                "{label} rows={rows}: tail closure must see exact dst_view in same command buffer"
+            );
+
+            // Direct GPU-to-GPU post-HC hidden parity against full forward_prefill using external capture.
+            let last_layer = model_full.text_config().num_hidden_layers - 1;
+            let cap_buf = model_full
+                .device()
+                .buffer(rows * h * std::mem::size_of::<f32>())
+                .unwrap();
+            let cap_view = model_full
+                .device()
+                .buffer_view(&cap_buf, 0, cap_buf.len())
+                .unwrap();
+            model_full
+                .configure_external_capture_slots(&[last_layer], rows, vec![cap_view])
+                .unwrap();
+            let mut sess_cap = model_full.create_session(256).unwrap();
+            let full_logits = model_full
+                .forward_prefill(&mut sess_cap, &tokens, None, None)
+                .unwrap();
+            let cap_hidden = read_buffer_f32(&cap_buf, rows * h).unwrap();
+            model_full.set_external_capture_enabled(false);
+            let gpu_vs_gpu_diff = max_abs_diff_f32(&gpu_hidden, &cap_hidden);
+            assert!(
+                gpu_vs_gpu_diff <= 1e-5,
+                "{label} rows={rows}: post-HC dst_view vs full forward_prefill captured hidden diff={gpu_vs_gpu_diff}"
+            );
+
+            // Compare directly against CPU post-HC hidden states.
+            let hidden_cpu_diff = max_abs_diff_f32(&gpu_hidden, &cpu_hidden);
+            let hidden_cpu_cos = min_row_cosine(&gpu_hidden, &cpu_hidden, h);
+            let projected_logits =
+                cpu_matmul_nt(&gpu_hidden, &fx.cpu_model.lm_head, rows, vocab, h);
+            let (proj_diff, proj_argmax) = compare_logits(&projected_logits, &full_logits, vocab);
+            let proj_cos = min_row_cosine(&projected_logits, &full_logits, vocab);
+            // Compute average per-row cosine against CPU to distinguish single-token
+            // discrete MoE/QSA top-k tie-breaks on synthetic random weights from drift.
+            let mean_cpu_cos: f64 = gpu_hidden
+                .chunks_exact(h)
+                .zip(cpu_hidden.chunks_exact(h))
+                .map(|(a, b)| min_row_cosine(a, b, h))
+                .sum::<f64>()
+                / (rows as f64);
+            eprintln!(
+                "[T2 Test #4] {label} rows={rows}: gpu_vs_full_hidden={gpu_vs_gpu_diff:.3e}, gpu_vs_cpu_hidden={hidden_cpu_diff:.3e} (min_cos={hidden_cpu_cos:.6}, mean_cos={mean_cpu_cos:.6}), proj_vs_full_logits={proj_diff:.3e} (cos={proj_cos:.6}, argmax={proj_argmax})"
+            );
+            if matches!(mode, LinearWeightMode::Bf16) {
+                if rows <= 32 {
+                    assert!(
+                        hidden_cpu_diff <= 1e-2 && hidden_cpu_cos >= 0.9999,
+                        "{label} rows={rows}: GPU post-HC vs CPU post-HC max_abs_diff={hidden_cpu_diff}, min_cos={hidden_cpu_cos}"
+                    );
+                } else {
+                    assert!(
+                        hidden_cpu_cos >= 0.999 && mean_cpu_cos >= 0.9999,
+                        "{label} rows={rows}: GPU post-HC vs CPU post-HC min_cos={hidden_cpu_cos}, mean_cos={mean_cpu_cos}"
+                    );
+                }
+            } else if rows <= 64 {
+                assert!(
+                    hidden_cpu_diff <= 1e-2 && hidden_cpu_cos >= 0.9999,
+                    "{label} rows={rows}: GPU post-HC vs CPU post-HC max_abs_diff={hidden_cpu_diff}, min_cos={hidden_cpu_cos}"
+                );
+            } else {
+                assert!(
+                    mean_cpu_cos >= 0.999 && hidden_cpu_cos >= 0.98,
+                    "{label} rows={rows}: GPU post-HC vs CPU post-HC min_cos={hidden_cpu_cos}, mean_cos={mean_cpu_cos}"
+                );
+            }
+            assert!(
+                proj_argmax && proj_cos >= 0.9999 && proj_diff <= 5e-3,
+                "{label} rows={rows}: projected post-HC logits vs forward_prefill diff={proj_diff} (cos={proj_cos}, argmax={proj_argmax})"
+            );
+        }
+
+        // Negative bounds check: undersized dst buffer returns InvalidShape without mutating session.
+        let mut sess_neg = model_decision.create_session(256).unwrap();
+        let short_dst = model_decision
+            .device()
+            .buffer(3 * h * std::mem::size_of::<f32>())
+            .unwrap();
+        let err = model_decision.forward_prefill_post_hc_with_tail(
+            &mut sess_neg,
+            &[1, 2, 3, 4],
+            None,
+            None,
+            &short_dst,
+            0,
+            None,
+            |_, _| Ok(()),
+        );
+        assert!(matches!(err, Err(Qwen4ModelError::InvalidShape { .. })));
+        assert_eq!(sess_neg.seq_len(), 0);
+
+        // Multi-chunk [0..64] + [64..140] with PLE read-ahead + Qwen4GpuStateCapture -> restore_chunked parity.
+        let total = 140usize;
+        let split = 64usize;
+        let all_tokens: Vec<u32> = (0..total).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+
+        let mut sess_chunked = model_decision.create_session(256).unwrap();
+        let mut cap = model_decision.allocate_gpu_state_capture().unwrap();
+        cap.prepare_qsa_capture(model_decision.device(), &sess_chunked, 0, split)
+            .unwrap();
+        let combined_dst = model_decision
+            .device()
+            .buffer(total * h * std::mem::size_of::<f32>())
+            .unwrap();
+
+        model_decision.schedule_next_chunk_ple_readahead(&all_tokens[split..]);
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut sess_chunked,
+                &all_tokens[..split],
+                None,
+                None,
+                &combined_dst,
+                0,
+                Some(&cap),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let meta = sess_chunked
+            .capture_gpu_host_meta(Vec::new(), Vec::new())
+            .unwrap();
+        let (snap, i8_opt) = cap.materialize_chunked(&meta).unwrap();
+        assert!(i8_opt.is_none(), "exact FP32 capture must not quantize GDN");
+
+        model_decision.cancel_ple_chunk_readahead();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut sess_chunked,
+                &all_tokens[split..],
+                None,
+                None,
+                &combined_dst,
+                split,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let chunked_hidden = read_buffer_f32(&combined_dst, total * h).unwrap();
+
+        // Restore snapshot into fresh session and run tail [64..140].
+        let mut sess_restored = model_decision.create_session(256).unwrap();
+        sess_restored.restore_chunked(&snap, None).unwrap();
+        let tail_dst = model_decision
+            .device()
+            .buffer((total - split) * h * std::mem::size_of::<f32>())
+            .unwrap();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut sess_restored,
+                &all_tokens[split..],
+                None,
+                None,
+                &tail_dst,
+                0,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let restored_tail = read_buffer_f32(&tail_dst, (total - split) * h).unwrap();
+        let snap_diff = max_abs_diff_f32(&restored_tail, &chunked_hidden[split * h..]);
+        assert!(
+            snap_diff <= 1e-5,
+            "{label}: restored snapshot tail vs continuous chunked tail max_abs_diff={snap_diff}"
+        );
+
+        // Also check M <= 64 vs M > 64 crossover (for T6 diagnostics):
+        // Compare unsplit [0..96] (M=96 > 64) vs [0..32] + [32..96] (M=64 <= 64) and [0..32] + [32..100] (M=68 > 64).
+        let tokens_100: Vec<u32> = (0..100).map(|i| ((i * 13 + 2) % vocab) as u32).collect();
+        let mut s_unsplit_96 = model_decision.create_session(256).unwrap();
+        let b_unsplit_96 = model_decision
+            .device()
+            .buffer(96 * h * std::mem::size_of::<f32>())
+            .unwrap();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut s_unsplit_96,
+                &tokens_100[..96],
+                None,
+                None,
+                &b_unsplit_96,
+                0,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let h_unsplit_96 = read_buffer_f32(&b_unsplit_96, 96 * h).unwrap();
+
+        let mut s_split_64 = model_decision.create_session(256).unwrap();
+        let b_split_64 = model_decision
+            .device()
+            .buffer(96 * h * std::mem::size_of::<f32>())
+            .unwrap();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut s_split_64,
+                &tokens_100[..32],
+                None,
+                None,
+                &b_split_64,
+                0,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut s_split_64,
+                &tokens_100[32..96],
+                None,
+                None,
+                &b_split_64,
+                32,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let h_split_64 = read_buffer_f32(&b_split_64, 96 * h).unwrap();
+        let cross_diff_64 = max_abs_diff_f32(&h_unsplit_96[32 * h..], &h_split_64[32 * h..]);
+
+        let mut s_unsplit_100 = model_decision.create_session(256).unwrap();
+        let b_unsplit_100 = model_decision
+            .device()
+            .buffer(100 * h * std::mem::size_of::<f32>())
+            .unwrap();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut s_unsplit_100,
+                &tokens_100,
+                None,
+                None,
+                &b_unsplit_100,
+                0,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let h_unsplit_100 = read_buffer_f32(&b_unsplit_100, 100 * h).unwrap();
+
+        let mut s_split_68 = model_decision.create_session(256).unwrap();
+        let b_split_68 = model_decision
+            .device()
+            .buffer(100 * h * std::mem::size_of::<f32>())
+            .unwrap();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut s_split_68,
+                &tokens_100[..32],
+                None,
+                None,
+                &b_split_68,
+                0,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        model_decision
+            .forward_prefill_post_hc_with_tail(
+                &mut s_split_68,
+                &tokens_100[32..100],
+                None,
+                None,
+                &b_split_68,
+                32,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let h_split_68 = read_buffer_f32(&b_split_68, 100 * h).unwrap();
+        let same_regime_diff_68 = max_abs_diff_f32(&h_unsplit_100[32 * h..], &h_split_68[32 * h..]);
+        eprintln!(
+            "[T2 crossover observation] {label}: unsplit(96) vs 32+64(<=64) max_abs_diff={cross_diff_64:.6e}, unsplit(100) vs 32+68(>64) max_abs_diff={same_regime_diff_68:.6e}"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn forward_prefill_post_hc_gpu_vision_spans_multi_image_parity() {
+    let fx = build_synthetic_checkpoint(
+        "post_hc_gpu_vision_spans",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        true,
+        true,
+    );
+    let h = fx.cpu_model.config.hidden_size;
+    let vis_cfg = fx.vision_cfg.as_ref().unwrap();
+    let vis_cpu = fx.vision_cpu.as_ref().unwrap();
+    let patch_dim = vis_cfg.patch_dim().unwrap();
+
+    let mut model = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default().with_skip_lm_head_repack(true),
+    )
+    .unwrap();
+    let mut arena = Qwen4VisionScratchArena::new();
+
+    let g0 = VisionGrid::new(1, 4, 4, vis_cfg.spatial_merge_size).unwrap();
+    let g1 = VisionGrid::new(1, 2, 4, vis_cfg.spatial_merge_size).unwrap();
+    let p0 = det_vec(g0.patch_rows() * patch_dim, 4101, 0.5);
+    let p1 = det_vec(g1.patch_rows() * patch_dim, 4102, 0.5);
+
+    let (buf0, rows0) = model
+        .encode_vision_patches_to_buffer_with_arena(&mut arena, &p0, &[g0])
+        .unwrap();
+    let (buf1, rows1) = model
+        .encode_vision_patches_to_buffer_with_arena(&mut arena, &p1, &[g1])
+        .unwrap();
+    assert_eq!(rows0, 4);
+    assert_eq!(rows1, 2);
+
+    let host_vis0 = read_buffer_f32(&buf0, rows0 * h).unwrap();
+    let host_vis1 = read_buffer_f32(&buf1, rows1 * h).unwrap();
+
+    // Build a 14-token multimodal prompt: [text, text, img0(4), text, text, img1(2), text, text, text, text]
+    let img_tok = model.config().image_token_id;
+    let input_ids: Vec<u32> = vec![
+        5, 6, img_tok, img_tok, img_tok, img_tok, 7, 8, img_tok, img_tok, 9, 10, 11, 12,
+    ];
+    let positions: Vec<[i32; 3]> = vec![
+        [0, 0, 0],
+        [1, 1, 1],
+        [2, 2, 2],
+        [2, 2, 3],
+        [2, 3, 2],
+        [2, 3, 3],
+        [4, 4, 4],
+        [5, 5, 5],
+        [6, 6, 6],
+        [6, 6, 7],
+        [8, 8, 8],
+        [9, 9, 9],
+        [10, 10, 10],
+        [11, 11, 11],
+    ];
+
+    let spans = [
+        GpuVisionSpan {
+            features: &buf0,
+            feature_row_offset: 0,
+            dst_token_offset: 2,
+            rows: rows0,
+        },
+        GpuVisionSpan {
+            features: &buf1,
+            feature_row_offset: 0,
+            dst_token_offset: 8,
+            rows: rows1,
+        },
+    ];
+
+    let mut sess_gpu_spans = model.create_session(64).unwrap();
+    let dst_gpu_spans = model
+        .device()
+        .buffer(input_ids.len() * h * std::mem::size_of::<f32>())
+        .unwrap();
+    model
+        .forward_prefill_post_hc_with_tail(
+            &mut sess_gpu_spans,
+            &input_ids,
+            Some(&positions),
+            Some(Qwen4VisionInput::GpuSpans(&spans)),
+            &dst_gpu_spans,
+            0,
+            None,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let hidden_gpu_spans = read_buffer_f32(&dst_gpu_spans, input_ids.len() * h).unwrap();
+
+    // Host(VisionInjection) path with identical GPU vision features must be bit-for-bit identical.
+    let mut host_indices = Vec::new();
+    let mut host_embs = Vec::new();
+    for i in 0..rows0 {
+        host_indices.push(2 + i);
+    }
+    host_embs.extend_from_slice(&host_vis0);
+    for i in 0..rows1 {
+        host_indices.push(8 + i);
+    }
+    host_embs.extend_from_slice(&host_vis1);
+
+    let mut sess_host_vis = model.create_session(64).unwrap();
+    let dst_host_vis = model
+        .device()
+        .buffer(input_ids.len() * h * std::mem::size_of::<f32>())
+        .unwrap();
+    model
+        .forward_prefill_post_hc_with_tail(
+            &mut sess_host_vis,
+            &input_ids,
+            Some(&positions),
+            Some(Qwen4VisionInput::Host(VisionInjection {
+                token_indices: &host_indices,
+                embeddings: &host_embs,
+            })),
+            &dst_host_vis,
+            0,
+            None,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let hidden_host_vis = read_buffer_f32(&dst_host_vis, input_ids.len() * h).unwrap();
+
+    assert_eq!(
+        max_abs_diff_f32(&hidden_gpu_spans, &hidden_host_vis),
+        0.0,
+        "GpuSpans vs Host(VisionInjection) must be bit-for-bit identical"
+    );
+
+    // Compare against CPU reference using CPU vision tower features.
+    let cpu_vis0 = vision_forward_cpu(vis_cfg, vis_cpu, &p0, &[g0]).unwrap();
+    let cpu_vis1 = vision_forward_cpu(vis_cfg, vis_cpu, &p1, &[g1]).unwrap();
+    let mut cpu_embs = Vec::new();
+    cpu_embs.extend_from_slice(&cpu_vis0);
+    cpu_embs.extend_from_slice(&cpu_vis1);
+    let mut cpu_cache = Qwen4CpuCache::new(&fx.cpu_model.config).unwrap();
+    let cpu_hidden = fx
+        .cpu_model
+        .forward_post_hc_with_vision_embeddings(
+            &input_ids,
+            Some(&positions),
+            Some((&host_indices, &cpu_embs)),
+            &mut cpu_cache,
+        )
+        .unwrap();
+    let cpu_diff = max_abs_diff_f32(&hidden_gpu_spans, &cpu_hidden);
+    assert!(
+        cpu_diff < 2e-2,
+        "multimodal GpuSpans GPU vs CPU post-HC max_abs_diff={cpu_diff}"
+    );
+
+    // Negative validations: zero rows, overlapping spans, out-of-bounds feature_row_offset, dst overflow.
+    let bad_cases: [(&str, Vec<GpuVisionSpan<'_>>); 4] = [
+        (
+            "zero_rows",
+            vec![GpuVisionSpan {
+                features: &buf0,
+                feature_row_offset: 0,
+                dst_token_offset: 2,
+                rows: 0,
+            }],
+        ),
+        (
+            "overlapping_spans",
+            vec![
+                GpuVisionSpan {
+                    features: &buf0,
+                    feature_row_offset: 0,
+                    dst_token_offset: 2,
+                    rows: 4,
+                },
+                GpuVisionSpan {
+                    features: &buf1,
+                    feature_row_offset: 0,
+                    dst_token_offset: 5,
+                    rows: 2,
+                },
+            ],
+        ),
+        (
+            "oob_feature_offset",
+            vec![GpuVisionSpan {
+                features: &buf1,
+                feature_row_offset: 1,
+                dst_token_offset: 8,
+                rows: 2,
+            }],
+        ),
+        (
+            "oob_dst_offset",
+            vec![GpuVisionSpan {
+                features: &buf0,
+                feature_row_offset: 0,
+                dst_token_offset: 12,
+                rows: 4,
+            }],
+        ),
+    ];
+
+    for (name, bad_spans) in bad_cases {
+        let mut s = model.create_session(64).unwrap();
+        let res = model.forward_prefill_post_hc_with_tail(
+            &mut s,
+            &input_ids,
+            Some(&positions),
+            Some(Qwen4VisionInput::GpuSpans(&bad_spans)),
+            &dst_gpu_spans,
+            0,
+            None,
+            |_, _| Ok(()),
+        );
+        assert!(
+            matches!(res, Err(Qwen4ModelError::InvalidShape { .. })),
+            "{name}: expected Err(InvalidShape), got {res:?}"
+        );
+        assert_eq!(
+            s.seq_len(),
+            0,
+            "{name}: validation failure must not mutate session.seq_len()"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn model_vision_scratch_arena_zero_alloc_reuse_and_isolation() {
+    let fx = build_synthetic_checkpoint(
+        "model_vision_arena_reuse",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        true,
+        true,
+    );
+    let vis_cfg = fx.vision_cfg.as_ref().unwrap();
+    let patch_dim = vis_cfg.patch_dim().unwrap();
+    let out_hidden = vis_cfg.out_hidden_size;
+
+    let model = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default().with_skip_lm_head_repack(true),
+    )
+    .unwrap();
+
+    let g_large = VisionGrid::new(1, 4, 4, vis_cfg.spatial_merge_size).unwrap();
+    let g_small = VisionGrid::new(1, 2, 2, vis_cfg.spatial_merge_size).unwrap();
+    let g_med = VisionGrid::new(1, 2, 4, vis_cfg.spatial_merge_size).unwrap();
+
+    let p0 = det_vec(g_large.patch_rows() * patch_dim, 5101, 0.4);
+    let p1 = det_vec(g_small.patch_rows() * patch_dim, 5102, 0.4);
+    let p2 = det_vec(g_med.patch_rows() * patch_dim, 5103, 0.4);
+    let p3 = det_vec(g_large.patch_rows() * patch_dim, 5104, 0.4);
+
+    let r0 = model.encode_vision_patches(&p0, &[g_large]).unwrap();
+    let r1 = model.encode_vision_patches(&p1, &[g_small]).unwrap();
+    let r2 = model.encode_vision_patches(&p2, &[g_med]).unwrap();
+    let r3 = model.encode_vision_patches(&p3, &[g_large]).unwrap();
+
+    let mut arena = Qwen4VisionScratchArena::new();
+    let (b0, n0) = model
+        .encode_vision_patches_to_buffer_with_arena(&mut arena, &p0, &[g_large])
+        .unwrap();
+    arena.reset_allocation_count();
+    let (b1, n1) = model
+        .encode_vision_patches_to_buffer_with_arena(&mut arena, &p1, &[g_small])
+        .unwrap();
+    let (b2, n2) = model
+        .encode_vision_patches_to_buffer_with_arena(&mut arena, &p2, &[g_med])
+        .unwrap();
+    let (b3, n3) = model
+        .encode_vision_patches_to_buffer_with_arena(&mut arena, &p3, &[g_large])
+        .unwrap();
+
+    assert_eq!(arena.allocation_count(), 0);
+    assert_eq!(
+        max_abs_diff_f32(&read_buffer_f32(&b0, n0 * out_hidden).unwrap(), &r0),
+        0.0
+    );
+    assert_eq!(
+        max_abs_diff_f32(&read_buffer_f32(&b1, n1 * out_hidden).unwrap(), &r1),
+        0.0
+    );
+    assert_eq!(
+        max_abs_diff_f32(&read_buffer_f32(&b2, n2 * out_hidden).unwrap(), &r2),
+        0.0
+    );
+    assert_eq!(
+        max_abs_diff_f32(&read_buffer_f32(&b3, n3 * out_hidden).unwrap(), &r3),
+        0.0
+    );
 }

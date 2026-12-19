@@ -10,6 +10,7 @@
 //! (`out_hidden_size = 2048` for Qwen4-35B-A3B).
 
 use std::fmt;
+use std::mem::size_of;
 
 use metal::nn::loop_ops::{encode_add_f32, ADD_VEC4_F32_KERNEL};
 use metal::nn::{
@@ -22,9 +23,7 @@ use metal::nn::{
 };
 
 use crate::config::Qwen4VisionConfig;
-use crate::hc::{
-    buffer_from_f32, buffer_from_u32, encode_gpu_linear, matmul_nt_cpu, read_buffer_f32,
-};
+use crate::hc::{buffer_from_f32, encode_gpu_linear, matmul_nt_cpu, read_buffer_f32};
 use crate::weights::{f32_to_bf16_rne, Dtype, GpuLinearWeight, Qwen4WeightError, Qwen4Weights};
 
 /// Scalar FP32 vector add kernel name used by `metal::nn::loop_ops::encode_add_f32`.
@@ -234,6 +233,17 @@ pub fn interpolate_position_embedding(
     source: &[f32],
     grid: VisionGrid,
 ) -> Result<Vec<f32>, Qwen4VisionError> {
+    let mut out = Vec::with_capacity(grid.patch_rows() * config.hidden_size);
+    interpolate_position_embedding_into(config, source, grid, &mut out)?;
+    Ok(out)
+}
+
+fn interpolate_position_embedding_into(
+    config: &Qwen4VisionConfig,
+    source: &[f32],
+    grid: VisionGrid,
+    out: &mut Vec<f32>,
+) -> Result<(), Qwen4VisionError> {
     let side = config.pos_grid_side();
     let hidden = config.hidden_size;
     let merge = config.spatial_merge_size;
@@ -267,7 +277,7 @@ pub fn interpolate_position_embedding(
         &source[off..off + hidden]
     };
 
-    let mut out = Vec::with_capacity(grid.patch_rows() * hidden);
+    out.reserve(grid.patch_rows() * hidden);
     for _ in 0..grid.t {
         for block_y in (0..grid.h).step_by(merge) {
             for block_x in (0..grid.w).step_by(merge) {
@@ -295,7 +305,7 @@ pub fn interpolate_position_embedding(
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Build 2D `(row, col)` axial RoPE coordinates per patch in merge-group-major
@@ -318,6 +328,31 @@ pub fn build_2d_axial_positions(config: &Qwen4VisionConfig, grids: &[VisionGrid]
         }
     }
     positions
+}
+
+fn build_2d_axial_positions_u32_into(
+    config: &Qwen4VisionConfig,
+    grids: &[VisionGrid],
+    out: &mut Vec<u32>,
+) {
+    let merge = config.spatial_merge_size;
+    let total_rows: usize = grids.iter().map(|g| g.patch_rows()).sum();
+    out.clear();
+    out.reserve(total_rows * 2);
+    for &grid in grids {
+        for _ in 0..grid.t {
+            for block_y in (0..grid.h).step_by(merge) {
+                for block_x in (0..grid.w).step_by(merge) {
+                    for dy in 0..merge {
+                        for dx in 0..merge {
+                            out.push((block_y + dy) as u32);
+                            out.push((block_x + dx) as u32);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Build cumulative sequence lengths (`cu_seqlens`) partitioning patch rows into
@@ -805,6 +840,111 @@ fn read_vision_f32(weights: &Qwen4Weights, suffix: &str) -> Result<Vec<f32>, Qwe
     Ok(weights.read_tensor_f32(meta)?)
 }
 
+/// Grow-only reusable Metal scratch arena for [`Qwen4VisionTower`].
+///
+/// Reuses all input-upload and intermediate activation buffers (plus host
+/// staging vectors for bilinear position interpolation and 2D axial coordinates)
+/// across varying image resolutions and multi-image requests (`--max-images 32+`).
+/// Output feature buffers are intentionally NOT stored in this arena so callers
+/// can publish immutable `Arc<Buffer>` handles directly into `VisualEngineCache`.
+#[derive(Default)]
+pub struct Qwen4VisionScratchArena {
+    allocation_count: usize,
+    // Host staging buffers (reused across calls without heap reallocation)
+    pos_embed_host: Vec<f32>,
+    pos_coord_host: Vec<u32>,
+    // GPU input upload buffers
+    patch_buf: Option<Buffer>,
+    pos_embed_buf: Option<Buffer>,
+    pos_coord_buf: Option<Buffer>,
+    // GPU ViT block & spatial-merger intermediate buffers
+    x_buf: Option<Buffer>,
+    norm_buf: Option<Buffer>,
+    q_buf: Option<Buffer>,
+    k_buf: Option<Buffer>,
+    v_buf: Option<Buffer>,
+    q_rot_buf: Option<Buffer>,
+    k_rot_buf: Option<Buffer>,
+    attn_buf: Option<Buffer>,
+    proj_buf: Option<Buffer>,
+    fc1_buf: Option<Buffer>,
+    fc1_act_buf: Option<Buffer>,
+    fc2_buf: Option<Buffer>,
+    m_fc1_buf: Option<Buffer>,
+    m_fc1_act_buf: Option<Buffer>,
+    // GPU linear dispatch staging scratch
+    act_scratch: Option<Buffer>,
+    rs_scratch: Option<Buffer>,
+}
+
+impl fmt::Debug for Qwen4VisionScratchArena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Qwen4VisionScratchArena")
+            .field("allocation_count", &self.allocation_count)
+            .field("resident_bytes", &self.resident_bytes())
+            .finish()
+    }
+}
+
+impl Qwen4VisionScratchArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cumulative number of arena `MTLBuffer` allocations performed since creation or last reset.
+    pub const fn allocation_count(&self) -> usize {
+        self.allocation_count
+    }
+
+    /// Reset `allocation_count` to `0` (for deterministic zero-allocation steady-state tests).
+    pub fn reset_allocation_count(&mut self) {
+        self.allocation_count = 0;
+    }
+
+    /// Total GPU bytes currently held across all reusable arena slots.
+    pub fn resident_bytes(&self) -> usize {
+        [
+            &self.patch_buf,
+            &self.pos_embed_buf,
+            &self.pos_coord_buf,
+            &self.x_buf,
+            &self.norm_buf,
+            &self.q_buf,
+            &self.k_buf,
+            &self.v_buf,
+            &self.q_rot_buf,
+            &self.k_rot_buf,
+            &self.attn_buf,
+            &self.proj_buf,
+            &self.fc1_buf,
+            &self.fc1_act_buf,
+            &self.fc2_buf,
+            &self.m_fc1_buf,
+            &self.m_fc1_act_buf,
+            &self.act_scratch,
+            &self.rs_scratch,
+        ]
+        .into_iter()
+        .filter_map(|slot| slot.as_ref().map(Buffer::len))
+        .sum()
+    }
+
+    fn ensure_slot<'a>(
+        slot: &'a mut Option<Buffer>,
+        allocation_count: &mut usize,
+        device: &Device,
+        min_bytes: usize,
+    ) -> Result<&'a mut Buffer, GpuError> {
+        let target = min_bytes.max(16);
+        let needs_alloc = slot.as_ref().is_none_or(|b| b.len() < target);
+        if needs_alloc {
+            *slot = Some(device.buffer(target)?);
+            *allocation_count += 1;
+        }
+        Ok(slot.as_mut().expect("allocated above"))
+    }
+}
+
 impl Qwen4VisionTower {
     /// Load and upload the vision tower from a [`Qwen4Weights`] checkpoint.
     pub fn from_weights(device: &Device, weights: &Qwen4Weights) -> Result<Self, Qwen4VisionError> {
@@ -1047,6 +1187,459 @@ impl Qwen4VisionTower {
         &self.config
     }
 
+    fn validate_patch_inputs(
+        &self,
+        context: &'static str,
+        patches: &[f32],
+        grids: &[VisionGrid],
+    ) -> Result<(usize, usize, usize), Qwen4VisionError> {
+        let patch_dim = self
+            .config
+            .patch_dim()
+            .ok_or_else(|| Qwen4VisionError::InvalidShape {
+                context,
+                detail: "patch_dim overflow".to_owned(),
+            })?;
+        let merge = self.config.spatial_merge_size;
+        let merge_area = merge * merge;
+        let mut rows = 0usize;
+        for &grid in grids {
+            if grid.t == 0
+                || grid.h == 0
+                || grid.w == 0
+                || !grid.h.is_multiple_of(merge)
+                || !grid.w.is_multiple_of(merge)
+            {
+                return Err(Qwen4VisionError::InvalidShape {
+                    context,
+                    detail: format!(
+                        "grid ({}, {}, {}) must be non-zero with h, w divisible by spatial_merge_size ({merge})",
+                        grid.t, grid.h, grid.w
+                    ),
+                });
+            }
+            rows = rows.checked_add(grid.patch_rows()).ok_or_else(|| {
+                Qwen4VisionError::InvalidShape {
+                    context,
+                    detail: "total patch rows overflow".to_owned(),
+                }
+            })?;
+        }
+        let expected_elems =
+            rows.checked_mul(patch_dim)
+                .ok_or_else(|| Qwen4VisionError::InvalidShape {
+                    context,
+                    detail: "patches element count overflow".to_owned(),
+                })?;
+        if rows == 0 || patches.len() != expected_elems {
+            return Err(Qwen4VisionError::InvalidShape {
+                context,
+                detail: format!(
+                    "expected {expected_elems} elements for [{rows}, {patch_dim}], got {}",
+                    patches.len()
+                ),
+            });
+        }
+        let merged_rows = rows / merge_area;
+        Ok((patch_dim, rows, merged_rows))
+    }
+
+    /// Encode `patches` (`[total_patch_rows, patch_dim]` FP32) on Metal GPU using
+    /// reusable `arena` scratch, writing `[total_merged_rows, out_hidden_size]` FP32
+    /// visual features into `dst_out` starting at row `dst_row_offset` (`0` host readback).
+    ///
+    /// Returns `total_merged_rows`.
+    pub fn encode_patches_into_with_arena(
+        &self,
+        device: &Device,
+        arena: &mut Qwen4VisionScratchArena,
+        patches: &[f32],
+        grids: &[VisionGrid],
+        dst_out: &Buffer,
+        dst_row_offset: usize,
+    ) -> Result<usize, Qwen4VisionError> {
+        let context = "Qwen4VisionTower::encode_patches_into_with_arena";
+        let (patch_dim, rows, merged_rows) = self.validate_patch_inputs(context, patches, grids)?;
+
+        let hidden = self.config.hidden_size;
+        let heads = self.config.num_heads;
+        let head_dim = self.config.head_dim();
+        let inter = self.config.intermediate_size;
+        let merge_area = self.config.spatial_merge_size * self.config.spatial_merge_size;
+        let merger_width = merge_area * hidden;
+        let out_hidden = self.config.out_hidden_size;
+
+        let out_row_bytes = out_hidden.checked_mul(size_of::<f32>()).ok_or_else(|| {
+            Qwen4VisionError::InvalidShape {
+                context,
+                detail: "out_hidden_size * size_of::<f32>() overflow".to_owned(),
+            }
+        })?;
+        let offset_bytes = dst_row_offset.checked_mul(out_row_bytes).ok_or_else(|| {
+            Qwen4VisionError::InvalidShape {
+                context,
+                detail: "dst_row_offset byte offset overflow".to_owned(),
+            }
+        })?;
+        let len_bytes = merged_rows.checked_mul(out_row_bytes).ok_or_else(|| {
+            Qwen4VisionError::InvalidShape {
+                context,
+                detail: "output byte length overflow".to_owned(),
+            }
+        })?;
+        let end_bytes =
+            offset_bytes
+                .checked_add(len_bytes)
+                .ok_or_else(|| Qwen4VisionError::InvalidShape {
+                    context,
+                    detail: "dst_out end byte offset overflow".to_owned(),
+                })?;
+        if end_bytes > dst_out.len() {
+            return Err(Qwen4VisionError::InvalidShape {
+                context,
+                detail: format!(
+                    "dst_out holds {} bytes, need {end_bytes} for dst_row_offset={dst_row_offset} merged_rows={merged_rows} out_hidden={out_hidden}",
+                    dst_out.len()
+                ),
+            });
+        }
+        let out_view = device.buffer_view(dst_out, offset_bytes, len_bytes)?;
+
+        arena.pos_embed_host.clear();
+        for &grid in grids {
+            interpolate_position_embedding_into(
+                &self.config,
+                &self.pos_embed,
+                grid,
+                &mut arena.pos_embed_host,
+            )?;
+        }
+        build_2d_axial_positions_u32_into(&self.config, grids, &mut arena.pos_coord_host);
+        let cu_seqlens = build_cu_seqlens(grids);
+        let segments = cu_seqlens.len() - 1;
+
+        let max_k = patch_dim.max(hidden).max(inter).max(merger_width);
+        let max_rows = rows.max(merged_rows);
+        let hidden_bytes = rows * hidden * size_of::<f32>();
+        let inter_bytes = rows * inter * size_of::<f32>();
+        let merger_bytes = merged_rows * merger_width * size_of::<f32>();
+        let act_bytes =
+            max_rows.next_multiple_of(64) * max_k.next_multiple_of(64) * size_of::<u16>();
+        let rs_bytes = max_rows * max_k.div_ceil(64).max(1) * size_of::<f32>();
+
+        let alloc_cnt = &mut arena.allocation_count;
+        let patch_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.patch_buf,
+            alloc_cnt,
+            device,
+            rows * patch_dim * size_of::<f32>(),
+        )?;
+        patch_buf.write_f32(patches)?;
+        let pos_embed_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.pos_embed_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        pos_embed_buf.write_f32(&arena.pos_embed_host)?;
+        let pos_coord_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.pos_coord_buf,
+            alloc_cnt,
+            device,
+            rows * 2 * size_of::<u32>(),
+        )?;
+        pos_coord_buf.write_u32(&arena.pos_coord_host)?;
+
+        let x_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.x_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let norm_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.norm_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let q_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.q_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let k_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.k_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let v_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.v_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let q_rot_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.q_rot_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let k_rot_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.k_rot_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let attn_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.attn_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let proj_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.proj_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let fc1_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.fc1_buf,
+            alloc_cnt,
+            device,
+            inter_bytes,
+        )?;
+        let fc1_act_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.fc1_act_buf,
+            alloc_cnt,
+            device,
+            inter_bytes,
+        )?;
+        let fc2_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.fc2_buf,
+            alloc_cnt,
+            device,
+            hidden_bytes,
+        )?;
+        let m_fc1_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.m_fc1_buf,
+            alloc_cnt,
+            device,
+            merger_bytes,
+        )?;
+        let m_fc1_act_buf = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.m_fc1_act_buf,
+            alloc_cnt,
+            device,
+            merger_bytes,
+        )?;
+        let act_scratch = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.act_scratch,
+            alloc_cnt,
+            device,
+            act_bytes,
+        )?;
+        let rs_scratch = Qwen4VisionScratchArena::ensure_slot(
+            &mut arena.rs_scratch,
+            alloc_cnt,
+            device,
+            rs_bytes,
+        )?;
+
+        let norm_shape = VisionNormShape::new(rows, hidden)?;
+        let hidden_bias = VisionBiasShape::new(rows, hidden)?;
+        let inter_bias = VisionBiasShape::new(rows, inter)?;
+        let rope_shape = VisionRopeShape::new(rows, heads, head_dim)?;
+        let attn_shape = VisionAttentionShape::new(rows, heads, head_dim, segments)?;
+        let m_fc1_bias = VisionBiasShape::new(merged_rows, merger_width)?;
+        let m_fc2_bias = VisionBiasShape::new(merged_rows, out_hidden)?;
+
+        let enc = device.encode()?;
+        // 1. Patch embed + bias + interpolated pos_embed
+        encode_gpu_linear(
+            &enc,
+            rows,
+            &self.patch_weight,
+            patch_buf,
+            x_buf,
+            Some(&*act_scratch),
+            Some(&*rs_scratch),
+        )?;
+        encode_vision_bias(&enc, hidden_bias, x_buf, &self.patch_bias, x_buf)?;
+        encode_add_f32(&enc, x_buf, pos_embed_buf, x_buf, rows * hidden)?;
+
+        // 2. ViT blocks
+        for block in &self.blocks {
+            encode_vision_layer_norm(
+                &enc,
+                norm_shape,
+                x_buf,
+                &block.norm1_weight,
+                &block.norm1_bias,
+                norm_buf,
+                VISION_NORM_EPS,
+            )?;
+
+            for (w, b, dst) in [
+                (&block.q_weight, &block.q_bias, &*q_buf),
+                (&block.k_weight, &block.k_bias, &*k_buf),
+                (&block.v_weight, &block.v_bias, &*v_buf),
+            ] {
+                encode_gpu_linear(
+                    &enc,
+                    rows,
+                    w,
+                    norm_buf,
+                    dst,
+                    Some(&*act_scratch),
+                    Some(&*rs_scratch),
+                )?;
+                encode_vision_bias(&enc, hidden_bias, dst, b, dst)?;
+            }
+
+            encode_vision_axial_rope(&enc, rope_shape, q_buf, pos_coord_buf, q_rot_buf)?;
+            encode_vision_axial_rope(&enc, rope_shape, k_buf, pos_coord_buf, k_rot_buf)?;
+            encode_vision_segment_attention(
+                &enc,
+                attn_shape,
+                q_rot_buf,
+                k_rot_buf,
+                v_buf,
+                &cu_seqlens,
+                attn_buf,
+            )?;
+
+            encode_gpu_linear(
+                &enc,
+                rows,
+                &block.proj_weight,
+                attn_buf,
+                proj_buf,
+                Some(&*act_scratch),
+                Some(&*rs_scratch),
+            )?;
+            encode_vision_bias(&enc, hidden_bias, proj_buf, &block.proj_bias, proj_buf)?;
+            encode_add_f32(&enc, x_buf, proj_buf, x_buf, rows * hidden)?;
+
+            encode_vision_layer_norm(
+                &enc,
+                norm_shape,
+                x_buf,
+                &block.norm2_weight,
+                &block.norm2_bias,
+                norm_buf,
+                VISION_NORM_EPS,
+            )?;
+            encode_gpu_linear(
+                &enc,
+                rows,
+                &block.fc1_weight,
+                norm_buf,
+                fc1_buf,
+                Some(&*act_scratch),
+                Some(&*rs_scratch),
+            )?;
+            encode_vision_bias(&enc, inter_bias, fc1_buf, &block.fc1_bias, fc1_buf)?;
+            encode_vision_gelu(
+                &enc,
+                VISION_GELU_TANH_KERNEL,
+                rows * inter,
+                fc1_buf,
+                fc1_act_buf,
+            )?;
+            encode_gpu_linear(
+                &enc,
+                rows,
+                &block.fc2_weight,
+                fc1_act_buf,
+                fc2_buf,
+                Some(&*act_scratch),
+                Some(&*rs_scratch),
+            )?;
+            encode_vision_bias(&enc, hidden_bias, fc2_buf, &block.fc2_bias, fc2_buf)?;
+            encode_add_f32(&enc, x_buf, fc2_buf, x_buf, rows * hidden)?;
+        }
+
+        // 3. Spatial 2x2 merger
+        encode_vision_layer_norm(
+            &enc,
+            norm_shape,
+            x_buf,
+            &self.merger_norm_weight,
+            &self.merger_norm_bias,
+            norm_buf,
+            VISION_NORM_EPS,
+        )?;
+        encode_gpu_linear(
+            &enc,
+            merged_rows,
+            &self.merger_fc1_weight,
+            norm_buf,
+            m_fc1_buf,
+            Some(&*act_scratch),
+            Some(&*rs_scratch),
+        )?;
+        encode_vision_bias(
+            &enc,
+            m_fc1_bias,
+            m_fc1_buf,
+            &self.merger_fc1_bias,
+            m_fc1_buf,
+        )?;
+        encode_vision_gelu(
+            &enc,
+            VISION_GELU_EXACT_KERNEL,
+            merged_rows * merger_width,
+            m_fc1_buf,
+            m_fc1_act_buf,
+        )?;
+        encode_gpu_linear(
+            &enc,
+            merged_rows,
+            &self.merger_fc2_weight,
+            m_fc1_act_buf,
+            &out_view,
+            Some(&*act_scratch),
+            Some(&*rs_scratch),
+        )?;
+        encode_vision_bias(
+            &enc,
+            m_fc2_bias,
+            &out_view,
+            &self.merger_fc2_bias,
+            &out_view,
+        )?;
+        enc.finish()?;
+
+        Ok(merged_rows)
+    }
+
+    /// Encode `patches` on Metal GPU using reusable `arena` scratch and return a
+    /// tight owned GPU [`Buffer`] containing `[total_merged_rows, out_hidden_size]`
+    /// FP32 features (`total_merged_rows * out_hidden_size * 4` bytes), ready for
+    /// zero-copy publication into `VisualEngineCache` and `GpuVisionSpan`.
+    pub fn encode_patches_to_buffer_with_arena(
+        &self,
+        device: &Device,
+        arena: &mut Qwen4VisionScratchArena,
+        patches: &[f32],
+        grids: &[VisionGrid],
+    ) -> Result<(Buffer, usize), Qwen4VisionError> {
+        let context = "Qwen4VisionTower::encode_patches_to_buffer_with_arena";
+        let (_, _, merged_rows) = self.validate_patch_inputs(context, patches, grids)?;
+        let out_bytes = merged_rows
+            .checked_mul(self.config.out_hidden_size)
+            .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| Qwen4VisionError::InvalidShape {
+                context,
+                detail: "output buffer byte size overflow".to_owned(),
+            })?;
+        let out_buf = device.buffer(out_bytes)?;
+        self.encode_patches_into_with_arena(device, arena, patches, grids, &out_buf, 0)?;
+        Ok((out_buf, merged_rows))
+    }
+
     /// Run the full vision tower on Metal GPU for `patches` (`[total_patch_rows, patch_dim]`),
     /// returning `[total_merged_rows, out_hidden_size]`.
     pub fn encode_patches(
@@ -1055,231 +1648,9 @@ impl Qwen4VisionTower {
         patches: &[f32],
         grids: &[VisionGrid],
     ) -> Result<Vec<f32>, Qwen4VisionError> {
-        let patch_dim = self
-            .config
-            .patch_dim()
-            .ok_or_else(|| Qwen4VisionError::InvalidShape {
-                context: "Qwen4VisionTower::encode_patches",
-                detail: "patch_dim overflow".to_owned(),
-            })?;
-        let rows: usize = grids.iter().map(|g| g.patch_rows()).sum();
-        let hidden = self.config.hidden_size;
-        let heads = self.config.num_heads;
-        let head_dim = self.config.head_dim();
-        let inter = self.config.intermediate_size;
-        let merge_area = self.config.spatial_merge_size * self.config.spatial_merge_size;
-        let merger_width = merge_area * hidden;
-        let merged_rows = rows / merge_area;
-
-        if rows == 0 || patches.len() != rows * patch_dim {
-            return Err(Qwen4VisionError::InvalidShape {
-                context: "Qwen4VisionTower::encode_patches",
-                detail: format!(
-                    "expected {} elements for [{rows}, {patch_dim}], got {}",
-                    rows * patch_dim,
-                    patches.len()
-                ),
-            });
-        }
-
-        let mut pos_all = Vec::with_capacity(rows * hidden);
-        for &grid in grids {
-            pos_all.extend(interpolate_position_embedding(
-                &self.config,
-                &self.pos_embed,
-                grid,
-            )?);
-        }
-        let positions = build_2d_axial_positions(&self.config, grids);
-        let pos_u32: Vec<u32> = positions.iter().flat_map(|p| [p[0], p[1]]).collect();
-        let cu_seqlens = build_cu_seqlens(grids);
-        let segments = cu_seqlens.len() - 1;
-
-        let patch_buf = buffer_from_f32(device, patches)?;
-        let pos_embed_buf = buffer_from_f32(device, &pos_all)?;
-        let pos_coord_buf = buffer_from_u32(device, &pos_u32)?;
-
-        let x_buf = device.buffer(rows * hidden * 4)?;
-        let norm_buf = device.buffer(rows * hidden * 4)?;
-        let q_buf = device.buffer(rows * hidden * 4)?;
-        let k_buf = device.buffer(rows * hidden * 4)?;
-        let v_buf = device.buffer(rows * hidden * 4)?;
-        let q_rot_buf = device.buffer(rows * hidden * 4)?;
-        let k_rot_buf = device.buffer(rows * hidden * 4)?;
-        let attn_buf = device.buffer(rows * hidden * 4)?;
-        let proj_buf = device.buffer(rows * hidden * 4)?;
-        let fc1_buf = device.buffer(rows * inter * 4)?;
-        let fc1_act_buf = device.buffer(rows * inter * 4)?;
-        let fc2_buf = device.buffer(rows * hidden * 4)?;
-        let m_fc1_buf = device.buffer(merged_rows * merger_width * 4)?;
-        let m_fc1_act_buf = device.buffer(merged_rows * merger_width * 4)?;
-        let out_buf = device.buffer(merged_rows * self.config.out_hidden_size * 4)?;
-
-        let max_k = patch_dim.max(hidden).max(inter).max(merger_width);
-        let max_rows = rows.max(merged_rows);
-        let act_scratch =
-            device.buffer(max_rows.next_multiple_of(64) * max_k.next_multiple_of(64) * 2)?;
-        let rs_scratch = device.buffer(max_rows * max_k.div_ceil(64).max(1) * 4)?;
-
-        let norm_shape = VisionNormShape::new(rows, hidden)?;
-        let hidden_bias = VisionBiasShape::new(rows, hidden)?;
-        let inter_bias = VisionBiasShape::new(rows, inter)?;
-        let rope_shape = VisionRopeShape::new(rows, heads, head_dim)?;
-        let attn_shape = VisionAttentionShape::new(rows, heads, head_dim, segments)?;
-        let m_fc1_bias = VisionBiasShape::new(merged_rows, merger_width)?;
-        let m_fc2_bias = VisionBiasShape::new(merged_rows, self.config.out_hidden_size)?;
-
-        let enc = device.encode()?;
-        // 1. Patch embed + bias + interpolated pos_embed
-        encode_gpu_linear(
-            &enc,
-            rows,
-            &self.patch_weight,
-            &patch_buf,
-            &x_buf,
-            Some(&act_scratch),
-            Some(&rs_scratch),
-        )?;
-        encode_vision_bias(&enc, hidden_bias, &x_buf, &self.patch_bias, &x_buf)?;
-        encode_add_f32(&enc, &x_buf, &pos_embed_buf, &x_buf, rows * hidden)?;
-
-        // 2. ViT blocks
-        for block in &self.blocks {
-            encode_vision_layer_norm(
-                &enc,
-                norm_shape,
-                &x_buf,
-                &block.norm1_weight,
-                &block.norm1_bias,
-                &norm_buf,
-                VISION_NORM_EPS,
-            )?;
-
-            for (w, b, dst) in [
-                (&block.q_weight, &block.q_bias, &q_buf),
-                (&block.k_weight, &block.k_bias, &k_buf),
-                (&block.v_weight, &block.v_bias, &v_buf),
-            ] {
-                encode_gpu_linear(
-                    &enc,
-                    rows,
-                    w,
-                    &norm_buf,
-                    dst,
-                    Some(&act_scratch),
-                    Some(&rs_scratch),
-                )?;
-                encode_vision_bias(&enc, hidden_bias, dst, b, dst)?;
-            }
-
-            encode_vision_axial_rope(&enc, rope_shape, &q_buf, &pos_coord_buf, &q_rot_buf)?;
-            encode_vision_axial_rope(&enc, rope_shape, &k_buf, &pos_coord_buf, &k_rot_buf)?;
-            encode_vision_segment_attention(
-                &enc,
-                attn_shape,
-                &q_rot_buf,
-                &k_rot_buf,
-                &v_buf,
-                &cu_seqlens,
-                &attn_buf,
-            )?;
-
-            encode_gpu_linear(
-                &enc,
-                rows,
-                &block.proj_weight,
-                &attn_buf,
-                &proj_buf,
-                Some(&act_scratch),
-                Some(&rs_scratch),
-            )?;
-            encode_vision_bias(&enc, hidden_bias, &proj_buf, &block.proj_bias, &proj_buf)?;
-            encode_add_f32(&enc, &x_buf, &proj_buf, &x_buf, rows * hidden)?;
-
-            encode_vision_layer_norm(
-                &enc,
-                norm_shape,
-                &x_buf,
-                &block.norm2_weight,
-                &block.norm2_bias,
-                &norm_buf,
-                VISION_NORM_EPS,
-            )?;
-            encode_gpu_linear(
-                &enc,
-                rows,
-                &block.fc1_weight,
-                &norm_buf,
-                &fc1_buf,
-                Some(&act_scratch),
-                Some(&rs_scratch),
-            )?;
-            encode_vision_bias(&enc, inter_bias, &fc1_buf, &block.fc1_bias, &fc1_buf)?;
-            encode_vision_gelu(
-                &enc,
-                VISION_GELU_TANH_KERNEL,
-                rows * inter,
-                &fc1_buf,
-                &fc1_act_buf,
-            )?;
-            encode_gpu_linear(
-                &enc,
-                rows,
-                &block.fc2_weight,
-                &fc1_act_buf,
-                &fc2_buf,
-                Some(&act_scratch),
-                Some(&rs_scratch),
-            )?;
-            encode_vision_bias(&enc, hidden_bias, &fc2_buf, &block.fc2_bias, &fc2_buf)?;
-            encode_add_f32(&enc, &x_buf, &fc2_buf, &x_buf, rows * hidden)?;
-        }
-
-        // 3. Spatial 2x2 merger
-        encode_vision_layer_norm(
-            &enc,
-            norm_shape,
-            &x_buf,
-            &self.merger_norm_weight,
-            &self.merger_norm_bias,
-            &norm_buf,
-            VISION_NORM_EPS,
-        )?;
-        encode_gpu_linear(
-            &enc,
-            merged_rows,
-            &self.merger_fc1_weight,
-            &norm_buf,
-            &m_fc1_buf,
-            Some(&act_scratch),
-            Some(&rs_scratch),
-        )?;
-        encode_vision_bias(
-            &enc,
-            m_fc1_bias,
-            &m_fc1_buf,
-            &self.merger_fc1_bias,
-            &m_fc1_buf,
-        )?;
-        encode_vision_gelu(
-            &enc,
-            VISION_GELU_EXACT_KERNEL,
-            merged_rows * merger_width,
-            &m_fc1_buf,
-            &m_fc1_act_buf,
-        )?;
-        encode_gpu_linear(
-            &enc,
-            merged_rows,
-            &self.merger_fc2_weight,
-            &m_fc1_act_buf,
-            &out_buf,
-            Some(&act_scratch),
-            Some(&rs_scratch),
-        )?;
-        encode_vision_bias(&enc, m_fc2_bias, &out_buf, &self.merger_fc2_bias, &out_buf)?;
-        enc.finish()?;
-
+        let mut arena = Qwen4VisionScratchArena::new();
+        let (out_buf, merged_rows) =
+            self.encode_patches_to_buffer_with_arena(device, &mut arena, patches, grids)?;
         Ok(read_buffer_f32(
             &out_buf,
             merged_rows * self.config.out_hidden_size,
@@ -1466,5 +1837,109 @@ mod tests {
 
         let diff = max_abs_diff(&gpu_out, &cpu_out);
         assert!(diff < 1e-2, "tiny ViT CPU vs GPU max_abs_diff = {diff}");
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn vision_scratch_arena_zero_alloc_reuse_and_output_buffer_isolation() {
+        let probe = Device::open(&[]).expect("open metal device");
+        let tier = HardwareTier::from_device(&probe);
+        let device = Device::open(&required_vision_kernels(tier)).expect("open vision device");
+
+        let cfg = tiny_vision_config();
+        let weights = tiny_vision_weights(&cfg);
+        let patch_dim = cfg.patch_dim().unwrap();
+        let out_hidden = cfg.out_hidden_size;
+        let tower = Qwen4VisionTower::from_cpu_weights(&device, cfg.clone(), &weights).unwrap();
+
+        let grid_large = VisionGrid::new(1, 4, 4, cfg.spatial_merge_size).unwrap();
+        let grid_small = VisionGrid::new(1, 2, 2, cfg.spatial_merge_size).unwrap();
+        let grid_medium = VisionGrid::new(1, 2, 4, cfg.spatial_merge_size).unwrap();
+
+        let p_large_a = det_vec(grid_large.patch_rows() * patch_dim, 1201, 0.5);
+        let p_small = det_vec(grid_small.patch_rows() * patch_dim, 1202, 0.5);
+        let p_medium = det_vec(grid_medium.patch_rows() * patch_dim, 1203, 0.5);
+        let p_large_b = det_vec(grid_large.patch_rows() * patch_dim, 1204, 0.5);
+
+        let ref_large_a = tower
+            .encode_patches(&device, &p_large_a, &[grid_large])
+            .unwrap();
+        let ref_small = tower
+            .encode_patches(&device, &p_small, &[grid_small])
+            .unwrap();
+        let ref_medium = tower
+            .encode_patches(&device, &p_medium, &[grid_medium])
+            .unwrap();
+        let ref_large_b = tower
+            .encode_patches(&device, &p_large_b, &[grid_large])
+            .unwrap();
+
+        let mut arena = Qwen4VisionScratchArena::new();
+        assert_eq!(arena.allocation_count(), 0);
+        assert_eq!(arena.resident_bytes(), 0);
+
+        let (buf_large_a, rows_large_a) = tower
+            .encode_patches_to_buffer_with_arena(&device, &mut arena, &p_large_a, &[grid_large])
+            .unwrap();
+        assert_eq!(rows_large_a, grid_large.merged_rows(cfg.spatial_merge_size));
+        assert!(arena.allocation_count() > 0);
+        let warmed_bytes = arena.resident_bytes();
+        assert!(warmed_bytes > 0);
+
+        arena.reset_allocation_count();
+        assert_eq!(arena.allocation_count(), 0);
+
+        let (buf_small, rows_small) = tower
+            .encode_patches_to_buffer_with_arena(&device, &mut arena, &p_small, &[grid_small])
+            .unwrap();
+        assert_eq!(rows_small, grid_small.merged_rows(cfg.spatial_merge_size));
+        assert_eq!(arena.allocation_count(), 0, "small image must reuse arena");
+
+        let (buf_medium, rows_medium) = tower
+            .encode_patches_to_buffer_with_arena(&device, &mut arena, &p_medium, &[grid_medium])
+            .unwrap();
+        assert_eq!(rows_medium, grid_medium.merged_rows(cfg.spatial_merge_size));
+        assert_eq!(arena.allocation_count(), 0, "medium image must reuse arena");
+
+        let (buf_large_b, rows_large_b) = tower
+            .encode_patches_to_buffer_with_arena(&device, &mut arena, &p_large_b, &[grid_large])
+            .unwrap();
+        assert_eq!(rows_large_b, grid_large.merged_rows(cfg.spatial_merge_size));
+        assert_eq!(
+            arena.allocation_count(),
+            0,
+            "second large image must reuse arena"
+        );
+        assert_eq!(arena.resident_bytes(), warmed_bytes);
+
+        // Verify all 4 retained output buffers remain isolated and bit-identical to standalone runs.
+        assert_eq!(
+            max_abs_diff(
+                &read_buffer_f32(&buf_large_a, rows_large_a * out_hidden).unwrap(),
+                &ref_large_a
+            ),
+            0.0
+        );
+        assert_eq!(
+            max_abs_diff(
+                &read_buffer_f32(&buf_small, rows_small * out_hidden).unwrap(),
+                &ref_small
+            ),
+            0.0
+        );
+        assert_eq!(
+            max_abs_diff(
+                &read_buffer_f32(&buf_medium, rows_medium * out_hidden).unwrap(),
+                &ref_medium
+            ),
+            0.0
+        );
+        assert_eq!(
+            max_abs_diff(
+                &read_buffer_f32(&buf_large_b, rows_large_b * out_hidden).unwrap(),
+                &ref_large_b
+            ),
+            0.0
+        );
     }
 }

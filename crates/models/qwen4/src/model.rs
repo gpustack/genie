@@ -184,7 +184,10 @@ use crate::qsa::{
     required_qsa_kernels, QsaError, QsaIndexerBf16State, QsaIndexerConfig, QsaIndexerState,
     QSA_BF16_STATE_MAGIC, QSA_STATE_MAGIC,
 };
-use crate::vision::{required_vision_kernels, Qwen4VisionError, Qwen4VisionTower, VisionGrid};
+use crate::vision::{
+    required_vision_kernels, Qwen4VisionError, Qwen4VisionScratchArena, Qwen4VisionTower,
+    VisionGrid,
+};
 use crate::weights::{
     bf16_to_f32, cast_metadata_to_bf16, dequantize_affine_row_f32,
     expand_g128_metadata_to_g64_bf16, f32_to_bf16_rne, Dtype, GpuAffineWeight, GpuLinearWeight,
@@ -333,6 +336,11 @@ pub struct Qwen4RuntimeOptions {
     pub ple_cache_rows: usize,
     pub load_vision: bool,
     pub disable_async_schedule: bool,
+    /// When `true`, keep `self.lm_head` in native row-major `Bf16` / `AffineG64`
+    /// storage (skipping Apple10 MXU and planar load-time repacking) so decision
+    /// heads can gather lexical option rows via [`Qwen4Model::encode_lm_head_gather`]
+    /// without running full-vocabulary `lm_head` matmuls or duplicating zero-copy shards.
+    pub skip_lm_head_repack: bool,
     pub extra_kernels: &'static [&'static str],
 }
 
@@ -344,6 +352,7 @@ impl Default for Qwen4RuntimeOptions {
             ple_cache_rows: DEFAULT_PLE_CACHE_ROWS,
             load_vision: true,
             disable_async_schedule: false,
+            skip_lm_head_repack: false,
             extra_kernels: &[],
         }
     }
@@ -372,6 +381,11 @@ impl Qwen4RuntimeOptions {
 
     pub const fn with_disable_async_schedule(mut self, disable_async_schedule: bool) -> Self {
         self.disable_async_schedule = disable_async_schedule;
+        self
+    }
+
+    pub const fn with_skip_lm_head_repack(mut self, skip_lm_head_repack: bool) -> Self {
+        self.skip_lm_head_repack = skip_lm_head_repack;
         self
     }
 
@@ -466,6 +480,34 @@ pub struct VisionInjection<'a> {
     pub token_indices: &'a [usize],
     pub embeddings: &'a [f32],
 }
+
+/// Contiguous run of GPU-resident merged visual token embeddings (`[rows, hidden_size]` FP32)
+/// copied directly into `embed_out[dst_token_offset .. dst_token_offset + rows]` on GPU.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuVisionSpan<'a> {
+    /// GPU buffer holding `[total_merged_rows, hidden_size]` FP32 visual features
+    /// (e.g. from [`Qwen4VisionTower::encode_patches_to_buffer_with_arena`] or `VisualEngineCache`).
+    pub features: &'a Buffer,
+    /// Starting row index inside `features` (`0`-based).
+    pub feature_row_offset: usize,
+    /// Starting token index inside the current prefill chunk (`0..chunk_tokens.len()`).
+    pub dst_token_offset: usize,
+    /// Number of contiguous `<|image_pad|>` rows in this span (`>= 1`).
+    pub rows: usize,
+}
+
+/// Multimodal visual embedding source for Qwen4 prefill calls.
+#[derive(Debug, Clone, Copy)]
+pub enum Qwen4VisionInput<'a> {
+    /// Host FP32 slice injection (existing compatibility path).
+    Host(VisionInjection<'a>),
+    /// Zero-copy GPU-resident visual feature spans (used by `ClefEngine` + `VisualEngineCache`).
+    GpuSpans(&'a [GpuVisionSpan<'a>]),
+}
+
+/// Maximum recommended prefill chunk size (`2048` tokens) matching Qwen4's
+/// `QWEN4_KV_CHUNK_TOKENS` and `indexer_budget` physical boundaries.
+pub const QWEN4_PREFILL_CHUNK_TOKENS: usize = 2048;
 
 /// Return the deduplicated list of Metal kernels required by [`Qwen4Model`].
 pub fn required_qwen4_kernels(
@@ -4971,6 +5013,7 @@ impl fmt::Debug for Qwen4Model {
             .field("vocab_size", &self.config.text.vocab_size)
             .field("kv_format", &self.options.kv_format)
             .field("activation_format", &self.options.activation_format)
+            .field("skip_lm_head_repack", &self.options.skip_lm_head_repack)
             .field("has_vision", &self.vision.is_some())
             .finish()
     }
@@ -5185,7 +5228,9 @@ impl Qwen4Model {
                 let mut retired = Vec::new();
                 let enc = device.encode()?;
                 hyper_connection_mixer.repack_to_mxu(&device, &enc, &mut retired)?;
-                repack_linear_to_mxu_in_place(&device, &enc, &mut lm_head, &mut retired)?;
+                if !options.skip_lm_head_repack {
+                    repack_linear_to_mxu_in_place(&device, &enc, &mut lm_head, &mut retired)?;
+                }
                 enc.finish()?;
                 drop(retired);
             }
@@ -5659,6 +5704,95 @@ impl Qwen4Model {
         }
     }
 
+    /// Returns `true` when `self.lm_head` was repacked into a non-row-major layout
+    /// (`MxuQ4` or `PlanarBf16`) and cannot serve [`Self::encode_lm_head_gather`].
+    pub const fn is_lm_head_repacked(&self) -> bool {
+        matches!(
+            self.lm_head,
+            GpuLinearWeight::MxuQ4(_) | GpuLinearWeight::PlanarBf16(_)
+        )
+    }
+
+    /// Returns `true` when the final `MixOnly` `hyper_connection_mixer` was
+    /// repacked into Apple10 MXU storage.
+    pub fn is_hyper_connection_mixer_mxu(&self) -> bool {
+        self.hyper_connection_mixer.as_down_mxu().is_some()
+    }
+
+    /// Current row capacity allocated for `self.scratch.logits_out`.
+    pub const fn scratch_logit_rows(&self) -> usize {
+        self.scratch.max_logit_rows
+    }
+
+    /// Gather `rows` lexical option token vectors from `self.lm_head` into `out`
+    /// (`[rows, hidden_size]` FP32) via `embed_q4` / `embed_gather_{q5,q6,q8,bf16}`
+    /// without running a full-vocabulary `lm_head` matmul.
+    ///
+    /// Requires `Qwen4Model` to be opened with
+    /// [`Qwen4RuntimeOptions::with_skip_lm_head_repack`]`(true)` on Apple10 MXU
+    /// devices so `self.lm_head` remains in native row-major storage.
+    pub fn encode_lm_head_gather(
+        &self,
+        encoder: &Encoder<'_>,
+        tokens: &Buffer,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        let hidden = self.config.text.hidden_size;
+        let (vocab, embed_weight) = match &self.lm_head {
+            GpuLinearWeight::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            } => {
+                if *in_features != hidden {
+                    return Err(GpuError::Encode(format!(
+                        "lm_head in_features ({in_features}) != hidden_size ({hidden})"
+                    )));
+                }
+                (*out_features, EmbedWeight::Bf16 { table: weight })
+            }
+            GpuLinearWeight::AffineG64(aff) => {
+                if aff.in_features != hidden || aff.group_size != QUANT_GROUP_64 {
+                    return Err(GpuError::Encode(format!(
+                        "lm_head affine geometry ({}x{}, g={}) incompatible with G64 hidden_size={hidden}",
+                        aff.out_features, aff.in_features, aff.group_size
+                    )));
+                }
+                let ew = match aff.bits {
+                    QuantBits::Q4 => EmbedWeight::Q4G64 {
+                        packed: &aff.weight,
+                        scales: &aff.scales,
+                        biases: &aff.biases,
+                    },
+                    QuantBits::Q5 => EmbedWeight::Q5G64 {
+                        packed: &aff.weight,
+                        scales: &aff.scales,
+                        biases: &aff.biases,
+                    },
+                    QuantBits::Q6 => EmbedWeight::Q6G64 {
+                        packed: &aff.weight,
+                        scales: &aff.scales,
+                        biases: &aff.biases,
+                    },
+                    QuantBits::Q8 => EmbedWeight::Q8G64 {
+                        packed: &aff.weight,
+                        scales: &aff.scales,
+                        biases: &aff.biases,
+                    },
+                };
+                (aff.out_features, ew)
+            }
+            GpuLinearWeight::MxuQ4(_) | GpuLinearWeight::PlanarBf16(_) => {
+                return Err(GpuError::Encode(
+                    "encode_lm_head_gather requires row-major lm_head storage; open Qwen4Model with Qwen4RuntimeOptions::with_skip_lm_head_repack(true)".to_owned(),
+                ));
+            }
+        };
+        let _ = encode_embed_gather(encoder, rows, vocab, hidden, embed_weight, tokens, out)?;
+        Ok(())
+    }
+
     /// Encode visual patches through the loaded 27-layer ViT vision tower.
     pub fn encode_vision_patches(
         &self,
@@ -5669,6 +5803,22 @@ impl Qwen4Model {
             Qwen4ModelError::InvalidSession("vision tower is not loaded".to_owned())
         })?;
         Ok(tower.encode_patches(&self.device, patches, grids)?)
+    }
+
+    /// Encode visual patches through the loaded 27-layer ViT vision tower using
+    /// a reusable [`Qwen4VisionScratchArena`], returning a freshly allocated
+    /// tight GPU [`Buffer`] (`[merged_rows, out_hidden_size]` FP32) and
+    /// `merged_rows` without copying visual features back to host memory.
+    pub fn encode_vision_patches_to_buffer_with_arena(
+        &self,
+        arena: &mut Qwen4VisionScratchArena,
+        patches: &[f32],
+        grids: &[VisionGrid],
+    ) -> Result<(Buffer, usize), Qwen4ModelError> {
+        let tower = self.vision.as_ref().ok_or_else(|| {
+            Qwen4ModelError::InvalidSession("vision tower is not loaded".to_owned())
+        })?;
+        Ok(tower.encode_patches_to_buffer_with_arena(&self.device, arena, patches, grids)?)
     }
 
     /// Active QSA block-indexer key storage precision resolved from device
@@ -5921,9 +6071,10 @@ impl Qwen4Model {
             session,
             input_ids,
             positions,
-            vision,
+            vision.map(Qwen4VisionInput::Host),
             true,
             !compute_last_logits,
+            None,
             checkpoints,
             |enc, _| tail(enc),
         )?;
@@ -5935,6 +6086,156 @@ impl Qwen4Model {
         } else {
             Ok(None)
         }
+    }
+
+    /// Execute one prefill chunk (`1..=input_ids.len()` tokens) through all Qwen4
+    /// decoder layers and the final `MixOnly` `hyper_connection_mixer`, writing
+    /// `[input_ids.len(), hidden_size]` **FP32** hidden states directly into
+    /// `dst_hidden_f32` starting at `dst_row_offset`, completely skipping the
+    /// `lm_head` matmul and invoking `tail(&encoder, &dst_view)` inside the **same**
+    /// Metal command buffer / compute encoder.
+    ///
+    /// Order of GPU work encoded into the single `Encoder`:
+    /// 1. `embed_tokens` gather + optional `vision` (`Host` or `GpuSpans`) copy into `embed_out`.
+    /// 2. 4-stream HC expand + all hybrid `(PLE, GDN / QSA, MoE)` layers.
+    /// 3. Final `MixOnly` `self.hyper_connection_mixer` writing `[rows, hidden_size]`
+    ///    FP32 directly into `dst_view` (`dst_hidden_f32[dst_row_offset .. dst_row_offset + rows]`).
+    /// 4. Optional `state_capture` GPU-to-GPU state copies (`GDN`, `PLE`, and any armed `QSA` range).
+    /// 5. Caller `tail(&encoder, &dst_view)`.
+    /// 6. Cross-chunk async PLE read-ahead launch (if queued via `schedule_next_chunk_ple_readahead`)
+    ///    followed by `encoder.finish()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_post_hc_with_tail<F>(
+        &mut self,
+        session: &mut Qwen4Session,
+        input_ids: &[u32],
+        positions: Option<&[[i32; 3]]>,
+        vision: Option<Qwen4VisionInput<'_>>,
+        dst_hidden_f32: &Buffer,
+        dst_row_offset: usize,
+        state_capture: Option<&Qwen4GpuStateCapture>,
+        tail: F,
+    ) -> Result<(), Qwen4ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let single_ckpt = state_capture.map(|capture| {
+            [Qwen4InLoopCheckpoint {
+                row_end: input_ids.len(),
+                capture,
+            }]
+        });
+        let ckpt_slice = single_ckpt.as_ref().map_or(&[][..], |a| &a[..]);
+        self.forward_prefill_post_hc_with_checkpoints_and_tail(
+            session,
+            input_ids,
+            positions,
+            vision,
+            dst_hidden_f32,
+            dst_row_offset,
+            ckpt_slice,
+            tail,
+        )
+    }
+
+    /// Multi-checkpoint companion to [`Self::forward_prefill_post_hc_with_tail`]
+    /// supporting zero-split in-loop GDN/PLE + terminal QSA state captures at
+    /// strictly ascending `checkpoints[i].row_end` boundaries (`1 <= row_end <= input_ids.len()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_post_hc_with_checkpoints_and_tail<F>(
+        &mut self,
+        session: &mut Qwen4Session,
+        input_ids: &[u32],
+        positions: Option<&[[i32; 3]]>,
+        vision: Option<Qwen4VisionInput<'_>>,
+        dst_hidden_f32: &Buffer,
+        dst_row_offset: usize,
+        checkpoints: &[Qwen4InLoopCheckpoint<'_>],
+        tail: F,
+    ) -> Result<(), Qwen4ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let tokens = input_ids.len();
+        if tokens == 0 {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::forward_prefill_post_hc_with_tail",
+                detail: "input_ids must be non-empty".to_owned(),
+            });
+        }
+        let mut prev_end = 0usize;
+        for ckpt in checkpoints {
+            if ckpt.row_end <= prev_end || ckpt.row_end > tokens {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::forward_prefill_post_hc_with_checkpoints_and_tail",
+                    detail: format!(
+                        "checkpoint row_end {} must be strictly ascending within 1..={tokens}",
+                        ckpt.row_end
+                    ),
+                });
+            }
+            prev_end = ckpt.row_end;
+        }
+        let h = self.config.text.hidden_size;
+        let row_bytes =
+            h.checked_mul(size_of::<f32>())
+                .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::forward_prefill_post_hc_with_tail",
+                    detail: "hidden_size * size_of::<f32>() overflow".to_owned(),
+                })?;
+        let offset_bytes =
+            dst_row_offset
+                .checked_mul(row_bytes)
+                .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::forward_prefill_post_hc_with_tail",
+                    detail: "dst_row_offset byte offset overflow".to_owned(),
+                })?;
+        let len_bytes =
+            tokens
+                .checked_mul(row_bytes)
+                .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::forward_prefill_post_hc_with_tail",
+                    detail: "dst_hidden_f32 length overflow".to_owned(),
+                })?;
+        let end_bytes =
+            offset_bytes
+                .checked_add(len_bytes)
+                .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::forward_prefill_post_hc_with_tail",
+                    detail: "dst_hidden_f32 end offset overflow".to_owned(),
+                })?;
+        if end_bytes > dst_hidden_f32.len() {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::forward_prefill_post_hc_with_tail",
+                detail: format!(
+                    "dst_hidden_f32 holds {} bytes, need {end_bytes} for offset={dst_row_offset} rows={tokens} hidden={h}",
+                    dst_hidden_f32.len()
+                ),
+            });
+        }
+        let dst_view = self
+            .device
+            .buffer_view(dst_hidden_f32, offset_bytes, len_bytes)?;
+        if !dst_view.gpu_address().is_multiple_of(16) {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::forward_prefill_post_hc_with_tail",
+                detail: format!(
+                    "dst_hidden_f32 view gpu_address {:#x} must be 16-byte aligned",
+                    dst_view.gpu_address()
+                ),
+            });
+        }
+        self.forward_single_with_checkpoints_options(
+            session,
+            input_ids,
+            positions,
+            vision,
+            false,
+            true,
+            Some(&dst_view),
+            checkpoints,
+            tail,
+        )
     }
 
     /// Like [`Self::forward_prefill_last`], invoking `tail` on `[1, vocab_size]` GPU
@@ -6135,6 +6436,7 @@ impl Qwen4Model {
                 true,
                 false,
                 false,
+                None,
                 &[],
                 |_, _| Ok(()),
             )?;
@@ -6314,6 +6616,7 @@ impl Qwen4Model {
             false,
             false,
             false,
+            None,
             &[],
             tail,
         )?;
@@ -6628,6 +6931,7 @@ impl Qwen4Model {
             false,
             true,
             false,
+            None,
             &[],
             tail,
         )?;
@@ -8331,9 +8635,10 @@ impl Qwen4Model {
             session,
             input_ids,
             positions,
-            vision,
+            vision.map(Qwen4VisionInput::Host),
             last_only,
             skip_lm_head,
+            None,
             ckpt_slice,
             tail,
         )
@@ -8345,9 +8650,10 @@ impl Qwen4Model {
         session: &mut Qwen4Session,
         input_ids: &[u32],
         positions: Option<&[[i32; 3]]>,
-        vision: Option<VisionInjection<'_>>,
+        vision: Option<Qwen4VisionInput<'_>>,
         last_only: bool,
         skip_lm_head: bool,
+        post_hc_dst: Option<&Buffer>,
         checkpoints: &[Qwen4InLoopCheckpoint<'_>],
         tail: F,
     ) -> Result<(), Qwen4ModelError>
@@ -8407,31 +8713,108 @@ impl Qwen4Model {
                 })
                 .collect(),
         };
-        if let Some(inj) = vision {
-            if inj.embeddings.len() != inj.token_indices.len() * text.hidden_size {
-                return Err(Qwen4ModelError::InvalidShape {
-                    context: "Qwen4Model::forward_single.vision",
-                    detail: format!(
-                        "expected {} vision elements for {} indices, got {}",
-                        inj.token_indices.len() * text.hidden_size,
-                        inj.token_indices.len(),
-                        inj.embeddings.len()
-                    ),
-                });
-            }
-            for &tok_idx in inj.token_indices {
-                if tok_idx >= tokens {
-                    return Err(Qwen4ModelError::InvalidShape {
-                        context: "Qwen4Model::forward_single.vision",
-                        detail: format!("vision token index {tok_idx} >= tokens {tokens}"),
-                    });
+        if let Some(vis) = vision {
+            match vis {
+                Qwen4VisionInput::Host(inj) => {
+                    if inj.embeddings.len() != inj.token_indices.len() * text.hidden_size {
+                        return Err(Qwen4ModelError::InvalidShape {
+                            context: "Qwen4Model::forward_single.vision",
+                            detail: format!(
+                                "expected {} vision elements for {} indices, got {}",
+                                inj.token_indices.len() * text.hidden_size,
+                                inj.token_indices.len(),
+                                inj.embeddings.len()
+                            ),
+                        });
+                    }
+                    for &tok_idx in inj.token_indices {
+                        if tok_idx >= tokens {
+                            return Err(Qwen4ModelError::InvalidShape {
+                                context: "Qwen4Model::forward_single.vision",
+                                detail: format!("vision token index {tok_idx} >= tokens {tokens}"),
+                            });
+                        }
+                    }
+                }
+                Qwen4VisionInput::GpuSpans(spans) => {
+                    let row_bytes =
+                        text.hidden_size
+                            .checked_mul(size_of::<f32>())
+                            .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                                context: "Qwen4Model::forward_single.vision",
+                                detail: "hidden_size * size_of::<f32>() overflow".to_owned(),
+                            })?;
+                    let mut prev_dst_end = 0usize;
+                    for (span_idx, span) in spans.iter().enumerate() {
+                        if span.rows == 0 {
+                            return Err(Qwen4ModelError::InvalidShape {
+                                context: "Qwen4Model::forward_single.vision",
+                                detail: format!("vision span[{span_idx}] rows must be >= 1"),
+                            });
+                        }
+                        if span.dst_token_offset < prev_dst_end {
+                            return Err(Qwen4ModelError::InvalidShape {
+                                context: "Qwen4Model::forward_single.vision",
+                                detail: format!(
+                                    "vision span[{span_idx}] dst_token_offset {} overlaps or is out of order with previous end {prev_dst_end}",
+                                    span.dst_token_offset
+                                ),
+                            });
+                        }
+                        let dst_end =
+                            span.dst_token_offset
+                                .checked_add(span.rows)
+                                .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                                    context: "Qwen4Model::forward_single.vision",
+                                    detail: format!(
+                                        "vision span[{span_idx}] dst_token_offset + rows overflow"
+                                    ),
+                                })?;
+                        if dst_end > tokens {
+                            return Err(Qwen4ModelError::InvalidShape {
+                                context: "Qwen4Model::forward_single.vision",
+                                detail: format!(
+                                    "vision span[{span_idx}] dst range {}..{dst_end} exceeds tokens {tokens}",
+                                    span.dst_token_offset
+                                ),
+                            });
+                        }
+                        let feat_end_rows = span
+                            .feature_row_offset
+                            .checked_add(span.rows)
+                            .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                                context: "Qwen4Model::forward_single.vision",
+                                detail: format!(
+                                    "vision span[{span_idx}] feature_row_offset + rows overflow"
+                                ),
+                            })?;
+                        let feat_end_bytes =
+                            feat_end_rows.checked_mul(row_bytes).ok_or_else(|| {
+                                Qwen4ModelError::InvalidShape {
+                                    context: "Qwen4Model::forward_single.vision",
+                                    detail: format!(
+                                        "vision span[{span_idx}] feature byte end overflow"
+                                    ),
+                                }
+                            })?;
+                        if feat_end_bytes > span.features.len() {
+                            return Err(Qwen4ModelError::InvalidShape {
+                                context: "Qwen4Model::forward_single.vision",
+                                detail: format!(
+                                    "vision span[{span_idx}] needs {feat_end_bytes} bytes in features buffer (len {})",
+                                    span.features.len()
+                                ),
+                            });
+                        }
+                        prev_dst_end = dst_end;
+                    }
                 }
             }
         }
 
         let old_len = session.seq_len;
         let new_len = old_len + tokens;
-        let needed_logit_rows = if last_only { 1 } else { tokens };
+        let needed_logit_rows = if skip_lm_head || last_only { 1 } else { tokens };
         session.ensure_capacity(new_len)?;
         self.ensure_scratch(tokens, new_len, needed_logit_rows)?;
 
@@ -8486,6 +8869,7 @@ impl Qwen4Model {
             last_only,
             false,
             skip_lm_head,
+            post_hc_dst,
             checkpoints,
             tail,
         )?;
@@ -8942,11 +9326,12 @@ impl Qwen4Model {
         sessions: &mut [&mut Qwen4Session],
         lane_specs: &[LaneRunSpec],
         total_rows: usize,
-        vision: Option<VisionInjection<'_>>,
+        vision: Option<Qwen4VisionInput<'_>>,
         ple_tickets: &mut [Option<PlePrefetchTicket>],
         last_only: bool,
         speculative_deferred: bool,
         skip_lm_head: bool,
+        post_hc_dst: Option<&Buffer>,
         in_loop_checkpoints: &[Qwen4InLoopCheckpoint<'_>],
         tail: F,
     ) -> Result<(), Qwen4ModelError>
@@ -9026,34 +9411,53 @@ impl Qwen4Model {
                 &self.scratch.embed_out,
             )?;
 
-            if let Some(inj) = vision {
-                if !inj.token_indices.is_empty() {
-                    let vis_buf = buffer_from_f32(&device, inj.embeddings)?;
-                    let row_bytes = h * size_of::<f32>();
-                    let mut i = 0usize;
-                    while i < inj.token_indices.len() {
-                        let start_slot = i;
-                        let start_tok = inj.token_indices[i];
-                        let mut run_len = 1usize;
-                        while i + run_len < inj.token_indices.len()
-                            && inj.token_indices[i + run_len] == start_tok + run_len
-                        {
-                            run_len += 1;
+            if let Some(vis) = vision {
+                let row_bytes = h * size_of::<f32>();
+                match vis {
+                    Qwen4VisionInput::Host(inj) => {
+                        if !inj.token_indices.is_empty() {
+                            let vis_buf = buffer_from_f32(&device, inj.embeddings)?;
+                            let mut i = 0usize;
+                            while i < inj.token_indices.len() {
+                                let start_slot = i;
+                                let start_tok = inj.token_indices[i];
+                                let mut run_len = 1usize;
+                                while i + run_len < inj.token_indices.len()
+                                    && inj.token_indices[i + run_len] == start_tok + run_len
+                                {
+                                    run_len += 1;
+                                }
+                                let src_view = device.buffer_view(
+                                    &vis_buf,
+                                    start_slot * row_bytes,
+                                    run_len * row_bytes,
+                                )?;
+                                let dst_view = device.buffer_view(
+                                    &self.scratch.embed_out,
+                                    start_tok * row_bytes,
+                                    run_len * row_bytes,
+                                )?;
+                                encode_copy_f32(enc, &src_view, &dst_view, run_len * h)?;
+                                i += run_len;
+                            }
+                            keepalive.push(vis_buf);
                         }
-                        let src_view = device.buffer_view(
-                            &vis_buf,
-                            start_slot * row_bytes,
-                            run_len * row_bytes,
-                        )?;
-                        let dst_view = device.buffer_view(
-                            &self.scratch.embed_out,
-                            start_tok * row_bytes,
-                            run_len * row_bytes,
-                        )?;
-                        encode_copy_f32(enc, &src_view, &dst_view, run_len * h)?;
-                        i += run_len;
                     }
-                    keepalive.push(vis_buf);
+                    Qwen4VisionInput::GpuSpans(spans) => {
+                        for span in spans {
+                            let src_view = device.buffer_view(
+                                span.features,
+                                span.feature_row_offset * row_bytes,
+                                span.rows * row_bytes,
+                            )?;
+                            let dst_view = device.buffer_view(
+                                &self.scratch.embed_out,
+                                span.dst_token_offset * row_bytes,
+                                span.rows * row_bytes,
+                            )?;
+                            encode_copy_f32(enc, &src_view, &dst_view, span.rows * h)?;
+                        }
+                    }
                 }
             }
 
@@ -9216,7 +9620,45 @@ impl Qwen4Model {
             };
             let enc = &encoder;
             if skip_lm_head {
-                if let Some(cap) = self
+                if let Some(dst_view) = post_hc_dst {
+                    let hc_w4a8_scratch = prefer_w4a8
+                        .then(|| {
+                            self.scratch
+                                .w4a8_codes
+                                .as_ref()
+                                .zip(self.scratch.w4a8_scales.as_ref())
+                        })
+                        .flatten();
+                    let _ = encode_hc_mix_prefill_with_options(
+                        enc,
+                        &self.hyper_connection_mixer,
+                        total_rows,
+                        h_cur,
+                        dst_view,
+                        None,
+                        &self.scratch.hc_scratch,
+                        normed_ready,
+                        norm_f16.take(),
+                        prefer_w4a8,
+                        hc_w4a8_scratch,
+                        None,
+                        use_bf16_pipeline.then_some((&self.scratch.mixed_bf16, true)),
+                    )?;
+                    if let Some(cap) = self
+                        .external_capture
+                        .as_ref()
+                        .filter(|c| c.enabled && total_rows <= c.max_rows)
+                    {
+                        let bytes = total_rows * h * size_of::<f32>();
+                        for (slot_idx, &cap_layer) in cap.layer_ids.iter().enumerate() {
+                            if cap_layer + 1 == num_layers {
+                                let cap_dst_view =
+                                    device.buffer_view(&cap.slots[slot_idx], 0, bytes)?;
+                                encode_copy_f32(enc, dst_view, &cap_dst_view, total_rows * h)?;
+                            }
+                        }
+                    }
+                } else if let Some(cap) = self
                     .external_capture
                     .as_ref()
                     .filter(|c| c.enabled && total_rows <= c.max_rows)
@@ -9411,7 +9853,7 @@ impl Qwen4Model {
                     sessions[0].encode_gpu_state_capture_at(enc, ckpt.capture, post_seq_len)?;
                 }
             }
-            tail(enc, &self.scratch.logits_out)?;
+            tail(enc, post_hc_dst.unwrap_or(&self.scratch.logits_out))?;
             Ok(())
         })();
         if let Err(err) = post_layers {
@@ -20087,5 +20529,26 @@ mod tests {
             staged_rec, sync_rec,
             "in-graph INT8 GDN restore must match synchronous restore bit-for-bit"
         );
+    }
+
+    #[test]
+    fn runtime_options_skip_lm_head_repack_builder_and_default() {
+        let default_opts = Qwen4RuntimeOptions::default();
+        assert!(!default_opts.skip_lm_head_repack);
+
+        let toggled = default_opts.with_skip_lm_head_repack(true);
+        assert!(toggled.skip_lm_head_repack);
+        assert_eq!(toggled.kv_format, default_opts.kv_format);
+        assert_eq!(toggled.activation_format, default_opts.activation_format);
+        assert_eq!(toggled.ple_cache_rows, default_opts.ple_cache_rows);
+        assert_eq!(toggled.load_vision, default_opts.load_vision);
+        assert_eq!(
+            toggled.disable_async_schedule,
+            default_opts.disable_async_schedule
+        );
+        assert_eq!(toggled.extra_kernels, default_opts.extra_kernels);
+
+        let toggled_back = toggled.with_skip_lm_head_repack(false);
+        assert_eq!(toggled_back, default_opts);
     }
 }
