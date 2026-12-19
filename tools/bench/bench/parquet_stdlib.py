@@ -1,17 +1,22 @@
-"""Pure-stdlib Snappy + Thrift Compact + Parquet reader with optional pyarrow fast path.
+"""Pure-stdlib Snappy + zero-dep ZSTD + Thrift Compact + Parquet reader with optional pyarrow fast path.
 
 Supports Parquet v1/v2 data pages, dictionary pages (`PLAIN`, `PLAIN_DICTIONARY`,
-`RLE_DICTIONARY`, `RLE`), `UNCOMPRESSED` and `SNAPPY` block codecs, primitive
-types (`BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`,
+`RLE_DICTIONARY`, `RLE`), `UNCOMPRESSED`, `SNAPPY`, and `ZSTD` block codecs,
+primitive types (`BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`,
 `FIXED_LEN_BYTE_ARRAY`), and Dremel nested `LIST` / `STRUCT` reconstruction.
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 from dataclasses import dataclass, field
+import importlib
 from pathlib import Path
+import shutil
 import struct
-from typing import Any
+import subprocess
+from typing import Any, Callable
 
 
 PARQUET_MAGIC = b"PAR1"
@@ -35,6 +40,18 @@ ENC_RLE_DICTIONARY = 8
 # Parquet Thrift CompressionCodec enum
 CODEC_UNCOMPRESSED = 0
 CODEC_SNAPPY = 1
+CODEC_ZSTD = 6
+
+_ZSTD_CONTENTSIZE_UNKNOWN = (1 << 64) - 1
+_ZSTD_CONTENTSIZE_ERROR = (1 << 64) - 2
+_ZSTD_CLI_CANDIDATES = ("/opt/homebrew/bin/zstd", "/usr/local/bin/zstd")
+_LIBZSTD_CANDIDATES = (
+    "/opt/homebrew/lib/libzstd.dylib",
+    "/usr/local/lib/libzstd.dylib",
+    "libzstd.dylib",
+    "libzstd.so.1",
+    "libzstd.so",
+)
 
 # Parquet Thrift PageType enum
 PAGE_DATA = 0
@@ -149,13 +166,180 @@ def snappy_decompress(src: bytes | bytearray | memoryview) -> bytes:
     return bytes(out)
 
 
-def _decompress_payload(raw: bytes, codec: int) -> bytes:
+def _resolve_stdlib_zstd() -> Callable[[bytes], bytes] | None:
+    try:
+        mod = importlib.import_module("compression.zstd")
+    except ImportError:
+        return None
+    dec = getattr(mod, "decompress", None)
+    return dec if callable(dec) else None
+
+
+def _resolve_zstandard_pkg() -> Callable[[bytes, int | None], bytes] | None:
+    try:
+        mod = importlib.import_module("zstandard")
+    except ImportError:
+        return None
+    cls = getattr(mod, "ZstdDecompressor", None)
+    if cls is None:
+        return None
+
+    def _dec(raw: bytes, expected_len: int | None) -> bytes:
+        dctx = cls()
+        if expected_len is not None:
+            return dctx.decompress(raw, max_output_size=expected_len)
+        return dctx.decompress(raw)
+
+    return _dec
+
+
+def _load_libzstd() -> Any | None:
+    candidates: list[str] = []
+    found = ctypes.util.find_library("zstd")
+    if found:
+        candidates.append(found)
+    candidates.extend(_LIBZSTD_CANDIDATES)
+    for cand in candidates:
+        try:
+            lib = ctypes.CDLL(cand)
+        except OSError:
+            continue
+        if not (hasattr(lib, "ZSTD_decompress") and hasattr(lib, "ZSTD_isError") and hasattr(lib, "ZSTD_getErrorName")):
+            continue
+        lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_decompress.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        lib.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+        if hasattr(lib, "ZSTD_getFrameContentSize"):
+            lib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
+        return lib
+    return None
+
+
+def _resolve_libzstd_fn() -> Callable[[bytes, int | None], bytes] | None:
+    lib = _load_libzstd()
+    if lib is None:
+        return None
+
+    def _dec(raw: bytes, expected_len: int | None) -> bytes:
+        if expected_len is None:
+            if not hasattr(lib, "ZSTD_getFrameContentSize"):
+                raise ParquetFormatError("libzstd missing ZSTD_getFrameContentSize and no expected length provided")
+            content_sz = int(lib.ZSTD_getFrameContentSize(raw, len(raw)))
+            if content_sz == _ZSTD_CONTENTSIZE_ERROR:
+                raise ParquetFormatError("corrupt ZSTD frame header")
+            if content_sz == _ZSTD_CONTENTSIZE_UNKNOWN:
+                raise ParquetFormatError("ZSTD frame has unknown content size and no expected length provided")
+            dst_cap = content_sz
+        else:
+            dst_cap = expected_len
+        if dst_cap < 0:
+            raise ParquetFormatError(f"invalid ZSTD uncompressed length {dst_cap}")
+        dst = ctypes.create_string_buffer(dst_cap)
+        ret = int(lib.ZSTD_decompress(dst, dst_cap, raw, len(raw)))
+        if lib.ZSTD_isError(ret):
+            err_raw = lib.ZSTD_getErrorName(ret)
+            err_msg = err_raw.decode("utf-8", errors="replace") if err_raw else f"code {ret}"
+            raise ParquetFormatError(f"ZSTD decompression failed: {err_msg}")
+        return dst.raw[:ret]
+
+    return _dec
+
+
+def _find_zstd_cli() -> str | None:
+    which = shutil.which("zstd")
+    if which:
+        return which
+    for cand in _ZSTD_CLI_CANDIDATES:
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def _resolve_zstd_cli_fn() -> Callable[[bytes, int | None], bytes] | None:
+    zstd_bin = _find_zstd_cli()
+    if zstd_bin is None:
+        return None
+
+    def _dec(raw: bytes, _expected_len: int | None) -> bytes:
+        proc = subprocess.run([zstd_bin, "-dc"], input=raw, capture_output=True, check=False)
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ParquetFormatError(f"zstd CLI decompression failed: {stderr[:240]}")
+        return proc.stdout
+
+    return _dec
+
+
+def zstd_decompress(
+    src: bytes | bytearray | memoryview,
+    expected_len: int | None = None,
+) -> bytes:
+    """Decompress a ZSTD frame with zero mandatory third-party Python dependencies.
+
+    Backend priority:
+    1. Python 3.14+ stdlib ``compression.zstd.decompress``
+    2. Optional ``zstandard.ZstdDecompressor``
+    3. Optional ``ctypes`` ``libzstd`` (``ZSTD_decompress``)
+    4. Subprocess fallback ``zstd -dc``
+    """
+
+    raw = bytes(src)
+    if not raw:
+        if expected_len == 0:
+            return b""
+        raise ParquetFormatError("empty ZSTD block")
+    if expected_len is not None and expected_len < 0:
+        raise ParquetFormatError(f"invalid expected ZSTD uncompressed length {expected_len}")
+
+    out: bytes | None = None
+    stdlib_dec = _resolve_stdlib_zstd()
+    if stdlib_dec is not None:
+        try:
+            out = stdlib_dec(raw)
+        except Exception as exc:
+            raise ParquetFormatError(f"ZSTD decompression failed: {exc}") from exc
+    else:
+        pkg_dec = _resolve_zstandard_pkg()
+        if pkg_dec is not None:
+            try:
+                out = pkg_dec(raw, expected_len)
+            except Exception as exc:
+                raise ParquetFormatError(f"ZSTD decompression failed: {exc}") from exc
+        else:
+            lib_dec = _resolve_libzstd_fn()
+            if lib_dec is not None:
+                out = lib_dec(raw, expected_len)
+            else:
+                cli_dec = _resolve_zstd_cli_fn()
+                if cli_dec is not None:
+                    out = cli_dec(raw, expected_len)
+
+    if out is None:
+        raise UnsupportedParquetCodecError(
+            "ZSTD Parquet decompression unavailable: install Python 3.14+ (compression.zstd), "
+            "libzstd, zstd CLI, or zstandard"
+        )
+    if expected_len is not None and len(out) != expected_len:
+        raise ParquetFormatError(
+            f"ZSTD uncompressed length mismatch: expected {expected_len}, got {len(out)}"
+        )
+    return out
+
+
+def _decompress_payload(raw: bytes, codec: int, *, expected_len: int | None = None) -> bytes:
     if codec == CODEC_UNCOMPRESSED:
         return raw
     if codec == CODEC_SNAPPY:
         return snappy_decompress(raw)
+    if codec == CODEC_ZSTD:
+        return zstd_decompress(raw, expected_len=expected_len)
     raise UnsupportedParquetCodecError(
-        f"unsupported Parquet compression codec {codec} (supported: UNCOMPRESSED=0, SNAPPY=1)"
+        f"unsupported Parquet compression codec {codec} "
+        "(supported: UNCOMPRESSED=0, SNAPPY=1, ZSTD=6)"
     )
 
 
@@ -534,7 +718,7 @@ def _decode_column_chunk(
         if ph_type == PAGE_DICTIONARY:
             dph = ph.get(7) or {}
             dict_count = int(dph.get(1, 0))
-            page_raw = _decompress_payload(page_slice, codec)
+            page_raw = _decompress_payload(page_slice, codec, expected_len=uncomp_sz)
             if len(page_raw) != uncomp_sz:
                 raise ParquetFormatError("dictionary page uncompressed size mismatch")
             dictionary = _decode_plain_values(
@@ -550,7 +734,7 @@ def _decode_column_chunk(
             dph = ph.get(5) or {}
             nvals = int(dph.get(1, 0))
             enc = int(dph.get(2, ENC_PLAIN))
-            page_raw = _decompress_payload(page_slice, codec)
+            page_raw = _decompress_payload(page_slice, codec, expected_len=uncomp_sz)
             if len(page_raw) != uncomp_sz:
                 raise ParquetFormatError("data page v1 uncompressed size mismatch")
             ppos = 0
@@ -614,7 +798,16 @@ def _decode_column_chunk(
             ppos += dlen
             raw_vals = page_slice[ppos:]
             if is_compressed and codec != CODEC_UNCOMPRESSED:
-                raw_vals = _decompress_payload(raw_vals, codec)
+                expected_val_len = uncomp_sz - rlen - dlen
+                if expected_val_len < 0 and codec == CODEC_ZSTD:
+                    raise ParquetFormatError(
+                        f"corrupt v2 page uncompressed size {uncomp_sz} smaller than levels {rlen + dlen}"
+                    )
+                raw_vals = _decompress_payload(
+                    raw_vals,
+                    codec,
+                    expected_len=expected_val_len if expected_val_len >= 0 else None,
+                )
             val_buf = memoryview(raw_vals)
             is_v2 = True
         elif ph_type == PAGE_INDEX:

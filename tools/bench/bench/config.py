@@ -23,7 +23,7 @@ DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
 EVAL_SUITES = ("seceval", "humaneval", "math500", "aime2024", "gpqa-diamond", "zebralogic")
-DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge")
+DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge", "workflow-evals")
 DECISION_PERF_SUITES = ("systemone",)
 DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
 GENERATIVE_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES + EVAL_SUITES
@@ -555,6 +555,33 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             if eng != "genie"
         ),
     ),
+    "clef-2": ModelSpec(
+        key="clef-2",
+        display_name="Clef-2",
+        gguf_repo="",
+        gguf_file="",
+        mmproj_file="",
+        mlx_repo="gpustack/Clef-2-MLX-4bit-dynamic",
+        base_repo="Cloudflare/clef-2",
+        mlx_variant_repos=(
+            ("4bit-dynamic", "gpustack/Clef-2-MLX-4bit-dynamic"),
+            ("5bit-dynamic", "gpustack/Clef-2-MLX-5bit-dynamic"),
+            ("8bit-dynamic", "gpustack/Clef-2-MLX-8bit-dynamic"),
+        ),
+        uzu_model_id="",
+        splash_model="",
+        has_gdn_cached_state=True,
+        is_decision_model=True,
+        default_suites=DECISION_SUITES,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support decision models / POST /v1/systemone (clef-2)",
+            )
+            for eng in ALL_ENGINES
+            if eng != "genie"
+        ),
+    ),
 }
 
 
@@ -790,6 +817,9 @@ class BenchConfig:
     eval_seed: int = DEFAULT_EVAL_SEED
     eval_max_tokens: int = DEFAULT_EVAL_MAX_TOKENS
     eval_dataset_dir: Path | None = None
+    max_images: int | None = None
+    systemone_image_counts: tuple[int, ...] = ()
+    systemone_image_size: tuple[int, int] = (256, 256)
     update_engines: bool = True
     skip_build: bool = False
     prepare_only: bool = False
@@ -870,6 +900,9 @@ class BenchConfig:
         eval_seed: int = DEFAULT_EVAL_SEED,
         eval_max_tokens: int | None = None,
         eval_dataset_dir: Path | None = None,
+        max_images: int | None = None,
+        systemone_image_counts: tuple[int, ...] | list[int] | None = None,
+        systemone_image_size: tuple[int, int] = (256, 256),
         update_engines: bool = True,
         skip_build: bool = False,
         prepare_only: bool = False,
@@ -987,6 +1020,20 @@ class BenchConfig:
             raise ValueError(f"eval_seed must be >= 0, got {eval_seed!r}")
         if eval_max_tokens is not None and eval_max_tokens < 1:
             raise ValueError(f"eval_max_tokens must be >= 1, got {eval_max_tokens!r}")
+        if max_images is not None and max_images < 1:
+            raise ValueError(f"max_images must be >= 1, got {max_images!r}")
+        if len(systemone_image_size) != 2 or systemone_image_size[0] < 32 or systemone_image_size[1] < 32:
+            raise ValueError(
+                f"systemone_image_size must be a (width, height) pair >= (32, 32), got {systemone_image_size!r}"
+            )
+        if systemone_image_counts is not None:
+            resolved_so_img_counts = tuple(int(c) for c in systemone_image_counts)
+            if any(c < 1 for c in resolved_so_img_counts):
+                raise ValueError("systemone_image_counts must contain positive integers")
+        elif max_images is not None:
+            resolved_so_img_counts = (16, int(max_images)) if max_images > 16 else (int(max_images),)
+        else:
+            resolved_so_img_counts = ()
         if cooldown_s < 0.0:
             raise ValueError(f"cooldown_s must be >= 0, got {cooldown_s!r}")
         if profile is not None and profile not in BENCH_PROFILES:
@@ -1096,6 +1143,9 @@ class BenchConfig:
         self.eval_seed = int(eval_seed)
         self.eval_max_tokens = resolved_eval_max_tokens
         self.eval_dataset_dir = Path(eval_dataset_dir) if eval_dataset_dir is not None else None
+        self.max_images = int(max_images) if max_images is not None else None
+        self.systemone_image_counts = resolved_so_img_counts
+        self.systemone_image_size = (int(systemone_image_size[0]), int(systemone_image_size[1]))
         self.update_engines = update_engines
         self.skip_build = skip_build
         self.prepare_only = prepare_only

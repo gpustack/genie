@@ -467,6 +467,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional local directory containing dataset files for offline/custom eval runs.",
     )
     parser.add_argument(
+        "--max-images",
+        type=int,
+        default=None,
+        help="Optional --max-images forwarded to `genie serve` and used as upper bound for SystemOne multi-image perf.",
+    )
+    parser.add_argument(
+        "--systemone-image-counts",
+        default=None,
+        help="Comma-separated image counts for SystemOne multi-image perf (e.g. 16,32; defaults to (16, --max-images) when --max-images > 16).",
+    )
+    parser.add_argument(
+        "--systemone-image-size",
+        default="256x256",
+        help="Synthetic image WIDTHxHEIGHT for SystemOne multi-image perf (default: 256x256).",
+    )
+    parser.add_argument(
         "--model-dir",
         action="append",
         default=[],
@@ -546,7 +562,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         bad = [s for s in suites if s in DECISION_SUITES]
         if bad:
             parser.error(
-                f"decision suite(s) {bad} require a decision model (e.g. clef-flash), "
+                f"decision suite(s) {bad} require a decision model (e.g. clef-flash, clef-2), "
                 f"got {[m.key for m in models]}"
             )
 
@@ -572,6 +588,23 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         parser.error("--eval-seed must be >= 0")
     if args.eval_max_tokens is not None and args.eval_max_tokens < 1:
         parser.error("--eval-max-tokens must be >= 1")
+    if args.max_images is not None and args.max_images < 1:
+        parser.error("--max-images must be >= 1")
+    systemone_image_counts: tuple[int, ...] | None = None
+    if args.systemone_image_counts is not None:
+        raw_img_counts = [x.strip() for x in args.systemone_image_counts.split(",") if x.strip()]
+        if not raw_img_counts:
+            parser.error("--systemone-image-counts requires at least one positive integer")
+        try:
+            systemone_image_counts = tuple(int(x) for x in raw_img_counts)
+        except ValueError:
+            parser.error("--systemone-image-counts requires comma-separated positive integers")
+        if any(c < 1 for c in systemone_image_counts):
+            parser.error("--systemone-image-counts requires positive integers")
+    try:
+        systemone_image_size = parse_vision_size(args.systemone_image_size)
+    except ValueError as exc:
+        parser.error(str(exc))
     context_length = args.context
 
     prefill_lengths = tuple(int(x.strip()) for x in args.prefill_lengths.split(",") if x.strip())
@@ -766,6 +799,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         eval_seed=args.eval_seed,
         eval_max_tokens=args.eval_max_tokens,
         eval_dataset_dir=Path(args.eval_dataset_dir) if args.eval_dataset_dir else None,
+        max_images=args.max_images,
+        systemone_image_counts=systemone_image_counts,
+        systemone_image_size=systemone_image_size,
         update_engines=not args.no_update,
         skip_build=args.skip_build,
         prepare_only=args.prepare_only,

@@ -7,7 +7,11 @@ from pathlib import Path
 import time
 
 from .config import ENGINE_REPOS, EVAL_SUITES, ModelSpec
-from .systemone_eval import summarize_safeagents_judge, summarize_typed_decisions
+from .systemone_eval import (
+    summarize_safeagents_judge,
+    summarize_typed_decisions,
+    summarize_workflow_evals,
+)
 
 
 def _fmt(value: float | int | str | None, suffix: str = "") -> str:
@@ -513,6 +517,13 @@ def _has_safeagents_judge_metrics(results: list[dict]) -> bool:
     )
 
 
+def _has_workflow_evals_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("decision_workflow_evals_") for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
 def _has_systemone_perf_metrics(results: list[dict]) -> bool:
     return any(
         any(k.startswith("systemone_") for k in (row.get("metrics") or {}))
@@ -524,6 +535,7 @@ def _has_decision_metrics(results: list[dict]) -> bool:
     return (
         _has_typed_decisions_metrics(results)
         or _has_safeagents_judge_metrics(results)
+        or _has_workflow_evals_metrics(results)
         or _has_systemone_perf_metrics(results)
     )
 
@@ -548,7 +560,7 @@ def compute_decision_paired_comparisons(results: list[dict]) -> list[dict]:
     """Compute paired intersection calibration deltas for decision eval suites."""
 
     comparisons: list[dict] = []
-    for suite in ("typed-decisions", "safeagents-judge"):
+    for suite in ("typed-decisions", "safeagents-judge", "workflow-evals"):
         arm_rows: list[tuple[dict, dict[str, dict]]] = []
         for row in results:
             ei = row.get("eval_items")
@@ -616,6 +628,63 @@ def compute_decision_paired_comparisons(results: list[dict]) -> list[dict]:
                         "ref_ece": ref_s["ece"],
                         "arm_ece": arm_s["ece"],
                         "delta_ece": round(arm_s["ece"] - ref_s["ece"], 4),
+                    })
+                elif suite == "workflow-evals":
+                    ref_s = summarize_workflow_evals(ref_recs)
+                    arm_s = summarize_workflow_evals(arm_recs)
+                    ref_kl = ref_s["kl_from_gold"]
+                    arm_kl = arm_s["kl_from_gold"]
+                    delta_kl = (
+                        round(arm_kl - ref_kl, 4)
+                        if ref_kl is not None and arm_kl is not None
+                        else None
+                    )
+                    per_wf_paired: dict[str, dict] = {}
+                    ref_pw = ref_s.get("per_workflow") or {}
+                    arm_pw = arm_s.get("per_workflow") or {}
+                    for wf_name in sorted(set(ref_pw.keys()) & set(arm_pw.keys())):
+                        r_wm = ref_pw[wf_name]
+                        a_wm = arm_pw[wf_name]
+                        r_wkl = r_wm.get("kl_from_gold")
+                        a_wkl = a_wm.get("kl_from_gold")
+                        per_wf_paired[wf_name] = {
+                            "shared_count": a_wm["n_decisions"],
+                            "ref_accuracy": r_wm["accuracy"],
+                            "arm_accuracy": a_wm["accuracy"],
+                            "delta_accuracy_pp": round(
+                                (a_wm["accuracy"] - r_wm["accuracy"]) * 100.0, 2
+                            ),
+                            "delta_kl": (
+                                round(a_wkl - r_wkl, 4)
+                                if r_wkl is not None and a_wkl is not None
+                                else None
+                            ),
+                            "delta_brier": round(a_wm["brier"] - r_wm["brier"], 4),
+                            "delta_ece": round(a_wm["ece"] - r_wm["ece"], 4),
+                        }
+                    comparisons.append({
+                        "suite": suite,
+                        "ref_label": ref_label,
+                        "arm_label": arm_label,
+                        "shared_count": len(shared_ids),
+                        "ref_accuracy": ref_s["accuracy"],
+                        "arm_accuracy": arm_s["accuracy"],
+                        "delta_accuracy_pp": round((arm_s["accuracy"] - ref_s["accuracy"]) * 100.0, 2),
+                        "ref_macro_accuracy": ref_s["macro_accuracy"],
+                        "arm_macro_accuracy": arm_s["macro_accuracy"],
+                        "delta_macro_accuracy_pp": round(
+                            (arm_s["macro_accuracy"] - ref_s["macro_accuracy"]) * 100.0, 2
+                        ),
+                        "ref_kl": ref_kl,
+                        "arm_kl": arm_kl,
+                        "delta_kl": delta_kl,
+                        "ref_brier": ref_s["brier"],
+                        "arm_brier": arm_s["brier"],
+                        "delta_brier": round(arm_s["brier"] - ref_s["brier"], 4),
+                        "ref_ece": ref_s["ece"],
+                        "arm_ece": arm_s["ece"],
+                        "delta_ece": round(arm_s["ece"] - ref_s["ece"], 4),
+                        "per_workflow": per_wf_paired,
                     })
                 else:
                     ref_s = summarize_safeagents_judge(ref_recs)
@@ -735,20 +804,79 @@ def _render_safeagents_judge_table(results: list[dict]) -> list[str]:
     return lines
 
 
+def _render_workflow_evals_table(results: list[dict]) -> list[str]:
+    p = "decision_workflow_evals_"
+    lines = [
+        "| Engine | Mode | Cases / Nodes (Dec) | Acc | Macro Acc | KL | Brier | ECE | NaN/Inf | Max Prob Dev | Duration |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if not any(k.startswith(p) for k in m):
+            continue
+        cases = int(m.get(f"{p}cases", 0))
+        nodes = int(m.get(f"{p}graded_nodes", m.get(f"{p}nodes", 0)))
+        decs = int(m.get(f"{p}decisions", 0))
+        dur = m.get(f"{p}duration_s")
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | {cases} / {nodes} ({decs}) "
+            f"| {_fmt_float4(m.get(f'{p}accuracy'))} "
+            f"| {_fmt_float4(m.get(f'{p}macro_accuracy'))} "
+            f"| {_fmt_float4(m.get(f'{p}kl_from_gold'))} "
+            f"| {_fmt_float4(m.get(f'{p}brier'))} "
+            f"| {_fmt_float4(m.get(f'{p}ece'))} "
+            f"| {int(m.get(f'{p}nan_inf_count', 0))} "
+            f"| {_fmt_float4(m.get(f'{p}max_prob_sum_dev'))} "
+            f"| {_fmt(dur, ' s')} |"
+        )
+    return lines
+
+
+def _render_workflow_evals_breakdown_table(results: list[dict]) -> list[str]:
+    p = "decision_workflow_evals_per_workflow"
+    rows_out: list[str] = []
+    for row in results:
+        m = row.get("metrics") or {}
+        wf_map = m.get(p)
+        if not isinstance(wf_map, dict) or not wf_map:
+            continue
+        for wf, wm in sorted(wf_map.items()):
+            rows_out.append(
+                f"| {_row_label(row)} | `{wf}` | {wm.get('n_cases', 0)} / {wm.get('n_nodes', 0)} ({wm.get('n_decisions', 0)}) "
+                f"| {_fmt_float4(wm.get('accuracy'))} "
+                f"| {_fmt_float4(wm.get('kl_from_gold'))} "
+                f"| {_fmt_float4(wm.get('brier'))} "
+                f"| {_fmt_float4(wm.get('ece'))} |"
+            )
+    if not rows_out:
+        return []
+    return [
+        "| Engine | Workflow | Cases / Nodes (Dec) | Accuracy | KL from Gold | Brier | ECE |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        *rows_out,
+    ]
+
+
 def _render_decision_paired_table(comparisons: list[dict]) -> list[str]:
     if not comparisons:
         return []
     lines: list[str] = []
-    td_comps = [c for c in comparisons if c["suite"] == "typed-decisions"]
+    td_comps = [c for c in comparisons if c["suite"] in ("typed-decisions", "workflow-evals")]
     if td_comps:
         lines.extend([
-            "| Dataset | Reference Arm | Compared Arm | Shared | Delta Acc (pp) | Delta KL | Delta Brier | Delta ECE |",
-            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            "| Dataset | Reference Arm | Compared Arm | Shared | Delta Acc (pp) | Delta Macro Acc (pp) | Delta KL | Delta Brier | Delta ECE |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for c in td_comps:
+            d_macro = (
+                f"{c['delta_macro_accuracy_pp']:+.2f} pp"
+                if c.get("delta_macro_accuracy_pp") is not None
+                else "—"
+            )
+            d_kl = f"{c['delta_kl']:+.4f}" if c["delta_kl"] is not None else "—"
             lines.append(
                 f"| `{c['suite']}` | {c['ref_label']} | {c['arm_label']} | {c['shared_count']} "
-                f"| {c['delta_accuracy_pp']:+.2f} pp | {c['delta_kl']:+.4f} "
+                f"| {c['delta_accuracy_pp']:+.2f} pp | {d_macro} | {d_kl} "
                 f"| {c['delta_brier']:+.4f} | {c['delta_ece']:+.4f} |"
             )
     sj_comps = [c for c in comparisons if c["suite"] == "safeagents-judge"]
@@ -767,6 +895,69 @@ def _render_decision_paired_table(comparisons: list[dict]) -> list[str]:
                 f"| {c['delta_false_block_rate_pp']:+.2f} pp | {c['delta_category_macro_f1']:+.4f} |"
             )
     return lines
+
+
+def _render_systemone_extended_tables(results: list[dict]) -> list[str]:
+    out: list[str] = []
+    lc_rows: list[str] = []
+    for row in results:
+        m = row.get("metrics") or {}
+        for label in ("8k", "16k", "32k"):
+            prefix = f"systemone_longctx_{label}_"
+            skip = m.get(f"{prefix}skipped_reason")
+            cold = m.get(f"{prefix}cold_ms")
+            warm = m.get(f"{prefix}warm_ms")
+            if cold is None and warm is None and skip is None:
+                continue
+            if skip is not None and cold is None:
+                lc_rows.append(f"| {_row_label(row)} | `{label}` | — | skipped ({skip}) | — | — |")
+            else:
+                toks = m.get(f"{prefix}input_tokens")
+                sp = m.get(f"{prefix}speedup_x")
+                lc_rows.append(
+                    f"| {_row_label(row)} | `{label}` | {toks if toks is not None else '—'} "
+                    f"| {cold:.2f} ms | {warm:.2f} ms | {sp:.2f}× |"
+                    if cold is not None and warm is not None and sp is not None
+                    else f"| {_row_label(row)} | `{label}` | {toks if toks is not None else '—'} | — | — | — |"
+                )
+    if lc_rows:
+        out.extend([
+            "",
+            "### SystemOne Long-Context Latency",
+            "",
+            "| Engine | Target | Input Tokens | Cold p50 | Warm p50 | Speedup |",
+            "| --- | --- | ---: | ---: | ---: | ---: |",
+            *lc_rows,
+        ])
+
+    img_rows: list[str] = []
+    for row in results:
+        m = row.get("metrics") or {}
+        counts = sorted({
+            int(k.split("_")[2])
+            for k in m
+            if k.startswith("systemone_images_") and len(k.split("_")) >= 4 and k.split("_")[2].isdigit()
+        })
+        for n in counts:
+            prefix = f"systemone_images_{n}_"
+            skip = m.get(f"{prefix}skipped_reason")
+            p50 = m.get(f"{prefix}p50_ms")
+            mean = m.get(f"{prefix}mean_ms")
+            ips = m.get(f"{prefix}images_per_s")
+            if skip is not None and p50 is None:
+                img_rows.append(f"| {_row_label(row)} | {n} | skipped ({skip}) | — | — |")
+            elif p50 is not None and mean is not None and ips is not None:
+                img_rows.append(f"| {_row_label(row)} | {n} | {p50:.2f} ms | {mean:.2f} ms | {ips:.2f} img/s |")
+    if img_rows:
+        out.extend([
+            "",
+            "### SystemOne Multi-Image Throughput",
+            "",
+            "| Engine | Images | p50 | Mean | Throughput |",
+            "| --- | ---: | ---: | ---: | ---: |",
+            *img_rows,
+        ])
+    return out
 
 
 def _render_systemone_perf_table(results: list[dict]) -> list[str]:
@@ -1144,6 +1335,14 @@ def render_markdown(
         lines.extend(["", "## SafeAgents Judge Evaluation", ""])
         lines.extend(_render_safeagents_judge_table(results))
 
+    if _has_workflow_evals_metrics(results):
+        lines.extend(["", "## WorkflowEvals Evaluation", ""])
+        lines.extend(_render_workflow_evals_table(results))
+        wf_eval_lines = _render_workflow_evals_breakdown_table(results)
+        if wf_eval_lines:
+            lines.extend(["", "### WorkflowEvals Per-Workflow Breakdown", ""])
+            lines.extend(wf_eval_lines)
+
     if _has_decision_metrics(results):
         dec_paired = compute_decision_paired_comparisons(results)
         if dec_paired:
@@ -1153,6 +1352,7 @@ def render_markdown(
     if _has_systemone_perf_metrics(results):
         lines.extend(["", "## SystemOne Performance", ""])
         lines.extend(_render_systemone_perf_table(results))
+        lines.extend(_render_systemone_extended_tables(results))
 
     if _has_alignment_metadata(results):
         lines.extend([
@@ -1206,9 +1406,13 @@ def render_multi_model_markdown(
         if _has_safeagents_judge_metrics(model_rows):
             lines.extend(["", f"### {model.display_name} (`{model.key}`) — SafeAgents Judge Evaluation", ""])
             lines.extend(_render_safeagents_judge_table(model_rows))
+        if _has_workflow_evals_metrics(model_rows):
+            lines.extend(["", f"### {model.display_name} (`{model.key}`) — WorkflowEvals Evaluation", ""])
+            lines.extend(_render_workflow_evals_table(model_rows))
         if _has_systemone_perf_metrics(model_rows):
             lines.extend(["", f"### {model.display_name} (`{model.key}`) — SystemOne Performance", ""])
             lines.extend(_render_systemone_perf_table(model_rows))
+            lines.extend(_render_systemone_extended_tables(model_rows))
         if _has_multiturn_metrics(model_rows):
             lines.extend([
                 "",
@@ -1254,6 +1458,14 @@ def render_multi_model_markdown(
                 "",
             ])
             lines.extend(_render_eval_paired_table(paired_all))
+
+    if _has_workflow_evals_metrics(results):
+        lines.extend(["", "## WorkflowEvals Evaluation", ""])
+        lines.extend(_render_workflow_evals_table(results))
+        wf_eval_lines = _render_workflow_evals_breakdown_table(results)
+        if wf_eval_lines:
+            lines.extend(["", "### WorkflowEvals Per-Workflow Breakdown", ""])
+            lines.extend(wf_eval_lines)
 
     if _has_decision_metrics(results):
         dec_paired_all = compute_decision_paired_comparisons(results)

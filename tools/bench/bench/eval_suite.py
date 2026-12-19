@@ -90,6 +90,34 @@ DATASET_MANIFESTS: dict[str, DatasetManifest] = {
         sha256="bb09723e15ef951d5194306efc56440be5ec88af43cf3095ad95db221624b557",
         fmt="parquet",
     ),
+    "evalsafe-invoice-processing": DatasetManifest(
+        name="evalsafe-invoice-processing",
+        url="https://huggingface.co/datasets/typesafeAI/evalsafe-invoice-processing/resolve/6beeb2d2acd65c086c835022f5f4d7434114cafc/data/questions.parquet",
+        filename="questions.parquet",
+        sha256="416db987cf173b5916c79f7f1d537d2a237e32301aeab4a6d3813bc61d1080bb",
+        fmt="parquet",
+    ),
+    "evalsafe-customer-service": DatasetManifest(
+        name="evalsafe-customer-service",
+        url="https://huggingface.co/datasets/typesafeAI/evalsafe-customer-service/resolve/b1342f5a704587dbc465867c38c2694348ff86e4/data/questions.parquet",
+        filename="questions.parquet",
+        sha256="06fdb2f494d3254c1a11cbead5cb6743fe4f5d6827d3cec861e63d68d41a7c92",
+        fmt="parquet",
+    ),
+    "evalsafe-security-incidents": DatasetManifest(
+        name="evalsafe-security-incidents",
+        url="https://huggingface.co/datasets/typesafeAI/evalsafe-security-incidents/resolve/fbe1ea5c69cf494157fd23f2002a0d9d9a418443/data/questions.parquet",
+        filename="questions.parquet",
+        sha256="2de7a62ca43f3f8460ffb7cd3aee5475f105e0dd5e4f6a3afe490eb500617cab",
+        fmt="parquet",
+    ),
+    "evalsafe-agent-trace-observability": DatasetManifest(
+        name="evalsafe-agent-trace-observability",
+        url="https://huggingface.co/datasets/typesafeAI/evalsafe-agent-trace-observability/resolve/8635540973910a92465fe2bc53e195375aa6e1a8/data/questions.parquet",
+        filename="questions.parquet",
+        sha256="4faad8d1b26a0ec1921c86b0603a1df997963a7bcaa2ef5abfb2c61b3b5f8faf",
+        fmt="parquet",
+    ),
     "gpqa-diamond": DatasetManifest(
         name="gpqa-diamond",
         url="https://huggingface.co/datasets/fingertap/GPQA-Diamond/resolve/68be7564497676e07a77a042fdb587deb88c51c3/test/gpqa_diamond.parquet",
@@ -104,6 +132,13 @@ DATASET_MANIFESTS: dict[str, DatasetManifest] = {
         sha256="545cd5cce9c54575c7f74769b8f1250b8bb94f5745519c83b99b8db01f95924d",
         fmt="parquet",
     ),
+}
+
+WORKFLOW_EVALS_MANIFEST_KEYS: dict[str, str] = {
+    "invoice-processing": "evalsafe-invoice-processing",
+    "customer-service": "evalsafe-customer-service",
+    "security-incidents": "evalsafe-security-incidents",
+    "agent-trace-observability": "evalsafe-agent-trace-observability",
 }
 
 

@@ -16,6 +16,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Iterator
 import uuid
@@ -42,6 +43,7 @@ from .systemone_eval import (
     run_safeagents_judge_suite,
     run_systemone_perf_suite,
     run_typed_decisions_suite,
+    run_workflow_evals_suite,
     warmup_systemone,
 )
 from .vision import (
@@ -646,6 +648,8 @@ def server_command(
     splash_cache_dir: Path | None = None,
     dspark_cache_dir: Path | None = None,
     kapitsa_home_dir: Path | None = None,
+    genie_registry_path: Path | None = None,
+    genie_control_socket_path: Path | None = None,
 ) -> tuple[list[str], str, dict[str, str]]:
     """Build the OpenAI HTTP server launch command, served model ID, and env overrides."""
 
@@ -676,6 +680,8 @@ def server_command(
         if config.align_concurrency:
             max_conc = max(1, min(_effective_max_concurrency(config), 8))
             cmd.extend(["--concurrency", str(max_conc)])
+        if config.max_images is not None:
+            cmd.extend(["--max-images", str(config.max_images)])
         if config.genie_activation_format is not None:
             cmd.extend(["--activation-format", config.genie_activation_format])
         if config.genie_kv_format is not None:
@@ -717,6 +723,10 @@ def server_command(
         env_overrides: dict[str, str] = (
             {"GENIE_SPEC_FORCE": "1"} if (dflash2 and draft_path is not None and config.force_drafter) else {}
         )
+        if genie_registry_path is not None:
+            env_overrides["GENIE_REGISTRY"] = str(genie_registry_path)
+        if genie_control_socket_path is not None:
+            env_overrides["GENIE_CONTROL_SOCKET"] = str(genie_control_socket_path)
         if active_model.is_self_speculative:
             if config.clover_acceptance is not None:
                 env_overrides["GENIE_CLOVER_ACCEPTANCE"] = config.clover_acceptance
@@ -1104,8 +1114,13 @@ def describe_arm_alignment(
     policy = resolve_decoding_policy(engine_name, model_spec, config, dflash2=dflash2)
 
     if engine_name == "genie":
+        is_decision = bool(model_spec and model_spec.is_decision_model)
         kv = config.genie_kv_format or "bf16"
-        act = config.genie_activation_format or "bf16"
+        act = (
+            config.genie_activation_format
+            if config.genie_activation_format is not None
+            else ("auto (planner)" if is_decision else "bf16")
+        )
         cached_state = "n/a" if not has_gdn_state else (config.genie_cached_state_format or "exact")
         state_desc = "n/a" if not has_gdn_state else f"fp32 live / {cached_state} cached"
         ane = (
@@ -1114,7 +1129,16 @@ def describe_arm_alignment(
             else ("off (sparse-MoE)" if is_sparse_moe else "auto (Apple9+ Roofline)")
         )
         conc = str(max(1, min(max_conc, 8))) if config.align_concurrency else "default (8)"
-        if kv == "bf16" and act == "bf16" and cached_state in ("exact", "n/a"):
+        if (
+            is_decision
+            and kv == "bf16"
+            and config.genie_activation_format is None
+            and cached_state in ("exact", "n/a")
+        ):
+            basis = "factory (bf16 KV / auto planner act" + (
+                " / GPU-only)" if config.genie_no_ane_accelerate else ")"
+            )
+        elif kv == "bf16" and act == "bf16" and cached_state in ("exact", "n/a"):
             basis = "factory (bf16 KV / bf16 act" + (
                 " / GPU-only)" if config.genie_no_ane_accelerate else ")"
             )
@@ -1743,6 +1767,21 @@ def benchmark_engine(
     omlx_models_dir: Path | None = None
     omlx_ssd_dir: Path | None = None
     kapitsa_home_dir: Path | None = None
+    genie_registry_path: Path | None = None
+    genie_control_socket_path: Path | None = None
+    genie_sock_tmp_dir: Path | None = None
+    if engine.name == "genie":
+        arm_slug = f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
+        if "GENIE_REGISTRY" not in os.environ:
+            genie_registry_path = log_dir / f"genie-registry-{arm_slug}.json"
+        if "GENIE_CONTROL_SOCKET" not in os.environ:
+            sock_candidate = log_dir / f"genie-control-{arm_slug}.sock"
+            # macOS sockaddr_un.sun_path limit is 104 bytes including trailing NUL.
+            if len(str(sock_candidate).encode("utf-8")) < 100:
+                genie_control_socket_path = sock_candidate
+            else:
+                genie_sock_tmp_dir = Path(tempfile.mkdtemp(prefix="genie-bench-"))
+                genie_control_socket_path = genie_sock_tmp_dir / "c.sock"
     if engine.name == "kapitsa":
         arm_slug = f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
         kapitsa_home_dir = log_dir / f"kapitsa-home-{arm_slug}"
@@ -1784,6 +1823,8 @@ def benchmark_engine(
         splash_cache_dir=splash_cache_dir,
         dspark_cache_dir=dspark_cache_dir,
         kapitsa_home_dir=kapitsa_home_dir,
+        genie_registry_path=genie_registry_path,
+        genie_control_socket_path=genie_control_socket_path,
     )
     alignment = describe_arm_alignment(
         engine.name, active_model.key, cmd, config, need_prefix_cache, dflash2=active_arm.dflash2
@@ -2354,6 +2395,17 @@ def benchmark_engine(
                     eval_items["safeagents-judge"] = sj_records
                     peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
 
+                if "workflow-evals" in allowed_suites:
+                    wf_metrics, wf_records = run_workflow_evals_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_decision_rss,
+                    )
+                    metrics.update(wf_metrics)
+                    eval_items["workflow-evals"] = wf_records
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
                 if "systemone" in allowed_suites:
                     so_metrics = run_systemone_perf_suite(
                         port=port,
@@ -2377,6 +2429,8 @@ def benchmark_engine(
             print(f"[bench] ERROR ({active_model.key}) {active_arm.display_name}: {error_reason}")
         finally:
             _stop_server(proc)
+            if genie_sock_tmp_dir is not None:
+                shutil.rmtree(genie_sock_tmp_dir, ignore_errors=True)
             for cache_dir in (cold_cache_dir, omlx_ssd_dir, splash_cache_dir, dspark_cache_dir, kapitsa_home_dir):
                 if cache_dir is not None and cache_dir.is_dir():
                     total_bytes = sum(

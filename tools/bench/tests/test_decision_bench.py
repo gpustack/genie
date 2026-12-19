@@ -6,8 +6,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -15,11 +18,16 @@ from unittest import mock
 
 from bench.config import BenchConfig, BenchPaths, DECISION_SUITES, MODEL_CATALOG
 from bench.engines import BuiltEngine
-from bench.eval_suite import DATASET_MANIFESTS, load_pinned_dataset_rows
+from bench.eval_suite import (
+    DATASET_MANIFESTS,
+    WORKFLOW_EVALS_MANIFEST_KEYS,
+    load_pinned_dataset_rows,
+)
 from bench.models import prepare_drafts
 from bench.parquet_stdlib import (
     CODEC_SNAPPY,
     CODEC_UNCOMPRESSED,
+    CODEC_ZSTD,
     ENC_PLAIN,
     ENC_RLE,
     ENC_RLE_DICTIONARY,
@@ -34,20 +42,32 @@ from bench.parquet_stdlib import (
     PTYPE_INT64,
     ParquetFormatError,
     UnsupportedParquetCodecError,
+    _resolve_libzstd_fn,
+    _resolve_zstd_cli_fn,
     read_parquet_bytes,
     snappy_decompress,
+    zstd_decompress,
 )
 from bench.report import (
     compute_decision_paired_comparisons,
     write_outputs,
 )
-from bench.runner import benchmark_engine, plan_arms
+from bench.runner import (
+    benchmark_engine,
+    describe_arm_alignment,
+    plan_arms,
+    server_command,
+)
 from bench.systemone_eval import (
     build_safeagents_request,
     compute_auroc,
     compute_ece,
+    load_workflow_evals_groups,
+    run_systemone_perf_suite,
+    run_workflow_evals_suite,
     score_safeagents_response,
     score_typed_decision,
+    score_workflow_decision,
 )
 from run import parse_config
 
@@ -181,6 +201,35 @@ def _encode_plain_col(values: list, ptype: int) -> bytes:
     return bytes(buf)
 
 
+def _zstd_compress_test(raw: bytes) -> bytes:
+    zstd_bin = shutil.which("zstd") or (
+        "/opt/homebrew/bin/zstd" if Path("/opt/homebrew/bin/zstd").is_file() else None
+    )
+    if zstd_bin is not None:
+        proc = subprocess.run([zstd_bin, "-cq"], input=raw, capture_output=True, check=True)
+        return proc.stdout
+    try:
+        import compression.zstd as _cz  # type: ignore[import-not-found]
+
+        return _cz.compress(raw)
+    except ImportError:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+
+        return zstandard.ZstdCompressor().compress(raw)
+    except ImportError as exc:
+        raise unittest.SkipTest("no zstd compressor available for test fixture") from exc
+
+
+def _compress_for_test(raw: bytes, codec: int) -> bytes:
+    if codec == CODEC_SNAPPY:
+        return _snappy_compress_literals(raw)
+    if codec == CODEC_ZSTD:
+        return _zstd_compress_test(raw)
+    return raw
+
+
 def _build_synthetic_parquet(
     schema_spec: list[dict],
     col_chunks: list[dict],
@@ -216,7 +265,7 @@ def _build_synthetic_parquet(
                     val_to_idx[v] = len(unique_vals)
                     unique_vals.append(v)
             dict_raw = _encode_plain_col(unique_vals, ptype)
-            dict_comp = _snappy_compress_literals(dict_raw) if codec == CODEC_SNAPPY else dict_raw
+            dict_comp = _compress_for_test(dict_raw, codec)
             total_uncomp += len(dict_raw)
 
             ph = _CompactWriter()
@@ -260,7 +309,7 @@ def _build_synthetic_parquet(
         num_nulls = nvals - len(non_null_vals)
 
         if use_v2:
-            val_comp = _snappy_compress_literals(val_payload) if codec == CODEC_SNAPPY else val_payload
+            val_comp = _compress_for_test(val_payload, codec)
             uncomp_sz = len(rep_bytes) + len(def_bytes) + len(val_payload)
             comp_sz = len(rep_bytes) + len(def_bytes) + len(val_comp)
             total_uncomp += uncomp_sz
@@ -292,7 +341,7 @@ def _build_synthetic_parquet(
                 page_raw.extend(def_bytes)
             page_raw.extend(val_payload)
             page_raw_b = bytes(page_raw)
-            page_comp = _snappy_compress_literals(page_raw_b) if codec == CODEC_SNAPPY else page_raw_b
+            page_comp = _compress_for_test(page_raw_b, codec)
             total_uncomp += len(page_raw_b)
 
             ph = _CompactWriter()
@@ -507,14 +556,110 @@ class DecisionBenchTests(unittest.TestCase):
         with self.assertRaises(ParquetFormatError):
             read_parquet_bytes(b"PAR1xxxxPAR1", force_stdlib=True)
 
-        zstd_pq = _build_synthetic_parquet(
+        gzip_pq = _build_synthetic_parquet(
             [{"name": "schema", "num_children": 1}, {"name": "x", "ptype": PTYPE_INT32, "rep": 0}],
             [{"path": ["x"], "ptype": PTYPE_INT32, "values": [1, 2]}],
             num_rows=2,
-            codec=6,  # ZSTD
+            codec=2,  # GZIP (unsupported)
         )
         with self.assertRaises(UnsupportedParquetCodecError):
-            read_parquet_bytes(zstd_pq, force_stdlib=True)
+            read_parquet_bytes(gzip_pq, force_stdlib=True)
+
+    def test_zstd_parquet_round_trip_backends_and_negatives(self) -> None:
+        # Round-trip v1 plain, v1 dict, v2 plain, and nested LIST<STRUCT> with CODEC_ZSTD=6.
+        schema_spec = [
+            {"name": "schema", "num_children": 4},
+            {"name": "id", "ptype": PTYPE_BYTE_ARRAY, "rep": 0, "ctype": 0},
+            {"name": "tag", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+            {"name": "val", "ptype": PTYPE_INT64, "rep": 0},
+            {"name": "probs", "rep": 1, "num_children": 1, "ctype": 3},
+            {"name": "list", "rep": 2, "num_children": 1},
+            {"name": "element", "rep": 1, "num_children": 2},
+            {"name": "option", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+            {"name": "probability", "ptype": PTYPE_DOUBLE, "rep": 1},
+        ]
+        col_chunks = [
+            {"path": ["id"], "ptype": PTYPE_BYTE_ARRAY, "values": ["r1", "r2"]},
+            {
+                "path": ["tag"],
+                "ptype": PTYPE_BYTE_ARRAY,
+                "use_dict": True,
+                "max_def": 1,
+                "defs": [1, 1],
+                "values": ["alpha", "alpha"],
+            },
+            {"path": ["val"], "ptype": PTYPE_INT64, "v2": True, "values": [101, 202]},
+            {
+                "path": ["probs", "list", "element", "option"],
+                "ptype": PTYPE_BYTE_ARRAY,
+                "max_rep": 1,
+                "max_def": 4,
+                "reps": [0, 1, 0],
+                "defs": [4, 4, 4],
+                "values": ["true", "false", "true"],
+            },
+            {
+                "path": ["probs", "list", "element", "probability"],
+                "ptype": PTYPE_DOUBLE,
+                "max_rep": 1,
+                "max_def": 4,
+                "reps": [0, 1, 0],
+                "defs": [4, 4, 4],
+                "values": [0.7, 0.3, 1.0],
+            },
+        ]
+        zstd_pq = _build_synthetic_parquet(schema_spec, col_chunks, num_rows=2, codec=CODEC_ZSTD)
+        rows = read_parquet_bytes(zstd_pq, force_stdlib=True)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["id"], "r1")
+        self.assertEqual(rows[0]["tag"], "alpha")
+        self.assertEqual(rows[0]["val"], 101)
+        self.assertEqual(
+            rows[0]["probs"],
+            [{"option": "true", "probability": 0.7}, {"option": "false", "probability": 0.3}],
+        )
+        self.assertEqual(rows[1]["val"], 202)
+        self.assertEqual(rows[1]["probs"], [{"option": "true", "probability": 1.0}])
+
+        # Direct backend verification for libzstd and zstd CLI fallback.
+        payload = b"clef-2 zstd round-trip payload " * 64
+        compressed = _zstd_compress_test(payload)
+        self.assertEqual(zstd_decompress(compressed, expected_len=len(payload)), payload)
+
+        if _resolve_libzstd_fn() is not None:
+            with (
+                mock.patch("bench.parquet_stdlib._resolve_stdlib_zstd", return_value=None),
+                mock.patch("bench.parquet_stdlib._resolve_zstandard_pkg", return_value=None),
+            ):
+                self.assertEqual(zstd_decompress(compressed, expected_len=len(payload)), payload)
+                with self.assertRaises(ParquetFormatError):
+                    zstd_decompress(b"not-a-valid-zstd-frame", expected_len=16)
+                with self.assertRaises(ParquetFormatError):
+                    zstd_decompress(compressed, expected_len=len(payload) + 1)
+                with self.assertRaises(ParquetFormatError):
+                    zstd_decompress(compressed, expected_len=max(1, len(payload) - 1))
+
+        if _resolve_zstd_cli_fn() is not None:
+            with (
+                mock.patch("bench.parquet_stdlib._resolve_stdlib_zstd", return_value=None),
+                mock.patch("bench.parquet_stdlib._resolve_zstandard_pkg", return_value=None),
+                mock.patch("bench.parquet_stdlib._resolve_libzstd_fn", return_value=None),
+            ):
+                self.assertEqual(zstd_decompress(compressed, expected_len=len(payload)), payload)
+                with self.assertRaises(ParquetFormatError):
+                    zstd_decompress(b"not-a-valid-zstd-frame", expected_len=16)
+                with self.assertRaises(ParquetFormatError):
+                    zstd_decompress(compressed, expected_len=len(payload) + 4)
+
+        # No available backend raises UnsupportedParquetCodecError.
+        with (
+            mock.patch("bench.parquet_stdlib._resolve_stdlib_zstd", return_value=None),
+            mock.patch("bench.parquet_stdlib._resolve_zstandard_pkg", return_value=None),
+            mock.patch("bench.parquet_stdlib._resolve_libzstd_fn", return_value=None),
+            mock.patch("bench.parquet_stdlib._resolve_zstd_cli_fn", return_value=None),
+        ):
+            with self.assertRaises(UnsupportedParquetCodecError):
+                zstd_decompress(compressed, expected_len=len(payload))
 
     def test_dataset_manifest_sha256_mismatch_and_offline_parquet_loading(self) -> None:
         self.assertIn("typed-decisions", DATASET_MANIFESTS)
@@ -1028,6 +1173,438 @@ class DecisionBenchTests(unittest.TestCase):
             self.assertEqual(perf_metrics["systemone_errors"], 2)
             self.assertGreater(perf_metrics["systemone_fanout_1_p50_ms"], 0.0)
             self.assertGreater(perf_metrics["systemone_conc_8_qps"], 0.0)
+
+    def test_clef_2_catalog_registration_and_cli_flags(self) -> None:
+        clef2 = MODEL_CATALOG["clef-2"]
+        self.assertTrue(clef2.is_decision_model)
+        self.assertTrue(clef2.has_gdn_cached_state)
+        self.assertEqual(clef2.base_repo, "Cloudflare/clef-2")
+        self.assertEqual(clef2.mlx_repo, "gpustack/Clef-2-MLX-4bit-dynamic")
+        self.assertEqual(clef2.resolve_mlx_repo("4bit-dynamic"), "gpustack/Clef-2-MLX-4bit-dynamic")
+        self.assertEqual(clef2.resolve_mlx_repo("5bit-dynamic"), "gpustack/Clef-2-MLX-5bit-dynamic")
+        self.assertEqual(clef2.resolve_mlx_repo("8bit-dynamic"), "gpustack/Clef-2-MLX-8bit-dynamic")
+        self.assertIn("workflow-evals", DECISION_SUITES)
+        self.assertEqual(clef2.default_suites, DECISION_SUITES)
+
+        cfg = parse_config(["--model", "clef-2", "--max-images", "32", "--dry-run"])
+        self.assertEqual(cfg.suites, DECISION_SUITES)
+        self.assertEqual(cfg.max_images, 32)
+        self.assertEqual(cfg.systemone_image_counts, (16, 32))
+
+        genie_eng = BuiltEngine("genie", Path("/bin/genie"), Path("/tmp"), "abc", "0.1")
+        cmd, _, _ = server_command(
+            genie_eng, Path("/tmp/clef2"), 8000, cfg, prefix_cache=True, model=clef2
+        )
+        self.assertIn("--max-images", cmd)
+        self.assertEqual(cmd[cmd.index("--max-images") + 1], "32")
+
+        for bad_argv in (
+            ["--model", "clef-2", "--suites", "prefill"],
+            ["--model", "clef-2", "--suites", "vision"],
+            ["--model", "qwen3.8-27b", "--suites", "workflow-evals"],
+        ):
+            with self.subTest(bad_argv=bad_argv), mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_config(bad_argv)
+
+    def test_workflow_evals_manifests_grouping_mock_server_and_paired_deltas(self) -> None:
+        self.assertEqual(len(WORKFLOW_EVALS_MANIFEST_KEYS), 4)
+        for wf, mkey in WORKFLOW_EVALS_MANIFEST_KEYS.items():
+            self.assertIn(mkey, DATASET_MANIFESTS, wf)
+            spec = DATASET_MANIFESTS[mkey]
+            self.assertIn("/resolve/", spec.url)
+            self.assertTrue(spec.url.endswith("/data/questions.parquet"))
+            self.assertEqual(len(spec.sha256), 64)
+            int(spec.sha256, 16)
+
+        def _build_evalsafe_parquet(rows_spec: list[dict]) -> bytes:
+            schema = [
+                {"name": "schema", "num_children": 7},
+                {"name": "case_id", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "node_id", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "question_id", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "kind", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "question_json", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "state_json", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "consensus", "rep": 1, "num_children": 5},
+                {"name": "status", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "answer_json", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "probabilities", "rep": 1, "num_children": 1, "ctype": 3},
+                {"name": "list", "rep": 2, "num_children": 1},
+                {"name": "element", "rep": 1, "num_children": 2},
+                {"name": "option", "ptype": PTYPE_BYTE_ARRAY, "rep": 1, "ctype": 0},
+                {"name": "probability", "ptype": PTYPE_DOUBLE, "rep": 1},
+                {"name": "expected_score", "ptype": PTYPE_DOUBLE, "rep": 1},
+                {"name": "confidence", "ptype": PTYPE_DOUBLE, "rep": 1},
+            ]
+            n = len(rows_spec)
+            opt_reps: list[int] = []
+            opt_defs: list[int] = []
+            opt_vals: list[str] = []
+            prob_vals: list[float] = []
+            for r in rows_spec:
+                plist = r["probs"]
+                for i, (opt, pr) in enumerate(plist):
+                    opt_reps.append(0 if i == 0 else 1)
+                    opt_defs.append(5)
+                    opt_vals.append(opt)
+                    prob_vals.append(pr)
+            exp_scores = [r.get("expected_score") for r in rows_spec]
+            chunks = [
+                {"path": ["case_id"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 1, "defs": [1] * n, "values": [r["case_id"] for r in rows_spec]},
+                {"path": ["node_id"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 1, "defs": [1] * n, "values": [r["node_id"] for r in rows_spec]},
+                {"path": ["question_id"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 1, "defs": [1] * n, "values": [r["question_id"] for r in rows_spec]},
+                {"path": ["kind"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 1, "defs": [1] * n, "values": [r["kind"] for r in rows_spec]},
+                {"path": ["question_json"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 1, "defs": [1] * n, "values": [json.dumps(r["question"]) for r in rows_spec]},
+                {"path": ["state_json"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 1, "defs": [1] * n, "values": [json.dumps(r["state"]) for r in rows_spec]},
+                {"path": ["consensus", "status"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 2, "defs": [2] * n, "values": ["answered"] * n},
+                {"path": ["consensus", "answer_json"], "ptype": PTYPE_BYTE_ARRAY, "max_def": 2, "defs": [2] * n, "values": [json.dumps(r["answer"]) for r in rows_spec]},
+                {"path": ["consensus", "probabilities", "list", "element", "option"], "ptype": PTYPE_BYTE_ARRAY, "max_rep": 1, "max_def": 5, "reps": opt_reps, "defs": opt_defs, "values": opt_vals},
+                {"path": ["consensus", "probabilities", "list", "element", "probability"], "ptype": PTYPE_DOUBLE, "max_rep": 1, "max_def": 5, "reps": opt_reps, "defs": opt_defs, "values": prob_vals},
+                {"path": ["consensus", "expected_score"], "ptype": PTYPE_DOUBLE, "max_def": 2, "defs": [2 if v is not None else 1 for v in exp_scores], "values": exp_scores},
+                {"path": ["consensus", "confidence"], "ptype": PTYPE_DOUBLE, "max_def": 2, "defs": [2] * n, "values": [max(p for _, p in r["probs"]) for r in rows_spec]},
+            ]
+            return _build_synthetic_parquet(schema, chunks, num_rows=n, codec=CODEC_ZSTD)
+
+        batched_counts: list[int] = []
+        lock = threading.Lock()
+
+        class _MockWfHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                qs = req.get("questions") or {}
+                with lock:
+                    batched_counts.append(len(qs))
+                answers: dict[str, dict] = {}
+                for qid, q in qs.items():
+                    if q["type"] == "noul":
+                        answers[qid] = {"type": "noul", "noul": 0.8}
+                    elif q["type"] == "choice":
+                        answers[qid] = {"type": "choice", "probabilities": {"allow": 0.9, "deny": 0.1}}
+                    else:
+                        answers[qid] = {"type": "score", "score": 1.8, "probabilities": {"0": 0.1, "1": 0.2, "2": 0.7}}
+                body = json.dumps({"model": req["model"], "answers": answers, "usage": {"input_tokens": 120, "output_tokens": 0}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MockWfHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                paths = BenchPaths(home=root / "home", repo_root=root)
+                ds_dir = root / "datasets"
+                ds_dir.mkdir()
+                q_noul = {"type": "noul", "instructions": "Ongoing?"}
+                q_choice = {"type": "choice", "instructions": "Act?", "criteria": {"allow": "A", "deny": "D"}}
+                q_score = {"type": "score", "instructions": "Sev?", "criteria": ["L", "M", "H"]}
+                for wf, mkey in WORKFLOW_EVALS_MANIFEST_KEYS.items():
+                    rows_spec = [
+                        {"case_id": f"{wf}_c1", "node_id": "n1", "question_id": "q_n", "kind": "noul", "question": q_noul, "state": {"wf": wf, "node": "n1"}, "answer": True, "probs": [("true", 0.8), ("false", 0.2)]},
+                        {"case_id": f"{wf}_c1", "node_id": "n1", "question_id": "q_c", "kind": "choice", "question": q_choice, "state": {"wf": wf, "node": "n1"}, "answer": "allow", "probs": [("allow", 0.9), ("deny", 0.1)]},
+                        {"case_id": f"{wf}_c1", "node_id": "n2", "question_id": "q_s", "kind": "score", "question": q_score, "state": {"wf": wf, "node": "n2"}, "answer": "2", "probs": [("0", 0.1), ("1", 0.2), ("2", 0.7)], "expected_score": 1.6},
+                    ]
+                    (ds_dir / f"{mkey}.parquet").write_bytes(_build_evalsafe_parquet(rows_spec))
+
+                # Bounded --eval-max-items 4 selects 1 node group from each of the 4 workflows.
+                bounded = load_workflow_evals_groups(paths=paths, seed=42, max_items=4, dataset_dir=ds_dir)
+                self.assertEqual(len(bounded), 4)
+                self.assertEqual({g["workflow"] for g in bounded}, set(WORKFLOW_EVALS_MANIFEST_KEYS))
+
+                # Full run groups (case_id, node_id): 4 workflows * 2 nodes = 8 requests, 12 decisions.
+                cfg = parse_config([
+                    "--home", str(paths.home),
+                    "--model", "clef-2",
+                    "--engines", "genie",
+                    "--suites", "workflow-evals",
+                    "--eval-concurrency", "2",
+                    "--eval-dataset-dir", str(ds_dir),
+                ])
+                wf_metrics, wf_records = run_workflow_evals_suite(
+                    port=port, model_id="clef-2", config=cfg
+                )
+                self.assertEqual(sorted(batched_counts), [1, 1, 1, 1, 2, 2, 2, 2])
+                self.assertEqual(wf_metrics["decision_workflow_evals_cases"], 4)
+                self.assertEqual(wf_metrics["decision_workflow_evals_nodes"], 8)
+                self.assertEqual(wf_metrics["decision_workflow_evals_decisions"], 12)
+                self.assertAlmostEqual(wf_metrics["decision_workflow_evals_accuracy"], 1.0)
+                self.assertAlmostEqual(wf_metrics["decision_workflow_evals_macro_accuracy"], 1.0)
+                self.assertAlmostEqual(wf_metrics["decision_workflow_evals_kl_from_gold"], 0.0, places=5)
+                self.assertAlmostEqual(wf_metrics["decision_workflow_evals_brier"], 0.0, places=5)
+                self.assertEqual(wf_metrics["decision_workflow_evals_nan_inf_count"], 0)
+                self.assertAlmostEqual(wf_metrics["decision_workflow_evals_max_prob_sum_dev"], 0.0, places=6)
+                self.assertEqual(len(wf_metrics["decision_workflow_evals_per_workflow"]), 4)
+
+                # Paired delta calculation + Markdown report output.
+                arm_records = [dict(r, passed=(i != 0)) for i, r in enumerate(wf_records)]
+                comps = compute_decision_paired_comparisons([
+                    {"model": "clef-2", "engine": "genie", "variant": "baseline", "display_name": "genie-8bit", "eval_items": {"workflow-evals": wf_records}},
+                    {"model": "clef-2", "engine": "genie", "variant": "q4", "display_name": "genie-4bit", "eval_items": {"workflow-evals": arm_records}},
+                ])
+                wf_c = next(c for c in comps if c["suite"] == "workflow-evals")
+                self.assertEqual(wf_c["shared_count"], 12)
+                self.assertAlmostEqual(wf_c["delta_accuracy_pp"], -8.33, places=2)
+                self.assertIn("per_workflow", wf_c)
+                self.assertEqual(len(wf_c["per_workflow"]), 4)
+                self.assertIn("delta_accuracy_pp", wf_c["per_workflow"]["invoice-processing"])
+
+                md_path, _ = write_outputs(
+                    root / "out",
+                    "Clef-2",
+                    {"chip": "Apple M5 Max", "memory_gib": 64, "os": "macOS"},
+                    [
+                        {"model": "clef-2", "engine": "genie", "variant": "baseline", "display_name": "genie-8bit", "status": "ok", "metrics": wf_metrics, "eval_items": {"workflow-evals": wf_records}},
+                        {"model": "clef-2", "engine": "genie", "variant": "q4", "display_name": "genie-4bit", "status": "ok", "metrics": wf_metrics, "eval_items": {"workflow-evals": arm_records}},
+                    ],
+                    cfg.prefill_lengths,
+                    cfg.concurrencies,
+                    models=[MODEL_CATALOG["clef-2"]],
+                )
+                md = md_path.read_text(encoding="utf-8")
+                self.assertIn("## WorkflowEvals Evaluation", md)
+                self.assertIn("### WorkflowEvals Per-Workflow Breakdown", md)
+                self.assertIn("Delta Macro Acc (pp)", md)
+                self.assertIn("`invoice-processing`", md)
+
+                # Fallback one-hot scoring when probabilities list is absent.
+                s_oh = score_workflow_decision(
+                    {"type": "noul", "noul": 0.9},
+                    qtype="noul",
+                    gold_probs_map={"true": 1.0, "false": 0.0},
+                    gold_answer="true",
+                    has_gold_probs=False,
+                )
+                self.assertTrue(s_oh["correct"])
+                self.assertIsNone(s_oh["kl"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_systemone_long_context_and_multi_image_mock_server(self) -> None:
+        reject_over_16 = {"flag": False}
+        seen_image_counts: list[int] = []
+        seen_longctx_max_lengths: list[int] = []
+        lock = threading.Lock()
+
+        class _MockExtHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                imgs = req.get("images") or []
+                if imgs:
+                    with lock:
+                        seen_image_counts.append(len(imgs))
+                if req.get("max_length") is not None:
+                    with lock:
+                        seen_longctx_max_lengths.append(int(req["max_length"]))
+                if reject_over_16["flag"] and len(imgs) > 16:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"detail":"too many images: max 16"}')
+                    return
+                state_len = len(json.dumps(req.get("state") or {}))
+                est_tokens = max(16, state_len // 4)
+                if req.get("max_length") is not None:
+                    est_tokens = min(est_tokens, int(req["max_length"]))
+                body = json.dumps({
+                    "model": req["model"],
+                    "answers": {},
+                    "usage": {"input_tokens": est_tokens, "output_tokens": 0},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MockExtHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                # 1. Full 64K context + 32 images succeeds.
+                cfg_full = parse_config([
+                    "--home", str(root / "home"),
+                    "--model", "clef-2",
+                    "--engines", "genie",
+                    "--suites", "systemone",
+                    "--reps", "1",
+                    "--context", "65536",
+                    "--max-images", "32",
+                    "--systemone-image-size", "32x32",
+                ])
+                m_full = run_systemone_perf_suite(port=port, model_id="clef-2", config=cfg_full)
+                self.assertEqual(m_full["systemone_errors"], 0)
+                for label in ("8k", "16k", "32k"):
+                    self.assertIn(f"systemone_longctx_{label}_cold_ms", m_full)
+                    self.assertIn(f"systemone_longctx_{label}_warm_ms", m_full)
+                    self.assertGreater(m_full[f"systemone_longctx_{label}_input_tokens"], 2000)
+                self.assertIn(8192, seen_longctx_max_lengths)
+                self.assertIn(16384, seen_longctx_max_lengths)
+                self.assertIn(32768, seen_longctx_max_lengths)
+                self.assertIn(16, seen_image_counts)
+                self.assertIn(32, seen_image_counts)
+                self.assertGreater(m_full["systemone_images_32_images_per_s"], 0.0)
+
+                md_path, _ = write_outputs(
+                    root / "out",
+                    "Clef-2",
+                    {"chip": "Apple M5 Max", "memory_gib": 64, "os": "macOS"},
+                    [{"model": "clef-2", "engine": "genie", "variant": "baseline", "display_name": "genie", "status": "ok", "metrics": m_full}],
+                    cfg_full.prefill_lengths,
+                    cfg_full.concurrencies,
+                    models=[MODEL_CATALOG["clef-2"]],
+                )
+                md = md_path.read_text(encoding="utf-8")
+                self.assertIn("### SystemOne Long-Context Latency", md)
+                self.assertIn("### SystemOne Multi-Image Throughput", md)
+
+                # 2. Small context + server max_images=16 skip gracefully without errors.
+                reject_over_16["flag"] = True
+                cfg_small = parse_config([
+                    "--home", str(root / "home"),
+                    "--model", "clef-2",
+                    "--engines", "genie",
+                    "--suites", "systemone",
+                    "--reps", "1",
+                    "--context", "8192",
+                    "--max-images", "32",
+                    "--systemone-image-size", "32x32",
+                ])
+                m_small = run_systemone_perf_suite(port=port, model_id="clef-2", config=cfg_small)
+                self.assertEqual(m_small["systemone_errors"], 0)
+                self.assertIn("systemone_longctx_8k_cold_ms", m_small)
+                self.assertIn("systemone_longctx_16k_skipped_reason", m_small)
+                self.assertIn("systemone_longctx_32k_skipped_reason", m_small)
+                self.assertIn("systemone_images_16_p50_ms", m_small)
+                self.assertIn("systemone_images_32_skipped_reason", m_small)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_genie_isolated_registry_socket_env_and_decision_arm_alignment(self) -> None:
+        clef2 = MODEL_CATALOG["clef-2"]
+        genie_eng = BuiltEngine("genie", Path("/bin/genie"), Path("/tmp"), "abc", "0.1")
+
+        # 1. Decision model arm alignment reports planner-resolved auto activation.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg_auto = parse_config([
+                "--home", str(root / "home"),
+                "--model", "clef-2",
+                "--engines", "genie",
+                "--suites", "systemone",
+            ])
+            cmd_auto, _, _ = server_command(
+                genie_eng, root / "clef2", 8000, cfg_auto, prefix_cache=True, model=clef2
+            )
+            align_auto = describe_arm_alignment(
+                "genie", clef2.key, cmd_auto, cfg_auto, prefix_cache=True
+            )
+            self.assertEqual(align_auto["activation_format"], "auto (planner)")
+            self.assertEqual(align_auto["config_basis"], "factory (bf16 KV / auto planner act)")
+            self.assertEqual(align_auto["verify_rows"], "n/a (decision)")
+
+            # Explicit --genie-activation-format overrides the planner label.
+            cfg_bf16 = parse_config([
+                "--home", str(root / "home"),
+                "--model", "clef-2",
+                "--engines", "genie",
+                "--suites", "systemone",
+                "--genie-activation-format", "bf16",
+            ])
+            cmd_bf16, _, _ = server_command(
+                genie_eng, root / "clef2", 8000, cfg_bf16, prefix_cache=True, model=clef2
+            )
+            align_bf16 = describe_arm_alignment(
+                "genie", clef2.key, cmd_bf16, cfg_bf16, prefix_cache=True
+            )
+            self.assertEqual(align_bf16["activation_format"], "bf16")
+            self.assertEqual(align_bf16["config_basis"], "factory (bf16 KV / bf16 act)")
+
+            # 2. benchmark_engine isolates GENIE_REGISTRY and GENIE_CONTROL_SOCKET by default
+            #    and respects explicit caller overrides.
+            seen_envs: list[dict[str, str] | None] = []
+
+            class _FakeExitProc:
+                pid = 12345
+
+                def poll(self) -> int:
+                    return 0
+
+                def send_signal(self, sig: int) -> None:
+                    return None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            def _capture_popen(cmd, stdout=None, stderr=None, env=None):
+                seen_envs.append(dict(env) if env is not None else None)
+                return _FakeExitProc()
+
+            fake_bin = root / "genie"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            eng_file = BuiltEngine("genie", fake_bin, root, "abc", "0.1")
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("GENIE_REGISTRY", "GENIE_CONTROL_SOCKET")
+            }
+            with (
+                mock.patch.dict("os.environ", clean_env, clear=True),
+                mock.patch("bench.runner.subprocess.Popen", side_effect=_capture_popen),
+                mock.patch("bench.runner.wait_server_ready", side_effect=RuntimeError("stop")),
+            ):
+                benchmark_engine(eng_file, root / "clef2", cfg_auto, root / "logs", model=clef2)
+
+            self.assertEqual(len(seen_envs), 1)
+            env_isolated = seen_envs[0]
+            assert env_isolated is not None
+            self.assertIn("GENIE_REGISTRY", env_isolated)
+            self.assertIn("GENIE_CONTROL_SOCKET", env_isolated)
+            self.assertTrue(env_isolated["GENIE_REGISTRY"].startswith(str(root / "logs")))
+            self.assertLess(len(env_isolated["GENIE_CONTROL_SOCKET"].encode("utf-8")), 104)
+
+            custom_reg = str(root / "custom-registry.json")
+            custom_sock = str(root / "custom.sock")
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {
+                        **clean_env,
+                        "GENIE_REGISTRY": custom_reg,
+                        "GENIE_CONTROL_SOCKET": custom_sock,
+                    },
+                    clear=True,
+                ),
+                mock.patch("bench.runner.subprocess.Popen", side_effect=_capture_popen),
+                mock.patch("bench.runner.wait_server_ready", side_effect=RuntimeError("stop")),
+            ):
+                benchmark_engine(eng_file, root / "clef2", cfg_auto, root / "logs", model=clef2)
+
+            self.assertEqual(len(seen_envs), 2)
+            env_override = seen_envs[1]
+            self.assertTrue(
+                env_override is None
+                or (
+                    env_override.get("GENIE_REGISTRY") == custom_reg
+                    and env_override.get("GENIE_CONTROL_SOCKET") == custom_sock
+                )
+            )
 
 
 if __name__ == "__main__":
