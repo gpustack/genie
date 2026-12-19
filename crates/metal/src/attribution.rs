@@ -788,7 +788,10 @@ impl KernelFamily {
             | "loop_down_bf16_batched_f32_mma"
             // The conversion that feeds the tensor path's activation is part
             // of the projection's cost, so the census attributes it there.
-            | "f32_to_f16" => Self::Matmul,
+            | "f32_to_f16"
+            | "conv2d_pw_k1s1_f32"
+            | "swiglu_bias_to_f16"
+            | "conv1d_dilated_dense_f32" => Self::Matmul,
             "attention"
             | "attention_gqa"
             | "attention_split"
@@ -1022,7 +1025,23 @@ impl KernelFamily {
             | "attn_relpos_paged_tensor_gqa_hd128"
             | "attn_relpos_paged_tensor_gqa_int8_hd128"
             | "cross_attn_f32"
-            | "cross_attn_bf16" => Self::Attention,
+            | "cross_attn_bf16"
+            | "qk_rmsnorm_rope_f32"
+            | "qk_rmsnorm_rope_bf16"
+            | "bidir_attn_f32"
+            | "bidir_attn_bf16"
+            | "bidir_attn_mma_d96_f32"
+            | "bidir_attn_mma_d128_f32"
+            | "bidir_attn_mma_d160_f32"
+            | "bidir_attn_mma_d96_bf16"
+            | "bidir_attn_mma_d128_bf16"
+            | "bidir_attn_mma_d160_bf16"
+            | "bidir_attn_tensor_d96_bf16"
+            | "bidir_attn_tensor_d128_bf16"
+            | "bidir_attn_tensor_d160_bf16"
+            | "bidir_attn_tensor_d96_f32"
+            | "bidir_attn_tensor_d128_f32"
+            | "bidir_attn_tensor_d160_f32" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -1130,7 +1149,13 @@ impl KernelFamily {
             | "moe_block_coreset_mask_f32"
             | "sample_response_penalties_f32"
             | "sample_verify_entropy_partial_f32"
-            | "sample_verify_entropy_final_f32" => Self::Other,
+            | "sample_verify_entropy_final_f32"
+            | "conv2d_sub_k3s2p1_f32"
+            | "conv2d_dw_k3s2p1_f32"
+            | "swiglu_bias_f32"
+            | "bias_add_scale_residual_f32"
+            | "conformer_glu_dwconv1d_silu_f32"
+            | "masked_group_norm_f32" => Self::Other,
             _ => Self::Other,
         }
     }
@@ -2426,6 +2451,59 @@ mod tests {
             "sample_response_penalties_f32",
             "sample_verify_entropy_partial_f32",
             "sample_verify_entropy_final_f32",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Other,
+                "{kernel} must classify as KernelFamily::Other"
+            );
+        }
+    }
+
+    #[test]
+    fn conformer_conv2d_and_bidir_attn_kernels_classify_accurately() {
+        for kernel in [
+            "conv2d_pw_k1s1_f32",
+            "swiglu_bias_to_f16",
+            "conv1d_dilated_dense_f32",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Matmul,
+                "{kernel} must classify as KernelFamily::Matmul"
+            );
+        }
+        for kernel in [
+            "qk_rmsnorm_rope_f32",
+            "qk_rmsnorm_rope_bf16",
+            "bidir_attn_f32",
+            "bidir_attn_bf16",
+            "bidir_attn_mma_d96_f32",
+            "bidir_attn_mma_d128_f32",
+            "bidir_attn_mma_d160_f32",
+            "bidir_attn_mma_d96_bf16",
+            "bidir_attn_mma_d128_bf16",
+            "bidir_attn_mma_d160_bf16",
+            "bidir_attn_tensor_d96_bf16",
+            "bidir_attn_tensor_d128_bf16",
+            "bidir_attn_tensor_d160_bf16",
+            "bidir_attn_tensor_d96_f32",
+            "bidir_attn_tensor_d128_f32",
+            "bidir_attn_tensor_d160_f32",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Attention,
+                "{kernel} must classify as KernelFamily::Attention"
+            );
+        }
+        for kernel in [
+            "conv2d_sub_k3s2p1_f32",
+            "conv2d_dw_k3s2p1_f32",
+            "swiglu_bias_f32",
+            "bias_add_scale_residual_f32",
+            "conformer_glu_dwconv1d_silu_f32",
+            "masked_group_norm_f32",
         ] {
             assert_eq!(
                 KernelFamily::classify(kernel),

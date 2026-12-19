@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_bidir_attn.
+#
+# Portable mask-aware and ragged bidirectional multi-head / GQA attention
+# (FP32 online softmax + simdgroup_half8x8 FlashAttention-2 for d in {96,128,160}).
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

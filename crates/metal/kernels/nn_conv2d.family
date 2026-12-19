@@ -1,0 +1,11 @@
+# Supported GPU families for kernel nn_conv2d.
+#
+# Model-agnostic depthwise-separable and strided Conv2d subsampling primitives.
+# Uses baseline Metal 3.1 compute and simdgroup_float8x8 features across all
+# Apple Silicon GPU families.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

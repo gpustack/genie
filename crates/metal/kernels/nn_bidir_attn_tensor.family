@@ -1,0 +1,8 @@
+# Supported GPU families for kernel nn_bidir_attn_tensor.
+#
+# Uses Metal 4 mpp::tensor_ops::matmul2d for mask-aware and ragged
+# bidirectional FlashAttention-2 (head_dim in {96, 128, 160}), requiring
+# Apple10+ Neural Accelerators and Metal 4.
+apple10
+apple11
+metal4

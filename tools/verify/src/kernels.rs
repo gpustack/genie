@@ -57,6 +57,7 @@ use metal::nn::{
 use serde::{Deserialize, Serialize};
 
 mod bd_gdn_coreset_suites;
+mod conformer_suites;
 mod cross_attn_suites;
 mod gated_hc_suites;
 mod hc_bf16_suites;
@@ -101,6 +102,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "dflash_draft_ahead",
     "cross_attn",
     "bd_gdn_coreset_verify",
+    "conformer_asr",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -279,6 +281,7 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "bd_gdn_coreset_verify" => {
             bd_gdn_coreset_suites::verify_bd_gdn_coreset_and_verify(inject_perturbation)
         }
+        "conformer_asr" => conformer_suites::verify_conformer_asr(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

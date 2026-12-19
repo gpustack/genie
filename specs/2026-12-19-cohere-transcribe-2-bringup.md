@@ -304,7 +304,7 @@ pub enum ModelKind {
       Acceptance: Add `#![forbid(unsafe_code)]` workspace crate `crates/audio` using audited pure-Rust dependencies (no `ffmpeg`) decoding WAV (PCM16/24/F32), FLAC, MP3, M4A/AAC-LC, OGG/Vorbis, and OGG/Opus; downmix stereo via channel arithmetic mean before group-delay-compensated 16 kHz resampling; enforce streaming decoded PCM duration/sample cap against decompression bombs; implement exact FP32 `CohereAsrFeatureExtractor` (`preemphasis = 0.97`, configurable `dither`, STFT `pad_mode = "constant"`, FP32 symmetric Hann `N - 1 = 399`, FP32 128-bin Mel filterbank, `LOG_ZERO_GUARD = 2^-24`, `features_lengths = L // 160`, `ddof = 1` Bessel z-norm, rejecting `< 2` frames cleanly); implement disjoint `[idx + 30s, idx + 35s]` 100 ms RMS quiet-point chunker (`sum(chunk_samples) == total_samples`), `" "` vs `""` (`zh`/`ja`/CJK auto) text join, and `(chunk_samples // 160) * 0.01s` timestamp offsets; verify bit-exact Mel filterbank (`0.0`), real-speech `mean_abs_diff <= 2e-6` / `max_abs_diff <= 2e-4` (`<= 1e-3` narrowband tones), and exact `0.0` silence at `dither = 0.0` against `transformers` `CohereAsrFeatureExtractor`.
       Verify: `cargo test -p audio`
 
-- [ ] **T2 · Model-agnostic Conformer, Conv2d, QK-Norm/RoPE, bidirectional attention (`head_dim ∈ {96, 128, 160}`), dense dilated Conv1d & masked GroupNorm Metal primitives (`crates/metal` + `tools/verify`)**
+- [x] **T2 · Model-agnostic Conformer, Conv2d, QK-Norm/RoPE, bidirectional attention (`head_dim ∈ {96, 128, 160}`), dense dilated Conv1d & masked GroupNorm Metal primitives (`crates/metal` + `tools/verify`)**
       Blocked by: None
       Owns: `crates/metal/kernels/nn_conformer*`, `crates/metal/kernels/nn_conv2d*`, `crates/metal/kernels/nn_bidir_attn*`, `crates/metal/src/nn/conformer.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `tools/verify/**`
       Agent: `gemini-4-carbon` (`medium`, kernel architecture) + `gemini-4-helium` (`xhigh`, implementation & verify suites)
@@ -351,7 +351,7 @@ pub enum ModelKind {
       Acceptance: Implement `AsrEngine` in `crates/engine/src/asr_resident.rs` with multi-chunk encoder batching, concurrent request batching, `CancelToken` checks between audio chunks and every decoder token step, and `ModelTopology::EncoderDecoder` in `startup_log.rs`; wire `ResidentAsrEngine` in `crates/genie/src/adapter.rs`, `ModelKind::Transcription` detection and `genie generate` refusal hint in `main.rs`, `--max-audio-bytes` (`GENIE_MAX_AUDIO_BYTES`, default `100 MiB`), `ModelArchitecture::CohereAsrV2` exact ASR UMA accounting in `planner.rs` (`prefix_cache_budget = 0`, `lookup_window = 0`, excluding `fp8_scales.safetensors`), `registry.rs` sleep/wake persistence & ASR request-cost estimation, and `genie transcribe` CLI (`--language`, `--transcript-mode`, `--response-format`, `--timestamps`, `--timestamp-resolution`, `--align`); verify multi-model (`Generation` + `Decision` + `Transcription`) sleep/wake and 6-way pre-wake `400` isolation tests.
       Verify: `cargo test -p engine -p genie`
 
-- [ ] **T8 · Local Apple M5 Max conversion & validation of all 6 quantized checkpoints (`4bit`/`5bit`/`8bit-dynamic` for Nano & 2.0)**
+- [x] **T8 · Local Apple M5 Max conversion & validation of all 6 quantized checkpoints (`4bit`/`5bit`/`8bit-dynamic` for Nano & 2.0)**
       Blocked by: T4
       Owns: None (local conversion artifacts outside Git only; zero repository file edits)
       Agent: `gemini-4-helium` (`medium`)

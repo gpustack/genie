@@ -1126,6 +1126,21 @@ pub const CROSS_ATTN_KERNEL_STEM: &str = "nn_cross_attn";
 /// The MSL functions committed unconditionally in `nn_cross_attn.metal`.
 pub const CROSS_ATTN_KERNEL_FUNCTIONS: &[&str] = &["cross_attn_f32", "cross_attn_bf16"];
 
+/// The file stem whose sidecar declares Conv2d subsampling kernels (`nn_conv2d.metal`).
+pub const CONV2D_KERNEL_STEM: &str = "nn_conv2d";
+
+/// The file stem whose sidecar declares Conformer, QK-Norm/RoPE, dilated Conv1d,
+/// and masked GroupNorm kernels (`nn_conformer.metal`).
+pub const CONFORMER_KERNEL_STEM: &str = "nn_conformer";
+
+/// The file stem whose sidecar declares portable bidirectional attention kernels
+/// (`nn_bidir_attn.metal`).
+pub const BIDIR_ATTN_KERNEL_STEM: &str = "nn_bidir_attn";
+
+/// The file stem whose sidecar declares Metal 4 TensorOps bidirectional attention
+/// kernels (`nn_bidir_attn_tensor.metal`).
+pub const BIDIR_ATTN_TENSOR_KERNEL_STEM: &str = "nn_bidir_attn_tensor";
+
 /// The file stem whose sidecar declares the GPU sampling and verification kernels (`sampling.metal`).
 pub const SAMPLING_KERNEL_STEM: &str = "sampling";
 
@@ -1461,6 +1476,34 @@ mod tests {
     }
 
     #[test]
+    fn conformer_conv2d_and_bidir_attn_sidecars_gate_universal_vs_tensor_families() {
+        for stem in [
+            super::CONV2D_KERNEL_STEM,
+            super::CONFORMER_KERNEL_STEM,
+            super::BIDIR_ATTN_KERNEL_STEM,
+        ] {
+            for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+                assert!(
+                    kernel_serves_family(stem, family),
+                    "universal stem {stem} does not serve {family}"
+                );
+            }
+        }
+        for family in ["apple10", "apple11", "metal4"] {
+            assert!(
+                kernel_serves_family(super::BIDIR_ATTN_TENSOR_KERNEL_STEM, family),
+                "nn_bidir_attn_tensor must serve {family}"
+            );
+        }
+        for excluded in ["apple7", "apple8", "apple9", "mac2"] {
+            assert!(
+                !kernel_serves_family(super::BIDIR_ATTN_TENSOR_KERNEL_STEM, excluded),
+                "nn_bidir_attn_tensor must not serve {excluded}"
+            );
+        }
+    }
+
+    #[test]
     fn embedded_metallibs_target_macos14_metal31_and_macos26_metal40() {
         let main = super::parse_metallib_header(super::KERNEL_METALLIB)
             .expect("KERNEL_METALLIB carries a valid MTLB header");
@@ -1659,6 +1702,16 @@ mod tests {
             (
                 "QUANT_TENSOR_KERNELS",
                 crate::nn::quant_tensor::QUANT_TENSOR_KERNELS,
+            ),
+            ("CONV2D_KERNELS", crate::nn::conformer::CONV2D_KERNELS),
+            ("CONFORMER_KERNELS", crate::nn::conformer::CONFORMER_KERNELS),
+            (
+                "BIDIR_ATTN_KERNELS",
+                crate::nn::conformer::BIDIR_ATTN_KERNELS,
+            ),
+            (
+                "BIDIR_ATTN_TENSOR_KERNELS",
+                crate::nn::conformer::BIDIR_ATTN_TENSOR_KERNELS,
             ),
         ];
 

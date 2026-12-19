@@ -1,0 +1,11 @@
+# Supported GPU families for kernel nn_conformer.
+#
+# Model-agnostic Conformer convolution, additive-bias SwiGLU, scaled residual,
+# per-head QK-RMSNorm + NeoX RoPE, dense dilated Conv1d, and masked GroupNorm.
+# Uses baseline Metal 3.1 compute and simdgroup_float8x8 features.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2
