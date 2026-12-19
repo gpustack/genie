@@ -951,30 +951,11 @@ impl Qwen4VisionScratchArena {
     /// idle/memory pressure) to reclaim peak arena memory; subsequent vision runs
     /// reallocate slots on demand.
     pub fn clear(&mut self) {
-        self.pos_embed_host.clear();
-        self.pos_embed_host.shrink_to_fit();
-        self.pos_coord_host.clear();
-        self.pos_coord_host.shrink_to_fit();
-        self.patch_buf = None;
-        self.pos_embed_buf = None;
-        self.pos_coord_buf = None;
-        self.cu_seqlens_buf = None;
-        self.x_buf = None;
-        self.norm_buf = None;
-        self.q_buf = None;
-        self.k_buf = None;
-        self.v_buf = None;
-        self.q_rot_buf = None;
-        self.k_rot_buf = None;
-        self.attn_buf = None;
-        self.proj_buf = None;
-        self.fc1_buf = None;
-        self.fc1_act_buf = None;
-        self.fc2_buf = None;
-        self.m_fc1_buf = None;
-        self.m_fc1_act_buf = None;
-        self.act_scratch = None;
-        self.rs_scratch = None;
+        let allocation_count = self.allocation_count;
+        *self = Self {
+            allocation_count,
+            ..Self::default()
+        };
     }
 
     /// Total GPU bytes currently held across all reusable arena slots.
