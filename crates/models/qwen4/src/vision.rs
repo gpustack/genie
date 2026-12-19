@@ -885,6 +885,11 @@ fn read_vision_f32(weights: &Qwen4Weights, suffix: &str) -> Result<Vec<f32>, Qwe
 /// across varying image resolutions and multi-image requests (`--max-images 32+`).
 /// Output feature buffers are intentionally NOT stored in this arena so callers
 /// can publish immutable `Arc<Buffer>` handles directly into `VisualEngineCache`.
+///
+/// **Peak-retention policy:** Slots grow monotonically to the largest patch batch
+/// observed (bounded by per-batch caps in callers or single-image area limits) and
+/// stay resident for zero-allocation steady-state execution until the arena is
+/// dropped or reclaimed explicitly via [`Self::clear`].
 #[derive(Default)]
 pub struct Qwen4VisionScratchArena {
     allocation_count: usize,
@@ -938,6 +943,38 @@ impl Qwen4VisionScratchArena {
     /// Reset `allocation_count` to `0` (for deterministic zero-allocation steady-state tests).
     pub fn reset_allocation_count(&mut self) {
         self.allocation_count = 0;
+    }
+
+    /// Release all retained GPU scratch buffers and shrink host staging vectors.
+    ///
+    /// Callers can invoke this after an outlier-resolution vision request (or on
+    /// idle/memory pressure) to reclaim peak arena memory; subsequent vision runs
+    /// reallocate slots on demand.
+    pub fn clear(&mut self) {
+        self.pos_embed_host.clear();
+        self.pos_embed_host.shrink_to_fit();
+        self.pos_coord_host.clear();
+        self.pos_coord_host.shrink_to_fit();
+        self.patch_buf = None;
+        self.pos_embed_buf = None;
+        self.pos_coord_buf = None;
+        self.cu_seqlens_buf = None;
+        self.x_buf = None;
+        self.norm_buf = None;
+        self.q_buf = None;
+        self.k_buf = None;
+        self.v_buf = None;
+        self.q_rot_buf = None;
+        self.k_rot_buf = None;
+        self.attn_buf = None;
+        self.proj_buf = None;
+        self.fc1_buf = None;
+        self.fc1_act_buf = None;
+        self.fc2_buf = None;
+        self.m_fc1_buf = None;
+        self.m_fc1_act_buf = None;
+        self.act_scratch = None;
+        self.rs_scratch = None;
     }
 
     /// Total GPU bytes currently held across all reusable arena slots.
@@ -2427,6 +2464,11 @@ mod tests {
                 diff_s0 <= 1e-4 && diff_s1 <= 1e-4,
                 "multi-image segment isolation drift (d={head_dim}): seg0={diff_s0:.6e}, seg1={diff_s1:.6e}"
             );
+
+            // 4. `clear()` releases all retained GPU scratch buffers cleanly.
+            assert!(arena.resident_bytes() > 0);
+            arena.clear();
+            assert_eq!(arena.resident_bytes(), 0);
         }
     }
 }
