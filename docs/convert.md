@@ -2,7 +2,7 @@
 
 `tools/convert` converts a source checkpoint (local directory or Hugging Face repo ID) into a pure MLX-compatible quantized weight directory loadable by `genie`, `mlx-lm`, `mlx-vlm`, `omlx`, and `splash`. It supports affine group-64 quantization at 4-bit (`Q4G64`), 5-bit (`Q5G64`), 6-bit (`Q6G64`), and 8-bit (`Q8G64`), architecture-aware dynamic mixed-precision presets (`q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic`), per-tensor `--rule` overrides, offline AWQ activation-aware calibration (`--method awq`) with local calibration dataset caching, optional DFlash2 `--speculator` bundling, and Hugging Face Hub upload with optional collection registration (`--upload-collection`).
 
-The default `--method rtn` local-directory path uses **Python 3.11+ standard library only** (accelerating with `mlx` automatically when installed). Optional dependencies (`mlx`, `mlx-lm`, `huggingface-hub`, `datasets`) are imported lazily only when requested.
+The default `--method rtn` local-directory path uses **Python 3.11+ standard library only**. Installing `mlx` accelerates quantization substantially (~2 minutes for large MoE checkpoints vs the slower pure-stdlib fallback). Optional dependencies (`mlx`, `mlx-lm`, `huggingface-hub`, `datasets`) are imported lazily only when installed or requested.
 
 > Existing `mlx-community` affine group-64 checkpoints do not need conversion; pass their directory directly to `genie serve --model` or `genie generate --model`.
 
@@ -72,6 +72,7 @@ Uniform presets (`q4`, `q5`, `q6`, `q8`) quantize all manifest-selected weights 
   - **`q5-dynamic`** / **`q6-dynamic`**: `switch_mlp.*` & PLE `ngram_embedding.*` at `Q5G64` / `Q6G64`; all trunk, hyper-connection, and boundary projections at `Q8G64`.
   - **`q8-dynamic`**: routed experts, PLE, trunk, and hyper-connections at `Q8G64`; `embed_tokens`, `lm_head`, QSA `indexer.index_qk_proj`, GDN `in_proj_{a,b}`, and `shared_expert_gate` preserved in BF16.
   - **BF16 (preserved)**: `vision_tower.*`, MoE routers (`mlp.gate`), all norms, `A_log`, `dt_bias`, and `conv1d.weight`.
+  - **Qwen4 Clef / SystemOne decision checkpoints (`Cloudflare/clef-2`, `q4-dynamic` / `q5-dynamic` / `q8-dynamic`)**: pass through `processor_config.json` (with generalized JSON-object `processor_config.json` validation for VLM/decision checkpoints when `preprocessor_config.json` is absent), tolerate absent `chat_template.jinja` / `generation_config.json`, copy `joint_head_config.json` and `joint_head.safetensors` verbatim in BF16 outside `model.safetensors.index.json` `weight_map`, drop `mtp.*`, synthesize `tokenizer.json` from `tiktoken.model`, validate `joint_head.*` headers and hidden-size alignment, and emit a `4-track` SystemOne `/v1/systemone` model card.
 - **`minicpm5_moe`** ([manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml)):
   - **`q4-dynamic`**: routed `switch_mlp.*` at `Q4G64`; dense MLP, attention, and `shared_experts.*` at `Q6G64`; `embed_tokens` and `lm_head` preserved in BF16.
   - **`q5-dynamic`** / **`q6-dynamic`**: routed `switch_mlp.*` at `Q5G64` / `Q6G64`; dense MLP, attention, and `shared_experts.*` at `Q8G64`; `embed_tokens` and `lm_head` preserved in BF16.
@@ -170,13 +171,14 @@ HF_TOKEN=hf_... PYTHONPATH=tools python3 tools/convert/cli.py convert \
   --upload-collection gpustack/genie
 ```
 
-To validate and upload an already-converted directory without re-converting (for example after completing quality and speed verification), use the standalone `upload` subcommand:
+To validate and upload an already-converted directory without re-converting (for example staging privately with `--private` / `--upload-private` during quality and speed verification before making the repository public), use the standalone `upload` subcommand:
 
 ```sh
 HF_TOKEN=hf_... PYTHONPATH=tools python3 tools/convert/cli.py upload \
   --out ./qwen4-35b-a3b-4bit-dynamic \
   --upload-repo gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic \
-  --upload-collection gpustack/genie
+  --upload-collection gpustack/genie \
+  --private
 ```
 
 Safety guarantees:
@@ -201,7 +203,7 @@ Safety guarantees:
 
 ### `validate`
 
-Verify the pure MLX 64B-header-padded layout (zero `__genie_align_*` keys, `data_base % 64 == 0`, GPU weight `file_offset % 16 == 0`), `model.safetensors.index.json`, quantization shapes, MLX `config.json` agreement (including Qwen4 `block_inject_weight` aliases), optional `speculator/` bundle, optional Clef/SystemOne BF16 `joint_head_config.json` + `joint_head.safetensors` integrity, and index invariants of a converted output directory:
+Verify the pure MLX 64B-header-padded layout (zero `__genie_align_*` keys, `data_base % 64 == 0`, GPU weight `file_offset % 16 == 0`), `model.safetensors.index.json`, quantization shapes, MLX `config.json` agreement (including Qwen4 `block_inject_weight` aliases), generalized `processor_config.json` / `preprocessor_config.json` JSON-object checks on VLM and decision checkpoints, optional `speculator/` bundle, optional Clef/SystemOne BF16 `joint_head_config.json` + `joint_head.safetensors` integrity (for both `qwen3_5` `clef-flash` and `qwen4_moe` `clef-2`), and index invariants of a converted output directory:
 
 ```sh
 PYTHONPATH=tools python3 tools/convert/cli.py validate --out <output-dir>

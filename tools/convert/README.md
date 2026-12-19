@@ -12,10 +12,12 @@ A development-only tool that converts Hugging Face safetensors source model dire
   member**. `tools/convert/` is Python, so the root workspace manifest
   does not change and stays byte-identical.
 - The default `--method rtn` local-directory path uses the Python 3.11+
-  standard library only (using `numpy` / `mlx` lazily when installed).
-  Optional dependencies (`numpy`, `mlx`, `mlx-lm`, `huggingface-hub`, `datasets`)
-  are imported lazily only when available or requested by `--method awq`, remote
-  HF sources/speculators, or remote calibration preset downloads.
+  standard library only. Installing `mlx` accelerates quantization
+  substantially (~2 minutes for large MoE checkpoints vs the slower
+  pure-stdlib fallback). Optional dependencies (`numpy`, `mlx`, `mlx-lm`,
+  `huggingface-hub`, `datasets`) are imported lazily only when available
+  or requested by `--method awq`, remote HF sources/speculators, or remote
+  calibration preset downloads.
 
 ## Supported Formats
 
@@ -44,9 +46,9 @@ Source companion scale tensors (`*_scale_inv`, `*_scale`, `*_scales`, `*_amax`, 
 | **Quantization methods** | `--method rtn`, `--method awq`, `--hadamard` | RTN (stdlib-only), offline AWQ calibration + norm folding, offline R1 block-Hadamard pre-rotation (`clover_moe` supports `--method rtn` only) |
 | **Clover MLX sanitization** | Automatic (`clover_moe` / `CloverMoeModelLM`) | Streaming split-halves of `experts.gate_up_proj` into `switch_mlp.{gate_proj,up_proj}`, zero-centered RMSNorm `+1.0` fold (strictly excluding `linear_attn.norm.weight`), `[C, 1, K] -> [C, K, 1]` `conv1d` transpose, and BF16/FP32 preservation of `conv_right_weight`, `bd_softmax_*`, `in_proj_{a,b}`, and router/shared gates |
 | **Speculative drafters & MTP** | `--speculator`, `--bundle-drafter`, `--no-mtp` | Bundles DFlash2 drafters into `<out>/speculator/` or `<out>/dflash2/`; auto-retains native `mtp.*` heads when no drafter is bundled (`--no-mtp` drops them) |
-| **Tokenizer & chat template** | Automatic (`qwen4_moe`, `clef-flash`) | Synthesizes portable Hugging Face `tokenizer.json` (`ignore_merges: true`) from `tiktoken.model`-only checkpoints, strips `auto_map` / `{% generation %}`, emits pure-Jinja2 `chat_template.jinja` when absent, and passes through `processor_config.json` (allowing optional `chat_template.jinja` / `generation_config.json` on non-autoregressive decision checkpoints) |
-| **Decision head preservation** | Automatic (`joint_head_config.json` + `joint_head.safetensors`) | Copies BF16 `JointSchemaHead` assets verbatim outside `model.safetensors.index.json` `weight_map`, verifies header & hidden-size compatibility in `validate`, and emits a SystemOne `/v1/systemone` model card |
-| **Model card & Hub upload** | `--source-repo`, `--speculator-source-repo`, `--upload-repo`, `--upload-collection`, `upload` subcommand | Always emits `README.md` (`base_model`, quantization table, Genie usage); validates outputs before uploading to Hugging Face Hub and registering in a collection |
+| **Tokenizer & chat template** | Automatic (`qwen4_moe`, `clef-flash`, `clef-2`) | Synthesizes portable Hugging Face `tokenizer.json` (`ignore_merges: true`) from `tiktoken.model`-only checkpoints, strips `auto_map` / `{% generation %}`, emits pure-Jinja2 `chat_template.jinja` when absent, and passes through + validates `processor_config.json` (allowing optional `chat_template.jinja` / `generation_config.json` on non-autoregressive decision checkpoints) |
+| **Decision head preservation** | Automatic (`joint_head_config.json` + `joint_head.safetensors`) | Supports `qwen3_5` (`Cloudflare/clef-flash`) and `qwen4_moe` (`Cloudflare/clef-2`, `q4-dynamic` / `q5-dynamic` / `q8-dynamic`); copies BF16 `JointSchemaHead` assets verbatim outside `model.safetensors.index.json` `weight_map`, verifies header & hidden-size compatibility in `validate`, and emits a SystemOne `/v1/systemone` model card (`4-track` for `qwen4_moe`, `3-track` for `qwen3_5`) |
+| **Model card & Hub upload** | `--source-repo`, `--speculator-source-repo`, `--upload-repo`, `--upload-collection`, `--upload-private` / `--private`, `upload` subcommand | Always emits `README.md` (`base_model`, quantization table, Genie usage); validates outputs before uploading to Hugging Face Hub (supports staged `--private` / `--upload-private` uploads prior to public release) and registering in a collection |
 
 The upstream default divisibility test is not used: the quantization set comes only from the manifest and explicit precision rules.
 

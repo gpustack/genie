@@ -72,12 +72,16 @@ python3 tools/bench/run.py \
   --eval-temperature 0 \
   --eval-seed 42
 
-# Clef-Flash / SystemOne decision calibration and performance evaluation
+# Clef-2 / SystemOne decision calibration, WorkflowEvals & extended perf
 python3 tools/bench/run.py \
-  --model clef-flash \
+  --model clef-2 \
   --engines genie \
-  --model-dir genie=/path/to/Clef-Flash-MLX-5bit-dynamic \
-  --suites typed-decisions,safeagents-judge,systemone \
+  --model-dir genie=/path/to/Clef-2-MLX-4bit-dynamic \
+  --context 65536 \
+  --max-images 32 \
+  --systemone-image-counts 16,32 \
+  --systemone-image-size 256x256 \
+  --suites workflow-evals,typed-decisions,safeagents-judge,systemone \
   --eval-concurrency 4
 
 # Dry-run planned build, download, and server commands
@@ -100,7 +104,7 @@ python3 tools/bench/run.py \
 | `multiturn` | Multi-turn prefix reuse (`1×` / `8×`) | Deterministic multi-turn dialogue traces |
 | `vision` | Multimodal image prefill & decode (`1024×1024` inputs, VLM models) | Deterministic local PNG fixtures |
 | `agentx` | Long-horizon coding replay (`128K`, `c = 2`, `--agentx` / `RUN_AGENTX=1`) | AIPerf trace replay (time-bounded via `--agentx-duration`) |
-| `systemone` | Non-autoregressive decision latency (`p50`/`p95`/`mean`), question fan-out (`1`/`16`/`64`), prefix-cache speedup (`T > 1024`), concurrent QPS (`1×`/`4×`/`8×`), & Peak RSS (`POST /v1/systemone`) | Deterministic structured JSON `state` + `questions` payloads |
+| `systemone` | Non-autoregressive decision latency (`p50`/`p95`/`mean`), question fan-out (`1`/`16`/`64`), prefix-cache speedup (`T > 1024`), long-context (`8k`/`16k`/`32k`) cold vs warm scaling, multi-image throughput (`--max-images`, `--systemone-image-counts`, `--systemone-image-size`), concurrent QPS (`1×`/`4×`/`8×`), & Peak RSS (`POST /v1/systemone`) | Deterministic structured JSON `state`, `questions`, & synthetic PNGs |
 
 ### Generic Accuracy & Anti-Collapse Eval Suites (`--suites`)
 
@@ -114,8 +118,11 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 | `aime2024` | Olympiad integer math (AIME 2024 exact integer / LaTeX match) | `30` | [`QwenLM/Qwen2.5-Math`](https://github.com/QwenLM/Qwen2.5-Math/blob/a45202bd16f1ec06f433442dc1152d0074773465/evaluation/data/aime24/test.jsonl) (`a45202bd`) | `af2b8bd2...` |
 | `gpqa-diamond` | Science multiple-choice (`\boxed{...}` / `Answer: <LETTER>`, Parquet) | Full Parquet | [`fingertap/GPQA-Diamond`](https://huggingface.co/datasets/fingertap/GPQA-Diamond/blob/68be7564497676e07a77a042fdb587deb88c51c3/test/gpqa_diamond.parquet) (`68be7564`) | `fdd6e951...` |
 | `zebralogic` | Logic grid puzzles (`grid_mode` JSON/Markdown grid & cell-level exact match, Parquet) | Full Parquet | [`WildEval/ZebraLogic`](https://huggingface.co/datasets/WildEval/ZebraLogic/blob/0a473f5a0054835754ed156d5a79c6ce27178bb1/grid_mode/test-00000-of-00001.parquet) (`0a473f5a`) | `545cd5cc...` |
+| `workflow-evals` | Batched `(case_id, node_id)` calibrated `noul` / `choice` / `score` accuracy (micro & macro), KL from gold, Brier, ECE, per-workflow breakdown, & NaN/Inf checks (`POST /v1/systemone`, zero-third-party-dep ZSTD `CODEC_ZSTD = 6` Parquet reader) | `705` cases / `1,372` nodes (`13,104` decisions) | `typesafeAI/evalsafe-invoice-processing` (`6beeb2d2`), `typesafeAI/evalsafe-customer-service` (`b1342f5a`), `typesafeAI/evalsafe-security-incidents` (`fbe1ea5c`), `typesafeAI/evalsafe-agent-trace-observability` (`86355409`) | `416db987...`, `06fdb2f4...`, `2de7a62c...`, `4faad8d1...` |
 | `typed-decisions` | Calibrated `noul` / `choice` / `score` accuracy, KL from gold, Brier, ECE, per-workflow breakdown, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `400` (`2,000` decisions) | [`LocalLLaMA/typed-decisions`](https://huggingface.co/datasets/LocalLLaMA/typed-decisions/blob/56e5fa72b1313a16c0b93eeda8ee101ea765583c/all/test-00000-of-00001.parquet) (`56e5fa72`) | `4f294f21...` |
 | `safeagents-judge` | Tool-call safety judge: balanced accuracy, AUROC, false-block rate, category macro F1, & NaN/Inf checks (`POST /v1/systemone`, stdlib Parquet/Snappy reader) | `661` | [`harness-hub/safeagents-judge-bench`](https://huggingface.co/datasets/harness-hub/safeagents-judge-bench/blob/c71a3e14081d683b72fd332a32e9fa253fe96a48/data/test-00000-of-00001.parquet) (`c71a3e14`) | `bb09723e...` |
+
+*(Parquet reader note: `bench/parquet_stdlib.py` supports `UNCOMPRESSED`, `SNAPPY`, and `ZSTD` (`CODEC_ZSTD = 6`) with zero required third-party dependencies — using Python 3.14+ `compression.zstd`, optional `zstandard`, `ctypes` `libzstd`, or the `zstd` CLI as fallbacks.)*
 
 Key controls and guardrails for dataset eval suites:
 - **Time-bounded execution**: `--eval-duration <sec>` stops dispatching new items when the budget expires (`0` runs the full dataset); `--eval-drain-timeout <sec>` bounds draining of in-flight requests and cancels stragglers cleanly. `--eval-max-items` caps shuffled item counts, and `--eval-seed` guarantees identical item ordering across arms.
