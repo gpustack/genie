@@ -27,7 +27,17 @@ from .agentx import (
     resolve_agentx_tokenizer,
     run_agentx_suite,
 )
+from .asr_eval import (
+    run_asr_perf_suite,
+    run_asr_samples_suite,
+    run_asr_silence_suite,
+    run_fleurs_suite,
+    run_open_asr_suite,
+    warmup_asr,
+)
 from .config import (
+    ASR_EVAL_SUITES,
+    ASR_SUITES,
     BenchConfig,
     DECISION_EVAL_SUITES,
     DECISION_SUITES,
@@ -179,8 +189,12 @@ def partition_suites_for_model(
         allowed = tuple(s for s in suites if s in DECISION_SUITES)
         rejected = [s for s in suites if s not in DECISION_SUITES]
         return allowed, rejected
-    allowed = tuple(s for s in suites if s not in DECISION_SUITES)
-    rejected = [s for s in suites if s in DECISION_SUITES]
+    if model.is_asr_model:
+        allowed = tuple(s for s in suites if s in ASR_SUITES)
+        rejected = [s for s in suites if s not in ASR_SUITES]
+        return allowed, rejected
+    allowed = tuple(s for s in suites if s not in DECISION_SUITES and s not in ASR_SUITES)
+    rejected = [s for s in suites if s in DECISION_SUITES or s in ASR_SUITES]
     return allowed, rejected
 
 
@@ -246,6 +260,48 @@ def plan_arms(
                         model_path=mpath,
                         draft_path=None,
                         skip_reason=f"decision model {model.key!r} does not support speculative decoding",
+                    )
+                )
+                continue
+            arms.append(
+                BenchArm(
+                    engine=engine,
+                    variant="baseline",
+                    display_name=engine,
+                    dflash2=False,
+                    model_path=mpath,
+                    draft_path=None,
+                )
+            )
+            continue
+
+        if model.is_asr_model:
+            if not allowed_suites:
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="baseline",
+                        display_name=engine,
+                        dflash2=False,
+                        model_path=mpath,
+                        draft_path=None,
+                        skip_reason=(
+                            f"ASR model {model.key!r} refuses generative-only suite(s) "
+                            f"{tuple(rejected_suites)}; supported: {ASR_SUITES}"
+                        ),
+                    )
+                )
+                continue
+            if spec_mode == "on":
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="dflash2",
+                        display_name=f"{engine}+dflash2",
+                        dflash2=False,
+                        model_path=mpath,
+                        draft_path=None,
+                        skip_reason=f"ASR model {model.key!r} does not support speculative decoding",
                     )
                 )
                 continue
@@ -441,9 +497,9 @@ def _effective_max_concurrency(config: BenchConfig) -> int:
         candidates.extend(int(c) for c in config.concurrencies)
     if "agentx" in config.suites:
         candidates.append(int(config.agentx_concurrency))
-    if any(s in EVAL_SUITES or s in DECISION_EVAL_SUITES for s in config.suites):
+    if any(s in EVAL_SUITES or s in DECISION_EVAL_SUITES or s in ASR_EVAL_SUITES for s in config.suites):
         candidates.append(int(config.eval_concurrency))
-    if "systemone" in config.suites:
+    if "systemone" in config.suites or "asr-perf" in config.suites:
         candidates.append(8)
     if len(candidates) == 1 and config.concurrencies:
         candidates.extend(int(c) for c in config.concurrencies)
@@ -1115,6 +1171,7 @@ def describe_arm_alignment(
 
     if engine_name == "genie":
         is_decision = bool(model_spec and model_spec.is_decision_model)
+        is_asr = bool(model_spec and model_spec.is_asr_model)
         kv = config.genie_kv_format or "bf16"
         act = (
             config.genie_activation_format
@@ -1160,7 +1217,9 @@ def describe_arm_alignment(
             "kv_format": kv,
             "state_format": state_desc,
             "activation_format": act,
-            "verify_rows": "n/a (decision)" if (model_spec and model_spec.is_decision_model) else "adaptive",
+            "verify_rows": (
+                "n/a (decision)" if is_decision else ("n/a (asr)" if is_asr else "adaptive")
+            ),
             "ane": ane,
             "prefix_cache": (
                 f"on (RAM + SSD {config.genie_prefix_cache_disk_quota})"
@@ -1644,9 +1703,13 @@ def benchmark_engine(
         }
 
     allowed_suites, rejected_suites = partition_suites_for_model(active_model, config.suites)
-    if not active_model.is_decision_model and rejected_suites:
+    if not active_model.is_decision_model and not active_model.is_asr_model and rejected_suites:
+        if any(s in DECISION_SUITES for s in rejected_suites):
+            raise ValueError(
+                f"decision suite(s) {rejected_suites} are not supported on non-decision model {active_model.key!r}"
+            )
         raise ValueError(
-            f"decision suite(s) {rejected_suites} are not supported on non-decision model {active_model.key!r}"
+            f"ASR suite(s) {rejected_suites} are not supported on non-ASR model {active_model.key!r}"
         )
     if active_model.is_decision_model and rejected_suites:
         print(
@@ -1658,6 +1721,21 @@ def benchmark_engine(
                 "status": "skipped",
                 "skip_reason": (
                     f"decision model {active_model.key!r} does not support generative-only suite(s): "
+                    f"{', '.join(rejected_suites)}"
+                ),
+                "metrics": {},
+                "samples": [],
+            }
+    if active_model.is_asr_model and rejected_suites:
+        print(
+            f"[bench] skipping generative-only suite(s) {rejected_suites} for ASR model {active_model.key!r}"
+        )
+        if not allowed_suites:
+            return {
+                **row_base,
+                "status": "skipped",
+                "skip_reason": (
+                    f"ASR model {active_model.key!r} does not support generative-only suite(s): "
                     f"{', '.join(rejected_suites)}"
                 ),
                 "metrics": {},
@@ -1862,6 +1940,8 @@ def benchmark_engine(
             # Warmup request (excluded from summary metrics)
             if active_model.is_decision_model:
                 warmup_systemone(port, model_id, config.request_timeout_s)
+            elif active_model.is_asr_model:
+                warmup_asr(port, model_id, config.request_timeout_s)
             else:
                 send_chat_stream(
                     port,
@@ -2414,6 +2494,67 @@ def benchmark_engine(
                         sample_rss_fn=_sample_decision_rss,
                     )
                     metrics.update(so_metrics)
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+            if active_model.is_asr_model:
+                def _sample_asr_rss() -> int:
+                    nonlocal peak_rss_kib
+                    rss_val = sample_rss_kib(proc.pid)
+                    peak_rss_kib = max(peak_rss_kib, rss_val)
+                    return rss_val
+
+                if "asr-samples" in allowed_suites:
+                    sm_metrics, sm_records = run_asr_samples_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_asr_rss,
+                    )
+                    metrics.update(sm_metrics)
+                    eval_items["asr-samples"] = sm_records
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+                if "open-asr" in allowed_suites:
+                    oa_metrics, oa_records = run_open_asr_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_asr_rss,
+                    )
+                    metrics.update(oa_metrics)
+                    eval_items["open-asr"] = oa_records
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+                if "fleurs" in allowed_suites:
+                    fl_metrics, fl_records = run_fleurs_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_asr_rss,
+                    )
+                    metrics.update(fl_metrics)
+                    eval_items["fleurs"] = fl_records
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+                if "asr-silence" in allowed_suites:
+                    si_metrics, si_records = run_asr_silence_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_asr_rss,
+                    )
+                    metrics.update(si_metrics)
+                    eval_items["asr-silence"] = si_records
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+                if "asr-perf" in allowed_suites:
+                    ap_metrics = run_asr_perf_suite(
+                        port=port,
+                        model_id=model_id,
+                        config=config,
+                        sample_rss_fn=_sample_asr_rss,
+                    )
+                    metrics.update(ap_metrics)
                     peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
 
             metrics["peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)

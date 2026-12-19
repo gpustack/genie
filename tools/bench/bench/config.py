@@ -26,8 +26,11 @@ EVAL_SUITES = ("seceval", "humaneval", "math500", "aime2024", "gpqa-diamond", "z
 DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge", "workflow-evals")
 DECISION_PERF_SUITES = ("systemone",)
 DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
+ASR_EVAL_SUITES = ("asr-samples", "open-asr", "fleurs", "asr-silence")
+ASR_PERF_SUITES = ("asr-perf",)
+ASR_SUITES = ASR_EVAL_SUITES + ASR_PERF_SUITES
 GENERATIVE_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES + EVAL_SUITES
-ALL_SUITES = GENERATIVE_SUITES + DECISION_SUITES
+ALL_SUITES = GENERATIVE_SUITES + DECISION_SUITES + ASR_SUITES
 DEFAULT_AGENTX_DATASET = "semianalysis_cc_traces_weka_062126"
 DEFAULT_AGENTX_DURATION_S = 900
 DEFAULT_AGENTX_CONCURRENCY = 2
@@ -249,6 +252,7 @@ class ModelSpec:
     has_gdn_cached_state: bool = False
     is_sparse_moe: bool = False
     is_decision_model: bool = False
+    is_asr_model: bool = False
     is_self_speculative: bool = False
     default_suites: tuple[str, ...] = ()
     kapitsa_uses_mtp: bool = False
@@ -577,6 +581,58 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             (
                 eng,
                 f"{eng} does not support decision models / POST /v1/systemone (clef-2)",
+            )
+            for eng in ALL_ENGINES
+            if eng != "genie"
+        ),
+    ),
+    "cohere-transcribe-2.0-nano": ModelSpec(
+        key="cohere-transcribe-2.0-nano",
+        display_name="Cohere-Transcribe-2.0-Nano",
+        gguf_repo="",
+        gguf_file="",
+        mmproj_file="",
+        mlx_repo="gpustack/Cohere-Transcribe-2.0-Nano-MLX-4bit-dynamic",
+        base_repo="CohereLabs/cohere-transcribe-2.0-nano",
+        mlx_variant_repos=(
+            ("4bit-dynamic", "gpustack/Cohere-Transcribe-2.0-Nano-MLX-4bit-dynamic"),
+            ("5bit-dynamic", "gpustack/Cohere-Transcribe-2.0-Nano-MLX-5bit-dynamic"),
+            ("8bit-dynamic", "gpustack/Cohere-Transcribe-2.0-Nano-MLX-8bit-dynamic"),
+        ),
+        uzu_model_id="",
+        splash_model="",
+        is_asr_model=True,
+        default_suites=ASR_SUITES,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support ASR models / POST /v1/audio/* (cohere-transcribe-2.0-nano)",
+            )
+            for eng in ALL_ENGINES
+            if eng != "genie"
+        ),
+    ),
+    "cohere-transcribe-2.0": ModelSpec(
+        key="cohere-transcribe-2.0",
+        display_name="Cohere-Transcribe-2.0",
+        gguf_repo="",
+        gguf_file="",
+        mmproj_file="",
+        mlx_repo="gpustack/Cohere-Transcribe-2.0-MLX-4bit-dynamic",
+        base_repo="CohereLabs/cohere-transcribe-2.0",
+        mlx_variant_repos=(
+            ("4bit-dynamic", "gpustack/Cohere-Transcribe-2.0-MLX-4bit-dynamic"),
+            ("5bit-dynamic", "gpustack/Cohere-Transcribe-2.0-MLX-5bit-dynamic"),
+            ("8bit-dynamic", "gpustack/Cohere-Transcribe-2.0-MLX-8bit-dynamic"),
+        ),
+        uzu_model_id="",
+        splash_model="",
+        is_asr_model=True,
+        default_suites=ASR_SUITES,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support ASR models / POST /v1/audio/* (cohere-transcribe-2.0)",
             )
             for eng in ALL_ENGINES
             if eng != "genie"
@@ -1052,6 +1108,8 @@ class BenchConfig:
         if suites is None:
             if all(m.is_decision_model for m in resolved_models):
                 resolved_suites = resolved_models[0].default_suites or DECISION_SUITES
+            elif all(m.is_asr_model for m in resolved_models):
+                resolved_suites = resolved_models[0].default_suites or ASR_SUITES
             else:
                 resolved_suites = DEFAULT_TEXT_SUITES
         else:

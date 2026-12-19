@@ -540,6 +540,94 @@ def _has_decision_metrics(results: list[dict]) -> bool:
     )
 
 
+def _has_asr_eval_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith(("asr_samples_", "asr_open_asr_", "asr_fleurs_", "asr_silence_")) for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
+def _has_asr_perf_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("asr_perf_") for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
+def _has_asr_metrics(results: list[dict]) -> bool:
+    return _has_asr_eval_metrics(results) or _has_asr_perf_metrics(results)
+
+
+def _render_asr_eval_table(results: list[dict]) -> list[str]:
+    lines = [
+        "| Engine | Samples WER/CER | 10 ms F1 (20/50 ms) | 80 ms F1 (20/50 ms) | Align F1 (20/50 ms) | Open-ASR WER | FLEURS WER/CER | Silence Hallucination |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if not any(k.startswith(("asr_samples_", "asr_open_asr_", "asr_fleurs_", "asr_silence_")) for k in m):
+            continue
+        ts10 = (
+            f"{m['asr_samples_10ms_f1_20ms_pct']:.2f}% / {m['asr_samples_10ms_f1_50ms_pct']:.2f}%"
+            if m.get("asr_samples_10ms_f1_20ms_pct") is not None
+            else "—"
+        )
+        ts80 = (
+            f"{m['asr_samples_80ms_f1_20ms_pct']:.2f}% / {m['asr_samples_80ms_f1_50ms_pct']:.2f}%"
+            if m.get("asr_samples_80ms_f1_20ms_pct") is not None
+            else "—"
+        )
+        tsa = (
+            f"{m['asr_samples_align_f1_20ms_pct']:.2f}% / {m['asr_samples_align_f1_50ms_pct']:.2f}%"
+            if m.get("asr_samples_align_f1_20ms_pct") is not None
+            else "—"
+        )
+        sil = (
+            f"{m['asr_silence_hallucination_pct']:.2f}%"
+            if m.get("asr_silence_hallucination_pct") is not None
+            else "—"
+        )
+        lines.append(
+            f"| {_row_label(row)} | {_fmt(m.get('asr_samples_error_rate_pct'), '%')} | "
+            f"{ts10} | {ts80} | {tsa} | "
+            f"{_fmt(m.get('asr_open_asr_wer_pct'), '%')} | "
+            f"{_fmt(m.get('asr_fleurs_error_rate_pct'), '%')} | {sil} |"
+        )
+    return lines
+
+
+def _render_asr_perf_table(results: list[dict]) -> list[str]:
+    lines = [
+        "| Engine | Short JSON RTFx | Long JSON RTFx | Short 10ms RTFx | Long 10ms RTFx | Short 80ms RTFx | Align RTFx (S/L) | Conc 1/4/8 RTFx | Peak RSS |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if not any(k.startswith("asr_perf_") for k in m):
+            continue
+        align = (
+            f"{m.get('asr_perf_short_align_rtfx', 0.0):.1f} / {m.get('asr_perf_long_align_rtfx', 0.0):.1f}"
+            if m.get("asr_perf_short_align_rtfx") is not None
+            else "—"
+        )
+        conc = (
+            f"{m.get('asr_perf_conc_1_rtfx', 0.0):.1f} / "
+            f"{m.get('asr_perf_conc_4_rtfx', 0.0):.1f} / "
+            f"{m.get('asr_perf_conc_8_rtfx', 0.0):.1f}"
+            if m.get("asr_perf_conc_1_rtfx") is not None
+            else "—"
+        )
+        lines.append(
+            f"| {_row_label(row)} | {_fmt(m.get('asr_perf_short_json_rtfx'), '×')} | "
+            f"{_fmt(m.get('asr_perf_long_json_rtfx'), '×')} | "
+            f"{_fmt(m.get('asr_perf_short_10ms_rtfx'), '×')} | "
+            f"{_fmt(m.get('asr_perf_long_10ms_rtfx'), '×')} | "
+            f"{_fmt(m.get('asr_perf_short_80ms_rtfx'), '×')} | "
+            f"{align} | {conc} | {_fmt(m.get('asr_perf_peak_rss_gib', m.get('peak_rss_gib')), ' GiB')} |"
+        )
+    return lines
+
+
 def _has_generative_metrics(results: list[dict]) -> bool:
     return any(
         any(
@@ -1268,7 +1356,7 @@ def render_markdown(
         f"- **Generated (UTC)**: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
         "",
     ]
-    if _has_generative_metrics(results) or not _has_decision_metrics(results):
+    if _has_generative_metrics(results) or (not _has_decision_metrics(results) and not _has_asr_metrics(results)):
         lines.extend(_render_model_table(results, prefill_lengths, concurrency))
         has_spec_rows = any(
             r.get("dflash2") or r.get("variant") not in (None, "baseline") or r.get("skip_reason")
@@ -1354,6 +1442,14 @@ def render_markdown(
         lines.extend(_render_systemone_perf_table(results))
         lines.extend(_render_systemone_extended_tables(results))
 
+    if _has_asr_eval_metrics(results):
+        lines.extend(["", "## ASR Evaluation", ""])
+        lines.extend(_render_asr_eval_table(results))
+
+    if _has_asr_perf_metrics(results):
+        lines.extend(["", "## ASR Performance", ""])
+        lines.extend(_render_asr_perf_table(results))
+
     if _has_alignment_metadata(results):
         lines.extend([
             "",
@@ -1398,8 +1494,14 @@ def render_multi_model_markdown(
             f"## {model.display_name} (`{model.key}`)",
             "",
         ])
-        if _has_generative_metrics(model_rows) or not _has_decision_metrics(model_rows):
+        if _has_generative_metrics(model_rows) or (not _has_decision_metrics(model_rows) and not _has_asr_metrics(model_rows)):
             lines.extend(_render_model_table(model_rows, prefill_lengths, concurrency))
+        if _has_asr_eval_metrics(model_rows):
+            lines.extend(["", f"### {model.display_name} (`{model.key}`) — ASR Evaluation", ""])
+            lines.extend(_render_asr_eval_table(model_rows))
+        if _has_asr_perf_metrics(model_rows):
+            lines.extend(["", f"### {model.display_name} (`{model.key}`) — ASR Performance", ""])
+            lines.extend(_render_asr_perf_table(model_rows))
         if _has_typed_decisions_metrics(model_rows):
             lines.extend(["", f"### {model.display_name} (`{model.key}`) — Typed Decisions Evaluation", ""])
             lines.extend(_render_typed_decisions_table(model_rows))

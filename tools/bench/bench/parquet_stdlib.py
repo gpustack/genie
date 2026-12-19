@@ -676,6 +676,8 @@ def _decode_column_chunk(
     data: memoryview,
     col_meta: dict[int, Any],
     leaf: _SchemaNode,
+    *,
+    base_offset: int = 0,
 ) -> tuple[list[int], list[int], list[Any]]:
     """Decode all pages of one ColumnChunk into parallel `(reps, defs, non_null_values)`."""
 
@@ -692,9 +694,9 @@ def _decode_column_chunk(
     ]
     if not offsets:
         raise ParquetFormatError(f"missing page offset for column {leaf.path}")
-    start_off = min(offsets)
+    start_off = min(offsets) - base_offset
     end_off = start_off + total_compressed
-    if end_off > len(data):
+    if start_off < 0 or end_off > len(data):
         raise ParquetFormatError(f"column chunk {leaf.path} extends past file end")
 
     max_def = leaf.cur_def
@@ -1130,3 +1132,185 @@ def read_parquet_file(path: Path, *, force_stdlib: bool = False) -> list[dict[st
     """Read and decode a `.parquet` file into a list of row dicts."""
 
     return read_parquet_bytes(Path(path).read_bytes(), force_stdlib=force_stdlib)
+
+
+@dataclass(frozen=True)
+class ParquetRowGroupMeta:
+    """Metadata summary for one row group read from a Parquet footer."""
+
+    index: int
+    num_rows: int
+    total_byte_size: int
+
+
+@dataclass(frozen=True)
+class ParquetFileMeta:
+    """Metadata summary parsed from a Parquet file footer without loading data pages."""
+
+    num_rows: int
+    column_names: tuple[str, ...]
+    row_groups: tuple[ParquetRowGroupMeta, ...]
+
+
+def _read_parquet_footer_stdlib(path: Path) -> tuple[dict[int, Any], _SchemaNode, dict[tuple[str, ...], _SchemaNode]]:
+    """Seek directly to the Parquet footer and parse Thrift FileMetaData + schema."""
+
+    file_path = Path(path)
+    file_size = file_path.stat().st_size
+    if file_size < 12:
+        raise ParquetFormatError("file too short to be valid Parquet")
+    with file_path.open("rb") as fh:
+        head = fh.read(4)
+        fh.seek(file_size - 8)
+        tail = fh.read(8)
+        if head != PARQUET_MAGIC or tail[4:] != PARQUET_MAGIC:
+            raise ParquetFormatError("invalid Parquet magic header or footer (expected PAR1)")
+        footer_len = struct.unpack_from("<I", tail, 0)[0]
+        if footer_len <= 0 or 8 + footer_len + 4 > file_size:
+            raise ParquetFormatError(f"invalid Parquet footer length {footer_len}")
+        fh.seek(file_size - 8 - footer_len)
+        footer_bytes = fh.read(footer_len)
+    meta = ThriftCompactReader(footer_bytes).read_struct()
+    schema_elems = meta.get(2) or []
+    root = _build_schema_tree(schema_elems)
+    leaf_nodes: dict[tuple[str, ...], _SchemaNode] = {}
+    _collect_leaves(root, leaf_nodes)
+    return meta, root, leaf_nodes
+
+
+def read_parquet_metadata(path: Path, *, force_stdlib: bool = False) -> ParquetFileMeta:
+    """Inspect Parquet row-group counts and column names without loading data pages."""
+
+    file_path = Path(path)
+    if not force_stdlib:
+        try:
+            import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+            pf = pq.ParquetFile(str(file_path))
+            md = pf.metadata
+            rgs = tuple(
+                ParquetRowGroupMeta(
+                    index=i,
+                    num_rows=int(md.row_group(i).num_rows),
+                    total_byte_size=int(md.row_group(i).total_byte_size),
+                )
+                for i in range(md.num_row_groups)
+            )
+            return ParquetFileMeta(
+                num_rows=int(md.num_rows),
+                column_names=tuple(pf.schema_arrow.names),
+                row_groups=rgs,
+            )
+        except ImportError:
+            pass
+
+    meta, root, _ = _read_parquet_footer_stdlib(file_path)
+    raw_rgs = meta.get(4) or []
+    rgs = tuple(
+        ParquetRowGroupMeta(
+            index=i,
+            num_rows=int(rg.get(3, 0)),
+            total_byte_size=int(rg.get(2, 0)),
+        )
+        for i, rg in enumerate(raw_rgs)
+    )
+    return ParquetFileMeta(
+        num_rows=int(meta.get(3, 0)),
+        column_names=tuple(child.name for child in root.children),
+        row_groups=rgs,
+    )
+
+
+def read_parquet_row_group(
+    path: Path,
+    row_group_idx: int,
+    *,
+    columns: list[str] | tuple[str, ...] | None = None,
+    force_stdlib: bool = False,
+) -> list[dict[str, Any]]:
+    """Decode exactly one row group from disk, reading only its selected column chunks."""
+
+    file_path = Path(path)
+    if not force_stdlib:
+        try:
+            import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+            pf = pq.ParquetFile(str(file_path))
+            if row_group_idx < 0 or row_group_idx >= pf.metadata.num_row_groups:
+                raise IndexError(f"row_group_idx {row_group_idx} out of range")
+            col_list = list(columns) if columns is not None else None
+            table = pf.read_row_group(row_group_idx, columns=col_list)
+            return table.to_pylist()
+        except ImportError:
+            pass
+
+    meta, root, leaf_nodes = _read_parquet_footer_stdlib(file_path)
+    row_groups = meta.get(4) or []
+    if row_group_idx < 0 or row_group_idx >= len(row_groups):
+        raise IndexError(
+            f"row_group_idx {row_group_idx} out of range for {len(row_groups)} row group(s)"
+        )
+    rg = row_groups[row_group_idx]
+    rg_rows = int(rg.get(3, 0))
+    selected_children = (
+        [c for c in root.children if c.name in set(columns)]
+        if columns is not None
+        else list(root.children)
+    )
+    selected_top = {c.name for c in selected_children}
+    col_data: dict[tuple[str, ...], tuple[list[int], list[int], list[Any]]] = {}
+
+    with file_path.open("rb") as fh:
+        for col in rg.get(1) or []:
+            cm = col.get(3) or {}
+            raw_path = cm.get(3) or []
+            col_path = tuple(p.decode("utf-8") if isinstance(p, bytes) else str(p) for p in raw_path)
+            if not col_path or col_path[0] not in selected_top:
+                continue
+            leaf = leaf_nodes.get(col_path)
+            if leaf is None:
+                raise ParquetFormatError(f"column {col_path} missing from Parquet schema")
+            total_compressed = int(cm.get(7, 0))
+            offsets = [
+                off
+                for off in (cm.get(11), cm.get(9))
+                if isinstance(off, int) and off > 0
+            ]
+            if not offsets:
+                raise ParquetFormatError(f"missing page offset for column {leaf.path}")
+            start_off = min(offsets)
+            fh.seek(start_off)
+            chunk_bytes = fh.read(total_compressed)
+            if len(chunk_bytes) != total_compressed:
+                raise ParquetFormatError(f"column chunk {leaf.path} extends past file end")
+            col_data[col_path] = _decode_column_chunk(
+                memoryview(chunk_bytes),
+                cm,
+                leaf,
+                base_offset=start_off,
+            )
+
+    top_cols: dict[str, list[Any]] = {}
+    for child in selected_children:
+        if child.is_leaf:
+            reps, defs, values = col_data[child.path]
+            if child.repetition_type == REP_REPEATED:
+                top_cols[child.name] = _reconstruct_list_column(child, col_data, rg_rows)
+            else:
+                top_cols[child.name] = _reconstruct_leaf_rows(child, reps, defs, values)
+        elif child.is_list or any(c.repetition_type == REP_REPEATED for c in child.children):
+            top_cols[child.name] = _reconstruct_list_column(child, col_data, rg_rows)
+        else:
+            top_cols[child.name] = _reconstruct_struct_column(child, col_data, rg_rows)
+
+    rows: list[dict[str, Any]] = []
+    for idx in range(rg_rows):
+        row_dict: dict[str, Any] = {}
+        for name, col_vals in top_cols.items():
+            if idx >= len(col_vals):
+                raise ParquetFormatError(
+                    f"column {name!r} decoded {len(col_vals)} rows, expected {rg_rows}"
+                )
+            row_dict[name] = col_vals[idx]
+        rows.append(row_dict)
+    return rows

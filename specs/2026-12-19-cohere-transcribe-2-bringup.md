@@ -328,7 +328,7 @@ pub enum ModelKind {
       Acceptance: Generalize `drive.py` layer-count discovery for nested `encoder_config`/`decoder_config` and create parent directories in `copy_runtime_files` (`alignment_tokenizer/*`); add `tools/convert/convert/models/cohere_asr_v2.py` and `manifest_cohere_asr_v2.toml` (`q4-dynamic`, `q5-dynamic`, `q8-dynamic` + `--preserve-sensitive`); squeeze 3D `[out, in, 1]` `pointwise_conv{1,2}.weight` to 2D via `VirtualTensorSpec` for affine group-64 quantization (handling `.bias` + `.biases` coexistence) while keeping `preprocessor.featurizer.*`, `pre_encode.*`, `depthwise_conv.*`, `batch_norm.*`, `*norm*`, `aux_ctc.*`, and tied `token_embedding` in BF16/sensitive tier; enable `cohere_asr_v2` runtime/weight validation in `validate.py` (`0` findings); update `upload.py` ASR model card generation; add positive and negative unit tests.
       Verify: `make test convert`
 
-- [ ] **T5 · `tools/bench` pinned official ASR evaluation & performance suites (`asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf`)**
+- [x] **T5 · `tools/bench` pinned official ASR evaluation & performance suites (`asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf`)**
       Blocked by: None
       Owns: `tools/bench/**`
       Agent: `gemini-4-helium` (`high`)

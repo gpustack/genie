@@ -18,6 +18,7 @@ import time
 from bench.config import (
     ALL_ENGINES,
     ALL_SUITES,
+    ASR_SUITES,
     BENCH_PROFILES,
     BenchConfig,
     BenchPaths,
@@ -539,6 +540,8 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
             suites: tuple[str, ...] = ("agentx",)
         elif all(m.is_decision_model for m in models):
             suites = models[0].default_suites or DECISION_SUITES
+        elif all(m.is_asr_model for m in models):
+            suites = models[0].default_suites or ASR_SUITES
         else:
             suites = DEFAULT_TEXT_SUITES
     else:
@@ -558,13 +561,28 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
                 f"decision model(s) {[m.key for m in models]} do not support generative suite(s) {bad}; "
                 f"supported: {', '.join(DECISION_SUITES)}"
             )
-    elif all(not m.is_decision_model for m in models):
-        bad = [s for s in suites if s in DECISION_SUITES]
+    elif all(m.is_asr_model for m in models):
+        bad = [s for s in suites if s not in ASR_SUITES]
         if bad:
             parser.error(
-                f"decision suite(s) {bad} require a decision model (e.g. clef-flash, clef-2), "
-                f"got {[m.key for m in models]}"
+                f"ASR model(s) {[m.key for m in models]} do not support non-ASR suite(s) {bad}; "
+                f"supported: {', '.join(ASR_SUITES)}"
             )
+    else:
+        if all(not m.is_decision_model for m in models):
+            bad = [s for s in suites if s in DECISION_SUITES]
+            if bad:
+                parser.error(
+                    f"decision suite(s) {bad} require a decision model (e.g. clef-flash, clef-2), "
+                    f"got {[m.key for m in models]}"
+                )
+        if all(not m.is_asr_model for m in models):
+            bad = [s for s in suites if s in ASR_SUITES]
+            if bad:
+                parser.error(
+                    f"ASR suite(s) {bad} require an ASR model (e.g. cohere-transcribe-2.0-nano, "
+                    f"cohere-transcribe-2.0), got {[m.key for m in models]}"
+                )
 
     if args.agentx_duration < 1:
         parser.error("--agentx-duration must be >= 1")
