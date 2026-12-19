@@ -23,6 +23,7 @@ from convert.convert.validate import (
 )
 
 from .test_mixed_precision import _build_mini_vlm_checkpoint
+from .test_qwen4 import _build_mini_qwen4_checkpoint
 
 
 def _expected_joint_head_specs(
@@ -567,6 +568,465 @@ class ClefModelCardTest(unittest.TestCase):
         self.assertIn("POST /v1/systemone", regen)
         expected_regen_gib = (10 * (1024 ** 3) + jh_bytes) / (1024 ** 3)
         self.assertIn(f"~{expected_regen_gib:.2f} GiB weights", regen)
+
+    def test_clef_model_card_derives_sample_name_from_repo_or_source(self):
+        card_clef2 = render_model_card(
+            source_label="Cloudflare/clef-2",
+            quantization={"mode": "affine", "bits": 4, "group_size": 64},
+            method="rtn",
+            preset="q4-dynamic",
+            repo_id="gpustack/Clef-2-MLX-4bit-dynamic",
+            source_license="apache-2.0",
+            model_type="qwen4_moe",
+            is_vlm=True,
+            is_decision=True,
+            joint_head_size=218 * (1024 ** 2),
+        )
+        self.assertIn('"model": "clef-2"', card_clef2)
+        self.assertIn("coherent 4-track prefix caching", card_clef2)
+        self.assertNotIn("coherent 3-track prefix caching", card_clef2)
+        self.assertNotIn("clef-flash", card_clef2)
+
+        card_clef2_no_repo = render_model_card(
+            source_label="Cloudflare/clef-2",
+            quantization={"mode": "affine", "bits": 4, "group_size": 64},
+            method="rtn",
+            preset="q4-dynamic",
+            source_license="apache-2.0",
+            model_type="qwen4_moe",
+            is_vlm=True,
+            is_decision=True,
+            joint_head_size=218 * (1024 ** 2),
+        )
+        self.assertIn('"model": "clef-2"', card_clef2_no_repo)
+        self.assertNotIn("clef-flash", card_clef2_no_repo)
+
+        card_flash = render_model_card(
+            source_label="Cloudflare/clef-flash",
+            quantization={"mode": "affine", "bits": 5, "group_size": 64},
+            method="rtn",
+            preset="q5-dynamic",
+            repo_id="gpustack/Clef-Flash-MLX-5bit-dynamic",
+            source_license="apache-2.0",
+            model_type="qwen3_5",
+            is_vlm=True,
+            is_decision=True,
+            joint_head_size=200 * (1024 ** 2),
+        )
+        self.assertIn('"model": "clef-flash"', card_flash)
+        self.assertIn("coherent 3-track prefix caching", card_flash)
+        self.assertNotIn("coherent 4-track prefix caching", card_flash)
+
+        card_flash_no_repo = render_model_card(
+            source_label="Cloudflare/clef-flash",
+            quantization={"mode": "affine", "bits": 5, "group_size": 64},
+            method="rtn",
+            preset="q5-dynamic",
+            source_license="apache-2.0",
+            model_type="qwen3_5",
+            is_vlm=True,
+            is_decision=True,
+            joint_head_size=200 * (1024 ** 2),
+        )
+        self.assertIn('"model": "clef-flash"', card_flash_no_repo)
+
+
+def _write_sparse_joint_head_safetensors(
+    path: Path,
+    specs: list[tuple[str, str, tuple[int, ...]]],
+    *,
+    unalign_header_to_8: bool = True,
+) -> None:
+    """Write a sparse valid-header safetensors file for large dimension validation checks."""
+    header: dict = {}
+    offset = 0
+    for name, dtype, shape in sorted(specs, key=lambda x: x[0]):
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        item_bytes = 4 if dtype in ("F32", "U32", "I32") else 2
+        nbytes = numel * item_bytes
+        header[name] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+    blob = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    if unalign_header_to_8:
+        pad = (8 - (8 + len(blob)) % 16) % 16
+        blob += b" " * pad
+    prefix = struct.pack("<Q", len(blob)) + blob
+    with path.open("wb") as fh:
+        fh.write(prefix)
+        fh.truncate(len(prefix) + offset)
+
+
+def _build_mini_qwen4_clef_checkpoint(
+    root: Path,
+    *,
+    routing_layers: int = 2,
+    layers: int = 4,
+    width: int = 16,
+    heads: int = 4,
+    feedforward: int = 32,
+    include_joint_schema_model: bool = True,
+    tiktoken_only: bool = True,
+) -> Path:
+    """Build a synthetic Qwen4 Clef checkpoint matching Cloudflare/clef-2 layout."""
+    import base64
+
+    src, _ = _build_mini_qwen4_checkpoint(root, include_mtp=True)
+    for absent_name in (
+        "preprocessor_config.json",
+        "chat_template.jinja",
+        "generation_config.json",
+    ):
+        if (src / absent_name).exists():
+            (src / absent_name).unlink()
+
+    if tiktoken_only:
+        (src / "tokenizer.json").unlink()
+        tok_lines = [
+            f"{base64.b64encode(bytes([b])).decode('ascii')} {b}"
+            for b in range(256)
+        ]
+        (src / "tiktoken.model").write_text(
+            "\n".join(tok_lines) + "\n", encoding="utf-8"
+        )
+        (src / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "tokenizer_class": "Qwen4Tokenizer",
+                    "added_tokens_decoder": {
+                        "248044": {
+                            "content": "<|im_start|>",
+                            "special": True,
+                        },
+                        "248045": {
+                            "content": "<|im_end|>",
+                            "special": True,
+                        },
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    (src / "processor_config.json").write_text(
+        json.dumps(
+            {
+                "processor_class": "Qwen4VLProcessor",
+                "image_processor": {"image_processor_type": "Qwen4VLImageProcessor"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    hidden_size = 64  # matches _build_mini_qwen4_checkpoint text_config.hidden_size
+    (src / "joint_head_config.json").write_text(
+        json.dumps(
+            {
+                "hidden_size": hidden_size,
+                "width": width,
+                "routing_layers": routing_layers,
+                "layers": layers,
+                "heads": heads,
+                "feedforward": feedforward,
+                "dropout": 0.1,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    specs = [
+        (name, "BF16", shape)
+        for name, shape in _expected_joint_head_specs(
+            hidden_size=hidden_size,
+            width=width,
+            routing_layers=routing_layers,
+            layers=layers,
+            feedforward=feedforward,
+        )
+    ]
+    _write_joint_head_safetensors(src / "joint_head.safetensors", specs)
+    if include_joint_schema_model:
+        (src / "joint_schema_model.py").write_text(
+            '"""Reference Qwen4 JointSchemaHead module."""\n', encoding="utf-8"
+        )
+    return src
+
+
+class Qwen4ClefSharedHelpersTest(unittest.TestCase):
+    def test_shared_clef_helpers_hoisted_to_models_package(self):
+        from convert.convert import models
+        from convert.convert.models import qwen3_5
+
+        self.assertEqual(models.JOINT_HEAD_CONFIG_NAME, "joint_head_config.json")
+        self.assertEqual(models.JOINT_HEAD_WEIGHTS_NAME, "joint_head.safetensors")
+        self.assertEqual(models.JOINT_SCHEMA_MODULE_NAME, "joint_schema_model.py")
+        self.assertIs(qwen3_5.JOINT_HEAD_CONFIG_NAME, models.JOINT_HEAD_CONFIG_NAME)
+        self.assertIs(qwen3_5.JOINT_HEAD_WEIGHTS_NAME, models.JOINT_HEAD_WEIGHTS_NAME)
+        self.assertIs(qwen3_5.is_clef_checkpoint, models.is_clef_checkpoint)
+        self.assertIs(
+            qwen3_5.expected_joint_head_tensor_shapes,
+            models.expected_joint_head_tensor_shapes,
+        )
+
+        # Verify Cloudflare/clef-2 dimensions yield exactly 122 BF16 tensors.
+        shapes = models.expected_joint_head_tensor_shapes(
+            hidden_size=2048,
+            width=1024,
+            routing_layers=2,
+            layers=4,
+            feedforward=4096,
+        )
+        self.assertEqual(len(shapes), 122)
+        self.assertEqual(shapes["hidden_norm.weight"], (2048,))
+        self.assertEqual(shapes["memory_projection.weight"], (1024, 2048))
+        self.assertEqual(shapes["residual_scorer.0.weight"], (1024, 4096))
+
+
+class Qwen4ClefConversionAndValidationTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _convert_valid_qwen4_clef(self, name: str = "valid", **kwargs) -> tuple[Path, Path, dict]:
+        src = _build_mini_qwen4_clef_checkpoint(self.tmp / f"src_{name}", **kwargs)
+        out = self.tmp / f"out_{name}"
+        summary = convert_model(
+            src,
+            out,
+            preset="q4-dynamic",
+            source_repo="Cloudflare/clef-2",
+            quantize_backend="stdlib",
+        )
+        return src, out, summary
+
+    def test_qwen4_clef_converts_copies_companions_synthesizes_tokenizer_and_drops_mtp(self):
+        src, out, summary = self._convert_valid_qwen4_clef("full")
+        self.assertEqual(validate_output(out), ())
+
+        # Companion files copied verbatim; tokenizer.json synthesized from tiktoken.model.
+        self.assertTrue((out / "joint_head_config.json").is_file())
+        self.assertTrue((out / "joint_schema_model.py").is_file())
+        self.assertTrue((out / "processor_config.json").is_file())
+        self.assertTrue((out / "tiktoken.model").is_file())
+        self.assertTrue((out / "tokenizer.json").is_file())
+        tok_doc = json.loads((out / "tokenizer.json").read_text(encoding="utf-8"))
+        self.assertEqual(tok_doc["model"]["type"], "BPE")
+        self.assertTrue(tok_doc["model"]["ignore_merges"])
+
+        # joint_head.safetensors copied byte-for-byte verbatim BF16, 122 tensors, never quantized.
+        self.assertEqual(
+            (src / "joint_head.safetensors").read_bytes(),
+            (out / "joint_head.safetensors").read_bytes(),
+        )
+        jh_hdr = read_header(out / "joint_head.safetensors")
+        self.assertEqual(len(jh_hdr.entries), 122)
+        self.assertTrue(all(e.dtype == "BF16" for e in jh_hdr.entries))
+
+        # No joint_head leak and no mtp.* tensors in weight_map.
+        idx = json.loads((out / "index.json").read_text(encoding="utf-8"))
+        st_idx = json.loads((out / SAFETENSORS_INDEX_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(idx["weight_map"], st_idx["weight_map"])
+        self.assertEqual(st_idx["metadata"]["total_size"], summary["total_size"])
+        for key in idx["weight_map"]:
+            self.assertFalse(key.startswith("mtp."), f"leaked mtp key: {key}")
+            self.assertNotIn("evidence_layers", key)
+            self.assertNotIn("residual_scorer", key)
+            self.assertNotIn("joint_logit_scale", key)
+        self.assertEqual(summary["mtp"]["retained"], False)
+
+        # Model card reflects clef-2 (not clef-flash) and decision metadata.
+        card = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("base_model:\n  - Cloudflare/clef-2", card)
+        self.assertIn('"model": "clef-2"', card)
+        self.assertIn("coherent 4-track prefix caching", card)
+        self.assertNotIn("coherent 3-track prefix caching", card)
+        self.assertNotIn("clef-flash", card)
+        self.assertIn("POST /v1/systemone", card)
+
+    def test_qwen4_clef_missing_optional_joint_schema_model_succeeds(self):
+        _, out, _ = self._convert_valid_qwen4_clef(
+            "no_py", include_joint_schema_model=False
+        )
+        self.assertEqual(validate_output(out), ())
+        self.assertFalse((out / "joint_schema_model.py").exists())
+
+    def test_qwen4_clef_missing_joint_head_weights_is_refused(self):
+        src = _build_mini_qwen4_clef_checkpoint(self.tmp / "src_no_jh")
+        (src / "joint_head.safetensors").unlink()
+        with self.assertRaises(DriveError) as caught:
+            convert_model(
+                src,
+                self.tmp / "out_no_jh",
+                preset="q4-dynamic",
+                quantize_backend="stdlib",
+            )
+        self.assertIn("joint_head.safetensors", str(caught.exception))
+
+    def test_non_clef_qwen4_runtime_files_unchanged_and_pure_text_validation_passes(self):
+        from convert.convert.models import QWEN4
+        from convert.convert.models.qwen4 import (
+            QWEN4_OPTIONAL_RUNTIME_FILES,
+            QWEN4_REQUIRED_RUNTIME_FILES,
+        )
+
+        src_plain, _ = _build_mini_qwen4_checkpoint(self.tmp / "src_plain")
+        cfg = json.loads((src_plain / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            QWEN4.resolve_runtime_files(cfg, src_plain),
+            (QWEN4_REQUIRED_RUNTIME_FILES, QWEN4_OPTIONAL_RUNTIME_FILES),
+        )
+
+        # Pure-text Qwen4 checkpoint passes validate_output without processor/preprocessor configs.
+        src_text, _ = _build_mini_qwen4_checkpoint(self.tmp / "src_text")
+        text_cfg = json.loads((src_text / "config.json").read_text(encoding="utf-8"))
+        text_cfg.pop("vision_config", None)
+        (src_text / "config.json").write_text(json.dumps(text_cfg), encoding="utf-8")
+        (src_text / "preprocessor_config.json").unlink()
+        out_text = self.tmp / "out_text"
+        convert_model(src_text, out_text, preset="q4-dynamic", quantize_backend="stdlib")
+        self.assertEqual(validate_output(out_text), ())
+
+        # Non-Clef Qwen4 VLM missing both processor_config.json and preprocessor_config.json fails validate.
+        out_vlm = self.tmp / "out_vlm_no_proc"
+        convert_model(src_plain, out_vlm, preset="q4-dynamic", quantize_backend="stdlib")
+        self.assertEqual(validate_output(out_vlm), ())
+        (out_vlm / "preprocessor_config.json").unlink()
+        findings = validate_output(out_vlm)
+        self.assertTrue(
+            any(
+                f.file in ("processor_config.json", "preprocessor_config.json")
+                for f in findings
+            ),
+            f"expected missing processor/preprocessor config finding for Qwen4 VLM, got: {findings}",
+        )
+
+    def test_validate_qwen4_clef_accepts_hidden_2048_122_bf16_tensors(self):
+        _, out, _ = self._convert_valid_qwen4_clef("h2048")
+        cfg_path = out / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["text_config"]["hidden_size"] = 2048
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        (out / "joint_head_config.json").write_text(
+            json.dumps(
+                {
+                    "hidden_size": 2048,
+                    "width": 1024,
+                    "routing_layers": 2,
+                    "layers": 4,
+                    "heads": 16,
+                    "feedforward": 4096,
+                    "dropout": 0.1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        specs = [
+            (name, "BF16", shape)
+            for name, shape in _expected_joint_head_specs(
+                hidden_size=2048,
+                width=1024,
+                routing_layers=2,
+                layers=4,
+                feedforward=4096,
+            )
+        ]
+        self.assertEqual(len(specs), 122)
+        _write_sparse_joint_head_safetensors(out / "joint_head.safetensors", specs)
+        self.assertEqual(validate_output(out), ())
+
+    def test_validate_qwen4_clef_negative_controls(self):
+        # 1. Missing joint_head.safetensors
+        _, out_missing_jh, _ = self._convert_valid_qwen4_clef("neg_missing_jh")
+        (out_missing_jh / "joint_head.safetensors").unlink()
+        findings = validate_output(out_missing_jh)
+        self.assertTrue(
+            any(f.file == "joint_head.safetensors" for f in findings),
+            f"expected missing joint_head.safetensors finding, got: {findings}",
+        )
+
+        # 2. Non-BF16 (quantized/F32) tensor inside joint_head.safetensors
+        _, out_bad_dtype, _ = self._convert_valid_qwen4_clef("neg_bad_dtype")
+        specs_bad_dtype = [
+            (name, "U32" if name == "memory_projection.weight" else "BF16", shape)
+            for name, shape in _expected_joint_head_specs(
+                hidden_size=64, width=16, routing_layers=2, layers=4, feedforward=32
+            )
+        ]
+        _write_joint_head_safetensors(out_bad_dtype / "joint_head.safetensors", specs_bad_dtype)
+        findings = validate_output(out_bad_dtype)
+        self.assertTrue(
+            any(
+                f.file == "joint_head.safetensors"
+                and f.key == "memory_projection.weight"
+                and "BF16" in f.detail
+                for f in findings
+            ),
+            f"expected BF16 dtype finding, got: {findings}",
+        )
+
+        # 3. Leaked joint_head key in weight_map
+        _, out_leak, _ = self._convert_valid_qwen4_clef("neg_leak")
+        for idx_name in ("index.json", SAFETENSORS_INDEX_NAME):
+            p = out_leak / idx_name
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            doc["weight_map"]["residual_gate"] = "joint_head.safetensors"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+        findings = validate_output(out_leak)
+        self.assertTrue(
+            any(f.key == "residual_gate" and "weight_map" in f.detail for f in findings),
+            f"expected weight_map leak finding, got: {findings}",
+        )
+
+        # 4. hidden_size mismatch between config.json and joint_head_config.json
+        _, out_hdim, _ = self._convert_valid_qwen4_clef("neg_hdim")
+        jh_cfg_path = out_hdim / "joint_head_config.json"
+        jh_cfg = json.loads(jh_cfg_path.read_text(encoding="utf-8"))
+        jh_cfg["hidden_size"] = 2048
+        jh_cfg_path.write_text(json.dumps(jh_cfg), encoding="utf-8")
+        findings = validate_output(out_hdim)
+        self.assertTrue(
+            any(f.file == "joint_head_config.json" and f.key == "hidden_size" for f in findings),
+            f"expected hidden_size mismatch finding, got: {findings}",
+        )
+
+        # 5. Missing processor_config.json on Qwen4 Clef (with preprocessor_config.json absent)
+        _, out_no_proc, _ = self._convert_valid_qwen4_clef("neg_no_proc")
+        (out_no_proc / "processor_config.json").unlink()
+        findings = validate_output(out_no_proc)
+        self.assertTrue(
+            any(
+                f.file in ("processor_config.json", "preprocessor_config.json")
+                for f in findings
+            ),
+            f"expected missing processor/preprocessor config finding, got: {findings}",
+        )
+
+        # 6. Invalid JSON and non-object JSON in processor_config.json on Qwen4 Clef
+        _, out_bad_proc, _ = self._convert_valid_qwen4_clef("neg_bad_proc")
+        (out_bad_proc / "processor_config.json").write_text("{broken", encoding="utf-8")
+        findings = validate_output(out_bad_proc)
+        self.assertTrue(
+            any(f.file == "processor_config.json" for f in findings),
+            f"expected corrupt processor_config.json finding, got: {findings}",
+        )
+        (out_bad_proc / "processor_config.json").write_text("[]", encoding="utf-8")
+        findings = validate_output(out_bad_proc)
+        self.assertTrue(
+            any(
+                f.file == "processor_config.json" and "not a JSON object" in f.detail
+                for f in findings
+            ),
+            f"expected non-object processor_config.json finding, got: {findings}",
+        )
 
 
 if __name__ == "__main__":

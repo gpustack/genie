@@ -47,12 +47,18 @@ from ..quantize import bf16_u16_to_f32, f32_to_bf16_u16
 from ..reader import HeaderEntry, SourceHeader, read_payload, read_payload_range
 from . import (
     CONVERT_ROOT,
+    JOINT_HEAD_CONFIG_NAME,
+    JOINT_HEAD_WEIGHTS_NAME,
+    JOINT_SCHEMA_MODULE_NAME,
+    PREPROCESSOR_CONFIG_NAME,
     PRESERVE_SENSITIVE_TIERS,
+    PROCESSOR_CONFIG_NAME,
     ConfigError,
     DiscoveredSources,
     ModelAdapter,
     PrecisionRule,
     base_profile_doc,
+    is_clef_checkpoint,
     linear_and_full_layers,
     text_config_of,
 )
@@ -354,6 +360,32 @@ def runtime_files_for_config(config: dict) -> tuple[tuple[str, ...], tuple[str, 
     """Return `(required, optional)` runtime files for a Qwen4 config."""
     del config
     return QWEN4_REQUIRED_RUNTIME_FILES, QWEN4_OPTIONAL_RUNTIME_FILES
+
+
+def runtime_files_for_source(
+    config: dict, source: Path
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return `(required, optional)` runtime files inspecting `source` for Clef and processor configs."""
+    if not is_clef_checkpoint(source):
+        return QWEN4_REQUIRED_RUNTIME_FILES, QWEN4_OPTIONAL_RUNTIME_FILES
+
+    is_vlm = isinstance(config.get("vision_config"), dict)
+    has_processor_cfg = (source / PROCESSOR_CONFIG_NAME).is_file()
+    required: list[str] = [
+        *QWEN4_REQUIRED_RUNTIME_FILES,
+        JOINT_HEAD_CONFIG_NAME,
+        JOINT_HEAD_WEIGHTS_NAME,
+    ]
+    optional: list[str] = [
+        *QWEN4_OPTIONAL_RUNTIME_FILES,
+        JOINT_SCHEMA_MODULE_NAME,
+    ]
+    if is_vlm or has_processor_cfg:
+        required.append(
+            PROCESSOR_CONFIG_NAME if has_processor_cfg else PREPROCESSOR_CONFIG_NAME
+        )
+        optional = [fname for fname in optional if fname not in required]
+    return tuple(required), tuple(optional)
 
 
 def validate_qwen4_config(document: dict) -> None:
@@ -1755,6 +1787,7 @@ ADAPTER = ModelAdapter(
     validate_config=validate_qwen4_config,
     build_profile=build_qwen4_profile,
     runtime_files_for_config=runtime_files_for_config,
+    runtime_files_for_source=runtime_files_for_source,
     postprocess_runtime_files=postprocess_qwen4_runtime_files,
     supports_hadamard=False,
     supports_awq=False,

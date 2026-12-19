@@ -18,12 +18,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .layout import ALIGNMENT, PAD_PREFIX, WEIGHT_ALIGNMENT
-from .models import ConfigError, resolve_model_adapter, text_config_of
-from .models.qwen3_5 import (
+from .models import (
     JOINT_HEAD_CONFIG_NAME,
     JOINT_HEAD_WEIGHTS_NAME,
+    PREPROCESSOR_CONFIG_NAME,
     PROCESSOR_CONFIG_NAME,
+    ConfigError,
     expected_joint_head_tensor_shapes,
+    is_clef_checkpoint,
+    resolve_model_adapter,
+    text_config_of,
 )
 from .models.qwen4 import is_qwen4_compat_override_alias
 from .quantize import PACKED_DTYPE, SCALES_DTYPE, SUPPORTED_BITS, SUPPORTED_GROUP_SIZE
@@ -123,7 +127,7 @@ def validate_output(out_dir: Path | str) -> tuple[Finding, ...]:
     findings.extend(_check_safetensors_index(out, weight_map, measured_total))
     findings.extend(_check_quantization(out, metadata, real_by_file))
     findings.extend(_check_adapter_output(out, real_by_file))
-    findings.extend(_check_qwen3_5_runtime_files(out))
+    findings.extend(_check_runtime_files(out))
     findings.extend(_check_joint_head(out, weight_map))
     findings.extend(_check_speculator(out))
     findings.extend(_check_speculator(out, subdir=DRAFTER_SUBDIR))
@@ -930,8 +934,8 @@ def _check_adapter_output(
     ]
 
 
-def _check_qwen3_5_runtime_files(out: Path) -> list[Finding]:
-    """Validate required Qwen3.5 runtime files without breaking Clef `processor_config.json`."""
+def _check_runtime_files(out: Path) -> list[Finding]:
+    """Validate required runtime files for Qwen3.5 and Qwen4 VLM/Clef checkpoints."""
     config_path = out / CONFIG_NAME
     if not config_path.is_file():
         return []
@@ -945,7 +949,7 @@ def _check_qwen3_5_runtime_files(out: Path) -> list[Finding]:
         adapter = resolve_model_adapter(cfg)
     except ConfigError:
         return []
-    if adapter.name != "qwen3_5":
+    if adapter.name not in ("qwen3_5", "qwen4"):
         return []
 
     findings: list[Finding] = []
@@ -957,6 +961,23 @@ def _check_qwen3_5_runtime_files(out: Path) -> list[Finding]:
             findings.append(
                 Finding(fname, "", f"missing required runtime file '{fname}'")
             )
+
+    is_vlm = isinstance(cfg.get("vision_config"), dict)
+    if (
+        adapter.name == "qwen4"
+        and is_vlm
+        and not is_clef_checkpoint(out)
+        and not (out / PROCESSOR_CONFIG_NAME).is_file()
+        and not (out / PREPROCESSOR_CONFIG_NAME).is_file()
+    ):
+        findings.append(
+            Finding(
+                PROCESSOR_CONFIG_NAME,
+                "",
+                "missing processor_config.json or preprocessor_config.json "
+                "for VLM checkpoint",
+            )
+        )
 
     proc_path = out / PROCESSOR_CONFIG_NAME
     if proc_path.is_file():

@@ -19,6 +19,101 @@ if TYPE_CHECKING:
 CONVERT_ROOT = Path(__file__).resolve().parent.parent.parent
 PRESERVE_SENSITIVE_TIERS = ("gates", "sensitive", "trunk", "non-expert")
 
+JOINT_HEAD_CONFIG_NAME = "joint_head_config.json"
+JOINT_HEAD_WEIGHTS_NAME = "joint_head.safetensors"
+JOINT_SCHEMA_MODULE_NAME = "joint_schema_model.py"
+PROCESSOR_CONFIG_NAME = "processor_config.json"
+PREPROCESSOR_CONFIG_NAME = "preprocessor_config.json"
+VIDEO_PREPROCESSOR_CONFIG_NAME = "video_preprocessor_config.json"
+
+
+def is_clef_checkpoint(source: Path) -> bool:
+    """Return True when `source` holds Clef decision head artifacts."""
+    return (
+        (source / JOINT_HEAD_CONFIG_NAME).is_file()
+        or (source / JOINT_HEAD_WEIGHTS_NAME).is_file()
+    )
+
+
+def expected_joint_head_tensor_shapes(
+    *,
+    hidden_size: int,
+    width: int,
+    routing_layers: int,
+    layers: int,
+    feedforward: int,
+) -> dict[str, tuple[int, ...]]:
+    """Derive the expected `JointSchemaHead` tensor names and shapes from config dimensions."""
+    expected: dict[str, tuple[int, ...]] = {
+        "hidden_norm.weight": (hidden_size,),
+        "hidden_norm.bias": (hidden_size,),
+        "memory_projection.weight": (width, hidden_size),
+        "question_projection.weight": (width, hidden_size),
+        "option_question_projection.weight": (width, hidden_size),
+        "global_projection.weight": (width, hidden_size),
+        "option_context_projection.weight": (width, hidden_size),
+        "option_lexical_projection.weight": (width, hidden_size),
+        "type_embedding.weight": (3, width),
+        "option_summary_norm.weight": (width,),
+        "option_summary_norm.bias": (width,),
+        "field_norm.weight": (width,),
+        "field_norm.bias": (width,),
+        "option_norm.weight": (width,),
+        "option_norm.bias": (width,),
+        "residual_scorer.0.weight": (width, width * 4),
+        "residual_scorer.0.bias": (width,),
+        "residual_scorer.3.weight": (1, width),
+        "residual_scorer.3.bias": (1,),
+        "prior_logit_scale": (),
+        "joint_logit_scale": (),
+        "residual_gate": (),
+    }
+    for idx in range(routing_layers):
+        prefix = f"evidence_layers.{idx}"
+        expected.update(
+            {
+                f"{prefix}.query_norm.weight": (width,),
+                f"{prefix}.query_norm.bias": (width,),
+                f"{prefix}.memory_norm.weight": (width,),
+                f"{prefix}.memory_norm.bias": (width,),
+                f"{prefix}.attention.in_proj_weight": (3 * width, width),
+                f"{prefix}.attention.in_proj_bias": (3 * width,),
+                f"{prefix}.attention.out_proj.weight": (width, width),
+                f"{prefix}.attention.out_proj.bias": (width,),
+                f"{prefix}.feedforward_norm.weight": (width,),
+                f"{prefix}.feedforward_norm.bias": (width,),
+                f"{prefix}.feedforward.0.weight": (feedforward, width),
+                f"{prefix}.feedforward.0.bias": (feedforward,),
+                f"{prefix}.feedforward.3.weight": (width, feedforward),
+                f"{prefix}.feedforward.3.bias": (width,),
+            }
+        )
+    for idx in range(layers):
+        prefix = f"layers.{idx}"
+        expected.update(
+            {
+                f"{prefix}.self_attn.in_proj_weight": (3 * width, width),
+                f"{prefix}.self_attn.in_proj_bias": (3 * width,),
+                f"{prefix}.self_attn.out_proj.weight": (width, width),
+                f"{prefix}.self_attn.out_proj.bias": (width,),
+                f"{prefix}.multihead_attn.in_proj_weight": (3 * width, width),
+                f"{prefix}.multihead_attn.in_proj_bias": (3 * width,),
+                f"{prefix}.multihead_attn.out_proj.weight": (width, width),
+                f"{prefix}.multihead_attn.out_proj.bias": (width,),
+                f"{prefix}.linear1.weight": (feedforward, width),
+                f"{prefix}.linear1.bias": (feedforward,),
+                f"{prefix}.linear2.weight": (width, feedforward),
+                f"{prefix}.linear2.bias": (width,),
+                f"{prefix}.norm1.weight": (width,),
+                f"{prefix}.norm1.bias": (width,),
+                f"{prefix}.norm2.weight": (width,),
+                f"{prefix}.norm2.bias": (width,),
+                f"{prefix}.norm3.weight": (width,),
+                f"{prefix}.norm3.bias": (width,),
+            }
+        )
+    return expected
+
 
 class ConfigError(Exception):
     """The model configuration names an unsupported architecture."""
@@ -323,17 +418,25 @@ __all__ = [
     "ConfigError",
     "DiscoveredSources",
     "INKLING2",
+    "JOINT_HEAD_CONFIG_NAME",
+    "JOINT_HEAD_WEIGHTS_NAME",
+    "JOINT_SCHEMA_MODULE_NAME",
     "MINICPM5",
     "MODEL_ADAPTERS",
     "ModelAdapter",
+    "PREPROCESSOR_CONFIG_NAME",
     "PRESERVE_SENSITIVE_TIERS",
+    "PROCESSOR_CONFIG_NAME",
     "PrecisionRule",
     "ProfileError",
     "QUANTIZED_CLASSES_BY_MODEL_TYPE",
     "QWEN3_5",
     "QWEN4",
     "SUPPORTED_ARCHITECTURES",
+    "VIDEO_PREPROCESSOR_CONFIG_NAME",
     "base_profile_doc",
+    "expected_joint_head_tensor_shapes",
+    "is_clef_checkpoint",
     "linear_and_full_layers",
     "resolve_model_adapter",
     "resolve_model_adapter_by_architecture",

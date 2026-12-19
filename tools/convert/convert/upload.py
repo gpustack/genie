@@ -22,8 +22,15 @@ import os
 import re
 from pathlib import Path
 
-from .models import QWEN3_5, ConfigError, resolve_model_adapter, resolve_model_adapter_by_type
-from .models.qwen3_5 import JOINT_HEAD_CONFIG_NAME, JOINT_HEAD_WEIGHTS_NAME
+from .models import (
+    JOINT_HEAD_CONFIG_NAME,
+    JOINT_HEAD_WEIGHTS_NAME,
+    QWEN3_5,
+    QWEN4,
+    ConfigError,
+    resolve_model_adapter,
+    resolve_model_adapter_by_type,
+)
 from .validate import validate_output
 
 HF_TOKEN_ENV_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
@@ -31,6 +38,16 @@ MODEL_CARD_NAME = "README.md"
 _GIB = 1024 ** 3
 _HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{16,}")
 _AUTO_TITLE_RE = re.compile(r"^# .+ \(MLX [0-9]+-bit(?: dynamic)?\)$", re.MULTILINE)
+_MLX_REPO_SUFFIX_RE = re.compile(r"-mlx(?:-.*)?$", re.IGNORECASE)
+
+
+def _clef_model_id_sample(repo_id: str | None, source_label: str) -> str:
+    """Derive a concise SystemOne sample model ID from `repo_id` or `source_label`."""
+    raw = Path(repo_id).name if repo_id else Path(source_label).name
+    stem = _MLX_REPO_SUFFIX_RE.sub("", raw).strip("-_ ")
+    if not stem:
+        stem = raw.strip()
+    return stem.lower() if stem else "decision-model"
 
 
 class UploadError(Exception):
@@ -454,13 +471,14 @@ def render_model_card(
         else ""
     )
     if effective_decision:
+        cache_tracks = "4-track" if adapter is QWEN4 else "3-track"
         usage_intro = (
             "We recommend running this checkpoint with [Genie](https://github.com/gpustack/genie), "
             "a single-binary Apple Silicon inference engine with hardware-routed Metal / Metal 4 "
-            "kernels, automatic UMA context sizing, coherent 3-track prefix caching, and native "
+            f"kernels, automatic UMA context sizing, coherent {cache_tracks} prefix caching, and native "
             "`POST /v1/systemone` decision inference."
         )
-        model_id_sample = Path(repo_id).name if repo_id else "clef-flash"
+        model_id_sample = _clef_model_id_sample(repo_id, source_label)
         invocation_section = [
             "### Decision Inference (`POST /v1/systemone`)",
             "",
