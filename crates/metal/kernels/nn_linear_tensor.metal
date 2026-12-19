@@ -9423,7 +9423,7 @@ inline void moe_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes,
                 row_count, out_features, in_features, storage_rows,
                 local_row_base, col_base, lane);
         } else {
-            moe_gemm_q4_w4a8_tensor_sg_body<false, true, IS_W13>(
+            moe_gemm_q4_w4a8_tensor_sg_body<false, PIPE_2G, IS_W13>(
                 act_codes, act_scales, packed, w_scales, w_biases,
                 grouped_tokens, grouped_weights, out, p, eid, row_start,
                 row_count, out_features, in_features, storage_rows,

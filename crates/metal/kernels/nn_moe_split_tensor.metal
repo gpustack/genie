@@ -1459,7 +1459,7 @@ static inline void moes_gemm_q4_w4a8_tensor_sg_impl(device const char* act_codes
                 out, p, eid, row_start, row_count, out_features, in_features,
                 storage_rows, local_row_base, col_base, lane);
         } else {
-            moes_gemm_q4_w4a8_tensor_sg_body<false, true, IS_W13>(
+            moes_gemm_q4_w4a8_tensor_sg_body<false, PIPE_2G, IS_W13>(
                 act_codes, act_scales, gate_packed, gate_scales, gate_biases,
                 up_packed, up_scales, up_biases, grouped_tokens, grouped_weights,
                 out, p, eid, row_start, row_count, out_features, in_features,
