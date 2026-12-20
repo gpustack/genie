@@ -735,3 +735,185 @@ fn null_num_target_layers_derives_from_capture_list_and_preserves_causal_gqa8() 
     assert_eq!(config.target_layer_ids, vec![19, 23, 27, 31, 35]);
     assert_eq!(config.mask_token_id, 248_077);
 }
+
+#[test]
+fn muse_glimmer_assistant_geometry_loads_as_unquantized_bf16() {
+    let dir = TempDir::new("config-muse-glimmer-dflash2");
+    let mut value = support::default_config_value();
+    value["hidden_size"] = serde_json::json!(6656);
+    value["intermediate_size"] = serde_json::json!(19968);
+    value["num_hidden_layers"] = serde_json::json!(5);
+    value["num_attention_heads"] = serde_json::json!(32);
+    value["num_key_value_heads"] = serde_json::json!(8);
+    value["num_target_layers"] = serde_json::json!(52);
+    value["sliding_window"] = serde_json::json!(2048);
+    value["vocab_size"] = serde_json::json!(202_048);
+    value
+        .as_object_mut()
+        .expect("config is an object")
+        .remove("quantization_config");
+    value["dflash_config"]["block_size"] = serde_json::json!(16);
+    value["dflash_config"]["conv_group_size"] = serde_json::json!(16);
+    value["dflash_config"]["conv_kernel_size"] = serde_json::json!(2);
+    value["dflash_config"]["mask_token_id"] = serde_json::json!(201_818_u64);
+    value["dflash_config"]["selector_rank"] = serde_json::json!(256);
+    value["dflash_config"]["selector_top_k"] = serde_json::json!(16);
+    value["dflash_config"]["target_layer_ids"] = serde_json::json!([1, 13, 25, 37, 49]);
+    let path = support::write_config_value(dir.path(), &value);
+
+    let config = read(&path).expect("Muse-Glimmer-1.5-30B-assistant config loads");
+    assert_eq!(config.hidden_size, 6656);
+    assert_eq!(config.intermediate_size, 19968);
+    assert_eq!(config.num_hidden_layers, 5);
+    assert_eq!(config.attention_heads.query, 32);
+    assert_eq!(config.attention_heads.kv, 8);
+    assert_eq!(config.num_target_layers, 52);
+    assert_eq!(config.sliding_window, 2048);
+    assert_eq!(config.vocab_size, 202_048);
+    assert_eq!(config.block_size, 16);
+    assert_eq!(config.max_proposals(), 15);
+    assert_eq!(config.conv_group_size, 16);
+    assert_eq!(config.conv_kernel_size, 2);
+    assert_eq!(config.mask_token_id, 201_818);
+    assert_eq!(config.selector_rank, 256);
+    assert_eq!(config.selector_top_k, 16);
+    assert_eq!(config.target_layer_ids, vec![1, 13, 25, 37, 49]);
+    assert!(config.quant.is_unquantized());
+    assert_eq!(config.final_logit_softcapping, None);
+    assert_eq!(
+        config.selector_softcap_mode,
+        dflash2::SelectorSoftcapMode::BeforeCorrection
+    );
+}
+
+#[test]
+fn unsupported_or_mismatched_scoring_keys_fail_closed() {
+    let dir = TempDir::new("config-fail-closed-scoring");
+    let base = support::default_config_value();
+
+    // Multiplicative identity keys: any non-1.0 value must be rejected.
+    let multiplicative_keys = [
+        "output_multiplier",
+        "logit_scale",
+        "qk_scale_factor",
+        "embedding_scale",
+        "embed_scale",
+        "output_scale",
+    ];
+    for key in multiplicative_keys {
+        for bad in [
+            serde_json::json!(0.196_116_14),
+            serde_json::json!(3.87),
+            serde_json::json!(0.0),
+            serde_json::json!(-1.0),
+        ] {
+            let mut top = base.clone();
+            top[key] = bad.clone();
+            let path = support::write_config_value(dir.path(), &top);
+            assert!(
+                matches!(read(&path), Err(ConfigError::Unsupported { field, .. }) if field == key),
+                "top-level {key}={bad} must fail closed"
+            );
+
+            let mut nested = base.clone();
+            nested["dflash_config"][key] = bad.clone();
+            let path = support::write_config_value(dir.path(), &nested);
+            let want_field = format!("dflash_config.{key}");
+            assert!(
+                matches!(read(&path), Err(ConfigError::Unsupported { field, .. }) if field == want_field),
+                "dflash_config.{key}={bad} must fail closed"
+            );
+        }
+    }
+
+    // Top-level final_logit_softcapping and attn softcapping keys fail closed for any non-null value.
+    for (field_name, top_only) in [
+        ("final_logit_softcapping", true),
+        ("attn_logit_softcapping", false),
+        ("attention_logit_softcapping", false),
+    ] {
+        for bad in [serde_json::json!(20.0), serde_json::json!(0.0)] {
+            let mut top = base.clone();
+            top[field_name] = bad.clone();
+            let path = support::write_config_value(dir.path(), &top);
+            assert!(
+                matches!(read(&path), Err(ConfigError::Unsupported { field, .. }) if field == field_name),
+                "top-level {field_name}={bad} must fail closed"
+            );
+
+            if !top_only {
+                let mut nested = base.clone();
+                nested["dflash_config"][field_name] = bad.clone();
+                let path = support::write_config_value(dir.path(), &nested);
+                let want_field = format!("dflash_config.{field_name}");
+                assert!(
+                    matches!(read(&path), Err(ConfigError::Unsupported { field, .. }) if field == want_field),
+                    "dflash_config.{field_name}={bad} must fail closed"
+                );
+            }
+        }
+    }
+
+    // Boolean scaling/norm flags must reject `true`.
+    for key in ["scale_embeddings", "embedding_norm", "draft_embedding_norm"] {
+        let mut top = base.clone();
+        top[key] = serde_json::json!(true);
+        let path = support::write_config_value(dir.path(), &top);
+        assert!(
+            matches!(read(&path), Err(ConfigError::Unsupported { field, .. }) if field == key),
+            "top-level {key}=true must fail closed"
+        );
+
+        let mut nested = base.clone();
+        nested["dflash_config"][key] = serde_json::json!(true);
+        let path = support::write_config_value(dir.path(), &nested);
+        let want_field = format!("dflash_config.{key}");
+        assert!(
+            matches!(read(&path), Err(ConfigError::Unsupported { field, .. }) if field == want_field),
+            "dflash_config.{key}=true must fail closed"
+        );
+    }
+
+    // Misplaced top-level selector_softcap_mode must fail closed.
+    let mut misplaced = base.clone();
+    misplaced["selector_softcap_mode"] = serde_json::json!("after_correction");
+    let path = support::write_config_value(dir.path(), &misplaced);
+    assert!(
+        matches!(
+            read(&path),
+            Err(ConfigError::Unsupported {
+                field: "selector_softcap_mode",
+                ..
+            })
+        ),
+        "top-level selector_softcap_mode must fail closed"
+    );
+}
+
+#[test]
+fn neutral_and_null_scoring_keys_are_accepted() {
+    let dir = TempDir::new("config-neutral-scoring");
+    let mut value = support::default_config_value();
+    value["output_multiplier"] = serde_json::json!(1.0);
+    value["logit_scale"] = serde_json::json!(1.0);
+    value["qk_scale_factor"] = serde_json::json!(1.0);
+    value["embedding_scale"] = serde_json::json!(1.0);
+    value["embed_scale"] = serde_json::json!(1.0);
+    value["output_scale"] = serde_json::json!(1.0);
+    value["final_logit_softcapping"] = serde_json::Value::Null;
+    value["attn_logit_softcapping"] = serde_json::Value::Null;
+    value["attention_logit_softcapping"] = serde_json::Value::Null;
+    value["scale_embeddings"] = serde_json::json!(false);
+    value["embedding_norm"] = serde_json::json!(false);
+    value["draft_embedding_norm"] = serde_json::json!(false);
+    value["selector_softcap_mode"] = serde_json::Value::Null;
+    value["dflash_config"]["output_multiplier"] = serde_json::json!(1.0);
+    value["dflash_config"]["qk_scale_factor"] = serde_json::json!(1.0);
+    value["dflash_config"]["attn_logit_softcapping"] = serde_json::Value::Null;
+    value["dflash_config"]["scale_embeddings"] = serde_json::json!(false);
+    value["dflash_config"]["embedding_norm"] = serde_json::json!(false);
+    value["dflash_config"]["draft_embedding_norm"] = serde_json::json!(false);
+    let path = support::write_config_value(dir.path(), &value);
+
+    read(&path).expect("neutral/null scoring keys must be accepted");
+}

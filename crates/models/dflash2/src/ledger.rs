@@ -622,6 +622,17 @@ impl Header {
             header_bytes: bytes.len(),
         })
     }
+
+    /// Byte offset where the safetensors tensor payload begins (`8 + header_bytes`).
+    pub fn payload_base(&self) -> usize {
+        LENGTH_PREFIX_BYTES as usize + self.header_bytes
+    }
+
+    /// Whether the safetensors payload starts on a 16-byte SIMD/Metal alignment boundary.
+    pub fn is_payload_aligned(&self) -> bool {
+        self.payload_base()
+            .is_multiple_of(std::mem::size_of::<[f32; 4]>())
+    }
 }
 
 /// Why a checkpoint's header could not be turned into a ledger.

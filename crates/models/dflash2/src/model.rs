@@ -88,6 +88,7 @@ use metal::dflash::{
     DRAFT_AHEAD_LANE_META_BYTES, DRAFT_AHEAD_MAX_LANES, DRAFT_AHEAD_MAX_WIDTH,
     DRAFT_AHEAD_PREPARE_KERNEL,
 };
+use metal::io::{ExpertIoTransport, IoBatchOp, PreadTransport, ShardReadSpan};
 use metal::nn::moe::{
     encode_copy_bf16_unpadded, encode_q4_matmul_tensor_f16_fast_typed, COPY_BF16_VEC4_KERNEL,
     Q4_MATMUL_SG_TENSOR_SK4_M16_KERNEL, Q4_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
@@ -3265,6 +3266,7 @@ pub struct Drafter {
     selector: SelectorGeometry,
     plan: UploadPlan,
     ledger: Ledger,
+    payload_base: usize,
     directory: PathBuf,
     weights: Option<DrafterWeights>,
     uzu: Option<Box<crate::uzu_speculator::UzuSpeculator>>,
@@ -3320,6 +3322,7 @@ impl Drafter {
                     layer_count,
                 },
                 ledger: Ledger::empty(),
+                payload_base: 0,
                 directory: directory.to_path_buf(),
                 weights: None,
                 uzu: Some(Box::new(uzu)),
@@ -3337,6 +3340,7 @@ impl Drafter {
         let config = crate::config::read(&directory.join(CONFIG_FILE))?;
         let checkpoint = directory.join(CHECKPOINT_FILE);
         let header = crate::ledger::Header::read(&checkpoint)?;
+        let payload_base = header.payload_base();
         let ledger = Ledger::build(&header, &config)?;
         // The file is checked against its own header before anything reads a
         // payload byte, and therefore before any device upload. A truncated
@@ -3362,6 +3366,7 @@ impl Drafter {
             selector,
             plan,
             ledger,
+            payload_base,
             directory: directory.to_path_buf(),
             weights: None,
             uzu: None,
@@ -3504,12 +3509,28 @@ impl Drafter {
             return Ok(());
         }
         let checkpoint = self.directory.join(CHECKPOINT_FILE);
+        let align = std::mem::size_of::<[f32; 4]>();
+        if !self.payload_base.is_multiple_of(align) {
+            eprintln!(
+                "genie: warning: dflash2 checkpoint {} has unaligned safetensors payload base \
+                 ({} % {align} == {}); using aligned PreadTransport buffered upload",
+                checkpoint.display(),
+                self.payload_base,
+                self.payload_base % align
+            );
+        }
+        let transport = PreadTransport::open(std::slice::from_ref(&checkpoint)).map_err(|err| {
+            DrafterError::Ledger(LedgerError::Io {
+                path: checkpoint.clone(),
+                source: std::io::Error::other(err.to_string()),
+            })
+        })?;
         let block = self.config.quant.weight_block_size;
 
         let mut layers = Vec::with_capacity(self.geometry.layers);
         for index in 0..self.geometry.layers {
             let names = LayerTensors::new(index);
-            layers.push(self.upload_layer(device, &checkpoint, &names, block)?);
+            layers.push(self.upload_layer(device, &checkpoint, &transport, &names, block)?);
         }
 
         let weights = DrafterWeights {
@@ -3517,23 +3538,31 @@ impl Drafter {
             capture_projection: self.upload_named(
                 device,
                 &checkpoint,
+                &transport,
                 CAPTURE_PROJECTION,
                 block,
             )?,
-            hidden_norm: self.upload_norm(device, &checkpoint, HIDDEN_NORM)?,
-            final_norm: self.upload_norm(device, &checkpoint, FINAL_NORM)?,
+            hidden_norm: self.upload_norm(device, &checkpoint, &transport, HIDDEN_NORM)?,
+            final_norm: self.upload_norm(device, &checkpoint, &transport, FINAL_NORM)?,
             selector_projection: self.upload_named(
                 device,
                 &checkpoint,
+                &transport,
                 SELECTOR_PROJECTION,
                 block,
             )?,
             predecessor_codebook: self.upload_codebook(
                 device,
                 &checkpoint,
+                &transport,
                 PREDECESSOR_CODEBOOK,
             )?,
-            successor_codebook: self.upload_codebook(device, &checkpoint, SUCCESSOR_CODEBOOK)?,
+            successor_codebook: self.upload_codebook(
+                device,
+                &checkpoint,
+                &transport,
+                SUCCESSOR_CODEBOOK,
+            )?,
             staging_high_water: self.plan.staging_bytes,
         };
         self.weights = Some(weights);
@@ -3545,44 +3574,48 @@ impl Drafter {
         &self,
         device: &Device,
         checkpoint: &Path,
+        transport: &PreadTransport,
         names: &LayerTensors,
         block: [usize; 2],
     ) -> Result<DrafterLayer, DrafterError> {
         let (q_proj, k_proj, v_proj, qkv_fused, kv_fused) = if self.config.quant.is_unquantized() {
-            self.upload_qkv_fused(device, checkpoint, names, block)?
+            self.upload_qkv_fused(device, checkpoint, transport, names, block)?
         } else {
             (
-                self.upload_named(device, checkpoint, &names.q_proj(), block)?,
-                self.upload_named(device, checkpoint, &names.k_proj(), block)?,
-                self.upload_named(device, checkpoint, &names.v_proj(), block)?,
+                self.upload_named(device, checkpoint, transport, &names.q_proj(), block)?,
+                self.upload_named(device, checkpoint, transport, &names.k_proj(), block)?,
+                self.upload_named(device, checkpoint, transport, &names.v_proj(), block)?,
                 None,
                 None,
             )
         };
         let mut layer = DrafterLayer {
-            input_norm: self.upload_norm(device, checkpoint, &names.input_norm())?,
+            input_norm: self.upload_norm(device, checkpoint, transport, &names.input_norm())?,
             q_proj,
             k_proj,
             v_proj,
             qkv_fused,
             kv_fused,
-            q_norm: self.upload_norm(device, checkpoint, &names.q_norm())?,
-            k_norm: self.upload_norm(device, checkpoint, &names.k_norm())?,
+            q_norm: self.upload_norm(device, checkpoint, transport, &names.q_norm())?,
+            k_norm: self.upload_norm(device, checkpoint, transport, &names.k_norm())?,
             attention_conv_base: self.upload_conv_kernel(
                 device,
                 checkpoint,
+                transport,
                 &names.attention_conv_base(),
             )?,
             attention_conv_projection: self.upload_named(
                 device,
                 checkpoint,
+                transport,
                 &names.attention_conv_projection(),
                 block,
             )?,
-            o_proj: self.upload_named(device, checkpoint, &names.o_proj(), block)?,
+            o_proj: self.upload_named(device, checkpoint, transport, &names.o_proj(), block)?,
             post_attention_norm: self.upload_norm(
                 device,
                 checkpoint,
+                transport,
                 &names.post_attention_norm(),
             )?,
             attention_conv_dynamic: DrafterWeight::Projection {
@@ -3593,10 +3626,16 @@ impl Drafter {
                 out_features: self.geometry.dynamic_width(),
                 in_features: self.geometry.hidden,
             },
-            mlp_conv_base: self.upload_conv_kernel(device, checkpoint, &names.mlp_conv_base())?,
+            mlp_conv_base: self.upload_conv_kernel(
+                device,
+                checkpoint,
+                transport,
+                &names.mlp_conv_base(),
+            )?,
             mlp_conv_projection: self.upload_named(
                 device,
                 checkpoint,
+                transport,
                 &names.mlp_conv_projection(),
                 block,
             )?,
@@ -3612,10 +3651,17 @@ impl Drafter {
                 in_features: 0,
             },
             gate_up_mxu: None,
-            down_proj: self.upload_named(device, checkpoint, &names.down_proj(), block)?,
+            down_proj: self.upload_named(
+                device,
+                checkpoint,
+                transport,
+                &names.down_proj(),
+                block,
+            )?,
         };
-        let gate_proj = self.upload_named(device, checkpoint, &names.gate_proj(), block)?;
-        let up_proj = self.upload_named(device, checkpoint, &names.up_proj(), block)?;
+        let gate_proj =
+            self.upload_named(device, checkpoint, transport, &names.gate_proj(), block)?;
+        let up_proj = self.upload_named(device, checkpoint, transport, &names.up_proj(), block)?;
         let gate_up_mxu = maybe_repack_q4_pair_to_mxu(device, &gate_proj, &up_proj);
         layer.gate_proj = gate_proj;
         layer.up_proj = up_proj;
@@ -3631,6 +3677,7 @@ impl Drafter {
         &self,
         device: &Device,
         checkpoint: &Path,
+        transport: &PreadTransport,
         names: &LayerTensors,
         block: [usize; 2],
     ) -> Result<
@@ -3724,9 +3771,9 @@ impl Drafter {
                 }
             }
             return Ok((
-                self.upload_named(device, checkpoint, &q_name, block)?,
-                self.upload_named(device, checkpoint, &k_name, block)?,
-                self.upload_named(device, checkpoint, &v_name, block)?,
+                self.upload_named(device, checkpoint, transport, &q_name, block)?,
+                self.upload_named(device, checkpoint, transport, &k_name, block)?,
+                self.upload_named(device, checkpoint, transport, &v_name, block)?,
                 None,
                 None,
             ));
@@ -3804,6 +3851,7 @@ impl Drafter {
         &self,
         device: &Device,
         checkpoint: &Path,
+        transport: &PreadTransport,
         name: &str,
         block: [usize; 2],
     ) -> Result<DrafterWeight, DrafterError> {
@@ -3848,7 +3896,15 @@ impl Drafter {
                 in_features,
             });
         }
-        upload_tensor(device, &self.ledger, checkpoint, &entry, block)
+        upload_tensor_via_pread(
+            device,
+            &self.ledger,
+            checkpoint,
+            transport,
+            self.payload_base,
+            &entry,
+            block,
+        )
     }
 
     /// Upload one convolution base kernel.
@@ -3860,12 +3916,18 @@ impl Drafter {
         &self,
         device: &Device,
         checkpoint: &Path,
+        transport: &PreadTransport,
         name: &str,
     ) -> Result<DrafterWeight, DrafterError> {
-        let bytes = self.ledger.read_tensor(checkpoint, name)?;
-        Ok(DrafterWeight::ConvKernel {
-            bits: device.buffer_from_bytes(&bytes)?,
-        })
+        let bits = read_tensor_buffer_via_pread(
+            device,
+            &self.ledger,
+            checkpoint,
+            transport,
+            self.payload_base,
+            name,
+        )?;
+        Ok(DrafterWeight::ConvKernel { bits })
     }
 
     /// Upload one norm tensor, which is 1-D `[hidden]` bfloat16.
@@ -3879,12 +3941,18 @@ impl Drafter {
         &self,
         device: &Device,
         checkpoint: &Path,
+        transport: &PreadTransport,
         name: &str,
     ) -> Result<DrafterWeight, DrafterError> {
-        let bytes = self.ledger.read_tensor(checkpoint, name)?;
-        Ok(DrafterWeight::Norm {
-            bits: device.buffer_from_bytes(&bytes)?,
-        })
+        let bits = read_tensor_buffer_via_pread(
+            device,
+            &self.ledger,
+            checkpoint,
+            transport,
+            self.payload_base,
+            name,
+        )?;
+        Ok(DrafterWeight::Norm { bits })
     }
 
     /// Upload one codebook, which is bfloat16 and carries no scale.
@@ -3892,10 +3960,17 @@ impl Drafter {
         &self,
         device: &Device,
         checkpoint: &Path,
+        transport: &PreadTransport,
         name: &str,
     ) -> Result<Buffer, DrafterError> {
-        let bytes = self.ledger.read_tensor(checkpoint, name)?;
-        Ok(device.buffer_from_bytes(&bytes)?)
+        read_tensor_buffer_via_pread(
+            device,
+            &self.ledger,
+            checkpoint,
+            transport,
+            self.payload_base,
+            name,
+        )
     }
 
     /// Allocate the block forward's scratch.
@@ -9787,6 +9862,137 @@ pub fn upload_tensor(
             let bits = ledger.read_tensor(path, &entry.name)?;
             Ok(DrafterWeight::Bf16 {
                 bits: device.buffer_from_bytes(&bits)?,
+                out_features,
+                in_features,
+            })
+        }
+    }
+}
+
+fn read_tensor_buffer_via_pread(
+    device: &Device,
+    ledger: &Ledger,
+    path: &Path,
+    transport: &PreadTransport,
+    payload_base: usize,
+    name: &str,
+) -> Result<Buffer, DrafterError> {
+    let entry = ledger
+        .tensor(name)
+        .ok_or_else(|| DrafterError::MissingTensor {
+            name: name.to_string(),
+        })?;
+    let buffer = device.buffer(entry.length)?;
+    if entry.length > 0 {
+        let file_offset = u64::try_from(
+            payload_base
+                .checked_add(entry.offset)
+                .ok_or(DrafterError::Ledger(LedgerError::PayloadOverflow))?,
+        )
+        .map_err(|_| DrafterError::Ledger(LedgerError::PayloadOverflow))?;
+        let op = IoBatchOp {
+            span: ShardReadSpan {
+                shard_index: 0,
+                file_offset,
+                byte_len: entry.length,
+                dst_offset: 0,
+            },
+            dst: &buffer,
+        };
+        transport
+            .submit_batch(&[op], None, None)
+            .and_then(|sub| sub.wait_until_completed())
+            .map_err(|err| {
+                DrafterError::Ledger(LedgerError::Io {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::other(err.to_string()),
+                })
+            })?;
+    }
+    Ok(buffer)
+}
+
+fn upload_tensor_via_pread(
+    device: &Device,
+    ledger: &Ledger,
+    path: &Path,
+    transport: &PreadTransport,
+    payload_base: usize,
+    entry: &LedgerEntry,
+    block: [usize; 2],
+) -> Result<DrafterWeight, DrafterError> {
+    if entry.shape.len() != 2 {
+        return Err(DrafterError::UnexpectedShape {
+            name: entry.name.clone(),
+            found: entry.shape.clone(),
+            wanted: vec![usize::MAX, usize::MAX],
+        });
+    }
+    let out_features = entry.shape[0];
+    let in_features = entry.shape[1];
+
+    match entry.consumer {
+        Consumer::Fp8Blockwise => {
+            let scale_name =
+                entry
+                    .scale_name
+                    .as_deref()
+                    .ok_or_else(|| DrafterError::MissingTensor {
+                        name: entry.name.clone(),
+                    })?;
+            let grid = entry
+                .scale_grid
+                .clone()
+                .ok_or_else(|| DrafterError::MissingTensor {
+                    name: entry.name.clone(),
+                })?;
+            let implied = [
+                out_features.div_ceil(block[0]),
+                in_features.div_ceil(block[1]),
+            ];
+            if grid != implied {
+                return Err(DrafterError::UnexpectedShape {
+                    name: scale_name.to_string(),
+                    found: grid,
+                    wanted: implied.to_vec(),
+                });
+            }
+            let packed = read_tensor_buffer_via_pread(
+                device,
+                ledger,
+                path,
+                transport,
+                payload_base,
+                &entry.name,
+            )?;
+            let scales = read_tensor_buffer_via_pread(
+                device,
+                ledger,
+                path,
+                transport,
+                payload_base,
+                scale_name,
+            )?;
+            Ok(DrafterWeight::Fp8Blockwise {
+                packed,
+                scales,
+                out_features,
+                in_features,
+                block_rows: block[0],
+                block_cols: block[1],
+            })
+        }
+        Consumer::Bf16 => {
+            let bits = read_tensor_buffer_via_pread(
+                device,
+                ledger,
+                path,
+                transport,
+                payload_base,
+                &entry.name,
+            )?;
+            Ok(DrafterWeight::Bf16 {
+                bits,
                 out_features,
                 in_features,
             })

@@ -324,7 +324,7 @@ Task DAG (Wave 0: `T1`, `T2`, `T4`, `T5` parallel; Wave 1: `T3`, `T6`, `T7`, `T9
       Acceptance: Implement `#![forbid(unsafe_code)]` crate `crates/models/muse_glimmer` (`config.rs`, `weights.rs` reusing `metal::io::PreadTransport` for unaligned `data_base % 16 == 8` fallback with zero double-residency, `blocks::NormWeightCentering` detection, `chat.rs` matching `chat_template.jinja` escaping + `Reasoning strength: {8,32,256,512}.` + `<|patch|>`/`<|video|>` placeholders, `model.rs` 52-layer FP32-residual forward pass with split KV — 13 global NoPE layers on `KvPagePool` + 39 local SWA-2048 layers on per-sequence ring — weightless token norm over text+vision rows, four layer norms, `qk_scale_factor = 3.87`, gated attention, `output_multiplier`, `final_logit_softcapping = 20.0`, `AneFfnHost`, teacher-forced NLL helper, and `vision.rs` 50-layer ViT-G/14 + adapter/projection). Pass synthetic `data_base % 16 == 8` test under `MTL_DEBUG_LAYER=1`, SWA boundary tests (2047/2048/2049), vision embedding parity, and Phase 3 layer-tap hidden-state + 202,048-way post-multiplier/post-softcap logit `max-abs` & KL parity vs PyTorch oracle (plus negative control dropping or swapping multiplier/softcap).
       Verify: `MTL_DEBUG_LAYER=1 cargo test -p muse_glimmer`
 
-- [ ] **T7 · DFlash-2 fail-closed config and `MetalVocabularyRef` verification (`crates/models/dflash2`)**
+- [x] **T7 · DFlash-2 fail-closed config and `MetalVocabularyRef` verification (`crates/models/dflash2`)**
       Blocked by: T1
       Owns: `crates/models/dflash2/**`
       Gate: review
