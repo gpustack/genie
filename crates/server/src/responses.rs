@@ -27,6 +27,7 @@ use crate::thinking::{
     merge_non_conflicting_usize, parse_optional_bool, parse_optional_non_negative_usize,
     prune_thinking_history, resolve_effective_enable_thinking, ThinkingHistoryPolicy,
 };
+use crate::video_ingress::{parse_video_url_value, placeholder_visual_part, PendingVideo};
 use crate::Limits;
 
 /// Maps flattened model-facing tool names (`<namespace>__<name>`) back to their
@@ -49,6 +50,7 @@ pub struct ResponsesRequest {
     pub reasoning_effort: Option<String>,
     pub thinking_budget: Option<usize>,
     pub preserve_thinking: Option<bool>,
+    pub(crate) pending_videos: Vec<PendingVideo>,
 }
 
 impl ResponsesRequest {
@@ -156,7 +158,8 @@ pub fn parse_responses_request_for_format(
         .get("input")
         .filter(|val| !val.is_null())
         .ok_or_else(|| ApiError::missing_parameter("input"))?;
-    let mut messages = parse_input(input)?;
+    let mut pending_videos = Vec::new();
+    let mut messages = parse_input(input, &mut pending_videos)?;
     if let Some(instr) = instructions {
         messages.insert(
             0,
@@ -278,6 +281,7 @@ pub fn parse_responses_request_for_format(
         reasoning_effort,
         thinking_budget,
         preserve_thinking,
+        pending_videos,
     })
 }
 
@@ -330,10 +334,19 @@ fn parse_reasoning(
             "'reasoning.effort' must be a string".into(),
         )
     })?;
-    let (enable_thinking, effort) = output_format
-        .normalize_reasoning_effort(effort)
-        .map(|(et, norm)| (et, norm.map(str::to_string)))
-        .unwrap_or((None, None));
+    let (enable_thinking, effort) = match output_format.normalize_reasoning_effort(effort) {
+        Some((et, norm)) => (et, norm.map(str::to_string)),
+        None if output_format == crate::parsers::OutputFormat::MuseGlimmer => {
+            return Err(ApiError::invalid_value(
+                "reasoning.effort",
+                format!(
+                    "'reasoning.effort' must be one of {}; the current model supports no other values",
+                    output_format.reasoning_efforts().join(", ")
+                ),
+            ));
+        }
+        None => (None, None),
+    };
     Ok(ParsedReasoning {
         enable_thinking,
         effort,
@@ -341,7 +354,10 @@ fn parse_reasoning(
     })
 }
 
-fn parse_input(value: &Value) -> Result<Vec<Message>, ApiError> {
+fn parse_input(
+    value: &Value,
+    pending_videos: &mut Vec<PendingVideo>,
+) -> Result<Vec<Message>, ApiError> {
     match value {
         Value::String(text) => Ok(vec![Message {
             role: Role::User,
@@ -357,7 +373,7 @@ fn parse_input(value: &Value) -> Result<Vec<Message>, ApiError> {
                     "'input' array must contain at least one item".into(),
                 ));
             }
-            parse_input_items(items)
+            parse_input_items(items, pending_videos)
         }
         _ => Err(ApiError::invalid_value(
             "input",
@@ -366,7 +382,10 @@ fn parse_input(value: &Value) -> Result<Vec<Message>, ApiError> {
     }
 }
 
-fn parse_input_items(items: &[Value]) -> Result<Vec<Message>, ApiError> {
+fn parse_input_items(
+    items: &[Value],
+    pending_videos: &mut Vec<PendingVideo>,
+) -> Result<Vec<Message>, ApiError> {
     let mut out: Vec<Message> = Vec::with_capacity(items.len());
     let mut known_call_ids: HashSet<String> = HashSet::new();
 
@@ -404,7 +423,7 @@ fn parse_input_items(items: &[Value]) -> Result<Vec<Message>, ApiError> {
                 let content_val = obj.get("content").ok_or_else(|| {
                     ApiError::missing_parameter(format!("input[{index}].content"))
                 })?;
-                let content = parse_item_content(content_val, index, role)?;
+                let content = parse_item_content(content_val, index, role, pending_videos)?;
                 if role == Role::Assistant {
                     if let Some(prev) = out.last_mut().filter(|m| m.role == Role::Assistant) {
                         if prev.content.parts().is_empty()
@@ -538,7 +557,9 @@ fn parse_input_items(items: &[Value]) -> Result<Vec<Message>, ApiError> {
                     .ok_or_else(|| ApiError::missing_parameter(format!("input[{index}].output")))?;
                 let content = match output_val {
                     Value::String(text) => Content::text(text.clone()),
-                    Value::Array(_) => parse_item_content(output_val, index, Role::Tool)?,
+                    Value::Array(_) => {
+                        parse_item_content(output_val, index, Role::Tool, pending_videos)?
+                    }
                     _ => {
                         return Err(ApiError::invalid_value(
                             format!("input[{index}].output"),
@@ -635,7 +656,12 @@ fn extract_reasoning_text(
     Ok(None)
 }
 
-fn parse_item_content(value: &Value, index: usize, role: Role) -> Result<Content, ApiError> {
+fn parse_item_content(
+    value: &Value,
+    index: usize,
+    role: Role,
+    pending_videos: &mut Vec<PendingVideo>,
+) -> Result<Content, ApiError> {
     match value {
         Value::String(text) => Ok(Content::text(text.clone())),
         Value::Array(parts) => {
@@ -713,6 +739,21 @@ fn parse_item_content(value: &Value, index: usize, role: Role) -> Result<Content
                                 source,
                             }],
                         }));
+                    }
+                    "video_url" | "input_video" => {
+                        if role != Role::User {
+                            return Err(ApiError::unsupported_parameter(
+                                format!("input[{index}].content[{part_idx}].type"),
+                                format!("{kind} is only supported on user messages"),
+                            ));
+                        }
+                        let field = format!("input[{index}].content[{part_idx}].video_url");
+                        let url_val = obj
+                            .get("video_url")
+                            .ok_or_else(|| ApiError::missing_parameter(&field))?;
+                        let source = parse_video_url_value(url_val, &field)?;
+                        pending_videos.push(PendingVideo { field, source });
+                        out.push(ContentPart::Visual(placeholder_visual_part()));
                     }
                     other => {
                         return Err(ApiError::unsupported_parameter(

@@ -297,7 +297,7 @@ Task DAG (Wave 0: `T1`, `T2`, `T4`, `T5` parallel; Wave 1: `T3`, `T6`, `T7`, `T9
       Acceptance: Add `VisionProcessorConfig` to `crates/vision` preserving Qwen defaults and supporting Muse Glimmer parameters (`patch_size = 14`, `merge_size = 2`, `patch_temporal = 2`, `video_compression_ratio = 4`, `max_image_tokens = 4096`, `fps = 2.0`, `max_frames = 600`, `frame_tokens = 256`) while keeping `crates/vision` `#![forbid(unsafe_code)]`. Add isolated `#![deny(unsafe_code)]` workspace crate `crates/video` compiling an Objective-C `AVAssetReader` shim via `clang` + `ar` in `build.rs` (zero new third-party Rust crates, linking macOS `AVFoundation`/`CoreMedia`/`CoreVideo`/`Foundation`, zero `ffmpeg` binary) invoked out-of-process with wall-clock timeout, `64 MiB` input cap, container metadata pre-check refusing decompression bombs (`duration * fps * pixels`) before decode, sampling-at-decode (`2.0 fps`), and per-request decoded-byte budget.
       Verify: `cargo test -p vision -p video`
 
-- [ ] **T3 · `<atem:...>` & recipient-channel output parser, `OutputFormat::MuseGlimmer`, and video HTTP ingress (`crates/server`)**
+- [x] **T3 · `<atem:...>` & recipient-channel output parser, `OutputFormat::MuseGlimmer`, and video HTTP ingress (`crates/server`)**
       Blocked by: T2
       Owns: `crates/server/**`
       Gate: review

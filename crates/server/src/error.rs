@@ -237,6 +237,10 @@ impl ApiError {
         )
     }
 
+    pub fn gateway_timeout(detail: impl Into<String>) -> Self {
+        Self::new(504, "server_error", "gateway_timeout", detail.into())
+    }
+
     /// A server-side guarantee failed with its own stable code.
     pub fn server(code: &'static str, message: String) -> Self {
         Self::new(500, "server_error", code, message)

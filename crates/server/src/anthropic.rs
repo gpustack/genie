@@ -26,6 +26,9 @@ use crate::protocol::{
     AssistantMessage, CompletionStop, ResolvedToolChoice,
 };
 use crate::thinking::{parse_anthropic_context_management, prune_thinking_history};
+use crate::video_ingress::{
+    parse_anthropic_video_source, parse_video_url_value, placeholder_visual_part, PendingVideo,
+};
 use crate::Limits;
 
 /// An Anthropic-shaped API error (`{"type":"error","error":{"type":...,"message":...}}`).
@@ -50,6 +53,7 @@ impl AnthropicError {
             404 => "not_found_error",
             413 => "request_too_large",
             503 => "overloaded_error",
+            504 => "timeout_error",
             500 => "api_error",
             _ => "invalid_request_error",
         };
@@ -104,6 +108,7 @@ pub struct AnthropicRequest {
     pub reasoning_effort: Option<String>,
     pub thinking_budget: Option<usize>,
     pub estimated_input_tokens: u64,
+    pub(crate) pending_videos: Vec<PendingVideo>,
 }
 
 impl AnthropicRequest {
@@ -232,7 +237,8 @@ fn parse_request_inner(
     let raw_messages = object
         .get("messages")
         .ok_or_else(|| AnthropicError::from_api_error(&ApiError::missing_parameter("messages")))?;
-    let mut messages = parse_anthropic_messages(raw_messages, system_message)?;
+    let mut pending_videos = Vec::new();
+    let mut messages = parse_anthropic_messages(raw_messages, system_message, &mut pending_videos)?;
 
     let tools = match object.get("tools") {
         None | Some(Value::Null) => Vec::new(),
@@ -311,6 +317,7 @@ fn parse_request_inner(
         reasoning_effort,
         thinking_budget,
         estimated_input_tokens,
+        pending_videos,
     })
 }
 
@@ -424,6 +431,7 @@ fn parse_system(value: Option<&Value>) -> Result<Option<Message>, AnthropicError
 fn parse_anthropic_messages(
     value: &Value,
     top_level_system: Option<Message>,
+    pending_videos: &mut Vec<PendingVideo>,
 ) -> Result<Vec<Message>, AnthropicError> {
     let array = value.as_array().ok_or_else(|| {
         AnthropicError::new(400, "invalid_request_error", "'messages' must be an array")
@@ -531,7 +539,7 @@ fn parse_anthropic_messages(
                 if role == "assistant" {
                     out.push(parse_assistant_blocks(blocks, index, &mut known_tool_ids)?);
                 } else {
-                    parse_user_blocks(blocks, index, &known_tool_ids, &mut out)?;
+                    parse_user_blocks(blocks, index, &known_tool_ids, &mut out, pending_videos)?;
                 }
             }
             _ => {
@@ -757,6 +765,7 @@ fn parse_user_blocks(
     msg_index: usize,
     known_tool_ids: &HashSet<String>,
     out: &mut Vec<Message>,
+    pending_videos: &mut Vec<PendingVideo>,
 ) -> Result<(), AnthropicError> {
     let mut user_parts: Vec<ContentPart> = Vec::new();
 
@@ -797,6 +806,40 @@ fn parse_user_blocks(
                 })?;
                 let visual = parse_anthropic_image(source, &field)?;
                 user_parts.push(ContentPart::Visual(visual));
+            }
+            "video" => {
+                let field = format!("messages[{msg_index}].content[{block_idx}].source");
+                let source = obj.get("source").ok_or_else(|| {
+                    AnthropicError::new(
+                        400,
+                        "invalid_request_error",
+                        format!("{field} is required"),
+                    )
+                })?;
+                let video_source = parse_anthropic_video_source(source, &field)
+                    .map_err(|err| AnthropicError::from_api_error(&err))?;
+                pending_videos.push(PendingVideo {
+                    field,
+                    source: video_source,
+                });
+                user_parts.push(ContentPart::Visual(placeholder_visual_part()));
+            }
+            "video_url" => {
+                let field = format!("messages[{msg_index}].content[{block_idx}].video_url");
+                let video_url = obj.get("video_url").ok_or_else(|| {
+                    AnthropicError::new(
+                        400,
+                        "invalid_request_error",
+                        format!("{field} is required"),
+                    )
+                })?;
+                let video_source = parse_video_url_value(video_url, &field)
+                    .map_err(|err| AnthropicError::from_api_error(&err))?;
+                pending_videos.push(PendingVideo {
+                    field,
+                    source: video_source,
+                });
+                user_parts.push(ContentPart::Visual(placeholder_visual_part()));
             }
             "tool_result" => {
                 // Flush any user parts accumulated prior to this tool_result
@@ -1242,10 +1285,17 @@ fn parse_output_config_effort(
             "'output_config.effort' must be a string",
         )
     })?;
-    Ok(output_format
-        .normalize_reasoning_effort(effort)
-        .map(|(et, norm)| (et, norm.map(str::to_string)))
-        .unwrap_or((None, None)))
+    match output_format.normalize_anthropic_effort(effort) {
+        Some((et, norm)) => Ok((et, norm.map(str::to_string))),
+        None if output_format == crate::parsers::OutputFormat::MuseGlimmer => {
+            Err(AnthropicError::new(
+                400,
+                "invalid_request_error",
+                "'output_config.effort' must be one of low, medium, high, xhigh, max; the current model supports no other values",
+            ))
+        }
+        None => Ok((None, None)),
+    }
 }
 
 /// Deterministic, tokenizer-free input token estimate for `/v1/messages/count_tokens`
@@ -1262,8 +1312,9 @@ pub fn estimate_input_tokens(messages: &[Message], tools: &[ToolSpec]) -> u64 {
             match part {
                 ContentPart::Text(text) => bytes += text.as_str().len(),
                 ContentPart::Visual(visual) => {
-                    // Fixed per-frame visual token proxy when no tokenizer is exposed.
-                    overhead += visual.frames.len() * 256;
+                    // Fixed per-frame visual token proxy when no tokenizer is exposed
+                    // (a pending video placeholder before decode counts as at least 1 frame).
+                    overhead += visual.frames.len().max(1) * 256;
                 }
             }
         }

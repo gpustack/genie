@@ -2618,6 +2618,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tower",
+ "video",
 ]
 
 [[package]]

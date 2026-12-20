@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -49,6 +49,10 @@ use crate::protocol::{self, AssistantMessage, CompletionStop, ResolvedToolChoice
 use crate::responses::{self, ResponsesSseState};
 use crate::systemone::{self, SystemOneError, SYSTEMONE_MAX_BODY_BYTES};
 use crate::timing::{RequestTimer, TimedJob, Timings};
+use crate::video_ingress::{
+    self, PendingVideo, VideoDecodeFn, VideoPayloadSource, DEFAULT_VIDEO_MAX_BODY_BYTES,
+    DEFAULT_VIDEO_MAX_INPUT_BYTES,
+};
 use crate::Limits;
 
 /// Default SSE keep-alive comment interval during long prefills.
@@ -66,6 +70,9 @@ pub struct Shared {
     pub router: Arc<dyn ModelRouter>,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_body_bytes: usize,
+    /// Maximum accepted HTTP request body size in bytes for video-bearing
+    /// generation requests (`96 MiB` default).
+    pub max_video_body_bytes: usize,
     /// Maximum accepted multipart audio upload body size in bytes (`/v1/audio/*`).
     pub max_audio_body_bytes: usize,
     /// Optional parser output-format override (used by single-model tests).
@@ -73,6 +80,12 @@ pub struct Shared {
     /// When `true`, reject remote image URLs that resolve to loopback, private,
     /// link-local, metadata, or other non-public IP addresses (`--no-private-image-urls`).
     block_private_image_urls: bool,
+    /// When `true` (default), reject remote video URLs that resolve to loopback,
+    /// private, link-local, metadata, or other non-public IP addresses.
+    block_private_video_urls: bool,
+    /// Video decoder function invoked for MP4/QuickTime `video_url` payloads
+    /// (defaults to out-of-process [`video::decode_video_isolated`]).
+    video_decoder: VideoDecodeFn,
     /// Set once shutdown starts; handlers stop admitting work and the
     /// producer stops pulling.
     pub shutdown: AtomicBool,
@@ -132,13 +145,22 @@ impl Shared {
         Self {
             router,
             max_body_bytes,
+            max_video_body_bytes: DEFAULT_VIDEO_MAX_BODY_BYTES,
             max_audio_body_bytes: DEFAULT_AUDIO_MAX_BODY_BYTES,
             output_format_override: None,
             block_private_image_urls: false,
+            block_private_video_urls: true,
+            video_decoder: video_ingress::default_video_decoder(),
             shutdown: AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
         }
+    }
+
+    /// Override the maximum accepted body size for video-bearing generation requests.
+    pub fn with_max_video_body_bytes(mut self, max_video_body_bytes: usize) -> Self {
+        self.max_video_body_bytes = max_video_body_bytes;
+        self
     }
 
     /// Override the maximum accepted multipart body size for `/v1/audio/*`.
@@ -156,6 +178,25 @@ impl Shared {
     /// Whether remote `http(s)://` image URLs resolving to non-public IPs are blocked.
     pub fn blocks_private_image_urls(&self) -> bool {
         self.block_private_image_urls
+    }
+
+    /// Configure whether remote `http(s)://` video URLs resolving to non-public
+    /// IPs are blocked (enabled by default).
+    pub fn with_block_private_video_urls(mut self, block: bool) -> Self {
+        self.block_private_video_urls = block;
+        self
+    }
+
+    /// Whether remote `http(s)://` video URLs resolving to non-public IPs are blocked.
+    pub fn blocks_private_video_urls(&self) -> bool {
+        self.block_private_video_urls || self.block_private_image_urls
+    }
+
+    /// Override the video decoder used for MP4/QuickTime `video_url` inputs
+    /// (defaults to out-of-process [`video::decode_video_isolated`]).
+    pub fn with_video_decoder(mut self, decoder: VideoDecodeFn) -> Self {
+        self.video_decoder = decoder;
+        self
     }
 
     /// Override the native output parser format (for tests or custom adapters).
@@ -207,19 +248,27 @@ pub fn router(shared: Arc<Shared>) -> Router {
         )
         .route(
             "/v1/chat/completions",
-            post(chat).fallback(chat_method_not_allowed),
+            post(chat)
+                .fallback(chat_method_not_allowed)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/v1/messages",
-            post(messages).fallback(messages_method_not_allowed),
+            post(messages)
+                .fallback(messages_method_not_allowed)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/v1/messages/count_tokens",
-            post(count_tokens).fallback(messages_method_not_allowed),
+            post(count_tokens)
+                .fallback(messages_method_not_allowed)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/v1/responses",
-            post(responses_handler).fallback(chat_method_not_allowed),
+            post(responses_handler)
+                .fallback(chat_method_not_allowed)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/v1/systemone",
@@ -690,11 +739,25 @@ fn request_starts_in_thinking(params: &GenerateParams) -> bool {
         )
 }
 
-async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
     }
+    let body = match video_ingress::read_bounded_generation_body(
+        &headers,
+        body,
+        shared.max_body_bytes,
+        shared.max_video_body_bytes,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
     let Some(peeked) = peek_requested_model(&body) else {
+        if body.len() > shared.max_body_bytes {
+            return error_response(&ApiError::body_too_large(shared.max_body_bytes));
+        }
         let err = match protocol::parse_chat_request_for_format(
             &body,
             UNMATCHED_MODEL_SENTINEL,
@@ -715,7 +778,7 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         Err(error) => return error_response(&error),
     };
     let output_format = shared.effective_output_format(resolved.output_format);
-    let request = match protocol::parse_chat_request_for_format(
+    let mut request = match protocol::parse_chat_request_for_format(
         &body,
         &resolved.id,
         &resolved.limits,
@@ -724,6 +787,10 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };
+    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
+        return error_response(&ApiError::body_too_large(shared.max_body_bytes));
+    }
+    let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
     let include_usage = request
         .stream_options
@@ -756,6 +823,7 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         output_format,
         resolved.lease,
         params,
+        pending_videos,
         filtered_tools,
         choice,
         starts_in_thinking,
@@ -781,11 +849,28 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     }
 }
 
-async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return AnthropicError::from_api_error(&ApiError::shutting_down()).into_response();
     }
+    let body = match video_ingress::read_bounded_generation_body(
+        &headers,
+        body,
+        shared.max_body_bytes,
+        shared.max_video_body_bytes,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => return AnthropicError::from_api_error(&error).into_response(),
+    };
     let Some(peeked) = peek_requested_model(&body) else {
+        if body.len() > shared.max_body_bytes {
+            return AnthropicError::from_api_error(&ApiError::body_too_large(
+                shared.max_body_bytes,
+            ))
+            .into_response();
+        }
         let err = match anthropic::parse_messages_request_for_format(
             &body,
             UNMATCHED_MODEL_SENTINEL,
@@ -806,7 +891,7 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         Err(error) => return AnthropicError::from_api_error(&error).into_response(),
     };
     let output_format = shared.effective_output_format(resolved.output_format);
-    let request = match anthropic::parse_messages_request_for_format(
+    let mut request = match anthropic::parse_messages_request_for_format(
         &body,
         &resolved.id,
         &resolved.limits,
@@ -815,6 +900,11 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
+    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
+        return AnthropicError::from_api_error(&ApiError::body_too_large(shared.max_body_bytes))
+            .into_response();
+    }
+    let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
     let estimated_input_tokens = request.estimated_input_tokens;
     let filtered_tools = request.filtered_tools();
@@ -840,6 +930,7 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         output_format,
         resolved.lease,
         params,
+        pending_videos,
         filtered_tools,
         choice,
         starts_in_thinking,
@@ -879,11 +970,32 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     }
 }
 
-async fn count_tokens(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+async fn count_tokens(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return AnthropicError::from_api_error(&ApiError::shutting_down()).into_response();
     }
+    let body = match video_ingress::read_bounded_generation_body(
+        &headers,
+        body,
+        shared.max_body_bytes,
+        shared.max_video_body_bytes,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => return AnthropicError::from_api_error(&error).into_response(),
+    };
     let Some(peeked) = peek_requested_model(&body) else {
+        if body.len() > shared.max_body_bytes {
+            return AnthropicError::from_api_error(&ApiError::body_too_large(
+                shared.max_body_bytes,
+            ))
+            .into_response();
+        }
         let err = match anthropic::parse_count_tokens_request(
             &body,
             UNMATCHED_MODEL_SENTINEL,
@@ -916,17 +1028,39 @@ async fn count_tokens(State(shared): State<Arc<Shared>>, body: Bytes) -> Respons
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
+    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
+        return AnthropicError::from_api_error(&ApiError::body_too_large(shared.max_body_bytes))
+            .into_response();
+    }
     json_response(
         StatusCode::OK,
         serde_json::json!({ "input_tokens": request.estimated_input_tokens }).to_string(),
     )
 }
 
-async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+async fn responses_handler(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
     }
+    let body = match video_ingress::read_bounded_generation_body(
+        &headers,
+        body,
+        shared.max_body_bytes,
+        shared.max_video_body_bytes,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => return error_response(&error),
+    };
     let Some(peeked) = peek_requested_model(&body) else {
+        if body.len() > shared.max_body_bytes {
+            return error_response(&ApiError::body_too_large(shared.max_body_bytes));
+        }
         let err = match responses::parse_responses_request_for_format(
             &body,
             UNMATCHED_MODEL_SENTINEL,
@@ -947,7 +1081,7 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
         Err(error) => return error_response(&error),
     };
     let output_format = shared.effective_output_format(resolved.output_format);
-    let request = match responses::parse_responses_request_for_format(
+    let mut request = match responses::parse_responses_request_for_format(
         &body,
         &resolved.id,
         &resolved.limits,
@@ -956,6 +1090,10 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };
+    if body.len() > shared.max_body_bytes && request.pending_videos.is_empty() {
+        return error_response(&ApiError::body_too_large(shared.max_body_bytes));
+    }
+    let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
     let filtered_tools = request.filtered_tools();
     let tool_namespaces = request.tool_namespaces.clone();
@@ -981,6 +1119,7 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
         output_format,
         resolved.lease,
         params,
+        pending_videos,
         filtered_tools,
         choice,
         starts_in_thinking,
@@ -1215,8 +1354,11 @@ async fn resolve_systemone_image_references(
 const MAX_VISUAL_REFERENCE_BYTES: usize = 20 * 1024 * 1024;
 const VISUAL_FETCH_CONNECT_TIMEOUT_SECS: &str = "5";
 const VISUAL_FETCH_MAX_TIME_SECS: &str = "15";
+const VIDEO_FETCH_MAX_TIME_SECS: &str = "30";
 const MAX_VISUAL_REDIRECTS: usize = 5;
 const CURL_META_PREFIX: &str = "GENIE_CURL_META ";
+const CURL_EXIT_OPERATION_TIMEDOUT: i32 = 28;
+const CURL_EXIT_FILESIZE_EXCEEDED: i32 = 63;
 
 fn is_supported_image_header(bytes: &[u8]) -> bool {
     systemone::detect_image_media_type(bytes).is_some()
@@ -1437,7 +1579,8 @@ fn fetch_visual_reference_public_only(url: &str, max_time_secs: &str) -> Result<
         }
         cmd.args(["--", &current_url]);
 
-        let (bytes, status, err_text) = run_bounded_curl(cmd)?;
+        let (bytes, status, err_text) = run_bounded_curl(cmd, MAX_VISUAL_REFERENCE_BYTES)
+            .map_err(|err| err.into_message("image"))?;
         let mut http_code: Option<u16> = None;
         let mut redirect_url = String::new();
         let mut clean_err = Vec::new();
@@ -1515,7 +1658,8 @@ fn fetch_visual_reference_unrestricted(url: &str, max_time_secs: &str) -> Result
         "--",
         url,
     ]);
-    let (bytes, status, err_text) = run_bounded_curl(cmd)?;
+    let (bytes, status, err_text) = run_bounded_curl(cmd, MAX_VISUAL_REFERENCE_BYTES)
+        .map_err(|err| err.into_message("image"))?;
     if !status.success() {
         let detail = if err_text.is_empty() {
             format!("exit status {status}")
@@ -1536,24 +1680,42 @@ fn fetch_visual_reference_unrestricted(url: &str, max_time_secs: &str) -> Result
     Ok(bytes)
 }
 
+enum CurlRunError {
+    PayloadTooLarge { limit_bytes: usize },
+    Io(String),
+}
+
+impl CurlRunError {
+    fn into_message(self, kind: &str) -> String {
+        match self {
+            Self::PayloadTooLarge { limit_bytes } => format!(
+                "{kind} payload exceeds the {} MiB limit",
+                limit_bytes / (1024 * 1024)
+            ),
+            Self::Io(msg) => msg,
+        }
+    }
+}
+
 fn run_bounded_curl(
     mut cmd: Command,
-) -> Result<(Vec<u8>, std::process::ExitStatus, String), String> {
+    max_bytes: usize,
+) -> Result<(Vec<u8>, std::process::ExitStatus, String), CurlRunError> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("failed to launch /usr/bin/curl: {error}"))?;
+        .map_err(|error| CurlRunError::Io(format!("failed to launch /usr/bin/curl: {error}")))?;
 
     let mut stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "missing stdout pipe from /usr/bin/curl".to_string())?;
+        .ok_or_else(|| CurlRunError::Io("missing stdout pipe from /usr/bin/curl".to_string()))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "missing stderr pipe from /usr/bin/curl".to_string())?;
+        .ok_or_else(|| CurlRunError::Io("missing stderr pipe from /usr/bin/curl".to_string()))?;
 
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -1564,25 +1726,249 @@ fn run_bounded_curl(
     let mut bytes = Vec::new();
     let read_result = stdout
         .by_ref()
-        .take((MAX_VISUAL_REFERENCE_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes);
-    if bytes.len() > MAX_VISUAL_REFERENCE_BYTES {
+    if bytes.len() > max_bytes {
         let _ = child.kill();
         let _ = child.wait();
         let _ = stderr_handle.join();
-        return Err(format!(
-            "image payload exceeds the {} MiB limit",
-            MAX_VISUAL_REFERENCE_BYTES / (1024 * 1024)
-        ));
+        return Err(CurlRunError::PayloadTooLarge {
+            limit_bytes: max_bytes,
+        });
     }
     let status = child
         .wait()
-        .map_err(|error| format!("failed waiting for /usr/bin/curl: {error}"))?;
+        .map_err(|error| CurlRunError::Io(format!("failed waiting for /usr/bin/curl: {error}")))?;
     let err_text = stderr_handle.join().unwrap_or_default();
     if let Err(error) = read_result {
-        return Err(format!("failed reading image response: {error}"));
+        return Err(CurlRunError::Io(format!(
+            "failed reading remote media response: {error}"
+        )));
     }
     Ok((bytes, status, err_text))
+}
+
+fn is_admissible_remote_video_content_type(content_type: &str) -> bool {
+    let base = content_type.split(';').next().unwrap_or("").trim();
+    if base.is_empty() {
+        return true;
+    }
+    video_ingress::is_supported_video_mime(base)
+        || base.eq_ignore_ascii_case("application/octet-stream")
+        || base.eq_ignore_ascii_case("binary/octet-stream")
+}
+
+fn fetch_video_reference_with_policy(
+    url: &str,
+    field: &str,
+    block_private_video_urls: bool,
+) -> Result<Vec<u8>, ApiError> {
+    let max_size_str = DEFAULT_VIDEO_MAX_INPUT_BYTES.to_string();
+    let mut current_url = url.to_string();
+
+    for hop in 0..=MAX_VISUAL_REDIRECTS {
+        let resolve_pin = if block_private_video_urls {
+            validate_and_pin_public_url(&current_url).map_err(|reason| {
+                ApiError::invalid_value(
+                    field,
+                    format!("failed to fetch video URL '{url}': {reason}"),
+                )
+            })?
+        } else {
+            let _ = parse_http_url_target(&current_url).map_err(|reason| {
+                ApiError::invalid_value(
+                    field,
+                    format!("failed to fetch video URL '{url}': {reason}"),
+                )
+            })?;
+            None
+        };
+
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.args([
+            "-sS",
+            "--max-redirs",
+            "0",
+            "--proto",
+            "=http,https",
+            "--connect-timeout",
+            VISUAL_FETCH_CONNECT_TIMEOUT_SECS,
+            "--max-time",
+            VIDEO_FETCH_MAX_TIME_SECS,
+            "--max-filesize",
+            &max_size_str,
+            "-w",
+            "%{stderr}\nGENIE_CURL_META %{http_code}|%{content_type}|%{redirect_url}\n",
+        ]);
+        if let Some(pin) = resolve_pin.as_deref() {
+            cmd.args(["--resolve", pin]);
+        }
+        cmd.args(["--", &current_url]);
+
+        let (bytes, status, err_text) = run_bounded_curl(cmd, DEFAULT_VIDEO_MAX_INPUT_BYTES)
+            .map_err(|err| match err {
+                CurlRunError::PayloadTooLarge { limit_bytes } => {
+                    ApiError::payload_too_large(format!(
+                        "remote video payload exceeds the {limit_bytes} byte ({} MiB) limit",
+                        limit_bytes / (1024 * 1024)
+                    ))
+                    .with_param(field)
+                }
+                CurlRunError::Io(msg) => ApiError::invalid_value(
+                    field,
+                    format!("failed to fetch video URL '{url}': {msg}"),
+                ),
+            })?;
+
+        let mut http_code: Option<u16> = None;
+        let mut content_type = String::new();
+        let mut redirect_url = String::new();
+        let mut clean_err = Vec::new();
+        for line in err_text.lines() {
+            if let Some(rest) = line.strip_prefix(CURL_META_PREFIX) {
+                let mut parts = rest.splitn(3, '|');
+                if let Some(code_str) = parts.next() {
+                    http_code = code_str.trim().parse::<u16>().ok();
+                }
+                if let Some(ct) = parts.next() {
+                    content_type = ct.trim().to_string();
+                }
+                if let Some(redir) = parts.next() {
+                    redirect_url = redir.trim().to_string();
+                }
+            } else if !line.trim().is_empty() {
+                clean_err.push(line);
+            }
+        }
+
+        if !status.success() {
+            let detail = if clean_err.is_empty() {
+                format!("exit status {status}")
+            } else {
+                clean_err.join("; ")
+            };
+            return match status.code() {
+                Some(CURL_EXIT_FILESIZE_EXCEEDED) => Err(ApiError::payload_too_large(format!(
+                    "remote video payload exceeds the {DEFAULT_VIDEO_MAX_INPUT_BYTES} byte limit: {detail}"
+                ))
+                .with_param(field)),
+                Some(CURL_EXIT_OPERATION_TIMEDOUT) => Err(ApiError::gateway_timeout(format!(
+                    "timed out fetching video URL '{url}': {detail}"
+                ))
+                .with_param(field)),
+                _ => Err(ApiError::invalid_value(
+                    field,
+                    format!("failed to fetch video URL '{url}': {detail}"),
+                )),
+            };
+        }
+
+        let code = http_code.unwrap_or(0);
+        if (300..400).contains(&code) {
+            if redirect_url.is_empty() {
+                return Err(ApiError::invalid_value(
+                    field,
+                    format!("HTTP {code} redirect missing Location header for video URL '{url}'"),
+                ));
+            }
+            if hop == MAX_VISUAL_REDIRECTS {
+                return Err(ApiError::invalid_value(
+                    field,
+                    format!(
+                        "exceeded maximum {MAX_VISUAL_REDIRECTS} redirects for video URL '{url}'"
+                    ),
+                ));
+            }
+            current_url = redirect_url;
+            continue;
+        }
+        if !(200..300).contains(&code) {
+            return Err(ApiError::invalid_value(
+                field,
+                format!("failed to fetch video URL '{url}': HTTP status {code}"),
+            ));
+        }
+        if !is_admissible_remote_video_content_type(&content_type) {
+            return Err(ApiError::unsupported_media_type(format!(
+                "remote video Content-Type '{content_type}' is not supported; expected video/mp4 or video/quicktime"
+            ))
+            .with_param(field));
+        }
+        if bytes.is_empty() {
+            return Err(ApiError::invalid_value(
+                field,
+                format!("remote video URL '{url}' returned an empty body"),
+            ));
+        }
+        video::sniff_container_format(&bytes)
+            .map_err(|err| video_ingress::map_video_decode_error(field, err))?;
+        return Ok(bytes);
+    }
+
+    Err(ApiError::invalid_value(
+        field,
+        format!("exceeded maximum {MAX_VISUAL_REDIRECTS} redirects for video URL '{url}'"),
+    ))
+}
+
+async fn resolve_pending_videos(
+    messages: &mut [crate::engine::Message],
+    pending_videos: Vec<PendingVideo>,
+    block_private_video_urls: bool,
+    video_decoder: VideoDecodeFn,
+) -> Result<(), ApiError> {
+    use crate::engine::{ContentPart, VisualKind};
+
+    if pending_videos.is_empty() {
+        return Ok(());
+    }
+
+    let mut slots: Vec<(usize, usize)> = Vec::with_capacity(pending_videos.len());
+    for (msg_idx, message) in messages.iter().enumerate() {
+        for (part_idx, part) in message.content.parts().iter().enumerate() {
+            if let ContentPart::Visual(visual) = part {
+                if visual.kind == VisualKind::FrameSequence && visual.frames.is_empty() {
+                    slots.push((msg_idx, part_idx));
+                }
+            }
+        }
+    }
+    if slots.len() != pending_videos.len() {
+        return Err(ApiError::internal(format!(
+            "internal video slot mismatch: {} placeholders vs {} pending videos",
+            slots.len(),
+            pending_videos.len()
+        )));
+    }
+
+    let decoded_parts = tokio::task::spawn_blocking(move || {
+        let limits = video::VideoDecodeLimits::default();
+        let mut resolved = Vec::with_capacity(pending_videos.len());
+        for pending in pending_videos {
+            let raw_bytes = match pending.source {
+                VideoPayloadSource::Inline(bytes) => bytes,
+                VideoPayloadSource::Reference(url) => fetch_video_reference_with_policy(
+                    &url,
+                    &pending.field,
+                    block_private_video_urls,
+                )?,
+            };
+            let decoded = (video_decoder)(&raw_bytes, &limits)
+                .map_err(|err| video_ingress::map_video_decode_error(&pending.field, err))?;
+            let visual_part = video_ingress::decoded_video_to_visual_part(&pending.field, decoded)?;
+            resolved.push(visual_part);
+        }
+        Ok::<_, ApiError>(resolved)
+    })
+    .await
+    .map_err(|join_error| {
+        ApiError::internal(format!("video decode task failed: {join_error}"))
+    })??;
+
+    for ((msg_idx, part_idx), visual_part) in slots.into_iter().zip(decoded_parts) {
+        messages[msg_idx].content.parts_mut()[part_idx] = ContentPart::Visual(visual_part);
+    }
+    Ok(())
 }
 
 async fn resolve_visual_references(
@@ -1647,6 +2033,7 @@ async fn start_generation(
     output_format: parsers::OutputFormat,
     lease: Option<Box<dyn Send + Sync>>,
     mut params: GenerateParams,
+    pending_videos: Vec<PendingVideo>,
     filtered_tools: Vec<crate::engine::ToolSpec>,
     choice: ResolvedToolChoice,
     starts_in_thinking: bool,
@@ -1656,6 +2043,19 @@ async fn start_generation(
     // first token is measured against the request rather than against the
     // engine's own admission.
     let timer = RequestTimer::start();
+    // Neutralize Muse Glimmer control-header prompt injection in user/tool messages.
+    if output_format == parsers::OutputFormat::MuseGlimmer {
+        parsers::muse_glimmer_atem::sanitize_messages_for_muse_glimmer(&mut params.messages);
+    }
+    // Resolve any pending MP4/QuickTime `video_url` payloads via bounded fetch
+    // and out-of-process `crates/video` decoding into `FrameSequence` frames.
+    resolve_pending_videos(
+        &mut params.messages,
+        pending_videos,
+        shared.blocks_private_video_urls(),
+        Arc::clone(&shared.video_decoder),
+    )
+    .await?;
     // Resolve any remote `http(s)://` visual URLs into inline bytes at the
     // HTTP boundary before engine admission.
     resolve_visual_references(&mut params.messages, shared.blocks_private_image_urls()).await?;

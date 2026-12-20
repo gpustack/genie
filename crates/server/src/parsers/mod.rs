@@ -27,6 +27,7 @@ use crate::protocol::{tool_call_json, CompletionStop, ResolvedToolChoice};
 
 pub mod hy4_opensource;
 pub mod minicpm5_xml;
+pub mod muse_glimmer_atem;
 pub mod qwen_xml;
 
 /// Native assistant output format emitted by the served model's chat template.
@@ -44,6 +45,9 @@ pub enum OutputFormat {
     /// MiniCPM5 `<think>...</think>` reasoning and
     /// `<function name="..."><param name="...">...</param></function>` XML tool calls.
     MiniCpm5Xml,
+    /// Muse Glimmer 1.5 recipient-channel (`to=self` / `to=commentary` /
+    /// `to=<tool>` / `to=user`) reasoning and `<atem:function_calls>` XML tool calls.
+    MuseGlimmer,
 }
 
 impl OutputFormat {
@@ -59,11 +63,12 @@ impl OutputFormat {
             Self::Hy4Opensource => &[
                 "no_think", "none", "minimal", "low", "medium", "high", "xhigh", "max",
             ],
+            Self::MuseGlimmer => &["low", "medium", "high", "xhigh"],
         }
     }
 
-    /// Normalize a wire `reasoning_effort` / `output_config.effort` / `reasoning.effort`
-    /// string into `(enable_thinking_override, canonical_effort)` for this output format.
+    /// Normalize a wire `reasoning_effort` / `reasoning.effort` string into
+    /// `(enable_thinking_override, canonical_effort)` for this output format.
     ///
     /// Returns `None` if `raw` is not a recognized effort level for this format.
     pub fn normalize_reasoning_effort(
@@ -93,6 +98,35 @@ impl OutputFormat {
                 "xhigh" | "max" => Some((None, Some("max"))),
                 _ => None,
             },
+            Self::MuseGlimmer => match raw {
+                "low" => Some((None, Some("low"))),
+                "medium" => Some((None, Some("medium"))),
+                "high" => Some((None, Some("high"))),
+                "xhigh" => Some((None, Some("xhigh"))),
+                _ => None,
+            },
+        }
+    }
+
+    /// Normalize an Anthropic `output_config.effort` value for this output format.
+    ///
+    /// For [`OutputFormat::MuseGlimmer`], maps Anthropic's `"max"` wire level
+    /// onto `"xhigh"` alongside `"low"` / `"medium"` / `"high"` / `"xhigh"`,
+    /// returning `None` for any unsupported level so the caller can reject it
+    /// with HTTP 400. Other formats delegate to [`Self::normalize_reasoning_effort`].
+    pub fn normalize_anthropic_effort(
+        self,
+        raw: &str,
+    ) -> Option<(Option<bool>, Option<&'static str>)> {
+        match self {
+            Self::MuseGlimmer => match raw {
+                "low" => Some((None, Some("low"))),
+                "medium" => Some((None, Some("medium"))),
+                "high" => Some((None, Some("high"))),
+                "xhigh" | "max" => Some((None, Some("xhigh"))),
+                _ => None,
+            },
+            other => other.normalize_reasoning_effort(raw),
         }
     }
 }
@@ -177,6 +211,9 @@ pub fn parser_for_format(
         OutputFormat::MiniCpm5Xml => {
             Box::new(minicpm5_xml::MiniCpm5XmlToolParser::new(starts_in_thinking))
         }
+        OutputFormat::MuseGlimmer => Box::new(muse_glimmer_atem::MuseGlimmerAtemParser::new(
+            starts_in_thinking,
+        )),
     }
 }
 
@@ -474,6 +511,47 @@ mod tests {
             Some((None, Some("xhigh")))
         );
         assert_eq!(format.normalize_reasoning_effort("bogus"), None);
+    }
+
+    #[test]
+    fn muse_glimmer_reasoning_effort_and_anthropic_effort_mapping() {
+        let format = OutputFormat::MuseGlimmer;
+        assert_eq!(
+            format.reasoning_efforts(),
+            &["low", "medium", "high", "xhigh"]
+        );
+        for level in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(
+                format.normalize_reasoning_effort(level),
+                Some((None, Some(level))),
+                "native level '{level}' must normalize identically"
+            );
+            assert_eq!(
+                format.normalize_anthropic_effort(level),
+                Some((None, Some(level))),
+                "Anthropic level '{level}' must normalize identically"
+            );
+        }
+        // OpenAI `reasoning_effort` rejects non-native levels cleanly.
+        for rejected in ["none", "off", "no_think", "minimal", "max", "extreme"] {
+            assert_eq!(
+                format.normalize_reasoning_effort(rejected),
+                None,
+                "OpenAI MuseGlimmer must reject '{rejected}'"
+            );
+        }
+        // Anthropic `output_config.effort` maps `"max"` -> `"xhigh"` and rejects others.
+        assert_eq!(
+            format.normalize_anthropic_effort("max"),
+            Some((None, Some("xhigh")))
+        );
+        for rejected in ["none", "off", "no_think", "minimal", "bogus"] {
+            assert_eq!(
+                format.normalize_anthropic_effort(rejected),
+                None,
+                "Anthropic MuseGlimmer must reject '{rejected}'"
+            );
+        }
     }
 
     #[test]

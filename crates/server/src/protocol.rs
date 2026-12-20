@@ -26,6 +26,7 @@ use crate::thinking::{
     ThinkingHistoryPolicy,
 };
 use crate::timing::Timings;
+use crate::video_ingress::{parse_video_url_value, placeholder_visual_part, PendingVideo};
 use crate::Limits;
 
 /// One chat message after validation.
@@ -123,6 +124,8 @@ pub struct ChatRequest {
     pub thinking_budget: Option<usize>,
     /// Whether to preserve prior assistant turns' `reasoning_content`; `Some(false)` prunes them.
     pub preserve_thinking: Option<bool>,
+    /// Video parts (`video_url`) awaiting HTTP fetch + isolated out-of-process decoding.
+    pub(crate) pending_videos: Vec<PendingVideo>,
 }
 
 /// Parse and validate a chat completion request body.
@@ -169,7 +172,8 @@ pub fn parse_chat_request_for_format(
     let messages = object
         .get("messages")
         .ok_or_else(|| ApiError::missing_parameter("messages"))?;
-    let messages = parse_messages(messages)?;
+    let mut pending_videos = Vec::new();
+    let messages = parse_messages(messages, &mut pending_videos)?;
 
     let tools = match object.get("tools") {
         None | Some(Value::Null) => Vec::new(),
@@ -378,6 +382,7 @@ pub fn parse_chat_request_for_format(
         reasoning_effort,
         thinking_budget,
         preserve_thinking,
+        pending_videos,
     })
 }
 
@@ -634,7 +639,10 @@ pub(crate) fn string_field(value: Option<&Value>, field: &str) -> Result<String,
     }
 }
 
-fn parse_messages(value: &Value) -> Result<Vec<ChatMessage>, ApiError> {
+fn parse_messages(
+    value: &Value,
+    pending_videos: &mut Vec<PendingVideo>,
+) -> Result<Vec<ChatMessage>, ApiError> {
     let array = value
         .as_array()
         .ok_or_else(|| ApiError::invalid_value("messages", "'messages' must be an array".into()))?;
@@ -700,7 +708,7 @@ fn parse_messages(value: &Value) -> Result<Vec<ChatMessage>, ApiError> {
         } else {
             None
         };
-        let content = parse_content(message.get("content"), index, role)?;
+        let content = parse_content(message.get("content"), index, role, pending_videos)?;
         let tool_calls = if role == MessageRole::Assistant {
             parse_assistant_tool_calls(message.get("tool_calls"), index, &mut known_tool_call_ids)?
         } else {
@@ -766,6 +774,7 @@ fn parse_content(
     value: Option<&Value>,
     index: usize,
     role: MessageRole,
+    pending_videos: &mut Vec<PendingVideo>,
 ) -> Result<Content, ApiError> {
     let field = format!("messages[{index}].content");
     match value {
@@ -777,7 +786,7 @@ fn parse_content(
             }
         }
         Some(Value::String(text)) => Ok(Content::text(text.clone())),
-        Some(Value::Array(parts)) => parse_content_parts(parts, index, role),
+        Some(Value::Array(parts)) => parse_content_parts(parts, index, role, pending_videos),
         Some(_) => Err(ApiError::invalid_value(
             &field,
             "must be a string or array".into(),
@@ -808,6 +817,7 @@ fn parse_content_parts(
     parts: &[Value],
     index: usize,
     role: MessageRole,
+    pending_videos: &mut Vec<PendingVideo>,
 ) -> Result<Content, ApiError> {
     let array_field = format!("messages[{index}].content");
     if parts.is_empty() {
@@ -890,10 +900,30 @@ fn parse_content_parts(
                     frames,
                 }));
             }
+            "video_url" => {
+                if role != MessageRole::User {
+                    return Err(ApiError::unsupported_parameter(
+                        &type_field,
+                        format!(
+                            "'{type_field}' is not supported on {role:?} messages; visual parts are only accepted on user messages"
+                        ),
+                    ));
+                }
+                let video_url_field = at("video_url");
+                let video_url = object
+                    .get("video_url")
+                    .ok_or_else(|| ApiError::missing_parameter(&video_url_field))?;
+                let source = parse_video_url_value(video_url, &video_url_field)?;
+                pending_videos.push(PendingVideo {
+                    field: video_url_field,
+                    source,
+                });
+                out.push(ContentPart::Visual(placeholder_visual_part()));
+            }
             other => {
                 return Err(ApiError::unsupported_parameter(
                     &type_field,
-                    format!("'{type_field}' = '{other}' is not supported; use 'text', 'image_url' or 'frame_sequence'"),
+                    format!("'{type_field}' = '{other}' is not supported; use 'text', 'image_url', 'frame_sequence' or 'video_url'"),
                 ));
             }
         }
