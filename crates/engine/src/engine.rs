@@ -463,6 +463,15 @@ impl Engine {
                     crate::EngineOpenOptions::default(),
                 );
             }
+            if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
+                return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
             crate::qwen3_5_resident::load(directory, config)
         })
     }
@@ -520,6 +529,15 @@ impl Engine {
                     options,
                 );
             }
+            if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
+                return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    options,
+                );
+            }
             crate::qwen3_5_resident::load_with_full_options(directory, config, None, mlp, options)
         })
     }
@@ -563,6 +581,15 @@ impl Engine {
             }
             if crate::qwen4_resident::is_qwen4_directory(directory) {
                 return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
+                    directory,
+                    config,
+                    cold,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
+                return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
                     directory,
                     config,
                     cold,
@@ -620,6 +647,15 @@ impl Engine {
                 }
                 if crate::qwen4_resident::is_qwen4_directory(directory) {
                     return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
+                        directory,
+                        config,
+                        None,
+                        pressure_for_resident,
+                        crate::EngineOpenOptions::default(),
+                    );
+                }
+                if crate::muse_glimmer_resident::is_muse_glimmer_directory(directory) {
+                    return crate::muse_glimmer_resident::load_muse_glimmer_with_pressure_and_options(
                         directory,
                         config,
                         None,

@@ -162,6 +162,36 @@ impl ThinkingBoundary {
         })
     }
 
+    /// Resolve a `ThinkingBoundary` for `MuseGlimmer` recipient-channel thinking
+    /// (`to=self<|message|>...<|eom|>`).
+    ///
+    /// Generation prompts end at `<|start|>assistant`, so generation starts
+    /// outside thinking (`starts_in_thinking_by_default = false`) and enters
+    /// thinking once `open_tokens` (`to=self<|message|>`) is emitted. When the
+    /// thinking budget expires while inside `to=self`, `close_inject_tokens`
+    /// (`<|eom|><|start|>assistant to=user<|message|>`) closes the reasoning
+    /// channel cleanly and transitions directly into the user-facing channel.
+    pub fn from_muse_glimmer(
+        open_tokens: Vec<u32>,
+        eom_id: u32,
+        close_inject_tokens: Vec<u32>,
+    ) -> Option<Self> {
+        if open_tokens.is_empty() {
+            return None;
+        }
+        let inject = if close_inject_tokens.is_empty() {
+            vec![eom_id]
+        } else {
+            close_inject_tokens
+        };
+        Some(Self {
+            open_tokens,
+            close_tokens: vec![eom_id],
+            close_inject_tokens: inject,
+            starts_in_thinking_by_default: false,
+        })
+    }
+
     /// Determine whether generation starts inside thinking for `prompt_tokens`.
     ///
     /// Handles:

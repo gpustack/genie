@@ -44,6 +44,7 @@ Usage: genie <command> [options]
 Commands:
   plan       Inspect host UMA and recommend optimal model runtime config
   generate   Run a single text or multimodal completion
+  eval-ppl   Evaluate teacher-forced perplexity over a text corpus
   transcribe Run offline speech transcription or forced alignment
   serve      Serve OpenAI and Anthropic HTTP APIs (supports empty boot)
   start      Install and start Genie as a background macOS LaunchAgent
@@ -546,10 +547,27 @@ genie transcribe (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                            <text> and emit alignment JSON (skips the decoder)
 ";
 
+const EVAL_PPL_USAGE: &str = "\
+genie eval-ppl (<model-dir-or-hf> | --model <dir> | --model-hf <owner/repo[/subdir][@rev]>)
+               --corpus <path> [--max-tokens <n>] [--kv-format <bf16|int8|fp32>]
+
+  Compute teacher-forced negative log-likelihood and perplexity over a UTF-8
+  text corpus and print one JSON line to stdout:
+    {\"perplexity\": <f64>, \"token_count\": <usize>, \"mean_nll\": <f64>}
+
+  <model-dir-or-hf>        local checkpoint directory or Hugging Face repo spec
+  --model <dir>            local checkpoint directory
+  --model-hf <repo>        Hugging Face Hub repo (`owner/repo[/subdir][@rev]`)
+  --corpus <path>          UTF-8 text file evaluated with teacher forcing
+  --max-tokens <n>         optional maximum tokenized corpus length (>= 2)
+  --kv-format <fmt>        global KV cache precision: bf16 (default), int8, or fp32
+";
+
 fn subcommand_usage(name: &str) -> Option<&'static str> {
     match name {
         "plan" => Some(PLAN_USAGE),
         "generate" => Some(GENERATE_USAGE),
+        "eval-ppl" => Some(EVAL_PPL_USAGE),
         "transcribe" => Some(TRANSCRIBE_USAGE),
         "serve" => Some(SERVE_USAGE),
         "start" => Some(START_USAGE),
@@ -565,6 +583,11 @@ fn subcommand_usage(name: &str) -> Option<&'static str> {
 }
 
 fn main() -> ExitCode {
+    // Out-of-process isolated macOS AVFoundation video decode helper:
+    // intercept BEFORE logging, tokio, or Metal initialization.
+    if std::env::args().nth(1).as_deref() == Some(video::HELPER_SUBCOMMAND) {
+        return ExitCode::from(video::run_helper_stdio() as u8);
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
@@ -990,6 +1013,11 @@ fn is_clover_model(directory: &Path) -> bool {
     engine::is_clover_directory(directory)
 }
 
+/// Detect whether `directory/config.json` declares a `muse_glimmer` checkpoint.
+fn is_muse_glimmer_model(directory: &Path) -> bool {
+    engine::is_muse_glimmer_directory(directory)
+}
+
 /// Detect whether `directory/config.json` declares an `Inkling2Loop` checkpoint.
 fn is_inkling2_model(directory: &Path) -> bool {
     let Ok(doc) = std::fs::read_to_string(directory.join("config.json")) else {
@@ -1035,6 +1063,37 @@ fn probe_auto_context_input(
         .ok()
         .map(|device| device.recommended_max_working_set_bytes())
         .unwrap_or_else(|| ((u128::from(total_uma_bytes) * 3) / 4) as u64);
+
+    if is_muse_glimmer_model(model_dir) {
+        let cfg = muse_glimmer::MuseGlimmerConfig::from_dir(model_dir)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let tc = &cfg.text_config;
+        let model_weight_bytes = directory_weight_bytes(model_dir);
+        let drafter_weight_bytes = drafter_dir.map_or(0, directory_weight_bytes);
+        let swa_ring_cap = (tc.sliding_window + muse_glimmer::DEFAULT_MAX_BATCH_TOKENS) as u64;
+        let swa_bytes_per_layer = swa_ring_cap
+            .saturating_mul(tc.kv_dim() as u64)
+            .saturating_mul(2)
+            .saturating_mul(2);
+        return Ok(AutoContextInput {
+            total_uma_bytes,
+            working_set_bytes,
+            model_weight_bytes,
+            drafter_weight_bytes,
+            max_position_embeddings: tc.max_position_embeddings,
+            full_attention_layers: tc.global_layer_count(),
+            kv_heads: tc.num_key_value_heads,
+            head_dim: tc.head_dim,
+            kv_format,
+            gdn_layers: tc.local_layer_count(),
+            gdn_state_bytes_per_layer: swa_bytes_per_layer,
+            concurrency,
+            prefix_cache_enabled,
+            mode,
+            expert_streaming_expected: false,
+            lookup_window_tokens,
+        });
+    }
 
     if is_clover_model(model_dir) {
         let cfg = clover::CloverMoeConfig::from_dir(model_dir)
@@ -1766,6 +1825,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if first == "plan" {
         return plan_command(&arguments[1..]);
     }
+    if first == "eval-ppl" {
+        return eval_ppl_command(&arguments[1..]);
+    }
     if first == "transcribe" {
         return transcribe_command(&arguments[1..]);
     }
@@ -1838,7 +1900,10 @@ fn run(arguments: &[String]) -> Result<(), String> {
         for line in plan_visuals(&options.visuals, patch_geometry(&model_dir)?)? {
             eprintln!("genie: {line}");
         }
-        if !is_hy4_flash_model(&model_dir) && !is_qwen4_model(&model_dir) {
+        if !is_hy4_flash_model(&model_dir)
+            && !is_qwen4_model(&model_dir)
+            && !is_muse_glimmer_model(&model_dir)
+        {
             return Err(refuse_visual_inference());
         }
         if is_hy4_flash_model(&model_dir)
@@ -1854,7 +1919,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         }
     }
 
-    if is_qwen4_model(&model_dir) {
+    if is_qwen4_model(&model_dir) || is_muse_glimmer_model(&model_dir) {
         let spec_config = options
             .speculative
             .clone()
@@ -2261,6 +2326,12 @@ fn stop_tokens(directory: &std::path::Path) -> std::collections::BTreeSet<u32> {
                 ids.extend(config.eos_token_ids);
                 ids.extend(config.text.eos_token_ids);
             }
+        } else if is_muse_glimmer_model(directory) {
+            if let Ok(config) = muse_glimmer::MuseGlimmerConfig::from_dir(directory) {
+                ids.extend(config.text_config.eos_token_ids);
+                ids.extend(config.generation_config.resolved_eos_token_ids());
+                ids.remove(&muse_glimmer::EOM_TOKEN_ID);
+            }
         } else if is_inkling2_model(directory) {
             if let Ok(config) = inkling2::Inkling2Config::from_json(&document) {
                 ids.extend(config.stop_ids());
@@ -2353,7 +2424,7 @@ fn generate_via_engine(
                     }));
                 }
                 VisualInputKind::Frames => {
-                    if !is_qwen4_model(model_dir) {
+                    if !is_qwen4_model(model_dir) && !is_muse_glimmer_model(model_dir) {
                         eng.shutdown();
                         return Err(
                             "only --image inputs are supported for multimodal generation on this model"
@@ -4189,6 +4260,24 @@ struct ProbedSource {
 fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
     let document = std::fs::read_to_string(model.join("config.json"))
         .map_err(|error| format!("cannot read the model's config: {error}"))?;
+    if is_muse_glimmer_model(model) {
+        let cfg = muse_glimmer::MuseGlimmerConfig::from_dir(model)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let declared = cfg.vision_config.ok_or_else(|| {
+            "the model's visual surface refuses: language-model-only checkpoint has no vision_config"
+                .to_string()
+        })?;
+        let edge = |name: &str, value: usize| {
+            u32::try_from(value)
+                .map_err(|_| format!("the surface's {name} {value} does not fit u32"))
+        };
+        return PatchGeometry::new(
+            edge("patch_size", declared.patch_size)?,
+            edge("patch_temporal", declared.patch_temporal)?,
+            edge("merge_size", declared.merge_size)?,
+        )
+        .map_err(|error| format!("the model's patch geometry refuses: {error}"));
+    }
     if is_qwen4_model(model) {
         let cfg = qwen4::Qwen4Config::from_dir(model)
             .map_err(|error| format!("cannot use the model's config: {error}"))?;
@@ -4863,6 +4952,197 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
     } else {
         print!("{}", planner::format_plan_report(&plan, &cli_source_flags));
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EvalPplOptions {
+    model: ModelSource,
+    corpus: PathBuf,
+    max_tokens: Option<usize>,
+    kv_format: KvFormat,
+}
+
+fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
+    let mut model_sources = ExclusiveSource::default();
+    let mut positional_model: Option<String> = None;
+    let mut corpus: Option<PathBuf> = None;
+    let mut max_tokens: Option<usize> = None;
+    let mut kv_format = KvFormat::Bf16;
+
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let flag = arguments[index].as_str();
+        let value = || {
+            arguments
+                .get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--model" => {
+                model_sources.set_local(PathBuf::from(value()?), true);
+                index += 2;
+            }
+            "--model-hf" => {
+                model_sources.set_hf(value()?, true);
+                index += 2;
+            }
+            "--corpus" => {
+                corpus = Some(PathBuf::from(value()?));
+                index += 2;
+            }
+            "--max-tokens" => {
+                let raw = value()?;
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-tokens '{raw}'"))?;
+                if n < 2 {
+                    return Err("--max-tokens must be at least 2".to_string());
+                }
+                max_tokens = Some(n);
+                index += 2;
+            }
+            "--kv-format" => {
+                kv_format = value()?
+                    .parse::<KvFormat>()
+                    .map_err(|error| format!("--kv-format: {error}"))?;
+                index += 2;
+            }
+            other if !other.starts_with('-') && positional_model.is_none() => {
+                positional_model = Some(other.to_string());
+                index += 1;
+            }
+            other => return Err(format!("unknown option '{other}'\n\n{EVAL_PPL_USAGE}")),
+        }
+    }
+
+    if let Some(pos) = positional_model {
+        let path = PathBuf::from(&pos);
+        if path.is_dir() {
+            model_sources.set_local(path, true);
+        } else if pos.contains('/') {
+            model_sources.set_hf(pos, true);
+        } else {
+            return Err(format!(
+                "'{pos}' is neither an existing local directory nor a Hugging Face repo (`owner/repo`)"
+            ));
+        }
+    }
+
+    let Some(model) =
+        model_sources.resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
+    else {
+        return Err(format!(
+            "a model directory or Hugging Face repo is required\n\n{EVAL_PPL_USAGE}"
+        ));
+    };
+
+    let Some(corpus) = corpus else {
+        return Err(format!("--corpus <path> is required\n\n{EVAL_PPL_USAGE}"));
+    };
+
+    Ok(EvalPplOptions {
+        model,
+        corpus,
+        max_tokens,
+        kv_format,
+    })
+}
+
+fn format_eval_ppl_json(report: &muse_glimmer::PerplexityReport) -> Result<String, String> {
+    if !report.perplexity.is_finite() || report.perplexity <= 0.0 || !report.mean_nll.is_finite() {
+        return Err(format!(
+            "eval-ppl produced invalid non-finite metrics: perplexity={}, mean_nll={}",
+            report.perplexity, report.mean_nll
+        ));
+    }
+    Ok(serde_json::json!({
+        "perplexity": report.perplexity,
+        "token_count": report.token_count,
+        "mean_nll": report.mean_nll,
+    })
+    .to_string())
+}
+
+fn run_eval_ppl_on_dir(
+    model_dir: &Path,
+    corpus_path: &Path,
+    max_tokens: Option<usize>,
+    kv_format: KvFormat,
+) -> Result<muse_glimmer::PerplexityReport, String> {
+    if !is_muse_glimmer_model(model_dir) {
+        return Err(format!(
+            "eval-ppl currently supports muse_glimmer checkpoints; '{}' is not a muse_glimmer model",
+            model_dir.display()
+        ));
+    }
+    let corpus_text = std::fs::read_to_string(corpus_path)
+        .map_err(|err| format!("cannot read corpus '{}': {err}", corpus_path.display()))?;
+    let tokenizer = muse_glimmer::MuseGlimmerTokenizer::open_dir(model_dir)
+        .map_err(|err| format!("cannot load muse_glimmer tokenizer: {err}"))?;
+    let mut tokens = tokenizer
+        .encode(&corpus_text)
+        .map_err(|err| format!("cannot tokenize corpus: {err}"))?;
+    if let Some(limit) = max_tokens {
+        tokens.truncate(limit);
+    }
+    if tokens.len() < 2 {
+        return Err(format!(
+            "corpus '{}' tokenized to {} tokens; at least 2 tokens are required for perplexity",
+            corpus_path.display(),
+            tokens.len()
+        ));
+    }
+    let cfg = muse_glimmer::MuseGlimmerConfig::from_dir(model_dir)
+        .map_err(|err| format!("cannot load muse_glimmer config: {err}"))?;
+    let max_context = tokens
+        .len()
+        .min(cfg.text_config.max_position_embeddings)
+        .max(64);
+    if tokens.len() > max_context {
+        tokens.truncate(max_context);
+    }
+    let max_batch_tokens = muse_glimmer::DEFAULT_MAX_BATCH_TOKENS
+        .min(tokens.len())
+        .max(16);
+    let model = muse_glimmer::MuseGlimmerModel::open(
+        model_dir,
+        muse_glimmer::MuseGlimmerRuntimeOptions {
+            max_context,
+            max_batch_tokens,
+            kv_format,
+            load_vision: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|err| format!("cannot open muse_glimmer model: {err}"))?;
+    model
+        .eval_ppl(&tokens, max_batch_tokens)
+        .map_err(|err| format!("eval-ppl failed: {err}"))
+}
+
+fn eval_ppl_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{EVAL_PPL_USAGE}");
+        return Ok(());
+    }
+    let options = parse_eval_ppl_cli(arguments)?;
+    let (downloaded_model, _) = hub::download_hf_specs_blocking(options.model.hf_spec(), None)
+        .map_err(|e| e.to_string())?;
+    let model_dir = match (&options.model, downloaded_model) {
+        (ModelSource::LocalDir(path), _) => path.clone(),
+        (ModelSource::HfRepo(_), Some(path)) => path,
+        (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
+    };
+    let report = run_eval_ppl_on_dir(
+        &model_dir,
+        &options.corpus,
+        options.max_tokens,
+        options.kv_format,
+    )?;
+    let line = format_eval_ppl_json(&report)?;
+    println!("{line}");
     Ok(())
 }
 
@@ -12171,5 +12451,84 @@ mod tests {
             err.contains("/v1/audio/transcriptions"),
             "refusal must mention HTTP endpoint, got: {err}"
         );
+    }
+
+    #[test]
+    fn parse_eval_ppl_cli_supports_positional_hf_flags_and_validates_bounds() {
+        let dir = TempDir::new("eval_ppl_cli");
+        let corpus = dir.path().join("corpus.txt");
+        std::fs::write(&corpus, "hello world").unwrap();
+
+        let local = parse_eval_ppl_cli(&arguments(&[
+            dir.path().to_str().unwrap(),
+            "--corpus",
+            corpus.to_str().unwrap(),
+            "--max-tokens",
+            "128",
+            "--kv-format",
+            "int8",
+        ]))
+        .expect("positional local dir");
+        assert!(matches!(local.model, ModelSource::LocalDir(_)));
+        assert_eq!(local.corpus, corpus);
+        assert_eq!(local.max_tokens, Some(128));
+        assert_eq!(local.kv_format, KvFormat::Int8);
+
+        let hf = parse_eval_ppl_cli(&arguments(&[
+            "gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic",
+            "--corpus",
+            corpus.to_str().unwrap(),
+        ]))
+        .expect("positional HF repo");
+        assert!(matches!(hf.model, ModelSource::HfRepo(_)));
+        assert_eq!(hf.max_tokens, None);
+        assert_eq!(hf.kv_format, KvFormat::Bf16);
+
+        // Missing --corpus fails cleanly.
+        assert!(parse_eval_ppl_cli(&arguments(&[
+            "gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic",
+        ]))
+        .is_err());
+
+        // --max-tokens < 2 fails cleanly.
+        assert!(parse_eval_ppl_cli(&arguments(&[
+            "gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic",
+            "--corpus",
+            corpus.to_str().unwrap(),
+            "--max-tokens",
+            "1",
+        ]))
+        .is_err());
+
+        // Unsupported model dir fails cleanly in run_eval_ppl_on_dir.
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"qwen3_5"}"#,
+        )
+        .unwrap();
+        let err = run_eval_ppl_on_dir(dir.path(), &corpus, None, KvFormat::Bf16)
+            .expect_err("non-muse_glimmer model must fail cleanly");
+        assert!(err.contains("muse_glimmer"), "unexpected error: {err}");
+
+        // JSON formatter matches tools/bench/bench/perplexity.py schema and rejects NaN.
+        let report = muse_glimmer::PerplexityReport {
+            total_nll: 10.0,
+            token_count: 5,
+            mean_nll: 2.0,
+            perplexity: 2.0f64.exp(),
+        };
+        let line = format_eval_ppl_json(&report).expect("valid JSON line");
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["token_count"], 5);
+        assert!((parsed["mean_nll"].as_f64().unwrap() - 2.0).abs() < 1e-12);
+        assert!((parsed["perplexity"].as_f64().unwrap() - 2.0f64.exp()).abs() < 1e-12);
+
+        let bad_report = muse_glimmer::PerplexityReport {
+            total_nll: f64::NAN,
+            token_count: 5,
+            mean_nll: f64::NAN,
+            perplexity: f64::NAN,
+        };
+        assert!(format_eval_ppl_json(&bad_report).is_err());
     }
 }

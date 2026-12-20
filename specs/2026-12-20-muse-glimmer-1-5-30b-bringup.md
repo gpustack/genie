@@ -331,7 +331,7 @@ Task DAG (Wave 0: `T1`, `T2`, `T4`, `T5` parallel; Wave 1: `T3`, `T6`, `T7`, `T9
       Acceptance: Verify `crates/models/dflash2` loads `meta-models/Muse-Glimmer-1.5-30B-assistant` (`target_layer_ids = [1, 13, 25, 37, 49]`, `num_target_layers = 52`, `sliding_window = 2048`, `block_size = 16`, `mask_token_id = 201818`, `data_base % 16 == 8` aligned fallback) via `TargetVocabInner::Metal` with zero dependency on `muse_glimmer` (`draftEmbeddingNorm = false`, `draftSoftcap = false`). Make `RawConfig`/`RawDflashConfig` fail closed when unsupported or mismatched scoring keys are present, and add draft-logit parity tests against upstream `DFlash2DraftModel`.
       Verify: `cargo test -p dflash2`
 
-- [ ] **T8 · `MuseGlimmerResident`, split-KV prefix cache + ColdTier SWA snapshots, DFlash-2 loop, and CLI/server wiring (`crates/engine`, `crates/genie`)**
+- [x] **T8 · `MuseGlimmerResident`, split-KV prefix cache + ColdTier SWA snapshots, DFlash-2 loop, and CLI/server wiring (`crates/engine`, `crates/genie`)**
       Blocked by: T3, T6, T7
       Owns: `crates/engine/**`, `crates/genie/**`
       Gate: review

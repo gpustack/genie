@@ -169,6 +169,7 @@ pub enum ModelArchitecture {
     MiniCpm5Moe,
     CloverMoe,
     CohereAsrV2,
+    MuseGlimmer,
 }
 
 impl ModelArchitecture {
@@ -181,6 +182,7 @@ impl ModelArchitecture {
             Self::MiniCpm5Moe => "minicpm5_moe",
             Self::CloverMoe => "clover_moe",
             Self::CohereAsrV2 => "cohere_asr_v2",
+            Self::MuseGlimmer => "muse_glimmer",
         }
     }
 
@@ -447,7 +449,7 @@ impl ModelProfile {
                 asr_per_chunk_workspace_bytes = planning.per_chunk_workspace_bytes;
                 asr_per_stream_decoder_bytes = planning.per_stream_decoder_bytes;
             }
-            ModelArchitecture::Qwen35 => {}
+            ModelArchitecture::Qwen35 | ModelArchitecture::MuseGlimmer => {}
         }
 
         resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
@@ -648,7 +650,9 @@ impl ModelProfile {
                         ));
                 asr_per_stream_decoder_bytes = cohere_asr_v2::decoder_fixed_overhead_bytes(&cfg);
             }
-            ModelArchitecture::MiniCpm5Moe | ModelArchitecture::Qwen35 => {}
+            ModelArchitecture::MiniCpm5Moe
+            | ModelArchitecture::Qwen35
+            | ModelArchitecture::MuseGlimmer => {}
         }
 
         resident_weight_bytes = resident_weight_bytes.saturating_add(joint_head_weight_bytes);
@@ -1011,6 +1015,16 @@ pub fn plan_runtime(
             hub::format_bytes(model.self_spec_staging_bytes_per_lane),
         ));
     }
+    if model.architecture == ModelArchitecture::MuseGlimmer {
+        let swa_per_lane =
+            (model.gdn_layers as u64).saturating_mul(model.state_bytes_per_layer(kv_format));
+        rationale.push(format!(
+            "Split KV: {} global NoPE paged layers + {} local SWA rings ({}/lane)",
+            model.full_attention_layers,
+            model.gdn_layers,
+            hub::format_bytes(swa_per_lane),
+        ));
+    }
     if model.kind == ModelKind::Decision {
         rationale.push(format!(
             "Decision model: budgeted {} BF16 JointSchemaHead weights with zero decode/speculator reserves",
@@ -1029,12 +1043,25 @@ pub fn plan_runtime(
 
     let warning = if weights_total > safe_budget {
         let shortfall = weights_total.saturating_sub(safe_budget);
-        Some(format!(
-            "Resident weights ({}) exceed safe UMA budget ({}) by {}; running this model will pressure macOS memory.",
-            hub::format_bytes(weights_total),
-            hub::format_bytes(safe_budget),
-            hub::format_bytes(shortfall),
-        ))
+        if model.architecture == ModelArchitecture::MuseGlimmer
+            && drafter_weight_bytes > 0
+            && effective_weight_bytes <= safe_budget
+        {
+            Some(format!(
+                "Resident weights + drafter ({}) exceed safe UMA budget ({}) by {}; retry with --no-speculative to omit the {} drafter and fit within UMA.",
+                hub::format_bytes(weights_total),
+                hub::format_bytes(safe_budget),
+                hub::format_bytes(shortfall),
+                hub::format_bytes(drafter_weight_bytes),
+            ))
+        } else {
+            Some(format!(
+                "Resident weights ({}) exceed safe UMA budget ({}) by {}; running this model will pressure macOS memory.",
+                hub::format_bytes(weights_total),
+                hub::format_bytes(safe_budget),
+                hub::format_bytes(shortfall),
+            ))
+        }
     } else if !fits_safe_budget {
         Some(format!(
             "Requested configuration peaks at {}, exceeding safe UMA budget ({}).",
@@ -1831,6 +1858,13 @@ fn detect_architecture(config: &Value) -> Result<ModelArchitecture, String> {
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
 
+    if top_type == muse_glimmer::MODEL_TYPE
+        || top_type == muse_glimmer::TEXT_MODEL_TYPE
+        || text_type == muse_glimmer::TEXT_MODEL_TYPE
+        || archs.contains(&muse_glimmer::ARCHITECTURE)
+    {
+        return Ok(ModelArchitecture::MuseGlimmer);
+    }
     if top_type == cohere_asr_v2::MODEL_TYPE || archs.contains(&cohere_asr_v2::ARCHITECTURE) {
         return Ok(ModelArchitecture::CohereAsrV2);
     }
@@ -2174,6 +2208,48 @@ fn build_profile_from_config(
                 gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_state_bytes,
                 self_spec_staging_bytes_per_lane,
+                resident_weight_bytes,
+                joint_head_weight_bytes,
+                disk_backed_weight_bytes,
+                disk_backed_label,
+                non_expert_weight_bytes,
+                routed_expert_weight_bytes,
+                bundled_speculator_bytes,
+                bundled_speculator_label,
+                total_download_bytes,
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
+            })
+        }
+        ModelArchitecture::MuseGlimmer => {
+            let cfg = muse_glimmer::MuseGlimmerConfig::parse_json(config_json)
+                .map_err(|err| format!("cannot parse muse_glimmer config: {err}"))?;
+            let tc = &cfg.text_config;
+            let global_layers = tc.global_layer_count();
+            let local_layers = tc.local_layer_count();
+            // Exact split-KV geometry: ONLY global NoPE layers (13 on 30B) are paged in
+            // `KvPagePool`, while local SWA layers (39 on 30B) use per-sequence BF16 ring
+            // buffers sized `sliding_window + DEFAULT_MAX_BATCH_TOKENS` (~117 MiB/seq on 30B).
+            let swa_ring_cap = (tc.sliding_window + muse_glimmer::DEFAULT_MAX_BATCH_TOKENS) as u64;
+            let swa_bytes_per_layer = swa_ring_cap
+                .saturating_mul(tc.kv_dim() as u64)
+                .saturating_mul(2)
+                .saturating_mul(2);
+            Ok(ModelProfile {
+                source_label,
+                is_remote,
+                kind,
+                architecture,
+                quant_label,
+                max_position_embeddings: tc.max_position_embeddings,
+                full_attention_layers: global_layers,
+                kv_heads: tc.num_key_value_heads,
+                head_dim: tc.head_dim,
+                fixed_kv_bytes_per_token: None,
+                gdn_layers: local_layers,
+                gdn_state_bytes_per_layer_bf16: swa_bytes_per_layer,
+                gdn_state_bytes_per_layer_int8: swa_bytes_per_layer,
+                self_spec_staging_bytes_per_lane: 0,
                 resident_weight_bytes,
                 joint_head_weight_bytes,
                 disk_backed_weight_bytes,
@@ -3615,5 +3691,146 @@ mod tests {
             err.contains("cohere_asr_v2"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn muse_glimmer_split_kv_and_36gb_vs_64gb_feasibility() {
+        let layer_types: Vec<&str> = (0..52)
+            .map(|i| {
+                if (i + 1) % 4 == 0 {
+                    "full_attention"
+                } else {
+                    "sliding_attention"
+                }
+            })
+            .collect();
+        let layer_rope_theta: Vec<f64> = layer_types
+            .iter()
+            .map(|&k| {
+                if k == "full_attention" {
+                    0.0
+                } else {
+                    500_000.0
+                }
+            })
+            .collect();
+        let cfg_json = json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "quantization": { "group_size": 64, "bits": 4, "mode": "affine" },
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "hidden_size": 6656,
+                "intermediate_size": 19968,
+                "num_hidden_layers": 52,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "vocab_size": 202048,
+                "max_position_embeddings": 1048576,
+                "sliding_window": 2048,
+                "layer_types": layer_types,
+                "layer_rope_theta": layer_rope_theta,
+                "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.19611613513818404,
+                "final_logit_softcapping": 20.0,
+                "hidden_activation": "silu",
+                "attention_bias": false,
+                "tie_word_embeddings": false,
+                "bos_token_id": 200000,
+                "eos_token_id": [200001, 200008],
+                "pad_token_id": 200018
+            }
+        })
+        .to_string();
+
+        let spec = hub::parse_hf_repo_spec("gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic")
+            .expect("valid repo spec");
+        // Realistic 4bit-dynamic: ~17.5 GiB text + ~3.6 GiB BF16 vision = ~21.1 GiB, plus 5.16 GiB bundled drafter.
+        let model_bytes = 21 * GIB + 100 * MIB;
+        let drafter_bytes = 5 * GIB + 164 * MIB;
+        let remote = RemoteModelMetadata {
+            spec,
+            config_json: cfg_json,
+            index_json: None,
+            files: vec![
+                RemoteRepoFile {
+                    path: "model-00001.safetensors".to_string(),
+                    size_bytes: model_bytes,
+                },
+                RemoteRepoFile {
+                    path: "speculator/config.json".to_string(),
+                    size_bytes: 1024,
+                },
+                RemoteRepoFile {
+                    path: "speculator/model.safetensors".to_string(),
+                    size_bytes: drafter_bytes,
+                },
+            ],
+            safetensors_headers: HashMap::new(),
+        };
+
+        let profile =
+            ModelProfile::from_remote_metadata(&remote).expect("muse_glimmer remote profile");
+        assert_eq!(profile.architecture, ModelArchitecture::MuseGlimmer);
+        assert_eq!(
+            profile.full_attention_layers, 13,
+            "ONLY 13 global NoPE layers should be paged in KvPagePool, not all 52!"
+        );
+        assert_eq!(profile.gdn_layers, 39, "39 local SWA-2048 ring layers");
+        // 13 * 2 (K+V) * 2 (kv_heads) * 128 (head_dim) * 2 (BF16) = 13,312 bytes/tok (13 KiB/tok).
+        assert_eq!(profile.kv_bytes_per_token(KvFormat::Bf16), 13_312);
+        // 39 local SWA rings at ring_cap = 2048 + 1024 = 3072: 39 * 3 MiB = 117 MiB/seq!
+        let swa_per_seq =
+            (profile.gdn_layers as u64) * profile.state_bytes_per_layer(KvFormat::Bf16);
+        assert_eq!(swa_per_seq, 39 * 3 * MIB);
+        assert_eq!(profile.bundled_speculator_bytes, drafter_bytes);
+
+        // 1. 64 GB Mac: full weights + 5.16 GiB drafter fits comfortably!
+        let host_64g = mock_host(64, true);
+        let plan_64g = plan_runtime(&host_64g, &profile, &PlannerConstraints::default());
+        assert!(
+            plan_64g.fits_safe_budget,
+            "64 GB Mac should fit 4bit-dynamic + drafter cleanly"
+        );
+        assert!(plan_64g.warning.is_none());
+        assert!(
+            plan_64g.context >= 131_072,
+            "64 GB Mac should achieve >= 128k context, got {}",
+            plan_64g.context
+        );
+        assert!(plan_64g
+            .rationale
+            .iter()
+            .any(|r| r.contains("Split KV: 13")));
+
+        // 2. 36 GB Mac WITH drafter: safe budget is ~22.9 GiB, weights + drafter = ~26.3 GiB -> warns with --no-speculative!
+        let host_36g = mock_host(36, false);
+        let plan_36g_with_spec = plan_runtime(&host_36g, &profile, &PlannerConstraints::default());
+        assert!(!plan_36g_with_spec.fits_safe_budget);
+        let warn = plan_36g_with_spec
+            .warning
+            .as_deref()
+            .expect("36 GB Mac with drafter must emit warning");
+        assert!(
+            warn.contains("--no-speculative"),
+            "36 GB warning must recommend --no-speculative, got: {warn}"
+        );
+
+        // 3. 36 GB Mac WITHOUT drafter (--no-speculative): 21.1 GiB fits within ~22.9 GiB safe budget!
+        let constraints_no_spec = PlannerConstraints {
+            speculative_disabled: true,
+            ..Default::default()
+        };
+        let plan_36g_no_spec = plan_runtime(&host_36g, &profile, &constraints_no_spec);
+        assert_eq!(plan_36g_no_spec.drafter_weight_bytes, 0);
+        assert!(
+            plan_36g_no_spec.fits_safe_budget,
+            "36 GB Mac with --no-speculative should fit within safe UMA budget"
+        );
+        assert!(plan_36g_no_spec.warning.is_none());
     }
 }

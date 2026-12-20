@@ -721,6 +721,7 @@ dependencies = [
  "joint_schema",
  "metal",
  "minicpm5",
+ "muse_glimmer",
  "qwen3_5",
  "qwen4",
  "sampling",
@@ -941,6 +942,7 @@ dependencies = [
  "joint_schema",
  "metal",
  "minicpm5",
+ "muse_glimmer",
  "qwen3_5",
  "qwen4",
  "sampling",
@@ -949,6 +951,7 @@ dependencies = [
  "spec",
  "tokio",
  "tokio-util",
+ "video",
  "vision",
 ]
 

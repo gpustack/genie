@@ -35,6 +35,8 @@ pub fn detect_output_format(directory: &std::path::Path) -> server::parsers::Out
         server::parsers::OutputFormat::MiniCpm5Xml
     } else if engine::is_qwen4_directory(directory) {
         server::parsers::OutputFormat::Qwen4
+    } else if engine::is_muse_glimmer_directory(directory) {
+        server::parsers::OutputFormat::MuseGlimmer
     } else {
         server::parsers::OutputFormat::QwenXml
     }
@@ -922,6 +924,27 @@ mod tests {
         assert_eq!(
             detect_output_format(&dir),
             server::parsers::OutputFormat::QwenXml
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_glimmer_directory_selects_muse_glimmer_output_format() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-adapter-muse-glimmer-fmt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{"model_type":"muse_glimmer_text"}}"#,
+        )
+        .expect("write muse_glimmer config");
+        assert!(engine::is_muse_glimmer_directory(&dir));
+        assert_eq!(
+            detect_output_format(&dir),
+            server::parsers::OutputFormat::MuseGlimmer
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
