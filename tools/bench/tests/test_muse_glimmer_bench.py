@@ -486,64 +486,72 @@ class MuseGlimmerBenchTests(unittest.TestCase):
         self.assertIsNone(spec.unsupported_engine_reason("splash"))
 
         with tempfile.TemporaryDirectory() as td:
-            home = Path(td) / "bench"
-            # 1. Factory-default Splash INT4-Q4_K GGUF + Genie MLX 4bit-dynamic on AgentX.
-            cfg_gguf = parse_config([
-                "--home", str(home),
-                "--models", "muse-glimmer-1.5-30b",
-                "--engines", "genie,splash",
-                "--suites", "agentx",
-                "--speculative-mode", "on",
-                "--dry-run",
-            ])
-            self.assertEqual(cfg_gguf.splash_model_format, "gguf")
-            model_paths_gguf = prepare_models(cfg_gguf, model=spec)
-            draft_paths_gguf = prepare_drafts(cfg_gguf, model=spec, model_paths=model_paths_gguf)
-            self.assertIsNotNone(model_paths_gguf["genie"])
-            self.assertIsNotNone(model_paths_gguf["splash"])
-            self.assertTrue(str(model_paths_gguf["splash"]).endswith("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
-            # Splash DFlash-2 routes through BF16 drafter (meta-models/Muse-Glimmer-1.5-30B-assistant).
-            self.assertIsNotNone(draft_paths_gguf["splash"])
-            self.assertIn("dflash2-bf16", str(draft_paths_gguf["splash"]))
+            home = (Path(td) / "bench").resolve()
+            hf_env = {
+                "HF_HOME": str(Path(td) / "hf-home"),
+                "HF_HUB_CACHE": str(Path(td) / "hf-hub"),
+            }
+            with mock.patch.dict(os.environ, hf_env):
+                # 1. Factory-default Splash INT4-Q4_K GGUF + Genie MLX 4bit-dynamic on AgentX.
+                cfg_gguf = parse_config([
+                    "--home", str(home),
+                    "--models", "muse-glimmer-1.5-30b",
+                    "--engines", "genie,splash",
+                    "--suites", "agentx",
+                    "--speculative-mode", "on",
+                    "--dry-run",
+                ])
+                self.assertEqual(cfg_gguf.splash_model_format, "gguf")
+                model_paths_gguf = prepare_models(cfg_gguf, model=spec)
+                draft_paths_gguf = prepare_drafts(cfg_gguf, model=spec, model_paths=model_paths_gguf)
+                self.assertIsNotNone(model_paths_gguf["genie"])
+                self.assertIsNotNone(model_paths_gguf["splash"])
+                self.assertTrue(str(model_paths_gguf["genie"]).startswith(str(home)))
+                self.assertTrue(str(model_paths_gguf["splash"]).startswith(str(home)))
+                self.assertTrue(str(model_paths_gguf["splash"]).endswith("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
+                # Splash DFlash-2 routes through BF16 drafter (meta-models/Muse-Glimmer-1.5-30B-assistant).
+                self.assertIsNotNone(draft_paths_gguf["splash"])
+                self.assertIn("dflash2-bf16", str(draft_paths_gguf["splash"]))
 
-            arms = plan_arms(cfg_gguf, spec, model_paths_gguf, draft_paths_gguf)
-            self.assertEqual([(a.engine, a.variant, a.skip_reason) for a in arms], [
-                ("genie", "dflash2", None),
-                ("splash", "dflash2 (always-on)", None),
-            ])
+                arms = plan_arms(cfg_gguf, spec, model_paths_gguf, draft_paths_gguf)
+                self.assertEqual([(a.engine, a.variant, a.skip_reason) for a in arms], [
+                    ("genie", "dflash2", None),
+                    ("splash", "dflash2 (always-on)", None),
+                ])
 
-            # 2. Symmetric same-weight MLX 4bit-dynamic arm for both genie and splash.
-            cfg_mlx = parse_config([
-                "--home", str(home),
-                "--models", "muse-glimmer-1.5-30b",
-                "--engines", "genie,splash",
-                "--suites", "agentx",
-                "--mlx-variant", "4bit-dynamic",
-                "--splash-model-format", "mlx",
-                "--speculative-mode", "on",
-                "--dry-run",
-            ])
-            self.assertEqual(cfg_mlx.splash_model_format, "mlx")
-            model_paths_mlx = prepare_models(cfg_mlx, model=spec)
-            self.assertEqual(model_paths_mlx["genie"], model_paths_mlx["splash"])
-            self.assertIn("mlx-4bit-dynamic", str(model_paths_mlx["splash"]).lower())
+                # 2. Symmetric same-weight MLX 4bit-dynamic arm for both genie and splash.
+                cfg_mlx = parse_config([
+                    "--home", str(home),
+                    "--models", "muse-glimmer-1.5-30b",
+                    "--engines", "genie,splash",
+                    "--suites", "agentx",
+                    "--mlx-variant", "4bit-dynamic",
+                    "--splash-model-format", "mlx",
+                    "--speculative-mode", "on",
+                    "--dry-run",
+                ])
+                self.assertEqual(cfg_mlx.splash_model_format, "mlx")
+                model_paths_mlx = prepare_models(cfg_mlx, model=spec)
+                self.assertEqual(model_paths_mlx["genie"], model_paths_mlx["splash"])
+                self.assertTrue(str(model_paths_mlx["splash"]).startswith(str(home)))
+                self.assertIn("mlx-4bit-dynamic", str(model_paths_mlx["splash"]).lower())
 
-            # Verify Splash server command accepts the MLX directory and BF16 drafter.
-            from bench.engines import BuiltEngine
-            fake_splash = BuiltEngine("splash", Path("/tmp/splash"), Path("/tmp"), "abc123", "1.9.0")
-            cmd, served_id, _ = server_command(
-                fake_splash,
-                model_paths_mlx["splash"],  # type: ignore[arg-type]
-                8090,
-                cfg_mlx,
-                model=spec,
-                draft_path=draft_paths_gguf["splash"],
-                dflash2=True,
-                prefix_cache=True,
-            )
-            self.assertEqual(served_id, "local/muse-glimmer-1.5-30b")
-            self.assertIn("--model-dir", cmd)
-            self.assertIn("--draft-model", cmd)
+                # Verify Splash server command accepts the MLX directory and BF16 drafter.
+                from bench.engines import BuiltEngine
+                fake_splash = BuiltEngine("splash", Path("/tmp/splash"), Path("/tmp"), "abc123", "1.9.0")
+                cmd, served_id, _ = server_command(
+                    fake_splash,
+                    model_paths_mlx["splash"],  # type: ignore[arg-type]
+                    8090,
+                    cfg_mlx,
+                    model=spec,
+                    draft_path=draft_paths_gguf["splash"],
+                    dflash2=True,
+                    prefix_cache=True,
+                )
+                self.assertEqual(served_id, "local/muse-glimmer-1.5-30b")
+                self.assertIn("--model-dir", cmd)
+                self.assertIn("--draft-model", cmd)
 
 
 if __name__ == "__main__":

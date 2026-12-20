@@ -3756,6 +3756,60 @@ pub fn encode_split_rows_5way_f32(
     )
 }
 
+/// Copy the leading `cols` `f32` columns of each row from `src` (`[rows, src_row_stride]`,
+/// both `float4`-aligned) into contiguous `dst` (`[rows, cols]`), reusing
+/// [`SPLIT_ROWS_5WAY_F32_KERNEL`] with `num_outputs = 1` so trailing columns are never read
+/// or written.
+pub fn encode_slice_cols_f32(
+    encoder: &Encoder<'_>,
+    src: &Buffer,
+    dst: &Buffer,
+    rows: usize,
+    src_row_stride: usize,
+    cols: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 || cols == 0 || src_row_stride < cols {
+        return Err(GpuError::Encode(
+            "encode_slice_cols_f32 requires rows > 0, cols > 0, and src_row_stride >= cols".into(),
+        ));
+    }
+    if !cols.is_multiple_of(4) || !src_row_stride.is_multiple_of(4) {
+        return Err(GpuError::Encode(
+            "encode_slice_cols_f32 requires float4-aligned cols and src_row_stride".into(),
+        ));
+    }
+    check_buf_bytes(
+        src,
+        checked_f32_bytes(rows, src_row_stride, "slice_cols src")?,
+        "slice_cols src",
+    )?;
+    check_buf_bytes(
+        dst,
+        checked_f32_bytes(rows, cols, "slice_cols dst")?,
+        "slice_cols dst",
+    )?;
+
+    let total_cols4 = src_row_stride / 4;
+    let end0_4 = cols / 4;
+    let params = SplitRows5Params {
+        rows: rows as u32,
+        total_cols4: total_cols4 as u32,
+        end0_4: end0_4 as u32,
+        end1_4: end0_4 as u32,
+        end2_4: end0_4 as u32,
+        end3_4: end0_4 as u32,
+        num_outputs: 1,
+        pad0: 0,
+    };
+
+    encoder.bind(0, src);
+    for slot in 0..5 {
+        encoder.bind(1 + slot, dst);
+    }
+    encoder.set_bytes(6, params.as_bytes());
+    encoder.dispatch_threadgroups(SPLIT_ROWS_5WAY_F32_KERNEL, end0_4.div_ceil(256), rows, 256)
+}
+
 // ---------------------------------------------------------------------------
 // 5. General-Shape 2D Projections (`Q4G64`, `BF16`, `F32`)
 // ---------------------------------------------------------------------------
@@ -5306,5 +5360,43 @@ mod tests {
             &want,
             "batched GQA BQ=8 MMA vs single-lane FP32 oracle",
         );
+    }
+
+    #[test]
+    fn gpu_slice_cols_f32_copies_leading_columns_only() {
+        let Ok(dev) = Device::open(&[SPLIT_ROWS_5WAY_F32_KERNEL]) else {
+            return;
+        };
+        // Non-multiple-of-1024 `cols` (128 floats => 32 float4 < 256 TG threads) exercises
+        // the `num_outputs == 1 && c4 >= end0_4` guard as well as full-width 4096/8704 rows.
+        for &(rows, src_stride, cols) in &[(5usize, 288usize, 128usize), (4, 8704, 4096)] {
+            let src_host: Vec<f32> = (0..(rows * src_stride))
+                .map(|i| ((i % 997) as f32) * 0.125 - 64.0)
+                .collect();
+            let src = f32_buf(&dev, &src_host);
+            let dst = f32_buf(&dev, &vec![-999.0f32; rows * cols]);
+
+            let enc = dev.encode().expect("encode");
+            encode_slice_cols_f32(&enc, &src, &dst, rows, src_stride, cols).expect("slice_cols");
+            enc.finish().expect("finish");
+
+            let got = dst.read_f32().expect("read dst");
+            let mut want = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                want.extend_from_slice(&src_host[r * src_stride..r * src_stride + cols]);
+            }
+            assert_eq!(
+                got, want,
+                "slice_cols mismatch for ({rows}, {src_stride}, {cols})"
+            );
+        }
+
+        // Negative controls: bad alignment or stride < cols must fail before dispatch.
+        let src = f32_buf(&dev, &vec![0.0f32; 64]);
+        let dst = f32_buf(&dev, &vec![0.0f32; 64]);
+        let enc = dev.encode().expect("encode");
+        assert!(encode_slice_cols_f32(&enc, &src, &dst, 1, 16, 20).is_err());
+        assert!(encode_slice_cols_f32(&enc, &src, &dst, 1, 16, 6).is_err());
+        enc.finish().expect("finish");
     }
 }

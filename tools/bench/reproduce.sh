@@ -290,33 +290,33 @@ if [[ "${RUN_SPLASH}" == "1" ]]; then
   MUSE_TEXT_SUITES="prefill,decode,concurrent"
   MUSE_CACHE_SUITES="multiturn,vision"
   MUSE_CONC="2,4"
-  # 4a. --profile splash: genie+df2 (splash config) vs splash factory
+  # 4a. --profile splash: genie+df2 (splash config) vs splash factory (symmetric MLX)
   ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
     --profile splash --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
     --prefix-cache off "${RUN_FLAGS[@]}"
   ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
     --profile splash --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
     --prefix-cache on "${RUN_FLAGS[@]}"
-  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
-    --profile splash --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
-    --prefix-cache off "${RUN_FLAGS[@]}"
-  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
-    --profile splash --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
-    --prefix-cache on "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --splash-model-format mlx \
+    --speculative-mode on --profile splash --suites "${MUSE_TEXT_SUITES}" \
+    --concurrencies "${MUSE_CONC}" --prefix-cache off "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --splash-model-format mlx \
+    --speculative-mode on --profile splash --suites "${MUSE_CACHE_SUITES}" \
+    --concurrencies "${MUSE_CONC}" --prefix-cache on "${RUN_FLAGS[@]}"
 
-  # 4b. --profile genie: genie+df2 factory vs splash+df2 (genie config)
+  # 4b. --profile genie: genie+df2 factory vs splash+df2 (genie config, symmetric MLX)
   ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode both \
     --profile genie --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
     --prefix-cache off "${RUN_FLAGS[@]}"
   ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode both \
     --profile genie --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
     --prefix-cache on "${RUN_FLAGS[@]}"
-  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
-    --profile genie --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
-    --prefix-cache off "${RUN_FLAGS[@]}"
-  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
-    --profile genie --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
-    --prefix-cache on "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --splash-model-format mlx \
+    --speculative-mode on --profile genie --suites "${MUSE_TEXT_SUITES}" \
+    --concurrencies "${MUSE_CONC}" --prefix-cache off "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --splash-model-format mlx \
+    --speculative-mode on --profile genie --suites "${MUSE_CACHE_SUITES}" \
+    --concurrencies "${MUSE_CONC}" --prefix-cache on "${RUN_FLAGS[@]}"
 
   # 4c. Optional AgentX coding replay (128K, c = 2)
   if [[ "${RUN_AGENTX}" == "1" ]]; then
@@ -329,11 +329,11 @@ if [[ "${RUN_SPLASH}" == "1" ]]; then
     )
     ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
       --profile splash "${MUSE_AGENTX_FLAGS[@]}"
-    ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
-      --profile splash "${MUSE_AGENTX_FLAGS[@]}"
+    ${BENCH} --model muse-glimmer-1.5-30b --engines splash --splash-model-format mlx \
+      --speculative-mode on --profile splash "${MUSE_AGENTX_FLAGS[@]}"
     ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
       --profile genie "${MUSE_AGENTX_FLAGS[@]}"
-    ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
-      --profile genie "${MUSE_AGENTX_FLAGS[@]}"
+    ${BENCH} --model muse-glimmer-1.5-30b --engines splash --splash-model-format mlx \
+      --speculative-mode on --profile genie "${MUSE_AGENTX_FLAGS[@]}"
   fi
 fi

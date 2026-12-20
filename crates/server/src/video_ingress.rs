@@ -297,35 +297,44 @@ pub(crate) fn decoded_video_to_visual_part(
     })
 }
 
-/// Check whether the first `<= max_body_bytes` prefix of an HTTP request body
-/// contains a video-bearing JSON marker (`"video_url"`, `"input_video"`,
-/// `video/mp4`, or `video/quicktime`, matched ASCII case-insensitively).
-fn prefix_indicates_video_payload(prefix: &[u8]) -> bool {
+/// Check whether an HTTP request body contains a video-bearing JSON marker
+/// (`"video_url"`, `"input_video"`, `"video"`, `video/mp4`, or `video/quicktime`,
+/// matched ASCII case-insensitively).
+fn prefix_indicates_video_payload(buf: &[u8]) -> bool {
     const MARKERS: &[&[u8]] = &[
         b"\"video_url\"",
         b"\"input_video\"",
+        b"\"video\"",
         b"video/mp4",
         b"video/quicktime",
     ];
-    MARKERS.iter().any(|marker| {
-        prefix
-            .windows(marker.len())
-            .any(|window| window.eq_ignore_ascii_case(marker))
-    })
+    for (idx, &byte) in buf.iter().enumerate() {
+        if !matches!(byte, b'"' | b'v' | b'V') {
+            continue;
+        }
+        let tail = &buf[idx..];
+        if MARKERS.iter().any(|marker| {
+            tail.len() >= marker.len() && tail[..marker.len()].eq_ignore_ascii_case(marker)
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Stream a generation endpoint request body with a route-scoped two-tier cap:
 ///
 /// 1. Fast `Content-Length` check against `max_video_body_bytes` (`96 MiB`).
-/// 2. Stream up to `max_body_bytes` (`1 MiB` default). If the request finishes
-///    within `max_body_bytes`, return immediately with zero extra scanning.
-/// 3. The moment the stream would cross `max_body_bytes`, inspect the bounded
-///    `<= max_body_bytes` prefix for a video-bearing marker. Non-video bodies
-///    are aborted immediately with `413` naming `max_body_bytes` without ever
-///    buffering past `max_body_bytes`.
-/// 4. Video-bearing bodies may stream up to `max_video_body_bytes` (`96 MiB`),
-///    and callers must perform Phase 3 post-parse structural verification
-///    (`body.len() > max_body_bytes && pending_videos.is_empty()` -> `413`).
+/// 2. Stream up to `max_video_body_bytes` (`96 MiB`) on generation routes so
+///    multi-turn or multi-image requests with `> max_body_bytes` (`1 MiB`) of
+///    leading content before a trailing `video_url` / `input_video` / Anthropic
+///    `video` block are admitted cleanly.
+/// 3. If the completed body exceeds `max_body_bytes` (`1 MiB`), reject
+///    immediately with `413` naming `max_body_bytes` whenever no video-bearing
+///    marker appears anywhere in the payload.
+/// 4. Callers perform fail-closed Phase 3 post-parse structural verification
+///    (`body.len() > max_body_bytes && pending_videos.is_empty()` -> `413`),
+///    while non-generation routes remain capped strictly at `max_body_bytes`.
 pub(crate) async fn read_bounded_generation_body(
     headers: &HeaderMap,
     body: Body,
@@ -346,7 +355,6 @@ pub(crate) async fn read_bounded_generation_body(
 
     let mut stream = body.into_data_stream();
     let mut buf: Vec<u8> = Vec::new();
-    let mut video_budget_granted = false;
 
     while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
     {
@@ -356,26 +364,14 @@ pub(crate) async fn read_bounded_generation_body(
             continue;
         }
         let next_len = buf.len().saturating_add(chunk.len());
-        if !video_budget_granted && next_len > max_body_bytes {
-            // Fill the exact `max_body_bytes` prefix window before checking for
-            // video markers so markers straddling chunk boundaries are seen
-            // while never exceeding `max_body_bytes` for non-video bodies.
-            let take = max_body_bytes.saturating_sub(buf.len());
-            buf.extend_from_slice(&chunk[..take]);
-            if !prefix_indicates_video_payload(&buf) {
-                return Err(ApiError::body_too_large(max_body_bytes));
-            }
-            video_budget_granted = true;
-            if next_len > effective_video_cap {
-                return Err(ApiError::body_too_large(effective_video_cap));
-            }
-            buf.extend_from_slice(&chunk[take..]);
-            continue;
-        }
-        if video_budget_granted && next_len > effective_video_cap {
+        if next_len > effective_video_cap {
             return Err(ApiError::body_too_large(effective_video_cap));
         }
         buf.extend_from_slice(&chunk);
+    }
+
+    if buf.len() > max_body_bytes && !prefix_indicates_video_payload(&buf) {
+        return Err(ApiError::body_too_large(max_body_bytes));
     }
 
     Ok(Bytes::from(buf))
@@ -688,5 +684,78 @@ mod tests {
             recovered.extend_from_slice(&scanline[1..]);
         }
         assert_eq!(recovered, rgb);
+    }
+
+    #[tokio::test]
+    async fn bounded_generation_body_allows_trailing_video_past_max_body_and_rejects_non_video() {
+        let max_body = 1024 * 1024;
+        let max_video = 4 * 1024 * 1024;
+        let leading_text = "x".repeat(max_body + 32_768);
+
+        // 1. > 1 MiB leading text followed by trailing OpenAI `"video_url"` passes.
+        let trailing_video_url = serde_json::to_vec(&json!({
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": leading_text},
+                    {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert!(trailing_video_url.len() > max_body);
+        let ok_url = read_bounded_generation_body(
+            &HeaderMap::new(),
+            Body::from(trailing_video_url.clone()),
+            max_body,
+            max_video,
+        )
+        .await
+        .expect("trailing video_url past 1 MiB must pass");
+        assert_eq!(ok_url.len(), trailing_video_url.len());
+
+        // 2. > 1 MiB leading text followed by trailing Anthropic `"video"` URL block passes.
+        let trailing_anthropic_video = serde_json::to_vec(&json!({
+            "model": "m",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": leading_text},
+                    {"type": "video", "source": {"type": "url", "url": "https://example.com/clip.mov"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert!(trailing_anthropic_video.len() > max_body);
+        let ok_anthropic = read_bounded_generation_body(
+            &HeaderMap::new(),
+            Body::from(trailing_anthropic_video.clone()),
+            max_body,
+            max_video,
+        )
+        .await
+        .expect("trailing Anthropic video block past 1 MiB must pass");
+        assert_eq!(ok_anthropic.len(), trailing_anthropic_video.len());
+
+        // 3. > 1 MiB non-video payload is rejected with 413 naming max_body_bytes.
+        let non_video = serde_json::to_vec(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": leading_text}]
+        }))
+        .unwrap();
+        assert!(non_video.len() > max_body);
+        let err = read_bounded_generation_body(
+            &HeaderMap::new(),
+            Body::from(non_video),
+            max_body,
+            max_video,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, 413);
+        assert_eq!(err.code, "request_too_large");
+        assert!(err.message.contains(&max_body.to_string()));
     }
 }

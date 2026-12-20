@@ -4478,7 +4478,7 @@ struct SplitRows5Params {
     uint pad0;
 };
 
-// Coalesced `float4` row deinterleaver splitting `[rows, total_cols]` into 3 or 5 contiguous outputs.
+// Coalesced `float4` row deinterleaver splitting `[rows, total_cols]` into 1 (leading slice), 3, or 5 contiguous outputs.
 kernel void split_rows_5way_f32(device const float4* src [[buffer(0)]],
                                 device float4* dst0 [[buffer(1)]],
                                 device float4* dst1 [[buffer(2)]],
@@ -4490,7 +4490,7 @@ kernel void split_rows_5way_f32(device const float4* src [[buffer(0)]],
                                 uint tid [[thread_index_in_threadgroup]]) {
     uint c4 = group.x * 256u + tid;
     uint row = group.y;
-    if (c4 >= p.total_cols4 || row >= p.rows) {
+    if (c4 >= p.total_cols4 || row >= p.rows || (p.num_outputs == 1u && c4 >= p.end0_4)) {
         return;
     }
     float4 v = src[ulong(row) * ulong(p.total_cols4) + ulong(c4)];

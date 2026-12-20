@@ -14,7 +14,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -28,8 +27,8 @@ use cache::cold::{
     crc32c, ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, Crc32c, EvictionPolicy,
     NamespaceDigest, RestorePoint, DEFAULT_QUEUE_BYTES,
 };
-use cache::page::{Page, PageBacking, PageRef};
-use cache::{CacheConfig, Namespace, PrefixCache as RadixPrefixCache};
+use cache::page::{Page, PageRef};
+use cache::Namespace;
 use dflash2::model::{BatchDraftLane, DrafterBatchScratch, PendingCommitSpec};
 use dflash2::selector::LookupAcceptance;
 use dflash2::{
@@ -44,7 +43,7 @@ use metal::dflash::{
     DRAFT_AHEAD_PREPARE_KERNEL, DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
     DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
 };
-use metal::kv_pool::{KvFormat, KvPagePool, PhysicalPage, DEFAULT_KV_PAGE_SIZE};
+use metal::kv_pool::{KvFormat, KvPagePool, DEFAULT_KV_PAGE_SIZE};
 use metal::nn::swa_attn::SwaRingDtype;
 use metal::nn::{
     ActivationFormat, Buffer, GpuError, DRAFT_SELECT_MAX_WIDTH, DRAFT_SELECT_TREE_KERNELS,
@@ -314,33 +313,8 @@ fn kv_format_from_u8(raw: u8) -> Result<KvFormat, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Split-KV RadixCache + Versioned SSD ColdTier with SWA-2048 Ring Snapshots
+// Split-KV Prefix Cache + Versioned SSD ColdTier with SWA-2048 Ring Snapshots
 // ---------------------------------------------------------------------------
-
-/// Zero-copy [`PageBacking`] storing a Metal [`PhysicalPage`] (13 global NoPE
-/// layers) inside the shared [`cache::PrefixCache`] radix tree.
-#[derive(Debug)]
-struct MuseGlimmerPageBacking {
-    page: Arc<PhysicalPage>,
-}
-
-impl PageBacking for MuseGlimmerPageBacking {
-    fn len(&self) -> usize {
-        self.page.len()
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        self.page.as_bytes()
-    }
-
-    fn slot_id(&self) -> Option<u32> {
-        Some(self.page.slot_id())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
 
 /// Geometry descriptor verified during versioned ColdTier deserialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -733,9 +707,9 @@ struct MuseGlimmerColdState {
     persisted: HashSet<ColdCheckpointFingerprint>,
 }
 
-/// Split-KV prefix cache combining `cache::PrefixCache` (`RadixPrefixCache` for
-/// the 13 global NoPE paged KV layers), bounded LRU periodic & turn-boundary
-/// 39-layer SWA-2048 ring snapshots, and versioned SSD [`ColdTier`] persistence.
+/// Split-KV prefix cache combining bounded LRU hot-tier checkpoints (sole owner
+/// of cached global NoPE `Arc<PhysicalPage>` handles and 39-layer SWA-2048 ring
+/// snapshots) with versioned SSD [`ColdTier`] persistence.
 struct MuseGlimmerPrefixCache {
     enabled: bool,
     page_size: usize,
@@ -745,9 +719,6 @@ struct MuseGlimmerPrefixCache {
     namespace: Namespace,
     namespace_hash: u64,
     geometry: SplitKvGeometry,
-    epoch: Instant,
-    next_page_id: u64,
-    radix: RadixPrefixCache,
     live_bytes: usize,
     entries: VecDeque<CachedMuseGlimmerEntry>,
     cold: Option<MuseGlimmerColdState>,
@@ -756,7 +727,6 @@ struct MuseGlimmerPrefixCache {
 impl MuseGlimmerPrefixCache {
     fn disabled(geometry: SplitKvGeometry) -> Self {
         let page_size = geometry.page_size.max(1);
-        let cfg = CacheConfig::new(page_size, page_size, 1, 1).expect("valid CacheConfig");
         let ns = Namespace::new(MODEL_TYPE, "disabled", "disabled");
         Self {
             enabled: false,
@@ -767,9 +737,6 @@ impl MuseGlimmerPrefixCache {
             namespace: ns,
             namespace_hash: 0,
             geometry,
-            epoch: Instant::now(),
-            next_page_id: 1,
-            radix: RadixPrefixCache::new(cfg).expect("valid RadixPrefixCache"),
             live_bytes: 0,
             entries: VecDeque::new(),
             cold: None,
@@ -791,10 +758,6 @@ impl MuseGlimmerPrefixCache {
         let hot_budget_bytes = usize::try_from(hot_bytes).unwrap_or(usize::MAX);
         let session_admission_bytes =
             usize::try_from(cfg.admission_session_bytes).unwrap_or(usize::MAX);
-        let cache_cfg = CacheConfig::new(page_size, page_size, hot_bytes, cfg.ttl_ms.max(1))
-            .map_err(|err| EngineError::Model(format!("invalid prefix cache config: {err}")))?;
-        let radix = RadixPrefixCache::new(cache_cfg)
-            .map_err(|err| EngineError::Model(format!("cannot create radix cache: {err}")))?;
 
         let namespace = Namespace::new(model_key, weights_key, layout_key).with_salt(&cfg.salt);
         let namespace_hash = stable_hash64(&cfg.salt, model_key, weights_key, layout_key);
@@ -817,9 +780,6 @@ impl MuseGlimmerPrefixCache {
             namespace,
             namespace_hash,
             geometry,
-            epoch: Instant::now(),
-            next_page_id: 1,
-            radix,
             live_bytes: 0,
             entries: VecDeque::new(),
             cold,
@@ -910,10 +870,6 @@ impl MuseGlimmerPrefixCache {
                 "the cold tier refused an operation: {err}"
             ))),
         }
-    }
-
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn cold_root(&self) -> Option<&Path> {
@@ -1258,10 +1214,10 @@ impl MuseGlimmerPrefixCache {
         }
     }
 
-    /// Insert a checkpoint into both `RadixPrefixCache` (for full global KV pages)
-    /// and the bounded LRU SWA snapshot table, keeping distinct periodic and
-    /// turn-boundary ancestors intact so arbitrary branch points older than the
-    /// SWA window remain restorable.
+    /// Insert a checkpoint into the bounded LRU hot table (sole hot-tier owner
+    /// of cached global `Arc<PhysicalPage>` handles and SWA snapshots), keeping
+    /// distinct periodic and turn-boundary ancestors intact so arbitrary branch
+    /// points older than the SWA window remain restorable.
     fn insert_hot_only(
         &mut self,
         prefix_tokens: Vec<u32>,
@@ -1281,31 +1237,6 @@ impl MuseGlimmerPrefixCache {
             return false;
         }
         self.purge_expired(now);
-
-        // Register full global pages in `RadixPrefixCache` (zero-copy `Arc<PhysicalPage>`).
-        let full_pages = prefix_tokens.len() / self.page_size;
-        if full_pages > 0 && checkpoint.session.global_pages.len() >= full_pages {
-            let mut page_refs = Vec::with_capacity(full_pages);
-            for phys in &checkpoint.session.global_pages[..full_pages] {
-                let pid = self.next_page_id;
-                self.next_page_id = self.next_page_id.saturating_add(1);
-                let backing = Arc::new(MuseGlimmerPageBacking {
-                    page: Arc::clone(phys),
-                });
-                page_refs.push(Page::from_backing(pid, backing));
-            }
-            let _ = self.radix.insert(
-                &self.namespace,
-                &prefix_tokens[..full_pages * self.page_size],
-                &page_refs,
-                None,
-            );
-            drop(self.radix.match_prefix(
-                &self.namespace,
-                &prefix_tokens[..full_pages * self.page_size],
-                self.now_ms(),
-            ));
-        }
 
         // Replace only exact token-sequence duplicates; keep earlier periodic /
         // turn-boundary ancestors so branching older than 2048 tokens hits them!
@@ -1461,7 +1392,6 @@ impl MuseGlimmerPrefixCache {
         if fraction >= 1.0 {
             self.entries.clear();
             self.live_bytes = 0;
-            let _ = self.radix.evict_fraction(1.0);
             return;
         }
         let remove = ((self.entries.len() as f64) * fraction).ceil() as usize;
@@ -1472,7 +1402,6 @@ impl MuseGlimmerPrefixCache {
                     .saturating_sub(evicted.checkpoint.byte_len());
             }
         }
-        let _ = self.radix.evict_fraction(fraction as f32);
     }
 }
 
@@ -6952,6 +6881,132 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&draft_dir);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn muse_glimmer_prefix_cache_releases_physical_pages_on_ttl_budget_and_evict() {
+            use metal::kv_pool::KvPoolLayout;
+            use metal::nn::Device;
+
+            let device = Device::open(&[]).expect("Metal GPU device");
+            let page_size = 32usize;
+            let capacity_pages = 8usize;
+            let layout = KvPoolLayout::new(KvFormat::Bf16, 2, page_size, 2, 128)
+                .expect("valid KvPoolLayout");
+            let kv_pool =
+                KvPagePool::new(&device, layout, capacity_pages).expect("allocate KvPagePool");
+            assert_eq!(kv_pool.free_pages(), capacity_pages);
+
+            let geometry = SplitKvGeometry {
+                global_layers: 2,
+                local_layers: 2,
+                page_size,
+                kv_format: KvFormat::Bf16,
+                swa_dtype: SwaRingDtype::Bf16,
+                swa_ring_capacity: 64,
+                kv_heads: 2,
+                head_dim: 128,
+                sliding_window: 64,
+                drafter_tag: None,
+            };
+
+            let make_ckpt = |tokens: &[u32], pages: usize, swa_pad: usize| {
+                let mut global_pages = Vec::with_capacity(pages);
+                for _ in 0..pages {
+                    global_pages.push(Arc::new(kv_pool.allocate().expect("allocate page")));
+                }
+                Arc::new(MuseGlimmerCachedCheckpoint {
+                    tokens: tokens.to_vec(),
+                    session: MuseGlimmerSessionSnapshot {
+                        seq_len: tokens.len(),
+                        global_pages,
+                        swa_ring_capacity: 64,
+                        swa_dtype: SwaRingDtype::Bf16,
+                        swa_k_bytes: vec![vec![0u8; swa_pad]; 2],
+                        swa_v_bytes: vec![vec![0u8; swa_pad]; 2],
+                    },
+                    drafter: None,
+                    drafter_tag: None,
+                })
+            };
+
+            // 1. TTL expiry releases every cached PhysicalPage back to KvPagePool immediately.
+            let page_bytes = layout.slot_bytes() as u64;
+            let mut pcfg = test_prefix_cache_config(page_size, "page-release-ttl", None);
+            pcfg.ttl_ms = 50;
+            pcfg.hot_bytes = page_bytes * 6;
+            pcfg.admission_session_bytes = page_bytes * 6;
+
+            let mut cache = MuseGlimmerPrefixCache::open(
+                &pcfg,
+                None,
+                true,
+                "muse_glimmer",
+                "w",
+                "l",
+                geometry.clone(),
+            )
+            .expect("open prefix cache");
+
+            let t0 = Instant::now();
+            let toks_a: Vec<u32> = (1..=64).collect();
+            let ckpt_a = make_ckpt(&toks_a, 2, 1024);
+            assert!(cache.insert_hot_only(toks_a, ckpt_a, true, t0));
+            assert_eq!(kv_pool.free_pages(), capacity_pages - 2);
+
+            cache.purge_expired(t0 + Duration::from_millis(100));
+            assert_eq!(
+                kv_pool.free_pages(),
+                capacity_pages,
+                "TTL expiry must release all PhysicalPage handles back to KvPagePool"
+            );
+            assert_eq!(cache.live_bytes, 0);
+
+            // 2. Hot-budget eviction inside insert_hot_only releases displaced PhysicalPages
+            //    immediately even when SWA bytes push live_bytes over hot_budget_bytes.
+            let ckpt_b = make_ckpt(&(100..164).collect::<Vec<_>>(), 2, 2048);
+            let ckpt_b_bytes = ckpt_b.byte_len() as u64;
+            let mut budget_cfg = test_prefix_cache_config(page_size, "page-release-budget", None);
+            budget_cfg.ttl_ms = 60_000;
+            // Tight enough to hold exactly one checkpoint, never two.
+            budget_cfg.hot_bytes = ckpt_b_bytes + 128;
+            budget_cfg.admission_session_bytes = ckpt_b_bytes + 128;
+
+            let mut budget_cache = MuseGlimmerPrefixCache::open(
+                &budget_cfg,
+                None,
+                true,
+                "muse_glimmer",
+                "w",
+                "l",
+                geometry,
+            )
+            .expect("open budget prefix cache");
+
+            assert!(budget_cache.insert_hot_only((100..164).collect(), ckpt_b, false, t0,));
+            assert_eq!(kv_pool.free_pages(), capacity_pages - 2);
+
+            let ckpt_c = make_ckpt(&(200..264).collect::<Vec<_>>(), 2, 2048);
+            assert!(budget_cache.insert_hot_only(
+                (200..264).collect(),
+                ckpt_c,
+                true,
+                t0 + Duration::from_millis(10),
+            ));
+            assert_eq!(
+                kv_pool.free_pages(),
+                capacity_pages - 2,
+                "evicting older entry during insert_hot_only must return its PhysicalPages immediately"
+            );
+
+            // 3. evict_fraction(1.0) returns all remaining pages to full pool capacity.
+            budget_cache.evict_fraction(1.0);
+            assert_eq!(
+                kv_pool.free_pages(),
+                capacity_pages,
+                "evict_fraction(1.0) must return KvPagePool to full capacity"
+            );
+            assert_eq!(budget_cache.live_bytes, 0);
         }
     }
 }

@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use blocks::{norm_weight_centering_warning, NormWeightCentering};
 use metal::ane_ffn::QuantizedTriple;
@@ -262,11 +262,26 @@ impl MuseGlimmerWeights {
                         "model.safetensors.index.json missing weight_map object".into(),
                     )
                 })?;
-            let mut unique: Vec<String> = weight_map
-                .values()
-                .filter_map(JsonValue::as_str)
-                .map(str::to_string)
-                .collect();
+            let mut unique: Vec<String> = Vec::with_capacity(weight_map.len());
+            for (tensor_name, val) in weight_map {
+                let rel = val.as_str().ok_or_else(|| {
+                    MuseGlimmerWeightError::InvalidSafetensors(format!(
+                        "model.safetensors.index.json weight_map entry '{tensor_name}' must be a string"
+                    ))
+                })?;
+                let rel_path = Path::new(rel);
+                if rel.is_empty()
+                    || rel_path.is_absolute()
+                    || !rel_path
+                        .components()
+                        .all(|component| matches!(component, Component::Normal(_)))
+                {
+                    return Err(MuseGlimmerWeightError::InvalidSafetensors(format!(
+                        "model.safetensors.index.json weight_map entry '{tensor_name}' has invalid relative shard path '{rel}'"
+                    )));
+                }
+                unique.push(rel.to_string());
+            }
             unique.sort();
             unique.dedup();
             if unique.is_empty() {
@@ -274,7 +289,21 @@ impl MuseGlimmerWeights {
                     "model.safetensors.index.json weight_map is empty".into(),
                 ));
             }
-            unique.into_iter().map(|rel| dir.join(rel)).collect()
+            let canon_dir = fs::canonicalize(dir).ok();
+            let mut resolved = Vec::with_capacity(unique.len());
+            for rel in unique {
+                let joined = dir.join(&rel);
+                if let (Some(root_canon), Ok(shard_canon)) = (&canon_dir, fs::canonicalize(&joined))
+                {
+                    if !shard_canon.starts_with(root_canon) {
+                        return Err(MuseGlimmerWeightError::InvalidSafetensors(format!(
+                            "model.safetensors.index.json shard path '{rel}' escapes checkpoint directory"
+                        )));
+                    }
+                }
+                resolved.push(joined);
+            }
+            resolved
         } else {
             let single = dir.join("model.safetensors");
             if single.is_file() {
@@ -1725,6 +1754,50 @@ mod tests {
         // Detected OneCentered with realistic ~0.87 pre-folded Muse Glimmer norms -> no warning.
         let ok = check_layer_norm_centering(NormWeightCentering::OneCentered, &[0.52, 0.95, 1.20]);
         assert!(ok.is_none());
+    }
+
+    #[test]
+    fn index_weight_map_rejects_traversal_absolute_and_non_string_paths() {
+        for (label, index_json) in [
+            (
+                "parent_traversal",
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": "../escape.safetensors"}}"#,
+            ),
+            (
+                "nested_parent_traversal",
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": "sub/../../escape.safetensors"}}"#,
+            ),
+            (
+                "current_dir_segment",
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": "./model.safetensors"}}"#,
+            ),
+            (
+                "absolute_path",
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": "/etc/passwd"}}"#,
+            ),
+            (
+                "empty_path",
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": ""}}"#,
+            ),
+            (
+                "non_string_number",
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": 42}}"#,
+            ),
+            (
+                "non_string_null",
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": null}}"#,
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            fs::write(dir.path().join("model.safetensors.index.json"), index_json)
+                .expect("write index");
+            let err = MuseGlimmerWeights::open_dir(dir.path())
+                .expect_err(&format!("case '{label}' must be rejected"));
+            assert!(
+                matches!(err, MuseGlimmerWeightError::InvalidSafetensors(_)),
+                "case '{label}' expected InvalidSafetensors, got {err:?}"
+            );
+        }
     }
 
     #[cfg(feature = "device-tests")]

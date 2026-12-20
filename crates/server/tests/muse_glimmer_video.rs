@@ -800,32 +800,38 @@ async fn route_scoped_96mib_video_body_cap_preserves_1mib_non_video_cap() {
         );
     }
 
-    // 2. Smuggled 1.5 MiB non-video JSON containing `"video_url"` in prose text
-    //    is caught by Phase 3 post-parse structural check and rejected at 1 MiB (413).
-    let smuggled = format!(
-        "mentions \"video_url\" and video/mp4 {}",
-        "a".repeat(1_500_000)
-    );
-    let (status, body) = send(
-        &app,
-        post_json(
-            "/v1/chat/completions",
-            &json!({"model": MODEL, "messages": [{"role": "user", "content": smuggled}]}),
+    // 2. Smuggled 1.5 MiB non-video JSON containing `"video_url"` or `"video"` in
+    //    prose text is caught by Phase 3 post-parse structural check and rejected at 1 MiB (413).
+    for smuggled in [
+        format!(
+            "mentions \"video_url\" and video/mp4 {}",
+            "a".repeat(1_500_000)
         ),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "smuggled body={body}"
-    );
-    assert_eq!(body["error"]["code"], "request_too_large");
+        format!("{} mentions \"video\" at the end", "a".repeat(1_500_000)),
+    ] {
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/v1/chat/completions",
+                &json!({"model": MODEL, "messages": [{"role": "user", "content": smuggled}]}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "smuggled body={body}"
+        );
+        assert_eq!(body["error"]["code"], "request_too_large");
+    }
 
-    // 3. Genuine > 1 MiB (~1.6 MiB base64) video-bearing request succeeds across all endpoints!
+    // 3. Genuine > 1 MiB (~1.6 MiB base64) video-bearing request succeeds across all endpoints,
+    //    including when > 1 MiB of leading text precedes the trailing video block!
     let mut big_mp4 = vec![0, 0, 0, 20];
     big_mp4.extend_from_slice(b"ftypisom\0\0\0\0isom");
     big_mp4.resize(1_200_000, 0x11);
-    let data_uri = format!("data:video/mp4;base64,{}", b64_encode(&big_mp4));
+    let big_mp4_b64 = b64_encode(&big_mp4);
+    let data_uri = format!("data:video/mp4;base64,{big_mp4_b64}");
     let (status, body) = send(
         &app,
         post_json(
@@ -834,7 +840,10 @@ async fn route_scoped_96mib_video_body_cap_preserves_1mib_non_video_cap() {
                 "model": MODEL,
                 "messages": [{
                     "role": "user",
-                    "content": [{"type": "video_url", "video_url": {"url": data_uri}}]
+                    "content": [
+                        {"type": "text", "text": big_text},
+                        {"type": "video_url", "video_url": {"url": data_uri}}
+                    ]
                 }]
             }),
         ),
@@ -843,7 +852,31 @@ async fn route_scoped_96mib_video_body_cap_preserves_1mib_non_video_cap() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "1.6 MiB video request should succeed: {body}"
+        "trailing video_url past > 1 MiB leading text should succeed: {body}"
+    );
+
+    let (status, body) = send(
+        &app,
+        post_json(
+            "/v1/messages",
+            &json!({
+                "model": MODEL,
+                "max_tokens": 64,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": big_text},
+                        {"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": big_mp4_b64}}
+                    ]
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "trailing Anthropic video block past > 1 MiB leading text should succeed: {body}"
     );
 
     // Also passes on `/v1/messages/count_tokens`.
