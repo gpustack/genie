@@ -24,8 +24,9 @@ use metal::nn::{
 use thiserror::Error;
 
 use crate::alignment::{
-    align_chunk_mapped_gathered, align_text_across_chunks_mapped_gathered, build_segments,
-    collect_unique_ctc_classes, round_2dp, SegmentTimestamp, WordTimestamp,
+    align_chunk_mapped_gathered, align_text_across_chunks_mapped_gathered,
+    build_segments_from_chunks, collect_unique_ctc_classes, round_2dp, ChunkSegmentInput,
+    SegmentTimestamp, WordTimestamp,
 };
 use crate::config::{
     CohereAsrV2Config, CohereAsrV2GenerationConfig, CohereAsrV2ProcessorConfig, CohereConfigError,
@@ -560,6 +561,7 @@ impl CohereAsrV2Model {
         };
 
         let mut chunk_texts: Vec<String> = Vec::with_capacity(chunks.len());
+        let mut chunk_words_list: Vec<Vec<WordTimestamp>> = Vec::with_capacity(chunks.len());
         let mut all_words: Vec<WordTimestamp> = Vec::new();
         let mut first_alignment_error: Option<String> = None;
 
@@ -661,6 +663,7 @@ impl CohereAsrV2Model {
                 for (local_idx, (chunk, mapped_opt)) in
                     batch_chunks.iter().zip(mapped_items).enumerate()
                 {
+                    let mut this_chunk_words = Vec::new();
                     if let Some(mapped) = mapped_opt {
                         let bnd_slice = bnd_host.as_ref().map(|all| all[local_idx].as_slice());
                         let lp_slice = gathered_per_chunk
@@ -683,10 +686,14 @@ impl CohereAsrV2Model {
                         for mut w in aln.words {
                             w.start = round_2dp(offset + w.start);
                             w.end = round_2dp(offset + w.end);
-                            all_words.push(w);
+                            all_words.push(w.clone());
+                            this_chunk_words.push(w);
                         }
                     }
+                    chunk_words_list.push(this_chunk_words);
                 }
+            } else {
+                chunk_words_list.resize_with(chunk_words_list.len() + batch_chunks.len(), Vec::new);
             }
             chunk_texts.extend(decoded_texts);
         }
@@ -694,7 +701,20 @@ impl CohereAsrV2Model {
         let refs: Vec<&str> = chunk_texts.iter().map(String::as_str).collect();
         let full_text = join_chunk_texts(&refs, opts.language.as_deref());
         let segments = if opts.include_segments {
-            build_segments(
+            let seg_inputs: Vec<ChunkSegmentInput<'_>> = chunks
+                .iter()
+                .zip(chunk_texts.iter())
+                .zip(chunk_words_list.iter())
+                .map(|((chunk, text), cw)| ChunkSegmentInput {
+                    text: text.as_str(),
+                    start_secs: chunk.timestamp_offset_secs,
+                    end_secs: chunk.timestamp_offset_secs
+                        + (chunk.sample_count as f64) / sample_rate,
+                    words: cw.as_slice(),
+                })
+                .collect();
+            build_segments_from_chunks(
+                &seg_inputs,
                 &all_words,
                 &full_text,
                 opts.language.as_deref(),
@@ -826,6 +846,10 @@ impl CohereAsrV2Model {
             .iter()
             .map(|&n| Vec::with_capacity(n))
             .collect();
+        let mut per_req_chunk_words: Vec<Vec<Vec<WordTimestamp>>> = chunk_counts
+            .iter()
+            .map(|&n| Vec::with_capacity(n))
+            .collect();
         let mut per_req_words: Vec<Vec<WordTimestamp>> = vec![Vec::new(); batch.len()];
         let mut per_req_err: Vec<Option<String>> = vec![None; batch.len()];
 
@@ -936,6 +960,7 @@ impl CohereAsrV2Model {
                 for (local_idx, (fc, mapped_opt)) in slice.iter().zip(mapped_items).enumerate() {
                     let req_idx = fc.req_idx;
                     let opts = batch[req_idx].1;
+                    let mut this_chunk_words = Vec::new();
                     if let Some(mapped) = mapped_opt {
                         let bnd_slice = if opts.timestamp_resolution == TimestampResolution::Ms10 {
                             bnd_host.as_ref().map(|all| all[local_idx].as_slice())
@@ -962,9 +987,15 @@ impl CohereAsrV2Model {
                         for mut w in aln.words {
                             w.start = round_2dp(offset + w.start);
                             w.end = round_2dp(offset + w.end);
-                            per_req_words[req_idx].push(w);
+                            per_req_words[req_idx].push(w.clone());
+                            this_chunk_words.push(w);
                         }
                     }
+                    per_req_chunk_words[req_idx].push(this_chunk_words);
+                }
+            } else {
+                for fc in slice {
+                    per_req_chunk_words[fc.req_idx].push(Vec::new());
                 }
             }
 
@@ -974,12 +1005,25 @@ impl CohereAsrV2Model {
         }
 
         let mut results = Vec::with_capacity(batch.len());
-        for (req_idx, &(_, opts)) in batch.iter().enumerate() {
+        for (req_idx, &(req_chunks, opts)) in batch.iter().enumerate() {
             let refs: Vec<&str> = per_req_texts[req_idx].iter().map(String::as_str).collect();
             let text = join_chunk_texts(&refs, opts.language.as_deref());
             let duration_secs = durations[req_idx];
             let segments = if opts.include_segments {
-                build_segments(
+                let seg_inputs: Vec<ChunkSegmentInput<'_>> = req_chunks
+                    .iter()
+                    .zip(per_req_texts[req_idx].iter())
+                    .zip(per_req_chunk_words[req_idx].iter())
+                    .map(|((chunk, chunk_text), cw)| ChunkSegmentInput {
+                        text: chunk_text.as_str(),
+                        start_secs: chunk.timestamp_offset_secs,
+                        end_secs: chunk.timestamp_offset_secs
+                            + (chunk.sample_count as f64) / sample_rate,
+                        words: cw.as_slice(),
+                    })
+                    .collect();
+                build_segments_from_chunks(
+                    &seg_inputs,
                     &per_req_words[req_idx],
                     &text,
                     opts.language.as_deref(),

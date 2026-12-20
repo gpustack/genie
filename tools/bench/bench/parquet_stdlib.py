@@ -1187,20 +1187,25 @@ def read_parquet_metadata(path: Path, *, force_stdlib: bool = False) -> ParquetF
             import pyarrow.parquet as pq  # type: ignore[import-not-found]
 
             pf = pq.ParquetFile(str(file_path))
-            md = pf.metadata
-            rgs = tuple(
-                ParquetRowGroupMeta(
-                    index=i,
-                    num_rows=int(md.row_group(i).num_rows),
-                    total_byte_size=int(md.row_group(i).total_byte_size),
+            try:
+                md = pf.metadata
+                rgs = tuple(
+                    ParquetRowGroupMeta(
+                        index=i,
+                        num_rows=int(md.row_group(i).num_rows),
+                        total_byte_size=int(md.row_group(i).total_byte_size),
+                    )
+                    for i in range(md.num_row_groups)
                 )
-                for i in range(md.num_row_groups)
-            )
-            return ParquetFileMeta(
-                num_rows=int(md.num_rows),
-                column_names=tuple(pf.schema_arrow.names),
-                row_groups=rgs,
-            )
+                return ParquetFileMeta(
+                    num_rows=int(md.num_rows),
+                    column_names=tuple(pf.schema_arrow.names),
+                    row_groups=rgs,
+                )
+            finally:
+                close_fn = getattr(pf, "close", None)
+                if callable(close_fn):
+                    close_fn()
         except ImportError:
             pass
 
@@ -1236,11 +1241,20 @@ def read_parquet_row_group(
             import pyarrow.parquet as pq  # type: ignore[import-not-found]
 
             pf = pq.ParquetFile(str(file_path))
-            if row_group_idx < 0 or row_group_idx >= pf.metadata.num_row_groups:
-                raise IndexError(f"row_group_idx {row_group_idx} out of range")
-            col_list = list(columns) if columns is not None else None
-            table = pf.read_row_group(row_group_idx, columns=col_list)
-            return table.to_pylist()
+            try:
+                if row_group_idx < 0 or row_group_idx >= pf.metadata.num_row_groups:
+                    raise IndexError(f"row_group_idx {row_group_idx} out of range")
+                if columns is not None:
+                    schema_cols = set(pf.schema_arrow.names)
+                    col_list = [c for c in columns if c in schema_cols]
+                else:
+                    col_list = None
+                table = pf.read_row_group(row_group_idx, columns=col_list)
+                return table.to_pylist()
+            finally:
+                close_fn = getattr(pf, "close", None)
+                if callable(close_fn):
+                    close_fn()
         except ImportError:
             pass
 

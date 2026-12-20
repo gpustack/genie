@@ -259,11 +259,14 @@ pub fn decode_audio_owned_with_hint(
             }
         };
 
-        consecutive_resets = 0;
         let total_frames = decoded.frames();
         if total_frames == 0 {
             continue;
         }
+        // Clear reset budget only after a packet yields non-zero decoded frames so a
+        // pathological stream cannot alternate `ResetRequired` and zero-frame packets
+        // to bypass `MAX_CONSECUTIVE_RESETS`.
+        consecutive_resets = 0;
         decoded_packets += 1;
 
         let spec = decoded.spec();

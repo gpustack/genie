@@ -648,13 +648,13 @@ def validate_cohere_asr_v2_output(
                     )
                 else:
                     b_shard, b_dtype, _, b_shape = b_info
-                    if b_dtype != "BF16" or b_shape != (expected_out,):
+                    if b_dtype not in ("BF16", "F32") or b_shape != (expected_out,):
                         findings.append(
                             (
                                 b_shard,
                                 b_key,
                                 f"additive bias has dtype '{b_dtype}' shape {list(b_shape)}, "
-                                f"expected BF16 [{expected_out}]",
+                                f"expected BF16 or F32 [{expected_out}]",
                             )
                         )
 

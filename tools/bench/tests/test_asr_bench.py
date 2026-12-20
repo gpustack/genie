@@ -1207,6 +1207,72 @@ class TestMockServerAndCliWiring(unittest.TestCase):
         self.assertEqual(len(opened), 2)
         self.assertTrue(all(f.closed for f in opened))
 
+    def test_iter_stratified_parquet_rows_intersects_requested_columns_with_schema(self) -> None:
+        class _FakeRG:
+            num_rows = 2
+            total_byte_size = 64
+
+        class _FakeMeta:
+            num_row_groups = 1
+            num_rows = 2
+
+            def row_group(self, idx: int) -> _FakeRG:
+                return _FakeRG()
+
+        class _FakeSchema:
+            names = ("id", "audio", "text")
+
+        class _FakeTable:
+            def __init__(self, rows: list[dict]) -> None:
+                self._rows = rows
+
+            def to_pylist(self) -> list[dict]:
+                return list(self._rows)
+
+        requested_cols: list[list[str] | None] = []
+
+        class _StrictParquetFile:
+            def __init__(self, path: Path) -> None:
+                self.metadata = _FakeMeta()
+                self.schema_arrow = _FakeSchema()
+
+            def read_row_group(self, rg_idx: int, columns: list[str] | None = None) -> _FakeTable:
+                requested_cols.append(columns)
+                if columns is not None:
+                    missing = [c for c in columns if c not in self.schema_arrow.names]
+                    if missing:
+                        raise ValueError(f"ArrowInvalid: unknown columns {missing}")
+                return _FakeTable([{"id": "0", "audio": {}, "text": "hello"}])
+
+            def close(self) -> None:
+                pass
+
+        rows = list(
+            iter_stratified_parquet_rows(
+                [Path("shard.parquet")],
+                columns=("id", "audio", "text", "transcript"),
+                parquet_file_factory=_StrictParquetFile,
+            )
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(requested_cols, [["id", "audio", "text"]])
+
+    def test_accuracy_suites_fail_closed_when_zero_items_graded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BenchConfig(
+                paths=BenchPaths(home=Path(tmp) / "h", repo_root=Path(tmp)),
+                models=(MODEL_CATALOG["cohere-transcribe-2.0"],),
+                engines=("genie",),
+                eval_dataset_dir=Path(tmp) / "empty_datasets",
+                request_timeout_s=5.0,
+            )
+            with self.assertRaisesRegex(RuntimeError, "graded 0 items"):
+                run_open_asr_suite(port=1, model_id="m", config=cfg, subset_shards={})
+            with self.assertRaisesRegex(RuntimeError, "graded 0 items"):
+                run_fleurs_suite(port=1, model_id="m", config=cfg, locale_shards={})
+            with self.assertRaisesRegex(RuntimeError, "graded 0 items"):
+                run_asr_samples_suite(port=1, model_id="m", config=cfg, samples_override=[])
+
 
 if __name__ == "__main__":
     unittest.main()

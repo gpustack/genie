@@ -764,6 +764,28 @@ pub fn align_text_across_chunks_mapped_gathered(
         .map(|&m| m.div_ceil(8))
         .collect();
 
+    for (c_idx, (&lp, &nf)) in chunk_gathered_log_probs
+        .iter()
+        .zip(chunk_enc_frames.iter())
+        .enumerate()
+    {
+        if nf
+            .checked_mul(num_cols)
+            .is_none_or(|needed| lp.len() < needed)
+        {
+            return AlignmentOutcome {
+                words: Vec::new(),
+                unaligned_words: timeable_words(mapped, 0),
+                alignment_error: Some(format!(
+                    "chunk {c_idx} gathered_log_probs length {} < {} * {} frames*classes",
+                    lp.len(),
+                    nf,
+                    num_cols
+                )),
+            };
+        }
+    }
+
     let Some(blank_local_global) = classes.binary_search(&blank_id).ok().map(|i| i as u32) else {
         return AlignmentOutcome {
             words: Vec::new(),
@@ -1382,6 +1404,70 @@ pub fn round_2dp(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Per-chunk transcript and aligned word timestamps for segment assembly.
+#[derive(Debug, Clone)]
+pub struct ChunkSegmentInput<'a> {
+    /// Decoded transcript text for this audio chunk.
+    pub text: &'a str,
+    /// Absolute chunk start timestamp in seconds.
+    pub start_secs: f64,
+    /// Absolute chunk end timestamp in seconds.
+    pub end_secs: f64,
+    /// Timed words aligned within this chunk (already shifted by chunk offset).
+    pub words: &'a [WordTimestamp],
+}
+
+/// Build sentence-punctuated [`SegmentTimestamp`] cues across one or more chunks.
+///
+/// When every non-empty chunk aligned cleanly (or no chunk produced timed words),
+/// delegates directly to [`build_segments`] so cross-chunk sentence grouping is
+/// preserved. When some chunks aligned and another non-empty chunk produced zero
+/// timed words (e.g., partial multi-chunk CTC alignment failure), builds cues per
+/// chunk in chronological order and synthesizes a chunk-bounded fallback segment
+/// so unaligned chunks' transcript text is never dropped from `segments`/`SRT`/`VTT`.
+pub fn build_segments_from_chunks(
+    chunks: &[ChunkSegmentInput<'_>],
+    all_words: &[WordTimestamp],
+    full_text: &str,
+    language: Option<&str>,
+    duration_secs: f64,
+) -> Vec<SegmentTimestamp> {
+    let has_partial_unaligned = !all_words.is_empty()
+        && chunks
+            .iter()
+            .any(|c| !c.text.trim().is_empty() && c.words.is_empty());
+    if !has_partial_unaligned {
+        return build_segments(all_words, full_text, language, duration_secs);
+    }
+
+    let mut segments = Vec::new();
+    for chunk in chunks {
+        let trimmed = chunk.text.trim();
+        if chunk.words.is_empty() {
+            if !trimmed.is_empty() {
+                segments.push(SegmentTimestamp {
+                    id: segments.len(),
+                    start: round_2dp(chunk.start_secs),
+                    end: round_2dp(chunk.end_secs.max(chunk.start_secs)),
+                    text: trimmed.to_owned(),
+                });
+            }
+        } else {
+            let chunk_segs = build_segments(
+                chunk.words,
+                trimmed,
+                language,
+                (chunk.end_secs - chunk.start_secs).max(0.0),
+            );
+            for mut seg in chunk_segs {
+                seg.id = segments.len();
+                segments.push(seg);
+            }
+        }
+    }
+    segments
+}
+
 /// Build sentence-punctuated [`SegmentTimestamp`] cues from timed words.
 pub fn build_segments(
     words: &[WordTimestamp],
@@ -1960,5 +2046,73 @@ mod tests {
         assert_eq!(outcome.words[1].word, "there");
         assert!(outcome.unaligned_words.is_empty());
         assert!(outcome.alignment_error.is_none());
+    }
+
+    #[test]
+    fn align_across_chunks_rejects_truncated_gathered_log_probs_without_panicking() {
+        let cfg = CohereAsrV2ProcessorConfig::default();
+        let mapped = MappedCtcLabels {
+            words: vec!["hi".to_owned(), "there".to_owned()],
+            word_labels: vec![vec![1], vec![2]],
+            labels: vec![1, 2],
+            repeats: 0,
+        };
+        let classes = [0u32, 1, 2];
+        let full_c0 = vec![-1.0_f32; 3 * classes.len()];
+        let truncated_c1 = vec![-1.0_f32; 2]; // needs 3 * 3 = 9 floats
+        let outcome = align_text_across_chunks_mapped_gathered(
+            &mapped,
+            0,
+            &cfg,
+            &classes,
+            &[full_c0.as_slice(), truncated_c1.as_slice()],
+            &[24, 24],
+            None,
+        );
+        assert!(outcome.words.is_empty());
+        assert_eq!(outcome.unaligned_words, vec!["hi", "there"]);
+        assert!(outcome
+            .alignment_error
+            .as_deref()
+            .is_some_and(|e| e.contains("chunk 1 gathered_log_probs")));
+    }
+
+    #[test]
+    fn build_segments_from_chunks_preserves_unaligned_chunk_text() {
+        let w0 = vec![
+            WordTimestamp {
+                word: "First".to_owned(),
+                start: 0.1,
+                end: 0.5,
+            },
+            WordTimestamp {
+                word: "part.".to_owned(),
+                start: 0.6,
+                end: 1.0,
+            },
+        ];
+        let inputs = [
+            ChunkSegmentInput {
+                text: "First part.",
+                start_secs: 0.0,
+                end_secs: 35.0,
+                words: &w0,
+            },
+            ChunkSegmentInput {
+                text: "Second part.",
+                start_secs: 35.0,
+                end_secs: 50.0,
+                words: &[],
+            },
+        ];
+        let segs =
+            build_segments_from_chunks(&inputs, &w0, "First part. Second part.", Some("en"), 50.0);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].id, 0);
+        assert_eq!(segs[0].text, "First part.");
+        assert_eq!(segs[1].id, 1);
+        assert_eq!(segs[1].start, 35.0);
+        assert_eq!(segs[1].end, 50.0);
+        assert_eq!(segs[1].text, "Second part.");
     }
 }

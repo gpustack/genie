@@ -142,13 +142,12 @@ impl RopeParameters {
             });
         }
         if !self.partial_rotary_factor.is_finite()
-            || self.partial_rotary_factor <= 0.0
-            || self.partial_rotary_factor > 1.0
+            || (self.partial_rotary_factor - 1.0).abs() > f64::EPSILON
         {
             return Err(CohereConfigError::Invalid {
                 field: format!("{prefix}.partial_rotary_factor"),
                 reason: format!(
-                    "must be finite and in (0, 1], got {}",
+                    "only full-head RoPE (partial_rotary_factor == 1.0) is supported, got {}",
                     self.partial_rotary_factor
                 ),
             });
@@ -402,13 +401,14 @@ impl CohereAsrV2DecoderConfig {
             });
         }
         if self.head_dim == 0
+            || self.head_dim > 256
             || !self.head_dim.is_multiple_of(2)
             || self.num_attention_heads.checked_mul(self.head_dim) != Some(self.hidden_size)
         {
             return Err(CohereConfigError::Invalid {
                 field: "decoder_config.head_dim".to_owned(),
                 reason: format!(
-                    "head_dim ({}) must be even and satisfy num_attention_heads * head_dim == hidden_size ({})",
+                    "head_dim ({}) must be even in 2..=256 and satisfy num_attention_heads * head_dim == hidden_size ({})",
                     self.head_dim, self.hidden_size
                 ),
             });
@@ -1442,6 +1442,19 @@ mod tests {
         let mut bad: Value = serde_json::from_str(nano_config_json()).unwrap();
         bad["decoder_config"]["max_position_embeddings"] = serde_json::json!(6);
         assert!(CohereAsrV2Config::from_json_str(&bad.to_string(), "bad_max_pos").is_err());
+
+        // partial_rotary_factor < 1.0 (kernels only support full-head RoPE)
+        let mut bad: Value = serde_json::from_str(nano_config_json()).unwrap();
+        bad["encoder_config"]["rope_parameters"]["partial_rotary_factor"] = serde_json::json!(0.5);
+        assert!(CohereAsrV2Config::from_json_str(&bad.to_string(), "bad_partial_rope").is_err());
+
+        // decoder head_dim > 256 (exceeds GPU kernel limit)
+        let mut bad: Value = serde_json::from_str(nano_config_json()).unwrap();
+        bad["decoder_config"]["num_attention_heads"] = serde_json::json!(4);
+        bad["decoder_config"]["num_key_value_heads"] = serde_json::json!(4);
+        bad["decoder_config"]["head_dim"] = serde_json::json!(384);
+        bad["decoder_config"]["hidden_size"] = serde_json::json!(1536);
+        assert!(CohereAsrV2Config::from_json_str(&bad.to_string(), "bad_dec_head_dim").is_err());
     }
 
     #[test]

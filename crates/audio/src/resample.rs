@@ -71,7 +71,7 @@ fn cached_polyphase_table(
     {
         return Err(AudioError::InvalidConfig {
             reason: format!(
-                "resampler filter half-width ({half_width_f64}) exceeds cap {MAX_RESAMPLE_HALF_WIDTH}"
+                "resampler filter half-width ({half_width_f64}) is invalid or exceeds cap {MAX_RESAMPLE_HALF_WIDTH}"
             ),
         });
     }

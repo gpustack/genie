@@ -1231,27 +1231,28 @@ fn deliver_batch_outcome(
         Ok(results) => {
             let batch_len = batch.len();
             let result_count = results.len();
-            let mut results_iter = results.into_iter();
-            for work in batch {
-                let outcome = match results_iter.next() {
-                    Some(res) => {
-                        if work.cancel.load(Ordering::SeqCst) {
-                            Err(AsrError::Cancelled)
-                        } else {
-                            Ok(res)
-                        }
-                    }
-                    None => {
-                        if work.cancel.load(Ordering::SeqCst) {
-                            Err(AsrError::Cancelled)
-                        } else {
-                            Err(AsrError::Engine(EngineError::Model(format!(
-                                "ASR batch executor returned {result_count} results for {batch_len} requests"
-                            ))))
-                        }
-                    }
-                };
-                let _ = work.reply.send(outcome);
+            if result_count != batch_len {
+                // Reject both under-count and over-count symmetrically so a misaligned
+                // executor can neither hang trailing callers nor silently shift outputs
+                // across concurrent requests.
+                for work in batch {
+                    let outcome = if work.cancel.load(Ordering::SeqCst) {
+                        Err(AsrError::Cancelled)
+                    } else {
+                        Err(AsrError::Engine(EngineError::Model(format!(
+                            "ASR batch executor returned {result_count} results for {batch_len} requests"
+                        ))))
+                    };
+                    let _ = work.reply.send(outcome);
+                }
+                return;
+            }
+            for (work, res) in batch.into_iter().zip(results) {
+                if work.cancel.load(Ordering::SeqCst) {
+                    let _ = work.reply.send(Err(AsrError::Cancelled));
+                } else {
+                    let _ = work.reply.send(Ok(res));
+                }
             }
         }
         Err(err) => {
@@ -2107,47 +2108,66 @@ mod tests {
     }
 
     #[test]
-    fn deliver_batch_outcome_replies_error_for_missing_trailing_results() {
-        let (tx_first, rx_first) = sync_channel(1);
-        let (tx_second, rx_second) = sync_channel(1);
-        let batch = vec![
-            TranscribeWork {
-                pcm: vec![0.0_f32; 320],
-                prepared: None,
-                estimated_chunks: 1,
-                options: TranscribeOptions::default(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                reply: tx_first,
-            },
-            TranscribeWork {
-                pcm: vec![0.0_f32; 320],
-                prepared: None,
-                estimated_chunks: 1,
-                options: TranscribeOptions::default(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                reply: tx_second,
-            },
-        ];
-
-        let closed = AtomicBool::new(false);
-        let short_results = vec![TranscriptionResult {
-            text: "only-one".to_string(),
+    fn deliver_batch_outcome_rejects_mismatched_result_counts() {
+        let make_result = |text: &str| TranscriptionResult {
+            text: text.to_string(),
             language: Some("en".to_string()),
             duration_secs: 0.02,
             words: Vec::new(),
             segments: Vec::new(),
             alignment_error: None,
-        }];
-        deliver_batch_outcome(batch, Ok(short_results), &closed);
+        };
+        let make_work = || {
+            let (tx, rx) = sync_channel(1);
+            let work = TranscribeWork {
+                pcm: vec![0.0_f32; 320],
+                prepared: None,
+                estimated_chunks: 1,
+                options: TranscribeOptions::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx,
+            };
+            (work, rx)
+        };
 
-        assert_eq!(rx_first.recv().unwrap().unwrap().text, "only-one");
-        let trailing_err = rx_second
-            .recv()
-            .expect("trailing caller must receive a reply instead of hanging")
-            .expect_err("missing result must map to an engine error");
-        assert!(
-            matches!(trailing_err, AsrError::Engine(EngineError::Model(_))),
-            "expected EngineError::Model, got {trailing_err:?}"
+        let closed = AtomicBool::new(false);
+
+        // Under-count: 1 result for 2 requests -> both callers get typed EngineError::Model.
+        let (w1, rx1) = make_work();
+        let (w2, rx2) = make_work();
+        deliver_batch_outcome(vec![w1, w2], Ok(vec![make_result("only-one")]), &closed);
+        for rx in [rx1, rx2] {
+            let err = rx
+                .recv()
+                .expect("caller must receive a reply instead of hanging")
+                .expect_err("under-count must map to an engine error");
+            assert!(
+                matches!(err, AsrError::Engine(EngineError::Model(_))),
+                "expected EngineError::Model, got {err:?}"
+            );
+        }
+
+        // Over-count: 3 results for 2 requests -> both callers get typed EngineError::Model.
+        let (w3, rx3) = make_work();
+        let (w4, rx4) = make_work();
+        deliver_batch_outcome(
+            vec![w3, w4],
+            Ok(vec![
+                make_result("one"),
+                make_result("two"),
+                make_result("extra"),
+            ]),
+            &closed,
         );
+        for rx in [rx3, rx4] {
+            let err = rx
+                .recv()
+                .expect("caller must receive a reply")
+                .expect_err("over-count must map to an engine error");
+            assert!(
+                matches!(err, AsrError::Engine(EngineError::Model(_))),
+                "expected EngineError::Model, got {err:?}"
+            );
+        }
     }
 }

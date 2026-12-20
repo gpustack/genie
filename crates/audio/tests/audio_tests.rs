@@ -859,6 +859,28 @@ fn quiet_point_chunker_is_disjoint_and_tracks_frame_exact_offsets() {
     assert!((zero_overlap_chunks[1].timestamp_offset_secs - 35.0).abs() < 1e-12);
     assert!((zero_overlap_chunks[2].timestamp_offset_secs - 70.0).abs() < 1e-12);
 
+    // Zero-overlap clip just 160 samples over 35s must pull back the split so the
+    // trailing chunk still has >= 2 Mel frames (320 samples) and passes Mel extraction.
+    let just_over_35s = vec![0.1_f32; 560_160];
+    let safe_tail_chunks = split_audio_chunks_with_config(
+        &just_over_35s,
+        ChunkConfig {
+            overlap_chunk_secs: 0.0,
+            ..ChunkConfig::default()
+        },
+    )
+    .expect("35.01s zero-overlap chunking should succeed");
+    assert_eq!(safe_tail_chunks.len(), 2);
+    assert_eq!(safe_tail_chunks[0].samples.len(), 559_840);
+    assert_eq!(safe_tail_chunks[1].samples.len(), 320);
+    let extractor = CohereAsrFeatureExtractor::new(LogMelConfig::deterministic())
+        .expect("default Mel extractor");
+    for chunk in &safe_tail_chunks {
+        extractor
+            .extract_log_mel(chunk.samples)
+            .expect("every emitted chunk must satisfy minimum Mel frame count");
+    }
+
     // Midpoint fallback when search window <= min_energy_window_samples.
     let small_sig = vec![0.1_f32; 4_000];
     let small_chunks = split_audio_chunks_with_config(

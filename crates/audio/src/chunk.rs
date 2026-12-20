@@ -76,15 +76,14 @@ impl ChunkConfig {
             });
         }
         let max_chunk_samples = (self.max_audio_clip_secs * f64::from(self.sample_rate_hz)).round();
-        if !max_chunk_samples.is_finite()
-            || max_chunk_samples < (self.min_energy_window_samples as f64)
-        {
+        let min_chunk_floor = self
+            .min_energy_window_samples
+            .max(self.hop_length.saturating_mul(2));
+        if !max_chunk_samples.is_finite() || max_chunk_samples < (min_chunk_floor as f64) {
             return Err(AudioError::InvalidConfig {
                 reason: format!(
-                    "max_audio_clip_secs ({}) at {} Hz yields fewer samples than min_energy_window_samples ({})",
-                    self.max_audio_clip_secs,
-                    self.sample_rate_hz,
-                    self.min_energy_window_samples
+                    "max_audio_clip_secs ({}) at {} Hz yields fewer samples than minimum chunk floor ({})",
+                    self.max_audio_clip_secs, self.sample_rate_hz, min_chunk_floor
                 ),
             });
         }
@@ -134,6 +133,9 @@ pub fn split_audio_chunks_with_config(
     let chunk_size = ((config.max_audio_clip_secs * rate_f64).round() as usize).max(1);
     let boundary_context_size = (config.overlap_chunk_secs * rate_f64).round() as usize;
     let hop_duration_secs = (config.hop_length as f64) / rate_f64;
+    // Reserve at least 2 Mel frames (`MIN_VALID_MEL_FRAMES * hop_length`) for any trailing chunk
+    // so downstream log-Mel extraction never rejects an orphan tail with `AudioError::TooShort`.
+    let min_tail_samples = config.hop_length.saturating_mul(2);
 
     if total_samples <= chunk_size {
         return Ok(vec![AudioChunk {
@@ -169,9 +171,20 @@ pub fn split_audio_chunks_with_config(
                 )
             };
             let min_chunk = idx
-                .saturating_add(config.min_energy_window_samples)
+                .saturating_add(config.min_energy_window_samples.max(min_tail_samples))
                 .min(search_end);
-            split_point.clamp(min_chunk, search_end)
+            let mut chosen_end = split_point.clamp(min_chunk, search_end);
+            let remaining = total_samples.saturating_sub(chosen_end);
+            if remaining > 0 && remaining < min_tail_samples {
+                let min_split = idx.saturating_add(min_tail_samples);
+                let pulled = total_samples.saturating_sub(min_tail_samples);
+                if pulled >= min_split {
+                    chosen_end = pulled;
+                } else {
+                    chosen_end = total_samples;
+                }
+            }
+            chosen_end
         };
 
         let slice = &pcm_samples[idx..end];

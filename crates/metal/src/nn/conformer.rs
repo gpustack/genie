@@ -407,9 +407,13 @@ fn check_buf_range(
     needed_bytes: usize,
     align_bytes: usize,
 ) -> Result<(), GpuError> {
-    if !offset_bytes.is_multiple_of(align_bytes) {
+    let physical_offset = buf
+        .span_offset()
+        .checked_add(offset_bytes)
+        .ok_or_else(|| GpuError::Encode(format!("{op} {label} physical offset overflow")))?;
+    if !physical_offset.is_multiple_of(align_bytes) {
         return Err(GpuError::Encode(format!(
-            "{op} {label} offset ({offset_bytes}) must be {align_bytes}-byte aligned"
+            "{op} {label} physical offset ({physical_offset}) must be {align_bytes}-byte aligned"
         )));
     }
     let end = offset_bytes
@@ -423,6 +427,20 @@ fn check_buf_range(
         });
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct BufRange<'a> {
+    buf: &'a Buffer,
+    offset: usize,
+    len: usize,
+    label: &'static str,
+}
+
+fn ensure_disjoint_ranges(lhs: BufRange<'_>, rhs: BufRange<'_>) -> Result<(), GpuError> {
+    let lhs_view = lhs.buf.byte_slice(lhs.offset, lhs.len)?;
+    let rhs_view = rhs.buf.byte_slice(rhs.offset, rhs.len)?;
+    ensure_disjoint_buffers(&lhs_view, lhs.label, &rhs_view, rhs.label)
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,9 +1645,6 @@ fn encode_bidir_attn_common(
             launch.scale
         )));
     }
-    ensure_disjoint_buffers(launch.q, "q", launch.out, "out")?;
-    ensure_disjoint_buffers(launch.k, "k", launch.out, "out")?;
-    ensure_disjoint_buffers(launch.v, "v", launch.out, "out")?;
 
     let (kernel, groups_y, threads) = select_bidir_attn_kernel(
         encoder,
@@ -1705,6 +1720,39 @@ fn encode_bidir_attn_common(
         launch.out_offset_bytes,
         q_bytes,
         align_bytes,
+    )?;
+    let out_range = BufRange {
+        buf: launch.out,
+        offset: launch.out_offset_bytes,
+        len: q_bytes,
+        label: "out",
+    };
+    ensure_disjoint_ranges(
+        BufRange {
+            buf: launch.q,
+            offset: launch.q_offset_bytes,
+            len: q_bytes,
+            label: "q",
+        },
+        out_range,
+    )?;
+    ensure_disjoint_ranges(
+        BufRange {
+            buf: launch.k,
+            offset: launch.k_offset_bytes,
+            len: kv_bytes,
+            label: "k",
+        },
+        out_range,
+    )?;
+    ensure_disjoint_ranges(
+        BufRange {
+            buf: launch.v,
+            offset: launch.v_offset_bytes,
+            len: kv_bytes,
+            label: "v",
+        },
+        out_range,
     )?;
 
     let mut flags = 0u32;
@@ -2147,8 +2195,30 @@ pub fn encode_log_softmax_gather_cols_f32(
         out_bytes,
         size_of::<f32>(),
     )?;
-    ensure_disjoint_buffers(launch.logits, "logits", launch.out, "out")?;
-    ensure_disjoint_buffers(launch.col_ids, "col_ids", launch.out, "out")?;
+    let out_range = BufRange {
+        buf: launch.out,
+        offset: launch.out_offset_bytes,
+        len: out_bytes,
+        label: "out",
+    };
+    ensure_disjoint_ranges(
+        BufRange {
+            buf: launch.logits,
+            offset: launch.logits_offset_bytes,
+            len: logits_bytes,
+            label: "logits",
+        },
+        out_range,
+    )?;
+    ensure_disjoint_ranges(
+        BufRange {
+            buf: launch.col_ids,
+            offset: 0,
+            len: col_ids_bytes,
+            label: "col_ids",
+        },
+        out_range,
+    )?;
 
     let params = LogSoftmaxGatherParams {
         rows: checked_u32(op, "rows", launch.rows)?,
@@ -3168,7 +3238,67 @@ mod tests {
                 },
             )
             .is_err());
+
+            // Physical byte_slice(4, ...) offset must also fail 16B alignment check even with
+            // q_offset_bytes == 0.
+            let unaligned_q = buf_f32.byte_slice(4, 16 * 1024).unwrap();
+            assert!(encode_bidir_attn_f32(
+                &enc,
+                &BidirAttnLaunch {
+                    batch_size: 1,
+                    seq_len: 16,
+                    max_seq_len: 16,
+                    num_q_heads: 1,
+                    num_kv_heads: 1,
+                    head_dim: 96,
+                    scale: 0.1,
+                    schedule: BidirAttnSchedule::TensorOps,
+                    q: &unaligned_q,
+                    k: &buf_f32,
+                    v: &buf_f32,
+                    valid_lens: None,
+                    cu_seqlens: None,
+                    out: &out_f32,
+                    q_offset_bytes: 0,
+                    k_offset_bytes: 0,
+                    v_offset_bytes: 0,
+                    out_offset_bytes: 0,
+                },
+            )
+            .is_err());
         }
+
+        // Non-overlapping sub-ranges inside a single backing buffer must pass disjointness.
+        assert!(ensure_disjoint_ranges(
+            BufRange {
+                buf: &buf_f32,
+                offset: 0,
+                len: 256,
+                label: "a",
+            },
+            BufRange {
+                buf: &buf_f32,
+                offset: 256,
+                len: 256,
+                label: "b",
+            },
+        )
+        .is_ok());
+        assert!(ensure_disjoint_ranges(
+            BufRange {
+                buf: &buf_f32,
+                offset: 0,
+                len: 256,
+                label: "a",
+            },
+            BufRange {
+                buf: &buf_f32,
+                offset: 128,
+                len: 256,
+                label: "b",
+            },
+        )
+        .is_err());
 
         // Valid smoke dispatches covering constant-buffer size matching under MTL_DEBUG_LAYER=1.
         encode_qk_rmsnorm_rope_f32(

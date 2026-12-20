@@ -383,7 +383,12 @@ def iter_stratified_parquet_rows(
             if max_items is not None and yielded >= max_items:
                 break
             if factory is not None:
-                table = open_files[shard_idx].read_row_group(rg_idx, columns=col_list)
+                schema_cols = set(metas[shard_idx].column_names)
+                if col_list is not None and schema_cols:
+                    rg_cols = [c for c in col_list if c in schema_cols]
+                else:
+                    rg_cols = col_list
+                table = open_files[shard_idx].read_row_group(rg_idx, columns=rg_cols)
                 rows = table.to_pylist()
             else:
                 rows = read_parquet_row_group(
@@ -1505,7 +1510,11 @@ def run_asr_samples_suite(
         _read_server_rss_kib(sample_rss_fn)
 
     summary = summarize_asr_error_rates(records)
-    if summary["count"] > 0 and summary["total_ref_len"] == 0:
+    if summary["count"] == 0:
+        raise RuntimeError(
+            f"asr-samples graded 0 items (errors={errors}); refusing to report 0.0% WER"
+        )
+    if summary["total_ref_len"] == 0:
         raise RuntimeError(
             "asr-samples produced total_ref_len == 0 across graded items "
             "(refusing to report 0.0% WER)"
@@ -1635,7 +1644,13 @@ def run_open_asr_suite(
         }
 
     overall = summarize_asr_error_rates(records)
-    if overall["count"] > 0 and overall["total_ref_len"] == 0:
+    if overall["count"] == 0:
+        missing_subsets = [s for s, st in subset_stats.items() if st.get("status") == "missing"]
+        raise RuntimeError(
+            f"open-asr graded 0 items (errors={errors}, missing_subsets={len(missing_subsets)}/{len(OPEN_ASR_SUBSETS)}); "
+            "refusing to report 0.0% WER"
+        )
+    if overall["total_ref_len"] == 0:
         raise RuntimeError(
             "open-asr produced total_ref_len == 0 across graded items "
             "(refusing to report 0.0% WER)"
@@ -1736,7 +1751,11 @@ def run_fleurs_suite(
             _read_server_rss_kib(sample_rss_fn)
 
     overall = summarize_asr_error_rates(records)
-    if overall["count"] > 0 and overall["total_ref_len"] == 0:
+    if overall["count"] == 0:
+        raise RuntimeError(
+            f"fleurs graded 0 items (errors={errors}); refusing to report 0.0% WER"
+        )
+    if overall["total_ref_len"] == 0:
         raise RuntimeError(
             "fleurs produced total_ref_len == 0 across graded items "
             "(refusing to report 0.0% WER)"
@@ -1828,7 +1847,11 @@ def run_asr_silence_suite(
         _read_server_rss_kib(sample_rss_fn)
 
     graded = sum(1 for r in records if r["status"] == "graded")
-    hallucination_pct = round((hallucinated / graded) * 100.0, 4) if graded > 0 else 0.0
+    if graded == 0:
+        raise RuntimeError(
+            f"asr-silence graded 0 probes (errors={errors}); refusing to report 0.0% hallucination"
+        )
+    hallucination_pct = round((hallucinated / graded) * 100.0, 4)
     metrics: dict[str, Any] = {
         "asr_silence_count": graded,
         "asr_silence_errors": errors,
