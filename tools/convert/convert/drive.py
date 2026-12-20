@@ -1198,6 +1198,7 @@ def _write_virtual_quantized_module(
     bits: int,
     block_bytes: int,
     quantize_backend: str = "auto",
+    pre_scales: Sequence[float] | None = None,
 ) -> int:
     """Stream-quantize a virtual multi-segment tensor (PLE head, split MoE, merged HC)."""
     if len(vspec.shape) not in (2, 3):
@@ -1222,6 +1223,7 @@ def _write_virtual_quantized_module(
                 (rows, in_features),
                 group_size=group_size,
                 bits=bits,
+                pre_scales=pre_scales,
                 backend=quantize_backend,
             )
         elif vspec.dtype == "F16":
@@ -1234,10 +1236,11 @@ def _write_virtual_quantized_module(
                 (rows, in_features),
                 group_size=group_size,
                 bits=bits,
+                pre_scales=pre_scales,
                 backend=quantize_backend,
             )
         else:
-            if quantize_backend == "auto":
+            if quantize_backend == "auto" and pre_scales is None:
                 packed, scales, biases = quantize_block(
                     block, (rows, in_features), group_size=group_size, bits=bits
                 )
@@ -1247,6 +1250,7 @@ def _write_virtual_quantized_module(
                     (rows, in_features),
                     group_size=group_size,
                     bits=bits,
+                    pre_scales=pre_scales,
                     backend=quantize_backend,
                 )
         del block
@@ -1284,10 +1288,12 @@ def _write_virtual_verbatim_module(
     block_bytes: int,
     copy_bytes: int,
     quantize_backend: str = "auto",
+    awq_scales: Sequence[float] | None = None,
+    awq_norm_offset: float = 0.0,
 ) -> int:
-    """Stream-write a preserved virtual tensor (with optional +1.0 norm fold or BF16 cast)."""
+    """Stream-write a preserved virtual tensor (with optional +1.0 norm fold, AWQ fold, or BF16 cast)."""
     decode_backend = "stdlib" if quantize_backend == "stdlib" else "auto"
-    if vspec.fold_norm_plus_one:
+    if vspec.fold_norm_plus_one or awq_scales is not None:
         raw = bytearray()
         for seg in vspec.segments:
             raw.extend(
@@ -1299,10 +1305,19 @@ def _write_virtual_verbatim_module(
                     seg.row_count * seg.row_bytes,
                 )
             )
-        folded = fold_one_payload(raw, vspec.dtype)
+        payload = fold_one_payload(raw, vspec.dtype) if vspec.fold_norm_plus_one else bytes(raw)
         if promote_bf16 and vspec.dtype == "F32":
-            folded = decode_f32_to_bf16(folded, backend=decode_backend)
-        written = _place(out, offset, folded)
+            payload = decode_f32_to_bf16(payload, backend=decode_backend)
+        if awq_scales is not None:
+            # When `+1.0` was already folded above, the norm is now one-centered (`offset = 0.0`).
+            eff_offset = 0.0 if vspec.fold_norm_plus_one else awq_norm_offset
+            payload = apply_awq_scale_to_bf16_payload(
+                payload,
+                awq_scales,
+                inverse=True,
+                norm_offset=eff_offset,
+            )
+        written = _place(out, offset, payload)
         if written != expected_nbytes:
             raise DriveError(
                 f"'{vspec.name}' wrote {written} folded norm bytes against planned size {expected_nbytes}"
@@ -1406,6 +1421,14 @@ def convert_shard(
                             block_bytes=block_bytes,
                             copy_bytes=copy_bytes,
                             quantize_backend=quantize_backend,
+                            awq_scales=(
+                                awq_plan.norm_scales.get(plan_entry.source_key)
+                                if awq_plan is not None
+                                else None
+                            ),
+                            awq_norm_offset=(
+                                awq_plan.norm_offset if awq_plan is not None else 0.0
+                            ),
                         )
                     elif plan_entry.role == "packed":
                         trio = by_source[plan_entry.source_key]
@@ -1430,6 +1453,11 @@ def convert_shard(
                             bits=module_bits,
                             block_bytes=block_bytes,
                             quantize_backend=quantize_backend,
+                            pre_scales=(
+                                awq_plan.weight_scales.get(plan_entry.source_key)
+                                if awq_plan is not None
+                                else None
+                            ),
                         )
                         quantized_done.add(plan_entry.source_key)
                     elif plan_entry.role in ("scales", "biases"):

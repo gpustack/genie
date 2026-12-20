@@ -289,6 +289,7 @@ def _layer_projection_groups(
                         f"{layer}self_attn.q_proj.weight",
                         f"{layer}self_attn.k_proj.weight",
                         f"{layer}self_attn.v_proj.weight",
+                        f"{layer}self_attn.gate_proj.weight",
                         f"{layer}linear_attn.in_proj_qkv.weight",
                         f"{layer}linear_attn.in_proj_z.weight",
                         f"{layer}linear_attn.in_proj_a.weight",
@@ -299,8 +300,14 @@ def _layer_projection_groups(
                 if attn_targets:
                     groups.append((in_norm, attn_targets))
 
-            post_norm = f"{layer}post_attention_layernorm.weight"
-            if post_norm in key_set:
+            # Prefer `pre_feedforward_layernorm` when present (e.g. Muse Glimmer);
+            # otherwise fall back to `post_attention_layernorm` (e.g. Qwen3.5).
+            mlp_norm = (
+                f"{layer}pre_feedforward_layernorm.weight"
+                if f"{layer}pre_feedforward_layernorm.weight" in key_set
+                else f"{layer}post_attention_layernorm.weight"
+            )
+            if mlp_norm in key_set:
                 mlp_targets = tuple(
                     k
                     for k in (
@@ -310,7 +317,7 @@ def _layer_projection_groups(
                     if k in key_set
                 )
                 if mlp_targets:
-                    groups.append((post_norm, mlp_targets))
+                    groups.append((mlp_norm, mlp_targets))
     return groups
 
 
@@ -466,7 +473,11 @@ def collect_awq_scales_mlx(
 
     try:
         for idx, layer in enumerate(layers):
-            for attr in ("input_layernorm", "post_attention_layernorm"):
+            for attr in (
+                "input_layernorm",
+                "pre_feedforward_layernorm",
+                "post_attention_layernorm",
+            ):
                 norm_mod = getattr(layer, attr, None)
                 if norm_mod is not None:
                     originals.append((layer, attr, norm_mod))

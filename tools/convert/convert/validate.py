@@ -891,13 +891,25 @@ def _check_speculator(out: Path, *, subdir: str = SPECULATOR_SUBDIR) -> list[Fin
     else:
         for st_path in safetensors:
             try:
-                read_header(st_path)
+                header = read_header(st_path)
             except Exception as exc:  # noqa: BLE001
                 findings.append(
                     Finding(
                         str(Path(subdir) / st_path.name),
                         "",
                         f"speculator shard header is unreadable: {exc}",
+                    )
+                )
+                continue
+            file_size = st_path.stat().st_size
+            region_end = header.data_start + header.region_bytes
+            if file_size != region_end:
+                findings.append(
+                    Finding(
+                        str(Path(subdir) / st_path.name),
+                        "",
+                        f"speculator shard holds {file_size} bytes, but its "
+                        f"last entry ends at {region_end}",
                     )
                 )
     return findings
@@ -949,7 +961,7 @@ def _check_runtime_files(out: Path) -> list[Finding]:
         adapter = resolve_model_adapter(cfg)
     except ConfigError:
         return []
-    if adapter.name not in ("qwen3_5", "qwen4", "cohere_asr_v2"):
+    if adapter.name not in ("qwen3_5", "qwen4", "cohere_asr_v2", "muse_glimmer"):
         return []
 
     findings: list[Finding] = []

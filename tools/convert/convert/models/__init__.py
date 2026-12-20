@@ -341,7 +341,15 @@ class ModelAdapter:
         return self.runtime_files_for_config(config)
 
 
-from . import clover, cohere_asr_v2, inkling2, minicpm5, qwen3_5, qwen4  # noqa: E402
+from . import (  # noqa: E402
+    clover,
+    cohere_asr_v2,
+    inkling2,
+    minicpm5,
+    muse_glimmer,
+    qwen3_5,
+    qwen4,
+)
 
 QWEN3_5 = qwen3_5.ADAPTER
 INKLING2 = inkling2.ADAPTER
@@ -349,6 +357,7 @@ MINICPM5 = minicpm5.ADAPTER
 QWEN4 = qwen4.ADAPTER
 CLOVER = clover.ADAPTER
 COHERE_ASR_V2 = cohere_asr_v2.ADAPTER
+MUSE_GLIMMER = muse_glimmer.ADAPTER
 
 MODEL_ADAPTERS: tuple[ModelAdapter, ...] = (
     QWEN3_5,
@@ -357,6 +366,7 @@ MODEL_ADAPTERS: tuple[ModelAdapter, ...] = (
     QWEN4,
     CLOVER,
     COHERE_ASR_V2,
+    MUSE_GLIMMER,
 )
 
 SUPPORTED_ARCHITECTURES: tuple[str, ...] = tuple(
@@ -426,6 +436,7 @@ __all__ = [
     "JOINT_SCHEMA_MODULE_NAME",
     "MINICPM5",
     "MODEL_ADAPTERS",
+    "MUSE_GLIMMER",
     "ModelAdapter",
     "PREPROCESSOR_CONFIG_NAME",
     "PRESERVE_SENSITIVE_TIERS",

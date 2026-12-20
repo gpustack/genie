@@ -70,7 +70,14 @@ EXCLUDED_CLASS = "exclude"
 # dimension divisible by 64, so a bare divisibility test would have
 # quantized them. The prediction tower is excluded too.
 VISION_PREFIX = "model.visual."
-VISION_PREFIXES = ("model.visual.", "model.vision.", "vision_tower.")
+VISION_PREFIXES = (
+    "model.visual.",
+    "model.vision.",
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+    "vision_tower.",
+)
 PREDICTION_PREFIX = "mtp."
 
 SUPPORTED_BITS = (4, 5, 6, 8)
