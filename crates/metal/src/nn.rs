@@ -317,15 +317,22 @@ pub use mla::{
 };
 pub use norm_qk::{
     encode_k_rmsnorm_unit_scale_rope_paged, encode_logit_scale_softcap_f32,
-    encode_qk_rmsnorm_unit_scale_rope_f32, encode_rmsnorm_post_add_f32,
-    encode_rmsnorm_post_add_prenorm_f32, encode_rmsnorm_unit_f32, required_norm_qk_kernels,
-    LogitScaleSoftcapParams, PagedKRmsNormUnitScaleRopeParams, PagedKUnitNormArgs,
-    QkRmsNormUnitScaleRopeParams, RmsNormPostAddParams, RmsNormPostAddPrenormParams,
+    encode_mul_sigmoid_strided_f32, encode_mul_sigmoid_strided_to_f16,
+    encode_qk_rmsnorm_unit_scale_rope_f32, encode_qk_rmsnorm_unit_scale_rope_positions_f32,
+    encode_rmsnorm_post_add_f32, encode_rmsnorm_post_add_prenorm_f32,
+    encode_rmsnorm_post_add_prenorm_to_f16_f32, encode_rmsnorm_post_add_prenorm_to_f16_g64,
+    encode_rmsnorm_post_add_prenorm_to_i8_g64, encode_rmsnorm_unit_f32, required_norm_qk_kernels,
+    LogitScaleSoftcapParams, MulSigmoidStridedParams, PagedKRmsNormUnitScaleRopeParams,
+    PagedKUnitNormArgs, QkRmsNormUnitScaleRopeParams, RmsNormPostAddParams,
+    RmsNormPostAddPrenormF16Params, RmsNormPostAddPrenormG64Params, RmsNormPostAddPrenormParams,
     RmsNormUnitParams, K_RMSNORM_UNIT_SCALE_ROPE_PAGED_BF16_KERNEL,
     K_RMSNORM_UNIT_SCALE_ROPE_PAGED_F32_KERNEL, K_RMSNORM_UNIT_SCALE_ROPE_PAGED_I8_KERNEL,
-    LOGIT_SCALE_SOFTCAP_F32_KERNEL, LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL, NORM_QK_KERNELS,
+    LOGIT_SCALE_SOFTCAP_F32_KERNEL, LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL,
+    MUL_SIGMOID_STRIDED_F32_KERNEL, MUL_SIGMOID_STRIDED_TO_F16_KERNEL, NORM_QK_KERNELS,
     NORM_QK_KERNEL_STEM, QK_RMSNORM_UNIT_SCALE_ROPE_F32_KERNEL, QK_UNIT_NORM_FLAG_ROUND_BF16,
-    QK_UNIT_NORM_FLAG_USE_DEPTHS, RMSNORM_POST_ADD_F32_KERNEL, RMSNORM_POST_ADD_PRENORM_F32_KERNEL,
+    QK_UNIT_NORM_FLAG_USE_DEPTHS, QK_UNIT_NORM_FLAG_USE_POSITIONS, RMSNORM_POST_ADD_F32_KERNEL,
+    RMSNORM_POST_ADD_PRENORM_F32_KERNEL, RMSNORM_POST_ADD_PRENORM_TO_F16_F32_KERNEL,
+    RMSNORM_POST_ADD_PRENORM_TO_F16_G64_KERNEL, RMSNORM_POST_ADD_PRENORM_TO_I8_G64_KERNEL,
     RMSNORM_UNIT_F32_KERNEL,
 };
 pub use quant_tensor::{
@@ -385,20 +392,26 @@ pub use quant_tensor::{
 pub use roofline::{derive_spec_max_lanes, RooflineProfile};
 pub use swa_attn::{
     encode_kv_compact_tree_ring, encode_kv_rmsnorm_unit_scale_rope_ring, encode_swa_ring_attn,
-    encode_swa_ring_attn_prefill_mma_hd128, encode_swa_ring_attn_split_tensor_bq16_hd128_bf16,
-    encode_swa_ring_attn_tensor_hd128_bf16, encode_swa_ring_attn_tree,
-    encode_swa_ring_attn_tree_tensor_hd128_bf16, required_swa_attn_kernels, SwaRingAttnArgs,
-    SwaRingAttnParams, SwaRingCompactTreeParams, SwaRingDtype, SwaRingKvPrepArgs,
-    SwaRingKvPrepParams, SwaRingTreeAttnArgs, SwaRingTreeAttnParams, SwaRingTreeMasksParams,
-    KV_COMPACT_TREE_RING_BF16_KERNEL, KV_COMPACT_TREE_RING_F32_KERNEL,
+    encode_swa_ring_attn_prefill_mma_hd128, encode_swa_ring_attn_split_combine,
+    encode_swa_ring_attn_split_tensor_bq16_hd128_bf16,
+    encode_swa_ring_attn_split_tensor_hd128_bf16, encode_swa_ring_attn_tensor_hd128_bf16,
+    encode_swa_ring_attn_tree, encode_swa_ring_attn_tree_auto_bf16,
+    encode_swa_ring_attn_tree_split_tensor_hd128_bf16, encode_swa_ring_attn_tree_tensor_hd128_bf16,
+    required_swa_attn_kernels, swa_ring_tensor_causal_split_plan, swa_ring_tensor_tree_split_plan,
+    SwaRingAttnArgs, SwaRingAttnParams, SwaRingCompactTreeParams, SwaRingDtype, SwaRingKvPrepArgs,
+    SwaRingKvPrepParams, SwaRingSplitCombineParams, SwaRingTreeAttnArgs, SwaRingTreeAttnParams,
+    SwaRingTreeMasksParams, KV_COMPACT_TREE_RING_BF16_KERNEL, KV_COMPACT_TREE_RING_F32_KERNEL,
     KV_RMSNORM_UNIT_SCALE_ROPE_RING_BF16_KERNEL, KV_RMSNORM_UNIT_SCALE_ROPE_RING_F32_KERNEL,
     SWA_ATTN_KERNELS, SWA_ATTN_KERNEL_STEM, SWA_ATTN_TENSOR_KERNELS, SWA_ATTN_TENSOR_KERNEL_STEM,
     SWA_RING_ATTN_BF16_KERNEL, SWA_RING_ATTN_F32_KERNEL,
     SWA_RING_ATTN_PREFILL_MMA_HD128_BF16_KERNEL, SWA_RING_ATTN_PREFILL_MMA_HD128_F32_KERNEL,
-    SWA_RING_ATTN_SPLIT_TENSOR_BQ16_HD128_BF16_KERNEL, SWA_RING_ATTN_TENSOR_HD128_BF16_KERNEL,
+    SWA_RING_ATTN_SPLIT_COMBINE_F32_KERNEL, SWA_RING_ATTN_SPLIT_COMBINE_TO_F16_KERNEL,
+    SWA_RING_ATTN_SPLIT_TENSOR_BQ16_HD128_BF16_KERNEL,
+    SWA_RING_ATTN_SPLIT_TENSOR_HD128_BF16_KERNEL, SWA_RING_ATTN_TENSOR_HD128_BF16_KERNEL,
     SWA_RING_ATTN_TREE_BF16_KERNEL, SWA_RING_ATTN_TREE_F32_KERNEL,
-    SWA_RING_ATTN_TREE_TENSOR_HD128_BF16_KERNEL, SWA_RING_FLAG_ROUND_BF16,
-    SWA_RING_FLAG_USE_DEPTHS,
+    SWA_RING_ATTN_TREE_SPLIT_TENSOR_HD128_BF16_KERNEL, SWA_RING_ATTN_TREE_TENSOR_HD128_BF16_KERNEL,
+    SWA_RING_FLAG_ROUND_BF16, SWA_RING_FLAG_USE_DEPTHS, SWA_RING_MAX_SPLITS,
+    SWA_RING_TENSOR_WAVE_TGS,
 };
 
 pub use fused_mlp::{DOWN_ADD_KERNEL, GATE_UP_ACT_KERNEL};
@@ -1691,12 +1704,12 @@ impl Device {
 
     /// Lazily allocate the Split-KV partial scratch `(partial_v, partial_ml)`
     /// for `dflash_draft_attention_bf16_tensor_gqa4_split_hd128`
-    /// (`rows <= 8, qheads <= 64, splits <= 16`).
+    /// (`rows <= 32, qheads <= 64, splits <= 16`).
     pub(crate) fn draft_attn_split_scratch(&self) -> Result<(&Buffer, &Buffer), GpuError> {
         if let Some((v, ml)) = self.draft_attn_split_scratch.get() {
             return Ok((v, ml));
         }
-        const MAX_SLOTS: usize = 8 * 64 * 16;
+        const MAX_SLOTS: usize = 32 * 64 * 16;
         let partial_v = self.buffer(MAX_SLOTS * 128 * size_of::<f32>())?;
         let partial_ml = self.buffer(MAX_SLOTS * 2 * size_of::<f32>())?;
         let _ = self.draft_attn_split_scratch.set((partial_v, partial_ml));

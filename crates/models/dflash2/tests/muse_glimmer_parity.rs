@@ -905,3 +905,145 @@ fn muse_glimmer_unaligned_shard_metal_vocab_and_draft_logit_parity() {
         "draftEmbeddingNorm = false requires raw embedding scaling to affect logits (diff = {embed_scale_diff})"
     );
 }
+
+#[test]
+fn muse_glimmer_drop_row_major_q4_for_mxu_parity() {
+    let Some(device) = open_test_device() else {
+        return;
+    };
+    let dir = TempDir::new("muse-glimmer-mxu-only-parity");
+    let (_ckpt_path, _data_base, _weights, _raw_exact) = build_fixture(&dir);
+
+    let mut drafter = Drafter::open(dir.path()).expect("open drafter");
+    drafter.upload(&device).expect("upload drafter");
+
+    let embed_bytes = f32s_to_bf16_bytes(&det_vec(VOCAB_SIZE * HIDDEN_SIZE, 401, 0.35));
+    let head_bytes = f32s_to_bf16_bytes(&det_vec(VOCAB_SIZE * HIDDEN_SIZE, 402, 0.8));
+    let embed_buf = device
+        .buffer_from_bytes(&embed_bytes)
+        .expect("embed buffer");
+    let head_buf = device.buffer_from_bytes(&head_bytes).expect("head buffer");
+    let vocab = TargetVocabulary::from_metal(MetalVocabularyRef {
+        device: &device,
+        vocab_size: VOCAB_SIZE,
+        head_vocab_size: VOCAB_SIZE,
+        hidden_size: HIDDEN_SIZE,
+        embed: EmbedWeight::Bf16 { table: &embed_buf },
+        head: MetalVocabHead::Linear(LinearWeight::Bf16 { weight: &head_buf }),
+        linear_scratch: LinearScratch::new(),
+    });
+
+    // Build 5 target capture slot buffers matching `TARGET_LAYER_IDS`.
+    let slot_rows = BLOCK_SIZE;
+    let slot_buffers: Vec<metal::nn::Buffer> = (0..TARGET_LAYER_IDS.len())
+        .map(|i| {
+            let vals = det_vec(slot_rows * HIDDEN_SIZE, 500 + i as u64 * 17, 0.25);
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            device.buffer_from_bytes(&bytes).expect("capture slot")
+        })
+        .collect();
+    let capture_ref = dflash2::CaptureSlotsRef {
+        layer_count: TARGET_LAYER_IDS.len(),
+        hidden_size: HIDDEN_SIZE,
+        max_rows: slot_rows,
+        slots: &slot_buffers,
+    };
+
+    let run_case = |drafter: &Drafter, commit_rows: usize| -> (Vec<f32>, Vec<u32>, Vec<f32>) {
+        let mut scratch = drafter.new_scratch(&device).expect("new scratch");
+        let mut context = drafter.new_context(&device).expect("new context");
+        let mut tokens = vec![5u32];
+        tokens.resize(BLOCK_SIZE, MASK_TOKEN_ID);
+        let token_bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        scratch
+            .tokens
+            .write_bytes(&token_bytes)
+            .expect("write tokens");
+        drafter
+            .prepare_commit_rope_tables(&mut scratch, 0, commit_rows)
+            .expect("commit rope");
+        let enc = device.encode().expect("encode commit+draft");
+        drafter
+            .encode_commit_and_draft_tree_scores_from_slots(
+                &enc,
+                &mut scratch,
+                &mut context,
+                Some(capture_ref),
+                commit_rows,
+                &vocab,
+                commit_rows as u64,
+                BLOCK_SIZE,
+            )
+            .expect("encode_commit_and_draft_tree_scores_from_slots");
+        enc.finish().expect("finish commit+draft");
+        let logits =
+            scratch.logits.read_f32().expect("read logits")[..PROPOSALS * VOCAB_SIZE].to_vec();
+        let ids = scratch.select_ids.read_u32().expect("read ids");
+        let unary = scratch.select_unary.read_f32().expect("read unary");
+        (logits, ids, unary)
+    };
+
+    // Baseline outputs before releasing row-major Q4Affine buffers.
+    let baseline: Vec<_> = [1usize, 4, 8, 16]
+        .into_iter()
+        .map(|cr| {
+            let (l, ids, u) = run_case(&drafter, cr);
+            (cr, l, ids, u)
+        })
+        .collect();
+
+    let converted = drafter.drop_row_major_q4_for_mxu();
+    if device.supports_w4a8_mxu() {
+        assert!(
+            converted > 0,
+            "expected MXU-repacked Q4Affine slots to convert to Q4Mxu on Apple10+"
+        );
+        assert_eq!(
+            drafter.drop_row_major_q4_for_mxu(),
+            0,
+            "second drop_row_major_q4_for_mxu call must be an idempotent no-op"
+        );
+    } else {
+        assert_eq!(
+            converted, 0,
+            "non-MXU devices must retain row-major Q4Affine buffers"
+        );
+    }
+
+    // Verify commit + draft parity across rows = 1, 4, 8, 16 after dropping Q4Affine.
+    for (cr, base_logits, base_ids, _base_unary) in &baseline {
+        let (got_logits, got_ids, _) = run_case(&drafter, *cr);
+        let max_mag = base_logits.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let diff = max_abs_diff(&got_logits, base_logits);
+        let tol = 5.0e-3 + 5.0e-3 * max_mag;
+        assert!(
+            diff <= tol,
+            "Q4Mxu commit_rows={cr} logit diff {diff} exceeded {tol} (max_mag={max_mag})"
+        );
+        for p in 0..PROPOSALS {
+            assert_eq!(
+                got_ids[p * SELECTOR_TOP_K],
+                base_ids[p * SELECTOR_TOP_K],
+                "Q4Mxu commit_rows={cr} proposal {p} top-1 mismatch"
+            );
+        }
+    }
+
+    // Also exercise `commit_captured_slots_from_ref` + negative control on invalid slot count.
+    let mut ctx_ref = drafter.new_context(&device).expect("ctx_ref");
+    drafter
+        .commit_captured_slots_from_ref(&device, &mut ctx_ref, capture_ref, 0, 16, 0)
+        .expect("commit_captured_slots_from_ref 16 rows");
+    assert_eq!(ctx_ref.context_rows(&drafter.geometry()), 16);
+
+    let bad_ref = dflash2::CaptureSlotsRef {
+        layer_count: TARGET_LAYER_IDS.len() - 1,
+        hidden_size: HIDDEN_SIZE,
+        max_rows: slot_rows,
+        slots: &slot_buffers,
+    };
+    let err = drafter
+        .commit_captured_slots_from_ref(&device, &mut ctx_ref, bad_ref, 0, 4, 16)
+        .expect_err("mismatched CaptureSlotsRef layer_count must fail");
+    assert!(matches!(err, dflash2::DrafterError::CaptureShape(_)));
+}

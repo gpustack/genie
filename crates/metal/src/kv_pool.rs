@@ -54,6 +54,9 @@ pub const PAGED_KV_KERNELS: &[&str] = &[
     "cache_write_v_paged_fp32",
     "cache_write_v_paged_bf16",
     "cache_write_v_paged_int8",
+    "cache_write_v_paged_strided_fp32",
+    "cache_write_v_paged_strided_bf16",
+    "cache_write_v_paged_strided_int8",
     "attention_paged_fp32",
     "attention_paged_bf16",
     "attention_paged_int8",
@@ -143,6 +146,14 @@ impl KvFormat {
             Self::Fp32 => "cache_write_v_paged_fp32",
             Self::Bf16 => "cache_write_v_paged_bf16",
             Self::Int8 => "cache_write_v_paged_int8",
+        }
+    }
+
+    const fn write_v_strided_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "cache_write_v_paged_strided_fp32",
+            Self::Bf16 => "cache_write_v_paged_strided_bf16",
+            Self::Int8 => "cache_write_v_paged_strided_int8",
         }
     }
 
@@ -1164,6 +1175,26 @@ metal_params! {
 }
 
 metal_params! {
+    struct PagedKvWriteStridedParams {
+        slot_bytes: u64,
+        data_offset: u32,
+        scale_offset: u32,
+        page_size: u32,
+        kheads: u32,
+        head_dim: u32,
+        tokens: u32,
+        token_base: u32,
+        src_row_stride: u32,
+        src_col_offset: u32,
+        reserved0: u32,
+        reserved1: u32,
+        reserved2: u32,
+    }
+}
+const _: () =
+    assert!(std::mem::size_of::<PagedKvWriteStridedParams>() == 14 * std::mem::size_of::<u32>());
+
+metal_params! {
     struct PagedAttnParams {
         slot_bytes: u64,
         k_offset: u32,
@@ -1394,6 +1425,83 @@ pub fn encode_cache_write_v_paged(
     encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(
         layout.format.write_v_kernel(),
+        tokens,
+        layout.kv_heads,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode strided value write directly into the paged KV pool (`v_row[src_col_offset..]`,
+/// row stride `src_row_stride` elements) for zero-split fused QKVG projections.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cache_write_v_paged_strided(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    v_input: &Buffer,
+    v_source_offset: usize,
+    src_row_stride: usize,
+    src_col_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+) -> Result<(), GpuError> {
+    if tokens == 0 || layout.kv_heads == 0 {
+        return Ok(());
+    }
+    let min_stride = layout
+        .kv_heads
+        .checked_mul(layout.head_dim)
+        .and_then(|w| src_col_offset.checked_add(w))
+        .ok_or_else(|| GpuError::Encode("cache_write_v_paged_strided stride overflow".into()))?;
+    if src_row_stride < min_stride {
+        return Err(GpuError::Encode(format!(
+            "src_row_stride {src_row_stride} < src_col_offset + kv_heads * head_dim ({min_stride})"
+        )));
+    }
+    let need_elems = (tokens - 1)
+        .checked_mul(src_row_stride)
+        .and_then(|off| off.checked_add(min_stride))
+        .ok_or_else(|| GpuError::Encode("cache_write_v_paged_strided size overflow".into()))?;
+    let need_bytes = v_source_offset
+        .checked_add(need_elems * std::mem::size_of::<f32>())
+        .ok_or_else(|| GpuError::Encode("cache_write_v_paged_strided byte overflow".into()))?;
+    if v_input.len() < need_bytes {
+        return Err(GpuError::Encode(format!(
+            "v_input buffer too small ({} < {need_bytes} bytes)",
+            v_input.len()
+        )));
+    }
+    let max_page = (token_base + tokens - 1) / layout.page_size;
+    let need_pages = (max_page + 1) * std::mem::size_of::<u32>();
+    if page_table.len() < need_pages {
+        return Err(GpuError::Encode(format!(
+            "page_table buffer too small ({} < {need_pages} bytes)",
+            page_table.len()
+        )));
+    }
+    let params = PagedKvWriteStridedParams {
+        slot_bytes: layout.slot_bytes as u64,
+        data_offset: layout.v_offset(attn_layer),
+        scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        kheads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        tokens: tokens as u32,
+        token_base: token_base as u32,
+        src_row_stride: src_row_stride as u32,
+        src_col_offset: src_col_offset as u32,
+        reserved0: 0,
+        reserved1: 0,
+        reserved2: 0,
+    };
+    encoder.bind_at(0, v_input, v_source_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        layout.format.write_v_strided_kernel(),
         tokens,
         layout.kv_heads,
         SIMDGROUP_WIDTH,

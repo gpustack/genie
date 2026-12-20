@@ -62,6 +62,7 @@ pub const KERNELS: &[&str] = &[
     "ane_ffn_row_scale_q4_intermediate",
     "ane_ffn_down_gpu",
     "ane_ffn_join",
+    crate::nn::Q4_WIDE_KERNEL,
 ];
 
 /// The parameters of `ane_ffn_rotate`: the row width it rotates.

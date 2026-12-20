@@ -6986,11 +6986,13 @@ impl Qwen4Speculator {
                         committed_buf,
                     )?;
                 }
-                DrafterWeight::Norm { .. }
+                DrafterWeight::Q4Mxu { .. }
+                | DrafterWeight::Norm { .. }
                 | DrafterWeight::ConvKernel { .. }
                 | DrafterWeight::Projection { .. } => {
                     return Err(metal::nn::GpuError::Encode(
-                        "unexpected non-linear DrafterWeight for capture_projection".to_owned(),
+                        "unexpected non-linear or MXU-only DrafterWeight for capture_projection"
+                            .to_owned(),
                     ));
                 }
             }
@@ -7200,11 +7202,13 @@ impl Qwen4Speculator {
                                 encoder, mshape, hidden_buf, packed, scales, biases, qkv_buf,
                             )?;
                         }
-                        DrafterWeight::Norm { .. }
+                        DrafterWeight::Q4Mxu { .. }
+                        | DrafterWeight::Norm { .. }
                         | DrafterWeight::ConvKernel { .. }
                         | DrafterWeight::Projection { .. } => {
                             return Err(metal::nn::GpuError::Encode(
-                                "unexpected non-linear DrafterWeight for kv_fused".to_owned(),
+                                "unexpected non-linear or MXU-only DrafterWeight for kv_fused"
+                                    .to_owned(),
                             ));
                         }
                     }
@@ -7236,6 +7240,7 @@ impl Qwen4Speculator {
                             .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
                         }
                         DrafterWeight::Q4Affine { .. }
+                        | DrafterWeight::Q4Mxu { .. }
                         | DrafterWeight::Norm { .. }
                         | DrafterWeight::ConvKernel { .. }
                         | DrafterWeight::Projection { .. } => {
@@ -7270,6 +7275,7 @@ impl Qwen4Speculator {
                             .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
                         }
                         DrafterWeight::Q4Affine { .. }
+                        | DrafterWeight::Q4Mxu { .. }
                         | DrafterWeight::Norm { .. }
                         | DrafterWeight::ConvKernel { .. }
                         | DrafterWeight::Projection { .. } => {

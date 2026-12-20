@@ -862,6 +862,9 @@ impl KernelFamily {
             | "cache_write_v_paged_fp32"
             | "cache_write_v_paged_bf16"
             | "cache_write_v_paged_int8"
+            | "cache_write_v_paged_strided_fp32"
+            | "cache_write_v_paged_strided_bf16"
+            | "cache_write_v_paged_strided_int8"
             | "rope_q"
             | "rope_q_tree"
             | "rope_k"
@@ -1066,7 +1069,11 @@ impl KernelFamily {
             | "swa_ring_attn_prefill_mma_hd128_bf16"
             | "swa_ring_attn_tensor_hd128_bf16"
             | "swa_ring_attn_split_tensor_bq16_hd128_bf16"
-            | "swa_ring_attn_tree_tensor_hd128_bf16" => Self::Attention,
+            | "swa_ring_attn_split_tensor_hd128_bf16"
+            | "swa_ring_attn_tree_tensor_hd128_bf16"
+            | "swa_ring_attn_tree_split_tensor_hd128_bf16"
+            | "swa_ring_attn_split_combine_f32"
+            | "swa_ring_attn_split_combine_to_f16" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -1136,6 +1143,8 @@ impl KernelFamily {
             | "normalize_qk"
             | "normalize_qk_warp"
             | "mul_sigmoid"
+            | "mul_sigmoid_strided_f32"
+            | "mul_sigmoid_strided_to_f16"
             | "mul_sigmoid_to_f16_rowsums"
             | "mul_sigmoid_to_f16"
             | "mul_sigmoid_to_f16_g64"
@@ -1189,6 +1198,9 @@ impl KernelFamily {
             | "rmsnorm_unit_f32"
             | "rmsnorm_post_add_f32"
             | "rmsnorm_post_add_prenorm_f32"
+            | "rmsnorm_post_add_prenorm_to_f16_f32"
+            | "rmsnorm_post_add_prenorm_to_i8_g64"
+            | "rmsnorm_post_add_prenorm_to_f16_g64"
             | "logit_scale_softcap_f32"
             | "logit_scale_softcap_vec4_f32" => Self::Other,
             _ => Self::Other,
@@ -2564,6 +2576,9 @@ mod tests {
             "rmsnorm_unit_f32",
             "rmsnorm_post_add_f32",
             "rmsnorm_post_add_prenorm_f32",
+            "rmsnorm_post_add_prenorm_to_f16_f32",
+            "rmsnorm_post_add_prenorm_to_i8_g64",
+            "rmsnorm_post_add_prenorm_to_f16_g64",
             "logit_scale_softcap_f32",
             "logit_scale_softcap_vec4_f32",
         ]
@@ -2573,6 +2588,13 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::Other,
                 "{kernel} must classify as KernelFamily::Other"
+            );
+        }
+        for &kernel in ["mul_sigmoid_strided_f32", "mul_sigmoid_strided_to_f16"].iter() {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::GatedDelta,
+                "{kernel} must classify as KernelFamily::GatedDelta"
             );
         }
         let attn_expected: Vec<&str> = crate::metallib::NORM_QK_KERNELS
@@ -2586,12 +2608,17 @@ mod tests {
                     "rmsnorm_unit_f32"
                         | "rmsnorm_post_add_f32"
                         | "rmsnorm_post_add_prenorm_f32"
+                        | "rmsnorm_post_add_prenorm_to_f16_f32"
+                        | "rmsnorm_post_add_prenorm_to_i8_g64"
+                        | "rmsnorm_post_add_prenorm_to_f16_g64"
+                        | "mul_sigmoid_strided_f32"
+                        | "mul_sigmoid_strided_to_f16"
                         | "logit_scale_softcap_f32"
                         | "logit_scale_softcap_vec4_f32"
                 )
             })
             .collect();
-        assert_eq!(attn_expected.len(), 17);
+        assert_eq!(attn_expected.len(), 21);
         for kernel in attn_expected {
             assert_eq!(
                 KernelFamily::classify(kernel),

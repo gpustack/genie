@@ -20,13 +20,16 @@
 use std::mem::size_of;
 
 use metal::kv_pool::{
-    encode_attention_paged, encode_cache_write_v_paged, KvFormat, KvPagePool, KvPoolLayout,
-    PAGED_KV_KERNELS,
+    encode_attention_paged, encode_cache_write_v_paged, encode_cache_write_v_paged_strided,
+    KvFormat, KvPagePool, KvPoolLayout, PAGED_KV_KERNELS,
 };
 use metal::nn::norm_qk::{
     encode_k_rmsnorm_unit_scale_rope_paged, encode_logit_scale_softcap_f32,
-    encode_qk_rmsnorm_unit_scale_rope_f32, encode_rmsnorm_post_add_f32,
-    encode_rmsnorm_post_add_prenorm_f32, encode_rmsnorm_unit_f32, PagedKUnitNormArgs,
+    encode_mul_sigmoid_strided_f32, encode_mul_sigmoid_strided_to_f16,
+    encode_qk_rmsnorm_unit_scale_rope_f32, encode_qk_rmsnorm_unit_scale_rope_positions_f32,
+    encode_rmsnorm_post_add_f32, encode_rmsnorm_post_add_prenorm_f32,
+    encode_rmsnorm_post_add_prenorm_to_f16_f32, encode_rmsnorm_post_add_prenorm_to_f16_g64,
+    encode_rmsnorm_post_add_prenorm_to_i8_g64, encode_rmsnorm_unit_f32, PagedKUnitNormArgs,
     NORM_QK_KERNELS,
 };
 use metal::nn::quant_tensor::{
@@ -36,7 +39,8 @@ use metal::nn::quant_tensor::{
 use metal::nn::swa_attn::{
     encode_kv_compact_tree_ring, encode_kv_rmsnorm_unit_scale_rope_ring, encode_swa_ring_attn,
     encode_swa_ring_attn_prefill_mma_hd128, encode_swa_ring_attn_split_tensor_bq16_hd128_bf16,
-    encode_swa_ring_attn_tensor_hd128_bf16, encode_swa_ring_attn_tree,
+    encode_swa_ring_attn_split_tensor_hd128_bf16, encode_swa_ring_attn_tensor_hd128_bf16,
+    encode_swa_ring_attn_tree, encode_swa_ring_attn_tree_split_tensor_hd128_bf16,
     encode_swa_ring_attn_tree_tensor_hd128_bf16, required_swa_attn_kernels, SwaRingAttnArgs,
     SwaRingDtype, SwaRingKvPrepArgs, SwaRingTreeAttnArgs,
 };
@@ -70,6 +74,83 @@ fn read_u16_le(bytes: &[u8]) -> Vec<u16> {
         .iter()
         .map(|&c| u16::from_le_bytes(c))
         .collect()
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
+    let out_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut f = frac;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (f << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_paged_v_f32(
+    bytes: &[u8],
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    page_table: &[u32],
+    logical_pos: usize,
+    head: usize,
+    kvh: usize,
+    hd: usize,
+) -> Vec<f32> {
+    let phys = page_table[logical_pos / layout.page_size] as usize;
+    let in_page = logical_pos % layout.page_size;
+    let slot_base = phys * layout.slot_bytes();
+    let elem_base = slot_base + layout.v_offset(attn_layer) as usize;
+    let row_idx = in_page * kvh + head;
+    match layout.format {
+        KvFormat::Fp32 => {
+            let off = elem_base + row_idx * hd * 4;
+            bytes[off..off + hd * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        }
+        KvFormat::Bf16 => {
+            let off = elem_base + row_idx * hd * 2;
+            bytes[off..off + hd * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
+                .collect()
+        }
+        KvFormat::Int8 => {
+            let off = elem_base + row_idx * hd;
+            let soff = slot_base + layout.v_scale_offset(attn_layer) as usize + row_idx * 4;
+            let scale = f32::from_le_bytes([
+                bytes[soff],
+                bytes[soff + 1],
+                bytes[soff + 2],
+                bytes[soff + 3],
+            ]);
+            bytes[off..off + hd]
+                .iter()
+                .map(|&b| (b as i8) as f32 * scale)
+                .collect()
+        }
+    }
 }
 
 fn cpu_rmsnorm_unit_f64(src: &[f32], rows: usize, width: usize, eps: f32, scale: f32) -> Vec<f32> {
@@ -531,6 +612,238 @@ pub(super) fn verify_sandwich_norm_swa_attn(
             record(a2, r2, TA, TR);
             record(a3, r3, TA, TR);
         }
+
+        // C2c. Fused sandwich post-norm (1e-8) + residual add + pre-norm (1e-5)
+        //      to FP16, G64 INT8, and G64 FP16 at MuseGlimmer width=6656 (> 6144).
+        let (rows, width, padded_rows) = (16usize, 6656usize, 24usize);
+        let storage_rows = metal::nn::w4a8_storage_rows(rows);
+        let res_init = prng_f32(rows * width, 1251, 1.5);
+        let sub_vals = prng_f32(rows * width, 1252, 0.8);
+        let post_w = prng_f32(width, 1253, 0.5)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>();
+        let pre_w = prng_f32(width, 1254, 0.5)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>();
+        let (want_x, want_next) = cpu_sandwich_f64(
+            &res_init,
+            &sub_vals,
+            &post_w,
+            Some(&pre_w),
+            rows,
+            width,
+            1e-8,
+            1e-5,
+        );
+
+        let sub_buf = device
+            .buffer_from_bytes(&f32_bytes(&sub_vals))
+            .map_err(|e| gpu_err("C2c sub", e))?;
+        let pw_buf = device
+            .buffer_from_bytes(&f32_bytes(&post_w))
+            .map_err(|e| gpu_err("C2c pw", e))?;
+        let nw_buf = device
+            .buffer_from_bytes(&f32_bytes(&pre_w))
+            .map_err(|e| gpu_err("C2c nw", e))?;
+
+        let res_f16 = device
+            .buffer_from_bytes(&f32_bytes(&res_init))
+            .map_err(|e| gpu_err("C2c res_f16", e))?;
+        let out_f16 = device
+            .buffer_from_bytes(&u16_bytes(&vec![0x7C00u16; padded_rows * width]))
+            .map_err(|e| gpu_err("C2c out_f16", e))?;
+        let res_i8 = device
+            .buffer_from_bytes(&f32_bytes(&res_init))
+            .map_err(|e| gpu_err("C2c res_i8", e))?;
+        let codes_i8 = device
+            .buffer(rows * width)
+            .map_err(|e| gpu_err("C2c codes", e))?;
+        let scales_i8 = device
+            .buffer((width / 64) * storage_rows * 8)
+            .map_err(|e| gpu_err("C2c scales_i8", e))?;
+        let res_f16g = device
+            .buffer_from_bytes(&f32_bytes(&res_init))
+            .map_err(|e| gpu_err("C2c res_f16g", e))?;
+        let xhalf_g = device
+            .buffer(rows * width * 2)
+            .map_err(|e| gpu_err("C2c xhalf_g", e))?;
+        let scales_f16g = device
+            .buffer((width / 64) * storage_rows * 8)
+            .map_err(|e| gpu_err("C2c scales_f16g", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("C2c enc", e))?;
+        encode_rmsnorm_post_add_prenorm_to_f16_f32(
+            &enc,
+            &res_f16,
+            &sub_buf,
+            &pw_buf,
+            &nw_buf,
+            &out_f16,
+            width,
+            rows,
+            padded_rows,
+            1e-8,
+            1e-5,
+        )
+        .map_err(|e| gpu_err("C2c to_f16", e))?;
+        encode_rmsnorm_post_add_prenorm_to_i8_g64(
+            &enc, &res_i8, &sub_buf, &pw_buf, &nw_buf, &codes_i8, &scales_i8, None, width, rows,
+            1e-8, 1e-5,
+        )
+        .map_err(|e| gpu_err("C2c to_i8_g64", e))?;
+        encode_rmsnorm_post_add_prenorm_to_f16_g64(
+            &enc,
+            &res_f16g,
+            &sub_buf,
+            &pw_buf,
+            &nw_buf,
+            &xhalf_g,
+            &scales_f16g,
+            None,
+            width,
+            rows,
+            1e-8,
+            1e-5,
+        )
+        .map_err(|e| gpu_err("C2c to_f16_g64", e))?;
+        enc.finish().map_err(|e| gpu_err("C2c fin", e))?;
+
+        let mut got_xf = res_f16.read_f32().map_err(|e| gpu_err("C2c xf rd", e))?;
+        let raw_f16 = read_u16_le(&out_f16.read_bytes());
+        assert!(
+            raw_f16[rows * width..].iter().all(|&b| b == 0),
+            "C2c_to_f16 padded tail rows must be zero"
+        );
+        let mut got_f16: Vec<f32> = raw_f16[..rows * width]
+            .iter()
+            .map(|&b| f16_bits_to_f32(b))
+            .collect();
+        let (a1, r1) = check_parity("C2c_f16_x", &want_x, &mut got_xf, TA, TR, false)?;
+        let (a2, r2) = check_parity(
+            "C2c_f16_norm",
+            &want_next,
+            &mut got_f16,
+            2.5e-3,
+            2.5e-3,
+            inject_perturbation,
+        )?;
+        record(a1, r1, TA, TR);
+        record(a2, r2, 2.5e-3, 2.5e-3);
+
+        // Verify de-interleaved `i8_g64` codes and `(scale, sum)` metadata.
+        let mut got_xi = res_i8.read_f32().map_err(|e| gpu_err("C2c xi rd", e))?;
+        let (a3, r3) = check_parity("C2c_i8g64_x", &want_x, &mut got_xi, TA, TR, false)?;
+        record(a3, r3, TA, TR);
+        let raw_codes = codes_i8.read_bytes();
+        let raw_si8 = scales_i8.read_f32().map_err(|e| gpu_err("C2c si8 rd", e))?;
+        let k_groups = width / 64;
+        let mut deq_i8 = vec![0.0f32; rows * width];
+        for r in 0..rows {
+            for g in 0..k_groups {
+                let s_x = raw_si8[(g * storage_rows + r) * 2];
+                let sum_x = raw_si8[(g * storage_rows + r) * 2 + 1];
+                let mut ref_sum = 0.0f64;
+                // Decode exact `mxu_quantize_g64_sub16` layout:
+                // each `sub` in `0..16` owns 4 elements starting at `g*64 + sub*4`.
+                // `sub` even stores `(e_x, e_z)` at bytes +0/+1 and peer `sub+1` `(o_x, o_z)` at +2/+3.
+                // `sub` odd stores peer `sub-1` `(e_y, e_w)` at +0/+1 and own `(o_y, o_w)` at +2/+3.
+                for p in 0..8usize {
+                    let s0 = p * 2;
+                    let s1 = s0 + 1;
+                    let b0 = r * width + g * 64 + s0 * 4;
+                    let b1 = r * width + g * 64 + s1 * 4;
+                    let vals = [
+                        raw_codes[b0] as i8,
+                        raw_codes[b1] as i8,
+                        raw_codes[b0 + 1] as i8,
+                        raw_codes[b1 + 1] as i8,
+                        raw_codes[b0 + 2] as i8,
+                        raw_codes[b1 + 2] as i8,
+                        raw_codes[b0 + 3] as i8,
+                        raw_codes[b1 + 3] as i8,
+                    ];
+                    for (j, q) in vals.into_iter().enumerate() {
+                        deq_i8[b0 + j] = (q as f32) * s_x;
+                    }
+                }
+                for c in 0..64 {
+                    ref_sum += want_next[r * width + g * 64 + c] as f64;
+                }
+                if (sum_x - ref_sum as f32).abs() > 1e-3 * (1.0 + ref_sum.abs() as f32) {
+                    return Err(format!(
+                        "C2c_i8g64 sum mismatch at r={r}, g={g}: got={sum_x}, want={ref_sum}"
+                    ));
+                }
+            }
+        }
+        let (a4, r4) = check_parity(
+            "C2c_i8g64_deq",
+            &want_next,
+            &mut deq_i8,
+            5.0e-2,
+            5.0e-2,
+            false,
+        )?;
+        record(a4, r4, 5.0e-2, 5.0e-2);
+
+        // Verify de-interleaved `f16_g64` halves and `(1.0, sum)` metadata.
+        let mut got_xh = res_f16g.read_f32().map_err(|e| gpu_err("C2c xh rd", e))?;
+        let (a5, r5) = check_parity("C2c_f16g64_x", &want_x, &mut got_xh, TA, TR, false)?;
+        record(a5, r5, TA, TR);
+        let raw_hg = read_u16_le(&xhalf_g.read_bytes());
+        let raw_sf = scales_f16g
+            .read_f32()
+            .map_err(|e| gpu_err("C2c sf rd", e))?;
+        let mut deq_f16g = vec![0.0f32; rows * width];
+        for r in 0..rows {
+            for g in 0..k_groups {
+                let s0 = raw_sf[(g * storage_rows + r) * 2];
+                let sum_f = raw_sf[(g * storage_rows + r) * 2 + 1];
+                if (s0 - 1.0).abs() > 0.0 {
+                    return Err(format!("C2c_f16g64 scale.x must be 1.0, got {s0}"));
+                }
+                let mut ref_sum = 0.0f64;
+                for tile in 0..4usize {
+                    let tbase = r * width + g * 64 + tile * 16;
+                    for pair in 0..2usize {
+                        let lo = tbase + pair * 4;
+                        let hi = tbase + 8 + pair * 4;
+                        let orig = tbase + pair * 8;
+                        let v = [
+                            raw_hg[lo],
+                            raw_hg[hi],
+                            raw_hg[lo + 1],
+                            raw_hg[hi + 1],
+                            raw_hg[lo + 2],
+                            raw_hg[hi + 2],
+                            raw_hg[lo + 3],
+                            raw_hg[hi + 3],
+                        ];
+                        for (j, bits) in v.into_iter().enumerate() {
+                            let fv = f16_bits_to_f32(bits);
+                            deq_f16g[orig + j] = fv;
+                            ref_sum += fv as f64;
+                        }
+                    }
+                }
+                if (sum_f - ref_sum as f32).abs() > 1e-4 * (1.0 + ref_sum.abs() as f32) {
+                    return Err(format!(
+                        "C2c_f16g64 sum mismatch at r={r}, g={g}: got={sum_f}, want={ref_sum}"
+                    ));
+                }
+            }
+        }
+        let (a6, r6) = check_parity(
+            "C2c_f16g64_deq",
+            &want_next,
+            &mut deq_f16g,
+            2.5e-3,
+            2.5e-3,
+            false,
+        )?;
+        record(a6, r6, 2.5e-3, 2.5e-3);
     }
 
     // -----------------------------------------------------------------------
@@ -683,6 +996,208 @@ pub(super) fn verify_sandwich_norm_swa_attn(
             )?;
             record(a, r, ta, tr);
         }
+
+        // C3c. Multi-lane absolute `positions_buf` QK norm/RoPE + strided `cache_write_v_paged_strided`
+        //      from zero-split QKVG row layout (`row_stride = 8704`, `v_col_offset = 4352`).
+        let positions = [0u32, 1, 2, 100, 2048, 2049];
+        let pos_buf = device
+            .buffer_from_bytes(&u32_bytes(&positions))
+            .map_err(|e| gpu_err("C3c pos", e))?;
+        let qp_buf = device
+            .buffer_from_bytes(&f32_bytes(&q_init))
+            .map_err(|e| gpu_err("C3c q", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("C3c pos enc", e))?;
+        encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+            &enc,
+            &qp_buf,
+            &pos_buf,
+            qh,
+            hd,
+            hd,
+            tokens,
+            qh * hd,
+            1e-5,
+            3.87,
+            500_000.0,
+            true,
+        )
+        .map_err(|e| gpu_err("C3c qk_pos", e))?;
+        enc.finish().map_err(|e| gpu_err("C3c pos fin", e))?;
+        let mut got_qp = qp_buf.read_f32().map_err(|e| gpu_err("C3c qp rd", e))?;
+        let mut want_qp = Vec::with_capacity(q_init.len());
+        for (t, &pos) in positions.iter().enumerate() {
+            for h in 0..qh {
+                let off = (t * qh + h) * hd;
+                want_qp.extend(cpu_unit_norm_rope_head_f64(
+                    &q_init[off..off + hd],
+                    hd,
+                    hd,
+                    pos as usize,
+                    1e-5,
+                    3.87,
+                    500_000.0,
+                    true,
+                ));
+            }
+        }
+        let (a, r) = check_parity(
+            "C3c_qk_positions_rope",
+            &want_qp,
+            &mut got_qp,
+            2.0e-3,
+            2.0e-3,
+            false,
+        )?;
+        record(a, r, 2.0e-3, 2.0e-3);
+
+        let qkvg_stride = 8704usize;
+        let v_col_off = 4352usize;
+        let qkvg_vals = prng_f32(tokens * qkvg_stride, 1351, 1.2);
+        let qkvg_buf = device
+            .buffer_from_bytes(&f32_bytes(&qkvg_vals))
+            .map_err(|e| gpu_err("C3c qkvg", e))?;
+        let pt_vals: Vec<u32> = vec![3, 1, 0, 2];
+        let pt_buf = device
+            .buffer_from_bytes(&u32_bytes(&pt_vals))
+            .map_err(|e| gpu_err("C3c pt", e))?;
+        for (fmt, ta, tr) in [
+            (KvFormat::Fp32, 1e-6f32, 1e-6f32),
+            (KvFormat::Bf16, 1e-2f32, 1e-2f32),
+            (KvFormat::Int8, 2.0e-2f32, 2.0e-2f32),
+        ] {
+            let layout =
+                KvPoolLayout::new(fmt, 1, 32, kvh, hd).map_err(|e| gpu_err("C3c layout", e))?;
+            let pool = KvPagePool::new(&device, layout, 4).map_err(|e| gpu_err("C3c pool", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("C3c v enc", e))?;
+            encode_cache_write_v_paged_strided(
+                &enc,
+                layout,
+                0,
+                &qkvg_buf,
+                0,
+                qkvg_stride,
+                v_col_off,
+                pool.buffer(),
+                &pt_buf,
+                tokens,
+                30,
+            )
+            .map_err(|e| gpu_err("C3c v_strided", e))?;
+            enc.finish().map_err(|e| gpu_err("C3c v fin", e))?;
+            let bytes = pool.buffer().read_bytes();
+            let mut got_v = Vec::with_capacity(tokens * kvh * hd);
+            let mut want_v = Vec::with_capacity(tokens * kvh * hd);
+            for t in 0..tokens {
+                for h in 0..kvh {
+                    got_v.extend(read_paged_v_f32(
+                        &bytes,
+                        layout,
+                        0,
+                        &pt_vals,
+                        30 + t,
+                        h,
+                        kvh,
+                        hd,
+                    ));
+                    let s0 = t * qkvg_stride + v_col_off + h * hd;
+                    want_v.extend_from_slice(&qkvg_vals[s0..s0 + hd]);
+                }
+            }
+            let (a, r) = check_parity(
+                &format!("C3c_v_strided_{fmt:?}"),
+                &want_v,
+                &mut got_v,
+                ta,
+                tr,
+                false,
+            )?;
+            record(a, r, ta, tr);
+        }
+
+        // C3d. Strided `mul_sigmoid_strided_{f32,to_f16}` reading gate directly from QKVG offset 4608.
+        let cols = qh * hd; // 4096
+        let g_col_off = 4608usize;
+        let ms_rows = 16usize;
+        let ms_padded = 24usize;
+        let attn_vals = prng_f32(ms_rows * cols, 1361, 1.3);
+        let gate_qkvg = prng_f32(ms_rows * qkvg_stride, 1362, 1.5);
+        let attn_buf = device
+            .buffer_from_bytes(&f32_bytes(&attn_vals))
+            .map_err(|e| gpu_err("C3d attn", e))?;
+        let gate_buf = device
+            .buffer_from_bytes(&f32_bytes(&gate_qkvg))
+            .map_err(|e| gpu_err("C3d gate", e))?;
+        let ms_f32 = device
+            .buffer(ms_rows * cols * 4)
+            .map_err(|e| gpu_err("C3d f32", e))?;
+        let ms_f16 = device
+            .buffer_from_bytes(&u16_bytes(&vec![0x7C00u16; ms_padded * cols]))
+            .map_err(|e| gpu_err("C3d f16", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("C3d enc", e))?;
+        encode_mul_sigmoid_strided_f32(
+            &enc,
+            &attn_buf,
+            &gate_buf,
+            &ms_f32,
+            ms_rows,
+            cols,
+            cols,
+            qkvg_stride,
+            g_col_off,
+            cols,
+        )
+        .map_err(|e| gpu_err("C3d encode f32", e))?;
+        encode_mul_sigmoid_strided_to_f16(
+            &enc,
+            &attn_buf,
+            &gate_buf,
+            &ms_f16,
+            ms_rows,
+            cols,
+            ms_padded,
+            cols,
+            qkvg_stride,
+            g_col_off,
+            cols,
+        )
+        .map_err(|e| gpu_err("C3d encode f16", e))?;
+        enc.finish().map_err(|e| gpu_err("C3d fin", e))?;
+        let mut want_ms = Vec::with_capacity(ms_rows * cols);
+        for r in 0..ms_rows {
+            for c in 0..cols {
+                let a = attn_vals[r * cols + c] as f64;
+                let g = gate_qkvg[r * qkvg_stride + g_col_off + c] as f64;
+                want_ms.push((a / (1.0 + (-g).exp())) as f32);
+            }
+        }
+        let mut got_ms32 = ms_f32.read_f32().map_err(|e| gpu_err("C3d rd32", e))?;
+        let raw_ms16 = read_u16_le(&ms_f16.read_bytes());
+        assert!(
+            raw_ms16[ms_rows * cols..].iter().all(|&b| b == 0),
+            "C3d_mul_sigmoid_to_f16 tail rows must be zero"
+        );
+        let mut got_ms16: Vec<f32> = raw_ms16[..ms_rows * cols]
+            .iter()
+            .map(|&b| f16_bits_to_f32(b))
+            .collect();
+        let (a1, r1) = check_parity(
+            "C3d_mul_sigmoid_strided_f32",
+            &want_ms,
+            &mut got_ms32,
+            1e-5,
+            1e-5,
+            false,
+        )?;
+        let (a2, r2) = check_parity(
+            "C3d_mul_sigmoid_strided_to_f16",
+            &want_ms,
+            &mut got_ms16,
+            2.5e-3,
+            2.5e-3,
+            false,
+        )?;
+        record(a1, r1, 1e-5, 1e-5);
+        record(a2, r2, 2.5e-3, 2.5e-3);
     }
 
     // -----------------------------------------------------------------------
@@ -1411,6 +1926,106 @@ pub(super) fn verify_sandwich_norm_swa_attn(
                 false,
             )?;
             record(a, r, 1.5e-2, 1.5e-2);
+
+            // C5c. Causal BQ=64 Split-KV `swa_ring_attn_split_tensor_hd128_bf16` (FP32 & FP16 gated)
+            let causal_tokens = 16usize;
+            let causal_start = 2296usize; // straddles wraparound at cap = 2304
+            let q_c = prng_f32(causal_tokens * qh * hd, 1550, 0.7);
+            let g_c = prng_f32(causal_tokens * qh * hd, 1551, 1.0);
+            let q_c_buf = device
+                .buffer_from_bytes(&f32_bytes(&q_c))
+                .map_err(|e| gpu_err("C5c split q", e))?;
+            let g_c_buf = device
+                .buffer_from_bytes(&f32_bytes(&g_c))
+                .map_err(|e| gpu_err("C5c split g", e))?;
+            let split_count = 8usize;
+            let partial = device
+                .buffer(split_count * causal_tokens * qh * hd * 4)
+                .map_err(|e| gpu_err("C5c partial", e))?;
+            let meta = device
+                .buffer(split_count * causal_tokens * qh * 2 * 4)
+                .map_err(|e| gpu_err("C5c meta", e))?;
+            let out_c32 = device
+                .buffer(causal_tokens * qh * hd * 4)
+                .map_err(|e| gpu_err("C5c out32", e))?;
+            let out_c16 = device
+                .buffer(causal_tokens * qh * hd * 2)
+                .map_err(|e| gpu_err("C5c out16", e))?;
+            let args_c = SwaRingAttnArgs {
+                dtype: SwaRingDtype::Bf16,
+                tokens: causal_tokens,
+                start_pos: causal_start,
+                ..args_pre_bf16
+            };
+            let enc = device.encode().map_err(|e| gpu_err("C5c split enc", e))?;
+            encode_swa_ring_attn_split_tensor_hd128_bf16(
+                &enc,
+                &q_c_buf,
+                &k_bf16_buf,
+                &v_bf16_buf,
+                Some(&g_c_buf),
+                &partial,
+                &meta,
+                &out_c32,
+                args_c,
+                split_count,
+                false,
+            )
+            .map_err(|e| gpu_err("C5c split f32", e))?;
+            encode_swa_ring_attn_split_tensor_hd128_bf16(
+                &enc,
+                &q_c_buf,
+                &k_bf16_buf,
+                &v_bf16_buf,
+                Some(&g_c_buf),
+                &partial,
+                &meta,
+                &out_c16,
+                args_c,
+                split_count,
+                true,
+            )
+            .map_err(|e| gpu_err("C5c split f16", e))?;
+            enc.finish().map_err(|e| gpu_err("C5c split fin", e))?;
+            let want_c = cpu_swa_causal_f64(
+                &q_c,
+                &k_bf16_host,
+                &v_bf16_host,
+                Some(&g_c),
+                qh,
+                kvh,
+                hd,
+                causal_tokens,
+                causal_start,
+                win,
+                cap,
+                scale,
+            );
+            let mut got_c32 = out_c32
+                .read_f32()
+                .map_err(|e| gpu_err("C5c split rd32", e))?;
+            let mut got_c16: Vec<f32> = read_u16_le(&out_c16.read_bytes())
+                .into_iter()
+                .map(f16_bits_to_f32)
+                .collect();
+            let (a1, r1) = check_parity(
+                "C5c_swa_split_bq64_bf16_f32",
+                &want_c,
+                &mut got_c32,
+                1.5e-2,
+                1.5e-2,
+                false,
+            )?;
+            let (a2, r2) = check_parity(
+                "C5c_swa_split_bq64_bf16_f16",
+                &want_c,
+                &mut got_c16,
+                1.5e-2,
+                1.5e-2,
+                false,
+            )?;
+            record(a1, r1, 1.5e-2, 1.5e-2);
+            record(a2, r2, 1.5e-2, 1.5e-2);
         }
     }
 
@@ -1603,6 +2218,187 @@ pub(super) fn verify_sandwich_norm_swa_attn(
                 false,
             )?;
             record(a, r, 1.5e-2, 1.5e-2);
+
+            // C6c. Split-KV `swa_ring_attn_tree_split_tensor_hd128_bf16` at tokens=8 and tokens=16
+            //      with strided gate (`gate_row_stride = 8704`), FP32 + FP16 output, and
+            //      corrupted-mask negative control.
+            let g_stride = 8704usize;
+            let g_col_off = 4608usize;
+            for &(t_case, splits) in &[(8usize, 16usize), (16usize, 13usize)] {
+                let g_qkvg = prng_f32(t_case * g_stride, 1650 + t_case as u64, 0.9);
+                let g_dense: Vec<f32> = (0..t_case)
+                    .flat_map(|r| {
+                        g_qkvg[r * g_stride + g_col_off..r * g_stride + g_col_off + qh * hd]
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                let g_qkvg_buf = device
+                    .buffer_from_bytes(&f32_bytes(&g_qkvg))
+                    .map_err(|e| gpu_err("C6c gate", e))?;
+                let g_view = g_qkvg_buf
+                    .byte_slice(g_col_off * 4, g_qkvg.len() * 4 - g_col_off * 4)
+                    .map_err(|e| gpu_err("C6c gate view", e))?;
+                let partial = device
+                    .buffer(splits * t_case * qh * hd * 4)
+                    .map_err(|e| gpu_err("C6c partial", e))?;
+                let meta = device
+                    .buffer(splits * t_case * qh * 2 * 4)
+                    .map_err(|e| gpu_err("C6c meta", e))?;
+                let out_s32 = device
+                    .buffer(t_case * qh * hd * 4)
+                    .map_err(|e| gpu_err("C6c out32", e))?;
+                let out_s16 = device
+                    .buffer(t_case * qh * hd * 2)
+                    .map_err(|e| gpu_err("C6c out16", e))?;
+                let q_sub = q_buf
+                    .byte_slice(0, t_case * qh * hd * 4)
+                    .map_err(|e| gpu_err("C6c q view", e))?;
+                let want_sub = cpu_swa_tree_f64(
+                    &q_tree[..t_case * qh * hd],
+                    &k_bf16_f32,
+                    &v_bf16_f32,
+                    Some(&g_dense),
+                    qh,
+                    kvh,
+                    hd,
+                    t_case,
+                    start_pos,
+                    win,
+                    cap,
+                    scale,
+                    &depths[..t_case],
+                    &anc_masks[..t_case],
+                );
+                let args_sub = SwaRingTreeAttnArgs {
+                    tokens: t_case,
+                    gate_row_stride: g_stride,
+                    depths: &depths[..t_case],
+                    anc_masks: &anc_masks[..t_case],
+                    ..args_tree_bf16
+                };
+                let enc = device.encode().map_err(|e| gpu_err("C6c enc", e))?;
+                encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                    &enc,
+                    &q_sub,
+                    &k_bf16_buf,
+                    &v_bf16_buf,
+                    Some(&g_view),
+                    &partial,
+                    &meta,
+                    &out_s32,
+                    args_sub,
+                    splits,
+                    false,
+                )
+                .map_err(|e| gpu_err("C6c f32", e))?;
+                encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                    &enc,
+                    &q_sub,
+                    &k_bf16_buf,
+                    &v_bf16_buf,
+                    Some(&g_view),
+                    &partial,
+                    &meta,
+                    &out_s16,
+                    args_sub,
+                    splits,
+                    true,
+                )
+                .map_err(|e| gpu_err("C6c f16", e))?;
+                enc.finish().map_err(|e| gpu_err("C6c fin", e))?;
+                let mut got_s32 = out_s32.read_f32().map_err(|e| gpu_err("C6c rd32", e))?;
+                let mut got_s16: Vec<f32> = read_u16_le(&out_s16.read_bytes())
+                    .into_iter()
+                    .map(f16_bits_to_f32)
+                    .collect();
+                let (a1, r1) = check_parity(
+                    &format!("C6c_swa_tree_split_t{t_case}_f32"),
+                    &want_sub,
+                    &mut got_s32,
+                    1.5e-2,
+                    1.5e-2,
+                    false,
+                )?;
+                let (a2, r2) = check_parity(
+                    &format!("C6c_swa_tree_split_t{t_case}_f16"),
+                    &want_sub,
+                    &mut got_s16,
+                    1.5e-2,
+                    1.5e-2,
+                    false,
+                )?;
+                record(a1, r1, 1.5e-2, 1.5e-2);
+                record(a2, r2, 1.5e-2, 1.5e-2);
+
+                // Negative control: flipping a single ancestor mask bit at short context
+                // (`start_pos = 16`, so 1 tree node is ~5% of softmax mass) must break `1.5e-2`.
+                if t_case == 16 {
+                    let nc_start = 16usize;
+                    let nc_splits = 2usize;
+                    let mut bad_masks = anc_masks;
+                    bad_masks[7] ^= 1u32 << 1; // erroneously allow node 7 to attend node 1
+                    let args_nc_good = SwaRingTreeAttnArgs {
+                        start_pos: nc_start,
+                        ..args_sub
+                    };
+                    let args_nc_bad = SwaRingTreeAttnArgs {
+                        start_pos: nc_start,
+                        anc_masks: &bad_masks,
+                        ..args_sub
+                    };
+                    let out_good = device
+                        .buffer(t_case * qh * hd * 4)
+                        .map_err(|e| gpu_err("C6c nc good out", e))?;
+                    let out_bad = device
+                        .buffer(t_case * qh * hd * 4)
+                        .map_err(|e| gpu_err("C6c nc bad out", e))?;
+                    let enc = device.encode().map_err(|e| gpu_err("C6c bad enc", e))?;
+                    encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                        &enc,
+                        &q_sub,
+                        &k_bf16_buf,
+                        &v_bf16_buf,
+                        Some(&g_view),
+                        &partial,
+                        &meta,
+                        &out_good,
+                        args_nc_good,
+                        nc_splits,
+                        false,
+                    )
+                    .map_err(|e| gpu_err("C6c nc good", e))?;
+                    encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                        &enc,
+                        &q_sub,
+                        &k_bf16_buf,
+                        &v_bf16_buf,
+                        Some(&g_view),
+                        &partial,
+                        &meta,
+                        &out_bad,
+                        args_nc_bad,
+                        nc_splits,
+                        false,
+                    )
+                    .map_err(|e| gpu_err("C6c bad", e))?;
+                    enc.finish().map_err(|e| gpu_err("C6c bad fin", e))?;
+                    let got_good = out_good
+                        .read_f32()
+                        .map_err(|e| gpu_err("C6c nc good rd", e))?;
+                    let got_bad = out_bad.read_f32().map_err(|e| gpu_err("C6c bad rd", e))?;
+                    let max_bad_diff = got_bad
+                        .iter()
+                        .zip(&got_good)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    if max_bad_diff <= 1.5e-2 {
+                        return Err(format!(
+                            "C6c corrupted-mask negative control failed (max_diff={max_bad_diff})"
+                        ));
+                    }
+                }
+            }
         }
 
         // Hazard-free compaction of accepted path [0, 4, 5, 6, 7] across 2047->0 wraparound.

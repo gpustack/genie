@@ -46,14 +46,113 @@ pub const SWA_ATTN_TENSOR_KERNEL_STEM: &str = "nn_swa_attn_tensor";
 pub const SWA_RING_ATTN_TENSOR_HD128_BF16_KERNEL: &str = "swa_ring_attn_tensor_hd128_bf16";
 pub const SWA_RING_ATTN_SPLIT_TENSOR_BQ16_HD128_BF16_KERNEL: &str =
     "swa_ring_attn_split_tensor_bq16_hd128_bf16";
+pub const SWA_RING_ATTN_SPLIT_TENSOR_HD128_BF16_KERNEL: &str =
+    "swa_ring_attn_split_tensor_hd128_bf16";
 pub const SWA_RING_ATTN_TREE_TENSOR_HD128_BF16_KERNEL: &str =
     "swa_ring_attn_tree_tensor_hd128_bf16";
+pub const SWA_RING_ATTN_TREE_SPLIT_TENSOR_HD128_BF16_KERNEL: &str =
+    "swa_ring_attn_tree_split_tensor_hd128_bf16";
+pub const SWA_RING_ATTN_SPLIT_COMBINE_F32_KERNEL: &str = "swa_ring_attn_split_combine_f32";
+pub const SWA_RING_ATTN_SPLIT_COMBINE_TO_F16_KERNEL: &str = "swa_ring_attn_split_combine_to_f16";
 
 pub const SWA_ATTN_TENSOR_KERNELS: &[&str] = &[
     SWA_RING_ATTN_TENSOR_HD128_BF16_KERNEL,
     SWA_RING_ATTN_SPLIT_TENSOR_BQ16_HD128_BF16_KERNEL,
+    SWA_RING_ATTN_SPLIT_TENSOR_HD128_BF16_KERNEL,
     SWA_RING_ATTN_TREE_TENSOR_HD128_BF16_KERNEL,
+    SWA_RING_ATTN_TREE_SPLIT_TENSOR_HD128_BF16_KERNEL,
+    SWA_RING_ATTN_SPLIT_COMBINE_F32_KERNEL,
+    SWA_RING_ATTN_SPLIT_COMBINE_TO_F16_KERNEL,
 ];
+
+/// Maximum Split-KV partitions supported by the warp fast path in
+/// `swa_ring_attn_split_combine_{f32,to_f16}` (`sh_w[128]`).
+pub const SWA_RING_MAX_SPLITS: usize = 128;
+
+/// Hardware wave capacity (threadgroups) for `BQ = 64`, `HD = 128`, `Bf16`
+/// SWA TensorOps kernels (`3` TGs/core at `10.52 KiB` static SRAM × `40` cores
+/// on Apple10).
+pub const SWA_RING_TENSOR_WAVE_TGS: usize = 120;
+
+/// Compute the wave-geometry-derived Split-KV count for
+/// [`SWA_RING_ATTN_TREE_SPLIT_TENSOR_HD128_BF16_KERNEL`].
+///
+/// Returns `None` when `base_tgs * tiles < SWA_RING_TENSOR_WAVE_TGS` (single-pass
+/// `swa_ring_attn_tree_bf16` wins on L2-resident short windows) or when
+/// `base_tgs >= SWA_RING_TENSOR_WAVE_TGS` / `tiles < 2` / `max_splits < 2`.
+pub fn swa_ring_tensor_tree_split_plan(
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    tokens: usize,
+    start_pos: usize,
+    window_size: usize,
+    max_splits: usize,
+) -> Option<usize> {
+    if num_kv_heads == 0
+        || num_q_heads == 0
+        || !num_q_heads.is_multiple_of(num_kv_heads)
+        || tokens == 0
+        || window_size == 0
+        || max_splits < 2
+    {
+        return None;
+    }
+    let retained_kv = start_pos.min(window_size);
+    let tiles = retained_kv.div_ceil(32);
+    if tiles < 2 {
+        return None;
+    }
+    let gqa = num_q_heads / num_kv_heads;
+    let base_tgs = (tokens * gqa).div_ceil(64) * num_kv_heads;
+    if base_tgs == 0
+        || base_tgs >= SWA_RING_TENSOR_WAVE_TGS
+        || base_tgs.saturating_mul(tiles) < SWA_RING_TENSOR_WAVE_TGS
+    {
+        return None;
+    }
+    let max_eff = max_splits.min(SWA_RING_MAX_SPLITS).min(tiles);
+    let target_splits = (SWA_RING_TENSOR_WAVE_TGS / base_tgs).clamp(2, max_eff);
+    let split_kv_tiles = tiles.div_ceil(target_splits).max(1);
+    let eff_splits = tiles.div_ceil(split_kv_tiles);
+    (eff_splits >= 2).then_some(eff_splits)
+}
+
+/// Compute the wave-geometry-derived Split-KV count for causal
+/// [`SWA_RING_ATTN_SPLIT_TENSOR_HD128_BF16_KERNEL`].
+pub fn swa_ring_tensor_causal_split_plan(
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    tokens: usize,
+    start_pos: usize,
+    window_size: usize,
+    max_splits: usize,
+) -> Option<usize> {
+    let retained_kv = (start_pos + tokens).min(window_size);
+    let tiles = retained_kv.div_ceil(32);
+    if num_kv_heads == 0
+        || num_q_heads == 0
+        || !num_q_heads.is_multiple_of(num_kv_heads)
+        || tokens == 0
+        || window_size == 0
+        || tiles < 2
+        || max_splits < 2
+    {
+        return None;
+    }
+    let gqa = num_q_heads / num_kv_heads;
+    let base_tgs = (tokens * gqa).div_ceil(64) * num_kv_heads;
+    if base_tgs == 0
+        || base_tgs >= SWA_RING_TENSOR_WAVE_TGS
+        || base_tgs.saturating_mul(tiles) < SWA_RING_TENSOR_WAVE_TGS
+    {
+        return None;
+    }
+    let max_eff = max_splits.min(SWA_RING_MAX_SPLITS).min(tiles);
+    let target_splits = (SWA_RING_TENSOR_WAVE_TGS / base_tgs).clamp(2, max_eff);
+    let split_kv_tiles = tiles.div_ceil(target_splits).max(1);
+    let eff_splits = tiles.div_ceil(split_kv_tiles);
+    (eff_splits >= 2).then_some(eff_splits)
+}
 
 /// Return all portable Metal 3 + optional Apple10+ Metal 4 SWA ring kernels.
 ///
@@ -176,6 +275,21 @@ metal_params! {
     }
 }
 const _: () = assert!(size_of::<SwaRingTreeMasksParams>() == 32 * size_of::<u32>());
+
+metal_params! {
+    /// Mirrors `struct SwaRingSplitCombineParams` in `crates/metal/kernels/nn_swa_attn_tensor.metal`.
+    pub struct SwaRingSplitCombineParams {
+        pub tokens: u32,
+        pub num_q_heads: u32,
+        pub head_dim: u32,
+        pub splits: u32,
+        pub gate_row_stride: u32,
+        pub out_row_stride: u32,
+        pub has_gate: u32,
+        pub reserved0: u32,
+    }
+}
+const _: () = assert!(size_of::<SwaRingSplitCombineParams>() == size_of::<[u32; 8]>());
 
 metal_params! {
     /// Mirrors `struct TensorPrefillPagedAttnParams` in `nn_quant_tensor.metal` for
@@ -894,6 +1008,346 @@ pub fn encode_swa_ring_attn_tree_tensor_hd128_bf16(
     )
 }
 
+/// Dispatch fused gated strided Split-KV combine writing FP32 (`write_f16 = false`)
+/// or FP16 (`write_f16 = true`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_swa_ring_attn_split_combine(
+    encoder: &Encoder<'_>,
+    partial: &Buffer,
+    meta: &Buffer,
+    gate: Option<&Buffer>,
+    out: &Buffer,
+    tokens: usize,
+    num_q_heads: usize,
+    head_dim: usize,
+    split_count: usize,
+    gate_row_stride: usize,
+    out_row_stride: usize,
+    write_f16: bool,
+) -> Result<(), GpuError> {
+    if tokens == 0 || num_q_heads == 0 {
+        return Ok(());
+    }
+    if split_count == 0 || split_count > SWA_RING_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "split_count must be in 1..={SWA_RING_MAX_SPLITS} (got {split_count})"
+        )));
+    }
+    let min_stride = num_q_heads * head_dim;
+    if out_row_stride < min_stride {
+        return Err(GpuError::Encode(format!(
+            "out_row_stride {out_row_stride} < {min_stride}"
+        )));
+    }
+    let total_qh = tokens * num_q_heads;
+    check_bytes(
+        partial,
+        split_count * total_qh * head_dim * size_of::<f32>(),
+        "partial",
+    )?;
+    check_bytes(meta, split_count * total_qh * 2 * size_of::<f32>(), "meta")?;
+    if let Some(g) = gate {
+        if gate_row_stride < min_stride {
+            return Err(GpuError::Encode(format!(
+                "gate_row_stride {gate_row_stride} < {min_stride}"
+            )));
+        }
+        check_bytes(
+            g,
+            ((tokens - 1) * gate_row_stride + min_stride) * size_of::<f32>(),
+            "gate",
+        )?;
+    }
+    let out_elem_bytes = if write_f16 {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    };
+    check_bytes(
+        out,
+        ((tokens - 1) * out_row_stride + min_stride) * out_elem_bytes,
+        "out",
+    )?;
+    let params = SwaRingSplitCombineParams {
+        tokens: tokens as u32,
+        num_q_heads: num_q_heads as u32,
+        head_dim: head_dim as u32,
+        splits: split_count as u32,
+        gate_row_stride: gate_row_stride as u32,
+        out_row_stride: out_row_stride as u32,
+        has_gate: u32::from(gate.is_some()),
+        reserved0: 0,
+    };
+    let kernel = if write_f16 {
+        SWA_RING_ATTN_SPLIT_COMBINE_TO_F16_KERNEL
+    } else {
+        SWA_RING_ATTN_SPLIT_COMBINE_F32_KERNEL
+    };
+    encoder.bind(0, partial);
+    encoder.bind(1, meta);
+    encoder.bind(2, gate.unwrap_or(partial));
+    encoder.bind(3, out);
+    encoder.set_bytes(4, params.as_bytes());
+    encoder.dispatch_threadgroups(kernel, total_qh, 1, head_dim)
+}
+
+/// Dispatch Apple10+ Metal 4 causal `BQ = 64` Split-KV SWA ring attention (`head_dim == 128`, `Bf16`)
+/// followed by gated strided online-softmax combine (`write_f16` selects FP16 vs FP32 output).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_swa_ring_attn_split_tensor_hd128_bf16(
+    encoder: &Encoder<'_>,
+    q: &Buffer,
+    k_ring: &Buffer,
+    v_ring: &Buffer,
+    gate: Option<&Buffer>,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    args: SwaRingAttnArgs,
+    split_count: usize,
+    write_f16: bool,
+) -> Result<(), GpuError> {
+    if args.tokens == 0 || args.num_q_heads == 0 {
+        return Ok(());
+    }
+    if !encoder.supports_swa_attn_tensor() {
+        return Err(GpuError::Encode(
+            "swa_ring_attn_split_tensor_hd128_bf16 requires Apple10+ Metal 4 tensor support".into(),
+        ));
+    }
+    if args.dtype != SwaRingDtype::Bf16 || args.head_dim != 128 {
+        return Err(GpuError::Encode(
+            "swa_ring_attn_split_tensor_hd128_bf16 requires Bf16 ring buffers and head_dim == 128"
+                .into(),
+        ));
+    }
+    if split_count == 0 || split_count > SWA_RING_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "split_count must be in 1..={SWA_RING_MAX_SPLITS} (got {split_count})"
+        )));
+    }
+    validate_ring_chunk(&args)?;
+    let q_min_stride = args.num_q_heads * args.head_dim;
+    if args.q_row_stride < q_min_stride || args.out_row_stride < q_min_stride {
+        return Err(GpuError::Encode(format!(
+            "q/out row stride must be >= num_q_heads * head_dim ({q_min_stride})"
+        )));
+    }
+    check_bytes(q, args.tokens * args.q_row_stride * size_of::<f32>(), "q")?;
+    let ring_bytes =
+        args.ring_capacity * args.num_kv_heads * args.head_dim * args.dtype.elem_bytes();
+    check_bytes(k_ring, ring_bytes, "k_ring")?;
+    check_bytes(v_ring, ring_bytes, "v_ring")?;
+    let total_qh = args.tokens * args.num_q_heads;
+    check_bytes(
+        partial,
+        split_count * total_qh * args.head_dim * size_of::<f32>(),
+        "partial",
+    )?;
+    check_bytes(meta, split_count * total_qh * 2 * size_of::<f32>(), "meta")?;
+    let heads_per_kv = args.num_q_heads / args.num_kv_heads;
+    let q_blocks = (args.tokens * heads_per_kv).div_ceil(64);
+    let block_k_lo = (args.start_pos + 1).saturating_sub(args.window_size);
+    let block_k_hi = args.start_pos + args.tokens;
+    let total_tiles = (block_k_hi - block_k_lo).div_ceil(32).max(1);
+    let split_kv_tiles = total_tiles.div_ceil(split_count).max(1);
+
+    let params = make_attn_params(&args, false, split_kv_tiles as u32, split_count as u32);
+    encoder.bind(0, q);
+    encoder.bind(1, k_ring);
+    encoder.bind(2, v_ring);
+    encoder.bind(3, partial);
+    encoder.bind(4, meta);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(
+        SWA_RING_ATTN_SPLIT_TENSOR_HD128_BF16_KERNEL,
+        q_blocks,
+        args.num_kv_heads,
+        split_count,
+        4 * super::SIMDGROUP_WIDTH,
+    )?;
+    encode_swa_ring_attn_split_combine(
+        encoder,
+        partial,
+        meta,
+        gate,
+        out,
+        args.tokens,
+        args.num_q_heads,
+        args.head_dim,
+        split_count,
+        args.gate_row_stride,
+        args.out_row_stride,
+        write_f16,
+    )
+}
+
+/// Dispatch Apple10+ Metal 4 Split-KV speculative tree-masked GQA-packed SWA ring attention
+/// (`head_dim == 128`, `Bf16`, `tokens <= 16`) followed by gated strided online-softmax combine.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+    encoder: &Encoder<'_>,
+    q: &Buffer,
+    k_ring: &Buffer,
+    v_ring: &Buffer,
+    gate: Option<&Buffer>,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    args: SwaRingTreeAttnArgs<'_>,
+    split_count: usize,
+    write_f16: bool,
+) -> Result<(), GpuError> {
+    if args.tokens == 0 || args.num_q_heads == 0 {
+        return Ok(());
+    }
+    if !encoder.supports_swa_attn_tensor() {
+        return Err(GpuError::Encode(
+            "swa_ring_attn_tree_split_tensor_hd128_bf16 requires Apple10+ Metal 4 tensor support"
+                .into(),
+        ));
+    }
+    if args.dtype != SwaRingDtype::Bf16 || args.head_dim != 128 {
+        return Err(GpuError::Encode(
+            "swa_ring_attn_tree_split_tensor_hd128_bf16 requires Bf16 ring buffers and head_dim == 128"
+                .into(),
+        ));
+    }
+    if args.tokens > 16 || args.depths.len() < args.tokens || args.anc_masks.len() < args.tokens {
+        return Err(GpuError::Encode(
+            "swa_ring_attn_tree_split_tensor_hd128_bf16 requires 1..=16 tokens with matching depths and anc_masks"
+                .into(),
+        ));
+    }
+    if split_count == 0 || split_count > SWA_RING_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "split_count must be in 1..={SWA_RING_MAX_SPLITS} (got {split_count})"
+        )));
+    }
+    let base_args = SwaRingAttnArgs {
+        dtype: args.dtype,
+        num_q_heads: args.num_q_heads,
+        num_kv_heads: args.num_kv_heads,
+        head_dim: args.head_dim,
+        tokens: args.tokens,
+        start_pos: args.start_pos,
+        window_size: args.window_size,
+        ring_capacity: args.ring_capacity,
+        q_row_stride: args.q_row_stride,
+        gate_row_stride: args.gate_row_stride,
+        out_row_stride: args.out_row_stride,
+        scale: args.scale,
+    };
+    validate_ring_chunk(&base_args)?;
+    let q_min_stride = args.num_q_heads * args.head_dim;
+    if args.q_row_stride < q_min_stride || args.out_row_stride < q_min_stride {
+        return Err(GpuError::Encode(format!(
+            "q/out row stride must be >= num_q_heads * head_dim ({q_min_stride})"
+        )));
+    }
+    check_bytes(q, args.tokens * args.q_row_stride * size_of::<f32>(), "q")?;
+    let ring_bytes =
+        args.ring_capacity * args.num_kv_heads * args.head_dim * args.dtype.elem_bytes();
+    check_bytes(k_ring, ring_bytes, "k_ring")?;
+    check_bytes(v_ring, ring_bytes, "v_ring")?;
+    let total_qh = args.tokens * args.num_q_heads;
+    check_bytes(
+        partial,
+        split_count * total_qh * args.head_dim * size_of::<f32>(),
+        "partial",
+    )?;
+    check_bytes(meta, split_count * total_qh * 2 * size_of::<f32>(), "meta")?;
+
+    let mut depths = [0u32; 16];
+    let mut anc_masks = [0u32; 16];
+    depths[..args.tokens].copy_from_slice(&args.depths[..args.tokens]);
+    anc_masks[..args.tokens].copy_from_slice(&args.anc_masks[..args.tokens]);
+    let prefix_k_lo = args
+        .depths
+        .iter()
+        .take(args.tokens)
+        .map(|&d| (args.start_pos + d as usize + 1).saturating_sub(args.window_size))
+        .min()
+        .unwrap_or(args.start_pos)
+        .min(args.start_pos);
+    let total_tiles = (args.start_pos - prefix_k_lo).div_ceil(32).max(1);
+    let split_kv_tiles = total_tiles.div_ceil(split_count).max(1);
+    let heads_per_kv = args.num_q_heads / args.num_kv_heads;
+    let q_blocks = (args.tokens * heads_per_kv).div_ceil(64);
+    let params = make_attn_params(&base_args, false, split_kv_tiles as u32, split_count as u32);
+    let masks = SwaRingTreeMasksParams { depths, anc_masks };
+    encoder.bind(0, q);
+    encoder.bind(1, k_ring);
+    encoder.bind(2, v_ring);
+    encoder.bind(3, partial);
+    encoder.bind(4, meta);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.set_bytes(6, masks.as_bytes());
+    encoder.dispatch_threadgroups_3d(
+        SWA_RING_ATTN_TREE_SPLIT_TENSOR_HD128_BF16_KERNEL,
+        q_blocks,
+        args.num_kv_heads,
+        split_count,
+        4 * super::SIMDGROUP_WIDTH,
+    )?;
+    encode_swa_ring_attn_split_combine(
+        encoder,
+        partial,
+        meta,
+        gate,
+        out,
+        args.tokens,
+        args.num_q_heads,
+        args.head_dim,
+        split_count,
+        args.gate_row_stride,
+        args.out_row_stride,
+        write_f16,
+    )
+}
+
+/// Dispatch speculative tree-masked SWA ring attention using wave-geometry routing:
+/// - When `swa_ring_tensor_tree_split_plan(...)` returns `Some(splits)` and
+///   Apple10+ Metal 4 SWA tensor kernels are available, dispatches
+///   `swa_ring_attn_tree_split_tensor_hd128_bf16` + gated combine (FP32 output).
+/// - Otherwise dispatches 1-pass `swa_ring_attn_tree_bf16` (L2-resident short window).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_swa_ring_attn_tree_auto_bf16(
+    encoder: &Encoder<'_>,
+    q: &Buffer,
+    k_ring: &Buffer,
+    v_ring: &Buffer,
+    gate: Option<&Buffer>,
+    partial: Option<&Buffer>,
+    meta: Option<&Buffer>,
+    out: &Buffer,
+    args: SwaRingTreeAttnArgs<'_>,
+    max_splits: usize,
+) -> Result<(), GpuError> {
+    if args.dtype == SwaRingDtype::Bf16
+        && args.head_dim == 128
+        && encoder.supports_swa_attn_tensor()
+    {
+        if let (Some(p_buf), Some(m_buf), Some(splits)) = (
+            partial,
+            meta,
+            swa_ring_tensor_tree_split_plan(
+                args.num_q_heads,
+                args.num_kv_heads,
+                args.tokens,
+                args.start_pos,
+                args.window_size,
+                max_splits,
+            ),
+        ) {
+            return encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                encoder, q, k_ring, v_ring, gate, p_buf, m_buf, out, args, splits, false,
+            );
+        }
+    }
+    encode_swa_ring_attn_tree(encoder, q, k_ring, v_ring, gate, out, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1071,11 +1525,14 @@ mod tests {
             .expect("tree_tensor");
             let split_count = 4usize;
             let partial = device
-                .buffer(split_count * qh * hd * size_of::<f32>())
+                .buffer(split_count * tokens * qh * hd * size_of::<f32>())
                 .expect("partial");
             let meta = device
-                .buffer(split_count * qh * 2 * size_of::<f32>())
+                .buffer(split_count * tokens * qh * 2 * size_of::<f32>())
                 .expect("meta");
+            let out_f16 = device
+                .buffer(tokens * qh * hd * size_of::<u16>())
+                .expect("out_f16");
             encode_swa_ring_attn_split_tensor_bq16_hd128_bf16(
                 &enc,
                 &q,
@@ -1088,6 +1545,49 @@ mod tests {
                 split_count,
             )
             .expect("split_bq16");
+            encode_swa_ring_attn_split_tensor_hd128_bf16(
+                &enc,
+                &q,
+                &k_bf16,
+                &v_bf16,
+                Some(&gate),
+                &partial,
+                &meta,
+                &out,
+                args,
+                split_count,
+                false,
+            )
+            .expect("split_bq64");
+            encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                &enc,
+                &q,
+                &k_bf16,
+                &v_bf16,
+                Some(&gate),
+                &partial,
+                &meta,
+                &out_f16,
+                SwaRingTreeAttnArgs {
+                    dtype: SwaRingDtype::Bf16,
+                    num_q_heads: qh,
+                    num_kv_heads: kvh,
+                    head_dim: hd,
+                    tokens,
+                    start_pos: 128,
+                    window_size: win,
+                    ring_capacity: cap,
+                    q_row_stride: qh * hd,
+                    gate_row_stride: qh * hd,
+                    out_row_stride: qh * hd,
+                    scale: 1.0 / (hd as f32).sqrt(),
+                    depths: &depths,
+                    anc_masks: &masks,
+                },
+                split_count,
+                true,
+            )
+            .expect("tree_split_bq64_f16");
         }
         enc.finish().expect("finish");
     }

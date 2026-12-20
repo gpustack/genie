@@ -64,6 +64,17 @@ struct SwaRingTreeMasksParams {
     uint anc_masks[16];
 };
 
+struct SwaRingSplitCombineParams {
+    uint tokens;
+    uint num_q_heads;
+    uint head_dim;
+    uint splits;
+    uint gate_row_stride;
+    uint out_row_stride;
+    uint has_gate;
+    uint reserved0;
+};
+
 static inline short2 swa_mxu_coord(ushort lane) {
     const short qid = short(lane >> 2u);
     return short2(((qid & 2) | short(lane & 1u)) * 4, (qid & 4) | short((lane >> 1u) & 3u));
@@ -532,6 +543,21 @@ kernel void swa_ring_attn_split_tensor_bq16_hd128_bf16(device const float* q [[b
         q, k_ring, v_ring, nullptr, partial, meta, p, tg_mem, group, tid);
 }
 
+// Causal `BQ = 64` Split-KV SWA ring attention (`head_dim = 128`, `bfloat` rings).
+// Fills all GPU cores when `base_tgs < wave_tgs && base_tgs * tiles >= wave_tgs`.
+kernel void swa_ring_attn_split_tensor_hd128_bf16(device const float* q [[buffer(0)]],
+                                                  device const bfloat* k_ring [[buffer(1)]],
+                                                  device const bfloat* v_ring [[buffer(2)]],
+                                                  device float* partial [[buffer(3)]],
+                                                  device float* meta [[buffer(4)]],
+                                                  constant SwaRingAttnParams& p [[buffer(5)]],
+                                                  uint3 group [[threadgroup_position_in_grid]],
+                                                  uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup SwaTensorTgMem<4u> tg_mem;
+    swa_ring_attn_tensor_hd128_core<4u, true>(
+        q, k_ring, v_ring, nullptr, partial, meta, p, tg_mem, group, tid);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Speculative tree-masked GQA-packed SWA ring attention (`BQ = 64`, `tokens <= 16`)
 //    Phase 1: retained prefix `[prefix_k_lo, start_pos)` in `32`-key tiles
@@ -919,4 +945,578 @@ kernel void swa_ring_attn_tree_tensor_hd128_bf16(device const float* q [[buffer(
         #undef NN_SWAT_STORE_OUT
     }
     #undef NN_SWAT_RESCALE_O
+}
+
+// ---------------------------------------------------------------------------
+// 3. Split-KV speculative tree-masked GQA-packed SWA ring attention
+//    (`BQ = 64`, `BK = 32`, `HD = 128`, `tokens <= 16`).
+//    Phase 1 prefix tiles `[prefix_k_lo, start_pos)` are partitioned across
+//    `split = group.z` in `[0, split_count)`. Phase 2's `<= 16`-node tree tile
+//    folds into `split == 0` so each tree node is attended exactly once.
+// ---------------------------------------------------------------------------
+
+kernel void swa_ring_attn_tree_split_tensor_hd128_bf16(
+    device const float* q [[buffer(0)]],
+    device const bfloat* k_ring [[buffer(1)]],
+    device const bfloat* v_ring [[buffer(2)]],
+    device float* partial [[buffer(3)]],
+    device float* meta [[buffer(4)]],
+    constant SwaRingAttnParams& p [[buffer(5)]],
+    constant SwaRingTreeMasksParams& m [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    constexpr ushort NumBands = 4u;
+    constexpr ushort BQ = NumBands * 16u;
+    constexpr ushort BK = SWA_TENSOR_BK;
+    constexpr ushort HD = SWA_TENSOR_HD;
+    constexpr ushort Threads = NumBands * 32u;
+
+    const uint splits = max(p.split_count, 1u);
+    const uint split = group.z;
+    if (p.num_kv_heads == 0u || p.num_q_heads == 0u || (p.num_q_heads % p.num_kv_heads) != 0u
+        || p.head_dim != uint(HD) || p.tokens == 0u || p.tokens > SWA_MAX_TREE_TOKENS
+        || p.window_size == 0u || p.ring_capacity < p.window_size || split >= splits) {
+        return;
+    }
+    const uint gqa = p.num_q_heads / p.num_kv_heads;
+    const uint total_q_rows = p.tokens * gqa;
+    const uint qb = group.x;
+    const uint kvh = group.y;
+    const uint q_start = qb * uint(BQ);
+    if (kvh >= p.num_kv_heads || q_start >= total_q_rows) {
+        return;
+    }
+    const uint q_valid_rows = min(uint(BQ), total_q_rows - q_start);
+    const uint total_qh = p.tokens * p.num_q_heads;
+    const ulong split_qh_base = ulong(split) * ulong(total_qh);
+
+    uint prefix_k_lo = p.start_pos;
+    for (uint qf = q_start; qf < q_start + q_valid_rows; ++qf) {
+        const uint qi_b = qf / gqa;
+        const uint qd = p.start_pos + m.depths[qi_b];
+        const uint mk = (qd + 1u > p.window_size) ? (qd + 1u - p.window_size) : 0u;
+        prefix_k_lo = min(prefix_k_lo, mk);
+    }
+
+    const uint chunk = max(p.split_kv_tiles, 1u) * uint(BK);
+    const uint k_start = prefix_k_lo + split * chunk;
+    const uint k_end = min(p.start_pos, k_start + chunk);
+    if (split > 0u && k_start >= k_end) {
+        if (tid < q_valid_rows) {
+            const uint qf = q_start + tid;
+            const uint qi = qf / gqa;
+            const uint h = kvh * gqa + (qf % gqa);
+            const ulong m_idx = (split_qh_base + ulong(qi) * ulong(p.num_q_heads) + ulong(h)) * 2ul;
+            *reinterpret_cast<device float2*>(&meta[m_idx]) = float2(-INFINITY, 0.0f);
+        }
+        return;
+    }
+
+    threadgroup SwaTensorTgMem<NumBands> tg_mem;
+    threadgroup auto& stage = tg_mem.stage;
+    threadgroup bfloat* smem_p = tg_mem.smem_p;
+    threadgroup float* row_meta = tg_mem.row_meta;
+    threadgroup uint& tg_any_rescale = tg_mem.tg_any_rescale;
+    threadgroup bfloat4* smem_p4 = reinterpret_cast<threadgroup bfloat4*>(smem_p);
+
+    const ushort band = ushort(tid >> 5u);
+    const ushort lane = ushort(tid & 31u);
+    const bool band_active = (uint(band) * 16u < q_valid_rows);
+    const short2 mcoord = swa_mxu_coord(lane);
+    const uint cx = uint(mcoord.x >> 2);
+    const uint cy = uint(mcoord.y);
+
+    auto pt_band = tensor(&smem_p[uint(band) * 16u * 16u], extents<int, 16, 16>{}, array<int, 2>{1, 16});
+    auto pt_band_hi = tensor(&stage.p_hi[uint(band) * 16u * 16u], extents<int, 16, 16>{}, array<int, 2>{1, 16});
+    auto smem_k_wrap = tensor(&stage.kv_wrap[0], extents<int, HD, BK>{}, array<int, 2>{1, int(HD)});
+    auto smem_v_wrap = tensor(&stage.kv_wrap[0], extents<int, HD, 16>{}, array<int, 2>{1, int(HD)});
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        16, BK, HD, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv16_desc = matmul2d_descriptor(
+        16, HD, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_bf16;
+    matmul2d<pv16_desc, execution_simdgroup> pv16;
+
+    using q_ct_t = decltype(qk_bf16.template get_left_input_cooperative_tensor<bfloat, bfloat, float>());
+    auto q_ct = qk_bf16.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    if (band_active) {
+        #define NN_SWATS_LOAD_Q(I) \
+            { \
+                auto idx = q_ct.get_multidimensional_index(ushort(I)); \
+                const uint q_flat = q_start + uint(band) * 16u + uint(idx[1]); \
+                if (q_flat < total_q_rows) { \
+                    const uint qi = q_flat / gqa; \
+                    const uint h = kvh * gqa + (q_flat % gqa); \
+                    const uint d = uint(idx[0]); \
+                    q_ct[ushort(I)] = bfloat(q[ulong(qi) * ulong(p.q_row_stride) + ulong(h) * uint(HD) + ulong(d)]); \
+                } else { \
+                    q_ct[ushort(I)] = bfloat(0.0f); \
+                } \
+            }
+        NN_SWA_CT64(NN_SWATS_LOAD_Q)
+        #undef NN_SWATS_LOAD_Q
+    }
+
+    auto out_acc = pv16.template get_destination_cooperative_tensor<decltype(pt_band), decltype(smem_v_wrap), float>();
+    #define NN_SWATS_ZERO_O(I) out_acc[ushort(I)] = 0.0f;
+    NN_SWA_CT64(NN_SWATS_ZERO_O)
+    #undef NN_SWATS_ZERO_O
+    #define NN_SWATS_RESCALE_O(I) \
+        { \
+            auto idx = out_acc.get_multidimensional_index(ushort(I)); \
+            const float rsc = row_meta[uint(band) * 16u + uint(idx[1])]; \
+            if (rsc != 1.0f) { \
+                out_acc[ushort(I)] *= rsc; \
+            } \
+        }
+
+    const uint qr0 = uint(band) * 16u + cy;
+    const uint qr1 = qr0 + 8u;
+    const bool q_val0 = (q_start + qr0 < total_q_rows);
+    const bool q_val1 = (q_start + qr1 < total_q_rows);
+    const uint qi0 = (q_start + qr0) / gqa;
+    const uint qi1 = (q_start + qr1) / gqa;
+    const uint qd0 = (q_val0 && qi0 < SWA_MAX_TREE_TOKENS) ? (p.start_pos + m.depths[qi0]) : 0u;
+    const uint qd1 = (q_val1 && qi1 < SWA_MAX_TREE_TOKENS) ? (p.start_pos + m.depths[qi1]) : 0u;
+    const uint min_k0 = (qd0 + 1u > p.window_size) ? (qd0 + 1u - p.window_size) : 0u;
+    const uint min_k1 = (qd1 + 1u > p.window_size) ? (qd1 + 1u - p.window_size) : 0u;
+    const uint mask0 = (q_val0 && qi0 < SWA_MAX_TREE_TOKENS) ? m.anc_masks[qi0] : 0u;
+    const uint mask1 = (q_val1 && qi1 < SWA_MAX_TREE_TOKENS) ? m.anc_masks[qi1] : 0u;
+
+    float running_max[2] = { -INFINITY, -INFINITY };
+    float running_sum[2] = { 0.0f, 0.0f };
+    const float score_scale = p.scale * SWA_TENSOR_LOG2E;
+    const int kv_stride_elems = int(p.num_kv_heads * uint(HD));
+    constexpr float LAZY_MAX_STEP = 4.0f;
+
+    // Phase 1: this split's slice of retained prefix `[k_start, k_end)`.
+    for (uint k_base = k_start; k_base < k_end; k_base += uint(BK)) {
+        const uint tile_len = min(uint(BK), k_end - k_base);
+        const uint slot_start = k_base % p.ring_capacity;
+        const bool direct_tile = (tile_len == uint(BK)) && (slot_start + uint(BK) <= p.ring_capacity);
+
+        if (tid == 0u) {
+            tg_any_rescale = 0u;
+        }
+        auto scores_f32 = qk_bf16.template get_destination_cooperative_tensor<q_ct_t, decltype(smem_k_wrap), float>();
+        if (direct_tile) {
+            if (band_active) {
+                device bfloat* k_dev = const_cast<device bfloat*>(
+                    k_ring + (ulong(slot_start) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(HD));
+                auto dev_k = tensor(k_dev, extents<int, HD, BK>{}, array<int, 2>{1, kv_stride_elems});
+                qk_bf16.run(q_ct, dev_k, scores_f32);
+            }
+        } else {
+            swa_stage_wrap_k<Threads>(
+                k_ring, stage.kv_wrap, kvh, p.num_kv_heads, p.ring_capacity, k_base, tile_len, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (band_active) {
+                qk_bf16.run(q_ct, smem_k_wrap, scores_f32);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bfloat4 p_hi_reg[2];
+        if (band_active) {
+            const float4 sc_quad[4] = {
+                float4(scores_f32[0],  scores_f32[1],  scores_f32[2],  scores_f32[3]),
+                float4(scores_f32[4],  scores_f32[5],  scores_f32[6],  scores_f32[7]),
+                float4(scores_f32[8],  scores_f32[9],  scores_f32[10], scores_f32[11]),
+                float4(scores_f32[12], scores_f32[13], scores_f32[14], scores_f32[15]),
+            };
+            const uint k_lo0 = cx * 4u;
+            const uint k_hi0 = 16u + cx * 4u;
+            #pragma unroll
+            for (uint r_sub = 0u; r_sub < 2u; ++r_sub) {
+                const uint qr = (r_sub == 0u) ? qr0 : qr1;
+                const bool q_val = (r_sub == 0u) ? q_val0 : q_val1;
+                const uint min_k = (r_sub == 0u) ? min_k0 : min_k1;
+                const bool row_all_valid = q_val && (tile_len == uint(BK)) && (k_base >= min_k);
+                float4 lv_lo = sc_quad[r_sub] * score_scale;
+                float4 lv_hi = sc_quad[2u + r_sub] * score_scale;
+                if (!row_all_valid) {
+                    #pragma unroll
+                    for (ushort j = 0u; j < 4u; ++j) {
+                        const uint key_lo = k_base + k_lo0 + uint(j);
+                        const uint key_hi = k_base + k_hi0 + uint(j);
+                        if (!q_val || key_lo >= k_end || key_lo < min_k) {
+                            lv_lo[j] = -INFINITY;
+                        }
+                        if (!q_val || key_hi >= k_end || key_hi < min_k) {
+                            lv_hi[j] = -INFINITY;
+                        }
+                    }
+                }
+                float tmax = max(
+                    max(max(lv_lo.x, lv_lo.y), max(lv_lo.z, lv_lo.w)),
+                    max(max(lv_hi.x, lv_hi.y), max(lv_hi.z, lv_hi.w)));
+                tmax = max(tmax, simd_shuffle_xor(tmax, 1u));
+                tmax = max(tmax, simd_shuffle_xor(tmax, 8u));
+                bool do_rescale = false;
+                float rescale = 1.0f;
+                float next_max = running_max[r_sub];
+                if (next_max == -INFINITY) {
+                    next_max = tmax;
+                    rescale = 0.0f;
+                } else if (tmax > next_max + LAZY_MAX_STEP) {
+                    next_max = tmax;
+                    rescale = fast::exp2(running_max[r_sub] - next_max);
+                    do_rescale = true;
+                }
+                float4 ex_lo = row_all_valid
+                    ? fast::exp2(lv_lo - next_max)
+                    : float4(
+                        (lv_lo.x == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_lo.x - next_max),
+                        (lv_lo.y == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_lo.y - next_max),
+                        (lv_lo.z == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_lo.z - next_max),
+                        (lv_lo.w == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_lo.w - next_max));
+                float4 ex_hi = row_all_valid
+                    ? fast::exp2(lv_hi - next_max)
+                    : float4(
+                        (lv_hi.x == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_hi.x - next_max),
+                        (lv_hi.y == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_hi.y - next_max),
+                        (lv_hi.z == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_hi.z - next_max),
+                        (lv_hi.w == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv_hi.w - next_max));
+                float tsum = (ex_lo.x + ex_hi.x) + (ex_lo.y + ex_hi.y) + (ex_lo.z + ex_hi.z) + (ex_lo.w + ex_hi.w);
+                tsum += simd_shuffle_xor(tsum, 1u);
+                tsum += simd_shuffle_xor(tsum, 8u);
+                running_sum[r_sub] = (do_rescale ? (running_sum[r_sub] * rescale) : running_sum[r_sub]) + tsum;
+                running_max[r_sub] = next_max;
+                smem_p4[qr * 4u + cx] = bfloat4(ex_lo);
+                const bfloat4 bhi = bfloat4(ex_hi);
+                p_hi_reg[r_sub] = bhi;
+                if (direct_tile) {
+                    reinterpret_cast<threadgroup bfloat4*>(stage.p_hi)[qr * 4u + cx] = bhi;
+                }
+                if ((lane & 9u) == 0u) {
+                    row_meta[qr] = do_rescale ? rescale : 1.0f;
+                    if (do_rescale) {
+                        tg_any_rescale = 1u;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (direct_tile) {
+            if (band_active && tg_any_rescale != 0u) {
+                NN_SWA_CT64(NN_SWATS_RESCALE_O)
+            }
+            if (band_active) {
+                device bfloat* v_dev0 = const_cast<device bfloat*>(
+                    v_ring + (ulong(slot_start) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(HD));
+                device bfloat* v_dev1 = v_dev0 + 16ul * ulong(kv_stride_elems);
+                auto dev_v0 = tensor(v_dev0, extents<int, HD, 16>{}, array<int, 2>{1, kv_stride_elems});
+                auto dev_v1 = tensor(v_dev1, extents<int, HD, 16>{}, array<int, 2>{1, kv_stride_elems});
+                pv16.run(pt_band, dev_v0, out_acc);
+                pv16.run(pt_band_hi, dev_v1, out_acc);
+            }
+        } else {
+            swa_stage_wrap_v16<Threads>(
+                v_ring, stage.kv_wrap, kvh, p.num_kv_heads, p.ring_capacity, k_base, 0u, tile_len, tid);
+            if (band_active && tg_any_rescale != 0u) {
+                NN_SWA_CT64(NN_SWATS_RESCALE_O)
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (band_active) {
+                pv16.run(pt_band, smem_v_wrap, out_acc);
+            }
+            if (tile_len > 16u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (band_active) {
+                    smem_p4[qr0 * 4u + cx] = p_hi_reg[0];
+                    smem_p4[qr1 * 4u + cx] = p_hi_reg[1];
+                }
+                swa_stage_wrap_v16<Threads>(
+                    v_ring, stage.kv_wrap, kvh, p.num_kv_heads, p.ring_capacity, k_base, 16u, tile_len, tid);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (band_active) {
+                    pv16.run(pt_band, smem_v_wrap, out_acc);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Phase 2: fold the `<= 16`-node tree candidate tile into `split == 0`.
+    if (split == 0u) {
+        if (tid == 0u) {
+            tg_any_rescale = 0u;
+        }
+        swa_stage_wrap_k<Threads>(
+            k_ring, stage.kv_wrap, kvh, p.num_kv_heads, p.ring_capacity, p.start_pos, p.tokens, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto tree_scores = qk_bf16.template get_destination_cooperative_tensor<q_ct_t, decltype(smem_k_wrap), float>();
+        if (band_active) {
+            qk_bf16.run(q_ct, smem_k_wrap, tree_scores);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (band_active) {
+            const float4 sc_lo[2] = {
+                float4(tree_scores[0], tree_scores[1], tree_scores[2], tree_scores[3]),
+                float4(tree_scores[4], tree_scores[5], tree_scores[6], tree_scores[7]),
+            };
+            const uint k_lo0 = cx * 4u;
+            #pragma unroll
+            for (uint r_sub = 0u; r_sub < 2u; ++r_sub) {
+                const uint qr = (r_sub == 0u) ? qr0 : qr1;
+                const bool q_val = (r_sub == 0u) ? q_val0 : q_val1;
+                const uint min_k = (r_sub == 0u) ? min_k0 : min_k1;
+                const uint mask = (r_sub == 0u) ? mask0 : mask1;
+                float4 lv = sc_lo[r_sub] * score_scale;
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    const uint idx_t = k_lo0 + uint(j);
+                    const bool allow = q_val && (idx_t < p.tokens)
+                        && (((mask >> idx_t) & 1u) != 0u)
+                        && ((p.start_pos + m.depths[idx_t]) >= min_k);
+                    if (!allow) {
+                        lv[j] = -INFINITY;
+                    }
+                }
+                float tmax = max(max(lv.x, lv.y), max(lv.z, lv.w));
+                tmax = max(tmax, simd_shuffle_xor(tmax, 1u));
+                tmax = max(tmax, simd_shuffle_xor(tmax, 8u));
+                bool do_rescale = false;
+                float rescale = 1.0f;
+                float next_max = running_max[r_sub];
+                if (next_max == -INFINITY) {
+                    next_max = tmax;
+                    rescale = 0.0f;
+                } else if (tmax > next_max) {
+                    next_max = tmax;
+                    rescale = fast::exp2(running_max[r_sub] - next_max);
+                    do_rescale = true;
+                }
+                float4 ex = float4(
+                    (lv.x == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv.x - next_max),
+                    (lv.y == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv.y - next_max),
+                    (lv.z == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv.z - next_max),
+                    (lv.w == -INFINITY || next_max == -INFINITY) ? 0.0f : fast::exp2(lv.w - next_max));
+                float tsum = (ex.x + ex.y) + (ex.z + ex.w);
+                tsum += simd_shuffle_xor(tsum, 1u);
+                tsum += simd_shuffle_xor(tsum, 8u);
+                running_sum[r_sub] = (do_rescale ? (running_sum[r_sub] * rescale) : running_sum[r_sub]) + tsum;
+                running_max[r_sub] = next_max;
+                smem_p4[qr * 4u + cx] = bfloat4(ex);
+                if ((lane & 9u) == 0u) {
+                    row_meta[qr] = do_rescale ? rescale : 1.0f;
+                    if (do_rescale) {
+                        tg_any_rescale = 1u;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        swa_stage_wrap_v16<Threads>(
+            v_ring, stage.kv_wrap, kvh, p.num_kv_heads, p.ring_capacity, p.start_pos, 0u, p.tokens, tid);
+        if (band_active && tg_any_rescale != 0u) {
+            NN_SWA_CT64(NN_SWATS_RESCALE_O)
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (band_active) {
+            pv16.run(pt_band, smem_v_wrap, out_acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (band_active && (lane & 9u) == 0u) {
+        tg_mem.m_init[qr0] = running_max[0];
+        row_meta[qr0] = running_sum[0];
+        tg_mem.m_init[qr1] = running_max[1];
+        row_meta[qr1] = running_sum[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < q_valid_rows) {
+        const uint qf = q_start + tid;
+        const uint qi = qf / gqa;
+        const uint h = kvh * gqa + (qf % gqa);
+        const ulong m_idx = (split_qh_base + ulong(qi) * ulong(p.num_q_heads) + ulong(h)) * 2ul;
+        *reinterpret_cast<device float2*>(&meta[m_idx]) = float2(tg_mem.m_init[tid], row_meta[tid]);
+    }
+    if (band_active) {
+        #define NN_SWATS_STORE_PARTIAL(I) \
+            { \
+                auto idx = out_acc.get_multidimensional_index(ushort(I)); \
+                const uint q_flat_i = q_start + uint(band) * 16u + uint(idx[1]); \
+                if (q_flat_i < total_q_rows) { \
+                    const uint qi_i = q_flat_i / gqa; \
+                    const uint h_i = kvh * gqa + (q_flat_i % gqa); \
+                    const uint d_i = uint(idx[0]); \
+                    partial[(split_qh_base + ulong(qi_i) * ulong(p.num_q_heads) + ulong(h_i)) * ulong(HD) + ulong(d_i)] = \
+                        out_acc[ushort(I)]; \
+                } \
+            }
+        NN_SWA_CT64(NN_SWATS_STORE_PARTIAL)
+        #undef NN_SWATS_STORE_PARTIAL
+    }
+    #undef NN_SWATS_RESCALE_O
+}
+
+// ---------------------------------------------------------------------------
+// 4. Gated strided Split-KV online-softmax combine (FP32 or FP16 output).
+//    Fuses `out = (partial / denom) * sigmoid(gate)` in one pass with explicit
+//    `gate_row_stride` and `out_row_stride` so zero-split QKVG buffers need
+//    neither an extra `mul_sigmoid` nor an `f32_to_f16` pass.
+// ---------------------------------------------------------------------------
+
+template <bool WriteF16>
+static inline void swa_ring_attn_split_combine_impl(
+    device const float* partial,
+    device const float* meta,
+    device const float* gate,
+    device void* out_raw,
+    constant SwaRingSplitCombineParams& p,
+    threadgroup float* sh_w,
+    threadgroup float& sh_inv_denom,
+    uint row_qh,
+    uint d) {
+    const uint total_qh = p.tokens * p.num_q_heads;
+    const uint splits = max(p.splits, 1u);
+    if (p.num_q_heads == 0u || row_qh >= total_qh) {
+        return;
+    }
+    const uint qi = row_qh / p.num_q_heads;
+    const uint h = row_qh % p.num_q_heads;
+    const ulong out_idx = ulong(qi) * ulong(p.out_row_stride) + ulong(h) * ulong(p.head_dim) + ulong(d);
+    const ulong gate_idx = ulong(qi) * ulong(p.gate_row_stride) + ulong(h) * ulong(p.head_dim) + ulong(d);
+
+    if (splits <= 128u && p.head_dim >= 32u) {
+        if (d < 32u) {
+            float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+            float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+            float local_max = -INFINITY;
+            #define NN_SWA_COMB_LOAD(K_IDX, M_REG, L_REG) \
+                { \
+                    const uint sk = d + (K_IDX) * 32u; \
+                    if (sk < splits) { \
+                        const ulong idx = (ulong(sk) * ulong(total_qh) + ulong(row_qh)) * 2ul; \
+                        const float2 ml = *reinterpret_cast<device const float2*>(&meta[idx]); \
+                        if (ml.y > 0.0f && isfinite(ml.x)) { \
+                            (M_REG) = ml.x; \
+                            (L_REG) = ml.y; \
+                            local_max = max(local_max, ml.x); \
+                        } \
+                    } \
+                }
+            NN_SWA_COMB_LOAD(0u, m0, l0)
+            NN_SWA_COMB_LOAD(1u, m1, l1)
+            NN_SWA_COMB_LOAD(2u, m2, l2)
+            NN_SWA_COMB_LOAD(3u, m3, l3)
+            #undef NN_SWA_COMB_LOAD
+            const float m_max = simd_max(local_max);
+            float sum_part = 0.0f;
+            #define NN_SWA_COMB_W(K_IDX, M_REG, L_REG) \
+                { \
+                    const uint sk = d + (K_IDX) * 32u; \
+                    if (sk < splits) { \
+                        const float wk = ((L_REG) > 0.0f && isfinite(m_max)) ? fast::exp2((M_REG) - m_max) : 0.0f; \
+                        sh_w[sk] = wk; \
+                        sum_part += (L_REG) * wk; \
+                    } \
+                }
+            NN_SWA_COMB_W(0u, m0, l0)
+            NN_SWA_COMB_W(1u, m1, l1)
+            NN_SWA_COMB_W(2u, m2, l2)
+            NN_SWA_COMB_W(3u, m3, l3)
+            #undef NN_SWA_COMB_W
+            const float denom = simd_sum(sum_part);
+            if (d == 0u) {
+                sh_inv_denom = (denom > 0.0f && isfinite(denom)) ? (1.0f / denom) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d >= p.head_dim) {
+            return;
+        }
+        const float inv_denom = sh_inv_denom;
+        float val = 0.0f;
+        if (inv_denom != 0.0f) {
+            float acc = 0.0f;
+            for (uint s = 0u; s < splits; ++s) {
+                const float w = sh_w[s];
+                if (w > 0.0f) {
+                    const ulong base_qh = ulong(s) * ulong(total_qh) + ulong(row_qh);
+                    acc += partial[base_qh * ulong(p.head_dim) + ulong(d)] * w;
+                }
+            }
+            val = acc * inv_denom;
+            if (p.has_gate != 0u) {
+                const float gv = gate[gate_idx];
+                val = val / (1.0f + exp(-gv));
+            }
+        }
+        if constexpr (WriteF16) {
+            reinterpret_cast<device half*>(out_raw)[out_idx] = half(clamp(val, -65504.0f, 65504.0f));
+        } else {
+            reinterpret_cast<device float*>(out_raw)[out_idx] = val;
+        }
+        return;
+    }
+
+    if (d >= p.head_dim) {
+        return;
+    }
+    float m_max = -INFINITY;
+    for (uint s = 0u; s < splits; ++s) {
+        const ulong idx = (ulong(s) * ulong(total_qh) + ulong(row_qh)) * 2ul;
+        const float2 ml = *reinterpret_cast<device const float2*>(&meta[idx]);
+        if (ml.y > 0.0f && isfinite(ml.x)) {
+            m_max = max(m_max, ml.x);
+        }
+    }
+    float acc = 0.0f;
+    float denom = 0.0f;
+    if (isfinite(m_max)) {
+        for (uint s = 0u; s < splits; ++s) {
+            const ulong base_qh = ulong(s) * ulong(total_qh) + ulong(row_qh);
+            const float2 ml = *reinterpret_cast<device const float2*>(&meta[base_qh * 2ul]);
+            if (ml.y > 0.0f && isfinite(ml.x)) {
+                const float wk = fast::exp2(ml.x - m_max);
+                denom += ml.y * wk;
+                acc += partial[base_qh * ulong(p.head_dim) + ulong(d)] * wk;
+            }
+        }
+    }
+    float val = (denom > 0.0f && isfinite(denom)) ? (acc / denom) : 0.0f;
+    if (p.has_gate != 0u && denom > 0.0f && isfinite(denom)) {
+        const float gv = gate[gate_idx];
+        val = val / (1.0f + exp(-gv));
+    }
+    if constexpr (WriteF16) {
+        reinterpret_cast<device half*>(out_raw)[out_idx] = half(clamp(val, -65504.0f, 65504.0f));
+    } else {
+        reinterpret_cast<device float*>(out_raw)[out_idx] = val;
+    }
+}
+
+kernel void swa_ring_attn_split_combine_f32(device const float* partial [[buffer(0)]],
+                                            device const float* meta [[buffer(1)]],
+                                            device const float* gate [[buffer(2)]],
+                                            device float* out [[buffer(3)]],
+                                            constant SwaRingSplitCombineParams& p [[buffer(4)]],
+                                            uint row_qh [[threadgroup_position_in_grid]],
+                                            uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_w[128];
+    threadgroup float sh_inv_denom;
+    swa_ring_attn_split_combine_impl<false>(
+        partial, meta, gate, out, p, sh_w, sh_inv_denom, row_qh, d);
+}
+
+kernel void swa_ring_attn_split_combine_to_f16(device const float* partial [[buffer(0)]],
+                                               device const float* meta [[buffer(1)]],
+                                               device const float* gate [[buffer(2)]],
+                                               device half* out [[buffer(3)]],
+                                               constant SwaRingSplitCombineParams& p [[buffer(4)]],
+                                               uint row_qh [[threadgroup_position_in_grid]],
+                                               uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float sh_w[128];
+    threadgroup float sh_inv_denom;
+    swa_ring_attn_split_combine_impl<true>(
+        partial, meta, gate, out, p, sh_w, sh_inv_denom, row_qh, d);
 }

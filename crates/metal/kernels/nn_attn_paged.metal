@@ -363,6 +363,56 @@ kernel void cache_write_v_paged(device const float* v [[buffer(0)]],
         in_page, p.kheads, p.head_dim, h, lane, vals, local_amax);
 }
 
+struct PagedKvWriteStridedParams {
+    ulong slot_bytes;
+    uint data_offset;
+    uint scale_offset;
+    uint page_size;
+    uint kheads;
+    uint head_dim;
+    uint tokens;
+    uint token_base;
+    uint src_row_stride;
+    uint src_col_offset;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+};
+
+template <uint FMT>
+kernel void cache_write_v_paged_strided(device const float* v [[buffer(0)]],
+                                        device uchar* pool [[buffer(1)]],
+                                        device const uint* page_table [[buffer(2)]],
+                                        constant PagedKvWriteStridedParams& p [[buffer(3)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    uint t = group.x;
+    uint h = group.y;
+    if (t >= p.tokens || h >= p.kheads) {
+        return;
+    }
+    device const float* src = v
+        + ulong(t) * ulong(p.src_row_stride)
+        + ulong(p.src_col_offset)
+        + ulong(h) * ulong(p.head_dim);
+    float vals[PAGED_MAX_PER_LANE];
+    float local_amax = 0.0f;
+
+    for (uint idx = 0; idx < PAGED_MAX_PER_LANE; ++idx) {
+        uint col = lane + idx * PAGED_LANES;
+        float val = (col < p.head_dim) ? src[col] : 0.0f;
+        local_amax = max(local_amax, fabs(val));
+        vals[idx] = val;
+    }
+
+    uint abs_pos = p.token_base + t;
+    uint phys = page_table[abs_pos / p.page_size];
+    uint in_page = abs_pos % p.page_size;
+    kv_store_row<FMT>(
+        pool, p.slot_bytes, phys, p.data_offset, p.scale_offset,
+        in_page, p.kheads, p.head_dim, h, lane, vals, local_amax);
+}
+
 // ---------------------------------------------------------------------------
 // Paged causal attention (unsplit, GQA tiled prefill, split online)
 // ---------------------------------------------------------------------------
@@ -2429,6 +2479,8 @@ using MropeKPagedFn = void(device const float*, device const uint*, device const
                            uint2, uint);
 using CacheWriteVPagedFn = void(device const float*, device uchar*, device const uint*,
                                 constant PagedKvWriteParams&, uint2, uint);
+using CacheWriteVPagedStridedFn = void(device const float*, device uchar*, device const uint*,
+                                       constant PagedKvWriteStridedParams&, uint2, uint);
 using AttnPagedFn = void(device const float*, device const uchar*, device const uint*,
                          device float*, constant PagedAttnParams&, uint2, uint2);
 using AttnGqaPagedFn = void(device const float*, device const uchar*, device const uint*,
@@ -2454,6 +2506,10 @@ template [[host_name("mrope_k_paged_int8")]] kernel MropeKPagedFn mrope_k_paged<
 template [[host_name("cache_write_v_paged_fp32")]] kernel CacheWriteVPagedFn cache_write_v_paged<KV_FMT_FP32>;
 template [[host_name("cache_write_v_paged_bf16")]] kernel CacheWriteVPagedFn cache_write_v_paged<KV_FMT_BF16>;
 template [[host_name("cache_write_v_paged_int8")]] kernel CacheWriteVPagedFn cache_write_v_paged<KV_FMT_INT8>;
+
+template [[host_name("cache_write_v_paged_strided_fp32")]] kernel CacheWriteVPagedStridedFn cache_write_v_paged_strided<KV_FMT_FP32>;
+template [[host_name("cache_write_v_paged_strided_bf16")]] kernel CacheWriteVPagedStridedFn cache_write_v_paged_strided<KV_FMT_BF16>;
+template [[host_name("cache_write_v_paged_strided_int8")]] kernel CacheWriteVPagedStridedFn cache_write_v_paged_strided<KV_FMT_INT8>;
 
 template [[host_name("attention_paged_fp32")]] kernel AttnPagedFn attention_paged<KV_FMT_FP32>;
 template [[host_name("attention_paged_bf16")]] kernel AttnPagedFn attention_paged<KV_FMT_BF16>;

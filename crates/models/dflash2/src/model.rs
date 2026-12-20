@@ -104,11 +104,11 @@ use metal::nn::moe::{
 use metal::nn::{
     encode_bf16_f16a_matmul_tensor_f16, encode_bf16_matmul_tensor_strided, encode_f32_to_bf16_into,
     encode_f32_to_f16_g64_into, encode_f32_to_f16_into, encode_f32_to_i8_g64_into,
-    encode_mma_f32_to_f16, encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide,
-    encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row, encode_q4_matmul_rows,
-    encode_q4_matmul_scalar, encode_q4_matmul_skinny, encode_q4_matmul_skinny_f16,
-    encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor, encode_q4_matmul_tensor_f16,
-    encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
+    encode_mma_f32_to_f16, encode_q4_gemv_mxu, encode_q4_matmul_mma_half,
+    encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row,
+    encode_q4_matmul_rows, encode_q4_matmul_scalar, encode_q4_matmul_skinny,
+    encode_q4_matmul_skinny_f16, encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor,
+    encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
     encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q4_matmul_w4a16_mxu,
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_wide,
     encode_skinny_f32_to_f16_rowsums_into, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
@@ -642,6 +642,13 @@ pub enum DrafterWeight {
         out_features: usize,
         in_features: usize,
     },
+    /// MXU-repacked 4-bit group-64 tensor with duplicate row-major `Q4Affine`
+    /// buffers released (`Drafter::drop_row_major_q4_for_mxu`).
+    Q4Mxu {
+        mxu: MxuQ4Weight,
+        out_features: usize,
+        in_features: usize,
+    },
     /// A bfloat16 norm tensor, 1-D `[hidden_size]` long.
     ///
     /// Norm tables are not two-axis, so the projection path that rides the
@@ -696,6 +703,14 @@ impl fmt::Debug for DrafterWeight {
                 formatter,
                 "Q4Affine {{ [{out_features}, {in_features}], g=64 }}"
             ),
+            Self::Q4Mxu {
+                out_features,
+                in_features,
+                ..
+            } => write!(
+                formatter,
+                "Q4Mxu {{ [{out_features}, {in_features}], g=64 }}"
+            ),
             Self::Norm { .. } => write!(formatter, "Norm {{ [hidden] }}"),
             Self::ConvKernel { .. } => write!(formatter, "ConvKernel {{ [stages, taps, hidden] }}"),
             Self::Projection {
@@ -722,6 +737,7 @@ impl DrafterWeight {
             Self::Fp8Blockwise { out_features, .. }
             | Self::Bf16 { out_features, .. }
             | Self::Q4Affine { out_features, .. }
+            | Self::Q4Mxu { out_features, .. }
             | Self::Projection { out_features, .. } => *out_features,
             Self::ConvKernel { .. } | Self::Norm { .. } => 0,
         }
@@ -733,6 +749,7 @@ impl DrafterWeight {
             Self::Fp8Blockwise { in_features, .. }
             | Self::Bf16 { in_features, .. }
             | Self::Q4Affine { in_features, .. }
+            | Self::Q4Mxu { in_features, .. }
             | Self::Projection { in_features, .. } => *in_features,
             Self::ConvKernel { .. } | Self::Norm { .. } => 0,
         }
@@ -749,9 +766,64 @@ impl DrafterWeight {
             Self::Fp8Blockwise { .. } => Consumer::Fp8Blockwise,
             Self::Bf16 { .. }
             | Self::Q4Affine { .. }
+            | Self::Q4Mxu { .. }
             | Self::ConvKernel { .. }
             | Self::Projection { .. }
             | Self::Norm { .. } => Consumer::Bf16,
+        }
+    }
+
+    /// Return the repacked MXU weight and its logical `(out_features, in_features)`,
+    /// whether duplicate row-major buffers are still held (`Q4Affine`) or released (`Q4Mxu`).
+    pub fn mxu_weight(&self) -> Option<(&MxuQ4Weight, usize, usize)> {
+        match self {
+            Self::Q4Affine {
+                mxu: Some(mxu),
+                out_features,
+                in_features,
+                ..
+            }
+            | Self::Q4Mxu {
+                mxu,
+                out_features,
+                in_features,
+            } => Some((mxu, *out_features, *in_features)),
+            _ => None,
+        }
+    }
+
+    fn is_q4_weight(&self) -> bool {
+        matches!(self, Self::Q4Affine { .. } | Self::Q4Mxu { .. })
+    }
+
+    fn drop_row_major_if_mxu(&mut self) -> bool {
+        let should_convert = matches!(self, Self::Q4Affine { mxu: Some(_), .. });
+        if !should_convert {
+            return false;
+        }
+        let prev = std::mem::replace(
+            self,
+            Self::Projection {
+                out_features: 0,
+                in_features: 0,
+            },
+        );
+        if let Self::Q4Affine {
+            mxu: Some(mxu),
+            out_features,
+            in_features,
+            ..
+        } = prev
+        {
+            *self = Self::Q4Mxu {
+                mxu,
+                out_features,
+                in_features,
+            };
+            true
+        } else {
+            *self = prev;
+            false
         }
     }
 
@@ -786,6 +858,25 @@ impl DrafterWeight {
                 wanted: vec![other.in_features(), other.out_features()],
             }),
         }
+    }
+}
+
+/// Model-agnostic borrowed view over per-layer target capture buffers,
+/// decoupling `dflash2` callers from `qwen3_5::CapturePlan`.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureSlotsRef<'a> {
+    pub layer_count: usize,
+    pub hidden_size: usize,
+    pub max_rows: usize,
+    pub slots: &'a [Buffer],
+}
+
+fn capture_slots_from_plan(plan: &qwen3_5::CapturePlan) -> CaptureSlotsRef<'_> {
+    CaptureSlotsRef {
+        layer_count: plan.layers().len(),
+        hidden_size: plan.width(),
+        max_rows: plan.rows(),
+        slots: plan.slots(),
     }
 }
 
@@ -3569,6 +3660,39 @@ impl Drafter {
         Ok(())
     }
 
+    /// Opt-in release of duplicate row-major `Q4Affine` buffers after Apple10+
+    /// MXU repacking, converting every `Q4Affine { mxu: Some(m), .. }` slot to
+    /// [`DrafterWeight::Q4Mxu`].
+    ///
+    /// Returns the number of weight slots converted (`0` when weights are not
+    /// uploaded or on non-MXU devices). Safe to call repeatedly.
+    pub fn drop_row_major_q4_for_mxu(&mut self) -> usize {
+        let Some(weights) = self.weights.as_mut() else {
+            return 0;
+        };
+        let mut converted = 0usize;
+        converted += usize::from(weights.capture_projection.drop_row_major_if_mxu());
+        converted += usize::from(weights.selector_projection.drop_row_major_if_mxu());
+        for layer in &mut weights.layers {
+            converted += usize::from(layer.q_proj.drop_row_major_if_mxu());
+            converted += usize::from(layer.k_proj.drop_row_major_if_mxu());
+            converted += usize::from(layer.v_proj.drop_row_major_if_mxu());
+            if let Some(w) = layer.qkv_fused.as_mut() {
+                converted += usize::from(w.drop_row_major_if_mxu());
+            }
+            if let Some(w) = layer.kv_fused.as_mut() {
+                converted += usize::from(w.drop_row_major_if_mxu());
+            }
+            converted += usize::from(layer.attention_conv_projection.drop_row_major_if_mxu());
+            converted += usize::from(layer.o_proj.drop_row_major_if_mxu());
+            converted += usize::from(layer.mlp_conv_projection.drop_row_major_if_mxu());
+            converted += usize::from(layer.gate_proj.drop_row_major_if_mxu());
+            converted += usize::from(layer.up_proj.drop_row_major_if_mxu());
+            converted += usize::from(layer.down_proj.drop_row_major_if_mxu());
+        }
+        converted
+    }
+
     /// Upload every weight one layer holds, under the names the checkpoint uses.
     fn upload_layer(
         &self,
@@ -4151,8 +4275,12 @@ impl Drafter {
             validated_rows,
         )?;
 
-        let can_fuse_conv_f16 = (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS)
-            .contains(&rows)
+        let max_skinny_rows = if encoder.supports_tensor_matmul() {
+            metal::nn::Q4_ROW_MAX_TOKENS
+        } else {
+            metal::nn::Q4_SKINNY_MAX_ROWS
+        };
+        let can_fuse_conv_f16 = (metal::nn::Q4_SKINNY_MIN_ROWS..=max_skinny_rows).contains(&rows)
             && encoder.device().supports_skinny_qmm()
             && geometry.hidden.is_multiple_of(metal::nn::Q4_GROUP)
             && geometry.hidden >= metal::nn::Q4_ROW_WIDTH
@@ -4327,108 +4455,82 @@ impl Drafter {
                 &scratch.normalized,
                 &scratch.dynamic,
             )?;
-            let mlp_f16_fused = if let (
-                DrafterWeight::Q4Affine {
-                    packed: gp,
-                    scales: gs,
-                    biases: gb,
-                    out_features: gout,
-                    in_features: gin,
-                    ..
-                },
-                DrafterWeight::Q4Affine {
-                    packed: up,
-                    scales: us,
-                    biases: ub,
-                    out_features: uout,
-                    in_features: uin,
-                    ..
-                },
-                DrafterWeight::Q4Affine {
-                    packed: dp,
-                    scales: ds,
-                    biases: db,
-                    out_features: dout,
-                    in_features: din,
-                    ..
-                },
-            ) = (&layer.gate_proj, &layer.up_proj, &layer.down_proj)
+            let mlp_mxu_fused = if (5..=16).contains(&rows)
+                && (rows > max_skinny_rows
+                    || matches!(layer.gate_proj, DrafterWeight::Q4Mxu { .. }))
+                && encoder.device().supports_w4a8_mxu()
             {
-                if *gin == *uin
-                    && can_fuse_conv_f16
-                    && *gin == geometry.hidden
-                    && din.is_multiple_of(metal::nn::Q4_GROUP)
-                    && *din >= metal::nn::Q4_ROW_WIDTH
+                if let (Some(gu_mxu), Some((down_mxu, _, din))) =
+                    (layer.gate_up_mxu.as_ref(), layer.down_proj.mxu_weight())
                 {
-                    if let (Some(skinny_in), Some(skinny_mid)) = (
-                        skinny_f16_scratch_views(
+                    let gin = layer.gate_proj.in_features();
+                    if gin == geometry.hidden
+                        && gin.is_multiple_of(metal::nn::Q4_GROUP)
+                        && din.is_multiple_of(metal::nn::Q4_GROUP)
+                    {
+                        let x_mxu_views = f16_g64_scratch_views(
                             encoder.device(),
                             &scratch.head_partial,
                             rows,
-                            *gin,
-                        ),
-                        skinny_f16_scratch_views(
+                            gin,
+                        )
+                        .or_else(|| {
+                            f16_g64_scratch_views(encoder.device(), &scratch.projected, rows, gin)
+                        });
+                        let mid_mxu = f16_g64_scratch_views(
                             encoder.device(),
-                            &scratch.head_partial,
-                            rows,
-                            *din,
-                        ),
-                    ) {
-                        encode_conv_stage_to_f16_rowsums(
-                            encoder,
-                            conv_stage(0)?,
-                            0,
-                            ConvBuffers {
-                                input: &scratch.normalized,
-                                base: layer.mlp_conv_base.kernel()?,
-                                dynamic: &scratch.dynamic,
-                                residual: &scratch.residual,
-                                output: &scratch.convolved,
-                            },
-                            skinny_in.half(),
-                            skinny_in.row_sums(),
-                            padded_skinny_rows,
-                            false,
-                        )?;
-                        encode_q4_matmul_skinny_f16_fused2(
-                            encoder,
-                            rows,
-                            *gout,
-                            *uout,
-                            *gin,
-                            skinny_in.half(),
-                            skinny_in.row_sums(),
-                            gp,
-                            gs,
-                            gb,
                             &scratch.intermediate,
-                            up,
-                            us,
-                            ub,
-                            &scratch.projected,
-                        )?;
-                        encode_swiglu_f32_to_f16_rowsums(
-                            encoder,
                             rows,
-                            geometry.intermediate,
-                            &scratch.intermediate,
-                            &scratch.projected,
-                            skinny_mid.half(),
-                            skinny_mid.row_sums(),
-                        )?;
-                        encode_q4_matmul_skinny_f16(
-                            encoder,
-                            rows,
-                            *dout,
-                            *din,
-                            skinny_mid.half(),
-                            skinny_mid.row_sums(),
-                            dp,
-                            ds,
-                            db,
-                            &scratch.projected,
-                        )?;
-                        true
+                            din,
+                        );
+                        if let (Some(x_mxu_views), Some(mid_mxu)) = (x_mxu_views, mid_mxu) {
+                            encode_conv_stage(
+                                encoder,
+                                conv_stage(0)?,
+                                ConvBuffers {
+                                    input: &scratch.normalized,
+                                    base: layer.mlp_conv_base.kernel()?,
+                                    dynamic: &scratch.dynamic,
+                                    residual: &scratch.residual,
+                                    output: &scratch.convolved,
+                                },
+                            )?;
+                            let x_mxu = encode_f32_to_f16_g64_into(
+                                encoder,
+                                rows,
+                                gin,
+                                &scratch.convolved,
+                                x_mxu_views.half(),
+                                x_mxu_views.scales(),
+                            )?;
+                            encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+                                encoder,
+                                rows,
+                                geometry.intermediate,
+                                gin,
+                                x_mxu.half(),
+                                x_mxu.scales(),
+                                gu_mxu,
+                                mid_mxu.half(),
+                                mid_mxu.scales(),
+                                false,
+                            )?;
+                            encode_q4_matmul_w4a16_mxu(
+                                encoder,
+                                rows,
+                                din,
+                                mid_mxu.half(),
+                                mid_mxu.scales(),
+                                down_mxu,
+                                &scratch.projected,
+                                0,
+                                None,
+                                MxuEpilogue::F32,
+                            )?;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -4438,6 +4540,118 @@ impl Drafter {
             } else {
                 false
             };
+            let mlp_f16_fused = mlp_mxu_fused
+                || if let (
+                    DrafterWeight::Q4Affine {
+                        packed: gp,
+                        scales: gs,
+                        biases: gb,
+                        out_features: gout,
+                        in_features: gin,
+                        ..
+                    },
+                    DrafterWeight::Q4Affine {
+                        packed: up,
+                        scales: us,
+                        biases: ub,
+                        out_features: uout,
+                        in_features: uin,
+                        ..
+                    },
+                    DrafterWeight::Q4Affine {
+                        packed: dp,
+                        scales: ds,
+                        biases: db,
+                        out_features: dout,
+                        in_features: din,
+                        ..
+                    },
+                ) = (&layer.gate_proj, &layer.up_proj, &layer.down_proj)
+                {
+                    if *gin == *uin
+                        && can_fuse_conv_f16
+                        && *gin == geometry.hidden
+                        && din.is_multiple_of(metal::nn::Q4_GROUP)
+                        && *din >= metal::nn::Q4_ROW_WIDTH
+                    {
+                        if let (Some(skinny_in), Some(skinny_mid)) = (
+                            skinny_f16_scratch_views(
+                                encoder.device(),
+                                &scratch.head_partial,
+                                rows,
+                                *gin,
+                            ),
+                            skinny_f16_scratch_views(
+                                encoder.device(),
+                                &scratch.head_partial,
+                                rows,
+                                *din,
+                            ),
+                        ) {
+                            encode_conv_stage_to_f16_rowsums(
+                                encoder,
+                                conv_stage(0)?,
+                                0,
+                                ConvBuffers {
+                                    input: &scratch.normalized,
+                                    base: layer.mlp_conv_base.kernel()?,
+                                    dynamic: &scratch.dynamic,
+                                    residual: &scratch.residual,
+                                    output: &scratch.convolved,
+                                },
+                                skinny_in.half(),
+                                skinny_in.row_sums(),
+                                padded_skinny_rows,
+                                false,
+                            )?;
+                            encode_q4_matmul_skinny_f16_fused2(
+                                encoder,
+                                rows,
+                                *gout,
+                                *uout,
+                                *gin,
+                                skinny_in.half(),
+                                skinny_in.row_sums(),
+                                gp,
+                                gs,
+                                gb,
+                                &scratch.intermediate,
+                                up,
+                                us,
+                                ub,
+                                &scratch.projected,
+                            )?;
+                            encode_swiglu_f32_to_f16_rowsums(
+                                encoder,
+                                rows,
+                                geometry.intermediate,
+                                &scratch.intermediate,
+                                &scratch.projected,
+                                skinny_mid.half(),
+                                skinny_mid.row_sums(),
+                            )?;
+                            encode_q4_matmul_skinny_f16(
+                                encoder,
+                                rows,
+                                *dout,
+                                *din,
+                                skinny_mid.half(),
+                                skinny_mid.row_sums(),
+                                dp,
+                                ds,
+                                db,
+                                &scratch.projected,
+                            )?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
             if !mlp_f16_fused {
                 encode_conv_stage(
                     encoder,
@@ -4506,12 +4720,13 @@ impl Drafter {
             &scratch.hidden[last],
             &scratch.final_hidden,
         )?;
-        self.encode_projection(
+        self.encode_projection_with_scratch(
             encoder,
             &weights.selector_projection,
             rows,
             &scratch.final_hidden,
             &scratch.selector_hidden,
+            &scratch.head_partial,
         )?;
         // Row 0 is the anchor and carries no proposal of its own (`logits_start = 1`
         // in the DFlash2 reference, matching `dflash_select_edges`'s `gid.x + 1`
@@ -4834,8 +5049,31 @@ impl Drafter {
             &scratch.committed,
             &scratch.head_partial,
         )?;
-        let all_kv_skinny_q4 = (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS)
-            .contains(&rows)
+        let all_kv_mxu_q4 = encoder.device().supports_w4a8_mxu()
+            && geometry.hidden.is_multiple_of(metal::nn::Q4_GROUP)
+            && weights.layers.iter().all(|l| {
+                l.kv_fused
+                    .as_ref()
+                    .and_then(DrafterWeight::mxu_weight)
+                    .is_some_and(|(_, _, in_f)| in_f == geometry.hidden)
+            });
+        let shared_mxu_f16 = if all_kv_mxu_q4 && rows >= 5 {
+            f16_g64_scratch_views(
+                encoder.device(),
+                &scratch.head_partial,
+                rows,
+                geometry.hidden,
+            )
+        } else {
+            None
+        };
+        let all_kv_skinny_q4 = !all_kv_mxu_q4
+            && (metal::nn::Q4_SKINNY_MIN_ROWS..=if encoder.supports_tensor_matmul() {
+                metal::nn::Q4_ROW_MAX_TOKENS
+            } else {
+                metal::nn::Q4_SKINNY_MAX_ROWS
+            })
+                .contains(&rows)
             && encoder.device().supports_skinny_qmm()
             && geometry.hidden.is_multiple_of(metal::nn::Q4_GROUP)
             && geometry.hidden >= metal::nn::Q4_ROW_WIDTH
@@ -4857,20 +5095,7 @@ impl Drafter {
         } else {
             None
         };
-        if let Some(ref skinny_h) = shared_skinny {
-            encode_rmsnorm_to_f16_rowsums(
-                encoder,
-                weights.hidden_norm.norm_buffer()?,
-                &scratch.committed,
-                &scratch.hidden[0],
-                skinny_h.half(),
-                skinny_h.row_sums(),
-                geometry.hidden,
-                rows,
-                skinny_padded_rows(rows),
-                false,
-            )?;
-        } else {
+        let shared_mxu_act = if let Some(mxu_views) = shared_mxu_f16 {
             encode_rmsnorm(
                 encoder,
                 weights.hidden_norm.norm_buffer()?,
@@ -4879,7 +5104,40 @@ impl Drafter {
                 geometry.hidden,
                 rows,
             )?;
-        }
+            Some(encode_f32_to_f16_g64_into(
+                encoder,
+                rows,
+                geometry.hidden,
+                &scratch.hidden[0],
+                mxu_views.half(),
+                mxu_views.scales(),
+            )?)
+        } else {
+            if let Some(ref skinny_h) = shared_skinny {
+                encode_rmsnorm_to_f16_rowsums(
+                    encoder,
+                    weights.hidden_norm.norm_buffer()?,
+                    &scratch.committed,
+                    &scratch.hidden[0],
+                    skinny_h.half(),
+                    skinny_h.row_sums(),
+                    geometry.hidden,
+                    rows,
+                    skinny_padded_rows(rows),
+                    false,
+                )?;
+            } else {
+                encode_rmsnorm(
+                    encoder,
+                    weights.hidden_norm.norm_buffer()?,
+                    &scratch.committed,
+                    &scratch.hidden[0],
+                    geometry.hidden,
+                    rows,
+                )?;
+            }
+            None
+        };
 
         // Three and four: each layer projects its own keys and values and writes
         // them directly into its compact BF16 rings.
@@ -4887,62 +5145,96 @@ impl Drafter {
         let kv_offset = attention.query_dim;
         let qkv_stride = attention.qkv_width();
         for (index, layer) in weights.layers.iter().enumerate() {
-            let (k_off, v_off, stride) = if let (
-                Some(ref skinny_h),
-                Some(DrafterWeight::Q4Affine {
-                    packed,
-                    scales,
-                    biases,
-                    out_features,
-                    in_features,
-                    ..
-                }),
-            ) = (&shared_skinny, layer.kv_fused.as_ref())
-            {
-                encode_q4_matmul_skinny_f16(
-                    encoder,
-                    rows,
-                    *out_features,
-                    *in_features,
-                    skinny_h.half(),
-                    skinny_h.row_sums(),
-                    packed,
-                    scales,
-                    biases,
-                    &scratch.qkv,
-                )?;
-                (0, attention.kv_dim, 2 * attention.kv_dim)
-            } else if let Some(kv) = layer.kv_fused.as_ref() {
-                self.encode_projection_with_scratch(
-                    encoder,
-                    kv,
-                    rows,
-                    &scratch.hidden[0],
-                    &scratch.qkv,
-                    &scratch.head_partial,
-                )?;
-                (0, attention.kv_dim, 2 * attention.kv_dim)
-            } else {
-                self.encode_projection_strided(
-                    encoder,
-                    &layer.k_proj,
-                    rows,
-                    &scratch.hidden[0],
-                    &scratch.qkv,
-                    kv_offset,
-                    qkv_stride,
-                )?;
-                self.encode_projection_strided(
-                    encoder,
-                    &layer.v_proj,
-                    rows,
-                    &scratch.hidden[0],
-                    &scratch.qkv,
-                    kv_offset + attention.kv_dim,
-                    qkv_stride,
-                )?;
-                (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
-            };
+            let (k_off, v_off, stride) =
+                if let (Some(ref mxu_act), Some(kv)) = (&shared_mxu_act, layer.kv_fused.as_ref()) {
+                    let (kv_mxu, _, in_features) = kv.mxu_weight().expect("checked all_kv_mxu_q4");
+                    encode_q4_matmul_w4a16_mxu(
+                        encoder,
+                        rows,
+                        in_features,
+                        mxu_act.half(),
+                        mxu_act.scales(),
+                        kv_mxu,
+                        &scratch.qkv,
+                        0,
+                        None,
+                        MxuEpilogue::F32,
+                    )?;
+                    (0, attention.kv_dim, 2 * attention.kv_dim)
+                } else if all_kv_mxu_q4 && rows <= 4 {
+                    let (kv_mxu, out_features, in_features) = layer
+                        .kv_fused
+                        .as_ref()
+                        .and_then(DrafterWeight::mxu_weight)
+                        .expect("checked all_kv_mxu_q4");
+                    encode_q4_gemv_mxu(
+                        encoder,
+                        rows,
+                        in_features,
+                        &scratch.hidden[0],
+                        kv_mxu,
+                        &scratch.qkv,
+                        out_features,
+                        None,
+                        MxuEpilogue::F32,
+                    )?;
+                    (0, attention.kv_dim, 2 * attention.kv_dim)
+                } else if let (
+                    Some(ref skinny_h),
+                    Some(DrafterWeight::Q4Affine {
+                        packed,
+                        scales,
+                        biases,
+                        out_features,
+                        in_features,
+                        ..
+                    }),
+                ) = (&shared_skinny, layer.kv_fused.as_ref())
+                {
+                    encode_q4_matmul_skinny_f16(
+                        encoder,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        skinny_h.half(),
+                        skinny_h.row_sums(),
+                        packed,
+                        scales,
+                        biases,
+                        &scratch.qkv,
+                    )?;
+                    (0, attention.kv_dim, 2 * attention.kv_dim)
+                } else if let Some(kv) = layer.kv_fused.as_ref() {
+                    self.encode_projection_with_scratch(
+                        encoder,
+                        kv,
+                        rows,
+                        &scratch.hidden[0],
+                        &scratch.qkv,
+                        &scratch.head_partial,
+                    )?;
+                    (0, attention.kv_dim, 2 * attention.kv_dim)
+                } else {
+                    self.encode_projection_strided(
+                        encoder,
+                        &layer.k_proj,
+                        rows,
+                        &scratch.hidden[0],
+                        &scratch.qkv,
+                        kv_offset,
+                        qkv_stride,
+                    )?;
+                    self.encode_projection_strided(
+                        encoder,
+                        &layer.v_proj,
+                        rows,
+                        &scratch.hidden[0],
+                        &scratch.qkv,
+                        kv_offset + attention.kv_dim,
+                        qkv_stride,
+                    )?;
+                    (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
+                };
             encode_draft_context_kv_ring_bf16(
                 encoder,
                 shape,
@@ -4987,6 +5279,44 @@ impl Drafter {
             plan.width(),
             plan.rows(),
             plan.slots(),
+            slot_row_offset,
+            rows,
+            rotary_base,
+        )
+    }
+
+    /// Commit a captured slice from a model-agnostic [`CaptureSlotsRef`] into
+    /// `context` in batched tensor/MMA chunks within a single Metal command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_captured_slots_from_ref(
+        &self,
+        device: &Device,
+        context: &mut DrafterContext,
+        capture: CaptureSlotsRef<'_>,
+        slot_row_offset: usize,
+        rows: usize,
+        rotary_base: u64,
+    ) -> Result<(), DrafterError> {
+        if capture.slots.len() != capture.layer_count {
+            return Err(DrafterError::CaptureShape(format!(
+                "capture slot count {} != declared layer_count {}",
+                capture.slots.len(),
+                capture.layer_count
+            )));
+        }
+        if capture.layer_count != self.geometry.capture_layers {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured {} layers and the drafter reads {}",
+                capture.layer_count, self.geometry.capture_layers
+            )));
+        }
+        self.commit_captured_slots_batched(
+            device,
+            context,
+            &self.geometry.target_layer_ids,
+            capture.hidden_size,
+            capture.max_rows,
+            capture.slots,
             slot_row_offset,
             rows,
             rotary_base,
@@ -5092,13 +5422,15 @@ impl Drafter {
             let alloc_cap = chunk_max;
             let x_half_padded = q4_tensor_padded_rows(alloc_cap).max(alloc_cap.div_ceil(64) * 64);
             let x_half_width = capture_width.max(geometry.hidden);
+            let f16_g64_bytes =
+                align16(alloc_cap * x_half_width * 2) + w4a8_scales_bytes(alloc_cap, x_half_width);
             *scratch_guard = Some(BatchedCommitScratch {
                 chunk_cap: alloc_cap,
                 capture_buf: device.buffer(alloc_cap * capture_width * 4)?,
                 committed_buf: device.buffer(alloc_cap * geometry.hidden * 4)?,
                 hidden_buf: device.buffer(alloc_cap * geometry.hidden * 4)?,
                 qkv_buf: device.buffer(alloc_cap * qkv_stride * 4)?,
-                x_half_buf: device.buffer(x_half_padded * x_half_width * 2)?,
+                x_half_buf: device.buffer((x_half_padded * x_half_width * 2).max(f16_g64_bytes))?,
             });
         }
         let cached = scratch_guard.as_ref().expect("allocated above");
@@ -5115,12 +5447,18 @@ impl Drafter {
         let sin_buf = device.buffer_from_bytes(&sin_bytes)?;
 
         let all_kv_q4 = weights.layers.iter().all(|l| {
-            matches!(
-                l.kv_fused,
-                Some(DrafterWeight::Q4Affine { in_features, .. })
-                    if in_features.is_multiple_of(metal::nn::Q4_GROUP)
-            )
+            l.kv_fused.as_ref().is_some_and(|w| {
+                w.is_q4_weight() && w.in_features().is_multiple_of(metal::nn::Q4_GROUP)
+            })
         });
+        let all_kv_mxu_q4 = all_kv_q4
+            && device.supports_w4a8_mxu()
+            && weights.layers.iter().all(|l| {
+                l.kv_fused
+                    .as_ref()
+                    .and_then(DrafterWeight::mxu_weight)
+                    .is_some()
+            });
         let all_kv_bf16 = !all_kv_q4
             && weights.layers.iter().all(|l| {
                 matches!(l.kv_fused, Some(DrafterWeight::Bf16 { .. }))
@@ -5172,6 +5510,62 @@ impl Drafter {
 
                 // 1. Capture projection: `[chunk, capture_width] -> [chunk, hidden]`.
                 match &weights.capture_projection {
+                    cap_w
+                        if device.supports_w4a8_mxu()
+                            && cap_w.mxu_weight().is_some()
+                            && cap_w.in_features().is_multiple_of(metal::nn::Q4_GROUP) =>
+                    {
+                        let (mxu, out_features, in_features) =
+                            cap_w.mxu_weight().expect("checked mxu_weight");
+                        if chunk <= 4 {
+                            encode_q4_gemv_mxu(
+                                &encoder,
+                                chunk,
+                                in_features,
+                                capture_buf,
+                                mxu,
+                                committed_buf,
+                                out_features,
+                                None,
+                                MxuEpilogue::F32,
+                            )?;
+                        } else if let Some(mxu_views) =
+                            f16_g64_scratch_views(device, x_half_buf, chunk, in_features)
+                        {
+                            let mxu_act = encode_f32_to_f16_g64_into(
+                                &encoder,
+                                chunk,
+                                in_features,
+                                capture_buf,
+                                mxu_views.half(),
+                                mxu_views.scales(),
+                            )?;
+                            encode_q4_matmul_w4a16_mxu(
+                                &encoder,
+                                chunk,
+                                in_features,
+                                mxu_act.half(),
+                                mxu_act.scales(),
+                                mxu,
+                                committed_buf,
+                                0,
+                                None,
+                                MxuEpilogue::F32,
+                            )?;
+                        } else {
+                            encode_q4_gemv_mxu(
+                                &encoder,
+                                chunk,
+                                in_features,
+                                capture_buf,
+                                mxu,
+                                committed_buf,
+                                out_features,
+                                None,
+                                MxuEpilogue::F32,
+                            )?;
+                        }
+                    }
                     DrafterWeight::Q4Affine {
                         packed,
                         scales,
@@ -5305,14 +5699,33 @@ impl Drafter {
                 )?;
 
                 // 3. Shared activation conversion across all drafter layers when eligible.
-                let kv_tensor_q4 = chunk > 16 && all_kv_q4 && supports_tensor;
-                let kv_wide_q4 = chunk > 16 && all_kv_q4 && supports_wide_mma;
+                let kv_mxu_q4 = all_kv_mxu_q4 && chunk >= 5;
+                let kv_tensor_q4 = !kv_mxu_q4 && chunk > 16 && all_kv_q4 && supports_tensor;
+                let kv_wide_q4 = !kv_mxu_q4 && chunk > 16 && all_kv_q4 && supports_wide_mma;
                 let kv_tensor_bf16_f16a = (9..=16).contains(&chunk)
                     && all_kv_bf16_fused
                     && supports_bf16_f16a_tensor
                     && x_half_buf.len()
                         >= q4_tensor_padded_rows(chunk) * geometry.hidden * size_of::<u16>();
                 let kv_tensor_bf16 = chunk > 16 && all_kv_bf16 && supports_tensor;
+                let kv_mxu_f16_act = if kv_mxu_q4 {
+                    if let Some(mxu_views) =
+                        f16_g64_scratch_views(device, x_half_buf, chunk, geometry.hidden)
+                    {
+                        Some(encode_f32_to_f16_g64_into(
+                            &encoder,
+                            chunk,
+                            geometry.hidden,
+                            hidden_buf,
+                            mxu_views.half(),
+                            mxu_views.scales(),
+                        )?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let kv_tensor_f16_act = if kv_tensor_q4 || kv_tensor_bf16_f16a {
                     Some(encode_f32_to_f16_into(
                         &encoder,
@@ -5354,7 +5767,44 @@ impl Drafter {
                     };
 
                 for (index, layer) in weights.layers.iter().enumerate() {
-                    let (k_off, v_off, stride) = if kv_tensor_bf16_f16a {
+                    let (k_off, v_off, stride) = if let Some(ref mxu_act) = kv_mxu_f16_act {
+                        let (kv_mxu, _, in_features) = layer
+                            .kv_fused
+                            .as_ref()
+                            .and_then(DrafterWeight::mxu_weight)
+                            .expect("checked all_kv_mxu_q4");
+                        encode_q4_matmul_w4a16_mxu(
+                            &encoder,
+                            chunk,
+                            in_features,
+                            mxu_act.half(),
+                            mxu_act.scales(),
+                            kv_mxu,
+                            qkv_buf,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        (0, attention.kv_dim, 2 * attention.kv_dim)
+                    } else if all_kv_mxu_q4 && chunk <= 4 {
+                        let (kv_mxu, out_features, in_features) = layer
+                            .kv_fused
+                            .as_ref()
+                            .and_then(DrafterWeight::mxu_weight)
+                            .expect("checked all_kv_mxu_q4");
+                        encode_q4_gemv_mxu(
+                            &encoder,
+                            chunk,
+                            in_features,
+                            hidden_buf,
+                            kv_mxu,
+                            qkv_buf,
+                            out_features,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        (0, attention.kv_dim, 2 * attention.kv_dim)
+                    } else if kv_tensor_bf16_f16a {
                         let f16_act = kv_tensor_f16_act.as_ref().expect("converted above");
                         let Some(DrafterWeight::Bf16 {
                             bits,
@@ -5712,6 +6162,69 @@ impl Drafter {
         out: &Buffer,
         scratch_partial: &Buffer,
     ) -> Result<(), DrafterError> {
+        let max_skinny_rows = if encoder.supports_tensor_matmul() {
+            metal::nn::Q4_ROW_MAX_TOKENS
+        } else {
+            metal::nn::Q4_SKINNY_MAX_ROWS
+        };
+        if let Some((mxu, out_features, in_features)) = weight.mxu_weight() {
+            if encoder.device().supports_w4a8_mxu()
+                && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+            {
+                if rows <= 4 {
+                    return Ok(encode_q4_gemv_mxu(
+                        encoder,
+                        rows,
+                        in_features,
+                        input,
+                        mxu,
+                        out,
+                        out_features,
+                        None,
+                        MxuEpilogue::F32,
+                    )?);
+                }
+                if rows > max_skinny_rows || matches!(weight, DrafterWeight::Q4Mxu { .. }) {
+                    if let Some(mxu_views) =
+                        f16_g64_scratch_views(encoder.device(), scratch_partial, rows, in_features)
+                    {
+                        let mxu_act = encode_f32_to_f16_g64_into(
+                            encoder,
+                            rows,
+                            in_features,
+                            input,
+                            mxu_views.half(),
+                            mxu_views.scales(),
+                        )?;
+                        return Ok(encode_q4_matmul_w4a16_mxu(
+                            encoder,
+                            rows,
+                            in_features,
+                            mxu_act.half(),
+                            mxu_act.scales(),
+                            mxu,
+                            out,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?);
+                    }
+                    if matches!(weight, DrafterWeight::Q4Mxu { .. }) {
+                        return Ok(encode_q4_gemv_mxu(
+                            encoder,
+                            rows,
+                            in_features,
+                            input,
+                            mxu,
+                            out,
+                            out_features,
+                            None,
+                            MxuEpilogue::F32,
+                        )?);
+                    }
+                }
+            }
+        }
         if let DrafterWeight::Q4Affine {
             packed,
             scales,
@@ -5721,7 +6234,7 @@ impl Drafter {
             ..
         } = weight
         {
-            if (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS).contains(&rows)
+            if (metal::nn::Q4_SKINNY_MIN_ROWS..=max_skinny_rows).contains(&rows)
                 && encoder.device().supports_skinny_qmm()
                 && in_features.is_multiple_of(metal::nn::Q4_GROUP)
                 && *in_features >= metal::nn::Q4_ROW_WIDTH
@@ -5786,6 +6299,30 @@ impl Drafter {
             }
             DrafterWeight::Bf16 { .. } => {
                 encode_bf16_strided(encoder, weight, rows, input, out, out_offset, out_stride)
+            }
+            DrafterWeight::Q4Mxu {
+                mxu,
+                out_features,
+                in_features,
+            } => {
+                if out_offset != 0 || out_stride != *out_features {
+                    return Err(DrafterError::UnexpectedShape {
+                        name: "strided q4_mxu projection".to_string(),
+                        found: vec![out_offset, out_stride],
+                        wanted: vec![0, *out_features],
+                    });
+                }
+                Ok(encode_q4_gemv_mxu(
+                    encoder,
+                    rows,
+                    *in_features,
+                    input,
+                    mxu,
+                    out,
+                    *out_features,
+                    None,
+                    MxuEpilogue::F32,
+                )?)
             }
             DrafterWeight::Q4Affine {
                 packed,
@@ -6591,6 +7128,80 @@ impl Drafter {
         self.select_tree_scores(encoder, scratch)
     }
 
+    /// Model-agnostic variant of [`Self::encode_commit_and_draft_tree_scores`]
+    /// accepting [`CaptureSlotsRef`] instead of `qwen3_5::CapturePlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_commit_and_draft_tree_scores_from_slots(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &mut DrafterScratch,
+        context: &mut DrafterContext,
+        capture: Option<CaptureSlotsRef<'_>>,
+        pending_commit_rows: usize,
+        vocabulary: &TargetVocabulary<'_>,
+        rotary_position: u64,
+        block_rows: usize,
+    ) -> Result<(), DrafterError> {
+        if pending_commit_rows > 0 {
+            let cap = capture.ok_or_else(|| {
+                DrafterError::CaptureShape(
+                    "deferred draft commit requires target capture slots".to_string(),
+                )
+            })?;
+            if cap.slots.len() != cap.layer_count {
+                return Err(DrafterError::CaptureShape(format!(
+                    "capture slot count {} != declared layer_count {}",
+                    cap.slots.len(),
+                    cap.layer_count
+                )));
+            }
+            if cap.layer_count != self.geometry.capture_layers {
+                return Err(DrafterError::CaptureShape(format!(
+                    "the target captured {} layers and the drafter reads {}",
+                    cap.layer_count, self.geometry.capture_layers
+                )));
+            }
+            let ring_slot_base = context.committed;
+            let commit_shape = DraftAttentionShape::new(
+                pending_commit_rows,
+                self.geometry.attention.query_heads,
+                self.geometry.attention.kv_heads,
+                self.geometry.attention.head_dim,
+                self.geometry.sliding_window,
+                context.context_rows(&self.geometry),
+            )?;
+            self.gather_capture_slots_at(
+                encoder,
+                scratch,
+                &self.geometry.target_layer_ids,
+                cap.hidden_size,
+                cap.max_rows,
+                cap.slots,
+                0,
+                pending_commit_rows,
+            )?;
+            self.commit_context_with_rope(
+                encoder,
+                scratch,
+                context,
+                commit_shape,
+                &scratch.commit_rope_cosine,
+                &scratch.commit_rope_sine,
+                ring_slot_base,
+                pending_commit_rows,
+            )?;
+        }
+        self.forward(
+            encoder,
+            scratch,
+            context,
+            vocabulary,
+            rotary_position,
+            block_rows,
+        )?;
+        self.select_tree_scores(encoder, scratch)
+    }
+
     fn read_single_lane_tree_scores(
         &self,
         scratch: &DrafterScratch,
@@ -6932,7 +7543,13 @@ impl DrafterBatchScratch {
         let skinny_bytes =
             align16(skinny_padded_rows(16) * max_in * 2) + skinny_row_sums_bytes(max_in);
         let w4a8_bytes = align16(w4a8_codes_bytes(rows, max_in)) + w4a8_scales_bytes(rows, max_in);
-        let workspace_bytes = allocation(tensor_half_bytes.max(skinny_bytes).max(w4a8_bytes));
+        let f16_g64_bytes = align16(rows * max_in * 2) + w4a8_scales_bytes(rows, max_in);
+        let workspace_bytes = allocation(
+            tensor_half_bytes
+                .max(skinny_bytes)
+                .max(w4a8_bytes)
+                .max(f16_g64_bytes),
+        );
 
         let ids_stride = align16(select.ids_bytes());
         let unary_stride = align16(select.unary_bytes());
@@ -7224,7 +7841,20 @@ impl Drafter {
         batch.ensure_lanes(device, &self.geometry, self.selector, needed_lanes)?;
         self.prepare_commit_batch_rope(batch, commits, &[])?;
         let encoder = device.encode()?;
-        let outcome = self.encode_commit_batch(&encoder, batch, plan, commits, &mut []);
+        if plan.layers() != self.geometry.target_layer_ids.as_slice() {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured layers {:?} and the drafter reads {:?}, in that order",
+                plan.layers(),
+                self.geometry.target_layer_ids
+            )));
+        }
+        let outcome = self.encode_commit_batch(
+            &encoder,
+            batch,
+            capture_slots_from_plan(plan),
+            commits,
+            &mut [],
+        );
         let closed = encoder.finish();
         outcome?;
         closed?;
@@ -7304,6 +7934,46 @@ impl Drafter {
         vocabulary: &TargetVocabulary<'_>,
         caller: &str,
     ) -> Result<(), DrafterError> {
+        if prepared.total_commit_rows > 0 {
+            let capture_plan = plan.ok_or_else(|| {
+                DrafterError::CaptureShape(format!(
+                    "{caller}: batched deferred draft commit requires a target capture plan"
+                ))
+            })?;
+            if capture_plan.layers() != self.geometry.target_layer_ids.as_slice() {
+                return Err(DrafterError::CaptureShape(format!(
+                    "the target captured layers {:?} and the drafter reads {:?}, in that order",
+                    capture_plan.layers(),
+                    self.geometry.target_layer_ids
+                )));
+            }
+        }
+        self.encode_batch_tree_scores_from_slots(
+            encoder,
+            batch,
+            prepared,
+            plan.map(capture_slots_from_plan),
+            extra_commits,
+            lanes,
+            vocabulary,
+            caller,
+        )
+    }
+
+    /// Model-agnostic variant of [`Self::encode_batch_tree_scores`] accepting
+    /// [`CaptureSlotsRef`] instead of `qwen3_5::CapturePlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_batch_tree_scores_from_slots(
+        &self,
+        encoder: &Encoder<'_>,
+        batch: &mut DrafterBatchScratch,
+        prepared: &PreparedBatchTreeScores,
+        capture: Option<CaptureSlotsRef<'_>>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        caller: &str,
+    ) -> Result<(), DrafterError> {
         let num_lanes = prepared.num_lanes;
         if lanes.len() != num_lanes {
             return Err(DrafterError::UnexpectedShape {
@@ -7317,12 +7987,12 @@ impl Drafter {
         let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
 
         if prepared.total_commit_rows > 0 {
-            let capture_plan = plan.ok_or_else(|| {
+            let cap = capture.ok_or_else(|| {
                 DrafterError::CaptureShape(format!(
-                    "{caller}: batched deferred draft commit requires a target capture plan"
+                    "{caller}: batched deferred draft commit requires target capture slots"
                 ))
             })?;
-            self.encode_commit_batch(encoder, batch, capture_plan, extra_commits, lanes)?;
+            self.encode_commit_batch(encoder, batch, cap, extra_commits, lanes)?;
         }
         let subset =
             self.encode_forward_batch(encoder, batch, lanes, vocabulary, prepared.active_slots)?;
@@ -7414,6 +8084,35 @@ impl Drafter {
         config: &DraftAheadTailConfig<'_>,
         vocabulary: &TargetVocabulary<'_>,
     ) -> Result<(), DrafterError> {
+        if plan.layers() != self.geometry.target_layer_ids.as_slice() {
+            return Err(DrafterError::CaptureShape(format!(
+                "draft_ahead target captured layers {:?} != drafter layers {:?}",
+                plan.layers(),
+                self.geometry.target_layer_ids
+            )));
+        }
+        self.encode_draft_ahead_layers_into_from_slots(
+            encoder,
+            batch,
+            capture_slots_from_plan(plan),
+            lanes,
+            config,
+            vocabulary,
+        )
+    }
+
+    /// Model-agnostic variant of [`Self::encode_draft_ahead_layers_into`]
+    /// accepting [`CaptureSlotsRef`] instead of `qwen3_5::CapturePlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_ahead_layers_into_from_slots(
+        &self,
+        encoder: &Encoder<'_>,
+        batch: &DrafterBatchScratch,
+        capture: CaptureSlotsRef<'_>,
+        lanes: &[DraftAheadLaneInput<'_>],
+        config: &DraftAheadTailConfig<'_>,
+        vocabulary: &TargetVocabulary<'_>,
+    ) -> Result<(), DrafterError> {
         let num_lanes = lanes.len();
         if num_lanes == 0 || num_lanes > DRAFT_AHEAD_MAX_LANES {
             return Err(DrafterError::UnexpectedShape {
@@ -7449,17 +8148,20 @@ impl Drafter {
                 wanted: vec![num_lanes, total_commit_rows.max(total_block_rows)],
             });
         }
-        if plan.layers() != geometry.target_layer_ids.as_slice() {
+        if capture.slots.len() != capture.layer_count
+            || capture.layer_count != geometry.capture_layers
+        {
             return Err(DrafterError::CaptureShape(format!(
-                "draft_ahead target captured layers {:?} != drafter layers {:?}",
-                plan.layers(),
-                geometry.target_layer_ids
+                "draft_ahead target capture layers {} (slots {}) != drafter capture layers {}",
+                capture.layer_count,
+                capture.slots.len(),
+                geometry.capture_layers
             )));
         }
-        if plan.width() != hidden {
+        if capture.hidden_size != hidden {
             return Err(DrafterError::CaptureShape(format!(
                 "draft_ahead capture width {} != drafter hidden {hidden}",
-                plan.width()
+                capture.hidden_size
             )));
         }
         let embed_hidden = vocabulary.embed_hidden();
@@ -7526,7 +8228,7 @@ impl Drafter {
         )?;
 
         // 2. Indirect capture gather -> capture_projection -> hidden_norm -> 5x indirect KV ring commit.
-        for (slot_idx, slot) in plan.slots().iter().enumerate() {
+        for (slot_idx, slot) in capture.slots.iter().enumerate() {
             encode_capture_gather_indirect(
                 encoder,
                 num_lanes,
@@ -7534,7 +8236,7 @@ impl Drafter {
                 hidden,
                 slot_idx * hidden,
                 geometry.capture_layers,
-                plan.rows(),
+                capture.max_rows,
                 slot,
                 &batch.capture,
                 &batch.draft_ahead_meta,
@@ -7863,6 +8565,33 @@ impl Drafter {
         config: &DraftAheadTailConfig<'_>,
         vocabulary: &TargetVocabulary<'_>,
     ) -> Result<DraftAheadState, DrafterError> {
+        if plan.layers() != self.geometry.target_layer_ids.as_slice() {
+            return Err(DrafterError::CaptureShape(format!(
+                "draft_ahead target captured layers {:?} != drafter layers {:?}",
+                plan.layers(),
+                self.geometry.target_layer_ids
+            )));
+        }
+        self.encode_draft_ahead_layers_tail_from_slots(
+            batch,
+            capture_slots_from_plan(plan),
+            lanes,
+            config,
+            vocabulary,
+        )
+    }
+
+    /// Model-agnostic variant of [`Self::encode_draft_ahead_layers_tail`]
+    /// accepting [`CaptureSlotsRef`] instead of `qwen3_5::CapturePlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_ahead_layers_tail_from_slots(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        capture: CaptureSlotsRef<'_>,
+        lanes: &[DraftAheadLaneInput<'_>],
+        config: &DraftAheadTailConfig<'_>,
+        vocabulary: &TargetVocabulary<'_>,
+    ) -> Result<DraftAheadState, DrafterError> {
         let device = vocabulary.device();
         batch.ensure_draft_ahead_capacity(
             device,
@@ -7872,7 +8601,9 @@ impl Drafter {
             config.max_commit_rows,
         )?;
         let encoder = device.encode()?;
-        self.encode_draft_ahead_layers_into(&encoder, batch, plan, lanes, config, vocabulary)?;
+        self.encode_draft_ahead_layers_into_from_slots(
+            &encoder, batch, capture, lanes, config, vocabulary,
+        )?;
         let ticket = encoder.commit_async()?;
         let active_slots = config.active_slots.clamp(1, self.selector.positions.max(1));
         Ok(DraftAheadState {
@@ -8161,15 +8892,46 @@ impl Drafter {
         active_slots: usize,
         caller: &str,
     ) -> Result<BatchTreeScores, DrafterError> {
+        if let Some(capture_plan) = plan {
+            if capture_plan.layers() != self.geometry.target_layer_ids.as_slice() {
+                return Err(DrafterError::CaptureShape(format!(
+                    "the target captured layers {:?} and the drafter reads {:?}, in that order",
+                    capture_plan.layers(),
+                    self.geometry.target_layer_ids
+                )));
+            }
+        }
+        self.encode_and_read_batch_tree_scores_from_slots(
+            batch,
+            plan.map(capture_slots_from_plan),
+            extra_commits,
+            lanes,
+            vocabulary,
+            active_slots,
+            caller,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_and_read_batch_tree_scores_from_slots(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        capture: Option<CaptureSlotsRef<'_>>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        active_slots: usize,
+        caller: &str,
+    ) -> Result<BatchTreeScores, DrafterError> {
         let prepared =
             self.prepare_batch_tree_scores(batch, extra_commits, lanes, vocabulary, active_slots)?;
         let device = vocabulary.device();
         let encoder = device.encode()?;
-        let outcome = self.encode_batch_tree_scores(
+        let outcome = self.encode_batch_tree_scores_from_slots(
             &encoder,
             batch,
             &prepared,
-            plan,
+            capture,
             extra_commits,
             lanes,
             vocabulary,
@@ -8179,6 +8941,121 @@ impl Drafter {
         outcome?;
         closed?;
         self.read_batch_tree_scores(batch, &prepared)
+    }
+
+    /// Model-agnostic variant of [`Self::commit_and_draft_trees_batch`]
+    /// accepting [`CaptureSlotsRef`] instead of `qwen3_5::CapturePlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_trees_batch_from_slots(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        capture: Option<CaptureSlotsRef<'_>>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        max_nodes_per_lane: &[usize],
+    ) -> Result<Vec<DraftTree>, DrafterError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 || max_nodes_per_lane.len() != num_lanes {
+            return Err(DrafterError::UnexpectedShape {
+                name: "commit_and_draft_trees_batch_from_slots lanes".to_string(),
+                found: vec![num_lanes, max_nodes_per_lane.len()],
+                wanted: vec![num_lanes, num_lanes],
+            });
+        }
+        let active_slots = max_nodes_per_lane
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .clamp(1, self.selector.positions);
+        let top_k = self.selector.candidates;
+        let per_lane = self.encode_and_read_batch_tree_scores_from_slots(
+            batch,
+            capture,
+            extra_commits,
+            lanes,
+            vocabulary,
+            active_slots,
+            "commit_and_draft_trees_batch_from_slots",
+        )?;
+        Ok(per_lane
+            .into_iter()
+            .enumerate()
+            .map(|(l, (ids, scores))| {
+                best_first_tree(
+                    lanes[l].tokens[0],
+                    &ids,
+                    &scores,
+                    active_slots,
+                    top_k,
+                    max_nodes_per_lane[l].min(active_slots * top_k),
+                )
+            })
+            .collect())
+    }
+
+    /// Model-agnostic variant of [`Self::commit_and_draft_scored_trees_batch_with_lookup`]
+    /// accepting [`CaptureSlotsRef`] instead of `qwen3_5::CapturePlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_scored_trees_batch_with_lookup_from_slots(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        capture: Option<CaptureSlotsRef<'_>>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        max_nodes_per_lane: &[usize],
+        calibration: AcceptanceCalibration,
+        lookup_per_lane: &[Option<LookupChain<'_>>],
+    ) -> Result<Vec<ScoredDraftTree>, DrafterError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0
+            || max_nodes_per_lane.len() != num_lanes
+            || lookup_per_lane.len() != num_lanes
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "commit_and_draft_scored_trees_batch_with_lookup_from_slots lanes"
+                    .to_string(),
+                found: vec![num_lanes, max_nodes_per_lane.len(), lookup_per_lane.len()],
+                wanted: vec![num_lanes, num_lanes, num_lanes],
+            });
+        }
+        let active_slots = max_nodes_per_lane
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .clamp(1, self.selector.positions);
+        let top_k = self.selector.candidates;
+        let per_lane = self.encode_and_read_batch_tree_scores_from_slots(
+            batch,
+            capture,
+            extra_commits,
+            lanes,
+            vocabulary,
+            active_slots,
+            "commit_and_draft_scored_trees_batch_with_lookup_from_slots",
+        )?;
+        Ok(per_lane
+            .into_iter()
+            .enumerate()
+            .map(|(l, (ids, scores))| {
+                let lookup = lookup_per_lane[l];
+                let cap_limit =
+                    (active_slots * top_k).max(lookup.map_or(0, |lk| lk.proposals.len()));
+                best_first_scored_tree_with_lookup(
+                    lanes[l].tokens[0],
+                    &ids,
+                    &scores,
+                    active_slots,
+                    top_k,
+                    max_nodes_per_lane[l].min(cap_limit),
+                    calibration,
+                    lookup,
+                )
+            })
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8458,7 +9335,20 @@ impl Drafter {
                         "batched deferred draft commit requires a target capture plan".to_string(),
                     )
                 })?;
-                self.encode_commit_batch(&encoder, batch, capture_plan, extra_commits, lanes)?;
+                if capture_plan.layers() != self.geometry.target_layer_ids.as_slice() {
+                    return Err(DrafterError::CaptureShape(format!(
+                        "the target captured layers {:?} and the drafter reads {:?}, in that order",
+                        capture_plan.layers(),
+                        self.geometry.target_layer_ids
+                    )));
+                }
+                self.encode_commit_batch(
+                    &encoder,
+                    batch,
+                    capture_slots_from_plan(capture_plan),
+                    extra_commits,
+                    lanes,
+                )?;
             }
             let subset = self.encode_forward_batch(
                 &encoder,
@@ -8671,7 +9561,7 @@ impl Drafter {
         &self,
         encoder: &Encoder<'_>,
         batch: &DrafterBatchScratch,
-        plan: &qwen3_5::CapturePlan,
+        capture: CaptureSlotsRef<'_>,
         extra_commits: &mut [BatchContextCommit<'_>],
         lanes: &mut [BatchDraftLane<'_>],
     ) -> Result<(), DrafterError> {
@@ -8694,25 +9584,20 @@ impl Drafter {
         }
         let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
         let geometry = &self.geometry;
-        if plan.layers().len() != geometry.capture_layers {
+        if capture.slots.len() != capture.layer_count
+            || capture.layer_count != geometry.capture_layers
+        {
             return Err(DrafterError::CaptureShape(format!(
-                "the target captured {} layers and the drafter reads {}",
-                plan.layers().len(),
+                "the target captured {} layers (slots {}) and the drafter reads {}",
+                capture.layer_count,
+                capture.slots.len(),
                 geometry.capture_layers
             )));
         }
-        if plan.layers() != geometry.target_layer_ids.as_slice() {
-            return Err(DrafterError::CaptureShape(format!(
-                "the target captured layers {:?} and the drafter reads {:?}, in that order",
-                plan.layers(),
-                geometry.target_layer_ids
-            )));
-        }
-        if plan.width() != geometry.hidden {
+        if capture.hidden_size != geometry.hidden {
             return Err(DrafterError::CaptureShape(format!(
                 "the target's captured rows are {} wide and the drafter's hidden is {}",
-                plan.width(),
-                geometry.hidden
+                capture.hidden_size, geometry.hidden
             )));
         }
 
@@ -8725,10 +9610,10 @@ impl Drafter {
         let mut cursor = 0usize;
         for (ctx, spec) in entries.iter() {
             let needed = spec.slot_row_offset.saturating_add(spec.rows);
-            if plan.rows() < needed {
+            if capture.max_rows < needed {
                 return Err(DrafterError::CaptureShape(format!(
                     "the target captured {} rows and batched gather needs {needed}",
-                    plan.rows()
+                    capture.max_rows
                 )));
             }
             if ctx.keys.len() != geometry.layers || ctx.values.len() != geometry.layers {
@@ -8740,7 +9625,7 @@ impl Drafter {
                 )));
             }
             let cap_view = batch.capture.f32_rows(cursor, spec.rows, capture_width)?;
-            for (slot_idx, slot) in plan.slots().iter().enumerate() {
+            for (slot_idx, slot) in capture.slots.iter().enumerate() {
                 encode_capture_gather_at(
                     encoder,
                     spec.slot_row_offset,
@@ -9294,6 +10179,136 @@ impl Drafter {
         rows: usize,
         batch: &DrafterBatchScratch,
     ) -> Result<bool, DrafterError> {
+        let max_skinny_rows = if encoder.supports_tensor_matmul() {
+            metal::nn::Q4_ROW_MAX_TOKENS
+        } else {
+            metal::nn::Q4_SKINNY_MAX_ROWS
+        };
+        if let (Some((g_mxu, _, gin)), Some((u_mxu, _, uin)), Some((d_mxu, _, din))) = (
+            layer.gate_proj.mxu_weight(),
+            layer.up_proj.mxu_weight(),
+            layer.down_proj.mxu_weight(),
+        ) {
+            let is_mxu_only = matches!(layer.gate_proj, DrafterWeight::Q4Mxu { .. })
+                || matches!(layer.up_proj, DrafterWeight::Q4Mxu { .. })
+                || matches!(layer.down_proj, DrafterWeight::Q4Mxu { .. });
+            if encoder.device().supports_w4a8_mxu()
+                && gin == uin
+                && gin.is_multiple_of(metal::nn::Q4_GROUP)
+                && din.is_multiple_of(metal::nn::Q4_GROUP)
+                && (rows > max_skinny_rows || (is_mxu_only && rows >= 5))
+            {
+                if rows <= 16 {
+                    if let (Some(gu_mxu), Some(x_mxu_views), Some(mid_mxu)) = (
+                        layer.gate_up_mxu.as_ref(),
+                        f16_g64_scratch_views(encoder.device(), &batch.workspace, rows, gin),
+                        f16_g64_scratch_views(encoder.device(), &batch.intermediate, rows, din),
+                    ) {
+                        let x_mxu = encode_f32_to_f16_g64_into(
+                            encoder,
+                            rows,
+                            gin,
+                            &batch.convolved,
+                            x_mxu_views.half(),
+                            x_mxu_views.scales(),
+                        )?;
+                        encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+                            encoder,
+                            rows,
+                            self.geometry.intermediate,
+                            gin,
+                            x_mxu.half(),
+                            x_mxu.scales(),
+                            gu_mxu,
+                            mid_mxu.half(),
+                            mid_mxu.scales(),
+                            false,
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            encoder,
+                            rows,
+                            din,
+                            mid_mxu.half(),
+                            mid_mxu.scales(),
+                            d_mxu,
+                            &batch.projected,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        return Ok(true);
+                    }
+                }
+                if is_mxu_only {
+                    if let (Some(x_mxu_views), Some(mid_mxu_views)) = (
+                        f16_g64_scratch_views(encoder.device(), &batch.workspace, rows, gin),
+                        f16_g64_scratch_views(encoder.device(), &batch.workspace, rows, din),
+                    ) {
+                        let x_mxu = encode_f32_to_f16_g64_into(
+                            encoder,
+                            rows,
+                            gin,
+                            &batch.convolved,
+                            x_mxu_views.half(),
+                            x_mxu_views.scales(),
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            encoder,
+                            rows,
+                            gin,
+                            x_mxu.half(),
+                            x_mxu.scales(),
+                            g_mxu,
+                            &batch.intermediate,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            encoder,
+                            rows,
+                            uin,
+                            x_mxu.half(),
+                            x_mxu.scales(),
+                            u_mxu,
+                            &batch.projected,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        encode_swiglu(
+                            encoder,
+                            &batch.intermediate,
+                            &batch.projected,
+                            &batch.convolved,
+                            rows,
+                            self.geometry.intermediate,
+                        )?;
+                        let mid_mxu = encode_f32_to_f16_g64_into(
+                            encoder,
+                            rows,
+                            din,
+                            &batch.convolved,
+                            mid_mxu_views.half(),
+                            mid_mxu_views.scales(),
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            encoder,
+                            rows,
+                            din,
+                            mid_mxu.half(),
+                            mid_mxu.scales(),
+                            d_mxu,
+                            &batch.projected,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         let (
             DrafterWeight::Q4Affine {
                 packed: gp,
@@ -9330,11 +10345,6 @@ impl Drafter {
             return Ok(false);
         }
 
-        let max_skinny_rows = if encoder.supports_tensor_matmul() {
-            metal::nn::Q4_ROW_MAX_TOKENS
-        } else {
-            metal::nn::Q4_SKINNY_MAX_ROWS
-        };
         if rows > max_skinny_rows && rows <= 16 && encoder.device().supports_w4a8_mxu() {
             if let (Some(gu_mxu), Some(down_mxu)) = (layer.gate_up_mxu.as_ref(), down_mxu.as_ref())
             {
@@ -9621,6 +10631,52 @@ impl Drafter {
         }
         let scratch = metal::nn::LinearScratch::new().with_activation(Some(workspace));
         match weight {
+            DrafterWeight::Q4Mxu {
+                mxu,
+                out_features,
+                in_features,
+            } if in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
+                if encoder.device().supports_w4a8_mxu() {
+                    if let Some(mxu_views) =
+                        f16_g64_scratch_views(encoder.device(), workspace, rows, *in_features)
+                    {
+                        let mxu_act = encode_f32_to_f16_g64_into(
+                            encoder,
+                            rows,
+                            *in_features,
+                            input,
+                            mxu_views.half(),
+                            mxu_views.scales(),
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            encoder,
+                            rows,
+                            *in_features,
+                            mxu_act.half(),
+                            mxu_act.scales(),
+                            mxu,
+                            out,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        return Ok(());
+                    }
+                    encode_q4_gemv_mxu(
+                        encoder,
+                        rows,
+                        *in_features,
+                        input,
+                        mxu,
+                        out,
+                        *out_features,
+                        None,
+                        MxuEpilogue::F32,
+                    )?;
+                    return Ok(());
+                }
+                self.encode_projection(encoder, weight, rows, input, out)
+            }
             DrafterWeight::Q4Affine {
                 packed,
                 scales,

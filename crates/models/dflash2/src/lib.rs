@@ -46,7 +46,7 @@ pub use ledger::{Consumer, Dtype, Header, HeaderTensor, Ledger, LedgerEntry, Led
 pub use model::{
     is_in_qwen_draft_subset, is_in_qwen_narrow_draft_subset, merge_qwen_draft_vocab_leading,
     qwen_draft_subset_holds_window, qwen_draft_vocab_leading_for_window, AttentionShape,
-    AttentionSplit, DraftAheadLaneInput, DraftAheadLaneReadback, DraftAheadState,
+    AttentionSplit, CaptureSlotsRef, DraftAheadLaneInput, DraftAheadLaneReadback, DraftAheadState,
     DraftAheadTailConfig, DraftMode, Drafter, DrafterContext, DrafterContextSnapshot, DrafterError,
     DrafterGeometry, DrafterGpuStateCapture, DrafterScratch, DrafterWeight, DrafterWeights,
     LayerTensors, MetalVocabHead, MetalVocabularyRef, PlannedTensor, SelectorReadback,

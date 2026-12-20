@@ -18,6 +18,11 @@ pub const NORM_QK_KERNEL_STEM: &str = "nn_norm_qk";
 pub const RMSNORM_UNIT_F32_KERNEL: &str = "rmsnorm_unit_f32";
 pub const RMSNORM_POST_ADD_F32_KERNEL: &str = "rmsnorm_post_add_f32";
 pub const RMSNORM_POST_ADD_PRENORM_F32_KERNEL: &str = "rmsnorm_post_add_prenorm_f32";
+pub const RMSNORM_POST_ADD_PRENORM_TO_F16_F32_KERNEL: &str = "rmsnorm_post_add_prenorm_to_f16_f32";
+pub const RMSNORM_POST_ADD_PRENORM_TO_I8_G64_KERNEL: &str = "rmsnorm_post_add_prenorm_to_i8_g64";
+pub const RMSNORM_POST_ADD_PRENORM_TO_F16_G64_KERNEL: &str = "rmsnorm_post_add_prenorm_to_f16_g64";
+pub const MUL_SIGMOID_STRIDED_F32_KERNEL: &str = "mul_sigmoid_strided_f32";
+pub const MUL_SIGMOID_STRIDED_TO_F16_KERNEL: &str = "mul_sigmoid_strided_to_f16";
 pub const QK_RMSNORM_UNIT_SCALE_ROPE_F32_KERNEL: &str = "qk_rmsnorm_unit_scale_rope_f32";
 pub const K_RMSNORM_UNIT_SCALE_ROPE_PAGED_F32_KERNEL: &str = "k_rmsnorm_unit_scale_rope_paged_f32";
 pub const K_RMSNORM_UNIT_SCALE_ROPE_PAGED_BF16_KERNEL: &str =
@@ -30,6 +35,11 @@ pub const NORM_QK_KERNELS: &[&str] = &[
     RMSNORM_UNIT_F32_KERNEL,
     RMSNORM_POST_ADD_F32_KERNEL,
     RMSNORM_POST_ADD_PRENORM_F32_KERNEL,
+    RMSNORM_POST_ADD_PRENORM_TO_F16_F32_KERNEL,
+    RMSNORM_POST_ADD_PRENORM_TO_I8_G64_KERNEL,
+    RMSNORM_POST_ADD_PRENORM_TO_F16_G64_KERNEL,
+    MUL_SIGMOID_STRIDED_F32_KERNEL,
+    MUL_SIGMOID_STRIDED_TO_F16_KERNEL,
     QK_RMSNORM_UNIT_SCALE_ROPE_F32_KERNEL,
     K_RMSNORM_UNIT_SCALE_ROPE_PAGED_F32_KERNEL,
     K_RMSNORM_UNIT_SCALE_ROPE_PAGED_BF16_KERNEL,
@@ -51,6 +61,8 @@ pub fn required_norm_qk_kernels() -> Vec<&'static str> {
 pub const QK_UNIT_NORM_FLAG_ROUND_BF16: u32 = 1 << 0;
 /// Read per-token RoPE depths from `depths[t]` instead of contiguous `t`.
 pub const QK_UNIT_NORM_FLAG_USE_DEPTHS: u32 = 1 << 1;
+/// Read absolute per-token RoPE positions from `positions[t]` (ignoring `pos_offset`).
+pub const QK_UNIT_NORM_FLAG_USE_POSITIONS: u32 = 1 << 2;
 
 metal_params! {
     /// Mirrors `struct RmsNormUnitParams` in `crates/metal/kernels/nn_norm_qk.metal`.
@@ -84,6 +96,49 @@ metal_params! {
     }
 }
 const _: () = assert!(size_of::<RmsNormPostAddPrenormParams>() == 4 * size_of::<u32>());
+
+metal_params! {
+    /// Mirrors `struct RmsNormPostAddPrenormF16Params` in `crates/metal/kernels/nn_norm_qk.metal`.
+    pub struct RmsNormPostAddPrenormF16Params {
+        pub width: u32,
+        pub rows: u32,
+        pub padded_rows: u32,
+        pub post_eps: f32,
+        pub pre_eps: f32,
+        pub reserved: u32,
+    }
+}
+const _: () = assert!(size_of::<RmsNormPostAddPrenormF16Params>() == 6 * size_of::<u32>());
+
+metal_params! {
+    /// Mirrors `struct RmsNormPostAddPrenormG64Params` in `crates/metal/kernels/nn_norm_qk.metal`.
+    pub struct RmsNormPostAddPrenormG64Params {
+        pub width: u32,
+        pub rows: u32,
+        pub storage_rows: u32,
+        pub flags: u32,
+        pub post_eps: f32,
+        pub pre_eps: f32,
+        pub reserved0: u32,
+        pub reserved1: u32,
+    }
+}
+const _: () = assert!(size_of::<RmsNormPostAddPrenormG64Params>() == size_of::<[u32; 8]>());
+
+metal_params! {
+    /// Mirrors `struct MulSigmoidStridedParams` in `crates/metal/kernels/nn_norm_qk.metal`.
+    pub struct MulSigmoidStridedParams {
+        pub rows: u32,
+        pub cols: u32,
+        pub padded_rows: u32,
+        pub attn_row_stride: u32,
+        pub gate_row_stride: u32,
+        pub gate_col_offset: u32,
+        pub out_row_stride: u32,
+        pub reserved0: u32,
+    }
+}
+const _: () = assert!(size_of::<MulSigmoidStridedParams>() == size_of::<[u32; 8]>());
 
 metal_params! {
     /// Mirrors `struct QkRmsNormUnitScaleRopeParams` in `crates/metal/kernels/nn_norm_qk.metal`.
@@ -307,6 +362,447 @@ pub fn encode_rmsnorm_post_add_prenorm_f32(
         rows,
         1,
         norm_tg_threads(width),
+    )
+}
+
+/// Dispatch fused sandwich post-norm + FP32 residual add + next pre-norm writing
+/// tile-padded FP16 `[padded_rows, width]` activations (eliminating trailing `f32_to_f16`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rmsnorm_post_add_prenorm_to_f16_f32(
+    encoder: &Encoder<'_>,
+    residual_x: &Buffer,
+    sub_out: &Buffer,
+    post_weight: &Buffer,
+    pre_weight: &Buffer,
+    normed_f16: &Buffer,
+    width: usize,
+    rows: usize,
+    padded_rows: usize,
+    post_eps: f32,
+    pre_eps: f32,
+) -> Result<(), GpuError> {
+    if padded_rows == 0 {
+        return Ok(());
+    }
+    if width == 0 || padded_rows < rows {
+        return Err(GpuError::Encode(format!(
+            "rmsnorm_post_add_prenorm_to_f16_f32 requires width > 0 and padded_rows ({padded_rows}) >= rows ({rows})"
+        )));
+    }
+    if rows > 0 && residual_x.overlaps(sub_out) {
+        return Err(GpuError::Encode(
+            "rmsnorm_post_add_prenorm_to_f16_f32 requires residual_x disjoint from sub_out".into(),
+        ));
+    }
+    if rows > 0 {
+        let elems = rows.checked_mul(width).ok_or_else(|| {
+            GpuError::Encode("rmsnorm_post_add_prenorm_to_f16_f32 element overflow".into())
+        })?;
+        check_f32_len(residual_x, elems, "residual_x")?;
+        check_f32_len(sub_out, elems, "sub_out")?;
+        check_f32_len(post_weight, width, "post_weight")?;
+        check_f32_len(pre_weight, width, "pre_weight")?;
+    }
+    let need_f16 = padded_rows
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(size_of::<u16>()))
+        .ok_or_else(|| {
+            GpuError::Encode("rmsnorm_post_add_prenorm_to_f16_f32 f16 size overflow".into())
+        })?;
+    if normed_f16.len() < need_f16 {
+        return Err(GpuError::Encode(format!(
+            "normed_f16 buffer too small ({} < {need_f16} bytes)",
+            normed_f16.len()
+        )));
+    }
+    let params = RmsNormPostAddPrenormF16Params {
+        width: width as u32,
+        rows: rows as u32,
+        padded_rows: padded_rows as u32,
+        post_eps,
+        pre_eps,
+        reserved: 0,
+    };
+    encoder.bind(0, residual_x);
+    encoder.bind(1, sub_out);
+    encoder.bind(2, post_weight);
+    encoder.bind(3, pre_weight);
+    encoder.bind(4, normed_f16);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        RMSNORM_POST_ADD_PRENORM_TO_F16_F32_KERNEL,
+        padded_rows,
+        1,
+        norm_tg_threads(width),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_post_add_prenorm_g64(
+    residual_x: &Buffer,
+    sub_out: &Buffer,
+    post_weight: &Buffer,
+    pre_weight: &Buffer,
+    scales: &Buffer,
+    normed_out: Option<&Buffer>,
+    width: usize,
+    rows: usize,
+    name: &str,
+) -> Result<(usize, u32), GpuError> {
+    if width == 0 || !width.is_multiple_of(super::Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "{name} width ({width}) must be a non-zero multiple of {}",
+            super::Q4_GROUP
+        )));
+    }
+    if residual_x.overlaps(sub_out) {
+        return Err(GpuError::Encode(format!(
+            "{name} requires residual_x disjoint from sub_out"
+        )));
+    }
+    let align_f4 = size_of::<[f32; 4]>();
+    if !residual_x.byte_offset().is_multiple_of(align_f4)
+        || !sub_out.byte_offset().is_multiple_of(align_f4)
+        || !post_weight.byte_offset().is_multiple_of(align_f4)
+        || !pre_weight.byte_offset().is_multiple_of(align_f4)
+    {
+        return Err(GpuError::Encode(format!(
+            "{name} requires 16-byte aligned FP32 inputs"
+        )));
+    }
+    let elems = rows
+        .checked_mul(width)
+        .ok_or_else(|| GpuError::Encode(format!("{name} element overflow")))?;
+    check_f32_len(residual_x, elems, "residual_x")?;
+    check_f32_len(sub_out, elems, "sub_out")?;
+    check_f32_len(post_weight, width, "post_weight")?;
+    check_f32_len(pre_weight, width, "pre_weight")?;
+    let storage_rows = super::w4a8_storage_rows(rows);
+    let need_scales = (width / super::Q4_GROUP) * storage_rows * size_of::<[f32; 2]>();
+    if scales.len() < need_scales || !scales.byte_offset().is_multiple_of(size_of::<[f32; 2]>()) {
+        return Err(GpuError::Encode(format!(
+            "{name} scales buffer invalid ({} < {need_scales} bytes)",
+            scales.len()
+        )));
+    }
+    let flags = if let Some(normed) = normed_out {
+        if residual_x.overlaps(normed) || !normed.byte_offset().is_multiple_of(align_f4) {
+            return Err(GpuError::Encode(format!(
+                "{name} requires 16-byte aligned normed_out disjoint from residual_x"
+            )));
+        }
+        check_f32_len(normed, elems, "normed_out")?;
+        1u32
+    } else {
+        0u32
+    };
+    Ok((storage_rows, flags))
+}
+
+/// Dispatch fused sandwich post-norm + FP32 residual add + pre-norm G64 INT8 quantization
+/// matching `rmsnorm_to_i8_g64` / `encode_q4_matmul_w4a8_mxu*` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rmsnorm_post_add_prenorm_to_i8_g64(
+    encoder: &Encoder<'_>,
+    residual_x: &Buffer,
+    sub_out: &Buffer,
+    post_weight: &Buffer,
+    pre_weight: &Buffer,
+    codes: &Buffer,
+    scales: &Buffer,
+    normed_out: Option<&Buffer>,
+    width: usize,
+    rows: usize,
+    post_eps: f32,
+    pre_eps: f32,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let (storage_rows, flags) = validate_post_add_prenorm_g64(
+        residual_x,
+        sub_out,
+        post_weight,
+        pre_weight,
+        scales,
+        normed_out,
+        width,
+        rows,
+        RMSNORM_POST_ADD_PRENORM_TO_I8_G64_KERNEL,
+    )?;
+    let need_codes = rows * width;
+    if codes.len() < need_codes || !codes.byte_offset().is_multiple_of(size_of::<u32>()) {
+        return Err(GpuError::Encode(format!(
+            "rmsnorm_post_add_prenorm_to_i8_g64 codes buffer invalid ({} < {need_codes} bytes)",
+            codes.len()
+        )));
+    }
+    let params = RmsNormPostAddPrenormG64Params {
+        width: width as u32,
+        rows: rows as u32,
+        storage_rows: storage_rows as u32,
+        flags,
+        post_eps,
+        pre_eps,
+        reserved0: 0,
+        reserved1: 0,
+    };
+    encoder.bind(0, residual_x);
+    encoder.bind(1, sub_out);
+    encoder.bind(2, post_weight);
+    encoder.bind(3, pre_weight);
+    encoder.bind(4, codes);
+    encoder.bind(5, scales);
+    encoder.bind(6, normed_out.unwrap_or(residual_x));
+    encoder.set_bytes(7, params.as_bytes());
+    encoder.dispatch_threadgroups(RMSNORM_POST_ADD_PRENORM_TO_I8_G64_KERNEL, rows, 1, 256)
+}
+
+/// Dispatch fused sandwich post-norm + FP32 residual add + pre-norm G64 FP16 packing
+/// matching `rmsnorm_to_f16_g64` / `encode_q4_matmul_w4a16_mxu*` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rmsnorm_post_add_prenorm_to_f16_g64(
+    encoder: &Encoder<'_>,
+    residual_x: &Buffer,
+    sub_out: &Buffer,
+    post_weight: &Buffer,
+    pre_weight: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+    normed_out: Option<&Buffer>,
+    width: usize,
+    rows: usize,
+    post_eps: f32,
+    pre_eps: f32,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let (storage_rows, flags) = validate_post_add_prenorm_g64(
+        residual_x,
+        sub_out,
+        post_weight,
+        pre_weight,
+        scales,
+        normed_out,
+        width,
+        rows,
+        RMSNORM_POST_ADD_PRENORM_TO_F16_G64_KERNEL,
+    )?;
+    let need_half = rows * width * size_of::<u16>();
+    if x_half.len() < need_half || !x_half.byte_offset().is_multiple_of(size_of::<[u16; 4]>()) {
+        return Err(GpuError::Encode(format!(
+            "rmsnorm_post_add_prenorm_to_f16_g64 x_half buffer invalid ({} < {need_half} bytes)",
+            x_half.len()
+        )));
+    }
+    let params = RmsNormPostAddPrenormG64Params {
+        width: width as u32,
+        rows: rows as u32,
+        storage_rows: storage_rows as u32,
+        flags,
+        post_eps,
+        pre_eps,
+        reserved0: 0,
+        reserved1: 0,
+    };
+    encoder.bind(0, residual_x);
+    encoder.bind(1, sub_out);
+    encoder.bind(2, post_weight);
+    encoder.bind(3, pre_weight);
+    encoder.bind(4, x_half);
+    encoder.bind(5, scales);
+    encoder.bind(6, normed_out.unwrap_or(residual_x));
+    encoder.set_bytes(7, params.as_bytes());
+    encoder.dispatch_threadgroups(RMSNORM_POST_ADD_PRENORM_TO_F16_G64_KERNEL, rows, 1, 256)
+}
+
+/// Dispatch strided attention-output gating (`attn * sigmoid(gate[gate_col_offset..])`)
+/// writing FP32 `out`, supporting zero-split fused QKVG projections.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mul_sigmoid_strided_f32(
+    encoder: &Encoder<'_>,
+    attn: &Buffer,
+    gate: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    cols: usize,
+    attn_row_stride: usize,
+    gate_row_stride: usize,
+    gate_col_offset: usize,
+    out_row_stride: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    if attn_row_stride < cols
+        || out_row_stride < cols
+        || gate_row_stride < gate_col_offset.saturating_add(cols)
+    {
+        return Err(GpuError::Encode(
+            "mul_sigmoid_strided_f32 row stride smaller than active columns".into(),
+        ));
+    }
+    check_f32_len(attn, (rows - 1) * attn_row_stride + cols, "attn")?;
+    check_f32_len(
+        gate,
+        (rows - 1) * gate_row_stride + gate_col_offset + cols,
+        "gate",
+    )?;
+    check_f32_len(out, (rows - 1) * out_row_stride + cols, "out")?;
+    let params = MulSigmoidStridedParams {
+        rows: rows as u32,
+        cols: cols as u32,
+        padded_rows: rows as u32,
+        attn_row_stride: attn_row_stride as u32,
+        gate_row_stride: gate_row_stride as u32,
+        gate_col_offset: gate_col_offset as u32,
+        out_row_stride: out_row_stride as u32,
+        reserved0: 0,
+    };
+    encoder.bind(0, attn);
+    encoder.bind(1, gate);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(MUL_SIGMOID_STRIDED_F32_KERNEL, cols.div_ceil(256), rows, 64)
+}
+
+/// Dispatch strided attention-output gating (`attn * sigmoid(gate[gate_col_offset..])`)
+/// directly into tile-padded FP16 `[padded_rows, out_row_stride]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mul_sigmoid_strided_to_f16(
+    encoder: &Encoder<'_>,
+    attn: &Buffer,
+    gate: &Buffer,
+    out_f16: &Buffer,
+    rows: usize,
+    cols: usize,
+    padded_rows: usize,
+    attn_row_stride: usize,
+    gate_row_stride: usize,
+    gate_col_offset: usize,
+    out_row_stride: usize,
+) -> Result<(), GpuError> {
+    if padded_rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    if padded_rows < rows
+        || attn_row_stride < cols
+        || out_row_stride < cols
+        || gate_row_stride < gate_col_offset.saturating_add(cols)
+    {
+        return Err(GpuError::Encode(
+            "mul_sigmoid_strided_to_f16 invalid rows or row stride".into(),
+        ));
+    }
+    if rows > 0 {
+        check_f32_len(attn, (rows - 1) * attn_row_stride + cols, "attn")?;
+        check_f32_len(
+            gate,
+            (rows - 1) * gate_row_stride + gate_col_offset + cols,
+            "gate",
+        )?;
+    }
+    let need_out = ((padded_rows - 1) * out_row_stride + cols) * size_of::<u16>();
+    if out_f16.len() < need_out {
+        return Err(GpuError::Encode(format!(
+            "out_f16 buffer too small ({} < {need_out} bytes)",
+            out_f16.len()
+        )));
+    }
+    let params = MulSigmoidStridedParams {
+        rows: rows as u32,
+        cols: cols as u32,
+        padded_rows: padded_rows as u32,
+        attn_row_stride: attn_row_stride as u32,
+        gate_row_stride: gate_row_stride as u32,
+        gate_col_offset: gate_col_offset as u32,
+        out_row_stride: out_row_stride as u32,
+        reserved0: 0,
+    };
+    encoder.bind(0, attn);
+    encoder.bind(1, gate);
+    encoder.bind(2, out_f16);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        MUL_SIGMOID_STRIDED_TO_F16_KERNEL,
+        cols.div_ceil(256),
+        padded_rows,
+        64,
+    )
+}
+
+/// Dispatch in-place weightless per-head FP32 Q/K RMSNorm + scalar `scale` +
+/// optional BF16 RNE rounding + NeoX RoPE using explicit absolute `positions[t]`
+/// (for multi-lane batched decode/verify with distinct `start_pos_l + depth_{l,r}`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+    encoder: &Encoder<'_>,
+    data: &Buffer,
+    positions: &Buffer,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    tokens: usize,
+    row_stride: usize,
+    eps: f32,
+    scale: f32,
+    rope_theta: f32,
+    round_bf16: bool,
+) -> Result<(), GpuError> {
+    if tokens == 0 || num_heads == 0 {
+        return Ok(());
+    }
+    if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(32) {
+        return Err(GpuError::Encode(format!(
+            "qk_rmsnorm_unit_scale_rope_f32 requires head_dim multiple of 32 in 32..=256 (got {head_dim})"
+        )));
+    }
+    if rotary_dim > head_dim || !rotary_dim.is_multiple_of(2) {
+        return Err(GpuError::Encode(format!(
+            "qk_rmsnorm_unit_scale_rope_f32 requires even rotary_dim <= head_dim (got {rotary_dim}/{head_dim})"
+        )));
+    }
+    let min_stride = num_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| GpuError::Encode("row_stride overflow".into()))?;
+    if row_stride < min_stride {
+        return Err(GpuError::Encode(format!(
+            "row_stride {row_stride} < num_heads * head_dim ({min_stride})"
+        )));
+    }
+    check_f32_len(data, tokens * row_stride, "data")?;
+    let need_pos = tokens * size_of::<u32>();
+    if positions.len() < need_pos {
+        return Err(GpuError::Encode(format!(
+            "positions buffer too small ({} < {need_pos} bytes)",
+            positions.len()
+        )));
+    }
+    let mut flags = QK_UNIT_NORM_FLAG_USE_POSITIONS;
+    if round_bf16 {
+        flags |= QK_UNIT_NORM_FLAG_ROUND_BF16;
+    }
+    let params = QkRmsNormUnitScaleRopeParams {
+        num_heads: num_heads as u32,
+        head_dim: head_dim as u32,
+        rotary_dim: rotary_dim as u32,
+        tokens: tokens as u32,
+        row_stride: row_stride as u32,
+        pos_offset: 0,
+        eps,
+        scale,
+        rope_theta,
+        flags,
+    };
+    encoder.bind(0, data);
+    encoder.bind(1, positions);
+    encoder.set_bytes(2, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        QK_RMSNORM_UNIT_SCALE_ROPE_F32_KERNEL,
+        num_heads,
+        tokens,
+        super::SIMDGROUP_WIDTH,
     )
 }
 
@@ -599,6 +1095,77 @@ mod tests {
             &enc, &res, &src, &w, &w, &next, width, rows, 1e-8, 1e-5,
         )
         .expect("post_add_prenorm");
+        let normed_f16 = device
+            .buffer(8 * width * size_of::<u16>())
+            .expect("normed_f16");
+        encode_rmsnorm_post_add_prenorm_to_f16_f32(
+            &enc,
+            &res,
+            &src,
+            &w,
+            &w,
+            &normed_f16,
+            width,
+            rows,
+            8,
+            1e-8,
+            1e-5,
+        )
+        .expect("post_add_prenorm_to_f16");
+        let codes = device.buffer(rows * width).expect("codes");
+        let scales = device
+            .buffer((width / crate::nn::Q4_GROUP) * crate::nn::w4a8_storage_rows(rows) * 8)
+            .expect("scales");
+        encode_rmsnorm_post_add_prenorm_to_i8_g64(
+            &enc, &res, &src, &w, &w, &codes, &scales, None, width, rows, 1e-8, 1e-5,
+        )
+        .expect("post_add_prenorm_to_i8_g64");
+        let x_half = device
+            .buffer(rows * width * size_of::<u16>())
+            .expect("x_half");
+        encode_rmsnorm_post_add_prenorm_to_f16_g64(
+            &enc, &res, &src, &w, &w, &x_half, &scales, None, width, rows, 1e-8, 1e-5,
+        )
+        .expect("post_add_prenorm_to_f16_g64");
+        let attn_out = device
+            .buffer_from_bytes(&f32_bytes(&vec![0.5f32; rows * width]))
+            .expect("attn_out");
+        let gate_strided = device
+            .buffer_from_bytes(&f32_bytes(&vec![0.25f32; rows * (width * 2)]))
+            .expect("gate_strided");
+        let gated_f32 = device
+            .buffer(rows * width * size_of::<f32>())
+            .expect("gated_f32");
+        let gated_f16 = device
+            .buffer(8 * width * size_of::<u16>())
+            .expect("gated_f16");
+        encode_mul_sigmoid_strided_f32(
+            &enc,
+            &attn_out,
+            &gate_strided,
+            &gated_f32,
+            rows,
+            width,
+            width,
+            width * 2,
+            width,
+            width,
+        )
+        .expect("mul_sigmoid_strided_f32");
+        encode_mul_sigmoid_strided_to_f16(
+            &enc,
+            &attn_out,
+            &gate_strided,
+            &gated_f16,
+            rows,
+            width,
+            8,
+            width,
+            width * 2,
+            width,
+            width,
+        )
+        .expect("mul_sigmoid_strided_to_f16");
         encode_qk_rmsnorm_unit_scale_rope_f32(
             &enc,
             &qk,
@@ -615,6 +1182,21 @@ mod tests {
             true,
         )
         .expect("qk_norm");
+        encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+            &enc,
+            &qk,
+            &depths,
+            4,
+            128,
+            128,
+            rows,
+            4 * 128,
+            1e-5,
+            3.87,
+            500_000.0,
+            true,
+        )
+        .expect("qk_norm_positions");
         for fmt in [KvFormat::Fp32, KvFormat::Bf16, KvFormat::Int8] {
             let layout = KvPoolLayout::new(fmt, 1, 32, 2, 128).expect("layout");
             let pool = KvPagePool::new(&device, layout, 1).expect("pool");
