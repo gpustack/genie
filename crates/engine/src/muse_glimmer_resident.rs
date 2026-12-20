@@ -2616,6 +2616,34 @@ impl MuseGlimmerResident {
             .as_ref()
             .map_or(DEFAULT_KV_PAGE_SIZE, |p| p.page_size.max(1));
 
+        // Size global KvPagePool for concurrent active lanes + prefix-cache headroom
+        // (honoring explicit `--kv-pool-bytes` when configured).
+        let max_concurrency = engine_config.max_concurrency.max(1);
+        let kv_pool_pages = if let Some(pool_bytes) = engine_config.kv_pool_bytes {
+            let global_layout = metal::kv_pool::KvPoolLayout::new(
+                engine_config.kv_format,
+                tc.global_layer_count(),
+                page_size,
+                tc.num_key_value_heads,
+                tc.head_dim,
+            )
+            .map_err(|err| EngineError::Model(err.to_string()))?;
+            Some(
+                usize::try_from(pool_bytes).unwrap_or(usize::MAX)
+                    / global_layout.slot_bytes().max(1),
+            )
+        } else {
+            let cache_extra = if engine_config.prefix_cache.is_some() {
+                context
+            } else {
+                0
+            };
+            let desired_tokens = context
+                .saturating_mul(max_concurrency)
+                .saturating_add(cache_extra);
+            Some(desired_tokens.div_ceil(page_size).saturating_add(16))
+        };
+
         let runtime_opts = MuseGlimmerRuntimeOptions {
             max_context: context,
             max_batch_tokens,
@@ -2623,6 +2651,7 @@ impl MuseGlimmerResident {
             activation_format: engine_config.activation_format,
             swa_dtype: SwaRingDtype::Bf16,
             page_size,
+            kv_pool_pages,
             round_qk_bf16: true,
             load_vision: true,
             extra_kernels,

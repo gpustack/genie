@@ -125,6 +125,9 @@ pub struct MuseGlimmerRuntimeOptions {
     pub swa_dtype: SwaRingDtype,
     /// Tokens per physical page in `KvPagePool` (default `32`).
     pub page_size: usize,
+    /// Optional explicit physical page count for the shared global `KvPagePool`
+    /// (sizing concurrent lanes + hot prefix cache; `None` sizes for `max_context`).
+    pub kv_pool_pages: Option<usize>,
     /// Round normalized Q/K to IEEE BF16 RNE before RoPE (matches upstream BF16 reference).
     pub round_qk_bf16: bool,
     /// Whether to attempt loading the 50-layer ViT-G/14 vision tower when present.
@@ -142,6 +145,7 @@ impl Default for MuseGlimmerRuntimeOptions {
             activation_format: ActivationFormat::Auto,
             swa_dtype: SwaRingDtype::Bf16,
             page_size: DEFAULT_KV_PAGE_SIZE,
+            kv_pool_pages: None,
             round_qk_bf16: true,
             load_vision: true,
             extra_kernels: Vec::new(),
@@ -1235,9 +1239,19 @@ impl MuseGlimmerModel {
             tc.num_key_value_heads,
             tc.head_dim,
         )?;
-        // Reserve capacity for max_context plus headroom for snapshots / concurrent sessions.
+        // Reserve capacity for max_context plus headroom for snapshots / concurrent sessions,
+        // honoring explicit `kv_pool_pages` (capped to post-weight UMA headroom when set).
         let min_pages = options.max_context.div_ceil(options.page_size).max(1) + 4;
-        let kv_pool = KvPagePool::new(&device, kv_layout, min_pages)?;
+        let pool_pages = if let Some(requested_pages) = options.kv_pool_pages {
+            let page_bytes = kv_layout.slot_bytes().max(1);
+            let working_set = device.recommended_max_working_set_bytes() as usize;
+            let headroom_bytes = working_set.saturating_sub(text_weight_bytes) / 2;
+            let max_safe_pages = (headroom_bytes / page_bytes).max(min_pages);
+            requested_pages.clamp(min_pages, max_safe_pages)
+        } else {
+            min_pages
+        };
+        let kv_pool = KvPagePool::new(&device, kv_layout, pool_pages)?;
 
         let scratch = MuseGlimmerScratch::allocate(&device, &config, options.max_batch_tokens)?;
 

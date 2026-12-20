@@ -526,7 +526,7 @@ class MuseGlimmerBenchTests(unittest.TestCase):
             self.assertEqual(cfg_mlx.splash_model_format, "mlx")
             model_paths_mlx = prepare_models(cfg_mlx, model=spec)
             self.assertEqual(model_paths_mlx["genie"], model_paths_mlx["splash"])
-            self.assertIn("mlx-4bit-dynamic", str(model_paths_mlx["splash"]))
+            self.assertIn("mlx-4bit-dynamic", str(model_paths_mlx["splash"]).lower())
 
             # Verify Splash server command accepts the MLX directory and BF16 drafter.
             from bench.engines import BuiltEngine

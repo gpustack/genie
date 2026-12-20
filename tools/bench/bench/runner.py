@@ -1261,12 +1261,16 @@ def describe_arm_alignment(
         kv = "bf16" if config.splash_aligned else "int8"
         act = "bf16" if config.splash_aligned else "auto (W4A8 on M5+)"
         verify = "all" if config.splash_aligned else "auto"
-        if is_sparse_moe or not has_gdn_state:
-            state_desc = "n/a"
-            ane = "off (sparse-MoE)"
-        else:
-            state_desc = "fp32 live / exact cached" if config.splash_aligned else "fp32 live / int8 cached"
-            ane = "off (--disable-ane)" if config.splash_disable_ane else "auto"
+        state_desc = (
+            "n/a"
+            if (is_sparse_moe or not has_gdn_state)
+            else ("fp32 live / exact cached" if config.splash_aligned else "fp32 live / int8 cached")
+        )
+        ane = (
+            "off (sparse-MoE)"
+            if is_sparse_moe
+            else ("off (--disable-ane)" if config.splash_disable_ane else "auto")
+        )
         conc = str(max(1, min(max_conc, 8))) if config.align_concurrency else "default (4)"
         if config.splash_aligned and (config.splash_disable_ane or is_sparse_moe):
             basis = (

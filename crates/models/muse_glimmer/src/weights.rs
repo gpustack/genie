@@ -868,6 +868,7 @@ pub struct MuseGlimmerUploader<'a> {
     weights: &'a MuseGlimmerWeights,
     aligned_transport: AnyIoTransport,
     pread_transport: PreadTransport,
+    dma_fallback_to_pread: bool,
     uploaded_bytes: usize,
     pread_loaded_tensors: usize,
     dma_loaded_tensors: usize,
@@ -886,6 +887,7 @@ impl<'a> MuseGlimmerUploader<'a> {
             weights,
             aligned_transport,
             pread_transport,
+            dma_fallback_to_pread: false,
             uploaded_bytes: 0,
             pread_loaded_tensors: 0,
             dma_loaded_tensors: 0,
@@ -923,7 +925,8 @@ impl<'a> MuseGlimmerUploader<'a> {
             dst_offset,
         };
         let op = IoBatchOp { span, dst };
-        if !shard.is_aligned_16
+        if self.dma_fallback_to_pread
+            || !shard.is_aligned_16
             || !meta
                 .file_offset
                 .is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64)
@@ -932,8 +935,20 @@ impl<'a> MuseGlimmerUploader<'a> {
             self.pread_transport.load_batch_sync(&[op], None)?;
             self.pread_loaded_tensors += 1;
         } else {
-            self.aligned_transport.load_batch_sync(&[op], None)?;
-            self.dma_loaded_tensors += 1;
+            match self.aligned_transport.load_batch_sync(&[op], None) {
+                Ok(()) => {
+                    self.dma_loaded_tensors += 1;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "genie: warning: muse_glimmer: aligned I/O transfer failed for '{name}' ({err}); switching remaining uploads to PreadTransport"
+                    );
+                    self.dma_fallback_to_pread = true;
+                    let retry = IoBatchOp { span, dst };
+                    self.pread_transport.load_batch_sync(&[retry], None)?;
+                    self.pread_loaded_tensors += 1;
+                }
+            }
         }
         Ok(meta.byte_len)
     }
