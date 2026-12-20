@@ -4140,13 +4140,6 @@ impl MuseGlimmerResident {
         }
     }
 
-    /// Advance one batched decode round across `lanes` (`1..=8`):
-    /// - Handles cancellations and pending `thinking_budget` closures cleanly.
-    /// - Routes eligible lanes (`<= spec_max_lanes`) through ONE batched DFlash-2
-    ///   candidate-selector tree verify pass (`forward_verify_lanes_with_tail` +
-    ///   `GpuSampler` + `AsyncLookupIndex` + `CB2` `draft_ahead` + Invariants A/B/C).
-    /// - Routes non-speculative or `> spec_max_lanes` lanes through ONE batched
-    ///   `forward_decode_batch_with` pass (`GpuSampler` 64 B readback).
     /// Reclaim idle hot prefix-cache pages if `KvPagePool` free slots drop below `needed_pages`.
     fn reclaim_kv_pages_if_needed(&self, needed_pages: usize) {
         if self.model.kv_pool().free_pages() >= needed_pages {
@@ -4165,6 +4158,13 @@ impl MuseGlimmerResident {
         }
     }
 
+    /// Advance one batched decode round across `lanes` (`1..=8`):
+    /// - Handles cancellations and pending `thinking_budget` closures cleanly.
+    /// - Routes eligible lanes (`<= spec_max_lanes`) through ONE batched DFlash-2
+    ///   candidate-selector tree verify pass (`forward_verify_lanes_with_tail` +
+    ///   `GpuSampler` + `AsyncLookupIndex` + `CB2` `draft_ahead` + Invariants A/B/C).
+    /// - Routes non-speculative or `> spec_max_lanes` lanes through ONE batched
+    ///   `forward_decode_batch_with` pass (`GpuSampler` 64 B readback).
     fn step_decode_round(
         &mut self,
         lanes: Vec<DecodeLane>,
