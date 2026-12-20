@@ -561,7 +561,7 @@ impl CohereAsrV2Model {
         };
 
         let mut chunk_texts: Vec<String> = Vec::with_capacity(chunks.len());
-        let mut chunk_words_list: Vec<Vec<WordTimestamp>> = Vec::with_capacity(chunks.len());
+        let mut chunk_word_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(chunks.len());
         let mut all_words: Vec<WordTimestamp> = Vec::new();
         let mut first_alignment_error: Option<String> = None;
 
@@ -663,7 +663,7 @@ impl CohereAsrV2Model {
                 for (local_idx, (chunk, mapped_opt)) in
                     batch_chunks.iter().zip(mapped_items).enumerate()
                 {
-                    let mut this_chunk_words = Vec::new();
+                    let word_start = all_words.len();
                     if let Some(mapped) = mapped_opt {
                         let bnd_slice = bnd_host.as_ref().map(|all| all[local_idx].as_slice());
                         let lp_slice = gathered_per_chunk
@@ -686,14 +686,16 @@ impl CohereAsrV2Model {
                         for mut w in aln.words {
                             w.start = round_2dp(offset + w.start);
                             w.end = round_2dp(offset + w.end);
-                            all_words.push(w.clone());
-                            this_chunk_words.push(w);
+                            all_words.push(w);
                         }
                     }
-                    chunk_words_list.push(this_chunk_words);
+                    chunk_word_ranges.push(word_start..all_words.len());
                 }
             } else {
-                chunk_words_list.resize_with(chunk_words_list.len() + batch_chunks.len(), Vec::new);
+                let word_pos = all_words.len();
+                chunk_word_ranges.resize_with(chunk_word_ranges.len() + batch_chunks.len(), || {
+                    word_pos..word_pos
+                });
             }
             chunk_texts.extend(decoded_texts);
         }
@@ -704,13 +706,13 @@ impl CohereAsrV2Model {
             let seg_inputs: Vec<ChunkSegmentInput<'_>> = chunks
                 .iter()
                 .zip(chunk_texts.iter())
-                .zip(chunk_words_list.iter())
-                .map(|((chunk, text), cw)| ChunkSegmentInput {
+                .zip(chunk_word_ranges.iter())
+                .map(|((chunk, text), range)| ChunkSegmentInput {
                     text: text.as_str(),
                     start_secs: chunk.timestamp_offset_secs,
                     end_secs: chunk.timestamp_offset_secs
                         + (chunk.sample_count as f64) / sample_rate,
-                    words: cw.as_slice(),
+                    words: &all_words[range.clone()],
                 })
                 .collect();
             build_segments_from_chunks(
@@ -846,7 +848,7 @@ impl CohereAsrV2Model {
             .iter()
             .map(|&n| Vec::with_capacity(n))
             .collect();
-        let mut per_req_chunk_words: Vec<Vec<Vec<WordTimestamp>>> = chunk_counts
+        let mut per_req_chunk_word_ranges: Vec<Vec<std::ops::Range<usize>>> = chunk_counts
             .iter()
             .map(|&n| Vec::with_capacity(n))
             .collect();
@@ -960,7 +962,7 @@ impl CohereAsrV2Model {
                 for (local_idx, (fc, mapped_opt)) in slice.iter().zip(mapped_items).enumerate() {
                     let req_idx = fc.req_idx;
                     let opts = batch[req_idx].1;
-                    let mut this_chunk_words = Vec::new();
+                    let word_start = per_req_words[req_idx].len();
                     if let Some(mapped) = mapped_opt {
                         let bnd_slice = if opts.timestamp_resolution == TimestampResolution::Ms10 {
                             bnd_host.as_ref().map(|all| all[local_idx].as_slice())
@@ -987,15 +989,16 @@ impl CohereAsrV2Model {
                         for mut w in aln.words {
                             w.start = round_2dp(offset + w.start);
                             w.end = round_2dp(offset + w.end);
-                            per_req_words[req_idx].push(w.clone());
-                            this_chunk_words.push(w);
+                            per_req_words[req_idx].push(w);
                         }
                     }
-                    per_req_chunk_words[req_idx].push(this_chunk_words);
+                    let word_end = per_req_words[req_idx].len();
+                    per_req_chunk_word_ranges[req_idx].push(word_start..word_end);
                 }
             } else {
                 for fc in slice {
-                    per_req_chunk_words[fc.req_idx].push(Vec::new());
+                    let word_pos = per_req_words[fc.req_idx].len();
+                    per_req_chunk_word_ranges[fc.req_idx].push(word_pos..word_pos);
                 }
             }
 
@@ -1013,13 +1016,13 @@ impl CohereAsrV2Model {
                 let seg_inputs: Vec<ChunkSegmentInput<'_>> = req_chunks
                     .iter()
                     .zip(per_req_texts[req_idx].iter())
-                    .zip(per_req_chunk_words[req_idx].iter())
-                    .map(|((chunk, chunk_text), cw)| ChunkSegmentInput {
+                    .zip(per_req_chunk_word_ranges[req_idx].iter())
+                    .map(|((chunk, chunk_text), range)| ChunkSegmentInput {
                         text: chunk_text.as_str(),
                         start_secs: chunk.timestamp_offset_secs,
                         end_secs: chunk.timestamp_offset_secs
                             + (chunk.sample_count as f64) / sample_rate,
-                        words: cw.as_slice(),
+                        words: &per_req_words[req_idx][range.clone()],
                     })
                     .collect();
                 build_segments_from_chunks(

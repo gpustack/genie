@@ -377,15 +377,21 @@ def iter_stratified_parquet_rows(
 
         plan = select_stratified_row_groups(metas, max_items=max_items, seed=seed)
         col_list = list(columns) if columns is not None else None
+        shard_schema_cols = [set(m.column_names) for m in metas]
         yielded = 0
 
         for shard_idx, rg_idx, rg_budget in plan:
             if max_items is not None and yielded >= max_items:
                 break
             if factory is not None:
-                schema_cols = set(metas[shard_idx].column_names)
+                schema_cols = shard_schema_cols[shard_idx]
                 if col_list is not None and schema_cols:
                     rg_cols = [c for c in col_list if c in schema_cols]
+                    if col_list and not rg_cols:
+                        raise RuntimeError(
+                            f"none of the requested columns {col_list} exist in shard "
+                            f"{paths[shard_idx]} (schema: {sorted(schema_cols)})"
+                        )
                 else:
                     rg_cols = col_list
                 table = open_files[shard_idx].read_row_group(rg_idx, columns=rg_cols)

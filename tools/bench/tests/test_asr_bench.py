@@ -1257,6 +1257,15 @@ class TestMockServerAndCliWiring(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(requested_cols, [["id", "audio", "text"]])
 
+        with self.assertRaisesRegex(RuntimeError, "none of the requested columns"):
+            list(
+                iter_stratified_parquet_rows(
+                    [Path("shard.parquet")],
+                    columns=("nonexistent_a", "nonexistent_b"),
+                    parquet_file_factory=_StrictParquetFile,
+                )
+            )
+
     def test_accuracy_suites_fail_closed_when_zero_items_graded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = BenchConfig(

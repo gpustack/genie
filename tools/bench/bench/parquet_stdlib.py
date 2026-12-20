@@ -1178,6 +1178,12 @@ def _read_parquet_footer_stdlib(path: Path) -> tuple[dict[int, Any], _SchemaNode
     return meta, root, leaf_nodes
 
 
+def _close_parquet_file(pf: Any) -> None:
+    close_fn = getattr(pf, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
 def read_parquet_metadata(path: Path, *, force_stdlib: bool = False) -> ParquetFileMeta:
     """Inspect Parquet row-group counts and column names without loading data pages."""
 
@@ -1203,9 +1209,7 @@ def read_parquet_metadata(path: Path, *, force_stdlib: bool = False) -> ParquetF
                     row_groups=rgs,
                 )
             finally:
-                close_fn = getattr(pf, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                _close_parquet_file(pf)
         except ImportError:
             pass
 
@@ -1245,16 +1249,20 @@ def read_parquet_row_group(
                 if row_group_idx < 0 or row_group_idx >= pf.metadata.num_row_groups:
                     raise IndexError(f"row_group_idx {row_group_idx} out of range")
                 if columns is not None:
+                    req_cols = list(columns)
                     schema_cols = set(pf.schema_arrow.names)
-                    col_list = [c for c in columns if c in schema_cols]
+                    col_list = [c for c in req_cols if c in schema_cols]
+                    if req_cols and not col_list:
+                        raise ValueError(
+                            f"none of the requested columns {req_cols} exist in {file_path} "
+                            f"(schema: {sorted(schema_cols)})"
+                        )
                 else:
                     col_list = None
                 table = pf.read_row_group(row_group_idx, columns=col_list)
                 return table.to_pylist()
             finally:
-                close_fn = getattr(pf, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                _close_parquet_file(pf)
         except ImportError:
             pass
 
