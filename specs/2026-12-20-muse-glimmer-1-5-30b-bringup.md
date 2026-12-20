@@ -317,7 +317,7 @@ Task DAG (Wave 0: `T1`, `T2`, `T4`, `T5` parallel; Wave 1: `T3`, `T6`, `T7`, `T9
       Acceptance: Add commit-pinned, SHA-256-verified `livecodebench` (`livecodebench/code_generation_lite` @ `0fe84c3912ea0c4d4a78037083943e8f0c4dd505`, with security-reviewed stdin pipe inside `_build_macos_sandbox_profile` + rlimits blocking network and file writes) and `mmmu-pro` (`MMMU/MMMU_Pro` @ `0d7426df4ccb3d8704a992fe6850abee7c262127`). Emit explicit `repetition_collapse_count`, `truncated_thinking_count`, `<atem:...>` tool-call compliance metrics, and a teacher-forced perplexity runner (with negative control rejecting perturbed weights). Register `muse-glimmer-1.5-30b` with `genie` and `splash` arms (same-weight MLX `4bit-dynamic` and Splash factory-default `INT4-Q4_K` on `agentx`).
       Verify: `make test harness`
 
-- [ ] **T6 · `crates/models/muse_glimmer` text + ViT-G/14 runtime, split KV, aligned loader, and Phase 3 oracle parity (PoC)**
+- [x] **T6 · `crates/models/muse_glimmer` text + ViT-G/14 runtime, split KV, aligned loader, and Phase 3 oracle parity (PoC)**
       Blocked by: T1, T2
       Owns: `crates/models/muse_glimmer/**`, `Cargo.toml`
       Gate: review

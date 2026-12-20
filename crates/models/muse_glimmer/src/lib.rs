@@ -1,0 +1,55 @@
+#![forbid(unsafe_code)]
+
+//! `muse_glimmer` (`Muse-Glimmer-1.5-30B`) text + ViT-G/14 multimodal runtime,
+//! split-KV cache (`KvPagePool` for 13 global NoPE layers + per-sequence ring
+//! buffers for 39 local SWA-2048 layers), alignment-safe `PreadTransport`
+//! loader, `chat_template.jinja` framing, `AneFfnHost`, DFlash-2 capture/vocab
+//! bridge, teacher-forced perplexity helper, and FP64 CPU reference oracle.
+
+pub mod chat;
+pub mod config;
+pub mod model;
+pub mod vision;
+pub mod weights;
+
+pub use chat::{
+    escape_control_sequences, expand_media_placeholders, ChatContent, ChatError, ChatMessage,
+    ChatRole, ChatToolCall, ContentPart, DeferredRenderMode, MuseGlimmerChatTemplate,
+    MuseGlimmerTokenizer, ReasoningEffort, RenderOptions, VideoPlaceholderSpec, BOS_TOKEN,
+    DEFAULT_CUTOFF_DATE, DEFAULT_MUSE_GLIMMER_CHAT_TEMPLATE, EOM_TOKEN, EOTEXT_TOKEN, EOT_TOKEN,
+    IMAGE_END_TOKEN, IMAGE_PLACEHOLDER_TOKEN, IMAGE_START_TOKEN, MESSAGE_TOKEN, START_TOKEN,
+    VIDEO_END_TOKEN, VIDEO_FRAME_SEP_TOKEN, VIDEO_PLACEHOLDER_TOKEN, VIDEO_START_TOKEN,
+};
+pub use config::{
+    is_muse_glimmer_directory, EosTokenIds, MuseGlimmerConfig, MuseGlimmerConfigError,
+    MuseGlimmerGenerationConfig, MuseGlimmerLayerType, MuseGlimmerModuleQuantization,
+    MuseGlimmerQuantizationConfig, MuseGlimmerRopeConfig, MuseGlimmerTextConfig,
+    MuseGlimmerVisionConfig, MuseGlimmerVisionLayerType, ARCHITECTURE, DEFAULT_BOS_TOKEN_ID,
+    DEFAULT_EOS_TOKEN_IDS, DEFAULT_EOTEXT_TOKEN_ID, DEFAULT_EOT_TOKEN_ID,
+    DEFAULT_FINAL_LOGIT_SOFTCAPPING, DEFAULT_IMAGE_TOKEN_ID, DEFAULT_OUTPUT_MULTIPLIER,
+    DEFAULT_PAD_TOKEN_ID, DEFAULT_POST_NORM_EPS, DEFAULT_QK_SCALE_FACTOR, DEFAULT_RMS_NORM_EPS,
+    DEFAULT_TEXT_ROPE_THETA, DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_LAYER_NORM_EPS,
+    DEFAULT_VISION_ROPE_THETA, EOM_TOKEN_ID, MODEL_TYPE, QUANT_GROUP_64, QUANT_MODE,
+    TEXT_MODEL_TYPE, VISION_MODEL_TYPE,
+};
+pub use model::{
+    compare_logits, required_muse_glimmer_kernels, rms_norm_fp16_accum_negative_control,
+    LogitComparison, LogitMode, MuseGlimmerCapturePlan, MuseGlimmerCpuCache, MuseGlimmerCpuModel,
+    MuseGlimmerCpuOutput, MuseGlimmerModel, MuseGlimmerModelError, MuseGlimmerRuntimeOptions,
+    MuseGlimmerSession, MuseGlimmerSessionSnapshot, MuseGlimmerVocabParts, OracleFaultMode,
+    PerplexityReport, SwaLayerRing, VisionInjection, DEFAULT_DFLASH2_TARGET_LAYERS,
+    DEFAULT_MAX_BATCH_TOKENS,
+};
+pub use vision::{
+    build_full_cu_seqlens, build_vision_rope_positions, build_window_index, gelu_exact, gelu_tanh,
+    interpolate_ij_position_embedding, patchify_image, patchify_video, pixel_shuffle_channel_major,
+    required_vision_kernels, spatial_avg_pool_grid, vision_forward_cpu, MuseGlimmerVisionError,
+    MuseGlimmerVisionTower, VisionBlockCpuWeights, VisionCpuWeights, VisionGrid,
+};
+pub use weights::{
+    bf16_to_f32, bytes_to_f32_vec, check_layer_norm_centering, decode_bytes_to_f32,
+    dequantize_affine_g64_to_f32, f16_to_f32, f32_slice_to_bytes, f32_to_bf16_rne,
+    round_f32_to_bf16_f32, Dtype, GpuLinearWeight, MuseGlimmerUploader, MuseGlimmerWeightError,
+    MuseGlimmerWeights, QuantBits, ShardInfo, TensorMeta, TensorPrefixes, SCALE_BUFFER_ALIGNMENT,
+    WEIGHT_BUFFER_ALIGNMENT,
+};
