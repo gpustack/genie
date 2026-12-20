@@ -4036,6 +4036,40 @@ impl<'a> SpeculativeTree<'a> {
     }
 }
 
+impl metal::ane_ffn::AneFfnHost for Model {
+    fn device(&self) -> &Device {
+        self.device()
+    }
+
+    fn ane_ineligible_reason(&self) -> Option<&'static str> {
+        self.has_incoherence.then_some("rht-incoherence weights")
+    }
+
+    fn activation_format(&self) -> metal::nn::ActivationFormat {
+        self.activation_format()
+    }
+
+    fn ffn_dimensions(&self) -> (usize, usize) {
+        (self.config.hidden_size, self.config.intermediate_size)
+    }
+
+    fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn ane_ffn_layer_weights(&self) -> Vec<Option<AneFfnLayerWeights>> {
+        self.per_layer_ane_ffn_weights()
+    }
+
+    fn prefill_block_rows_limit(&self) -> usize {
+        BLOCK_ROWS_LIMIT
+    }
+
+    fn install_ane_ffn(&mut self, executor: metal::ane_ffn::SharedExecutor) {
+        self.install_ane_ffn(executor);
+    }
+}
+
 impl Model {
     /// Open the default device and upload every weight the text stack needs.
     ///
@@ -5631,6 +5665,24 @@ impl Model {
             out.push(AneFfnLayerWeights { gate, up, down });
         }
         out
+    }
+
+    /// Per-layer `Q4G64` dense FFN weight triples for `metal::ane_ffn::AneFfnHost`.
+    fn per_layer_ane_ffn_weights(&self) -> Vec<Option<AneFfnLayerWeights>> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                let (gate_proj, up_proj, down_proj) = match layer {
+                    LayerWeights::Attention(w) => (&w.gate_proj, &w.up_proj, &w.down_proj),
+                    LayerWeights::Delta(w) => (&w.gate_proj, &w.up_proj, &w.down_proj),
+                };
+                Some(AneFfnLayerWeights {
+                    gate: triple(gate_proj)?,
+                    up: triple(up_proj)?,
+                    down: triple(down_proj)?,
+                })
+            })
+            .collect()
     }
 
     /// Copy every gated-delta layer's convolution and recurrent state into
@@ -14247,6 +14299,7 @@ impl Model {
         if let Some(lane) = self.ane_ffn.as_ref().filter(|lane| {
             !lane.retired()
                 && lane.splits(rows)
+                && lane.supports_layer(layer)
                 && gate.has_affine_q4()
                 && up.has_affine_q4()
                 && down.has_affine_q4()

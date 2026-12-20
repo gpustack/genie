@@ -1329,3 +1329,309 @@ fn profile_27b_single_layer_breakdown() {
         );
     }
 }
+
+#[test]
+fn post_ffn_norm_join_epilogue_matches_cpu_sandwich_reference() {
+    let mut kernels = ane_ffn::KERNELS.to_vec();
+    kernels.extend_from_slice(metal::nn::NORM_QK_KERNELS);
+    kernels.push("add");
+    let Some(device) = Device::open(&kernels).ok() else {
+        return;
+    };
+
+    struct SyntheticJoinExecutor {
+        ane_partial: Buffer,
+        retired: std::sync::atomic::AtomicBool,
+    }
+
+    impl ane_ffn::AneFfnExecutor for SyntheticJoinExecutor {
+        fn splits(&self, _rows: usize) -> bool {
+            true
+        }
+        fn gpu_channels(&self) -> usize {
+            128
+        }
+        fn begin_block(&self) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn encode_input(
+            &self,
+            _encoder: &metal::nn::Encoder,
+            _layer: usize,
+            _normed: &Buffer,
+            _rows: usize,
+        ) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn encode_stage(
+            &self,
+            _encoder: &metal::nn::Encoder,
+            _next: usize,
+        ) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn encode_join(
+            &self,
+            encoder: &metal::nn::Encoder,
+            output: &Buffer,
+            rows: usize,
+        ) -> Result<(), ane_ffn::AneFfnError> {
+            let hidden = self.ane_partial.len() / (rows * std::mem::size_of::<f32>());
+            metal::nn::encode_add(encoder, output, &self.ane_partial, output, rows * hidden)
+                .map_err(|e| ane_ffn::AneFfnError::new(e.to_string()))
+        }
+        fn enqueue(&self) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn finish(&self) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn retire(&self, _reason: &str) {
+            self.retired
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn retired(&self) -> bool {
+            self.retired.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn reason(&self) -> Option<String> {
+            None
+        }
+        fn describe(&self) -> String {
+            "SyntheticJoinExecutor".to_string()
+        }
+    }
+
+    let rows = 4usize;
+    let hidden = 128usize;
+    let post_eps = 1e-8f32;
+    let pre_eps = 1e-5f32;
+    let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    let x_init: Vec<f32> = (0..rows * hidden)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let y_gpu: Vec<f32> = (0..rows * hidden)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+        .collect();
+    let y_ane: Vec<f32> = (0..rows * hidden)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.07)
+        .collect();
+    let w_post: Vec<f32> = (0..hidden).map(|i| 0.8 + (i % 11) as f32 * 0.05).collect();
+    let w_pre: Vec<f32> = (0..hidden).map(|i| 1.1 - (i % 7) as f32 * 0.04).collect();
+
+    let residual_x = device.buffer_from_bytes(&f32_bytes(&x_init)).unwrap();
+    let ffn_out = device.buffer_from_bytes(&f32_bytes(&y_gpu)).unwrap();
+    let ane_partial = device.buffer_from_bytes(&f32_bytes(&y_ane)).unwrap();
+    let post_w = device.buffer_from_bytes(&f32_bytes(&w_post)).unwrap();
+    let pre_w = device.buffer_from_bytes(&f32_bytes(&w_pre)).unwrap();
+    let next_norm_out = device.buffer(rows * hidden * 4).unwrap();
+
+    let exec = SyntheticJoinExecutor {
+        ane_partial,
+        retired: std::sync::atomic::AtomicBool::new(false),
+    };
+
+    // Aliasing `ffn_out == residual_x` MUST be rejected.
+    let enc_alias = device.encode().unwrap();
+    let alias_err = ane_ffn::encode_ane_ffn_join_epilogue(
+        &exec,
+        &enc_alias,
+        &residual_x,
+        hidden,
+        rows,
+        ane_ffn::AneFfnEpilogue::PostNormResidualAddPrenorm {
+            ffn_out: &residual_x,
+            post_ffn_weight: &post_w,
+            post_ffn_eps: post_eps,
+            next_input_weight: &pre_w,
+            next_input_eps: pre_eps,
+            next_norm_out: &next_norm_out,
+        },
+    )
+    .expect_err("aliasing ffn_out with residual_x must be rejected");
+    assert!(alias_err.0.contains("disjoint"), "{}", alias_err.0);
+    drop(enc_alias);
+
+    let enc = device.encode().unwrap();
+    ane_ffn::encode_ane_ffn_join_epilogue(
+        &exec,
+        &enc,
+        &residual_x,
+        hidden,
+        rows,
+        ane_ffn::AneFfnEpilogue::PostNormResidualAddPrenorm {
+            ffn_out: &ffn_out,
+            post_ffn_weight: &post_w,
+            post_ffn_eps: post_eps,
+            next_input_weight: &pre_w,
+            next_input_eps: pre_eps,
+            next_norm_out: &next_norm_out,
+        },
+    )
+    .unwrap();
+    enc.finish().unwrap();
+
+    let got_x = read_f32(&residual_x);
+    let got_next = read_f32(&next_norm_out);
+    for r in 0..rows {
+        let mut sq_y = 0.0f64;
+        for c in 0..hidden {
+            let y = y_gpu[r * hidden + c] as f64 + y_ane[r * hidden + c] as f64;
+            sq_y += y * y;
+        }
+        let inv_post = 1.0f64 / (sq_y / hidden as f64 + post_eps as f64).sqrt();
+        let mut x_row = vec![0.0f64; hidden];
+        let mut sq_x = 0.0f64;
+        for c in 0..hidden {
+            let y = y_gpu[r * hidden + c] as f64 + y_ane[r * hidden + c] as f64;
+            let xn = x_init[r * hidden + c] as f64 + y * inv_post * w_post[c] as f64;
+            x_row[c] = xn;
+            sq_x += xn * xn;
+        }
+        let inv_pre = 1.0f64 / (sq_x / hidden as f64 + pre_eps as f64).sqrt();
+        for c in 0..hidden {
+            let dx = (got_x[r * hidden + c] as f64 - x_row[c]).abs();
+            let want_next = x_row[c] * inv_pre * w_pre[c] as f64;
+            let dn = (got_next[r * hidden + c] as f64 - want_next).abs();
+            assert!(dx <= 1e-5, "residual_x mismatch at ({r},{c}): {dx}");
+            assert!(dn <= 1e-5, "next_norm_out mismatch at ({r},{c}): {dn}");
+        }
+    }
+}
+
+#[test]
+fn mid_block_ane_failure_retires_executor_rewinds_swa_ring_and_succeeds_on_gpu() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct FailAtLayer2 {
+        retired: AtomicBool,
+        reason: std::sync::Mutex<Option<String>>,
+        fail_calls: AtomicUsize,
+    }
+
+    impl ane_ffn::AneFfnExecutor for FailAtLayer2 {
+        fn splits(&self, _rows: usize) -> bool {
+            !self.retired()
+        }
+        fn gpu_channels(&self) -> usize {
+            512
+        }
+        fn begin_block(&self) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn encode_input(
+            &self,
+            _encoder: &metal::nn::Encoder,
+            _layer: usize,
+            _normed: &Buffer,
+            _rows: usize,
+        ) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn encode_stage(
+            &self,
+            _encoder: &metal::nn::Encoder,
+            _next: usize,
+        ) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn encode_join(
+            &self,
+            _encoder: &metal::nn::Encoder,
+            _output: &Buffer,
+            _rows: usize,
+        ) -> Result<(), ane_ffn::AneFfnError> {
+            self.fail_calls.fetch_add(1, Ordering::Relaxed);
+            Err(ane_ffn::AneFfnError::new("injected failure at layer 2"))
+        }
+        fn enqueue(&self) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn finish(&self) -> Result<(), ane_ffn::AneFfnError> {
+            Ok(())
+        }
+        fn retire(&self, reason: &str) {
+            if !self.retired.swap(true, Ordering::Relaxed) {
+                *self.reason.lock().unwrap() = Some(reason.to_string());
+            }
+        }
+        fn retired(&self) -> bool {
+            self.retired.load(Ordering::Relaxed)
+        }
+        fn reason(&self) -> Option<String> {
+            self.reason.lock().unwrap().clone()
+        }
+        fn describe(&self) -> String {
+            "FailAtLayer2".to_string()
+        }
+    }
+
+    let exec: ane_ffn::SharedExecutor = Arc::new(FailAtLayer2 {
+        retired: AtomicBool::new(false),
+        reason: std::sync::Mutex::new(None),
+        fail_calls: AtomicUsize::new(0),
+    });
+
+    let window = 2048usize;
+    let ring_capacity = window + 128;
+    let before_pos = 1900usize;
+    let rows = 128usize;
+    assert!(ane_ffn::swa_ring_supports_zero_copy_retry(
+        window,
+        ring_capacity,
+        before_pos,
+        rows
+    ));
+
+    let ring = std::cell::RefCell::new(
+        (0..ring_capacity as u32)
+            .map(|i| 10_000 + i)
+            .collect::<Vec<_>>(),
+    );
+    let cursor = std::cell::Cell::new(before_pos);
+    let run_gpu_writes = |ring_mut: &mut [u32], cur: &mut usize| -> Vec<u32> {
+        for r in 0..rows {
+            let slot = (*cur + r) % ring_capacity;
+            ring_mut[slot] = (r + 1) as u32;
+        }
+        *cur += rows;
+        ring_mut.to_vec()
+    };
+    let mut expected_ring = ring.borrow().clone();
+    let mut expected_cursor = before_pos;
+    let expected = run_gpu_writes(&mut expected_ring, &mut expected_cursor);
+
+    let got = ane_ffn::run_ane_block_retryable::<Vec<u32>, String>(
+        &exec,
+        |_lane| {
+            // Simulate partial writes from the failing ANE attempt.
+            let mut r_mut = ring.borrow_mut();
+            for r in 0..16 {
+                r_mut[(before_pos + r) % ring_capacity] = 999_999;
+            }
+            cursor.set(before_pos + 16);
+            Err(ane_ffn::AneFfnError::new("injected failure at layer 2"))
+        },
+        || {
+            // Zero-copy retry: rewind cursor without restoring overwritten prefix slots.
+            cursor.set(before_pos);
+            Ok(())
+        },
+        || {
+            let mut cur = cursor.get();
+            let out = run_gpu_writes(&mut ring.borrow_mut(), &mut cur);
+            cursor.set(cur);
+            Ok(out)
+        },
+    )
+    .expect("retryable fallback must succeed");
+
+    assert!(exec.retired());
+    assert_eq!(
+        exec.reason().as_deref(),
+        Some("injected failure at layer 2")
+    );
+    assert_eq!(cursor.get(), before_pos + rows);
+    assert_eq!(got, expected);
+}

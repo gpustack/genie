@@ -1,0 +1,7 @@
+# Supported GPU families for kernel nn_swa_attn_tensor.
+#
+# Uses Metal 4 mpp::tensor_ops::matmul2d for GQA-packed sliding-window ring-KV
+# attention (head_dim = 128), requiring Apple10+ Neural Accelerators and Metal 4.
+apple10
+apple11
+metal4

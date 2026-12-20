@@ -13,9 +13,14 @@
 //! The kernels live in `crates/metal/kernels/ane_ffn.metal`, and the CPU
 //! reference they are checked against is `crates/models/ane/src/stage_ref.rs`.
 
+use std::sync::Arc;
+
 use mtl::prelude::ProtocolObject;
 
-use crate::nn::{Buffer, Encoder, GpuError, MAX_THREADGROUP};
+use crate::nn::{ActivationFormat, Buffer, Device, Encoder, GpuError, MAX_THREADGROUP};
+
+/// Default maximum token rows dispatched in one ANE prefill block.
+pub const DEFAULT_ANE_BLOCK_ROWS_LIMIT: usize = 1024;
 
 /// The rotation block the hidden inputs and the weight rows over them rotate
 /// in.
@@ -415,3 +420,303 @@ const _: () = {
 /// `nn` module messages directly; this module only re-exports the event type
 /// so the lane's callers name one import.
 pub type SharedEvent = ProtocolObject<dyn mtl::MTLSharedEvent>;
+
+/// Why the lane refused or failed, as its own text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AneFfnError(pub String);
+
+impl AneFfnError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for AneFfnError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl std::error::Error for AneFfnError {}
+
+/// The Neural Engine lane of a prefill block's dense feed-forward.
+///
+/// Per served block the model calls [`AneFfnExecutor::begin_block`]; per
+/// served layer it calls [`AneFfnExecutor::encode_input`] (rotate, pack,
+/// inline signal), then its own GPU FFN slice plus [`AneFfnExecutor::encode_stage`]
+/// for layer `layer + 1`, then [`AneFfnExecutor::encode_join`] (inline wait,
+/// join). After committing the single command buffer deferred, the model calls
+/// [`AneFfnExecutor::enqueue`], waits for the command buffer, and calls
+/// [`AneFfnExecutor::finish`].
+pub trait AneFfnExecutor: Send + Sync {
+    /// Whether a forward of `rows` rows takes the lane right now.
+    fn splits(&self, rows: usize) -> bool;
+
+    /// Whether `layer` has eligible `Q4G64` FFN weights compiled into this executor.
+    ///
+    /// Defaults to `true` for uniform-layer executors; overridden by per-layer
+    /// executors when mixed-precision layers (`None`) run pure GPU within an
+    /// active ANE prefill block.
+    fn supports_layer(&self, _layer: usize) -> bool {
+        true
+    }
+
+    /// The intermediate channels the GPU keeps: the leading rows of the
+    /// gate's and up's weights, and the leading inputs of down's.
+    fn gpu_channels(&self) -> usize;
+
+    /// Reset the block's own state before its first served layer.
+    fn begin_block(&self) -> Result<(), AneFfnError>;
+
+    /// Encode one layer's input rotation and packing into the lane's surfaces,
+    /// then raise the shared event inline on the current command buffer and
+    /// record the evaluation to be enqueued once the command buffer commits.
+    fn encode_input(
+        &self,
+        encoder: &Encoder,
+        layer: usize,
+        normed: &Buffer,
+        rows: usize,
+    ) -> Result<(), AneFfnError>;
+
+    /// Encode the staging of layer `next`'s int8 weights into the set that
+    /// layer's evaluation reads. A `next` past the model's layers encodes
+    /// nothing.
+    fn encode_stage(&self, encoder: &Encoder, next: usize) -> Result<(), AneFfnError>;
+
+    /// Wait inline on the shared event for the current layer's ANE evaluation
+    /// and encode the fp32 join into `output`.
+    fn encode_join(
+        &self,
+        encoder: &Encoder,
+        output: &Buffer,
+        rows: usize,
+    ) -> Result<(), AneFfnError>;
+
+    /// Enqueue every evaluation recorded during this block, immediately after
+    /// the command buffer has been committed deferred.
+    fn enqueue(&self) -> Result<(), AneFfnError>;
+
+    /// The block's command buffer has completed: judge the evaluations'
+    /// reports and the join's status word.
+    ///
+    /// An error means the block's results are unusable and the lane has
+    /// retired itself; the caller re-runs the block on the GPU alone.
+    fn finish(&self) -> Result<(), AneFfnError>;
+
+    /// Retire the lane for the life of the process, with a reason. The GPU
+    /// runs every later block's feed-forward alone.
+    fn retire(&self, reason: &str);
+
+    /// Whether the lane has retired.
+    fn retired(&self) -> bool;
+
+    /// Why the lane retired, the first failure's reason.
+    fn reason(&self) -> Option<String>;
+
+    /// One line of the lane's state, for a log.
+    fn describe(&self) -> String;
+}
+
+/// One projection's three weight tensors, as the lane's staging reads them.
+///
+/// The buffers are the model's own uploads, borrowed by reference count: no
+/// weight is copied, and the lane cannot outlive the model whose weights it
+/// stages.
+#[derive(Clone)]
+pub struct QuantizedTriple {
+    pub packed: Buffer,
+    pub scales: Buffer,
+    pub biases: Buffer,
+    /// The projection's outputs (its packed rows).
+    pub out: usize,
+    /// The projection's inputs (its packed row width).
+    pub input: usize,
+}
+
+/// One layer's gate, up and down, as the lane builds itself from them.
+#[derive(Clone)]
+pub struct AneFfnLayerWeights {
+    pub gate: QuantizedTriple,
+    pub up: QuantizedTriple,
+    pub down: QuantizedTriple,
+}
+
+/// The installed lane, if one is.
+pub type SharedExecutor = Arc<dyn AneFfnExecutor>;
+
+/// Host contract implemented by any transformer model that supports
+/// startup-calibrated heterogeneous ANE + GPU FFN prefill.
+pub trait AneFfnHost {
+    /// Metal device owning the model's weights and command queue.
+    fn device(&self) -> &Device;
+
+    /// Optional model-level reason why ANE prefill cannot be enabled (e.g.
+    /// incoherence-rotated weights). Returns `None` when eligible.
+    fn ane_ineligible_reason(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Activation precision configured on the host (used for Apple10 Roofline
+    /// gating and calibration cache fingerprinting).
+    fn activation_format(&self) -> ActivationFormat {
+        ActivationFormat::Fp32
+    }
+
+    /// Dense FFN `(hidden_size, intermediate_size)` dimensions.
+    fn ffn_dimensions(&self) -> (usize, usize);
+
+    /// Total transformer decoder layer count.
+    fn layer_count(&self) -> usize;
+
+    /// Per-layer `Q4G64` dense FFN weight triples (`len() == self.layer_count()`).
+    ///
+    /// Layers quantized with non-`Q4G64` schemes or non-dense-FFN layers return
+    /// `None` at their layer index.
+    fn ane_ffn_layer_weights(&self) -> Vec<Option<AneFfnLayerWeights>>;
+
+    /// Maximum rows per prefill block supported by the model's scratch buffers.
+    fn prefill_block_rows_limit(&self) -> usize {
+        DEFAULT_ANE_BLOCK_ROWS_LIMIT
+    }
+
+    /// Install a calibrated [`SharedExecutor`] onto the model.
+    fn install_ane_ffn(&mut self, executor: SharedExecutor);
+}
+
+/// Post-join epilogue mode for dense FFN layers executed through [`AneFfnExecutor`].
+pub enum AneFfnEpilogue<'a> {
+    /// Pre-norm-only architecture: GPU columns already accumulated into
+    /// `residual_x`; `encode_join` adds the ANE partial directly into `residual_x`.
+    DirectResidualAccumulate,
+    /// Sandwich-norm architecture: `ffn_out` MUST be disjoint from `residual_x`.
+    /// Runs `encode_join(ffn_out)` FIRST, then
+    /// `residual_x += rmsnorm(ffn_out, post_ffn_weight, post_ffn_eps)`.
+    PostNormResidualAdd {
+        ffn_out: &'a Buffer,
+        post_ffn_weight: &'a Buffer,
+        post_ffn_eps: f32,
+    },
+    /// Sandwich-norm interior layer fusion: runs `encode_join(ffn_out)` FIRST,
+    /// then fused `residual_x += rmsnorm(ffn_out, post_ffn_weight, post_ffn_eps)`
+    /// AND `next_norm_out = rmsnorm(residual_x, next_input_weight, next_input_eps)`.
+    PostNormResidualAddPrenorm {
+        ffn_out: &'a Buffer,
+        post_ffn_weight: &'a Buffer,
+        post_ffn_eps: f32,
+        next_input_weight: &'a Buffer,
+        next_input_eps: f32,
+        next_norm_out: &'a Buffer,
+    },
+}
+
+/// Enforce the sandwich-norm join invariant (`RMSNorm(y_gpu + y_ane) != RMSNorm(y_gpu) + RMSNorm(y_ane)`):
+/// verify `ffn_out` does not overlap `residual_x`, join ANE + GPU partial FFN outputs into
+/// `ffn_out`, and only then dispatch post-FFN RMSNorm + FP32 residual add (+ optional next pre-norm).
+pub fn encode_ane_ffn_join_epilogue(
+    lane: &dyn AneFfnExecutor,
+    encoder: &Encoder<'_>,
+    residual_x: &Buffer,
+    hidden_size: usize,
+    rows: usize,
+    epilogue: AneFfnEpilogue<'_>,
+) -> Result<(), AneFfnError> {
+    match epilogue {
+        AneFfnEpilogue::DirectResidualAccumulate => lane.encode_join(encoder, residual_x, rows),
+        AneFfnEpilogue::PostNormResidualAdd {
+            ffn_out,
+            post_ffn_weight,
+            post_ffn_eps,
+        } => {
+            if ffn_out.overlaps(residual_x) {
+                return Err(AneFfnError::new(
+                    "sandwich-norm ANE FFN requires ffn_out buffer disjoint from residual_x",
+                ));
+            }
+            lane.encode_join(encoder, ffn_out, rows)?;
+            crate::nn::norm_qk::encode_rmsnorm_post_add_f32(
+                encoder,
+                residual_x,
+                ffn_out,
+                post_ffn_weight,
+                hidden_size,
+                rows,
+                post_ffn_eps,
+            )
+            .map_err(|e| AneFfnError::new(e.to_string()))
+        }
+        AneFfnEpilogue::PostNormResidualAddPrenorm {
+            ffn_out,
+            post_ffn_weight,
+            post_ffn_eps,
+            next_input_weight,
+            next_input_eps,
+            next_norm_out,
+        } => {
+            if ffn_out.overlaps(residual_x) || next_norm_out.overlaps(residual_x) {
+                return Err(AneFfnError::new(
+                    "sandwich-norm ANE FFN requires ffn_out and next_norm_out disjoint from residual_x",
+                ));
+            }
+            lane.encode_join(encoder, ffn_out, rows)?;
+            crate::nn::norm_qk::encode_rmsnorm_post_add_prenorm_f32(
+                encoder,
+                residual_x,
+                ffn_out,
+                post_ffn_weight,
+                next_input_weight,
+                next_norm_out,
+                hidden_size,
+                rows,
+                post_ffn_eps,
+                next_input_eps,
+            )
+            .map_err(|e| AneFfnError::new(e.to_string()))
+        }
+    }
+}
+
+/// Pure geometry predicate proving whether an SWA ring cache of `ring_capacity`
+/// slots (`ring_capacity >= sliding_window`) can re-run a failed ANE block of
+/// `rows` tokens starting at logical sequence offset `before_pos` without
+/// snapshot-restoring overwritten ring slots.
+#[inline]
+pub const fn swa_ring_supports_zero_copy_retry(
+    sliding_window: usize,
+    ring_capacity: usize,
+    before_pos: usize,
+    rows: usize,
+) -> bool {
+    if rows == 0 {
+        return true;
+    }
+    if ring_capacity < sliding_window {
+        return false;
+    }
+    if before_pos == 0 {
+        return rows <= ring_capacity;
+    }
+    match sliding_window.checked_add(rows) {
+        Some(required) => required <= ring_capacity,
+        None => false,
+    }
+}
+
+/// Execute one heterogeneous ANE prefill block with deterministic single-retry
+/// fallback onto pure GPU if any ANE encode/evaluation/non-finite check fails
+/// mid-block.
+pub fn run_ane_block_retryable<T, E>(
+    executor: &SharedExecutor,
+    try_ane: impl FnOnce(&SharedExecutor) -> Result<T, AneFfnError>,
+    rollback_state: impl FnOnce() -> Result<(), E>,
+    run_pure_gpu: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    match try_ane(executor) {
+        Ok(output) => Ok(output),
+        Err(ane_err) => {
+            executor.retire(&ane_err.to_string());
+            rollback_state()?;
+            run_pure_gpu()
+        }
+    }
+}

@@ -44,12 +44,14 @@ pub mod loop_ops;
 pub mod mla;
 pub mod moe;
 pub mod moe_pool;
+pub mod norm_qk;
 pub mod quant_tensor;
 pub mod relpos_attention_split;
 pub mod relpos_prefill;
 pub mod response_verify;
 mod roofline;
 pub mod state_codec;
+pub mod swa_attn;
 pub use activation::{
     encode_f32_to_bf16_into, encode_f32_to_f16_g64_into, encode_f32_to_f16_into,
     encode_f32_to_i8_g64_into, encode_skinny_f32_to_f16_rowsums_into, ensure_disjoint_buffers,
@@ -313,6 +315,19 @@ pub use mla::{
     MROPE_TRAILING_INTERLEAVED_F16_KERNEL, MROPE_TRAILING_INTERLEAVED_F32_KERNEL,
     ROPE_TRAILING_INTERLEAVED_F16_KERNEL, ROPE_TRAILING_INTERLEAVED_F32_KERNEL,
 };
+pub use norm_qk::{
+    encode_k_rmsnorm_unit_scale_rope_paged, encode_logit_scale_softcap_f32,
+    encode_qk_rmsnorm_unit_scale_rope_f32, encode_rmsnorm_post_add_f32,
+    encode_rmsnorm_post_add_prenorm_f32, encode_rmsnorm_unit_f32, required_norm_qk_kernels,
+    LogitScaleSoftcapParams, PagedKRmsNormUnitScaleRopeParams, PagedKUnitNormArgs,
+    QkRmsNormUnitScaleRopeParams, RmsNormPostAddParams, RmsNormPostAddPrenormParams,
+    RmsNormUnitParams, K_RMSNORM_UNIT_SCALE_ROPE_PAGED_BF16_KERNEL,
+    K_RMSNORM_UNIT_SCALE_ROPE_PAGED_F32_KERNEL, K_RMSNORM_UNIT_SCALE_ROPE_PAGED_I8_KERNEL,
+    LOGIT_SCALE_SOFTCAP_F32_KERNEL, LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL, NORM_QK_KERNELS,
+    NORM_QK_KERNEL_STEM, QK_RMSNORM_UNIT_SCALE_ROPE_F32_KERNEL, QK_UNIT_NORM_FLAG_ROUND_BF16,
+    QK_UNIT_NORM_FLAG_USE_DEPTHS, RMSNORM_POST_ADD_F32_KERNEL, RMSNORM_POST_ADD_PRENORM_F32_KERNEL,
+    RMSNORM_UNIT_F32_KERNEL,
+};
 pub use quant_tensor::{
     encode_add_rmsnorm_to_i8_g64, encode_bf16_add_rmsnorm_fwht32_in_to_i8_g64,
     encode_bf16_add_rmsnorm_to_f16_g64, encode_bf16_add_rmsnorm_to_i8_g64, encode_f32_to_f16_g64,
@@ -368,6 +383,23 @@ pub use quant_tensor::{
     SPLIT_Z_GDN_GATES_BF16_KERNEL, SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
 };
 pub use roofline::{derive_spec_max_lanes, RooflineProfile};
+pub use swa_attn::{
+    encode_kv_compact_tree_ring, encode_kv_rmsnorm_unit_scale_rope_ring, encode_swa_ring_attn,
+    encode_swa_ring_attn_prefill_mma_hd128, encode_swa_ring_attn_split_tensor_bq16_hd128_bf16,
+    encode_swa_ring_attn_tensor_hd128_bf16, encode_swa_ring_attn_tree,
+    encode_swa_ring_attn_tree_tensor_hd128_bf16, required_swa_attn_kernels, SwaRingAttnArgs,
+    SwaRingAttnParams, SwaRingCompactTreeParams, SwaRingDtype, SwaRingKvPrepArgs,
+    SwaRingKvPrepParams, SwaRingTreeAttnArgs, SwaRingTreeAttnParams, SwaRingTreeMasksParams,
+    KV_COMPACT_TREE_RING_BF16_KERNEL, KV_COMPACT_TREE_RING_F32_KERNEL,
+    KV_RMSNORM_UNIT_SCALE_ROPE_RING_BF16_KERNEL, KV_RMSNORM_UNIT_SCALE_ROPE_RING_F32_KERNEL,
+    SWA_ATTN_KERNELS, SWA_ATTN_KERNEL_STEM, SWA_ATTN_TENSOR_KERNELS, SWA_ATTN_TENSOR_KERNEL_STEM,
+    SWA_RING_ATTN_BF16_KERNEL, SWA_RING_ATTN_F32_KERNEL,
+    SWA_RING_ATTN_PREFILL_MMA_HD128_BF16_KERNEL, SWA_RING_ATTN_PREFILL_MMA_HD128_F32_KERNEL,
+    SWA_RING_ATTN_SPLIT_TENSOR_BQ16_HD128_BF16_KERNEL, SWA_RING_ATTN_TENSOR_HD128_BF16_KERNEL,
+    SWA_RING_ATTN_TREE_BF16_KERNEL, SWA_RING_ATTN_TREE_F32_KERNEL,
+    SWA_RING_ATTN_TREE_TENSOR_HD128_BF16_KERNEL, SWA_RING_FLAG_ROUND_BF16,
+    SWA_RING_FLAG_USE_DEPTHS,
+};
 
 pub use fused_mlp::{DOWN_ADD_KERNEL, GATE_UP_ACT_KERNEL};
 pub use keepalive::{
@@ -793,6 +825,18 @@ impl Buffer {
     /// Whether the buffer holds no bytes at all.
     pub fn is_empty(&self) -> bool {
         self.span.is_empty()
+    }
+
+    /// Whether two buffer views alias overlapping byte ranges of the same `MTLBuffer`.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if self.raw_ptr() != other.raw_ptr() {
+            return false;
+        }
+        let a_start = self.byte_offset();
+        let a_end = a_start + self.len();
+        let b_start = other.byte_offset();
+        let b_end = b_start + other.len();
+        a_start < b_end && b_start < a_end
     }
 
     /// Write little-endian `u32` values into the buffer's storage.
@@ -1589,6 +1633,25 @@ impl Device {
                 }
             }
         }
+        if kernels.iter().any(|k| SWA_ATTN_KERNELS.contains(k)) {
+            for &name in SWA_ATTN_KERNELS
+                .iter()
+                .chain(SWA_ATTN_TENSOR_KERNELS.iter())
+                .chain(std::iter::once(
+                    &quant_tensor::ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL,
+                ))
+            {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.contains(&LOGIT_SCALE_SOFTCAP_F32_KERNEL)
+            && !kernels.contains(&LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL)
+            && !wrapper_fallbacks.contains(&LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL)
+        {
+            wrapper_fallbacks.push(LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL);
+        }
         let mut pipelines = HashMap::with_capacity(kernels.len() + wrapper_fallbacks.len());
         for name in kernels.iter().chain(wrapper_fallbacks.iter()) {
             let function = if is_tensor_kernel_name(name) {
@@ -1877,6 +1940,19 @@ impl Device {
             && BIDIR_ATTN_TENSOR_KERNELS
                 .iter()
                 .all(|kernel| self.pipelines.contains_key(kernel))
+    }
+
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_swa_attn_tensor` pipelines
+    /// and the shared `attention_tensor_split_combine` reducer.
+    pub fn supports_swa_attn_tensor(&self) -> bool {
+        !self.overrides.disable_prefill_attn_mma
+            && self.routing.runs(TENSOR_KERNEL_STEM)
+            && SWA_ATTN_TENSOR_KERNELS
+                .iter()
+                .all(|kernel| self.pipelines.contains_key(kernel))
+            && self
+                .pipelines
+                .contains_key(quant_tensor::ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL)
     }
 
     /// Whether this device compiled the Apple10 Metal 4 `attn_relpos_paged_tensor_hd128` pipeline.
@@ -2993,6 +3069,7 @@ pub fn is_tensor_kernel_name(name: &str) -> bool {
         || BLOCK_SPARSE_TENSOR_KERNELS.contains(&name)
         || RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS.contains(&name)
         || BIDIR_ATTN_TENSOR_KERNELS.contains(&name)
+        || SWA_ATTN_TENSOR_KERNELS.contains(&name)
 }
 
 /// The values are the committed ones, so the pipeline runs the arithmetic the
@@ -3436,6 +3513,11 @@ impl Encoder<'_> {
     /// Whether this device runs the Apple10+ Metal 4 `nn_bidir_attn_tensor` pipelines.
     pub fn supports_bidir_attn_tensor(&self) -> bool {
         self.device.supports_bidir_attn_tensor()
+    }
+
+    /// Whether this device runs the Apple10+ Metal 4 `nn_swa_attn_tensor` pipelines.
+    pub fn supports_swa_attn_tensor(&self) -> bool {
+        self.device.supports_swa_attn_tensor()
     }
 
     /// Whether this device runs the Apple10 Metal 4 `attn_relpos_paged_tensor_hd128` pipeline.

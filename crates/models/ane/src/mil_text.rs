@@ -19,7 +19,12 @@
 use crate::hadamard::{
     rotation_values, INT8_PEAK, INT8_UNIT, INTERMEDIATE_BLOCK, PEAK_FLOOR, ROTATION_UNIT,
 };
-use crate::stage_ref::SEGMENT_WIDTH;
+
+/// Maximum rotation blocks held in register arrays by `ane_ffn_rotate` (`kAneRotateBlocks = 16`).
+pub const MAX_ROTATE_BLOCKS: usize = 16;
+
+/// Maximum hidden width supported by `ane_ffn_rotate` (`16 * 512 = 8192`).
+pub const MAX_ROTATE_HIDDEN: usize = INTERMEDIATE_BLOCK * MAX_ROTATE_BLOCKS;
 
 /// Where the constant blob's record starts inside `weights.bin`.
 pub const CONSTANT_OFFSET: u64 = 64;
@@ -107,9 +112,9 @@ pub fn shape_of(
             "the ANE takes {ane_units} of {units} units, which leaves one side nothing"
         )));
     }
-    if !hidden.is_multiple_of(SEGMENT_WIDTH) {
+    if !hidden.is_multiple_of(INTERMEDIATE_BLOCK) || hidden > MAX_ROTATE_HIDDEN {
         return Err(BuildError::Shape(format!(
-            "the hidden size {hidden} is not whole segments of {SEGMENT_WIDTH}"
+            "the hidden size {hidden} must be a multiple of {INTERMEDIATE_BLOCK} and at most {MAX_ROTATE_HIDDEN}"
         )));
     }
     let ane = ane_units * CHANNEL_UNIT;
@@ -842,6 +847,28 @@ mod tests {
         assert_eq!(rows.len(), 13);
         assert_eq!(rows[0], 512);
         assert_eq!(rows[12], 2048);
+    }
+
+    /// A 512-aligned non-2560-multiple hidden width (`6656 = 13 * 512`) emits a
+    /// partial trailing input segment (`[2560, 2560, 1536]`) while keeping
+    /// `5120` byte-for-byte identical.
+    #[test]
+    fn shape_6656_19968_emits_partial_tail_input_segment() {
+        let shape = shape_of(6656, 19968, 7).expect("6656x19968 shape");
+        assert_eq!(shape.ane, 7 * 512);
+        assert_eq!(shape.input_segments, vec![2560, 2560, 1536]);
+        assert_eq!(shape.down_segments, vec![2560, 1024]);
+        assert_eq!(shape.input_segments.iter().sum::<usize>(), 6656);
+        let inputs = program_inputs(&shape);
+        let func = function_text(&shape, &inputs, 512, 13440);
+        assert!(func.contains("x0_t"));
+        assert!(func.contains("x1_t"));
+        assert!(func.contains("x2_t"));
+        assert!(func.contains("[1, 1, 1536, 512]"));
+        assert!(matches!(
+            shape_of(8704, 19968, 7),
+            Err(BuildError::Shape(_))
+        ));
     }
 
     /// Shapes the lane cannot take are refused by name.

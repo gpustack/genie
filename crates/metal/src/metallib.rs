@@ -1141,6 +1141,27 @@ pub const BIDIR_ATTN_KERNEL_STEM: &str = "nn_bidir_attn";
 /// kernels (`nn_bidir_attn_tensor.metal`).
 pub const BIDIR_ATTN_TENSOR_KERNEL_STEM: &str = "nn_bidir_attn_tensor";
 
+/// Re-exported `nn_norm_qk` stem and kernel constants.
+pub use crate::nn::norm_qk::{
+    K_RMSNORM_UNIT_SCALE_ROPE_PAGED_BF16_KERNEL, K_RMSNORM_UNIT_SCALE_ROPE_PAGED_F32_KERNEL,
+    K_RMSNORM_UNIT_SCALE_ROPE_PAGED_I8_KERNEL, LOGIT_SCALE_SOFTCAP_F32_KERNEL,
+    LOGIT_SCALE_SOFTCAP_VEC4_F32_KERNEL, NORM_QK_KERNELS, NORM_QK_KERNEL_STEM,
+    QK_RMSNORM_UNIT_SCALE_ROPE_F32_KERNEL, RMSNORM_POST_ADD_F32_KERNEL,
+    RMSNORM_POST_ADD_PRENORM_F32_KERNEL, RMSNORM_UNIT_F32_KERNEL,
+};
+
+/// Re-exported `nn_swa_attn` and `nn_swa_attn_tensor` stems and kernel constants.
+pub use crate::nn::swa_attn::{
+    KV_COMPACT_TREE_RING_BF16_KERNEL, KV_COMPACT_TREE_RING_F32_KERNEL,
+    KV_RMSNORM_UNIT_SCALE_ROPE_RING_BF16_KERNEL, KV_RMSNORM_UNIT_SCALE_ROPE_RING_F32_KERNEL,
+    SWA_ATTN_KERNELS, SWA_ATTN_KERNEL_STEM, SWA_ATTN_TENSOR_KERNELS, SWA_ATTN_TENSOR_KERNEL_STEM,
+    SWA_RING_ATTN_BF16_KERNEL, SWA_RING_ATTN_F32_KERNEL,
+    SWA_RING_ATTN_PREFILL_MMA_HD128_BF16_KERNEL, SWA_RING_ATTN_PREFILL_MMA_HD128_F32_KERNEL,
+    SWA_RING_ATTN_SPLIT_TENSOR_BQ16_HD128_BF16_KERNEL, SWA_RING_ATTN_TENSOR_HD128_BF16_KERNEL,
+    SWA_RING_ATTN_TREE_BF16_KERNEL, SWA_RING_ATTN_TREE_F32_KERNEL,
+    SWA_RING_ATTN_TREE_TENSOR_HD128_BF16_KERNEL,
+};
+
 /// The file stem whose sidecar declares the GPU sampling and verification kernels (`sampling.metal`).
 pub const SAMPLING_KERNEL_STEM: &str = "sampling";
 
@@ -1501,6 +1522,26 @@ mod tests {
                 "nn_bidir_attn_tensor must not serve {excluded}"
             );
         }
+        for stem in [super::NORM_QK_KERNEL_STEM, super::SWA_ATTN_KERNEL_STEM] {
+            for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+                assert!(
+                    kernel_serves_family(stem, family),
+                    "universal stem {stem} does not serve {family}"
+                );
+            }
+        }
+        for family in ["apple10", "apple11", "metal4"] {
+            assert!(
+                kernel_serves_family(super::SWA_ATTN_TENSOR_KERNEL_STEM, family),
+                "nn_swa_attn_tensor must serve {family}"
+            );
+        }
+        for excluded in ["apple7", "apple8", "apple9", "mac2"] {
+            assert!(
+                !kernel_serves_family(super::SWA_ATTN_TENSOR_KERNEL_STEM, excluded),
+                "nn_swa_attn_tensor must not serve {excluded}"
+            );
+        }
     }
 
     #[test]
@@ -1713,6 +1754,9 @@ mod tests {
                 "BIDIR_ATTN_TENSOR_KERNELS",
                 crate::nn::conformer::BIDIR_ATTN_TENSOR_KERNELS,
             ),
+            ("NORM_QK_KERNELS", super::NORM_QK_KERNELS),
+            ("SWA_ATTN_KERNELS", super::SWA_ATTN_KERNELS),
+            ("SWA_ATTN_TENSOR_KERNELS", super::SWA_ATTN_TENSOR_KERNELS),
         ];
 
         for &(table_name, kernels) in tables {

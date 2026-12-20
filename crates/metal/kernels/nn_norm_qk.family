@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_norm_qk.
+#
+# Pure Metal 3.1 elementwise/reduction, weightless per-head Q/K RMSNorm + NeoX
+# RoPE/NoPE, paged KvPagePool K write, and scaled logit softcap kernels.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

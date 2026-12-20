@@ -283,7 +283,7 @@ pub trait AneFfnHost {
 
 Task DAG (Wave 0: `T1`, `T2`, `T4`, `T5` parallel; Wave 1: `T3`, `T6`, `T7`, `T9` parallel as blockers clear; Wave 2: `T8`; Wave 3: `T10` -> `T11`):
 
-- [ ] **T1 · Model-agnostic Metal primitives, ANE seam extraction, and `tools/verify` suites**
+- [x] **T1 · Model-agnostic Metal primitives, ANE seam extraction, and `tools/verify` suites**
       Blocked by: None
       Owns: `crates/metal/**`, `crates/models/ane/**`, `crates/models/qwen3_5/src/ane_ffn.rs`, `crates/models/qwen3_5/src/model.rs`, `tools/verify/**`
       Gate: review

@@ -1,0 +1,6 @@
+# This kernel is compiled into the tensor library (`genie-tensor.metallib`).
+#
+# `hack/lib/build-metallib.sh` reads this marker and compiles
+# `nn_swa_attn_tensor.metal` with `-std=metal4.0 -mmacosx-version-min=26.0`
+# into `genie-tensor.metallib` rather than `genie.metallib` so Apple7-Apple9
+# devices never load Metal 4 tensor operations.

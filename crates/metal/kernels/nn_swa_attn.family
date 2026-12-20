@@ -1,0 +1,11 @@
+# Supported GPU families for kernel nn_swa_attn.
+#
+# Pure Metal 3.1 sliding-window ring-KV cache prep, tree compaction, Split-K
+# online-softmax decode/tree attention, and simdgroup_half8x8 FlashAttention-2
+# prefill kernels.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

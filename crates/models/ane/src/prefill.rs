@@ -41,10 +41,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use metal::ane_ffn::{
+    AneFfnError, AneFfnExecutor, AneFfnHost, AneFfnLayerWeights, QuantizedTriple,
+};
 use metal::identity::GpuFamily;
 use metal::nn::{ActivationFormat, Buffer, Device, Encoder};
-use qwen3_5::ane_ffn::{AneFfnError, AneFfnExecutor, AneFfnLayerWeights, QuantizedTriple};
-use qwen3_5::model::{Model, BLOCK_ROWS_LIMIT};
 
 use crate::calibration::{
     choose_ane_units_with_gain_bounded, fit, nearest_units, predicted_gain_ratio, refit,
@@ -77,8 +78,8 @@ pub const DEFAULT_MAX_BYTES: u64 = 1 << 30;
 pub const DEFAULT_MIN_UMA_RESERVE_BYTES: u64 = 512 << 20;
 
 /// Representative production prefill chunk row count used by startup Roofline
-/// calibration (`PREFILL_COLD_BLOCK_ROWS = 1024`).
-const CALIBRATION_PROBE_ROWS: usize = BLOCK_ROWS_LIMIT;
+/// calibration (`DEFAULT_ANE_BLOCK_ROWS_LIMIT = 1024`).
+const CALIBRATION_PROBE_ROWS: usize = metal::ane_ffn::DEFAULT_ANE_BLOCK_ROWS_LIMIT;
 
 /// Number of pipelined layers measured per calibration burst.
 const CALIBRATION_BURST_LAYERS: usize = 6;
@@ -299,6 +300,52 @@ struct PendingJob {
 struct Pending {
     /// The jobs of the command being encoded, in encode order.
     jobs: Vec<PendingJob>,
+    /// Compact eligible ordinal (`0..E`) most recently staged into its
+    /// parity-indexed IOSurface weight set (`sets[ordinal & 1]`).
+    last_staged_ordinal: Option<usize>,
+}
+
+/// Compact eligible layer ordinals computed once from per-layer `Option` FFN weights.
+struct EligibilityMap {
+    #[cfg(test)]
+    eligible_indices: Vec<usize>,
+    layer_to_ordinal: Vec<Option<usize>>,
+    next_eligible_from: Vec<Option<usize>>,
+}
+
+fn build_eligibility_map<T>(per_layer: &[Option<T>]) -> EligibilityMap {
+    let n = per_layer.len();
+    #[cfg(test)]
+    let mut eligible_indices = Vec::new();
+    let mut count = 0usize;
+    let mut layer_to_ordinal = Vec::with_capacity(n);
+    for (layer_idx, slot) in per_layer.iter().enumerate() {
+        if slot.is_some() {
+            let ord = count;
+            count += 1;
+            #[cfg(test)]
+            eligible_indices.push(layer_idx);
+            #[cfg(not(test))]
+            let _ = layer_idx;
+            layer_to_ordinal.push(Some(ord));
+        } else {
+            layer_to_ordinal.push(None);
+        }
+    }
+    let mut next_eligible_from = vec![None; n + 1];
+    let mut next = None;
+    for idx in (0..n).rev() {
+        if let Some(ord) = layer_to_ordinal[idx] {
+            next = Some(ord);
+        }
+        next_eligible_from[idx] = next;
+    }
+    EligibilityMap {
+        #[cfg(test)]
+        eligible_indices,
+        layer_to_ordinal,
+        next_eligible_from,
+    }
 }
 
 /// The four-state lifecycle of an ANE prefill lane.
@@ -439,6 +486,7 @@ impl LaneLifecycle {
 /// The lane, from `Ready` through idle `Released` to `Retired`.
 pub struct AnePrefillLane {
     shape: AneFfnShape,
+    #[allow(dead_code)]
     layers: usize,
     gpu_channels: usize,
     min_rows: usize,
@@ -459,13 +507,15 @@ pub struct AnePrefillLane {
     partial: Surface,
     /// The weights' int8 staging, two sets, one layer ahead.
     sets: [WeightSet; 2],
-    /// Each layer's three row-scale slices, as the staging kernels read
-    /// them: gate's, up's, down's, each starting at its own offset. The
-    /// slices are views of one buffer, which they keep alive by reference
-    /// count, so the lane holds no parent of its own.
+    /// Each eligible ordinal's three row-scale slices (`0..eligible_weights.len()`),
+    /// as the staging kernels read them: gate's, up's, down's.
     row_scale_views: Vec<[Buffer; 3]>,
-    /// The source weights, by reference count.
+    /// The compacted eligible `Q4G64` source weights (`len() == E`).
     weights: Vec<AneFfnLayerWeights>,
+    /// Maps raw model layer index `0..layers` to compact eligible ordinal `0..E`.
+    layer_to_ordinal: Vec<Option<usize>>,
+    /// Maps raw model layer index `0..=layers` to the first eligible ordinal at or after it.
+    next_eligible_from: Vec<Option<usize>>,
     program: Program,
     /// Each function's binding, over both sets.
     bindings: Vec<[SurfacelessBinding; 2]>,
@@ -504,17 +554,38 @@ impl AnePrefillLane {
     ///    net latency reduction over pure GPU meets `options.min_gain` (5%),
     ///    UMA headroom holds, MIL compiles/loads cleanly, and layer-0 RMS
     ///    self-check passes.
-    pub fn install_auto(model: &mut Model, options: InstallOptions) -> AneInstallOutcome {
+    pub fn install_auto<H: AneFfnHost>(
+        model: &mut H,
+        options: InstallOptions,
+    ) -> AneInstallOutcome {
         let started = Instant::now();
-        let config = model.config().clone();
-        let hidden = config.hidden_size;
-        let intermediate = config.intermediate_size;
-        let layers = config.num_hidden_layers;
+        if let Some(reason) = model.ane_ineligible_reason() {
+            return AneInstallOutcome::PureGpu {
+                reason: reason.to_string(),
+                from_cache: false,
+                calibration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+        let (hidden, intermediate) = model.ffn_dimensions();
+        let layers = model.layer_count();
+        let block_rows_limit = model.prefill_block_rows_limit().clamp(MIN_ROWS, MAX_ROWS);
         let units_total = intermediate / crate::mil_text::CHANNEL_UNIT;
-        let weights = model.ane_ffn_weights();
+        let per_layer_weights = model.ane_ffn_layer_weights();
+        if per_layer_weights.len() != layers {
+            return AneInstallOutcome::PureGpu {
+                reason: format!(
+                    "FFN layer count mismatch ({} weights != {layers} layers)",
+                    per_layer_weights.len()
+                ),
+                from_cache: false,
+                calibration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+        let eligibility = build_eligibility_map(&per_layer_weights);
+        let weights: Vec<AneFfnLayerWeights> = per_layer_weights.into_iter().flatten().collect();
         if weights.is_empty() {
             return AneInstallOutcome::PureGpu {
-                reason: "non-q4g64 FFN weights".to_string(),
+                reason: "no Q4G64 FFN layers eligible for ANE prefill".to_string(),
                 from_cache: false,
                 calibration_ms: started.elapsed().as_secs_f64() * 1000.0,
             };
@@ -529,6 +600,7 @@ impl AnePrefillLane {
 
         let device = model.device();
         let activation_format = model.activation_format();
+        let probe_rows = CALIBRATION_PROBE_ROWS.min(block_rows_limit).max(MIN_ROWS);
         let gpu_family = apple_gpu_family_number(device.architecture());
         let emit_options = EmitOptions::for_apple_gpu_family(gpu_family);
 
@@ -539,6 +611,8 @@ impl AnePrefillLane {
             let built = Self::build_lane(
                 device,
                 weights,
+                eligibility.layer_to_ordinal,
+                eligibility.next_eligible_from,
                 hidden,
                 intermediate,
                 layers,
@@ -640,6 +714,8 @@ impl AnePrefillLane {
                     let built = Self::build_lane(
                         device,
                         weights,
+                        eligibility.layer_to_ordinal,
+                        eligibility.next_eligible_from,
                         hidden,
                         intermediate,
                         layers,
@@ -737,7 +813,7 @@ impl AnePrefillLane {
         let gpu_alone_probe_ms = match probe_scratch.measure_gpu_ffn_ms(
             device,
             &weights,
-            CALIBRATION_PROBE_ROWS,
+            probe_rows,
             intermediate,
             hidden,
             true,
@@ -776,12 +852,14 @@ impl AnePrefillLane {
             match measure_share_probe(
                 device,
                 &weights,
+                &eligibility.layer_to_ordinal,
+                &eligibility.next_eligible_from,
                 &probe_scratch,
                 hidden,
                 intermediate,
                 layers,
                 low_units,
-                CALIBRATION_PROBE_ROWS,
+                probe_rows,
                 gpu_alone_probe_ms,
                 emit_options,
                 options.maximum_bytes,
@@ -799,12 +877,14 @@ impl AnePrefillLane {
             let low_timing = match measure_share_probe(
                 device,
                 &weights,
+                &eligibility.layer_to_ordinal,
+                &eligibility.next_eligible_from,
                 &probe_scratch,
                 hidden,
                 intermediate,
                 layers,
                 low_units,
-                CALIBRATION_PROBE_ROWS,
+                probe_rows,
                 gpu_alone_probe_ms,
                 emit_options,
                 options.maximum_bytes,
@@ -822,12 +902,14 @@ impl AnePrefillLane {
             let high_timing = match measure_share_probe(
                 device,
                 &weights,
+                &eligibility.layer_to_ordinal,
+                &eligibility.next_eligible_from,
                 &probe_scratch,
                 hidden,
                 intermediate,
                 layers,
                 high_units,
-                CALIBRATION_PROBE_ROWS,
+                probe_rows,
                 gpu_alone_probe_ms,
                 emit_options,
                 options.maximum_bytes,
@@ -861,12 +943,14 @@ impl AnePrefillLane {
                     if let Ok(knee) = measure_share_probe(
                         device,
                         &weights,
+                        &eligibility.layer_to_ordinal,
+                        &eligibility.next_eligible_from,
                         &probe_scratch,
                         hidden,
                         intermediate,
                         layers,
                         decision.best_units,
-                        CALIBRATION_PROBE_ROWS,
+                        probe_rows,
                         gpu_alone_probe_ms,
                         emit_options,
                         options.maximum_bytes,
@@ -935,6 +1019,8 @@ impl AnePrefillLane {
         let mut lane = match Self::build_lane(
             device,
             weights.clone(),
+            eligibility.layer_to_ordinal,
+            eligibility.next_eligible_from,
             hidden,
             intermediate,
             layers,
@@ -966,7 +1052,7 @@ impl AnePrefillLane {
         };
 
         // Measure per-bucket ChunkSchedule and verify actual net gain on the
-        // production chunk size (`CALIBRATION_PROBE_ROWS = 1024`).
+        // production chunk size (`probe_rows`).
         let gpu_low_ms = match probe_scratch.measure_gpu_ffn_ms(
             device,
             &weights,
@@ -1017,7 +1103,7 @@ impl AnePrefillLane {
                         };
                     }
                 };
-            if bucket_rows == CALIBRATION_PROBE_ROWS {
+            if bucket_rows == probe_rows {
                 split_at_probe_rows_ms = Some(split_ms);
             }
             let least_rows = if prev_bucket == 0 {
@@ -1059,10 +1145,10 @@ impl AnePrefillLane {
         let actual_gain = split_at_probe_rows_ms
             .and_then(|s| predicted_gain_ratio(gpu_alone_probe_ms, s))
             .unwrap_or(roofline_gain);
-        let min_rows_opt = schedule.minimum_rows.filter(|&m| m <= BLOCK_ROWS_LIMIT);
+        let min_rows_opt = schedule.minimum_rows.filter(|&m| m <= block_rows_limit);
         let Some(min_rows) = min_rows_opt else {
             let reason = format!(
-                "no eligible chunk <= {BLOCK_ROWS_LIMIT} rows (gain {:+.1}%)",
+                "no eligible chunk <= {block_rows_limit} rows (gain {:+.1}%)",
                 actual_gain * 100.0
             );
             let record = CalibrationRecord::new(
@@ -1150,7 +1236,10 @@ impl AnePrefillLane {
     /// refusal is the lane's own: a shape it cannot take, a service that
     /// will not answer, a self-check that missed its bound, or calibration
     /// deciding pure GPU is faster.
-    pub fn install(model: &mut Model, options: InstallOptions) -> Result<String, InstallError> {
+    pub fn install<H: AneFfnHost>(
+        model: &mut H,
+        options: InstallOptions,
+    ) -> Result<String, InstallError> {
         match Self::install_auto(model, options) {
             outcome @ AneInstallOutcome::Enabled { .. } => Ok(outcome.summary()),
             AneInstallOutcome::PureGpu { reason, .. } => Err(InstallError(reason)),
@@ -1163,6 +1252,8 @@ impl AnePrefillLane {
     fn build_lane(
         device: &Device,
         weights: Vec<AneFfnLayerWeights>,
+        layer_to_ordinal: Vec<Option<usize>>,
+        next_eligible_from: Vec<Option<usize>>,
         hidden: usize,
         intermediate: usize,
         layers: usize,
@@ -1316,6 +1407,8 @@ impl AnePrefillLane {
             sets,
             row_scale_views,
             weights,
+            layer_to_ordinal,
+            next_eligible_from,
             program,
             bindings,
             function_rows: buckets,
@@ -1414,14 +1507,20 @@ impl AnePrefillLane {
         let function = self
             .function_of(rows)
             .ok_or_else(|| AneFfnError(format!("the lane holds no function of {rows} rows")))?;
-        let set = layer & 1;
+        let ord = self
+            .layer_to_ordinal
+            .get(layer)
+            .copied()
+            .flatten()
+            .ok_or_else(|| AneFfnError(format!("layer {layer} is not ANE-eligible")))?;
+        let set = ord & 1;
         let mut pending = self.encode.lock().map_err(|_| lock_failure())?;
-        if layer == 0 {
-            // The first layer's weights, staged into its own set, before its
-            // inputs are packed: every later layer's weights are staged one
-            // layer ahead, by the model's own call into `encode_stage`.
-            self.stage_weights(encoder, 0)
+        if pending.last_staged_ordinal.is_none() {
+            // Stage the first eligible layer encountered in the block (even when
+            // layer 0 was non-Q4G64 and skipped) into its compact parity set.
+            self.stage_ordinal(encoder, ord)
                 .map_err(|error| AneFfnError(error.0))?;
+            pending.last_staged_ordinal = Some(ord);
         }
         // The layer's inputs, rotated and packed, then the event's rise: the
         // GPU's dispatches before the signal are the evaluation's inputs.
@@ -1473,13 +1572,27 @@ impl AnePrefillLane {
         Ok(())
     }
 
-    /// Stage layer `next`'s int8 weights into its set, one layer ahead.
+    /// Stage the next eligible layer at or after `next` into its compact-ordinal
+    /// double-buffer weight set, skipping redundant calls to the same ordinal.
     fn stage_weights(&self, encoder: &Encoder<'_>, next: usize) -> Result<(), AneFfnError> {
-        if next >= self.layers {
+        let Some(next_ord) = self.next_eligible_from.get(next).copied().flatten() else {
+            return Ok(());
+        };
+        let mut pending = self.encode.lock().map_err(|_| lock_failure())?;
+        if pending.last_staged_ordinal == Some(next_ord) {
             return Ok(());
         }
-        let weights = &self.weights[next];
-        let set = &self.sets[next & 1];
+        self.stage_ordinal(encoder, next_ord)?;
+        pending.last_staged_ordinal = Some(next_ord);
+        Ok(())
+    }
+
+    /// Stage compact eligible ordinal `ord`'s int8 weights into `sets[ord & 1]`.
+    fn stage_ordinal(&self, encoder: &Encoder<'_>, ord: usize) -> Result<(), AneFfnError> {
+        let Some(weights) = self.weights.get(ord) else {
+            return Ok(());
+        };
+        let set = &self.sets[ord & 1];
         let gpu = self.gpu_channels;
         for (index, width) in self.shape.input_segments.iter().enumerate() {
             let offset: usize = self.shape.input_segments[..index].iter().sum();
@@ -1492,8 +1605,8 @@ impl AnePrefillLane {
                 encode_stage_segment(
                     encoder,
                     &self.signs,
-                    &self.row_scale_views[next][slot],
-                    next,
+                    &self.row_scale_views[ord][slot],
+                    ord,
                     matrix,
                     surfaces[index].buffer(),
                     scale.buffer(),
@@ -1517,8 +1630,8 @@ impl AnePrefillLane {
             encode_stage_segment(
                 encoder,
                 &self.signs,
-                &self.row_scale_views[next][2],
-                next,
+                &self.row_scale_views[ord][2],
+                ord,
                 &weights.down,
                 set.down[index].buffer(),
                 set.down_scale.buffer(),
@@ -1999,16 +2112,23 @@ fn measure_lane_split_ms(
     hidden: usize,
 ) -> Result<f64, String> {
     let burst = CALIBRATION_BURST_LAYERS.min(lane.weights.len()).max(1);
+    let eligible_layers: Vec<usize> = lane
+        .layer_to_ordinal
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ord)| ord.map(|_| idx))
+        .take(burst)
+        .collect();
     let run_once = || -> Result<f64, String> {
         let t0 = Instant::now();
         let encoder = device.encode_plain().map_err(|e| e.to_string())?;
         lane.begin_block().map_err(|e| e.0)?;
-        for layer in 0..burst {
+        for (ord, &layer) in eligible_layers.iter().enumerate() {
             lane.encode_input(&encoder, layer, &scratch.normed, rows)
                 .map_err(|e| e.0)?;
             scratch.encode_gpu_ffn(
                 &encoder,
-                &lane.weights[layer],
+                &lane.weights[ord],
                 rows,
                 lane.gpu_channels,
                 hidden,
@@ -2022,7 +2142,7 @@ fn measure_lane_split_ms(
         lane.enqueue().map_err(|e| e.0)?;
         commit.wait().map_err(|e| e.to_string())?;
         lane.finish().map_err(|e| e.0)?;
-        Ok(t0.elapsed().as_secs_f64() * 1000.0 / burst as f64)
+        Ok(t0.elapsed().as_secs_f64() * 1000.0 / eligible_layers.len().max(1) as f64)
     };
     let _ = run_once()?;
     let mut samples = [0.0_f64; CALIBRATION_TIMED_REPS];
@@ -2039,6 +2159,8 @@ fn measure_lane_split_ms(
 fn measure_share_probe(
     device: &Device,
     weights: &[AneFfnLayerWeights],
+    layer_to_ordinal: &[Option<usize>],
+    next_eligible_from: &[Option<usize>],
     scratch: &GpuFfnProbeScratch,
     hidden: usize,
     intermediate: usize,
@@ -2053,6 +2175,8 @@ fn measure_share_probe(
     let lane = AnePrefillLane::build_lane(
         device,
         weights.to_vec(),
+        layer_to_ordinal.to_vec(),
+        next_eligible_from.to_vec(),
         hidden,
         intermediate,
         layers,
@@ -2106,7 +2230,7 @@ fn measure_share_probe(
                 hidden,
                 false,
             )?;
-            lane.stage_weights(&encoder, layer + 1).map_err(|e| e.0)?;
+            lane.stage_ordinal(&encoder, layer + 1).map_err(|e| e.0)?;
         }
         encoder.finish().map_err(|e| e.to_string())?;
         Ok(t0.elapsed().as_secs_f64() * 1000.0 / burst as f64)
@@ -2489,12 +2613,17 @@ fn verify_against_gpu(
             lane.partial.write_f16_bits(row, column, 0x7e00);
         }
     }
+    let first_eligible_layer = lane
+        .layer_to_ordinal
+        .iter()
+        .position(|ord| ord.is_some())
+        .ok_or_else(|| "no eligible ANE layer to verify".to_string())?;
     {
         let encoder = device
             .encode_plain()
             .map_err(|error| format!("an encoder did not open: {error}"))?;
         lane.begin_block().map_err(|error| error.0)?;
-        lane.encode_input(&encoder, 0, &normed, rows)
+        lane.encode_input(&encoder, first_eligible_layer, &normed, rows)
             .map_err(|error| error.0)?;
         lane.encode_join(&encoder, &actual, rows)
             .map_err(|error| error.0)?;
@@ -2572,6 +2701,14 @@ impl AneFfnExecutor for AnePrefillLane {
         ready && rows >= self.min_rows && rows <= MAX_ROWS
     }
 
+    fn supports_layer(&self, layer: usize) -> bool {
+        self.layer_to_ordinal
+            .get(layer)
+            .copied()
+            .flatten()
+            .is_some()
+    }
+
     fn gpu_channels(&self) -> usize {
         self.gpu_channels
     }
@@ -2586,6 +2723,7 @@ impl AneFfnExecutor for AnePrefillLane {
             .map_err(|error| AneFfnError(format!("the status did not reset: {error}")))?;
         let mut pending = self.encode.lock().map_err(|_| lock_failure())?;
         pending.jobs.clear();
+        pending.last_staged_ordinal = None;
         Ok(())
     }
 
@@ -2637,6 +2775,7 @@ impl AneFfnExecutor for AnePrefillLane {
         // signal commit; clear the recorded list so the next block starts clean.
         let mut pending = self.encode.lock().map_err(|_| lock_failure())?;
         pending.jobs.clear();
+        pending.last_staged_ordinal = None;
         Ok(())
     }
 
@@ -2706,12 +2845,90 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::{
-        apple_gpu_family_number, check_memory_headroom, default_share, AneInstallOutcome,
-        LaneLifecycle, LaneState, APPLE9_DEFAULT_SHARE, DEFAULT_MAX_BYTES,
-        DEFAULT_MIN_UMA_RESERVE_BYTES, RELOAD_LIMIT,
+        apple_gpu_family_number, build_eligibility_map, check_memory_headroom, default_share,
+        AneInstallOutcome, AnePrefillLane, InstallOptions, LaneLifecycle, LaneState,
+        APPLE9_DEFAULT_SHARE, DEFAULT_MAX_BYTES, DEFAULT_MIN_UMA_RESERVE_BYTES, RELOAD_LIMIT,
+    };
+    use metal::ane_ffn::{
+        swa_ring_supports_zero_copy_retry, AneFfnHost, AneFfnLayerWeights, SharedExecutor,
     };
     use metal::identity::GpuFamily;
+    use metal::nn::Device;
     use std::time::Duration;
+
+    struct MockHost {
+        device: Device,
+        layers: usize,
+        installed: bool,
+    }
+
+    impl AneFfnHost for MockHost {
+        fn device(&self) -> &Device {
+            &self.device
+        }
+
+        fn ffn_dimensions(&self) -> (usize, usize) {
+            (6656, 19968)
+        }
+
+        fn layer_count(&self) -> usize {
+            self.layers
+        }
+
+        fn ane_ffn_layer_weights(&self) -> Vec<Option<AneFfnLayerWeights>> {
+            vec![None; self.layers]
+        }
+
+        fn install_ane_ffn(&mut self, _executor: SharedExecutor) {
+            self.installed = true;
+        }
+    }
+
+    #[test]
+    fn all_non_q4g64_layers_degrades_to_pure_gpu_with_reason() {
+        let Ok(device) = Device::open(&[]) else {
+            return;
+        };
+        let mut host = MockHost {
+            device,
+            layers: 4,
+            installed: false,
+        };
+        let outcome = AnePrefillLane::install_auto(&mut host, InstallOptions::default());
+        assert!(!host.installed);
+        match outcome {
+            AneInstallOutcome::PureGpu { reason, .. } => {
+                assert!(
+                    reason.contains("no Q4G64 FFN layers"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            AneInstallOutcome::Enabled { .. } => panic!("all-None host must not enable ANE"),
+        }
+    }
+
+    #[test]
+    fn mixed_eligibility_maps_compact_ordinals_without_double_buffer_collision() {
+        let map = build_eligibility_map(&[None, Some(()), None, Some(())]);
+        assert_eq!(map.eligible_indices, vec![1, 3]);
+        assert_eq!(map.layer_to_ordinal, vec![None, Some(0), None, Some(1)]);
+        // Both odd model layers (1 and 3) map to alternating compact parity sets (0 and 1).
+        assert_eq!(map.layer_to_ordinal[1].unwrap() & 1, 0);
+        assert_eq!(map.layer_to_ordinal[3].unwrap() & 1, 1);
+        assert_eq!(
+            map.next_eligible_from,
+            vec![Some(0), Some(0), Some(1), Some(1), None]
+        );
+    }
+
+    #[test]
+    fn swa_ring_zero_copy_retry_geometry_bounds() {
+        assert!(swa_ring_supports_zero_copy_retry(2048, 3072, 2500, 1024));
+        assert!(swa_ring_supports_zero_copy_retry(2048, 2048, 0, 1024));
+        assert!(!swa_ring_supports_zero_copy_retry(2048, 2048, 512, 128));
+        assert!(!swa_ring_supports_zero_copy_retry(2048, 1024, 0, 128));
+        assert!(swa_ring_supports_zero_copy_retry(2048, 1024, 0, 0));
+    }
 
     #[test]
     fn apple_gpu_family_number_maps_generations_cleanly() {

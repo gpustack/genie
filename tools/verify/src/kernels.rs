@@ -64,6 +64,7 @@ mod hc_bf16_suites;
 mod metal4_tree_suites;
 mod mla_moe_suites;
 mod planar_w8a8_suites;
+mod sandwich_swa_suites;
 
 /// Every kernel verification suite supported by `genie-verify kernels`.
 pub const KERNEL_SUITES: &[&str] = &[
@@ -103,6 +104,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "cross_attn",
     "bd_gdn_coreset_verify",
     "conformer_asr",
+    "sandwich_norm_swa_attn",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -282,6 +284,9 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
             bd_gdn_coreset_suites::verify_bd_gdn_coreset_and_verify(inject_perturbation)
         }
         "conformer_asr" => conformer_suites::verify_conformer_asr(inject_perturbation),
+        "sandwich_norm_swa_attn" => {
+            sandwich_swa_suites::verify_sandwich_norm_swa_attn(inject_perturbation)
+        }
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

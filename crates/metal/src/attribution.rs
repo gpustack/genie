@@ -1049,7 +1049,24 @@ impl KernelFamily {
             | "decode_causal_attn_online_f32"
             | "decode_cross_attn_batched_f32"
             | "qkv_split_qk_rmsnorm_rope_f32"
-            | "decoder_self_qkv_prep_f32" => Self::Attention,
+            | "decoder_self_qkv_prep_f32"
+            | "qk_rmsnorm_unit_scale_rope_f32"
+            | "k_rmsnorm_unit_scale_rope_paged_f32"
+            | "k_rmsnorm_unit_scale_rope_paged_bf16"
+            | "k_rmsnorm_unit_scale_rope_paged_i8"
+            | "kv_rmsnorm_unit_scale_rope_ring_f32"
+            | "kv_rmsnorm_unit_scale_rope_ring_bf16"
+            | "kv_compact_tree_ring_f32"
+            | "kv_compact_tree_ring_bf16"
+            | "swa_ring_attn_f32"
+            | "swa_ring_attn_bf16"
+            | "swa_ring_attn_tree_f32"
+            | "swa_ring_attn_tree_bf16"
+            | "swa_ring_attn_prefill_mma_hd128_f32"
+            | "swa_ring_attn_prefill_mma_hd128_bf16"
+            | "swa_ring_attn_tensor_hd128_bf16"
+            | "swa_ring_attn_split_tensor_bq16_hd128_bf16"
+            | "swa_ring_attn_tree_tensor_hd128_bf16" => Self::Attention,
             "gdn_step"
             | "gdn_step_deferred"
             | "gdn_step_tree_deferred"
@@ -1168,7 +1185,12 @@ impl KernelFamily {
             | "masked_group_norm_var_f32"
             | "masked_group_norm_scale_f32"
             | "log_softmax_gather_cols_f32"
-            | "gather_strided_rows_f32" => Self::Other,
+            | "gather_strided_rows_f32"
+            | "rmsnorm_unit_f32"
+            | "rmsnorm_post_add_f32"
+            | "rmsnorm_post_add_prenorm_f32"
+            | "logit_scale_softcap_f32"
+            | "logit_scale_softcap_vec4_f32" => Self::Other,
             _ => Self::Other,
         }
     }
@@ -2532,6 +2554,49 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::Other,
                 "{kernel} must classify as KernelFamily::Other"
+            );
+        }
+    }
+
+    #[test]
+    fn norm_qk_and_swa_attn_kernels_classify_accurately() {
+        for &kernel in [
+            "rmsnorm_unit_f32",
+            "rmsnorm_post_add_f32",
+            "rmsnorm_post_add_prenorm_f32",
+            "logit_scale_softcap_f32",
+            "logit_scale_softcap_vec4_f32",
+        ]
+        .iter()
+        {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Other,
+                "{kernel} must classify as KernelFamily::Other"
+            );
+        }
+        let attn_expected: Vec<&str> = crate::metallib::NORM_QK_KERNELS
+            .iter()
+            .chain(crate::metallib::SWA_ATTN_KERNELS.iter())
+            .chain(crate::metallib::SWA_ATTN_TENSOR_KERNELS.iter())
+            .copied()
+            .filter(|k| {
+                !matches!(
+                    *k,
+                    "rmsnorm_unit_f32"
+                        | "rmsnorm_post_add_f32"
+                        | "rmsnorm_post_add_prenorm_f32"
+                        | "logit_scale_softcap_f32"
+                        | "logit_scale_softcap_vec4_f32"
+                )
+            })
+            .collect();
+        assert_eq!(attn_expected.len(), 17);
+        for kernel in attn_expected {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Attention,
+                "{kernel} must classify as KernelFamily::Attention"
             );
         }
     }
