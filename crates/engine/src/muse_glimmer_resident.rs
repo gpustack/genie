@@ -2616,32 +2616,27 @@ impl MuseGlimmerResident {
             .as_ref()
             .map_or(DEFAULT_KV_PAGE_SIZE, |p| p.page_size.max(1));
 
-        // Size global KvPagePool for concurrent active lanes + prefix-cache headroom
-        // (honoring explicit `--kv-pool-bytes` when configured).
+        // Size global KvPagePool for concurrent active lanes + hot prefix-cache pages
+        // (honoring explicit `--kv-pool-bytes` when configured; clamped to UMA headroom in model).
         let max_concurrency = engine_config.max_concurrency.max(1);
+        let global_layout = metal::kv_pool::KvPoolLayout::new(
+            engine_config.kv_format,
+            tc.global_layer_count(),
+            page_size,
+            tc.num_key_value_heads,
+            tc.head_dim,
+        )
+        .map_err(|err| EngineError::Model(err.to_string()))?;
+        let slot_bytes = global_layout.slot_bytes().max(1);
         let kv_pool_pages = if let Some(pool_bytes) = engine_config.kv_pool_bytes {
-            let global_layout = metal::kv_pool::KvPoolLayout::new(
-                engine_config.kv_format,
-                tc.global_layer_count(),
-                page_size,
-                tc.num_key_value_heads,
-                tc.head_dim,
-            )
-            .map_err(|err| EngineError::Model(err.to_string()))?;
-            Some(
-                usize::try_from(pool_bytes).unwrap_or(usize::MAX)
-                    / global_layout.slot_bytes().max(1),
-            )
+            Some(usize::try_from(pool_bytes).unwrap_or(usize::MAX) / slot_bytes)
         } else {
-            let cache_extra = if engine_config.prefix_cache.is_some() {
-                context
-            } else {
-                0
-            };
-            let desired_tokens = context
-                .saturating_mul(max_concurrency)
-                .saturating_add(cache_extra);
-            Some(desired_tokens.div_ceil(page_size).saturating_add(16))
+            let active_pages = context.saturating_mul(max_concurrency).div_ceil(page_size);
+            let cache_pages = engine_config.prefix_cache.as_ref().map_or(0, |pc| {
+                let configured = usize::try_from(pc.hot_bytes).unwrap_or(usize::MAX) / slot_bytes;
+                configured.max(context.saturating_mul(4).div_ceil(page_size))
+            });
+            Some(active_pages.saturating_add(cache_pages).saturating_add(32))
         };
 
         let runtime_opts = MuseGlimmerRuntimeOptions {
@@ -3468,6 +3463,8 @@ impl MuseGlimmerResident {
 
         let chunk_start = lane.cursor;
         let chunk_end = chunk_start + step_rows;
+        let page_size = self.model.kv_pool().layout().page_size.max(1);
+        self.reclaim_kv_pages_if_needed(step_rows.div_ceil(page_size).saturating_add(2));
         let is_final_chunk = chunk_end == prompt_len;
         let logit_mode = if is_final_chunk {
             LogitMode::LastToken
@@ -4150,11 +4147,30 @@ impl MuseGlimmerResident {
     ///   `GpuSampler` + `AsyncLookupIndex` + `CB2` `draft_ahead` + Invariants A/B/C).
     /// - Routes non-speculative or `> spec_max_lanes` lanes through ONE batched
     ///   `forward_decode_batch_with` pass (`GpuSampler` 64 B readback).
+    /// Reclaim idle hot prefix-cache pages if `KvPagePool` free slots drop below `needed_pages`.
+    fn reclaim_kv_pages_if_needed(&self, needed_pages: usize) {
+        if self.model.kv_pool().free_pages() >= needed_pages {
+            return;
+        }
+        if let Ok(mut cache) = self.prefix_cache.lock() {
+            if !cache.enabled {
+                return;
+            }
+            for frac in [0.25, 0.5, 1.0] {
+                if self.model.kv_pool().free_pages() >= needed_pages {
+                    break;
+                }
+                cache.evict_fraction(frac);
+            }
+        }
+    }
+
     fn step_decode_round(
         &mut self,
         lanes: Vec<DecodeLane>,
         intake: &ContinuousIntake<'_>,
     ) -> Vec<DecodeLane> {
+        self.reclaim_kv_pages_if_needed(lanes.len().saturating_mul(2).saturating_add(2));
         let mut active = Vec::with_capacity(lanes.len());
         let mut closures_ran = false;
 
