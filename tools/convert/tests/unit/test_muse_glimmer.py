@@ -474,8 +474,8 @@ class MuseGlimmerManifestAndConfigTest(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     validate_muse_glimmer_config(cfg)
 
-    def test_zero_centered_norm_helper_excludes_vision_and_pre_sanitized(self):
-        self.assertTrue(is_muse_glimmer_zero_centered_norm("model.language_model.norm.weight"))
+    def test_zero_centered_norm_helper_excludes_final_norm_vision_and_pre_sanitized(self):
+        self.assertFalse(is_muse_glimmer_zero_centered_norm("model.language_model.norm.weight"))
         self.assertTrue(
             is_muse_glimmer_zero_centered_norm(
                 "model.language_model.layers.0.post_attention_layernorm.weight"
@@ -543,7 +543,9 @@ class MuseGlimmerConversionAndValidationTest(unittest.TestCase):
         self.assertEqual(q["model.language_model.embed_tokens"], {"bits": 8, "group_size": 64})
         self.assertEqual(q["lm_head"], {"bits": 8, "group_size": 64})
 
-        # Verify vision tensors & text RMSNorms are BF16 and text norms were folded +1.0 while ViT norms were untouched.
+        # Verify vision tensors & text RMSNorms are BF16: 4 layer sandwich norms
+        # were folded +1.0 while final `model.language_model.norm.weight` and ViT
+        # norms stayed untouched.
         out_shard = out / "model-00001-of-00001-mixed-g64.safetensors"
         hdr = read_header(out_shard)
         self.assertEqual(hdr.entry("model.vision_projection.weight").dtype, "BF16")
@@ -561,7 +563,7 @@ class MuseGlimmerConversionAndValidationTest(unittest.TestCase):
         )
         self.assertAlmostEqual(
             _read_tensor_f32(out_shard, "model.language_model.norm.weight")[0],
-            0.98,
+            -0.02,
             delta=0.02,
         )
         self.assertAlmostEqual(
@@ -809,7 +811,7 @@ class MuseGlimmerConversionAndValidationTest(unittest.TestCase):
         norm_entries = []
         for e in n_hdr.entries:
             payload = bytes(read_payload(n_shard, n_hdr, e))
-            if e.name.endswith("layernorm.weight") or e.name == "model.language_model.norm.weight":
+            if e.name.endswith("layernorm.weight"):
                 payload = _bf16_const(len(payload) // 2, -0.1)
             norm_entries.append((e.name, e.dtype, e.shape, payload))
         _write_safetensors(n_shard, norm_entries, pad_to_64=True)

@@ -3,13 +3,14 @@
 Exports `meta-models/Muse-Glimmer-1.5-30B` checkpoints into Genie's MLX-native
 affine group-64 layout (`NormWeightCentering::OneCentered`):
 
-- Pre-folds `+1.0` into the zero-centered text RMSNorm weights
-  (`model.language_model.norm.weight` and each layer's `input_layernorm`,
-  `post_attention_layernorm`, `pre_feedforward_layernorm`, and
-  `post_feedforward_layernorm`) when converting a raw HF checkpoint, matching
-  Genie's `qwen4` and `clover` converter convention, while leaving ViT
-  LayerNorm weights (`model.vision_tower.*`) untouched and never
-  double-shifting an already one-centered checkpoint.
+- Pre-folds `+1.0` into the four zero-centered per-layer sandwich text RMSNorm
+  weights (`input_layernorm`, `post_attention_layernorm`,
+  `pre_feedforward_layernorm`, and `post_feedforward_layernorm`) when
+  converting a raw HF checkpoint, matching Genie's `qwen4` and `clover`
+  converter convention, while leaving final `model.language_model.norm.weight`
+  (standard unshifted RMSNorm `w`) and ViT LayerNorm weights
+  (`model.vision_tower.*`) untouched and never double-shifting an already
+  one-centered checkpoint.
 - Preserves the entire ViT-G/14 perception encoder (`model.vision_tower.*`),
   adapter (`model.vision_adapter.*`), projection (`model.vision_projection.weight`),
   and all text RMSNorms verbatim in full precision (`BF16`/`F32`).
@@ -365,12 +366,17 @@ def build_preserve_sensitive_rules(tier: str) -> tuple[PrecisionRule, ...]:
 
 
 def is_muse_glimmer_zero_centered_norm(key: str) -> bool:
-    """Return True when `key` is a zero-centered (`1 + w`) text RMSNorm weight."""
+    """Return True when `key` is a zero-centered (`1 + w`) layer RMSNorm weight.
+
+    Upstream `meta-models/Muse-Glimmer-1.5-30B` uses zero-centered `(1 + w)`
+    weights on the four per-layer sandwich norms (`input_layernorm`,
+    `post_attention_layernorm`, `pre_feedforward_layernorm`,
+    `post_feedforward_layernorm`), whereas final
+    `model.language_model.norm.weight` uses standard unshifted RMSNorm `w`.
+    """
     if key.startswith(MUSE_GLIMMER_VISION_PREFIXES):
         return False
-    return key == "model.language_model.norm.weight" or key.endswith(
-        MUSE_GLIMMER_ZERO_CENTERED_NORM_SUFFIXES
-    )
+    return key.endswith(MUSE_GLIMMER_ZERO_CENTERED_NORM_SUFFIXES)
 
 
 def source_uses_zero_centered_norms(
@@ -399,8 +405,9 @@ def discover_muse_glimmer_virtual_sources(
 ) -> dict[str, VirtualTensorSpec]:
     """Build `VirtualTensorSpec` records covering every tensor in a Muse Glimmer source.
 
-    Only the 5 zero-centered text RMSNorm kinds receive `fold_norm_plus_one=True`
-    when converting from a raw HF source; vision tower LayerNorms and all linear
+    Only the four zero-centered per-layer sandwich text RMSNorm kinds receive
+    `fold_norm_plus_one=True` when converting from a raw HF source; final
+    `model.language_model.norm.weight`, vision tower LayerNorms, and all linear
     projections copy or quantize verbatim.
     """
     fold_norms = source_uses_zero_centered_norms(weight_map, headers, config)
@@ -594,7 +601,8 @@ def _check_text_norm_means(
         if not all(math.isfinite(v) for v in vals):
             findings.append((shard_name, key, f"RMSNorm '{key}' contains non-finite values"))
             continue
-        means.append(sum(vals) / len(vals))
+        if is_muse_glimmer_zero_centered_norm(key):
+            means.append(sum(vals) / len(vals))
 
     if means:
         avg = sum(means) / len(means)
