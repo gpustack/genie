@@ -1,0 +1,24 @@
+[package]
+name = "video"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Zero third-party Rust dependencies: this crate compiles a small Objective-C
+# AVAssetReader shim via build.rs and links macOS AVFoundation/CoreMedia/
+# CoreVideo/Foundation directly, with no external ffmpeg binary.
+[dependencies]
+
+# Isolated out-of-process integration test harness that handles the
+# `__decode-video` helper subcommand directly via `std::env::current_exe()`.
+[[test]]
+name = "isolated_decode"
+path = "tests/isolated_decode.rs"
+harness = false
+
+# The workspace ban on `unsafe` is a forbid and cannot be overridden, so this
+# crate states `deny` here and isolates its only FFI calls inside `src/ffi.rs`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"

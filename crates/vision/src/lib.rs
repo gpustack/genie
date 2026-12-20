@@ -11,6 +11,7 @@
 //! The visual tower itself is **not** here, and nothing in this crate is
 //! evidence about it.
 
+pub mod config;
 pub mod decode;
 pub mod geometry;
 pub mod limits;
@@ -24,8 +25,9 @@ use std::fmt;
 
 use geometry::{Grid, PatchGeometry, TemporalPadding};
 use limits::{InputKind, LimitError, PlanItem, SAMPLE_FPS};
-use resize::{frame_size, image_size, ResizedSize};
+use resize::{frame_size, frame_size_with_config, image_size, image_size_with_config, ResizedSize};
 
+pub use config::VisionProcessorConfig;
 pub use limits::RequestLimits;
 pub use positions::{build_position_table_with_max_tokens, expand_frame_grid_with_max_tokens};
 
@@ -40,6 +42,7 @@ pub struct VisualPlan {
     resized: ResizedSize,
     temporal: TemporalPadding,
     sampled: Vec<u32>,
+    video_compression_ratio: u32,
 }
 
 impl VisualPlan {
@@ -55,6 +58,29 @@ impl VisualPlan {
                 quantity: "image temporal padding",
             })?,
             Vec::new(),
+            1,
+        )
+    }
+
+    /// Plans one image using checkpoint-specific [`VisionProcessorConfig`]
+    /// bounds and geometry.
+    pub fn image_with_config(
+        config: &VisionProcessorConfig,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, LimitError> {
+        config.validate()?;
+        let geometry = config.patch_geometry()?;
+        let resized = image_size_with_config(config, width, height)?;
+        Self::assemble(
+            geometry,
+            InputKind::Image,
+            resized,
+            TemporalPadding::image(geometry).ok_or(LimitError::ArithmeticOverflow {
+                quantity: "image temporal padding",
+            })?,
+            Vec::new(),
+            1,
         )
     }
 
@@ -78,6 +104,40 @@ impl VisualPlan {
             resized,
             temporal,
             sampled,
+            1,
+        )
+    }
+
+    /// Plans one ordered frame sequence using checkpoint-specific
+    /// [`VisionProcessorConfig`] sampling rate, frame cap, video compression
+    /// ratio, and resize bounds.
+    pub fn frame_sequence_with_config(
+        config: &VisionProcessorConfig,
+        width: u32,
+        height: u32,
+        timestamps: &[f64],
+    ) -> Result<Self, LimitError> {
+        config.validate()?;
+        let geometry = config.patch_geometry()?;
+        let sampled =
+            limits::sample_frames_with_max(geometry, timestamps, config.fps, config.max_frames)?;
+        let raw_frames =
+            u32::try_from(sampled.len()).map_err(|_| LimitError::ArithmeticOverflow {
+                quantity: "sampled frame count",
+            })?;
+        let resized = frame_size_with_config(config, raw_frames, width, height)?;
+        let temporal = TemporalPadding::for_frames(geometry, raw_frames).ok_or(
+            LimitError::ArithmeticOverflow {
+                quantity: "sampled frame count",
+            },
+        )?;
+        Self::assemble(
+            geometry,
+            InputKind::FrameSequence,
+            resized,
+            temporal,
+            sampled,
+            config.video_compression_ratio,
         )
     }
 
@@ -87,6 +147,7 @@ impl VisualPlan {
         resized: ResizedSize,
         temporal: TemporalPadding,
         sampled: Vec<u32>,
+        video_compression_ratio: u32,
     ) -> Result<Self, LimitError> {
         let grid = Grid::from_resized(
             geometry,
@@ -105,6 +166,7 @@ impl VisualPlan {
             resized,
             temporal,
             sampled,
+            video_compression_ratio,
         })
     }
 
@@ -139,14 +201,35 @@ impl VisualPlan {
         u64::from(self.resized.height) * u64::from(self.resized.width)
     }
 
-    /// Patches before the 2x2 merge.
+    /// Patches before the spatial merge.
     pub fn patches(&self) -> Option<u64> {
         self.grid.patches()
     }
 
-    /// Decoder tokens this plan contributes, temporal padding included.
-    pub fn merged_tokens(&self) -> Option<u64> {
+    /// Spatial-merged visual tokens before any extra video compression ratio.
+    pub fn spatial_merged_tokens(&self) -> Option<u64> {
         self.grid.merged_tokens(self.geometry)
+    }
+
+    /// Extra spatial compression ratio applied to video frames (`1` for images
+    /// and Qwen sequences; `4` for Muse Glimmer videos).
+    pub const fn video_compression_ratio(&self) -> u32 {
+        self.video_compression_ratio
+    }
+
+    /// Decoder tokens this plan contributes, temporal padding and any
+    /// `video_compression_ratio` included.
+    pub fn merged_tokens(&self) -> Option<u64> {
+        let spatial = self.spatial_merged_tokens()?;
+        if self.kind == InputKind::FrameSequence && self.video_compression_ratio > 1 {
+            let ratio = u64::from(self.video_compression_ratio);
+            if !spatial.is_multiple_of(ratio) {
+                return None;
+            }
+            Some(spatial / ratio)
+        } else {
+            Some(spatial)
+        }
     }
 
     /// The reduced view the bounds are stated in.
@@ -167,6 +250,7 @@ impl VisualPlan {
                 dimension: "merged visual tokens",
                 extent: self.planned_area(),
             })?,
+            temporal_groups: u64::from(self.grid.t),
             sampled_frames: self.sampled.len() as u64,
         })
     }
@@ -202,6 +286,29 @@ pub fn plan_request_with_limits(
         .map(VisualPlan::item)
         .collect::<Result<Vec<_>, _>>()?;
     limits::validate_with_limits(&items, limits)
+}
+
+/// Checks a whole request's plans against a checkpoint [`VisionProcessorConfig`]
+/// and returns its aggregate decoder visual tokens.
+pub fn plan_request_with_config(
+    plans: &[VisualPlan],
+    config: &VisionProcessorConfig,
+) -> Result<u64, LimitError> {
+    plan_request_with_config_and_limits(plans, config, config.request_limits())
+}
+
+/// Checks a whole request's plans against a checkpoint [`VisionProcessorConfig`]
+/// and explicit caller [`RequestLimits`] (such as a context-clamped token budget).
+pub fn plan_request_with_config_and_limits(
+    plans: &[VisualPlan],
+    config: &VisionProcessorConfig,
+    limits: RequestLimits,
+) -> Result<u64, LimitError> {
+    let items = plans
+        .iter()
+        .map(VisualPlan::item)
+        .collect::<Result<Vec<_>, _>>()?;
+    limits::validate_with_config(&items, config, limits)
 }
 
 use crate::decode::{DecodeError, RGB_BYTES_PER_PIXEL};
@@ -1461,5 +1568,161 @@ mod guard_tests {
                 demand: 4000 * 4000,
             }))
         );
+    }
+
+    #[test]
+    fn qwen_config_matches_legacy_image_and_frame_plans() {
+        let qwen = VisionProcessorConfig::qwen_default();
+        let geometry = qwen.patch_geometry().expect("geometry");
+
+        for (width, height) in [(1024u32, 1024u32), (336, 3056), (1296, 80), (64, 64)] {
+            let legacy = VisualPlan::image(geometry, width, height).expect("legacy");
+            let configured =
+                VisualPlan::image_with_config(&qwen, width, height).expect("configured");
+            assert_eq!(configured, legacy, "image {width}x{height}");
+            assert_eq!(
+                plan_request(std::slice::from_ref(&legacy)),
+                plan_request_with_config(std::slice::from_ref(&configured), &qwen),
+                "plan_request parity for image {width}x{height}"
+            );
+        }
+
+        let timestamps: Vec<f64> = (0..64).map(|i| i as f64 * 0.5).collect();
+        let legacy_seq =
+            VisualPlan::frame_sequence(geometry, 512, 512, &timestamps).expect("legacy seq");
+        let cfg_seq =
+            VisualPlan::frame_sequence_with_config(&qwen, 512, 512, &timestamps).expect("cfg seq");
+        assert_eq!(cfg_seq, legacy_seq);
+        assert_eq!(
+            plan_request(&[legacy_seq]).expect("legacy"),
+            plan_request_with_config(&[cfg_seq], &qwen).expect("cfg")
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_image_plans_up_to_4096_tokens_at_patch_14_merge_2() {
+        let cfg = VisionProcessorConfig::muse_glimmer();
+
+        // 1792 x 1792 = (64 * 28) x (64 * 28) -> 128 x 128 patches -> 4096 merged tokens.
+        let at_cap = VisualPlan::image_with_config(&cfg, 1792, 1792).expect("at cap");
+        assert_eq!(
+            at_cap.resized(),
+            ResizedSize {
+                height: 1792,
+                width: 1792
+            }
+        );
+        assert_eq!(
+            at_cap.grid(),
+            Grid {
+                t: 1,
+                h: 128,
+                w: 128
+            }
+        );
+        assert_eq!(at_cap.patches(), Some(16_384));
+        assert_eq!(at_cap.merged_tokens(), Some(4_096));
+        assert_eq!(at_cap.video_compression_ratio(), 1);
+        assert_eq!(
+            plan_request_with_config(&[at_cap], &cfg).expect("admitted"),
+            4_096
+        );
+
+        // Oversized 4096 x 4096 downscales into <= 4096 merged tokens aligned to 28.
+        let large = VisualPlan::image_with_config(&cfg, 4096, 4096).expect("downscaled");
+        assert_eq!(large.resized().width % 28, 0);
+        assert_eq!(large.resized().height % 28, 0);
+        let tokens = large.merged_tokens().expect("tokens");
+        assert!(tokens <= 4_096, "expected <= 4096 tokens, got {tokens}");
+        assert_eq!(
+            plan_request_with_config(&[large], &cfg).expect("admitted"),
+            tokens
+        );
+
+        // A plan built with a higher image ceiling is refused against a tighter config cap.
+        let mut tighter = cfg;
+        tighter.max_image_tokens = 256;
+        let big_img = VisualPlan::image_with_config(&cfg, 1792, 1792).expect("planned");
+        assert_eq!(
+            plan_request_with_config(&[big_img], &tighter),
+            Err(LimitError::Limit(limits::Limit {
+                name: "image visual tokens",
+                value: 256,
+                demand: 4_096,
+            }))
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_video_plans_256_frame_tokens_with_compression_4_and_600_frames() {
+        let cfg = VisionProcessorConfig::muse_glimmer();
+
+        // 896 x 896 = (16 * 56) x (16 * 56) -> 64 x 64 patches -> 1024 spatial merged -> 256 compressed.
+        let ts_600: Vec<f64> = (0..600).map(|i| i as f64 * 0.5).collect();
+        let full =
+            VisualPlan::frame_sequence_with_config(&cfg, 896, 896, &ts_600).expect("600 frames");
+        assert_eq!(full.sampled().len(), 600);
+        assert_eq!(
+            full.grid(),
+            Grid {
+                t: 300,
+                h: 64,
+                w: 64
+            }
+        );
+        assert_eq!(full.video_compression_ratio(), 4);
+        assert_eq!(full.spatial_merged_tokens(), Some(300 * 1_024));
+        assert_eq!(full.merged_tokens(), Some(300 * 256));
+        assert_eq!(
+            plan_request_with_config(&[full], &cfg).expect("admitted"),
+            76_800
+        );
+
+        // 601 frames at 2 fps is refused by name.
+        let ts_601: Vec<f64> = (0..601).map(|i| i as f64 * 0.5).collect();
+        assert_eq!(
+            VisualPlan::frame_sequence_with_config(&cfg, 896, 896, &ts_601),
+            Err(LimitError::Limit(limits::Limit {
+                name: "sampled frames per request",
+                value: 600,
+                demand: 601,
+            }))
+        );
+
+        // 1920 x 1080 resizes to multiples of video_factor (56) with <= 256 tokens per group.
+        let hd = VisualPlan::frame_sequence_with_config(&cfg, 1920, 1080, &[0.0, 0.5, 1.0])
+            .expect("1080p 3 frames");
+        assert_eq!(hd.resized().width % 56, 0);
+        assert_eq!(hd.resized().height % 56, 0);
+        assert_eq!(hd.sampled(), &[0, 1, 2]);
+        assert_eq!(hd.temporal().padded_frames, 4);
+        assert!(hd.temporal().repeats_last);
+        assert_eq!(hd.grid().t, 2);
+        let tokens_per_group = hd.merged_tokens().expect("tokens") / u64::from(hd.grid().t);
+        assert!(
+            tokens_per_group <= 256,
+            "1080p frame must fit in <= 256 compressed tokens, got {tokens_per_group}"
+        );
+        assert!(plan_request_with_config(&[hd], &cfg).is_ok());
+
+        // Composition works end-to-end with Muse Glimmer patch_size = 14.
+        let small_clip =
+            VisualPlan::frame_sequence_with_config(&cfg, 112, 112, &[0.0, 0.5, 1.0]).expect("clip");
+        let rgb = vec![128u8; 112 * 112 * 3 * 3];
+        let tensor = compose(
+            &rgb,
+            112,
+            112,
+            RGB_CHANNELS,
+            &small_clip,
+            &cfg.mean,
+            &cfg.std,
+        )
+        .expect("composed");
+        // 112/14 = 8 patches per side, t = 2 groups => 2 * 8 * 8 = 128 rows;
+        // columns = 3 * 2 * 14 * 14 = 1176.
+        assert_eq!(tensor.rows, 128);
+        assert_eq!(tensor.columns, 3 * 2 * 14 * 14);
+        assert_eq!(small_clip.merged_tokens(), Some(2 * 4));
     }
 }

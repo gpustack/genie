@@ -10,6 +10,7 @@
 
 use std::fmt;
 
+use crate::config::VisionProcessorConfig;
 use crate::geometry::PatchGeometry;
 
 /// Planned spatial pixels admitted for one image or one frame.
@@ -147,6 +148,8 @@ pub(crate) struct PlanItem {
     pub planned_area: u64,
     /// Decoder tokens this item contributes, temporal padding included.
     pub merged_tokens: u64,
+    /// Temporal groups (`grid.t`), used to verify per-group frame token caps.
+    pub temporal_groups: u64,
     /// Frames kept by the sampler; 0 for an image.
     pub sampled_frames: u64,
 }
@@ -195,6 +198,11 @@ pub enum LimitError {
     },
     /// A patch geometry member that cannot describe a usable grid.
     PatchGeometry { field: &'static str, value: u64 },
+    /// A processor configuration parameter that violates an invariant.
+    InvalidConfig {
+        field: &'static str,
+        reason: &'static str,
+    },
     /// A frame sequence with no frames.
     NoFrames,
     /// A timestamp that is NaN or infinite.
@@ -228,6 +236,9 @@ impl fmt::Display for LimitError {
             }
             Self::PatchGeometry { field, value } => {
                 write!(f, "{field} {value} cannot describe a usable patch grid")
+            }
+            Self::InvalidConfig { field, reason } => {
+                write!(f, "invalid vision processor config for {field}: {reason}")
             }
             Self::NoFrames => write!(f, "a frame sequence needs at least one frame"),
             Self::NonFiniteTimestamp { index } => {
@@ -282,16 +293,68 @@ pub(crate) fn validate_with_limits(
     items: &[PlanItem],
     limits: RequestLimits,
 ) -> Result<u64, LimitError> {
+    validate_with_bounds(
+        items,
+        MAX_PLANNED_AREA,
+        None,
+        None,
+        MAX_SAMPLED_FRAMES,
+        limits,
+    )
+}
+
+/// Checks a set of computed plans against a [`VisionProcessorConfig`] and
+/// caller-configured [`RequestLimits`].
+pub(crate) fn validate_with_config(
+    items: &[PlanItem],
+    config: &VisionProcessorConfig,
+    limits: RequestLimits,
+) -> Result<u64, LimitError> {
+    config.validate()?;
+    validate_with_bounds(
+        items,
+        config.max_planned_area_pixels,
+        Some(config.max_image_tokens),
+        config.frame_tokens,
+        config.max_frames,
+        limits,
+    )
+}
+
+fn validate_with_bounds(
+    items: &[PlanItem],
+    max_planned_area_pixels: u64,
+    max_image_tokens: Option<u64>,
+    max_frame_tokens: Option<u64>,
+    max_sampled_frames: u64,
+    limits: RequestLimits,
+) -> Result<u64, LimitError> {
     // The per-item area check runs first and in order, because it is about one
     // plan rather than about the request as a whole: the caller can fix that one
     // image without rethinking the request.
     for item in items {
-        if item.planned_area > MAX_PLANNED_AREA {
+        if item.planned_area > max_planned_area_pixels {
             return Err(refuse(
                 "planned spatial area",
-                MAX_PLANNED_AREA,
+                max_planned_area_pixels,
                 item.planned_area,
             ));
+        }
+        if item.kind == InputKind::Image {
+            if let Some(cap) = max_image_tokens {
+                if item.merged_tokens > cap {
+                    return Err(refuse("image visual tokens", cap, item.merged_tokens));
+                }
+            }
+        } else if let Some(cap) = max_frame_tokens {
+            let per_group = if item.temporal_groups == 0 {
+                item.merged_tokens
+            } else {
+                item.merged_tokens.div_ceil(item.temporal_groups)
+            };
+            if per_group > cap {
+                return Err(refuse("frame visual tokens", cap, per_group));
+            }
         }
     }
 
@@ -324,10 +387,10 @@ pub(crate) fn validate_with_limits(
     if images > limits.max_images {
         return Err(refuse("images per request", limits.max_images, images));
     }
-    if sampled_frames > MAX_SAMPLED_FRAMES {
+    if sampled_frames > max_sampled_frames {
         return Err(refuse(
             "sampled frames per request",
-            MAX_SAMPLED_FRAMES,
+            max_sampled_frames,
             sampled_frames,
         ));
     }
@@ -365,10 +428,33 @@ pub(crate) fn validate_with_limits(
 /// Exceeding the sampled-frame cap is a refusal naming the demand, never a
 /// truncation of the plan to fit.
 pub fn sample_frames(
-    _geometry: PatchGeometry,
+    geometry: PatchGeometry,
     timestamps: &[f64],
     fps: f64,
 ) -> Result<Vec<u32>, LimitError> {
+    sample_frames_with_max(geometry, timestamps, fps, MAX_SAMPLED_FRAMES)
+}
+
+/// Plans which supplied frames a sequence samples at `fps`, bounded by a
+/// caller-supplied `max_sampled_frames` ceiling.
+pub fn sample_frames_with_max(
+    _geometry: PatchGeometry,
+    timestamps: &[f64],
+    fps: f64,
+    max_sampled_frames: u64,
+) -> Result<Vec<u32>, LimitError> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(LimitError::InvalidConfig {
+            field: "fps",
+            reason: "must be finite and positive",
+        });
+    }
+    if max_sampled_frames == 0 {
+        return Err(LimitError::InvalidConfig {
+            field: "max_frames",
+            reason: "must be greater than zero",
+        });
+    }
     let Some(head) = timestamps.first() else {
         return Err(LimitError::NoFrames);
     };
@@ -408,7 +494,10 @@ pub fn sample_frames(
     // traversal is bounded by the input, but only the admitted indices are ever
     // held. Distinct selections past the cap are still counted, so a refusal
     // names the real total rather than the first number past it.
-    let mut sampled: Vec<u32> = Vec::with_capacity(MAX_SAMPLED_FRAMES as usize);
+    let cap_hint = usize::try_from(max_sampled_frames)
+        .unwrap_or(wanted)
+        .min(wanted);
+    let mut sampled: Vec<u32> = Vec::with_capacity(cap_hint);
     let mut previous: Option<usize> = None;
     let mut distinct: u64 = 0;
 
@@ -424,7 +513,7 @@ pub fn sample_frames(
         }
         previous = Some(index);
         distinct += 1;
-        if (sampled.len() as u64) < MAX_SAMPLED_FRAMES {
+        if (sampled.len() as u64) < max_sampled_frames {
             sampled.push(index as u32);
         }
     }
@@ -433,10 +522,10 @@ pub fn sample_frames(
     // hold: a long span crowded into two clusters selects few distinct frames
     // and is admitted. Exceeding the cap is still a refusal naming the demand,
     // never a truncation of the plan to fit.
-    if distinct > MAX_SAMPLED_FRAMES {
+    if distinct > max_sampled_frames {
         return Err(refuse(
             "sampled frames per request",
-            MAX_SAMPLED_FRAMES,
+            max_sampled_frames,
             distinct,
         ));
     }
@@ -478,6 +567,7 @@ mod tests {
             kind: InputKind::Image,
             planned_area,
             merged_tokens,
+            temporal_groups: 1,
             sampled_frames: 0,
         }
     }
@@ -487,6 +577,7 @@ mod tests {
             kind: InputKind::FrameSequence,
             planned_area,
             merged_tokens,
+            temporal_groups: sampled_frames.div_ceil(2).max(1),
             sampled_frames,
         }
     }
