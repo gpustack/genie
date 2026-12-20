@@ -1,0 +1,310 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 932" role="img" aria-labelledby="title desc">
+<title id="title">Muse-Glimmer-1.5-30B (4-bit Dense) Benchmark — Apple M5 Max</title>
+<desc id="desc">Apple M5 Max benchmark for Muse-Glimmer-1.5-30B (4bit-dynamic MLX + BF16 DFlash2): Standard Text (E2E Latency, Decode 4x/2x/1x, Prefill 2048), Multimodal Vision (50L ViT-G/14 1024x1024 TTFT, Multi-Turn 80% reuse, Peak RSS), teacher-forced perplexity, and anti-collapse eval suites.</desc>
+<style>
+:root{color-scheme:light dark;--bg:#fafbfd;--bg-stroke:#e4e9f0;--card:#ffffff;--ink:#111827;--muted:#5c6d82;--subtle:#7f8fa4;--stroke:#dce3ed;--dash:#b8c5d6;--track:#eef2f7;--indigo:#5b4b9e;--indigo-soft:#b9b0e2;--indigo-bg:#f2f0fa;--indigo-stroke:#cdc6ea;--teal:#247b91;--teal-soft:#95cfd9;--teal-bg:#ecf6f9;--teal-stroke:#b7dce6;--slate:#7f90a6;--slate-soft:#c5d0de;--row-alt:rgba(15,23,42,0.02)}
+@media(prefers-color-scheme:dark){:root{--bg:#0d121a;--bg-stroke:#1f2a38;--card:#131b26;--ink:#edf2f8;--muted:#9cb0c7;--subtle:#7488a1;--stroke:#263446;--dash:#4a5f7a;--track:#1c2838;--indigo:#9e90f0;--indigo-soft:#4f4585;--indigo-bg:#1e1c33;--indigo-stroke:#453d73;--teal:#57bed6;--teal-soft:#255b69;--teal-bg:#11262f;--teal-stroke:#2a5c6b;--slate:#7e92ab;--slate-soft:#3d4d63;--row-alt:rgba(255,255,255,0.025)}}
+text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",system-ui,sans-serif;fill:var(--ink)}
+.kicker{font-size:10px;font-weight:700;letter-spacing:1.05px;fill:var(--muted)}
+.title{font-size:23px;font-weight:740;letter-spacing:-0.35px}
+.sub{font-size:11.5px;fill:var(--muted)}
+.ct{font-size:14.5px;font-weight:700;letter-spacing:-0.15px}
+.col-h{font-size:11px;font-weight:700;fill:var(--ink)}
+.col-s{font-size:9.5px;font-weight:540;fill:var(--subtle)}
+.sec-lbl{font-size:10px;font-weight:720;letter-spacing:0.8px}
+.chip-lbl{font-size:10.5px;font-weight:700;letter-spacing:0.2px}
+.leg{font-size:10.5px;font-weight:560;fill:var(--muted)}
+.leg-note{font-size:10px;font-weight:540;fill:var(--subtle)}
+.note{font-size:10px;fill:var(--subtle)}
+.row{font-size:11.5px;font-weight:500;fill:var(--muted)}
+.row-hi{font-size:11.5px;font-weight:700;fill:var(--ink)}
+.val{font-size:11px;font-weight:560;fill:var(--muted);font-variant-numeric:tabular-nums}
+.val-hi{font-size:11px;font-weight:740;fill:var(--ink);font-variant-numeric:tabular-nums}
+.box{fill:var(--card);stroke:var(--stroke);stroke-width:1}
+.track{fill:var(--track)}
+.rule{stroke:var(--stroke);stroke-width:1}
+.div-dash{stroke:var(--dash);stroke-width:1.3;stroke-dasharray:6 4}
+.col-sep{stroke:var(--stroke);stroke-width:0.8;opacity:0.6}
+</style>
+<defs>
+  <symbol id="genie-logo" viewBox="0 0 128 128"><image width="128" height="128" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAADAFBMVEUMFy8AAAACCyYtJ09NN3AqJjdvt9xSR4xlh8gyNmpup9VONVFxRXBuR4oYJEmRVpAXHEMyNU2qWZBTRkuyZJIAAFUMFy1ql80kHDVOV5NyueIwRnFbiMdWdrELFy3IaJZoZ69vVZJmdrdVaa1rWKhHK09uVk8MFy0MFi5pOm0mHUXpeKlzw+X2x4o3LGUbITZnesIMFy3yt3KNSog5MzgBBB3TpnbUdadPQ3aQVHWHSnRKZpEMFixaV6Y6V4ewh2yIaVbJmXFYhK/PdJiuZ6iOWqZpSVKJaGm4lW3Na6bwuIqUY6xGOTmVdWt3Y1IAAD9TPYSTd1lFLWhuVmvTp5JmiLXpg6llOljwqHA2VXerh5DOmYyzdI/jdppNc5VTRDuUZZBzZmuydbOpem9plbKlWHr7xnOxmaaQytFbeMFQVm44SYKqZ3bGiHEAAH93wtxxrOFXU1CPeY+p5/Dtg5u3k5GQh62CyOoAHh5nPYEbM1SOmLSahWbasnULFy4xRFetXqfXg6iNhY/NiI5rZZSR1+qjfFxrTaKtp7CV4fCohFun1u6EWVRZlbfrppFNZnJcksmPpce30rjaspCKeLCX0tfsmJpriJP44o+t2dDJ1qy25NX02ZRveZGXfMSzh7NDLDzlbaJcbMJ9lpLBXZRja8Kvxa7H6M2KlIk7Yor/1H7GpKGl8P5xgXmSo5D0lKqap66hzMm8fsO+o3H12aNepc/xesF+rLu4hcx/0euIvcqFuuOgS5HEmF61lF7BnaTNzqPGk8+egF2PuLxmTT+fk3ReSKH/rKOATqPAf27rmndetdlZcHb6rl9+t7jO8NaEjMGyyObc1ZxbhJs/XaDt8/O7sqyKn8HKuOAMEB0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABw+/3IAAABAHRSTlP+AP////////////////////////8D0f////////9M//////////+NEP//////////sv////////////8p////////////////////////BP///////////////////////////////////////wL///////////8I//////93/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMUPaugAAHKVJREFUeNrdWwd7G8eZnszscrHYhiYCSxBEIyABIECKJAiAEHuvZhElUqR6b5asajmWux33bieO03u9JJeeXOr13tu/uW9mCxYU1Wzfk3tuHokECXDn3fd7vzLfzKKP3c/Y9gD7tmNXy2PbdzY2InM0Nu7c/ljLrh3szQe23dcl0X3Mzq68q2X7TnSbsXN7y67aJz9iAPTed7Rsb0R3GY3bW3aYH/+IGYDZ0T0OA8NHB4ASuuvu917Pwy7zDz8aBlp2ovseO1s+MgYc02MYxlds/VzEtR8/AAR0V/ZbGu3JEe8ffG5gcmhy8vfzswjm5OcmBwYGnhtM+2d5tAWKxpa72gHdZfpd1t1jNDvXM52n40TnKrzqXOzGmMwBgKGhnunp6Z7JxXGKYhMLu+4CAd1x/h3b7enHh6anh+bm0+nBo/TV0YnFnvwkb9HP8/704lBnZ8/iwc0Ytu+4I4I7MmCxj1H61emBgyF4GYIvmE8P5XdPSOl8fh6bwmA4QrODAG5gvB5DY8sHYuCBjz1s3z5/fvroFxCRKxsbG/v27ZtbDhVnh6avcvxkfgDen1icHzc0QGUyPznNrOMk4eHbByZ0W/p32eIbf/VpKcvF43EFRjx+6BBg4PFc/jdlNJCfRDjdAxro7JkcPGig4OfBOgedEBp33dYMt2Wgxfa8ib+cIJyiaYcCQMAhLQ4Y4pdOnsGD0/sI2ZdfNERwMD0AGhga7GbecHAy33Ow6IDQcr8M1MLuuXfHYfrAyNNPj2xsPL3+6vohWWiNxa4Bgt2HUPlq3o/NiABe+vuezp55Js3uyfxktwPB9vsCsMMOPfjcuzKnbTy5UeGWCoUCxy0fXV/XOB0QlPHASS96+60e5IhTqHvxJvBP8cz25BdRDcLOHfcKALyvscb/u70ZrRSQs8bPHk+2wE3s3seV9UTCw+9+Bsc/n08bFNgY/EPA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"/></symbol>
+</defs>
+<rect x="0.5" y="0.5" width="1199" height="931" rx="18" fill="var(--bg)" stroke="var(--bg-stroke)" stroke-width="1"/>
+<!-- Header -->
+<use href="#genie-logo" x="32" y="20" width="44" height="44"/>
+<circle cx="54" cy="42" r="22" fill="none" stroke="var(--stroke)" stroke-width="1"/>
+<text class="kicker" x="88" y="31">GENIE  ·  BENCHMARK  ·  MUSE-GLIMMER-1.5-30B (4-BIT DENSE)</text>
+<text class="title" x="88" y="57">Muse-Glimmer-1.5-30B · Text, Vision &amp; Quality</text>
+<text class="sub" x="32" y="82">context = 8K · c = 1..4 · T = 0 (greedy) · df2 = DFlash2 · shared gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic + BF16 drafter</text>
+<rect x="1002" y="20" width="166" height="28" rx="14" fill="var(--indigo-bg)" stroke="var(--indigo-stroke)" stroke-width="1"/>
+<polygon points="1018,29 1023,34 1018,39 1013,34" fill="var(--indigo)"/>
+<text class="chip-lbl" x="1030" y="38" style="fill:var(--indigo)">M5 Max · 64G · 40c</text>
+<rect x="32" y="92" width="1136" height="26" rx="8" fill="var(--card)" stroke="var(--stroke)" stroke-width="1"/>
+<rect x="48" y="101" width="10" height="8" rx="2" fill="var(--indigo)"/>
+<text class="leg" x="64" y="108.5">Genie (M5 Max)</text>
+<rect x="180" y="101" width="10" height="8" rx="2" fill="var(--teal)"/>
+<text class="leg" x="196" y="108.5">M2 Ultra PPL ref</text>
+<rect x="314" y="101" width="10" height="8" rx="2" fill="var(--slate)"/>
+<text class="leg" x="330" y="108.5">Splash 1.9.0</text>
+<rect x="434" y="101" width="12" height="8" rx="2" fill="var(--indigo)"/>
+<rect x="447" y="101" width="12" height="8" rx="2" fill="var(--indigo-soft)"/>
+<text class="leg" x="465" y="108.5">E2E Latency: Prefill / Decode</text>
+<text class="leg-note" x="1152" y="108.5" text-anchor="end">genie &amp; splash share exact MLX 4bit-dynamic + BF16 DFlash2</text>
+<!-- Panel 1: Text -->
+<rect class="box" x="32" y="138" width="1136" height="292" rx="14"/>
+<text class="kicker" x="50" y="159">01 · TEXT</text>
+<text class="ct" x="50" y="179">Standard Text, Concurrent Decode &amp; Cold Prefill (8K · c = 1..4 · T = 0)</text>
+<line x1="32" y1="190" x2="1168" y2="190" class="rule"/>
+<text class="col-h" x="50" y="206">Engine / Config</text>
+<text class="col-s" x="50" y="219">bare = factory · (X config) = aligned</text>
+<text class="col-h" x="254" y="206">E2E Latency</text>
+<text class="col-s" x="254" y="219">2048 in + 256 out · s ↓</text>
+<text class="col-h" x="444" y="206">Decode 4×</text>
+<text class="col-s" x="444" y="219">concurrent · tok/s ↑</text>
+<text class="col-h" x="614" y="206">Decode 2×</text>
+<text class="col-s" x="614" y="219">concurrent · tok/s ↑</text>
+<text class="col-h" x="784" y="206">Decode 1×</text>
+<text class="col-s" x="784" y="219">single · tok/s ↑</text>
+<text class="col-h" x="954" y="206">Prefill 2048</text>
+<text class="col-s" x="954" y="219">cold · tok/s ↑</text>
+<line x1="244" y1="194" x2="244" y2="374" class="col-sep"/>
+<line x1="434" y1="194" x2="434" y2="374" class="col-sep"/>
+<line x1="604" y1="194" x2="604" y2="374" class="col-sep"/>
+<line x1="774" y1="194" x2="774" y2="374" class="col-sep"/>
+<line x1="944" y1="194" x2="944" y2="374" class="col-sep"/>
+<polygon points="54.0,234.2 57.8,238.0 54.0,241.8 50.2,238.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="242.0">genie+df2 (splash config)</text>
+<rect class="track" x="254" y="232.5" width="112" height="10" rx="3"/>
+<rect x="254" y="232.5" width="55" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="254" y="232.5" width="17" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val-hi" x="424" y="242.0" text-anchor="end">5.43 s</text>
+<rect class="track" x="444" y="232.5" width="92" height="10" rx="3"/>
+<rect x="444" y="232.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="594" y="242.0" text-anchor="end">161.15</text>
+<rect class="track" x="614" y="232.5" width="92" height="10" rx="3"/>
+<rect x="614" y="232.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="764" y="242.0" text-anchor="end">117.65</text>
+<rect class="track" x="784" y="232.5" width="92" height="10" rx="3"/>
+<rect x="784" y="232.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="934" y="242.0" text-anchor="end">68.05</text>
+<rect class="track" x="954" y="232.5" width="110" height="10" rx="3"/>
+<rect x="954" y="232.5" width="110" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1150" y="242.0" text-anchor="end">1,226.9</text>
+<rect x="42" y="254" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,262.2 57.8,266.0 54.0,269.8 50.2,266.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="270.0">splash+df2 (genie config) †</text>
+<rect class="track" x="254" y="260.5" width="112" height="10" rx="3"/>
+<rect x="254" y="260.5" width="65" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="254" y="260.5" width="18" height="10" rx="2.5" fill="var(--slate)"/>
+<text class="val" x="424" y="270.0" text-anchor="end">6.41 s</text>
+<rect class="track" x="444" y="260.5" width="92" height="10" rx="3"/>
+<rect x="444" y="260.5" width="38" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="594" y="270.0" text-anchor="end">66.26</text>
+<rect class="track" x="614" y="260.5" width="92" height="10" rx="3"/>
+<rect x="614" y="260.5" width="33" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="764" y="270.0" text-anchor="end">42.29</text>
+<rect class="track" x="784" y="260.5" width="92" height="10" rx="3"/>
+<rect x="784" y="260.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="934" y="270.0" text-anchor="end">55.06</text>
+<rect class="track" x="954" y="260.5" width="110" height="10" rx="3"/>
+<rect x="954" y="260.5" width="104" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="270.0" text-anchor="end">1,162.4</text>
+<polygon points="54.0,290.2 57.8,294.0 54.0,297.8 50.2,294.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="298.0">genie+df2</text>
+<rect class="track" x="254" y="288.5" width="112" height="10" rx="3"/>
+<rect x="254" y="288.5" width="66" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="254" y="288.5" width="23" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="424" y="298.0" text-anchor="end">6.45 s</text>
+<rect class="track" x="444" y="288.5" width="92" height="10" rx="3"/>
+<rect x="444" y="288.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="594" y="298.0" text-anchor="end">128.35</text>
+<rect class="track" x="614" y="288.5" width="92" height="10" rx="3"/>
+<rect x="614" y="288.5" width="83" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="764" y="298.0" text-anchor="end">106.63</text>
+<rect class="track" x="784" y="288.5" width="92" height="10" rx="3"/>
+<rect x="784" y="288.5" width="82" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="934" y="298.0" text-anchor="end">60.80</text>
+<rect class="track" x="954" y="288.5" width="110" height="10" rx="3"/>
+<rect x="954" y="288.5" width="82" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="298.0" text-anchor="end">913.1</text>
+<rect x="42" y="310" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,318.2 57.8,322.0 54.0,325.8 50.2,322.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="326.0">splash+df2 †</text>
+<rect class="track" x="254" y="316.5" width="112" height="10" rx="3"/>
+<rect x="254" y="316.5" width="80" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="254" y="316.5" width="18" height="10" rx="2.5" fill="var(--slate)"/>
+<text class="val" x="424" y="326.0" text-anchor="end">7.91 s</text>
+<rect class="track" x="444" y="316.5" width="92" height="10" rx="3"/>
+<rect x="444" y="316.5" width="42" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="594" y="326.0" text-anchor="end">73.48</text>
+<rect class="track" x="614" y="316.5" width="92" height="10" rx="3"/>
+<rect x="614" y="316.5" width="34" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="764" y="326.0" text-anchor="end">43.85</text>
+<rect class="track" x="784" y="316.5" width="92" height="10" rx="3"/>
+<rect x="784" y="316.5" width="57" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="934" y="326.0" text-anchor="end">41.81</text>
+<rect class="track" x="954" y="316.5" width="110" height="10" rx="3"/>
+<rect x="954" y="316.5" width="103" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="326.0" text-anchor="end">1,146.7</text>
+<polygon points="54.0,346.2 57.8,350.0 54.0,353.8 50.2,350.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="354.0">genie (baseline)</text>
+<rect class="track" x="254" y="344.5" width="112" height="10" rx="3"/>
+<rect x="254" y="344.5" width="112" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="254" y="344.5" width="23" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="424" y="354.0" text-anchor="end">11.02 s</text>
+<rect class="track" x="444" y="344.5" width="92" height="10" rx="3"/>
+<rect x="444" y="344.5" width="45" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="594" y="354.0" text-anchor="end">78.54</text>
+<rect class="track" x="614" y="344.5" width="92" height="10" rx="3"/>
+<rect x="614" y="344.5" width="37" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="764" y="354.0" text-anchor="end">47.47</text>
+<rect class="track" x="784" y="344.5" width="92" height="10" rx="3"/>
+<rect x="784" y="344.5" width="40" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="934" y="354.0" text-anchor="end">29.29</text>
+<rect class="track" x="954" y="344.5" width="110" height="10" rx="3"/>
+<rect x="954" y="344.5" width="81" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="354.0" text-anchor="end">898.6</text>
+<text class="note" x="50" y="396">Greedy parity: all Genie rows match 100.0% · † splash+df2 matches 5.0% (factory) and 4.2% (genie config). Concurrent speedups: 2.68× at 2× and 2.19× at 4× (splash config).</text>
+<text class="note" x="50" y="412">E2E Latency = 2048 / Prefill 2048 + 256 / Decode 1×. Baseline genie (--no-speculative): Prefill 512 796.2 tok/s · Peak RSS 7.05 GiB. DFlash2 1× speedup: 2.08× (factory), 2.32× (splash config).</text>
+<!-- Panel 2: Multimodal Vision -->
+<rect class="box" x="32" y="448" width="1136" height="222" rx="14"/>
+<text class="kicker" x="50" y="469">02 · MULTIMODAL VISION (50L ViT-G/14, 1024×1024)</text>
+<text class="ct" x="50" y="489">Cold 1× Vision TTFT, Multi-Turn 80% Reuse &amp; Peak RSS</text>
+<line x1="32" y1="500" x2="1168" y2="500" class="rule"/>
+<text class="col-h" x="50" y="516">Engine / Config</text>
+<text class="col-s" x="50" y="529">image_url · prefix cache ON</text>
+<text class="col-h" x="254" y="516">Vision Cold 1× TTFT</text>
+<text class="col-s" x="254" y="529">1024×1024 · ms ↓</text>
+<text class="col-h" x="492" y="516">Vision Decode</text>
+<text class="col-s" x="492" y="529">post-TTFT · tok/s ↑</text>
+<text class="col-h" x="666" y="516">Multi-Turn 80% 1×</text>
+<text class="col-s" x="666" y="529">prefix hit · tok/s ↑</text>
+<text class="col-h" x="888" y="516">Peak RSS</text>
+<text class="col-s" x="888" y="529">standard text · GiB ↓</text>
+<line x1="244" y1="504" x2="244" y2="636" class="col-sep"/>
+<line x1="482" y1="504" x2="482" y2="636" class="col-sep"/>
+<line x1="656" y1="504" x2="656" y2="636" class="col-sep"/>
+<line x1="878" y1="504" x2="878" y2="636" class="col-sep"/>
+<polygon points="54.0,544.2 57.8,548.0 54.0,551.8 50.2,548.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="552.0">genie+df2 (splash config)</text>
+<rect class="track" x="254" y="542.5" width="132" height="10" rx="3"/>
+<rect x="254" y="542.5" width="87" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="472" y="552.0" text-anchor="end">3,054 ms</text>
+<rect class="track" x="492" y="542.5" width="92" height="10" rx="3"/>
+<rect x="492" y="542.5" width="89" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="646" y="552.0" text-anchor="end">61.23</text>
+<rect class="track" x="666" y="542.5" width="120" height="10" rx="3"/>
+<rect x="666" y="542.5" width="120" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="868" y="552.0" text-anchor="end">2,145.4</text>
+<rect class="track" x="888" y="542.5" width="140" height="10" rx="3"/>
+<rect x="888" y="542.5" width="95" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1150" y="552.0" text-anchor="end">4.67 GiB</text>
+<rect x="42" y="564" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,572.2 57.8,576.0 54.0,579.8 50.2,576.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="580.0">genie+df2</text>
+<rect class="track" x="254" y="570.5" width="132" height="10" rx="3"/>
+<rect x="254" y="570.5" width="102" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="472" y="580.0" text-anchor="end">3,566 ms</text>
+<rect class="track" x="492" y="570.5" width="92" height="10" rx="3"/>
+<rect x="492" y="570.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="646" y="580.0" text-anchor="end">63.29</text>
+<rect class="track" x="666" y="570.5" width="120" height="10" rx="3"/>
+<rect x="666" y="570.5" width="48" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="868" y="580.0" text-anchor="end">862.6</text>
+<rect class="track" x="888" y="570.5" width="140" height="10" rx="3"/>
+<rect x="888" y="570.5" width="110" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="580.0" text-anchor="end">5.39 GiB</text>
+<polygon points="54.0,600.2 57.8,604.0 54.0,607.8 50.2,604.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="608.0">splash+df2 †</text>
+<rect class="track" x="254" y="598.5" width="132" height="10" rx="3"/>
+<rect x="254" y="598.5" width="132" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="472" y="608.0" text-anchor="end">4,609 ms</text>
+<text class="val" x="646" y="608.0" text-anchor="end">—</text>
+<rect class="track" x="666" y="598.5" width="120" height="10" rx="3"/>
+<rect x="666" y="598.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="868" y="608.0" text-anchor="end">1,080.0</text>
+<rect class="track" x="888" y="598.5" width="140" height="10" rx="3"/>
+<rect x="888" y="598.5" width="140" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="608.0" text-anchor="end">6.87 GiB</text>
+<rect x="42" y="620" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,628.2 57.8,632.0 54.0,635.8 50.2,632.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="636.0">splash+df2 (genie config) †</text>
+<rect class="track" x="254" y="626.5" width="132" height="10" rx="3"/>
+<rect x="254" y="626.5" width="132" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="472" y="636.0" text-anchor="end">4,620 ms</text>
+<text class="val" x="646" y="636.0" text-anchor="end">—</text>
+<rect class="track" x="666" y="626.5" width="120" height="10" rx="3"/>
+<rect x="666" y="626.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="868" y="636.0" text-anchor="end">1,075.4</text>
+<rect class="track" x="888" y="626.5" width="140" height="10" rx="3"/>
+<rect x="888" y="626.5" width="140" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="636.0" text-anchor="end">6.89 GiB</text>
+<text class="note" x="50" y="652">genie+df2 cuts 1024×1024 cold TTFT by 23–34% (3,054–3,566 ms vs 4,609–4,620 ms) and lowers Peak RSS to 4.67–5.39 GiB (vs 6.87–6.89 GiB on splash 1.9.0). † splash vision decode not reported.</text>
+<!-- Panel 3: Quality & Perplexity -->
+<rect class="box" x="32" y="688" width="1136" height="222" rx="14"/>
+<text class="kicker" x="50" y="709">03 · QUALITY &amp; PERPLEXITY</text>
+<text class="ct" x="50" y="729">Teacher-Forced Perplexity (genie eval-ppl) &amp; Anti-Collapse Gate</text>
+<line x1="32" y1="740" x2="1168" y2="740" class="rule"/>
+<text class="col-h" x="50" y="756">Checkpoint Variant</text>
+<text class="col-s" x="50" y="769">2,047 tok · bf16 KV (bars: 2.00–2.20)</text>
+<text class="col-h" x="456" y="756">PPL ↓</text>
+<text class="col-s" x="456" y="769">delta vs BF16</text>
+<text class="col-h" x="618" y="756">Eval Suite (M5 Max · 4bit-dynamic)</text>
+<text class="col-s" x="618" y="769">genie+dflash2 · medium · seed 42</text>
+<text class="col-h" x="1028" y="756">Score ↑</text>
+<text class="col-s" x="1028" y="769">status</text>
+<line x1="600" y1="744" x2="600" y2="876" class="col-sep"/>
+<circle cx="54.0" cy="788.0" r="3.4" fill="var(--teal)"/>
+<text class="row" x="66" y="792.0">BF16 upstream (M2 Ultra)</text>
+<rect class="track" x="254" y="782.5" width="140" height="10" rx="3"/>
+<rect x="254" y="782.5" width="85" height="10" rx="3" fill="var(--teal)" opacity="1"/>
+<text class="val" x="526" y="792.0" text-anchor="end">2.1213</text>
+<text class="col-s" x="580" y="792.0" text-anchor="end">ref</text>
+<rect x="42" y="804" width="548" height="25" rx="4" fill="var(--row-alt)"/>
+<circle cx="54.0" cy="816.0" r="3.4" fill="var(--teal)"/>
+<text class="row" x="66" y="820.0">8bit-dynamic (M2 Ultra)</text>
+<rect class="track" x="254" y="810.5" width="140" height="10" rx="3"/>
+<rect x="254" y="810.5" width="85" height="10" rx="3" fill="var(--teal)" opacity="1"/>
+<text class="val" x="526" y="820.0" text-anchor="end">2.1213</text>
+<text class="col-s" x="580" y="820.0" text-anchor="end">+0.004%</text>
+<circle cx="54.0" cy="844.0" r="3.4" fill="var(--teal)"/>
+<text class="row" x="66" y="848.0">5bit-dynamic (M2 Ultra)</text>
+<rect class="track" x="254" y="838.5" width="140" height="10" rx="3"/>
+<rect x="254" y="838.5" width="82" height="10" rx="3" fill="var(--teal)" opacity="1"/>
+<text class="val" x="526" y="848.0" text-anchor="end">2.1175</text>
+<text class="col-s" x="580" y="848.0" text-anchor="end">-0.175%</text>
+<rect x="42" y="860" width="548" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="54.0,868.2 57.8,872.0 54.0,875.8 50.2,872.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="876.0">4bit-dynamic (M2U / M5 Max)</text>
+<rect class="track" x="254" y="866.5" width="140" height="10" rx="3"/>
+<rect x="254" y="866.5" width="99" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="526" y="876.0" text-anchor="end">2.1415 / 2.1412</text>
+<text class="col-s" x="580" y="876.0" text-anchor="end">+0.94%</text>
+<polygon points="622.0,784.2 625.8,788.0 622.0,791.8 618.2,788.0" fill="var(--indigo)"/>
+<text class="row-hi" x="634" y="792.0">HumanEval (31/32)</text>
+<rect class="track" x="794" y="782.5" width="210" height="10" rx="3"/>
+<rect x="794" y="782.5" width="203" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1082" y="792.0" text-anchor="end">96.88%</text>
+<text class="col-s" x="1150" y="792.0" text-anchor="end">pass@1</text>
+<rect x="610" y="804" width="548" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="622.0,812.2 625.8,816.0 622.0,819.8 618.2,816.0" fill="var(--indigo)"/>
+<text class="row-hi" x="634" y="820.0">MATH-500 (29/32)</text>
+<rect class="track" x="794" y="810.5" width="210" height="10" rx="3"/>
+<rect x="794" y="810.5" width="190" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1082" y="820.0" text-anchor="end">90.62%</text>
+<text class="col-s" x="1150" y="820.0" text-anchor="end">0 trunc</text>
+<polygon points="622.0,840.2 625.8,844.0 622.0,847.8 618.2,844.0" fill="var(--indigo)"/>
+<text class="row-hi" x="634" y="848.0">MMMU-Pro (25/30)</text>
+<rect class="track" x="794" y="838.5" width="210" height="10" rx="3"/>
+<rect x="794" y="838.5" width="175" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1082" y="848.0" text-anchor="end">83.33%</text>
+<text class="col-s" x="1150" y="848.0" text-anchor="end">50L ViT</text>
+<rect x="610" y="860" width="548" height="25" rx="4" fill="var(--row-alt)"/>
+<polygon points="622.0,868.2 625.8,872.0 622.0,875.8 618.2,872.0" fill="var(--indigo)"/>
+<text class="row-hi" x="634" y="876.0">LiveCodeBench (14/28)</text>
+<rect class="track" x="794" y="866.5" width="210" height="10" rx="3"/>
+<rect x="794" y="866.5" width="105" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1082" y="876.0" text-anchor="end">50.00%</text>
+<text class="col-s" x="1150" y="876.0" text-anchor="end">pass@1</text>
+<text class="note" x="50" y="892">4bit-dynamic: +0.94% PPL vs BF16 (0.013% M2U/M5 Max delta; int8 KV 2.1415, +0.014%). 0 collapses across MATH-500, MMMU-Pro &amp; LiveCodeBench · 1.13 GiB Peak RSS · mean_nll = 0.7520 (BF16).</text>
+</svg>

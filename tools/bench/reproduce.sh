@@ -40,7 +40,7 @@ if [[ "${RUN_STRATA}" == "1" ]]; then
 fi
 
 ${BENCH} \
-  --models qwen3.8-27b,inkling-2-mini \
+  --models qwen3.8-27b,inkling-2-mini,muse-glimmer-1.5-30b \
   --engines "${PREPARE_ENGINES}" \
   --suites prefill,decode,concurrent,multiturn,vision,vision_concurrent \
   --speculative-mode both \
@@ -280,5 +280,60 @@ if [[ "${RUN_AGENTX}" == "1" ]]; then
   if [[ "${RUN_KAPITSA:-0}" == "1" ]]; then
     ${BENCH} --model qwen4-35b-a3b --engines kapitsa --speculative-mode on \
       --profile native "${AGENTX_FLAGS[@]}"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Muse-Glimmer-1.5-30B (4-bit Dense) — genie vs splash (2x2 Matrix)
+# ---------------------------------------------------------------------------
+if [[ "${RUN_SPLASH}" == "1" ]]; then
+  MUSE_TEXT_SUITES="prefill,decode,concurrent"
+  MUSE_CACHE_SUITES="multiturn,vision"
+  MUSE_CONC="2,4"
+  # 4a. --profile splash: genie+df2 (splash config) vs splash factory
+  ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
+    --profile splash --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache off "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
+    --profile splash --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache on "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
+    --profile splash --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache off "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
+    --profile splash --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache on "${RUN_FLAGS[@]}"
+
+  # 4b. --profile genie: genie+df2 factory vs splash+df2 (genie config)
+  ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode both \
+    --profile genie --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache off "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode both \
+    --profile genie --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache on "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
+    --profile genie --suites "${MUSE_TEXT_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache off "${RUN_FLAGS[@]}"
+  ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
+    --profile genie --suites "${MUSE_CACHE_SUITES}" --concurrencies "${MUSE_CONC}" \
+    --prefix-cache on "${RUN_FLAGS[@]}"
+
+  # 4c. Optional AgentX coding replay (128K, c = 2)
+  if [[ "${RUN_AGENTX}" == "1" ]]; then
+    MUSE_AGENTX_FLAGS=(
+      --agentx --suites agentx
+      --agentx-duration "${AGENTX_DURATION}" --agentx-concurrency 2
+      --context 131072 --align-concurrency --concurrency 2 --prefix-cache on
+      --agentx-temperature 0.6 --agentx-top-p 0.95 --agentx-top-k 20 --agentx-seed 42
+      "${RUN_FLAGS[@]}"
+    )
+    ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
+      --profile splash "${MUSE_AGENTX_FLAGS[@]}"
+    ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
+      --profile splash "${MUSE_AGENTX_FLAGS[@]}"
+    ${BENCH} --model muse-glimmer-1.5-30b --engines genie --speculative-mode on \
+      --profile genie "${MUSE_AGENTX_FLAGS[@]}"
+    ${BENCH} --model muse-glimmer-1.5-30b --engines splash --speculative-mode on \
+      --profile genie "${MUSE_AGENTX_FLAGS[@]}"
   fi
 fi

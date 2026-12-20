@@ -45,7 +45,7 @@ PYTHONPATH=tools python3 tools/convert/cli.py convert \
 | --- | --- | --- |
 | `--source <dir\|hf-repo>` | required | Read-only local checkpoint directory or Hugging Face repo ID (`org/model`, downloaded lazily via `huggingface_hub`) |
 | `--out <dir>` | required | Output directory (must not exist or must be empty) |
-| `--manifest <toml>` | auto-selected by `model_type` | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`): [manifest.toml](../tools/convert/manifest.toml), [manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml), [manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml), [manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml), [manifest_clover.toml](../tools/convert/manifest_clover.toml), or [manifest_cohere_asr_v2.toml](../tools/convert/manifest_cohere_asr_v2.toml) |
+| `--manifest <toml>` | auto-selected by `model_type` | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`): [manifest.toml](../tools/convert/manifest.toml), [manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml), [manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml), [manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml), [manifest_clover.toml](../tools/convert/manifest_clover.toml), [manifest_cohere_asr_v2.toml](../tools/convert/manifest_cohere_asr_v2.toml), or [manifest_muse_glimmer.toml](../tools/convert/manifest_muse_glimmer.toml) |
 | `--preset <name>` | `q4` (or manifest default when `--manifest` is passed) | Precision preset: `q4`, `q4-dynamic`, `q5`, `q5-dynamic`, `q6`, `q6-dynamic`, `q8`, or `q8-dynamic` |
 | `--bits <4\|5\|6\|8>` | preset/manifest | Override the base bit width (`4`, `5`, `6`, or `8`) |
 | `--group-size <64>` | `64` | Quantization group size (must be `64`) |
@@ -67,6 +67,8 @@ PYTHONPATH=tools python3 tools/convert/cli.py convert \
 
 Uniform presets (`q4`, `q5`, `q6`, `q8`) quantize all manifest-selected weights at one bit width (`-q4g64`, `-q5g64`, `-q6g64`, `-q8g64`). Dynamic mixed-precision presets (`q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic`, emitting `*-mixed-g64.safetensors`) tailor per-module precision to each architecture:
 
+- **`muse_glimmer`** ([manifest_muse_glimmer.toml](../tools/convert/manifest_muse_glimmer.toml), adapter [`tools/convert/convert/models/muse_glimmer.py`](../tools/convert/convert/models/muse_glimmer.py)):
+  - **`q4-dynamic`** / **`q5-dynamic`** / **`q6-dynamic`** / **`q8-dynamic`**: converts `meta-models/Muse-Glimmer-1.5-30B` BF16 shards into `gpustack/Muse-Glimmer-1.5-30B-MLX-{4,5,8}bit-dynamic` (`Q4G64` FFNs in `q4-dynamic` to retain Apple9+ ANE eligibility), preserving `model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.weight`, and all RMSNorm weights in `BF16`, handling unaligned source shards (`data_base % 16 == 8`), and bundling `meta-models/Muse-Glimmer-1.5-30B-assistant` under `<out>/speculator/` via `--speculator`. Supports `--method awq` and `--preserve-sensitive <gates|sensitive|trunk>`.
 - **`qwen4_moe`** ([manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml)):
   - **`q4-dynamic`**: `switch_mlp.*` routed experts & PLE `ngram_embedding.*` at `Q4G64`; QSA/GDN/shared-expert/PLE projections at `Q6G64`; `embed_tokens`, `lm_head`, QSA `indexer.index_qk_proj`, GDN `in_proj_{a,b}`, `shared_expert_gate`, and hyper-connections (`*_hyper_connection.*`, `hyper_connection_mixer.*`) at `Q8G64`.
   - **`q5-dynamic`** / **`q6-dynamic`**: `switch_mlp.*` & PLE `ngram_embedding.*` at `Q5G64` / `Q6G64`; all trunk, hyper-connection, and boundary projections at `Q8G64`.
@@ -198,6 +200,7 @@ Safety guarantees:
 #### Source Directory Requirements
 
 - Supported architectures:
+  - `muse_glimmer` (`MuseGlimmerForConditionalGeneration`, e.g., `meta-models/Muse-Glimmer-1.5-30B`)
   - `cohere_asr_v2` (`CohereAsrV2ForConditionalGeneration`, e.g., `cohere-transcribe-2.0-nano` and `cohere-transcribe-2.0`)
   - `clover_moe` (`CloverMoeModelLM`)
   - `qwen4_moe` (`Qwen4MoeForConditionalGeneration`) and `qwen4_moe_text` (`Qwen4MoeForCausalLM`)

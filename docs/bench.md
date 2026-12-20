@@ -116,11 +116,11 @@ python3 tools/bench/run.py \
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--home <dir>` | `$BENCH_HOME` or `~/.cache/genie-bench` | Unified cache root for models, drafters, engines, and results |
-| `--model <key>` | `qwen3.8-27b` | Single catalog model (`clover-35b-a3b`, `cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`, `clef-2`, `cohere-transcribe-2.0-nano`, `cohere-transcribe-2.0`) |
+| `--model <key>` | `qwen3.8-27b` | Single catalog model (`muse-glimmer-1.5-30b`, `clover-35b-a3b`, `cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`, `clef-2`, `cohere-transcribe-2.0-nano`, `cohere-transcribe-2.0`) |
 | `--models <list>` | none (uses `--model`) | Comma-separated catalog models for multi-model runs (overrides `--model`) |
 | `--engines <list>` | `genie,dllm.cpp,llama.cpp,mlx-lm,mlx-vlm,mlx-dspark,uzu,splash,strata,omlx,kapitsa` | Comma-separated engines to benchmark |
 | `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` / `+self-spec` arms only), or `both` |
-| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, generative dataset eval suites `seceval`, `humaneval`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`, SystemOne decision suites `workflow-evals`, `typed-decisions`, `safeagents-judge`, `systemone`, and ASR suites `asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf`) |
+| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`, generative & multimodal dataset eval suites `seceval`, `humaneval`, `livecodebench`, `mmmu-pro`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`, SystemOne decision suites `workflow-evals`, `typed-decisions`, `safeagents-judge`, `systemone`, and ASR suites `asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf`) |
 | `--agentx` | off | Opt-in InferenceX AgentX long-horizon coding replay (`semianalysis_cc_traces_weka_062126`; defaults `--context` to `131072`) |
 | `--agentx-duration <secs>` | `900` | AgentX profiling duration in seconds (`< 900` adds `--unsafe-override` for quick local probes) |
 | `--agentx-concurrency <n>` | `2` | AgentX concurrent trajectory lanes |
@@ -189,7 +189,7 @@ python3 tools/bench/run.py \
 - **Steady-State Decode & DFlash2 Speedup** (`decode`): median post-TTFT decode throughput (`(tokens - 1) / (eof - ttft)`) at `temperature = 0`, plus automatic `DFlash2 Speedup` (`decode_dflash2 / decode_baseline`, formatted as `N.NN× (+P.P%)`) and TTFT delta (`ms`) for toggleable engines.
 - **Cached TTFT** (`cached`): replay TTFT (`ms`) on a repeated prompt prefix with prefix caching enabled.
 - **Concurrent Aggregate Decode** (`concurrent`): aggregate output `tok/s` across `N` simultaneous streaming clients.
-- **Generic Accuracy & Anti-Collapse Eval Suites** (`seceval`, `humaneval`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`): commit-pinned, SHA-256-verified datasets (`XuanwuAI/SecEval`, `openai/human-eval` in a macOS `sandbox-exec` + `ulimit` subprocess, `HuggingFaceH4/MATH-500`, `QwenLM/Qwen2.5-Math` AIME24, `fingertap/GPQA-Diamond` `68be7564` SHA-256 `fdd6e951...`, `WildEval/ZebraLogic` `grid_mode` `0a473f5a` SHA-256 `545cd5cc...` — see [tools/bench/README.md](../tools/bench/README.md) for exact commit SHAs) reporting accuracy, `eval_<suite>_repetition_collapse`, `eval_<suite>_truncated_thinking`, `eval_<suite>_cjk_drift`, `eval_<suite>_empty_answer`, and paired `item_id` intersection `Delta pp` across arms.
+- **Generic Accuracy & Anti-Collapse Eval Suites** (`seceval`, `humaneval`, `livecodebench`, `mmmu-pro`, `math500`, `aime2024`, `gpqa-diamond`, `zebralogic`): commit-pinned, SHA-256-verified datasets (`XuanwuAI/SecEval`, `openai/human-eval` and `livecodebench/code_generation_lite` `0fe84c39` in a macOS `sandbox-exec` + `ulimit` subprocess, `MMMU/MMMU_Pro` `0d7426df` multimodal `image_url`, `HuggingFaceH4/MATH-500`, `QwenLM/Qwen2.5-Math` AIME24, `fingertap/GPQA-Diamond` `68be7564` SHA-256 `fdd6e951...`, `WildEval/ZebraLogic` `grid_mode` `0a473f5a` SHA-256 `545cd5cc...` — see [tools/bench/README.md](../tools/bench/README.md) for exact commit SHAs) reporting accuracy, `eval_<suite>_repetition_collapse_count`, `eval_<suite>_truncated_thinking_count`, `eval_<suite>_cjk_drift`, `eval_<suite>_empty_answer`, `<atem:...>` tool-call checks, and paired `item_id` intersection `Delta pp` across arms. Pair with `genie eval-ppl` for teacher-forced perplexity comparisons across quantization presets.
 - **Decision / SystemOne Calibration & Performance Suites** (`workflow-evals`, `typed-decisions`, `safeagents-judge`, `systemone` on `--model clef-flash` or `--model clef-2`): exercises `POST /v1/systemone` (auto-skipping speculative drafters and generative-only suites; isolating per-run `GENIE_REGISTRY` and `GENIE_CONTROL_SOCKET` env vars inside `benchmark_engine`), decodes commit-pinned SHA-256-verified Hugging Face Parquet datasets — including all 4 `typesafeAI/evalsafe-*` workflows (`invoice-processing`, `customer-service`, `security-incidents`, `agent-trace-observability`), `LocalLLaMA/typed-decisions` `56e5fa72`, and `harness-hub/safeagents-judge-bench` `c71a3e14` — with a zero-third-party-dependency Snappy/ZSTD (`CODEC_ZSTD = 6`)/Thrift/Dremel reader (`parquet_stdlib.py`), and reports Accuracy (micro & macro), KL from gold, Brier, 10-bin ECE, Balanced Accuracy, AUROC, False Block Rate, Category Macro F1, `NaN/Inf` counts, probability-sum deviation, cold/fan-out (`1`/`16`/`64`)/prefix-reuse latency, long-context (`8k`/`16k`/`32k`) cold vs warm scaling, multi-image throughput (`--max-images`, `--systemone-image-counts`, `--systemone-image-size`), concurrent QPS (`1×`/`4×`/`8×`), Peak RSS, and paired calibration deltas across arms.
 - **ASR Accuracy, Alignment & Performance Suites** (`asr-samples`, `open-asr`, `fleurs`, `asr-silence`, `asr-perf` on `--model cohere-transcribe-2.0-nano` or `--model cohere-transcribe-2.0`): exercises `POST /v1/audio/transcriptions` and `POST /v1/audio/alignments` using seek-based row-group Parquet streaming (stratified across duration-sorted shards without full-file OOM or shard-0 bias) across pinned datasets (`tests/samples.json` 28 clips / 14 languages per model, [`hf-audio/esb-datasets-test-only-sorted`](https://huggingface.co/datasets/hf-audio/esb-datasets-test-only-sorted) @ `de79e57adf9983993bcc72586d7313460825f5eb`, and [`google/fleurs`](https://huggingface.co/datasets/google/fleurs) @ `70bb2e84b976b7e960aa89f1c648e09c59f894dd` with the 14-language locale-to-ISO map `cmn_hans_cn <-> zh`, `ar_eg <-> ar`, `es_419 <-> es`, `pt_br <-> pt`, `de_de <-> de`, `el_gr <-> el`, `en_us <-> en`, `fr_fr <-> fr`, `it_it <-> it`, `ja_jp <-> ja`, `ko_kr <-> ko`, `nl_nl <-> nl`, `pl_pl <-> pl`, `vi_vn <-> vi`), enforces paired anti-collapse tolerances vs native `BF16` (`8bit-dynamic`: `<= +0.15 pp` WER/CER, `<= 0.50 pp` `F1@20ms` drop; `5bit-dynamic`: `<= +0.35 pp`, `<= 1.00 pp`; `4bit-dynamic`: `<= +0.75 pp`, `<= 1.50 pp`; silence hallucination `<= 1.0%` across all presets), and measures short-form (`5 s`), long-form (`65 s`), timestamped (`10ms`/`80ms`), forced-alignment, and concurrent (`c = 1, 4, 8`) `RTFx`, latency `p50`, and Peak RSS.
 - **Guardrails**: peak resident memory (`Peak RSS GiB`) and greedy prefix agreement against the same model's `genie` baseline.
@@ -204,6 +204,7 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 
 | Model | Shared MLX 4-bit (`genie`, `splash`, `omlx`, `mlx-lm`, `mlx-dspark`) | Shared DFlash2 Drafter | Native Alternative Formats |
 | --- | --- | --- | --- |
+| **Muse-Glimmer-1.5-30B** | [`gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` via `--mlx-variant`, bundled `speculator/`) | [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) (`BF16`) | `splash` factory reference: `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` (`+mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`) |
 | **Clover-35B-A3B-Preview** | [`gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` via `--mlx-variant`) | — *(native self-speculative)* | `dllm.cpp`: [`Diffuspace/Clover-35B-A3B-Preview-GGUF`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview-GGUF) (`Clover-35B-A3B-Preview-Q4_0.gguf`) |
 | **Qwen4-35B-A3B** | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) (`Q4G64`, and dynamic [`gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic) with bundled `speculator/`) | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) | `llama.cpp`: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_M`, 2-shard, `32.8 GiB`) |
 | **MiniCPM5-15B-A2.5B** | [`openbmb/MiniCPM5-15B-A2.5B-MLX`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-MLX) (`Q4G128`, expanded losslessly to `G64` at load) | — | `llama.cpp`: `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` (`8.5 GiB`) |
@@ -266,7 +267,18 @@ python3 tools/bench/run.py --model inkling-2-mini --engines genie \
 
 ![Don't Lie with tok/s — AgentX Long-Horizon Coding Replay](./assets/diagrams/bench-agentx.svg)
 
-Raw single-request decode `tok/s` can look impressive while hiding concurrency serialization, prefix-cache evictions, or minute-long TTFT stalls. Measured on Apple M5 Max (`64 GiB` UMA) with `agentx-harness` replaying `semianalysis_cc_traces_weka_062126` (`--agentx-concurrency 2 --context 131072`, `--align-concurrency --concurrency 2`, `--prefix-cache on`, stochastic coding sampling `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`), ordered newest model first. `Qwen4-35B-A3B` and `MiniCPM5-15B-A2.5B` run the full `900s` steady-state submission floor; `Inkling-2-Mini` and `Qwen3.8-27B` are `300s` speculative probes (`--unsafe-override`).
+Raw single-request decode `tok/s` can look impressive while hiding concurrency serialization, prefix-cache evictions, or minute-long TTFT stalls. Measured on Apple M5 Max (`64 GiB` UMA) with `agentx-harness` replaying `semianalysis_cc_traces_weka_062126` (`--agentx-concurrency 2 --context 131072`, `--align-concurrency --concurrency 2`, `--prefix-cache on`, stochastic coding sampling `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`), ordered newest model first. `Qwen4-35B-A3B` and `MiniCPM5-15B-A2.5B` run the full `900s` steady-state submission floor; `Muse-Glimmer-1.5-30B`, `Inkling-2-Mini`, and `Qwen3.8-27B` are `300s` speculative probes (`--unsafe-override`).
+
+#### Muse-Glimmer-1.5-30B (4-bit Dense) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
+
+Head-to-head comparison of `genie` vs `splash` (`1.9.0`, `f3e5792c`) on the exact same `gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` checkpoint and bundled `BF16` DFlash-2 drafter (`meta-models/Muse-Glimmer-1.5-30B-assistant`), RAM + `8 GiB` SSD prefix cache:
+
+| Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` W4A16 act / SSD `8g`, unmasked EOS) | **`71.01`** | `29.18` | `5,505` / `28,403` | **`14.1`** / `37.2` | `92.5%` | `15 (0)` | `10.91` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` W4A8 act / `--mask-eos-on-ignore-eos` / SSD `8g` | `69.24` (`2.55×`) | **`37.17`** (`2.38×`) | **`3,803`** / `21,617` | `14.5` / **`23.9`** | **`93.0%`** | **`16 (0)`** | `8.71` |
+| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `verify-rows all` / ANE auto / SSD `8G` | `33.06` | `27.97` | `5,399` / `24,773` | `30.3` / `56.3` | `92.4%` | `15 (0)` | `9.85` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 act / ANE auto / SSD `8G`) | `27.10` | `15.60` | `4,225` / **`10,068`** | `32.8` / `51.5` | `92.8%` | `14 (0)` | **`8.07`** |
 
 #### Qwen4-35B-A3B (4-bit Hybrid MoE) — Full AgentX (`900s / c = 2 / 128K / T = 0.6`)
 
@@ -332,6 +344,48 @@ python3 tools/bench/run.py --model minicpm5-15b-a2.5b --engines genie,llama.cpp 
 # 300s Speculative AgentX probe (Inkling-2-Mini / Qwen3.8-27B)
 python3 tools/bench/run.py --model <model> --engines genie   --speculative-mode on --agentx --agentx-duration 300 --agentx-concurrency 2   --profile <profile> --concurrency 2 --cooldown-s 30 --skip-build --no-update
 ```
+
+---
+
+### Muse-Glimmer-1.5-30B (4-bit Dense, `muse_glimmer`) — Apple M5 Max & M2 Ultra
+
+![Muse-Glimmer-1.5-30B (4-bit Dense) Benchmark — Apple M5 Max](./assets/diagrams/bench-muse-glimmer-1.5-30b.svg)
+
+`Muse-Glimmer-1.5-30B` (`52` layers = `39` local SWA-2048 + `13` global NoPE split KV, `50`-layer ViT-G/14 perception encoder, `1M+` native context) is evaluated on Apple M5 Max (`64 GiB` UMA, `40` GPU cores, macOS 26.6.2) comparing `genie` against `splash` (`1.9.0`, `f3e5792c`) on the exact same `gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic` checkpoint and bundled `BF16` DFlash-2 drafter (`meta-models/Muse-Glimmer-1.5-30B-assistant`).
+
+#### 1. Muse-Glimmer-1.5-30B (4-bit Dense) — Standard Text, Concurrent (`8K`, `prefix-cache off`, `T = 0`), Multi-Turn (`8K`, `prefix-cache on`), & Vision (`1024×1024`)
+
+Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`):
+
+| Engine / Config | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× (tok/s) | Decode 4× (tok/s) | Multi-Turn 80% 1× (tok/s) | Vision Cold 1× TTFT (ms) | Vision Decode (tok/s) | Peak RSS (GiB) | Greedy Match |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2 (splash config)`** | **`5.43`** | `1,132.4` / `843 ms` | **`1,226.9`** / **`2,789 ms`** | **`68.05`** (`2.32×`) | **`117.65`** (`2.68×`) | **`161.15`** (`2.19×`) | **`2,145.4`** | **`3,054`** | `61.23` | **`4.67`** | **`100.0%`** |
+| `splash+dflash2 (genie config)` | `6.41` | **`1,290.2`** / **`749 ms`** | `1,162.4` / `2,951 ms` | `55.06` | `42.29` | `66.26` | `1,075.4` | `4,620` | — | `6.89` | `4.2%` |
+| **`genie+dflash2`** (factory) | `6.45` | `860.7` / `1,110 ms` | `913.1` / `3,748 ms` | `60.80` (`2.08×`) | `106.63` | `128.35` | `862.6` | `3,566` | **`63.29`** | `5.39` | **`100.0%`** |
+| `splash+dflash2` (factory) | `7.91` | `1,283.3` / `753 ms` | `1,146.7` / `2,992 ms` | `41.81` | `43.85` | `73.48` | `1,080.0` | `4,609` | — | `6.87` | `5.0%` |
+| **`genie`** (baseline `--no-speculative`) | `11.02` | `796.2` / `1,203 ms` | `898.6` / `3,805 ms` | `29.29` | `47.47` | `78.54` | — | — | — | `7.05` | **`100.0%`** |
+
+#### 2. Muse-Glimmer-1.5-30B — Teacher-Forced Perplexity (`genie eval-ppl`, `2,047` tokens)
+
+| Variant | Host | KV Format | Perplexity ↓ | Delta vs BF16 | Notes |
+| --- | --- | --- | ---: | ---: | --- |
+| `BF16` upstream | M2 Ultra (`192 GiB`) | `bf16` | **`2.1213`** | ref | `mean_nll = 0.7520` |
+| `8bit-dynamic` | M2 Ultra (`192 GiB`) | `bf16` | **`2.1213`** | `+0.004%` | Near-lossless |
+| `5bit-dynamic` | M2 Ultra (`192 GiB`) | `bf16` | **`2.1175`** | `-0.175%` | Within noise |
+| `4bit-dynamic` | M2 Ultra (`192 GiB`) | `bf16` | `2.1415` | `+0.94%` | Reference quantization delta |
+| `4bit-dynamic` | M5 Max (`64 GiB`) | `bf16` | `2.1412` | `+0.94%` | `0.013%` cross-chip delta |
+| `4bit-dynamic` | M5 Max (`64 GiB`) | `int8` | `2.1415` | `+0.014%` vs `bf16` KV | Split-KV `int8` verified |
+
+#### 3. Muse-Glimmer-1.5-30B (`4bit-dynamic`) — Coding, Math & Multimodal Anti-Collapse Gate (M5 Max)
+
+Evaluated with `genie+dflash2`, `medium` reasoning effort, `seed = 42`, `32` items per suite (`1.13 GiB` Peak RSS):
+
+| Suite | Score | Passed / Graded | Repetition Collapse | Truncated Thinking |
+| --- | ---: | ---: | ---: | ---: |
+| `humaneval` | **`96.88%`** | `31 / 32` | — | — |
+| `math500` | **`90.62%`** | `29 / 32` | `0` | `0` |
+| `mmmu-pro` (live 50L ViT-G/14) | **`83.33%`** | `25 / 30` | `0` | — |
+| `livecodebench` | **`50.00%`** | `14 / 28` | `0` | — |
 
 ---
 

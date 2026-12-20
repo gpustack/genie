@@ -91,6 +91,19 @@ python3 tools/bench/run.py \
   --suites asr-samples,open-asr,fleurs,asr-silence,asr-perf \
   --eval-seed 42
 
+# Muse-Glimmer-1.5-30B anti-collapse eval (coding, math, multimodal) + teacher-forced PPL
+python3 tools/bench/run.py \
+  --model muse-glimmer-1.5-30b \
+  --engines genie \
+  --suites humaneval,livecodebench,mmmu-pro,math500 \
+  --eval-max-items 32 \
+  --eval-reasoning-effort medium \
+  --eval-seed 42
+genie eval-ppl \
+  --model-hf gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic \
+  --corpus /path/to/corpus.txt \
+  --kv-format bf16
+
 # Dry-run planned build, download, and server commands
 python3 tools/bench/run.py \
   --models qwen3.8-27b,qwen3.5-9b \
@@ -121,6 +134,8 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 | --- | --- | ---: | --- | --- |
 | `seceval` | Cybersecurity multi-choice (single & multi-select exact set match) | `2,000` | [`XuanwuAI/SecEval`](https://huggingface.co/datasets/XuanwuAI/SecEval/blob/205dab7b0888a06f4b53ca7d9c7093e1326683e1/questions.json) (`205dab7b`) | `194c3a51...` |
 | `humaneval` | Python code generation (`pass@1` executed in a macOS `sandbox-exec` + `ulimit` subprocess with no network/writes/credential reads) | `164` | [`openai/human-eval`](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz) (`b9453e8f`) | `b796127e...` |
+| `livecodebench` | Competitive programming (`pass@1`, stdin & functional tests inside macOS `sandbox-exec` + `ulimit` subprocess, no pickle) | configurable | [`livecodebench/code_generation_lite`](https://huggingface.co/datasets/livecodebench/code_generation_lite/blob/0fe84c3912ea0c4d4a78037083943e8f0c4dd505/test6.jsonl) (`0fe84c39`) | pinned |
+| `mmmu-pro` | Multimodal vision-reasoning 10-option multiple choice (`A–J`, `image_url` data URLs, Parquet) | configurable | [`MMMU/MMMU_Pro`](https://huggingface.co/datasets/MMMU/MMMU_Pro/tree/0d7426df4ccb3d8704a992fe6850abee7c262127) (`0d7426df`) | pinned |
 | `math500` | Competition math (`\boxed{...}` / symbolic & numeric equivalence) | `500` | [`HuggingFaceH4/MATH-500`](https://huggingface.co/datasets/HuggingFaceH4/MATH-500/blob/6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be/test.jsonl) (`6e4ed1a2`) | `35dc4108...` |
 | `aime2024` | Olympiad integer math (AIME 2024 exact integer / LaTeX match) | `30` | [`QwenLM/Qwen2.5-Math`](https://github.com/QwenLM/Qwen2.5-Math/blob/a45202bd16f1ec06f433442dc1152d0074773465/evaluation/data/aime24/test.jsonl) (`a45202bd`) | `af2b8bd2...` |
 | `gpqa-diamond` | Science multiple-choice (`\boxed{...}` / `Answer: <LETTER>`, Parquet) | Full Parquet | [`fingertap/GPQA-Diamond`](https://huggingface.co/datasets/fingertap/GPQA-Diamond/blob/68be7564497676e07a77a042fdb587deb88c51c3/test/gpqa_diamond.parquet) (`68be7564`) | `fdd6e951...` |

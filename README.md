@@ -33,6 +33,7 @@ Requires Apple Silicon (`arm64`) on **macOS 14.0+ (Sonoma, Metal 3.1+)**; **macO
 
 | Model | Upstream Weights | Architecture | 4-bit Size (+Drafter) | Min / Recommended UMA | Min Free Disk | Modalities | Speculative |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Muse-Glimmer-1.5-30B** | [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | Dense Split-KV (`39` SWA-2048 + `13` Global NoPE) + `50L` ViT-G/14 (`muse_glimmer`, 1M+ context) | ~16–18 GiB text (+3.6 GiB BF16 ViT, +5.16 GiB BF16 DFlash-2) | 36 GiB (text-only) / 64 GiB+ | ~35–45 GiB | Text + Image + MP4/MOV Video (`video_url`) | DFlash-2 |
 | **Clef-2** *(decision)* | [`Cloudflare/clef-2`](https://huggingface.co/Cloudflare/clef-2) | Hybrid GDN + Block-Sparse QSA + mHC + PLE MoE + `JointSchemaHead` (`qwen4_moe` + `joint_schema`, 35B total / 3B active) | ~31 GiB (`4bit-dynamic`), ~38 GiB (`5bit-dynamic`), ~57 GiB (`8bit-dynamic`, incl. 218 MiB BF16 head) | 32 GiB / 48–64 GiB+ | ~45 GiB | Text + Vision (`POST /v1/systemone`) | N/A (single-pass) |
 | **Qwen4-35B-A3B** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Hybrid GDN + Block-Sparse QSA + mHC + PLE MoE (`qwen4_moe`) | ~30 GiB (+10.7 GiB PLE on SSD, +0.75 GiB DFlash2) | 32 GiB / 48–64 GiB+ | ~45 GiB | Text + Vision | DFlash2 |
 | **MiniCPM5-15B-A2.5B** | [`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | Sparse MoE (`minicpm5_moe`) | ~8.6 GiB | 16 GiB / 24–32 GiB+ | ~15 GiB | Text | — |
@@ -52,7 +53,7 @@ Real-World AgentX Coding Replay (`semianalysis_cc_traces_weka_062126`, `128K` co
 
 [![Don't Lie with tok/s — AgentX Long-Horizon Coding Replay](./docs/assets/diagrams/bench-agentx.svg)](./docs/bench.md#dont-lie-with-toks--agentx-long-horizon-coding-replay)
 
-See [docs/bench.md](./docs/bench.md#benchmark-results) for per-model text, prefix-cache, speculative, and vision benchmarks and reproduction scripts.
+See [docs/bench.md](./docs/bench.md#benchmark-results) for per-model text, prefix-cache, speculative, and vision benchmarks (including [Muse-Glimmer-1.5-30B](./docs/assets/diagrams/bench-muse-glimmer-1.5-30b.svg)) and reproduction scripts.
 
 ## Quick Start
 
@@ -134,7 +135,7 @@ When serving via `genie serve` / `genie start` / `genie attach`, ASR checkpoints
 | --- | --- | --- |
 | **16 GiB** (min) | `mlx-community/Inkling-2-Mini-4bit` + `incoai/Inkling-2-Mini-DFlash2` | Auto-plans NVMe expert streaming + `int8` KV (`GENIE_EXPERT_CACHE_BYTES=4g` optional) |
 | **24–32 GiB** | `gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic`, `gpustack/Inkling-2-Mini-MLX-4bit-dynamic`, or `Qwen3.8-27B-4bit` | Auto-steps down KV/concurrency to maximize coding context; `Clover` includes native self-speculative decoding |
-| **48–64 GiB** | `gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic` (`5bit-dynamic` on 64 GiB+), `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`, or `Qwen3.8-27B-Coder390-MLX-5bit-dynamic` | `Clover` needs zero external drafter; `Qwen4` fits `256K` in `bf16` with `>= 26 GiB` OS headroom; `Qwen3.8-27B` auto-plans `198K` in `int8` |
+| **48–64 GiB** | `gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic`, `gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic` (`5bit-dynamic` on 64 GiB+), `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`, or `Qwen3.8-27B-Coder390-MLX-5bit-dynamic` | `Muse-Glimmer` supports 1M+ split KV, ViT-G/14 image/video & DFlash-2; `Clover` needs zero external drafter; `Qwen4` fits `256K` in `bf16` with `>= 26 GiB` OS headroom; `Qwen3.8-27B` auto-plans `198K` in `int8` |
 | **96–128 GiB** | `mlx-community/Qwen3.8-27B-8bit` + `DFlash2` or `inferencerlabs/Hy4-flash-MLX-Q4s` | Full `256K` headroom and streamed `Hy4-flash` |
 | **192–512 GiB** | `inferencerlabs/Hy4-flash-MLX-Q4s` (full resident) | Full resident `Hy4-flash` + high concurrency / co-residency |
 
