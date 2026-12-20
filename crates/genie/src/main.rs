@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use metal::attribution::{instrument, ForwardKind};
 use metal::kv_pool::{KvFormat, DEFAULT_KV_PAGE_SIZE};
+use metal::nn::ActivationFormat;
 use qwen3_5::model::{Model, BLOCK_ROWS_LIMIT};
 use qwen3_5::tokenizer::Tokenizer;
 use tokio_util::sync::CancellationToken;
@@ -550,6 +551,7 @@ genie transcribe (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
 const EVAL_PPL_USAGE: &str = "\
 genie eval-ppl (<model-dir-or-hf> | --model <dir> | --model-hf <owner/repo[/subdir][@rev]>)
                --corpus <path> [--max-tokens <n>] [--kv-format <bf16|int8|fp32>]
+               [--activation-format <auto|bf16|int8|fp32>]
 
   Compute teacher-forced negative log-likelihood and perplexity over a UTF-8
   text corpus and print one JSON line to stdout:
@@ -561,6 +563,7 @@ genie eval-ppl (<model-dir-or-hf> | --model <dir> | --model-hf <owner/repo[/subd
   --corpus <path>          UTF-8 text file evaluated with teacher forcing
   --max-tokens <n>         optional maximum tokenized corpus length (>= 2)
   --kv-format <fmt>        global KV cache precision: bf16 (default), int8, or fp32
+  --activation-format <f>  activation precision: auto (default), bf16, int8, or fp32
 ";
 
 fn subcommand_usage(name: &str) -> Option<&'static str> {
@@ -4961,6 +4964,7 @@ struct EvalPplOptions {
     corpus: PathBuf,
     max_tokens: Option<usize>,
     kv_format: KvFormat,
+    activation_format: ActivationFormat,
 }
 
 fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
@@ -4969,6 +4973,7 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
     let mut corpus: Option<PathBuf> = None;
     let mut max_tokens: Option<usize> = None;
     let mut kv_format = KvFormat::Bf16;
+    let mut activation_format = ActivationFormat::Auto;
 
     let mut index = 0usize;
     while index < arguments.len() {
@@ -5009,6 +5014,12 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
                     .map_err(|error| format!("--kv-format: {error}"))?;
                 index += 2;
             }
+            "--activation-format" => {
+                activation_format = value()?
+                    .parse::<ActivationFormat>()
+                    .map_err(|error| format!("--activation-format: {error}"))?;
+                index += 2;
+            }
             other if !other.starts_with('-') && positional_model.is_none() => {
                 positional_model = Some(other.to_string());
                 index += 1;
@@ -5047,6 +5058,7 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
         corpus,
         max_tokens,
         kv_format,
+        activation_format,
     })
 }
 
@@ -5070,6 +5082,7 @@ fn run_eval_ppl_on_dir(
     corpus_path: &Path,
     max_tokens: Option<usize>,
     kv_format: KvFormat,
+    activation_format: ActivationFormat,
 ) -> Result<muse_glimmer::PerplexityReport, String> {
     if !is_muse_glimmer_model(model_dir) {
         return Err(format!(
@@ -5112,6 +5125,7 @@ fn run_eval_ppl_on_dir(
             max_context,
             max_batch_tokens,
             kv_format,
+            activation_format,
             load_vision: false,
             ..Default::default()
         },
@@ -5140,6 +5154,7 @@ fn eval_ppl_command(arguments: &[String]) -> Result<(), String> {
         &options.corpus,
         options.max_tokens,
         options.kv_format,
+        options.activation_format,
     )?;
     let line = format_eval_ppl_json(&report)?;
     println!("{line}");
@@ -12506,8 +12521,14 @@ mod tests {
             r#"{"model_type":"qwen3_5"}"#,
         )
         .unwrap();
-        let err = run_eval_ppl_on_dir(dir.path(), &corpus, None, KvFormat::Bf16)
-            .expect_err("non-muse_glimmer model must fail cleanly");
+        let err = run_eval_ppl_on_dir(
+            dir.path(),
+            &corpus,
+            None,
+            KvFormat::Bf16,
+            ActivationFormat::Auto,
+        )
+        .expect_err("non-muse_glimmer model must fail cleanly");
         assert!(err.contains("muse_glimmer"), "unexpected error: {err}");
 
         // JSON formatter matches tools/bench/bench/perplexity.py schema and rejects NaN.

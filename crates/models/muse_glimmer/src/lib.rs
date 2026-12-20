@@ -33,10 +33,11 @@ pub use config::{
     TEXT_MODEL_TYPE, VISION_MODEL_TYPE,
 };
 pub use model::{
-    compare_logits, required_muse_glimmer_kernels, rms_norm_fp16_accum_negative_control,
-    LogitComparison, LogitMode, MuseGlimmerCapturePlan, MuseGlimmerCpuCache, MuseGlimmerCpuModel,
-    MuseGlimmerCpuOutput, MuseGlimmerModel, MuseGlimmerModelError, MuseGlimmerRuntimeOptions,
-    MuseGlimmerSession, MuseGlimmerSessionSnapshot, MuseGlimmerVocabParts, OracleFaultMode,
+    compare_logits, is_identity_prefix, required_muse_glimmer_kernels,
+    rms_norm_fp16_accum_negative_control, LogitComparison, LogitMode, MuseGlimmerCapturePlan,
+    MuseGlimmerCpuCache, MuseGlimmerCpuModel, MuseGlimmerCpuOutput, MuseGlimmerModel,
+    MuseGlimmerModelError, MuseGlimmerRuntimeOptions, MuseGlimmerSession,
+    MuseGlimmerSessionSnapshot, MuseGlimmerVerifyLane, MuseGlimmerVocabParts, OracleFaultMode,
     PerplexityReport, SwaLayerRing, VisionInjection, DEFAULT_DFLASH2_TARGET_LAYERS,
     DEFAULT_MAX_BATCH_TOKENS,
 };

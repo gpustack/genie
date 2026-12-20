@@ -19,12 +19,13 @@ use metal::nn::norm_qk::{encode_rmsnorm_post_add_f32, RMSNORM_POST_ADD_F32_KERNE
 #[cfg(feature = "device-tests")]
 use metal::nn::swa_attn::SwaRingDtype;
 #[cfg(feature = "device-tests")]
-use metal::nn::Device;
+use metal::nn::{ActivationFormat, Device};
 #[cfg(feature = "device-tests")]
 use muse_glimmer::{
-    bytes_to_f32_vec, patchify_image, patchify_video, rms_norm_fp16_accum_negative_control,
-    vision_forward_cpu, LogitMode, MuseGlimmerConfig, MuseGlimmerModel, MuseGlimmerRuntimeOptions,
-    MuseGlimmerWeights, VisionCpuWeights, VisionInjection,
+    bytes_to_f32_vec, is_identity_prefix, patchify_image, patchify_video,
+    rms_norm_fp16_accum_negative_control, vision_forward_cpu, LogitMode, MuseGlimmerConfig,
+    MuseGlimmerModel, MuseGlimmerRuntimeOptions, MuseGlimmerVerifyLane, MuseGlimmerWeights,
+    VisionCpuWeights, VisionInjection,
 };
 use muse_glimmer::{
     compare_logits, f32_slice_to_bytes, f32_to_bf16_rne, round_f32_to_bf16_f32,
@@ -635,7 +636,7 @@ fn phase3_oracle_layer_tap_full_vocab_kl_parity_and_negative_controls() {
         page_size: 32,
         round_qk_bf16: true,
         load_vision: false,
-        extra_kernels: Vec::new(),
+        ..Default::default()
     };
     let model = MuseGlimmerModel::open(dir.path(), opts).expect("open gpu model");
     assert_eq!(
@@ -708,11 +709,12 @@ fn phase3_oracle_layer_tap_full_vocab_kl_parity_and_negative_controls() {
                 max_context: 128,
                 max_batch_tokens: 32,
                 kv_format: KvFormat::Fp32,
+                activation_format: metal::nn::ActivationFormat::Fp32,
                 swa_dtype: SwaRingDtype::F32,
                 page_size: 32,
                 round_qk_bf16: true,
                 load_vision: false,
-                extra_kernels: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("open f32 exact model");
@@ -816,11 +818,12 @@ fn one_centered_mlx_dual_prefix_q4g64_ane_ffn_host_and_vocab_parts() {
         max_context: 128,
         max_batch_tokens: 32,
         kv_format: KvFormat::Bf16,
+        activation_format: metal::nn::ActivationFormat::Bf16,
         swa_dtype: SwaRingDtype::F32,
         page_size: 32,
         round_qk_bf16: true,
         load_vision: false,
-        extra_kernels: Vec::new(),
+        ..Default::default()
     };
     let model = MuseGlimmerModel::open(dir.path(), opts).expect("open mlx q4 model");
     assert_eq!(
@@ -888,7 +891,7 @@ fn swa_2047_2048_2049_boundary_and_snapshot_and_tree_compaction() {
         page_size: 32,
         round_qk_bf16: true,
         load_vision: false,
-        extra_kernels: Vec::new(),
+        ..Default::default()
     };
     let model = MuseGlimmerModel::open(dir.path(), opts).expect("open model");
     let mut session = model.new_session().expect("session");
@@ -1036,7 +1039,7 @@ fn vision_tower_image_video_compression_multimodal_injection_and_fallback() {
         page_size: 32,
         round_qk_bf16: true,
         load_vision: true,
-        extra_kernels: Vec::new(),
+        ..Default::default()
     };
     let model = MuseGlimmerModel::open(dir.path(), opts).expect("open multimodal model");
     let tower = model.vision_tower().expect("vision tower loaded");
@@ -1215,4 +1218,425 @@ fn teacher_forced_eval_nll_and_int8_global_kv_parity() {
 #[cfg(feature = "device-tests")]
 fn ppl_bf16_diff(a: f64, b: f64) -> f64 {
     (a - b).abs()
+}
+
+/// Branched non-prefix speculative tree verification (`kept_indices = [0, 2, 5, 11]`)
+/// crossing BOTH the SWA wrap boundary (`2047 -> 2052`) AND the global `KvPagePool`
+/// page boundary (`page 63 slot 31 -> page 64 slot 4`, plus explicit `31 -> 36` check):
+/// - Verifies exact subsequent target logits parity vs `M = 1` sequential baseline
+///   after Invariant B compaction across all SWA rings and global paged layers.
+/// - Verifies exact DFlash-2 capture slot compaction parity (Invariant C) vs `M = 1`.
+/// - Includes a corrupted-`anc_masks` negative control that MUST diverge strongly.
+#[cfg(feature = "device-tests")]
+#[test]
+fn branched_tree_compaction_swa_wrap_global_page_capture_parity_and_mask_negative_control() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = MiniCheckpointSpec {
+        num_layers: 4, // 3 sliding + 1 global full
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 128,
+        vocab_size: 64,
+        sliding_window: 2048,
+        force_unaligned_mod16_eq_8: false,
+        ..Default::default()
+    };
+    build_mini_checkpoint(dir.path(), &spec);
+
+    let model = MuseGlimmerModel::open(
+        dir.path(),
+        MuseGlimmerRuntimeOptions {
+            max_context: 2112,
+            max_batch_tokens: 512,
+            kv_format: KvFormat::Bf16,
+            swa_dtype: SwaRingDtype::Bf16,
+            activation_format: ActivationFormat::Bf16,
+            page_size: 32,
+            round_qk_bf16: false,
+            load_vision: false,
+            ..Default::default()
+        },
+    )
+    .expect("open model");
+
+    // 12-node branched tree with non-prefix accepted path `[0, 2, 5, 11]`:
+    //   0 (root) -> {1, 2}
+    //   1 -> {3, 6}
+    //   2 -> {4, 5}
+    //   5 -> {7, 8, 11}
+    //   4 -> {9, 10}
+    let tree_tokens: [u32; 12] = [7, 41, 13, 55, 29, 23, 60, 18, 49, 3, 58, 37];
+    let depths: [u32; 12] = [0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3];
+    let anc_masks: [u32; 12] = [
+        1 << 0,
+        (1 << 0) | (1 << 1),
+        (1 << 0) | (1 << 2),
+        (1 << 0) | (1 << 1) | (1 << 3),
+        (1 << 0) | (1 << 2) | (1 << 4),
+        (1 << 0) | (1 << 2) | (1 << 5),
+        (1 << 0) | (1 << 1) | (1 << 6),
+        (1 << 0) | (1 << 2) | (1 << 5) | (1 << 7),
+        (1 << 0) | (1 << 2) | (1 << 5) | (1 << 8),
+        (1 << 0) | (1 << 2) | (1 << 4) | (1 << 9),
+        (1 << 0) | (1 << 2) | (1 << 4) | (1 << 10),
+        (1 << 0) | (1 << 2) | (1 << 5) | (1 << 11),
+    ];
+    let kept_indices: [u32; 4] = [0, 2, 5, 11];
+    assert!(!is_identity_prefix(&kept_indices));
+    assert!(is_identity_prefix(&[0, 1, 2, 3]));
+    let accepted_tokens = [
+        tree_tokens[0],
+        tree_tokens[2],
+        tree_tokens[5],
+        tree_tokens[11],
+    ];
+    let followup_tokens = [15u32, 44, 9];
+    let target_layers = [1usize, 3usize];
+
+    // Check BOTH `start_pos = 31` (short global page boundary 31 -> 36) AND
+    // `start_pos = 2047` (combined SWA wrap 2047 -> 2052 + global page 63->64!).
+    for &prefix_len in &[31usize, 2047usize] {
+        let mut base_session = model.new_session().expect("session");
+        let prefix: Vec<u32> = (0..prefix_len)
+            .map(|i| ((i * 19 + 5) % spec.vocab_size) as u32)
+            .collect();
+        for chunk in prefix.chunks(512) {
+            model
+                .forward_chunk(&mut base_session, chunk, None, LogitMode::None, None)
+                .expect("prefill prefix");
+        }
+        assert_eq!(base_session.seq_len(), prefix_len);
+        let snap = base_session.snapshot().expect("snapshot at boundary");
+
+        // A. Sequential M=1 baseline on the 4 accepted tokens + 3 follow-ups.
+        let mut ref_session = model.new_session().expect("ref session");
+        ref_session
+            .restore(model.device(), &snap)
+            .expect("restore ref");
+        let ref_cap = model
+            .new_capture_plan(&target_layers, 1)
+            .expect("ref capture");
+        let mut ref_cap_rows: Vec<Vec<Vec<f32>>> = vec![Vec::new(); target_layers.len()];
+        let mut ref_tree_logits: Vec<Vec<f32>> = Vec::new();
+        for &tok in &accepted_tokens {
+            let logits = model
+                .forward_chunk(
+                    &mut ref_session,
+                    &[tok],
+                    None,
+                    LogitMode::LastToken,
+                    Some(&ref_cap),
+                )
+                .expect("ref step");
+            ref_tree_logits.push(logits);
+            for (slot_idx, slot_rows) in ref_cap_rows.iter_mut().enumerate() {
+                slot_rows.push(ref_cap.read_slot_f32(slot_idx, 1).expect("read cap"));
+            }
+        }
+        let mut ref_followup_logits: Vec<Vec<f32>> = Vec::new();
+        for &tok in &followup_tokens {
+            ref_followup_logits.push(
+                model
+                    .forward_chunk(&mut ref_session, &[tok], None, LogitMode::LastToken, None)
+                    .expect("ref followup"),
+            );
+        }
+
+        // B. Branched tree forward + Invariant B session compaction + Invariant C capture compaction.
+        let mut tree_session = model.new_session().expect("tree session");
+        tree_session
+            .restore(model.device(), &snap)
+            .expect("restore tree");
+        let tree_cap = model
+            .new_capture_plan(&target_layers, tree_tokens.len())
+            .expect("tree capture");
+        let tree_logits = model
+            .forward_tree(
+                &mut tree_session,
+                &tree_tokens,
+                &depths,
+                &anc_masks,
+                Some(&tree_cap),
+            )
+            .expect("forward_tree");
+
+        // Verify tree logits at every accepted node `[0, 2, 5, 11]` match M=1 baseline.
+        for (step, &node_idx) in kept_indices.iter().enumerate() {
+            let row = &tree_logits
+                [node_idx as usize * spec.vocab_size..(node_idx as usize + 1) * spec.vocab_size];
+            let cmp = compare_logits(&ref_tree_logits[step], row);
+            assert!(
+                cmp.greedy_match && cmp.max_abs_diff < 2e-2 && cmp.kl_divergence < 1e-4,
+                "prefix_len={prefix_len} accepted tree node {node_idx} drifted vs M=1: {cmp:?}"
+            );
+        }
+
+        // Invariant B: compact all SWA rings + global KvPagePool layers.
+        tree_session
+            .compact_tree(model.device(), prefix_len, &kept_indices)
+            .expect("compact_tree");
+        assert_eq!(tree_session.seq_len(), prefix_len + kept_indices.len());
+
+        // Invariant C: compact capture slots and verify exact parity vs M=1 captured hidden states.
+        let enc = model.device().encode().expect("enc capture compact");
+        tree_cap
+            .encode_compact_tree_rows(&enc, 0, &kept_indices)
+            .expect("encode_compact_tree_rows");
+        enc.finish().expect("finish capture compact");
+        for (slot_idx, slot_rows) in ref_cap_rows.iter().enumerate() {
+            let compacted = tree_cap
+                .read_slot_f32(slot_idx, kept_indices.len())
+                .expect("read compacted capture");
+            let mut max_diff = 0.0f32;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (r, ref_row) in slot_rows.iter().enumerate() {
+                for (c, &rv) in ref_row.iter().enumerate() {
+                    let cv = compacted[r * spec.hidden_size + c];
+                    max_diff = max_diff.max((rv - cv).abs());
+                    dot += f64::from(rv) * f64::from(cv);
+                    na += f64::from(rv) * f64::from(rv);
+                    nb += f64::from(cv) * f64::from(cv);
+                }
+            }
+            let cosine = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            // Capture slots are stored in BF16 (1 ULP = 0.0625 around residual magnitude ~10).
+            assert!(
+                max_diff <= 0.125 && cosine > 0.9999,
+                "prefix_len={prefix_len} capture slot {slot_idx} drifted after compaction: max_diff={max_diff} cosine={cosine}"
+            );
+        }
+
+        // Verify subsequent M=1 decode logits after compaction match M=1 baseline 100%!
+        for (step, &tok) in followup_tokens.iter().enumerate() {
+            let got = model
+                .forward_chunk(&mut tree_session, &[tok], None, LogitMode::LastToken, None)
+                .expect("post-compact followup");
+            let cmp = compare_logits(&ref_followup_logits[step], &got);
+            assert!(
+                cmp.greedy_match && cmp.max_abs_diff < 2e-2 && cmp.kl_divergence < 1e-4,
+                "prefix_len={prefix_len} post-compact followup step {step} drifted: {cmp:?}"
+            );
+        }
+
+        // C. Corrupted-`anc_masks` negative control (MUST diverge on node 11!).
+        let mut neg_session = model.new_session().expect("neg session");
+        neg_session
+            .restore(model.device(), &snap)
+            .expect("restore neg");
+        let mut bad_masks = anc_masks;
+        // Corrupt node 11: attend to wrong sibling branch (1, 3, 4, 6, 9, 10) instead of (2, 5).
+        bad_masks[11] =
+            (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11);
+        let bad_logits = model
+            .forward_tree(&mut neg_session, &tree_tokens, &depths, &bad_masks, None)
+            .expect("forward_tree bad masks");
+        let good_row11 = &tree_logits[11 * spec.vocab_size..12 * spec.vocab_size];
+        let bad_row11 = &bad_logits[11 * spec.vocab_size..12 * spec.vocab_size];
+        let neg_cmp = compare_logits(good_row11, bad_row11);
+        assert!(
+            neg_cmp.max_abs_diff > 1e-2,
+            "corrupted anc_masks negative control failed to diverge at prefix_len={prefix_len}: {neg_cmp:?}"
+        );
+    }
+}
+
+/// Bidirectional profile parity (`--profile genie` Bf16/Bf16 AND `--profile splash`
+/// Int8/Auto on Q4G64 weights) vs FP64 CPU reference, plus multi-lane `c = 1` vs
+/// `c = 2` vs `c = 4` parity for BOTH `forward_decode_batch` and `forward_verify_lanes_with`.
+#[cfg(feature = "device-tests")]
+#[test]
+fn bidirectional_profile_genie_and_splash_parity_and_multilane_batch_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = MiniCheckpointSpec {
+        num_layers: 4,
+        hidden_size: 128,
+        intermediate_size: 256,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 128,
+        vocab_size: 64,
+        sliding_window: 32,
+        q4_ffn: true,
+        force_unaligned_mod16_eq_8: false,
+        ..Default::default()
+    };
+    build_mini_checkpoint(dir.path(), &spec);
+
+    let cpu = MuseGlimmerCpuModel::open(dir.path()).expect("cpu oracle");
+    let prompt = [2u32, 9, 14, 31, 47, 63, 11, 25];
+    let mut cpu_cache = cpu.new_cache();
+    let cpu_out = cpu.forward(&mut cpu_cache, &prompt, None);
+    let ref_last = &cpu_out.logits[(prompt.len() - 1) * spec.vocab_size..];
+
+    // 1. Bidirectional profile parity vs FP64 CPU reference:
+    //    - `--profile genie`: KvFormat::Bf16 + ActivationFormat::Bf16 (W4A16 MXU)
+    //    - `--profile splash`: KvFormat::Int8 + ActivationFormat::Auto (W4A8 MXU + Int8 KV)
+    for (name, kv_fmt, act_fmt, max_kl) in [
+        ("genie", KvFormat::Bf16, ActivationFormat::Bf16, 1e-3),
+        ("splash", KvFormat::Int8, ActivationFormat::Auto, 5e-3),
+    ] {
+        let model = MuseGlimmerModel::open(
+            dir.path(),
+            MuseGlimmerRuntimeOptions {
+                max_context: 1024,
+                max_batch_tokens: 64,
+                kv_format: kv_fmt,
+                swa_dtype: SwaRingDtype::Bf16,
+                activation_format: act_fmt,
+                page_size: 32,
+                round_qk_bf16: false,
+                load_vision: false,
+                ..Default::default()
+            },
+        )
+        .expect("open profile model");
+        let mut sess = model.new_session().expect("session");
+        let gpu_last = model
+            .forward_chunk(&mut sess, &prompt, None, LogitMode::LastToken, None)
+            .expect("profile prefill");
+        let cmp = compare_logits(ref_last, &gpu_last);
+        assert!(
+            cmp.greedy_match && cmp.kl_divergence < max_kl,
+            "profile {name} (kv={kv_fmt:?}, act={act_fmt:?}) parity failed vs FP64 CPU: {cmp:?}"
+        );
+
+        // 2. Multi-lane `forward_decode_batch` & `forward_verify_lanes_with` parity:
+        //    c = 1 single-lane vs c = 2 vs c = 4 staggered positions & branched trees!
+        let lane_prompts: [&[u32]; 4] = [
+            &[1, 2, 3, 4, 5],
+            &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            &[
+                5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+            ], // crosses sliding_window=32 + page_size=32!
+            &[40, 41, 42, 43, 44, 45, 46, 47],
+        ];
+        let decode_toks = [21u32, 33, 45, 12];
+
+        // Compute c = 1 baseline logits for decode and for branched tree verify.
+        let tree_toks: [&[u32]; 4] = [
+            &[21, 5, 9, 14],
+            &[33, 7, 19, 28, 42, 3],
+            &[45, 11, 22, 38],
+            &[12, 60, 17, 29, 50],
+        ];
+        let tree_depths: [&[u32]; 4] = [
+            &[0, 1, 1, 2],
+            &[0, 1, 1, 2, 2, 3],
+            &[0, 1, 2, 2],
+            &[0, 1, 1, 2, 2],
+        ];
+        let tree_masks: [&[u32]; 4] = [
+            &[1, 3, 5, 13],
+            &[1, 3, 5, 11, 21, 53],
+            &[1, 3, 7, 11],
+            &[1, 3, 5, 11, 21],
+        ];
+
+        let mut c1_decode_logits = Vec::new();
+        let mut c1_tree_logits = Vec::new();
+        let mut base_snaps = Vec::new();
+        for l in 0..4 {
+            let mut s = model.new_session().expect("c1 sess");
+            model
+                .forward_chunk(&mut s, lane_prompts[l], None, LogitMode::None, None)
+                .expect("c1 prefill");
+            let snap = s.snapshot().expect("c1 snap");
+            base_snaps.push(snap.clone());
+            let dl = model
+                .forward_chunk(&mut s, &[decode_toks[l]], None, LogitMode::LastToken, None)
+                .expect("c1 decode");
+            c1_decode_logits.push(dl);
+
+            let mut st = model.new_session().expect("c1 tree sess");
+            st.restore(model.device(), &snap).expect("restore");
+            let tl = model
+                .forward_tree(&mut st, tree_toks[l], tree_depths[l], tree_masks[l], None)
+                .expect("c1 tree");
+            c1_tree_logits.push(tl);
+        }
+
+        for batch_c in [2usize, 4usize] {
+            // 2a. `forward_decode_batch` parity vs c = 1.
+            let mut b_sessions: Vec<_> = (0..batch_c)
+                .map(|l| {
+                    let mut s = model.new_session().expect("b sess");
+                    s.restore(model.device(), &base_snaps[l]).expect("restore");
+                    s
+                })
+                .collect();
+            let mut pairs: Vec<(&mut _, u32)> = b_sessions
+                .iter_mut()
+                .enumerate()
+                .map(|(l, s)| (s, decode_toks[l]))
+                .collect();
+            let batch_logits = model
+                .forward_decode_batch(&mut pairs, None)
+                .expect("forward_decode_batch");
+            for l in 0..batch_c {
+                let row = &batch_logits[l * spec.vocab_size..(l + 1) * spec.vocab_size];
+                let cmp = compare_logits(&c1_decode_logits[l], row);
+                assert!(
+                    cmp.greedy_match && cmp.max_abs_diff < 5e-2,
+                    "profile {name} decode_batch c={batch_c} lane {l} drifted vs c=1: {cmp:?}"
+                );
+            }
+
+            // 2b. `forward_verify_lanes_with` parity vs c = 1.
+            let mut v_sessions: Vec<_> = (0..batch_c)
+                .map(|l| {
+                    let mut s = model.new_session().expect("v sess");
+                    s.restore(model.device(), &base_snaps[l]).expect("restore");
+                    s
+                })
+                .collect();
+            let total_rows: usize = (0..batch_c).map(|l| tree_toks[l].len()).sum();
+            let mut v_lanes: Vec<MuseGlimmerVerifyLane<'_>> = v_sessions
+                .iter_mut()
+                .enumerate()
+                .map(|(l, s)| MuseGlimmerVerifyLane {
+                    session: s,
+                    token_ids: tree_toks[l],
+                    depths: tree_depths[l],
+                    anc_masks: tree_masks[l],
+                })
+                .collect();
+            let mut logits_handle = None;
+            model
+                .forward_verify_lanes_with(
+                    &mut v_lanes,
+                    None,
+                    |_| Ok(()),
+                    |_enc, logits_buf| {
+                        logits_handle = Some(logits_buf.clone());
+                        Ok(())
+                    },
+                )
+                .expect("forward_verify_lanes_with");
+            let raw = logits_handle
+                .expect("captured logits buffer")
+                .read_range(0, total_rows * spec.vocab_size * std::mem::size_of::<f32>())
+                .expect("read verify logits");
+            let all_v = bytes_to_f32_vec(&raw);
+            let mut row_off = 0usize;
+            for l in 0..batch_c {
+                for r in 0..tree_toks[l].len() {
+                    let ref_row =
+                        &c1_tree_logits[l][r * spec.vocab_size..(r + 1) * spec.vocab_size];
+                    let got_row = &all_v
+                        [(row_off + r) * spec.vocab_size..(row_off + r + 1) * spec.vocab_size];
+                    let cmp = compare_logits(ref_row, got_row);
+                    assert!(
+                        cmp.greedy_match && cmp.kl_divergence < 1e-3 && cmp.max_abs_diff < 0.1,
+                        "profile {name} verify_lanes c={batch_c} lane {l} row {r} drifted vs c=1: {cmp:?}"
+                    );
+                }
+                row_off += tree_toks[l].len();
+            }
+        }
+    }
 }

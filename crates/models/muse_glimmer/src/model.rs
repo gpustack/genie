@@ -27,7 +27,7 @@
 use std::fmt;
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use blocks::{rms_norm_f64, NormWeightCentering};
 use metal::ane_ffn::{
@@ -35,16 +35,41 @@ use metal::ane_ffn::{
     swa_ring_supports_zero_copy_retry, AneFfnEpilogue, AneFfnError, AneFfnHost, AneFfnLayerWeights,
     DownParams, SharedExecutor, DEFAULT_ANE_BLOCK_ROWS_LIMIT, KERNELS as ANE_FFN_KERNELS,
 };
-use metal::dflash::{encode_swiglu, SWIGLU_KERNEL};
+use metal::dflash::{
+    encode_swiglu, encode_swiglu_concat_f32, SWIGLU_CONCAT_F32_KERNEL, SWIGLU_KERNEL,
+};
 use metal::kv_pool::{
     encode_attention_paged, encode_attention_split_online_paged, encode_cache_write_v_paged,
-    KvFormat, KvPagePool, KvPoolLayout, PhysicalPage, DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
+    encode_cache_write_v_paged_strided, multirow_attn_plan, KvFormat, KvPagePool, KvPoolLayout,
+    PhysicalPage, DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
 };
+use metal::nn::gated_hc::{
+    encode_capture_compact_tree_rows_batched8, CaptureCompactTreeLane,
+    CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL,
+};
+use metal::nn::loop_ops::{encode_split_rows_5way_f32, SPLIT_ROWS_5WAY_F32_KERNEL};
 use metal::nn::norm_qk::{
     encode_k_rmsnorm_unit_scale_rope_paged, encode_logit_scale_softcap_f32,
-    encode_qk_rmsnorm_unit_scale_rope_f32, encode_rmsnorm_post_add_f32,
-    encode_rmsnorm_post_add_prenorm_f32, encode_rmsnorm_unit_f32, required_norm_qk_kernels,
+    encode_mul_sigmoid_strided_f32, encode_mul_sigmoid_strided_to_f16,
+    encode_qk_rmsnorm_unit_scale_rope_f32, encode_qk_rmsnorm_unit_scale_rope_positions_f32,
+    encode_rmsnorm_post_add_f32, encode_rmsnorm_post_add_prenorm_f32,
+    encode_rmsnorm_post_add_prenorm_to_f16_f32, encode_rmsnorm_post_add_prenorm_to_f16_g64,
+    encode_rmsnorm_post_add_prenorm_to_i8_g64, encode_rmsnorm_unit_f32, required_norm_qk_kernels,
     PagedKUnitNormArgs,
+};
+use metal::nn::quant_tensor::{
+    encode_attention_decode_tensor_paged_split,
+    encode_attention_decode_tensor_paged_split_stage_at, encode_attention_prefill_tensor_paged,
+    encode_attention_prefill_tensor_paged_split, encode_attention_prefill_tensor_paged_split_tree,
+    encode_attention_prefill_tensor_paged_split_tree_stage_at,
+    encode_attention_tensor_split_combine_at, encode_q4_gemv_mxu, encode_q4_matmul_w4a16_mxu,
+    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
+    encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8, encode_swiglu_concat_bf16_to_f16_g64,
+    encode_swiglu_concat_bf16_to_i8_g64, repack_q4_slices_to_mxu,
+    supports_attention_prefill_tensor_paged, tensor_split_attn_plan, tensor_split_decode_attn_plan,
+    uses_attention_decode_tensor_paged_split, uses_attention_prefill_tensor_paged_split,
+    uses_attention_prefill_tensor_paged_split_tree, MxuEpilogue, MxuGroupSize, MxuQ4Weight,
+    MxuSchedule, QUANT_TENSOR_KERNELS,
 };
 use metal::nn::state_codec::{
     encode_state_codec_bf16_to_f32, encode_state_codec_f32_to_bf16, StateCodecShape,
@@ -52,17 +77,21 @@ use metal::nn::state_codec::{
 };
 use metal::nn::swa_attn::{
     encode_kv_compact_tree_ring, encode_kv_rmsnorm_unit_scale_rope_ring, encode_swa_ring_attn,
-    encode_swa_ring_attn_prefill_mma_hd128, encode_swa_ring_attn_tensor_hd128_bf16,
-    encode_swa_ring_attn_tree, encode_swa_ring_attn_tree_tensor_hd128_bf16,
-    required_swa_attn_kernels, SwaRingAttnArgs, SwaRingDtype, SwaRingKvPrepArgs,
-    SwaRingTreeAttnArgs,
+    encode_swa_ring_attn_prefill_mma_hd128, encode_swa_ring_attn_split_tensor_hd128_bf16,
+    encode_swa_ring_attn_tensor_hd128_bf16, encode_swa_ring_attn_tree,
+    encode_swa_ring_attn_tree_split_tensor_hd128_bf16, required_swa_attn_kernels,
+    swa_ring_tensor_causal_split_plan, swa_ring_tensor_tree_split_plan, SwaRingAttnArgs,
+    SwaRingDtype, SwaRingKvPrepArgs, SwaRingTreeAttnArgs, SWA_RING_MAX_SPLITS,
 };
 use metal::nn::{
-    encode_attention_combine, encode_embed_gather, encode_linear, encode_rmsnorm,
-    required_embed_kernels, required_linear_kernels, ActivationFormat, AttentionShape,
-    AttentionSplitShape, Buffer, Device, EmbedWeight, EmbedWeightFormat, Encoder, GpuError,
-    HardwareTier, LinearParams, LinearScratch, LinearWeight, WeightFormat,
-    ATTENTION_COMBINE_KERNEL, RMSNORM_KERNEL,
+    encode_attention_combine, encode_attention_multirow_paged_tree, encode_attention_paged_tree,
+    encode_embed_gather, encode_kv_compact_tree_paged, encode_linear, encode_linear_typed,
+    encode_q4_decode_g64_f32, encode_q4_decode_g64_gate_up_swiglu_f32, encode_rmsnorm,
+    encode_rmsnorm_to_f16, q4_tensor_padded_rows, required_embed_kernels, required_linear_kernels,
+    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, AttentionShape, AttentionSplitShape,
+    Buffer, Device, EmbedWeight, EmbedWeightFormat, Encoder, GpuError, HardwareTier, LinearInput,
+    LinearParams, LinearScratch, LinearWeight, RawF16Act, WeightFormat, ATTENTION_COMBINE_KERNEL,
+    PAGED_TREE_ATTN_KERNELS, Q4_DECODE_G64_KERNELS, RMSNORM_KERNEL, RMSNORM_TO_F16_KERNEL,
 };
 
 use crate::config::{MuseGlimmerConfig, MuseGlimmerConfigError, MuseGlimmerLayerType};
@@ -90,6 +119,8 @@ pub struct MuseGlimmerRuntimeOptions {
     pub max_batch_tokens: usize,
     /// Storage format for the 13 global NoPE layers in `KvPagePool`.
     pub kv_format: KvFormat,
+    /// Activation precision (`Auto`/`Int8` -> W4A8 MXU, `Bf16` -> W4A16 MXU, `Fp32` -> reference row-major).
+    pub activation_format: ActivationFormat,
     /// Storage format for the 39 local SWA-2048 ring buffers (`Bf16` default; `F32` for reference precision).
     pub swa_dtype: SwaRingDtype,
     /// Tokens per physical page in `KvPagePool` (default `32`).
@@ -108,6 +139,7 @@ impl Default for MuseGlimmerRuntimeOptions {
             max_context: 4096,
             max_batch_tokens: DEFAULT_MAX_BATCH_TOKENS,
             kv_format: KvFormat::Bf16,
+            activation_format: ActivationFormat::Auto,
             swa_dtype: SwaRingDtype::Bf16,
             page_size: DEFAULT_KV_PAGE_SIZE,
             round_qk_bf16: true,
@@ -175,22 +207,44 @@ impl From<GpuError> for MuseGlimmerModelError {
     }
 }
 
-/// Collect every Metal kernel required by `MuseGlimmerModel` (text, split KV,
-/// ANE FFN, state-codec BF16 capture, optional vision, and caller extras).
+/// Return `true` when `kept_indices` is already a contiguous identity prefix `[0, 1, ..., n - 1]`.
+pub fn is_identity_prefix(kept_indices: &[u32]) -> bool {
+    kept_indices
+        .iter()
+        .enumerate()
+        .all(|(idx, &row)| row == idx as u32)
+}
+
+/// Collect every Metal kernel required by `MuseGlimmerModel` across all
+/// Apple Silicon hardware tiers (`BaselineMma`, `HalfMma`, `TensorOps`),
+/// split KV (paged causal + paged tree + SWA ring), MXU Q4/W4A8/W4A16,
+/// Apple8/9 Q4 decode, ANE FFN, state-codec BF16 capture + compaction,
+/// optional vision, and caller extras.
 pub fn required_muse_glimmer_kernels(
     linear_formats: &[WeightFormat],
     embed_format: EmbedWeightFormat,
-    tier: HardwareTier,
+    _tier: HardwareTier,
     include_vision: bool,
     extra: &[&'static str],
 ) -> Vec<&'static str> {
-    let mut kernels = required_linear_kernels(linear_formats, tier, true);
+    let mut kernels = Vec::new();
     let mut push_unique = |k: &'static str| {
         if !kernels.contains(&k) {
             kernels.push(k);
         }
     };
 
+    for t in HardwareTier::ALL {
+        for k in required_linear_kernels(linear_formats, t, true) {
+            push_unique(k);
+        }
+    }
+    for &k in QUANT_TENSOR_KERNELS {
+        push_unique(k);
+    }
+    for &k in Q4_DECODE_G64_KERNELS {
+        push_unique(k);
+    }
     for k in required_embed_kernels(&[embed_format]) {
         push_unique(k);
     }
@@ -203,22 +257,31 @@ pub fn required_muse_glimmer_kernels(
     for &k in PAGED_KV_KERNELS {
         push_unique(k);
     }
+    for &k in PAGED_TREE_ATTN_KERNELS {
+        push_unique(k);
+    }
     for &k in ANE_FFN_KERNELS {
         push_unique(k);
     }
     for k in [
         RMSNORM_KERNEL,
+        RMSNORM_TO_F16_KERNEL,
         MUL_SIGMOID_KERNEL,
         SWIGLU_KERNEL,
+        SWIGLU_CONCAT_F32_KERNEL,
         ATTENTION_COMBINE_KERNEL,
+        SPLIT_ROWS_5WAY_F32_KERNEL,
+        CAPTURE_COMPACT_TREE_ROWS_BATCHED8_KERNEL,
         STATE_CODEC_ENCODE_BF16_KERNEL,
         STATE_CODEC_DECODE_BF16_KERNEL,
     ] {
         push_unique(k);
     }
     if include_vision {
-        for k in required_vision_kernels(tier) {
-            push_unique(k);
+        for t in HardwareTier::ALL {
+            for k in required_vision_kernels(t) {
+                push_unique(k);
+            }
         }
     }
     for &k in extra {
@@ -351,6 +414,59 @@ impl MuseGlimmerCapturePlan {
         }
         let bytes = buf.read_range(0, rows * self.hidden_size * size_of::<f32>())?;
         Ok(bytes_to_f32_vec(&bytes))
+    }
+
+    /// Compact non-prefix accepted speculative tree rows in-place across all
+    /// captured layer slots for one lane (Invariant C).
+    ///
+    /// Elides all GPU work when `kept_indices` is already an identity prefix `[0..k)`.
+    pub fn encode_compact_tree_rows(
+        &self,
+        enc: &Encoder<'_>,
+        row_offset: usize,
+        kept_indices: &[u32],
+    ) -> Result<(), GpuError> {
+        if kept_indices.len() <= 1 || is_identity_prefix(kept_indices) {
+            return Ok(());
+        }
+        let path: Vec<usize> = kept_indices.iter().map(|&r| r as usize).collect();
+        let slot_refs: Vec<&Buffer> = self.slots.iter().collect();
+        encode_capture_compact_tree_rows_batched8(
+            enc,
+            self.hidden_size,
+            &slot_refs,
+            &[CaptureCompactTreeLane {
+                row_offset,
+                path: &path,
+            }],
+        )
+    }
+
+    /// Compact non-prefix accepted speculative tree rows across up to 8 lanes
+    /// in a single GPU launch (Invariant C), skipping identity-prefix lanes.
+    pub fn encode_compact_tree_rows_batched(
+        &self,
+        enc: &Encoder<'_>,
+        lanes: &[(usize, &[u32])],
+    ) -> Result<(), GpuError> {
+        let mut paths: Vec<(usize, Vec<usize>)> = Vec::with_capacity(lanes.len());
+        for &(row_offset, kept) in lanes {
+            if kept.len() > 1 && !is_identity_prefix(kept) {
+                paths.push((row_offset, kept.iter().map(|&r| r as usize).collect()));
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let slot_refs: Vec<&Buffer> = self.slots.iter().collect();
+        let descs: Vec<CaptureCompactTreeLane<'_>> = paths
+            .iter()
+            .map(|(row_offset, path)| CaptureCompactTreeLane {
+                row_offset: *row_offset,
+                path: path.as_slice(),
+            })
+            .collect();
+        encode_capture_compact_tree_rows_batched8(enc, self.hidden_size, &slot_refs, &descs)
     }
 }
 
@@ -500,37 +616,74 @@ impl MuseGlimmerSession {
         Ok(())
     }
 
-    /// Hazard-free in-place compaction of accepted speculative tree slots across
-    /// all local SWA ring layers via `encode_kv_compact_tree_ring`.
+    /// Encode hazard-free in-place compaction of accepted speculative tree slots
+    /// across ALL 39 local SWA rings AND ALL 13 global `KvPagePool` layers
+    /// (Invariant B), eliding all GPU work on identity-prefix paths `[0..k)`.
+    pub fn encode_compact_tree(
+        &mut self,
+        enc: &Encoder<'_>,
+        base_len: usize,
+        kept_indices: &[u32],
+    ) -> Result<(), MuseGlimmerModelError> {
+        let new_len = base_len + kept_indices.len();
+        if !is_identity_prefix(kept_indices) {
+            for ring in &self.swa_rings {
+                encode_kv_compact_tree_ring(
+                    enc,
+                    self.swa_dtype,
+                    &ring.k_ring,
+                    &ring.v_ring,
+                    self.swa_kv_heads,
+                    self.swa_head_dim,
+                    base_len,
+                    self.swa_ring_capacity,
+                    kept_indices,
+                )?;
+            }
+            if self.kv_pool.layout().num_attn_layers > 0 && kept_indices.len() > 1 {
+                let accepted_usize: Vec<usize> = kept_indices.iter().map(|&r| r as usize).collect();
+                encode_kv_compact_tree_paged(
+                    enc,
+                    self.kv_pool.layout(),
+                    self.kv_pool.buffer(),
+                    &self.page_table_buf,
+                    base_len,
+                    &accepted_usize,
+                )?;
+            }
+        }
+        self.truncate_to(new_len)?;
+        Ok(())
+    }
+
+    /// Compact accepted speculative tree slots across all 39 SWA rings and 13
+    /// global `KvPagePool` layers (Invariant B).
+    ///
+    /// When `kept_indices` is an identity prefix (`[0, 1, ..., k - 1]`),
+    /// performs 0 GPU dispatches and 0 command buffers (just `truncate_to`).
+    pub fn compact_tree(
+        &mut self,
+        device: &Device,
+        base_len: usize,
+        kept_indices: &[u32],
+    ) -> Result<(), MuseGlimmerModelError> {
+        if is_identity_prefix(kept_indices) {
+            return self.truncate_to(base_len + kept_indices.len());
+        }
+        let enc = device.encode()?;
+        self.encode_compact_tree(&enc, base_len, kept_indices)?;
+        enc.finish()?;
+        Ok(())
+    }
+
+    /// Alias for [`Self::compact_tree`] kept for compatibility with existing callers.
     pub fn compact_swa_tree(
         &mut self,
         device: &Device,
         base_len: usize,
         kept_indices: &[u32],
     ) -> Result<(), MuseGlimmerModelError> {
-        let enc = device.encode()?;
-        for ring in &self.swa_rings {
-            encode_kv_compact_tree_ring(
-                &enc,
-                self.swa_dtype,
-                &ring.k_ring,
-                &ring.v_ring,
-                self.swa_kv_heads,
-                self.swa_head_dim,
-                base_len,
-                self.swa_ring_capacity,
-                kept_indices,
-            )?;
-        }
-        enc.finish()?;
-        self.seq_len = base_len + kept_indices.len();
-        let needed_pages = if self.seq_len == 0 {
-            0
-        } else {
-            self.seq_len.div_ceil(self.kv_pool.layout().page_size)
-        };
-        self.global_pages.truncate(needed_pages);
-        Ok(())
+        self.compact_tree(device, base_len, kept_indices)
     }
 
     fn ensure_global_pages(&mut self, total_tokens: usize) -> Result<(), MuseGlimmerModelError> {
@@ -575,6 +728,48 @@ impl MuseGlimmerSession {
     }
 }
 
+struct SeparateQkvgWeights {
+    q_proj: GpuLinearWeight,
+    k_proj: GpuLinearWeight,
+    v_proj: GpuLinearWeight,
+    gate_proj: GpuLinearWeight,
+}
+
+enum AttnQkvgWeights {
+    Fused(GpuLinearWeight),
+    Separate(Box<SeparateQkvgWeights>),
+}
+
+impl AttnQkvgWeights {
+    fn accepts_raw_f16(&self, enc: &Encoder<'_>, rows: usize) -> bool {
+        match self {
+            Self::Fused(w) => weight_accepts_raw_f16(enc, w, rows),
+            Self::Separate(sep) => {
+                weight_accepts_raw_f16(enc, &sep.q_proj, rows)
+                    && weight_accepts_raw_f16(enc, &sep.k_proj, rows)
+                    && weight_accepts_raw_f16(enc, &sep.v_proj, rows)
+                    && weight_accepts_raw_f16(enc, &sep.gate_proj, rows)
+            }
+        }
+    }
+}
+
+struct MlpRowMajorWeights {
+    gate_proj: GpuLinearWeight,
+    up_proj: GpuLinearWeight,
+    down_proj: GpuLinearWeight,
+}
+
+struct MlpMxuWeights {
+    gate_up: MxuQ4Weight,
+    down: MxuQ4Weight,
+}
+
+struct MlpGpuWeights {
+    row_major: Option<MlpRowMajorWeights>,
+    mxu: Option<MlpMxuWeights>,
+}
+
 struct DecoderLayerGpuWeights {
     layer_type: MuseGlimmerLayerType,
     rope_theta: f32,
@@ -584,33 +779,36 @@ struct DecoderLayerGpuWeights {
     post_attention_layernorm: Buffer,
     pre_feedforward_layernorm: Buffer,
     post_feedforward_layernorm: Buffer,
-    q_proj: GpuLinearWeight,
-    k_proj: GpuLinearWeight,
-    v_proj: GpuLinearWeight,
-    gate_proj: GpuLinearWeight,
+    qkvg: AttnQkvgWeights,
     o_proj: GpuLinearWeight,
-    mlp_gate_proj: GpuLinearWeight,
-    mlp_up_proj: GpuLinearWeight,
-    mlp_down_proj: GpuLinearWeight,
+    mlp: MlpGpuWeights,
+}
+
+struct SplitAttnScratch {
+    partial: Buffer,
+    meta: Buffer,
 }
 
 struct MuseGlimmerScratch {
     max_rows: usize,
     tokens: Buffer,
+    positions: Buffer,
+    depths: Buffer,
     residual_x: Buffer,
     normed: Buffer,
     sub_out: Buffer,
-    q: Buffer,
-    k: Buffer,
-    v: Buffer,
-    gate: Buffer,
+    qkvg_out: Buffer,
+    q_contig: Buffer,
+    k_fallback: Buffer,
+    v_fallback: Buffer,
+    gate_fallback: Buffer,
     attn_out: Buffer,
     mlp_gate: Buffer,
     mlp_up: Buffer,
+    mlp_mid_scales: Buffer,
     logits_raw: Buffer,
     logits_out: Buffer,
-    split_partial: Buffer,
-    split_meta: Buffer,
+    split_attn: Mutex<SplitAttnScratch>,
     linear_act: Buffer,
     linear_skinny_row_sums: Buffer,
     linear_w4a8_codes: Buffer,
@@ -628,35 +826,48 @@ impl MuseGlimmerScratch {
         let inter = tc.intermediate_size;
         let q_dim = tc.q_dim();
         let kv_dim = tc.kv_dim();
+        let qkvg_dim = 2 * q_dim + 2 * kv_dim;
         let vocab = tc.vocab_size;
         let max_k = h.max(inter).max(q_dim);
-        let padded_rows = max_rows.div_ceil(64) * 64;
+        let padded_rows = q4_tensor_padded_rows(max_rows);
         let max_groups = max_k.div_ceil(64);
-        let max_splits = 16usize;
+        let init_splits = 32usize;
+        let mlp_up_bytes =
+            (max_rows.max(2) * inter * size_of::<f32>()).max(w4a8_codes_bytes(max_rows, inter));
 
         Ok(Self {
             max_rows,
             tokens: device.buffer(max_rows * size_of::<u32>())?,
+            positions: device.buffer(max_rows * size_of::<u32>())?,
+            depths: device.buffer(max_rows.max(64) * size_of::<u32>())?,
             residual_x: device.buffer(max_rows * h * size_of::<f32>())?,
             normed: device.buffer(max_rows * h * size_of::<f32>())?,
             sub_out: device.buffer(max_rows * h * size_of::<f32>())?,
-            q: device.buffer(max_rows * q_dim * size_of::<f32>())?,
-            k: device.buffer(max_rows * kv_dim * size_of::<f32>())?,
-            v: device.buffer(max_rows * kv_dim * size_of::<f32>())?,
-            gate: device.buffer(max_rows * q_dim * size_of::<f32>())?,
+            // Extra +1 row padding allows offset buffer views at `k_off`, `v_off`, `gate_off`
+            // to satisfy `tokens * qkvg_dim * 4` byte-length checks with zero split copies.
+            qkvg_out: device.buffer((max_rows + 1) * qkvg_dim * size_of::<f32>())?,
+            q_contig: device.buffer(max_rows * q_dim * size_of::<f32>())?,
+            k_fallback: device.buffer(max_rows * 2 * kv_dim * size_of::<f32>())?,
+            v_fallback: device.buffer(max_rows * kv_dim * size_of::<f32>())?,
+            gate_fallback: device.buffer(max_rows * q_dim * size_of::<f32>())?,
             attn_out: device.buffer(max_rows * q_dim * size_of::<f32>())?,
-            mlp_gate: device.buffer(max_rows * inter * size_of::<f32>())?,
-            mlp_up: device.buffer(max_rows * inter * size_of::<f32>())?,
+            mlp_gate: device.buffer(max_rows.max(2) * inter * size_of::<f32>())?,
+            mlp_up: device.buffer(mlp_up_bytes)?,
+            mlp_mid_scales: device.buffer(w4a8_scales_bytes(max_rows, inter).max(64))?,
             logits_raw: device.buffer(max_rows * vocab * size_of::<f32>())?,
             logits_out: device.buffer(max_rows * vocab * size_of::<f32>())?,
-            split_partial: device.buffer(max_splits * q_dim * size_of::<f32>())?,
-            split_meta: device
-                .buffer(max_splits * tc.num_attention_heads * 2 * size_of::<f32>())?,
+            split_attn: Mutex::new(SplitAttnScratch {
+                partial: device.buffer(init_splits * q_dim * size_of::<f32>())?,
+                meta: device.buffer(init_splits * tc.num_attention_heads * 2 * size_of::<f32>())?,
+            }),
             linear_act: device.buffer(padded_rows * max_k * size_of::<f32>())?,
             linear_skinny_row_sums: device.buffer(max_rows * max_groups * size_of::<f32>())?,
-            linear_w4a8_codes: device.buffer(padded_rows * max_k)?,
-            linear_mxu_or_w4a8_scales: device
-                .buffer(padded_rows * max_groups * 2 * size_of::<f32>())?,
+            linear_w4a8_codes: device
+                .buffer(w4a8_codes_bytes(max_rows, max_k).max(padded_rows * max_k))?,
+            linear_mxu_or_w4a8_scales: device.buffer(
+                w4a8_scales_bytes(max_rows, max_k)
+                    .max(padded_rows * max_groups * 2 * size_of::<f32>()),
+            )?,
         })
     }
 
@@ -667,6 +878,54 @@ impl MuseGlimmerScratch {
             .with_w4a8_codes(Some(&self.linear_w4a8_codes))
             .with_mxu_or_w4a8_scales(Some(&self.linear_mxu_or_w4a8_scales))
     }
+
+    fn ensure_split_attn(
+        &self,
+        device: &Device,
+        need_partial_bytes: usize,
+        need_meta_bytes: usize,
+    ) -> Result<(Buffer, Buffer), GpuError> {
+        let mut guard = self
+            .split_attn
+            .lock()
+            .map_err(|_| GpuError::Encode("split_attn scratch mutex poisoned".into()))?;
+        if guard.partial.len() < need_partial_bytes {
+            let cap = need_partial_bytes
+                .next_power_of_two()
+                .max(need_partial_bytes);
+            guard.partial = device.buffer(cap)?;
+        }
+        if guard.meta.len() < need_meta_bytes {
+            let cap = need_meta_bytes.next_power_of_two().max(need_meta_bytes);
+            guard.meta = device.buffer(cap)?;
+        }
+        Ok((guard.partial.clone(), guard.meta.clone()))
+    }
+}
+
+fn weight_accepts_raw_f16(enc: &Encoder<'_>, weight: &GpuLinearWeight, rows: usize) -> bool {
+    rows >= 2
+        && enc.supports_tensor_matmul()
+        && matches!(
+            weight.format(),
+            WeightFormat::Q4G64 | WeightFormat::Q5G64 | WeightFormat::Q6G64 | WeightFormat::Q8G64
+        )
+}
+
+fn raw_f16_padded_rows(rows: usize) -> usize {
+    if rows <= 32 {
+        rows
+    } else {
+        q4_tensor_padded_rows(rows)
+    }
+}
+
+/// One lane descriptor passed to [`MuseGlimmerModel::forward_verify_lanes_with`].
+pub struct MuseGlimmerVerifyLane<'a> {
+    pub session: &'a mut MuseGlimmerSession,
+    pub token_ids: &'a [u32],
+    pub depths: &'a [u32],
+    pub anc_masks: &'a [u32],
 }
 
 /// GPU-resident `muse_glimmer` multimodal inference model.
@@ -688,6 +947,7 @@ pub struct MuseGlimmerModel {
     scratch: MuseGlimmerScratch,
     text_weight_bytes: usize,
     pread_loaded_tensors: usize,
+    mxu_only_q4: bool,
 }
 
 impl MuseGlimmerModel {
@@ -724,6 +984,16 @@ impl MuseGlimmerModel {
         let centering = config.layer_norm_weight_centering();
         let layer_shift = centering.load_shift();
 
+        let (est_text_bytes, est_ffn_q4_bytes) = weights.estimate_text_and_ffn_q4_bytes(&config);
+        let enable_mxu = device.supports_w4a8_mxu()
+            && options.activation_format != ActivationFormat::Fp32
+            && tc.hidden_size.is_multiple_of(64)
+            && tc.intermediate_size.is_multiple_of(64);
+        let working_set_half = device.recommended_max_working_set_bytes() / 2;
+        let drop_row_major_q4 = enable_mxu
+            && working_set_half > 0
+            && (est_text_bytes as u64).saturating_add(est_ffn_q4_bytes as u64) > working_set_half;
+
         let mut uploader = MuseGlimmerUploader::new(&device, weights)?;
 
         let embed_stem = weights.text_key("embed_tokens");
@@ -740,6 +1010,7 @@ impl MuseGlimmerModel {
         let mut norm_means = Vec::with_capacity(tc.num_hidden_layers * 4);
         let mut local_idx = 0usize;
         let mut global_idx = 0usize;
+        let mut resident_bytes = embed_tokens.gpu_bytes() + lm_head.gpu_bytes() + final_norm.len();
 
         for i in 0..tc.num_hidden_layers {
             let p = weights.text_key(&format!("layers.{i}."));
@@ -764,32 +1035,50 @@ impl MuseGlimmerModel {
                 layer_shift,
             )?;
             norm_means.extend_from_slice(&[m0, m1, m2, m3]);
+            resident_bytes += input_layernorm.len()
+                + post_attention_layernorm.len()
+                + pre_feedforward_layernorm.len()
+                + post_feedforward_layernorm.len();
 
-            let q_proj = uploader.upload_linear(
-                &format!("{p}self_attn.q_proj"),
-                tc.q_dim(),
+            let q_stem = format!("{p}self_attn.q_proj");
+            let k_stem = format!("{p}self_attn.k_proj");
+            let v_stem = format!("{p}self_attn.v_proj");
+            let gate_stem = format!("{p}self_attn.gate_proj");
+            let qkvg = if let Some(fused) = uploader.upload_linear_concat(
+                &[
+                    (&q_stem, tc.q_dim()),
+                    (&k_stem, tc.kv_dim()),
+                    (&v_stem, tc.kv_dim()),
+                    (&gate_stem, tc.q_dim()),
+                ],
                 tc.hidden_size,
-            )?;
-            let k_proj = uploader.upload_linear(
-                &format!("{p}self_attn.k_proj"),
-                tc.kv_dim(),
-                tc.hidden_size,
-            )?;
-            let v_proj = uploader.upload_linear(
-                &format!("{p}self_attn.v_proj"),
-                tc.kv_dim(),
-                tc.hidden_size,
-            )?;
-            let gate_proj = uploader.upload_linear(
-                &format!("{p}self_attn.gate_proj"),
-                tc.q_dim(),
-                tc.hidden_size,
-            )?;
+            )? {
+                resident_bytes += fused.gpu_bytes();
+                AttnQkvgWeights::Fused(fused)
+            } else {
+                let q_proj = uploader.upload_linear(&q_stem, tc.q_dim(), tc.hidden_size)?;
+                let k_proj = uploader.upload_linear(&k_stem, tc.kv_dim(), tc.hidden_size)?;
+                let v_proj = uploader.upload_linear(&v_stem, tc.kv_dim(), tc.hidden_size)?;
+                let gate_proj = uploader.upload_linear(&gate_stem, tc.q_dim(), tc.hidden_size)?;
+                resident_bytes += q_proj.gpu_bytes()
+                    + k_proj.gpu_bytes()
+                    + v_proj.gpu_bytes()
+                    + gate_proj.gpu_bytes();
+                AttnQkvgWeights::Separate(Box::new(SeparateQkvgWeights {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    gate_proj,
+                }))
+            };
+
             let o_proj = uploader.upload_linear(
                 &format!("{p}self_attn.o_proj"),
                 tc.hidden_size,
                 tc.q_dim(),
             )?;
+            resident_bytes += o_proj.gpu_bytes();
+
             let mlp_gate_proj = uploader.upload_linear(
                 &format!("{p}mlp.gate_proj"),
                 tc.intermediate_size,
@@ -805,6 +1094,93 @@ impl MuseGlimmerModel {
                 tc.hidden_size,
                 tc.intermediate_size,
             )?;
+
+            let mlp = if enable_mxu {
+                if let (
+                    GpuLinearWeight::Affine {
+                        bits: QuantBits::Q4,
+                        packed: gp,
+                        scales: gs,
+                        biases: gb,
+                        ..
+                    },
+                    GpuLinearWeight::Affine {
+                        bits: QuantBits::Q4,
+                        packed: up,
+                        scales: us,
+                        biases: ub,
+                        ..
+                    },
+                    GpuLinearWeight::Affine {
+                        bits: QuantBits::Q4,
+                        packed: dp,
+                        scales: ds,
+                        biases: db,
+                        ..
+                    },
+                ) = (&mlp_gate_proj, &mlp_up_proj, &mlp_down_proj)
+                {
+                    let gate_up = repack_q4_slices_to_mxu(
+                        &device,
+                        tc.hidden_size,
+                        MxuGroupSize::G64,
+                        &[
+                            (tc.intermediate_size, gp, gs, gb),
+                            (tc.intermediate_size, up, us, ub),
+                        ],
+                    )?;
+                    let down = repack_q4_slices_to_mxu(
+                        &device,
+                        tc.intermediate_size,
+                        MxuGroupSize::G64,
+                        &[(tc.hidden_size, dp, ds, db)],
+                    )?;
+                    resident_bytes += (gate_up.resident_bytes() + down.resident_bytes()) as usize;
+                    let row_major = if drop_row_major_q4 {
+                        // Drop per-layer row-major Q4 buffers immediately (`MxuOnlyQ4`, 0.00% UMA bloat).
+                        drop(mlp_gate_proj);
+                        drop(mlp_up_proj);
+                        drop(mlp_down_proj);
+                        None
+                    } else {
+                        resident_bytes += mlp_gate_proj.gpu_bytes()
+                            + mlp_up_proj.gpu_bytes()
+                            + mlp_down_proj.gpu_bytes();
+                        Some(MlpRowMajorWeights {
+                            gate_proj: mlp_gate_proj,
+                            up_proj: mlp_up_proj,
+                            down_proj: mlp_down_proj,
+                        })
+                    };
+                    MlpGpuWeights {
+                        row_major,
+                        mxu: Some(MlpMxuWeights { gate_up, down }),
+                    }
+                } else {
+                    resident_bytes += mlp_gate_proj.gpu_bytes()
+                        + mlp_up_proj.gpu_bytes()
+                        + mlp_down_proj.gpu_bytes();
+                    MlpGpuWeights {
+                        row_major: Some(MlpRowMajorWeights {
+                            gate_proj: mlp_gate_proj,
+                            up_proj: mlp_up_proj,
+                            down_proj: mlp_down_proj,
+                        }),
+                        mxu: None,
+                    }
+                }
+            } else {
+                resident_bytes +=
+                    mlp_gate_proj.gpu_bytes() + mlp_up_proj.gpu_bytes() + mlp_down_proj.gpu_bytes();
+                MlpGpuWeights {
+                    row_major: Some(MlpRowMajorWeights {
+                        gate_proj: mlp_gate_proj,
+                        up_proj: mlp_up_proj,
+                        down_proj: mlp_down_proj,
+                    }),
+                    mxu: None,
+                }
+            };
 
             let layer_type = tc.layer_types[i];
             let (local_ordinal, global_ordinal) = match layer_type {
@@ -829,20 +1205,19 @@ impl MuseGlimmerModel {
                 post_attention_layernorm,
                 pre_feedforward_layernorm,
                 post_feedforward_layernorm,
-                q_proj,
-                k_proj,
-                v_proj,
-                gate_proj,
+                qkvg,
                 o_proj,
-                mlp_gate_proj,
-                mlp_up_proj,
-                mlp_down_proj,
+                mlp,
             });
         }
 
         let centering_warning = check_layer_norm_centering(centering, &norm_means);
-        let text_weight_bytes = uploader.uploaded_bytes();
+        let text_weight_bytes = resident_bytes;
         let pread_loaded_tensors = uploader.pread_loaded_tensors();
+        let mxu_only_q4 = !layers.is_empty()
+            && layers
+                .iter()
+                .all(|l| l.mlp.mxu.is_some() && l.mlp.row_major.is_none());
 
         // Optional 50-layer ViT-G/14 vision tower with clean text-only fallback on omission/quantized weights.
         let (vision_tower, vision_fallback_warning) = if options.load_vision {
@@ -884,7 +1259,13 @@ impl MuseGlimmerModel {
             scratch,
             text_weight_bytes,
             pread_loaded_tensors,
+            mxu_only_q4,
         })
+    }
+
+    /// Whether Apple10 `MxuOnlyQ4` streaming repack released duplicate row-major Q4 FFN buffers.
+    pub const fn is_mxu_only_q4(&self) -> bool {
+        self.mxu_only_q4
     }
 
     pub fn device(&self) -> &Device {
@@ -1010,9 +1391,42 @@ impl MuseGlimmerModel {
         logit_mode: LogitMode,
         capture: Option<&MuseGlimmerCapturePlan>,
     ) -> Result<Vec<f32>, MuseGlimmerModelError> {
+        let out_rows = self.forward_chunk_with(
+            session,
+            token_ids,
+            vision,
+            logit_mode,
+            capture,
+            |_enc, _logits| Ok(()),
+        )?;
+        if out_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = self.scratch.logits_out.read_range(
+            0,
+            out_rows * self.config.text_config.vocab_size * size_of::<f32>(),
+        )?;
+        Ok(bytes_to_f32_vec(&bytes))
+    }
+
+    /// Advance `session` by `token_ids`, invoking `with_logits(enc, logits_out)`
+    /// inside the same Metal command buffer (e.g. for `GpuSampler::encode_draw_rows`,
+    /// avoiding a multi-MiB host logit copy). Returns the number of computed logit rows.
+    pub fn forward_chunk_with<F>(
+        &self,
+        session: &mut MuseGlimmerSession,
+        token_ids: &[u32],
+        vision: Option<VisionInjection<'_>>,
+        logit_mode: LogitMode,
+        capture: Option<&MuseGlimmerCapturePlan>,
+        with_logits: F,
+    ) -> Result<usize, MuseGlimmerModelError>
+    where
+        F: Fn(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
         let rows = token_ids.len();
         if rows == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         if rows > self.scratch.max_rows {
             return Err(MuseGlimmerModelError::InvalidInput(format!(
@@ -1069,10 +1483,7 @@ impl MuseGlimmerModel {
                 )
         });
 
-        let result = if let Some(executor) = ane_candidate {
-            // Global pages for `start_pos + rows` are already allocated and SWA ring capacity
-            // satisfies `swa_ring_supports_zero_copy_retry`, so a pure-GPU retry rewrites the
-            // exact `[start_pos..start_pos + rows)` range cleanly without clobbering history.
+        let out_rows = if let Some(executor) = ane_candidate {
             let session_ref: &MuseGlimmerSession = session;
             run_ane_block_retryable(
                 executor,
@@ -1085,6 +1496,7 @@ impl MuseGlimmerModel {
                         vision,
                         logit_mode,
                         capture,
+                        &with_logits,
                     )
                 },
                 || Ok(()),
@@ -1096,18 +1508,27 @@ impl MuseGlimmerModel {
                         vision,
                         logit_mode,
                         capture,
+                        &with_logits,
                     )
                 },
             )?
         } else {
-            self.run_chunk_pure_gpu(session, start_pos, token_ids, vision, logit_mode, capture)?
+            self.run_chunk_pure_gpu(
+                session,
+                start_pos,
+                token_ids,
+                vision,
+                logit_mode,
+                capture,
+                &with_logits,
+            )?
         };
 
         session.seq_len = start_pos + rows;
-        Ok(result)
+        Ok(out_rows)
     }
 
-    /// Speculative tree verification (`1..=16` tokens with tree `depths` and
+    /// Speculative tree verification (`1..=16` tokens with arbitrary tree `depths` and
     /// `anc_masks`), returning `[tokens, vocab_size]` post-multiplier + post-softcap logits.
     pub fn forward_tree(
         &self,
@@ -1117,23 +1538,60 @@ impl MuseGlimmerModel {
         anc_masks: &[u32],
         capture: Option<&MuseGlimmerCapturePlan>,
     ) -> Result<Vec<f32>, MuseGlimmerModelError> {
+        let out_rows = self.forward_tree_with(
+            session,
+            token_ids,
+            depths,
+            anc_masks,
+            capture,
+            |_enc, _logits| Ok(()),
+        )?;
+        let bytes = self.scratch.logits_out.read_range(
+            0,
+            out_rows * self.config.text_config.vocab_size * size_of::<f32>(),
+        )?;
+        Ok(bytes_to_f32_vec(&bytes))
+    }
+
+    /// Speculative tree verification (`1..=16` tokens with arbitrary tree `depths` and
+    /// `anc_masks`), invoking `with_logits(enc, logits_out)` inside the verify command
+    /// buffer (e.g. `GpuSampler::encode_draw_rows` / `encode_spec_tree_reject_rows`).
+    pub fn forward_tree_with<F>(
+        &self,
+        session: &mut MuseGlimmerSession,
+        token_ids: &[u32],
+        depths: &[u32],
+        anc_masks: &[u32],
+        capture: Option<&MuseGlimmerCapturePlan>,
+        with_logits: F,
+    ) -> Result<usize, MuseGlimmerModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
         let rows = token_ids.len();
         if rows == 0 || rows > 16 || depths.len() != rows || anc_masks.len() != rows {
             return Err(MuseGlimmerModelError::InvalidInput(
                 "forward_tree requires 1..=16 tokens with matching depths and anc_masks".into(),
             ));
         }
-        let tc = &self.config.text_config;
+        if let Some(cap) = capture {
+            if rows > cap.max_rows {
+                return Err(MuseGlimmerModelError::InvalidInput(format!(
+                    "capture plan max_rows {} < tree rows {rows}",
+                    cap.max_rows
+                )));
+            }
+        }
         let start_pos = session.seq_len;
         session.ensure_global_pages(start_pos + rows)?;
 
         let tok_bytes: Vec<u8> = token_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
         self.scratch.tokens.clone().write_range(0, &tok_bytes)?;
         let depths_bytes: Vec<u8> = depths.iter().flat_map(|d| d.to_le_bytes()).collect();
-        let depths_buf = self.device.buffer_from_bytes(&depths_bytes)?;
+        self.scratch.depths.clone().write_range(0, &depths_bytes)?;
 
         let enc = self.device.encode()?;
-        self.encode_input_embed_and_norm(&enc, rows, None)?;
+        self.encode_input_embed_and_norm(&enc, rows, false)?;
         for (i, layer) in self.layers.iter().enumerate() {
             self.encode_layer_attn_tree(
                 &enc,
@@ -1141,21 +1599,228 @@ impl MuseGlimmerModel {
                 session,
                 start_pos,
                 rows,
-                &depths_buf,
+                &self.scratch.depths,
                 depths,
                 anc_masks,
             )?;
             self.encode_layer_mlp_pure_gpu(&enc, i, layer, rows, capture)?;
         }
         let out_rows = self.encode_final_logits(&enc, rows, LogitMode::AllTokens)?;
+        with_logits(&enc, &self.scratch.logits_out)?;
         enc.finish()?;
 
         session.seq_len = start_pos + rows;
-        let bytes = self
-            .scratch
-            .logits_out
-            .read_range(0, out_rows * tc.vocab_size * size_of::<f32>())?;
+        Ok(out_rows)
+    }
+
+    /// Batched single-token decode (`1` token/lane across `1..=8` lanes) in ONE
+    /// shared forward pass, returning `[lanes.len(), vocab_size]` logits.
+    pub fn forward_decode_batch(
+        &self,
+        lanes: &mut [(&mut MuseGlimmerSession, u32)],
+        capture: Option<&MuseGlimmerCapturePlan>,
+    ) -> Result<Vec<f32>, MuseGlimmerModelError> {
+        let rows = lanes.len();
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        self.forward_decode_batch_with(lanes, capture, |_enc, _logits| Ok(()))?;
+        let bytes = self.scratch.logits_out.read_range(
+            0,
+            rows * self.config.text_config.vocab_size * size_of::<f32>(),
+        )?;
         Ok(bytes_to_f32_vec(&bytes))
+    }
+
+    /// Batched single-token decode (`1` token/lane across `1..=8` lanes) in ONE
+    /// shared forward pass, invoking `with_logits(enc, logits_out)` inside the
+    /// same Metal command buffer (e.g. per-lane `GpuSampler::encode_draw_rows`).
+    pub fn forward_decode_batch_with<F>(
+        &self,
+        lanes: &mut [(&mut MuseGlimmerSession, u32)],
+        capture: Option<&MuseGlimmerCapturePlan>,
+        with_logits: F,
+    ) -> Result<(), MuseGlimmerModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let rows = lanes.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > self.scratch.max_rows {
+            return Err(MuseGlimmerModelError::InvalidInput(format!(
+                "forward_decode_batch lanes {rows} exceeds max_batch_tokens {}",
+                self.scratch.max_rows
+            )));
+        }
+        let tc = &self.config.text_config;
+        if let Some(cap) = capture {
+            if rows > cap.max_rows {
+                return Err(MuseGlimmerModelError::InvalidInput(format!(
+                    "capture plan max_rows {} < batch lanes {rows}",
+                    cap.max_rows
+                )));
+            }
+        }
+        let mut start_positions = Vec::with_capacity(rows);
+        let mut tok_bytes = Vec::with_capacity(rows * size_of::<u32>());
+        let mut pos_bytes = Vec::with_capacity(rows * size_of::<u32>());
+        for (session, tok) in lanes.iter_mut() {
+            if *tok as usize >= tc.vocab_size {
+                return Err(MuseGlimmerModelError::InvalidInput(format!(
+                    "token id {} >= vocab_size {}",
+                    *tok, tc.vocab_size
+                )));
+            }
+            let pos = session.seq_len;
+            session.ensure_global_pages(pos + 1)?;
+            start_positions.push(pos);
+            tok_bytes.extend_from_slice(&tok.to_le_bytes());
+            pos_bytes.extend_from_slice(&(pos as u32).to_le_bytes());
+        }
+        self.scratch.tokens.clone().write_range(0, &tok_bytes)?;
+        self.scratch.positions.clone().write_range(0, &pos_bytes)?;
+
+        let enc = self.device.encode()?;
+        self.encode_input_embed_and_norm(&enc, rows, false)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            self.encode_layer_attn_decode_batch(&enc, layer, lanes, &start_positions)?;
+            self.encode_layer_mlp_pure_gpu(&enc, i, layer, rows, capture)?;
+        }
+        let _ = self.encode_final_logits(&enc, rows, LogitMode::AllTokens)?;
+        with_logits(&enc, &self.scratch.logits_out)?;
+        enc.finish()?;
+
+        for ((session, _), pos) in lanes.iter_mut().zip(start_positions) {
+            session.seq_len = pos + 1;
+        }
+        Ok(())
+    }
+
+    /// Batched multi-lane speculative tree verification (`W_l in 1..=16`,
+    /// `total_rows <= 64`) in ONE shared forward pass, returning after `enc.finish()`.
+    pub fn forward_verify_lanes_with<P, F>(
+        &self,
+        lanes: &mut [MuseGlimmerVerifyLane<'_>],
+        capture: Option<&MuseGlimmerCapturePlan>,
+        pre_encode: P,
+        with_logits: F,
+    ) -> Result<(), MuseGlimmerModelError>
+    where
+        P: FnOnce(&Encoder<'_>) -> Result<(), GpuError>,
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        self.forward_verify_lanes_with_tail(
+            lanes,
+            capture,
+            pre_encode,
+            with_logits,
+            |_model| Ok(()),
+        )
+    }
+
+    /// Batched multi-lane speculative tree verification with async CB1 submission +
+    /// `after_commit` tail hook (for overlapping `CB2` DFlash-2 `draft_ahead`
+    /// while `CB1` executes on GPU!).
+    pub fn forward_verify_lanes_with_tail<P, F, T, A>(
+        &self,
+        lanes: &mut [MuseGlimmerVerifyLane<'_>],
+        capture: Option<&MuseGlimmerCapturePlan>,
+        pre_encode: P,
+        with_logits: F,
+        after_commit: A,
+    ) -> Result<T, MuseGlimmerModelError>
+    where
+        P: FnOnce(&Encoder<'_>) -> Result<(), GpuError>,
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+        A: FnOnce(&MuseGlimmerModel) -> Result<T, GpuError>,
+    {
+        if lanes.is_empty() {
+            return after_commit(self).map_err(MuseGlimmerModelError::Gpu);
+        }
+        let tc = &self.config.text_config;
+        let mut total_rows = 0usize;
+        let mut start_positions = Vec::with_capacity(lanes.len());
+        let mut row_offsets = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter_mut() {
+            let w = lane.token_ids.len();
+            if w == 0 || w > 16 || lane.depths.len() != w || lane.anc_masks.len() != w {
+                return Err(MuseGlimmerModelError::InvalidInput(
+                    "forward_verify_lanes_with requires 1..=16 tokens per lane with matching depths and anc_masks".into(),
+                ));
+            }
+            for &tok in lane.token_ids {
+                if tok as usize >= tc.vocab_size {
+                    return Err(MuseGlimmerModelError::InvalidInput(format!(
+                        "token id {tok} >= vocab_size {}",
+                        tc.vocab_size
+                    )));
+                }
+            }
+            let pos = lane.session.seq_len;
+            lane.session.ensure_global_pages(pos + w)?;
+            start_positions.push(pos);
+            row_offsets.push(total_rows);
+            total_rows += w;
+        }
+        if total_rows > self.scratch.max_rows || total_rows > 64 {
+            return Err(MuseGlimmerModelError::InvalidInput(format!(
+                "forward_verify_lanes_with total_rows {total_rows} exceeds limit {}",
+                self.scratch.max_rows.min(64)
+            )));
+        }
+        if let Some(cap) = capture {
+            if total_rows > cap.max_rows {
+                return Err(MuseGlimmerModelError::InvalidInput(format!(
+                    "capture plan max_rows {} < verify total_rows {total_rows}",
+                    cap.max_rows
+                )));
+            }
+        }
+
+        let mut tok_bytes = Vec::with_capacity(total_rows * size_of::<u32>());
+        let mut pos_bytes = Vec::with_capacity(total_rows * size_of::<u32>());
+        let mut dep_bytes = Vec::with_capacity(total_rows * size_of::<u32>());
+        for (lane, &start_pos) in lanes.iter().zip(&start_positions) {
+            for (&tok, &depth) in lane.token_ids.iter().zip(lane.depths.iter()) {
+                tok_bytes.extend_from_slice(&tok.to_le_bytes());
+                pos_bytes.extend_from_slice(&(start_pos as u32 + depth).to_le_bytes());
+                dep_bytes.extend_from_slice(&depth.to_le_bytes());
+            }
+        }
+        self.scratch.tokens.clone().write_range(0, &tok_bytes)?;
+        self.scratch.positions.clone().write_range(0, &pos_bytes)?;
+        self.scratch.depths.clone().write_range(0, &dep_bytes)?;
+
+        let enc = self.device.encode()?;
+        pre_encode(&enc)?;
+        self.encode_input_embed_and_norm(&enc, total_rows, false)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            self.encode_layer_attn_verify_lanes(
+                &enc,
+                layer,
+                lanes,
+                &start_positions,
+                &row_offsets,
+                total_rows,
+            )?;
+            self.encode_layer_mlp_pure_gpu(&enc, i, layer, total_rows, capture)?;
+        }
+        let _ = self.encode_final_logits(&enc, total_rows, LogitMode::AllTokens)?;
+        with_logits(&enc, &self.scratch.logits_out)?;
+        let ticket = enc.commit_async()?;
+
+        // Launch optional overlapping CB2 tail (e.g. DFlash-2 draft_ahead) BEFORE blocking on CB1!
+        let tail_res = after_commit(self);
+        let wait_res = ticket.wait();
+        wait_res?;
+        let tail = tail_res?;
+
+        for (lane, pos) in lanes.iter_mut().zip(start_positions) {
+            lane.session.seq_len = pos + lane.token_ids.len();
+        }
+        Ok(tail)
     }
 
     /// Teacher-forced negative log-likelihood and perplexity over `token_ids`,
@@ -1222,7 +1887,204 @@ impl MuseGlimmerModel {
     // Internal encoder steps
     // -----------------------------------------------------------------------
 
-    fn run_chunk_pure_gpu(
+    fn mlp_input_mode(
+        &self,
+        layer: &DecoderLayerGpuWeights,
+        rows: usize,
+        force_f32: bool,
+    ) -> MlpInputMode {
+        if !force_f32
+            && rows >= 2
+            && layer.mlp.mxu.is_some()
+            && self.options.activation_format != ActivationFormat::Fp32
+        {
+            match self.options.activation_format {
+                ActivationFormat::Bf16 => MlpInputMode::MxuF16G64,
+                ActivationFormat::Auto | ActivationFormat::Int8 => MlpInputMode::MxuI8G64,
+                ActivationFormat::Fp32 => MlpInputMode::F32,
+            }
+        } else {
+            MlpInputMode::F32
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_linear_maybe_f16(
+        &self,
+        enc: &Encoder<'_>,
+        rows: usize,
+        out_features: usize,
+        in_features: usize,
+        weight: &GpuLinearWeight,
+        input_is_f16: bool,
+        f32_input: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), GpuError> {
+        let params = LinearParams::f32_out(rows, out_features, in_features);
+        if input_is_f16 {
+            let padded_rows = raw_f16_padded_rows(rows);
+            let act = RawF16Act::new(
+                self.scratch.linear_act.clone(),
+                rows,
+                padded_rows,
+                in_features,
+            )?;
+            let ls = self.scratch.linear_scratch().with_activation(None);
+            encode_linear_typed(
+                enc,
+                params,
+                LinearInput::RawF16(act),
+                weight.as_linear_weight(),
+                out,
+                ls,
+            )?;
+            Ok(())
+        } else {
+            encode_linear(
+                enc,
+                params,
+                f32_input,
+                weight.as_linear_weight(),
+                out,
+                self.scratch.linear_scratch(),
+            )?;
+            Ok(())
+        }
+    }
+
+    fn encode_qkvg_proj(
+        &self,
+        enc: &Encoder<'_>,
+        layer: &DecoderLayerGpuWeights,
+        rows: usize,
+        input_is_f16: bool,
+    ) -> Result<(), GpuError> {
+        let tc = &self.config.text_config;
+        let q_dim = tc.q_dim();
+        let kv_dim = tc.kv_dim();
+        let qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        match &layer.qkvg {
+            AttnQkvgWeights::Fused(w) => self.encode_linear_maybe_f16(
+                enc,
+                rows,
+                qkvg_dim,
+                tc.hidden_size,
+                w,
+                input_is_f16,
+                &self.scratch.normed,
+                &self.scratch.qkvg_out,
+            ),
+            AttnQkvgWeights::Separate(sep) => {
+                self.encode_linear_maybe_f16(
+                    enc,
+                    rows,
+                    q_dim,
+                    tc.hidden_size,
+                    &sep.q_proj,
+                    input_is_f16,
+                    &self.scratch.normed,
+                    &self.scratch.q_contig,
+                )?;
+                self.encode_linear_maybe_f16(
+                    enc,
+                    rows,
+                    kv_dim,
+                    tc.hidden_size,
+                    &sep.k_proj,
+                    input_is_f16,
+                    &self.scratch.normed,
+                    &self.scratch.k_fallback,
+                )?;
+                self.encode_linear_maybe_f16(
+                    enc,
+                    rows,
+                    kv_dim,
+                    tc.hidden_size,
+                    &sep.v_proj,
+                    input_is_f16,
+                    &self.scratch.normed,
+                    &self.scratch.v_fallback,
+                )?;
+                self.encode_linear_maybe_f16(
+                    enc,
+                    rows,
+                    q_dim,
+                    tc.hidden_size,
+                    &sep.gate_proj,
+                    input_is_f16,
+                    &self.scratch.normed,
+                    &self.scratch.gate_fallback,
+                )
+            }
+        }
+    }
+
+    fn encode_post_attn_o_proj_and_norm(
+        &self,
+        enc: &Encoder<'_>,
+        layer: &DecoderLayerGpuWeights,
+        rows: usize,
+        o_input_is_f16: bool,
+        force_f32_mlp: bool,
+    ) -> Result<(), GpuError> {
+        let tc = &self.config.text_config;
+        // `o_proj` -> disjoint `sub_out` (`F32` output, NEVER fused residual add before `eps = 1e-8` sandwich post-norm!).
+        self.encode_linear_maybe_f16(
+            enc,
+            rows,
+            tc.hidden_size,
+            tc.q_dim(),
+            &layer.o_proj,
+            o_input_is_f16,
+            &self.scratch.attn_out,
+            &self.scratch.sub_out,
+        )?;
+        match self.mlp_input_mode(layer, rows, force_f32_mlp) {
+            MlpInputMode::MxuI8G64 => encode_rmsnorm_post_add_prenorm_to_i8_g64(
+                enc,
+                &self.scratch.residual_x,
+                &self.scratch.sub_out,
+                &layer.post_attention_layernorm,
+                &layer.pre_feedforward_layernorm,
+                &self.scratch.linear_w4a8_codes,
+                &self.scratch.linear_mxu_or_w4a8_scales,
+                None,
+                tc.hidden_size,
+                rows,
+                tc.post_norm_eps,
+                tc.rms_norm_eps,
+            ),
+            MlpInputMode::MxuF16G64 => encode_rmsnorm_post_add_prenorm_to_f16_g64(
+                enc,
+                &self.scratch.residual_x,
+                &self.scratch.sub_out,
+                &layer.post_attention_layernorm,
+                &layer.pre_feedforward_layernorm,
+                &self.scratch.linear_act,
+                &self.scratch.linear_mxu_or_w4a8_scales,
+                None,
+                tc.hidden_size,
+                rows,
+                tc.post_norm_eps,
+                tc.rms_norm_eps,
+            ),
+            MlpInputMode::F32 => encode_rmsnorm_post_add_prenorm_f32(
+                enc,
+                &self.scratch.residual_x,
+                &self.scratch.sub_out,
+                &layer.post_attention_layernorm,
+                &layer.pre_feedforward_layernorm,
+                &self.scratch.normed,
+                tc.hidden_size,
+                rows,
+                tc.post_norm_eps,
+                tc.rms_norm_eps,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunk_pure_gpu<F>(
         &self,
         session: &MuseGlimmerSession,
         start_pos: usize,
@@ -1230,7 +2092,11 @@ impl MuseGlimmerModel {
         vision: Option<VisionInjection<'_>>,
         logit_mode: LogitMode,
         capture: Option<&MuseGlimmerCapturePlan>,
-    ) -> Result<Vec<f32>, MuseGlimmerModelError> {
+        with_logits: &F,
+    ) -> Result<usize, MuseGlimmerModelError>
+    where
+        F: Fn(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
         let rows = token_ids.len();
         let tc = &self.config.text_config;
         let tok_bytes: Vec<u8> = token_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
@@ -1271,42 +2137,51 @@ impl MuseGlimmerModel {
                 tc.rms_norm_eps,
                 1.0,
             )?;
-            encode_rmsnorm(
-                &enc,
-                &self.scratch.residual_x,
-                &self.layers[0].input_layernorm,
-                &self.scratch.normed,
-                tc.hidden_size,
-                rows,
-                tc.rms_norm_eps,
-            )?;
+            if self.layers[0].qkvg.accepts_raw_f16(&enc, rows) {
+                encode_rmsnorm_to_f16(
+                    &enc,
+                    &self.scratch.residual_x,
+                    &self.layers[0].input_layernorm,
+                    &self.scratch.linear_act,
+                    tc.hidden_size,
+                    rows,
+                    raw_f16_padded_rows(rows),
+                    tc.rms_norm_eps,
+                )?;
+            } else {
+                encode_rmsnorm(
+                    &enc,
+                    &self.scratch.residual_x,
+                    &self.layers[0].input_layernorm,
+                    &self.scratch.normed,
+                    tc.hidden_size,
+                    rows,
+                    tc.rms_norm_eps,
+                )?;
+            }
             enc
         } else {
             let enc = self.device.encode()?;
-            self.encode_input_embed_and_norm(&enc, rows, None)?;
+            self.encode_input_embed_and_norm(&enc, rows, false)?;
             enc
         };
 
         for (i, layer) in self.layers.iter().enumerate() {
-            self.encode_layer_attn(&enc, layer, session, start_pos, rows)?;
+            let input_is_f16 = layer.qkvg.accepts_raw_f16(&enc, rows);
+            self.encode_layer_attn(&enc, layer, session, start_pos, rows, input_is_f16, false)?;
             self.encode_layer_mlp_pure_gpu(&enc, i, layer, rows, capture)?;
         }
 
         let out_rows = self.encode_final_logits(&enc, rows, logit_mode)?;
-        enc.finish()?;
-
-        if out_rows == 0 {
-            return Ok(Vec::new());
+        if out_rows > 0 {
+            with_logits(&enc, &self.scratch.logits_out)?;
         }
-        let bytes = self
-            .scratch
-            .logits_out
-            .read_range(0, out_rows * tc.vocab_size * size_of::<f32>())?;
-        Ok(bytes_to_f32_vec(&bytes))
+        enc.finish()?;
+        Ok(out_rows)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_chunk_with_ane(
+    fn run_chunk_with_ane<F>(
         &self,
         lane: &SharedExecutor,
         session: &MuseGlimmerSession,
@@ -1315,7 +2190,11 @@ impl MuseGlimmerModel {
         vision: Option<VisionInjection<'_>>,
         logit_mode: LogitMode,
         capture: Option<&MuseGlimmerCapturePlan>,
-    ) -> Result<Vec<f32>, AneFfnError> {
+        with_logits: &F,
+    ) -> Result<usize, AneFfnError>
+    where
+        F: Fn(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
         let rows = token_ids.len();
         let tc = &self.config.text_config;
         let tok_bytes: Vec<u8> = token_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
@@ -1391,115 +2270,148 @@ impl MuseGlimmerModel {
                 .device
                 .encode()
                 .map_err(|e| AneFfnError::new(e.to_string()))?;
-            self.encode_input_embed_and_norm(&enc, rows, None)
+            self.encode_input_embed_and_norm(&enc, rows, true)
                 .map_err(|e| AneFfnError::new(e.to_string()))?;
             enc
         };
 
         let gpu_channels = lane.gpu_channels();
         let linear_scratch = self.scratch.linear_scratch();
+        let mut cur_input_is_f16 = false;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            self.encode_layer_attn(&enc, layer, session, start_pos, rows)
-                .map_err(|e| AneFfnError::new(e.to_string()))?;
+            let ane_layer = lane.supports_layer(i)
+                && layer
+                    .mlp
+                    .row_major
+                    .as_ref()
+                    .and_then(|rm| rm.down_proj.as_ane_q4_triple())
+                    .is_some();
 
-            if lane.supports_layer(i) {
-                if let Some(down_q4) = layer.mlp_down_proj.as_ane_q4_triple() {
-                    lane.encode_input(&enc, i, &self.scratch.normed, rows)?;
-                    if gpu_channels > 0 {
-                        let gate_params = LinearParams::f32_out(rows, gpu_channels, tc.hidden_size);
-                        encode_linear(
-                            &enc,
-                            gate_params,
-                            &self.scratch.normed,
-                            layer.mlp_gate_proj.as_linear_weight(),
-                            &self.scratch.mlp_gate,
-                            linear_scratch,
-                        )
-                        .map_err(|e| AneFfnError::new(e.to_string()))?;
-                        encode_linear(
-                            &enc,
-                            gate_params,
-                            &self.scratch.normed,
-                            layer.mlp_up_proj.as_linear_weight(),
-                            &self.scratch.mlp_up,
-                            linear_scratch,
-                        )
-                        .map_err(|e| AneFfnError::new(e.to_string()))?;
-                        encode_swiglu(
-                            &enc,
-                            &self.scratch.mlp_gate,
-                            &self.scratch.mlp_up,
-                            &self.scratch.mlp_gate,
-                            rows,
-                            gpu_channels,
-                        )
-                        .map_err(|e| AneFfnError::new(e.to_string()))?;
-                        encode_down_gpu(
-                            &enc,
-                            &self.scratch.mlp_gate,
-                            &down_q4.packed,
-                            &down_q4.scales,
-                            &down_q4.biases,
-                            &self.scratch.sub_out,
-                            &DownParams {
-                                tokens: rows as u32,
-                                rows_out: tc.hidden_size as u32,
-                                cols: gpu_channels as u32,
-                                col_offset: 0,
-                                words_per_row: (down_q4.input / 8) as u32,
-                                groups_per_row: (down_q4.input / 64) as u32,
-                                x_stride: gpu_channels as u32,
-                                out_stride: tc.hidden_size as u32,
-                            },
-                        )
-                        .map_err(|e| AneFfnError::new(e.to_string()))?;
-                    } else {
-                        // Zero `sub_out` so `encode_join` accumulates into a clean disjoint FFN buffer.
-                        let zeros = vec![0u8; rows * tc.hidden_size * size_of::<f32>()];
-                        self.scratch
-                            .sub_out
-                            .clone()
-                            .write_range(0, &zeros)
-                            .map_err(|e| AneFfnError::new(e.to_string()))?;
-                    }
-                    lane.encode_stage(&enc, i + 1)?;
-                    let epilogue = if let Some(next_layer) = self.layers.get(i + 1) {
-                        AneFfnEpilogue::PostNormResidualAddPrenorm {
-                            ffn_out: &self.scratch.sub_out,
-                            post_ffn_weight: &layer.post_feedforward_layernorm,
-                            post_ffn_eps: tc.post_norm_eps,
-                            next_input_weight: &next_layer.input_layernorm,
-                            next_input_eps: tc.rms_norm_eps,
-                            next_norm_out: &self.scratch.normed,
-                        }
-                    } else {
-                        AneFfnEpilogue::PostNormResidualAdd {
-                            ffn_out: &self.scratch.sub_out,
-                            post_ffn_weight: &layer.post_feedforward_layernorm,
-                            post_ffn_eps: tc.post_norm_eps,
-                        }
-                    };
-                    encode_ane_ffn_join_epilogue(
-                        lane.as_ref(),
+            self.encode_layer_attn(
+                &enc,
+                layer,
+                session,
+                start_pos,
+                rows,
+                cur_input_is_f16,
+                ane_layer,
+            )
+            .map_err(|e| AneFfnError::new(e.to_string()))?;
+
+            if ane_layer {
+                let rm = layer
+                    .mlp
+                    .row_major
+                    .as_ref()
+                    .expect("ane_layer implies row_major");
+                let down_q4 = rm
+                    .down_proj
+                    .as_ane_q4_triple()
+                    .expect("ane_layer implies q4 down");
+                lane.encode_input(&enc, i, &self.scratch.normed, rows)?;
+                if gpu_channels > 0 {
+                    let gate_params = LinearParams::f32_out(rows, gpu_channels, tc.hidden_size);
+                    encode_linear(
                         &enc,
-                        &self.scratch.residual_x,
-                        tc.hidden_size,
+                        gate_params,
+                        &self.scratch.normed,
+                        rm.gate_proj.as_linear_weight(),
+                        &self.scratch.mlp_gate,
+                        linear_scratch,
+                    )
+                    .map_err(|e| AneFfnError::new(e.to_string()))?;
+                    encode_linear(
+                        &enc,
+                        gate_params,
+                        &self.scratch.normed,
+                        rm.up_proj.as_linear_weight(),
+                        &self.scratch.mlp_up,
+                        linear_scratch,
+                    )
+                    .map_err(|e| AneFfnError::new(e.to_string()))?;
+                    encode_swiglu(
+                        &enc,
+                        &self.scratch.mlp_gate,
+                        &self.scratch.mlp_up,
+                        &self.scratch.mlp_gate,
                         rows,
-                        epilogue,
-                    )?;
-                    self.encode_capture_if_requested(&enc, i, rows, capture)
+                        gpu_channels,
+                    )
+                    .map_err(|e| AneFfnError::new(e.to_string()))?;
+                    encode_down_gpu(
+                        &enc,
+                        &self.scratch.mlp_gate,
+                        &down_q4.packed,
+                        &down_q4.scales,
+                        &down_q4.biases,
+                        &self.scratch.sub_out,
+                        &DownParams {
+                            tokens: rows as u32,
+                            rows_out: tc.hidden_size as u32,
+                            cols: gpu_channels as u32,
+                            col_offset: 0,
+                            words_per_row: (down_q4.input / 8) as u32,
+                            groups_per_row: (down_q4.input / 64) as u32,
+                            x_stride: gpu_channels as u32,
+                            out_stride: tc.hidden_size as u32,
+                        },
+                    )
+                    .map_err(|e| AneFfnError::new(e.to_string()))?;
+                } else {
+                    // Zero `sub_out` so `encode_join` accumulates into a clean disjoint FFN buffer.
+                    let zeros = vec![0u8; rows * tc.hidden_size * size_of::<f32>()];
+                    self.scratch
+                        .sub_out
+                        .clone()
+                        .write_range(0, &zeros)
                         .map_err(|e| AneFfnError::new(e.to_string()))?;
-                    continue;
                 }
+                lane.encode_stage(&enc, i + 1)?;
+                let epilogue = if let Some(next_layer) = self.layers.get(i + 1) {
+                    AneFfnEpilogue::PostNormResidualAddPrenorm {
+                        ffn_out: &self.scratch.sub_out,
+                        post_ffn_weight: &layer.post_feedforward_layernorm,
+                        post_ffn_eps: tc.post_norm_eps,
+                        next_input_weight: &next_layer.input_layernorm,
+                        next_input_eps: tc.rms_norm_eps,
+                        next_norm_out: &self.scratch.normed,
+                    }
+                } else {
+                    AneFfnEpilogue::PostNormResidualAdd {
+                        ffn_out: &self.scratch.sub_out,
+                        post_ffn_weight: &layer.post_feedforward_layernorm,
+                        post_ffn_eps: tc.post_norm_eps,
+                    }
+                };
+                encode_ane_ffn_join_epilogue(
+                    lane.as_ref(),
+                    &enc,
+                    &self.scratch.residual_x,
+                    tc.hidden_size,
+                    rows,
+                    epilogue,
+                )?;
+                self.encode_capture_if_requested(&enc, i, rows, capture)
+                    .map_err(|e| AneFfnError::new(e.to_string()))?;
+                cur_input_is_f16 = false;
+                continue;
             }
             self.encode_layer_mlp_pure_gpu(&enc, i, layer, rows, capture)
                 .map_err(|e| AneFfnError::new(e.to_string()))?;
+            cur_input_is_f16 = self
+                .layers
+                .get(i + 1)
+                .is_some_and(|next| next.qkvg.accepts_raw_f16(&enc, rows));
         }
 
         let out_rows = self
             .encode_final_logits(&enc, rows, logit_mode)
             .map_err(|e| AneFfnError::new(e.to_string()))?;
+        if out_rows > 0 {
+            with_logits(&enc, &self.scratch.logits_out)
+                .map_err(|e| AneFfnError::new(e.to_string()))?;
+        }
         let deferred = enc
             .finish_deferred()
             .map_err(|e| AneFfnError::new(e.to_string()))?;
@@ -1508,23 +2420,14 @@ impl MuseGlimmerModel {
             .wait()
             .map_err(|e| AneFfnError::new(e.to_string()))?;
         lane.finish()?;
-
-        if out_rows == 0 {
-            return Ok(Vec::new());
-        }
-        let bytes = self
-            .scratch
-            .logits_out
-            .read_range(0, out_rows * tc.vocab_size * size_of::<f32>())
-            .map_err(|e| AneFfnError::new(e.to_string()))?;
-        Ok(bytes_to_f32_vec(&bytes))
+        Ok(out_rows)
     }
 
     fn encode_input_embed_and_norm(
         &self,
         enc: &Encoder<'_>,
         rows: usize,
-        _unused: Option<()>,
+        force_f32_norm: bool,
     ) -> Result<(), GpuError> {
         let tc = &self.config.text_config;
         encode_embed_gather(
@@ -1546,18 +2449,265 @@ impl MuseGlimmerModel {
             tc.rms_norm_eps,
             1.0,
         )?;
-        // Layer 0 input_layernorm (`eps = 1e-5`).
-        encode_rmsnorm(
+        // Layer 0 input_layernorm (`eps = 1e-5`), directly writing tile-padded F16 when QKVG accepts RawF16.
+        if !force_f32_norm && self.layers[0].qkvg.accepts_raw_f16(enc, rows) {
+            encode_rmsnorm_to_f16(
+                enc,
+                &self.scratch.residual_x,
+                &self.layers[0].input_layernorm,
+                &self.scratch.linear_act,
+                tc.hidden_size,
+                rows,
+                raw_f16_padded_rows(rows),
+                tc.rms_norm_eps,
+            )
+        } else {
+            encode_rmsnorm(
+                enc,
+                &self.scratch.residual_x,
+                &self.layers[0].input_layernorm,
+                &self.scratch.normed,
+                tc.hidden_size,
+                rows,
+                tc.rms_norm_eps,
+            )
+        }
+    }
+
+    /// Encode causal global paged attention for a single sequence slice into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_global_attn_causal_single(
+        &self,
+        enc: &Encoder<'_>,
+        global_ord: usize,
+        session: &MuseGlimmerSession,
+        start_pos: usize,
+        rows: usize,
+        q_buf: &Buffer,
+        out_buf: &Buffer,
+    ) -> Result<(), GpuError> {
+        let tc = &self.config.text_config;
+        let layout = self.kv_pool.layout();
+        let shape = AttentionShape {
+            tokens: rows,
+            qheads: tc.num_attention_heads,
+            head_dim: tc.head_dim,
+            kv_heads: tc.num_key_value_heads,
+            offset: start_pos,
+            capacity: session.max_context,
+            scale: tc.attn_scale(),
+        };
+        let kv_len = start_pos + rows;
+        let use_tensor =
+            self.options.activation_format != ActivationFormat::Fp32 && enc.supports_w4a8_mxu();
+        if rows == 1 {
+            if use_tensor && uses_attention_decode_tensor_paged_split(layout, shape) {
+                let plan = tensor_split_decode_attn_plan(layout, shape)?;
+                let (partial, meta) = self.scratch.ensure_split_attn(
+                    &self.device,
+                    plan.partial_bytes,
+                    plan.meta_bytes,
+                )?;
+                return encode_attention_decode_tensor_paged_split(
+                    enc,
+                    layout,
+                    global_ord,
+                    shape,
+                    q_buf,
+                    self.kv_pool.buffer(),
+                    &session.page_table_buf,
+                    &partial,
+                    &meta,
+                    out_buf,
+                );
+            }
+            if kv_len >= 512 && tc.head_dim.is_multiple_of(128) {
+                let splits = (kv_len / 256).clamp(2, 32);
+                let chunk = kv_len.div_ceil(splits);
+                let split_shape = AttentionSplitShape {
+                    tokens: 1,
+                    qheads: tc.num_attention_heads,
+                    head_dim: tc.head_dim,
+                    kv_heads: tc.num_key_value_heads,
+                    offset: start_pos,
+                    capacity: session.max_context,
+                    scale: tc.attn_scale(),
+                    splits,
+                    chunk,
+                };
+                let (partial, meta) = self.scratch.ensure_split_attn(
+                    &self.device,
+                    splits * tc.q_dim() * size_of::<f32>(),
+                    splits * tc.num_attention_heads * 2 * size_of::<f32>(),
+                )?;
+                encode_attention_split_online_paged(
+                    enc,
+                    layout,
+                    global_ord,
+                    split_shape,
+                    q_buf,
+                    self.kv_pool.buffer(),
+                    &session.page_table_buf,
+                    &partial,
+                    &meta,
+                )?;
+                return encode_attention_combine(enc, split_shape, &partial, &meta, out_buf);
+            }
+            return encode_attention_paged(
+                enc,
+                layout,
+                global_ord,
+                shape,
+                q_buf,
+                self.kv_pool.buffer(),
+                &session.page_table_buf,
+                out_buf,
+            );
+        }
+
+        // rows >= 2 causal prefill.
+        if use_tensor && uses_attention_prefill_tensor_paged_split(layout, shape) {
+            let plan = tensor_split_attn_plan(layout, shape)?;
+            let (partial, meta) = self.scratch.ensure_split_attn(
+                &self.device,
+                plan.partial_bytes,
+                plan.meta_bytes,
+            )?;
+            return encode_attention_prefill_tensor_paged_split(
+                enc,
+                layout,
+                global_ord,
+                shape,
+                q_buf,
+                self.kv_pool.buffer(),
+                &session.page_table_buf,
+                &partial,
+                &meta,
+                out_buf,
+            );
+        }
+        if use_tensor && supports_attention_prefill_tensor_paged(layout, shape) {
+            return encode_attention_prefill_tensor_paged(
+                enc,
+                layout,
+                global_ord,
+                shape,
+                q_buf,
+                self.kv_pool.buffer(),
+                &session.page_table_buf,
+                out_buf,
+            );
+        }
+        encode_attention_paged(
             enc,
-            &self.scratch.residual_x,
-            &self.layers[0].input_layernorm,
-            &self.scratch.normed,
-            tc.hidden_size,
-            rows,
-            tc.rms_norm_eps,
+            layout,
+            global_ord,
+            shape,
+            q_buf,
+            self.kv_pool.buffer(),
+            &session.page_table_buf,
+            out_buf,
         )
     }
 
+    /// Encode arbitrary tree-masked (`anc_masks`) global paged attention for one
+    /// sequence slice (Invariant A: Apple10 Metal 4 Split-KV tree -> Metal 3 multirow tree -> paged tree).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_global_attn_tree_single(
+        &self,
+        enc: &Encoder<'_>,
+        global_ord: usize,
+        session: &MuseGlimmerSession,
+        start_pos: usize,
+        rows: usize,
+        anc_masks: &[u32],
+        q_buf: &Buffer,
+        out_buf: &Buffer,
+    ) -> Result<(), GpuError> {
+        if rows == 1 {
+            return self.encode_global_attn_causal_single(
+                enc, global_ord, session, start_pos, 1, q_buf, out_buf,
+            );
+        }
+        let tc = &self.config.text_config;
+        let layout = self.kv_pool.layout();
+        let shape = AttentionShape {
+            tokens: rows,
+            qheads: tc.num_attention_heads,
+            head_dim: tc.head_dim,
+            kv_heads: tc.num_key_value_heads,
+            offset: start_pos,
+            capacity: session.max_context,
+            scale: tc.attn_scale(),
+        };
+        if self.options.activation_format != ActivationFormat::Fp32
+            && enc.supports_w4a8_mxu()
+            && uses_attention_prefill_tensor_paged_split_tree(layout, shape)
+        {
+            let plan = tensor_split_attn_plan(layout, shape)?;
+            let (partial, meta) = self.scratch.ensure_split_attn(
+                &self.device,
+                plan.partial_bytes,
+                plan.meta_bytes,
+            )?;
+            return encode_attention_prefill_tensor_paged_split_tree(
+                enc,
+                layout,
+                global_ord,
+                shape,
+                anc_masks,
+                q_buf,
+                self.kv_pool.buffer(),
+                &session.page_table_buf,
+                &partial,
+                &meta,
+                out_buf,
+            );
+        }
+        // Metal 3 / short-KV / Fp32 tree fallback: prefer `attention_multirow_paged_tree`
+        // when shape satisfies multirow plan constraints, else `attention_paged_tree`.
+        if let Ok(plan) = multirow_attn_plan(shape, 512) {
+            let need_p = if plan.splits > 1 {
+                plan.partial_floats() * size_of::<f32>()
+            } else {
+                64
+            };
+            let need_m = if plan.splits > 1 {
+                plan.meta_floats() * size_of::<f32>()
+            } else {
+                64
+            };
+            let (partial, meta) = self
+                .scratch
+                .ensure_split_attn(&self.device, need_p, need_m)?;
+            return encode_attention_multirow_paged_tree(
+                enc,
+                layout,
+                global_ord,
+                shape,
+                anc_masks,
+                q_buf,
+                self.kv_pool.buffer(),
+                &session.page_table_buf,
+                &partial,
+                &meta,
+                out_buf,
+            );
+        }
+        encode_attention_paged_tree(
+            enc,
+            layout,
+            global_ord,
+            shape,
+            anc_masks,
+            q_buf,
+            self.kv_pool.buffer(),
+            &session.page_table_buf,
+            out_buf,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encode_layer_attn(
         &self,
         enc: &Encoder<'_>,
@@ -1565,76 +2715,91 @@ impl MuseGlimmerModel {
         session: &MuseGlimmerSession,
         start_pos: usize,
         rows: usize,
+        input_is_f16: bool,
+        force_f32_mlp: bool,
     ) -> Result<(), GpuError> {
         let tc = &self.config.text_config;
-        let ls = self.scratch.linear_scratch();
-
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.q_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.q_proj.as_linear_weight(),
-            &self.scratch.q,
-            ls,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.kv_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.k_proj.as_linear_weight(),
-            &self.scratch.k,
-            ls,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.kv_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.v_proj.as_linear_weight(),
-            &self.scratch.v,
-            ls,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.q_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.gate_proj.as_linear_weight(),
-            &self.scratch.gate,
-            ls,
-        )?;
+        let q_dim = tc.q_dim();
+        let kv_dim = tc.kv_dim();
+        let qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        let fused = matches!(layer.qkvg, AttnQkvgWeights::Fused(_));
+        self.encode_qkvg_proj(enc, layer, rows, input_is_f16)?;
 
         let rotary_dim = match layer.layer_type {
             MuseGlimmerLayerType::SlidingAttention => tc.head_dim,
             MuseGlimmerLayerType::FullAttention => 0,
         };
+        let o_f16 = weight_accepts_raw_f16(enc, &layer.o_proj, rows);
+        let o_padded_rows = raw_f16_padded_rows(rows);
 
-        // Q weightless per-head FP32 RMSNorm + Q-only `qk_scale_factor = 3.87` + NeoX RoPE / NoPE.
-        encode_qk_rmsnorm_unit_scale_rope_f32(
-            enc,
-            &self.scratch.q,
-            None,
-            tc.num_attention_heads,
-            tc.head_dim,
-            rotary_dim,
-            rows,
-            tc.q_dim(),
-            start_pos,
-            tc.rms_norm_eps,
-            tc.qk_scale_factor,
-            layer.rope_theta,
-            self.options.round_qk_bf16,
-        )?;
-
+        let mut o_input_is_f16 = false;
         match layer.layer_type {
             MuseGlimmerLayerType::SlidingAttention => {
+                let (q_buf, k_buf, v_buf, gate_buf, q_stride, kv_stride, gate_stride, gate_col_off) =
+                    if fused {
+                        let k_off = q_dim * size_of::<f32>();
+                        let v_off = (q_dim + kv_dim) * size_of::<f32>();
+                        let g_off = (q_dim + 2 * kv_dim) * size_of::<f32>();
+                        let total = self.scratch.qkvg_out.len();
+                        (
+                            self.scratch.qkvg_out.clone(),
+                            self.device.buffer_view(
+                                &self.scratch.qkvg_out,
+                                k_off,
+                                total - k_off,
+                            )?,
+                            self.device.buffer_view(
+                                &self.scratch.qkvg_out,
+                                v_off,
+                                total - v_off,
+                            )?,
+                            self.device.buffer_view(
+                                &self.scratch.qkvg_out,
+                                g_off,
+                                total - g_off,
+                            )?,
+                            qkvg_dim,
+                            qkvg_dim,
+                            qkvg_dim,
+                            q_dim + 2 * kv_dim,
+                        )
+                    } else {
+                        (
+                            self.scratch.q_contig.clone(),
+                            self.scratch.k_fallback.clone(),
+                            self.scratch.v_fallback.clone(),
+                            self.scratch.gate_fallback.clone(),
+                            q_dim,
+                            kv_dim,
+                            q_dim,
+                            0usize,
+                        )
+                    };
+
+                encode_qk_rmsnorm_unit_scale_rope_f32(
+                    enc,
+                    &q_buf,
+                    None,
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    rotary_dim,
+                    rows,
+                    q_stride,
+                    start_pos,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    layer.rope_theta,
+                    self.options.round_qk_bf16,
+                )?;
+
                 let local_ord = layer
                     .local_ordinal
                     .expect("sliding layer has local ordinal");
                 let ring = &session.swa_rings[local_ord];
-                // K uses `scale = 1.0` (qk_scale_factor applies to Q only!).
                 encode_kv_rmsnorm_unit_scale_rope_ring(
                     enc,
-                    &self.scratch.k,
-                    &self.scratch.v,
+                    &k_buf,
+                    &v_buf,
                     &ring.k_ring,
                     &ring.v_ring,
                     None,
@@ -1644,8 +2809,8 @@ impl MuseGlimmerModel {
                         head_dim: tc.head_dim,
                         rotary_dim,
                         tokens: rows,
-                        k_src_row_stride: tc.kv_dim(),
-                        v_src_row_stride: tc.kv_dim(),
+                        k_src_row_stride: kv_stride,
+                        v_src_row_stride: kv_stride,
                         start_pos,
                         ring_capacity: session.swa_ring_capacity,
                         eps: tc.rms_norm_eps,
@@ -1663,9 +2828,9 @@ impl MuseGlimmerModel {
                     start_pos,
                     window_size: tc.sliding_window,
                     ring_capacity: session.swa_ring_capacity,
-                    q_row_stride: tc.q_dim(),
-                    gate_row_stride: tc.q_dim(),
-                    out_row_stride: tc.q_dim(),
+                    q_row_stride: q_stride,
+                    gate_row_stride: gate_stride,
+                    out_row_stride: q_dim,
                     scale: tc.attn_scale(),
                 };
                 if rows > 1
@@ -1673,158 +2838,328 @@ impl MuseGlimmerModel {
                     && session.swa_dtype == SwaRingDtype::Bf16
                     && enc.supports_swa_attn_tensor()
                 {
-                    encode_swa_ring_attn_tensor_hd128_bf16(
-                        enc,
-                        &self.scratch.q,
-                        &ring.k_ring,
-                        &ring.v_ring,
-                        Some(&self.scratch.gate),
-                        &self.scratch.attn_out,
-                        attn_args,
-                    )?;
+                    if let Some(splits) = swa_ring_tensor_causal_split_plan(
+                        tc.num_attention_heads,
+                        tc.num_key_value_heads,
+                        rows,
+                        start_pos,
+                        tc.sliding_window,
+                        SWA_RING_MAX_SPLITS,
+                    ) {
+                        let (partial, meta) = self.scratch.ensure_split_attn(
+                            &self.device,
+                            splits * rows * q_dim * size_of::<f32>(),
+                            splits * rows * tc.num_attention_heads * 2 * size_of::<f32>(),
+                        )?;
+                        let direct_f16 = o_f16 && o_padded_rows == rows;
+                        if direct_f16 {
+                            encode_swa_ring_attn_split_tensor_hd128_bf16(
+                                enc,
+                                &q_buf,
+                                &ring.k_ring,
+                                &ring.v_ring,
+                                Some(&gate_buf),
+                                &partial,
+                                &meta,
+                                &self.scratch.linear_act,
+                                attn_args,
+                                splits,
+                                true,
+                            )?;
+                            o_input_is_f16 = true;
+                        } else {
+                            encode_swa_ring_attn_split_tensor_hd128_bf16(
+                                enc,
+                                &q_buf,
+                                &ring.k_ring,
+                                &ring.v_ring,
+                                if o_f16 { None } else { Some(&gate_buf) },
+                                &partial,
+                                &meta,
+                                &self.scratch.attn_out,
+                                attn_args,
+                                splits,
+                                false,
+                            )?;
+                            if o_f16 {
+                                let g_src = if fused {
+                                    &self.scratch.qkvg_out
+                                } else {
+                                    &self.scratch.gate_fallback
+                                };
+                                encode_mul_sigmoid_strided_to_f16(
+                                    enc,
+                                    &self.scratch.attn_out,
+                                    g_src,
+                                    &self.scratch.linear_act,
+                                    rows,
+                                    q_dim,
+                                    o_padded_rows,
+                                    q_dim,
+                                    gate_stride,
+                                    gate_col_off,
+                                    q_dim,
+                                )?;
+                                o_input_is_f16 = true;
+                            }
+                        }
+                    } else {
+                        encode_swa_ring_attn_tensor_hd128_bf16(
+                            enc,
+                            &q_buf,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            if o_f16 { None } else { Some(&gate_buf) },
+                            &self.scratch.attn_out,
+                            attn_args,
+                        )?;
+                        if o_f16 {
+                            let g_src = if fused {
+                                &self.scratch.qkvg_out
+                            } else {
+                                &self.scratch.gate_fallback
+                            };
+                            encode_mul_sigmoid_strided_to_f16(
+                                enc,
+                                &self.scratch.attn_out,
+                                g_src,
+                                &self.scratch.linear_act,
+                                rows,
+                                q_dim,
+                                o_padded_rows,
+                                q_dim,
+                                gate_stride,
+                                gate_col_off,
+                                q_dim,
+                            )?;
+                            o_input_is_f16 = true;
+                        }
+                    }
                 } else if rows > 1 && tc.head_dim == 128 {
                     encode_swa_ring_attn_prefill_mma_hd128(
                         enc,
-                        &self.scratch.q,
+                        &q_buf,
                         &ring.k_ring,
                         &ring.v_ring,
-                        Some(&self.scratch.gate),
+                        if o_f16 { None } else { Some(&gate_buf) },
                         &self.scratch.attn_out,
                         attn_args,
                     )?;
+                    if o_f16 {
+                        let g_src = if fused {
+                            &self.scratch.qkvg_out
+                        } else {
+                            &self.scratch.gate_fallback
+                        };
+                        encode_mul_sigmoid_strided_to_f16(
+                            enc,
+                            &self.scratch.attn_out,
+                            g_src,
+                            &self.scratch.linear_act,
+                            rows,
+                            q_dim,
+                            o_padded_rows,
+                            q_dim,
+                            gate_stride,
+                            gate_col_off,
+                            q_dim,
+                        )?;
+                        o_input_is_f16 = true;
+                    }
                 } else {
                     encode_swa_ring_attn(
                         enc,
-                        &self.scratch.q,
+                        &q_buf,
                         &ring.k_ring,
                         &ring.v_ring,
-                        Some(&self.scratch.gate),
+                        if o_f16 { None } else { Some(&gate_buf) },
                         &self.scratch.attn_out,
                         attn_args,
                     )?;
+                    if o_f16 {
+                        let g_src = if fused {
+                            &self.scratch.qkvg_out
+                        } else {
+                            &self.scratch.gate_fallback
+                        };
+                        encode_mul_sigmoid_strided_to_f16(
+                            enc,
+                            &self.scratch.attn_out,
+                            g_src,
+                            &self.scratch.linear_act,
+                            rows,
+                            q_dim,
+                            o_padded_rows,
+                            q_dim,
+                            gate_stride,
+                            gate_col_off,
+                            q_dim,
+                        )?;
+                        o_input_is_f16 = true;
+                    }
                 }
             }
             MuseGlimmerLayerType::FullAttention => {
                 let global_ord = layer.global_ordinal.expect("full layer has global ordinal");
                 let layout = self.kv_pool.layout();
-                // K uses `scale = 1.0`, `rotary_dim = 0` (NoPE) directly into KvPagePool.
-                encode_k_rmsnorm_unit_scale_rope_paged(
+                let (q_buf, q_stride) = if fused && rows == 1 {
+                    (self.scratch.qkvg_out.clone(), qkvg_dim)
+                } else {
+                    if fused {
+                        encode_split_rows_5way_f32(
+                            enc,
+                            &self.scratch.qkvg_out,
+                            rows,
+                            &[
+                                (&self.scratch.q_contig, q_dim),
+                                (&self.scratch.k_fallback, 2 * kv_dim),
+                                (&self.scratch.gate_fallback, q_dim),
+                            ],
+                        )?;
+                    }
+                    (self.scratch.q_contig.clone(), q_dim)
+                };
+
+                encode_qk_rmsnorm_unit_scale_rope_f32(
                     enc,
-                    layout,
-                    &self.scratch.k,
-                    self.kv_pool.buffer(),
-                    &session.page_table_buf,
+                    &q_buf,
                     None,
-                    PagedKUnitNormArgs {
-                        attn_layer: global_ord,
-                        num_kv_heads: tc.num_key_value_heads,
-                        head_dim: tc.head_dim,
-                        rotary_dim: 0,
-                        tokens: rows,
-                        src_row_stride: tc.kv_dim(),
-                        start_pos,
-                        eps: tc.rms_norm_eps,
-                        scale: 1.0,
-                        rope_theta: 0.0,
-                        round_bf16: self.options.round_qk_bf16,
-                    },
-                )?;
-                encode_cache_write_v_paged(
-                    enc,
-                    layout,
-                    global_ord,
-                    &self.scratch.v,
+                    tc.num_attention_heads,
+                    tc.head_dim,
                     0,
-                    self.kv_pool.buffer(),
-                    &session.page_table_buf,
                     rows,
+                    q_stride,
                     start_pos,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    0.0,
+                    self.options.round_qk_bf16,
                 )?;
 
-                let kv_len = start_pos + rows;
-                if rows == 1 && kv_len >= 512 && tc.head_dim.is_multiple_of(128) {
-                    let splits = (kv_len / 256).clamp(2, 16);
-                    let chunk = kv_len.div_ceil(splits);
-                    let split_shape = AttentionSplitShape {
-                        tokens: rows,
-                        qheads: tc.num_attention_heads,
-                        head_dim: tc.head_dim,
-                        kv_heads: tc.num_key_value_heads,
-                        offset: start_pos,
-                        capacity: session.max_context,
-                        scale: tc.attn_scale(),
-                        splits,
-                        chunk,
-                    };
-                    encode_attention_split_online_paged(
+                if fused {
+                    let k_off = q_dim * size_of::<f32>();
+                    let k_view = self.device.buffer_view(
+                        &self.scratch.qkvg_out,
+                        k_off,
+                        self.scratch.qkvg_out.len() - k_off,
+                    )?;
+                    encode_k_rmsnorm_unit_scale_rope_paged(
+                        enc,
+                        layout,
+                        &k_view,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        None,
+                        PagedKUnitNormArgs {
+                            attn_layer: global_ord,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim: 0,
+                            tokens: rows,
+                            src_row_stride: qkvg_dim,
+                            start_pos,
+                            eps: tc.rms_norm_eps,
+                            scale: 1.0,
+                            rope_theta: 0.0,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    encode_cache_write_v_paged_strided(
                         enc,
                         layout,
                         global_ord,
-                        split_shape,
-                        &self.scratch.q,
+                        &self.scratch.qkvg_out,
+                        0,
+                        qkvg_dim,
+                        q_dim + kv_dim,
                         self.kv_pool.buffer(),
                         &session.page_table_buf,
-                        &self.scratch.split_partial,
-                        &self.scratch.split_meta,
-                    )?;
-                    encode_attention_combine(
-                        enc,
-                        split_shape,
-                        &self.scratch.split_partial,
-                        &self.scratch.split_meta,
-                        &self.scratch.attn_out,
+                        rows,
+                        start_pos,
                     )?;
                 } else {
-                    let shape = AttentionShape {
-                        tokens: rows,
-                        qheads: tc.num_attention_heads,
-                        head_dim: tc.head_dim,
-                        kv_heads: tc.num_key_value_heads,
-                        offset: start_pos,
-                        capacity: session.max_context,
-                        scale: tc.attn_scale(),
-                    };
-                    encode_attention_paged(
+                    encode_k_rmsnorm_unit_scale_rope_paged(
+                        enc,
+                        layout,
+                        &self.scratch.k_fallback,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        None,
+                        PagedKUnitNormArgs {
+                            attn_layer: global_ord,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim: 0,
+                            tokens: rows,
+                            src_row_stride: kv_dim,
+                            start_pos,
+                            eps: tc.rms_norm_eps,
+                            scale: 1.0,
+                            rope_theta: 0.0,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    encode_cache_write_v_paged(
                         enc,
                         layout,
                         global_ord,
-                        shape,
-                        &self.scratch.q,
+                        &self.scratch.v_fallback,
+                        0,
                         self.kv_pool.buffer(),
                         &session.page_table_buf,
-                        &self.scratch.attn_out,
+                        rows,
+                        start_pos,
                     )?;
                 }
 
-                // Gated attention output: `attn_out = attn_out * sigmoid(gate)`.
-                enc.bind(0, &self.scratch.attn_out);
-                enc.bind(1, &self.scratch.gate);
-                enc.bind(2, &self.scratch.attn_out);
-                enc.dispatch(MUL_SIGMOID_KERNEL, rows * tc.q_dim(), 1, 1)?;
+                self.encode_global_attn_causal_single(
+                    enc,
+                    global_ord,
+                    session,
+                    start_pos,
+                    rows,
+                    &q_buf,
+                    &self.scratch.attn_out,
+                )?;
+
+                let (gate_src, gate_stride, gate_col_off) = if fused {
+                    (&self.scratch.qkvg_out, qkvg_dim, q_dim + 2 * kv_dim)
+                } else {
+                    (&self.scratch.gate_fallback, q_dim, 0usize)
+                };
+                if o_f16 {
+                    encode_mul_sigmoid_strided_to_f16(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.linear_act,
+                        rows,
+                        q_dim,
+                        o_padded_rows,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                    o_input_is_f16 = true;
+                } else {
+                    encode_mul_sigmoid_strided_f32(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.attn_out,
+                        rows,
+                        q_dim,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                }
             }
         }
 
-        // `o_proj` -> disjoint `sub_out`, then fused `post_attention_layernorm (1e-8) + residual + pre_feedforward_layernorm (1e-5)`.
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.hidden_size, tc.q_dim()),
-            &self.scratch.attn_out,
-            layer.o_proj.as_linear_weight(),
-            &self.scratch.sub_out,
-            ls,
-        )?;
-        encode_rmsnorm_post_add_prenorm_f32(
-            enc,
-            &self.scratch.residual_x,
-            &self.scratch.sub_out,
-            &layer.post_attention_layernorm,
-            &layer.pre_feedforward_layernorm,
-            &self.scratch.normed,
-            tc.hidden_size,
-            rows,
-            tc.post_norm_eps,
-            tc.rms_norm_eps,
-        )
+        self.encode_post_attn_o_proj_and_norm(enc, layer, rows, o_input_is_f16, force_f32_mlp)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1840,72 +3175,88 @@ impl MuseGlimmerModel {
         anc_masks: &[u32],
     ) -> Result<(), GpuError> {
         let tc = &self.config.text_config;
-        let ls = self.scratch.linear_scratch();
-
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.q_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.q_proj.as_linear_weight(),
-            &self.scratch.q,
-            ls,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.kv_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.k_proj.as_linear_weight(),
-            &self.scratch.k,
-            ls,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.kv_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.v_proj.as_linear_weight(),
-            &self.scratch.v,
-            ls,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.q_dim(), tc.hidden_size),
-            &self.scratch.normed,
-            layer.gate_proj.as_linear_weight(),
-            &self.scratch.gate,
-            ls,
-        )?;
+        let q_dim = tc.q_dim();
+        let kv_dim = tc.kv_dim();
+        let qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        let fused = matches!(layer.qkvg, AttnQkvgWeights::Fused(_));
+        let input_is_f16 = layer.qkvg.accepts_raw_f16(enc, rows);
+        self.encode_qkvg_proj(enc, layer, rows, input_is_f16)?;
 
         let rotary_dim = match layer.layer_type {
             MuseGlimmerLayerType::SlidingAttention => tc.head_dim,
             MuseGlimmerLayerType::FullAttention => 0,
         };
+        let o_f16 = weight_accepts_raw_f16(enc, &layer.o_proj, rows);
+        let o_padded_rows = raw_f16_padded_rows(rows);
 
-        encode_qk_rmsnorm_unit_scale_rope_f32(
-            enc,
-            &self.scratch.q,
-            Some(depths_buf),
-            tc.num_attention_heads,
-            tc.head_dim,
-            rotary_dim,
-            rows,
-            tc.q_dim(),
-            start_pos,
-            tc.rms_norm_eps,
-            tc.qk_scale_factor,
-            layer.rope_theta,
-            self.options.round_qk_bf16,
-        )?;
-
+        let mut o_input_is_f16 = false;
         match layer.layer_type {
             MuseGlimmerLayerType::SlidingAttention => {
+                let (q_buf, k_buf, v_buf, gate_buf, q_stride, kv_stride, gate_stride, gate_col_off) =
+                    if fused {
+                        let k_off = q_dim * size_of::<f32>();
+                        let v_off = (q_dim + kv_dim) * size_of::<f32>();
+                        let g_off = (q_dim + 2 * kv_dim) * size_of::<f32>();
+                        let total = self.scratch.qkvg_out.len();
+                        (
+                            self.scratch.qkvg_out.clone(),
+                            self.device.buffer_view(
+                                &self.scratch.qkvg_out,
+                                k_off,
+                                total - k_off,
+                            )?,
+                            self.device.buffer_view(
+                                &self.scratch.qkvg_out,
+                                v_off,
+                                total - v_off,
+                            )?,
+                            self.device.buffer_view(
+                                &self.scratch.qkvg_out,
+                                g_off,
+                                total - g_off,
+                            )?,
+                            qkvg_dim,
+                            qkvg_dim,
+                            qkvg_dim,
+                            q_dim + 2 * kv_dim,
+                        )
+                    } else {
+                        (
+                            self.scratch.q_contig.clone(),
+                            self.scratch.k_fallback.clone(),
+                            self.scratch.v_fallback.clone(),
+                            self.scratch.gate_fallback.clone(),
+                            q_dim,
+                            kv_dim,
+                            q_dim,
+                            0usize,
+                        )
+                    };
+
+                encode_qk_rmsnorm_unit_scale_rope_f32(
+                    enc,
+                    &q_buf,
+                    Some(depths_buf),
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    rotary_dim,
+                    rows,
+                    q_stride,
+                    start_pos,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    layer.rope_theta,
+                    self.options.round_qk_bf16,
+                )?;
+
                 let local_ord = layer
                     .local_ordinal
                     .expect("sliding layer has local ordinal");
                 let ring = &session.swa_rings[local_ord];
                 encode_kv_rmsnorm_unit_scale_rope_ring(
                     enc,
-                    &self.scratch.k,
-                    &self.scratch.v,
+                    &k_buf,
+                    &v_buf,
                     &ring.k_ring,
                     &ring.v_ring,
                     Some(depths_buf),
@@ -1915,8 +3266,8 @@ impl MuseGlimmerModel {
                         head_dim: tc.head_dim,
                         rotary_dim,
                         tokens: rows,
-                        k_src_row_stride: tc.kv_dim(),
-                        v_src_row_stride: tc.kv_dim(),
+                        k_src_row_stride: kv_stride,
+                        v_src_row_stride: kv_stride,
                         start_pos,
                         ring_capacity: session.swa_ring_capacity,
                         eps: tc.rms_norm_eps,
@@ -1934,120 +3285,1238 @@ impl MuseGlimmerModel {
                     start_pos,
                     window_size: tc.sliding_window,
                     ring_capacity: session.swa_ring_capacity,
-                    q_row_stride: tc.q_dim(),
-                    gate_row_stride: tc.q_dim(),
-                    out_row_stride: tc.q_dim(),
+                    q_row_stride: q_stride,
+                    gate_row_stride: gate_stride,
+                    out_row_stride: q_dim,
                     scale: tc.attn_scale(),
                     depths,
                     anc_masks,
                 };
-                if tc.head_dim == 128
+                // Wave-geometry auto-routing (matching `encode_swa_ring_attn_tree_auto_bf16`):
+                // Split-KV TensorOps at large KV (with direct gated F16 epilogue),
+                // 1-pass `swa_ring_attn_tree_bf16` at small L2-resident KV.
+                if rows >= 2
+                    && tc.head_dim == 128
                     && session.swa_dtype == SwaRingDtype::Bf16
                     && enc.supports_swa_attn_tensor()
                 {
-                    encode_swa_ring_attn_tree_tensor_hd128_bf16(
-                        enc,
-                        &self.scratch.q,
-                        &ring.k_ring,
-                        &ring.v_ring,
-                        Some(&self.scratch.gate),
-                        &self.scratch.attn_out,
-                        tree_args,
-                    )?;
+                    if let Some(splits) = swa_ring_tensor_tree_split_plan(
+                        tc.num_attention_heads,
+                        tc.num_key_value_heads,
+                        rows,
+                        start_pos,
+                        tc.sliding_window,
+                        SWA_RING_MAX_SPLITS,
+                    ) {
+                        let (partial, meta) = self.scratch.ensure_split_attn(
+                            &self.device,
+                            splits * rows * q_dim * size_of::<f32>(),
+                            splits * rows * tc.num_attention_heads * 2 * size_of::<f32>(),
+                        )?;
+                        let out_buf = if o_f16 {
+                            &self.scratch.linear_act
+                        } else {
+                            &self.scratch.attn_out
+                        };
+                        encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                            enc,
+                            &q_buf,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            Some(&gate_buf),
+                            &partial,
+                            &meta,
+                            out_buf,
+                            tree_args,
+                            splits,
+                            o_f16,
+                        )?;
+                        o_input_is_f16 = o_f16;
+                    } else {
+                        encode_swa_ring_attn_tree(
+                            enc,
+                            &q_buf,
+                            &ring.k_ring,
+                            &ring.v_ring,
+                            if o_f16 { None } else { Some(&gate_buf) },
+                            &self.scratch.attn_out,
+                            tree_args,
+                        )?;
+                        if o_f16 {
+                            let g_src = if fused {
+                                &self.scratch.qkvg_out
+                            } else {
+                                &self.scratch.gate_fallback
+                            };
+                            encode_mul_sigmoid_strided_to_f16(
+                                enc,
+                                &self.scratch.attn_out,
+                                g_src,
+                                &self.scratch.linear_act,
+                                rows,
+                                q_dim,
+                                o_padded_rows,
+                                q_dim,
+                                gate_stride,
+                                gate_col_off,
+                                q_dim,
+                            )?;
+                            o_input_is_f16 = true;
+                        }
+                    }
                 } else {
                     encode_swa_ring_attn_tree(
                         enc,
-                        &self.scratch.q,
+                        &q_buf,
                         &ring.k_ring,
                         &ring.v_ring,
-                        Some(&self.scratch.gate),
+                        if o_f16 { None } else { Some(&gate_buf) },
                         &self.scratch.attn_out,
                         tree_args,
                     )?;
+                    if o_f16 {
+                        let g_src = if fused {
+                            &self.scratch.qkvg_out
+                        } else {
+                            &self.scratch.gate_fallback
+                        };
+                        encode_mul_sigmoid_strided_to_f16(
+                            enc,
+                            &self.scratch.attn_out,
+                            g_src,
+                            &self.scratch.linear_act,
+                            rows,
+                            q_dim,
+                            o_padded_rows,
+                            q_dim,
+                            gate_stride,
+                            gate_col_off,
+                            q_dim,
+                        )?;
+                        o_input_is_f16 = true;
+                    }
                 }
             }
             MuseGlimmerLayerType::FullAttention => {
                 let global_ord = layer.global_ordinal.expect("full layer has global ordinal");
                 let layout = self.kv_pool.layout();
-                encode_k_rmsnorm_unit_scale_rope_paged(
-                    enc,
-                    layout,
-                    &self.scratch.k,
-                    self.kv_pool.buffer(),
-                    &session.page_table_buf,
-                    Some(depths_buf),
-                    PagedKUnitNormArgs {
-                        attn_layer: global_ord,
-                        num_kv_heads: tc.num_key_value_heads,
-                        head_dim: tc.head_dim,
-                        rotary_dim: 0,
-                        tokens: rows,
-                        src_row_stride: tc.kv_dim(),
-                        start_pos,
-                        eps: tc.rms_norm_eps,
-                        scale: 1.0,
-                        rope_theta: 0.0,
-                        round_bf16: self.options.round_qk_bf16,
-                    },
-                )?;
-                encode_cache_write_v_paged(
-                    enc,
-                    layout,
-                    global_ord,
-                    &self.scratch.v,
-                    0,
-                    self.kv_pool.buffer(),
-                    &session.page_table_buf,
-                    rows,
-                    start_pos,
-                )?;
-                // Note: linear-chain speculative drafts (`anc_masks[i] == (1 << (i+1)) - 1`) match causal paged attention directly.
-                let shape = AttentionShape {
-                    tokens: rows,
-                    qheads: tc.num_attention_heads,
-                    head_dim: tc.head_dim,
-                    kv_heads: tc.num_key_value_heads,
-                    offset: start_pos,
-                    capacity: session.max_context,
-                    scale: tc.attn_scale(),
+                let (q_buf, q_stride) = if fused && rows == 1 {
+                    (self.scratch.qkvg_out.clone(), qkvg_dim)
+                } else {
+                    if fused {
+                        encode_split_rows_5way_f32(
+                            enc,
+                            &self.scratch.qkvg_out,
+                            rows,
+                            &[
+                                (&self.scratch.q_contig, q_dim),
+                                (&self.scratch.k_fallback, 2 * kv_dim),
+                                (&self.scratch.gate_fallback, q_dim),
+                            ],
+                        )?;
+                    }
+                    (self.scratch.q_contig.clone(), q_dim)
                 };
-                encode_attention_paged(
+
+                encode_qk_rmsnorm_unit_scale_rope_f32(
                     enc,
-                    layout,
+                    &q_buf,
+                    Some(depths_buf),
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    0,
+                    rows,
+                    q_stride,
+                    start_pos,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    0.0,
+                    self.options.round_qk_bf16,
+                )?;
+
+                if fused {
+                    let k_off = q_dim * size_of::<f32>();
+                    let k_view = self.device.buffer_view(
+                        &self.scratch.qkvg_out,
+                        k_off,
+                        self.scratch.qkvg_out.len() - k_off,
+                    )?;
+                    encode_k_rmsnorm_unit_scale_rope_paged(
+                        enc,
+                        layout,
+                        &k_view,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        Some(depths_buf),
+                        PagedKUnitNormArgs {
+                            attn_layer: global_ord,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim: 0,
+                            tokens: rows,
+                            src_row_stride: qkvg_dim,
+                            start_pos,
+                            eps: tc.rms_norm_eps,
+                            scale: 1.0,
+                            rope_theta: 0.0,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    encode_cache_write_v_paged_strided(
+                        enc,
+                        layout,
+                        global_ord,
+                        &self.scratch.qkvg_out,
+                        0,
+                        qkvg_dim,
+                        q_dim + kv_dim,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        rows,
+                        start_pos,
+                    )?;
+                } else {
+                    encode_k_rmsnorm_unit_scale_rope_paged(
+                        enc,
+                        layout,
+                        &self.scratch.k_fallback,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        Some(depths_buf),
+                        PagedKUnitNormArgs {
+                            attn_layer: global_ord,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim: 0,
+                            tokens: rows,
+                            src_row_stride: kv_dim,
+                            start_pos,
+                            eps: tc.rms_norm_eps,
+                            scale: 1.0,
+                            rope_theta: 0.0,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    encode_cache_write_v_paged(
+                        enc,
+                        layout,
+                        global_ord,
+                        &self.scratch.v_fallback,
+                        0,
+                        self.kv_pool.buffer(),
+                        &session.page_table_buf,
+                        rows,
+                        start_pos,
+                    )?;
+                }
+
+                // Invariant A: arbitrary `anc_masks` across all 13 global NoPE layers!
+                self.encode_global_attn_tree_single(
+                    enc,
                     global_ord,
-                    shape,
-                    &self.scratch.q,
-                    self.kv_pool.buffer(),
-                    &session.page_table_buf,
+                    session,
+                    start_pos,
+                    rows,
+                    anc_masks,
+                    &q_buf,
                     &self.scratch.attn_out,
                 )?;
-                enc.bind(0, &self.scratch.attn_out);
-                enc.bind(1, &self.scratch.gate);
-                enc.bind(2, &self.scratch.attn_out);
-                enc.dispatch(MUL_SIGMOID_KERNEL, rows * tc.q_dim(), 1, 1)?;
+
+                let (gate_src, gate_stride, gate_col_off) = if fused {
+                    (&self.scratch.qkvg_out, qkvg_dim, q_dim + 2 * kv_dim)
+                } else {
+                    (&self.scratch.gate_fallback, q_dim, 0usize)
+                };
+                if o_f16 {
+                    encode_mul_sigmoid_strided_to_f16(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.linear_act,
+                        rows,
+                        q_dim,
+                        o_padded_rows,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                    o_input_is_f16 = true;
+                } else {
+                    encode_mul_sigmoid_strided_f32(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.attn_out,
+                        rows,
+                        q_dim,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                }
             }
         }
 
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.hidden_size, tc.q_dim()),
-            &self.scratch.attn_out,
-            layer.o_proj.as_linear_weight(),
-            &self.scratch.sub_out,
-            ls,
-        )?;
-        encode_rmsnorm_post_add_prenorm_f32(
-            enc,
-            &self.scratch.residual_x,
-            &self.scratch.sub_out,
-            &layer.post_attention_layernorm,
-            &layer.pre_feedforward_layernorm,
-            &self.scratch.normed,
-            tc.hidden_size,
-            rows,
-            tc.post_norm_eps,
-            tc.rms_norm_eps,
-        )
+        self.encode_post_attn_o_proj_and_norm(enc, layer, rows, o_input_is_f16, false)
+    }
+
+    fn encode_layer_attn_decode_batch(
+        &self,
+        enc: &Encoder<'_>,
+        layer: &DecoderLayerGpuWeights,
+        lanes: &[(&mut MuseGlimmerSession, u32)],
+        start_positions: &[usize],
+    ) -> Result<(), GpuError> {
+        let rows = lanes.len();
+        let tc = &self.config.text_config;
+        let q_dim = tc.q_dim();
+        let kv_dim = tc.kv_dim();
+        let qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        let fused = matches!(layer.qkvg, AttnQkvgWeights::Fused(_));
+        let input_is_f16 = layer.qkvg.accepts_raw_f16(enc, rows);
+        self.encode_qkvg_proj(enc, layer, rows, input_is_f16)?;
+
+        let rotary_dim = match layer.layer_type {
+            MuseGlimmerLayerType::SlidingAttention => tc.head_dim,
+            MuseGlimmerLayerType::FullAttention => 0,
+        };
+        let o_f16 = weight_accepts_raw_f16(enc, &layer.o_proj, rows);
+        let o_padded_rows = raw_f16_padded_rows(rows);
+
+        let mut o_input_is_f16 = false;
+        match layer.layer_type {
+            MuseGlimmerLayerType::SlidingAttention => {
+                let (q_all, q_stride, gate_src, gate_stride, gate_col_off) = if fused {
+                    (
+                        &self.scratch.qkvg_out,
+                        qkvg_dim,
+                        &self.scratch.qkvg_out,
+                        qkvg_dim,
+                        q_dim + 2 * kv_dim,
+                    )
+                } else {
+                    (
+                        &self.scratch.q_contig,
+                        q_dim,
+                        &self.scratch.gate_fallback,
+                        q_dim,
+                        0usize,
+                    )
+                };
+                // Single batched dispatch across all `L` lanes using per-lane absolute positions!
+                encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                    enc,
+                    q_all,
+                    &self.scratch.positions,
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    rotary_dim,
+                    rows,
+                    q_stride,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    layer.rope_theta,
+                    self.options.round_qk_bf16,
+                )?;
+
+                let local_ord = layer
+                    .local_ordinal
+                    .expect("sliding layer has local ordinal");
+                for (l, ((session, _), &start_pos)) in
+                    lanes.iter().zip(start_positions.iter()).enumerate()
+                {
+                    let ring = &session.swa_rings[local_ord];
+                    let (q_l, k_l, v_l, g_l, kv_stride) = if fused {
+                        let row_base = l * qkvg_dim * size_of::<f32>();
+                        let total = self.scratch.qkvg_out.len();
+                        let q_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            row_base,
+                            total - row_base,
+                        )?;
+                        let k_off = row_base + q_dim * size_of::<f32>();
+                        let k_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            k_off,
+                            total - k_off,
+                        )?;
+                        let v_off = row_base + (q_dim + kv_dim) * size_of::<f32>();
+                        let v_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            v_off,
+                            total - v_off,
+                        )?;
+                        let g_off = row_base + (q_dim + 2 * kv_dim) * size_of::<f32>();
+                        let g_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            g_off,
+                            total - g_off,
+                        )?;
+                        (q_v, k_v, v_v, g_v, qkvg_dim)
+                    } else {
+                        let q_v = self.device.buffer_view(
+                            &self.scratch.q_contig,
+                            l * q_dim * size_of::<f32>(),
+                            q_dim * size_of::<f32>(),
+                        )?;
+                        let k_v = self.device.buffer_view(
+                            &self.scratch.k_fallback,
+                            l * kv_dim * size_of::<f32>(),
+                            kv_dim * size_of::<f32>(),
+                        )?;
+                        let v_v = self.device.buffer_view(
+                            &self.scratch.v_fallback,
+                            l * kv_dim * size_of::<f32>(),
+                            kv_dim * size_of::<f32>(),
+                        )?;
+                        let g_v = self.device.buffer_view(
+                            &self.scratch.gate_fallback,
+                            l * q_dim * size_of::<f32>(),
+                            q_dim * size_of::<f32>(),
+                        )?;
+                        (q_v, k_v, v_v, g_v, kv_dim)
+                    };
+                    let out_l = self.device.buffer_view(
+                        &self.scratch.attn_out,
+                        l * q_dim * size_of::<f32>(),
+                        q_dim * size_of::<f32>(),
+                    )?;
+                    encode_kv_rmsnorm_unit_scale_rope_ring(
+                        enc,
+                        &k_l,
+                        &v_l,
+                        &ring.k_ring,
+                        &ring.v_ring,
+                        None,
+                        SwaRingKvPrepArgs {
+                            dtype: session.swa_dtype,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            tokens: 1,
+                            k_src_row_stride: kv_stride,
+                            v_src_row_stride: kv_stride,
+                            start_pos,
+                            ring_capacity: session.swa_ring_capacity,
+                            eps: tc.rms_norm_eps,
+                            k_scale: 1.0,
+                            rope_theta: layer.rope_theta,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    encode_swa_ring_attn(
+                        enc,
+                        &q_l,
+                        &ring.k_ring,
+                        &ring.v_ring,
+                        if o_f16 { None } else { Some(&g_l) },
+                        &out_l,
+                        SwaRingAttnArgs {
+                            dtype: session.swa_dtype,
+                            num_q_heads: tc.num_attention_heads,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            tokens: 1,
+                            start_pos,
+                            window_size: tc.sliding_window,
+                            ring_capacity: session.swa_ring_capacity,
+                            q_row_stride: q_stride,
+                            gate_row_stride: gate_stride,
+                            out_row_stride: q_dim,
+                            scale: tc.attn_scale(),
+                        },
+                    )?;
+                }
+                if o_f16 {
+                    encode_mul_sigmoid_strided_to_f16(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.linear_act,
+                        rows,
+                        q_dim,
+                        o_padded_rows,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                    o_input_is_f16 = true;
+                }
+            }
+            MuseGlimmerLayerType::FullAttention => {
+                let global_ord = layer.global_ordinal.expect("full layer has global ordinal");
+                let layout = self.kv_pool.layout();
+                let (q_all, q_stride) = if fused && rows == 1 {
+                    (self.scratch.qkvg_out.clone(), qkvg_dim)
+                } else {
+                    if fused {
+                        encode_split_rows_5way_f32(
+                            enc,
+                            &self.scratch.qkvg_out,
+                            rows,
+                            &[
+                                (&self.scratch.q_contig, q_dim),
+                                (&self.scratch.k_fallback, 2 * kv_dim),
+                                (&self.scratch.gate_fallback, q_dim),
+                            ],
+                        )?;
+                    }
+                    (self.scratch.q_contig.clone(), q_dim)
+                };
+                encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                    enc,
+                    &q_all,
+                    &self.scratch.positions,
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    0,
+                    rows,
+                    q_stride,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    0.0,
+                    self.options.round_qk_bf16,
+                )?;
+
+                // Write K/V per lane into `KvPagePool`.
+                for (l, ((session, _), &start_pos)) in
+                    lanes.iter().zip(start_positions.iter()).enumerate()
+                {
+                    if fused {
+                        let k_off = (l * qkvg_dim + q_dim) * size_of::<f32>();
+                        let k_view = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            k_off,
+                            self.scratch.qkvg_out.len() - k_off,
+                        )?;
+                        encode_k_rmsnorm_unit_scale_rope_paged(
+                            enc,
+                            layout,
+                            &k_view,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            None,
+                            PagedKUnitNormArgs {
+                                attn_layer: global_ord,
+                                num_kv_heads: tc.num_key_value_heads,
+                                head_dim: tc.head_dim,
+                                rotary_dim: 0,
+                                tokens: 1,
+                                src_row_stride: qkvg_dim,
+                                start_pos,
+                                eps: tc.rms_norm_eps,
+                                scale: 1.0,
+                                rope_theta: 0.0,
+                                round_bf16: self.options.round_qk_bf16,
+                            },
+                        )?;
+                        encode_cache_write_v_paged_strided(
+                            enc,
+                            layout,
+                            global_ord,
+                            &self.scratch.qkvg_out,
+                            l * qkvg_dim * size_of::<f32>(),
+                            qkvg_dim,
+                            q_dim + kv_dim,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            1,
+                            start_pos,
+                        )?;
+                    } else {
+                        let k_view = self.device.buffer_view(
+                            &self.scratch.k_fallback,
+                            l * kv_dim * size_of::<f32>(),
+                            kv_dim * size_of::<f32>(),
+                        )?;
+                        encode_k_rmsnorm_unit_scale_rope_paged(
+                            enc,
+                            layout,
+                            &k_view,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            None,
+                            PagedKUnitNormArgs {
+                                attn_layer: global_ord,
+                                num_kv_heads: tc.num_key_value_heads,
+                                head_dim: tc.head_dim,
+                                rotary_dim: 0,
+                                tokens: 1,
+                                src_row_stride: kv_dim,
+                                start_pos,
+                                eps: tc.rms_norm_eps,
+                                scale: 1.0,
+                                rope_theta: 0.0,
+                                round_bf16: self.options.round_qk_bf16,
+                            },
+                        )?;
+                        encode_cache_write_v_paged(
+                            enc,
+                            layout,
+                            global_ord,
+                            &self.scratch.v_fallback,
+                            l * kv_dim * size_of::<f32>(),
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            1,
+                            start_pos,
+                        )?;
+                    }
+                }
+
+                // Overlapped `stage_at` + `combine_at` when all lanes qualify for Apple10 decode Split-KV!
+                let shapes: Vec<AttentionShape> = lanes
+                    .iter()
+                    .zip(start_positions.iter())
+                    .map(|((session, _), &start_pos)| AttentionShape {
+                        tokens: 1,
+                        qheads: tc.num_attention_heads,
+                        head_dim: tc.head_dim,
+                        kv_heads: tc.num_key_value_heads,
+                        offset: start_pos,
+                        capacity: session.max_context,
+                        scale: tc.attn_scale(),
+                    })
+                    .collect();
+                let all_split_decode = enc.supports_w4a8_mxu()
+                    && shapes
+                        .iter()
+                        .all(|&s| uses_attention_decode_tensor_paged_split(layout, s));
+
+                if all_split_decode {
+                    let mut plans = Vec::with_capacity(rows);
+                    let mut p_offs = Vec::with_capacity(rows);
+                    let mut m_offs = Vec::with_capacity(rows);
+                    let mut p_total = 0usize;
+                    let mut m_total = 0usize;
+                    for &s in &shapes {
+                        let plan = tensor_split_decode_attn_plan(layout, s)?;
+                        p_offs.push(p_total);
+                        m_offs.push(m_total);
+                        p_total += plan.partial_bytes;
+                        m_total += plan.meta_bytes;
+                        plans.push(plan);
+                    }
+                    let (partial, meta) =
+                        self.scratch
+                            .ensure_split_attn(&self.device, p_total, m_total)?;
+                    for (l, ((session, _), &s)) in lanes.iter().zip(shapes.iter()).enumerate() {
+                        let q_off = if rows == 1 {
+                            0
+                        } else {
+                            l * q_dim * size_of::<f32>()
+                        };
+                        encode_attention_decode_tensor_paged_split_stage_at(
+                            enc,
+                            layout,
+                            global_ord,
+                            s,
+                            &q_all,
+                            q_off,
+                            self.kv_pool.buffer(),
+                            &session.page_table_buf,
+                            0,
+                            &partial,
+                            p_offs[l],
+                            &meta,
+                            m_offs[l],
+                        )?;
+                    }
+                    for (l, (&s, &plan)) in shapes.iter().zip(plans.iter()).enumerate() {
+                        encode_attention_tensor_split_combine_at(
+                            enc,
+                            layout,
+                            global_ord,
+                            s,
+                            plan,
+                            &partial,
+                            p_offs[l],
+                            &meta,
+                            m_offs[l],
+                            &self.scratch.attn_out,
+                            l * q_dim * size_of::<f32>(),
+                        )?;
+                    }
+                } else {
+                    for (l, ((session, _), &start_pos)) in
+                        lanes.iter().zip(start_positions.iter()).enumerate()
+                    {
+                        let q_l = if rows == 1 {
+                            q_all.clone()
+                        } else {
+                            self.device.buffer_view(
+                                &q_all,
+                                l * q_dim * size_of::<f32>(),
+                                q_dim * size_of::<f32>(),
+                            )?
+                        };
+                        let out_l = self.device.buffer_view(
+                            &self.scratch.attn_out,
+                            l * q_dim * size_of::<f32>(),
+                            q_dim * size_of::<f32>(),
+                        )?;
+                        self.encode_global_attn_causal_single(
+                            enc, global_ord, session, start_pos, 1, &q_l, &out_l,
+                        )?;
+                    }
+                }
+
+                let (gate_src, gate_stride, gate_col_off) = if fused {
+                    (&self.scratch.qkvg_out, qkvg_dim, q_dim + 2 * kv_dim)
+                } else {
+                    (&self.scratch.gate_fallback, q_dim, 0usize)
+                };
+                if o_f16 {
+                    encode_mul_sigmoid_strided_to_f16(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.linear_act,
+                        rows,
+                        q_dim,
+                        o_padded_rows,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                    o_input_is_f16 = true;
+                } else {
+                    encode_mul_sigmoid_strided_f32(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.attn_out,
+                        rows,
+                        q_dim,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                }
+            }
+        }
+
+        self.encode_post_attn_o_proj_and_norm(enc, layer, rows, o_input_is_f16, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_layer_attn_verify_lanes(
+        &self,
+        enc: &Encoder<'_>,
+        layer: &DecoderLayerGpuWeights,
+        lanes: &[MuseGlimmerVerifyLane<'_>],
+        start_positions: &[usize],
+        row_offsets: &[usize],
+        total_rows: usize,
+    ) -> Result<(), GpuError> {
+        let tc = &self.config.text_config;
+        let q_dim = tc.q_dim();
+        let kv_dim = tc.kv_dim();
+        let qkvg_dim = 2 * q_dim + 2 * kv_dim;
+        let fused = matches!(layer.qkvg, AttnQkvgWeights::Fused(_));
+        let input_is_f16 = layer.qkvg.accepts_raw_f16(enc, total_rows);
+        self.encode_qkvg_proj(enc, layer, total_rows, input_is_f16)?;
+
+        let rotary_dim = match layer.layer_type {
+            MuseGlimmerLayerType::SlidingAttention => tc.head_dim,
+            MuseGlimmerLayerType::FullAttention => 0,
+        };
+        let o_f16 = weight_accepts_raw_f16(enc, &layer.o_proj, total_rows);
+        let o_padded_rows = raw_f16_padded_rows(total_rows);
+
+        let mut o_input_is_f16 = false;
+        match layer.layer_type {
+            MuseGlimmerLayerType::SlidingAttention => {
+                let (q_all, q_stride, gate_src, gate_stride, gate_col_off) = if fused {
+                    (
+                        &self.scratch.qkvg_out,
+                        qkvg_dim,
+                        &self.scratch.qkvg_out,
+                        qkvg_dim,
+                        q_dim + 2 * kv_dim,
+                    )
+                } else {
+                    (
+                        &self.scratch.q_contig,
+                        q_dim,
+                        &self.scratch.gate_fallback,
+                        q_dim,
+                        0usize,
+                    )
+                };
+                encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                    enc,
+                    q_all,
+                    &self.scratch.positions,
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    rotary_dim,
+                    total_rows,
+                    q_stride,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    layer.rope_theta,
+                    self.options.round_qk_bf16,
+                )?;
+
+                let local_ord = layer
+                    .local_ordinal
+                    .expect("sliding layer has local ordinal");
+                let mut direct_single_f16 = false;
+                for (l, lane) in lanes.iter().enumerate() {
+                    let w = lane.token_ids.len();
+                    let row_off = row_offsets[l];
+                    let start_pos = start_positions[l];
+                    let ring = &lane.session.swa_rings[local_ord];
+                    let depths_view = self.device.buffer_view(
+                        &self.scratch.depths,
+                        row_off * size_of::<u32>(),
+                        std::mem::size_of_val(lane.depths),
+                    )?;
+                    let (q_l, k_l, v_l, g_l, kv_stride) = if fused {
+                        let row_base = row_off * qkvg_dim * size_of::<f32>();
+                        let total = self.scratch.qkvg_out.len();
+                        let q_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            row_base,
+                            total - row_base,
+                        )?;
+                        let k_off = row_base + q_dim * size_of::<f32>();
+                        let k_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            k_off,
+                            total - k_off,
+                        )?;
+                        let v_off = row_base + (q_dim + kv_dim) * size_of::<f32>();
+                        let v_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            v_off,
+                            total - v_off,
+                        )?;
+                        let g_off = row_base + (q_dim + 2 * kv_dim) * size_of::<f32>();
+                        let g_v = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            g_off,
+                            total - g_off,
+                        )?;
+                        (q_v, k_v, v_v, g_v, qkvg_dim)
+                    } else {
+                        let q_v = self.device.buffer_view(
+                            &self.scratch.q_contig,
+                            row_off * q_dim * size_of::<f32>(),
+                            w * q_dim * size_of::<f32>(),
+                        )?;
+                        let k_v = self.device.buffer_view(
+                            &self.scratch.k_fallback,
+                            row_off * kv_dim * size_of::<f32>(),
+                            w * kv_dim * size_of::<f32>(),
+                        )?;
+                        let v_v = self.device.buffer_view(
+                            &self.scratch.v_fallback,
+                            row_off * kv_dim * size_of::<f32>(),
+                            w * kv_dim * size_of::<f32>(),
+                        )?;
+                        let g_v = self.device.buffer_view(
+                            &self.scratch.gate_fallback,
+                            row_off * q_dim * size_of::<f32>(),
+                            w * q_dim * size_of::<f32>(),
+                        )?;
+                        (q_v, k_v, v_v, g_v, kv_dim)
+                    };
+                    let out_l = self.device.buffer_view(
+                        &self.scratch.attn_out,
+                        row_off * q_dim * size_of::<f32>(),
+                        w * q_dim * size_of::<f32>(),
+                    )?;
+                    encode_kv_rmsnorm_unit_scale_rope_ring(
+                        enc,
+                        &k_l,
+                        &v_l,
+                        &ring.k_ring,
+                        &ring.v_ring,
+                        Some(&depths_view),
+                        SwaRingKvPrepArgs {
+                            dtype: lane.session.swa_dtype,
+                            num_kv_heads: tc.num_key_value_heads,
+                            head_dim: tc.head_dim,
+                            rotary_dim,
+                            tokens: w,
+                            k_src_row_stride: kv_stride,
+                            v_src_row_stride: kv_stride,
+                            start_pos,
+                            ring_capacity: lane.session.swa_ring_capacity,
+                            eps: tc.rms_norm_eps,
+                            k_scale: 1.0,
+                            rope_theta: layer.rope_theta,
+                            round_bf16: self.options.round_qk_bf16,
+                        },
+                    )?;
+                    let tree_args = SwaRingTreeAttnArgs {
+                        dtype: lane.session.swa_dtype,
+                        num_q_heads: tc.num_attention_heads,
+                        num_kv_heads: tc.num_key_value_heads,
+                        head_dim: tc.head_dim,
+                        tokens: w,
+                        start_pos,
+                        window_size: tc.sliding_window,
+                        ring_capacity: lane.session.swa_ring_capacity,
+                        q_row_stride: q_stride,
+                        gate_row_stride: gate_stride,
+                        out_row_stride: q_dim,
+                        scale: tc.attn_scale(),
+                        depths: lane.depths,
+                        anc_masks: lane.anc_masks,
+                    };
+                    if w >= 2
+                        && tc.head_dim == 128
+                        && lane.session.swa_dtype == SwaRingDtype::Bf16
+                        && enc.supports_swa_attn_tensor()
+                    {
+                        if let Some(splits) = swa_ring_tensor_tree_split_plan(
+                            tc.num_attention_heads,
+                            tc.num_key_value_heads,
+                            w,
+                            start_pos,
+                            tc.sliding_window,
+                            SWA_RING_MAX_SPLITS,
+                        ) {
+                            let (partial, meta) = self.scratch.ensure_split_attn(
+                                &self.device,
+                                splits * w * q_dim * size_of::<f32>(),
+                                splits * w * tc.num_attention_heads * 2 * size_of::<f32>(),
+                            )?;
+                            if lanes.len() == 1 && o_f16 && o_padded_rows == total_rows {
+                                encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                                    enc,
+                                    &q_l,
+                                    &ring.k_ring,
+                                    &ring.v_ring,
+                                    Some(&g_l),
+                                    &partial,
+                                    &meta,
+                                    &self.scratch.linear_act,
+                                    tree_args,
+                                    splits,
+                                    true,
+                                )?;
+                                direct_single_f16 = true;
+                            } else {
+                                encode_swa_ring_attn_tree_split_tensor_hd128_bf16(
+                                    enc,
+                                    &q_l,
+                                    &ring.k_ring,
+                                    &ring.v_ring,
+                                    if o_f16 { None } else { Some(&g_l) },
+                                    &partial,
+                                    &meta,
+                                    &out_l,
+                                    tree_args,
+                                    splits,
+                                    false,
+                                )?;
+                            }
+                            continue;
+                        }
+                    }
+                    encode_swa_ring_attn_tree(
+                        enc,
+                        &q_l,
+                        &ring.k_ring,
+                        &ring.v_ring,
+                        if o_f16 { None } else { Some(&g_l) },
+                        &out_l,
+                        tree_args,
+                    )?;
+                }
+                if direct_single_f16 {
+                    o_input_is_f16 = true;
+                } else if o_f16 {
+                    encode_mul_sigmoid_strided_to_f16(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.linear_act,
+                        total_rows,
+                        q_dim,
+                        o_padded_rows,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                    o_input_is_f16 = true;
+                }
+            }
+            MuseGlimmerLayerType::FullAttention => {
+                let global_ord = layer.global_ordinal.expect("full layer has global ordinal");
+                let layout = self.kv_pool.layout();
+                let (q_all, q_stride) = if fused && total_rows == 1 {
+                    (self.scratch.qkvg_out.clone(), qkvg_dim)
+                } else {
+                    if fused {
+                        encode_split_rows_5way_f32(
+                            enc,
+                            &self.scratch.qkvg_out,
+                            total_rows,
+                            &[
+                                (&self.scratch.q_contig, q_dim),
+                                (&self.scratch.k_fallback, 2 * kv_dim),
+                                (&self.scratch.gate_fallback, q_dim),
+                            ],
+                        )?;
+                    }
+                    (self.scratch.q_contig.clone(), q_dim)
+                };
+                encode_qk_rmsnorm_unit_scale_rope_positions_f32(
+                    enc,
+                    &q_all,
+                    &self.scratch.positions,
+                    tc.num_attention_heads,
+                    tc.head_dim,
+                    0,
+                    total_rows,
+                    q_stride,
+                    tc.rms_norm_eps,
+                    tc.qk_scale_factor,
+                    0.0,
+                    self.options.round_qk_bf16,
+                )?;
+
+                for (l, lane) in lanes.iter().enumerate() {
+                    let w = lane.token_ids.len();
+                    let row_off = row_offsets[l];
+                    let start_pos = start_positions[l];
+                    let depths_view = self.device.buffer_view(
+                        &self.scratch.depths,
+                        row_off * size_of::<u32>(),
+                        std::mem::size_of_val(lane.depths),
+                    )?;
+                    if fused {
+                        let k_off = (row_off * qkvg_dim + q_dim) * size_of::<f32>();
+                        let k_view = self.device.buffer_view(
+                            &self.scratch.qkvg_out,
+                            k_off,
+                            self.scratch.qkvg_out.len() - k_off,
+                        )?;
+                        encode_k_rmsnorm_unit_scale_rope_paged(
+                            enc,
+                            layout,
+                            &k_view,
+                            self.kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            Some(&depths_view),
+                            PagedKUnitNormArgs {
+                                attn_layer: global_ord,
+                                num_kv_heads: tc.num_key_value_heads,
+                                head_dim: tc.head_dim,
+                                rotary_dim: 0,
+                                tokens: w,
+                                src_row_stride: qkvg_dim,
+                                start_pos,
+                                eps: tc.rms_norm_eps,
+                                scale: 1.0,
+                                rope_theta: 0.0,
+                                round_bf16: self.options.round_qk_bf16,
+                            },
+                        )?;
+                        encode_cache_write_v_paged_strided(
+                            enc,
+                            layout,
+                            global_ord,
+                            &self.scratch.qkvg_out,
+                            row_off * qkvg_dim * size_of::<f32>(),
+                            qkvg_dim,
+                            q_dim + kv_dim,
+                            self.kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            w,
+                            start_pos,
+                        )?;
+                    } else {
+                        let k_view = self.device.buffer_view(
+                            &self.scratch.k_fallback,
+                            row_off * kv_dim * size_of::<f32>(),
+                            w * kv_dim * size_of::<f32>(),
+                        )?;
+                        encode_k_rmsnorm_unit_scale_rope_paged(
+                            enc,
+                            layout,
+                            &k_view,
+                            self.kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            Some(&depths_view),
+                            PagedKUnitNormArgs {
+                                attn_layer: global_ord,
+                                num_kv_heads: tc.num_key_value_heads,
+                                head_dim: tc.head_dim,
+                                rotary_dim: 0,
+                                tokens: w,
+                                src_row_stride: kv_dim,
+                                start_pos,
+                                eps: tc.rms_norm_eps,
+                                scale: 1.0,
+                                rope_theta: 0.0,
+                                round_bf16: self.options.round_qk_bf16,
+                            },
+                        )?;
+                        encode_cache_write_v_paged(
+                            enc,
+                            layout,
+                            global_ord,
+                            &self.scratch.v_fallback,
+                            row_off * kv_dim * size_of::<f32>(),
+                            self.kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            w,
+                            start_pos,
+                        )?;
+                    }
+                }
+
+                // Overlapped Split-KV tree attention across all lanes when eligible on Apple10 Metal 4!
+                let shapes: Vec<AttentionShape> = lanes
+                    .iter()
+                    .zip(start_positions.iter())
+                    .map(|(lane, &start_pos)| AttentionShape {
+                        tokens: lane.token_ids.len(),
+                        qheads: tc.num_attention_heads,
+                        head_dim: tc.head_dim,
+                        kv_heads: tc.num_key_value_heads,
+                        offset: start_pos,
+                        capacity: lane.session.max_context,
+                        scale: tc.attn_scale(),
+                    })
+                    .collect();
+                let all_split_tree = self.options.activation_format != ActivationFormat::Fp32
+                    && enc.supports_w4a8_mxu()
+                    && shapes
+                        .iter()
+                        .all(|&s| uses_attention_prefill_tensor_paged_split_tree(layout, s));
+
+                if all_split_tree {
+                    let mut plans = Vec::with_capacity(lanes.len());
+                    let mut p_offs = Vec::with_capacity(lanes.len());
+                    let mut m_offs = Vec::with_capacity(lanes.len());
+                    let mut p_total = 0usize;
+                    let mut m_total = 0usize;
+                    for &s in &shapes {
+                        let plan = tensor_split_attn_plan(layout, s)?;
+                        p_offs.push(p_total);
+                        m_offs.push(m_total);
+                        p_total += plan.partial_bytes;
+                        m_total += plan.meta_bytes;
+                        plans.push(plan);
+                    }
+                    let (partial, meta) =
+                        self.scratch
+                            .ensure_split_attn(&self.device, p_total, m_total)?;
+                    for (l, (lane, &s)) in lanes.iter().zip(shapes.iter()).enumerate() {
+                        encode_attention_prefill_tensor_paged_split_tree_stage_at(
+                            enc,
+                            layout,
+                            global_ord,
+                            s,
+                            lane.anc_masks,
+                            &q_all,
+                            row_offsets[l] * q_dim * size_of::<f32>(),
+                            self.kv_pool.buffer(),
+                            &lane.session.page_table_buf,
+                            0,
+                            &partial,
+                            p_offs[l],
+                            &meta,
+                            m_offs[l],
+                        )?;
+                    }
+                    for (l, (&s, &plan)) in shapes.iter().zip(plans.iter()).enumerate() {
+                        encode_attention_tensor_split_combine_at(
+                            enc,
+                            layout,
+                            global_ord,
+                            s,
+                            plan,
+                            &partial,
+                            p_offs[l],
+                            &meta,
+                            m_offs[l],
+                            &self.scratch.attn_out,
+                            row_offsets[l] * q_dim * size_of::<f32>(),
+                        )?;
+                    }
+                } else {
+                    for (l, lane) in lanes.iter().enumerate() {
+                        let w = lane.token_ids.len();
+                        let row_off = row_offsets[l];
+                        let q_l = if total_rows == 1 {
+                            q_all.clone()
+                        } else {
+                            self.device.buffer_view(
+                                &q_all,
+                                row_off * q_dim * size_of::<f32>(),
+                                w * q_dim * size_of::<f32>(),
+                            )?
+                        };
+                        let out_l = self.device.buffer_view(
+                            &self.scratch.attn_out,
+                            row_off * q_dim * size_of::<f32>(),
+                            w * q_dim * size_of::<f32>(),
+                        )?;
+                        self.encode_global_attn_tree_single(
+                            enc,
+                            global_ord,
+                            lane.session,
+                            start_positions[l],
+                            w,
+                            lane.anc_masks,
+                            &q_l,
+                            &out_l,
+                        )?;
+                    }
+                }
+
+                let (gate_src, gate_stride, gate_col_off) = if fused {
+                    (&self.scratch.qkvg_out, qkvg_dim, q_dim + 2 * kv_dim)
+                } else {
+                    (&self.scratch.gate_fallback, q_dim, 0usize)
+                };
+                if o_f16 {
+                    encode_mul_sigmoid_strided_to_f16(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.linear_act,
+                        total_rows,
+                        q_dim,
+                        o_padded_rows,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                    o_input_is_f16 = true;
+                } else {
+                    encode_mul_sigmoid_strided_f32(
+                        enc,
+                        &self.scratch.attn_out,
+                        gate_src,
+                        &self.scratch.attn_out,
+                        total_rows,
+                        q_dim,
+                        q_dim,
+                        gate_stride,
+                        gate_col_off,
+                        q_dim,
+                    )?;
+                }
+            }
+        }
+
+        self.encode_post_attn_o_proj_and_norm(enc, layer, total_rows, o_input_is_f16, false)
     }
 
     fn encode_layer_mlp_pure_gpu(
@@ -2059,62 +4528,316 @@ impl MuseGlimmerModel {
         capture: Option<&MuseGlimmerCapturePlan>,
     ) -> Result<(), GpuError> {
         let tc = &self.config.text_config;
+        let h = tc.hidden_size;
+        let inter = tc.intermediate_size;
         let ls = self.scratch.linear_scratch();
 
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.intermediate_size, tc.hidden_size),
-            &self.scratch.normed,
-            layer.mlp_gate_proj.as_linear_weight(),
-            &self.scratch.mlp_gate,
-            ls,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.intermediate_size, tc.hidden_size),
-            &self.scratch.normed,
-            layer.mlp_up_proj.as_linear_weight(),
-            &self.scratch.mlp_up,
-            ls,
-        )?;
-        encode_swiglu(
-            enc,
-            &self.scratch.mlp_gate,
-            &self.scratch.mlp_up,
-            &self.scratch.mlp_gate,
-            rows,
-            tc.intermediate_size,
-        )
-        .map_err(|e| GpuError::Encode(e.to_string()))?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(rows, tc.hidden_size, tc.intermediate_size),
-            &self.scratch.mlp_gate,
-            layer.mlp_down_proj.as_linear_weight(),
-            &self.scratch.sub_out,
-            ls,
-        )?;
+        // Dispatch FFN into disjoint `self.scratch.sub_out` (`MxuEpilogue::F32` only;
+        // NEVER fuse residual add before `eps = 1e-8` sandwich post_feedforward_layernorm!).
+        if let Some(mxu) = layer
+            .mlp
+            .mxu
+            .as_ref()
+            .filter(|_| self.options.activation_format != ActivationFormat::Fp32)
+        {
+            if rows == 1 {
+                // `M = 1`: MXU GEMV on concatenated `gate_up` -> `swiglu_concat_f32` -> MXU GEMV on `down`.
+                encode_q4_gemv_mxu(
+                    enc,
+                    1,
+                    h,
+                    &self.scratch.normed,
+                    &mxu.gate_up,
+                    &self.scratch.mlp_gate,
+                    2 * inter,
+                    None,
+                    MxuEpilogue::F32,
+                )?;
+                encode_swiglu_concat_f32(
+                    enc,
+                    1,
+                    inter,
+                    &self.scratch.mlp_gate,
+                    &self.scratch.mlp_up,
+                )
+                .map_err(|e| GpuError::Encode(e.to_string()))?;
+                encode_q4_gemv_mxu(
+                    enc,
+                    1,
+                    inter,
+                    &self.scratch.mlp_up,
+                    &mxu.down,
+                    &self.scratch.sub_out,
+                    h,
+                    None,
+                    MxuEpilogue::F32,
+                )?;
+            } else {
+                let spread_k = rows <= 32 && (inter >= 12288 || h >= 12288);
+                match self.options.activation_format {
+                    ActivationFormat::Bf16 => {
+                        if rows <= 16 {
+                            encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+                                enc,
+                                rows,
+                                inter,
+                                h,
+                                &self.scratch.linear_act,
+                                &self.scratch.linear_mxu_or_w4a8_scales,
+                                &mxu.gate_up,
+                                &self.scratch.mlp_up,
+                                &self.scratch.mlp_mid_scales,
+                                spread_k,
+                            )?;
+                        } else {
+                            encode_q4_matmul_w4a16_mxu(
+                                enc,
+                                rows,
+                                h,
+                                &self.scratch.linear_act,
+                                &self.scratch.linear_mxu_or_w4a8_scales,
+                                &mxu.gate_up,
+                                &self.scratch.mlp_gate,
+                                2 * inter,
+                                None,
+                                MxuEpilogue::Bf16,
+                            )?;
+                            encode_swiglu_concat_bf16_to_f16_g64(
+                                enc,
+                                rows,
+                                inter,
+                                &self.scratch.mlp_gate,
+                                &self.scratch.mlp_up,
+                                &self.scratch.mlp_mid_scales,
+                            )?;
+                        }
+                        encode_q4_matmul_w4a16_mxu(
+                            enc,
+                            rows,
+                            inter,
+                            &self.scratch.mlp_up,
+                            &self.scratch.mlp_mid_scales,
+                            &mxu.down,
+                            &self.scratch.sub_out,
+                            h,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                    }
+                    ActivationFormat::Auto | ActivationFormat::Int8 => {
+                        if rows <= 16 {
+                            encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8(
+                                enc,
+                                rows,
+                                inter,
+                                h,
+                                &self.scratch.linear_w4a8_codes,
+                                &self.scratch.linear_mxu_or_w4a8_scales,
+                                &mxu.gate_up,
+                                &self.scratch.mlp_up,
+                                &self.scratch.mlp_mid_scales,
+                                spread_k,
+                            )?;
+                        } else {
+                            encode_q4_matmul_w4a8_mxu(
+                                enc,
+                                rows,
+                                h,
+                                &self.scratch.linear_w4a8_codes,
+                                &self.scratch.linear_mxu_or_w4a8_scales,
+                                &mxu.gate_up,
+                                &self.scratch.mlp_gate,
+                                2 * inter,
+                                None,
+                                MxuEpilogue::Bf16,
+                                MxuSchedule::Auto,
+                            )?;
+                            encode_swiglu_concat_bf16_to_i8_g64(
+                                enc,
+                                rows,
+                                inter,
+                                &self.scratch.mlp_gate,
+                                &self.scratch.mlp_up,
+                                &self.scratch.mlp_mid_scales,
+                            )?;
+                        }
+                        encode_q4_matmul_w4a8_mxu(
+                            enc,
+                            rows,
+                            inter,
+                            &self.scratch.mlp_up,
+                            &self.scratch.mlp_mid_scales,
+                            &mxu.down,
+                            &self.scratch.sub_out,
+                            h,
+                            None,
+                            MxuEpilogue::F32,
+                            MxuSchedule::Auto,
+                        )?;
+                    }
+                    ActivationFormat::Fp32 => unreachable!("filtered above"),
+                }
+            }
+        } else {
+            let rm = layer.mlp.row_major.as_ref().ok_or_else(|| {
+                GpuError::Encode("MLP missing both MXU and row-major weights".into())
+            })?;
+            if rows == 1 {
+                if let (
+                    GpuLinearWeight::Affine {
+                        bits: QuantBits::Q4,
+                        packed: gp,
+                        scales: gs,
+                        biases: gb,
+                        ..
+                    },
+                    GpuLinearWeight::Affine {
+                        bits: QuantBits::Q4,
+                        packed: up,
+                        scales: us,
+                        biases: ub,
+                        ..
+                    },
+                    GpuLinearWeight::Affine {
+                        bits: QuantBits::Q4,
+                        packed: dp,
+                        scales: ds,
+                        biases: db,
+                        ..
+                    },
+                ) = (&rm.gate_proj, &rm.up_proj, &rm.down_proj)
+                {
+                    encode_q4_decode_g64_gate_up_swiglu_f32(
+                        enc,
+                        inter,
+                        h,
+                        &self.scratch.normed,
+                        gp,
+                        gs,
+                        gb,
+                        up,
+                        us,
+                        ub,
+                        &self.scratch.mlp_gate,
+                    )?;
+                    encode_q4_decode_g64_f32(
+                        enc,
+                        h,
+                        inter,
+                        &self.scratch.mlp_gate,
+                        dp,
+                        ds,
+                        db,
+                        &self.scratch.sub_out,
+                    )?;
+                } else {
+                    encode_linear(
+                        enc,
+                        LinearParams::f32_out(1, inter, h),
+                        &self.scratch.normed,
+                        rm.gate_proj.as_linear_weight(),
+                        &self.scratch.mlp_gate,
+                        ls,
+                    )?;
+                    encode_linear(
+                        enc,
+                        LinearParams::f32_out(1, inter, h),
+                        &self.scratch.normed,
+                        rm.up_proj.as_linear_weight(),
+                        &self.scratch.mlp_up,
+                        ls,
+                    )?;
+                    encode_swiglu(
+                        enc,
+                        &self.scratch.mlp_gate,
+                        &self.scratch.mlp_up,
+                        &self.scratch.mlp_gate,
+                        1,
+                        inter,
+                    )
+                    .map_err(|e| GpuError::Encode(e.to_string()))?;
+                    encode_linear(
+                        enc,
+                        LinearParams::f32_out(1, h, inter),
+                        &self.scratch.mlp_gate,
+                        rm.down_proj.as_linear_weight(),
+                        &self.scratch.sub_out,
+                        ls,
+                    )?;
+                }
+            } else {
+                encode_linear(
+                    enc,
+                    LinearParams::f32_out(rows, inter, h),
+                    &self.scratch.normed,
+                    rm.gate_proj.as_linear_weight(),
+                    &self.scratch.mlp_gate,
+                    ls,
+                )?;
+                encode_linear(
+                    enc,
+                    LinearParams::f32_out(rows, inter, h),
+                    &self.scratch.normed,
+                    rm.up_proj.as_linear_weight(),
+                    &self.scratch.mlp_up,
+                    ls,
+                )?;
+                encode_swiglu(
+                    enc,
+                    &self.scratch.mlp_gate,
+                    &self.scratch.mlp_up,
+                    &self.scratch.mlp_gate,
+                    rows,
+                    inter,
+                )
+                .map_err(|e| GpuError::Encode(e.to_string()))?;
+                encode_linear(
+                    enc,
+                    LinearParams::f32_out(rows, h, inter),
+                    &self.scratch.mlp_gate,
+                    rm.down_proj.as_linear_weight(),
+                    &self.scratch.sub_out,
+                    ls,
+                )?;
+            }
+        }
 
         if let Some(next_layer) = self.layers.get(layer_idx + 1) {
-            encode_rmsnorm_post_add_prenorm_f32(
-                enc,
-                &self.scratch.residual_x,
-                &self.scratch.sub_out,
-                &layer.post_feedforward_layernorm,
-                &next_layer.input_layernorm,
-                &self.scratch.normed,
-                tc.hidden_size,
-                rows,
-                tc.post_norm_eps,
-                tc.rms_norm_eps,
-            )?;
+            if next_layer.qkvg.accepts_raw_f16(enc, rows) {
+                encode_rmsnorm_post_add_prenorm_to_f16_f32(
+                    enc,
+                    &self.scratch.residual_x,
+                    &self.scratch.sub_out,
+                    &layer.post_feedforward_layernorm,
+                    &next_layer.input_layernorm,
+                    &self.scratch.linear_act,
+                    h,
+                    rows,
+                    raw_f16_padded_rows(rows),
+                    tc.post_norm_eps,
+                    tc.rms_norm_eps,
+                )?;
+            } else {
+                encode_rmsnorm_post_add_prenorm_f32(
+                    enc,
+                    &self.scratch.residual_x,
+                    &self.scratch.sub_out,
+                    &layer.post_feedforward_layernorm,
+                    &next_layer.input_layernorm,
+                    &self.scratch.normed,
+                    h,
+                    rows,
+                    tc.post_norm_eps,
+                    tc.rms_norm_eps,
+                )?;
+            }
         } else {
             encode_rmsnorm_post_add_f32(
                 enc,
                 &self.scratch.residual_x,
                 &self.scratch.sub_out,
                 &layer.post_feedforward_layernorm,
-                tc.hidden_size,
+                h,
                 rows,
                 tc.post_norm_eps,
             )?;
@@ -2171,23 +4894,47 @@ impl MuseGlimmerModel {
         };
 
         // Final norm is ALWAYS unshifted (`model.language_model.norm.weight`, `eps = 1e-5`).
-        encode_rmsnorm(
-            enc,
-            &norm_src,
-            &self.final_norm,
-            &self.scratch.normed,
-            tc.hidden_size,
-            out_rows,
-            tc.rms_norm_eps,
-        )?;
-        encode_linear(
-            enc,
-            LinearParams::f32_out(out_rows, tc.vocab_size, tc.hidden_size),
-            &self.scratch.normed,
-            self.lm_head.as_linear_weight(),
-            &self.scratch.logits_raw,
-            self.scratch.linear_scratch(),
-        )?;
+        if weight_accepts_raw_f16(enc, &self.lm_head, out_rows) {
+            let padded_rows = raw_f16_padded_rows(out_rows);
+            encode_rmsnorm_to_f16(
+                enc,
+                &norm_src,
+                &self.final_norm,
+                &self.scratch.linear_act,
+                tc.hidden_size,
+                out_rows,
+                padded_rows,
+                tc.rms_norm_eps,
+            )?;
+            self.encode_linear_maybe_f16(
+                enc,
+                out_rows,
+                tc.vocab_size,
+                tc.hidden_size,
+                &self.lm_head,
+                true,
+                &self.scratch.normed,
+                &self.scratch.logits_raw,
+            )?;
+        } else {
+            encode_rmsnorm(
+                enc,
+                &norm_src,
+                &self.final_norm,
+                &self.scratch.normed,
+                tc.hidden_size,
+                out_rows,
+                tc.rms_norm_eps,
+            )?;
+            encode_linear(
+                enc,
+                LinearParams::f32_out(out_rows, tc.vocab_size, tc.hidden_size),
+                &self.scratch.normed,
+                self.lm_head.as_linear_weight(),
+                &self.scratch.logits_raw,
+                self.scratch.linear_scratch(),
+            )?;
+        }
         encode_logit_scale_softcap_f32(
             enc,
             &self.scratch.logits_raw,
@@ -2200,13 +4947,20 @@ impl MuseGlimmerModel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MlpInputMode {
+    F32,
+    MxuI8G64,
+    MxuF16G64,
+}
+
 impl AneFfnHost for MuseGlimmerModel {
     fn device(&self) -> &Device {
         &self.device
     }
 
     fn activation_format(&self) -> ActivationFormat {
-        ActivationFormat::Fp32
+        self.options.activation_format
     }
 
     fn ffn_dimensions(&self) -> (usize, usize) {
@@ -2224,10 +4978,11 @@ impl AneFfnHost for MuseGlimmerModel {
         self.layers
             .iter()
             .map(|layer| {
+                let rm = layer.mlp.row_major.as_ref()?;
                 Some(AneFfnLayerWeights {
-                    gate: layer.mlp_gate_proj.as_ane_q4_triple()?,
-                    up: layer.mlp_up_proj.as_ane_q4_triple()?,
-                    down: layer.mlp_down_proj.as_ane_q4_triple()?,
+                    gate: rm.gate_proj.as_ane_q4_triple()?,
+                    up: rm.up_proj.as_ane_q4_triple()?,
+                    down: rm.down_proj.as_ane_q4_triple()?,
                 })
             })
             .collect()

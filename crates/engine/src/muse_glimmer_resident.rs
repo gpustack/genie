@@ -30,14 +30,25 @@ use cache::cold::{
 };
 use cache::page::{Page, PageBacking, PageRef};
 use cache::{CacheConfig, Namespace, PrefixCache as RadixPrefixCache};
+use dflash2::model::{BatchDraftLane, DrafterBatchScratch, PendingCommitSpec};
+use dflash2::selector::LookupAcceptance;
 use dflash2::{
-    DraftSampleConfig, Drafter, DrafterContext, DrafterContextSnapshot, DrafterScratch,
-    MetalVocabHead, MetalVocabularyRef, TargetVocabulary, STANDALONE_DRAFTER_KERNELS,
+    best_first_scored_tree_with_lookup, AcceptanceCalibration, CalibrationTracker, CaptureSlotsRef,
+    DraftAheadLaneInput, DraftAheadState, DraftAheadTailConfig, DraftSampleConfig, DraftTree,
+    Drafter, DrafterContext, DrafterContextSnapshot, DrafterScratch, LookupChain, MetalVocabHead,
+    MetalVocabularyRef, SampledDraftTree, ScoredDraftTree, TargetVocabulary,
+    STANDALONE_DRAFTER_KERNELS,
 };
-use metal::dflash::WalkGate;
+use metal::dflash::{
+    DRAFT_AHEAD_MAX_EOS_IDS, DRAFT_AHEAD_MAX_LANES, DRAFT_AHEAD_MAX_WIDTH,
+    DRAFT_AHEAD_PREPARE_KERNEL, DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+    DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+};
 use metal::kv_pool::{KvFormat, KvPagePool, PhysicalPage, DEFAULT_KV_PAGE_SIZE};
 use metal::nn::swa_attn::SwaRingDtype;
-use metal::nn::GpuError;
+use metal::nn::{
+    ActivationFormat, Buffer, GpuError, DRAFT_SELECT_MAX_WIDTH, DRAFT_SELECT_TREE_KERNELS,
+};
 use muse_glimmer::chat::{
     expand_media_placeholders, ChatContent, ChatMessage, ChatRole, ChatToolCall,
     ContentPart as ChatContentPart, MuseGlimmerChatTemplate, MuseGlimmerTokenizer, ReasoningEffort,
@@ -45,17 +56,16 @@ use muse_glimmer::chat::{
 };
 use muse_glimmer::config::{MuseGlimmerConfig, EOM_TOKEN_ID, MODEL_TYPE};
 use muse_glimmer::model::{
-    LogitMode, MuseGlimmerCapturePlan, MuseGlimmerModel, MuseGlimmerModelError,
-    MuseGlimmerRuntimeOptions, MuseGlimmerSession, MuseGlimmerSessionSnapshot, VisionInjection,
-    DEFAULT_MAX_BATCH_TOKENS,
+    is_identity_prefix, LogitMode, MuseGlimmerCapturePlan, MuseGlimmerModel, MuseGlimmerModelError,
+    MuseGlimmerRuntimeOptions, MuseGlimmerSession, MuseGlimmerSessionSnapshot,
+    MuseGlimmerVerifyLane, VisionInjection, DEFAULT_MAX_BATCH_TOKENS,
 };
 use muse_glimmer::vision::{patchify_image, patchify_video, VisionGrid};
-use sampling::reference::{
-    sample as sample_cpu, sample_tree_reject_node, Input as SampleCpuInput, ReferenceError,
-    TreeChildInput, TreeNodeOutcome,
-};
+use sampling::reference::{sample as sample_cpu, Input as SampleCpuInput, ReferenceError};
+use sampling::{SpecTreeChild, SpecTreeNode, SpecTreeNodeOutcome};
 use serde_json::{json, Value as JsonValue};
 use spec::gate::{DeviceReport, GateBytes, MemoryGate};
+use spec::verify_budget::{LaneVerifyInput, VerifyBudget, VerifyBudgetConfig, VerifyCostRegime};
 use vision::decode::decode_to_rgb;
 use vision::resample::resample_bicubic;
 use vision::{plan_request_with_config, VisualPlan};
@@ -74,7 +84,7 @@ use crate::sampling::{
     SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
 };
 use crate::scheduler_policy::{
-    plan_contended_prefill_chunk_rows, PrefillLatencyTracker, TimeDebtController,
+    plan_contended_prefill_chunk_rows, AsyncLookupIndex, PrefillLatencyTracker, TimeDebtController,
 };
 use crate::startup_log::{
     DeviceSummary, ModelSummary, ModelTopology, PrecisionSummary, PrefillAccelerationSummary,
@@ -1467,18 +1477,118 @@ impl MuseGlimmerPrefixCache {
 }
 
 // ---------------------------------------------------------------------------
-// DFlash-2 Speculator Runtime for Muse Glimmer
+// DFlash-2 Speculator Runtime for Muse Glimmer (Candidate Tree + Lookup + CB2)
 // ---------------------------------------------------------------------------
+
+const DISABLE_DRAFT_AHEAD_ENV: &str = "GENIE_DISABLE_DRAFT_AHEAD";
+const DEFAULT_SUFFIX_LOOKUP_WINDOW: usize = 8_192;
+const MIN_AUTO_HOT_PREFIX_BYTES: u64 = 512 * 1024 * 1024;
+
+fn parse_disable_draft_ahead_env(raw: Option<&str>) -> bool {
+    let Some(val) = raw else {
+        return false;
+    };
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn draft_ahead_enabled() -> bool {
+    !parse_disable_draft_ahead_env(std::env::var(DISABLE_DRAFT_AHEAD_ENV).ok().as_deref())
+}
+
+/// Compute exact byte footprint of one full-context split-KV + SWA-ring + drafter checkpoint.
+fn muse_glimmer_full_context_checkpoint_bytes(
+    cfg: &MuseGlimmerConfig,
+    context: usize,
+    kv_format: KvFormat,
+    swa_dtype: SwaRingDtype,
+    swa_ring_capacity: usize,
+    page_size: usize,
+    drafter_geom: Option<&dflash2::DrafterGeometry>,
+) -> u64 {
+    let tc = &cfg.text_config;
+    let global_pages = context.div_ceil(page_size.max(1)) as u64;
+    let elem_kv_bytes: u64 = match kv_format {
+        KvFormat::Fp32 => 4,
+        KvFormat::Bf16 => 2,
+        KvFormat::Int8 => 1,
+    };
+    // K + V plus per-head scale overhead (~2 B/head for Int8) per global layer.
+    let global_per_tok = (tc.global_layer_count() as u64)
+        .saturating_mul(tc.num_key_value_heads as u64)
+        .saturating_mul(
+            (tc.head_dim as u64)
+                .saturating_mul(elem_kv_bytes)
+                .saturating_add(4),
+        )
+        .saturating_mul(2);
+    let global_bytes = global_pages
+        .saturating_mul(page_size.max(1) as u64)
+        .saturating_mul(global_per_tok);
+    let swa_bytes = (tc.local_layer_count() as u64)
+        .saturating_mul(swa_ring_capacity as u64)
+        .saturating_mul(tc.kv_dim() as u64)
+        .saturating_mul(2)
+        .saturating_mul(swa_dtype.elem_bytes() as u64);
+    let drafter_bytes = drafter_geom.map_or(0u64, |g| {
+        (g.layers as u64)
+            .saturating_mul(g.sliding_window as u64)
+            .saturating_mul(g.attention.kv_heads as u64)
+            .saturating_mul(g.attention.head_dim as u64)
+            .saturating_mul(4)
+    });
+    global_bytes
+        .saturating_add(swa_bytes)
+        .saturating_add(drafter_bytes)
+}
+
+/// Geometry-derived hot prefix-cache cap so `c = 2` 128K AgentX turns + SWA
+/// snapshots do not self-evict active conversations, clamped to `uma_remaining / 4`.
+fn muse_glimmer_auto_hot_budget_bytes(
+    single_ckpt_bytes: u64,
+    max_concurrency: usize,
+    uma_remaining: u64,
+) -> u64 {
+    let target = single_ckpt_bytes.saturating_mul((max_concurrency.max(1) + 1) as u64);
+    let ceiling = (uma_remaining / 4).max(MIN_AUTO_HOT_PREFIX_BYTES);
+    target.clamp(MIN_AUTO_HOT_PREFIX_BYTES, ceiling)
+}
+
+struct PendingDraftAhead {
+    state: DraftAheadState,
+    host_kept_counts: Vec<usize>,
+    host_next_anchors: Vec<u32>,
+}
 
 struct MuseGlimmerSpeculator {
     drafter: Drafter,
     scratch: DrafterScratch,
+    batch_scratch: Option<DrafterBatchScratch>,
+    batch_max_lanes: usize,
     capture: MuseGlimmerCapturePlan,
     max_proposals: usize,
-    min_proposals: usize,
-    confidence_gate: WalkGate,
+    explicit_max_proposals: Option<usize>,
     drafter_tag: String,
     mask_token_id: u32,
+    spec_max_lanes: usize,
+    calibration_tracker: CalibrationTracker,
+    sampled_calibration: AcceptanceCalibration,
+    lookup_acceptance: LookupAcceptance,
+    verify_budget: VerifyBudget,
+    draft_ahead: Option<PendingDraftAhead>,
+    da_verify_tokens: Buffer,
+    da_verify_parent: Buffer,
+    da_verify_width: Buffer,
+}
+
+impl Drop for MuseGlimmerSpeculator {
+    fn drop(&mut self) {
+        if let Some(mut pending) = self.draft_ahead.take() {
+            let _ = pending.state.wait_idle();
+        }
+    }
 }
 
 impl MuseGlimmerSpeculator {
@@ -1493,6 +1603,49 @@ impl MuseGlimmerSpeculator {
             head: MetalVocabHead::Linear(parts.head),
             linear_scratch: parts.linear_scratch,
         })
+    }
+
+    /// Build a zero-copy `CaptureSlotsRef` view over a `MuseGlimmerCapturePlan`.
+    fn capture_slots_ref(capture: &MuseGlimmerCapturePlan) -> CaptureSlotsRef<'_> {
+        CaptureSlotsRef {
+            layer_count: capture.target_layer_ids().len(),
+            hidden_size: capture.hidden_size(),
+            max_rows: capture.max_rows(),
+            slots: capture.slots(),
+        }
+    }
+
+    fn invalidate_draft_ahead(&mut self) -> Result<(), GenerationError> {
+        if let Some(mut pending) = self.draft_ahead.take() {
+            pending
+                .state
+                .wait_idle()
+                .map_err(|e| GenerationError::Device(format!("draft_ahead settle failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn ensure_batch_scratch(
+        &mut self,
+        device: &metal::nn::Device,
+        lanes: usize,
+    ) -> Result<&mut DrafterBatchScratch, GenerationError> {
+        let need = lanes.max(1);
+        if self.batch_scratch.is_none() || self.batch_max_lanes < need {
+            self.invalidate_draft_ahead()?;
+            let mut bs = self.drafter.new_batch_scratch(device, need).map_err(|e| {
+                GenerationError::Device(format!("dflash2 batch scratch failed: {e}"))
+            })?;
+            let geom = self.drafter.geometry();
+            let sel = self.drafter.selector_geometry();
+            bs.ensure_draft_ahead_capacity(device, &geom, sel, need, DRAFT_AHEAD_MAX_WIDTH)
+                .map_err(|e| {
+                    GenerationError::Device(format!("dflash2 draft_ahead cap failed: {e}"))
+                })?;
+            self.batch_scratch = Some(bs);
+            self.batch_max_lanes = need;
+        }
+        Ok(self.batch_scratch.as_mut().expect("allocated above"))
     }
 
     /// Commit `rows` captured rows from `self.capture` into `drafter_ctx` at `rotary_base`.
@@ -1522,102 +1675,301 @@ impl MuseGlimmerSpeculator {
             .map_err(|err| GenerationError::Device(format!("dflash2 capture commit failed: {err}")))
     }
 
-    /// Propose a greedy draft chain `[d_1, ..., d_k]` (`k <= max_steps`).
-    fn draft_greedy_chain(
-        &mut self,
-        model: &MuseGlimmerModel,
-        drafter_ctx: &DrafterContext,
-        anchor: u32,
-        rotary_position: u64,
-        max_steps: usize,
-    ) -> Result<Vec<u32>, GenerationError> {
-        let block_size = self.drafter.geometry().block_size;
-        let mut block = vec![self.mask_token_id; block_size];
-        block[0] = anchor;
-        let vocab = self.borrow_vocabulary(model);
-        self.scratch
-            .write_validated_tokens(&block, self.drafter.geometry().vocab_size)
-            .map_err(|err| GenerationError::Device(format!("dflash2 token write failed: {err}")))?;
-        let enc = model.device().encode().map_err(|err| map_gpu_error(&err))?;
-        self.drafter
-            .forward(
-                &enc,
-                &mut self.scratch,
-                drafter_ctx,
-                &vocab,
-                rotary_position,
-                block_size,
-            )
-            .and_then(|()| {
-                self.drafter
-                    .select_with_gate(&enc, &self.scratch, self.confidence_gate, false)
-            })
-            .map_err(|err| {
-                GenerationError::Device(format!("dflash2 draft forward failed: {err}"))
-            })?;
-        enc.finish().map_err(|err| map_gpu_error(&err))?;
-        let mut proposed = self
-            .drafter
-            .read_selected_tokens(&self.scratch)
-            .map_err(|err| GenerationError::Device(format!("dflash2 readback failed: {err}")))?;
-        let cap = max_steps.min(self.max_proposals);
-        proposed.truncate(cap);
-        if proposed.len() < self.min_proposals && cap >= self.min_proposals {
-            // Respect confidence gate cutoff; returning fewer proposals is valid.
+    /// Measure startup target step latencies at tile boundaries (`M in {2, 8, 16}`)
+    /// to anchor [`VerifyBudget`]'s [`spec::verify_budget::MeasuredStepCurve`] with
+    /// real hardware timings rather than uncalibrated priors.
+    fn seed_startup_step_curve(&mut self, model: &MuseGlimmerModel) {
+        let Ok(mut probe_session) = model.new_session() else {
+            return;
+        };
+        let vocab = model.config().text_config.vocab_size;
+        let anchor = (1usize % vocab.max(1)) as u32;
+        if model
+            .forward_chunk(&mut probe_session, &[anchor], None, LogitMode::None, None)
+            .is_err()
+        {
+            return;
         }
-        Ok(proposed)
+        let max_w = (self.max_proposals + 1).min(16);
+        let probe_widths: Vec<usize> = [2usize, 8, 16]
+            .into_iter()
+            .filter(|&w| w <= max_w)
+            .collect();
+        if probe_widths.len() < 2 {
+            return;
+        }
+        let mut samples = Vec::with_capacity(probe_widths.len());
+        for w in probe_widths {
+            let toks: Vec<u32> = (0..w).map(|i| ((i + 1) % vocab.max(1)) as u32).collect();
+            let depths: Vec<u32> = (0..w as u32).collect();
+            let masks: Vec<u32> = (0..w as u32).map(|i| (1u32 << (i + 1)) - 1).collect();
+            let _ = probe_session.truncate_to(1);
+            let t0 = Instant::now();
+            if model
+                .forward_tree_with(
+                    &mut probe_session,
+                    &toks,
+                    &depths,
+                    &masks,
+                    Some(&self.capture),
+                    |_enc, _logits| Ok(()),
+                )
+                .is_ok()
+            {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if ms.is_finite() && ms > 0.0 {
+                    samples.push((w, ms));
+                }
+            }
+        }
+        if samples.len() >= 2 {
+            self.verify_budget.seed_hardware_step_costs(1, &samples);
+        }
     }
+}
 
-    /// Propose a stochastic draft chain with normalized per-step candidate
-    /// distributions for lossless SpecInfer rejection sampling.
-    fn draft_stochastic_chain(
-        &mut self,
-        model: &MuseGlimmerModel,
-        drafter_ctx: &DrafterContext,
-        anchor: u32,
-        rotary_position: u64,
-        max_steps: usize,
-        cfg: DraftSampleConfig,
-    ) -> Result<dflash2::SampledDraftChain, GenerationError> {
-        let block_size = self.drafter.geometry().block_size;
-        let mut block = vec![self.mask_token_id; block_size];
-        block[0] = anchor;
-        let vocab = self.borrow_vocabulary(model);
-        self.scratch
-            .write_validated_tokens(&block, self.drafter.geometry().vocab_size)
-            .map_err(|err| GenerationError::Device(format!("dflash2 token write failed: {err}")))?;
-        let enc = model.device().encode().map_err(|err| map_gpu_error(&err))?;
-        self.drafter
-            .forward(
-                &enc,
-                &mut self.scratch,
-                drafter_ctx,
-                &vocab,
-                rotary_position,
-                block_size,
-            )
-            .and_then(|()| self.drafter.select_tree_scores(&enc, &self.scratch))
-            .map_err(|err| {
-                GenerationError::Device(format!("dflash2 draft forward failed: {err}"))
-            })?;
-        enc.finish().map_err(|err| map_gpu_error(&err))?;
-        self.drafter
-            .read_sampled_draft_chain(
-                &self.scratch,
-                anchor,
-                max_steps.min(self.max_proposals),
-                cfg,
-            )
-            .map_err(|err| GenerationError::Device(format!("dflash2 chain readback failed: {err}")))
+/// Prune any drafted node whose token is in `banned` (along with its descendants)
+/// from a [`DraftTree`], preserving root `0` and canonical topological indices.
+fn prune_banned_draft_tree(tree: &DraftTree, banned: &BTreeSet<u32>) -> DraftTree {
+    if banned.is_empty() || tree.width() <= 1 {
+        return tree.clone();
     }
+    let w = tree.width();
+    let mut alive = vec![false; w];
+    alive[0] = true;
+    for r in 1..w {
+        let p = tree.parent[r] as usize;
+        if alive[p] && !banned.contains(&tree.tokens[r]) {
+            alive[r] = true;
+        }
+    }
+    if alive.iter().all(|&a| a) {
+        return tree.clone();
+    }
+    let mut old_to_new = vec![usize::MAX; w];
+    let mut tokens = Vec::new();
+    let mut parent = Vec::new();
+    let mut depths = Vec::new();
+    for r in 0..w {
+        if !alive[r] {
+            continue;
+        }
+        let new_idx = tokens.len();
+        old_to_new[r] = new_idx;
+        tokens.push(tree.tokens[r]);
+        if r == 0 {
+            parent.push(-1);
+            depths.push(0);
+        } else {
+            let np = old_to_new[tree.parent[r] as usize];
+            parent.push(np as i32);
+            depths.push(depths[np] + 1);
+        }
+    }
+    let mut children = vec![Vec::new(); tokens.len()];
+    for (r, &p) in parent.iter().enumerate().skip(1) {
+        children[p as usize].push(r);
+    }
+    DraftTree {
+        tokens,
+        parent,
+        depths,
+        children,
+    }
+}
+
+/// Prune any drafted node whose token is in `banned` (along with its descendants)
+/// from a [`SampledDraftTree`], preserving exact `cand_ids`/`cand_probs` for surviving
+/// sibling children so lossless SpecInfer rejection stays exact.
+fn prune_banned_sampled_tree(
+    sampled: &SampledDraftTree,
+    banned: &BTreeSet<u32>,
+) -> SampledDraftTree {
+    if banned.is_empty() || sampled.width() <= 1 {
+        return sampled.clone();
+    }
+    let w = sampled.width();
+    let mut alive = vec![false; w];
+    alive[0] = true;
+    for r in 1..w {
+        let p = sampled.tree.parent[r] as usize;
+        if alive[p] && !banned.contains(&sampled.tree.tokens[r]) {
+            alive[r] = true;
+        }
+    }
+    if alive.iter().all(|&a| a) {
+        return sampled.clone();
+    }
+    let mut old_to_new = vec![usize::MAX; w];
+    let mut tokens = Vec::new();
+    let mut parent = Vec::new();
+    let mut depths = Vec::new();
+    for r in 0..w {
+        if !alive[r] {
+            continue;
+        }
+        let new_idx = tokens.len();
+        old_to_new[r] = new_idx;
+        tokens.push(sampled.tree.tokens[r]);
+        if r == 0 {
+            parent.push(-1);
+            depths.push(0);
+        } else {
+            let np = old_to_new[sampled.tree.parent[r] as usize];
+            parent.push(np as i32);
+            depths.push(depths[np] + 1);
+        }
+    }
+    let new_w = tokens.len();
+    let mut children = vec![Vec::new(); new_w];
+    for (r, &p) in parent.iter().enumerate().skip(1) {
+        children[p as usize].push(r);
+    }
+    let mut nodes = Vec::with_capacity(new_w);
+    for (old_r, &new_r) in old_to_new.iter().enumerate() {
+        if new_r == usize::MAX {
+            continue;
+        }
+        let orig = &sampled.nodes[old_r];
+        let kept_children: Vec<dflash2::SampledTreeChild> = orig
+            .children
+            .iter()
+            .filter_map(|c| {
+                let mapped = old_to_new[c.child_row];
+                (mapped != usize::MAX).then(|| dflash2::SampledTreeChild {
+                    child_row: mapped,
+                    cand_slot: c.cand_slot,
+                    cand_probs: c.cand_probs.clone(),
+                })
+            })
+            .collect();
+        if kept_children.is_empty() {
+            nodes.push(dflash2::SampledTreeNode::default());
+        } else {
+            nodes.push(dflash2::SampledTreeNode {
+                cand_ids: orig.cand_ids.clone(),
+                children: kept_children,
+            });
+        }
+    }
+    SampledDraftTree {
+        tree: DraftTree {
+            tokens,
+            parent,
+            depths,
+            children,
+        },
+        nodes,
+        lookup_feedback: sampled.lookup_feedback.clone(),
+    }
+}
+
+/// Convert a [`SampledDraftTree`] into `sampling::SpecTreeNode` + per-row RNG steps
+/// (`step_base + depth[r]`) for GPU lossless SpecInfer rejection.
+fn sampled_tree_to_spec_nodes(
+    sampled: &SampledDraftTree,
+    step_base: u64,
+) -> (Vec<SpecTreeNode>, Vec<u64>) {
+    let w = sampled.width();
+    let mut nodes = Vec::with_capacity(w);
+    let mut steps = Vec::with_capacity(w);
+    for r in 0..w {
+        let sn = &sampled.nodes[r];
+        let children = sn
+            .children
+            .iter()
+            .map(|c| SpecTreeChild {
+                child_row: c.child_row,
+                cand_slot: c.cand_slot,
+                cand_probs: c.cand_probs.clone(),
+            })
+            .collect();
+        nodes.push(SpecTreeNode {
+            cand_ids: sn.cand_ids.clone(),
+            children,
+        });
+        steps.push(step_base + u64::from(sampled.tree.depths[r]));
+    }
+    (nodes, steps)
+}
+
+/// Walk greedy GPU argmax draws along `tree`, returning `(accepted_rows, emitted_tokens)`.
+///
+/// `accepted_rows` starts at `0` (`anchor`) and records every verified tree row whose
+/// KV/capture entry is retained (`accepted_rows.len() == emitted_tokens.len()`, because
+/// the final bonus token stays pending for the next round!).
+fn walk_greedy_tree(
+    tree: &DraftTree,
+    drawn: &[u32],
+    eos_ids: &[u32],
+    ignore_eos: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut accepted_rows = vec![0u32];
+    let mut emitted = Vec::new();
+    let mut cur = 0usize;
+    while cur < drawn.len() {
+        let target_tok = drawn[cur];
+        emitted.push(target_tok);
+        if !ignore_eos && eos_ids.contains(&target_tok) {
+            break;
+        }
+        if let Some(&child_row) = tree.children[cur]
+            .iter()
+            .find(|&&c| tree.tokens[c] == target_tok)
+        {
+            accepted_rows.push(child_row as u32);
+            cur = child_row;
+        } else {
+            break;
+        }
+    }
+    // `emitted` has `1 + accepted_drafts` tokens; `accepted_rows` has `1 + accepted_drafts` rows.
+    (accepted_rows, emitted)
+}
+
+/// Walk stochastic GPU SpecInfer rejection outcomes along `sampled.tree`,
+/// returning `(accepted_rows, emitted_tokens)`.
+fn walk_stochastic_tree(
+    sampled: &SampledDraftTree,
+    outcomes: &[SpecTreeNodeOutcome],
+    eos_ids: &[u32],
+    ignore_eos: bool,
+) -> Result<(Vec<u32>, Vec<u32>), GenerationError> {
+    let mut accepted_rows = vec![0u32];
+    let mut emitted = Vec::new();
+    let mut cur = 0usize;
+    loop {
+        let outcome = outcomes.get(cur).ok_or_else(|| {
+            GenerationError::Device("missing GPU spec tree reject outcome".to_string())
+        })?;
+        match *outcome {
+            SpecTreeNodeOutcome::AcceptedChild(child_row) => {
+                let tok = sampled.tree.tokens[child_row];
+                emitted.push(tok);
+                if !ignore_eos && eos_ids.contains(&tok) {
+                    break;
+                }
+                accepted_rows.push(child_row as u32);
+                cur = child_row;
+            }
+            SpecTreeNodeOutcome::RejectedBonus(tok) => {
+                emitted.push(tok);
+                break;
+            }
+            SpecTreeNodeOutcome::NoCandidates => {
+                return Err(GenerationError::NoCandidates);
+            }
+        }
+    }
+    Ok((accepted_rows, emitted))
 }
 
 /// Attempt to load and admit a DFlash-2 drafter beside `model`.
 ///
 /// Enforces [`MemoryGate`] (`target + 13G paged KV + 39L SWA rings + drafter +
-/// 2 GiB headroom`, overridable by `GENIE_SPEC_FORCE=1`). When UMA headroom is
-/// insufficient (e.g. 36 GB Macs), logs a clear warning and disables the
-/// drafter gracefully instead of failing model open.
+/// 2 GiB headroom`, overridable by `GENIE_SPEC_FORCE=1`), opts into
+/// `Drafter::drop_row_major_q4_for_mxu()` on Apple10 (`-1.26 GiB` UMA), and
+/// probes hardware `spec_max_lanes` via `Device::probe_spec_roofline()`.
 fn try_open_muse_glimmer_speculator(
     model: &MuseGlimmerModel,
     spec_cfg: &SpeculativeConfig,
@@ -1672,7 +2024,7 @@ fn try_open_muse_glimmer_speculator(
         .options()
         .max_batch_tokens
         .max(dcfg.verify_rows())
-        .max(16);
+        .max(64);
     let capture_bytes = (dcfg.target_layer_ids.len() as u64)
         .saturating_mul(capture_rows as u64)
         .saturating_mul(tc.hidden_size as u64)
@@ -1723,6 +2075,22 @@ fn try_open_muse_glimmer_speculator(
     drafter
         .upload(model.device())
         .map_err(|err| EngineError::Device(format!("DFlash-2 upload failed: {err}")))?;
+    if model.device().supports_w4a8_mxu() {
+        let _freed = drafter.drop_row_major_q4_for_mxu();
+    }
+
+    let probed_default = match model.device().probe_spec_roofline() {
+        Ok(profile) => profile.recommended_spec_max_lanes,
+        Err(_) => {
+            if model.device().supports_w4a8_mxu() {
+                8
+            } else {
+                2
+            }
+        }
+    };
+    let spec_max_lanes = crate::speculative::spec_max_lanes_with_default(probed_default);
+
     let scratch = drafter
         .new_scratch(model.device())
         .map_err(|err| EngineError::Device(format!("DFlash-2 scratch alloc failed: {err}")))?;
@@ -1731,13 +2099,36 @@ fn try_open_muse_glimmer_speculator(
         .map_err(|err| EngineError::Device(format!("DFlash-2 capture alloc failed: {err}")))?;
 
     let max_prop_cap = dcfg.max_proposals().clamp(1, 15);
-    let max_proposals = max_proposals_override
-        .or(spec_cfg.max_proposals)
-        .map_or(max_prop_cap, |m| m.clamp(1, max_prop_cap));
-    let min_proposals = spec_cfg.min_proposals.clamp(1, max_proposals);
-    let confidence_gate = spec_cfg
-        .confidence_threshold
-        .map_or(WalkGate::OFF, |t| WalkGate::stopping_at(t.clamp(0.0, 1.0)));
+    let explicit_max_proposals = max_proposals_override.or(spec_cfg.max_proposals);
+    let max_proposals = explicit_max_proposals.map_or(max_prop_cap, |m| m.clamp(1, max_prop_cap));
+
+    let per_row_slope = if model.device().supports_w4a8_mxu() {
+        0.008
+    } else {
+        0.025
+    };
+    let verify_budget = VerifyBudget::new(VerifyBudgetConfig {
+        max_lanes: spec_max_lanes.clamp(1, crate::GROUP_LIMIT),
+        max_lane_proposals: max_proposals,
+        max_total_rows: 64,
+        draft_overhead_ratio: 0.14,
+        min_node_probability: 0.06,
+        regime: VerifyCostRegime::Dense { per_row_slope },
+    });
+
+    let max_da_lanes = spec_max_lanes.clamp(1, DRAFT_AHEAD_MAX_LANES);
+    let da_verify_tokens = model
+        .device()
+        .buffer(max_da_lanes * DRAFT_SELECT_MAX_WIDTH * std::mem::size_of::<u32>())
+        .map_err(|e| EngineError::Device(e.to_string()))?;
+    let da_verify_parent = model
+        .device()
+        .buffer(max_da_lanes * DRAFT_SELECT_MAX_WIDTH * std::mem::size_of::<u32>())
+        .map_err(|e| EngineError::Device(e.to_string()))?;
+    let da_verify_width = model
+        .device()
+        .buffer(max_da_lanes * std::mem::size_of::<u32>())
+        .map_err(|e| EngineError::Device(e.to_string()))?;
 
     let ids_str = dcfg
         .target_layer_ids
@@ -1757,22 +2148,32 @@ fn try_open_muse_glimmer_speculator(
 
     let summary = SpeculativeSummary::Dflash2 {
         drafter: drafter_label.to_string(),
-        spec_max_lanes: max_concurrency.max(1),
+        spec_max_lanes,
     };
 
-    Ok((
-        Some(MuseGlimmerSpeculator {
-            drafter,
-            scratch,
-            capture,
-            max_proposals,
-            min_proposals,
-            confidence_gate,
-            drafter_tag,
-            mask_token_id: dcfg.mask_token_id,
-        }),
-        summary,
-    ))
+    let mut speculator = MuseGlimmerSpeculator {
+        drafter,
+        scratch,
+        batch_scratch: None,
+        batch_max_lanes: 0,
+        capture,
+        max_proposals,
+        explicit_max_proposals,
+        drafter_tag,
+        mask_token_id: dcfg.mask_token_id,
+        spec_max_lanes,
+        calibration_tracker: CalibrationTracker::new(),
+        sampled_calibration: AcceptanceCalibration::default(),
+        lookup_acceptance: LookupAcceptance::new(),
+        verify_budget,
+        draft_ahead: None,
+        da_verify_tokens,
+        da_verify_parent,
+        da_verify_width,
+    };
+    speculator.seed_startup_step_curve(model);
+
+    Ok((Some(speculator), summary))
 }
 
 // ---------------------------------------------------------------------------
@@ -2040,15 +2441,19 @@ struct PrefillLane {
 }
 
 struct DecodeLane {
+    lane_id: u64,
     job: Job,
     session: MuseGlimmerSession,
     drafter_ctx: Option<DrafterContext>,
+    pending_commit: Option<PendingCommitSpec>,
     prompt_tokens: Vec<u32>,
     generated_tokens: Vec<u32>,
     cached_prefix_len: usize,
     pending_token: u32,
     counts: Vec<u32>,
     history_ring: VecDeque<u32>,
+    gpu_sampler: sampling::Sampler,
+    lookup_index: AsyncLookupIndex,
     sampling: SamplingParams,
     banned: BTreeSet<u32>,
     seed: u64,
@@ -2073,6 +2478,8 @@ fn outcome_with_cached(
 
 impl DecodeLane {
     fn record_history_token(&mut self, token: u32) {
+        self.gpu_sampler.push_history(token);
+        self.lookup_index.push_token(token);
         let limit = self.sampling.suffix_repetition_length;
         if limit == 0 {
             return;
@@ -2110,6 +2517,7 @@ pub(crate) struct MuseGlimmerResident {
     mask_eos_on_ignore_eos: bool,
     max_images: usize,
     max_concurrency: usize,
+    next_lane_id: u64,
     thinking_boundary: Option<ThinkingBoundary>,
     prefix_cache: Mutex<MuseGlimmerPrefixCache>,
     speculator: Option<MuseGlimmerSpeculator>,
@@ -2184,7 +2592,17 @@ impl MuseGlimmerResident {
             }
         }
         if spec_cfg.is_some() {
-            for &k in STANDALONE_DRAFTER_KERNELS {
+            for &k in STANDALONE_DRAFTER_KERNELS
+                .iter()
+                .chain(DRAFT_SELECT_TREE_KERNELS.iter())
+                .chain(
+                    [
+                        DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+                        DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+                    ]
+                    .iter(),
+                )
+            {
                 if !extra_kernels.contains(&k) {
                     extra_kernels.push(k);
                 }
@@ -2202,6 +2620,7 @@ impl MuseGlimmerResident {
             max_context: context,
             max_batch_tokens,
             kv_format: engine_config.kv_format,
+            activation_format: engine_config.activation_format,
             swa_dtype: SwaRingDtype::Bf16,
             page_size,
             round_qk_bf16: true,
@@ -2219,11 +2638,17 @@ impl MuseGlimmerResident {
             eprintln!("{warn}");
         }
 
-        // Apple9+ ANE FFN co-prefill (idempotent SWA-ring-safe retry handled in `MuseGlimmerModel`).
+        // Apple10 `MxuOnlyQ4` uses W4A8/W4A16 MXU directly (skips ANE probe); Apple9 uses ANE FFN co-prefill.
         let prefill_summary = if engine_config.disable_ane_accelerate {
             PrefillAccelerationSummary::gpu_disabled_flag()
         } else if open_options.disable_async_schedule {
             PrefillAccelerationSummary::gpu_reason("disabled (--no-async-schedule)")
+        } else if model.is_mxu_only_q4() {
+            let reason = match engine_config.activation_format {
+                ActivationFormat::Bf16 => "apple10 w4a16 mxu",
+                _ => "apple10 w4a8 mxu",
+            };
+            PrefillAccelerationSummary::gpu_reason(reason)
         } else if model.device().prefill_acceleration(false)
             != metal::routing::PrefillAccelerationPlan::Ane
         {
@@ -2301,6 +2726,36 @@ impl MuseGlimmerResident {
             drafter_tag: drafter_tag.clone(),
         };
         let (prefix_cache, cache_summary) = if let Some(pcfg) = &engine_config.prefix_cache {
+            let mut effective_pcfg = pcfg.clone();
+            let default_hot: u64 = 1 << 30;
+            if effective_pcfg.hot_bytes == default_hot {
+                let single_ckpt_bytes = muse_glimmer_full_context_checkpoint_bytes(
+                    &cfg,
+                    context,
+                    engine_config.kv_format,
+                    model.options().swa_dtype,
+                    swa_ring_capacity,
+                    page_size,
+                    speculator.as_ref().map(|s| s.drafter.geometry()).as_ref(),
+                );
+                let working_set = model.device().recommended_max_working_set_bytes();
+                let gpu_resident = (model.text_weight_bytes() as u64)
+                    .saturating_add(model.vision_tower().map_or(0u64, |v| v.gpu_bytes() as u64));
+                let uma_remaining = working_set.saturating_sub(gpu_resident);
+                let auto_hot = muse_glimmer_auto_hot_budget_bytes(
+                    single_ckpt_bytes,
+                    max_concurrency,
+                    uma_remaining,
+                );
+                if auto_hot > effective_pcfg.hot_bytes {
+                    effective_pcfg.hot_bytes = auto_hot;
+                    effective_pcfg.admission_session_bytes =
+                        effective_pcfg.admission_session_bytes.max(auto_hot);
+                    effective_pcfg.admission_total_bytes = effective_pcfg
+                        .admission_total_bytes
+                        .max(auto_hot.saturating_mul(2));
+                }
+            }
             let weights_key = derive_muse_glimmer_weights_key(directory, None);
             let layout_key = muse_glimmer_layout_tag(
                 &cfg,
@@ -2311,7 +2766,7 @@ impl MuseGlimmerResident {
                 drafter_tag.as_deref(),
             );
             let cache = MuseGlimmerPrefixCache::open(
-                pcfg,
+                &effective_pcfg,
                 explicit_cold.as_ref(),
                 open_options.cold_dir_optional,
                 MODEL_TYPE,
@@ -2321,7 +2776,7 @@ impl MuseGlimmerResident {
             )?;
             let summary = PrefixCacheSummary::On {
                 page_size,
-                hot_budget_bytes: pcfg.hot_bytes,
+                hot_budget_bytes: effective_pcfg.hot_bytes,
                 cold_tier: cache.cold_root().map(|p| p.display().to_string()),
             };
             (cache, summary)
@@ -2378,6 +2833,7 @@ impl MuseGlimmerResident {
             mask_eos_on_ignore_eos: open_options.mask_eos_on_ignore_eos,
             max_images: engine_config.max_images,
             max_concurrency,
+            next_lane_id: 1,
             thinking_boundary,
             prefix_cache: Mutex::new(prefix_cache),
             speculator,
@@ -3313,11 +3769,44 @@ impl MuseGlimmerResident {
             return None;
         }
 
+        let gpu_sampler = match sampling::Sampler::new(self.model.device(), vocab_size) {
+            Ok(mut s) => {
+                if let Err(err) = s.reset(to_sampler_params(lane.sampling), &lane.banned, lane.seed)
+                {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(map_gpu_error(&err));
+                    intake.forget_job(&events);
+                    return None;
+                }
+                for &tok in &lane.prompt_tokens {
+                    s.push_history(tok);
+                }
+                for &tok in &generated_tokens {
+                    s.push_history(tok);
+                }
+                s
+            }
+            Err(err) => {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(map_gpu_error(&err));
+                intake.forget_job(&events);
+                return None;
+            }
+        };
+        let mut lookup_index = AsyncLookupIndex::new(
+            &lane.prompt_tokens,
+            Some(lane.max_tokens),
+            DEFAULT_SUFFIX_LOOKUP_WINDOW,
+        );
+        for &tok in &generated_tokens {
+            lookup_index.push_token(tok);
+        }
+        let lane_id = self.next_lane_id;
+        self.next_lane_id = self.next_lane_id.wrapping_add(1).max(1);
+
         // Transition into active decode lane (`pending_token = first_tok`).
-        // Replace placeholder session/job in PrefillLane cleanly by taking ownership
-        // via a dummy swap? We own `PrefillLane` only by `&mut`; better to return
-        // a transition enum! Let's let the caller move `PrefillLane` directly.
         let mut decode = DecodeLane {
+            lane_id,
             job: Job {
                 request: GenerationRequest::from_prompt(""),
                 events: Arc::clone(&lane.job.events),
@@ -3330,12 +3819,15 @@ impl MuseGlimmerResident {
                     .expect("placeholder session allocation"),
             ),
             drafter_ctx: lane.drafter_ctx.take(),
+            pending_commit: None,
             prompt_tokens: std::mem::take(&mut lane.prompt_tokens),
             generated_tokens,
             cached_prefix_len: lane.cached_prefix_len,
             pending_token: first_tok,
             counts,
             history_ring,
+            gpu_sampler,
+            lookup_index,
             sampling: lane.sampling,
             banned: std::mem::take(&mut lane.banned),
             seed: lane.seed,
@@ -3345,7 +3837,25 @@ impl MuseGlimmerResident {
             emitter,
             thinking_budget,
         };
-        decode.record_history_token(first_tok);
+        // `first_tok` was already pushed into `gpu_sampler` and `lookup_index`; update CPU counts.
+        let limit = decode.sampling.suffix_repetition_length;
+        if limit > 0 {
+            let idx = first_tok as usize;
+            if idx < decode.counts.len() {
+                decode.counts[idx] = decode.counts[idx].saturating_add(1);
+            }
+            if limit != SUFFIX_REPETITION_ALL {
+                decode.history_ring.push_back(first_tok);
+                while decode.history_ring.len() > limit {
+                    if let Some(ev) = decode.history_ring.pop_front() {
+                        let eidx = ev as usize;
+                        if eidx < decode.counts.len() {
+                            decode.counts[eidx] = decode.counts[eidx].saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
         Some(decode)
     }
 
@@ -3580,363 +4090,1188 @@ impl MuseGlimmerResident {
         true
     }
 
-    /// Execute one decode step (either DFlash-2 speculative verification with
-    /// SWA-ring + global-KV rollback, or baseline 1-token step) for `lane`.
-    fn step_decode_lane(&mut self, lane: &mut DecodeLane, intake: &ContinuousIntake<'_>) -> bool {
-        if lane.job.is_cancelled() {
-            let events = Arc::clone(&lane.job.events);
-            lane.job.finish(outcome_with_cached(
-                FinishReason::Cancelled,
-                lane.prompt_tokens.len(),
-                lane.generated_tokens.len(),
-                None,
-                lane.cached_prefix_len,
-            ));
-            intake.forget_job(&events);
-            return false;
-        }
-
-        // Inject forced thinking-budget closure if triggered on the previous token.
-        if lane
-            .thinking_budget
-            .as_ref()
-            .is_some_and(ThinkingBudgetState::has_pending_close)
-        {
-            return self.inject_thinking_closure(lane, intake);
-        }
-
-        #[cfg(test)]
-        {
-            self.decode_forwards_count += 1;
-        }
-
-        let remaining_tokens = lane.max_tokens.saturating_sub(lane.generated_tokens.len());
-        let room = self.info.context.saturating_sub(lane.session.seq_len());
-        let can_speculate = self.speculator.is_some()
-            && lane.drafter_ctx.is_some()
-            && remaining_tokens >= 2
-            && room >= 3;
-
-        if can_speculate {
-            return self.step_decode_lane_speculative(lane, intake, remaining_tokens, room);
-        }
-
-        let start_pos = lane.session.seq_len();
-        let capture_opt = if lane.drafter_ctx.is_some() {
-            self.speculator.as_ref().map(|s| &s.capture)
-        } else {
-            None
+    /// Flush any deferred capture commit on `lane` into `lane.drafter_ctx`.
+    fn flush_lane_pending_commit(&mut self, lane: &mut DecodeLane) {
+        let Some(pc) = lane.pending_commit.take() else {
+            return;
         };
-        let logits = match self.model.forward_chunk(
-            &mut lane.session,
-            &[lane.pending_token],
-            None,
-            LogitMode::LastToken,
-            capture_opt,
-        ) {
-            Ok(l) => l,
-            Err(err) => {
-                let events = Arc::clone(&lane.job.events);
-                lane.job.fail(map_model_error(err));
-                intake.forget_job(&events);
-                return false;
-            }
-        };
+        if pc.rows == 0 {
+            return;
+        }
         if let (Some(spec), Some(ctx)) = (&self.speculator, lane.drafter_ctx.as_mut()) {
             if spec
-                .commit_captured(&self.model, ctx, 0, 1, start_pos as u64)
-                .is_err()
-            {
-                lane.drafter_ctx = None;
-            }
-        }
-
-        let next_tok = match sample_cpu(&SampleCpuInput {
-            logits: &logits,
-            counts: &lane.counts,
-            banned: &lane.banned,
-            params: to_sampler_params(lane.sampling),
-            seed: lane.seed,
-            step: lane.step,
-        }) {
-            Ok(tok) => tok,
-            Err(ReferenceError::NoCandidates) => {
-                let events = Arc::clone(&lane.job.events);
-                lane.job.fail(GenerationError::NoCandidates);
-                intake.forget_job(&events);
-                return false;
-            }
-        };
-        lane.step += 1;
-        self.emit_decoded_token(lane, next_tok, intake)
-    }
-
-    /// Run one DFlash-2 speculative verification step on `lane` with exact
-    /// greedy / lossless stochastic verification, `thinking_budget` tail
-    /// truncation, clean SWA-ring (`compact_swa_tree`) + global KV rollback,
-    /// and lockstep drafter hidden-state commit.
-    fn step_decode_lane_speculative(
-        &mut self,
-        lane: &mut DecodeLane,
-        intake: &ContinuousIntake<'_>,
-        remaining_tokens: usize,
-        room: usize,
-    ) -> bool {
-        let base_len = lane.session.seq_len();
-        let max_draft = (remaining_tokens - 1).min(room.saturating_sub(2)).min(15);
-        let is_greedy = lane.sampling.temperature <= 0.0;
-
-        // 1. Draft candidate chain on the target's Metal device.
-        let (verify_tokens, stochastic_chain) = {
-            let Some(spec) = self.speculator.as_mut() else {
-                return true;
-            };
-            let Some(ctx) = lane.drafter_ctx.as_ref() else {
-                return true;
-            };
-            if is_greedy {
-                let mut proposed = spec
-                    .draft_greedy_chain(
-                        &self.model,
-                        ctx,
-                        lane.pending_token,
-                        base_len as u64,
-                        max_draft,
-                    )
-                    .unwrap_or_default();
-                // Filter out banned tokens (e.g. masked EOS on ignore_eos).
-                if let Some(bad) = proposed.iter().position(|t| lane.banned.contains(t)) {
-                    proposed.truncate(bad);
-                }
-                let mut vt = Vec::with_capacity(1 + proposed.len());
-                vt.push(lane.pending_token);
-                vt.extend_from_slice(&proposed);
-                (vt, None)
-            } else {
-                let cfg = DraftSampleConfig {
-                    temperature: lane.sampling.temperature,
-                    top_k: lane.sampling.top_k,
-                    top_p: lane.sampling.top_p,
-                    min_p: lane.sampling.min_p,
-                    seed: lane.seed,
-                    step_base: lane.step,
-                };
-                match spec.draft_stochastic_chain(
+                .commit_captured(
                     &self.model,
                     ctx,
-                    lane.pending_token,
-                    base_len as u64,
-                    max_draft,
-                    cfg,
-                ) {
-                    Ok(chain) => {
-                        let vt = chain.tokens();
-                        (vt, Some(chain))
-                    }
-                    Err(_) => (vec![lane.pending_token], None),
-                }
-            }
-        };
-
-        let w = verify_tokens.len();
-        let depths: Vec<u32> = (0..w as u32).collect();
-        let anc_masks: Vec<u32> = (0..w as u32).map(|i| (1u32 << (i + 1)) - 1).collect();
-
-        // 2. Verify entire block `[anchor, d_1, ..., d_k]` in one target forward_tree.
-        let capture_ref = self.speculator.as_ref().map(|s| &s.capture);
-        let logits = match self.model.forward_tree(
-            &mut lane.session,
-            &verify_tokens,
-            &depths,
-            &anc_masks,
-            capture_ref,
-        ) {
-            Ok(l) => l,
-            Err(err) => {
-                let events = Arc::clone(&lane.job.events);
-                lane.job.fail(map_model_error(err));
-                intake.forget_job(&events);
-                return false;
-            }
-        };
-
-        // 3. Exact target verification walking row 0..w against baseline distribution.
-        let vocab = self.info.vocab_size;
-        let sampler_params = to_sampler_params(lane.sampling);
-        let mut sim_counts = lane.counts.clone();
-        let mut sim_ring = lane.history_ring.clone();
-        let mut sim_step = lane.step;
-        let mut accepted_drafts = 0usize;
-        let mut bonus_token: Option<u32> = None;
-
-        let record_sim = |tok: u32, counts: &mut [u32], ring: &mut VecDeque<u32>, limit: usize| {
-            if limit == 0 {
-                return;
-            }
-            let idx = tok as usize;
-            if idx < counts.len() {
-                counts[idx] = counts[idx].saturating_add(1);
-            }
-            if limit != SUFFIX_REPETITION_ALL {
-                ring.push_back(tok);
-                while ring.len() > limit {
-                    if let Some(ev) = ring.pop_front() {
-                        let eidx = ev as usize;
-                        if eidx < counts.len() {
-                            counts[eidx] = counts[eidx].saturating_sub(1);
-                        }
-                    }
-                }
-            }
-        };
-
-        for r in 0..w {
-            let row_logits = &logits[r * vocab..(r + 1) * vocab];
-            let input = SampleCpuInput {
-                logits: row_logits,
-                counts: &sim_counts,
-                banned: &lane.banned,
-                params: sampler_params,
-                seed: lane.seed,
-                step: sim_step,
-            };
-            sim_step += 1;
-
-            if r + 1 < w {
-                let draft_tok = verify_tokens[r + 1];
-                if is_greedy {
-                    let target_tok = match sample_cpu(&input) {
-                        Ok(t) => t,
-                        Err(ReferenceError::NoCandidates) => {
-                            let events = Arc::clone(&lane.job.events);
-                            lane.job.fail(GenerationError::NoCandidates);
-                            intake.forget_job(&events);
-                            return false;
-                        }
-                    };
-                    if target_tok == draft_tok {
-                        accepted_drafts += 1;
-                        record_sim(
-                            draft_tok,
-                            &mut sim_counts,
-                            &mut sim_ring,
-                            lane.sampling.suffix_repetition_length,
-                        );
-                    } else {
-                        bonus_token = Some(target_tok);
-                        break;
-                    }
-                } else if let Some(chain) = &stochastic_chain {
-                    let step_info = &chain.steps[r];
-                    let cand_slot = step_info.cand_ids.iter().position(|&id| id == draft_tok);
-                    let outcome = if let Some(slot) = cand_slot {
-                        let child = TreeChildInput {
-                            child_row: r + 1,
-                            cand_slot: slot,
-                            cand_probs: &step_info.cand_probs,
-                        };
-                        sample_tree_reject_node(&input, &step_info.cand_ids, &[child])
-                    } else {
-                        sample_cpu(&input).map(TreeNodeOutcome::RejectedBonus)
-                    };
-                    match outcome {
-                        Ok(TreeNodeOutcome::AcceptedChild(_)) => {
-                            accepted_drafts += 1;
-                            record_sim(
-                                draft_tok,
-                                &mut sim_counts,
-                                &mut sim_ring,
-                                lane.sampling.suffix_repetition_length,
-                            );
-                        }
-                        Ok(TreeNodeOutcome::RejectedBonus(tok)) => {
-                            bonus_token = Some(tok);
-                            break;
-                        }
-                        Err(ReferenceError::NoCandidates) => {
-                            let events = Arc::clone(&lane.job.events);
-                            lane.job.fail(GenerationError::NoCandidates);
-                            intake.forget_job(&events);
-                            return false;
-                        }
-                    }
-                }
-            } else {
-                // Final bonus token from last verified row `w - 1`.
-                match sample_cpu(&input) {
-                    Ok(t) => bonus_token = Some(t),
-                    Err(ReferenceError::NoCandidates) => {
-                        let events = Arc::clone(&lane.job.events);
-                        lane.job.fail(GenerationError::NoCandidates);
-                        intake.forget_job(&events);
-                        return false;
-                    }
-                }
-            }
-        }
-
-        // Emitted sequence from this round: `[d_1, ..., d_{accepted_drafts}, bonus_token]`.
-        let mut emitted = Vec::with_capacity(accepted_drafts + 1);
-        for i in 0..accepted_drafts {
-            emitted.push(verify_tokens[i + 1]);
-        }
-        if let Some(bt) = bonus_token {
-            emitted.push(bt);
-        }
-
-        // Truncate accepted tail at `thinking_budget` boundary before committing KV/SWA/drafter!
-        let budget_keep = lane
-            .thinking_budget
-            .as_ref()
-            .map_or(emitted.len(), |tb| tb.preview_keep_len(&emitted));
-        emitted.truncate(budget_keep.max(1));
-
-        // Determine how many rows of `verify_tokens = [anchor, d_1, ..., d_k]` stay in KV/SWA.
-        // If `emitted.len() <= accepted_drafts`, the last emitted token is `d_{emitted.len()}`,
-        // which stays pending (so `kept_rows = emitted.len()`, keeping `anchor` + `d_1..d_{len-1}`).
-        // If `emitted.len() == accepted_drafts + 1`, `bonus_token` stays pending and
-        // `kept_rows = 1 + accepted_drafts` (`anchor` + `d_1..d_{accepted_drafts}`).
-        let kept_rows = emitted.len().min(1 + accepted_drafts).max(1);
-
-        // 4. Clean SWA ring compaction + global paged KV rollback on any rejected/truncated tail.
-        if kept_rows < w {
-            let kept_indices: Vec<u32> = (0..kept_rows as u32).collect();
-            if let Err(err) =
-                lane.session
-                    .compact_swa_tree(self.model.device(), base_len, &kept_indices)
-            {
-                let events = Arc::clone(&lane.job.events);
-                lane.job.fail(map_model_error(err));
-                intake.forget_job(&events);
-                return false;
-            }
-        }
-
-        // 5. Commit ONLY surviving `kept_rows` hidden states into `drafter_ctx`.
-        if let (Some(spec), Some(ctx)) = (&self.speculator, lane.drafter_ctx.as_mut()) {
-            if spec
-                .commit_captured(&self.model, ctx, 0, kept_rows, base_len as u64)
+                    pc.slot_row_offset,
+                    pc.rows,
+                    pc.rotary_base,
+                )
                 .is_err()
             {
                 lane.drafter_ctx = None;
             }
         }
+    }
 
-        // 6. Emit accepted + bonus tokens in exact order, stopping cleanly on EOS/stop/length.
-        for tok in emitted {
-            lane.step += 1;
-            if !self.emit_decoded_token(lane, tok, intake) {
-                return false;
+    /// Advance one batched decode round across `lanes` (`1..=8`):
+    /// - Handles cancellations and pending `thinking_budget` closures cleanly.
+    /// - Routes eligible lanes (`<= spec_max_lanes`) through ONE batched DFlash-2
+    ///   candidate-selector tree verify pass (`forward_verify_lanes_with_tail` +
+    ///   `GpuSampler` + `AsyncLookupIndex` + `CB2` `draft_ahead` + Invariants A/B/C).
+    /// - Routes non-speculative or `> spec_max_lanes` lanes through ONE batched
+    ///   `forward_decode_batch_with` pass (`GpuSampler` 64 B readback).
+    fn step_decode_round(
+        &mut self,
+        lanes: Vec<DecodeLane>,
+        intake: &ContinuousIntake<'_>,
+    ) -> Vec<DecodeLane> {
+        let mut active = Vec::with_capacity(lanes.len());
+        let mut closures_ran = false;
+
+        for mut lane in lanes {
+            if lane.job.is_cancelled() {
+                if let Some(spec) = self.speculator.as_mut() {
+                    let _ = spec.invalidate_draft_ahead();
+                }
+                let events = Arc::clone(&lane.job.events);
+                lane.job.finish(outcome_with_cached(
+                    FinishReason::Cancelled,
+                    lane.prompt_tokens.len(),
+                    lane.generated_tokens.len(),
+                    None,
+                    lane.cached_prefix_len,
+                ));
+                intake.forget_job(&events);
+                continue;
             }
             if lane
                 .thinking_budget
                 .as_ref()
                 .is_some_and(ThinkingBudgetState::has_pending_close)
             {
-                break;
+                if let Some(spec) = self.speculator.as_mut() {
+                    let _ = spec.invalidate_draft_ahead();
+                }
+                self.flush_lane_pending_commit(&mut lane);
+                closures_ran = true;
+                if self.inject_thinking_closure(&mut lane, intake) {
+                    active.push(lane);
+                }
+                continue;
+            }
+            active.push(lane);
+        }
+
+        if active.is_empty() || closures_ran {
+            return active;
+        }
+
+        let spec_max_lanes = self.speculator.as_ref().map_or(0, |s| s.spec_max_lanes);
+        let can_speculate_batch = self.speculator.is_some()
+            && active.len() <= spec_max_lanes
+            && active.iter().all(|l| {
+                l.drafter_ctx.is_some()
+                    && l.gpu_sampler.can_batch_rows()
+                    && l.max_tokens.saturating_sub(l.generated_tokens.len()) >= 2
+                    && self.info.context.saturating_sub(l.session.seq_len()) >= 3
+            });
+
+        if can_speculate_batch {
+            self.step_decode_lanes_speculative(active, intake)
+        } else {
+            self.step_decode_lanes_batched(active, intake)
+        }
+    }
+
+    /// Batched `1`-token-per-lane decode (`1..=8` lanes in ONE shared forward pass)
+    /// using `GpuSampler` (`64 B` readback) whenever dynamic penalties are inactive.
+    fn step_decode_lanes_batched(
+        &mut self,
+        mut lanes: Vec<DecodeLane>,
+        intake: &ContinuousIntake<'_>,
+    ) -> Vec<DecodeLane> {
+        if let Some(spec) = self.speculator.as_mut() {
+            let _ = spec.invalidate_draft_ahead();
+        }
+        for lane in &mut lanes {
+            self.flush_lane_pending_commit(lane);
+        }
+        #[cfg(test)]
+        {
+            self.decode_forwards_count += 1;
+        }
+
+        let lane_count = lanes.len();
+        let all_gpu_sample = lanes.iter().all(|l| l.gpu_sampler.can_batch_rows());
+        let any_drafter = lanes.iter().any(|l| l.drafter_ctx.is_some());
+        let start_positions: Vec<usize> = lanes.iter().map(|l| l.session.seq_len()).collect();
+        let pending_tokens: Vec<u32> = lanes.iter().map(|l| l.pending_token).collect();
+        let steps: Vec<u64> = lanes.iter().map(|l| l.step).collect();
+
+        let sampled_tokens: Result<Vec<u32>, GenerationError> = if all_gpu_sample {
+            let capture_ref = if any_drafter {
+                self.speculator.as_ref().map(|s| &s.capture)
+            } else {
+                None
+            };
+            let mut sess_ptrs: Vec<(&mut MuseGlimmerSession, u32)> = Vec::with_capacity(lane_count);
+            let mut samp_refs: Vec<&mut sampling::Sampler> = Vec::with_capacity(lane_count);
+            for (l, &tok) in lanes.iter_mut().zip(&pending_tokens) {
+                sess_ptrs.push((&mut l.session, tok));
+                samp_refs.push(&mut l.gpu_sampler);
+            }
+            let fwd_res = self.model.forward_decode_batch_with(
+                &mut sess_ptrs,
+                capture_ref,
+                |enc, logits_buf| {
+                    for (i, sampler) in samp_refs.iter_mut().enumerate() {
+                        sampler.encode_draw_rows(enc, logits_buf, i, 1, steps[i])?;
+                    }
+                    Ok(())
+                },
+            );
+            match fwd_res {
+                Ok(()) => {
+                    let mut out = Vec::with_capacity(lane_count);
+                    let mut err_opt = None;
+                    for lane in &lanes {
+                        match lane.gpu_sampler.read_draw_rows_outcomes(1) {
+                            Ok(rows) => match rows.into_iter().next() {
+                                Some(Ok(tok)) => out.push(tok),
+                                Some(Err(e)) => {
+                                    err_opt = Some(map_gpu_error(&e));
+                                    break;
+                                }
+                                None => {
+                                    err_opt = Some(GenerationError::NoCandidates);
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                err_opt = Some(map_gpu_error(&e));
+                                break;
+                            }
+                        }
+                    }
+                    match err_opt {
+                        Some(err) => Err(err),
+                        None => Ok(out),
+                    }
+                }
+                Err(err) => Err(map_model_error(err)),
+            }
+        } else {
+            let capture_ref = if any_drafter {
+                self.speculator.as_ref().map(|s| &s.capture)
+            } else {
+                None
+            };
+            let mut batch_sessions: Vec<(&mut MuseGlimmerSession, u32)> = lanes
+                .iter_mut()
+                .zip(pending_tokens.iter().copied())
+                .map(|(l, tok)| (&mut l.session, tok))
+                .collect();
+            match self
+                .model
+                .forward_decode_batch(&mut batch_sessions, capture_ref)
+            {
+                Ok(logits) => {
+                    let vocab = self.info.vocab_size;
+                    let mut out = Vec::with_capacity(lane_count);
+                    let mut err_opt = None;
+                    for (i, lane) in lanes.iter().enumerate() {
+                        let row = &logits[i * vocab..(i + 1) * vocab];
+                        match sample_cpu(&SampleCpuInput {
+                            logits: row,
+                            counts: &lane.counts,
+                            banned: &lane.banned,
+                            params: to_sampler_params(lane.sampling),
+                            seed: lane.seed,
+                            step: lane.step,
+                        }) {
+                            Ok(tok) => out.push(tok),
+                            Err(ReferenceError::NoCandidates) => {
+                                err_opt = Some(GenerationError::NoCandidates);
+                                break;
+                            }
+                        }
+                    }
+                    match err_opt {
+                        Some(err) => Err(err),
+                        None => Ok(out),
+                    }
+                }
+                Err(err) => Err(map_model_error(err)),
+            }
+        };
+
+        let tokens = match sampled_tokens {
+            Ok(t) => t,
+            Err(err) => {
+                let msg = err.to_string();
+                let is_no_cand = matches!(err, GenerationError::NoCandidates);
+                for lane in lanes {
+                    let events = Arc::clone(&lane.job.events);
+                    let lane_err = if is_no_cand {
+                        GenerationError::NoCandidates
+                    } else {
+                        GenerationError::Device(msg.clone())
+                    };
+                    lane.job.fail(lane_err);
+                    intake.forget_job(&events);
+                }
+                return Vec::new();
+            }
+        };
+
+        // Commit 1 captured row per lane when drafter is active.
+        if any_drafter {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                if let (Some(spec), Some(ctx)) = (&self.speculator, lane.drafter_ctx.as_mut()) {
+                    if spec
+                        .commit_captured(&self.model, ctx, i, 1, start_positions[i] as u64)
+                        .is_err()
+                    {
+                        lane.drafter_ctx = None;
+                    }
+                }
             }
         }
-        true
+
+        let mut surviving = Vec::with_capacity(lane_count);
+        for (mut lane, tok) in lanes.into_iter().zip(tokens) {
+            lane.step += 1;
+            if self.emit_decoded_token(&mut lane, tok, intake) {
+                surviving.push(lane);
+            }
+        }
+        surviving
+    }
+
+    /// Batched multi-lane DFlash-2 candidate-selector tree verification
+    /// (`1..=spec_max_lanes` lanes in ONE shared forward pass) with:
+    /// - Per-lane `AsyncLookupIndex` suffix-lookup grafting (banned-token coherent)
+    /// - `VerifyBudget` + `MeasuredStepCurve` cross-lane row allocation
+    /// - `CB2` `draft_ahead` tail overlap (`GENIE_DISABLE_DRAFT_AHEAD=1` opt-out)
+    /// - `GpuSampler` (`64 B` readback for both greedy & lossless SpecInfer stochastic)
+    /// - Invariants A, B, C + identity-prefix compaction elision + `thinking_budget` truncation.
+    fn step_decode_lanes_speculative(
+        &mut self,
+        mut lanes: Vec<DecodeLane>,
+        intake: &ContinuousIntake<'_>,
+    ) -> Vec<DecodeLane> {
+        #[cfg(test)]
+        {
+            self.decode_forwards_count += 1;
+        }
+
+        let lane_count = lanes.len();
+        let snap_positions: Vec<usize> = lanes.iter().map(|l| l.session.seq_len()).collect();
+        let next_lane_ids: Vec<u64> = lanes.iter().map(|l| l.lane_id).collect();
+        let next_anchors: Vec<u32> = lanes.iter().map(|l| l.pending_token).collect();
+        let lane_is_greedy: Vec<bool> = lanes
+            .iter()
+            .map(|l| l.sampling.temperature <= 0.0)
+            .collect();
+        let remaining_vec: Vec<usize> = lanes
+            .iter()
+            .map(|l| l.max_tokens.saturating_sub(l.generated_tokens.len()))
+            .collect();
+        let max_draft_caps: Vec<usize> = lanes
+            .iter()
+            .zip(&remaining_vec)
+            .map(|(l, &rem)| {
+                let room = self.info.context.saturating_sub(l.session.seq_len());
+                rem.saturating_sub(1).min(room.saturating_sub(2)).min(15)
+            })
+            .collect();
+        let any_pending_commit = lanes.iter().any(|l| l.pending_commit.is_some());
+
+        // 1. Query each lane's `AsyncLookupIndex`, coherently masking `lane.banned` (incl. masked EOS).
+        let suffix_matches: Vec<Option<spec::lookup::SuffixMatch>> = lanes
+            .iter_mut()
+            .enumerate()
+            .map(|(i, lane)| {
+                let cap = max_draft_caps[i];
+                if cap == 0 {
+                    return None;
+                }
+                let idx = lane.lookup_index.poll_ready();
+                let mut m = idx.longest_suffix_match_with_anchor(lane.pending_token, cap)?;
+                if !lane.banned.is_empty() {
+                    if let Some(pos) = m.proposals.iter().position(|t| lane.banned.contains(t)) {
+                        if pos == 0 {
+                            return None;
+                        }
+                        m.proposals.truncate(pos);
+                    }
+                }
+                Some(m)
+            })
+            .collect();
+
+        // 2. Draft calibrated `ScoredDraftTree`s (consuming in-flight `CB2` `draft_ahead` when valid).
+        let scored_trees_res: Result<Vec<ScoredDraftTree>, GenerationError> = (|| {
+            let spec = self.speculator.as_mut().expect("checked above");
+            let block_size = spec.drafter.geometry().block_size;
+            let sel = spec.drafter.selector_geometry();
+            let active_slots = max_draft_caps
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .clamp(1, sel.positions.min(block_size.saturating_sub(1).max(1)));
+            let greedy_calib = spec.calibration_tracker.calibration();
+            let sampled_calib = spec.sampled_calibration;
+            // Check whether an in-flight `CB2` `draft_ahead` matches this cycle cleanly.
+            let mut continued_da: Option<DraftAheadState> = None;
+            if let Some(mut pending) = spec.draft_ahead.take() {
+                let zero_aborts = vec![false; lane_count];
+                let bs_ready = spec.batch_max_lanes >= lane_count && spec.batch_scratch.is_some();
+                let mut matches = draft_ahead_enabled()
+                    && !any_pending_commit
+                    && bs_ready
+                    && pending.state.active_slots() == active_slots
+                    && pending.host_next_anchors == next_anchors
+                    && pending
+                        .state
+                        .matches_next_cycle_host(&next_lane_ids, &zero_aborts);
+                if matches && pending.state.is_completed() {
+                    matches = pending
+                        .state
+                        .matches_next_cycle(
+                            &next_lane_ids,
+                            &pending.host_kept_counts,
+                            &pending.host_next_anchors,
+                            &zero_aborts,
+                        )
+                        .map_err(|e| GenerationError::Device(e.to_string()))?;
+                }
+                if matches {
+                    continued_da = Some(pending.state);
+                } else {
+                    pending
+                        .state
+                        .wait_idle()
+                        .map_err(|e| GenerationError::Device(e.to_string()))?;
+                }
+            }
+
+            if continued_da.is_none() && lane_count > 1 {
+                let _ = spec.ensure_batch_scratch(self.model.device(), lane_count)?;
+            }
+
+            let lookup_chains: Vec<Option<LookupChain<'_>>> = suffix_matches
+                .iter()
+                .map(|opt| {
+                    opt.as_ref().map(|m| {
+                        LookupChain::with_acceptance(
+                            m.match_tokens,
+                            m.proposals.as_slice(),
+                            &spec.lookup_acceptance,
+                        )
+                    })
+                })
+                .collect();
+
+            let vocab = spec.borrow_vocabulary(&self.model);
+            if let Some(da_state) = continued_da {
+                // Stage 2 of `draft_ahead`: skip KV commit + all 5 drafter layers!
+                let bs = spec.batch_scratch.as_ref().expect("checked bs_ready");
+                let enc = self
+                    .model
+                    .device()
+                    .encode()
+                    .map_err(|e| map_gpu_error(&e))?;
+                let prepared = spec
+                    .drafter
+                    .encode_continue_draft_ahead_head_and_select(&enc, bs, &da_state, &vocab, None)
+                    .map_err(|e| {
+                        GenerationError::Device(format!("draft_ahead continue failed: {e}"))
+                    })?;
+                enc.finish().map_err(|e| map_gpu_error(&e))?;
+                let per_lane = spec
+                    .drafter
+                    .read_batch_tree_scores(bs, &prepared)
+                    .map_err(|e| {
+                        GenerationError::Device(format!("draft_ahead readback failed: {e}"))
+                    })?;
+                let top_k = sel.candidates;
+                return Ok(per_lane
+                    .into_iter()
+                    .enumerate()
+                    .map(|(l, (ids, scores))| {
+                        let lk = lookup_chains[l];
+                        let cap_limit =
+                            (active_slots * top_k).max(lk.map_or(0, |c| c.proposals.len()));
+                        let max_nodes = max_draft_caps[l].min(spec.max_proposals).min(cap_limit);
+                        best_first_scored_tree_with_lookup(
+                            next_anchors[l],
+                            &ids,
+                            &scores,
+                            active_slots,
+                            top_k,
+                            max_nodes,
+                            greedy_calib,
+                            lk,
+                        )
+                        .with_sampled_calibration(sampled_calib)
+                    })
+                    .collect());
+            }
+
+            if lane_count == 1 {
+                let pending_rows = lanes[0].pending_commit.take().map_or(0, |c| c.rows);
+                let mut block = vec![spec.mask_token_id; block_size];
+                block[0] = next_anchors[0];
+                spec.scratch
+                    .write_validated_tokens(&block, spec.drafter.geometry().vocab_size)
+                    .map_err(|e| {
+                        GenerationError::Device(format!("dflash2 token write failed: {e}"))
+                    })?;
+                let cap_ref = MuseGlimmerSpeculator::capture_slots_ref(&spec.capture);
+                let enc = self
+                    .model
+                    .device()
+                    .encode()
+                    .map_err(|e| map_gpu_error(&e))?;
+                let ctx = lanes[0].drafter_ctx.as_mut().expect("checked above");
+                spec.drafter
+                    .encode_commit_and_draft_tree_scores_from_slots(
+                        &enc,
+                        &mut spec.scratch,
+                        ctx,
+                        (pending_rows > 0).then_some(cap_ref),
+                        pending_rows,
+                        &vocab,
+                        snap_positions[0] as u64,
+                        block_size,
+                    )
+                    .map_err(|e| GenerationError::Device(format!("dflash2 draft failed: {e}")))?;
+                enc.finish().map_err(|e| map_gpu_error(&e))?;
+                let max_nodes = max_draft_caps[0].min(spec.max_proposals);
+                let scored = spec
+                    .drafter
+                    .read_scored_draft_tree(
+                        &spec.scratch,
+                        next_anchors[0],
+                        max_nodes,
+                        greedy_calib,
+                        lookup_chains[0],
+                    )
+                    .map_err(|e| GenerationError::Device(format!("dflash2 readback failed: {e}")))?
+                    .with_sampled_calibration(sampled_calib);
+                Ok(vec![scored])
+            } else {
+                let draft_blocks: Vec<Vec<u32>> = next_anchors
+                    .iter()
+                    .map(|&a| {
+                        let mut blk = vec![spec.mask_token_id; block_size];
+                        blk[0] = a;
+                        blk
+                    })
+                    .collect();
+                let max_nodes_per_lane: Vec<usize> = max_draft_caps
+                    .iter()
+                    .map(|&c| c.min(spec.max_proposals))
+                    .collect();
+                let cap_ref = MuseGlimmerSpeculator::capture_slots_ref(&spec.capture);
+                let bs = spec.batch_scratch.as_mut().expect("allocated above");
+                let mut batch_lanes: Vec<BatchDraftLane<'_>> = lanes
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, l)| BatchDraftLane {
+                        context: l.drafter_ctx.as_mut().expect("checked above"),
+                        pending_commit: l.pending_commit.take().filter(|c| c.rows > 0),
+                        tokens: &draft_blocks[i],
+                        rotary_position: snap_positions[i] as u64,
+                        allow_vocab_subset: false,
+                    })
+                    .collect();
+                let trees = spec
+                    .drafter
+                    .commit_and_draft_scored_trees_batch_with_lookup_from_slots(
+                        bs,
+                        Some(cap_ref),
+                        &mut [],
+                        &mut batch_lanes,
+                        &vocab,
+                        &max_nodes_per_lane,
+                        greedy_calib,
+                        &lookup_chains,
+                    )
+                    .map_err(|e| {
+                        GenerationError::Device(format!("dflash2 batch draft failed: {e}"))
+                    })?;
+                Ok(trees
+                    .into_iter()
+                    .map(|t| t.with_sampled_calibration(sampled_calib))
+                    .collect())
+            }
+        })();
+
+        let scored_trees = match scored_trees_res {
+            Ok(t) => t,
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Engine,
+                    model = MODEL_TYPE,
+                    "falling back to batched decode after DFlash-2 draft error: {err}"
+                );
+                for l in &mut lanes {
+                    l.drafter_ctx = None;
+                    l.pending_commit = None;
+                }
+                return self.step_decode_lanes_batched(lanes, intake);
+            }
+        };
+
+        // 3. Allocate cross-lane verify budgets via `VerifyBudget` (`MeasuredStepCurve`).
+        let sample_cfgs: Vec<Option<DraftSampleConfig>> = lanes
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                (!lane_is_greedy[i]).then_some(DraftSampleConfig {
+                    temperature: l.sampling.temperature,
+                    top_k: l.sampling.top_k,
+                    top_p: l.sampling.top_p,
+                    min_p: l.sampling.min_p,
+                    seed: l.seed,
+                    step_base: l.step,
+                })
+            })
+            .collect();
+        let est_vecs: Vec<Vec<f32>> = scored_trees
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                let cap = max_draft_caps[i].min(st.max_drafted());
+                match sample_cfgs[i] {
+                    Some(cfg) => st.stochastic_node_estimates(cfg, cap),
+                    None => {
+                        let e = st.node_estimates();
+                        e[..e.len().min(cap)].to_vec()
+                    }
+                }
+            })
+            .collect();
+        let allocated_proposals: Vec<usize> = {
+            let spec = self.speculator.as_mut().expect("checked above");
+            if let Some(explicit) = spec.explicit_max_proposals {
+                let per_lane_cap = (64 / lane_count).saturating_sub(1).min(15);
+                max_draft_caps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &cap)| {
+                        explicit
+                            .min(cap)
+                            .min(per_lane_cap)
+                            .min(scored_trees[i].max_drafted())
+                    })
+                    .collect()
+            } else {
+                let inputs: Vec<LaneVerifyInput<'_>> = est_vecs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, est)| LaneVerifyInput {
+                        estimates: est.as_slice(),
+                        max_proposals: max_draft_caps[i].min(spec.max_proposals),
+                        remaining_tokens: Some(remaining_vec[i]),
+                    })
+                    .collect();
+                let plan =
+                    spec.verify_budget
+                        .allocate_with_contexts(&inputs, lane_count, &snap_positions);
+                plan.proposals_per_lane
+            }
+        };
+
+        // 4. Materialize per-lane candidate trees (pruning any `lane.banned` nodes coherently!).
+        enum LaneTreePlan {
+            Greedy {
+                tree: DraftTree,
+                anc_masks: Vec<u32>,
+                new_to_raw: Vec<usize>,
+            },
+            Stochastic {
+                sampled: SampledDraftTree,
+                anc_masks: Vec<u32>,
+                spec_nodes: Vec<SpecTreeNode>,
+                steps: Vec<u64>,
+            },
+        }
+
+        let mut plans: Vec<LaneTreePlan> = Vec::with_capacity(lane_count);
+        for (i, lane) in lanes.iter().enumerate() {
+            let keep = allocated_proposals[i];
+            if lane_is_greedy[i] {
+                let (raw_tree, new_to_raw) = scored_trees[i].to_tree_with_labels(keep);
+                let tree = prune_banned_draft_tree(&raw_tree, &lane.banned);
+                let anc_masks = tree.ancestor_masks();
+                plans.push(LaneTreePlan::Greedy {
+                    tree,
+                    anc_masks,
+                    new_to_raw,
+                });
+            } else {
+                let cfg = sample_cfgs[i].expect("stochastic lane has cfg");
+                let raw_sampled = scored_trees[i].to_stochastic_tree(keep, cfg);
+                let sampled = prune_banned_sampled_tree(&raw_sampled, &lane.banned);
+                let anc_masks = sampled.tree.ancestor_masks();
+                let (spec_nodes, steps) = sampled_tree_to_spec_nodes(&sampled, lane.step);
+                plans.push(LaneTreePlan::Stochastic {
+                    sampled,
+                    anc_masks,
+                    spec_nodes,
+                    steps,
+                });
+            }
+        }
+
+        let mut row_offsets = Vec::with_capacity(lane_count);
+        let mut widths = Vec::with_capacity(lane_count);
+        let mut total_rows = 0usize;
+        for plan in &plans {
+            let w = match plan {
+                LaneTreePlan::Greedy { tree, .. } => tree.width(),
+                LaneTreePlan::Stochastic { sampled, .. } => sampled.width(),
+            };
+            row_offsets.push(total_rows);
+            widths.push(w);
+            total_rows += w;
+        }
+        let max_w = widths.iter().copied().max().unwrap_or(1);
+
+        // 5. Prepare optional `CB2` `draft_ahead` tail overlap (skips KV commit + 5 drafter layers on next round!).
+        let sampler_bufs: Vec<(Buffer, Buffer, Option<Buffer>)> = lanes
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let chosen = l.gpu_sampler.batch_draw_output_buffer().clone();
+                let valid = l.gpu_sampler.batch_draw_valid_buffer().clone();
+                let accepted = (!lane_is_greedy[i])
+                    .then(|| l.gpu_sampler.spec_tree_output_buffers().0.clone());
+                (chosen, valid, accepted)
+            })
+            .collect();
+        let sampler_bufs_fit = sampler_bufs.iter().enumerate().all(|(i, (c, v, a))| {
+            let need = widths[i].saturating_mul(256);
+            c.len() >= need && v.len() >= need && a.as_ref().is_none_or(|buf| buf.len() >= need)
+        });
+        let round_uses_tree = plans.iter().any(|p| match p {
+            LaneTreePlan::Greedy { tree, .. } => !tree.is_chain(),
+            LaneTreePlan::Stochastic { sampled, .. } => !sampled.is_chain(),
+        });
+        let launch_draft_ahead = {
+            let spec = self.speculator.as_ref().expect("checked above");
+            let block_size = spec.drafter.geometry().block_size;
+            draft_ahead_enabled()
+                && spec.drafter.weights().is_some()
+                && block_size > 1
+                && (1..=DRAFT_AHEAD_MAX_LANES).contains(&lane_count)
+                && (1..=DRAFT_AHEAD_MAX_WIDTH).contains(&max_w)
+                && self.eos_token_ids.len() <= DRAFT_AHEAD_MAX_EOS_IDS
+                && sampler_bufs_fit
+                && lanes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, l)| l.thinking_budget.is_none() && remaining_vec[i] > widths[i])
+                && self
+                    .model
+                    .device()
+                    .max_threads_per_threadgroup(DRAFT_AHEAD_PREPARE_KERNEL)
+                    .is_some()
+        };
+
+        if launch_draft_ahead {
+            let spec = self.speculator.as_mut().expect("checked above");
+            let _ = spec.ensure_batch_scratch(self.model.device(), lane_count);
+            let mut tok_host = vec![0u32; lane_count * DRAFT_SELECT_MAX_WIDTH];
+            let mut par_host = vec![0u32; lane_count * DRAFT_SELECT_MAX_WIDTH];
+            let mut wid_host = vec![0u32; lane_count];
+            for (i, plan) in plans.iter().enumerate() {
+                let (toks, pars) = match plan {
+                    LaneTreePlan::Greedy { tree, .. } => (&tree.tokens, &tree.parent),
+                    LaneTreePlan::Stochastic { sampled, .. } => {
+                        (&sampled.tree.tokens, &sampled.tree.parent)
+                    }
+                };
+                wid_host[i] = toks.len() as u32;
+                let base = i * DRAFT_SELECT_MAX_WIDTH;
+                for (r, (&t, &p)) in toks.iter().zip(pars.iter()).enumerate() {
+                    tok_host[base + r] = t;
+                    par_host[base + r] = p as u32;
+                }
+            }
+            let tok_bytes: Vec<u8> = tok_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let par_bytes: Vec<u8> = par_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let wid_bytes: Vec<u8> = wid_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = spec.da_verify_tokens.clone().write_range(0, &tok_bytes);
+            let _ = spec.da_verify_parent.clone().write_range(0, &par_bytes);
+            let _ = spec.da_verify_width.clone().write_range(0, &wid_bytes);
+        }
+
+        // 6. Execute ONE shared target verify pass (`CB1`) + `GpuSampler` + optional overlapping `CB2` `draft_ahead`!
+        let verify_t0 = Instant::now();
+        let eos_ids_vec = self.eos_token_ids.clone();
+        let ignore_eos_vec: Vec<bool> = lanes.iter().map(|l| l.ignore_eos).collect();
+        let step_bases: Vec<u64> = lanes.iter().map(|l| l.step).collect();
+        let max_retained_vec: Vec<usize> = remaining_vec.clone();
+        let batch_active_slots = {
+            let spec = self.speculator.as_ref().expect("checked above");
+            let block_size = spec.drafter.geometry().block_size;
+            let sel = spec.drafter.selector_geometry();
+            max_draft_caps
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .clamp(1, sel.positions.min(block_size.saturating_sub(1).max(1)))
+        };
+
+        let mut verify_lanes: Vec<MuseGlimmerVerifyLane<'_>> = Vec::with_capacity(lane_count);
+        let mut samp_refs: Vec<&mut sampling::Sampler> = Vec::with_capacity(lane_count);
+        let mut drafter_ctx_refs: Vec<&DrafterContext> = Vec::with_capacity(lane_count);
+        for (lane, plan) in lanes.iter_mut().zip(plans.iter()) {
+            let (token_ids, depths, anc_masks) = match plan {
+                LaneTreePlan::Greedy {
+                    tree, anc_masks, ..
+                } => (
+                    tree.tokens.as_slice(),
+                    tree.depths.as_slice(),
+                    anc_masks.as_slice(),
+                ),
+                LaneTreePlan::Stochastic {
+                    sampled, anc_masks, ..
+                } => (
+                    sampled.tree.tokens.as_slice(),
+                    sampled.tree.depths.as_slice(),
+                    anc_masks.as_slice(),
+                ),
+            };
+            verify_lanes.push(MuseGlimmerVerifyLane {
+                session: &mut lane.session,
+                token_ids,
+                depths,
+                anc_masks,
+            });
+            samp_refs.push(&mut lane.gpu_sampler);
+            drafter_ctx_refs.push(lane.drafter_ctx.as_ref().expect("checked above"));
+        }
+
+        let MuseGlimmerSpeculator {
+            drafter,
+            capture,
+            batch_scratch,
+            da_verify_tokens,
+            da_verify_parent,
+            da_verify_width,
+            ..
+        } = self.speculator.as_mut().expect("checked above");
+        let cap_slots = MuseGlimmerSpeculator::capture_slots_ref(capture);
+        let verify_res = self.model.forward_verify_lanes_with_tail(
+            &mut verify_lanes,
+            Some(capture),
+            |_enc| Ok(()),
+            |enc, logits_buf| {
+                for i in 0..lane_count {
+                    match &plans[i] {
+                        LaneTreePlan::Greedy { .. } => {
+                            samp_refs[i].encode_draw_rows(
+                                enc,
+                                logits_buf,
+                                row_offsets[i],
+                                widths[i],
+                                step_bases[i],
+                            )?;
+                        }
+                        LaneTreePlan::Stochastic {
+                            spec_nodes, steps, ..
+                        } => {
+                            samp_refs[i].encode_spec_tree_reject_rows(
+                                enc,
+                                logits_buf,
+                                row_offsets[i],
+                                spec_nodes,
+                                steps,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+            |model| {
+                if !launch_draft_ahead {
+                    return Ok(None);
+                }
+                let parts = model.vocab_parts();
+                let vocab = TargetVocabulary::from_metal(MetalVocabularyRef {
+                    device: parts.device,
+                    vocab_size: parts.vocab_size,
+                    head_vocab_size: parts.head_vocab_size,
+                    hidden_size: parts.hidden_size,
+                    embed: parts.embed,
+                    head: MetalVocabHead::Linear(parts.head),
+                    linear_scratch: parts.linear_scratch,
+                });
+                let bs = batch_scratch.as_mut().expect("allocated before CB1");
+                let da_lanes: Vec<DraftAheadLaneInput<'_>> = (0..lane_count)
+                    .map(|i| DraftAheadLaneInput {
+                        lane_id: next_lane_ids[i],
+                        context: drafter_ctx_refs[i],
+                        snap_pos: snap_positions[i],
+                        verify_row_offset: row_offsets[i],
+                        verify_token_offset: i * DRAFT_SELECT_MAX_WIDTH,
+                        fixed_width: widths[i],
+                        max_retained: max_retained_vec[i],
+                        is_stochastic: !lane_is_greedy[i],
+                        is_tree: round_uses_tree,
+                        ignore_eos: ignore_eos_vec[i],
+                        sampler_chosen: &sampler_bufs[i].0,
+                        sampler_valid: &sampler_bufs[i].1,
+                        sampler_accepted: sampler_bufs[i].2.as_ref(),
+                    })
+                    .collect();
+                let da_cfg = DraftAheadTailConfig {
+                    verify_tokens: da_verify_tokens,
+                    verify_parent: round_uses_tree.then_some(da_verify_parent),
+                    verify_width: da_verify_width,
+                    eos_ids: &eos_ids_vec,
+                    max_commit_rows: max_w,
+                    active_slots: batch_active_slots,
+                };
+                let state = drafter
+                    .encode_draft_ahead_layers_tail_from_slots(
+                        bs, cap_slots, &da_lanes, &da_cfg, &vocab,
+                    )
+                    .map_err(|e| GpuError::Encode(e.to_string()))?;
+                Ok(Some(state))
+            },
+        );
+        let verify_us = verify_t0.elapsed().as_secs_f64() * 1_000_000.0;
+        drop(verify_lanes);
+        drop(samp_refs);
+        drop(drafter_ctx_refs);
+
+        let new_draft_ahead = match verify_res {
+            Ok(da) => da,
+            Err(err) => {
+                let msg = map_model_error(err).to_string();
+                for lane in lanes {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(GenerationError::Device(msg.clone()));
+                    intake.forget_job(&events);
+                }
+                return Vec::new();
+            }
+        };
+
+        // 7. Read back 64-byte `GpuSampler` outcomes, walk accepted tree paths,
+        //    and apply `thinking_budget` truncation before committing KV/SWA/drafter!
+        let mut lane_kept_indices: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        let mut lane_emitted: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        let mut lane_failed: Vec<Option<GenerationError>> = (0..lane_count).map(|_| None).collect();
+        let mut host_kept_counts = Vec::with_capacity(lane_count);
+        let mut host_next_anchors = Vec::with_capacity(lane_count);
+
+        type TreeWalkResult = Result<(Vec<u32>, Vec<u32>, Vec<u32>), GenerationError>;
+        for i in 0..lane_count {
+            let walk_res: TreeWalkResult = match &plans[i] {
+                LaneTreePlan::Greedy { tree, .. } => {
+                    match lanes[i].gpu_sampler.read_draw_rows_outcomes(widths[i]) {
+                        Ok(rows) => {
+                            let mut drawn = Vec::with_capacity(rows.len());
+                            let mut err = None;
+                            for res in rows {
+                                match res {
+                                    Ok(tok) => drawn.push(tok),
+                                    Err(e) => {
+                                        err = Some(map_gpu_error(&e));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(e) = err {
+                                Err(e)
+                            } else {
+                                let (acc, emit) = walk_greedy_tree(
+                                    tree,
+                                    &drawn,
+                                    &self.eos_token_ids,
+                                    lanes[i].ignore_eos,
+                                );
+                                Ok((acc, emit, drawn))
+                            }
+                        }
+                        Err(e) => Err(map_gpu_error(&e)),
+                    }
+                }
+                LaneTreePlan::Stochastic {
+                    sampled,
+                    spec_nodes,
+                    ..
+                } => match lanes[i]
+                    .gpu_sampler
+                    .read_spec_tree_reject_outcomes(spec_nodes)
+                {
+                    Ok(outcomes) => {
+                        match walk_stochastic_tree(
+                            sampled,
+                            &outcomes,
+                            &self.eos_token_ids,
+                            lanes[i].ignore_eos,
+                        ) {
+                            Ok((acc, emit)) => {
+                                let target_next: Vec<u32> = outcomes
+                                    .iter()
+                                    .map(|o| match *o {
+                                        SpecTreeNodeOutcome::AcceptedChild(c) => {
+                                            sampled.tree.tokens[c]
+                                        }
+                                        SpecTreeNodeOutcome::RejectedBonus(t) => t,
+                                        SpecTreeNodeOutcome::NoCandidates => 0,
+                                    })
+                                    .collect();
+                                Ok((acc, emit, target_next))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(map_gpu_error(&e)),
+                },
+            };
+
+            match walk_res {
+                Ok((mut kept_idx, mut emitted, target_next)) => {
+                    // Feed online acceptance calibration & suffix-lookup feedback.
+                    if let Some(spec) = self.speculator.as_mut() {
+                        let acc_usize: Vec<usize> = kept_idx.iter().map(|&r| r as usize).collect();
+                        match &plans[i] {
+                            LaneTreePlan::Greedy {
+                                tree, new_to_raw, ..
+                            } => {
+                                let labels = scored_trees[i].collect_labels(
+                                    tree,
+                                    new_to_raw,
+                                    &acc_usize,
+                                    &target_next,
+                                );
+                                spec.calibration_tracker.observe_cycle(&labels);
+                            }
+                            LaneTreePlan::Stochastic { sampled, .. } => {
+                                for obs in sampled.collect_lookup_observations(&emitted) {
+                                    spec.lookup_acceptance.observe(obs);
+                                }
+                            }
+                        }
+                    }
+
+                    // Truncate at `thinking_budget` boundary BEFORE KV/SWA/drafter commit!
+                    let budget_keep = lanes[i]
+                        .thinking_budget
+                        .as_ref()
+                        .map_or(emitted.len(), |tb| tb.preview_keep_len(&emitted));
+                    let max_emit = remaining_vec[i].min(budget_keep.max(1));
+                    emitted.truncate(max_emit.max(1));
+                    let kept_len = emitted.len().min(kept_idx.len()).max(1);
+                    kept_idx.truncate(kept_len);
+
+                    host_kept_counts.push(kept_idx.len());
+                    host_next_anchors.push(*emitted.last().unwrap_or(&lanes[i].pending_token));
+                    lane_kept_indices.push(kept_idx);
+                    lane_emitted.push(emitted);
+                }
+                Err(err) => {
+                    host_kept_counts.push(1);
+                    host_next_anchors.push(lanes[i].pending_token);
+                    lane_kept_indices.push(vec![0]);
+                    lane_emitted.push(Vec::new());
+                    lane_failed[i] = Some(err);
+                }
+            }
+        }
+
+        // Feed target verify latency back to `VerifyBudget`.
+        if let Some(spec) = self.speculator.as_mut() {
+            let lane_rows_vec: Vec<usize> = widths.clone();
+            spec.verify_budget.observe_step_with_contexts(
+                &lane_rows_vec,
+                &snap_positions,
+                verify_us,
+            );
+        }
+
+        // 8. Invariant B: SWA + Global KV compaction with identity-prefix elision (`0` dispatches, `0` CBs!).
+        let any_non_prefix = lane_kept_indices
+            .iter()
+            .enumerate()
+            .any(|(i, k)| lane_failed[i].is_none() && !is_identity_prefix(k));
+        if any_non_prefix {
+            if let Ok(enc) = self.model.device().encode() {
+                for i in 0..lane_count {
+                    if lane_failed[i].is_some() {
+                        continue;
+                    }
+                    if let Err(err) = lanes[i].session.encode_compact_tree(
+                        &enc,
+                        snap_positions[i],
+                        &lane_kept_indices[i],
+                    ) {
+                        lane_failed[i] = Some(map_model_error(err));
+                    }
+                }
+                if let Err(err) = enc.finish() {
+                    for slot in &mut lane_failed {
+                        if slot.is_none() {
+                            *slot = Some(map_gpu_error(&err));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Identity prefix on every lane: 0 GPU dispatches, 0 CBs — just `truncate_to`!
+            for i in 0..lane_count {
+                if lane_failed[i].is_none() {
+                    let target_len = snap_positions[i] + lane_kept_indices[i].len();
+                    if let Err(err) = lanes[i].session.truncate_to(target_len) {
+                        lane_failed[i] = Some(map_model_error(err));
+                    }
+                }
+            }
+        }
+
+        // 9. Emit tokens across all lanes and determine whether `CB2` `draft_ahead` stays clean.
+        let mut surviving: Vec<(usize, DecodeLane)> = Vec::with_capacity(lane_count);
+        let mut lane_early_stopped = vec![false; lane_count];
+        for (i, mut lane) in lanes.into_iter().enumerate() {
+            if let Some(err) = lane_failed[i].take() {
+                lane_early_stopped[i] = true;
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(err);
+                intake.forget_job(&events);
+                continue;
+            }
+            let emitted = std::mem::take(&mut lane_emitted[i]);
+            let emitted_len = emitted.len();
+            let mut alive = true;
+            let mut emitted_count = 0usize;
+            for tok in emitted {
+                lane.step += 1;
+                emitted_count += 1;
+                if !self.emit_decoded_token(&mut lane, tok, intake) {
+                    alive = false;
+                    break;
+                }
+                if lane
+                    .thinking_budget
+                    .as_ref()
+                    .is_some_and(ThinkingBudgetState::has_pending_close)
+                {
+                    lane_early_stopped[i] = true;
+                    break;
+                }
+            }
+            if !alive || emitted_count < emitted_len {
+                lane_early_stopped[i] = true;
+            }
+            if alive {
+                surviving.push((i, lane));
+            }
+        }
+
+        // 10. Reconcile `CB2` `draft_ahead` OR compact capture slots (Invariant C) + stage `pending_commit`.
+        let all_clean = surviving.len() == lane_count && lane_early_stopped.iter().all(|&b| !b);
+        if let Some(mut da_state) = new_draft_ahead {
+            if all_clean {
+                // Happy path: `CB2` already committed `[snap_pos..snap_pos+host_kept]` and ran all 5 layers!
+                for (orig_idx, lane) in &mut surviving {
+                    if let Some(ctx) = lane.drafter_ctx.as_mut() {
+                        ctx.committed =
+                            (snap_positions[*orig_idx] + host_kept_counts[*orig_idx]) as u64;
+                    }
+                    lane.pending_commit = None;
+                }
+                if let Some(spec) = self.speculator.as_mut() {
+                    spec.draft_ahead = Some(PendingDraftAhead {
+                        state: da_state,
+                        host_kept_counts,
+                        host_next_anchors,
+                    });
+                }
+            } else {
+                // Rollback / lane exit / stop-string / thinking_close: settle `CB2` and reconcile `committed`.
+                let _ = da_state.wait_idle();
+                let sliding_window = self
+                    .speculator
+                    .as_ref()
+                    .map_or(usize::MAX, |s| s.drafter.geometry().sliding_window);
+                for (orig_idx, lane) in &mut surviving {
+                    let snap = snap_positions[*orig_idx];
+                    let host_kept = host_kept_counts[*orig_idx];
+                    match da_state.read_lane_meta(*orig_idx) {
+                        Ok(meta) => {
+                            let gpu_kept = meta.kept_count;
+                            if host_kept < gpu_kept
+                                && snap.saturating_add(gpu_kept) > sliding_window
+                            {
+                                lane.drafter_ctx = None;
+                            } else if let Some(ctx) = lane.drafter_ctx.as_mut() {
+                                ctx.committed = (snap + host_kept.min(gpu_kept)) as u64;
+                                if host_kept > gpu_kept {
+                                    // Rare edge: host kept more than GPU predicted; disable drafter on this lane.
+                                    lane.drafter_ctx = None;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            lane.drafter_ctx = None;
+                        }
+                    }
+                    lane.pending_commit = None;
+                }
+            }
+        } else {
+            // No `CB2`: compact non-prefix capture rows (Invariant C, elided on identity prefix)
+            // and stage `pending_commit` so next round's draft CB fuses the commit!
+            let non_prefix_caps: Vec<(usize, &[u32])> = surviving
+                .iter()
+                .filter_map(|(orig_idx, lane)| {
+                    if lane.drafter_ctx.is_some()
+                        && lane_kept_indices[*orig_idx].len() > 1
+                        && !is_identity_prefix(&lane_kept_indices[*orig_idx])
+                    {
+                        Some((
+                            row_offsets[*orig_idx],
+                            lane_kept_indices[*orig_idx].as_slice(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !non_prefix_caps.is_empty() {
+                if let Some(spec) = self.speculator.as_ref() {
+                    if let Ok(enc) = self.model.device().encode() {
+                        let _ = spec
+                            .capture
+                            .encode_compact_tree_rows_batched(&enc, &non_prefix_caps);
+                        let _ = enc.finish();
+                    }
+                }
+            }
+            for (orig_idx, lane) in &mut surviving {
+                if lane.drafter_ctx.is_some() {
+                    lane.pending_commit = Some(PendingCommitSpec {
+                        slot_row_offset: row_offsets[*orig_idx],
+                        rows: lane_kept_indices[*orig_idx].len(),
+                        rotary_base: snap_positions[*orig_idx] as u64,
+                    });
+                }
+            }
+        }
+
+        surviving.into_iter().map(|(_, l)| l).collect()
     }
 }
 
@@ -4117,16 +5452,10 @@ impl Resident for MuseGlimmerResident {
                 continue;
             }
 
-            // Advance one decode round across all active decode lanes (`1..=8`).
+            // Advance one batched decode round across all active decode lanes (`1..=8`).
             if !decoding.is_empty() {
                 let t0 = Instant::now();
-                let mut next_decoding = Vec::with_capacity(decoding.len());
-                for mut lane in decoding {
-                    if self.step_decode_lane(&mut lane, intake) {
-                        next_decoding.push(lane);
-                    }
-                }
-                decoding = next_decoding;
+                decoding = self.step_decode_round(decoding, intake);
                 let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.prefill_tracker.observe_decode_round_ms(decode_ms);
                 self.time_debt.record_decode_round(decode_ms);
@@ -5273,7 +6602,7 @@ mod tests {
             base_eng.shutdown();
 
             // 2. Speculative DFlash-2 decode WITH prefix cache enabled.
-            let pcfg = test_prefix_cache_config(16, "mglm-spec", None);
+            let pcfg = test_prefix_cache_config(32, "mglm-spec", None);
             let spec_cfg = SpeculativeConfig::new(&draft_dir);
             let spec_eng = Engine::open(&dir, greedy_config(512, 2, Some(pcfg), Some(spec_cfg)))
                 .expect("open speculative engine");
@@ -5407,6 +6736,177 @@ mod tests {
 
             eng_mm.shutdown();
             let _ = std::fs::remove_dir_all(&mm_dir);
+        }
+
+        #[test]
+        fn muse_glimmer_multilane_batched_decode_and_speculative_c1_c2_c4_parity() {
+            let dir = build_mini_muse_glimmer_dir(
+                "multilane_c124",
+                MiniBuildOpts {
+                    sliding_window: 64,
+                    ..Default::default()
+                },
+            );
+            let draft_dir = unique_temp_dir("multilane_c124_draft");
+            write_mini_dflash2_drafter(&draft_dir, 300, &[1, 3]);
+            let cold_dir = unique_temp_dir("multilane_c124_cold");
+
+            // 4 staggered prompts spanning sliding_window = 64 wraparound + thinking_budget mid-batch closure.
+            let p0 = "Short alpha prompt.";
+            let p1 =
+                "Medium prompt that repeats words: alpha beta gamma delta epsilon zeta eta theta.";
+            let p2: String = (0..96)
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect::<String>()
+                + " TAIL_WRAP";
+            let p3_think = "<|start|>assistant to=self<|message|>";
+
+            // 1. Compute c = 1 ground-truth baseline (no drafter, no cache) for all 4 requests.
+            let base_eng = Engine::open(&dir, greedy_config(512, 1, None, None)).unwrap();
+            let make_reqs = || -> [GenerationRequest; 4] {
+                let mut r0 = GenerationRequest::from_prompt(p0);
+                r0.max_tokens = Some(10);
+                let mut r1 = GenerationRequest::from_prompt(p1);
+                r1.max_tokens = Some(10);
+                let mut r2 = GenerationRequest::from_prompt(&p2);
+                r2.max_tokens = Some(10);
+                let mut r3 = GenerationRequest::from_prompt(p3_think);
+                r3.max_tokens = Some(28);
+                r3.thinking_budget = Some(2);
+                [r0, r1, r2, r3]
+            };
+            let base_reqs = make_reqs();
+            let base_outs: Vec<String> = base_reqs
+                .into_iter()
+                .map(|req| collect_stream(base_eng.submit(req).unwrap()).0)
+                .collect();
+            assert!(
+                base_outs[3].contains("<|eom|><|start|>assistant to=user<|message|>"),
+                "c=1 thinking_budget=2 baseline must emit closure"
+            );
+            base_eng.shutdown();
+
+            // 2. Test BOTH batched decode (`spec = None`) AND batched speculative verify
+            //    (`spec = Some(DFlash-2)`) across `c = 2` and `c = 4` (with prefix cache +
+            //    ColdTier + mid-batch lane cancellation)!
+            for (label, with_spec) in [("batched_decode", false), ("batched_speculative", true)] {
+                let spec_opt = || with_spec.then(|| SpeculativeConfig::new(&draft_dir));
+
+                // 2a. `c = 2` concurrent lanes (staggered lengths + SWA wraparound).
+                let pcfg2 = test_prefix_cache_config(32, &format!("mglm-{label}-c2"), None);
+                let eng2 =
+                    Engine::open(&dir, greedy_config(512, 2, Some(pcfg2), spec_opt())).unwrap();
+                let reqs2 = make_reqs();
+                let s0 = eng2.submit(reqs2[0].clone()).unwrap();
+                let s2 = eng2.submit(reqs2[2].clone()).unwrap();
+                let (o0, _) = collect_stream(s0);
+                let (o2, _) = collect_stream(s2);
+                assert_eq!(o0, base_outs[0], "{label} c=2 lane 0 drifted from c=1");
+                assert_eq!(o2, base_outs[2], "{label} c=2 lane 2 drifted from c=1");
+                eng2.shutdown();
+
+                // 2b. `c = 4` concurrent lanes: staggered lengths + SWA wraparound + mid-batch
+                //     `thinking_budget=2` closure + hot/ColdTier prefix cache + a 5th cancelled lane!
+                let pcfg4 =
+                    test_prefix_cache_config(32, &format!("mglm-{label}-c4"), Some(&cold_dir));
+                let eng4 =
+                    Engine::open(&dir, greedy_config(512, 4, Some(pcfg4), spec_opt())).unwrap();
+                // Prime hot prefix cache on `p2` prefix so lane 2 exercises prefix hit concurrently!
+                let mut prime = GenerationRequest::from_prompt(&p2[..70]);
+                prime.max_tokens = Some(1);
+                let _ = collect_stream(eng4.submit(prime).unwrap());
+
+                let reqs4 = make_reqs();
+                let mut cancel_req = GenerationRequest::from_prompt("Cancel me mid-flight.");
+                cancel_req.max_tokens = Some(20);
+                let s_cancel = eng4.submit(cancel_req).unwrap();
+                let st0 = eng4.submit(reqs4[0].clone()).unwrap();
+                let st1 = eng4.submit(reqs4[1].clone()).unwrap();
+                let st2 = eng4.submit(reqs4[2].clone()).unwrap();
+                let st3 = eng4.submit(reqs4[3].clone()).unwrap();
+                // Cancel the extra lane immediately by dropping its stream receiver!
+                drop(s_cancel);
+
+                let (out0, _) = collect_stream(st0);
+                let (out1, _) = collect_stream(st1);
+                let (out2, outcome2) = collect_stream(st2);
+                let (out3, _) = collect_stream(st3);
+                assert!(
+                    outcome2.cached_tokens > 0,
+                    "{label} c=4 lane 2 should hit primed prefix cache"
+                );
+                assert_eq!(out0, base_outs[0], "{label} c=4 lane 0 drifted from c=1");
+                assert_eq!(out1, base_outs[1], "{label} c=4 lane 1 drifted from c=1");
+                assert_eq!(out2, base_outs[2], "{label} c=4 lane 2 drifted from c=1");
+                assert_eq!(
+                    out3, base_outs[3],
+                    "{label} c=4 lane 3 (thinking_budget) drifted from c=1"
+                );
+                eng4.shutdown();
+            }
+
+            let _ = std::fs::remove_dir_all(&cold_dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn muse_glimmer_splash_profile_int8_auto_and_mask_eos_coherence() {
+            let dir = build_mini_muse_glimmer_dir("splash_profile", MiniBuildOpts::default());
+            let draft_dir = unique_temp_dir("splash_profile_draft");
+            write_mini_dflash2_drafter(&draft_dir, 300, &[1, 3]);
+
+            let prompt =
+                "Profile splash verifies int8 KV, auto W4A8 activation, and coherent EOS masking.";
+
+            let splash_cfg = |spec: Option<SpeculativeConfig>| -> EngineConfig {
+                let mut cfg = greedy_config(512, 2, None, spec);
+                cfg.kv_format = KvFormat::Int8;
+                cfg.activation_format = ActivationFormat::Auto;
+                cfg
+            };
+            let open_opts = EngineOpenOptions::default().with_mask_eos_on_ignore_eos(true);
+
+            // 1. `--profile splash` baseline (no speculative).
+            let base_eng = Engine::open_with_options(
+                &dir,
+                splash_cfg(None),
+                crate::DecodeMlp::default(),
+                open_opts,
+            )
+            .unwrap();
+            let mut rb = GenerationRequest::from_prompt(prompt);
+            rb.max_tokens = Some(14);
+            rb.ignore_eos = true;
+            let (base_out, base_o) = collect_stream(base_eng.submit(rb).unwrap());
+            assert_eq!(base_o.generated_tokens, 14);
+            assert!(
+                !base_out.contains("<|endoftext|>") && !base_out.contains("<|eot|>"),
+                "mask_eos_on_ignore_eos baseline must never emit EOS tokens: {base_out:?}"
+            );
+            base_eng.shutdown();
+
+            // 2. `--profile splash` + DFlash-2 speculative tree decode + coherent EOS masking.
+            let spec_eng = Engine::open_with_options(
+                &dir,
+                splash_cfg(Some(SpeculativeConfig::new(&draft_dir))),
+                crate::DecodeMlp::default(),
+                open_opts,
+            )
+            .unwrap();
+            let mut rs = GenerationRequest::from_prompt(prompt);
+            rs.max_tokens = Some(14);
+            rs.ignore_eos = true;
+            let (spec_out, spec_o) = collect_stream(spec_eng.submit(rs).unwrap());
+            assert_eq!(spec_o.generated_tokens, 14);
+            assert_eq!(
+                spec_out, base_out,
+                "splash profile (+dflash2, int8 KV, auto act, mask_eos_on_ignore_eos) drifted from baseline"
+            );
+            spec_eng.shutdown();
+
+            let _ = std::fs::remove_dir_all(&draft_dir);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

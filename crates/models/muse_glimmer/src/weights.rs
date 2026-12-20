@@ -601,6 +601,78 @@ impl MuseGlimmerWeights {
 
         Ok((formats, embed_fmt))
     }
+
+    /// Estimate total text weight bytes and Q4G64 FFN weight bytes across all layers
+    /// without reading tensor payloads, so `MxuOnlyQ4` streaming repack can decide
+    /// up-front whether to release row-major Q4 FFN buffers layer-by-layer.
+    pub fn estimate_text_and_ffn_q4_bytes(&self, cfg: &MuseGlimmerConfig) -> (usize, usize) {
+        let tc = &cfg.text_config;
+        let mut text_bytes = 0usize;
+        let mut ffn_q4_bytes = 0usize;
+
+        let add_stem = |stem: &str, out_f: usize, in_f: usize, dst_total: &mut usize| -> usize {
+            let mut b = 0usize;
+            for suffix in [".weight", ".scales", ".biases"] {
+                if let Some(meta) = self.tensors.get(&format!("{stem}{suffix}")) {
+                    b = b.saturating_add(meta.byte_len);
+                }
+            }
+            *dst_total = dst_total.saturating_add(b);
+            let _ = (out_f, in_f);
+            b
+        };
+
+        let embed_stem = self.text_key("embed_tokens");
+        add_stem(&embed_stem, tc.vocab_size, tc.hidden_size, &mut text_bytes);
+        let lm_head_stem = format!("{}lm_head", self.prefixes.lm_head);
+        add_stem(
+            &lm_head_stem,
+            tc.vocab_size,
+            tc.hidden_size,
+            &mut text_bytes,
+        );
+        if let Some(meta) = self.tensors.get(&self.text_key("norm.weight")) {
+            text_bytes = text_bytes.saturating_add(meta.byte_len);
+        }
+
+        for i in 0..tc.num_hidden_layers {
+            let p = self.text_key(&format!("layers.{i}."));
+            for ln in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "pre_feedforward_layernorm.weight",
+                "post_feedforward_layernorm.weight",
+            ] {
+                if let Some(meta) = self.tensors.get(&format!("{p}{ln}")) {
+                    text_bytes = text_bytes.saturating_add(meta.byte_len);
+                }
+            }
+            for (suffix, out_f, in_f) in [
+                ("self_attn.q_proj", tc.q_dim(), tc.hidden_size),
+                ("self_attn.k_proj", tc.kv_dim(), tc.hidden_size),
+                ("self_attn.v_proj", tc.kv_dim(), tc.hidden_size),
+                ("self_attn.gate_proj", tc.q_dim(), tc.hidden_size),
+                ("self_attn.o_proj", tc.hidden_size, tc.q_dim()),
+            ] {
+                add_stem(&format!("{p}{suffix}"), out_f, in_f, &mut text_bytes);
+            }
+            for (suffix, out_f, in_f) in [
+                ("mlp.gate_proj", tc.intermediate_size, tc.hidden_size),
+                ("mlp.up_proj", tc.intermediate_size, tc.hidden_size),
+                ("mlp.down_proj", tc.hidden_size, tc.intermediate_size),
+            ] {
+                let stem = format!("{p}{suffix}");
+                let b = add_stem(&stem, out_f, in_f, &mut text_bytes);
+                if matches!(
+                    self.detect_linear_format(&stem, out_f, in_f),
+                    Ok(WeightFormat::Q4G64)
+                ) {
+                    ffn_q4_bytes = ffn_q4_bytes.saturating_add(b);
+                }
+            }
+        }
+        (text_bytes, ffn_q4_bytes)
+    }
 }
 
 /// Owned GPU linear projection weight (affine `Q{4,5,6,8}G64`, `BF16`, or `F32`).
@@ -835,22 +907,27 @@ impl<'a> MuseGlimmerUploader<'a> {
         self.dma_loaded_tensors
     }
 
-    /// Stream one raw tensor directly into a fresh aligned `MTLBuffer` (`byte_offset() == 0`).
-    pub fn upload_raw_tensor(&mut self, name: &str) -> Result<Buffer, MuseGlimmerWeightError> {
+    /// Stream one raw tensor directly into `dst` at `dst_offset` without intermediate copies.
+    fn upload_raw_tensor_into(
+        &mut self,
+        name: &str,
+        dst: &Buffer,
+        dst_offset: usize,
+    ) -> Result<usize, MuseGlimmerWeightError> {
         let meta = self.weights.tensor(name)?;
         let shard = &self.weights.shards[meta.shard_index];
-        let buf = self.device.buffer(meta.byte_len)?;
         let span = ShardReadSpan {
             shard_index: meta.shard_index,
             file_offset: meta.file_offset,
             byte_len: meta.byte_len,
-            dst_offset: 0,
+            dst_offset,
         };
-        let op = IoBatchOp { span, dst: &buf };
+        let op = IoBatchOp { span, dst };
         if !shard.is_aligned_16
             || !meta
                 .file_offset
                 .is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64)
+            || !dst_offset.is_multiple_of(WEIGHT_BUFFER_ALIGNMENT)
         {
             self.pread_transport.load_batch_sync(&[op], None)?;
             self.pread_loaded_tensors += 1;
@@ -858,8 +935,38 @@ impl<'a> MuseGlimmerUploader<'a> {
             self.aligned_transport.load_batch_sync(&[op], None)?;
             self.dma_loaded_tensors += 1;
         }
+        Ok(meta.byte_len)
+    }
+
+    /// Stream one raw tensor directly into a fresh aligned `MTLBuffer` (`byte_offset() == 0`).
+    pub fn upload_raw_tensor(&mut self, name: &str) -> Result<Buffer, MuseGlimmerWeightError> {
+        let meta = self.weights.tensor(name)?;
+        let buf = self.device.buffer(meta.byte_len)?;
+        self.upload_raw_tensor_into(name, &buf, 0)?;
         self.uploaded_bytes += buf.len();
         Ok(buf)
+    }
+
+    /// Stream a `scales` or `biases` metadata tensor into `dst` at `dst_offset`, converting to `BF16` if needed.
+    fn upload_metadata_bf16_into(
+        &mut self,
+        name: &str,
+        dst: &Buffer,
+        dst_offset: usize,
+    ) -> Result<usize, MuseGlimmerWeightError> {
+        let meta = self.weights.tensor(name)?;
+        if meta.dtype == Dtype::Bf16 {
+            self.upload_raw_tensor_into(name, dst, dst_offset)
+        } else {
+            let vals = self.weights.read_tensor_f32(name)?;
+            let mut bf16_bytes = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                bf16_bytes.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+            }
+            dst.clone().write_range(dst_offset, &bf16_bytes)?;
+            self.pread_loaded_tensors += 1;
+            Ok(bf16_bytes.len())
+        }
     }
 
     /// Upload a `scales` or `biases` metadata tensor, converting `F16`/`F32` to `BF16` if needed.
@@ -877,6 +984,125 @@ impl<'a> MuseGlimmerUploader<'a> {
             self.uploaded_bytes += buf.len();
             self.pread_loaded_tensors += 1;
             Ok(buf)
+        }
+    }
+
+    /// Upload multiple row-stacked linear projections sharing `in_features` directly
+    /// into one contiguous `GpuLinearWeight` (zero temporary copies) when all stems
+    /// share the same `WeightFormat`. Returns `Ok(None)` if formats are heterogeneous.
+    pub fn upload_linear_concat(
+        &mut self,
+        stems: &[(&str, usize)],
+        in_features: usize,
+    ) -> Result<Option<GpuLinearWeight>, MuseGlimmerWeightError> {
+        if stems.is_empty() {
+            return Ok(None);
+        }
+        let first_fmt = self
+            .weights
+            .detect_linear_format(stems[0].0, stems[0].1, in_features)?;
+        let mut total_out = stems[0].1;
+        for &(stem, out_f) in &stems[1..] {
+            let fmt = self
+                .weights
+                .detect_linear_format(stem, out_f, in_features)?;
+            if fmt != first_fmt {
+                return Ok(None);
+            }
+            total_out = total_out.saturating_add(out_f);
+        }
+
+        match first_fmt {
+            WeightFormat::Q4G64
+            | WeightFormat::Q5G64
+            | WeightFormat::Q6G64
+            | WeightFormat::Q8G64 => {
+                let bits = match first_fmt {
+                    WeightFormat::Q4G64 => QuantBits::Q4,
+                    WeightFormat::Q5G64 => QuantBits::Q5,
+                    WeightFormat::Q6G64 => QuantBits::Q6,
+                    WeightFormat::Q8G64 => QuantBits::Q8,
+                    _ => unreachable!(),
+                };
+                let groups = in_features / QUANT_GROUP_64;
+                let mut total_packed_bytes = 0usize;
+                let mut total_meta_bytes = 0usize;
+                for &(stem, out_f) in stems {
+                    let w_meta = self.weights.tensor(&format!("{stem}.weight"))?;
+                    let s_key = format!("{stem}.scales");
+                    let b_key = format!("{stem}.biases");
+                    let s_meta = self.weights.tensor(&s_key)?;
+                    let b_meta = self.weights.tensor(&b_key)?;
+                    if s_meta.shape != [out_f, groups] {
+                        return Err(MuseGlimmerWeightError::ShapeMismatch {
+                            tensor: s_key,
+                            expected: vec![out_f, groups],
+                            actual: s_meta.shape.clone(),
+                        });
+                    }
+                    if b_meta.shape != [out_f, groups] {
+                        return Err(MuseGlimmerWeightError::ShapeMismatch {
+                            tensor: b_key,
+                            expected: vec![out_f, groups],
+                            actual: b_meta.shape.clone(),
+                        });
+                    }
+                    total_packed_bytes += w_meta.byte_len;
+                    total_meta_bytes += out_f * groups * 2;
+                }
+                let packed = self.device.buffer(total_packed_bytes)?;
+                let scales = self.device.buffer(total_meta_bytes)?;
+                let biases = self.device.buffer(total_meta_bytes)?;
+                let mut p_off = 0usize;
+                let mut m_off = 0usize;
+                for &(stem, _) in stems {
+                    p_off +=
+                        self.upload_raw_tensor_into(&format!("{stem}.weight"), &packed, p_off)?;
+                    let s_len =
+                        self.upload_metadata_bf16_into(&format!("{stem}.scales"), &scales, m_off)?;
+                    let b_len =
+                        self.upload_metadata_bf16_into(&format!("{stem}.biases"), &biases, m_off)?;
+                    debug_assert_eq!(s_len, b_len);
+                    m_off += s_len;
+                }
+                self.uploaded_bytes += packed.len() + scales.len() + biases.len();
+                Ok(Some(GpuLinearWeight::Affine {
+                    bits,
+                    packed,
+                    scales,
+                    biases,
+                    out_features: total_out,
+                    in_features,
+                }))
+            }
+            WeightFormat::Bf16 | WeightFormat::F32 => {
+                let mut total_bytes = 0usize;
+                for &(stem, _) in stems {
+                    total_bytes += self.weights.tensor(&format!("{stem}.weight"))?.byte_len;
+                }
+                let weight = self.device.buffer(total_bytes)?;
+                let mut off = 0usize;
+                for &(stem, _) in stems {
+                    off += self.upload_raw_tensor_into(&format!("{stem}.weight"), &weight, off)?;
+                }
+                self.uploaded_bytes += weight.len();
+                if first_fmt == WeightFormat::Bf16 {
+                    Ok(Some(GpuLinearWeight::Bf16 {
+                        weight,
+                        out_features: total_out,
+                        in_features,
+                    }))
+                } else {
+                    Ok(Some(GpuLinearWeight::F32 {
+                        weight,
+                        out_features: total_out,
+                        in_features,
+                    }))
+                }
+            }
+            other => Err(MuseGlimmerWeightError::UnsupportedQuantization(format!(
+                "unsupported linear format {other:?} for concatenated projections"
+            ))),
         }
     }
 
