@@ -289,21 +289,10 @@ impl MuseGlimmerWeights {
                     "model.safetensors.index.json weight_map is empty".into(),
                 ));
             }
-            let canon_dir = fs::canonicalize(dir).ok();
-            let mut resolved = Vec::with_capacity(unique.len());
-            for rel in unique {
-                let joined = dir.join(&rel);
-                if let (Some(root_canon), Ok(shard_canon)) = (&canon_dir, fs::canonicalize(&joined))
-                {
-                    if !shard_canon.starts_with(root_canon) {
-                        return Err(MuseGlimmerWeightError::InvalidSafetensors(format!(
-                            "model.safetensors.index.json shard path '{rel}' escapes checkpoint directory"
-                        )));
-                    }
-                }
-                resolved.push(joined);
-            }
-            resolved
+            // Note: lexical `Component::Normal(_)` validation above rejects `..`,
+            // `.`, and absolute paths while preserving Hugging Face Hub cache
+            // snapshots whose shard symlinks point into sibling `../../blobs/`.
+            unique.into_iter().map(|rel| dir.join(rel)).collect()
         } else {
             let single = dir.join("model.safetensors");
             if single.is_file() {
@@ -1797,6 +1786,45 @@ mod tests {
                 matches!(err, MuseGlimmerWeightError::InvalidSafetensors(_)),
                 "case '{label}' expected InvalidSafetensors, got {err:?}"
             );
+        }
+
+        // Hugging Face Hub cache snapshots store shards as symlinks into sibling `../../blobs/`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let root = tempfile::tempdir().expect("tempdir");
+            let blobs = root.path().join("blobs");
+            let snap = root.path().join("snapshots").join("rev1");
+            fs::create_dir_all(&blobs).expect("blobs dir");
+            fs::create_dir_all(&snap).expect("snap dir");
+            let raw = bf16_bytes(&vec![0.5f32; 64]);
+            let blob_file = blobs.join("sha256blob");
+            write_synthetic_safetensors(
+                &blob_file,
+                &[
+                    (
+                        "model.language_model.embed_tokens.weight",
+                        "BF16",
+                        &[8, 8],
+                        &raw,
+                    ),
+                    ("lm_head.weight", "BF16", &[8, 8], &raw),
+                ],
+                false,
+            );
+            symlink(
+                "../../blobs/sha256blob",
+                snap.join("model-00001.safetensors"),
+            )
+            .expect("symlink shard");
+            fs::write(
+                snap.join("model.safetensors.index.json"),
+                r#"{"weight_map": {"model.language_model.embed_tokens.weight": "model-00001.safetensors", "lm_head.weight": "model-00001.safetensors"}}"#,
+            )
+            .expect("write index");
+            let loaded = MuseGlimmerWeights::open_dir(&snap)
+                .expect("HF Hub snapshot symlinks into sibling blobs must load");
+            assert_eq!(loaded.shard_paths().len(), 1);
         }
     }
 
