@@ -338,7 +338,7 @@ Task DAG (Wave 0: `T1`, `T2`, `T4`, `T5` parallel; Wave 1: `T3`, `T6`, `T7`, `T9
       Acceptance: Implement `crates/engine/src/muse_glimmer_resident.rs` with continuous batching (`1..=8`), EWMA chunked prefill, `RadixCache` + versioned SSD `ColdTier` persisting 13 global paged KV layers plus periodic/turn-boundary SWA-2048 ring snapshots (with tested behavior on arbitrary branch points > 2048), optional `thinking_budget` closure (`<|eom|><|start|>assistant to=user<|message|>`), DFlash-2 multi-lane verification & SWA ring rollback (`max_tokens == 1` warmup capture preserved), and Apple9+ ANE FFN co-prefill with idempotent failure re-run. Wire `crates/genie` auto-detection, `OutputFormat::MuseGlimmer`, native `hf-hub`/Xet private/public download, accurate `genie plan` RAM breakdown (honest 36 GB vs 64 GB feasibility), `genie __decode-video` sandboxed helper entrypoint, and `genie eval-ppl` teacher-forced perplexity command.
       Verify: `cargo test -p engine -p genie && make lint && make test cpu`
 
-- [ ] **T9 · M2 Ultra quantization (`4bit`/`5bit`/`8bit-dynamic`) and staged private HF upload**
+- [x] **T9 · M2 Ultra quantization (`4bit`/`5bit`/`8bit-dynamic`) and staged private HF upload**
       Blocked by: T4
       Owns: `external-m2u-artifacts`
       Gate: review
