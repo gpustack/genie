@@ -46,6 +46,7 @@ from bench.config import (
     OMLX_SPEC_METHODS,
     PREFIX_CACHE_MODES,
     SPECULATIVE_MODES,
+    SPLASH_MODEL_FORMATS,
     STRATA_PRESETS,
     detect_host_info,
     format_bench_profiles_table,
@@ -248,6 +249,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--splash-ssd-cache-quota",
         default="8G",
         help="Splash --max-cache-disk quota during AgentX runs (default: 8G).",
+    )
+    parser.add_argument(
+        "--splash-model-format",
+        default="gguf",
+        choices=SPLASH_MODEL_FORMATS,
+        help="Splash model source format: gguf (factory-default GGUF, default) or mlx (symmetric same-weight MLX directory).",
     )
     parser.add_argument(
         "--mlx-dspark-kv-bits",
@@ -466,6 +473,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--eval-dataset-dir",
         default=None,
         help="Optional local directory containing dataset files for offline/custom eval runs.",
+    )
+    parser.add_argument(
+        "--eval-ppl-corpus",
+        default=None,
+        help="Optional pinned corpus file path for teacher-forced perplexity (`genie eval-ppl`).",
+    )
+    parser.add_argument(
+        "--eval-ppl-corpus-sha256",
+        default=None,
+        help="Optional expected SHA-256 hex digest for --eval-ppl-corpus.",
+    )
+    parser.add_argument(
+        "--eval-ppl-max-rel-delta",
+        type=float,
+        default=None,
+        help="Optional maximum allowed relative perplexity increase for perplexity gate checks.",
     )
     parser.add_argument(
         "--max-images",
@@ -774,6 +797,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         splash_disable_ane=splash_disable_ane,
         splash_aligned=splash_aligned,
         splash_ssd_cache_quota=splash_ssd_cache_quota,
+        splash_model_format=args.splash_model_format,
         mlx_dspark_kv_bits=mlx_dspark_kv_bits,
         strata_preset=strata_preset,
         omlx_kv_format=omlx_kv_format,
@@ -816,6 +840,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         eval_seed=args.eval_seed,
         eval_max_tokens=args.eval_max_tokens,
         eval_dataset_dir=Path(args.eval_dataset_dir) if args.eval_dataset_dir else None,
+        eval_ppl_corpus=Path(args.eval_ppl_corpus) if args.eval_ppl_corpus else None,
+        eval_ppl_corpus_sha256=args.eval_ppl_corpus_sha256,
+        eval_ppl_max_rel_delta=args.eval_ppl_max_rel_delta,
         max_images=args.max_images,
         systemone_image_counts=systemone_image_counts,
         systemone_image_size=systemone_image_size,

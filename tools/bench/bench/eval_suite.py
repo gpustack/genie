@@ -8,6 +8,7 @@ HumanEval execution, collapse counters, and deadline-bounded draining.
 from __future__ import annotations
 
 import ast
+import base64
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -31,6 +32,8 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
 
 from .config import BenchConfig, BenchPaths
 from .parquet_stdlib import read_parquet_bytes
@@ -44,7 +47,8 @@ class DatasetManifest:
     url: str
     filename: str
     sha256: str
-    fmt: str  # "json" | "jsonl" | "jsonl.gz"
+    fmt: str  # "json" | "jsonl" | "jsonl.gz" | "parquet"
+    extra_files: tuple[tuple[str, str, str], ...] = ()
 
 
 DATASET_MANIFESTS: dict[str, DatasetManifest] = {
@@ -131,6 +135,27 @@ DATASET_MANIFESTS: dict[str, DatasetManifest] = {
         filename="test-00000-of-00001.parquet",
         sha256="545cd5cce9c54575c7f74769b8f1250b8bb94f5745519c83b99b8db01f95924d",
         fmt="parquet",
+    ),
+    "livecodebench": DatasetManifest(
+        name="livecodebench",
+        url="https://huggingface.co/datasets/livecodebench/code_generation_lite/resolve/0fe84c3912ea0c4d4a78037083943e8f0c4dd505/test6.jsonl",
+        filename="test6.jsonl",
+        sha256="bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5",
+        fmt="jsonl",
+    ),
+    "mmmu-pro": DatasetManifest(
+        name="mmmu-pro",
+        url="https://huggingface.co/datasets/MMMU/MMMU_Pro/resolve/0d7426df4ccb3d8704a992fe6850abee7c262127/standard%20%2810%20options%29/test-00000-of-00002.parquet",
+        filename="test-00000-of-00002.parquet",
+        sha256="1a4e66a232e89fd3f3b4cb8090ca429c046b0cd00c8171a8c38b31ad518ea957",
+        fmt="parquet",
+        extra_files=(
+            (
+                "https://huggingface.co/datasets/MMMU/MMMU_Pro/resolve/0d7426df4ccb3d8704a992fe6850abee7c262127/standard%20%2810%20options%29/test-00001-of-00002.parquet",
+                "test-00001-of-00002.parquet",
+                "cdb73c3bfbfc79401c354e50e8f9baf245c5520e7d035f10574452645c37c751",
+            ),
+        ),
     ),
 }
 
@@ -326,7 +351,211 @@ def _build_eval_item(suite: str, idx: int, row: dict[str, Any]) -> EvalItem | No
             meta={"size": str(row.get("size") or ""), "solution": sol_norm},
         )
 
+    if suite == "livecodebench":
+        title = str(row.get("question_title") or "").strip()
+        content = str(row.get("question_content") or "").strip()
+        if not content:
+            return None
+        starter_code = str(row.get("starter_code") or "")
+        meta_raw = row.get("metadata")
+        meta_obj: dict[str, Any] = {}
+        if isinstance(meta_raw, dict):
+            meta_obj = meta_raw
+        elif isinstance(meta_raw, str) and meta_raw.strip():
+            try:
+                parsed_meta = json.loads(meta_raw)
+                if isinstance(parsed_meta, dict):
+                    meta_obj = parsed_meta
+            except ValueError:
+                pass
+        func_name = str(meta_obj.get("func_name") or "").strip()
+        test_cases = _parse_livecodebench_test_cases(row.get("public_test_cases"))
+        test_cases.extend(_parse_livecodebench_test_cases(row.get("private_test_cases")))
+        if not test_cases:
+            return None
+        header_line = f"Problem: {title}\n\n" if title else ""
+        starter_block = f"\n\nStarter code:\n```python\n{starter_code}\n```" if starter_code.strip() else ""
+        mode_hint = (
+            f"Implement `{func_name}` using the starter code."
+            if func_name
+            else "Write a complete Python 3 program that reads from standard input and writes to standard output."
+        )
+        prompt = (
+            f"Solve the following competitive programming problem. {mode_hint} "
+            "Return your final solution inside a ```python ... ``` code block.\n\n"
+            f"{header_line}{content}{starter_block}"
+        )
+        return EvalItem(
+            item_id=str(row.get("question_id") or f"livecodebench_{idx}"),
+            suite=suite,
+            prompt=prompt,
+            gold=func_name or "stdin",
+            meta={
+                "starter_code": starter_code,
+                "func_name": func_name,
+                "test_cases": test_cases,
+                "difficulty": str(row.get("difficulty") or ""),
+            },
+        )
+
+    if suite == "mmmu-pro":
+        question = str(row.get("question") or "").strip()
+        gold = str(row.get("answer") or "").strip().upper()
+        if not question or len(gold) != 1 or gold not in "ABCDEFGHIJ":
+            return None
+        raw_options = row.get("options")
+        options_list: list[str] = []
+        if isinstance(raw_options, list):
+            options_list = [str(o) for o in raw_options]
+        elif isinstance(raw_options, str) and raw_options.strip():
+            try:
+                parsed_opts = json.loads(raw_options)
+                if isinstance(parsed_opts, list):
+                    options_list = [str(o) for o in parsed_opts]
+            except ValueError:
+                try:
+                    parsed_opts = ast.literal_eval(raw_options)
+                    if isinstance(parsed_opts, list):
+                        options_list = [str(o) for o in parsed_opts]
+                except (SyntaxError, ValueError):
+                    pass
+        option_lines = [
+            f"{chr(ord('A') + i)}. {opt}"
+            for i, opt in enumerate(options_list[:10])
+        ]
+        options_block = ("\n\nOptions:\n" + "\n".join(option_lines)) if option_lines else ""
+        images = _extract_mmmu_images(row)
+        prompt = (
+            "Answer the following multiple-choice question step by step. "
+            'Select the single correct option letter (A through J) and put your final answer inside \\boxed{...} or end with "Answer: <LETTER>".\n\n'
+            f"{question}{options_block}"
+        )
+        return EvalItem(
+            item_id=str(row.get("id") or f"mmmu-pro_{idx}"),
+            suite=suite,
+            prompt=prompt,
+            gold=gold,
+            meta={
+                "images": images,
+                "subject": str(row.get("subject") or ""),
+            },
+        )
+
     raise ValueError(f"unknown eval suite {suite!r}")
+
+
+def _parse_livecodebench_test_cases(raw: Any) -> list[dict[str, Any]]:
+    """Decode LiveCodeBench test cases strictly as JSON (never pickle)."""
+
+    if not raw:
+        return []
+    parsed: Any = None
+    if isinstance(raw, list):
+        parsed = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            # LiveCodeBench private_test_cases may be base64 + zlib compressed UTF-8 JSON.
+            try:
+                decompressed = zlib.decompress(base64.b64decode(text))
+                parsed = json.loads(decompressed.decode("utf-8"))
+            except Exception:
+                return []
+    if not isinstance(parsed, list):
+        return []
+    cases: list[dict[str, Any]] = []
+    for entry in parsed:
+        if isinstance(entry, dict) and "input" in entry and "output" in entry:
+            cases.append(
+                {
+                    "input": str(entry["input"]),
+                    "output": str(entry["output"]),
+                    "testtype": str(entry.get("testtype") or "stdin").strip().lower(),
+                }
+            )
+    return cases
+
+
+def _sniff_image_mime(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/png"
+
+
+def _extract_mmmu_images(row: dict[str, Any]) -> list[str]:
+    """Extract embedded image_1..image_7 fields into base64 data URLs."""
+
+    urls: list[str] = []
+    for idx in range(1, 8):
+        val = row.get(f"image_{idx}")
+        if val is None:
+            continue
+        raw_bytes: bytes | None = None
+        if isinstance(val, (bytes, bytearray)):
+            raw_bytes = bytes(val)
+        elif isinstance(val, dict):
+            if isinstance(val.get("bytes"), (bytes, bytearray)):
+                raw_bytes = bytes(val["bytes"])
+            elif isinstance(val.get("bytes_b64"), str) and val["bytes_b64"]:
+                try:
+                    raw_bytes = base64.b64decode(val["bytes_b64"])
+                except ValueError:
+                    raw_bytes = None
+        elif isinstance(val, str) and val.startswith("data:image/"):
+            urls.append(val)
+            continue
+        if raw_bytes:
+            mime = _sniff_image_mime(raw_bytes)
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            urls.append(f"data:{mime};base64,{b64}")
+    return urls
+
+
+def _fetch_verified_dataset_file(
+    suite: str,
+    *,
+    url: str,
+    filename: str,
+    sha256: str,
+    paths: BenchPaths,
+) -> bytes:
+    """Read or download one pinned dataset file and verify its SHA-256 checksum."""
+
+    cache_path = paths.datasets_dir / suite / filename
+    if cache_path.is_file():
+        raw_bytes = cache_path.read_bytes()
+        actual = _sha256_bytes(raw_bytes)
+        if actual != sha256:
+            raise RuntimeError(
+                f"cached dataset {suite!r} ({cache_path}) failed SHA-256 verification: "
+                f"expected {sha256}, got {actual}"
+            )
+        return raw_bytes
+
+    req = urllib.request.Request(url, headers={"User-Agent": "genie-bench/1.0"})
+    with urllib.request.urlopen(req, timeout=120.0) as resp:
+        raw_bytes = resp.read()
+    actual = _sha256_bytes(raw_bytes)
+    if actual != sha256:
+        raise RuntimeError(
+            f"downloaded dataset {suite!r} from {url} failed SHA-256 verification: "
+            f"expected {sha256}, got {actual}"
+        )
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_bytes(raw_bytes)
+    os.replace(tmp_path, cache_path)
+    return raw_bytes
 
 
 def _read_dataset_rows_raw(
@@ -343,6 +572,15 @@ def _read_dataset_rows_raw(
 
     if dataset_dir is not None:
         base_dir = Path(dataset_dir).expanduser().resolve()
+        suite_dir = base_dir / suite
+        if spec.extra_files and suite_dir.is_dir():
+            shard_names = [spec.filename] + [fn for _, fn, _ in spec.extra_files]
+            if all((suite_dir / fn).is_file() for fn in shard_names):
+                all_rows: list[dict[str, Any]] = []
+                for fn in shard_names:
+                    p = suite_dir / fn
+                    all_rows.extend(_parse_dataset_bytes(p.read_bytes(), _infer_format(p, spec.fmt)))
+                return all_rows
         candidates = (
             base_dir / f"{suite}.parquet",
             base_dir / f"{suite}.jsonl",
@@ -358,33 +596,24 @@ def _read_dataset_rows_raw(
             )
         raw_bytes = chosen.read_bytes()
         fmt = _infer_format(chosen, spec.fmt)
-    else:
-        cache_path = paths.datasets_dir / suite / spec.filename
-        if cache_path.is_file():
-            raw_bytes = cache_path.read_bytes()
-            actual = _sha256_bytes(raw_bytes)
-            if actual != spec.sha256:
-                raise RuntimeError(
-                    f"cached dataset {suite!r} ({cache_path}) failed SHA-256 verification: "
-                    f"expected {spec.sha256}, got {actual}"
-                )
-        else:
-            req = urllib.request.Request(spec.url, headers={"User-Agent": "genie-bench/1.0"})
-            with urllib.request.urlopen(req, timeout=60.0) as resp:
-                raw_bytes = resp.read()
-            actual = _sha256_bytes(raw_bytes)
-            if actual != spec.sha256:
-                raise RuntimeError(
-                    f"downloaded dataset {suite!r} from {spec.url} failed SHA-256 verification: "
-                    f"expected {spec.sha256}, got {actual}"
-                )
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}")
-            tmp_path.write_bytes(raw_bytes)
-            os.replace(tmp_path, cache_path)
-        fmt = spec.fmt
+        return _parse_dataset_bytes(raw_bytes, fmt)
 
-    return _parse_dataset_bytes(raw_bytes, fmt)
+    shards: list[tuple[str, str, str]] = [(spec.url, spec.filename, spec.sha256)]
+    shards.extend(spec.extra_files)
+    verified_blobs: list[bytes] = [
+        _fetch_verified_dataset_file(
+            suite,
+            url=url,
+            filename=filename,
+            sha256=sha256,
+            paths=paths,
+        )
+        for url, filename, sha256 in shards
+    ]
+    all_rows = []
+    for raw_bytes in verified_blobs:
+        all_rows.extend(_parse_dataset_bytes(raw_bytes, spec.fmt))
+    return all_rows
 
 
 def load_pinned_dataset_rows(
@@ -442,6 +671,31 @@ def split_thinking_and_answer(
 
     has_unclosed_think = False
     answer = raw_content
+
+    # Handle leaked Muse Glimmer recipient-channel framing (`to=self`/`to=commentary`/`to=user`).
+    if "<|message|>" in answer and re.search(r"(?:<\|start\|>\s*assistant\s+)?to=[A-Za-z0-9_.\-]+<\|message\|>", answer):
+        seg_re = re.compile(r"(?:<\|start\|>\s*assistant\s+)?to=([A-Za-z0-9_.\-]+)<\|message\|>")
+        matches = list(seg_re.finditer(answer))
+        user_parts: list[str] = []
+        saw_self = False
+        for i, m in enumerate(matches):
+            recipient = m.group(1).strip().lower()
+            seg_start = m.end()
+            seg_end = matches[i + 1].start() if i + 1 < len(matches) else len(answer)
+            body = answer[seg_start:seg_end]
+            body = re.sub(r"(?:<\|eom\|>|<\|eot\|>|<\|end_of_text\|>)+\s*$", "", body)
+            if recipient in ("self", "commentary"):
+                saw_self = True
+                if body:
+                    reasoning_parts.append(body)
+            elif recipient == "user":
+                if body:
+                    user_parts.append(body)
+        if user_parts:
+            answer = "\n".join(user_parts)
+        elif saw_self:
+            has_unclosed_think = True
+            answer = ""
 
     if "<think>" in answer or "</think>" in answer:
         open_tag = "<think>"
@@ -888,6 +1142,173 @@ def grade_gpqa_diamond(prediction: str, gold: str) -> tuple[bool, str]:
     return bool(candidate) and candidate == gold_norm, candidate
 
 
+def grade_mmmu_pro(prediction: str, gold: str) -> tuple[bool, str]:
+    """Extract and grade single-choice A-J MMMU-Pro answers."""
+
+    gold_norm = gold.strip().upper()
+    if len(gold_norm) != 1 or gold_norm not in "ABCDEFGHIJ":
+        return False, ""
+
+    candidate = ""
+    boxed = extract_boxed(prediction)
+    if boxed is not None:
+        cleaned = re.sub(r"\\(?:text|mathrm|mathbf|textbf|mathit)\s*\{([^{}]*)\}", r"\1", boxed)
+        cleaned = cleaned.replace("*", "").replace("_", "").replace("`", "").strip()
+        m = re.fullmatch(r"[\(\[]*([A-J])[\)\]]*\.?", cleaned, flags=re.IGNORECASE)
+        if m:
+            candidate = m.group(1).upper()
+        else:
+            m_lead = re.match(r"^[\(\[]*([A-J])(?:[.)\]:\s].*)?$", cleaned, flags=re.IGNORECASE)
+            if m_lead:
+                candidate = m_lead.group(1).upper()
+
+    if not candidate:
+        norm_pred = prediction.replace("*", "").replace("_", "").replace("`", "")
+        for pat in (
+            r"(?i)(?:final[ \t]+)?answer(?:[ \t]+is)?[ \t]*[:：][ \t]*[\(\[]*([A-J])[\)\]\.]*(?:[ \t]*(?:$|[.\-–—\s]))",
+            r"(?i)(?:the[ \t]+)?(?:correct|final)[ \t]+(?:answer|option|choice)[ \t]+is[ \t]*[:：]?[ \t]*[\(\[]*([A-J])[\)\]\.]*(?:[ \t]*(?:$|[.\-–—\s]))",
+            r"(?i)####[ \t]*[\(\[]*([A-J])[\)\]\.]*(?:\b|$)",
+        ):
+            matches = re.findall(pat, norm_pred)
+            if matches:
+                candidate = matches[-1].upper()
+                break
+
+    if not candidate:
+        lines = [ln.strip() for ln in prediction.splitlines() if ln.strip()]
+        if lines:
+            last = lines[-1].replace("*", "").replace("_", "").replace("`", "").strip()
+            for pat in (
+                r"^[\(\[]*([A-J])[\)\]]*\.?$",
+                r"(?i)^(?:option|choice)[ \t]+[\(\[]*([A-J])[\)\]]*\.?$",
+                r"^([A-J])\.\s+\S.*$",
+            ):
+                m = re.fullmatch(pat, last)
+                if m:
+                    candidate = m.group(1).upper()
+                    break
+
+    return bool(candidate) and candidate == gold_norm, candidate
+
+
+@dataclass(frozen=True)
+class AtemComplianceResult:
+    """Validation summary for `<atem:function_calls>` XML tool-call syntax."""
+
+    has_tool_call: bool
+    well_formed: bool
+    call_count: int
+    unclosed_tag_count: int
+    malformed_count: int
+    tool_names: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+
+
+def validate_atem_tool_calls(
+    text: str,
+    *,
+    expected_tools: set[str] | None = None,
+) -> AtemComplianceResult:
+    """Validate Muse Glimmer `<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>` blocks."""
+
+    if not text or "<atem:" not in text:
+        return AtemComplianceResult(
+            has_tool_call=False,
+            well_formed=True,
+            call_count=0,
+            unclosed_tag_count=0,
+            malformed_count=0,
+        )
+
+    errors: list[str] = []
+    unclosed = 0
+    for tag in ("function_calls", "invoke", "parameter"):
+        opens = len(re.findall(rf"<atem:{tag}\b[^>]*?(?<!/)>", text))
+        closes = len(re.findall(rf"</atem:{tag}\s*>", text))
+        if opens != closes:
+            diff = abs(opens - closes)
+            unclosed += diff
+            errors.append(f"unbalanced <atem:{tag}> tags (open={opens}, close={closes})")
+
+    blocks = re.findall(r"<atem:function_calls\b[^>]*>.*?</atem:function_calls>", text, flags=re.DOTALL)
+    if not blocks:
+        errors.append("no complete <atem:function_calls>...</atem:function_calls> block found")
+        return AtemComplianceResult(
+            has_tool_call=True,
+            well_formed=False,
+            call_count=0,
+            unclosed_tag_count=max(1, unclosed),
+            malformed_count=1,
+            errors=tuple(errors),
+        )
+
+    ns = "urn:atem"
+    tool_names: list[str] = []
+    malformed = 0
+    for idx, block in enumerate(blocks):
+        wrapped = f'<root xmlns:atem="{ns}">{block}</root>'
+        try:
+            root = ET.fromstring(wrapped)
+        except ET.ParseError as exc:
+            malformed += 1
+            errors.append(f"block {idx} XML parse error: {exc}")
+            continue
+        fc = root.find(f"{{{ns}}}function_calls")
+        if fc is None:
+            malformed += 1
+            errors.append(f"block {idx} missing <atem:function_calls> root")
+            continue
+        invokes = list(fc.findall(f"{{{ns}}}invoke"))
+        if not invokes:
+            malformed += 1
+            errors.append(f"block {idx} has no <atem:invoke> elements")
+            continue
+        for inv in invokes:
+            name = (inv.attrib.get("name") or "").strip()
+            if not name:
+                malformed += 1
+                errors.append(f"block {idx} <atem:invoke> missing non-empty name attribute")
+                continue
+            tool_names.append(name)
+            if expected_tools is not None and name not in expected_tools:
+                malformed += 1
+                errors.append(f"unexpected tool name {name!r}")
+            for param in inv.findall(f"{{{ns}}}parameter"):
+                pname = (param.attrib.get("name") or "").strip()
+                if not pname:
+                    malformed += 1
+                    errors.append(f"invoke {name!r} has <atem:parameter> without name attribute")
+
+    well_formed = (unclosed == 0) and (malformed == 0) and (len(tool_names) > 0) and (not errors)
+    return AtemComplianceResult(
+        has_tool_call=True,
+        well_formed=well_formed,
+        call_count=len(tool_names),
+        unclosed_tag_count=unclosed,
+        malformed_count=malformed + (1 if unclosed > 0 and malformed == 0 else 0),
+        tool_names=tuple(tool_names),
+        errors=tuple(errors),
+    )
+
+
+def summarize_atem_compliance(results: list[AtemComplianceResult]) -> dict[str, int | float]:
+    """Aggregate `<atem:...>` compliance results across evaluated responses."""
+
+    checked = [r for r in results if r.has_tool_call]
+    checked_count = len(checked)
+    well_formed_count = sum(1 for r in checked if r.well_formed)
+    malformed_count = checked_count - well_formed_count
+    unclosed_count = sum(r.unclosed_tag_count for r in checked)
+    pct = round(100.0 * well_formed_count / checked_count, 2) if checked_count > 0 else 0.0
+    return {
+        "atem_checked_count": checked_count,
+        "atem_well_formed_count": well_formed_count,
+        "atem_malformed_count": malformed_count,
+        "atem_unclosed_tag_count": unclosed_count,
+        "atem_compliance_pct": pct,
+    }
+
+
 def _norm_zebra_cell(val: Any) -> str:
     return " ".join(str(val).strip().split()).lower()
 
@@ -1240,6 +1661,196 @@ def grade_humaneval_item(
         return False, f"exit {rc}: {err[-240:]}" if err else f"exit {rc}"
 
 
+def _extract_python_code(prediction: str) -> str:
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", prediction, flags=re.DOTALL | re.IGNORECASE)
+    if blocks:
+        return blocks[-1].strip("\n")
+    return prediction.strip("\n")
+
+
+def _normalize_lcb_output(text: str) -> str:
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _run_sandboxed_python(
+    *,
+    tmp_real: str,
+    script_path: str,
+    stdin_bytes: bytes | None,
+    timeout_s: float,
+    max_stdout_bytes: int = 1024 * 1024,
+) -> tuple[int | None, str, str]:
+    """Execute `script_path` inside macOS sandbox-exec + strict env + hard/soft RLIMITs."""
+
+    stdin_path = os.path.join(tmp_real, "stdin.txt")
+    stdout_path = os.path.join(tmp_real, "stdout.log")
+    stderr_path = os.path.join(tmp_real, "stderr.log")
+    if stdin_bytes is not None:
+        with open(stdin_path, "wb") as handle:
+            handle.write(stdin_bytes)
+
+    sandbox_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": tmp_real,
+        "TMPDIR": tmp_real,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+    cpu_limit = max(1, int(math.ceil(timeout_s)))
+    fsize_blocks = 16384  # 16 MiB on macOS 1024-byte blocks (8 MiB on 512-byte POSIX sh)
+    nofile_limit = 256
+    ulimit_cmd = [
+        "/bin/sh",
+        "-c",
+        (
+            f"ulimit -S -t {cpu_limit} && ulimit -H -t {cpu_limit} && "
+            f"ulimit -S -f {fsize_blocks} && ulimit -H -f {fsize_blocks} && "
+            f"ulimit -S -n {nofile_limit} && ulimit -H -n {nofile_limit} && "
+            'exec "$@"'
+        ),
+        "sh",
+        sys.executable,
+        "-I",
+        "-B",
+        "-S",
+        script_path,
+    ]
+    if sys.platform == "darwin" and os.path.isfile("/usr/bin/sandbox-exec"):
+        profile = _build_macos_sandbox_profile(tmp_real)
+        cmd = ["/usr/bin/sandbox-exec", "-p", profile, *ulimit_cmd]
+    else:
+        cmd = ulimit_cmd
+
+    stdin_fh = open(stdin_path, "rb") if stdin_bytes is not None else None
+    try:
+        with open(stdout_path, "wb") as stdout_fh, open(stderr_path, "wb") as stderr_fh:
+            proc = subprocess.Popen(
+                cmd,
+                env=sandbox_env,
+                cwd=tmp_real,
+                stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
+                stdout=stdout_fh,
+                stderr=stderr_fh,
+                start_new_session=True,
+            )
+            try:
+                rc: int | None = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc.pid)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                return None, "", f"timeout after {timeout_s:.2f}s"
+            finally:
+                _kill_process_group(proc.pid)
+    finally:
+        if stdin_fh is not None:
+            stdin_fh.close()
+
+    try:
+        with open(stdout_path, "rb") as out_in:
+            stdout_text = out_in.read(max_stdout_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        stdout_text = ""
+    try:
+        with open(stderr_path, "rb") as err_in:
+            stderr_b = err_in.read(65536)
+    except OSError:
+        stderr_b = b""
+    stderr_text = _scrub_sandbox_stderr(stderr_b.decode("utf-8", errors="replace").strip())
+    return rc, stdout_text, stderr_text
+
+
+def grade_livecodebench_item(
+    prediction: str,
+    *,
+    test_cases: list[dict[str, Any]],
+    starter_code: str = "",
+    func_name: str = "",
+    timeout_s: float = 5.0,
+    max_total_timeout_s: float = 60.0,
+) -> tuple[bool, str]:
+    """Execute LiveCodeBench stdin/functional tests inside the OS/RLIMIT sandbox."""
+
+    code = _extract_python_code(prediction)
+    if not code.strip():
+        return False, "empty code"
+    if not test_cases:
+        return False, "no test cases"
+
+    t_start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="genie-eval-lcb-") as tmpdir:
+        tmp_real = os.path.realpath(tmpdir)
+        for idx, tc in enumerate(test_cases):
+            elapsed = time.monotonic() - t_start
+            if elapsed >= max_total_timeout_s:
+                return False, f"item timeout after {elapsed:.2f}s at case {idx}"
+            case_timeout = min(timeout_s, max(0.5, max_total_timeout_s - elapsed))
+            testtype = str(tc.get("testtype") or "stdin").strip().lower()
+            tc_input = str(tc.get("input") or "")
+            tc_expected = str(tc.get("output") or "")
+
+            if testtype == "functional" and func_name:
+                driver = (
+                    "import ast, json, sys\n"
+                    f"{starter_code}\n\n"
+                    f"{code}\n\n"
+                    "def _parse_arg(raw_line):\n"
+                    "    try:\n"
+                    "        return json.loads(raw_line)\n"
+                    "    except Exception:\n"
+                    "        return ast.literal_eval(raw_line)\n"
+                    "_raw = sys.stdin.read()\n"
+                    "_args = [_parse_arg(ln) for ln in _raw.splitlines() if ln.strip()]\n"
+                    f"_target = getattr(Solution(), {func_name!r}) if 'Solution' in globals() and hasattr(Solution, {func_name!r}) else globals()[{func_name!r}]\n"
+                    "_res = _target(*_args)\n"
+                    "print(json.dumps(_res))\n"
+                )
+                script_path = os.path.join(tmp_real, "driver.py")
+                with open(script_path, "w", encoding="utf-8") as handle:
+                    handle.write(driver)
+                rc, stdout_text, stderr_text = _run_sandboxed_python(
+                    tmp_real=tmp_real,
+                    script_path=script_path,
+                    stdin_bytes=tc_input.encode("utf-8"),
+                    timeout_s=case_timeout,
+                )
+                if rc is None:
+                    return False, f"case {idx}: {stderr_text}"
+                if rc != 0:
+                    return False, f"case {idx} exit {rc}: {stderr_text[-240:]}" if stderr_text else f"case {idx} exit {rc}"
+                try:
+                    actual_obj = json.loads(stdout_text.strip())
+                    expected_obj = json.loads(tc_expected.strip())
+                    matched = actual_obj == expected_obj
+                except ValueError:
+                    matched = _normalize_lcb_output(stdout_text) == _normalize_lcb_output(tc_expected)
+                if not matched:
+                    return False, f"case {idx} mismatch"
+            else:
+                script_path = os.path.join(tmp_real, "solution.py")
+                with open(script_path, "w", encoding="utf-8") as handle:
+                    handle.write(code + "\n")
+                rc, stdout_text, stderr_text = _run_sandboxed_python(
+                    tmp_real=tmp_real,
+                    script_path=script_path,
+                    stdin_bytes=tc_input.encode("utf-8"),
+                    timeout_s=case_timeout,
+                )
+                if rc is None:
+                    return False, f"case {idx}: {stderr_text}"
+                if rc != 0:
+                    return False, f"case {idx} exit {rc}: {stderr_text[-240:]}" if stderr_text else f"case {idx} exit {rc}"
+                if _normalize_lcb_output(stdout_text) != _normalize_lcb_output(tc_expected):
+                    return False, f"case {idx} mismatch"
+
+    return True, f"ok ({len(test_cases)} cases)"
+
+
 def _send_eval_request(
     *,
     port: int,
@@ -1251,12 +1862,23 @@ def _send_eval_request(
     active_conns: set[http.client.HTTPConnection],
     conns_lock: threading.Lock,
     cancel_event: threading.Event,
+    images: list[str] | None = None,
 ) -> tuple[str, str, str]:
     """Stream one chat completion keeping `reasoning_content` separate from `content`."""
 
+    user_content: str | list[dict[str, Any]]
+    if images:
+        user_content = [
+            {"type": "image_url", "image_url": {"url": url}}
+            for url in images
+        ]
+        user_content.append({"type": "text", "text": prompt})
+    else:
+        user_content = prompt
+
     body_obj: dict[str, Any] = {
         "model": model_id,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": user_content}],
         "max_tokens": int(config.eval_max_tokens),
         "temperature": float(config.eval_temperature) if config.eval_temperature is not None else 0.0,
         "stream": True,
@@ -1444,6 +2066,15 @@ def _grade_eval_item(item: EvalItem, answer: str) -> tuple[bool, str]:
             entry_point=str(item.meta["entry_point"]),
             test_code=str(item.meta["test"]),
         )
+    if item.suite == "livecodebench":
+        return grade_livecodebench_item(
+            answer,
+            test_cases=list(item.meta.get("test_cases") or ()),
+            starter_code=str(item.meta.get("starter_code") or ""),
+            func_name=str(item.meta.get("func_name") or ""),
+        )
+    if item.suite == "mmmu-pro":
+        return grade_mmmu_pro(answer, item.gold)
     raise ValueError(f"unsupported eval suite {item.suite!r}")
 
 
@@ -1490,6 +2121,7 @@ def run_eval_suite(
                 active_conns=active_conns,
                 conns_lock=conns_lock,
                 cancel_event=cancel_event,
+                images=list(item.meta.get("images") or ()) or None,
             )
         except InterruptedError:
             return {
@@ -1527,16 +2159,21 @@ def run_eval_suite(
         combined_text = "\n".join(p for p in (parsed.reasoning, parsed.answer) if p)
         rep_collapse = detect_repetition_collapse(combined_text)
         cjk = detect_cjk_drift(combined_text)
+        atem_res = validate_atem_tool_calls(combined_text)
         extra_fields: dict[str, Any] = {}
+        if atem_res.has_tool_call:
+            extra_fields["atem_well_formed"] = atem_res.well_formed
+            extra_fields["atem_unclosed_tags"] = atem_res.unclosed_tag_count
+            extra_fields["atem_call_count"] = atem_res.call_count
         if item.suite == "zebralogic":
             zres = grade_zebralogic_detailed(parsed.answer, item.gold)
             passed = bool(zres["passed"])
             extracted = str(zres["extracted"])
-            extra_fields = {
+            extra_fields.update({
                 "matched_cells": int(zres["matched_cells"]),
                 "total_cells": int(zres["total_cells"]),
                 "cell_accuracy": float(zres["cell_accuracy"]),
-            }
+            })
         else:
             passed, extracted = _grade_eval_item(item, parsed.answer)
 
@@ -1636,6 +2273,8 @@ def run_eval_suite(
     graded_count = len(graded_rows)
     acc_pct = round(100.0 * passed_count / graded_count, 2) if graded_count > 0 else 0.0
 
+    rep_collapse_count = sum(1 for r in graded_rows if r["repetition_collapse"])
+    trunc_thinking_count = sum(1 for r in graded_rows if r["truncated_thinking"])
     prefix = f"eval_{suite}"
     metrics: dict[str, float | int | str] = {
         f"{prefix}_total_items": len(items),
@@ -1646,11 +2285,21 @@ def run_eval_suite(
         f"{prefix}_errors": len(error_rows),
         f"{prefix}_accuracy_pct": acc_pct,
         f"{prefix}_duration_s": wall_s,
-        f"{prefix}_repetition_collapse": sum(1 for r in graded_rows if r["repetition_collapse"]),
-        f"{prefix}_truncated_thinking": sum(1 for r in graded_rows if r["truncated_thinking"]),
+        f"{prefix}_repetition_collapse": rep_collapse_count,
+        f"{prefix}_repetition_collapse_count": rep_collapse_count,
+        f"{prefix}_truncated_thinking": trunc_thinking_count,
+        f"{prefix}_truncated_thinking_count": trunc_thinking_count,
         f"{prefix}_cjk_drift": sum(1 for r in graded_rows if r["cjk_drift"]),
         f"{prefix}_empty_answer": sum(1 for r in graded_rows if r["empty_answer"]),
     }
+    atem_rows = [r for r in graded_rows if "atem_well_formed" in r]
+    if atem_rows:
+        atem_ok = sum(1 for r in atem_rows if r["atem_well_formed"])
+        metrics[f"{prefix}_atem_checked_count"] = len(atem_rows)
+        metrics[f"{prefix}_atem_well_formed_count"] = atem_ok
+        metrics[f"{prefix}_atem_malformed_count"] = len(atem_rows) - atem_ok
+        metrics[f"{prefix}_atem_unclosed_tag_count"] = sum(int(r.get("atem_unclosed_tags", 0)) for r in atem_rows)
+        metrics[f"{prefix}_atem_compliance_pct"] = round(100.0 * atem_ok / len(atem_rows), 2)
     if suite == "zebralogic":
         total_cells = sum(int(r.get("total_cells", 0)) for r in graded_rows)
         matched_cells = sum(int(r.get("matched_cells", 0)) for r in graded_rows)

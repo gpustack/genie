@@ -658,12 +658,13 @@ def prepare_models(
 
         fmt = ENGINE_REPOS[engine].model_format
         # Splash supports vision natively on MLX checkpoints (its GGUF loader does
-        # not accept llama.cpp --mmproj siblings). For vision-only runs, reuse the
-        # shared MLX VLM directory automatically.
-        if vision_only and engine == "splash":
+        # not accept llama.cpp --mmproj siblings) and can also run symmetric
+        # same-weight MLX arms when --splash-model-format mlx is requested.
+        if engine == "splash" and (vision_only or config.splash_model_format == "mlx"):
             path = memo_by_fmt.get("mlx") or ensure_mlx(config, active_model)
             memo_by_fmt["mlx"] = path
-            print(f"[models] splash using shared MLX VLM directory for vision: {path}")
+            reason = "MLX model format" if config.splash_model_format == "mlx" else "vision"
+            print(f"[models] splash using shared MLX directory for {reason}: {path}")
             resolved[engine] = path
             continue
 

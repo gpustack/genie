@@ -310,7 +310,7 @@ Task DAG (Wave 0: `T1`, `T2`, `T4`, `T5` parallel; Wave 1: `T3`, `T6`, `T7`, `T9
       Acceptance: Add `tools/convert/manifest_muse_glimmer.toml` and `tools/convert/convert/models/muse_glimmer.py` for BF16 `muse_glimmer` (`q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic`), preserving BF16 vision tower (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.weight`), norms, and sensitive layers, keeping FFN weights `Q4G64` in `q4-dynamic` for ANE eligibility, supporting `--method awq` and `--preserve-sensitive <gates|sensitive|trunk>`, and bundling `meta-models/Muse-Glimmer-1.5-30B-assistant` via `--speculator` (`<out>/speculator/`). Add unit tests and a negative-control validation test confirming `validate --out <dir>` reports `0` findings on valid outputs and non-zero on corrupted outputs.
       Verify: `make test convert`
 
-- [ ] **T5 · Benchmark harness extensions: `livecodebench`, `mmmu-pro`, collapse/perplexity checks, and `splash` AgentX catalog (`tools/bench`)**
+- [x] **T5 · Benchmark harness extensions: `livecodebench`, `mmmu-pro`, collapse/perplexity checks, and `splash` AgentX catalog (`tools/bench`)**
       Blocked by: None
       Owns: `tools/bench/**`
       Gate: review

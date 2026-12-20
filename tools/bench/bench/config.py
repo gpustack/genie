@@ -22,7 +22,8 @@ CLOVER_PENALTY_MODES = ("on", "off")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
-EVAL_SUITES = ("seceval", "humaneval", "math500", "aime2024", "gpqa-diamond", "zebralogic")
+SPLASH_MODEL_FORMATS = ("gguf", "mlx")
+EVAL_SUITES = ("seceval", "humaneval", "livecodebench", "mmmu-pro", "math500", "aime2024", "gpqa-diamond", "zebralogic")
 DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge", "workflow-evals")
 DECISION_PERF_SUITES = ("systemone",)
 DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
@@ -507,6 +508,30 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
     ),
+    "muse-glimmer-1.5-30b": ModelSpec(
+        key="muse-glimmer-1.5-30b",
+        display_name="Muse-Glimmer-1.5-30B (4-bit)",
+        gguf_repo="meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        gguf_file="Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        mmproj_file="mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        mlx_repo="gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic",
+        base_repo="meta-models/Muse-Glimmer-1.5-30B",
+        uzu_model_id="",
+        splash_model="meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+        dflash2_bf16_repo="meta-models/Muse-Glimmer-1.5-30B-assistant",
+        bundled_speculator_subdir="speculator",
+        mlx_variant_repos=(
+            ("4bit-dynamic", "gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic"),
+            ("5bit-dynamic", "gpustack/Muse-Glimmer-1.5-30B-MLX-5bit-dynamic"),
+            ("8bit-dynamic", "gpustack/Muse-Glimmer-1.5-30B-MLX-8bit-dynamic"),
+        ),
+        has_gdn_cached_state=False,
+        unsupported_engines=tuple(
+            (eng, f"{eng} does not support muse_glimmer architecture")
+            for eng in ALL_ENGINES
+            if eng not in ("genie", "splash")
+        ),
+    ),
     "clover-35b-a3b": ModelSpec(
         key="clover-35b-a3b",
         display_name="Clover-35B-A3B-Preview (MLX dynamic)",
@@ -836,6 +861,7 @@ class BenchConfig:
     force_drafter: bool = False
     splash_disable_ane: bool = False
     splash_aligned: bool = False
+    splash_model_format: str = "gguf"
     strata_preset: str = "default"
     omlx_kv_format: str | None = None
     omlx_spec_method: str = "dflash2"
@@ -873,6 +899,9 @@ class BenchConfig:
     eval_seed: int = DEFAULT_EVAL_SEED
     eval_max_tokens: int = DEFAULT_EVAL_MAX_TOKENS
     eval_dataset_dir: Path | None = None
+    eval_ppl_corpus: Path | None = None
+    eval_ppl_corpus_sha256: str | None = None
+    eval_ppl_max_rel_delta: float | None = None
     max_images: int | None = None
     systemone_image_counts: tuple[int, ...] = ()
     systemone_image_size: tuple[int, int] = (256, 256)
@@ -914,6 +943,7 @@ class BenchConfig:
         splash_disable_ane: bool = False,
         splash_aligned: bool = False,
         splash_ssd_cache_quota: str = "8G",
+        splash_model_format: str = "gguf",
         mlx_dspark_kv_bits: int | None = None,
         strata_preset: str = "default",
         omlx_kv_format: str | None = None,
@@ -956,6 +986,9 @@ class BenchConfig:
         eval_seed: int = DEFAULT_EVAL_SEED,
         eval_max_tokens: int | None = None,
         eval_dataset_dir: Path | None = None,
+        eval_ppl_corpus: Path | None = None,
+        eval_ppl_corpus_sha256: str | None = None,
+        eval_ppl_max_rel_delta: float | None = None,
         max_images: int | None = None,
         systemone_image_counts: tuple[int, ...] | list[int] | None = None,
         systemone_image_size: tuple[int, int] = (256, 256),
@@ -1028,6 +1061,15 @@ class BenchConfig:
         if strata_preset not in STRATA_PRESETS:
             raise ValueError(
                 f"invalid strata_preset {strata_preset!r}; expected one of {STRATA_PRESETS}"
+            )
+        if splash_model_format not in SPLASH_MODEL_FORMATS:
+            raise ValueError(
+                f"invalid splash_model_format {splash_model_format!r}; "
+                f"expected one of {SPLASH_MODEL_FORMATS}"
+            )
+        if eval_ppl_max_rel_delta is not None and eval_ppl_max_rel_delta < 0.0:
+            raise ValueError(
+                f"eval_ppl_max_rel_delta must be >= 0, got {eval_ppl_max_rel_delta!r}"
             )
         if omlx_kv_format is not None and omlx_kv_format not in OMLX_KV_FORMATS:
             raise ValueError(
@@ -1159,6 +1201,7 @@ class BenchConfig:
         self.splash_disable_ane = splash_disable_ane
         self.splash_aligned = splash_aligned
         self.splash_ssd_cache_quota = str(splash_ssd_cache_quota)
+        self.splash_model_format = str(splash_model_format)
         self.mlx_dspark_kv_bits = mlx_dspark_kv_bits
         self.strata_preset = strata_preset
         self.omlx_kv_format = omlx_kv_format
@@ -1201,6 +1244,11 @@ class BenchConfig:
         self.eval_seed = int(eval_seed)
         self.eval_max_tokens = resolved_eval_max_tokens
         self.eval_dataset_dir = Path(eval_dataset_dir) if eval_dataset_dir is not None else None
+        self.eval_ppl_corpus = Path(eval_ppl_corpus) if eval_ppl_corpus is not None else None
+        self.eval_ppl_corpus_sha256 = str(eval_ppl_corpus_sha256) if eval_ppl_corpus_sha256 else None
+        self.eval_ppl_max_rel_delta = (
+            float(eval_ppl_max_rel_delta) if eval_ppl_max_rel_delta is not None else None
+        )
         self.max_images = int(max_images) if max_images is not None else None
         self.systemone_image_counts = resolved_so_img_counts
         self.systemone_image_size = (int(systemone_image_size[0]), int(systemone_image_size[1]))
