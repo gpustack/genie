@@ -336,6 +336,10 @@ fn prefix_indicates_video_payload(buf: &[u8]) -> bool {
     false
 }
 
+/// Short bounded wait when all concurrent large-body slots are occupied,
+/// avoiding spurious 503s under brief bursts while preserving the memory cap.
+const LARGE_BODY_SLOT_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Stream a generation endpoint request body with a route-scoped two-tier cap:
 ///
 /// 1. Fast `Content-Length` check against `max_video_body_bytes` (`96 MiB`).
@@ -370,7 +374,7 @@ pub(crate) async fn read_bounded_generation_body(
 
     let mut stream = body.into_data_stream();
     let mut buf: Vec<u8> = Vec::new();
-    let mut _large_body_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
+    let mut large_body_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
 
     while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
     {
@@ -383,15 +387,23 @@ pub(crate) async fn read_bounded_generation_body(
         if next_len > effective_video_cap {
             return Err(ApiError::body_too_large(effective_video_cap));
         }
-        if next_len > max_body_bytes && _large_body_permit.is_none() {
+        if next_len > max_body_bytes && large_body_permit.is_none() {
             // Bound concurrent > max_body_bytes in-memory buffering so crafted
             // requests cannot amplify server memory across many parallel streams.
-            let permit = large_body_slots.try_acquire().map_err(|_| {
-                ApiError::overloaded_with_detail(
-                    "too many concurrent large video request bodies in flight".to_string(),
-                )
-            })?;
-            _large_body_permit = Some(permit);
+            let permit =
+                tokio::time::timeout(LARGE_BODY_SLOT_ACQUIRE_TIMEOUT, large_body_slots.acquire())
+                    .await
+                    .map_err(|_| {
+                        ApiError::overloaded_with_detail(
+                            "too many concurrent large video request bodies in flight".to_string(),
+                        )
+                    })?
+                    .map_err(|_| {
+                        ApiError::overloaded_with_detail(
+                            "too many concurrent large video request bodies in flight".to_string(),
+                        )
+                    })?;
+            large_body_permit = Some(permit);
         }
         buf.extend_from_slice(&chunk);
     }
@@ -400,6 +412,7 @@ pub(crate) async fn read_bounded_generation_body(
         return Err(ApiError::body_too_large(max_body_bytes));
     }
 
+    drop(large_body_permit);
     Ok(Bytes::from(buf))
 }
 

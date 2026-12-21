@@ -1363,7 +1363,7 @@ async fn resolve_systemone_image_references(
 const MAX_VISUAL_REFERENCE_BYTES: usize = 20 * 1024 * 1024;
 const VISUAL_FETCH_CONNECT_TIMEOUT_SECS: &str = "5";
 const VISUAL_FETCH_MAX_TIME_SECS: &str = "15";
-const VIDEO_FETCH_MAX_TIME_SECS: &str = "30";
+const VIDEO_FETCH_MAX_TIME_SECS: u64 = 30;
 const MAX_VISUAL_REDIRECTS: usize = 5;
 const CURL_META_PREFIX: &str = "GENIE_CURL_META ";
 const CURL_EXIT_OPERATION_TIMEDOUT: i32 = 28;
@@ -1771,11 +1771,25 @@ fn fetch_video_reference_with_policy(
     url: &str,
     field: &str,
     block_private_video_urls: bool,
+    deadline: Instant,
+    canceled: &AtomicBool,
 ) -> Result<Vec<u8>, ApiError> {
     let max_size_str = DEFAULT_VIDEO_MAX_INPUT_BYTES.to_string();
     let mut current_url = url.to_string();
 
     for hop in 0..=MAX_VISUAL_REDIRECTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if canceled.load(Ordering::Relaxed) || remaining.is_zero() {
+            return Err(ApiError::gateway_timeout(format!(
+                "timed out resolving video inputs after {}s",
+                video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT.as_secs()
+            )));
+        }
+        let max_time_secs = remaining.as_secs().clamp(1, VIDEO_FETCH_MAX_TIME_SECS);
+        let connect_timeout_secs = max_time_secs.min(5);
+        let max_time_str = max_time_secs.to_string();
+        let connect_timeout_str = connect_timeout_secs.to_string();
+
         let resolve_pin = if block_private_video_urls {
             validate_and_pin_public_url(&current_url).map_err(|reason| {
                 ApiError::invalid_value(
@@ -1801,9 +1815,9 @@ fn fetch_video_reference_with_policy(
             "--proto",
             "=http,https",
             "--connect-timeout",
-            VISUAL_FETCH_CONNECT_TIMEOUT_SECS,
+            &connect_timeout_str,
             "--max-time",
-            VIDEO_FETCH_MAX_TIME_SECS,
+            &max_time_str,
             "--max-filesize",
             &max_size_str,
             "-w",
@@ -1961,20 +1975,47 @@ async fn resolve_pending_videos(
         ));
     }
 
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let canceled = Arc::new(AtomicBool::new(false));
+    let cancel_guard = CancelOnDrop(Arc::clone(&canceled));
+    let deadline = Instant::now() + video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT;
+    let worker_canceled = Arc::clone(&canceled);
     let decoded_parts = tokio::time::timeout(
         video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            let limits = video::VideoDecodeLimits::default();
             let mut resolved = Vec::with_capacity(pending_videos.len());
             for pending in pending_videos {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if worker_canceled.load(Ordering::Relaxed) || remaining.is_zero() {
+                    return Err(ApiError::gateway_timeout(format!(
+                        "timed out resolving video inputs after {}s",
+                        video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT.as_secs()
+                    )));
+                }
                 let raw_bytes = match pending.source {
                     VideoPayloadSource::Inline(bytes) => bytes,
                     VideoPayloadSource::Reference(url) => fetch_video_reference_with_policy(
                         &url,
                         &pending.field,
                         block_private_video_urls,
+                        deadline,
+                        &worker_canceled,
                     )?,
                 };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if worker_canceled.load(Ordering::Relaxed) || remaining.is_zero() {
+                    return Err(ApiError::gateway_timeout(format!(
+                        "timed out resolving video inputs after {}s",
+                        video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT.as_secs()
+                    )));
+                }
+                let limits = clamp_video_decode_limits(remaining);
                 let decoded = (video_decoder)(&raw_bytes, &limits)
                     .map_err(|err| video_ingress::map_video_decode_error(&pending.field, err))?;
                 let visual_part =
@@ -1994,11 +2035,19 @@ async fn resolve_pending_videos(
     .map_err(|join_error| {
         ApiError::internal(format!("video decode task failed: {join_error}"))
     })??;
+    drop(cancel_guard);
 
     for ((msg_idx, part_idx), visual_part) in slots.into_iter().zip(decoded_parts) {
         messages[msg_idx].content.parts_mut()[part_idx] = ContentPart::Visual(visual_part);
     }
     Ok(())
+}
+
+fn clamp_video_decode_limits(remaining: Duration) -> video::VideoDecodeLimits {
+    let mut limits = video::VideoDecodeLimits::default();
+    let remaining_ms = remaining.as_millis().min(u64::MAX as u128) as u64;
+    limits.timeout_ms = limits.timeout_ms.min(remaining_ms).max(1);
+    limits
 }
 
 async fn resolve_visual_references(
@@ -3004,6 +3053,23 @@ impl Drop for ActiveGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_video_decode_limits_honors_remaining_budget() {
+        let default_ms = video::VideoDecodeLimits::default().timeout_ms;
+        assert_eq!(
+            clamp_video_decode_limits(Duration::from_secs(300)).timeout_ms,
+            default_ms
+        );
+        assert_eq!(
+            clamp_video_decode_limits(Duration::from_millis(750)).timeout_ms,
+            750
+        );
+        assert_eq!(
+            clamp_video_decode_limits(Duration::from_micros(10)).timeout_ms,
+            1
+        );
+    }
 
     #[test]
     fn estimate_request_tokens_handles_ascii_cjk_and_budget_fields() {
