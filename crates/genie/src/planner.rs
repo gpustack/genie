@@ -2230,7 +2230,8 @@ fn build_profile_from_config(
             // Exact split-KV geometry: ONLY global NoPE layers (13 on 30B) are paged in
             // `KvPagePool`, while local SWA layers (39 on 30B) use per-sequence BF16 ring
             // buffers sized `sliding_window + DEFAULT_MAX_BATCH_TOKENS` (~117 MiB/seq on 30B).
-            let swa_ring_cap = (tc.sliding_window + muse_glimmer::DEFAULT_MAX_BATCH_TOKENS) as u64;
+            let swa_ring_cap = (tc.sliding_window as u64)
+                .saturating_add(muse_glimmer::DEFAULT_MAX_BATCH_TOKENS as u64);
             let swa_bytes_per_layer = swa_ring_cap
                 .saturating_mul(tc.kv_dim() as u64)
                 .saturating_mul(2)

@@ -1073,7 +1073,8 @@ fn probe_auto_context_input(
         let tc = &cfg.text_config;
         let model_weight_bytes = directory_weight_bytes(model_dir);
         let drafter_weight_bytes = drafter_dir.map_or(0, directory_weight_bytes);
-        let swa_ring_cap = (tc.sliding_window + muse_glimmer::DEFAULT_MAX_BATCH_TOKENS) as u64;
+        let swa_ring_cap = (tc.sliding_window as u64)
+            .saturating_add(muse_glimmer::DEFAULT_MAX_BATCH_TOKENS as u64);
         let swa_bytes_per_layer = swa_ring_cap
             .saturating_mul(tc.kv_dim() as u64)
             .saturating_mul(2)
@@ -5114,6 +5115,13 @@ fn run_eval_ppl_on_dir(
         .min(cfg.text_config.max_position_embeddings)
         .max(64);
     if tokens.len() > max_context {
+        eprintln!(
+            "genie: warning: corpus tokenized to {} tokens (exceeds max_position_embeddings {}); \
+             truncating evaluation to the first {} tokens",
+            tokens.len(),
+            cfg.text_config.max_position_embeddings,
+            max_context,
+        );
         tokens.truncate(max_context);
     }
     let max_batch_tokens = muse_glimmer::DEFAULT_MAX_BATCH_TOKENS

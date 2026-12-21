@@ -1659,9 +1659,9 @@ impl MuseGlimmerSpeculator {
 
 /// Prune any drafted node whose token is in `banned` (along with its descendants)
 /// from a [`DraftTree`], preserving root `0` and canonical topological indices.
-fn prune_banned_draft_tree(tree: &DraftTree, banned: &BTreeSet<u32>) -> DraftTree {
+fn prune_banned_draft_tree(tree: &DraftTree, banned: &BTreeSet<u32>) -> (DraftTree, Vec<usize>) {
     if banned.is_empty() || tree.width() <= 1 {
-        return tree.clone();
+        return (tree.clone(), (0..tree.width()).collect());
     }
     let w = tree.width();
     let mut alive = vec![false; w];
@@ -1673,9 +1673,10 @@ fn prune_banned_draft_tree(tree: &DraftTree, banned: &BTreeSet<u32>) -> DraftTre
         }
     }
     if alive.iter().all(|&a| a) {
-        return tree.clone();
+        return (tree.clone(), (0..w).collect());
     }
     let mut old_to_new = vec![usize::MAX; w];
+    let mut new_to_old = Vec::new();
     let mut tokens = Vec::new();
     let mut parent = Vec::new();
     let mut depths = Vec::new();
@@ -1685,6 +1686,7 @@ fn prune_banned_draft_tree(tree: &DraftTree, banned: &BTreeSet<u32>) -> DraftTre
         }
         let new_idx = tokens.len();
         old_to_new[r] = new_idx;
+        new_to_old.push(r);
         tokens.push(tree.tokens[r]);
         if r == 0 {
             parent.push(-1);
@@ -1699,12 +1701,15 @@ fn prune_banned_draft_tree(tree: &DraftTree, banned: &BTreeSet<u32>) -> DraftTre
     for (r, &p) in parent.iter().enumerate().skip(1) {
         children[p as usize].push(r);
     }
-    DraftTree {
-        tokens,
-        parent,
-        depths,
-        children,
-    }
+    (
+        DraftTree {
+            tokens,
+            parent,
+            depths,
+            children,
+        },
+        new_to_old,
+    )
 }
 
 /// Prune any drafted node whose token is in `banned` (along with its descendants)
@@ -2350,7 +2355,7 @@ fn drain_complete_utf8(pending: &mut Vec<u8>) -> String {
 
 struct PrefillLane {
     job: Job,
-    session: MuseGlimmerSession,
+    session: Option<MuseGlimmerSession>,
     drafter_ctx: Option<DrafterContext>,
     prompt_tokens: Vec<u32>,
     vision_positions: Vec<usize>,
@@ -3228,11 +3233,10 @@ impl MuseGlimmerResident {
                                 if dsnap.committed == hit_len as u64
                                     && ctx.restore(dsnap, &spec.drafter.geometry()).is_ok() => {}
                             _ => {
-                                // Drafter snapshot absent or mismatched: safely drop to non-restored
-                                // or keep target KV and disable drafter for this lane?
-                                // Re-running from 0 when drafter is active would waste KV hit;
-                                // instead disable drafter ONLY on this lane if snapshot missing,
-                                // EXCEPT when hit_len == 0.
+                                // Drafter snapshot absent or mismatched for this non-empty KV
+                                // prefix hit: keep the target KV hit and disable speculative
+                                // drafting for the lifetime of this lane to preserve split-KV
+                                // prefix hit parity without re-prefilling from token 0.
                                 drafter_ok = false;
                             }
                         }
@@ -3276,7 +3280,7 @@ impl MuseGlimmerResident {
 
         Some(PrefillLane {
             job,
-            session,
+            session: Some(session),
             drafter_ctx,
             prompt_tokens: rendered.tokens,
             vision_positions: rendered.vision_positions,
@@ -3431,9 +3435,10 @@ impl MuseGlimmerResident {
             None
         };
 
+        let session = lane.session.as_mut()?;
         let t0 = Instant::now();
         let logits = match self.model.forward_chunk(
-            &mut lane.session,
+            session,
             &lane.prompt_tokens[chunk_start..chunk_end],
             vision_inj,
             logit_mode,
@@ -3475,12 +3480,14 @@ impl MuseGlimmerResident {
         if let Some(is_turn) = hit_checkpoint {
             lane.next_snapshot_idx += 1;
             if lane.can_cache_prefix {
-                self.save_prefix_checkpoint(
-                    &lane.prompt_tokens[..chunk_end],
-                    &lane.session,
-                    lane.drafter_ctx.as_ref(),
-                    is_turn,
-                );
+                if let Some(session) = lane.session.as_ref() {
+                    self.save_prefix_checkpoint(
+                        &lane.prompt_tokens[..chunk_end],
+                        session,
+                        lane.drafter_ctx.as_ref(),
+                        is_turn,
+                    );
+                }
             }
         }
 
@@ -3491,12 +3498,14 @@ impl MuseGlimmerResident {
         // End of prompt prefill: cache full prompt checkpoint (including ColdTier-eligible
         // page-aligned prefix if prompt_len isn't page-aligned, AND exact prompt_len in hot RAM!).
         if lane.can_cache_prefix {
-            self.save_prefix_checkpoint(
-                &lane.prompt_tokens,
-                &lane.session,
-                lane.drafter_ctx.as_ref(),
-                true,
-            );
+            if let Some(session) = lane.session.as_ref() {
+                self.save_prefix_checkpoint(
+                    &lane.prompt_tokens,
+                    session,
+                    lane.drafter_ctx.as_ref(),
+                    true,
+                );
+            }
         }
 
         // Handle immediate `thinking_budget == 0` when a raw prompt ends inside ` to=self<|message|>`.
@@ -3512,7 +3521,8 @@ impl MuseGlimmerResident {
             if let Some(tb) = thinking_budget.as_mut() {
                 let inject = tb.take_pending_close();
                 if !inject.is_empty() {
-                    let room = self.info.context.saturating_sub(lane.session.seq_len());
+                    let session = lane.session.as_mut()?;
+                    let room = self.info.context.saturating_sub(session.seq_len());
                     if inject.len() > room {
                         let events = Arc::clone(&lane.job.events);
                         lane.job.finish(outcome_with_cached(
@@ -3525,14 +3535,14 @@ impl MuseGlimmerResident {
                         intake.forget_job(&events);
                         return None;
                     }
-                    let inject_start = lane.session.seq_len();
+                    let inject_start = session.seq_len();
                     let cap_opt = if lane.drafter_ctx.is_some() {
                         self.speculator.as_ref().map(|s| &s.capture)
                     } else {
                         None
                     };
                     logits = match self.model.forward_chunk(
-                        &mut lane.session,
+                        session,
                         &inject,
                         None,
                         LogitMode::LastToken,
@@ -3699,10 +3709,12 @@ impl MuseGlimmerResident {
             let _ = tb.observe_token(first_tok);
         }
 
+        let seq_len = lane
+            .session
+            .as_ref()
+            .map_or(self.info.context, |s| s.seq_len());
         // Check `max_tokens == 1` or context full.
-        if generated_tokens.len() >= lane.max_tokens
-            || lane.session.seq_len() + 1 >= self.info.context
-        {
+        if generated_tokens.len() >= lane.max_tokens || seq_len + 1 >= self.info.context {
             let tail = emitter.flush_remaining();
             if !tail.is_empty() {
                 let _ = lane.job.send_chunk(tail);
@@ -3759,6 +3771,7 @@ impl MuseGlimmerResident {
         let lane_id = self.next_lane_id;
         self.next_lane_id = self.next_lane_id.wrapping_add(1).max(1);
 
+        let session = lane.session.take()?;
         // Transition into active decode lane (`pending_token = first_tok`).
         let mut decode = DecodeLane {
             lane_id,
@@ -3767,12 +3780,7 @@ impl MuseGlimmerResident {
                 events: Arc::clone(&lane.job.events),
                 cancel: lane.job.cancel.clone(),
             },
-            session: std::mem::replace(
-                &mut lane.session,
-                self.model
-                    .new_session()
-                    .expect("placeholder session allocation"),
-            ),
+            session,
             drafter_ctx: lane.drafter_ctx.take(),
             pending_commit: None,
             prompt_tokens: std::mem::take(&mut lane.prompt_tokens),
@@ -4680,8 +4688,12 @@ impl MuseGlimmerResident {
         for (i, lane) in lanes.iter().enumerate() {
             let keep = allocated_proposals[i];
             if lane_is_greedy[i] {
-                let (raw_tree, new_to_raw) = scored_trees[i].to_tree_with_labels(keep);
-                let tree = prune_banned_draft_tree(&raw_tree, &lane.banned);
+                let (raw_tree, raw_to_orig) = scored_trees[i].to_tree_with_labels(keep);
+                let (tree, pruned_to_raw) = prune_banned_draft_tree(&raw_tree, &lane.banned);
+                let new_to_raw: Vec<usize> = pruned_to_raw
+                    .into_iter()
+                    .map(|old_idx| raw_to_orig[old_idx])
+                    .collect();
                 let anc_masks = tree.ancestor_masks();
                 plans.push(LaneTreePlan::Greedy {
                     tree,
@@ -5082,20 +5094,29 @@ impl MuseGlimmerResident {
             .enumerate()
             .any(|(i, k)| lane_failed[i].is_none() && !is_identity_prefix(k));
         if any_non_prefix {
-            if let Ok(enc) = self.model.device().encode() {
-                for i in 0..lane_count {
-                    if lane_failed[i].is_some() {
-                        continue;
+            match self.model.device().encode() {
+                Ok(enc) => {
+                    for i in 0..lane_count {
+                        if lane_failed[i].is_some() {
+                            continue;
+                        }
+                        if let Err(err) = lanes[i].session.encode_compact_tree(
+                            &enc,
+                            snap_positions[i],
+                            &lane_kept_indices[i],
+                        ) {
+                            lane_failed[i] = Some(map_model_error(err));
+                        }
                     }
-                    if let Err(err) = lanes[i].session.encode_compact_tree(
-                        &enc,
-                        snap_positions[i],
-                        &lane_kept_indices[i],
-                    ) {
-                        lane_failed[i] = Some(map_model_error(err));
+                    if let Err(err) = enc.finish() {
+                        for slot in &mut lane_failed {
+                            if slot.is_none() {
+                                *slot = Some(map_gpu_error(&err));
+                            }
+                        }
                     }
                 }
-                if let Err(err) = enc.finish() {
+                Err(err) => {
                     for slot in &mut lane_failed {
                         if slot.is_none() {
                             *slot = Some(map_gpu_error(&err));
@@ -7007,6 +7028,26 @@ mod tests {
                 "evict_fraction(1.0) must return KvPagePool to full capacity"
             );
             assert_eq!(budget_cache.live_bytes, 0);
+        }
+
+        #[test]
+        fn prune_banned_draft_tree_returns_exact_new_to_old_row_mapping() {
+            // Tree: root(0)->1(tok=10, banned)->2(tok=11), root(0)->3(tok=20)->4(tok=21).
+            let tree = DraftTree {
+                tokens: vec![1, 10, 11, 20, 21],
+                parent: vec![-1, 0, 1, 0, 3],
+                depths: vec![0, 1, 2, 1, 2],
+                children: vec![vec![1, 3], vec![2], vec![], vec![4], vec![]],
+            };
+            let banned = BTreeSet::from([10u32]);
+            let (pruned, new_to_old) = prune_banned_draft_tree(&tree, &banned);
+            assert_eq!(pruned.tokens, vec![1, 20, 21]);
+            assert_eq!(pruned.parent, vec![-1, 0, 1]);
+            assert_eq!(new_to_old, vec![0, 3, 4]);
+            // Composing against an upstream `raw_to_orig` preserves exact raw indices.
+            let raw_to_orig = [100usize, 101, 102, 103, 104];
+            let composed: Vec<usize> = new_to_old.iter().map(|&old| raw_to_orig[old]).collect();
+            assert_eq!(composed, vec![100, 103, 104]);
         }
     }
 }

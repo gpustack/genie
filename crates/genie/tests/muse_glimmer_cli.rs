@@ -1,24 +1,11 @@
 //! Integration tests for `genie __decode-video` subprocess helper round-trip
 //! and `genie eval-ppl` JSON stdout contract matching `tools/bench/bench/perplexity.py`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use serde_json::json;
 
 fn genie_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_genie"))
-}
-
-fn unique_temp_dir(tag: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("genie-mglm-cli-{tag}-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
 }
 
 #[test]
@@ -50,8 +37,23 @@ fn decode_video_helper_subprocess_round_trip_handles_invalid_and_oversized_input
 
 #[cfg(feature = "device-tests")]
 mod eval_ppl_gpu_tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::json;
+
     use super::*;
     use muse_glimmer::weights::f32_to_bf16_rne;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("genie-mglm-cli-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     fn byte_to_gpt2_char(b: u8) -> char {
         let printable =
