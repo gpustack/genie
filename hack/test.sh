@@ -37,13 +37,14 @@ function configure_local_concurrency() {
 function test_workspace() {
   ensure_fixture_q4
   configure_local_concurrency
-  local extra_test_args=()
   if [[ -z "${CI:-}" ]]; then
     local threads="${GENIE_TEST_THREADS:-1}"
-    extra_test_args=(-- --test-threads="${threads}")
+    genie::log::info "cargo test --workspace -- --test-threads=${threads}"
+    cargo test --workspace -- --test-threads="${threads}"
+  else
+    genie::log::info "cargo test --workspace"
+    cargo test --workspace
   fi
-  genie::log::info "cargo test --workspace ${extra_test_args[*]}"
-  cargo test --workspace "${extra_test_args[@]}"
 }
 
 function test_cpu() {
