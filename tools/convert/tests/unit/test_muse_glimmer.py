@@ -847,6 +847,68 @@ class MuseGlimmerConversionAndValidationTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("processor_config.json", res.stderr)
 
+        # 8. Missing `text_config.num_hidden_layers` produces a finding (no KeyError).
+        bad_layers = self.tmp / "neg_missing_layers"
+        shutil.copytree(base_out, bad_layers)
+        cfg = json.loads((bad_layers / "config.json").read_text(encoding="utf-8"))
+        del cfg["text_config"]["num_hidden_layers"]
+        (bad_layers / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        res = _run_cli_validate(bad_layers)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("num_hidden_layers", res.stderr)
+
+    def test_awq_norm_fold_rejects_unpromoted_f32_virtual_tensor(self) -> None:
+        from convert.convert.drive import DriveError, _write_virtual_verbatim_module
+        from convert.convert.models.qwen4 import RowSliceSegment, VirtualTensorSpec
+        from convert.convert.reader import read_header
+
+        shard = self.tmp / "f32_norm.safetensors"
+        header_dict = {
+            "model.language_model.layers.0.input_layernorm.weight": {
+                "dtype": "F32",
+                "shape": [4],
+                "data_offsets": [0, 16],
+            }
+        }
+        header_bytes = json.dumps(header_dict).encode("utf-8")
+        payload = struct.pack("<4f", 1.0, 1.0, 1.0, 1.0)
+        shard.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + payload)
+
+        hdr = read_header(shard)
+        entry = hdr.entry("model.language_model.layers.0.input_layernorm.weight")
+        vspec = VirtualTensorSpec(
+            name=entry.name,
+            dtype="F32",
+            shape=(4,),
+            nbytes=16,
+            host_shard=shard.name,
+            segments=(
+                RowSliceSegment(
+                    shard_name=shard.name,
+                    shard_path=shard,
+                    header=hdr,
+                    entry=entry,
+                    byte_offset=0,
+                    row_count=1,
+                    row_bytes=16,
+                ),
+            ),
+            fold_norm_plus_one=False,
+        )
+        out_path = self.tmp / "out.bin"
+        with out_path.open("wb") as fh:
+            with self.assertRaises(DriveError):
+                _write_virtual_verbatim_module(
+                    vspec,
+                    fh,
+                    offset=0,
+                    expected_nbytes=16,
+                    promote_bf16=False,
+                    block_bytes=64,
+                    copy_bytes=64,
+                    awq_scales=[1.0, 1.0, 1.0, 1.0],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

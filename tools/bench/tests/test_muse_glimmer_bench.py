@@ -553,6 +553,26 @@ class MuseGlimmerBenchTests(unittest.TestCase):
                 self.assertIn("--model-dir", cmd)
                 self.assertIn("--draft-model", cmd)
 
+    def test_incomplete_local_sharded_eval_suite_raises_instead_of_partial_load(self) -> None:
+        from bench.config import BenchPaths
+        from bench.eval_suite import DATASET_MANIFESTS, _read_dataset_rows_raw
+
+        spec = DATASET_MANIFESTS["mmmu-pro"]
+        self.assertTrue(spec.extra_files)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            suite_dir = root / "mmmu-pro"
+            suite_dir.mkdir(parents=True)
+            # Only shard 0 present; extra shard(s) missing must raise FileNotFoundError.
+            (suite_dir / spec.filename).write_bytes(b"placeholder")
+            with self.assertRaises(FileNotFoundError) as ctx:
+                _read_dataset_rows_raw(
+                    "mmmu-pro",
+                    paths=BenchPaths(home=root, repo_root=root),
+                    dataset_dir=root,
+                )
+            self.assertIn("incomplete sharded dataset", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

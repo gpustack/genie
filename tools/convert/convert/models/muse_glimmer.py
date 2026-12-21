@@ -1,4 +1,4 @@
-"""Muse Glimmer 1.5 (`muse_glimmer` / `muse_glimmer_text`) model adapter.
+"""Muse Glimmer 1.5 (`muse_glimmer`) model adapter.
 
 Exports `meta-models/Muse-Glimmer-1.5-30B` checkpoints into Genie's MLX-native
 affine group-64 layout (`NormWeightCentering::OneCentered`):
@@ -131,7 +131,7 @@ class MuseGlimmerConvertError(Exception):
 def is_muse_glimmer_config(config: dict) -> bool:
     """Return True when `config` describes a `muse_glimmer` checkpoint."""
     return (
-        config.get("model_type") in (MUSE_GLIMMER_MODEL_TYPE, MUSE_GLIMMER_TEXT_MODEL_TYPE)
+        config.get("model_type") == MUSE_GLIMMER_MODEL_TYPE
         or config.get("architectures") == [MUSE_GLIMMER_ARCHITECTURE]
     )
 
@@ -508,7 +508,13 @@ def _check_preserved_vision_and_norms(
     text = cfg.get("text_config")
     if not isinstance(text, dict):
         return findings, norm_keys
-    num_layers = int(text["num_hidden_layers"])
+    raw_layers = text.get("num_hidden_layers")
+    if isinstance(raw_layers, bool) or not isinstance(raw_layers, int) or raw_layers <= 0:
+        findings.append(
+            ("config.json", "text_config.num_hidden_layers", "missing or invalid")
+        )
+        return findings, norm_keys
+    num_layers = int(raw_layers)
 
     # Every vision tensor must stay verbatim in BF16/F32 with zero quantized companions.
     for name, (shard_name, dtype, _, _) in sorted(all_tensors.items()):
@@ -761,7 +767,7 @@ def build_muse_glimmer_profile(
 ADAPTER = ModelAdapter(
     name="muse_glimmer",
     model_type=MUSE_GLIMMER_MODEL_TYPE,
-    model_types=(MUSE_GLIMMER_MODEL_TYPE, MUSE_GLIMMER_TEXT_MODEL_TYPE),
+    model_types=(MUSE_GLIMMER_MODEL_TYPE,),
     architectures=(MUSE_GLIMMER_ARCHITECTURE,),
     crate_path=MUSE_GLIMMER_CRATE_PATH,
     manifest_path=MUSE_GLIMMER_MANIFEST_PATH,

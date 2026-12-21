@@ -117,7 +117,6 @@ class ModelAdapterRegistryTest(unittest.TestCase):
                 MUSE_GLIMMER,
             ),
             ({"model_type": "muse_glimmer"}, MUSE_GLIMMER),
-            ({"model_type": "muse_glimmer_text"}, MUSE_GLIMMER),
         )
         for config, expected in cases:
             with self.subTest(config=config):
@@ -149,7 +148,7 @@ class ModelAdapterRegistryTest(unittest.TestCase):
         self.assertIs(resolve_model_adapter_by_type("clover_moe"), CLOVER)
         self.assertIs(resolve_model_adapter_by_type("cohere_asr_v2"), COHERE_ASR_V2)
         self.assertIs(resolve_model_adapter_by_type("muse_glimmer"), MUSE_GLIMMER)
-        self.assertIs(resolve_model_adapter_by_type("muse_glimmer_text"), MUSE_GLIMMER)
+        self.assertIsNone(resolve_model_adapter_by_type("muse_glimmer_text"))
         self.assertIsNone(resolve_model_adapter_by_type("unknown"))
         self.assertIsNone(resolve_model_adapter_by_type(None))
 

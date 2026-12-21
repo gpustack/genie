@@ -1309,6 +1309,11 @@ def _write_virtual_verbatim_module(
         if promote_bf16 and vspec.dtype == "F32":
             payload = decode_f32_to_bf16(payload, backend=decode_backend)
         if awq_scales is not None:
+            if not (vspec.dtype == "BF16" or (promote_bf16 and vspec.dtype == "F32")):
+                raise DriveError(
+                    f"'{vspec.name}': AWQ norm fold requires a BF16 payload, "
+                    f"got dtype {vspec.dtype} (promote_bf16={promote_bf16})"
+                )
             # When `+1.0` was already folded above, the norm is now one-centered (`offset = 0.0`).
             eff_offset = 0.0 if vspec.fold_norm_plus_one else awq_norm_offset
             payload = apply_awq_scale_to_bf16_payload(

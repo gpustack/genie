@@ -575,12 +575,19 @@ def _read_dataset_rows_raw(
         suite_dir = base_dir / suite
         if spec.extra_files and suite_dir.is_dir():
             shard_names = [spec.filename] + [fn for _, fn, _ in spec.extra_files]
-            if all((suite_dir / fn).is_file() for fn in shard_names):
+            present = [fn for fn in shard_names if (suite_dir / fn).is_file()]
+            missing = [fn for fn in shard_names if not (suite_dir / fn).is_file()]
+            if not missing:
                 all_rows: list[dict[str, Any]] = []
                 for fn in shard_names:
                     p = suite_dir / fn
                     all_rows.extend(_parse_dataset_bytes(p.read_bytes(), _infer_format(p, spec.fmt)))
                 return all_rows
+            if present:
+                raise FileNotFoundError(
+                    f"incomplete sharded dataset for {suite!r} under {suite_dir}: "
+                    f"missing shard(s) {missing} (found {present})"
+                )
         candidates = (
             base_dir / f"{suite}.parquet",
             base_dir / f"{suite}.jsonl",

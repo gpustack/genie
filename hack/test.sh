@@ -19,14 +19,36 @@ function ensure_fixture_q4() {
   fi
 }
 
+function configure_local_concurrency() {
+  # On local macOS developer machines (outside CI), leave CPU headroom for
+  # desktop scheduling unless the caller explicitly sets CARGO_BUILD_JOBS.
+  if [[ -n "${CI:-}" ]]; then
+    return
+  fi
+  if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
+    local ncpu
+    ncpu="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 4)"
+    if (( ncpu > 4 )); then
+      export CARGO_BUILD_JOBS=$((ncpu - 4))
+    fi
+  fi
+}
+
 function test_workspace() {
   ensure_fixture_q4
-  genie::log::info "cargo test --workspace"
-  cargo test --workspace
+  configure_local_concurrency
+  local extra_test_args=()
+  if [[ -z "${CI:-}" ]]; then
+    local threads="${GENIE_TEST_THREADS:-1}"
+    extra_test_args=(-- --test-threads="${threads}")
+  fi
+  genie::log::info "cargo test --workspace ${extra_test_args[*]}"
+  cargo test --workspace "${extra_test_args[@]}"
 }
 
 function test_cpu() {
   ensure_fixture_q4
+  configure_local_concurrency
   genie::log::info "running device-free workspace tests"
   # Keep the exact same `--workspace --no-default-features --exclude genie-verify`
   # package selection across both invocations so Cargo reuses one unified feature
@@ -43,8 +65,12 @@ function test_cpu() {
     --test review_controls \
     --test values \
     --test vision_parity \
+    --test parity \
     --test agent_protocols \
     --test http_api \
+    --test muse_glimmer_video \
+    --test muse_glimmer_cli \
+    --test isolated_decode \
     --test pipeline_bench
 }
 
