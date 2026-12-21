@@ -105,19 +105,33 @@ pub fn sniff_container_format(bytes: &[u8]) -> Result<VideoContainerFormat, Vide
         }
 
         if matches!(box_type, b"free" | b"skip" | b"wide") {
-            saw_legacy_padding = true;
-            match box_len {
-                Some(len)
-                    if len > 0
-                        && offset
-                            .checked_add(len)
-                            .is_some_and(|next| next < bytes.len()) =>
-                {
-                    offset += len;
-                    continue;
-                }
-                _ => return Ok(VideoContainerFormat::QuickTime),
+            if raw_size == 0 {
+                return Err(VideoDecodeError::MalformedContainer {
+                    reason: "leading ISO-BMFF padding box cannot extend to end of file".to_owned(),
+                });
             }
+            let Some(len) = box_len else {
+                return Err(VideoDecodeError::MalformedContainer {
+                    reason: "64-bit ISO-BMFF padding box size exceeds platform address space"
+                        .to_owned(),
+                });
+            };
+            let Some(next) = offset.checked_add(len) else {
+                return Err(VideoDecodeError::MalformedContainer {
+                    reason: "ISO-BMFF padding box offset overflow".to_owned(),
+                });
+            };
+            if next > bytes.len() {
+                return Err(VideoDecodeError::MalformedContainer {
+                    reason: "truncated leading ISO-BMFF padding box".to_owned(),
+                });
+            }
+            saw_legacy_padding = true;
+            offset = next;
+            if offset == bytes.len() {
+                return Ok(VideoContainerFormat::QuickTime);
+            }
+            continue;
         }
 
         // Legacy QuickTime `.mov` files may begin directly with `moov`, `mdat`,
@@ -136,6 +150,11 @@ pub fn sniff_container_format(bytes: &[u8]) -> Result<VideoContainerFormat, Vide
     }
 
     if saw_legacy_padding {
+        if offset < bytes.len() && offset + 8 > bytes.len() {
+            return Err(VideoDecodeError::MalformedContainer {
+                reason: "truncated trailing ISO-BMFF box header".to_owned(),
+            });
+        }
         return Ok(VideoContainerFormat::QuickTime);
     }
 
@@ -208,6 +227,40 @@ mod tests {
         assert!(matches!(
             sniff_container_format(&heic),
             Err(VideoDecodeError::UnsupportedFormat { .. })
+        ));
+
+        // Truncated leading padding box (declares 64 bytes, only 12 present).
+        let mut trunc_free = vec![0, 0, 0, 64];
+        trunc_free.extend_from_slice(b"free\0\0\0\0");
+        assert!(matches!(
+            sniff_container_format(&trunc_free),
+            Err(VideoDecodeError::MalformedContainer { .. })
+        ));
+
+        // Extend-to-EOF leading padding box (size == 0) must not bypass brand check.
+        let mut eof_free = vec![0, 0, 0, 0];
+        eof_free.extend_from_slice(b"freeftypheic");
+        assert!(matches!(
+            sniff_container_format(&eof_free),
+            Err(VideoDecodeError::MalformedContainer { .. })
+        ));
+
+        // Overflowing 64-bit extended padding box must be rejected as malformed.
+        let mut huge_free = vec![0, 0, 0, 1];
+        huge_free.extend_from_slice(b"free");
+        huge_free.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(matches!(
+            sniff_container_format(&huge_free),
+            Err(VideoDecodeError::MalformedContainer { .. })
+        ));
+
+        // Valid leading padding box followed by a truncated (< 8 byte) trailing header.
+        let mut trunc_tail = vec![0, 0, 0, 8];
+        trunc_tail.extend_from_slice(b"free");
+        trunc_tail.extend_from_slice(&[0, 0, 0, 20]);
+        assert!(matches!(
+            sniff_container_format(&trunc_tail),
+            Err(VideoDecodeError::MalformedContainer { .. })
         ));
     }
 }

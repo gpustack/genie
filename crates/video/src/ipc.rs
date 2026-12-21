@@ -115,25 +115,26 @@ pub(crate) fn max_response_wire_bytes(limits: &VideoDecodeLimits) -> u64 {
         .saturating_add(RESPONSE_HEADER_OVERHEAD_BYTES)
 }
 
-/// Writes a decode request (`limits` + compressed container bytes) to `w`.
-pub(crate) fn write_request(
+/// Writes a decode request (`limits` + compressed container bytes) to `w`,
+/// preserving the raw `std::io::Error` so callers can inspect `ErrorKind`.
+pub(crate) fn write_request_io(
     w: &mut impl Write,
     limits: &VideoDecodeLimits,
     payload: &[u8],
-) -> Result<(), VideoDecodeError> {
-    w.write_all(IPC_MAGIC).map_err(io_err)?;
-    write_u32(w, IPC_VERSION)?;
-    write_u64(w, limits.max_input_bytes as u64)?;
-    write_f64(w, limits.target_fps)?;
-    write_u32(w, limits.max_frames)?;
-    write_u64(w, limits.max_decoded_bytes)?;
-    write_u32(w, limits.max_frame_extent_pixels)?;
-    write_u64(w, limits.max_frame_pixels)?;
-    write_u64(w, limits.max_container_workload_pixels)?;
-    write_u64(w, limits.timeout_ms)?;
-    write_u64(w, payload.len() as u64)?;
-    w.write_all(payload).map_err(io_err)?;
-    w.flush().map_err(io_err)
+) -> std::io::Result<()> {
+    w.write_all(IPC_MAGIC)?;
+    w.write_all(&IPC_VERSION.to_le_bytes())?;
+    w.write_all(&(limits.max_input_bytes as u64).to_le_bytes())?;
+    w.write_all(&limits.target_fps.to_le_bytes())?;
+    w.write_all(&limits.max_frames.to_le_bytes())?;
+    w.write_all(&limits.max_decoded_bytes.to_le_bytes())?;
+    w.write_all(&limits.max_frame_extent_pixels.to_le_bytes())?;
+    w.write_all(&limits.max_frame_pixels.to_le_bytes())?;
+    w.write_all(&limits.max_container_workload_pixels.to_le_bytes())?;
+    w.write_all(&limits.timeout_ms.to_le_bytes())?;
+    w.write_all(&(payload.len() as u64).to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
 }
 
 /// Reads a bounded decode request inside the helper process.

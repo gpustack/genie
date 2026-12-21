@@ -5,13 +5,13 @@
 //! strictly isolated from the inference server process and are terminated on
 //! wall-clock timeout.
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, ErrorKind, Read};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ipc::{
-    max_response_wire_bytes, read_request, read_response, write_request, write_response,
+    max_response_wire_bytes, read_request, read_response, write_request_io, write_response,
 };
 use crate::limits::{VideoDecodeError, VideoDecodeLimits};
 use crate::{decode_video_in_process, DecodedVideo};
@@ -83,7 +83,7 @@ pub fn decode_video_with_command(
     let max_wire = max_response_wire_bytes(limits);
 
     let writer_handle = thread::spawn(move || {
-        let res = write_request(&mut stdin, &limits_copy, &payload);
+        let res = write_request_io(&mut stdin, &limits_copy, &payload);
         drop(stdin);
         res
     });
@@ -96,12 +96,7 @@ pub fn decode_video_with_command(
         (read_res, buf)
     });
 
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
-        let truncated = buf.len() as u64 >= MAX_STDERR_BYTES;
-        (buf, truncated)
-    });
+    let stderr_handle = thread::spawn(move || read_bounded_stderr(stderr));
 
     let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
     let mut timed_out = false;
@@ -136,13 +131,7 @@ pub fn decode_video_with_command(
     let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or_default();
 
     if timed_out {
-        if let Ok(Err(VideoDecodeError::Io { reason })) = &writer_result {
-            if !reason.contains("Broken pipe") && !reason.contains("EPIPE") {
-                return Err(VideoDecodeError::Io {
-                    reason: format!("failed writing request to video decode helper: {reason}"),
-                });
-            }
-        }
+        check_writer_result(writer_result)?;
         return Err(VideoDecodeError::TimedOut {
             timeout_ms: limits.timeout_ms,
         });
@@ -155,6 +144,8 @@ pub fn decode_video_with_command(
         reason: format!("failed reading helper stdout: {err}"),
     })?;
 
+    check_writer_result(writer_result)?;
+
     if stdout_bytes.len() as u64 > max_wire {
         return Err(VideoDecodeError::DecodedBytesExceeded {
             limit_bytes: limits.max_decoded_bytes,
@@ -165,14 +156,6 @@ pub fn decode_video_with_command(
     if !stdout_bytes.is_empty() {
         let mut cursor = Cursor::new(stdout_bytes.as_slice());
         return read_response(&mut cursor, limits);
-    }
-
-    if let Ok(Err(VideoDecodeError::Io { reason })) = writer_result {
-        if !reason.contains("Broken pipe") && !reason.contains("EPIPE") {
-            return Err(VideoDecodeError::Io {
-                reason: format!("failed writing request to video decode helper: {reason}"),
-            });
-        }
     }
 
     let mut stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
@@ -208,5 +191,77 @@ pub fn run_helper_stdio() -> i32 {
     match write_response(&mut stdout, &result) {
         Ok(()) => 0,
         Err(_) => 2,
+    }
+}
+
+/// Reads at most `MAX_STDERR_BYTES` bytes from `reader`, returning `truncated = true`
+/// only when at least one byte beyond the cap was actually present.
+fn read_bounded_stderr(reader: impl Read) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let _ = reader
+        .take(MAX_STDERR_BYTES.saturating_add(1))
+        .read_to_end(&mut buf);
+    let truncated = buf.len() as u64 > MAX_STDERR_BYTES;
+    if truncated {
+        buf.truncate(MAX_STDERR_BYTES as usize);
+    }
+    (buf, truncated)
+}
+
+/// Evaluates the stdin writer thread outcome: tolerates `BrokenPipe` (expected
+/// when the helper rejects input early or is killed on timeout) while surfacing
+/// unexpected I/O failures and thread panics.
+fn check_writer_result(
+    writer_result: thread::Result<std::io::Result<()>>,
+) -> Result<(), VideoDecodeError> {
+    match writer_result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Ok(Err(err)) => Err(VideoDecodeError::Io {
+            reason: format!("failed writing request to video decode helper: {err}"),
+        }),
+        Err(_) => Err(VideoDecodeError::HelperCrashed {
+            detail: "stdin writer thread panicked".to_owned(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_stderr_distinguishes_exact_cap_from_truncation() {
+        let exact = vec![b'x'; MAX_STDERR_BYTES as usize];
+        let (out_exact, trunc_exact) = read_bounded_stderr(Cursor::new(exact));
+        assert_eq!(out_exact.len(), MAX_STDERR_BYTES as usize);
+        assert!(!trunc_exact);
+
+        let over = vec![b'y'; MAX_STDERR_BYTES as usize + 1];
+        let (out_over, trunc_over) = read_bounded_stderr(Cursor::new(over));
+        assert_eq!(out_over.len(), MAX_STDERR_BYTES as usize);
+        assert!(trunc_over);
+    }
+
+    #[test]
+    fn writer_result_tolerates_broken_pipe_and_surfaces_other_errors_and_panics() {
+        assert!(check_writer_result(Ok(Ok(()))).is_ok());
+        assert!(check_writer_result(Ok(Err(std::io::Error::new(
+            ErrorKind::BrokenPipe,
+            "localized broken pipe text"
+        ))))
+        .is_ok());
+        assert!(matches!(
+            check_writer_result(Ok(Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "denied"
+            )))),
+            Err(VideoDecodeError::Io { .. })
+        ));
+        let panic_res = thread::spawn(|| -> std::io::Result<()> { panic!("boom") }).join();
+        assert!(matches!(
+            check_writer_result(panic_res),
+            Err(VideoDecodeError::HelperCrashed { .. })
+        ));
     }
 }
