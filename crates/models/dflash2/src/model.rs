@@ -3600,16 +3600,6 @@ impl Drafter {
             return Ok(());
         }
         let checkpoint = self.directory.join(CHECKPOINT_FILE);
-        let align = std::mem::size_of::<[f32; 4]>();
-        if !self.payload_base.is_multiple_of(align) {
-            eprintln!(
-                "genie: warning: dflash2 checkpoint {} has unaligned safetensors payload base \
-                 ({} % {align} == {}); using aligned PreadTransport buffered upload",
-                checkpoint.display(),
-                self.payload_base,
-                self.payload_base % align
-            );
-        }
         let transport = PreadTransport::open(std::slice::from_ref(&checkpoint)).map_err(|err| {
             DrafterError::Ledger(LedgerError::Io {
                 path: checkpoint.clone(),
@@ -10961,7 +10951,7 @@ fn read_tensor_buffer_via_pread(
             .map_err(|err| {
                 DrafterError::Ledger(LedgerError::Io {
                     path: path.to_path_buf(),
-                    source: std::io::Error::other(err.to_string()),
+                    source: std::io::Error::other(format!("tensor '{name}': {err}")),
                 })
             })?;
     }

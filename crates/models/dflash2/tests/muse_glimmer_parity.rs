@@ -495,10 +495,10 @@ fn cpu_select_edges_for_ids(
             for si in 0..SELECTOR_TOP_K {
                 let succ_tok = ids[p * SELECTOR_TOP_K + si] as usize;
                 let mut dot = 0.0f64;
-                for d in 0..SELECTOR_RANK {
+                for (d, &rh_val) in rh.iter().enumerate() {
                     let pv = w.pred_codebook[pred_tok * SELECTOR_RANK + d] as f64;
                     let sv = w.succ_codebook[succ_tok * SELECTOR_RANK + d] as f64;
-                    dot += (pv * rh[d] as f64) * sv;
+                    dot += (pv * rh_val as f64) * sv;
                 }
                 edge_pairs[p * SELECTOR_TOP_K * SELECTOR_TOP_K + pi * SELECTOR_TOP_K + si] =
                     dot as f32;

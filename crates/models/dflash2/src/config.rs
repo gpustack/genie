@@ -71,13 +71,24 @@ struct RawConfig {
     /// DFlash2 checkpoints, which Genie quantizes selectively on load.
     #[serde(default)]
     quantization_config: Option<RawQuantizationConfig>,
-    /// Scoring/scaling keys that the drafter front end does not apply at the
-    /// top level. Parsed explicitly so non-trivial or unsupported values fail
-    /// closed instead of being silently ignored by serde.
-    #[serde(default)]
-    output_multiplier: Option<f32>,
+    /// Scoring/scaling keys that the drafter front end does not apply.
+    #[serde(flatten)]
+    unsupported: RawUnsupportedScoringKeys,
+    /// Top-level `final_logit_softcapping` is unsupported (only `dflash_config.final_logit_softcapping` is applied).
     #[serde(default)]
     final_logit_softcapping: Option<f32>,
+    /// Top-level `selector_softcap_mode` is unsupported (only `dflash_config.selector_softcap_mode` is applied).
+    #[serde(default)]
+    selector_softcap_mode: Option<String>,
+}
+
+/// Shared fail-closed scoring/scaling keys unsupported at both top level and
+/// inside `dflash_config`. Keeping a single struct prevents key drift between
+/// `RawConfig` and `RawDflashConfig`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct RawUnsupportedScoringKeys {
+    #[serde(default)]
+    output_multiplier: Option<f32>,
     #[serde(default)]
     logit_scale: Option<f32>,
     #[serde(default)]
@@ -98,8 +109,64 @@ struct RawConfig {
     embedding_norm: Option<bool>,
     #[serde(default)]
     draft_embedding_norm: Option<bool>,
-    #[serde(default)]
-    selector_softcap_mode: Option<String>,
+}
+
+impl RawUnsupportedScoringKeys {
+    fn validate(&self, nested: bool) -> Result<(), ConfigError> {
+        let (
+            f_out_mul,
+            f_logit_scale,
+            f_qk_scale,
+            f_emb_scale,
+            f_embed_scale,
+            f_out_scale,
+            f_attn_cap,
+            f_attention_cap,
+            f_scale_emb,
+            f_emb_norm,
+            f_draft_emb_norm,
+        ) = if nested {
+            (
+                "dflash_config.output_multiplier",
+                "dflash_config.logit_scale",
+                "dflash_config.qk_scale_factor",
+                "dflash_config.embedding_scale",
+                "dflash_config.embed_scale",
+                "dflash_config.output_scale",
+                "dflash_config.attn_logit_softcapping",
+                "dflash_config.attention_logit_softcapping",
+                "dflash_config.scale_embeddings",
+                "dflash_config.embedding_norm",
+                "dflash_config.draft_embedding_norm",
+            )
+        } else {
+            (
+                "output_multiplier",
+                "logit_scale",
+                "qk_scale_factor",
+                "embedding_scale",
+                "embed_scale",
+                "output_scale",
+                "attn_logit_softcapping",
+                "attention_logit_softcapping",
+                "scale_embeddings",
+                "embedding_norm",
+                "draft_embedding_norm",
+            )
+        };
+        reject_non_unit_scale(f_out_mul, self.output_multiplier)?;
+        reject_non_unit_scale(f_logit_scale, self.logit_scale)?;
+        reject_non_unit_scale(f_qk_scale, self.qk_scale_factor)?;
+        reject_non_unit_scale(f_emb_scale, self.embedding_scale)?;
+        reject_non_unit_scale(f_embed_scale, self.embed_scale)?;
+        reject_non_unit_scale(f_out_scale, self.output_scale)?;
+        reject_unsupported_option(f_attn_cap, self.attn_logit_softcapping)?;
+        reject_unsupported_option(f_attention_cap, self.attention_logit_softcapping)?;
+        reject_unsupported_flag(f_scale_emb, self.scale_embeddings)?;
+        reject_unsupported_flag(f_emb_norm, self.embedding_norm)?;
+        reject_unsupported_flag(f_draft_emb_norm, self.draft_embedding_norm)?;
+        Ok(())
+    }
 }
 
 /// The rotary embedding the drafter's own layers use.
@@ -156,28 +223,8 @@ struct RawDflashConfig {
     selector_softcap_mode: Option<String>,
     /// Unsupported scoring/scaling keys inside `dflash_config`, parsed so
     /// non-trivial values fail closed instead of being silently ignored.
-    #[serde(default)]
-    output_multiplier: Option<f32>,
-    #[serde(default)]
-    logit_scale: Option<f32>,
-    #[serde(default)]
-    attn_logit_softcapping: Option<f32>,
-    #[serde(default)]
-    attention_logit_softcapping: Option<f32>,
-    #[serde(default)]
-    qk_scale_factor: Option<f32>,
-    #[serde(default)]
-    embedding_scale: Option<f32>,
-    #[serde(default)]
-    embed_scale: Option<f32>,
-    #[serde(default)]
-    output_scale: Option<f32>,
-    #[serde(default)]
-    scale_embeddings: Option<bool>,
-    #[serde(default)]
-    embedding_norm: Option<bool>,
-    #[serde(default)]
-    draft_embedding_norm: Option<bool>,
+    #[serde(flatten)]
+    unsupported: RawUnsupportedScoringKeys,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -635,43 +682,10 @@ impl DflashConfig {
         };
 
         // Fail closed on scoring/scaling keys this drafter does not apply.
-        reject_non_unit_scale("output_multiplier", raw.output_multiplier)?;
-        reject_non_unit_scale("logit_scale", raw.logit_scale)?;
-        reject_non_unit_scale("qk_scale_factor", raw.qk_scale_factor)?;
-        reject_non_unit_scale("embedding_scale", raw.embedding_scale)?;
-        reject_non_unit_scale("embed_scale", raw.embed_scale)?;
-        reject_non_unit_scale("output_scale", raw.output_scale)?;
+        raw.unsupported.validate(false)?;
         reject_unsupported_option("final_logit_softcapping", raw.final_logit_softcapping)?;
-        reject_unsupported_option("attn_logit_softcapping", raw.attn_logit_softcapping)?;
-        reject_unsupported_option(
-            "attention_logit_softcapping",
-            raw.attention_logit_softcapping,
-        )?;
-        reject_unsupported_flag("scale_embeddings", raw.scale_embeddings)?;
-        reject_unsupported_flag("embedding_norm", raw.embedding_norm)?;
-        reject_unsupported_flag("draft_embedding_norm", raw.draft_embedding_norm)?;
         reject_unsupported_option("selector_softcap_mode", raw.selector_softcap_mode)?;
-
-        reject_non_unit_scale("dflash_config.output_multiplier", dflash.output_multiplier)?;
-        reject_non_unit_scale("dflash_config.logit_scale", dflash.logit_scale)?;
-        reject_non_unit_scale("dflash_config.qk_scale_factor", dflash.qk_scale_factor)?;
-        reject_non_unit_scale("dflash_config.embedding_scale", dflash.embedding_scale)?;
-        reject_non_unit_scale("dflash_config.embed_scale", dflash.embed_scale)?;
-        reject_non_unit_scale("dflash_config.output_scale", dflash.output_scale)?;
-        reject_unsupported_option(
-            "dflash_config.attn_logit_softcapping",
-            dflash.attn_logit_softcapping,
-        )?;
-        reject_unsupported_option(
-            "dflash_config.attention_logit_softcapping",
-            dflash.attention_logit_softcapping,
-        )?;
-        reject_unsupported_flag("dflash_config.scale_embeddings", dflash.scale_embeddings)?;
-        reject_unsupported_flag("dflash_config.embedding_norm", dflash.embedding_norm)?;
-        reject_unsupported_flag(
-            "dflash_config.draft_embedding_norm",
-            dflash.draft_embedding_norm,
-        )?;
+        dflash.unsupported.validate(true)?;
 
         let mut seen = BTreeSet::new();
         for id in &dflash.target_layer_ids {
