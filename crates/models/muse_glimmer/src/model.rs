@@ -951,6 +951,13 @@ impl MuseGlimmerScratch {
         })
     }
 
+    /// Peak byte footprint including lazy worst-case growth of `logits_raw` and
+    /// `logits_out` up to `max_rows * vocab_size` rows.
+    fn max_reserved_bytes(&self, vocab_size: usize) -> usize {
+        self.allocated_bytes
+            .saturating_add(worst_case_logits_growth_bytes(self.max_rows, vocab_size))
+    }
+
     fn ensure_logits(
         &self,
         device: &Device,
@@ -1356,7 +1363,8 @@ impl MuseGlimmerModel {
         let pool_pages = if let Some(requested_pages) = options.kv_pool_pages {
             let page_bytes = kv_layout.slot_bytes().max(1);
             let working_set = device.recommended_max_working_set_bytes() as usize;
-            let reserved_bytes = text_weight_bytes.saturating_add(scratch.allocated_bytes);
+            let reserved_bytes =
+                text_weight_bytes.saturating_add(scratch.max_reserved_bytes(tc.vocab_size));
             let headroom_bytes = working_set.saturating_sub(reserved_bytes) / 2;
             let max_safe_pages = (headroom_bytes / page_bytes).max(min_pages);
             requested_pages.clamp(min_pages, max_safe_pages)
@@ -5444,3 +5452,32 @@ pub fn rms_norm_fp16_accum_negative_control(x: &[f32], eps: f32) -> Vec<f32> {
 // Re-export Dtype in tests/helpers if needed.
 #[allow(dead_code)]
 fn _check_dtype_linked(_: Dtype) {}
+
+/// Extra bytes that lazy `logits_raw` + `logits_out` buffers can grow beyond
+/// their initial 1-row allocation when `ensure_logits` is called for up to
+/// `max_rows` tokens.
+fn worst_case_logits_growth_bytes(max_rows: usize, vocab_size: usize) -> usize {
+    max_rows
+        .saturating_sub(1)
+        .saturating_mul(vocab_size)
+        .saturating_mul(2 * size_of::<f32>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worst_case_logits_growth_accounts_for_both_logit_buffers() {
+        assert_eq!(worst_case_logits_growth_bytes(0, 201_216), 0);
+        assert_eq!(worst_case_logits_growth_bytes(1, 201_216), 0);
+        assert_eq!(
+            worst_case_logits_growth_bytes(1024, 201_216),
+            1023 * 201_216 * 2 * size_of::<f32>()
+        );
+        assert_eq!(
+            worst_case_logits_growth_bytes(usize::MAX, 201_216),
+            usize::MAX
+        );
+    }
+}

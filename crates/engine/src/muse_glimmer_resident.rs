@@ -3358,6 +3358,19 @@ impl MuseGlimmerResident {
         (rel_pos, slice_emb)
     }
 
+    fn fail_missing_prefill_session(lane: &mut PrefillLane, intake: &ContinuousIntake<'_>) {
+        debug_assert!(
+            false,
+            "PrefillLane session must remain present until the decode transition"
+        );
+        let events = Arc::clone(&lane.job.events);
+        lane.job.fail(GenerationError::Device(
+            "internal: prefill lane lost its session".to_owned(),
+        ));
+        intake.forget_job(&events);
+        lane.cursor = lane.prompt_tokens.len();
+    }
+
     /// Execute one prefill chunk for `lane`, returning `Some(DecodeLane)` once
     /// prefill completes and the first token is sampled, or `None` if more
     /// chunks remain (or the request finished on token 1 / failed / cancelled).
@@ -3435,7 +3448,10 @@ impl MuseGlimmerResident {
             None
         };
 
-        let session = lane.session.as_mut()?;
+        let Some(session) = lane.session.as_mut() else {
+            Self::fail_missing_prefill_session(lane, intake);
+            return None;
+        };
         let t0 = Instant::now();
         let logits = match self.model.forward_chunk(
             session,
@@ -3521,7 +3537,10 @@ impl MuseGlimmerResident {
             if let Some(tb) = thinking_budget.as_mut() {
                 let inject = tb.take_pending_close();
                 if !inject.is_empty() {
-                    let session = lane.session.as_mut()?;
+                    let Some(session) = lane.session.as_mut() else {
+                        Self::fail_missing_prefill_session(lane, intake);
+                        return None;
+                    };
                     let room = self.info.context.saturating_sub(session.seq_len());
                     if inject.len() > room {
                         let events = Arc::clone(&lane.job.events);
@@ -3709,10 +3728,10 @@ impl MuseGlimmerResident {
             let _ = tb.observe_token(first_tok);
         }
 
-        let seq_len = lane
-            .session
-            .as_ref()
-            .map_or(self.info.context, |s| s.seq_len());
+        let Some(seq_len) = lane.session.as_ref().map(|s| s.seq_len()) else {
+            Self::fail_missing_prefill_session(lane, intake);
+            return None;
+        };
         // Check `max_tokens == 1` or context full.
         if generated_tokens.len() >= lane.max_tokens || seq_len + 1 >= self.info.context {
             let tail = emitter.flush_remaining();
@@ -3771,7 +3790,10 @@ impl MuseGlimmerResident {
         let lane_id = self.next_lane_id;
         self.next_lane_id = self.next_lane_id.wrapping_add(1).max(1);
 
-        let session = lane.session.take()?;
+        let Some(session) = lane.session.take() else {
+            Self::fail_missing_prefill_session(lane, intake);
+            return None;
+        };
         // Transition into active decode lane (`pending_token = first_tok`).
         let mut decode = DecodeLane {
             lane_id,
