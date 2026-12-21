@@ -68,7 +68,7 @@ pub const DRAFT_NORM_KERNEL: &str = "dflash_draft_norm";
 pub const DRAFT_ATTENTION_KERNEL: &str = "dflash_draft_attention";
 
 /// Metal 4 TensorOps Split-KV non-causal block attention over BF16 context rings
-/// (`rows <= 8, repeat == 4, head_dim == 128`).
+/// (`rows <= 32, repeat == 4, head_dim == 128`).
 pub const DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL: &str =
     "dflash_draft_attention_bf16_tensor_gqa4_split_hd128";
 

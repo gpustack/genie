@@ -677,10 +677,14 @@ pub fn encode_ane_ffn_join_epilogue(
     }
 }
 
-/// Pure geometry predicate proving whether an SWA ring cache of `ring_capacity`
-/// slots (`ring_capacity >= sliding_window`) can re-run a failed ANE block of
-/// `rows` tokens starting at logical sequence offset `before_pos` without
-/// snapshot-restoring overwritten ring slots.
+/// Pure live-head geometry predicate proving whether an SWA ring cache of
+/// `ring_capacity` slots (`ring_capacity >= sliding_window`) has enough slack
+/// to write `[before_pos .. before_pos + rows)` at the current sequence head
+/// without overwriting the preceding `sliding_window` history slots needed to
+/// immediately re-run a failed ANE block on GPU.
+///
+/// Precondition: `before_pos` is the live sequence head (no tokens beyond
+/// `before_pos + rows` have been appended before the retry runs).
 #[inline]
 pub const fn swa_ring_supports_zero_copy_retry(
     sliding_window: usize,
@@ -706,6 +710,10 @@ pub const fn swa_ring_supports_zero_copy_retry(
 /// Execute one heterogeneous ANE prefill block with deterministic single-retry
 /// fallback onto pure GPU if any ANE encode/evaluation/non-finite check fails
 /// mid-block.
+///
+/// If `rollback_state()` itself returns `Err(err)`, the ANE executor remains
+/// retired, the pure-GPU retry is skipped to avoid running against inconsistent
+/// state, and `Err(err)` is propagated directly to the caller.
 pub fn run_ane_block_retryable<T, E>(
     executor: &SharedExecutor,
     try_ane: impl FnOnce(&SharedExecutor) -> Result<T, AneFfnError>,

@@ -486,8 +486,6 @@ impl LaneLifecycle {
 /// The lane, from `Ready` through idle `Released` to `Retired`.
 pub struct AnePrefillLane {
     shape: AneFfnShape,
-    #[allow(dead_code)]
-    layers: usize,
     gpu_channels: usize,
     min_rows: usize,
     planned_bytes: u64,
@@ -615,7 +613,6 @@ impl AnePrefillLane {
                 eligibility.next_eligible_from,
                 hidden,
                 intermediate,
-                layers,
                 explicit_units,
                 function_rows(MAX_ROWS),
                 emit_options,
@@ -718,7 +715,6 @@ impl AnePrefillLane {
                         eligibility.next_eligible_from,
                         hidden,
                         intermediate,
-                        layers,
                         cached_units,
                         function_rows(MAX_ROWS),
                         emit_options,
@@ -1023,7 +1019,6 @@ impl AnePrefillLane {
             eligibility.next_eligible_from,
             hidden,
             intermediate,
-            layers,
             chosen_units,
             function_rows(MAX_ROWS),
             emit_options,
@@ -1256,7 +1251,6 @@ impl AnePrefillLane {
         next_eligible_from: Vec<Option<usize>>,
         hidden: usize,
         intermediate: usize,
-        layers: usize,
         units: usize,
         buckets: Vec<usize>,
         emit_options: EmitOptions,
@@ -1396,7 +1390,6 @@ impl AnePrefillLane {
             gpu_channels: shape.intermediate - shape.ane,
             min_rows: min_rows.clamp(MIN_ROWS, MAX_ROWS),
             shape,
-            layers,
             planned_bytes,
             signs,
             status: Mutex::new(status),
@@ -2164,7 +2157,7 @@ fn measure_share_probe(
     scratch: &GpuFfnProbeScratch,
     hidden: usize,
     intermediate: usize,
-    layers: usize,
+    _layers: usize,
     units: usize,
     probe_rows: usize,
     gpu_alone_ms: f64,
@@ -2179,7 +2172,6 @@ fn measure_share_probe(
         next_eligible_from.to_vec(),
         hidden,
         intermediate,
-        layers,
         units,
         vec![probe_rows],
         emit_options,
@@ -2230,7 +2222,7 @@ fn measure_share_probe(
                 hidden,
                 false,
             )?;
-            lane.stage_ordinal(&encoder, layer + 1).map_err(|e| e.0)?;
+            lane.encode_stage(&encoder, layer + 1).map_err(|e| e.0)?;
         }
         encoder.finish().map_err(|e| e.to_string())?;
         Ok(t0.elapsed().as_secs_f64() * 1000.0 / burst as f64)

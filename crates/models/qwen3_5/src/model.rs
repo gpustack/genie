@@ -4066,7 +4066,7 @@ impl metal::ane_ffn::AneFfnHost for Model {
     }
 
     fn install_ane_ffn(&mut self, executor: metal::ane_ffn::SharedExecutor) {
-        self.install_ane_ffn(executor);
+        self.set_ane_ffn(executor);
     }
 }
 
@@ -5635,6 +5635,10 @@ impl Model {
     /// one never touches the lane. A later block whose rows the lane serves
     /// runs split, and a block the lane fails runs again on the GPU alone.
     pub fn install_ane_ffn(&mut self, executor: Arc<dyn AneFfnExecutor>) {
+        self.set_ane_ffn(executor);
+    }
+
+    fn set_ane_ffn(&mut self, executor: Arc<dyn AneFfnExecutor>) {
         if self.has_incoherence {
             return;
         }

@@ -2043,6 +2043,18 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
                 let q5 = prng_f32(r5 * qh5 * hd5, 1710 + r5 as u64 + u64::from(causal), 0.7);
                 let bk5 = prng_f32(r5 * kvh5 * hd5, 1720 + r5 as u64 + u64::from(causal), 0.7);
                 let bv5 = prng_f32(r5 * kvh5 * hd5, 1730 + r5 as u64 + u64::from(causal), 0.7);
+                let q5_bf16: Vec<f32> = q5
+                    .iter()
+                    .map(|&x| f32::from_bits(u32::from(bf16_bits(x)) << 16))
+                    .collect();
+                let bk5_bf16: Vec<f32> = bk5
+                    .iter()
+                    .map(|&x| f32::from_bits(u32::from(bf16_bits(x)) << 16))
+                    .collect();
+                let bv5_bf16: Vec<f32> = bv5
+                    .iter()
+                    .map(|&x| f32::from_bits(u32::from(bf16_bits(x)) << 16))
+                    .collect();
                 let q5_buf = device
                     .buffer_from_bytes(&f32_bytes(&q5))
                     .map_err(|e| gpu_err("dflash split q", e))?;
@@ -2073,7 +2085,7 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
                     let row_limit = if causal { ctx5 + qi + 1 } else { visible };
                     for h in 0..qh5 {
                         let kvh_i = h / repeat5;
-                        let qr = &q5[(qi * qh5 + h) * hd5..(qi * qh5 + h + 1) * hd5];
+                        let qr = &q5_bf16[(qi * qh5 + h) * hd5..(qi * qh5 + h + 1) * hd5];
                         let mut scores = vec![0.0f64; row_limit];
                         let mut m = f64::NEG_INFINITY;
                         for (j, slot) in scores.iter_mut().enumerate().take(row_limit) {
@@ -2081,7 +2093,7 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
                                 &rk_bf16_f32[(j * kvh5 + kvh_i) * hd5..(j * kvh5 + kvh_i + 1) * hd5]
                             } else {
                                 let bj = j - ctx5;
-                                &bk5[(bj * kvh5 + kvh_i) * hd5..(bj * kvh5 + kvh_i + 1) * hd5]
+                                &bk5_bf16[(bj * kvh5 + kvh_i) * hd5..(bj * kvh5 + kvh_i + 1) * hd5]
                             };
                             let mut dot = 0.0f64;
                             for d in 0..hd5 {
@@ -2103,7 +2115,7 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
                                 let vv = if j < ctx5 {
                                     rv_bf16_f32[(j * kvh5 + kvh_i) * hd5 + d]
                                 } else {
-                                    bv5[((j - ctx5) * kvh5 + kvh_i) * hd5 + d]
+                                    bv5_bf16[((j - ctx5) * kvh5 + kvh_i) * hd5 + d]
                                 };
                                 acc += p * vv as f64;
                             }
@@ -2115,15 +2127,15 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
                     &format!("dflash(draft_attn_split_r{r5}_causal_{causal})"),
                     &want5,
                     &mut got5,
-                    1.5e-2,
-                    1.5e-2,
+                    5.0e-3,
+                    5.0e-3,
                     false,
                 )?;
                 cases += 1;
                 max_abs = max_abs.max(a5);
                 max_rel = max_rel.max(r5_err);
-                worst_tol_abs = worst_tol_abs.max(1.5e-2);
-                worst_tol_rel = worst_tol_rel.max(1.5e-2);
+                worst_tol_abs = worst_tol_abs.max(5.0e-3);
+                worst_tol_rel = worst_tol_rel.max(5.0e-3);
             }
         }
     }

@@ -437,6 +437,14 @@ fn validate_attn_buffers(
             "q/out row stride must be >= num_q_heads * head_dim ({q_min_stride})"
         )));
     }
+    if args.head_dim == 128
+        && (!args.q_row_stride.is_multiple_of(4) || !args.out_row_stride.is_multiple_of(4))
+    {
+        return Err(GpuError::Encode(format!(
+            "head_dim == 128 requires 4-float aligned q_row_stride ({}) and out_row_stride ({})",
+            args.q_row_stride, args.out_row_stride
+        )));
+    }
     check_bytes(q, args.tokens * args.q_row_stride * size_of::<f32>(), "q")?;
     let ring_bytes =
         args.ring_capacity * args.num_kv_heads * args.head_dim * args.dtype.elem_bytes();
@@ -446,6 +454,12 @@ fn validate_attn_buffers(
         if args.gate_row_stride < q_min_stride {
             return Err(GpuError::Encode(format!(
                 "gate_row_stride {} < {q_min_stride}",
+                args.gate_row_stride
+            )));
+        }
+        if args.head_dim == 128 && !args.gate_row_stride.is_multiple_of(4) {
+            return Err(GpuError::Encode(format!(
+                "head_dim == 128 requires 4-float aligned gate_row_stride (got {})",
                 args.gate_row_stride
             )));
         }
@@ -829,8 +843,13 @@ pub fn encode_swa_ring_attn_tensor_hd128_bf16(
     )
 }
 
-/// Dispatch Apple10+ Metal 4 `BQ = 16` Split-KV SWA ring decode (`head_dim == 128`, `Bf16`)
-/// followed by `attention_tensor_split_combine`.
+/// Dispatch Apple10+ Metal 4 `BQ = 16` **ungated, packed-output** Split-KV SWA
+/// ring decode (`head_dim == 128`, `Bf16`) followed by `attention_tensor_split_combine`.
+///
+/// This wrapper does **not** fuse `sigmoid(gate)` and requires packed output
+/// rows (`args.out_row_stride == args.num_q_heads * args.head_dim`). Callers
+/// needing fused output gating or padded/strided output rows must use
+/// [`encode_swa_ring_attn_split_tensor_hd128_bf16`] (or apply gating separately).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_swa_ring_attn_split_tensor_bq16_hd128_bf16(
     encoder: &Encoder<'_>,
@@ -861,6 +880,13 @@ pub fn encode_swa_ring_attn_split_tensor_bq16_hd128_bf16(
     if split_count == 0 || split_count > 128 {
         return Err(GpuError::Encode(format!(
             "split_count must be in 1..=128 (got {split_count})"
+        )));
+    }
+    let packed_out_stride = args.num_q_heads * args.head_dim;
+    if args.out_row_stride != packed_out_stride {
+        return Err(GpuError::Encode(format!(
+            "swa_ring_attn_split_tensor_bq16_hd128_bf16 requires packed out_row_stride == {packed_out_stride} (got {})",
+            args.out_row_stride
         )));
     }
     validate_ring_chunk(&args)?;

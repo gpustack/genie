@@ -1502,12 +1502,8 @@ pub(super) fn verify_sandwich_norm_swa_attn(
         let cap = 2304usize;
         let scale = 1.0 / (hd as f32).sqrt();
         let total_kv = 2501usize;
-        let mut k_raw = prng_f32(total_kv * kvh * hd, 1501, 0.8);
+        let k_raw = prng_f32(total_kv * kvh * hd, 1501, 0.8);
         let v_raw = prng_f32(total_kv * kvh * hd, 1502, 0.8);
-        // Poison logical slot 0 with huge finite magnitude +1e4 so off-by-one eviction explodes.
-        for v in &mut k_raw[0..kvh * hd] {
-            *v = 1.0e4;
-        }
         // Build ring buffers in 256-row non-clobbering chunks using the GPU prep kernel.
         let k_f32_buf = device
             .buffer(cap * kvh * hd * 4)
@@ -1620,9 +1616,22 @@ pub(super) fn verify_sandwich_norm_swa_attn(
         }
         enc.finish().map_err(|e| gpu_err("C5b prep finish", e))?;
 
-        // Poison slot 0 in V ring as well so any evicted read at q_pos=2048 explodes.
+        // Poison slot 0 in BOTH post-prep K and V rings (after RMSNorm prep so K is not
+        // normalized back down) so any off-by-one evicted read at q_pos=2048 explodes.
         let poison_f32 = vec![1.0e4f32; kvh * hd];
         let poison_bf16: Vec<u16> = poison_f32.iter().map(|&x| bf16_rne_bits(x)).collect();
+        let mut kb_f32_host = k_b_f32.read_f32().map_err(|e| gpu_err("C5b read kb", e))?;
+        kb_f32_host[0..kvh * hd].copy_from_slice(&poison_f32);
+        let mut kb_f32_mut = k_b_f32.clone();
+        kb_f32_mut
+            .write_bytes(&f32_bytes(&kb_f32_host))
+            .map_err(|e| gpu_err("C5b write kb f32", e))?;
+        let mut kb_bf16_raw = read_u16_le(&k_b_bf16.read_bytes());
+        kb_bf16_raw[0..kvh * hd].copy_from_slice(&poison_bf16);
+        let mut kb_bf16_mut = k_b_bf16.clone();
+        kb_bf16_mut
+            .write_bytes(&u16_bytes(&kb_bf16_raw))
+            .map_err(|e| gpu_err("C5b write kb bf16", e))?;
         let mut vb_f32_host = v_b_f32.read_f32().map_err(|e| gpu_err("C5b read vb", e))?;
         vb_f32_host[0..kvh * hd].copy_from_slice(&poison_f32);
         let mut vb_f32_mut = v_b_f32.clone();
@@ -1636,8 +1645,7 @@ pub(super) fn verify_sandwich_norm_swa_attn(
             .write_bytes(&u16_bytes(&vb_bf16_raw))
             .map_err(|e| gpu_err("C5b write vb bf16", e))?;
 
-        let kb_f32_host = k_b_f32.read_f32().map_err(|e| gpu_err("C5b read kb", e))?;
-        let kb_bf16_host: Vec<f32> = read_u16_le(&k_b_bf16.read_bytes())
+        let kb_bf16_host: Vec<f32> = kb_bf16_raw
             .into_iter()
             .map(|b| f32::from_bits(u32::from(b) << 16))
             .collect();

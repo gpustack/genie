@@ -1473,8 +1473,16 @@ pub fn encode_cache_write_v_paged_strided(
             v_input.len()
         )));
     }
-    let max_page = (token_base + tokens - 1) / layout.page_size;
-    let need_pages = (max_page + 1) * std::mem::size_of::<u32>();
+    let last_token = token_base.checked_add(tokens - 1).ok_or_else(|| {
+        GpuError::Encode("cache_write_v_paged_strided token_base overflow".into())
+    })?;
+    let max_page = last_token / layout.page_size;
+    let need_pages = max_page
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u32>()))
+        .ok_or_else(|| {
+            GpuError::Encode("cache_write_v_paged_strided page_table overflow".into())
+        })?;
     if page_table.len() < need_pages {
         return Err(GpuError::Encode(format!(
             "page_table buffer too small ({} < {need_pages} bytes)",
@@ -1485,13 +1493,26 @@ pub fn encode_cache_write_v_paged_strided(
         slot_bytes: layout.slot_bytes as u64,
         data_offset: layout.v_offset(attn_layer),
         scale_offset: layout.v_scale_offset(attn_layer),
-        page_size: layout.page_size as u32,
-        kheads: layout.kv_heads as u32,
-        head_dim: layout.head_dim as u32,
-        tokens: tokens as u32,
-        token_base: token_base as u32,
-        src_row_stride: src_row_stride as u32,
-        src_col_offset: src_col_offset as u32,
+        page_size: u32::try_from(layout.page_size).map_err(|_| {
+            GpuError::Encode("cache_write_v_paged_strided page_size overflow".into())
+        })?,
+        kheads: u32::try_from(layout.kv_heads).map_err(|_| {
+            GpuError::Encode("cache_write_v_paged_strided kv_heads overflow".into())
+        })?,
+        head_dim: u32::try_from(layout.head_dim).map_err(|_| {
+            GpuError::Encode("cache_write_v_paged_strided head_dim overflow".into())
+        })?,
+        tokens: u32::try_from(tokens)
+            .map_err(|_| GpuError::Encode("cache_write_v_paged_strided tokens overflow".into()))?,
+        token_base: u32::try_from(token_base).map_err(|_| {
+            GpuError::Encode("cache_write_v_paged_strided token_base overflow".into())
+        })?,
+        src_row_stride: u32::try_from(src_row_stride).map_err(|_| {
+            GpuError::Encode("cache_write_v_paged_strided src_row_stride overflow".into())
+        })?,
+        src_col_offset: u32::try_from(src_col_offset).map_err(|_| {
+            GpuError::Encode("cache_write_v_paged_strided src_col_offset overflow".into())
+        })?,
         reserved0: 0,
         reserved1: 0,
         reserved2: 0,
