@@ -1778,17 +1778,13 @@ fn fetch_video_reference_with_policy(
     let mut current_url = url.to_string();
 
     for hop in 0..=MAX_VISUAL_REDIRECTS {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if canceled.load(Ordering::Relaxed) || remaining.is_zero() {
+        let Some(remaining_ms) = remaining_video_budget_ms(deadline, canceled) else {
             return Err(ApiError::gateway_timeout(format!(
                 "timed out resolving video inputs after {}s",
                 video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT.as_secs()
             )));
-        }
-        let max_time_secs = remaining.as_secs().clamp(1, VIDEO_FETCH_MAX_TIME_SECS);
-        let connect_timeout_secs = max_time_secs.min(5);
-        let max_time_str = max_time_secs.to_string();
-        let connect_timeout_str = connect_timeout_secs.to_string();
+        };
+        let (connect_timeout_str, max_time_str) = format_curl_video_timeouts(remaining_ms);
 
         let resolve_pin = if block_private_video_urls {
             validate_and_pin_public_url(&current_url).map_err(|reason| {
@@ -1991,8 +1987,7 @@ async fn resolve_pending_videos(
         tokio::task::spawn_blocking(move || {
             let mut resolved = Vec::with_capacity(pending_videos.len());
             for pending in pending_videos {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if worker_canceled.load(Ordering::Relaxed) || remaining.is_zero() {
+                if remaining_video_budget_ms(deadline, &worker_canceled).is_none() {
                     return Err(ApiError::gateway_timeout(format!(
                         "timed out resolving video inputs after {}s",
                         video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT.as_secs()
@@ -2008,14 +2003,14 @@ async fn resolve_pending_videos(
                         &worker_canceled,
                     )?,
                 };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if worker_canceled.load(Ordering::Relaxed) || remaining.is_zero() {
+                let Some(remaining_ms) = remaining_video_budget_ms(deadline, &worker_canceled)
+                else {
                     return Err(ApiError::gateway_timeout(format!(
                         "timed out resolving video inputs after {}s",
                         video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT.as_secs()
                     )));
-                }
-                let limits = clamp_video_decode_limits(remaining);
+                };
+                let limits = clamp_video_decode_limits(remaining_ms);
                 let decoded = (video_decoder)(&raw_bytes, &limits)
                     .map_err(|err| video_ingress::map_video_decode_error(&pending.field, err))?;
                 let visual_part =
@@ -2043,9 +2038,32 @@ async fn resolve_pending_videos(
     Ok(())
 }
 
-fn clamp_video_decode_limits(remaining: Duration) -> video::VideoDecodeLimits {
+/// Remaining wall-clock milliseconds before `deadline`, returning `None`
+/// when canceled or when less than 1 ms remains (the physical granularity of
+/// both curl `--max-time` and `VideoDecodeLimits.timeout_ms`).
+fn remaining_video_budget_ms(deadline: Instant, canceled: &AtomicBool) -> Option<u64> {
+    if canceled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let remaining_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    (remaining_ms > 0).then_some(remaining_ms)
+}
+
+/// Formats `(connect_timeout, max_time)` arguments for curl in fractional
+/// seconds capped strictly at `remaining_ms` so curl never overshoots the
+/// remaining request budget.
+fn format_curl_video_timeouts(remaining_ms: u64) -> (String, String) {
+    let max_ms = remaining_ms.min(VIDEO_FETCH_MAX_TIME_SECS.saturating_mul(1000));
+    let connect_ms = max_ms.min(5_000);
+    let fmt = |ms: u64| format!("{}.{:03}", ms / 1000, ms % 1000);
+    (fmt(connect_ms), fmt(max_ms))
+}
+
+fn clamp_video_decode_limits(remaining_ms: u64) -> video::VideoDecodeLimits {
     let mut limits = video::VideoDecodeLimits::default();
-    let remaining_ms = remaining.as_millis().min(u64::MAX as u128) as u64;
     limits.timeout_ms = limits.timeout_ms.min(remaining_ms).max(1);
     limits
 }
@@ -3057,17 +3075,29 @@ mod tests {
     #[test]
     fn clamp_video_decode_limits_honors_remaining_budget() {
         let default_ms = video::VideoDecodeLimits::default().timeout_ms;
+        assert_eq!(clamp_video_decode_limits(300_000).timeout_ms, default_ms);
+        assert_eq!(clamp_video_decode_limits(750).timeout_ms, 750);
+        assert_eq!(clamp_video_decode_limits(1).timeout_ms, 1);
+
         assert_eq!(
-            clamp_video_decode_limits(Duration::from_secs(300)).timeout_ms,
-            default_ms
+            format_curl_video_timeouts(800),
+            ("0.800".to_string(), "0.800".to_string())
         );
         assert_eq!(
-            clamp_video_decode_limits(Duration::from_millis(750)).timeout_ms,
-            750
+            format_curl_video_timeouts(7_500),
+            ("5.000".to_string(), "7.500".to_string())
         );
         assert_eq!(
-            clamp_video_decode_limits(Duration::from_micros(10)).timeout_ms,
-            1
+            format_curl_video_timeouts(60_000),
+            ("5.000".to_string(), "30.000".to_string())
+        );
+
+        let canceled = AtomicBool::new(false);
+        assert!(remaining_video_budget_ms(Instant::now(), &canceled).is_none());
+        canceled.store(true, Ordering::Relaxed);
+        assert!(
+            remaining_video_budget_ms(Instant::now() + Duration::from_secs(10), &canceled)
+                .is_none()
         );
     }
 
