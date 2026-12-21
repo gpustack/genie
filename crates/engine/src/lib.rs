@@ -150,7 +150,8 @@ pub use request::{
     VisualKind, VisualPart, VisualSlot, VisualSource, REASONING_EFFORTS,
 };
 pub use sampling::{
-    SamplingOverrides, SamplingParams, SamplingResolution, NEUTRAL, SUFFIX_REPETITION_ALL,
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution, NEUTRAL,
+    SUFFIX_REPETITION_ALL,
 };
 /// The speculative loop's own types, re-exported so a caller names one crate.
 pub use spec::{Decision, Enablement, LookupWindow, Policy, PolicyError};

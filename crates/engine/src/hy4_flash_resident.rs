@@ -49,7 +49,8 @@ use crate::request::{
     REASONING_EFFORTS,
 };
 use crate::sampling::{
-    SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+    SUFFIX_REPETITION_ALL,
 };
 use crate::stream::{FinishReason, Outcome};
 use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome};
@@ -2428,7 +2429,7 @@ impl Hy4FlashResident {
             &self.model_sampling,
         );
         let sampler_params = to_sampler_params(resolved.params);
-        let seed = job.request.seed.unwrap_or(0);
+        let seed = resolve_sampling_seed(job.request.seed);
 
         let mut session = match self.acquire_session() {
             Ok(s) => s,

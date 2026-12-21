@@ -58,7 +58,9 @@ use crate::prefix_cache::{
     ColdCheckpointFingerprint, PrefixCacheConfig, COLD_ADOPT_POLL_INTERVAL,
 };
 use crate::request::{ContentPart, GenerationRequest, Role, ToolChoice};
-use crate::sampling::{SamplingOverrides, SamplingParams, SamplingResolution};
+use crate::sampling::{
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+};
 use crate::scheduler_policy::{
     plan_contended_prefill_chunk_rows, spec_stats_enabled, PrefillLatencyTracker,
     TimeDebtController, DEFAULT_DECODE_SHARE, LONG_KV_CONTENDED_DECODE_GAP_MS,
@@ -3186,7 +3188,7 @@ impl CloverResident {
         } else {
             FinishReason::ContextFull
         };
-        let seed = job.request.seed.unwrap_or(0x5EED_C0DE_1234_5678);
+        let seed = resolve_sampling_seed(job.request.seed);
         let stops = job.request.stop.clone().unwrap_or_default();
         let streamer = CloverTextStreamer::new(stops);
 

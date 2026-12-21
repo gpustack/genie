@@ -80,7 +80,8 @@ use crate::prefix_cache::{
 };
 use crate::request::{ContentPart, GenerationRequest, Message, Role, VisualKind, VisualSource};
 use crate::sampling::{
-    SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+    SUFFIX_REPETITION_ALL,
 };
 use crate::scheduler_policy::{
     plan_contended_prefill_chunk_rows, AsyncLookupIndex, PrefillLatencyTracker, TimeDebtController,
@@ -3255,7 +3256,7 @@ impl MuseGlimmerResident {
             .request
             .max_tokens
             .map_or(self.info.context.saturating_sub(prompt_len), |m| m as usize);
-        let seed = job.request.seed.unwrap_or(0);
+        let seed = resolve_sampling_seed(job.request.seed);
         let ignore_eos = job.request.ignore_eos;
         let stop_strings = job.request.stop.clone().unwrap_or_default();
         let thinking_budget = self.thinking_boundary.as_ref().and_then(|boundary| {

@@ -48,7 +48,8 @@ use crate::prefix_cache::{
 use crate::qwen3_5_resident::AsyncDecodeMode;
 use crate::request::{ContentPart, GenerationRequest, Message, Role, ToolChoice};
 use crate::sampling::{
-    SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+    SUFFIX_REPETITION_ALL,
 };
 use crate::scheduler_policy::{
     plan_contended_prefill_chunk_rows, AsyncLookupIndex, PrefillLatencyTracker, TimeDebtController,
@@ -2569,7 +2570,7 @@ impl MiniCpm5Resident {
         } else {
             FinishReason::ContextFull
         };
-        let rng_state = job.request.seed.unwrap_or(0x5EED_C0DE_1234_5678);
+        let rng_state = resolve_sampling_seed(job.request.seed);
         let stops = job.request.stop.clone().unwrap_or_default();
         let streamer = MiniCpm5TextStreamer::new(stops);
 

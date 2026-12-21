@@ -75,7 +75,8 @@ use crate::request::{
     ContentPart, GenerationRequest, Message, Role, ToolChoice, VisualKind, VisualSource,
 };
 use crate::sampling::{
-    SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+    SUFFIX_REPETITION_ALL,
 };
 use crate::speculative::{resolve_spec_reject_chain, to_spec_draft_steps};
 use crate::stream::{FinishReason, Outcome};
@@ -9990,7 +9991,7 @@ impl InklingResident {
         if self.mask_eos_on_ignore_eos && job.request.ignore_eos {
             banned_set.extend(self.eos.iter().copied());
         }
-        let seed = job.request.seed.unwrap_or(0);
+        let seed = resolve_sampling_seed(job.request.seed);
         if let Err(err) = sampler.reset(to_sampler_params(resolved.params), &banned_set, seed) {
             self.recycle_session(session);
             self.recycle_sampler(sampler);

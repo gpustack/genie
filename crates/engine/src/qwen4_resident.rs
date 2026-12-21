@@ -87,7 +87,8 @@ use crate::request::{
     ContentPart, GenerationRequest, Message, Role, VisualKind, VisualSource, REASONING_EFFORTS,
 };
 use crate::sampling::{
-    SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+    SUFFIX_REPETITION_ALL,
 };
 use crate::scheduler_policy::{
     plan_contended_prefill_chunk_rows, select_next_prefill_slot, AsyncLookupIndex,
@@ -4780,6 +4781,25 @@ impl Qwen4RenderedPromptTokenCache {
     }
 }
 
+fn qwen4_render_options(
+    request: &GenerationRequest,
+    effort: ReasoningEffort,
+    tools: Vec<JsonValue>,
+) -> RenderOptions {
+    RenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: request.enable_thinking,
+        reasoning_effort: Some(effort),
+        // Server endpoints already prune `reasoning_content` uniformly before
+        // scheduling when callers opt into `preserve_thinking: false` (or
+        // Anthropic `clear_thinking_20251015`). Keep template preservation on
+        // so multi-turn chats match the model's `preserve_thinking=true`
+        // default and avoid injecting empty `<think></think>` history turns.
+        preserve_thinking: true,
+        tools,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_qwen4_prompt(
     tokenizer: &Qwen4Tokenizer,
@@ -4841,13 +4861,7 @@ fn render_qwen4_prompt(
         })
         .collect();
 
-    let render_opts = RenderOptions {
-        add_generation_prompt: true,
-        enable_thinking: request.enable_thinking,
-        reasoning_effort: Some(effort),
-        preserve_thinking: false,
-        tools: tools_json,
-    };
+    let render_opts = qwen4_render_options(request, effort, tools_json);
 
     let rendered_text = template
         .render(&lowered, &render_opts)
@@ -10612,7 +10626,7 @@ impl Qwen4Resident {
             &self.startup_overrides,
             &self.model_sampling,
         );
-        let seed = job.request.seed.unwrap_or(0);
+        let seed = resolve_sampling_seed(job.request.seed);
         let ignore_eos = job.request.ignore_eos;
         let mask_eos = self.mask_eos_on_ignore_eos && ignore_eos;
         let mut banned: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
@@ -16375,6 +16389,48 @@ mod tests {
         req.enable_thinking = None;
         req.reasoning_effort = Some("ultra".to_string());
         assert!(validate_qwen4_request(&req).is_err());
+    }
+
+    #[test]
+    fn qwen4_render_options_preserves_prior_reasoning_across_user_turns() {
+        let mut assistant_with_reasoning = Message::new(Role::Assistant, "answer 1");
+        assistant_with_reasoning.reasoning_content = Some("prior chain of thought".to_string());
+        let assistant_pruned = Message::new(Role::Assistant, "answer 2");
+
+        let mut req = GenerationRequest::from_user("follow-up");
+        req.reasoning_effort = Some("xhigh".to_string());
+        req.messages = vec![
+            Message::new(Role::User, "first question"),
+            assistant_with_reasoning,
+            Message::new(Role::User, "second question"),
+            assistant_pruned,
+            Message::new(Role::User, "third question"),
+        ];
+
+        let effort = resolve_qwen4_reasoning_effort(&req).unwrap();
+        let opts = qwen4_render_options(&req, effort, Vec::new());
+        assert!(
+            opts.preserve_thinking,
+            "qwen4_resident must preserve reasoning_content already kept by the server layer"
+        );
+
+        let mut prepared_visuals = Vec::new();
+        let lowered: Vec<ChatMessage> = req
+            .messages
+            .iter()
+            .map(|msg| lower_qwen4_message(msg, None, None, &mut prepared_visuals).unwrap())
+            .collect();
+        let rendered = Qwen4ChatTemplate::default_template()
+            .render(&lowered, &opts)
+            .unwrap();
+        assert!(
+            rendered.contains("<think>prior chain of thought</think>answer 1"),
+            "prior reasoning before later user turns must stay intact: {rendered}"
+        );
+        assert!(
+            rendered.contains("<think></think>answer 2"),
+            "assistant turns already pruned by server stay empty: {rendered}"
+        );
     }
 
     #[test]

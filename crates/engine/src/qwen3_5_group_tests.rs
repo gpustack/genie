@@ -136,6 +136,7 @@ fn request(prompt: &str, max_tokens: u32) -> (Job, Stream) {
     let stream = Stream::new(Arc::clone(&events), cancel.clone());
     let mut generation = GenerationRequest::from_user(prompt.to_string());
     generation.max_tokens = Some(max_tokens);
+    generation.seed = Some(0);
     let job = Job {
         request: generation,
         events,

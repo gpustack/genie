@@ -7,6 +7,10 @@
 //! [`SamplingResolution::resolve`] is the only place the precedence is
 //! decided: request, then startup, then model, then neutral, field by field.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{invalid, GenerationError};
@@ -274,6 +278,27 @@ fn banned_tokens(request: &SamplingOverrides, startup: &SamplingOverrides) -> Ve
     union.sort_unstable();
     union.dedup();
     union
+}
+
+/// Resolve the per-request RNG seed for stochastic sampling.
+///
+/// An explicit `Some(seed)` is returned unchanged so seeded requests reproduce
+/// identically. When `seed` is `None`, draws fresh OS-backed entropy mixed with
+/// a monotonic counter so sequential requests never replay the same Gumbel
+/// noise stream.
+pub fn resolve_sampling_seed(seed: Option<u64>) -> u64 {
+    if let Some(explicit) = seed {
+        return explicit;
+    }
+    static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // SplitMix64 finalizer for full-bit avalanche across adjacent counters.
+    let mut z = RandomState::new()
+        .hash_one(seq)
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 #[cfg(test)]
@@ -674,5 +699,22 @@ mod tests {
     fn an_empty_json_object_decodes_to_no_overrides() {
         let parsed: SamplingOverrides = serde_json::from_str("{}").expect("deserialise");
         assert_eq!(parsed, SamplingOverrides::default());
+    }
+
+    #[test]
+    fn resolve_sampling_seed_preserves_explicit_and_varies_absent() {
+        assert_eq!(resolve_sampling_seed(Some(0)), 0);
+        assert_eq!(resolve_sampling_seed(Some(42)), 42);
+        assert_eq!(resolve_sampling_seed(Some(u64::MAX)), u64::MAX);
+
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            seen.insert(resolve_sampling_seed(None));
+        }
+        assert_eq!(
+            seen.len(),
+            64,
+            "absent request seeds must not collapse to a constant"
+        );
     }
 }

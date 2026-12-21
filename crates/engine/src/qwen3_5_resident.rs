@@ -64,7 +64,9 @@ use crate::request::{prepare_visuals_with_limits, PreparedVisuals};
 use crate::request::{
     ContentPart, GenerationRequest, PlannedAsset, Role, ToolChoice, VisualKind, VisualSource,
 };
-use crate::sampling::{SamplingOverrides, SamplingParams, SamplingResolution};
+use crate::sampling::{
+    resolve_sampling_seed, SamplingOverrides, SamplingParams, SamplingResolution,
+};
 use crate::speculative::{resolve_spec_reject_chain, to_spec_draft_steps};
 use crate::stream::{FinishReason, Outcome};
 use crate::thinking::{ThinkingBoundary, ThinkingBudgetState};
@@ -4808,7 +4810,7 @@ impl QwenResident {
             .validate_banned("GenerationRequest.sampling", self.vocab)?;
         self.startup
             .validate_banned("EngineConfig.overrides", self.vocab)?;
-        let seed = request.seed.unwrap_or(0);
+        let seed = resolve_sampling_seed(request.seed);
 
         let prompt = self.render(request, None)?;
         let prompt_tokens = self
@@ -5213,7 +5215,7 @@ impl QwenResident {
             .validate_banned("GenerationRequest.sampling", self.vocab)?;
         self.startup
             .validate_banned("EngineConfig.overrides", self.vocab)?;
-        let seed = request.seed.unwrap_or(0);
+        let seed = resolve_sampling_seed(request.seed);
 
         let prompt = self.render(request, Some(&admission))?;
         let prompt_tokens = self
@@ -12534,14 +12536,14 @@ impl QwenResident {
             .validate_banned("GenerationRequest.sampling", self.vocab)?;
         self.startup
             .validate_banned("EngineConfig.overrides", self.vocab)?;
-        // An absent seed means a fixed seed, so a request without one is
-        // reproducible rather than silently varying. A caller that wants
-        // variation states the seed.
+        // Explicit `Some(seed)` reproduces identically; `None` draws a fresh
+        // per-request seed so multi-turn agent loops do not replay one noise
+        // stream across turns.
         //
         // The sampler itself is taken from the resident's pool at the end
         // of this preparation, once the request is known to be good: a
         // request that fails here never takes a sampler out of the pool.
-        let seed = request.seed.unwrap_or(0);
+        let seed = resolve_sampling_seed(request.seed);
 
         let prompt = self.render(request, admission.as_ref())?;
         let prompt_tokens = self

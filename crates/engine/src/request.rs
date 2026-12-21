@@ -818,7 +818,8 @@ pub struct GenerationRequest {
     /// Strings that end generation. Matched across token boundaries and
     /// never emitted.
     pub stop: Option<Vec<String>>,
-    /// Same seed plus same request reproduces the same tokens.
+    /// Optional RNG seed. Same explicit seed plus same request reproduces the
+    /// same tokens; `None` draws a fresh seed per request.
     pub seed: Option<u64>,
     /// Per-request sampling values. Highest precedence.
     pub sampling: SamplingOverrides,
