@@ -5476,8 +5476,10 @@ fn worst_case_logits_growth_bytes(max_rows: usize, vocab_size: usize) -> usize {
 
 /// Extra bytes that lazy `split_partial` + `split_meta` buffers can grow
 /// beyond their initial `INIT_SPLIT_ATTN_SLOTS` allocation across single-row
-/// Split-KV decode (`<= MAX_TENSOR_INT8_ATTENTION_SPLITS`) and multi-row
-/// global/SWA split attention (up to `max_rows` query rows).
+/// and batched Split-KV decode (`<= MAX_TENSOR_INT8_ATTENTION_SPLITS` per row),
+/// multi-row global split attention, and SWA causal/tree split attention
+/// (`tiles = sliding_window.div_ceil(32)`), including `ensure_split_attn`'s
+/// next-power-of-two capacity rounding.
 fn worst_case_split_attn_growth_bytes(
     max_rows: usize,
     q_dim: usize,
@@ -5490,16 +5492,36 @@ fn worst_case_split_attn_growth_bytes(
     } else {
         INIT_SPLIT_ATTN_SLOTS
     };
-    let swa_multirow_cap = SWA_RING_MAX_SPLITS.min(sliding_window.div_ceil(64));
-    let multirow_splits = global_multirow_cap.max(swa_multirow_cap);
-    let peak_slots = multirow_splits
+    let swa_multirow_cap = SWA_RING_MAX_SPLITS.min(sliding_window.div_ceil(32));
+    // Batched Apple10 decode-split can reach `MAX_TENSOR_INT8_ATTENTION_SPLITS`
+    // splits per row regardless of `head_dim`.
+    let per_row_splits = global_multirow_cap
+        .max(swa_multirow_cap)
+        .max(MAX_TENSOR_INT8_ATTENTION_SPLITS);
+    let peak_slots = per_row_splits
         .saturating_mul(max_rows)
         .max(MAX_TENSOR_INT8_ATTENTION_SPLITS);
-    let extra_slots = peak_slots.saturating_sub(INIT_SPLIT_ATTN_SLOTS);
-    let per_slot_bytes = q_dim
-        .saturating_add(num_attention_heads.saturating_mul(2))
+    let init_partial = INIT_SPLIT_ATTN_SLOTS
+        .saturating_mul(q_dim)
         .saturating_mul(size_of::<f32>());
-    extra_slots.saturating_mul(per_slot_bytes)
+    let init_meta = INIT_SPLIT_ATTN_SLOTS
+        .saturating_mul(num_attention_heads)
+        .saturating_mul(2 * size_of::<f32>());
+    let peak_partial_need = peak_slots
+        .saturating_mul(q_dim)
+        .saturating_mul(size_of::<f32>());
+    let peak_meta_need = peak_slots
+        .saturating_mul(num_attention_heads)
+        .saturating_mul(2 * size_of::<f32>());
+    let peak_partial = peak_partial_need
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    let peak_meta = peak_meta_need
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    peak_partial
+        .saturating_sub(init_partial)
+        .saturating_add(peak_meta.saturating_sub(init_meta))
 }
 
 #[cfg(test)]
@@ -5522,17 +5544,39 @@ mod tests {
 
     #[test]
     fn worst_case_split_attn_growth_accounts_for_decode_and_multirow_splits() {
-        // Single-row decode can still grow up to MAX_TENSOR_INT8_ATTENTION_SPLITS (128).
-        let per_slot = (4096 + 32 * 2) * size_of::<f32>();
+        let init_partial = INIT_SPLIT_ATTN_SLOTS * 4096 * size_of::<f32>();
+        let init_meta = INIT_SPLIT_ATTN_SLOTS * 32 * 2 * size_of::<f32>();
+
+        // Single-row decode grows up to MAX_TENSOR_INT8_ATTENTION_SPLITS (128).
+        let peak_p1 =
+            (MAX_TENSOR_INT8_ATTENTION_SPLITS * 4096 * size_of::<f32>()).next_power_of_two();
+        let peak_m1 =
+            (MAX_TENSOR_INT8_ATTENTION_SPLITS * 32 * 2 * size_of::<f32>()).next_power_of_two();
         assert_eq!(
             worst_case_split_attn_growth_bytes(1, 4096, 32, 128, 2048),
-            (MAX_TENSOR_INT8_ATTENTION_SPLITS - INIT_SPLIT_ATTN_SLOTS) * per_slot
+            (peak_p1 - init_partial) + (peak_m1 - init_meta)
         );
-        // Multi-row HD=128 / SWA=2048 caps at 32 splits per query row.
+
+        // Multi-row batched decode-split can reach 128 splits per row + power-of-two rounding.
+        let peak_p_batch =
+            (MAX_TENSOR_INT8_ATTENTION_SPLITS * 1024 * 4096 * size_of::<f32>()).next_power_of_two();
+        let peak_m_batch = (MAX_TENSOR_INT8_ATTENTION_SPLITS * 1024 * 32 * 2 * size_of::<f32>())
+            .next_power_of_two();
         assert_eq!(
             worst_case_split_attn_growth_bytes(1024, 4096, 32, 128, 2048),
-            (32 * 1024 - INIT_SPLIT_ATTN_SLOTS) * per_slot
+            (peak_p_batch - init_partial) + (peak_m_batch - init_meta)
         );
+
+        // Non-power-of-two row count rounds up to next power of two.
+        let peak_p3 =
+            (MAX_TENSOR_INT8_ATTENTION_SPLITS * 3 * 4096 * size_of::<f32>()).next_power_of_two();
+        let peak_m3 =
+            (MAX_TENSOR_INT8_ATTENTION_SPLITS * 3 * 32 * 2 * size_of::<f32>()).next_power_of_two();
+        assert_eq!(
+            worst_case_split_attn_growth_bytes(3, 4096, 32, 128, 2048),
+            (peak_p3 - init_partial) + (peak_m3 - init_meta)
+        );
+
         assert_eq!(
             worst_case_split_attn_growth_bytes(usize::MAX, 4096, 32, 128, 2048),
             usize::MAX
