@@ -3359,9 +3359,10 @@ impl MuseGlimmerResident {
     }
 
     fn fail_missing_prefill_session(lane: &mut PrefillLane, intake: &ContinuousIntake<'_>) {
-        debug_assert!(
-            false,
-            "PrefillLane session must remain present until the decode transition"
+        metal::log_error!(
+            metal::log::LogDomain::Engine,
+            model = MODEL_TYPE,
+            "prefill lane lost its session before decode transition"
         );
         let events = Arc::clone(&lane.job.events);
         lane.job.fail(GenerationError::Device(

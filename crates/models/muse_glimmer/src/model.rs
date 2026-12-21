@@ -69,7 +69,7 @@ use metal::nn::quant_tensor::{
     supports_attention_prefill_tensor_paged, tensor_split_attn_plan, tensor_split_decode_attn_plan,
     uses_attention_decode_tensor_paged_split, uses_attention_prefill_tensor_paged_split,
     uses_attention_prefill_tensor_paged_split_tree, MxuEpilogue, MxuGroupSize, MxuQ4Weight,
-    MxuSchedule, QUANT_TENSOR_KERNELS,
+    MxuSchedule, MAX_TENSOR_INT8_ATTENTION_SPLITS, QUANT_TENSOR_KERNELS,
 };
 use metal::nn::state_codec::{
     encode_state_codec_bf16_to_f32, encode_state_codec_f32_to_bf16, StateCodecShape,
@@ -856,7 +856,7 @@ impl MuseGlimmerScratch {
         let max_k = h.max(inter).max(q_dim);
         let padded_rows = q4_tensor_padded_rows(max_rows);
         let max_groups = max_k.div_ceil(64);
-        let init_splits = 32usize;
+        let init_splits = INIT_SPLIT_ATTN_SLOTS;
         let mlp_up_bytes =
             (max_rows.max(2) * inter * size_of::<f32>()).max(w4a8_codes_bytes(max_rows, inter));
 
@@ -951,11 +951,19 @@ impl MuseGlimmerScratch {
         })
     }
 
-    /// Peak byte footprint including lazy worst-case growth of `logits_raw` and
-    /// `logits_out` up to `max_rows * vocab_size` rows.
-    fn max_reserved_bytes(&self, vocab_size: usize) -> usize {
+    /// Peak byte footprint including lazy worst-case growth of both
+    /// `logits_raw`/`logits_out` and `split_partial`/`split_meta` up to
+    /// `max_rows` query tokens.
+    fn max_reserved_bytes(&self, tc: &crate::MuseGlimmerTextConfig) -> usize {
         self.allocated_bytes
-            .saturating_add(worst_case_logits_growth_bytes(self.max_rows, vocab_size))
+            .saturating_add(worst_case_logits_growth_bytes(self.max_rows, tc.vocab_size))
+            .saturating_add(worst_case_split_attn_growth_bytes(
+                self.max_rows,
+                tc.q_dim(),
+                tc.num_attention_heads,
+                tc.head_dim,
+                tc.sliding_window,
+            ))
     }
 
     fn ensure_logits(
@@ -1363,8 +1371,7 @@ impl MuseGlimmerModel {
         let pool_pages = if let Some(requested_pages) = options.kv_pool_pages {
             let page_bytes = kv_layout.slot_bytes().max(1);
             let working_set = device.recommended_max_working_set_bytes() as usize;
-            let reserved_bytes =
-                text_weight_bytes.saturating_add(scratch.max_reserved_bytes(tc.vocab_size));
+            let reserved_bytes = text_weight_bytes.saturating_add(scratch.max_reserved_bytes(tc));
             let headroom_bytes = working_set.saturating_sub(reserved_bytes) / 2;
             let max_safe_pages = (headroom_bytes / page_bytes).max(min_pages);
             requested_pages.clamp(min_pages, max_safe_pages)
@@ -5453,6 +5460,10 @@ pub fn rms_norm_fp16_accum_negative_control(x: &[f32], eps: f32) -> Vec<f32> {
 #[allow(dead_code)]
 fn _check_dtype_linked(_: Dtype) {}
 
+/// Initial split-attention scratch capacity (`split_partial` / `split_meta`)
+/// allocated up front before on-demand growth via `ensure_split_attn`.
+const INIT_SPLIT_ATTN_SLOTS: usize = 32;
+
 /// Extra bytes that lazy `logits_raw` + `logits_out` buffers can grow beyond
 /// their initial 1-row allocation when `ensure_logits` is called for up to
 /// `max_rows` tokens.
@@ -5461,6 +5472,34 @@ fn worst_case_logits_growth_bytes(max_rows: usize, vocab_size: usize) -> usize {
         .saturating_sub(1)
         .saturating_mul(vocab_size)
         .saturating_mul(2 * size_of::<f32>())
+}
+
+/// Extra bytes that lazy `split_partial` + `split_meta` buffers can grow
+/// beyond their initial `INIT_SPLIT_ATTN_SLOTS` allocation across single-row
+/// Split-KV decode (`<= MAX_TENSOR_INT8_ATTENTION_SPLITS`) and multi-row
+/// global/SWA split attention (up to `max_rows` query rows).
+fn worst_case_split_attn_growth_bytes(
+    max_rows: usize,
+    q_dim: usize,
+    num_attention_heads: usize,
+    head_dim: usize,
+    sliding_window: usize,
+) -> usize {
+    let global_multirow_cap = if head_dim == 256 {
+        MAX_TENSOR_INT8_ATTENTION_SPLITS
+    } else {
+        INIT_SPLIT_ATTN_SLOTS
+    };
+    let swa_multirow_cap = SWA_RING_MAX_SPLITS.min(sliding_window.div_ceil(64));
+    let multirow_splits = global_multirow_cap.max(swa_multirow_cap);
+    let peak_slots = multirow_splits
+        .saturating_mul(max_rows)
+        .max(MAX_TENSOR_INT8_ATTENTION_SPLITS);
+    let extra_slots = peak_slots.saturating_sub(INIT_SPLIT_ATTN_SLOTS);
+    let per_slot_bytes = q_dim
+        .saturating_add(num_attention_heads.saturating_mul(2))
+        .saturating_mul(size_of::<f32>());
+    extra_slots.saturating_mul(per_slot_bytes)
 }
 
 #[cfg(test)]
@@ -5477,6 +5516,25 @@ mod tests {
         );
         assert_eq!(
             worst_case_logits_growth_bytes(usize::MAX, 201_216),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn worst_case_split_attn_growth_accounts_for_decode_and_multirow_splits() {
+        // Single-row decode can still grow up to MAX_TENSOR_INT8_ATTENTION_SPLITS (128).
+        let per_slot = (4096 + 32 * 2) * size_of::<f32>();
+        assert_eq!(
+            worst_case_split_attn_growth_bytes(1, 4096, 32, 128, 2048),
+            (MAX_TENSOR_INT8_ATTENTION_SPLITS - INIT_SPLIT_ATTN_SLOTS) * per_slot
+        );
+        // Multi-row HD=128 / SWA=2048 caps at 32 splits per query row.
+        assert_eq!(
+            worst_case_split_attn_growth_bytes(1024, 4096, 32, 128, 2048),
+            (32 * 1024 - INIT_SPLIT_ATTN_SLOTS) * per_slot
+        );
+        assert_eq!(
+            worst_case_split_attn_growth_bytes(usize::MAX, 4096, 32, 128, 2048),
             usize::MAX
         );
     }
