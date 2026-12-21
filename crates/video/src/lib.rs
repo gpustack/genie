@@ -186,7 +186,8 @@ mod tests {
     use super::*;
 
     /// Generates a real H.264 MP4 or QuickTime MOV clip in memory via the
-    /// test-only AVAssetWriter helper (zero external ffmpeg binary).
+    /// test-only AVAssetWriter helper (zero external ffmpeg binary), serialized
+    /// across threads to avoid concurrent VideoToolbox/WindowServer contention.
     #[cfg(target_os = "macos")]
     fn make_valid_clip(
         is_mov: bool,
@@ -195,7 +196,9 @@ mod tests {
         frame_count: u32,
         fps: f64,
     ) -> Vec<u8> {
+        static WRITER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let _guard = WRITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ext = if is_mov { "mov" } else { "mp4" };
         let path = std::env::temp_dir().join(format!(
             "genie-video-fixture-{}-{}.{ext}",
@@ -207,6 +210,21 @@ mod tests {
         let bytes = fs::read(&path).expect("read generated fixture");
         let _ = fs::remove_file(&path);
         bytes
+    }
+
+    /// Cached 2.0-second 64x64 H.264 MP4 fixture (20 frames @ 10 fps) reused
+    /// across all MP4 tests so `AVAssetWriter` runs once per test process.
+    #[cfg(target_os = "macos")]
+    fn cached_mp4_clip() -> &'static [u8] {
+        static MP4: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        MP4.get_or_init(|| make_valid_clip(false, 64, 64, 20, 10.0))
+    }
+
+    /// Cached QuickTime MOV fixture reused so `AVAssetWriter` runs once per test process.
+    #[cfg(target_os = "macos")]
+    fn cached_mov_clip() -> &'static [u8] {
+        static MOV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        MOV.get_or_init(|| make_valid_clip(true, 64, 64, 8, 4.0))
     }
 
     /// Finds the first ISO-BMFF box with fourcc `target` inside `data` and
@@ -381,8 +399,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn decodes_valid_h264_mp4_and_quicktime_mov_with_2fps_sampling() {
         // 2.0-second 10 fps clip (20 source frames) sampled at 2.0 fps => ~4 frames.
-        let mp4 = make_valid_clip(false, 64, 64, 20, 10.0);
-        let decoded = decode_video_in_process(&mp4, &VideoDecodeLimits::default())
+        let mp4 = cached_mp4_clip();
+        let decoded = decode_video_in_process(mp4, &VideoDecodeLimits::default())
             .expect("valid H.264 MP4 must decode");
         assert_eq!((decoded.width, decoded.height), (64, 64));
         assert!(
@@ -412,12 +430,12 @@ mod tests {
         }
 
         // QuickTime MOV container.
-        let mov = make_valid_clip(true, 64, 64, 8, 4.0);
+        let mov = cached_mov_clip();
         assert_eq!(
-            sniff_container_format(&mov),
+            sniff_container_format(mov),
             Ok(VideoContainerFormat::QuickTime)
         );
-        let mov_decoded = decode_video_in_process(&mov, &VideoDecodeLimits::default())
+        let mov_decoded = decode_video_in_process(mov, &VideoDecodeLimits::default())
             .expect("valid QuickTime MOV must decode");
         assert_eq!((mov_decoded.width, mov_decoded.height), (64, 64));
         assert!(!mov_decoded.frames.is_empty());
@@ -426,11 +444,11 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn rejects_truncated_moov_corrupt_nal_and_zero_duration_clips() {
-        let valid_mp4 = make_valid_clip(false, 64, 64, 6, 6.0);
+        let valid_mp4 = cached_mp4_clip();
 
         // 1. Truncated moov box.
         let (moov_start, _, moov_end) =
-            find_box(&valid_mp4, b"moov").expect("valid MP4 must contain moov");
+            find_box(valid_mp4, b"moov").expect("valid MP4 must contain moov");
         let cut = moov_start + (moov_end - moov_start) / 2;
         let truncated_moov = &valid_mp4[..cut];
         let err = decode_video_in_process(truncated_moov, &VideoDecodeLimits::default())
@@ -441,7 +459,7 @@ mod tests {
         );
 
         // 2. Corrupt NAL payload inside mdat.
-        let mut corrupt_nal = valid_mp4.clone();
+        let mut corrupt_nal = valid_mp4.to_vec();
         let (_, mdat_payload, mdat_end) =
             find_box(&corrupt_nal, b"mdat").expect("valid MP4 must contain mdat");
         for byte in &mut corrupt_nal[mdat_payload..mdat_end] {
@@ -455,7 +473,7 @@ mod tests {
         );
 
         // 3. Zero-duration clip (mvhd/tkhd/mdhd/elst durations patched to 0).
-        let mut zero_dur = valid_mp4.clone();
+        let mut zero_dur = valid_mp4.to_vec();
         patch_box_durations(&mut zero_dur, 0);
         let err = decode_video_in_process(&zero_dur, &VideoDecodeLimits::default())
             .expect_err("zero-duration clip must be refused");
@@ -473,7 +491,7 @@ mod tests {
     fn refuses_tiny_byte_huge_duration_decompression_bomb_before_decode() {
         // Start from a tiny (~2-5 KiB) valid MP4 and patch its header duration
         // to ~3,500,000 seconds (~40 days at timescale 600).
-        let mut bomb = make_valid_clip(false, 64, 64, 4, 4.0);
+        let mut bomb = cached_mp4_clip().to_vec();
         assert!(
             bomb.len() < 64 * 1024,
             "bomb fixture should be tiny compressed bytes"
@@ -496,10 +514,10 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn enforces_per_request_decoded_byte_budget() {
-        let mp4 = make_valid_clip(false, 64, 64, 10, 5.0);
+        let mp4 = cached_mp4_clip();
         // One 64x64 RGB24 frame is 12,288 bytes; cap below 2 frames.
         let tight = VideoDecodeLimits::default().with_max_decoded_bytes(15_000);
-        let err = decode_video_in_process(&mp4, &tight)
+        let err = decode_video_in_process(mp4, &tight)
             .expect_err("tight decoded byte budget must reject multi-frame clip");
         assert!(
             matches!(err, VideoDecodeError::DecodedBytesExceeded { .. }),
