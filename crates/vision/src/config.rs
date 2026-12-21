@@ -115,6 +115,15 @@ impl VisionProcessorConfig {
     /// `max_frame_pixels`, `max_planned_area_pixels`, and `max_merged_tokens`
     /// from the supplied geometry so pixel ceilings always stay consistent with
     /// `patch_size`, `merge_size`, and `video_compression_ratio`.
+    ///
+    /// # Validation contract
+    ///
+    /// Because this constructor is `const fn` and cannot return `Result`,
+    /// invalid geometry (such as `video_compression_ratio == 0`, a non-perfect
+    /// square `video_compression_ratio` truncated by `isqrt`, or
+    /// `patch_temporal == 0`) is coerced only to keep arithmetic total. Callers
+    /// must run [`Self::validate`] before relying on derived pixel or token
+    /// bounds.
     #[allow(clippy::too_many_arguments)]
     pub const fn with_per_frame_budget(
         patch_size: u32,

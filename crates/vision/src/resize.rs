@@ -305,33 +305,7 @@ pub fn frame_size_with_config(
         // If one axis hit the `factor` floor on an extreme aspect ratio, clamp
         // the longer axis (and the shorter axis if needed) so the per-frame
         // compressed token cap always holds.
-        let mut h_tokens = u64::from(h_bar / factor);
-        let mut w_tokens = u64::from(w_bar / factor);
-        if h_tokens.saturating_mul(w_tokens) > frame_tokens {
-            if w_tokens >= h_tokens {
-                h_tokens = h_tokens.min(frame_tokens);
-                w_tokens = (frame_tokens / h_tokens).max(1);
-            } else {
-                w_tokens = w_tokens.min(frame_tokens);
-                h_tokens = (frame_tokens / w_tokens).max(1);
-            }
-            h_bar = u32::try_from(h_tokens.checked_mul(u64::from(factor)).ok_or(
-                LimitError::ArithmeticOverflow {
-                    quantity: "planned frame height",
-                },
-            )?)
-            .map_err(|_| LimitError::ArithmeticOverflow {
-                quantity: "planned frame height",
-            })?;
-            w_bar = u32::try_from(w_tokens.checked_mul(u64::from(factor)).ok_or(
-                LimitError::ArithmeticOverflow {
-                    quantity: "planned frame width",
-                },
-            )?)
-            .map_err(|_| LimitError::ArithmeticOverflow {
-                quantity: "planned frame width",
-            })?;
-        }
+        (h_bar, w_bar) = clamp_frame_tokens(h_bar, w_bar, frame_tokens, factor)?;
     } else if area < config.min_frame_pixels {
         let beta = (config.min_frame_pixels as f64 / pixels).sqrt();
         h_bar = snap_to_factor(
@@ -351,31 +325,7 @@ pub fn frame_size_with_config(
         // per-frame compressed token ceiling holds across both branches.
         let upscaled_area = area_of(h_bar, w_bar, "planned frame area")?;
         if upscaled_area > max_per_frame_pixels {
-            let mut h_tokens = u64::from(h_bar / factor).max(1);
-            let mut w_tokens = u64::from(w_bar / factor).max(1);
-            if w_tokens >= h_tokens {
-                h_tokens = h_tokens.min(frame_tokens);
-                w_tokens = (frame_tokens / h_tokens).max(1);
-            } else {
-                w_tokens = w_tokens.min(frame_tokens);
-                h_tokens = (frame_tokens / w_tokens).max(1);
-            }
-            h_bar = u32::try_from(h_tokens.checked_mul(u64::from(factor)).ok_or(
-                LimitError::ArithmeticOverflow {
-                    quantity: "planned frame height",
-                },
-            )?)
-            .map_err(|_| LimitError::ArithmeticOverflow {
-                quantity: "planned frame height",
-            })?;
-            w_bar = u32::try_from(w_tokens.checked_mul(u64::from(factor)).ok_or(
-                LimitError::ArithmeticOverflow {
-                    quantity: "planned frame width",
-                },
-            )?)
-            .map_err(|_| LimitError::ArithmeticOverflow {
-                quantity: "planned frame width",
-            })?;
+            (h_bar, w_bar) = clamp_frame_tokens(h_bar, w_bar, frame_tokens, factor)?;
         }
     }
 
@@ -383,6 +333,45 @@ pub fn frame_size_with_config(
         height: h_bar,
         width: w_bar,
     })
+}
+
+/// Clamps `(h_bar, w_bar)` down to multiples of `factor` whose compressed
+/// factor-grid token product stays within `frame_tokens`.
+fn clamp_frame_tokens(
+    h_bar: u32,
+    w_bar: u32,
+    frame_tokens: u64,
+    factor: u32,
+) -> Result<(u32, u32), LimitError> {
+    let mut h_tokens = u64::from(h_bar / factor).max(1);
+    let mut w_tokens = u64::from(w_bar / factor).max(1);
+    if h_tokens.saturating_mul(w_tokens) <= frame_tokens {
+        return Ok((h_bar, w_bar));
+    }
+    if w_tokens >= h_tokens {
+        h_tokens = h_tokens.min(frame_tokens);
+        w_tokens = (frame_tokens / h_tokens).max(1);
+    } else {
+        w_tokens = w_tokens.min(frame_tokens);
+        h_tokens = (frame_tokens / w_tokens).max(1);
+    }
+    let h_clamped = u32::try_from(h_tokens.checked_mul(u64::from(factor)).ok_or(
+        LimitError::ArithmeticOverflow {
+            quantity: "planned frame height",
+        },
+    )?)
+    .map_err(|_| LimitError::ArithmeticOverflow {
+        quantity: "planned frame height",
+    })?;
+    let w_clamped = u32::try_from(w_tokens.checked_mul(u64::from(factor)).ok_or(
+        LimitError::ArithmeticOverflow {
+            quantity: "planned frame width",
+        },
+    )?)
+    .map_err(|_| LimitError::ArithmeticOverflow {
+        quantity: "planned frame width",
+    })?;
+    Ok((h_clamped, w_clamped))
 }
 
 /// The frame-sequence resize.
@@ -938,12 +927,19 @@ mod tests {
             14, 2, 2, 4, 4_096, 4, 2.0, 600,
         );
         cfg.max_aspect_ratio = 200;
-        // Extreme aspect ratio downscale must stay within `frame_tokens = 4`.
-        let down = frame_size_with_config(&cfg, 200, 20_000, 1).expect("downscale");
+        // Extreme aspect ratio downscale must stay within `frame_tokens = 4`
+        // for both portrait and landscape orientations.
         let factor = cfg.video_factor().expect("video_factor");
+        let down_portrait = frame_size_with_config(&cfg, 1, 200, 20_000).expect("downscale");
         assert!(
-            u64::from(down.height / factor) * u64::from(down.width / factor) <= 4,
-            "downscale exceeded frame_tokens: {down:?}"
+            u64::from(down_portrait.height / factor) * u64::from(down_portrait.width / factor) <= 4,
+            "portrait downscale exceeded frame_tokens: {down_portrait:?}"
+        );
+        let down_landscape = frame_size_with_config(&cfg, 1, 20_000, 200).expect("downscale");
+        assert!(
+            u64::from(down_landscape.height / factor) * u64::from(down_landscape.width / factor)
+                <= 4,
+            "landscape downscale exceeded frame_tokens: {down_landscape:?}"
         );
 
         // Upscale where `min_frame_pixels == max_per_frame_pixels` must not overshoot after Ceil.
@@ -952,7 +948,7 @@ mod tests {
         );
         let max_per_frame = 4 * u64::from(factor) * u64::from(factor);
         tight.min_frame_pixels = max_per_frame;
-        let up = frame_size_with_config(&tight, 70, 90, 1).expect("upscale");
+        let up = frame_size_with_config(&tight, 1, 70, 90).expect("upscale");
         assert!(
             u64::from(up.height / factor) * u64::from(up.width / factor) <= 4,
             "upscale exceeded frame_tokens after Ceil snap: {up:?}"
