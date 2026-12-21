@@ -430,7 +430,7 @@ impl MuseGlimmerCapturePlan {
         row_offset: usize,
         kept_indices: &[u32],
     ) -> Result<(), GpuError> {
-        if kept_indices.len() <= 1 || is_identity_prefix(kept_indices) {
+        if is_identity_prefix(kept_indices) {
             return Ok(());
         }
         let path: Vec<usize> = kept_indices.iter().map(|&r| r as usize).collect();
@@ -809,6 +809,11 @@ struct FullAttnKvLane<'a> {
     depths: Option<Buffer>,
 }
 
+struct LogitsScratch {
+    raw: Buffer,
+    out: Buffer,
+}
+
 struct MuseGlimmerScratch {
     max_rows: usize,
     tokens: Buffer,
@@ -826,13 +831,13 @@ struct MuseGlimmerScratch {
     mlp_gate: Buffer,
     mlp_up: Buffer,
     mlp_mid_scales: Buffer,
-    logits_raw: Buffer,
-    logits_out: Buffer,
+    logits: Mutex<LogitsScratch>,
     split_attn: Mutex<SplitAttnScratch>,
     linear_act: Buffer,
     linear_skinny_row_sums: Buffer,
     linear_w4a8_codes: Buffer,
     linear_mxu_or_w4a8_scales: Buffer,
+    allocated_bytes: usize,
 }
 
 impl MuseGlimmerScratch {
@@ -855,40 +860,121 @@ impl MuseGlimmerScratch {
         let mlp_up_bytes =
             (max_rows.max(2) * inter * size_of::<f32>()).max(w4a8_codes_bytes(max_rows, inter));
 
+        // Lazily start logit scratch at 1 row (serving `LogitMode::LastToken` uses ~1.6 MiB
+        // instead of `max_rows * vocab * 8` ~1.66 GiB on 30B) and grow on demand for multi-row
+        // speculative verify / `LogitMode::AllTokens`.
+        let init_logits_bytes = vocab * size_of::<f32>();
+        let logits_raw = device.buffer(init_logits_bytes)?;
+        let logits_out = device.buffer(init_logits_bytes)?;
+        let tokens = device.buffer(max_rows * size_of::<u32>())?;
+        let positions = device.buffer(max_rows * size_of::<u32>())?;
+        let depths = device.buffer(max_rows.max(64) * size_of::<u32>())?;
+        let residual_x = device.buffer(max_rows * h * size_of::<f32>())?;
+        let normed = device.buffer(max_rows * h * size_of::<f32>())?;
+        let sub_out = device.buffer(max_rows * h * size_of::<f32>())?;
+        // Extra +1 row padding allows offset buffer views at `k_off`, `v_off`, `gate_off`
+        // to satisfy `tokens * qkvg_dim * 4` byte-length checks with zero split copies.
+        let qkvg_out = device.buffer((max_rows + 1) * qkvg_dim * size_of::<f32>())?;
+        let q_contig = device.buffer(max_rows * q_dim * size_of::<f32>())?;
+        let k_fallback = device.buffer(max_rows * 2 * kv_dim * size_of::<f32>())?;
+        let v_fallback = device.buffer(max_rows * kv_dim * size_of::<f32>())?;
+        let gate_fallback = device.buffer(max_rows * q_dim * size_of::<f32>())?;
+        let attn_out = device.buffer(max_rows * q_dim * size_of::<f32>())?;
+        let mlp_gate = device.buffer(max_rows.max(2) * inter * size_of::<f32>())?;
+        let mlp_up = device.buffer(mlp_up_bytes)?;
+        let mlp_mid_scales = device.buffer(w4a8_scales_bytes(max_rows, inter).max(64))?;
+        let split_partial = device.buffer(init_splits * q_dim * size_of::<f32>())?;
+        let split_meta =
+            device.buffer(init_splits * tc.num_attention_heads * 2 * size_of::<f32>())?;
+        let linear_act = device.buffer(padded_rows * max_k * size_of::<f32>())?;
+        let linear_skinny_row_sums = device.buffer(max_rows * max_groups * size_of::<f32>())?;
+        let linear_w4a8_codes =
+            device.buffer(w4a8_codes_bytes(max_rows, max_k).max(padded_rows * max_k))?;
+        let linear_mxu_or_w4a8_scales = device.buffer(
+            w4a8_scales_bytes(max_rows, max_k).max(padded_rows * max_groups * 2 * size_of::<f32>()),
+        )?;
+
+        let allocated_bytes = tokens.len()
+            + positions.len()
+            + depths.len()
+            + residual_x.len()
+            + normed.len()
+            + sub_out.len()
+            + qkvg_out.len()
+            + q_contig.len()
+            + k_fallback.len()
+            + v_fallback.len()
+            + gate_fallback.len()
+            + attn_out.len()
+            + mlp_gate.len()
+            + mlp_up.len()
+            + mlp_mid_scales.len()
+            + logits_raw.len()
+            + logits_out.len()
+            + split_partial.len()
+            + split_meta.len()
+            + linear_act.len()
+            + linear_skinny_row_sums.len()
+            + linear_w4a8_codes.len()
+            + linear_mxu_or_w4a8_scales.len();
+
         Ok(Self {
             max_rows,
-            tokens: device.buffer(max_rows * size_of::<u32>())?,
-            positions: device.buffer(max_rows * size_of::<u32>())?,
-            depths: device.buffer(max_rows.max(64) * size_of::<u32>())?,
-            residual_x: device.buffer(max_rows * h * size_of::<f32>())?,
-            normed: device.buffer(max_rows * h * size_of::<f32>())?,
-            sub_out: device.buffer(max_rows * h * size_of::<f32>())?,
-            // Extra +1 row padding allows offset buffer views at `k_off`, `v_off`, `gate_off`
-            // to satisfy `tokens * qkvg_dim * 4` byte-length checks with zero split copies.
-            qkvg_out: device.buffer((max_rows + 1) * qkvg_dim * size_of::<f32>())?,
-            q_contig: device.buffer(max_rows * q_dim * size_of::<f32>())?,
-            k_fallback: device.buffer(max_rows * 2 * kv_dim * size_of::<f32>())?,
-            v_fallback: device.buffer(max_rows * kv_dim * size_of::<f32>())?,
-            gate_fallback: device.buffer(max_rows * q_dim * size_of::<f32>())?,
-            attn_out: device.buffer(max_rows * q_dim * size_of::<f32>())?,
-            mlp_gate: device.buffer(max_rows.max(2) * inter * size_of::<f32>())?,
-            mlp_up: device.buffer(mlp_up_bytes)?,
-            mlp_mid_scales: device.buffer(w4a8_scales_bytes(max_rows, inter).max(64))?,
-            logits_raw: device.buffer(max_rows * vocab * size_of::<f32>())?,
-            logits_out: device.buffer(max_rows * vocab * size_of::<f32>())?,
-            split_attn: Mutex::new(SplitAttnScratch {
-                partial: device.buffer(init_splits * q_dim * size_of::<f32>())?,
-                meta: device.buffer(init_splits * tc.num_attention_heads * 2 * size_of::<f32>())?,
+            tokens,
+            positions,
+            depths,
+            residual_x,
+            normed,
+            sub_out,
+            qkvg_out,
+            q_contig,
+            k_fallback,
+            v_fallback,
+            gate_fallback,
+            attn_out,
+            mlp_gate,
+            mlp_up,
+            mlp_mid_scales,
+            logits: Mutex::new(LogitsScratch {
+                raw: logits_raw,
+                out: logits_out,
             }),
-            linear_act: device.buffer(padded_rows * max_k * size_of::<f32>())?,
-            linear_skinny_row_sums: device.buffer(max_rows * max_groups * size_of::<f32>())?,
-            linear_w4a8_codes: device
-                .buffer(w4a8_codes_bytes(max_rows, max_k).max(padded_rows * max_k))?,
-            linear_mxu_or_w4a8_scales: device.buffer(
-                w4a8_scales_bytes(max_rows, max_k)
-                    .max(padded_rows * max_groups * 2 * size_of::<f32>()),
-            )?,
+            split_attn: Mutex::new(SplitAttnScratch {
+                partial: split_partial,
+                meta: split_meta,
+            }),
+            linear_act,
+            linear_skinny_row_sums,
+            linear_w4a8_codes,
+            linear_mxu_or_w4a8_scales,
+            allocated_bytes,
         })
+    }
+
+    fn ensure_logits(
+        &self,
+        device: &Device,
+        need_bytes: usize,
+    ) -> Result<(Buffer, Buffer), GpuError> {
+        let mut guard = self
+            .logits
+            .lock()
+            .map_err(|_| GpuError::Encode("logits scratch mutex poisoned".into()))?;
+        if guard.raw.len() < need_bytes {
+            guard.raw = device.buffer(need_bytes)?;
+        }
+        if guard.out.len() < need_bytes {
+            guard.out = device.buffer(need_bytes)?;
+        }
+        Ok((guard.raw.clone(), guard.out.clone()))
+    }
+
+    fn logits_out_buffer(&self) -> Result<Buffer, GpuError> {
+        let guard = self
+            .logits
+            .lock()
+            .map_err(|_| GpuError::Encode("logits scratch mutex poisoned".into()))?;
+        Ok(guard.out.clone())
     }
 
     fn linear_scratch(&self) -> LinearScratch<'_> {
@@ -949,6 +1035,12 @@ pub struct MuseGlimmerVerifyLane<'a> {
 }
 
 /// GPU-resident `muse_glimmer` multimodal inference model.
+/// GPU-resident Muse Glimmer 1.5 model.
+///
+/// **Threading contract (`Send + !Sync`)**: forward entry points mutate shared
+/// GPU scratch buffers via `&self`. `MuseGlimmerModel` may be moved to a
+/// dedicated resident thread (`Send`), and must be serialized by callers
+/// (single thread or external `Mutex`), never shared lock-free across threads.
 pub struct MuseGlimmerModel {
     device: Device,
     config: MuseGlimmerConfig,
@@ -968,6 +1060,7 @@ pub struct MuseGlimmerModel {
     text_weight_bytes: usize,
     pread_loaded_tensors: usize,
     mxu_only_q4: bool,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
 impl MuseGlimmerModel {
@@ -1246,6 +1339,8 @@ impl MuseGlimmerModel {
             (None, None)
         };
 
+        let scratch = MuseGlimmerScratch::allocate(&device, &config, options.max_batch_tokens)?;
+
         // Split KV: KvPagePool holds ONLY the 13 global NoPE layers (not all 52 layers!).
         let global_layers = tc.global_layer_count();
         let kv_layout = KvPoolLayout::new(
@@ -1256,20 +1351,19 @@ impl MuseGlimmerModel {
             tc.head_dim,
         )?;
         // Reserve capacity for max_context plus headroom for snapshots / concurrent sessions,
-        // honoring explicit `kv_pool_pages` (capped to post-weight UMA headroom when set).
+        // honoring explicit `kv_pool_pages` (capped to post-weight & post-scratch UMA headroom).
         let min_pages = options.max_context.div_ceil(options.page_size).max(1) + 4;
         let pool_pages = if let Some(requested_pages) = options.kv_pool_pages {
             let page_bytes = kv_layout.slot_bytes().max(1);
             let working_set = device.recommended_max_working_set_bytes() as usize;
-            let headroom_bytes = working_set.saturating_sub(text_weight_bytes) / 2;
+            let reserved_bytes = text_weight_bytes.saturating_add(scratch.allocated_bytes);
+            let headroom_bytes = working_set.saturating_sub(reserved_bytes) / 2;
             let max_safe_pages = (headroom_bytes / page_bytes).max(min_pages);
             requested_pages.clamp(min_pages, max_safe_pages)
         } else {
             min_pages
         };
         let kv_pool = KvPagePool::new(&device, kv_layout, pool_pages)?;
-
-        let scratch = MuseGlimmerScratch::allocate(&device, &config, options.max_batch_tokens)?;
 
         Ok(Self {
             device,
@@ -1290,6 +1384,7 @@ impl MuseGlimmerModel {
             text_weight_bytes,
             pread_loaded_tensors,
             mxu_only_q4,
+            _not_sync: std::marker::PhantomData,
         })
     }
 
@@ -1432,7 +1527,7 @@ impl MuseGlimmerModel {
         if out_rows == 0 {
             return Ok(Vec::new());
         }
-        let bytes = self.scratch.logits_out.read_range(
+        let bytes = self.scratch.logits_out_buffer()?.read_range(
             0,
             out_rows * self.config.text_config.vocab_size * size_of::<f32>(),
         )?;
@@ -1576,7 +1671,7 @@ impl MuseGlimmerModel {
             capture,
             |_enc, _logits| Ok(()),
         )?;
-        let bytes = self.scratch.logits_out.read_range(
+        let bytes = self.scratch.logits_out_buffer()?.read_range(
             0,
             out_rows * self.config.text_config.vocab_size * size_of::<f32>(),
         )?;
@@ -1635,8 +1730,10 @@ impl MuseGlimmerModel {
             )?;
             self.encode_layer_mlp_pure_gpu(&enc, i, layer, rows, capture)?;
         }
-        let out_rows = self.encode_final_logits(&enc, rows, LogitMode::AllTokens)?;
-        with_logits(&enc, &self.scratch.logits_out)?;
+        let (out_rows, logits_out) = self.encode_final_logits(&enc, rows, LogitMode::AllTokens)?;
+        if let Some(logits_out) = logits_out.as_ref() {
+            with_logits(&enc, logits_out)?;
+        }
         enc.finish()?;
 
         session.seq_len = start_pos + rows;
@@ -1655,7 +1752,7 @@ impl MuseGlimmerModel {
             return Ok(Vec::new());
         }
         self.forward_decode_batch_with(lanes, capture, |_enc, _logits| Ok(()))?;
-        let bytes = self.scratch.logits_out.read_range(
+        let bytes = self.scratch.logits_out_buffer()?.read_range(
             0,
             rows * self.config.text_config.vocab_size * size_of::<f32>(),
         )?;
@@ -1718,8 +1815,10 @@ impl MuseGlimmerModel {
             self.encode_layer_attn_decode_batch(&enc, layer, lanes, &start_positions)?;
             self.encode_layer_mlp_pure_gpu(&enc, i, layer, rows, capture)?;
         }
-        let _ = self.encode_final_logits(&enc, rows, LogitMode::AllTokens)?;
-        with_logits(&enc, &self.scratch.logits_out)?;
+        let (_, logits_out) = self.encode_final_logits(&enc, rows, LogitMode::AllTokens)?;
+        if let Some(logits_out) = logits_out.as_ref() {
+            with_logits(&enc, logits_out)?;
+        }
         enc.finish()?;
 
         for ((session, _), pos) in lanes.iter_mut().zip(start_positions) {
@@ -1837,8 +1936,10 @@ impl MuseGlimmerModel {
             )?;
             self.encode_layer_mlp_pure_gpu(&enc, i, layer, total_rows, capture)?;
         }
-        let _ = self.encode_final_logits(&enc, total_rows, LogitMode::AllTokens)?;
-        with_logits(&enc, &self.scratch.logits_out)?;
+        let (_, logits_out) = self.encode_final_logits(&enc, total_rows, LogitMode::AllTokens)?;
+        if let Some(logits_out) = logits_out.as_ref() {
+            with_logits(&enc, logits_out)?;
+        }
         let ticket = enc.commit_async()?;
 
         // Launch optional overlapping CB2 tail (e.g. DFlash-2 draft_ahead) BEFORE blocking on CB1!
@@ -2147,14 +2248,23 @@ impl MuseGlimmerModel {
             )?;
             prep.finish()?;
 
+            // Overwrite only the injected vision row slices directly in unified memory
+            // without reading the entire `rows * hidden_size` buffer back to the host.
             let row_bytes = tc.hidden_size * size_of::<f32>();
-            let mut host_x = self.scratch.residual_x.read_range(0, rows * row_bytes)?;
-            for (v_idx, &row_pos) in vis.token_positions.iter().enumerate() {
-                let src = &vis.embeddings[v_idx * tc.hidden_size..(v_idx + 1) * tc.hidden_size];
-                let dst_off = row_pos * row_bytes;
-                host_x[dst_off..dst_off + row_bytes].copy_from_slice(&f32_slice_to_bytes(src));
+            let mut residual_x = self.scratch.residual_x.clone();
+            let mut idx = 0usize;
+            while idx < vis.token_positions.len() {
+                let start_row = vis.token_positions[idx];
+                let mut end_idx = idx + 1;
+                while end_idx < vis.token_positions.len()
+                    && vis.token_positions[end_idx] == start_row + (end_idx - idx)
+                {
+                    end_idx += 1;
+                }
+                let src = &vis.embeddings[idx * tc.hidden_size..end_idx * tc.hidden_size];
+                residual_x.write_range(start_row * row_bytes, &f32_slice_to_bytes(src))?;
+                idx = end_idx;
             }
-            self.scratch.residual_x.clone().write_range(0, &host_x)?;
 
             let enc = self.device.encode()?;
             // Single weightless FP32 token RMSNorm over BOTH text and injected vision rows!
@@ -2202,9 +2312,9 @@ impl MuseGlimmerModel {
             self.encode_layer_mlp_pure_gpu(&enc, i, layer, rows, capture)?;
         }
 
-        let out_rows = self.encode_final_logits(&enc, rows, logit_mode)?;
-        if out_rows > 0 {
-            with_logits(&enc, &self.scratch.logits_out)?;
+        let (out_rows, logits_out) = self.encode_final_logits(&enc, rows, logit_mode)?;
+        if let Some(logits_out) = logits_out.as_ref() {
+            with_logits(&enc, logits_out)?;
         }
         enc.finish()?;
         Ok(out_rows)
@@ -2253,22 +2363,25 @@ impl MuseGlimmerModel {
             .map_err(|e| AneFfnError::new(e.to_string()))?;
             prep.finish().map_err(|e| AneFfnError::new(e.to_string()))?;
 
+            // Overwrite only the injected vision row slices directly in unified memory
+            // without reading the entire `rows * hidden_size` buffer back to the host.
             let row_bytes = tc.hidden_size * size_of::<f32>();
-            let mut host_x = self
-                .scratch
-                .residual_x
-                .read_range(0, rows * row_bytes)
-                .map_err(|e| AneFfnError::new(e.to_string()))?;
-            for (v_idx, &row_pos) in vis.token_positions.iter().enumerate() {
-                let src = &vis.embeddings[v_idx * tc.hidden_size..(v_idx + 1) * tc.hidden_size];
-                let dst_off = row_pos * row_bytes;
-                host_x[dst_off..dst_off + row_bytes].copy_from_slice(&f32_slice_to_bytes(src));
+            let mut residual_x = self.scratch.residual_x.clone();
+            let mut idx = 0usize;
+            while idx < vis.token_positions.len() {
+                let start_row = vis.token_positions[idx];
+                let mut end_idx = idx + 1;
+                while end_idx < vis.token_positions.len()
+                    && vis.token_positions[end_idx] == start_row + (end_idx - idx)
+                {
+                    end_idx += 1;
+                }
+                let src = &vis.embeddings[idx * tc.hidden_size..end_idx * tc.hidden_size];
+                residual_x
+                    .write_range(start_row * row_bytes, &f32_slice_to_bytes(src))
+                    .map_err(|e| AneFfnError::new(e.to_string()))?;
+                idx = end_idx;
             }
-            self.scratch
-                .residual_x
-                .clone()
-                .write_range(0, &host_x)
-                .map_err(|e| AneFfnError::new(e.to_string()))?;
 
             let enc = self
                 .device
@@ -2435,12 +2548,11 @@ impl MuseGlimmerModel {
                 .is_some_and(|next| next.qkvg.accepts_raw_f16(&enc, rows));
         }
 
-        let out_rows = self
+        let (out_rows, logits_out) = self
             .encode_final_logits(&enc, rows, logit_mode)
             .map_err(|e| AneFfnError::new(e.to_string()))?;
-        if out_rows > 0 {
-            with_logits(&enc, &self.scratch.logits_out)
-                .map_err(|e| AneFfnError::new(e.to_string()))?;
+        if let Some(logits_out) = logits_out.as_ref() {
+            with_logits(&enc, logits_out).map_err(|e| AneFfnError::new(e.to_string()))?;
         }
         let deferred = enc
             .finish_deferred()
@@ -4613,10 +4725,10 @@ impl MuseGlimmerModel {
         enc: &Encoder<'_>,
         rows: usize,
         logit_mode: LogitMode,
-    ) -> Result<usize, GpuError> {
+    ) -> Result<(usize, Option<Buffer>), GpuError> {
         let tc = &self.config.text_config;
         let (norm_src, out_rows) = match logit_mode {
-            LogitMode::None => return Ok(0),
+            LogitMode::None => return Ok((0, None)),
             LogitMode::AllTokens => (self.scratch.residual_x.clone(), rows),
             LogitMode::LastToken => {
                 let row_bytes = tc.hidden_size * size_of::<f32>();
@@ -4627,6 +4739,9 @@ impl MuseGlimmerModel {
                 (view, 1)
             }
         };
+        let (logits_raw, logits_out) = self
+            .scratch
+            .ensure_logits(&self.device, out_rows * tc.vocab_size * size_of::<f32>())?;
 
         // Final norm is ALWAYS unshifted (`model.language_model.norm.weight`, `eps = 1e-5`).
         if weight_accepts_raw_f16(enc, &self.lm_head, out_rows) {
@@ -4649,7 +4764,7 @@ impl MuseGlimmerModel {
                 &self.lm_head,
                 true,
                 &self.scratch.normed,
-                &self.scratch.logits_raw,
+                &logits_raw,
             )?;
         } else {
             encode_rmsnorm(
@@ -4666,19 +4781,19 @@ impl MuseGlimmerModel {
                 LinearParams::f32_out(out_rows, tc.vocab_size, tc.hidden_size),
                 &self.scratch.normed,
                 self.lm_head.as_linear_weight(),
-                &self.scratch.logits_raw,
+                &logits_raw,
                 self.scratch.linear_scratch(),
             )?;
         }
         encode_logit_scale_softcap_f32(
             enc,
-            &self.scratch.logits_raw,
-            &self.scratch.logits_out,
+            &logits_raw,
+            &logits_out,
             out_rows * tc.vocab_size,
             tc.output_multiplier,
             tc.final_logit_softcapping,
         )?;
-        Ok(out_rows)
+        Ok((out_rows, Some(logits_out)))
     }
 }
 
@@ -4991,6 +5106,11 @@ impl MuseGlimmerCpuModel {
         // 1. Raw embed lookup + optional vision scatter + single weightless token RMSNorm.
         let mut x = vec![0.0f64; rows * h];
         for (r, &tid) in token_ids.iter().enumerate() {
+            assert!(
+                (tid as usize) < tc.vocab_size,
+                "MuseGlimmerCpuModel::forward token id {tid} out of range for vocab_size {}",
+                tc.vocab_size
+            );
             let src = &self.embed_tokens[tid as usize * h..(tid as usize + 1) * h];
             for d in 0..h {
                 x[r * h + d] = f64::from(src[d]);

@@ -651,15 +651,14 @@ impl Default for RenderOptions {
 /// Compiled Muse Glimmer Jinja chat template.
 #[derive(Debug, Clone)]
 pub struct MuseGlimmerChatTemplate {
-    source: String,
+    env: std::sync::Arc<Environment<'static>>,
 }
 
 impl MuseGlimmerChatTemplate {
     /// Construct the built-in upstream Muse Glimmer 1.5 chat template.
     pub fn default_template() -> Self {
-        Self {
-            source: DEFAULT_MUSE_GLIMMER_CHAT_TEMPLATE.to_string(),
-        }
+        Self::from_source(DEFAULT_MUSE_GLIMMER_CHAT_TEMPLATE)
+            .expect("built-in Muse Glimmer chat template must compile")
     }
 
     /// Parse and validate a Jinja template source, stripping HF-only `{% generation %}` tags.
@@ -669,7 +668,9 @@ impl MuseGlimmerChatTemplate {
         let _ = env
             .get_template("chat")
             .map_err(|err| ChatError::Template(err.to_string()))?;
-        Ok(Self { source: cleaned })
+        Ok(Self {
+            env: std::sync::Arc::new(env),
+        })
     }
 
     /// Load `chat_template.jinja` or `tokenizer_config.json` from `dir`, falling back to built-in.
@@ -704,8 +705,8 @@ impl MuseGlimmerChatTemplate {
         messages: &[ChatMessage],
         options: &RenderOptions,
     ) -> Result<String, ChatError> {
-        let env = build_jinja_env(&self.source)?;
-        let tmpl = env
+        let tmpl = self
+            .env
             .get_template("chat")
             .map_err(|err| ChatError::Template(err.to_string()))?;
         let msg_values: Vec<JsonValue> =
@@ -1189,9 +1190,12 @@ impl MuseGlimmerTokenizer {
                 } else {
                     for ch in sub.chars() {
                         let single = ch.to_string();
-                        if let Some(&id) = self.vocab.get(&single) {
-                            out.push(id);
-                        }
+                        let Some(&id) = self.vocab.get(&single) else {
+                            return Err(ChatError::TokenizerFormat(format!(
+                                "byte-level BPE token '{single}' has no vocab entry"
+                            )));
+                        };
+                        out.push(id);
                     }
                 }
             }

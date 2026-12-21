@@ -232,6 +232,10 @@ impl MuseGlimmerQuantizationConfig {
                         group_size: ov_group,
                     }),
                 );
+            } else {
+                return Err(MuseGlimmerConfigError::Invalid(format!(
+                    "quantization override '{k}' must be false or an object, got {v}"
+                )));
             }
         }
 
@@ -632,12 +636,21 @@ impl MuseGlimmerVisionConfig {
 
     /// Build a matching `vision::VisionProcessorConfig` for preprocessing.
     pub fn processor_config(&self) -> VisionProcessorConfig {
-        let mut cfg = VisionProcessorConfig::muse_glimmer();
-        cfg.patch_size = self.patch_size as u32;
-        cfg.merge_size = self.merge_size as u32;
-        cfg.patch_temporal = self.patch_temporal as u32;
-        cfg.video_compression_ratio = self.video_compression_ratio as u32;
-        cfg
+        const MUSE_GLIMMER_MAX_IMAGE_TOKENS: u64 = 4_096;
+        const MUSE_GLIMMER_FRAME_TOKENS: u64 = 256;
+        const MUSE_GLIMMER_FPS: f64 = 2.0;
+        const MUSE_GLIMMER_MAX_FRAMES: u64 = 600;
+
+        VisionProcessorConfig::with_per_frame_budget(
+            self.patch_size as u32,
+            self.merge_size as u32,
+            self.patch_temporal as u32,
+            self.video_compression_ratio as u32,
+            MUSE_GLIMMER_MAX_IMAGE_TOKENS,
+            MUSE_GLIMMER_FRAME_TOKENS,
+            MUSE_GLIMMER_FPS,
+            MUSE_GLIMMER_MAX_FRAMES,
+        )
     }
 
     /// Validate all structural and numerical invariants of `vision_config`.
@@ -844,12 +857,22 @@ impl MuseGlimmerConfig {
         let image_token_id = root
             .get("image_token_id")
             .and_then(JsonValue::as_u64)
-            .map(|v| v as u32)
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    MuseGlimmerConfigError::Invalid(format!("image_token_id {v} exceeds u32 range"))
+                })
+            })
+            .transpose()?
             .unwrap_or(DEFAULT_IMAGE_TOKEN_ID);
         let video_token_id = root
             .get("video_token_id")
             .and_then(JsonValue::as_u64)
-            .map(|v| v as u32)
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    MuseGlimmerConfigError::Invalid(format!("video_token_id {v} exceeds u32 range"))
+                })
+            })
+            .transpose()?
             .unwrap_or(DEFAULT_VIDEO_TOKEN_ID);
 
         let default_out_hidden = vision_config
@@ -858,12 +881,26 @@ impl MuseGlimmerConfig {
         let out_hidden_size = root
             .get("out_hidden_size")
             .and_then(JsonValue::as_u64)
-            .map(|v| v as usize)
+            .map(|v| {
+                usize::try_from(v).map_err(|_| {
+                    MuseGlimmerConfigError::Invalid(format!(
+                        "out_hidden_size {v} exceeds usize range"
+                    ))
+                })
+            })
+            .transpose()?
             .unwrap_or(default_out_hidden);
         let projector_hidden_size = root
             .get("projector_hidden_size")
             .and_then(JsonValue::as_u64)
-            .map(|v| v as usize)
+            .map(|v| {
+                usize::try_from(v).map_err(|_| {
+                    MuseGlimmerConfigError::Invalid(format!(
+                        "projector_hidden_size {v} exceeds usize range"
+                    ))
+                })
+            })
+            .transpose()?
             .unwrap_or(4096);
         let projector_hidden_act = root
             .get("projector_hidden_act")
@@ -1414,5 +1451,20 @@ mod tests {
         .expect("write gen");
         assert!(MuseGlimmerConfig::from_dir(dir.path()).is_err());
         assert!(is_muse_glimmer_directory(dir.path()));
+
+        // Malformed quantization override (`true` instead of `false` or object) is rejected.
+        let mut bad_quant = upstream_30b_config_json();
+        bad_quant["quantization"] = json!({
+            "bits": 4,
+            "group_size": 64,
+            "mode": "affine",
+            "model.language_model.lm_head": true
+        });
+        assert!(MuseGlimmerConfig::parse_json(&bad_quant.to_string()).is_err());
+
+        // Out-of-u32 image_token_id / video_token_id are rejected instead of truncated.
+        let mut bad_img = upstream_30b_config_json();
+        bad_img["image_token_id"] = json!(u64::from(u32::MAX) + 1);
+        assert!(MuseGlimmerConfig::parse_json(&bad_img.to_string()).is_err());
     }
 }
