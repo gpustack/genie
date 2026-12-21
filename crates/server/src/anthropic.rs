@@ -1298,11 +1298,13 @@ fn parse_output_config_effort(
     }
 }
 
-/// Deterministic, tokenizer-free input token estimate for `/v1/messages/count_tokens`
-/// and `message_start` SSE usage headers.
+/// Deterministic, tokenizer- and video-decoder-free input token estimate for
+/// `/v1/messages/count_tokens` and `message_start` SSE usage headers.
 ///
 /// Counts UTF-8 bytes across message roles/content/tool calls and tool schemas at
-/// ~4 bytes per token plus small framing overhead per message and tool.
+/// ~4 bytes per token plus small framing overhead per message and tool. Pending
+/// video placeholders are counted as a fast lower-bound proxy (`256` tokens per
+/// video) without running out-of-process AVFoundation decoding.
 pub fn estimate_input_tokens(messages: &[Message], tools: &[ToolSpec]) -> u64 {
     let mut bytes = 0usize;
     let mut overhead = 3usize;

@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 
-use crate::limits::{VideoDecodeError, VideoDecodeLimits, DEFAULT_MAX_INPUT_BYTES};
+use crate::limits::{VideoDecodeError, VideoDecodeLimits};
 use crate::{DecodedVideo, DecodedVideoFrame};
 
 const IPC_MAGIC: &[u8; 4] = b"GVID";
@@ -155,7 +155,10 @@ pub(crate) fn read_request(
     }
 
     let max_input_bytes_u64 = read_u64(r)?;
-    let max_input_bytes = usize::try_from(max_input_bytes_u64).unwrap_or(DEFAULT_MAX_INPUT_BYTES);
+    let max_input_bytes =
+        usize::try_from(max_input_bytes_u64).map_err(|_| VideoDecodeError::InvalidLimits {
+            reason: format!("max_input_bytes {max_input_bytes_u64} exceeds usize range"),
+        })?;
     let target_fps = read_f64(r)?;
     let max_frames = read_u32(r)?;
     let max_decoded_bytes = read_u64(r)?;
@@ -177,8 +180,8 @@ pub(crate) fn read_request(
     limits.validate()?;
 
     let payload_len = read_u64(r)?;
-    let hard_cap = limits.max_input_bytes.min(DEFAULT_MAX_INPUT_BYTES);
-    if payload_len > hard_cap as u64 {
+    // `limits.validate()` enforces `max_input_bytes <= DEFAULT_MAX_INPUT_BYTES`.
+    if payload_len > limits.max_input_bytes as u64 {
         return Err(VideoDecodeError::InputTooLarge {
             limit_bytes: limits.max_input_bytes,
             demand_bytes: usize::try_from(payload_len).unwrap_or(usize::MAX),
@@ -326,12 +329,42 @@ pub(crate) fn read_response(
                 demand: u64::from(frame_count),
             });
         }
-        let expected_rgb_len = u64::from(width)
+        if width == 0 || height == 0 {
+            return Err(VideoDecodeError::HelperCrashed {
+                detail: format!("helper returned zero frame dimensions {width}x{height}"),
+            });
+        }
+        if width > limits.max_frame_extent_pixels {
+            return Err(VideoDecodeError::FrameExtentExceeded {
+                axis: "width".to_owned(),
+                limit_pixels: limits.max_frame_extent_pixels,
+                demand_pixels: width,
+            });
+        }
+        if height > limits.max_frame_extent_pixels {
+            return Err(VideoDecodeError::FrameExtentExceeded {
+                axis: "height".to_owned(),
+                limit_pixels: limits.max_frame_extent_pixels,
+                demand_pixels: height,
+            });
+        }
+        let frame_pixels = u64::from(width)
             .checked_mul(u64::from(height))
-            .and_then(|p| p.checked_mul(3))
             .ok_or_else(|| VideoDecodeError::HelperCrashed {
                 detail: "helper returned overflowing frame dimensions".to_owned(),
             })?;
+        if frame_pixels > limits.max_frame_pixels {
+            return Err(VideoDecodeError::FramePixelsExceeded {
+                limit_pixels: limits.max_frame_pixels,
+                demand_pixels: frame_pixels,
+            });
+        }
+        let expected_rgb_len =
+            frame_pixels
+                .checked_mul(3)
+                .ok_or_else(|| VideoDecodeError::HelperCrashed {
+                    detail: "helper returned overflowing frame dimensions".to_owned(),
+                })?;
 
         let mut total_bytes: u64 = 0;
         let mut frames = Vec::with_capacity(frame_count as usize);
@@ -411,4 +444,55 @@ pub(crate) fn read_response(
             detail: format!("unknown helper IPC status code {other}: {text}"),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_response_revalidates_helper_frame_extent_and_pixels() {
+        let mut wire = Vec::new();
+        let fake = DecodedVideo {
+            width: 8_000_000,
+            height: 1,
+            duration_secs: 1.0,
+            frames: Vec::new(),
+        };
+        write_response(&mut wire, &Ok(fake)).expect("encode fake response");
+        let limits = VideoDecodeLimits::default();
+        let err = read_response(&mut Cursor::new(wire), &limits)
+            .expect_err("parent must reject helper extent above limits");
+        assert!(matches!(
+            err,
+            VideoDecodeError::FrameExtentExceeded { axis, .. } if axis == "width"
+        ));
+
+        let mut wire2 = Vec::new();
+        let fake2 = DecodedVideo {
+            width: 1000,
+            height: 1000,
+            duration_secs: 1.0,
+            frames: Vec::new(),
+        };
+        write_response(&mut wire2, &Ok(fake2)).expect("encode fake response");
+        let tight = VideoDecodeLimits {
+            max_frame_pixels: 500_000,
+            ..Default::default()
+        };
+        let err2 = read_response(&mut Cursor::new(wire2), &tight)
+            .expect_err("parent must reject helper pixel area above limits");
+        assert!(matches!(err2, VideoDecodeError::FramePixelsExceeded { .. }));
+    }
+
+    #[test]
+    fn limits_validate_rejects_max_input_above_default_cap() {
+        let bad = VideoDecodeLimits::default()
+            .with_max_input_bytes(crate::limits::DEFAULT_MAX_INPUT_BYTES + 1);
+        assert!(matches!(
+            bad.validate(),
+            Err(VideoDecodeError::InvalidLimits { .. })
+        ));
+    }
 }

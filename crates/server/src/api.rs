@@ -86,6 +86,8 @@ pub struct Shared {
     /// Video decoder function invoked for MP4/QuickTime `video_url` payloads
     /// (defaults to out-of-process [`video::decode_video_isolated`]).
     video_decoder: VideoDecodeFn,
+    /// Concurrency limiter for `> max_body_bytes` generation request buffers.
+    large_video_body_slots: Arc<tokio::sync::Semaphore>,
     /// Set once shutdown starts; handlers stop admitting work and the
     /// producer stops pulling.
     pub shutdown: AtomicBool,
@@ -151,6 +153,9 @@ impl Shared {
             block_private_image_urls: false,
             block_private_video_urls: true,
             video_decoder: video_ingress::default_video_decoder(),
+            large_video_body_slots: Arc::new(tokio::sync::Semaphore::new(
+                video_ingress::MAX_CONCURRENT_LARGE_VIDEO_BODIES,
+            )),
             shutdown: AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
@@ -189,7 +194,7 @@ impl Shared {
 
     /// Whether remote `http(s)://` video URLs resolving to non-public IPs are blocked.
     pub fn blocks_private_video_urls(&self) -> bool {
-        self.block_private_video_urls || self.block_private_image_urls
+        self.block_private_video_urls
     }
 
     /// Override the video decoder used for MP4/QuickTime `video_url` inputs
@@ -748,6 +753,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
         body,
         shared.max_body_bytes,
         shared.max_video_body_bytes,
+        &shared.large_video_body_slots,
     )
     .await
     {
@@ -858,6 +864,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
         body,
         shared.max_body_bytes,
         shared.max_video_body_bytes,
+        &shared.large_video_body_slots,
     )
     .await
     {
@@ -983,6 +990,7 @@ async fn count_tokens(
         body,
         shared.max_body_bytes,
         shared.max_video_body_bytes,
+        &shared.large_video_body_slots,
     )
     .await
     {
@@ -1051,6 +1059,7 @@ async fn responses_handler(
         body,
         shared.max_body_bytes,
         shared.max_video_body_bytes,
+        &shared.large_video_body_slots,
     )
     .await
     {
@@ -1941,26 +1950,47 @@ async fn resolve_pending_videos(
         )));
     }
 
-    let decoded_parts = tokio::task::spawn_blocking(move || {
-        let limits = video::VideoDecodeLimits::default();
-        let mut resolved = Vec::with_capacity(pending_videos.len());
-        for pending in pending_videos {
-            let raw_bytes = match pending.source {
-                VideoPayloadSource::Inline(bytes) => bytes,
-                VideoPayloadSource::Reference(url) => fetch_video_reference_with_policy(
-                    &url,
-                    &pending.field,
-                    block_private_video_urls,
-                )?,
-            };
-            let decoded = (video_decoder)(&raw_bytes, &limits)
-                .map_err(|err| video_ingress::map_video_decode_error(&pending.field, err))?;
-            let visual_part = video_ingress::decoded_video_to_visual_part(&pending.field, decoded)?;
-            resolved.push(visual_part);
-        }
-        Ok::<_, ApiError>(resolved)
-    })
+    if pending_videos.len() > video_ingress::DEFAULT_MAX_VIDEOS {
+        return Err(ApiError::invalid_value(
+            "messages",
+            format!(
+                "at most {} videos are allowed per request (got {})",
+                video_ingress::DEFAULT_MAX_VIDEOS,
+                pending_videos.len()
+            ),
+        ));
+    }
+
+    let decoded_parts = tokio::time::timeout(
+        video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let limits = video::VideoDecodeLimits::default();
+            let mut resolved = Vec::with_capacity(pending_videos.len());
+            for pending in pending_videos {
+                let raw_bytes = match pending.source {
+                    VideoPayloadSource::Inline(bytes) => bytes,
+                    VideoPayloadSource::Reference(url) => fetch_video_reference_with_policy(
+                        &url,
+                        &pending.field,
+                        block_private_video_urls,
+                    )?,
+                };
+                let decoded = (video_decoder)(&raw_bytes, &limits)
+                    .map_err(|err| video_ingress::map_video_decode_error(&pending.field, err))?;
+                let visual_part =
+                    video_ingress::decoded_video_to_visual_part(&pending.field, decoded)?;
+                resolved.push(visual_part);
+            }
+            Ok::<_, ApiError>(resolved)
+        }),
+    )
     .await
+    .map_err(|_| {
+        ApiError::gateway_timeout(format!(
+            "timed out resolving video inputs after {}s",
+            video_ingress::REQUEST_VIDEO_RESOLUTION_TIMEOUT.as_secs()
+        ))
+    })?
     .map_err(|join_error| {
         ApiError::internal(format!("video decode task failed: {join_error}"))
     })??;

@@ -83,8 +83,9 @@ pub fn decode_video_with_command(
     let max_wire = max_response_wire_bytes(limits);
 
     let writer_handle = thread::spawn(move || {
-        let _ = write_request(&mut stdin, &limits_copy, &payload);
+        let res = write_request(&mut stdin, &limits_copy, &payload);
         drop(stdin);
+        res
     });
 
     let stdout_handle = thread::spawn(move || {
@@ -98,7 +99,8 @@ pub fn decode_video_with_command(
     let stderr_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
-        buf
+        let truncated = buf.len() as u64 >= MAX_STDERR_BYTES;
+        (buf, truncated)
     });
 
     let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
@@ -129,11 +131,18 @@ pub fn decode_video_with_command(
         }
     };
 
-    let _ = writer_handle.join();
+    let writer_result = writer_handle.join();
     let stdout_result = stdout_handle.join();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or_default();
 
     if timed_out {
+        if let Ok(Err(VideoDecodeError::Io { reason })) = &writer_result {
+            if !reason.contains("Broken pipe") && !reason.contains("EPIPE") {
+                return Err(VideoDecodeError::Io {
+                    reason: format!("failed writing request to video decode helper: {reason}"),
+                });
+            }
+        }
         return Err(VideoDecodeError::TimedOut {
             timeout_ms: limits.timeout_ms,
         });
@@ -158,7 +167,18 @@ pub fn decode_video_with_command(
         return read_response(&mut cursor, limits);
     }
 
-    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    if let Ok(Err(VideoDecodeError::Io { reason })) = writer_result {
+        if !reason.contains("Broken pipe") && !reason.contains("EPIPE") {
+            return Err(VideoDecodeError::Io {
+                reason: format!("failed writing request to video decode helper: {reason}"),
+            });
+        }
+    }
+
+    let mut stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    if stderr_truncated {
+        stderr_text.push_str(" ...(stderr truncated at 16 KiB)");
+    }
     let detail = match status {
         Some(exit) => {
             if stderr_text.is_empty() {

@@ -392,8 +392,19 @@ async fn spawn_fixture_http_server(
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         if let Ok((mut stream, _)) = listener.accept().await {
-            let mut req_buf = [0u8; 4096];
-            let _ = stream.read(&mut req_buf).await;
+            let mut req_buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 1024];
+            while req_buf.len() < 16 * 1024 {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
             let header = format!(
                 "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -1022,62 +1033,86 @@ async fn video_error_codes_map_400_413_415_and_504_accurately() {
     }
 
     // 4. Wall-clock timeout in isolated helper (`/bin/sleep 60` @ 120 ms) -> 504 Gateway Timeout.
-    let timeout_decoder = Arc::new(|bytes: &[u8], _limits: &video::VideoDecodeLimits| {
-        let tight = video::VideoDecodeLimits::default().with_timeout_ms(120);
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("60");
-        video::decode_video_with_command(&mut cmd, bytes, &tight)
-    });
-    let timeout_shared = Arc::new(
-        Shared::new(
-            Arc::clone(&engine) as Arc<dyn Engine>,
-            MODEL.to_string(),
-            Limits::default(),
-        )
-        .with_video_decoder(timeout_decoder),
-    );
-    let timeout_app = api::router(timeout_shared);
+    #[cfg(unix)]
+    {
+        let timeout_decoder = Arc::new(|bytes: &[u8], _limits: &video::VideoDecodeLimits| {
+            let tight = video::VideoDecodeLimits::default().with_timeout_ms(120);
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("60");
+            video::decode_video_with_command(&mut cmd, bytes, &tight)
+        });
+        let timeout_shared = Arc::new(
+            Shared::new(
+                Arc::clone(&engine) as Arc<dyn Engine>,
+                MODEL.to_string(),
+                Limits::default(),
+            )
+            .with_video_decoder(timeout_decoder),
+        );
+        let timeout_app = api::router(timeout_shared);
 
+        let mut fake_mp4 = vec![0, 0, 0, 20];
+        fake_mp4.extend_from_slice(b"ftypisom\0\0\0\0isom");
+        let fake_uri = format!("data:video/mp4;base64,{}", b64_encode(&fake_mp4));
+
+        let (status, body) = send(
+            &timeout_app,
+            post_json(
+                "/v1/chat/completions",
+                &json!({
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": fake_uri}}]}]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::GATEWAY_TIMEOUT,
+            "openai 504 body={body}"
+        );
+        assert_eq!(body["error"]["code"], "gateway_timeout");
+
+        let (status, body) = send(
+            &timeout_app,
+            post_json(
+                "/v1/messages",
+                &json!({
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": fake_uri}}]}]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::GATEWAY_TIMEOUT,
+            "anthropic 504 body={body}"
+        );
+        assert_eq!(body["error"]["type"], "timeout_error");
+    }
+
+    // 5. Exceeding per-request video cap (`> DEFAULT_MAX_VIDEOS`) returns 400.
     let mut fake_mp4 = vec![0, 0, 0, 20];
     fake_mp4.extend_from_slice(b"ftypisom\0\0\0\0isom");
     let fake_uri = format!("data:video/mp4;base64,{}", b64_encode(&fake_mp4));
-
+    let many_videos: Vec<Value> = (0..9)
+        .map(|_| json!({"type": "video_url", "video_url": {"url": fake_uri}}))
+        .collect();
     let (status, body) = send(
-        &timeout_app,
+        &default_app,
         post_json(
             "/v1/chat/completions",
             &json!({
                 "model": MODEL,
-                "messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": fake_uri}}]}]
+                "messages": [{"role": "user", "content": many_videos}]
             }),
         ),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::GATEWAY_TIMEOUT,
-        "openai 504 body={body}"
-    );
-    assert_eq!(body["error"]["code"], "gateway_timeout");
-
-    let (status, body) = send(
-        &timeout_app,
-        post_json(
-            "/v1/messages",
-            &json!({
-                "model": MODEL,
-                "max_tokens": 64,
-                "messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": fake_uri}}]}]
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::GATEWAY_TIMEOUT,
-        "anthropic 504 body={body}"
-    );
-    assert_eq!(body["error"]["type"], "timeout_error");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "too many videos: {body}");
+    assert!(body.to_string().contains("at most 8 videos"));
 }
 
 #[tokio::test]

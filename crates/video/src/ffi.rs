@@ -159,7 +159,7 @@ mod macos {
 
     /// Converts a strided 32BGRA buffer into tightly packed RGB24, applying
     /// orthogonal clockwise track rotation (`0`, `90`, `180`, `270`).
-    fn bgra_to_rgb24_oriented(
+    pub(super) fn bgra_to_rgb24_oriented(
         bgra: &[u8],
         src_width: usize,
         src_height: usize,
@@ -493,4 +493,62 @@ pub(crate) fn write_test_clip(
     fps: f64,
 ) -> Result<(), String> {
     macos::write_test_clip(path, is_quicktime_mov, width, height, frame_count, fps)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod rotation_tests {
+    use super::macos::bgra_to_rgb24_oriented;
+
+    #[test]
+    fn bgra_to_rgb24_oriented_rotates_0_90_180_270_clockwise() {
+        // 3x2 BGRA image with unique RGB per pixel (row-major):
+        //   (0,0)=A(1,2,3)   (1,0)=B(4,5,6)   (2,0)=C(7,8,9)
+        //   (0,1)=D(10,11,12) (1,1)=E(13,14,15) (2,1)=F(16,17,18)
+        let pixels = [
+            [1u8, 2, 3],
+            [4, 5, 6],
+            [7, 8, 9],
+            [10, 11, 12],
+            [13, 14, 15],
+            [16, 17, 18],
+        ];
+        // Add 4 trailing padding bytes per row to exercise strided `bytes_per_row`.
+        let stride = 3 * 4 + 4;
+        let mut bgra = vec![0u8; 2 * stride];
+        for y in 0..2 {
+            for x in 0..3 {
+                let rgb = pixels[y * 3 + x];
+                let off = y * stride + x * 4;
+                bgra[off] = rgb[2];
+                bgra[off + 1] = rgb[1];
+                bgra[off + 2] = rgb[0];
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let (w0, h0, rgb0) = bgra_to_rgb24_oriented(&bgra, 3, 2, stride, 0);
+        assert_eq!((w0, h0), (3, 2));
+        assert_eq!(&rgb0[0..3], &[1, 2, 3]);
+        assert_eq!(&rgb0[15..18], &[16, 17, 18]);
+
+        // 90° CW: 2x3 -> top-left is D(0,1), top-right is A(0,0), bottom-right is C(2,0)
+        let (w90, h90, rgb90) = bgra_to_rgb24_oriented(&bgra, 3, 2, stride, 90);
+        assert_eq!((w90, h90), (2, 3));
+        assert_eq!(&rgb90[0..3], &[10, 11, 12]);
+        assert_eq!(&rgb90[3..6], &[1, 2, 3]);
+        assert_eq!(&rgb90[15..18], &[7, 8, 9]);
+
+        // 180°: 3x2 -> top-left is F(2,1), bottom-right is A(0,0)
+        let (w180, h180, rgb180) = bgra_to_rgb24_oriented(&bgra, 3, 2, stride, 180);
+        assert_eq!((w180, h180), (3, 2));
+        assert_eq!(&rgb180[0..3], &[16, 17, 18]);
+        assert_eq!(&rgb180[15..18], &[1, 2, 3]);
+
+        // 270° CW: 2x3 -> top-left is C(2,0), top-right is F(2,1), bottom-left is A(0,0)
+        let (w270, h270, rgb270) = bgra_to_rgb24_oriented(&bgra, 3, 2, stride, 270);
+        assert_eq!((w270, h270), (2, 3));
+        assert_eq!(&rgb270[0..3], &[7, 8, 9]);
+        assert_eq!(&rgb270[3..6], &[16, 17, 18]);
+        assert_eq!(&rgb270[12..15], &[1, 2, 3]);
+    }
 }

@@ -101,11 +101,14 @@ impl VideoDecodeLimits {
         self
     }
 
-    /// Validates that all limit fields are finite and non-zero.
+    /// Validates that all limit fields are finite, non-zero, and within hard ceilings.
     pub fn validate(&self) -> Result<(), VideoDecodeError> {
-        if self.max_input_bytes == 0 {
+        if self.max_input_bytes == 0 || self.max_input_bytes > DEFAULT_MAX_INPUT_BYTES {
             return Err(VideoDecodeError::InvalidLimits {
-                reason: "max_input_bytes must be greater than zero".to_owned(),
+                reason: format!(
+                    "max_input_bytes must be in 1..={DEFAULT_MAX_INPUT_BYTES} (got {})",
+                    self.max_input_bytes
+                ),
             });
         }
         if !self.target_fps.is_finite() || self.target_fps <= 0.0 {

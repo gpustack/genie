@@ -27,7 +27,11 @@ impl VideoContainerFormat {
 }
 
 /// Sniffs whether `bytes` starts with an MP4 or QuickTime top-level ISO-BMFF
-/// atom (`ftyp`, or legacy QuickTime `moov`/`mdat`/`wide`/`free`/`skip`/`pnot`).
+/// atom (`ftyp`, `styp`, or legacy QuickTime `moov`/`mdat`/`wide`/`free`/`skip`/`pnot`).
+///
+/// Walks past up to 8 leading padding boxes (`free`/`skip`/`wide`) so muxers
+/// that prepend padding before `ftyp`/`styp` still get exact brand inspection
+/// (including HEIC/AVIF still-image rejection).
 pub fn sniff_container_format(bytes: &[u8]) -> Result<VideoContainerFormat, VideoDecodeError> {
     if bytes.len() < 8 {
         return Err(VideoDecodeError::MalformedContainer {
@@ -35,49 +39,103 @@ pub fn sniff_container_format(bytes: &[u8]) -> Result<VideoContainerFormat, Vide
         });
     }
 
-    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let box_type = &bytes[4..8];
+    const MAX_LEADING_PADDING_BOXES: usize = 8;
+    let mut offset = 0usize;
+    let mut saw_legacy_padding = false;
 
-    // Top-level box size must be 0 (extends to EOF), 1 (64-bit extended size,
-    // requires >= 16 bytes), or >= 8.
-    if (2..8).contains(&box_size) || (box_size == 1 && bytes.len() < 16) {
-        return Err(VideoDecodeError::MalformedContainer {
-            reason: format!("invalid top-level ISO-BMFF box size {box_size}"),
+    for _ in 0..=MAX_LEADING_PADDING_BOXES {
+        if bytes.len().saturating_sub(offset) < 8 {
+            break;
+        }
+        let header = &bytes[offset..];
+        let raw_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let box_type = &header[4..8];
+
+        let box_len: Option<usize> = match raw_size {
+            0 => Some(bytes.len() - offset),
+            1 => {
+                if header.len() < 16 {
+                    return Err(VideoDecodeError::MalformedContainer {
+                        reason: "truncated 64-bit ISO-BMFF extended box header".to_owned(),
+                    });
+                }
+                let ext = u64::from_be_bytes([
+                    header[8], header[9], header[10], header[11], header[12], header[13],
+                    header[14], header[15],
+                ]);
+                if ext < 16 {
+                    return Err(VideoDecodeError::MalformedContainer {
+                        reason: format!("invalid 64-bit ISO-BMFF box size {ext}"),
+                    });
+                }
+                usize::try_from(ext).ok()
+            }
+            2..8 => {
+                return Err(VideoDecodeError::MalformedContainer {
+                    reason: format!("invalid top-level ISO-BMFF box size {raw_size}"),
+                });
+            }
+            n => Some(n as usize),
+        };
+
+        if box_type == b"ftyp" || box_type == b"styp" {
+            if header.len() < 12 {
+                return Err(VideoDecodeError::MalformedContainer {
+                    reason: "truncated ftyp/styp box header".to_owned(),
+                });
+            }
+            let major_brand = &header[8..12];
+            if major_brand == b"qt  " {
+                return Ok(VideoContainerFormat::QuickTime);
+            }
+            // Reject known ISO-BMFF still-image brands (HEIC/AVIF) rather than
+            // feeding them to AVAssetReader.
+            if matches!(
+                major_brand,
+                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
+            ) {
+                return Err(VideoDecodeError::UnsupportedFormat {
+                    reason: format!(
+                        "ISO-BMFF brand '{}' is not an MP4 or QuickTime video container",
+                        String::from_utf8_lossy(major_brand)
+                    ),
+                });
+            }
+            return Ok(VideoContainerFormat::Mp4);
+        }
+
+        if matches!(box_type, b"free" | b"skip" | b"wide") {
+            saw_legacy_padding = true;
+            match box_len {
+                Some(len)
+                    if len > 0
+                        && offset
+                            .checked_add(len)
+                            .is_some_and(|next| next < bytes.len()) =>
+                {
+                    offset += len;
+                    continue;
+                }
+                _ => return Ok(VideoContainerFormat::QuickTime),
+            }
+        }
+
+        // Legacy QuickTime `.mov` files may begin directly with `moov`, `mdat`,
+        // or `pnot` without an `ftyp` atom.
+        if matches!(box_type, b"moov" | b"mdat" | b"pnot") {
+            return Ok(VideoContainerFormat::QuickTime);
+        }
+
+        if saw_legacy_padding {
+            return Ok(VideoContainerFormat::QuickTime);
+        }
+
+        return Err(VideoDecodeError::UnsupportedFormat {
+            reason: "expected MP4 or QuickTime container header".to_owned(),
         });
     }
 
-    if box_type == b"ftyp" {
-        if bytes.len() < 12 {
-            return Err(VideoDecodeError::MalformedContainer {
-                reason: "truncated ftyp box header".to_owned(),
-            });
-        }
-        let major_brand = &bytes[8..12];
-        if major_brand == b"qt  " {
-            return Ok(VideoContainerFormat::QuickTime);
-        }
-        // Reject known ISO-BMFF still-image brands (HEIC/AVIF) rather than
-        // feeding them to AVAssetReader.
-        if matches!(
-            major_brand,
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
-        ) {
-            return Err(VideoDecodeError::UnsupportedFormat {
-                reason: format!(
-                    "ISO-BMFF brand '{}' is not an MP4 or QuickTime video container",
-                    String::from_utf8_lossy(major_brand)
-                ),
-            });
-        }
-        return Ok(VideoContainerFormat::Mp4);
-    }
-
-    // Legacy QuickTime `.mov` files may begin directly with `moov`, `mdat`,
-    // `wide`, `free`, `skip`, or `pnot` without an `ftyp` atom.
-    if matches!(
-        box_type,
-        b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot"
-    ) {
+    if saw_legacy_padding {
         return Ok(VideoContainerFormat::QuickTime);
     }
 
@@ -109,6 +167,30 @@ mod tests {
             sniff_container_format(&legacy_mov),
             Ok(VideoContainerFormat::QuickTime)
         );
+
+        // Leading `free` padding box before `ftyp` still resolves MP4 and rejects HEIC.
+        let mut padded_mp4 = vec![0, 0, 0, 8];
+        padded_mp4.extend_from_slice(b"free");
+        padded_mp4.extend_from_slice(&[0, 0, 0, 20]);
+        padded_mp4.extend_from_slice(b"ftypisom\0\0\0\0isom");
+        assert_eq!(
+            sniff_container_format(&padded_mp4),
+            Ok(VideoContainerFormat::Mp4)
+        );
+
+        let mut padded_heic = vec![0, 0, 0, 8];
+        padded_heic.extend_from_slice(b"free");
+        padded_heic.extend_from_slice(&[0, 0, 0, 16]);
+        padded_heic.extend_from_slice(b"ftypheic\0\0\0\0");
+        assert!(matches!(
+            sniff_container_format(&padded_heic),
+            Err(VideoDecodeError::UnsupportedFormat { .. })
+        ));
+
+        // Fragmented MP4 beginning with `styp` is accepted as MP4.
+        let mut fmp4 = vec![0, 0, 0, 20];
+        fmp4.extend_from_slice(b"stypmsdh\0\0\0\0msdh");
+        assert_eq!(sniff_container_format(&fmp4), Ok(VideoContainerFormat::Mp4));
     }
 
     #[test]

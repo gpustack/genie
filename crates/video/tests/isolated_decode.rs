@@ -233,8 +233,9 @@ fn test_isolated_valid_mov_roundtrip() {
     }
     // 2 seconds at 6 fps = 12 frames; sampled at 2.0 fps => 4 frames.
     let mov = build_raw_rgb_quicktime_mov(64, 48, 12, 6, None);
-    let decoded = decode_video_isolated(&mov, &VideoDecodeLimits::default())
-        .expect("isolated decode of valid QuickTime MOV must succeed");
+    let decoded =
+        decode_video_isolated(&mov, &VideoDecodeLimits::default().with_timeout_ms(60_000))
+            .expect("isolated decode of valid QuickTime MOV must succeed");
     assert_eq!((decoded.width, decoded.height), (64, 48));
     assert!(
         (4..=5).contains(&decoded.frames.len()),
@@ -346,13 +347,18 @@ fn main() -> ExitCode {
         ),
     ];
 
+    let mut passed = 0usize;
+    let mut ignored = 0usize;
     for (name, func) in tests {
+        if !cfg!(target_os = "macos") && !name.starts_with("isolated_64") {
+            ignored += 1;
+            println!("test {name} ... IGNORED (non-macOS)");
+            continue;
+        }
         func();
+        passed += 1;
         println!("test {name} ... ok");
     }
-    println!(
-        "test result: ok. {} passed; 0 failed; 0 ignored",
-        tests.len()
-    );
+    println!("test result: ok. {passed} passed; 0 failed; {ignored} ignored");
     ExitCode::SUCCESS
 }

@@ -1,14 +1,10 @@
 //! Checkpoint-parameterized vision processor configuration.
 //!
-//! Qwen models share one fixed set of processor constants (`patch_size = 16`,
-//! `merge_size = 2`, `patch_temporal = 2`, `max_frames = 64`), whereas other
-//! multimodal architectures (such as Muse Glimmer's ViT-G/14 perception tower)
-//! use different patch sizes, image token caps, video spatial compression
-//! ratios, and per-frame token budgets.
-//!
-//! [`VisionProcessorConfig`] carries those checkpoint parameters explicitly so
-//! every planning, resizing, sampling, and limit check derives its geometry and
-//! bounds from the active model without altering existing Qwen defaults.
+//! [`VisionProcessorConfig`] carries checkpoint-derived patch geometry, image
+//! token caps, video spatial compression ratios, sampling rate, and per-frame
+//! token budgets explicitly so planning, resizing, sampling, and limit checks
+//! derive their geometry and bounds from the active model without embedding
+//! model-specific presets in this crate.
 
 use crate::geometry::PatchGeometry;
 use crate::limits::{
@@ -20,33 +16,16 @@ use crate::resize::{
     ASPECT_LIMIT, MAX_FRAME_PIXELS, MAX_IMAGE_PIXELS, MIN_FRAME_PIXELS, MIN_IMAGE_PIXELS,
 };
 
-/// Default Qwen patch edge in source pixels.
-pub const DEFAULT_QWEN_PATCH_SIZE: u32 = 16;
-/// Default Qwen spatial merge factor per axis.
-pub const DEFAULT_QWEN_MERGE_SIZE: u32 = 2;
-/// Default Qwen temporal patch size.
-pub const DEFAULT_QWEN_PATCH_TEMPORAL: u32 = 2;
-/// Default Qwen video spatial compression ratio (no extra pooling).
-pub const DEFAULT_QWEN_VIDEO_COMPRESSION_RATIO: u32 = 1;
-/// Default Qwen per-image merged visual token cap (`1_048_576 / 32^2`).
-pub const DEFAULT_QWEN_MAX_IMAGE_TOKENS: u64 = 1_024;
-
-/// Muse Glimmer ViT-G/14 patch edge in source pixels.
-pub const MUSE_GLIMMER_PATCH_SIZE: u32 = 14;
-/// Muse Glimmer spatial merge factor per axis (`2x2` patches per spatial token).
-pub const MUSE_GLIMMER_MERGE_SIZE: u32 = 2;
-/// Muse Glimmer temporal patch size (frames folded per temporal group).
-pub const MUSE_GLIMMER_PATCH_TEMPORAL: u32 = 2;
-/// Muse Glimmer extra video spatial compression ratio (`2x2` pooling after merge).
-pub const MUSE_GLIMMER_VIDEO_COMPRESSION_RATIO: u32 = 4;
-/// Muse Glimmer per-image merged visual token cap (`4096 * 28^2 = 3_211_264` px).
-pub const MUSE_GLIMMER_MAX_IMAGE_TOKENS: u64 = 4_096;
-/// Muse Glimmer video sampling rate in frames per second.
-pub const MUSE_GLIMMER_FPS: f64 = 2.0;
-/// Muse Glimmer maximum sampled frames per video request.
-pub const MUSE_GLIMMER_MAX_FRAMES: u64 = 600;
-/// Muse Glimmer compressed visual token budget per video temporal group.
-pub const MUSE_GLIMMER_FRAME_TOKENS: u64 = 256;
+/// Default patch edge in source pixels.
+pub const DEFAULT_PATCH_SIZE: u32 = 16;
+/// Default spatial merge factor per axis.
+pub const DEFAULT_MERGE_SIZE: u32 = 2;
+/// Default temporal patch size.
+pub const DEFAULT_PATCH_TEMPORAL: u32 = 2;
+/// Default video spatial compression ratio (no extra pooling).
+pub const DEFAULT_VIDEO_COMPRESSION_RATIO: u32 = 1;
+/// Default per-image merged visual token cap (`1_048_576 / 32^2`).
+pub const DEFAULT_MAX_IMAGE_TOKENS: u64 = 1_024;
 
 /// Checkpoint-derived parameters controlling image and video preprocessing.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,8 +37,8 @@ pub struct VisionProcessorConfig {
     /// Source frames folded into one temporal patch.
     pub patch_temporal: u32,
     /// Extra spatial token compression ratio applied to video frames after
-    /// `merge_size` spatial merging (`1` for Qwen, `4` for Muse Glimmer `2x2`
-    /// pooling). Must be a non-zero perfect square.
+    /// `merge_size` spatial merging (`1` = no extra pooling; `4` = `2x2`
+    /// spatial pooling). Must be a non-zero perfect square.
     pub video_compression_ratio: u32,
     /// Maximum merged visual tokens admitted for one image.
     pub max_image_tokens: u64,
@@ -78,8 +57,8 @@ pub struct VisionProcessorConfig {
     /// Maximum sampled frames admitted per request.
     pub max_frames: u64,
     /// Optional per-temporal-group compressed visual token budget for video
-    /// frames (`None` for Qwen's aggregate pixel resizer; `Some(256)` for Muse
-    /// Glimmer after `2x2` merge and `video_compression_ratio = 4` pooling).
+    /// frames (`None` for aggregate pixel resizer; `Some(n)` for per-frame
+    /// token budgeting after `merge_size` and `video_compression_ratio`).
     pub frame_tokens: Option<u64>,
     /// Maximum planned spatial area in pixels for one image or one frame.
     pub max_planned_area_pixels: u64,
@@ -97,19 +76,21 @@ pub struct VisionProcessorConfig {
 
 impl Default for VisionProcessorConfig {
     fn default() -> Self {
-        Self::qwen_default()
+        Self::standard()
     }
 }
 
 impl VisionProcessorConfig {
-    /// Returns the Qwen processor defaults matching this crate's legacy constants.
-    pub const fn qwen_default() -> Self {
+    /// Returns the crate's default processor configuration matching legacy
+    /// aggregate-pixel resizing (`patch_size = 16`, `merge_size = 2`,
+    /// `patch_temporal = 2`, `max_frames = 64`).
+    pub const fn standard() -> Self {
         Self {
-            patch_size: DEFAULT_QWEN_PATCH_SIZE,
-            merge_size: DEFAULT_QWEN_MERGE_SIZE,
-            patch_temporal: DEFAULT_QWEN_PATCH_TEMPORAL,
-            video_compression_ratio: DEFAULT_QWEN_VIDEO_COMPRESSION_RATIO,
-            max_image_tokens: DEFAULT_QWEN_MAX_IMAGE_TOKENS,
+            patch_size: DEFAULT_PATCH_SIZE,
+            merge_size: DEFAULT_MERGE_SIZE,
+            patch_temporal: DEFAULT_PATCH_TEMPORAL,
+            video_compression_ratio: DEFAULT_VIDEO_COMPRESSION_RATIO,
+            max_image_tokens: DEFAULT_MAX_IMAGE_TOKENS,
             min_image_pixels: MIN_IMAGE_PIXELS,
             max_image_pixels: MAX_IMAGE_PIXELS,
             min_frame_pixels: MIN_FRAME_PIXELS,
@@ -126,31 +107,53 @@ impl VisionProcessorConfig {
         }
     }
 
-    /// Returns the Muse Glimmer ViT-G/14 perception processor configuration.
-    pub const fn muse_glimmer() -> Self {
-        let factor = (MUSE_GLIMMER_PATCH_SIZE as u64) * (MUSE_GLIMMER_MERGE_SIZE as u64);
+    /// Build a per-frame-token-budgeted processor configuration from explicit
+    /// patch geometry, spatial video compression ratio, image/frame token caps,
+    /// sampling FPS, and maximum sampled frames.
+    ///
+    /// Derives `min_image_pixels`, `max_image_pixels`, `min_frame_pixels`,
+    /// `max_frame_pixels`, `max_planned_area_pixels`, and `max_merged_tokens`
+    /// from the supplied geometry so pixel ceilings always stay consistent with
+    /// `patch_size`, `merge_size`, and `video_compression_ratio`.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn with_per_frame_budget(
+        patch_size: u32,
+        merge_size: u32,
+        patch_temporal: u32,
+        video_compression_ratio: u32,
+        max_image_tokens: u64,
+        frame_tokens: u64,
+        fps: f64,
+        max_frames: u64,
+    ) -> Self {
+        let factor = (patch_size as u64) * (merge_size as u64);
         let pixels_per_image_token = factor * factor;
-        let max_image_pixels = MUSE_GLIMMER_MAX_IMAGE_TOKENS * pixels_per_image_token;
-        // video_compression_ratio = 4 => 2x2 pooling => video_factor = 14 * 2 * 2 = 56.
-        let video_factor = factor * 2;
-        let pixels_per_video_token = video_factor * video_factor;
-        let max_frame_pixels = MUSE_GLIMMER_FRAME_TOKENS * pixels_per_video_token;
-        let max_video_groups = MUSE_GLIMMER_MAX_FRAMES / (MUSE_GLIMMER_PATCH_TEMPORAL as u64);
-        let max_merged_tokens = max_video_groups * MUSE_GLIMMER_FRAME_TOKENS;
+        let max_image_pixels = max_image_tokens.saturating_mul(pixels_per_image_token);
+        let side = video_compression_ratio.isqrt() as u64;
+        let video_factor = factor.saturating_mul(if side == 0 { 1 } else { side });
+        let pixels_per_video_token = video_factor.saturating_mul(video_factor);
+        let max_frame_pixels = frame_tokens.saturating_mul(pixels_per_video_token);
+        let temporal = if patch_temporal == 0 {
+            1
+        } else {
+            patch_temporal as u64
+        };
+        let max_video_groups = max_frames.div_ceil(temporal);
+        let max_merged_tokens = max_video_groups.saturating_mul(frame_tokens);
 
         Self {
-            patch_size: MUSE_GLIMMER_PATCH_SIZE,
-            merge_size: MUSE_GLIMMER_MERGE_SIZE,
-            patch_temporal: MUSE_GLIMMER_PATCH_TEMPORAL,
-            video_compression_ratio: MUSE_GLIMMER_VIDEO_COMPRESSION_RATIO,
-            max_image_tokens: MUSE_GLIMMER_MAX_IMAGE_TOKENS,
+            patch_size,
+            merge_size,
+            patch_temporal,
+            video_compression_ratio,
+            max_image_tokens,
             min_image_pixels: pixels_per_image_token,
             max_image_pixels,
             min_frame_pixels: pixels_per_video_token,
             max_frame_pixels,
-            fps: MUSE_GLIMMER_FPS,
-            max_frames: MUSE_GLIMMER_MAX_FRAMES,
-            frame_tokens: Some(MUSE_GLIMMER_FRAME_TOKENS),
+            fps,
+            max_frames,
+            frame_tokens: Some(frame_tokens),
             max_planned_area_pixels: max_image_pixels,
             max_images: MAX_IMAGES,
             max_merged_tokens,
@@ -225,6 +228,11 @@ impl VisionProcessorConfig {
                     reason: "must be greater than zero when specified",
                 });
             }
+        } else if self.video_compression_ratio > 1 {
+            return Err(LimitError::InvalidConfig {
+                field: "frame_tokens",
+                reason: "must be set when video_compression_ratio > 1",
+            });
         }
         if self.max_planned_area_pixels == 0 {
             return Err(LimitError::InvalidConfig {
@@ -306,9 +314,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen_default_matches_legacy_constants() {
+    fn standard_default_matches_legacy_constants() {
         let cfg = VisionProcessorConfig::default();
-        assert_eq!(cfg, VisionProcessorConfig::qwen_default());
+        assert_eq!(cfg, VisionProcessorConfig::standard());
         assert_eq!(cfg.patch_size, 16);
         assert_eq!(cfg.merge_size, 2);
         assert_eq!(cfg.patch_temporal, 2);
@@ -333,8 +341,8 @@ mod tests {
     }
 
     #[test]
-    fn muse_glimmer_preset_matches_spec_contract() {
-        let cfg = VisionProcessorConfig::muse_glimmer();
+    fn per_frame_budget_derives_consistent_pixel_and_token_ceilings() {
+        let cfg = VisionProcessorConfig::with_per_frame_budget(14, 2, 2, 4, 4_096, 256, 2.0, 600);
         assert_eq!(cfg.patch_size, 14);
         assert_eq!(cfg.merge_size, 2);
         assert_eq!(cfg.patch_temporal, 2);
@@ -354,7 +362,8 @@ mod tests {
 
     #[test]
     fn invalid_configs_are_refused_by_field_name() {
-        let mut bad = VisionProcessorConfig::muse_glimmer();
+        let base = VisionProcessorConfig::with_per_frame_budget(14, 2, 2, 4, 4_096, 256, 2.0, 600);
+        let mut bad = base;
         bad.video_compression_ratio = 3;
         assert_eq!(
             bad.validate(),
@@ -364,14 +373,14 @@ mod tests {
             })
         );
 
-        let mut zero_fps = VisionProcessorConfig::muse_glimmer();
+        let mut zero_fps = base;
         zero_fps.fps = 0.0;
         assert!(matches!(
             zero_fps.validate(),
             Err(LimitError::InvalidConfig { field: "fps", .. })
         ));
 
-        let mut zero_frame_tokens = VisionProcessorConfig::muse_glimmer();
+        let mut zero_frame_tokens = base;
         zero_frame_tokens.frame_tokens = Some(0);
         assert!(matches!(
             zero_frame_tokens.validate(),
@@ -381,7 +390,17 @@ mod tests {
             })
         ));
 
-        let mut zero_std = VisionProcessorConfig::muse_glimmer();
+        let mut missing_frame_tokens = base;
+        missing_frame_tokens.frame_tokens = None;
+        assert!(matches!(
+            missing_frame_tokens.validate(),
+            Err(LimitError::InvalidConfig {
+                field: "frame_tokens",
+                ..
+            })
+        ));
+
+        let mut zero_std = base;
         zero_std.std = [0.5, 0.0, 0.5];
         assert!(matches!(
             zero_std.validate(),

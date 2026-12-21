@@ -1571,18 +1571,18 @@ mod guard_tests {
     }
 
     #[test]
-    fn qwen_config_matches_legacy_image_and_frame_plans() {
-        let qwen = VisionProcessorConfig::qwen_default();
-        let geometry = qwen.patch_geometry().expect("geometry");
+    fn standard_config_matches_legacy_image_and_frame_plans() {
+        let std_cfg = VisionProcessorConfig::standard();
+        let geometry = std_cfg.patch_geometry().expect("geometry");
 
         for (width, height) in [(1024u32, 1024u32), (336, 3056), (1296, 80), (64, 64)] {
             let legacy = VisualPlan::image(geometry, width, height).expect("legacy");
             let configured =
-                VisualPlan::image_with_config(&qwen, width, height).expect("configured");
+                VisualPlan::image_with_config(&std_cfg, width, height).expect("configured");
             assert_eq!(configured, legacy, "image {width}x{height}");
             assert_eq!(
                 plan_request(std::slice::from_ref(&legacy)),
-                plan_request_with_config(std::slice::from_ref(&configured), &qwen),
+                plan_request_with_config(std::slice::from_ref(&configured), &std_cfg),
                 "plan_request parity for image {width}x{height}"
             );
         }
@@ -1590,18 +1590,18 @@ mod guard_tests {
         let timestamps: Vec<f64> = (0..64).map(|i| i as f64 * 0.5).collect();
         let legacy_seq =
             VisualPlan::frame_sequence(geometry, 512, 512, &timestamps).expect("legacy seq");
-        let cfg_seq =
-            VisualPlan::frame_sequence_with_config(&qwen, 512, 512, &timestamps).expect("cfg seq");
+        let cfg_seq = VisualPlan::frame_sequence_with_config(&std_cfg, 512, 512, &timestamps)
+            .expect("cfg seq");
         assert_eq!(cfg_seq, legacy_seq);
         assert_eq!(
             plan_request(&[legacy_seq]).expect("legacy"),
-            plan_request_with_config(&[cfg_seq], &qwen).expect("cfg")
+            plan_request_with_config(&[cfg_seq], &std_cfg).expect("cfg")
         );
     }
 
     #[test]
-    fn muse_glimmer_image_plans_up_to_4096_tokens_at_patch_14_merge_2() {
-        let cfg = VisionProcessorConfig::muse_glimmer();
+    fn per_frame_budget_image_plans_up_to_4096_tokens_at_patch_14_merge_2() {
+        let cfg = VisionProcessorConfig::with_per_frame_budget(14, 2, 2, 4, 4_096, 256, 2.0, 600);
 
         // 1792 x 1792 = (64 * 28) x (64 * 28) -> 128 x 128 patches -> 4096 merged tokens.
         let at_cap = VisualPlan::image_with_config(&cfg, 1792, 1792).expect("at cap");
@@ -1654,8 +1654,8 @@ mod guard_tests {
     }
 
     #[test]
-    fn muse_glimmer_video_plans_256_frame_tokens_with_compression_4_and_600_frames() {
-        let cfg = VisionProcessorConfig::muse_glimmer();
+    fn per_frame_budget_video_plans_256_frame_tokens_with_compression_4_and_600_frames() {
+        let cfg = VisionProcessorConfig::with_per_frame_budget(14, 2, 2, 4, 4_096, 256, 2.0, 600);
 
         // 896 x 896 = (16 * 56) x (16 * 56) -> 64 x 64 patches -> 1024 spatial merged -> 256 compressed.
         let ts_600: Vec<f64> = (0..600).map(|i| i as f64 * 0.5).collect();

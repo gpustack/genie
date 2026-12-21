@@ -303,21 +303,34 @@ pub fn frame_size_with_config(
         .max(factor);
 
         // If one axis hit the `factor` floor on an extreme aspect ratio, clamp
-        // the longer axis so the per-frame compressed token cap still holds.
-        let h_tokens = u64::from(h_bar / factor);
-        let w_tokens = u64::from(w_bar / factor);
+        // the longer axis (and the shorter axis if needed) so the per-frame
+        // compressed token cap always holds.
+        let mut h_tokens = u64::from(h_bar / factor);
+        let mut w_tokens = u64::from(w_bar / factor);
         if h_tokens.saturating_mul(w_tokens) > frame_tokens {
             if w_tokens >= h_tokens {
-                let capped = (frame_tokens / h_tokens).max(1);
-                w_bar = u32::try_from(capped.saturating_mul(u64::from(factor)))
-                    .unwrap_or(w_bar)
-                    .max(factor);
+                h_tokens = h_tokens.min(frame_tokens);
+                w_tokens = (frame_tokens / h_tokens).max(1);
             } else {
-                let capped = (frame_tokens / w_tokens).max(1);
-                h_bar = u32::try_from(capped.saturating_mul(u64::from(factor)))
-                    .unwrap_or(h_bar)
-                    .max(factor);
+                w_tokens = w_tokens.min(frame_tokens);
+                h_tokens = (frame_tokens / w_tokens).max(1);
             }
+            h_bar = u32::try_from(h_tokens.checked_mul(u64::from(factor)).ok_or(
+                LimitError::ArithmeticOverflow {
+                    quantity: "planned frame height",
+                },
+            )?)
+            .map_err(|_| LimitError::ArithmeticOverflow {
+                quantity: "planned frame height",
+            })?;
+            w_bar = u32::try_from(w_tokens.checked_mul(u64::from(factor)).ok_or(
+                LimitError::ArithmeticOverflow {
+                    quantity: "planned frame width",
+                },
+            )?)
+            .map_err(|_| LimitError::ArithmeticOverflow {
+                quantity: "planned frame width",
+            })?;
         }
     } else if area < config.min_frame_pixels {
         let beta = (config.min_frame_pixels as f64 / pixels).sqrt();
@@ -333,6 +346,37 @@ pub fn frame_size_with_config(
             Snap::Ceil,
             "planned frame width",
         )?;
+        // `Snap::Ceil` can round both axes up past `max_per_frame_pixels` when
+        // `min_frame_pixels` is close to `max_per_frame_pixels`; re-clamp so the
+        // per-frame compressed token ceiling holds across both branches.
+        let upscaled_area = area_of(h_bar, w_bar, "planned frame area")?;
+        if upscaled_area > max_per_frame_pixels {
+            let mut h_tokens = u64::from(h_bar / factor).max(1);
+            let mut w_tokens = u64::from(w_bar / factor).max(1);
+            if w_tokens >= h_tokens {
+                h_tokens = h_tokens.min(frame_tokens);
+                w_tokens = (frame_tokens / h_tokens).max(1);
+            } else {
+                w_tokens = w_tokens.min(frame_tokens);
+                h_tokens = (frame_tokens / w_tokens).max(1);
+            }
+            h_bar = u32::try_from(h_tokens.checked_mul(u64::from(factor)).ok_or(
+                LimitError::ArithmeticOverflow {
+                    quantity: "planned frame height",
+                },
+            )?)
+            .map_err(|_| LimitError::ArithmeticOverflow {
+                quantity: "planned frame height",
+            })?;
+            w_bar = u32::try_from(w_tokens.checked_mul(u64::from(factor)).ok_or(
+                LimitError::ArithmeticOverflow {
+                    quantity: "planned frame width",
+                },
+            )?)
+            .map_err(|_| LimitError::ArithmeticOverflow {
+                quantity: "planned frame width",
+            })?;
+        }
     }
 
     Ok(ResizedSize {
@@ -885,6 +929,33 @@ mod tests {
                 height: 4096,
                 width: 4096
             }
+        );
+    }
+
+    #[test]
+    fn frame_size_with_config_enforces_token_cap_on_extreme_aspect_and_upscale() {
+        let mut cfg = crate::config::VisionProcessorConfig::with_per_frame_budget(
+            14, 2, 2, 4, 4_096, 4, 2.0, 600,
+        );
+        cfg.max_aspect_ratio = 200;
+        // Extreme aspect ratio downscale must stay within `frame_tokens = 4`.
+        let down = frame_size_with_config(&cfg, 200, 20_000, 1).expect("downscale");
+        let factor = cfg.video_factor().expect("video_factor");
+        assert!(
+            u64::from(down.height / factor) * u64::from(down.width / factor) <= 4,
+            "downscale exceeded frame_tokens: {down:?}"
+        );
+
+        // Upscale where `min_frame_pixels == max_per_frame_pixels` must not overshoot after Ceil.
+        let mut tight = crate::config::VisionProcessorConfig::with_per_frame_budget(
+            14, 2, 2, 4, 4_096, 4, 2.0, 600,
+        );
+        let max_per_frame = 4 * u64::from(factor) * u64::from(factor);
+        tight.min_frame_pixels = max_per_frame;
+        let up = frame_size_with_config(&tight, 70, 90, 1).expect("upscale");
+        assert!(
+            u64::from(up.height / factor) * u64::from(up.width / factor) <= 4,
+            "upscale exceeded frame_tokens after Ceil snap: {up:?}"
         );
     }
 }

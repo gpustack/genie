@@ -18,6 +18,20 @@ use crate::engine::{RawFrame, VisualKind, VisualPart, VisualSource};
 use crate::error::ApiError;
 use crate::protocol::base64_decode;
 
+/// Maximum concurrent generation requests permitted to buffer a `> max_body_bytes`
+/// video-bearing payload simultaneously, preventing memory-amplification DoS while
+/// still allowing trailing video blocks after `> 1 MiB` of leading text/images.
+pub const MAX_CONCURRENT_LARGE_VIDEO_BODIES: usize = 4;
+
+/// Maximum number of video inputs admitted in a single request (mirroring
+/// [`crate::DEFAULT_MAX_IMAGES`] for images).
+pub const DEFAULT_MAX_VIDEOS: usize = 8;
+
+/// Overall wall-clock timeout for resolving and decoding all pending videos in
+/// one request (`120 s`), bounding tokio blocking-pool residency.
+pub const REQUEST_VIDEO_RESOLUTION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
 /// Route-scoped maximum HTTP request body size for video-bearing generation
 /// requests (`96 MiB`), leaving ~10.67 MiB JSON headroom above a `64 MiB`
 /// base64-encoded MP4/QuickTime clip (~85.33 MiB) while non-video requests
@@ -340,6 +354,7 @@ pub(crate) async fn read_bounded_generation_body(
     body: Body,
     max_body_bytes: usize,
     max_video_body_bytes: usize,
+    large_body_slots: &tokio::sync::Semaphore,
 ) -> Result<Bytes, ApiError> {
     let effective_video_cap = max_body_bytes.max(max_video_body_bytes);
 
@@ -355,6 +370,7 @@ pub(crate) async fn read_bounded_generation_body(
 
     let mut stream = body.into_data_stream();
     let mut buf: Vec<u8> = Vec::new();
+    let mut _large_body_permit: Option<tokio::sync::SemaphorePermit<'_>> = None;
 
     while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
     {
@@ -366,6 +382,16 @@ pub(crate) async fn read_bounded_generation_body(
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > effective_video_cap {
             return Err(ApiError::body_too_large(effective_video_cap));
+        }
+        if next_len > max_body_bytes && _large_body_permit.is_none() {
+            // Bound concurrent > max_body_bytes in-memory buffering so crafted
+            // requests cannot amplify server memory across many parallel streams.
+            let permit = large_body_slots.try_acquire().map_err(|_| {
+                ApiError::overloaded_with_detail(
+                    "too many concurrent large video request bodies in flight".to_string(),
+                )
+            })?;
+            _large_body_permit = Some(permit);
         }
         buf.extend_from_slice(&chunk);
     }
@@ -705,11 +731,13 @@ mod tests {
         }))
         .unwrap();
         assert!(trailing_video_url.len() > max_body);
+        let slots = tokio::sync::Semaphore::new(MAX_CONCURRENT_LARGE_VIDEO_BODIES);
         let ok_url = read_bounded_generation_body(
             &HeaderMap::new(),
             Body::from(trailing_video_url.clone()),
             max_body,
             max_video,
+            &slots,
         )
         .await
         .expect("trailing video_url past 1 MiB must pass");
@@ -734,6 +762,7 @@ mod tests {
             Body::from(trailing_anthropic_video.clone()),
             max_body,
             max_video,
+            &slots,
         )
         .await
         .expect("trailing Anthropic video block past 1 MiB must pass");
@@ -751,11 +780,27 @@ mod tests {
             Body::from(non_video),
             max_body,
             max_video,
+            &slots,
         )
         .await
         .unwrap_err();
         assert_eq!(err.status, 413);
         assert_eq!(err.code, "request_too_large");
         assert!(err.message.contains(&max_body.to_string()));
+
+        // 4. Exhausted large-body concurrency semaphore returns 503 overloaded instead of
+        //    amplifying memory across unbounded concurrent > max_body_bytes buffers.
+        let zero_slots = tokio::sync::Semaphore::new(0);
+        let overloaded = read_bounded_generation_body(
+            &HeaderMap::new(),
+            Body::from(trailing_video_url),
+            max_body,
+            max_video,
+            &zero_slots,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(overloaded.status, 503);
+        assert_eq!(overloaded.code, "overloaded");
     }
 }

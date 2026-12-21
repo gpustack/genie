@@ -101,6 +101,7 @@ int32_t genie_video_test_write_clip(
                     &pb
                 );
                 if (pool_rc != kCVReturnSuccess || pb == NULL) {
+                    [writer cancelWriting];
                     write_test_err(err_buf, err_buf_len, @"failed to allocate CVPixelBuffer");
                     return GENIE_VIDEO_ERR_DECODE_FAILED;
                 }
@@ -126,6 +127,7 @@ int32_t genie_video_test_write_clip(
                 BOOL ok = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
                 CVPixelBufferRelease(pb);
                 if (!ok) {
+                    [writer cancelWriting];
                     write_test_err(err_buf, err_buf_len, [writer.error localizedDescription]);
                     return GENIE_VIDEO_ERR_DECODE_FAILED;
                 }
