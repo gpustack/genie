@@ -955,8 +955,10 @@ pub struct PlannerConstraints {
     pub expert_residency: ExpertResidencyPolicy,
     pub mode: PlannerMode,
     /// Multi-model co-residency limit (`Fixed(1)` by default).
+    #[allow(dead_code)]
     pub max_loaded_models: MaxLoadedModels,
     /// Number of currently attached models in `ModelManager` (`1` by default).
+    #[allow(dead_code)]
     pub attached_model_count: usize,
     /// Optional validated local `ExpertHotsetProfile` v2 used to compute the
     /// empirical mass-knee `B_moe_sustain` working set when paired with
@@ -968,15 +970,6 @@ pub struct PlannerConstraints {
 }
 
 impl PlannerConstraints {
-    /// Resolve effective co-resident model count `N_eff >= 1`:
-    /// `match max_loaded_models { Fixed(n) => n.max(1), Auto => attached_model_count.max(1) }`.
-    pub fn effective_co_resident_models(&self) -> usize {
-        match self.max_loaded_models {
-            MaxLoadedModels::Fixed(n) => n.max(1),
-            MaxLoadedModels::Auto => self.attached_model_count.max(1),
-        }
-    }
-
     /// Fail-open probe for a validated cold-tier v2 `expert-hotset.json` for `model_dir`,
     /// populating `hotset_profile` and hardware-derived `hotset_knee_bandwidths` when found.
     pub fn apply_local_expert_hotset(
@@ -1383,8 +1376,13 @@ pub fn plan_runtime(
 
     let safe_budget = host.safe_budget_bytes();
     let anon_ceil = host.anon_vm_ceiling_bytes();
-    let n_eff = constraints.effective_co_resident_models();
-    let n_eff_u64 = n_eff as u64;
+    // Plan each model against the full host UMA budget without static 1/N
+    // halving under `--max-loaded-models >= 2`: when combined footprints fit
+    // (e.g. a 35B MoE + a small ASR/decision model, or models with explicit
+    // `GENIE_EXPERT_CACHE_BYTES` caps), ModelManager keeps both resident;
+    // when two large models exceed safe UMA, ModelManager evicts the idle
+    // model cleanly so the active model retains full context and W=1 speed.
+    let n_eff = 1usize;
     let moe_bounds = MoeGeometryBounds::from_model(model);
     let is_auto_streamed =
         moe_bounds.is_some() && matches!(constraints.expert_residency, ExpertResidencyPolicy::Auto);
@@ -1393,11 +1391,7 @@ pub fn plan_runtime(
     } else {
         safe_budget
     };
-    let phase1_budget = if is_auto_streamed && n_eff >= 2 {
-        (base_budget / n_eff_u64).saturating_sub(SCRATCH_RESERVE_BYTES)
-    } else {
-        base_budget
-    };
+    let phase1_budget = base_budget;
 
     let kv_candidates: Vec<KvFormat> = match constraints.kv_format {
         Some(explicit) => vec![explicit],
@@ -1666,11 +1660,7 @@ pub fn plan_runtime(
         constraints.mode,
         effective_lookup_window,
     );
-    let effective_peak_budget = if n_eff >= 2 {
-        base_budget / n_eff_u64
-    } else {
-        base_budget.saturating_add(SCRATCH_RESERVE_BYTES)
-    };
+    let effective_peak_budget = base_budget.saturating_add(SCRATCH_RESERVE_BYTES);
     let fits_safe_budget = !cap_below_moe_min
         && !auto_pool_underflow
         && estimated_peak_uma_bytes <= effective_peak_budget
@@ -6455,8 +6445,10 @@ mod tests {
         assert!(p_hy4_192.expert_pool_budget_bytes.unwrap() >= 70 * GIB);
         assert!(p_hy4_192_gen.fits_safe_budget && p_hy4_192_gen.expert_identity_full_capacity);
 
-        // 5. Multi-model co-residency cap (`Fixed(2)` and `Auto` with `attached_model_count == 2`)
-        //    shrinks Phase-2 pool budget on 64 GiB below single-model full 16.88 GiB!
+        // 5. `--max-loaded-models 2` / `Auto` does NOT statically halve per-model context
+        //    or expert-pool budgets: each model keeps its full single-model optimal plan
+        //    (ModelManager co-resides whenever combined footprints fit and evicts idle
+        //    models cleanly on demand when two large models exceed safe UMA).
         let p_clef_co2_fixed = plan_runtime(
             &hosts[3],
             &clef2_dec,
@@ -6477,24 +6469,14 @@ mod tests {
         );
         assert_eq!(
             p_clef_co2_fixed.expert_pool_budget_bytes,
-            p_clef_co2_auto.expert_pool_budget_bytes
-        );
-        assert!(
-            p_clef_co2_fixed.expert_pool_budget_bytes.unwrap()
-                < p_clef_64.expert_pool_budget_bytes.unwrap(),
-            "N_eff=2 co-residency cap must strictly reduce pool below single-model full capacity"
+            p_clef_64.expert_pool_budget_bytes
         );
         assert_eq!(
-            p_clef_co2_fixed.auto_expert_pool_cap_bytes,
-            p_clef_co2_fixed
-                .expert_pool_budget_bytes
-                .map(|b| b as usize)
+            p_clef_co2_auto.expert_pool_budget_bytes,
+            p_clef_64.expert_pool_budget_bytes
         );
-        // Peak UMA of co-resident Clef-2 must fit comfortably inside half of B_safe.
-        assert!(
-            p_clef_co2_fixed.estimated_peak_uma_bytes
-                <= hosts[3].safe_budget_bytes() / 2 + SCRATCH_RESERVE_BYTES
-        );
+        assert_eq!(p_clef_co2_fixed.context, DEFAULT_DECISION_TARGET_CONTEXT);
+        assert!(p_clef_co2_fixed.expert_identity_full_capacity);
 
         // Dense (non-MoE) models must NOT have their Phase-1 budget halved under
         // `--max-loaded-models 2` (ModelManager evicts idle dense models on demand
@@ -7170,6 +7152,7 @@ mod tests {
         );
 
         let single_qwen4 = plan_runtime(&host_64g, &qwen4, &PlannerConstraints::default());
+        let single_clef2 = plan_runtime(&host_64g, &clef2, &PlannerConstraints::default());
         for mode in [MaxLoadedModels::Fixed(2), MaxLoadedModels::Auto] {
             let co_constraints = PlannerConstraints {
                 max_loaded_models: mode,
@@ -7178,29 +7161,39 @@ mod tests {
             };
             let p_qwen4 = plan_runtime(&host_64g, &qwen4, &co_constraints);
             let p_clef2 = plan_runtime(&host_64g, &clef2, &co_constraints);
-            let sum_peak = p_qwen4
+            // Without explicit GENIE_EXPERT_CACHE_BYTES caps, each model retains its full
+            // single-model optimal plan (full context + W=1 Identity-Slot).
+            assert_eq!(p_qwen4.context, single_qwen4.context);
+            assert_eq!(
+                p_qwen4.expert_pool_budget_bytes,
+                single_qwen4.expert_pool_budget_bytes
+            );
+            assert_eq!(p_clef2.context, single_clef2.context);
+            assert_eq!(
+                p_clef2.expert_pool_budget_bytes,
+                single_clef2.expert_pool_budget_bytes
+            );
+
+            // Explicit `CappedBytes` lets users pin two large MoE models simultaneously
+            // inside `safe_budget_bytes()` when co-residency without eviction is desired.
+            let capped_constraints = PlannerConstraints {
+                expert_residency: ExpertResidencyPolicy::CappedBytes(2 * GIB as usize),
+                ..co_constraints.clone()
+            };
+            let c_qwen4 = plan_runtime(&host_64g, &qwen4, &capped_constraints);
+            let c_clef2 = plan_runtime(&host_64g, &clef2, &capped_constraints);
+            let sum_peak = c_qwen4
                 .estimated_peak_uma_bytes
-                .saturating_add(p_clef2.estimated_peak_uma_bytes);
+                .saturating_add(c_clef2.estimated_peak_uma_bytes);
             assert!(
                 sum_peak <= host_64g.safe_budget_bytes(),
-                "mode={mode:?}: sum(peak)={sum_peak} must fit inside safe_budget={}",
+                "mode={mode:?}: capped sum(peak)={sum_peak} must fit inside safe_budget={}",
                 host_64g.safe_budget_bytes()
-            );
-            assert!(
-                sum_peak <= host_64g.anon_vm_ceiling_bytes(),
-                "mode={mode:?}: sum(peak)={sum_peak} must fit inside anon_ceil={}",
-                host_64g.anon_vm_ceiling_bytes()
-            );
-            assert!(
-                p_qwen4.prefix_cache_budget_bytes <= single_qwen4.prefix_cache_budget_bytes,
-                "mode={mode:?}: co-resident prefix cache budget ({}) should not exceed single-model ({})",
-                p_qwen4.prefix_cache_budget_bytes,
-                single_qwen4.prefix_cache_budget_bytes
             );
         }
 
-        // 16 GiB host (`B_safe = 9.5 GiB < B_anon_ceil = 9.6 GiB`) with N_eff = 2:
-        // per-model scratch reserve MUST be accounted so 2x peak <= safe_budget_bytes().
+        // 16 GiB host (`B_safe = 9.5 GiB < B_anon_ceil = 9.6 GiB`) keeps full safe_budget
+        // planning without static halving while staying within safe UMA.
         let host_16g = mock_host(16, false);
         assert!(host_16g.safe_budget_bytes() < host_16g.anon_vm_ceiling_bytes());
         let small_moe = make_moe_profile(
@@ -7232,9 +7225,9 @@ mod tests {
             },
         );
         assert!(
-            co_16g.estimated_peak_uma_bytes.saturating_mul(2) <= host_16g.safe_budget_bytes(),
-            "16G 2x peak ({}) must stay <= safe_budget ({})",
-            co_16g.estimated_peak_uma_bytes.saturating_mul(2),
+            co_16g.estimated_peak_uma_bytes <= host_16g.safe_budget_bytes(),
+            "16G peak ({}) must stay <= safe_budget ({})",
+            co_16g.estimated_peak_uma_bytes,
             host_16g.safe_budget_bytes()
         );
 

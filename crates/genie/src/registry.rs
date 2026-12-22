@@ -4428,51 +4428,46 @@ mod tests {
                 .expect("wake clef2");
             drop(lease_clef2);
 
-            // Both models MUST remain resident simultaneously with 0 evictions under default
-            // `PlannerConstraints` (`context: None, concurrency: None`)!
+            // Default Auto planning keeps full single-model context and Identity-Slot
+            // capacity without static 1/N halving: when waking clef2 after qwen4 would
+            // exceed 64 GiB safe_budget, ModelManager cleanly evicts idle qwen4 and wakes
+            // clef2 at full capacity without OOM.
             assert_eq!(
                 shutdowns.load(Ordering::SeqCst),
-                0,
-                "mode={mode:?}: default auto-tuned co-residency must prevent eviction cascade"
+                1,
+                "mode={mode:?}: waking a second full-capacity 35B MoE exceeding safe_budget must cleanly evict idle model"
             );
             let shared = SharedModelManager(Arc::clone(&mgr));
             let status = shared.status();
             assert_eq!(status.models.len(), 2);
-            for m in &status.models {
-                assert_eq!(
-                    m.state, "loaded",
-                    "mode={mode:?}: model '{}' should remain loaded",
-                    m.served_model_name
-                );
-                assert!(m.estimated_uma_bytes > 0);
-            }
-            let combined_uma: u64 = status.models.iter().map(|m| m.estimated_uma_bytes).sum();
+            let loaded: Vec<_> = status
+                .models
+                .iter()
+                .filter(|m| m.state == "loaded")
+                .collect();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].served_model_name, "clef2");
             assert!(
-                combined_uma <= host_64g.safe_budget_bytes(),
-                "mode={mode:?}: combined estimated_peak_uma_bytes ({combined_uma}) must fit inside safe_budget_bytes ({})",
+                loaded[0].estimated_uma_bytes <= host_64g.safe_budget_bytes(),
+                "mode={mode:?}: active model estimated_uma_bytes ({}) must fit inside safe_budget_bytes ({})",
+                loaded[0].estimated_uma_bytes,
                 host_64g.safe_budget_bytes()
             );
 
-            // Confirm PrepareContext propagated exact co-residency mode, count, capped auto pool,
-            // and that sum(estimated_peak_uma_bytes) <= safe_budget_bytes().
+            // Confirm PrepareContext propagated exact mode, count, and full Identity-Slot cap.
             let seen = loader.seen_ctxs.lock().unwrap();
             assert_eq!(seen.len(), 2);
-            let sum_planned_peak: u64 = seen.iter().map(|rec| rec.peak_uma_bytes).sum();
-            assert!(
-                sum_planned_peak <= host_64g.safe_budget_bytes(),
-                "mode={mode:?}: sum(estimated_peak_uma_bytes) ({sum_planned_peak}) > safe_budget ({})",
-                host_64g.safe_budget_bytes()
-            );
             for rec in seen.iter() {
                 assert_eq!(rec.ctx.max_loaded_models, mode);
                 assert_eq!(rec.ctx.attached_model_count, 2);
+                assert!(rec.peak_uma_bytes <= host_64g.safe_budget_bytes());
                 let cap_bytes = rec
                     .cap
                     .expect("Auto MoE model must receive auto_expert_pool_cap_bytes")
                     as u64;
-                assert!(
-                    cap_bytes < routed_16_88g,
-                    "mode={mode:?} model={}: co-resident cap ({cap_bytes}) must be strictly below full routed ({routed_16_88g})",
+                assert_eq!(
+                    cap_bytes, routed_16_88g,
+                    "mode={mode:?} model={}: default auto plan should keep full Identity-Slot capacity ({routed_16_88g})",
                     rec.name
                 );
             }
