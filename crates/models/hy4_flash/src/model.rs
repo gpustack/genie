@@ -2694,6 +2694,7 @@ struct Hy4MoeStreamState {
     lookahead_topk_scratch: Vec<u32>,
     pread_interleave_scratch: Vec<u8>,
     pending_prefetch: Option<Hy4PendingPrefetch>,
+    lookahead_enabled: bool,
     gpu_wave_ewma_secs: f64,
     poisoned: bool,
     stats_enabled: bool,
@@ -4762,6 +4763,7 @@ impl Hy4FlashModel {
                 lookahead_topk_scratch: Vec::new(),
                 pread_interleave_scratch,
                 pending_prefetch: None,
+                lookahead_enabled: prefill_lookahead_enabled(),
                 gpu_wave_ewma_secs: 0.001,
                 poisoned: false,
                 stats_enabled: Hy4MoeStreamState::stats_enabled_from_env(),
@@ -8971,7 +8973,7 @@ impl Hy4GpuTrunk {
             && batch > MAX_MOE_INDIRECT_GEMV_TOKENS
             && !st.is_pread
             && st.pending_prefetch.is_none()
-            && prefill_lookahead_enabled()
+            && st.lookahead_enabled
         {
             self.layers[(layer_idx + 1)..]
                 .iter()
@@ -9049,6 +9051,7 @@ impl Hy4GpuTrunk {
         // Issue async L -> L+1 lookahead DMA while current layer computes.
         if let Some((next_pool_idx, ref la_ids)) = lookahead_ids_buf {
             st.lookahead_topk_scratch.clear();
+            st.lookahead_topk_scratch.reserve(total_assign);
             let raw_la = &la_ids.as_bytes()[..total_assign * 4];
             for c in raw_la.as_chunks::<4>().0 {
                 st.lookahead_topk_scratch.push(u32::from_le_bytes(*c));
@@ -9145,10 +9148,10 @@ impl Hy4GpuTrunk {
         }
         let is_100pct_hit = waves.len() == 1
             && waves[0].loads.iter().all(|&(load_eid, _)| {
-                !waves[0]
+                waves[0]
                     .active_pairs
-                    .iter()
-                    .any(|&(act_eid, _)| act_eid == load_eid)
+                    .binary_search_by_key(&load_eid, |&(act_eid, _)| act_eid)
+                    .is_err()
             });
         if st.stats_enabled {
             st.step_stats.layer_calls += 1;
@@ -9332,7 +9335,13 @@ impl Hy4GpuTrunk {
 
             if let Err(err) = wave0_res {
                 if let Some(sub) = tail_io_sub.take() {
-                    let _ = sub.wait_until_completed();
+                    if let Err(io_err) = sub.wait_until_completed() {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Metal,
+                            model = crate::MODEL_TYPE,
+                            "tail-expert DMA wait failed during wave-0 error cleanup (layer {layer_idx}): {io_err}"
+                        );
+                    }
                 }
                 if !tail_loads.is_empty() {
                     st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);

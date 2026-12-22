@@ -1057,6 +1057,7 @@ struct CloverMoeStreamState {
     topk_scratch: Vec<u32>,
     lookahead_topk_scratch: Vec<u32>,
     pending_prefetch: Option<CloverPendingPrefetch>,
+    lookahead_enabled: bool,
     gpu_wave_ewma_secs: f64,
     poisoned: bool,
     fault_countdown: Option<usize>,
@@ -2377,6 +2378,7 @@ impl CloverModel {
                     ),
                     lookahead_topk_scratch: Vec::new(),
                     pending_prefetch: None,
+                    lookahead_enabled: prefill_lookahead_enabled(),
                     gpu_wave_ewma_secs: 0.001,
                     poisoned: false,
                     fault_countdown: None,
@@ -5978,259 +5980,256 @@ impl CloverModel {
         let Some((w13, w2)) = resident_experts else {
             unreachable!("streamed unpromoted layers returned above");
         };
+        // `step_phase` only gates streamed MoE eviction/lookahead policies.
         let _ = step_phase;
-        {
-            {
-                if use_fp32_act {
-                    encode_moe_route_topk(
-                        enc,
-                        &router_logits_buf,
-                        None,
-                        &ws.moe_ws.topk_ids,
-                        &ws.moe_ws.topk_weights,
-                        total_rows,
-                        e,
-                        top_k,
-                        MoeScoringKind::Softmax,
-                        1.0,
-                        true,
-                    )?;
-                    if total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS {
-                        encode_moe_indirect_gemv_w13_with_epilogue(
-                            enc,
-                            &ws.norm_x,
-                            w13,
-                            w2,
-                            &ws.moe_ws,
-                            total_rows,
-                            e,
-                            top_k,
-                            h,
-                            inter,
-                            MoeActivationKind::SwiGlu,
-                            epilogue,
-                        )?;
-                    } else {
-                        self.encode_moe_indirect_gemv_chunked_f32(
-                            enc, ws, w13, w2, total_rows, e, top_k, h, inter,
-                        )?;
-                    }
-                } else if total_rows == 1 {
-                    encode_moe_route_and_indirect_gemv_w13_with_epilogue(
-                        enc,
-                        &router_logits_buf,
-                        None,
-                        MoeScoringKind::Softmax,
-                        1.0,
-                        true,
-                        &ws.norm_x,
-                        w13,
-                        w2,
-                        &ws.moe_ws,
-                        1,
-                        e,
-                        top_k,
-                        h,
-                        inter,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else if tensor_eligible {
-                    let tensor_scratch = ws
-                        .moe_tensor_scratch
-                        .as_ref()
-                        .expect("checked in tensor_eligible");
-                    if both_q4 && (2..=63).contains(&total_rows) {
-                        encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained(
-                            enc,
-                            &router_logits_buf,
-                            None,
-                            MoeScoringKind::Softmax,
-                            1.0,
-                            true,
-                            &ws.norm_x,
-                            x_pre_half_act,
-                            w13,
-                            w2,
-                            &ws.moe_ws,
-                            tensor_scratch,
-                            ws.moe_chained_counters.as_ref(),
-                            total_rows,
-                            e,
-                            top_k,
-                            h,
-                            inter,
-                            MoeActivationKind::SwiGlu,
-                            epilogue,
-                            has_fused_shared.then_some(&mut run_shared_gate_up_swiglu),
-                            has_fused_shared.then_some(&mut run_shared_down),
-                        )?;
-                    } else if use_w4a8_prefill {
-                        encode_moe_route_topk(
-                            enc,
-                            &router_logits_buf,
-                            None,
-                            &ws.moe_ws.topk_ids,
-                            &ws.moe_ws.topk_weights,
-                            total_rows,
-                            e,
-                            top_k,
-                            MoeScoringKind::Softmax,
-                            1.0,
-                            true,
-                        )?;
-                        encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
-                            enc,
-                            &ws.norm_x,
-                            w13,
-                            w2,
-                            &ws.moe_ws,
-                            tensor_scratch,
-                            total_rows,
-                            e,
-                            top_k,
-                            h,
-                            inter,
-                            MoeActivationKind::SwiGlu,
-                            epilogue,
-                        )?;
-                    } else if !both_q4 && (2..=8).contains(&total_rows) {
-                        encode_moe_route_and_indirect_gemv_w13_with_epilogue(
-                            enc,
-                            &router_logits_buf,
-                            None,
-                            MoeScoringKind::Softmax,
-                            1.0,
-                            true,
-                            &ws.norm_x,
-                            w13,
-                            w2,
-                            &ws.moe_ws,
-                            total_rows,
-                            e,
-                            top_k,
-                            h,
-                            inter,
-                            MoeActivationKind::SwiGlu,
-                            epilogue,
-                        )?;
-                    } else {
-                        encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
-                            enc,
-                            &router_logits_buf,
-                            None,
-                            MoeScoringKind::Softmax,
-                            1.0,
-                            true,
-                            &ws.norm_x,
-                            x_pre_half_act,
-                            w13,
-                            w2,
-                            &ws.moe_ws,
-                            tensor_scratch,
-                            total_rows,
-                            e,
-                            top_k,
-                            h,
-                            inter,
-                            MoeActivationKind::SwiGlu,
-                            epilogue,
-                        )?;
-                    }
-                } else if total_rows <= 8 {
-                    encode_moe_route_and_indirect_gemv_w13_with_epilogue(
-                        enc,
-                        &router_logits_buf,
-                        None,
-                        MoeScoringKind::Softmax,
-                        1.0,
-                        true,
-                        &ws.norm_x,
-                        w13,
-                        w2,
-                        &ws.moe_ws,
-                        total_rows,
-                        e,
-                        top_k,
-                        h,
-                        inter,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else if (9..=32).contains(&total_rows)
-                    && e >= 128
-                    && moe_w13_is_affine(&w13)
-                    && matches!(w2, MoeExpertWeights::Affine { .. })
-                {
-                    encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue(
-                        enc,
-                        &router_logits_buf,
-                        None,
-                        MoeScoringKind::Softmax,
-                        1.0,
-                        true,
-                        &ws.norm_x,
-                        w13,
-                        w2,
-                        &ws.moe_ws,
-                        total_rows,
-                        e,
-                        top_k,
-                        h,
-                        inter,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else if total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS {
-                    encode_moe_route_and_indirect_gemv_w13_with_epilogue(
-                        enc,
-                        &router_logits_buf,
-                        None,
-                        MoeScoringKind::Softmax,
-                        1.0,
-                        true,
-                        &ws.norm_x,
-                        w13,
-                        w2,
-                        &ws.moe_ws,
-                        total_rows,
-                        e,
-                        top_k,
-                        h,
-                        inter,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else {
-                    encode_moe_route_topk(
-                        enc,
-                        &router_logits_buf,
-                        None,
-                        &ws.moe_ws.topk_ids,
-                        &ws.moe_ws.topk_weights,
-                        total_rows,
-                        e,
-                        top_k,
-                        MoeScoringKind::Softmax,
-                        1.0,
-                        true,
-                    )?;
-                    encode_moe_bucketed_gemm_w13_with_epilogue(
-                        enc,
-                        &ws.norm_x,
-                        w13,
-                        w2,
-                        &ws.moe_ws,
-                        total_rows,
-                        e,
-                        top_k,
-                        h,
-                        inter,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                }
+        if use_fp32_act {
+            encode_moe_route_topk(
+                enc,
+                &router_logits_buf,
+                None,
+                &ws.moe_ws.topk_ids,
+                &ws.moe_ws.topk_weights,
+                total_rows,
+                e,
+                top_k,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+            )?;
+            if total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                encode_moe_indirect_gemv_w13_with_epilogue(
+                    enc,
+                    &ws.norm_x,
+                    w13,
+                    w2,
+                    &ws.moe_ws,
+                    total_rows,
+                    e,
+                    top_k,
+                    h,
+                    inter,
+                    MoeActivationKind::SwiGlu,
+                    epilogue,
+                )?;
+            } else {
+                self.encode_moe_indirect_gemv_chunked_f32(
+                    enc, ws, w13, w2, total_rows, e, top_k, h, inter,
+                )?;
             }
+        } else if total_rows == 1 {
+            encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                enc,
+                &router_logits_buf,
+                None,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+                &ws.norm_x,
+                w13,
+                w2,
+                &ws.moe_ws,
+                1,
+                e,
+                top_k,
+                h,
+                inter,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else if tensor_eligible {
+            let tensor_scratch = ws
+                .moe_tensor_scratch
+                .as_ref()
+                .expect("checked in tensor_eligible");
+            if both_q4 && (2..=63).contains(&total_rows) {
+                encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained(
+                    enc,
+                    &router_logits_buf,
+                    None,
+                    MoeScoringKind::Softmax,
+                    1.0,
+                    true,
+                    &ws.norm_x,
+                    x_pre_half_act,
+                    w13,
+                    w2,
+                    &ws.moe_ws,
+                    tensor_scratch,
+                    ws.moe_chained_counters.as_ref(),
+                    total_rows,
+                    e,
+                    top_k,
+                    h,
+                    inter,
+                    MoeActivationKind::SwiGlu,
+                    epilogue,
+                    has_fused_shared.then_some(&mut run_shared_gate_up_swiglu),
+                    has_fused_shared.then_some(&mut run_shared_down),
+                )?;
+            } else if use_w4a8_prefill {
+                encode_moe_route_topk(
+                    enc,
+                    &router_logits_buf,
+                    None,
+                    &ws.moe_ws.topk_ids,
+                    &ws.moe_ws.topk_weights,
+                    total_rows,
+                    e,
+                    top_k,
+                    MoeScoringKind::Softmax,
+                    1.0,
+                    true,
+                )?;
+                encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                    enc,
+                    &ws.norm_x,
+                    w13,
+                    w2,
+                    &ws.moe_ws,
+                    tensor_scratch,
+                    total_rows,
+                    e,
+                    top_k,
+                    h,
+                    inter,
+                    MoeActivationKind::SwiGlu,
+                    epilogue,
+                )?;
+            } else if !both_q4 && (2..=8).contains(&total_rows) {
+                encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                    enc,
+                    &router_logits_buf,
+                    None,
+                    MoeScoringKind::Softmax,
+                    1.0,
+                    true,
+                    &ws.norm_x,
+                    w13,
+                    w2,
+                    &ws.moe_ws,
+                    total_rows,
+                    e,
+                    top_k,
+                    h,
+                    inter,
+                    MoeActivationKind::SwiGlu,
+                    epilogue,
+                )?;
+            } else {
+                encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                    enc,
+                    &router_logits_buf,
+                    None,
+                    MoeScoringKind::Softmax,
+                    1.0,
+                    true,
+                    &ws.norm_x,
+                    x_pre_half_act,
+                    w13,
+                    w2,
+                    &ws.moe_ws,
+                    tensor_scratch,
+                    total_rows,
+                    e,
+                    top_k,
+                    h,
+                    inter,
+                    MoeActivationKind::SwiGlu,
+                    epilogue,
+                )?;
+            }
+        } else if total_rows <= 8 {
+            encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                enc,
+                &router_logits_buf,
+                None,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+                &ws.norm_x,
+                w13,
+                w2,
+                &ws.moe_ws,
+                total_rows,
+                e,
+                top_k,
+                h,
+                inter,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else if (9..=32).contains(&total_rows)
+            && e >= 128
+            && moe_w13_is_affine(&w13)
+            && matches!(w2, MoeExpertWeights::Affine { .. })
+        {
+            encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue(
+                enc,
+                &router_logits_buf,
+                None,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+                &ws.norm_x,
+                w13,
+                w2,
+                &ws.moe_ws,
+                total_rows,
+                e,
+                top_k,
+                h,
+                inter,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else if total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+            encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                enc,
+                &router_logits_buf,
+                None,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+                &ws.norm_x,
+                w13,
+                w2,
+                &ws.moe_ws,
+                total_rows,
+                e,
+                top_k,
+                h,
+                inter,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else {
+            encode_moe_route_topk(
+                enc,
+                &router_logits_buf,
+                None,
+                &ws.moe_ws.topk_ids,
+                &ws.moe_ws.topk_weights,
+                total_rows,
+                e,
+                top_k,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+            )?;
+            encode_moe_bucketed_gemm_w13_with_epilogue(
+                enc,
+                &ws.norm_x,
+                w13,
+                w2,
+                &ws.moe_ws,
+                total_rows,
+                e,
+                top_k,
+                h,
+                inter,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
         }
 
         if let Some(shared) = &moe.shared {
@@ -6577,7 +6576,7 @@ impl CloverModel {
                 && batch > MAX_MOE_INDIRECT_GEMV_TOKENS
                 && !st.is_pread
                 && st.pending_prefetch.is_none()
-                && prefill_lookahead_enabled()
+                && st.lookahead_enabled
                 && next_idx < self.layers.len()
                 && !st.promoted_resident[next_idx]
                 && !st.caches[next_idx].is_fully_resident()
@@ -6748,10 +6747,10 @@ impl CloverModel {
             // piggybacked Identity-Slot tail experts overlapped with the GPU wave.
             let is_100pct_hit = waves.len() == 1
                 && waves[0].loads.iter().all(|&(load_eid, _)| {
-                    !waves[0]
+                    waves[0]
                         .active_pairs
-                        .iter()
-                        .any(|&(act_eid, _)| act_eid == load_eid)
+                        .binary_search_by_key(&load_eid, |&(act_eid, _)| act_eid)
+                        .is_err()
                 });
             if is_100pct_hit {
                 let tail_loads = &waves[0].loads;

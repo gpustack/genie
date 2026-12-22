@@ -1798,6 +1798,7 @@ struct Inkling2MoeStreamState {
     lookahead_topk_scratch: Vec<u32>,
     pread_interleave_scratch: Vec<u8>,
     pending_prefetch: Option<Inkling2PendingPrefetch>,
+    lookahead_enabled: bool,
     gpu_wave_ewma_secs: f64,
     /// Set if a mid-forward GPU drain (`enc.finish()`) fails so subsequent
     /// streamed forwards refuse to evict slots that an un-drained GPU wave may
@@ -6132,6 +6133,7 @@ impl Inkling2Model {
                 lookahead_topk_scratch: Vec::new(),
                 pread_interleave_scratch: Vec::new(),
                 pending_prefetch: None,
+                lookahead_enabled: prefill_lookahead_enabled(),
                 gpu_wave_ewma_secs: 0.001,
                 poisoned: false,
                 #[cfg(test)]
@@ -10560,7 +10562,7 @@ impl Inkling2Model {
                 && batch > gemv_max_tokens
                 && !st.is_pread
                 && st.pending_prefetch.is_none()
-                && prefill_lookahead_enabled()
+                && st.lookahead_enabled
                 && visit_idx + 1 < total_visits
             {
                 if let Ok(next_phys) = self.schedule.physical_layer(visit_idx + 1) {
@@ -10762,10 +10764,10 @@ impl Inkling2Model {
         // piggybacked Identity-Slot tail experts overlapped with the GPU wave.
         let is_100pct_hit = waves.len() == 1
             && waves[0].loads.iter().all(|&(load_eid, _)| {
-                !waves[0]
+                waves[0]
                     .active_pairs
-                    .iter()
-                    .any(|&(act_eid, _)| act_eid == load_eid)
+                    .binary_search_by_key(&load_eid, |&(act_eid, _)| act_eid)
+                    .is_err()
             });
         if is_100pct_hit {
             let tail_loads = &waves[0].loads;
@@ -10947,7 +10949,13 @@ impl Inkling2Model {
 
             if let Err(err) = wave0_res {
                 if let Some(sub) = tail_io_sub.take() {
-                    let _ = sub.wait_until_completed();
+                    if let Err(io_err) = sub.wait_until_completed() {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Metal,
+                            model = crate::MODEL_TYPE,
+                            "tail-expert DMA wait failed during wave-0 error cleanup (visit {visit_idx}): {io_err}"
+                        );
+                    }
                 }
                 if !tail_loads.is_empty() {
                     st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
