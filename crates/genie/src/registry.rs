@@ -257,6 +257,23 @@ pub struct LoadedModelHandle {
     pub estimated_uma_bytes: u64,
 }
 
+/// Co-residency scheduling context passed to [`ModelLoader::validate`] and
+/// [`ModelLoader::prepare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrepareContext {
+    pub max_loaded_models: MaxLoadedModels,
+    pub attached_model_count: usize,
+}
+
+impl Default for PrepareContext {
+    fn default() -> Self {
+        Self {
+            max_loaded_models: MaxLoadedModels::Fixed(1),
+            attached_model_count: 1,
+        }
+    }
+}
+
 /// Model validation, preparation/download, and Metal loading seam.
 ///
 /// Production code implements this using `hub::download_hf_specs_async` and
@@ -268,6 +285,7 @@ pub trait ModelLoader: Send + Sync {
         &self,
         served_model_name: &str,
         arguments: &[String],
+        prepare_ctx: PrepareContext,
     ) -> Result<ValidatedModelSpec, String>;
 
     /// Ensure model weights are locally available (downloading HF repos if needed)
@@ -276,6 +294,7 @@ pub trait ModelLoader: Send + Sync {
         &self,
         served_model_name: &str,
         arguments: &[String],
+        prepare_ctx: PrepareContext,
     ) -> Result<PreparedModel, String>;
 }
 
@@ -974,8 +993,13 @@ impl ModelManager {
         let mut next_generation = 1u64;
 
         if let Some(ref reg_path) = config.registry_path {
-            for spec in load_persisted_registry(reg_path)? {
-                match loader.validate(&spec.served_model_name, &spec.arguments) {
+            let persisted = load_persisted_registry(reg_path)?;
+            let validate_ctx = PrepareContext {
+                max_loaded_models: config.max_loaded_models,
+                attached_model_count: persisted.len().max(1),
+            };
+            for spec in persisted {
+                match loader.validate(&spec.served_model_name, &spec.arguments, validate_ctx) {
                     Ok(valid) => {
                         let idle_timeout = valid
                             .idle_timeout_override
@@ -1122,16 +1146,8 @@ impl ModelManager {
             ));
         }
 
-        let valid = self
-            .loader
-            .validate(&name, &request.arguments)
-            .map_err(ControlError::bad_request)?;
-        let idle_timeout = valid
-            .idle_timeout_override
-            .unwrap_or(self.config.default_idle_timeout);
-
-        // Fast conflict check before draining if `--replace` was not requested.
-        {
+        // Fast conflict check and co-residency context snapshot before validation/draining.
+        let validate_ctx = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutting_down {
                 return Err(ControlError::overloaded("server is shutting down"));
@@ -1141,7 +1157,24 @@ impl ModelManager {
                     "model '{name}' is already attached (pass --replace to overwrite)"
                 )));
             }
-        }
+            let attached_after = if guard.slots.contains_key(&name) {
+                guard.slots.len()
+            } else {
+                guard.slots.len().saturating_add(1)
+            };
+            PrepareContext {
+                max_loaded_models: self.config.max_loaded_models,
+                attached_model_count: attached_after.max(1),
+            }
+        };
+
+        let valid = self
+            .loader
+            .validate(&name, &request.arguments, validate_ctx)
+            .map_err(ControlError::bad_request)?;
+        let idle_timeout = valid
+            .idle_timeout_override
+            .unwrap_or(self.config.default_idle_timeout);
 
         if request.replace {
             let _ = self.drain_and_unload_for_removal(&name, true)?;
@@ -2034,7 +2067,7 @@ impl ModelManager {
         // Step 2: Wait in our model's queue until either cohort-admitted or elected as
         // the wake leader for this sleeping model.
         loop {
-            let wake_job = {
+            let (wake_job, prepare_ctx) = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.shutting_down {
                     return Err(ResolveModelError::ShuttingDown);
@@ -2116,6 +2149,16 @@ impl ModelManager {
                     && is_front
                     && guard.scheduled_wake.as_deref() == Some(model_id)
                 {
+                    let attached_model_count = guard
+                        .slots
+                        .values()
+                        .filter(|s| !s.pending_removal)
+                        .count()
+                        .max(1);
+                    let prepare_ctx = PrepareContext {
+                        max_loaded_models: self.config.max_loaded_models,
+                        attached_model_count,
+                    };
                     let slot = guard
                         .slots
                         .get_mut(model_id)
@@ -2125,7 +2168,7 @@ impl ModelManager {
                     let args = slot.spec.arguments.clone();
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
-                    args
+                    (args, prepare_ctx)
                 } else {
                     let (_guard, _) = self
                         .cv
@@ -2148,7 +2191,7 @@ impl ModelManager {
             );
 
             // Step 3: Prepare / download weights and estimate physical UMA footprint.
-            let prepared = match self.loader.prepare(model_id, &wake_job) {
+            let prepared = match self.loader.prepare(model_id, &wake_job, prepare_ctx) {
                 Ok(p) => p,
                 Err(err) => {
                     self.mark_wake_failed(model_id, my_gen, &err);
@@ -2532,6 +2575,7 @@ mod tests {
             &self,
             served_model_name: &str,
             arguments: &[String],
+            _prepare_ctx: PrepareContext,
         ) -> Result<ValidatedModelSpec, String> {
             if arguments.is_empty() {
                 return Err("missing model arguments".to_string());
@@ -2568,6 +2612,7 @@ mod tests {
             &self,
             served_model_name: &str,
             _arguments: &[String],
+            _prepare_ctx: PrepareContext,
         ) -> Result<PreparedModel, String> {
             let bytes = self
                 .uma_by_name
@@ -3833,6 +3878,7 @@ mod tests {
                 &self,
                 _served_model_name: &str,
                 arguments: &[String],
+                _prepare_ctx: PrepareContext,
             ) -> Result<ValidatedModelSpec, String> {
                 Ok(ValidatedModelSpec {
                     source_label: arguments.join(" "),
@@ -3849,6 +3895,7 @@ mod tests {
                 &self,
                 _served_model_name: &str,
                 _arguments: &[String],
+                _prepare_ctx: PrepareContext,
             ) -> Result<PreparedModel, String> {
                 let max_images = self.max_images;
                 Ok(PreparedModel {
@@ -4133,5 +4180,316 @@ mod tests {
         });
         mgr.shutdown_all();
         let _ = fs::remove_file(&reg_path);
+    }
+
+    #[test]
+    fn multi_model_moe_co_residency_caps_keep_two_models_resident_without_eviction_cascade() {
+        use crate::planner::{
+            plan_runtime, HostProfile, ModelArchitecture, ModelProfile, PlannerConstraints,
+        };
+        use metal::nn::moe_pool::MoeSlotPrecision;
+
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let host_64g = HostProfile {
+            chip_name: "Mock Apple 64G".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+        };
+        let qwen4_bpe = MoeSlotPrecision::from_affine_geometry(4, 2048, 512)
+            .unwrap()
+            .bytes_per_expert()
+            .unwrap();
+        let routed_16_88g = (40usize * 256usize * qwen4_bpe) as u64;
+        let specs = vec![
+            blocks::LayerExpertSpec {
+                num_experts: 256,
+                top_k: 8,
+                bytes_per_expert: qwen4_bpe,
+                visit_weight: 1,
+            };
+            40
+        ];
+
+        let qwen4_profile = ModelProfile {
+            source_label: "mock:qwen4".to_string(),
+            is_remote: false,
+            kind: ModelKind::Generation,
+            architecture: ModelArchitecture::Qwen4Moe,
+            quant_label: "Q4G64".to_string(),
+            max_position_embeddings: 262_144,
+            full_attention_layers: 10,
+            kv_heads: 2,
+            head_dim: 256,
+            fixed_kv_bytes_per_token: None,
+            gdn_layers: 30,
+            gdn_state_bytes_per_layer_bf16: 13 * MIB,
+            gdn_state_bytes_per_layer_int8: 13 * MIB,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: 3584 * MIB + routed_16_88g,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 11 * GIB,
+            disk_backed_label: Some("PLE (mmap)"),
+            non_expert_weight_bytes: Some(3584 * MIB),
+            routed_expert_weight_bytes: Some(routed_16_88g),
+            moe_layer_specs: specs.clone(),
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 750 * MIB,
+            bundled_speculator_label: Some("speculator/".to_string()),
+            total_download_bytes: 31 * GIB,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        };
+        let clef2_profile = ModelProfile {
+            source_label: "mock:clef2".to_string(),
+            kind: ModelKind::Decision,
+            resident_weight_bytes: 3584 * MIB + 218 * MIB + routed_16_88g,
+            joint_head_weight_bytes: 218 * MIB,
+            non_expert_weight_bytes: Some(3584 * MIB + 218 * MIB),
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            ..qwen4_profile.clone()
+        };
+
+        struct SeenPrepareRecord {
+            name: String,
+            ctx: PrepareContext,
+            cap: Option<usize>,
+            peak_uma_bytes: u64,
+        }
+
+        struct CoResidentMoeLoader {
+            host: HostProfile,
+            qwen4: ModelProfile,
+            clef2: ModelProfile,
+            seen_validate_ctxs: Mutex<Vec<(String, PrepareContext, usize, usize)>>,
+            seen_ctxs: Mutex<Vec<SeenPrepareRecord>>,
+            shutdowns: Arc<AtomicUsize>,
+        }
+
+        impl ModelLoader for CoResidentMoeLoader {
+            fn validate(
+                &self,
+                served_model_name: &str,
+                _arguments: &[String],
+                prepare_ctx: PrepareContext,
+            ) -> Result<ValidatedModelSpec, String> {
+                let profile = if served_model_name == "clef2" {
+                    &self.clef2
+                } else {
+                    &self.qwen4
+                };
+                // Default PlannerConstraints (`context: None, concurrency: None`) matching
+                // real zero-config `genie serve --max-loaded-models 2|auto` + `genie attach`.
+                let constraints = PlannerConstraints {
+                    max_loaded_models: prepare_ctx.max_loaded_models,
+                    attached_model_count: prepare_ctx.attached_model_count,
+                    ..PlannerConstraints::default()
+                };
+                let plan = plan_runtime(&self.host, profile, &constraints);
+                self.seen_validate_ctxs.lock().unwrap().push((
+                    served_model_name.to_string(),
+                    prepare_ctx,
+                    plan.context,
+                    plan.concurrency,
+                ));
+                Ok(ValidatedModelSpec {
+                    source_label: format!("mock:{served_model_name}"),
+                    kind: Some(profile.kind),
+                    default_context: Some(plan.context),
+                    max_concurrency: plan.concurrency,
+                    max_images: 16,
+                    output_format: OutputFormat::Qwen4,
+                    idle_timeout_override: None,
+                })
+            }
+
+            fn prepare(
+                &self,
+                served_model_name: &str,
+                _arguments: &[String],
+                prepare_ctx: PrepareContext,
+            ) -> Result<PreparedModel, String> {
+                let profile = if served_model_name == "clef2" {
+                    &self.clef2
+                } else {
+                    &self.qwen4
+                };
+                // Default PlannerConstraints (`context: None, concurrency: None`): zero overrides.
+                let constraints = PlannerConstraints {
+                    max_loaded_models: prepare_ctx.max_loaded_models,
+                    attached_model_count: prepare_ctx.attached_model_count,
+                    ..PlannerConstraints::default()
+                };
+                let plan = plan_runtime(&self.host, profile, &constraints);
+                self.seen_ctxs.lock().unwrap().push(SeenPrepareRecord {
+                    name: served_model_name.to_string(),
+                    ctx: prepare_ctx,
+                    cap: plan.auto_expert_pool_cap_bytes,
+                    peak_uma_bytes: plan.estimated_peak_uma_bytes,
+                });
+                let kind = profile.kind;
+                let shutdowns = Arc::clone(&self.shutdowns);
+                Ok(PreparedModel {
+                    kind,
+                    estimated_uma_bytes: plan.estimated_peak_uma_bytes,
+                    context: plan.context,
+                    max_concurrency: plan.concurrency,
+                    max_images: 16,
+                    output_format: OutputFormat::Qwen4,
+                    opener: Box::new(move || {
+                        let runtime = match kind {
+                            ModelKind::Decision => {
+                                ModelRuntime::Decision(Arc::new(DummyDecisionEngine))
+                            }
+                            _ => ModelRuntime::Generation(Arc::new(DummyEngine)),
+                        };
+                        Ok(LoadedModelHandle {
+                            runtime,
+                            shutdown: Box::new(move || {
+                                shutdowns.fetch_add(1, Ordering::SeqCst);
+                            }),
+                            context: plan.context,
+                            max_concurrency: plan.concurrency,
+                            max_images: 16,
+                            output_format: OutputFormat::Qwen4,
+                            estimated_uma_bytes: plan.estimated_peak_uma_bytes,
+                        })
+                    }),
+                })
+            }
+        }
+
+        for mode in [MaxLoadedModels::Fixed(2), MaxLoadedModels::Auto] {
+            let shutdowns = Arc::new(AtomicUsize::new(0));
+            let loader = Arc::new(CoResidentMoeLoader {
+                host: host_64g.clone(),
+                qwen4: qwen4_profile.clone(),
+                clef2: clef2_profile.clone(),
+                seen_validate_ctxs: Mutex::new(Vec::new()),
+                seen_ctxs: Mutex::new(Vec::new()),
+                shutdowns: Arc::clone(&shutdowns),
+            });
+            let mgr = ModelManager::new(
+                Arc::clone(&loader) as Arc<dyn ModelLoader>,
+                ModelManagerConfig {
+                    endpoint: "http://127.0.0.1:0".to_string(),
+                    registry_path: None,
+                    uma_total_bytes: Some(host_64g.total_uma_bytes),
+                    uma_budget_bytes: Some(host_64g.safe_budget_bytes()),
+                    max_loaded_models: mode,
+                    default_idle_timeout: None,
+                    max_epoch_duration: Duration::from_secs(60),
+                    idle_switch_grace: Duration::from_secs(5),
+                },
+            )
+            .expect("create co-resident ModelManager");
+
+            // Attach both models sleeping first so attached_model_count == 2 for Auto too.
+            for name in ["qwen4", "clef2"] {
+                mgr.attach_model(AttachRequest {
+                    served_model_name: name.to_string(),
+                    arguments: vec!["--model".to_string(), format!("/mock/{name}")],
+                    preload: false,
+                    replace: false,
+                })
+                .expect("attach sleeping model");
+            }
+
+            // Confirm `validate` received `PrepareContext` (2nd attach sees attached_model_count == 2).
+            {
+                let v_ctxs = loader.seen_validate_ctxs.lock().unwrap();
+                assert_eq!(v_ctxs.len(), 2);
+                assert_eq!(v_ctxs[0].1.max_loaded_models, mode);
+                assert_eq!(v_ctxs[0].1.attached_model_count, 1);
+                assert_eq!(v_ctxs[1].1.max_loaded_models, mode);
+                assert_eq!(v_ctxs[1].1.attached_model_count, 2);
+            }
+
+            // Wake qwen4, then wake clef2 while qwen4 is resident.
+            let lease_qwen4 = mgr
+                .acquire_model(
+                    "qwen4",
+                    RequestTokenEstimate::default(),
+                    CancelToken::default(),
+                )
+                .expect("wake qwen4");
+            drop(lease_qwen4);
+
+            let lease_clef2 = mgr
+                .acquire_model(
+                    "clef2",
+                    RequestTokenEstimate::default(),
+                    CancelToken::default(),
+                )
+                .expect("wake clef2");
+            drop(lease_clef2);
+
+            // Both models MUST remain resident simultaneously with 0 evictions under default
+            // `PlannerConstraints` (`context: None, concurrency: None`)!
+            assert_eq!(
+                shutdowns.load(Ordering::SeqCst),
+                0,
+                "mode={mode:?}: default auto-tuned co-residency must prevent eviction cascade"
+            );
+            let shared = SharedModelManager(Arc::clone(&mgr));
+            let status = shared.status();
+            assert_eq!(status.models.len(), 2);
+            for m in &status.models {
+                assert_eq!(
+                    m.state, "loaded",
+                    "mode={mode:?}: model '{}' should remain loaded",
+                    m.served_model_name
+                );
+                assert!(m.estimated_uma_bytes > 0);
+            }
+            let combined_uma: u64 = status.models.iter().map(|m| m.estimated_uma_bytes).sum();
+            assert!(
+                combined_uma <= host_64g.safe_budget_bytes(),
+                "mode={mode:?}: combined estimated_peak_uma_bytes ({combined_uma}) must fit inside safe_budget_bytes ({})",
+                host_64g.safe_budget_bytes()
+            );
+
+            // Confirm PrepareContext propagated exact co-residency mode, count, capped auto pool,
+            // and that sum(estimated_peak_uma_bytes) <= safe_budget_bytes().
+            let seen = loader.seen_ctxs.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let sum_planned_peak: u64 = seen.iter().map(|rec| rec.peak_uma_bytes).sum();
+            assert!(
+                sum_planned_peak <= host_64g.safe_budget_bytes(),
+                "mode={mode:?}: sum(estimated_peak_uma_bytes) ({sum_planned_peak}) > safe_budget ({})",
+                host_64g.safe_budget_bytes()
+            );
+            for rec in seen.iter() {
+                assert_eq!(rec.ctx.max_loaded_models, mode);
+                assert_eq!(rec.ctx.attached_model_count, 2);
+                let cap_bytes = rec
+                    .cap
+                    .expect("Auto MoE model must receive auto_expert_pool_cap_bytes")
+                    as u64;
+                assert!(
+                    cap_bytes < routed_16_88g,
+                    "mode={mode:?} model={}: co-resident cap ({cap_bytes}) must be strictly below full routed ({routed_16_88g})",
+                    rec.name
+                );
+            }
+            // Confirm sleeping `validate` metadata for the 2nd attached model (`clef2`) matches
+            // its post-wake `prepare` `(context, concurrency)` identically.
+            {
+                let v_ctxs = loader.seen_validate_ctxs.lock().unwrap();
+                let clef2_status = status
+                    .models
+                    .iter()
+                    .find(|m| m.served_model_name == "clef2")
+                    .unwrap();
+                assert_eq!(v_ctxs[1].2, clef2_status.context.unwrap());
+                assert_eq!(v_ctxs[1].3, clef2_status.max_concurrency);
+            }
+
+            mgr.shutdown_all();
+        }
     }
 }

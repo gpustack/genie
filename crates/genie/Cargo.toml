@@ -12,6 +12,7 @@ device-tests = []
 default = ["device-tests"]
 
 [dependencies]
+blocks = { path = "../models/blocks" }
 engine = { path = "../engine", default-features = false }
 # The version surface reports the digest of the kernel library this binary
 # carries, and the crate that embeds those bytes owns the one digest rule.

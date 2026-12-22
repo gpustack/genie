@@ -632,8 +632,39 @@ fn clover_plan_local_and_remote_resident_and_tight_uma_streaming() {
         serde_json::from_slice(&out_spec.stdout).expect("parse genie plan --json");
     assert_eq!(plan_spec["model"]["architecture"], "clover_moe");
     assert_eq!(plan_spec["model"]["kind"], "generation");
-    assert_eq!(plan_spec["recommended"]["expert_streaming"], false);
+    // Context-First Default-Lazy: Auto opens in demand-paged Identity-Slot Mode
+    // (`expert_streaming == true`, `expert_identity_full_capacity == true`),
+    // while `--no-expert-streaming` opts out to eager FullResident (`false`).
+    assert_eq!(plan_spec["recommended"]["expert_streaming"], true);
+    assert_eq!(
+        plan_spec["recommended"]["expert_identity_full_capacity"],
+        true
+    );
     assert_eq!(plan_spec["model"]["drafter_weight_bytes"], 0);
+
+    let out_force = Command::new(genie_bin())
+        .args([
+            "plan",
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--concurrency",
+            "4",
+            "--context",
+            "1024",
+            "--no-expert-streaming",
+            "--json",
+        ])
+        .output()
+        .expect("run genie plan --no-expert-streaming");
+    assert!(
+        out_force.status.success(),
+        "genie plan --no-expert-streaming failed: {}",
+        String::from_utf8_lossy(&out_force.stderr)
+    );
+    let plan_force: Value =
+        serde_json::from_slice(&out_force.stdout).expect("parse genie plan --no-expert-streaming");
+    assert_eq!(plan_force["recommended"]["expert_streaming"], false);
+    assert!(plan_force["recommended"]["expert_pool_budget_bytes"].is_null());
 
     // Run `genie plan --model <mini-clover-dir> --no-speculative --json` and confirm
     // estimated_peak_uma_bytes strictly drops by concurrency * self_spec_staging_bytes_per_lane.

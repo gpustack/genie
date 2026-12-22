@@ -1189,58 +1189,15 @@ pub async fn fetch_remote_repo_metadata_async(
         None
     };
 
-    // For architectures with disk-backed PLE tables (`qwen4_moe`) or streamable
-    // MoE routed experts (`inkling2_loop`), fetch ONLY the small safetensors JSON
-    // headers of relevant shards via HTTP Range so GPU-resident vs disk-backed
-    // byte counts are exact without downloading any tensor data.
+    // Fetch ONLY the small safetensors JSON headers of relevant shards via HTTP Range
+    // so GPU-resident vs disk-backed byte counts and post-normalization MoE slot geometry
+    // are exact without downloading any tensor data.
     let mut safetensors_headers: HashMap<String, serde_json::Value> = HashMap::new();
-    let parsed_cfg = serde_json::from_str::<serde_json::Value>(&config_json).ok();
-    let model_type = parsed_cfg
-        .as_ref()
-        .and_then(|v| v.get("model_type"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let needs_ple_headers = model_type == "qwen4_moe";
-    let needs_expert_headers = matches!(model_type, "inkling2_loop" | "clover_moe");
-
-    if needs_ple_headers || needs_expert_headers {
-        let mut target_shards: HashSet<String> = HashSet::new();
-        if let Some(ref idx_raw) = index_json {
-            if let Ok(idx_val) = serde_json::from_str::<serde_json::Value>(idx_raw) {
-                if let Some(weight_map) = idx_val.get("weight_map").and_then(|v| v.as_object()) {
-                    for (tensor_name, shard_val) in weight_map {
-                        let Some(shard) = shard_val.as_str() else {
-                            continue;
-                        };
-                        let match_ple = needs_ple_headers
-                            && (tensor_name.contains("ple_embedding")
-                                || tensor_name.contains("ngram_embedding"));
-                        let match_expert = needs_expert_headers
-                            && (tensor_name.contains(".experts.")
-                                || tensor_name.contains("switch_mlp"));
-                        if match_ple || match_expert {
-                            target_shards.insert(shard.to_string());
-                        }
-                    }
-                }
-            }
-        } else {
-            // Single-shard checkpoint (`model.safetensors`).
-            for f in &files {
-                if !f.path.contains('/') && f.path.ends_with(".safetensors") {
-                    target_shards.insert(f.path.clone());
-                }
-            }
-        }
-        let mut sorted_shards: Vec<String> = target_shards.into_iter().collect();
-        sorted_shards.sort();
-        for shard in sorted_shards {
-            let shard_repo_path = join_repo_path(spec.subdir(), &shard);
-            if let Some(hdr) =
-                fetch_remote_safetensors_header(&repo, &shard_repo_path, revision).await
-            {
-                safetensors_headers.insert(shard, hdr);
-            }
+    for shard in select_remote_header_shards(&config_json, index_json.as_deref(), &files) {
+        let shard_repo_path = join_repo_path(spec.subdir(), &shard);
+        if let Some(hdr) = fetch_remote_safetensors_header(&repo, &shard_repo_path, revision).await
+        {
+            safetensors_headers.insert(shard, hdr);
         }
     }
 
@@ -1251,6 +1208,86 @@ pub async fn fetch_remote_repo_metadata_async(
         files,
         safetensors_headers,
     })
+}
+
+/// Select the sorted list of remote `.safetensors` shard paths whose JSON headers
+/// must be fetched via HTTP Range for exact local-vs-remote memory planning.
+pub(crate) fn select_remote_header_shards(
+    config_json: &str,
+    index_json: Option<&str>,
+    files: &[RemoteRepoFile],
+) -> Vec<String> {
+    let parsed_cfg = serde_json::from_str::<serde_json::Value>(config_json).ok();
+    let top_type = parsed_cfg
+        .as_ref()
+        .and_then(|v| v.get("model_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let text_type = parsed_cfg
+        .as_ref()
+        .and_then(|v| v.get("text_config"))
+        .and_then(|v| v.get("model_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let archs: Vec<&str> = parsed_cfg
+        .as_ref()
+        .and_then(|v| v.get("architectures"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let needs_all_top_shards = matches!(top_type, "qwen4_moe" | "minicpm5_moe")
+        || matches!(text_type, "qwen4_moe" | "qwen4_moe_text" | "minicpm5_moe")
+        || archs
+            .iter()
+            .any(|a| a.contains("Qwen4") || a.contains("MiniCPM5"));
+    let needs_expert_shards = matches!(top_type, "inkling2_loop" | "clover_moe" | "hy_v4_flash")
+        || matches!(
+            text_type,
+            "inkling2_loop" | "inkling2_loop_text" | "clover_moe" | "hy_v4_flash"
+        )
+        || archs.iter().any(|a| {
+            a.contains("Inkling2")
+                || *a == "CloverMoeModelLM"
+                || a.contains("Hy4")
+                || a.contains("HunYuan")
+        });
+
+    if !needs_all_top_shards && !needs_expert_shards {
+        return Vec::new();
+    }
+
+    let mut target_shards: HashSet<String> = HashSet::new();
+    if let Some(idx_raw) = index_json {
+        if let Ok(idx_val) = serde_json::from_str::<serde_json::Value>(idx_raw) {
+            if let Some(weight_map) = idx_val.get("weight_map").and_then(|v| v.as_object()) {
+                for (tensor_name, shard_val) in weight_map {
+                    let Some(shard) = shard_val.as_str() else {
+                        continue;
+                    };
+                    if needs_all_top_shards {
+                        if !shard.contains('/') && shard.ends_with(".safetensors") {
+                            target_shards.insert(shard.to_string());
+                        }
+                    } else if needs_expert_shards
+                        && (tensor_name.contains(".experts.") || tensor_name.contains("switch_mlp"))
+                    {
+                        target_shards.insert(shard.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        // Single-shard checkpoint (`model.safetensors`).
+        for f in files {
+            if !f.path.contains('/') && f.path.ends_with(".safetensors") {
+                target_shards.insert(f.path.clone());
+            }
+        }
+    }
+    let mut sorted_shards: Vec<String> = target_shards.into_iter().collect();
+    sorted_shards.sort();
+    sorted_shards
 }
 
 /// Synchronous wrapper around [`fetch_remote_repo_metadata_async`].
@@ -1576,5 +1613,82 @@ mod tests {
             fallback,
             Some(PathBuf::from("/Users/test/.cache/huggingface/hub"))
         );
+    }
+
+    #[test]
+    fn select_remote_header_shards_covers_all_active_shards_for_qwen4_minicpm5_and_experts_for_hy4()
+    {
+        let index_json = serde_json::json!({
+            "weight_map": {
+                "language_model.embed_tokens.weight": "model-00001-of-00003.safetensors",
+                "language_model.layers.0.mlp.switch_mlp.gate_proj.weight": "model-00002-of-00003.safetensors",
+                "language_model.layers.0.ple.ple_embedding.ngram_embedding.weight": "model-00003-of-00003.safetensors",
+                "engrams/engram_01.safetensors": "engrams/engram_01.safetensors"
+            }
+        })
+        .to_string();
+        let files = vec![
+            RemoteRepoFile {
+                path: "model-00001-of-00003.safetensors".to_string(),
+                size_bytes: 1024,
+            },
+            RemoteRepoFile {
+                path: "model-00002-of-00003.safetensors".to_string(),
+                size_bytes: 2048,
+            },
+            RemoteRepoFile {
+                path: "model-00003-of-00003.safetensors".to_string(),
+                size_bytes: 4096,
+            },
+        ];
+
+        // Qwen4 via top-level `model_type` AND via `text_config.model_type`: ALL 3 active top-level shards.
+        for cfg in [
+            r#"{"model_type": "qwen4_moe"}"#,
+            r#"{"model_type": "qwen4_vl", "text_config": {"model_type": "qwen4_moe_text"}}"#,
+            r#"{"architectures": ["Qwen4MoeForConditionalGeneration"]}"#,
+        ] {
+            let shards = select_remote_header_shards(cfg, Some(&index_json), &files);
+            assert_eq!(
+                shards,
+                vec![
+                    "model-00001-of-00003.safetensors",
+                    "model-00002-of-00003.safetensors",
+                    "model-00003-of-00003.safetensors",
+                ],
+                "qwen4 cfg={cfg} must fetch headers for ALL active top-level shards"
+            );
+        }
+
+        // MiniCPM5 via `model_type`, `text_config.model_type`, or `architectures`: ALL 3 active top-level shards.
+        for cfg in [
+            r#"{"model_type": "minicpm5_moe"}"#,
+            r#"{"text_config": {"model_type": "minicpm5_moe"}}"#,
+            r#"{"architectures": ["MiniCPM5MoEForCausalLM"]}"#,
+        ] {
+            let shards = select_remote_header_shards(cfg, Some(&index_json), &files);
+            assert_eq!(
+                shards,
+                vec![
+                    "model-00001-of-00003.safetensors",
+                    "model-00002-of-00003.safetensors",
+                    "model-00003-of-00003.safetensors",
+                ],
+                "minicpm5 cfg={cfg} must fetch headers for ALL active top-level shards"
+            );
+        }
+
+        // Hy4-flash: fetches expert shard(s).
+        let hy4_shards = select_remote_header_shards(
+            r#"{"text_config": {"model_type": "hy_v4_flash"}}"#,
+            Some(&index_json),
+            &files,
+        );
+        assert_eq!(hy4_shards, vec!["model-00002-of-00003.safetensors"]);
+
+        // Dense model (e.g. qwen3_5): fetches 0 headers.
+        let dense_shards =
+            select_remote_header_shards(r#"{"model_type": "qwen3_5"}"#, Some(&index_json), &files);
+        assert!(dense_shards.is_empty());
     }
 }

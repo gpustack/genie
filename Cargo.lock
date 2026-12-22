@@ -932,6 +932,7 @@ name = "genie"
 version = "0.7.1"
 dependencies = [
  "ane",
+ "blocks",
  "clover",
  "cohere_asr_v2",
  "dflash2",

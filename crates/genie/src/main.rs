@@ -545,6 +545,7 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
                               from budget
   --no-prefix-cache           plan without hot prefix-cache residency
   --no-expert-streaming       plan with all MoE routed experts resident in UMA
+                              (env: GENIE_NO_EXPERT_STREAMING=1)
   --speculative-lookup-window <n|k>
                               trailing suffix-lookup window (default: 128k; 0 disables)
   --no-speculative-lookup     plan with suffix lookup disabled
@@ -662,10 +663,9 @@ fn version_report() -> String {
     lines.join("\n")
 }
 
+#[cfg(test)]
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
-const AUTO_CONTEXT_ALIGN: usize = 1024;
-const AUTO_CONTEXT_CAP: usize = 131_072;
 const DEFAULT_PREFIX_CACHE_TTL_MS: u64 = 1_800_000;
 const EXPERT_CACHE_BYTES_ENV: &str = "GENIE_EXPERT_CACHE_BYTES";
 
@@ -743,254 +743,6 @@ fn resolve_expert_residency_policy(
         return Ok(inkling2::ExpertResidencyPolicy::CappedBytes(cap));
     }
     Ok(inkling2::ExpertResidencyPolicy::Auto)
-}
-
-/// Compute effective resident weight bytes and whether NVMe expert streaming is
-/// expected for a sparse MoE checkpoint under `policy`.
-///
-/// Models that fit within usable UMA headroom under [`ExpertResidencyPolicy::Auto`]
-/// report their full disk size with `streaming_expected = false`, preserving
-/// exact existing behavior. Oversized MoE checkpoints budget against the planned
-/// streamed residency ceiling (never below `non_expert_bytes`) so auto-context
-/// sizing and pre-load warnings reflect real GPU memory demand.
-fn effective_moe_weight_bytes(
-    total_disk_bytes: u64,
-    non_expert_bytes: u64,
-    total_expert_bytes: u64,
-    usable_uma_bytes: u64,
-    total_uma_bytes: u64,
-    policy: inkling2::ExpertResidencyPolicy,
-) -> (u64, bool) {
-    if total_expert_bytes == 0 {
-        return (total_disk_bytes, false);
-    }
-    match policy {
-        inkling2::ExpertResidencyPolicy::ForceResident => (total_disk_bytes, false),
-        inkling2::ExpertResidencyPolicy::CappedBytes(cap) => {
-            let cap_u64 = cap as u64;
-            let clamped_cap = if usable_uma_bytes > 0 {
-                cap_u64
-                    .min(usable_uma_bytes.saturating_sub(non_expert_bytes))
-                    .min(total_expert_bytes)
-            } else {
-                cap_u64.min(total_expert_bytes)
-            };
-            (non_expert_bytes.saturating_add(clamped_cap), true)
-        }
-        inkling2::ExpertResidencyPolicy::Auto => {
-            if usable_uma_bytes == 0 {
-                return (total_disk_bytes, false);
-            }
-            if non_expert_bytes <= usable_uma_bytes
-                && total_expert_bytes <= usable_uma_bytes.saturating_sub(non_expert_bytes)
-            {
-                return (total_disk_bytes, false);
-            }
-            if non_expert_bytes > usable_uma_bytes {
-                return (non_expert_bytes, true);
-            }
-            let sixty_pct = if total_uma_bytes > 0 {
-                ((u128::from(total_uma_bytes) * 3) / 5) as u64
-            } else {
-                (usable_uma_bytes * 4) / 5
-            };
-            let streamed_ceiling = sixty_pct.min(usable_uma_bytes);
-            let planned_resident = streamed_ceiling.max(non_expert_bytes).min(total_disk_bytes);
-            (planned_resident, true)
-        }
-    }
-}
-
-/// Subcommand mode controlling the KV pool multiplier for auto-context sizing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutoContextMode {
-    Generate,
-    Serve,
-}
-
-/// Pure inputs for UMA-aware automatic `--context` calculation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AutoContextInput {
-    total_uma_bytes: u64,
-    working_set_bytes: u64,
-    model_weight_bytes: u64,
-    drafter_weight_bytes: u64,
-    max_position_embeddings: usize,
-    full_attention_layers: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    kv_format: KvFormat,
-    gdn_layers: usize,
-    gdn_state_bytes_per_layer: u64,
-    concurrency: usize,
-    prefix_cache_enabled: bool,
-    mode: AutoContextMode,
-    expert_streaming_expected: bool,
-    lookup_window_tokens: usize,
-}
-
-/// Resolved automatic `--context` and adaptive prefix-cache budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AutoContextDecision {
-    context: usize,
-    usable_uma_bytes: u64,
-    remaining_bytes: u64,
-    kv_bytes_per_token: u64,
-    prefix_cache_budget_bytes: u64,
-}
-
-/// Compute a 1024-aligned context capacity and adaptive prefix-cache budget from
-/// host UMA headroom, model weight footprint, and architecture geometry.
-fn resolve_auto_context(input: AutoContextInput) -> AutoContextDecision {
-    let uma_three_quarters = ((u128::from(input.total_uma_bytes) * 3) / 4) as u64;
-    let usable_uma_bytes = if input.total_uma_bytes == 0 {
-        input.working_set_bytes
-    } else if input.working_set_bytes == 0 {
-        uma_three_quarters
-    } else {
-        input.working_set_bytes.min(uma_three_quarters)
-    };
-
-    let os_reserve = (input.total_uma_bytes / 10).max(2 * GIB);
-    let scratch_reserve = 512 * MIB;
-    let gdn_bytes = (input.concurrency as u64)
-        .saturating_mul(input.gdn_layers as u64)
-        .saturating_mul(input.gdn_state_bytes_per_layer);
-    let base_fixed_bytes = input
-        .model_weight_bytes
-        .saturating_add(input.drafter_weight_bytes)
-        .saturating_add(gdn_bytes)
-        .saturating_add(scratch_reserve)
-        .saturating_add(os_reserve);
-    let base_remaining_bytes = usable_uma_bytes.saturating_sub(base_fixed_bytes);
-
-    let lookup_bytes_for_context = |candidate_context: usize| -> u64 {
-        if input.lookup_window_tokens == 0 || input.concurrency == 0 || candidate_context == 0 {
-            return 0;
-        }
-        let effective_window = input.lookup_window_tokens.min(candidate_context);
-        let per_slot = spec::LookupIndex::max_estimated_bytes_for_window(effective_window) as u64;
-        (input.concurrency as u64).saturating_mul(per_slot)
-    };
-
-    let max_pos = if input.max_position_embeddings == 0 {
-        AUTO_CONTEXT_CAP
-    } else {
-        input.max_position_embeddings
-    };
-    let cap = max_pos.min(AUTO_CONTEXT_CAP);
-
-    let kv_bytes_per_token = (input.full_attention_layers as u64)
-        .saturating_mul(2)
-        .saturating_mul(input.kv_heads as u64)
-        .saturating_mul(input.head_dim as u64)
-        .saturating_mul(input.kv_format.element_bytes() as u64);
-
-    let context = if cap < AUTO_CONTEXT_ALIGN {
-        cap.max(1)
-    } else if input.full_attention_layers == 0 || kv_bytes_per_token == 0 {
-        (cap / AUTO_CONTEXT_ALIGN) * AUTO_CONTEXT_ALIGN
-    } else {
-        let pool_factor: u64 = match (input.mode, input.prefix_cache_enabled) {
-            (AutoContextMode::Generate, _) => 1,
-            (AutoContextMode::Serve, false) => 2,
-            (AutoContextMode::Serve, true) => 3,
-        };
-        let denom = kv_bytes_per_token.saturating_mul(pool_factor).max(1);
-        let max_steps = (cap / AUTO_CONTEXT_ALIGN).max(1);
-        // `lookup_bytes_for_context(ctx) + ctx * denom` is strictly increasing in `ctx`,
-        // so binary search finds the exact largest 1024-aligned context that fits UMA.
-        let mut lo = 1usize;
-        let mut hi = max_steps;
-        let mut best = 1usize;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let cand_ctx = mid * AUTO_CONTEXT_ALIGN;
-            let needed = lookup_bytes_for_context(cand_ctx)
-                .saturating_add((cand_ctx as u64).saturating_mul(denom));
-            if needed <= base_remaining_bytes {
-                best = mid;
-                lo = mid + 1;
-            } else if mid == 1 {
-                break;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        best * AUTO_CONTEXT_ALIGN
-    };
-
-    let lookup_bytes = lookup_bytes_for_context(context);
-    let remaining_bytes = base_remaining_bytes.saturating_sub(lookup_bytes);
-    let budget_divisor = if input.mode == AutoContextMode::Serve && input.concurrency >= 2 {
-        2
-    } else {
-        3
-    };
-    let prefix_cache_budget_bytes = (remaining_bytes / budget_divisor).clamp(GIB, 16 * GIB);
-    let prefix_cache_budget_bytes =
-        ensure_min_one_prefix_budget(&input, context, prefix_cache_budget_bytes);
-
-    AutoContextDecision {
-        context,
-        usable_uma_bytes,
-        remaining_bytes,
-        kv_bytes_per_token,
-        prefix_cache_budget_bytes,
-    }
-}
-
-/// Conservative upper bound on the byte footprint of one full-context stored
-/// prefix (paged full-attention KV including `int8` scales + Gated DeltaNet
-/// recurrent/convolution snapshot) so adaptive `--prefix-cache-hot-bytes` never
-/// falls below `PrefixCacheError::BudgetBelowOnePrefix`.
-fn min_one_prefix_store_bytes(input: &AutoContextInput, context: usize) -> u64 {
-    let kv_bytes = if input.full_attention_layers == 0 || input.kv_heads == 0 || input.head_dim == 0
-    {
-        0
-    } else {
-        let pages = context.div_ceil(DEFAULT_KV_PAGE_SIZE) as u64;
-        if let Ok(layout) = metal::kv_pool::KvPoolLayout::new(
-            input.kv_format,
-            input.full_attention_layers,
-            DEFAULT_KV_PAGE_SIZE,
-            input.kv_heads,
-            input.head_dim,
-        ) {
-            (layout.slot_bytes() as u64).saturating_mul(pages)
-        } else {
-            let per_tok = (input.full_attention_layers as u64)
-                .saturating_mul(2)
-                .saturating_mul(input.kv_heads as u64)
-                .saturating_mul(input.head_dim as u64)
-                .saturating_mul(input.kv_format.element_bytes() as u64);
-            per_tok.saturating_mul(context as u64)
-        }
-    };
-    let snapshot_bytes = (input.gdn_layers as u64).saturating_mul(input.gdn_state_bytes_per_layer);
-    kv_bytes.saturating_add(snapshot_bytes)
-}
-
-/// Raise an adaptive prefix-cache hot budget when needed so it can always hold
-/// at least one full-context stored prefix for `context`.
-fn ensure_min_one_prefix_budget(input: &AutoContextInput, context: usize, budget: u64) -> u64 {
-    if !input.prefix_cache_enabled {
-        return budget;
-    }
-    budget.max(min_one_prefix_store_bytes(input, context))
-}
-
-/// FP32 recurrent + convolution state footprint per Gated DeltaNet layer.
-fn gdn_state_bytes_per_layer(text: &qwen3_5::config::TextConfig) -> u64 {
-    let recurrent = (text.linear_num_value_heads as u64)
-        .saturating_mul(text.linear_key_head_dim as u64)
-        .saturating_mul(text.linear_value_head_dim as u64)
-        .saturating_mul(4);
-    let conv_history = text.linear_conv_kernel_dim.saturating_sub(1) as u64;
-    let conv = (text.conv_dim() as u64)
-        .saturating_mul(conv_history)
-        .saturating_mul(4);
-    recurrent.saturating_add(conv)
 }
 
 /// Total safetensors weight bytes in `directory`, falling back to `index.json`
@@ -1076,624 +828,6 @@ fn is_inkling2_model(directory: &Path) -> bool {
         text_type,
         Some(inkling2::MODEL_TYPE | inkling2::TEXT_MODEL_TYPE)
     )
-}
-
-/// Probe host UMA limits and checkpoint metadata to build an [`AutoContextInput`].
-#[allow(clippy::too_many_arguments)]
-fn probe_auto_context_input(
-    model_dir: &Path,
-    drafter_dir: Option<&Path>,
-    kv_format: KvFormat,
-    concurrency: usize,
-    prefix_cache_enabled: bool,
-    mode: AutoContextMode,
-    expert_residency: inkling2::ExpertResidencyPolicy,
-    lookup_window_tokens: usize,
-) -> Result<AutoContextInput, String> {
-    let document = std::fs::read_to_string(model_dir.join("config.json"))
-        .map_err(|error| format!("cannot read the model's config: {error}"))?;
-
-    let total_uma_bytes = metal::os::total_memory_bytes().unwrap_or(0);
-    let working_set_bytes = metal::nn::Device::open(&[])
-        .ok()
-        .map(|device| device.recommended_max_working_set_bytes())
-        .unwrap_or_else(|| ((u128::from(total_uma_bytes) * 3) / 4) as u64);
-
-    if is_muse_glimmer_model(model_dir) {
-        let cfg = muse_glimmer::MuseGlimmerConfig::from_dir(model_dir)
-            .map_err(|error| format!("cannot use the model's config: {error}"))?;
-        let tc = &cfg.text_config;
-        let model_weight_bytes = directory_weight_bytes(model_dir);
-        let drafter_weight_bytes = drafter_dir.map_or(0, directory_weight_bytes);
-        let swa_ring_cap = (tc.sliding_window as u64)
-            .saturating_add(muse_glimmer::DEFAULT_MAX_BATCH_TOKENS as u64);
-        let swa_bytes_per_layer = swa_ring_cap
-            .saturating_mul(tc.kv_dim() as u64)
-            .saturating_mul(2)
-            .saturating_mul(2);
-        return Ok(AutoContextInput {
-            total_uma_bytes,
-            working_set_bytes,
-            model_weight_bytes,
-            drafter_weight_bytes,
-            max_position_embeddings: tc.max_position_embeddings,
-            full_attention_layers: tc.global_layer_count(),
-            kv_heads: tc.num_key_value_heads,
-            head_dim: tc.head_dim,
-            kv_format,
-            gdn_layers: tc.local_layer_count(),
-            gdn_state_bytes_per_layer: swa_bytes_per_layer,
-            concurrency,
-            prefix_cache_enabled,
-            mode,
-            expert_streaming_expected: false,
-            lookup_window_tokens,
-        });
-    }
-
-    if is_clover_model(model_dir) {
-        let cfg = clover::CloverMoeConfig::from_dir(model_dir)
-            .map_err(|error| format!("cannot use the model's config: {error}"))?;
-        let uma_three_quarters = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
-        let usable_uma_bytes = if total_uma_bytes == 0 {
-            working_set_bytes
-        } else if working_set_bytes == 0 {
-            uma_three_quarters
-        } else {
-            working_set_bytes.min(uma_three_quarters)
-        };
-        let (model_weight_bytes, expert_streaming_expected) = match clover::CloverWeights::open(
-            model_dir,
-        )
-        .and_then(|weights| {
-            let total_gpu = weights.gpu_weight_bytes();
-            let specs = weights.moe_stream_specs()?;
-            let total_expert: u64 = specs.iter().map(|s| s.total_expert_bytes as u64).sum();
-            let non_expert = total_gpu.saturating_sub(total_expert);
-            Ok((total_gpu, non_expert, total_expert))
-        }) {
-            Ok((gpu_disk_bytes, non_expert, total_expert)) => effective_moe_weight_bytes(
-                gpu_disk_bytes,
-                non_expert,
-                total_expert,
-                usable_uma_bytes,
-                total_uma_bytes,
-                expert_residency,
-            ),
-            Err(err) => {
-                metal::log_warn!(
-                        metal::log::LogDomain::Engine,
-                        model = clover::MODEL_TYPE,
-                        "could not inspect Clover MoE spans for auto-context ({err}); budgeting directory bytes"
-                    );
-                (directory_weight_bytes(model_dir), false)
-            }
-        };
-        let planning = clover::planning_bytes(&cfg);
-        let full_attention_layers = planning.full_attention_layers;
-        let gdn_layers = planning.gdn_layers;
-        let gdn_state_bytes_per_layer = planning.combined_gdn_bytes_per_layer;
-        return Ok(AutoContextInput {
-            total_uma_bytes,
-            working_set_bytes,
-            model_weight_bytes,
-            drafter_weight_bytes: 0,
-            max_position_embeddings: cfg.max_position_embeddings,
-            full_attention_layers,
-            kv_heads: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
-            kv_format,
-            gdn_layers,
-            gdn_state_bytes_per_layer,
-            concurrency,
-            prefix_cache_enabled,
-            mode,
-            expert_streaming_expected,
-            lookup_window_tokens: 0,
-        });
-    }
-
-    if is_qwen4_model(model_dir) {
-        let cfg = qwen4::Qwen4Config::from_dir(model_dir)
-            .map_err(|error| format!("cannot use the model's config: {error}"))?;
-        // Strictly exclude offloaded mmap PLE tables (`ple_disk_bytes`) from
-        // GPU UMA auto-context budgeting; only GPU-resident weights (plus
-        // verbatim BF16 `joint_head.safetensors` for decision checkpoints) count.
-        let base_weight_bytes = match qwen4::Qwen4Weights::open(model_dir) {
-            Ok(weights) => weights.gpu_weight_bytes(),
-            Err(err) => {
-                metal::log_warn!(
-                    metal::log::LogDomain::Engine,
-                    model = "qwen4_moe",
-                    "could not inspect safetensors for auto-context ({err}); budgeting directory bytes"
-                );
-                directory_weight_bytes(model_dir)
-            }
-        };
-        let joint_head_bytes = match joint_schema::detect_joint_head(model_dir) {
-            Ok(joint_schema::JointHeadDetection::Present(_)) => {
-                match joint_schema::joint_head_weights_size_bytes(model_dir) {
-                    Some(bytes) => bytes,
-                    None => {
-                        metal::log_warn!(
-                            metal::log::LogDomain::Engine,
-                            model = "qwen4_moe",
-                            "could not stat {} for auto-context; budgeting without it",
-                            joint_schema::JOINT_HEAD_WEIGHTS_FILE
-                        );
-                        0
-                    }
-                }
-            }
-            _ => 0,
-        };
-        let model_weight_bytes = base_weight_bytes.saturating_add(joint_head_bytes);
-        let qsa_layers = cfg
-            .text
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, qwen4::Qwen4LayerType::QwenSparseAttention))
-            .count();
-        let gdn_layers = cfg
-            .text
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, qwen4::Qwen4LayerType::LinearAttention))
-            .count();
-        let conv_dim = cfg.text.gdn_conv_dim();
-        let conv_state_elems =
-            conv_dim.saturating_mul(cfg.text.linear_conv_kernel_dim.saturating_sub(1));
-        let rec_state_elems = cfg
-            .text
-            .linear_num_value_heads
-            .saturating_mul(cfg.text.linear_key_head_dim)
-            .saturating_mul(cfg.text.linear_value_head_dim);
-        let gdn_state_bytes_per_layer =
-            (conv_state_elems.saturating_add(rec_state_elems) as u64).saturating_mul(4);
-        let drafter_weight_bytes = drafter_dir.map_or(0, directory_weight_bytes);
-        return Ok(AutoContextInput {
-            total_uma_bytes,
-            working_set_bytes,
-            model_weight_bytes,
-            drafter_weight_bytes,
-            max_position_embeddings: cfg.text.max_position_embeddings,
-            full_attention_layers: qsa_layers,
-            kv_heads: cfg.text.num_key_value_heads,
-            head_dim: cfg.text.head_dim,
-            kv_format,
-            gdn_layers,
-            gdn_state_bytes_per_layer,
-            concurrency,
-            prefix_cache_enabled,
-            mode,
-            expert_streaming_expected: false,
-            lookup_window_tokens,
-        });
-    }
-
-    if is_hy4_flash_model(model_dir) {
-        let cfg = hy4_flash::Hy4Config::from_json(&document)
-            .map_err(|error| format!("cannot use the model's config: {error}"))?;
-        let uma_three_quarters = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
-        let usable_uma_bytes = if total_uma_bytes == 0 {
-            working_set_bytes
-        } else if working_set_bytes == 0 {
-            uma_three_quarters
-        } else {
-            working_set_bytes.min(uma_three_quarters)
-        };
-        // Strictly exclude the ~118 GiB NVMe Engram tables (`engrams/*.safetensors`)
-        // and unloaded vision tower weights from resident GPU weight budgeting.
-        let (model_weight_bytes, expert_streaming_expected) = match hy4_flash::Hy4Weights::open(
-            model_dir,
-        )
-        .and_then(|weights| {
-            let index = weights.build_expert_disk_index(&cfg)?;
-            let total_expert = weights.total_routed_expert_bytes(&cfg)?;
-            let non_expert = weights
-                .non_expert_weight_bytes_from_index(&index)
-                .saturating_sub(weights.vision_weight_bytes());
-            Ok((non_expert as u64, total_expert as u64))
-        }) {
-            Ok((non_expert, total_expert)) => {
-                let gpu_disk_bytes = non_expert.saturating_add(total_expert);
-                effective_moe_weight_bytes(
-                    gpu_disk_bytes,
-                    non_expert,
-                    total_expert,
-                    usable_uma_bytes,
-                    total_uma_bytes,
-                    expert_residency,
-                )
-            }
-            Err(err) => {
-                metal::log_warn!(
-                    metal::log::LogDomain::Engine,
-                    model = "hy_v4_flash",
-                    "could not inspect MoE spans for auto-context ({err}); budgeting top-level safetensors"
-                );
-                (directory_weight_bytes(model_dir), false)
-            }
-        };
-        let swa_layers = (0..cfg.text.num_hidden_layers)
-            .filter(|&layer_idx| cfg.text.is_swa_layer(layer_idx))
-            .count();
-        let dsa_layers = cfg.text.num_hidden_layers.saturating_sub(swa_layers);
-        let dsa_bytes_per_layer_tok = hy4_flash::hy4_kv_bytes_per_token(&cfg)
-            .checked_div(dsa_layers)
-            .unwrap_or(0);
-        let swa_bytes_per_layer = hy4_flash::hy4_swa_fixed_bytes_per_lane(&cfg, 2048)
-            .checked_div(swa_layers)
-            .unwrap_or(0) as u64;
-        let drafter_weight_bytes =
-            drafter_dir.map_or(0, |d| match hy4_flash::discover_dfly2_dir(d) {
-                hy4_flash::Dfly2Discovery::Found {
-                    estimated_weight_bytes,
-                    ..
-                } => estimated_weight_bytes as u64,
-                _ => directory_weight_bytes(d),
-            });
-        return Ok(AutoContextInput {
-            total_uma_bytes,
-            working_set_bytes,
-            model_weight_bytes,
-            drafter_weight_bytes,
-            max_position_embeddings: cfg.text.max_position_embeddings,
-            full_attention_layers: dsa_layers,
-            kv_heads: 1,
-            head_dim: dsa_bytes_per_layer_tok.div_ceil(4),
-            kv_format: KvFormat::Bf16,
-            gdn_layers: swa_layers,
-            gdn_state_bytes_per_layer: swa_bytes_per_layer,
-            concurrency,
-            prefix_cache_enabled,
-            mode,
-            expert_streaming_expected,
-            lookup_window_tokens,
-        });
-    }
-
-    if is_minicpm5_model(model_dir) {
-        let cfg = minicpm5::MiniCpm5Config::load(model_dir)
-            .map_err(|error| format!("cannot use the model's config: {error}"))?;
-        let model_weight_bytes = match minicpm5::MiniCpm5Weights::open(model_dir, cfg.clone()) {
-            Ok(weights) => weights.total_weight_bytes(),
-            Err(_) => directory_weight_bytes(model_dir),
-        };
-        let drafter_weight_bytes = drafter_dir.map_or(0, directory_weight_bytes);
-        return Ok(AutoContextInput {
-            total_uma_bytes,
-            working_set_bytes,
-            model_weight_bytes,
-            drafter_weight_bytes,
-            max_position_embeddings: cfg.max_position_embeddings,
-            full_attention_layers: cfg.num_hidden_layers,
-            kv_heads: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
-            kv_format,
-            gdn_layers: 0,
-            gdn_state_bytes_per_layer: 0,
-            concurrency,
-            prefix_cache_enabled,
-            mode,
-            expert_streaming_expected: false,
-            lookup_window_tokens,
-        });
-    }
-
-    if is_inkling2_model(model_dir) {
-        let cfg = inkling2::Inkling2Config::from_json(&document)
-            .map_err(|error| format!("cannot use the model's config: {error}"))?;
-        let schedule = cfg
-            .loop_schedule()
-            .map_err(|error| format!("cannot use the model's loop schedule: {error}"))?;
-        let total_visits = schedule
-            .total_virtual_layers()
-            .map_err(|error| format!("cannot use the model's loop schedule: {error}"))?;
-        let global_visits = (0..total_visits)
-            .filter(|&v| {
-                schedule
-                    .physical_layer(v)
-                    .map(|p| !cfg.text.is_local_layer(p))
-                    .unwrap_or(false)
-            })
-            .count();
-        let local_visits = total_visits.saturating_sub(global_visits);
-        let swa_elem_bytes = kv_format.element_bytes() as u64;
-        let swa_scale_bytes_per_tok = if kv_format == KvFormat::Int8 {
-            // Per-head (k_scale, v_scale) float2 pairs in `KvPoolLayout::Int8`.
-            (cfg.text.num_key_value_heads as u64).saturating_mul(8)
-        } else {
-            0
-        };
-        let swa_bytes_per_visit = (cfg.text.sliding_window_size as u64).saturating_mul(
-            2u64.saturating_mul(cfg.text.kv_dim() as u64)
-                .saturating_mul(swa_elem_bytes)
-                .saturating_add(swa_scale_bytes_per_tok),
-        );
-        let sconv_slots = (cfg.text.sconv_kernel_size + 16) as u64;
-        let sconv_bytes_per_visit = sconv_slots
-            .saturating_mul((2 * cfg.text.kv_dim() + 2 * cfg.text.hidden_size) as u64)
-            .saturating_mul(4);
-        let disk_weight_bytes = directory_weight_bytes(model_dir);
-        let uma_three_quarters = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
-        let usable_uma_bytes = if total_uma_bytes == 0 {
-            working_set_bytes
-        } else if working_set_bytes == 0 {
-            uma_three_quarters
-        } else {
-            working_set_bytes.min(uma_three_quarters)
-        };
-        let (model_weight_bytes, expert_streaming_expected) = if expert_residency
-            == inkling2::ExpertResidencyPolicy::ForceResident
-        {
-            (disk_weight_bytes, false)
-        } else {
-            match inkling2::Inkling2Weights::open(model_dir).and_then(|weights| {
-                let index = weights.build_expert_disk_index()?;
-                let total_expert = weights.total_routed_expert_bytes_from_index(&index)?;
-                let non_expert = weights.non_expert_weight_bytes_from_index(&index)?;
-                Ok((non_expert, total_expert))
-            }) {
-                Ok((non_expert, total_expert)) => effective_moe_weight_bytes(
-                    disk_weight_bytes,
-                    non_expert as u64,
-                    total_expert as u64,
-                    usable_uma_bytes,
-                    total_uma_bytes,
-                    expert_residency,
-                ),
-                Err(err) => {
-                    metal::log_warn!(
-                        metal::log::LogDomain::Engine,
-                        "could not inspect MoE expert spans for auto-context ({err}); budgeting full disk size"
-                    );
-                    (disk_weight_bytes, false)
-                }
-            }
-        };
-        return Ok(AutoContextInput {
-            total_uma_bytes,
-            working_set_bytes,
-            model_weight_bytes,
-            drafter_weight_bytes: drafter_dir.map_or(0, directory_weight_bytes),
-            max_position_embeddings: cfg.text.model_max_length,
-            full_attention_layers: global_visits,
-            kv_heads: cfg.text.num_key_value_heads,
-            head_dim: cfg.text.head_dim,
-            kv_format,
-            gdn_layers: local_visits,
-            gdn_state_bytes_per_layer: swa_bytes_per_visit.saturating_add(sconv_bytes_per_visit),
-            concurrency,
-            prefix_cache_enabled,
-            mode,
-            expert_streaming_expected,
-            lookup_window_tokens,
-        });
-    }
-
-    let cfg = qwen3_5::config::Config::from_json(&document)
-        .map_err(|error| format!("cannot use the model's config: {error}"))?;
-
-    let full_attention_layers = cfg.text.full_attention_count();
-    let gdn_layers = cfg
-        .text
-        .num_hidden_layers
-        .saturating_sub(full_attention_layers);
-    Ok(AutoContextInput {
-        total_uma_bytes,
-        working_set_bytes,
-        model_weight_bytes: directory_weight_bytes(model_dir),
-        drafter_weight_bytes: drafter_dir.map_or(0, directory_weight_bytes),
-        max_position_embeddings: cfg.text.max_position_embeddings,
-        full_attention_layers,
-        kv_heads: cfg.text.num_key_value_heads,
-        head_dim: cfg.text.head_dim,
-        kv_format,
-        gdn_layers,
-        gdn_state_bytes_per_layer: gdn_state_bytes_per_layer(&cfg.text),
-        concurrency,
-        prefix_cache_enabled,
-        mode,
-        expert_streaming_expected: false,
-        lookup_window_tokens,
-    })
-}
-
-/// Format the concise single-line startup summary emitted to stderr on auto-sizing.
-fn format_auto_context_summary(input: &AutoContextInput, decision: &AutoContextDecision) -> String {
-    let uma_bytes = if input.total_uma_bytes > 0 {
-        input.total_uma_bytes
-    } else {
-        input.working_set_bytes
-    };
-    let total_weights = input
-        .model_weight_bytes
-        .saturating_add(input.drafter_weight_bytes);
-    let weight_label = if input.expert_streaming_expected {
-        format!("{:.1} GiB streamed", total_weights as f64 / GIB as f64)
-    } else {
-        format!("{:.1} GiB", total_weights as f64 / GIB as f64)
-    };
-    format!(
-        "genie: auto context={} (UMA {:.1} GiB, weights {weight_label}, KV {:.1} KiB/tok, {}, concurrency {})",
-        decision.context,
-        uma_bytes as f64 / GIB as f64,
-        decision.kv_bytes_per_token as f64 / 1024.0,
-        input.kv_format,
-        input.concurrency,
-    )
-}
-
-/// Return a pre-load warning when model weights alone exceed host UMA or
-/// Metal's recommended GPU working set so users get clear feedback before
-/// heavy swapping or a Metal buffer allocation failure.
-fn format_uma_weight_warning(
-    input: &AutoContextInput,
-    decision: &AutoContextDecision,
-) -> Option<String> {
-    if input.model_weight_bytes == 0 {
-        return None;
-    }
-    let total_weights = input
-        .model_weight_bytes
-        .saturating_add(input.drafter_weight_bytes);
-    if input.total_uma_bytes > 0 && input.model_weight_bytes > input.total_uma_bytes {
-        return Some(format!(
-            "genie: warning: model weights ({:.1} GiB) exceed total host UMA ({:.1} GiB); loading will swap heavily or fail to allocate Metal buffers",
-            input.model_weight_bytes as f64 / GIB as f64,
-            input.total_uma_bytes as f64 / GIB as f64,
-        ));
-    }
-    let working_set = if input.working_set_bytes > 0 {
-        input.working_set_bytes
-    } else {
-        decision.usable_uma_bytes
-    };
-    if working_set > 0 && total_weights > working_set {
-        let uma_gib = if input.total_uma_bytes > 0 {
-            format!(
-                " of {:.1} GiB UMA",
-                input.total_uma_bytes as f64 / GIB as f64
-            )
-        } else {
-            String::new()
-        };
-        return Some(format!(
-            "genie: warning: model weights ({:.1} GiB) exceed recommended GPU working set ({:.1} GiB{}); inference may swap or fail to allocate Metal buffers",
-            total_weights as f64 / GIB as f64,
-            working_set as f64 / GIB as f64,
-            uma_gib,
-        ));
-    }
-    None
-}
-
-/// Resolve the effective context window (and optional adaptive prefix-cache
-/// budget) while emitting the startup UMA headroom warning whenever weights
-/// exceed host UMA or Metal's recommended GPU working set.
-#[allow(clippy::too_many_arguments)]
-fn resolve_context_and_uma(
-    explicit_context: Option<usize>,
-    model_dir: &Path,
-    drafter_dir: Option<&Path>,
-    kv_format: KvFormat,
-    concurrency: usize,
-    prefix_cache_enabled: bool,
-    mode: AutoContextMode,
-    expert_residency: inkling2::ExpertResidencyPolicy,
-    lookup_window_tokens: usize,
-) -> Result<(usize, Option<u64>, u64), String> {
-    let estimate_uma = |input: &AutoContextInput,
-                        decision: &AutoContextDecision,
-                        context: usize,
-                        prefix_budget: Option<u64>| {
-        let kv_bytes = decision
-            .kv_bytes_per_token
-            .saturating_mul(context as u64)
-            .saturating_mul(concurrency as u64);
-        let prefix_bytes = if prefix_cache_enabled {
-            prefix_budget.unwrap_or(decision.prefix_cache_budget_bytes)
-        } else {
-            0
-        };
-        input
-            .model_weight_bytes
-            .saturating_add(input.drafter_weight_bytes)
-            .saturating_add(kv_bytes)
-            .saturating_add(prefix_bytes)
-            .saturating_add(512 * MIB)
-    };
-    match explicit_context {
-        Some(explicit) => {
-            let probed = probe_auto_context_input(
-                model_dir,
-                drafter_dir,
-                kv_format,
-                concurrency,
-                prefix_cache_enabled,
-                mode,
-                expert_residency,
-                lookup_window_tokens,
-            )
-            .ok();
-            let (budget, uma) = match probed {
-                Some(input) => {
-                    let decision = resolve_auto_context(input);
-                    if let Some(warning) = format_uma_weight_warning(&input, &decision) {
-                        metal::log_warn!(
-                            metal::log::LogDomain::Engine,
-                            "{}",
-                            warning.trim_start_matches("genie: warning: ")
-                        );
-                    }
-                    let b = ensure_min_one_prefix_budget(
-                        &input,
-                        explicit,
-                        decision.prefix_cache_budget_bytes,
-                    );
-                    let u = estimate_uma(&input, &decision, explicit, Some(b));
-                    (Some(b), u)
-                }
-                None => (None, directory_weight_bytes(model_dir)),
-            };
-            Ok((explicit, budget, uma))
-        }
-        None => {
-            let input = probe_auto_context_input(
-                model_dir,
-                drafter_dir,
-                kv_format,
-                concurrency,
-                prefix_cache_enabled,
-                mode,
-                expert_residency,
-                lookup_window_tokens,
-            )?;
-            let decision = resolve_auto_context(input);
-            metal::log_debug!(
-                metal::log::LogDomain::Engine,
-                "{}",
-                format_auto_context_summary(&input, &decision).trim_start_matches("genie: ")
-            );
-            if let Some(warning) = format_uma_weight_warning(&input, &decision) {
-                metal::log_warn!(
-                    metal::log::LogDomain::Engine,
-                    "{}",
-                    warning.trim_start_matches("genie: warning: ")
-                );
-            }
-            let budget = Some(decision.prefix_cache_budget_bytes);
-            let uma = estimate_uma(&input, &decision, decision.context, budget);
-            Ok((decision.context, budget, uma))
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_context_and_warn(
-    explicit_context: Option<usize>,
-    model_dir: &Path,
-    drafter_dir: Option<&Path>,
-    kv_format: KvFormat,
-    concurrency: usize,
-    prefix_cache_enabled: bool,
-    mode: AutoContextMode,
-    expert_residency: inkling2::ExpertResidencyPolicy,
-    lookup_window_tokens: usize,
-) -> Result<(usize, Option<u64>), String> {
-    let (ctx, budget, _) = resolve_context_and_uma(
-        explicit_context,
-        model_dir,
-        drafter_dir,
-        kv_format,
-        concurrency,
-        prefix_cache_enabled,
-        mode,
-        expert_residency,
-        lookup_window_tokens,
-    )?;
-    Ok((ctx, budget))
 }
 
 /// Waiting intake queue capacity derived from `--concurrency` so short agent
@@ -1813,8 +947,11 @@ struct Options {
     max_tokens: usize,
     context: Option<usize>,
     kv_format: KvFormat,
+    kv_format_explicit: bool,
     activation_format: engine::ActivationFormat,
+    activation_format_explicit: bool,
     cached_state_format: engine::CachedStateFormat,
+    cached_state_format_explicit: bool,
     kv_pool_bytes: Option<u64>,
     /// Disable the startup-frozen Neural Engine prefill lane (`--no-ane-accelerate`).
     disable_ane_accelerate: bool,
@@ -2023,11 +1160,15 @@ fn run(arguments: &[String]) -> Result<(), String> {
         model_label,
         model_dir.display()
     );
+    let resolved_gen = resolve_generate_plan(&model_dir, &options, None, 0, expert_residency)?;
+    let context = resolved_gen.context;
+    let kv_format = resolved_gen.kv_format;
+    let activation_format = resolved_gen.activation_format;
     let pool_pages = options.kv_pool_bytes.and_then(|bytes| {
         let document = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
         let cfg = qwen3_5::config::Config::from_json(&document).ok()?;
         let slot_bytes = metal::kv_pool::KvPoolLayout::new(
-            options.kv_format,
+            kv_format,
             cfg.text.full_attention_count(),
             DEFAULT_KV_PAGE_SIZE,
             cfg.text.num_key_value_heads,
@@ -2039,17 +1180,6 @@ fn run(arguments: &[String]) -> Result<(), String> {
             .checked_div(slot_bytes)
             .map(|pages| pages.max(1))
     });
-    let (context, _) = resolve_context_and_warn(
-        options.context,
-        &model_dir,
-        None,
-        options.kv_format,
-        1,
-        false,
-        AutoContextMode::Generate,
-        expert_residency,
-        0,
-    )?;
     let disable_ane_prefill = options.disable_ane_accelerate || options.disable_async_schedule;
     let startup_prefill_plan = metal::nn::system_prefill_acceleration(disable_ane_prefill);
     let mut model = Model::open_with_kv(
@@ -2061,12 +1191,12 @@ fn run(arguments: &[String]) -> Result<(), String> {
             &[]
         },
         false,
-        options.kv_format,
+        kv_format,
         DEFAULT_KV_PAGE_SIZE,
         pool_pages,
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
-    model.set_activation_format(options.activation_format);
+    model.set_activation_format(activation_format);
     // Prefill acceleration is frozen once at startup from the device family,
     // cached Roofline calibration, `--no-ane-accelerate`, and `--no-async-schedule`.
     // Any build, verify, or runtime failure retires the ANE lane for the process's
@@ -2382,11 +1512,116 @@ fn stop_tokens(directory: &std::path::Path) -> std::collections::BTreeSet<u32> {
     ids
 }
 
+/// Resolved `genie generate` plan aligned onto [`planner::plan_runtime`].
+struct ResolvedGeneratePlan {
+    context: usize,
+    kv_format: KvFormat,
+    activation_format: engine::ActivationFormat,
+    cached_state_format: engine::CachedStateFormat,
+    auto_expert_pool_cap_bytes: Option<usize>,
+}
+
+/// Build [`planner::PlannerConstraints`] for `genie generate` so `generate`,
+/// `plan`, `serve`, `start`, and `attach` share the single unified solver.
+fn build_generate_planner_constraints(
+    model_dir: &Path,
+    options: &Options,
+    drafter_dir: Option<&Path>,
+    lookup_window_tokens: usize,
+    expert_residency: blocks::ExpertResidencyPolicy,
+) -> planner::PlannerConstraints {
+    let external_drafter_bytes = match drafter_dir {
+        Some(dir) if !dir.starts_with(model_dir) => directory_weight_bytes(dir),
+        _ => 0,
+    };
+    planner::PlannerConstraints {
+        context: options.context,
+        kv_format: options.kv_format_explicit.then_some(options.kv_format),
+        activation_format: options
+            .activation_format_explicit
+            .then_some(options.activation_format),
+        cached_state_format: options
+            .cached_state_format_explicit
+            .then_some(options.cached_state_format),
+        concurrency: Some(1),
+        prefix_cache_enabled: false,
+        speculative_disabled: options.speculative.disabled,
+        external_drafter_bytes,
+        lookup_window_tokens,
+        expert_residency,
+        mode: planner::PlannerMode::Generate,
+        max_loaded_models: registry::MaxLoadedModels::Fixed(1),
+        attached_model_count: 1,
+        hotset_profile: None,
+        hotset_knee_bandwidths: None,
+    }
+}
+
+/// Resolve the active cold-tier directory from environment (`GENIE_NO_PREFIX_CACHE_COLD`,
+/// `GENIE_PREFIX_CACHE_COLD_DIR`, or the default `~/.cache/genie/prefix-cache`).
+fn default_cold_dir_from_env_fn(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(raw) = env("GENIE_NO_PREFIX_CACHE_COLD") {
+        if parse_env_bool("GENIE_NO_PREFIX_CACHE_COLD", &raw).unwrap_or(false) {
+            return None;
+        }
+    }
+    if let Some(raw) = env("GENIE_PREFIX_CACHE_COLD_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    default_cold_cache_dir(env)
+}
+
+fn resolve_generate_plan(
+    model_dir: &Path,
+    options: &Options,
+    drafter_dir: Option<&Path>,
+    lookup_window_tokens: usize,
+    expert_residency: blocks::ExpertResidencyPolicy,
+) -> Result<ResolvedGeneratePlan, String> {
+    let profile = planner::ModelProfile::from_local_dir(model_dir)?;
+    let host = planner::HostProfile::probe_current();
+    let mut constraints = build_generate_planner_constraints(
+        model_dir,
+        options,
+        drafter_dir,
+        lookup_window_tokens,
+        expert_residency,
+    );
+    let cold_dir = default_cold_dir_from_env_fn(&env_lookup);
+    constraints.apply_local_expert_hotset(&host, model_dir, &profile, cold_dir.as_deref());
+    let plan = planner::plan_runtime(&host, &profile, &constraints);
+    if let Some(warning) = &plan.warning {
+        metal::log_warn!(metal::log::LogDomain::Engine, "{warning}");
+    }
+    Ok(ResolvedGeneratePlan {
+        context: plan.context,
+        kv_format: if options.kv_format_explicit {
+            options.kv_format
+        } else {
+            plan.kv_format
+        },
+        activation_format: if options.activation_format_explicit {
+            options.activation_format
+        } else {
+            plan.activation_format
+        },
+        cached_state_format: if options.cached_state_format_explicit {
+            options.cached_state_format
+        } else {
+            plan.cached_state_format
+        },
+        auto_expert_pool_cap_bytes: plan.auto_expert_pool_cap_bytes,
+    })
+}
+
 fn generate_via_engine(
     model_dir: &Path,
     options: &Options,
     spec_config: Option<engine::SpeculativeConfig>,
-    expert_residency: inkling2::ExpertResidencyPolicy,
+    expert_residency: blocks::ExpertResidencyPolicy,
 ) -> Result<(), String> {
     let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
     let lookup_window_tokens = if options.max_tokens <= 1 {
@@ -2396,19 +1631,15 @@ fn generate_via_engine(
             .as_ref()
             .map_or(0, engine::SpeculativeConfig::suffix_lookup_window)
     };
-    let (context, _) = resolve_context_and_warn(
-        options.context,
+    let resolved_plan = resolve_generate_plan(
         model_dir,
+        options,
         drafter_dir,
-        options.kv_format,
-        1,
-        false,
-        AutoContextMode::Generate,
-        expert_residency,
         lookup_window_tokens,
+        expert_residency,
     )?;
     let cfg = engine::EngineConfig {
-        context,
+        context: resolved_plan.context,
         queue_capacity: 4,
         max_concurrency: 1,
         ignore_model_generation_config: true,
@@ -2419,9 +1650,9 @@ fn generate_via_engine(
         prefix_cache: None,
         speculative: spec_config,
         disable_ane_accelerate: options.disable_ane_accelerate,
-        kv_format: options.kv_format,
+        kv_format: resolved_plan.kv_format,
         kv_pool_bytes: options.kv_pool_bytes,
-        activation_format: options.activation_format,
+        activation_format: resolved_plan.activation_format,
         gpu_keepalive: false,
         max_images: options
             .visuals
@@ -2435,9 +1666,10 @@ fn generate_via_engine(
         cfg,
         engine::DecodeMlp::default(),
         engine::EngineOpenOptions::default()
-            .with_cached_state_format(options.cached_state_format)
+            .with_cached_state_format(resolved_plan.cached_state_format)
             .with_disable_speculative(options.speculative.disabled)
             .with_expert_residency(expert_residency)
+            .with_auto_expert_pool_cap_bytes(resolved_plan.auto_expert_pool_cap_bytes)
             .with_disable_async_schedule(options.disable_async_schedule)
             .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos)
             .with_speculative_max_proposals(options.speculative.max_proposals),
@@ -2533,6 +1765,84 @@ fn generate_via_engine(
     Ok(())
 }
 
+fn build_inkling2_generate_kv_config(
+    model_dir: &Path,
+    kv_format: KvFormat,
+    context: usize,
+    kv_pool_bytes: Option<u64>,
+) -> Result<inkling2::Inkling2KvConfig, String> {
+    let page_size = DEFAULT_KV_PAGE_SIZE;
+    let mut kv_cfg = inkling2::Inkling2KvConfig {
+        kv_format,
+        page_size,
+        context_limit: context,
+        max_concurrency: 1,
+        global_pages: None,
+        local_pages: None,
+        prefix_hot_bytes: 0,
+    };
+    if let Some(pool_bytes) = kv_pool_bytes {
+        let document = std::fs::read_to_string(model_dir.join("config.json"))
+            .map_err(|error| format!("cannot read model config: {error}"))?;
+        let inkling_cfg = inkling2::Inkling2Config::from_json(&document)
+            .map_err(|error| format!("cannot parse Inkling2 config: {error}"))?;
+        let schedule = inkling_cfg
+            .loop_schedule()
+            .map_err(|error| format!("invalid loop schedule: {error}"))?;
+        let total_visits = schedule
+            .total_virtual_layers()
+            .map_err(|error| format!("invalid loop schedule: {error}"))?;
+        let global_v = (0..total_visits)
+            .filter(|&v| {
+                schedule
+                    .physical_layer(v)
+                    .map(|p| !inkling_cfg.text.is_local_layer(p))
+                    .unwrap_or(false)
+            })
+            .count();
+        let local_v = total_visits.saturating_sub(global_v);
+        let g_slot = metal::kv_pool::KvPoolLayout::new(
+            kv_format,
+            global_v.max(1),
+            page_size,
+            inkling_cfg.text.num_key_value_heads,
+            inkling_cfg.text.head_dim,
+        )
+        .map_err(|error| format!("cannot compute global KV pool layout: {error}"))?
+        .slot_bytes();
+        let l_slot = metal::kv_pool::KvPoolLayout::new(
+            kv_format,
+            local_v.max(1),
+            page_size,
+            inkling_cfg.text.num_key_value_heads,
+            inkling_cfg.text.head_dim,
+        )
+        .map_err(|error| format!("cannot compute local KV pool layout: {error}"))?
+        .slot_bytes();
+        let total_v = (global_v + local_v).max(1) as u64;
+        let g_budget = pool_bytes.saturating_mul(global_v as u64) / total_v;
+        let l_budget = pool_bytes.saturating_sub(g_budget);
+        let min_ctx_pages = context.div_ceil(page_size).max(1);
+        let min_win_pages = inkling_cfg
+            .text
+            .sliding_window_size
+            .min(context)
+            .div_ceil(page_size)
+            .saturating_add(2);
+        kv_cfg.global_pages = Some(if global_v == 0 {
+            1
+        } else {
+            (g_budget as usize / g_slot.max(1)).max(min_ctx_pages)
+        });
+        kv_cfg.local_pages = Some(if local_v == 0 {
+            1
+        } else {
+            (l_budget as usize / l_slot.max(1)).max(min_win_pages)
+        });
+    }
+    Ok(kv_cfg)
+}
+
 fn generate_inkling2(
     model_dir: &Path,
     options: &Options,
@@ -2562,17 +1872,14 @@ fn generate_inkling2(
             .as_ref()
             .map_or(0, engine::SpeculativeConfig::suffix_lookup_window)
     };
-    let (context, _) = resolve_context_and_warn(
-        options.context,
+    let resolved_plan = resolve_generate_plan(
         model_dir,
+        options,
         drafter_dir,
-        options.kv_format,
-        1,
-        false,
-        AutoContextMode::Generate,
-        expert_residency,
         lookup_window_tokens,
+        expert_residency,
     )?;
+    let context = resolved_plan.context;
     if prompt.len() >= context {
         return Err(format!(
             "the prompt could not be run: the prompt has {} tokens and the context holds {context}",
@@ -2625,15 +1932,24 @@ fn generate_inkling2(
     // `options.disable_async_schedule` requires no extra toggle here.
     let _ = options.disable_async_schedule;
 
+    let kv_cfg = build_inkling2_generate_kv_config(
+        model_dir,
+        resolved_plan.kv_format,
+        context,
+        options.kv_pool_bytes,
+    )?;
+
     let (mut model, _) = inkling2::Inkling2Model::open_with_options(
         model_dir,
         inkling2::Inkling2OpenOptions::new()
             .with_extra_kernels(&extra_kernels)
+            .with_kv_config(kv_cfg)
             .with_residency_policy(expert_residency)
+            .with_auto_expert_pool_cap_bytes(resolved_plan.auto_expert_pool_cap_bytes)
             .with_extra_reserve_bytes(drafter_reserve_bytes),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
-    model.set_activation_format(options.activation_format);
+    model.set_activation_format(resolved_plan.activation_format);
     let total_visits = model
         .schedule()
         .total_virtual_layers()
@@ -2750,8 +2066,8 @@ fn generate_inkling2(
         },
         precision: engine::startup_log::PrecisionSummary {
             weight_format: engine::startup_log::detect_weight_format(model_dir),
-            kv_format: KvFormat::Bf16.to_string(),
-            activation_format: options.activation_format.to_string(),
+            kv_format: resolved_plan.kv_format.to_string(),
+            activation_format: resolved_plan.activation_format.to_string(),
         },
         prefill_acceleration: engine::startup_log::PrefillAccelerationSummary::gpu_non_dense(),
         experts: Some(
@@ -3120,6 +2436,17 @@ impl PrefixCacheFlags {
             && !self.cold_disabled
             && self.cold_dir.is_none()
             && self.default_cold_dir.is_some()
+    }
+
+    /// Active cold-tier root directory when prefix cache and cold tier are enabled.
+    fn effective_cold_dir(&self) -> Option<&Path> {
+        if self.disabled || self.cold_disabled {
+            return None;
+        }
+        self.cold_dir
+            .as_deref()
+            .or(self.default_cold_dir.as_deref())
+            .filter(|p| !p.as_os_str().is_empty())
     }
 
     /// Build the engine's configuration, or `None` when `--no-prefix-cache` was given.
@@ -4071,7 +3398,9 @@ fn parse_with_env(
     let mut max_tokens = 32usize;
     let mut context: Option<usize> = None;
     let mut kv_format = KvFormat::Bf16;
+    let mut kv_format_explicit = false;
     let mut activation_format = engine::ActivationFormat::default();
+    let mut activation_format_explicit = false;
     let mut cached_state_format: Option<engine::CachedStateFormat> = None;
     let mut kv_pool_bytes = None;
     let mut disable_ane_accelerate = false;
@@ -4166,12 +3495,14 @@ fn parse_with_env(
                 kv_format = value()?
                     .parse::<KvFormat>()
                     .map_err(|error| format!("--kv-format: {error}"))?;
+                kv_format_explicit = true;
                 index += 2;
             }
             "--activation-format" => {
                 activation_format = value()?
                     .parse::<engine::ActivationFormat>()
                     .map_err(|error| format!("--activation-format: {error}"))?;
+                activation_format_explicit = true;
                 index += 2;
             }
             "--cached-state-format" => {
@@ -4239,6 +3570,7 @@ fn parse_with_env(
     };
     speculative.validate_before_download(local_clover_dir.is_none())?;
     validate_clover_options(local_clover_dir, &speculative, &env)?;
+    let cached_state_format_explicit = cached_state_format.is_some();
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(Options {
@@ -4247,8 +3579,11 @@ fn parse_with_env(
         max_tokens,
         context,
         kv_format,
+        kv_format_explicit,
         activation_format,
+        activation_format_explicit,
         cached_state_format,
+        cached_state_format_explicit,
         kv_pool_bytes,
         disable_ane_accelerate,
         disable_expert_streaming,
@@ -4748,6 +4083,13 @@ struct PlanOptions {
 }
 
 fn parse_plan_cli(arguments: &[String]) -> Result<PlanOptions, String> {
+    parse_plan_cli_with_env(arguments, env_lookup)
+}
+
+fn parse_plan_cli_with_env(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<PlanOptions, String> {
     let mut model_sources = ExclusiveSource::default();
     let mut drafter_sources = ExclusiveSource::default();
     let mut positional_model: Option<String> = None;
@@ -4758,7 +4100,10 @@ fn parse_plan_cli(arguments: &[String]) -> Result<PlanOptions, String> {
     let mut cached_state_format: Option<engine::CachedStateFormat> = None;
     let mut concurrency: Option<usize> = None;
     let mut prefix_cache_enabled = true;
-    let mut disable_expert_streaming = false;
+    let mut disable_expert_streaming = match env("GENIE_NO_EXPERT_STREAMING") {
+        Some(raw) => parse_env_bool("GENIE_NO_EXPERT_STREAMING", &raw)?,
+        None => false,
+    };
     let mut lookup_window: Option<usize> = None;
     let mut json = false;
 
@@ -4914,6 +4259,25 @@ fn parse_plan_cli(arguments: &[String]) -> Result<PlanOptions, String> {
     })
 }
 
+fn format_plan_source_flags(options: &PlanOptions) -> String {
+    let mut source_parts = vec![match &options.model {
+        ModelSource::LocalDir(dir) => format!("--model {}", dir.display()),
+        ModelSource::HfRepo(spec) => format!("--model-hf {spec}"),
+    }];
+    match &options.drafter {
+        Some(ModelSource::LocalDir(dir)) => {
+            source_parts.push(format!("--speculative {}", dir.display()))
+        }
+        Some(ModelSource::HfRepo(spec)) => source_parts.push(format!("--speculative-hf {spec}")),
+        None if options.speculative_disabled => source_parts.push("--no-speculative".to_string()),
+        None => {}
+    }
+    if options.disable_expert_streaming {
+        source_parts.push("--no-expert-streaming".to_string());
+    }
+    source_parts.join(" ")
+}
+
 fn plan_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
         print!("{PLAN_USAGE}");
@@ -4959,7 +4323,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         0
     });
 
-    let constraints = planner::PlannerConstraints {
+    let mut constraints = planner::PlannerConstraints {
         context: options.context,
         kv_format: options.kv_format,
         activation_format: options.activation_format,
@@ -4971,21 +4335,20 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
         lookup_window_tokens,
         expert_residency,
         mode: planner::PlannerMode::Serve,
+        ..planner::PlannerConstraints::default()
     };
-    let plan = planner::plan_runtime(&host, &profile, &constraints);
-    let mut source_parts = vec![match &options.model {
-        ModelSource::LocalDir(dir) => format!("--model {}", dir.display()),
-        ModelSource::HfRepo(spec) => format!("--model-hf {spec}"),
-    }];
-    match &options.drafter {
-        Some(ModelSource::LocalDir(dir)) => {
-            source_parts.push(format!("--speculative {}", dir.display()))
+    if options.prefix_cache_enabled {
+        let local_model_dir = match &options.model {
+            ModelSource::LocalDir(dir) => Some(dir.clone()),
+            ModelSource::HfRepo(spec) => hub::resolve_cached_hf_snapshot(spec),
+        };
+        if let Some(dir) = local_model_dir {
+            let cold_dir = default_cold_dir_from_env_fn(&env_lookup);
+            constraints.apply_local_expert_hotset(&host, &dir, &profile, cold_dir.as_deref());
         }
-        Some(ModelSource::HfRepo(spec)) => source_parts.push(format!("--speculative-hf {spec}")),
-        None if options.speculative_disabled => source_parts.push("--no-speculative".to_string()),
-        None => {}
     }
-    let cli_source_flags = source_parts.join(" ");
+    let plan = planner::plan_runtime(&host, &profile, &constraints);
+    let cli_source_flags = format_plan_source_flags(&options);
     if options.json {
         println!("{}", planner::format_plan_json(&plan));
     } else {
@@ -6748,7 +6111,10 @@ fn read_local_config_context_hint(directory: &Path) -> Option<usize> {
         })
         .and_then(|v| usize::try_from(v).ok())
         .filter(|&v| v > 0)?;
-    Some(max_pos.clamp(AUTO_CONTEXT_ALIGN, planner::DEFAULT_TARGET_CONTEXT))
+    Some(max_pos.clamp(
+        planner::PLANNER_CONTEXT_ALIGN,
+        planner::DEFAULT_TARGET_CONTEXT,
+    ))
 }
 
 type HfSnapshotCacheKey = (String, Option<String>, Option<String>);
@@ -6808,6 +6174,7 @@ impl registry::ModelLoader for RealModelLoader {
         &self,
         _served_model_name: &str,
         arguments: &[String],
+        prepare_ctx: registry::PrepareContext,
     ) -> Result<registry::ValidatedModelSpec, String> {
         let options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         validate_model_serve_options(&options, &env_lookup, true)?;
@@ -6830,7 +6197,7 @@ impl registry::ModelLoader for RealModelLoader {
                 env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
             )
             .unwrap_or(inkling2::ExpertResidencyPolicy::Auto);
-            let constraints = planner::PlannerConstraints {
+            let mut constraints = planner::PlannerConstraints {
                 context: options.context,
                 kv_format: options.kv_format_explicit.then_some(options.kv_format),
                 activation_format: options
@@ -6846,7 +6213,17 @@ impl registry::ModelLoader for RealModelLoader {
                 lookup_window_tokens,
                 expert_residency,
                 mode: planner::PlannerMode::Serve,
+                max_loaded_models: prepare_ctx.max_loaded_models,
+                attached_model_count: prepare_ctx.attached_model_count,
+                hotset_profile: None,
+                hotset_knee_bandwidths: None,
             };
+            constraints.apply_local_expert_hotset(
+                &host,
+                dir,
+                &profile,
+                options.prefix_cache.effective_cold_dir(),
+            );
             let plan = planner::plan_runtime(&host, &profile, &constraints);
             Some((plan.context, plan.concurrency))
         };
@@ -6913,6 +6290,7 @@ impl registry::ModelLoader for RealModelLoader {
         &self,
         _served_model_name: &str,
         arguments: &[String],
+        prepare_ctx: registry::PrepareContext,
     ) -> Result<registry::PreparedModel, String> {
         let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         let Some(model_source) = options.model.clone() else {
@@ -6981,83 +6359,71 @@ impl registry::ModelLoader for RealModelLoader {
             .speculative
             .effective_lookup_window(drafter_dir.is_some());
         let prefix_cache_enabled = !options.prefix_cache.disabled;
-        let is_asr = cohere_asr_v2::is_cohere_asr_v2_directory(&model_dir);
-        let profile = match planner::ModelProfile::from_local_dir(&model_dir) {
-            Ok(profile) => Some(profile),
-            Err(err) if is_asr => return Err(err),
-            Err(_) => None,
+        let profile = planner::ModelProfile::from_local_dir(&model_dir)?;
+        let host = planner::HostProfile::probe_current();
+        let external_drafter_bytes = match drafter_dir {
+            Some(dir) if !dir.starts_with(&model_dir) => directory_weight_bytes(dir),
+            _ => 0,
         };
-        let (context, recommended_prefix_budget, estimated_uma_bytes) = if let Some(profile) =
-            profile
-        {
-            let host = planner::HostProfile::probe_current();
-            let external_drafter_bytes = match drafter_dir {
-                Some(dir) if !dir.starts_with(&model_dir) => directory_weight_bytes(dir),
-                _ => 0,
-            };
-            let constraints = planner::PlannerConstraints {
-                context: options.context,
-                kv_format: options.kv_format_explicit.then_some(options.kv_format),
-                activation_format: options
-                    .activation_format_explicit
-                    .then_some(options.activation_format),
-                cached_state_format: options
-                    .cached_state_format_explicit
-                    .then_some(options.cached_state_format),
-                concurrency: options.concurrency_explicit.then_some(options.concurrency),
-                prefix_cache_enabled,
-                speculative_disabled: options.speculative.disabled,
-                external_drafter_bytes,
-                lookup_window_tokens,
-                expert_residency,
-                mode: planner::PlannerMode::Serve,
-            };
-            let plan = planner::plan_runtime(&host, &profile, &constraints);
-            if !options.kv_format_explicit {
-                options.kv_format = plan.kv_format;
-            }
-            if !options.activation_format_explicit {
-                options.activation_format = plan.activation_format;
-            }
-            if !options.cached_state_format_explicit {
-                options.cached_state_format = plan.cached_state_format;
-            }
-            if !options.concurrency_explicit {
-                options.concurrency = plan.concurrency;
-            }
-            metal::log_info!(
-                    metal::log::LogDomain::Engine,
-                    "runtime plan: context={} kv={} act={} state={} concurrency={} peak_uma={:.2}G safe_budget={:.2}G os_headroom={:.2}G",
-                    plan.context,
-                    plan.kv_format,
-                    plan.activation_format,
-                    plan.cached_state_format,
-                    plan.concurrency,
-                    plan.estimated_peak_uma_bytes as f64 / GIB as f64,
-                    host.safe_budget_bytes() as f64 / GIB as f64,
-                    plan.remaining_system_uma_bytes as f64 / GIB as f64,
-                );
-            if let Some(warning) = &plan.warning {
-                metal::log_warn!(metal::log::LogDomain::Engine, "{warning}");
-            }
-            (
-                plan.context,
-                Some(plan.prefix_cache_budget_bytes),
-                plan.estimated_peak_uma_bytes,
-            )
-        } else {
-            resolve_context_and_uma(
-                options.context,
-                &model_dir,
-                drafter_dir,
-                options.kv_format,
-                options.concurrency,
-                prefix_cache_enabled,
-                AutoContextMode::Serve,
-                expert_residency,
-                lookup_window_tokens,
-            )?
+        let mut constraints = planner::PlannerConstraints {
+            context: options.context,
+            kv_format: options.kv_format_explicit.then_some(options.kv_format),
+            activation_format: options
+                .activation_format_explicit
+                .then_some(options.activation_format),
+            cached_state_format: options
+                .cached_state_format_explicit
+                .then_some(options.cached_state_format),
+            concurrency: options.concurrency_explicit.then_some(options.concurrency),
+            prefix_cache_enabled,
+            speculative_disabled: options.speculative.disabled,
+            external_drafter_bytes,
+            lookup_window_tokens,
+            expert_residency,
+            mode: planner::PlannerMode::Serve,
+            max_loaded_models: prepare_ctx.max_loaded_models,
+            attached_model_count: prepare_ctx.attached_model_count,
+            hotset_profile: None,
+            hotset_knee_bandwidths: None,
         };
+        constraints.apply_local_expert_hotset(
+            &host,
+            &model_dir,
+            &profile,
+            options.prefix_cache.effective_cold_dir(),
+        );
+        let plan = planner::plan_runtime(&host, &profile, &constraints);
+        if !options.kv_format_explicit {
+            options.kv_format = plan.kv_format;
+        }
+        if !options.activation_format_explicit {
+            options.activation_format = plan.activation_format;
+        }
+        if !options.cached_state_format_explicit {
+            options.cached_state_format = plan.cached_state_format;
+        }
+        if !options.concurrency_explicit {
+            options.concurrency = plan.concurrency;
+        }
+        metal::log_info!(
+            metal::log::LogDomain::Engine,
+            "runtime plan: context={} kv={} act={} state={} concurrency={} peak_uma={:.2}G safe_budget={:.2}G os_headroom={:.2}G",
+            plan.context,
+            plan.kv_format,
+            plan.activation_format,
+            plan.cached_state_format,
+            plan.concurrency,
+            plan.estimated_peak_uma_bytes as f64 / GIB as f64,
+            host.safe_budget_bytes() as f64 / GIB as f64,
+            plan.remaining_system_uma_bytes as f64 / GIB as f64,
+        );
+        if let Some(warning) = &plan.warning {
+            metal::log_warn!(metal::log::LogDomain::Engine, "{warning}");
+        }
+        let context = plan.context;
+        let recommended_prefix_budget = Some(plan.prefix_cache_budget_bytes);
+        let estimated_uma_bytes = plan.estimated_peak_uma_bytes;
+        let auto_expert_pool_cap_bytes = plan.auto_expert_pool_cap_bytes;
         let kind = detect_model_kind(&model_dir)?;
         let output_format = detect_model_output_format(&model_dir);
         let max_concurrency = options.concurrency;
@@ -7106,6 +6472,7 @@ impl registry::ModelLoader for RealModelLoader {
             .with_cached_state_format(options.cached_state_format)
             .with_disable_speculative(disable_speculative)
             .with_expert_residency(expert_residency)
+            .with_auto_expert_pool_cap_bytes(auto_expert_pool_cap_bytes)
             .with_cold_dir_optional(cold_dir_optional)
             .with_disable_async_schedule(options.disable_async_schedule)
             .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos)
@@ -7125,6 +6492,8 @@ impl registry::ModelLoader for RealModelLoader {
                         engine_config,
                         open_options,
                     )?;
+                    let actual_uma_bytes =
+                        resident.planned_uma_bytes().unwrap_or(estimated_uma_bytes);
                     let resident = Arc::new(resident);
                     let shutdown_handle = Arc::clone(&resident);
                     Ok(registry::LoadedModelHandle {
@@ -7134,7 +6503,7 @@ impl registry::ModelLoader for RealModelLoader {
                         max_concurrency,
                         max_images,
                         output_format,
-                        estimated_uma_bytes,
+                        estimated_uma_bytes: actual_uma_bytes,
                     })
                 }
                 server::engine::ModelKind::Transcription => {
@@ -7163,6 +6532,8 @@ impl registry::ModelLoader for RealModelLoader {
                         engine::DecodeMlp::default(),
                         open_options,
                     )?;
+                    let actual_uma_bytes =
+                        resident.planned_uma_bytes().unwrap_or(estimated_uma_bytes);
                     let resident = Arc::new(resident);
                     let shutdown_handle = Arc::clone(&resident);
                     Ok(registry::LoadedModelHandle {
@@ -7172,7 +6543,7 @@ impl registry::ModelLoader for RealModelLoader {
                         max_concurrency,
                         max_images,
                         output_format,
-                        estimated_uma_bytes,
+                        estimated_uma_bytes: actual_uma_bytes,
                     })
                 }
             }),
@@ -7181,17 +6552,10 @@ impl registry::ModelLoader for RealModelLoader {
 }
 
 fn host_uma_budget_bytes() -> (Option<u64>, Option<u64>) {
-    let total = metal::os::total_memory_bytes().filter(|&b| b > 0);
-    let working_set = metal::nn::Device::open(&[])
-        .ok()
-        .map(|device| device.recommended_max_working_set_bytes())
-        .filter(|&b| b > 0);
-    let budget = match (total, working_set) {
-        (Some(t), Some(w)) => Some(w.min(((u128::from(t) * 3) / 4) as u64)),
-        (Some(t), None) => Some(((u128::from(t) * 3) / 4) as u64),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
-    };
+    let host = planner::HostProfile::probe_current();
+    let total = (host.total_uma_bytes > 0).then_some(host.total_uma_bytes);
+    let safe_budget = host.safe_budget_bytes();
+    let budget = (safe_budget > 0).then_some(safe_budget);
     (total, budget)
 }
 
@@ -9564,54 +8928,93 @@ mod tests {
 
     #[test]
     fn resolve_auto_context_is_uma_aware_1024_aligned_and_clamped() {
-        // Qwen3.8-27B 4-bit (~16 GiB): 16 full-attn layers, 48 GDN layers, kv_heads=4, head_dim=256.
-        let qwen27b = |uma_gib: u64, mode: AutoContextMode, prefix_cache: bool| AutoContextInput {
+        let mock_host = |uma_gib: u64| planner::HostProfile {
+            chip_name: format!("Mock Apple {uma_gib}G"),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
             total_uma_bytes: uma_gib * GIB,
             working_set_bytes: (uma_gib * 3 / 4) * GIB,
-            model_weight_bytes: 16 * GIB,
-            drafter_weight_bytes: 0,
+        };
+        let qwen27b = planner::ModelProfile {
+            source_label: "mock:qwen35-27b".to_string(),
+            is_remote: false,
+            kind: server::engine::ModelKind::Generation,
+            architecture: planner::ModelArchitecture::Qwen35,
+            quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
             kv_heads: 4,
             head_dim: 256,
-            kv_format: KvFormat::Bf16,
+            fixed_kv_bytes_per_token: None,
             gdn_layers: 48,
-            // 48 * 128 * 128 * 4 + 10240 * 3 * 4 = 3,268,608 bytes (~3.12 MiB)
-            gdn_state_bytes_per_layer: 48 * 128 * 128 * 4 + 10_240 * 3 * 4,
-            concurrency: if mode == AutoContextMode::Generate {
-                1
-            } else {
-                8
-            },
-            prefix_cache_enabled: prefix_cache,
-            mode,
-            expert_streaming_expected: false,
-            lookup_window_tokens: 0,
+            gdn_state_bytes_per_layer_bf16: 48 * 128 * 128 * 4 + 10_240 * 3 * 4,
+            gdn_state_bytes_per_layer_int8: 48 * 128 * 128 * 4 + 10_240 * 3 * 4,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: 16 * GIB,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 0,
+            disk_backed_label: None,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            total_download_bytes: 16 * GIB,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        };
+        let bf16_constraints = |mode: planner::PlannerMode, prefix_cache: bool, conc: usize| {
+            planner::PlannerConstraints {
+                kv_format: Some(KvFormat::Bf16),
+                concurrency: Some(conc),
+                prefix_cache_enabled: prefix_cache,
+                mode,
+                ..planner::PlannerConstraints::default()
+            }
         };
 
-        // 192 GiB M2 Ultra -> saturates at 131072 cap and 16 GiB cache budget cap.
-        let ultra = resolve_auto_context(qwen27b(192, AutoContextMode::Serve, true));
-        assert_eq!(ultra.context, 131_072);
+        // 192 GiB M2 Ultra -> saturates at 256K default target context and 16 GiB cache budget cap.
+        let ultra = planner::plan_runtime(
+            &mock_host(192),
+            &qwen27b,
+            &bf16_constraints(planner::PlannerMode::Serve, true, 8),
+        );
+        assert_eq!(ultra.context, 262_144);
         assert_eq!(ultra.context % 1024, 0);
         assert_eq!(ultra.kv_bytes_per_token, 65_536);
-        assert_eq!(ultra.prefix_cache_budget_bytes, 16 * GIB);
+        assert!(ultra.prefix_cache_budget_bytes >= 16 * GIB);
 
-        // 64 GiB Mac -> substantial 1024-aligned context, adaptive cache budget in (1 GiB, 16 GiB).
-        let mac64 = resolve_auto_context(qwen27b(64, AutoContextMode::Serve, true));
+        // 64 GiB Mac -> substantial 1024-aligned context, adaptive cache budget > 1 GiB.
+        let mac64 = planner::plan_runtime(
+            &mock_host(64),
+            &qwen27b,
+            &bf16_constraints(planner::PlannerMode::Serve, true, 8),
+        );
         assert_eq!(mac64.context % 1024, 0);
         assert!(
-            mac64.context >= 65_536 && mac64.context <= 131_072,
+            mac64.context >= 65_536 && mac64.context <= 262_144,
             "64 GiB serve context={}",
             mac64.context
         );
         assert!(mac64.prefix_cache_budget_bytes > GIB);
-        assert!(mac64.prefix_cache_budget_bytes < 16 * GIB);
 
-        // 32 GiB Mac -> smaller than 64 GiB, still 1024-aligned; disabling cache or switching to
-        // generate increases context via smaller pool_factor (3 -> 2 -> 1).
-        let mac32_serve_cache = resolve_auto_context(qwen27b(32, AutoContextMode::Serve, true));
-        let mac32_serve_nocache = resolve_auto_context(qwen27b(32, AutoContextMode::Serve, false));
-        let mac32_gen = resolve_auto_context(qwen27b(32, AutoContextMode::Generate, false));
+        // 32 GiB Mac -> disabling cache or switching to generate increases context via smaller pool_factor (3 -> 2 -> 1).
+        let mac32_serve_cache = planner::plan_runtime(
+            &mock_host(32),
+            &qwen27b,
+            &bf16_constraints(planner::PlannerMode::Serve, true, 8),
+        );
+        let mac32_serve_nocache = planner::plan_runtime(
+            &mock_host(32),
+            &qwen27b,
+            &bf16_constraints(planner::PlannerMode::Serve, false, 8),
+        );
+        let mac32_gen = planner::plan_runtime(
+            &mock_host(32),
+            &qwen27b,
+            &bf16_constraints(planner::PlannerMode::Generate, false, 1),
+        );
         assert_eq!(mac32_serve_cache.context % 1024, 0);
         assert_eq!(mac32_serve_nocache.context % 1024, 0);
         assert_eq!(mac32_gen.context % 1024, 0);
@@ -9620,204 +9023,218 @@ mod tests {
         assert!(mac32_gen.context > mac32_serve_nocache.context);
 
         // INT8 KV halves kv_bytes_per_token and expands auto context vs BF16 on 32 GiB.
-        let mut mac32_int8 = qwen27b(32, AutoContextMode::Serve, true);
-        mac32_int8.kv_format = KvFormat::Int8;
-        let int8_dec = resolve_auto_context(mac32_int8);
-        assert_eq!(int8_dec.kv_bytes_per_token, 32_768);
+        let mut int8_c = bf16_constraints(planner::PlannerMode::Serve, true, 8);
+        int8_c.kv_format = Some(KvFormat::Int8);
+        let int8_dec = planner::plan_runtime(&mock_host(32), &qwen27b, &int8_c);
+        assert_eq!(int8_dec.kv_bytes_per_token, 32_768 + 16 * 4 * 8);
         assert!(int8_dec.context > mac32_serve_cache.context);
 
-        // 24 GiB tight UMA -> clamps safely to 1024 floor and 1 GiB cache floor.
-        let mac24 = resolve_auto_context(qwen27b(24, AutoContextMode::Serve, true));
+        // 24 GiB tight UMA with pinned BF16 c=8 -> clamps safely to 1024 floor.
+        let mac24 = planner::plan_runtime(
+            &mock_host(24),
+            &qwen27b,
+            &bf16_constraints(planner::PlannerMode::Serve, true, 8),
+        );
         assert_eq!(mac24.context, 1024);
-        assert_eq!(mac24.prefix_cache_budget_bytes, GIB);
 
         // Adding a drafter reduces remaining headroom and lowers context on 32 GiB.
-        let mut with_drafter = qwen27b(32, AutoContextMode::Serve, true);
-        with_drafter.drafter_weight_bytes = 2 * GIB;
-        let drafter_dec = resolve_auto_context(with_drafter);
+        let mut with_drafter = bf16_constraints(planner::PlannerMode::Serve, true, 8);
+        with_drafter.external_drafter_bytes = 2 * GIB;
+        let drafter_dec = planner::plan_runtime(&mock_host(32), &qwen27b, &with_drafter);
         assert!(drafter_dec.context < mac32_serve_cache.context);
 
-        // Pure linear-attention model (0 full-attention layers) returns max_pos.min(131072) aligned.
-        let mut no_full_attn = qwen27b(24, AutoContextMode::Serve, true);
+        // Pure linear-attention model (0 full-attention layers) returns max_pos aligned.
+        let mut no_full_attn = qwen27b.clone();
         no_full_attn.full_attention_layers = 0;
         no_full_attn.max_position_embeddings = 65_536;
-        assert_eq!(resolve_auto_context(no_full_attn).context, 65_536);
+        let no_attn_plan = planner::plan_runtime(
+            &mock_host(64),
+            &no_full_attn,
+            &bf16_constraints(planner::PlannerMode::Serve, true, 1),
+        );
+        assert_eq!(no_attn_plan.context, 65_536);
 
         // Tiny model with max_position_embeddings < 1024 clamps to max_position_embeddings.max(1).
-        let mut tiny = qwen27b(64, AutoContextMode::Serve, true);
+        let mut tiny = qwen27b.clone();
         tiny.max_position_embeddings = 512;
-        assert_eq!(resolve_auto_context(tiny).context, 512);
-
-        // Zero total_uma falls back to working_set_bytes.
-        let mut no_uma = qwen27b(64, AutoContextMode::Serve, true);
-        no_uma.total_uma_bytes = 0;
-        no_uma.working_set_bytes = 48 * GIB;
-        let no_uma_dec = resolve_auto_context(no_uma);
-        assert_eq!(no_uma_dec.usable_uma_bytes, 48 * GIB);
-        assert_eq!(no_uma_dec.context % 1024, 0);
-
-        // Verify concise stderr startup summary line format.
-        let line = format_auto_context_summary(&qwen27b(64, AutoContextMode::Serve, true), &mac64);
-        assert!(
-            line.starts_with(&format!("genie: auto context={} (UMA 64.0 GiB, weights 16.0 GiB, KV 64.0 KiB/tok, bf16, concurrency 8)", mac64.context)),
-            "unexpected summary line: {line}"
+        let tiny_plan = planner::plan_runtime(
+            &mock_host(64),
+            &tiny,
+            &bf16_constraints(planner::PlannerMode::Serve, true, 1),
         );
+        assert_eq!(tiny_plan.context, 512);
     }
 
     #[test]
     fn adaptive_prefix_budget_always_holds_one_full_prefix() {
-        // Reproduces the 64 GiB Mac + 19.3 GiB Qwen3.8-27B zero-config startup case where
-        // remaining_bytes/4 (~5.55 GiB) fell below one stored prefix at auto context=112640
-        // (~7.46 GiB = 112640 * 64 KiB + 48 GDN snapshots).
-        let qwen27b_dynamic = AutoContextInput {
+        let host_64 = planner::HostProfile {
+            chip_name: "Mock Apple 64G".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
             total_uma_bytes: 64 * GIB,
             working_set_bytes: 48 * GIB,
-            model_weight_bytes: (19.3 * GIB as f64) as u64,
-            drafter_weight_bytes: 0,
+        };
+        let qwen27b_dynamic = planner::ModelProfile {
+            source_label: "mock:qwen35-27b-dyn".to_string(),
+            is_remote: false,
+            kind: server::engine::ModelKind::Generation,
+            architecture: planner::ModelArchitecture::Qwen35,
+            quant_label: "Q5G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
             kv_heads: 4,
             head_dim: 256,
-            kv_format: KvFormat::Bf16,
+            fixed_kv_bytes_per_token: None,
             gdn_layers: 48,
-            gdn_state_bytes_per_layer: 3_145_728,
-            concurrency: 8,
-            prefix_cache_enabled: true,
-            mode: AutoContextMode::Serve,
-            expert_streaming_expected: false,
-            lookup_window_tokens: 0,
+            gdn_state_bytes_per_layer_bf16: 3_145_728,
+            gdn_state_bytes_per_layer_int8: 3_145_728,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: (19.3 * GIB as f64) as u64,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 0,
+            disk_backed_label: None,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            total_download_bytes: (19.3 * GIB as f64) as u64,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
         };
-        let dec = resolve_auto_context(qwen27b_dynamic);
-        let one_prefix = min_one_prefix_store_bytes(&qwen27b_dynamic, dec.context);
+        let plan = planner::plan_runtime(
+            &host_64,
+            &qwen27b_dynamic,
+            &planner::PlannerConstraints {
+                kv_format: Some(KvFormat::Bf16),
+                concurrency: Some(8),
+                prefix_cache_enabled: true,
+                mode: planner::PlannerMode::Serve,
+                ..planner::PlannerConstraints::default()
+            },
+        );
+        let one_prefix_kv = (plan.context.div_ceil(DEFAULT_KV_PAGE_SIZE) as u64)
+            * (DEFAULT_KV_PAGE_SIZE as u64)
+            * qwen27b_dynamic.kv_bytes_per_token(KvFormat::Bf16);
         assert!(
-            dec.prefix_cache_budget_bytes >= one_prefix,
-            "auto hot budget ({}) must hold one full-context prefix ({one_prefix}) at context={}",
-            dec.prefix_cache_budget_bytes,
-            dec.context
+            plan.prefix_cache_budget_bytes >= one_prefix_kv,
+            "auto hot budget ({}) must hold one full-context prefix KV ({one_prefix_kv}) at context={}",
+            plan.prefix_cache_budget_bytes,
+            plan.context
         );
 
         // Explicit --context larger than auto context must also raise adaptive budget cleanly,
         // including INT8 KV per-head scale bytes.
         for kv_format in [KvFormat::Bf16, KvFormat::Int8, KvFormat::Fp32] {
-            let mut input = qwen27b_dynamic;
-            input.kv_format = kv_format;
-            let dec = resolve_auto_context(input);
             let explicit_ctx = 131_072;
-            let adjusted =
-                ensure_min_one_prefix_budget(&input, explicit_ctx, dec.prefix_cache_budget_bytes);
-            let min_bytes = min_one_prefix_store_bytes(&input, explicit_ctx);
+            let explicit_plan = planner::plan_runtime(
+                &host_64,
+                &qwen27b_dynamic,
+                &planner::PlannerConstraints {
+                    context: Some(explicit_ctx),
+                    kv_format: Some(kv_format),
+                    concurrency: Some(8),
+                    prefix_cache_enabled: true,
+                    mode: planner::PlannerMode::Serve,
+                    ..planner::PlannerConstraints::default()
+                },
+            );
+            let min_kv = (explicit_ctx.div_ceil(DEFAULT_KV_PAGE_SIZE) as u64)
+                * (DEFAULT_KV_PAGE_SIZE as u64)
+                * qwen27b_dynamic.kv_bytes_per_token(kv_format);
             assert!(
-                adjusted >= min_bytes,
-                "explicit context budget ({adjusted}) < one prefix ({min_bytes}) for {kv_format}"
+                explicit_plan.prefix_cache_budget_bytes >= min_kv,
+                "explicit context budget ({}) < one prefix KV ({min_kv}) for {kv_format}",
+                explicit_plan.prefix_cache_budget_bytes
             );
         }
 
-        // Serve concurrency >= 2 on 64 GiB UMA (`kv_format = bf16`) uses
-        // `(remaining_bytes / 2).clamp(1 GiB, 16 GiB)` (~11.9 GiB) so two concurrent
-        // long-context `bf16` prefixes fit in hot RAM simultaneously, while
-        // `concurrency <= 1` and `Generate` preserve `remaining_bytes / 3`.
-        let qwen27b_c2 = AutoContextInput {
-            total_uma_bytes: 64 * GIB,
-            working_set_bytes: 48 * GIB,
-            model_weight_bytes: (15.6 * GIB as f64) as u64,
-            drafter_weight_bytes: (0.9 * GIB as f64) as u64,
-            max_position_embeddings: 262_144,
-            full_attention_layers: 16,
-            kv_heads: 4,
-            head_dim: 256,
-            kv_format: KvFormat::Bf16,
-            gdn_layers: 48,
-            gdn_state_bytes_per_layer: 3_268_608,
-            concurrency: 2,
-            prefix_cache_enabled: true,
-            mode: AutoContextMode::Serve,
-            expert_streaming_expected: false,
-            lookup_window_tokens: 0,
-        };
-        let dec_c2 = resolve_auto_context(qwen27b_c2);
-        let two_long_prefixes = 2 * min_one_prefix_store_bytes(&qwen27b_c2, 75_008);
-        assert!(
-            dec_c2.prefix_cache_budget_bytes >= two_long_prefixes
-                && dec_c2.prefix_cache_budget_bytes <= 16 * GIB,
-            "Serve c=2 adaptive budget ({}) must fit two long-context bf16 prefixes ({two_long_prefixes})",
-            dec_c2.prefix_cache_budget_bytes
+        // Serve concurrency >= 2 on 64 GiB UMA (`kv_format = bf16`) uses divisor 2 vs divisor 3 at c=1.
+        let mut qwen27b_light = qwen27b_dynamic;
+        qwen27b_light.resident_weight_bytes = (15.6 * GIB as f64) as u64;
+        let plan_c2 = planner::plan_runtime(
+            &host_64,
+            &qwen27b_light,
+            &planner::PlannerConstraints {
+                kv_format: Some(KvFormat::Bf16),
+                concurrency: Some(2),
+                external_drafter_bytes: (0.9 * GIB as f64) as u64,
+                prefix_cache_enabled: true,
+                mode: planner::PlannerMode::Serve,
+                ..planner::PlannerConstraints::default()
+            },
         );
-
-        let qwen27b_c1 = AutoContextInput {
-            concurrency: 1,
-            ..qwen27b_c2
-        };
-        let dec_c1 = resolve_auto_context(qwen27b_c1);
-        assert_eq!(
-            dec_c1.prefix_cache_budget_bytes,
-            ensure_min_one_prefix_budget(
-                &qwen27b_c1,
-                dec_c1.context,
-                (dec_c1.remaining_bytes / 3).clamp(GIB, 16 * GIB)
-            )
+        let plan_c1 = planner::plan_runtime(
+            &host_64,
+            &qwen27b_light,
+            &planner::PlannerConstraints {
+                kv_format: Some(KvFormat::Bf16),
+                concurrency: Some(1),
+                external_drafter_bytes: (0.9 * GIB as f64) as u64,
+                prefix_cache_enabled: true,
+                mode: planner::PlannerMode::Serve,
+                ..planner::PlannerConstraints::default()
+            },
         );
+        assert!(plan_c2.prefix_cache_budget_bytes >= plan_c1.prefix_cache_budget_bytes);
     }
 
     #[test]
-    fn format_uma_weight_warning_detects_working_set_and_total_uma_overflow() {
-        let base = AutoContextInput {
+    fn planner_weight_warning_detects_safe_budget_overflow() {
+        let host_64 = planner::HostProfile {
+            chip_name: "Mock Apple 64G".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
             total_uma_bytes: 64 * GIB,
             working_set_bytes: 48 * GIB,
-            model_weight_bytes: 16 * GIB,
-            drafter_weight_bytes: 0,
+        };
+        let make_model = |weight_gib: u64| planner::ModelProfile {
+            source_label: "mock:dense".to_string(),
+            is_remote: false,
+            kind: server::engine::ModelKind::Generation,
+            architecture: planner::ModelArchitecture::Qwen35,
+            quant_label: "Q4G64".to_string(),
             max_position_embeddings: 131_072,
             full_attention_layers: 16,
             kv_heads: 4,
             head_dim: 256,
-            kv_format: KvFormat::Bf16,
+            fixed_kv_bytes_per_token: None,
             gdn_layers: 48,
-            gdn_state_bytes_per_layer: 3 * MIB,
-            concurrency: 1,
+            gdn_state_bytes_per_layer_bf16: 3 * MIB,
+            gdn_state_bytes_per_layer_int8: 3 * MIB,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: weight_gib * GIB,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 0,
+            disk_backed_label: None,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            total_download_bytes: weight_gib * GIB,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
+        };
+        let gen_constraints = planner::PlannerConstraints {
+            concurrency: Some(1),
             prefix_cache_enabled: false,
-            mode: AutoContextMode::Generate,
-            expert_streaming_expected: false,
-            lookup_window_tokens: 0,
+            mode: planner::PlannerMode::Generate,
+            ..planner::PlannerConstraints::default()
         };
 
-        // Fits cleanly inside working set -> no warning.
-        assert_eq!(
-            format_uma_weight_warning(&base, &resolve_auto_context(base)),
-            None
-        );
+        let ok_plan = planner::plan_runtime(&host_64, &make_model(16), &gen_constraints);
+        assert!(ok_plan.fits_safe_budget);
+        assert_eq!(ok_plan.warning, None);
 
-        // Exceeds recommended working set (48 GiB) while under total UMA (64 GiB).
-        let over_ws = AutoContextInput {
-            model_weight_bytes: 52 * GIB,
-            ..base
-        };
-        let ws_warn = format_uma_weight_warning(&over_ws, &resolve_auto_context(over_ws))
-            .expect("must warn when weights exceed recommended working set");
-        assert!(ws_warn.contains("exceed recommended GPU working set"));
-        assert!(ws_warn.contains("52.0 GiB"));
-        assert!(ws_warn.contains("48.0 GiB"));
-
-        // Exceeds total host UMA (64 GiB) -> stronger total-UMA warning.
-        let over_uma = AutoContextInput {
-            model_weight_bytes: 72 * GIB,
-            ..base
-        };
-        let uma_warn = format_uma_weight_warning(&over_uma, &resolve_auto_context(over_uma))
-            .expect("must warn when weights exceed total host UMA");
-        assert!(uma_warn.contains("exceed total host UMA"));
-        assert!(uma_warn.contains("72.0 GiB"));
-        assert!(uma_warn.contains("64.0 GiB"));
-
-        // Unknown UMA/working set metadata -> no spurious warning.
-        let unknown = AutoContextInput {
-            total_uma_bytes: 0,
-            working_set_bytes: 0,
-            model_weight_bytes: 72 * GIB,
-            ..base
-        };
-        assert_eq!(
-            format_uma_weight_warning(&unknown, &resolve_auto_context(unknown)),
-            None
-        );
+        let over_plan = planner::plan_runtime(&host_64, &make_model(52), &gen_constraints);
+        assert!(!over_plan.fits_safe_budget);
+        let warn = over_plan
+            .warning
+            .expect("must warn when resident weights exceed safe UMA budget");
+        assert!(warn.contains("exceed safe UMA budget"));
     }
 
     #[test]
@@ -10150,33 +9567,68 @@ mod tests {
         // High-concurrency 64 GiB UMA scenario: large `concurrency * lookup_window`
         // reserves substantial SAM RAM (~1.2–2.4 GiB), shrinking auto-context and
         // prefix-cache budget, and disabling lookup (`--no-speculative-lookup`) recovers both.
-        let base = AutoContextInput {
+        let host_64 = planner::HostProfile {
+            chip_name: "Mock Apple 64G".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
             total_uma_bytes: 64 * GIB,
             working_set_bytes: 48 * GIB,
-            model_weight_bytes: 20 * GIB,
-            drafter_weight_bytes: 2 * GIB,
+        };
+        let model_20g = planner::ModelProfile {
+            source_label: "mock:lookup-test".to_string(),
+            is_remote: false,
+            kind: server::engine::ModelKind::Generation,
+            architecture: planner::ModelArchitecture::Qwen35,
+            quant_label: "Q4G64".to_string(),
             max_position_embeddings: 262_144,
             full_attention_layers: 16,
             kv_heads: 4,
             head_dim: 256,
-            kv_format: KvFormat::Bf16,
+            fixed_kv_bytes_per_token: None,
             gdn_layers: 48,
-            gdn_state_bytes_per_layer: 2 * MIB,
-            concurrency: 64,
-            prefix_cache_enabled: true,
-            mode: AutoContextMode::Serve,
-            expert_streaming_expected: false,
-            lookup_window_tokens: disabled_window,
+            gdn_state_bytes_per_layer_bf16: 2 * MIB,
+            gdn_state_bytes_per_layer_int8: 2 * MIB,
+            self_spec_staging_bytes_per_lane: 0,
+            resident_weight_bytes: 20 * GIB,
+            joint_head_weight_bytes: 0,
+            disk_backed_weight_bytes: 0,
+            disk_backed_label: None,
+            non_expert_weight_bytes: None,
+            routed_expert_weight_bytes: None,
+            moe_layer_specs: Vec::new(),
+            moe_shared_staging_bytes: 0,
+            bundled_speculator_bytes: 0,
+            bundled_speculator_label: None,
+            total_download_bytes: 20 * GIB,
+            asr_per_chunk_workspace_bytes: 0,
+            asr_per_stream_decoder_bytes: 0,
         };
-        let dec_no_lookup = resolve_auto_context(base);
-        let dec_default = resolve_auto_context(AutoContextInput {
-            lookup_window_tokens: default_window,
-            ..base
-        });
-        let dec_large = resolve_auto_context(AutoContextInput {
-            lookup_window_tokens: large_window,
-            ..base
-        });
+        let base_c = planner::PlannerConstraints {
+            kv_format: Some(KvFormat::Bf16),
+            concurrency: Some(64),
+            external_drafter_bytes: 2 * GIB,
+            prefix_cache_enabled: true,
+            mode: planner::PlannerMode::Serve,
+            lookup_window_tokens: disabled_window,
+            ..planner::PlannerConstraints::default()
+        };
+        let dec_no_lookup = planner::plan_runtime(&host_64, &model_20g, &base_c);
+        let dec_default = planner::plan_runtime(
+            &host_64,
+            &model_20g,
+            &planner::PlannerConstraints {
+                lookup_window_tokens: default_window,
+                ..base_c.clone()
+            },
+        );
+        let dec_large = planner::plan_runtime(
+            &host_64,
+            &model_20g,
+            &planner::PlannerConstraints {
+                lookup_window_tokens: large_window,
+                ..base_c.clone()
+            },
+        );
 
         assert!(
             dec_default.context < dec_no_lookup.context,
@@ -10191,20 +9643,17 @@ mod tests {
             dec_default.context
         );
         assert!(
-            dec_default.remaining_bytes < dec_no_lookup.remaining_bytes,
-            "remaining UMA headroom must reflect LookupIndex reservation"
-        );
-        assert!(
             dec_default.prefix_cache_budget_bytes <= dec_no_lookup.prefix_cache_budget_bytes,
             "prefix-cache budget must reflect LookupIndex reservation"
         );
 
         // Exact recovery when `--no-speculative-lookup` resets `lookup_window_tokens = 0`.
-        let dec_recovered = resolve_auto_context(AutoContextInput {
-            lookup_window_tokens: disabled_window,
-            ..base
-        });
-        assert_eq!(dec_recovered, dec_no_lookup);
+        let dec_recovered = planner::plan_runtime(&host_64, &model_20g, &base_c);
+        assert_eq!(dec_recovered.context, dec_no_lookup.context);
+        assert_eq!(
+            dec_recovered.prefix_cache_budget_bytes,
+            dec_no_lookup.prefix_cache_budget_bytes
+        );
     }
 
     #[test]
@@ -10334,58 +9783,73 @@ mod tests {
         let stops = stop_tokens(model_dir.path());
         assert!(stops.contains(&200006));
 
-        let input = probe_auto_context_input(
-            model_dir.path(),
-            None,
-            KvFormat::Bf16,
-            1,
-            true,
-            AutoContextMode::Serve,
-            inkling2::ExpertResidencyPolicy::Auto,
-            0,
-        )
-        .expect("probes Inkling2 auto-context");
-        assert_eq!(input.full_attention_layers, 8);
-        assert_eq!(input.gdn_layers, 40);
-        assert_eq!(input.kv_format, KvFormat::Bf16);
-        let decision = resolve_auto_context(input);
-        assert_eq!(decision.kv_bytes_per_token, 8 * 2 * 8 * 128 * 2);
-        assert_eq!(decision.context % 1024, 0);
-
-        let input_int8 = probe_auto_context_input(
-            model_dir.path(),
-            None,
-            KvFormat::Int8,
-            2,
-            true,
-            AutoContextMode::Serve,
-            inkling2::ExpertResidencyPolicy::Auto,
-            0,
-        )
-        .expect("probes Inkling2 Int8 auto-context");
-        assert_eq!(input_int8.kv_format, KvFormat::Int8);
-        assert!(
-            input_int8.gdn_state_bytes_per_layer < input.gdn_state_bytes_per_layer,
-            "Int8 SWA state estimate ({}) must be smaller than Bf16 ({})",
-            input_int8.gdn_state_bytes_per_layer,
-            input.gdn_state_bytes_per_layer
+        let profile = planner::ModelProfile::from_local_dir(model_dir.path())
+            .expect("probes Inkling2 ModelProfile");
+        assert_eq!(profile.full_attention_layers, 8);
+        assert_eq!(profile.gdn_layers, 40);
+        assert_eq!(
+            profile.kv_bytes_per_token(KvFormat::Bf16),
+            8 * 2 * 8 * 128 * 2
         );
-        let int8_64g = AutoContextInput {
+        assert!(
+            profile.state_bytes_per_layer(KvFormat::Int8)
+                < profile.state_bytes_per_layer(KvFormat::Bf16),
+            "Int8 SWA state estimate ({}) must be smaller than Bf16 ({})",
+            profile.state_bytes_per_layer(KvFormat::Int8),
+            profile.state_bytes_per_layer(KvFormat::Bf16)
+        );
+        let host_64 = planner::HostProfile {
+            chip_name: "Mock Apple 64G".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
             total_uma_bytes: 64 * GIB,
             working_set_bytes: 48 * GIB,
-            model_weight_bytes: 16 * GIB,
-            drafter_weight_bytes: 1536 * MIB,
-            ..input_int8
         };
-        let dec_int8 = resolve_auto_context(int8_64g);
-        assert_eq!(dec_int8.kv_bytes_per_token, 8 * 2 * 8 * 128);
-        let budget_131k =
-            ensure_min_one_prefix_budget(&int8_64g, 131_072, dec_int8.prefix_cache_budget_bytes);
-        assert!(
-            budget_131k >= 5 * GIB,
-            "64 GiB UMA Inkling2 Int8 prefix budget should exceed 5 GiB, got {} MiB",
-            budget_131k / MIB
+        let plan_bf16 = planner::plan_runtime(
+            &host_64,
+            &profile,
+            &planner::PlannerConstraints {
+                kv_format: Some(KvFormat::Bf16),
+                concurrency: Some(1),
+                ..planner::PlannerConstraints::default()
+            },
         );
+        assert_eq!(plan_bf16.context % 1024, 0);
+
+        let mut profile_16g = profile;
+        profile_16g.resident_weight_bytes = 16 * GIB;
+        let plan_int8 = planner::plan_runtime(
+            &host_64,
+            &profile_16g,
+            &planner::PlannerConstraints {
+                context: Some(131_072),
+                kv_format: Some(KvFormat::Int8),
+                concurrency: Some(2),
+                external_drafter_bytes: 1536 * MIB,
+                ..planner::PlannerConstraints::default()
+            },
+        );
+        assert_eq!(plan_int8.kv_bytes_per_token, 8 * 2 * 8 * 128 + 8 * 8 * 8);
+        assert!(
+            plan_int8.prefix_cache_budget_bytes >= 5 * GIB,
+            "64 GiB UMA Inkling2 Int8 prefix budget should exceed 5 GiB, got {} MiB",
+            plan_int8.prefix_cache_budget_bytes / MIB
+        );
+
+        // Verify `generate_inkling2`'s KV config helper propagates `kv_format`, `context_limit`,
+        // and `--kv-pool-bytes` into `Inkling2KvConfig`.
+        let kv_cfg_int8 = build_inkling2_generate_kv_config(
+            model_dir.path(),
+            KvFormat::Int8,
+            65_536,
+            Some(2 * GIB),
+        )
+        .expect("builds Inkling2 generate KV config");
+        assert_eq!(kv_cfg_int8.kv_format, KvFormat::Int8);
+        assert_eq!(kv_cfg_int8.context_limit, 65_536);
+        assert_eq!(kv_cfg_int8.max_concurrency, 1);
+        assert!(kv_cfg_int8.global_pages.unwrap() >= 65_536 / DEFAULT_KV_PAGE_SIZE);
+        assert!(kv_cfg_int8.local_pages.unwrap() >= 1024 / DEFAULT_KV_PAGE_SIZE + 2);
 
         let gen_opts = parse(&arguments(&[
             "--model",
@@ -10548,24 +10012,14 @@ mod tests {
         assert_eq!(geom.temporal_patch_size(), 1);
         assert_eq!(geom.spatial_merge_size(), 2);
 
-        let input = probe_auto_context_input(
-            model_dir.path(),
-            None,
-            KvFormat::Int8, // DSA IndexPool stays FP16 + Q8_0 (1728 B/tok/layer) regardless of --kv-format
-            1,
-            true,
-            AutoContextMode::Serve,
-            inkling2::ExpertResidencyPolicy::ForceResident,
-            0,
-        )
-        .expect("probes Hy4 auto-context");
+        let profile = planner::ModelProfile::from_local_dir(model_dir.path())
+            .expect("probes Hy4 ModelProfile");
         assert_eq!(
-            input.model_weight_bytes, 57_344,
+            profile.resident_weight_bytes, 57_344,
             "must exclude 4 MiB engrams/*.safetensors and 512 B vision_tower.*"
         );
-        let decision = resolve_auto_context(input);
         assert_eq!(
-            decision.kv_bytes_per_token,
+            profile.kv_bytes_per_token(KvFormat::Int8),
             hy4_flash::hy4_kv_bytes_per_token(&parsed_cfg) as u64
         );
     }
@@ -10610,24 +10064,14 @@ mod tests {
         assert!(err.contains("text-only"));
 
         let parsed_cfg = minicpm5::MiniCpm5Config::load(model_dir.path()).unwrap();
-        let input = probe_auto_context_input(
-            model_dir.path(),
-            None,
-            KvFormat::Bf16,
-            1,
-            true,
-            AutoContextMode::Serve,
-            inkling2::ExpertResidencyPolicy::ForceResident,
-            0,
-        )
-        .expect("probes MiniCPM5 auto-context");
-        assert_eq!(input.full_attention_layers, 28);
-        assert_eq!(input.kv_heads, 2);
-        assert_eq!(input.head_dim, 128);
-        assert_eq!(input.gdn_layers, 0);
-        let decision = resolve_auto_context(input);
+        let profile = planner::ModelProfile::from_local_dir(model_dir.path())
+            .expect("probes MiniCPM5 ModelProfile");
+        assert_eq!(profile.full_attention_layers, 28);
+        assert_eq!(profile.kv_heads, 2);
+        assert_eq!(profile.head_dim, 128);
+        assert_eq!(profile.gdn_layers, 0);
         assert_eq!(
-            decision.kv_bytes_per_token,
+            profile.kv_bytes_per_token(KvFormat::Bf16),
             minicpm5::minicpm5_kv_bytes_per_token(&parsed_cfg, KvFormat::Bf16) as u64
         );
     }
@@ -10742,25 +10186,17 @@ mod tests {
         assert_eq!(geom.temporal_patch_size(), 2);
         assert_eq!(geom.spatial_merge_size(), 2);
 
-        let input = probe_auto_context_input(
-            model_dir.path(),
-            None,
-            KvFormat::Bf16,
-            2,
-            true,
-            AutoContextMode::Serve,
-            inkling2::ExpertResidencyPolicy::ForceResident,
-            0,
-        )
-        .expect("probes Qwen4 auto-context");
+        let profile = planner::ModelProfile::from_local_dir(model_dir.path())
+            .expect("probes Qwen4 ModelProfile");
         assert_eq!(
-            input.model_weight_bytes, gpu_bytes as u64,
-            "Qwen4 UMA auto-context must exclude offloaded mmap ple_disk_bytes ({ple_bytes} B)"
+            profile.resident_weight_bytes, gpu_bytes as u64,
+            "Qwen4 UMA planner must exclude offloaded mmap ple_disk_bytes ({ple_bytes} B)"
         );
-        assert_eq!(input.full_attention_layers, 1);
-        assert_eq!(input.gdn_layers, 3);
-        assert_eq!(input.kv_heads, 2);
-        assert_eq!(input.head_dim, 256);
+        assert_eq!(profile.disk_backed_weight_bytes, ple_bytes as u64);
+        assert_eq!(profile.full_attention_layers, 1);
+        assert_eq!(profile.gdn_layers, 3);
+        assert_eq!(profile.kv_heads, 2);
+        assert_eq!(profile.head_dim, 256);
     }
 
     #[test]
@@ -11248,156 +10684,148 @@ mod tests {
 
     #[test]
     fn moe_streaming_auto_context_and_uma_warnings_budget_against_effective_residency() {
-        let make_inkling_input =
-            |model_weight_bytes: u64, expert_streaming_expected: bool, mode: AutoContextMode| {
-                AutoContextInput {
-                    total_uma_bytes: 64 * GIB,
-                    working_set_bytes: 48 * GIB,
-                    model_weight_bytes,
-                    drafter_weight_bytes: 0,
-                    max_position_embeddings: 1_048_576,
-                    full_attention_layers: 8,
-                    kv_heads: 8,
-                    head_dim: 128,
-                    kv_format: KvFormat::Fp32,
-                    gdn_layers: 40,
-                    gdn_state_bytes_per_layer: 2 * MIB,
-                    concurrency: if mode == AutoContextMode::Generate {
-                        1
-                    } else {
-                        8
-                    },
-                    prefix_cache_enabled: mode == AutoContextMode::Serve,
-                    mode,
-                    expert_streaming_expected,
-                    lookup_window_tokens: 0,
-                }
-            };
+        let host_64 = planner::HostProfile {
+            chip_name: "Mock Apple 64G".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+        };
+        let make_inkling_profile = |non_exp: u64, routed: u64| {
+            let num_layers = 24usize;
+            let num_experts = 128usize;
+            let bpe = (routed / (num_layers * num_experts) as u64).max(1) as usize;
+            let exact_routed = (num_layers * num_experts * bpe) as u64;
+            planner::ModelProfile {
+                source_label: "mock:inkling2".to_string(),
+                is_remote: false,
+                kind: server::engine::ModelKind::Generation,
+                architecture: planner::ModelArchitecture::Inkling2Loop,
+                quant_label: "Q4G64".to_string(),
+                max_position_embeddings: 1_048_576,
+                full_attention_layers: 8,
+                kv_heads: 8,
+                head_dim: 128,
+                fixed_kv_bytes_per_token: None,
+                gdn_layers: 40,
+                gdn_state_bytes_per_layer_bf16: 2 * MIB,
+                gdn_state_bytes_per_layer_int8: 2 * MIB,
+                self_spec_staging_bytes_per_lane: 0,
+                resident_weight_bytes: non_exp.saturating_add(exact_routed),
+                joint_head_weight_bytes: 0,
+                disk_backed_weight_bytes: 0,
+                disk_backed_label: None,
+                non_expert_weight_bytes: Some(non_exp),
+                routed_expert_weight_bytes: Some(exact_routed),
+                moe_layer_specs: vec![
+                    blocks::LayerExpertSpec {
+                        num_experts,
+                        top_k: 8,
+                        bytes_per_expert: bpe,
+                        visit_weight: 1,
+                    };
+                    num_layers
+                ],
+                moe_shared_staging_bytes: 0,
+                bundled_speculator_bytes: 0,
+                bundled_speculator_label: None,
+                total_download_bytes: non_exp.saturating_add(exact_routed),
+                asr_per_chunk_workspace_bytes: 0,
+                asr_per_stream_decoder_bytes: 0,
+            }
+        };
 
-        // 1. Model that fits cleanly in UMA (16 GiB Inkling-2-Mini on 64 GiB) stays FullResident.
-        let (fits_bytes, fits_streamed) = effective_moe_weight_bytes(
-            16 * GIB,
-            3 * GIB,
-            13 * GIB,
-            48 * GIB,
-            64 * GIB,
-            inkling2::ExpertResidencyPolicy::Auto,
+        // 1. Model that fits cleanly in UMA (16 GiB Inkling-2-Mini on 64 GiB) opens
+        //    in default-lazy Identity-Slot Mode (`expert_streaming_expected = true`, full capacity)
+        //    when post-context headroom covers all routed experts (e.g. INT8 KV or Generate).
+        let fits_model = make_inkling_profile(3 * GIB, 13 * GIB);
+        let fits_plan = planner::plan_runtime(
+            &host_64,
+            &fits_model,
+            &planner::PlannerConstraints {
+                kv_format: Some(KvFormat::Int8),
+                ..planner::PlannerConstraints::default()
+            },
         );
-        assert_eq!(fits_bytes, 16 * GIB);
-        assert!(!fits_streamed);
+        assert!(fits_plan.expert_streaming_expected);
+        assert!(fits_plan.expert_identity_full_capacity);
+        assert!(fits_plan.fits_safe_budget);
+        assert_eq!(fits_plan.warning, None);
 
         // 2. Oversized MoE (85 GiB disk, 7.5 GiB non-expert, 77.5 GiB experts) on 64 GiB UMA
         //    under Auto: streams cleanly, does NOT collapse context to 1024, and emits NO warning.
-        let disk_85 = 85 * GIB;
-        let non_exp_7_5 = 7 * GIB + 512 * MIB;
-        let exp_77_5 = disk_85 - non_exp_7_5;
-        let (auto_bytes, auto_streamed) = effective_moe_weight_bytes(
-            disk_85,
-            non_exp_7_5,
-            exp_77_5,
-            48 * GIB,
-            64 * GIB,
-            inkling2::ExpertResidencyPolicy::Auto,
+        let oversized = make_inkling_profile(7 * GIB + 512 * MIB, 77 * GIB + 512 * MIB);
+        let auto_plan = planner::plan_runtime(
+            &host_64,
+            &oversized,
+            &planner::PlannerConstraints::default(),
         );
-        assert!(auto_streamed);
-        assert!(auto_bytes >= non_exp_7_5);
-        assert!(auto_bytes <= (64 * GIB * 3 / 5).min(48 * GIB));
-        let auto_serve_in = make_inkling_input(auto_bytes, auto_streamed, AutoContextMode::Serve);
-        let auto_serve_dec = resolve_auto_context(auto_serve_in);
+        assert!(auto_plan.expert_streaming_expected);
+        assert!(!auto_plan.expert_identity_full_capacity);
         assert!(
-            auto_serve_dec.context > 1024,
+            auto_plan.context > 1024,
             "oversized streamed MoE must not collapse context to 1024, got {}",
-            auto_serve_dec.context
+            auto_plan.context
         );
         assert_eq!(
-            format_uma_weight_warning(&auto_serve_in, &auto_serve_dec),
-            None,
+            auto_plan.warning, None,
             "oversized streamed MoE under Auto must not emit false OOM warning"
-        );
-        let summary = format_auto_context_summary(&auto_serve_in, &auto_serve_dec);
-        assert!(
-            summary.contains("streamed"),
-            "streamed auto-context summary should note streamed weights: {summary}"
         );
 
         // 3. Same oversized MoE under ForceResident (--no-expert-streaming) MUST emit UMA warning.
-        let (forced_bytes, forced_streamed) = effective_moe_weight_bytes(
-            disk_85,
-            non_exp_7_5,
-            exp_77_5,
-            48 * GIB,
-            64 * GIB,
-            inkling2::ExpertResidencyPolicy::ForceResident,
+        let forced_plan = planner::plan_runtime(
+            &host_64,
+            &oversized,
+            &planner::PlannerConstraints {
+                expert_residency: blocks::ExpertResidencyPolicy::ForceResident,
+                ..planner::PlannerConstraints::default()
+            },
         );
-        assert_eq!(forced_bytes, disk_85);
-        assert!(!forced_streamed);
-        let forced_in = make_inkling_input(forced_bytes, forced_streamed, AutoContextMode::Serve);
-        let forced_dec = resolve_auto_context(forced_in);
-        let forced_warn = format_uma_weight_warning(&forced_in, &forced_dec)
-            .expect("ForceResident on oversized MoE must emit UMA warning");
-        assert!(forced_warn.contains("exceed total host UMA"));
+        assert!(!forced_plan.expert_streaming_expected);
+        assert!(!forced_plan.fits_safe_budget);
+        assert!(
+            forced_plan
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("exceed safe UMA budget")),
+            "ForceResident on oversized MoE must emit UMA warning"
+        );
 
-        // 4. CappedBytes(4 GiB) on 16 GiB model (3 GiB non-expert, 13 GiB experts) budgets 7 GiB.
-        let (capped_bytes, capped_streamed) = effective_moe_weight_bytes(
-            16 * GIB,
-            3 * GIB,
-            13 * GIB,
-            48 * GIB,
-            64 * GIB,
-            inkling2::ExpertResidencyPolicy::CappedBytes(4 * GIB as usize),
+        // 4. CappedBytes(4 GiB) on 16 GiB model budgets 3 GiB trunk + 4 GiB pool.
+        let capped_plan = planner::plan_runtime(
+            &host_64,
+            &fits_model,
+            &planner::PlannerConstraints {
+                expert_residency: blocks::ExpertResidencyPolicy::CappedBytes(4 * GIB as usize),
+                ..planner::PlannerConstraints::default()
+            },
         );
-        assert_eq!(capped_bytes, 7 * GIB);
-        assert!(capped_streamed);
-
-        // 4b. Model in the band usable-reserves < total <= usable stays FullResident (matches planner).
-        let (band_bytes, band_streamed) = effective_moe_weight_bytes(
-            44 * GIB,
-            4 * GIB,
-            40 * GIB,
-            48 * GIB,
-            64 * GIB,
-            inkling2::ExpertResidencyPolicy::Auto,
-        );
-        assert_eq!(band_bytes, 44 * GIB);
-        assert!(!band_streamed);
-
-        // 4c. CappedBytes larger than usable headroom clamps to usable_uma - non_expert and streams.
-        let (clamped_bytes, clamped_streamed) = effective_moe_weight_bytes(
-            85 * GIB,
-            8 * GIB,
-            77 * GIB,
-            48 * GIB,
-            64 * GIB,
-            inkling2::ExpertResidencyPolicy::CappedBytes(60 * GIB as usize),
-        );
-        assert_eq!(clamped_bytes, 48 * GIB);
-        assert!(clamped_streamed);
+        assert!(capped_plan.expert_streaming_expected);
+        assert_eq!(capped_plan.expert_pool_budget_bytes, Some(4 * GIB));
 
         // 5. Impossible model where non-expert trunk alone exceeds UMA STILL emits UMA warning
-        // under both Auto and CappedBytes (format_uma_weight_warning handles both identically).
+        // under both Auto and CappedBytes.
+        let impossible = make_inkling_profile(52 * GIB, 38 * GIB);
         for policy in [
-            inkling2::ExpertResidencyPolicy::Auto,
-            inkling2::ExpertResidencyPolicy::CappedBytes(4 * GIB as usize),
+            blocks::ExpertResidencyPolicy::Auto,
+            blocks::ExpertResidencyPolicy::CappedBytes(4 * GIB as usize),
         ] {
-            let (impossible_bytes, impossible_streamed) = effective_moe_weight_bytes(
-                90 * GIB,
-                52 * GIB,
-                38 * GIB,
-                48 * GIB,
-                64 * GIB,
-                policy,
+            let plan = planner::plan_runtime(
+                &host_64,
+                &impossible,
+                &planner::PlannerConstraints {
+                    expert_residency: policy,
+                    mode: planner::PlannerMode::Generate,
+                    concurrency: Some(1),
+                    prefix_cache_enabled: false,
+                    ..planner::PlannerConstraints::default()
+                },
             );
-            assert_eq!(impossible_bytes, 52 * GIB);
-            assert!(impossible_streamed);
-            let impossible_in = make_inkling_input(
-                impossible_bytes,
-                impossible_streamed,
-                AutoContextMode::Generate,
+            assert!(!plan.fits_safe_budget);
+            assert!(
+                plan.warning.is_some(),
+                "non-expert trunk exceeding safe UMA must emit UMA warning for {policy:?}"
             );
-            let impossible_dec = resolve_auto_context(impossible_in);
-            let impossible_warn = format_uma_weight_warning(&impossible_in, &impossible_dec)
-                .expect("non-expert trunk exceeding usable UMA must emit UMA warning");
-            assert!(impossible_warn.contains("exceed recommended GPU working set"));
         }
     }
 
@@ -11635,26 +11063,17 @@ mod tests {
 
         assert_eq!(discover_model_speculator(&dir), Some(dir.join("dflash2")));
 
-        // `probe_auto_context_input` and `RealModelLoader` budget the 754 MiB `dflash2/` drafter.
-        let resolved_dir = discover_model_speculator(&dir);
-        let probed = probe_auto_context_input(
-            &dir,
-            resolved_dir.as_deref(),
-            KvFormat::Bf16,
-            1,
-            true,
-            AutoContextMode::Serve,
-            inkling2::ExpertResidencyPolicy::Auto,
-            spec::DEFAULT_LOOKUP_WINDOW_TOKENS,
-        )
-        .unwrap();
-        assert_eq!(probed.drafter_weight_bytes, 754 * MIB);
+        // `ModelProfile::from_local_dir` and `RealModelLoader` budget the 754 MiB `dflash2/` drafter.
+        let profile = planner::ModelProfile::from_local_dir(&dir)
+            .expect("ModelProfile probes bundled dflash2/");
+        assert_eq!(profile.bundled_speculator_bytes, 754 * MIB);
 
         let loader = RealModelLoader::default();
         let validated = <RealModelLoader as registry::ModelLoader>::validate(
             &loader,
             "cyber-frost",
             &arguments(&["--model", dir.to_str().unwrap()]),
+            registry::PrepareContext::default(),
         )
         .expect("RealModelLoader::validate accepts bundled dflash2/");
         assert!(validated.default_context.unwrap() > 0);
@@ -12343,23 +11762,15 @@ mod tests {
             "unexpected generate refusal: {gen_err}"
         );
 
-        // 2. `probe_auto_context_input` includes `joint_head.safetensors` while excluding `ple_disk_bytes`.
-        let input = probe_auto_context_input(
-            model_dir.path(),
-            None,
-            KvFormat::Bf16,
-            2,
-            true,
-            AutoContextMode::Serve,
-            inkling2::ExpertResidencyPolicy::ForceResident,
-            0,
-        )
-        .expect("probe Qwen4 decision auto-context");
+        // 2. `ModelProfile::from_local_dir` includes `joint_head.safetensors` while excluding `ple_disk_bytes`.
+        let profile = planner::ModelProfile::from_local_dir(model_dir.path())
+            .expect("probe Qwen4 decision ModelProfile");
         assert_eq!(
-            input.model_weight_bytes,
+            profile.resident_weight_bytes,
             (gpu_bytes + head_payload.len()) as u64,
-            "Qwen4 decision auto-context must include joint_head.safetensors and exclude PLE disk bytes"
+            "Qwen4 decision ModelProfile must include joint_head.safetensors and exclude PLE disk bytes"
         );
+        assert_eq!(profile.disk_backed_weight_bytes, ple_bytes as u64);
     }
 
     #[test]
@@ -12683,5 +12094,338 @@ mod tests {
             perplexity: f64::NAN,
         };
         assert!(format_eval_ppl_json(&bad_report).is_err());
+    }
+
+    #[test]
+    fn five_cli_surfaces_agree_on_unified_context_first_moe_solver() {
+        let model_dir = TempDir::new("unified-solver-5cli");
+        let h = 256usize;
+        let inter = 128usize;
+        let e = 8usize;
+        let top_k = 2usize;
+        let cfg_json = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "quantization": { "bits": 4, "group_size": 64 },
+            "text_config": {
+                "model_type": "qwen4_moe",
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 128,
+                "max_position_embeddings": 65536,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["linear_attention", "qwen_sparse_attention"],
+                "linear_num_key_heads": 4,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 64,
+                "linear_value_head_dim": 64,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": e,
+                "num_experts_per_tok": top_k,
+                "moe_intermediate_size": inter,
+                "shared_expert_intermediate_size": inter
+            }
+        })
+        .to_string();
+        model_dir.write("config.json", cfg_json.as_bytes());
+
+        // Write valid minimal safetensors file so Qwen4Weights::open + build_expert_disk_index succeed.
+        let packed_h = h / 8;
+        let packed_inter = inter / 8;
+        let groups_h = h / 64;
+        let groups_inter = inter / 64;
+        let mut header_map = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut push_t = |name: String, dtype: &str, shape: Vec<usize>, bytes: usize| {
+            header_map.insert(
+                name,
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, offset + bytes],
+                }),
+            );
+            offset += bytes;
+        };
+        push_t(
+            "model.embed_tokens.weight".into(),
+            "BF16",
+            vec![128, h],
+            128 * h * 2,
+        );
+        for l in 0..2 {
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.gate_proj.weight"),
+                "U32",
+                vec![e, inter, packed_h],
+                e * inter * packed_h * 4,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.gate_proj.scales"),
+                "BF16",
+                vec![e, inter, groups_h],
+                e * inter * groups_h * 2,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.gate_proj.biases"),
+                "BF16",
+                vec![e, inter, groups_h],
+                e * inter * groups_h * 2,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.up_proj.weight"),
+                "U32",
+                vec![e, inter, packed_h],
+                e * inter * packed_h * 4,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.up_proj.scales"),
+                "BF16",
+                vec![e, inter, groups_h],
+                e * inter * groups_h * 2,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.up_proj.biases"),
+                "BF16",
+                vec![e, inter, groups_h],
+                e * inter * groups_h * 2,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.down_proj.weight"),
+                "U32",
+                vec![e, h, packed_inter],
+                e * h * packed_inter * 4,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.down_proj.scales"),
+                "BF16",
+                vec![e, h, groups_inter],
+                e * h * groups_inter * 2,
+            );
+            push_t(
+                format!("model.layers.{l}.mlp.switch_mlp.down_proj.biases"),
+                "BF16",
+                vec![e, h, groups_inter],
+                e * h * groups_inter * 2,
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map)).unwrap();
+        let mut st = Vec::with_capacity(8 + header_bytes.len() + offset);
+        st.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        st.extend_from_slice(&header_bytes);
+        st.resize(8 + header_bytes.len() + offset, 0u8);
+        model_dir.write("model.safetensors", &st);
+
+        let host = planner::HostProfile {
+            chip_name: "Mock Apple 64G".to_string(),
+            gpu_family_label: "apple10, metal4".to_string(),
+            supports_tensor_ops: true,
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+        };
+        let profile =
+            planner::ModelProfile::from_local_dir(model_dir.path()).expect("local profile");
+        let dir_str = model_dir.path().to_str().unwrap();
+
+        // 1. `genie plan` constraints (mode=Serve, concurrency=1, no-prefix-cache for exact cross-surface triple).
+        let plan_opts = parse_plan_cli(&arguments(&[
+            "--model",
+            dir_str,
+            "--concurrency",
+            "1",
+            "--no-prefix-cache",
+        ]))
+        .expect("parse plan");
+        let plan_constraints = planner::PlannerConstraints {
+            context: plan_opts.context,
+            kv_format: plan_opts.kv_format,
+            activation_format: plan_opts.activation_format,
+            cached_state_format: plan_opts.cached_state_format,
+            concurrency: plan_opts.concurrency,
+            prefix_cache_enabled: plan_opts.prefix_cache_enabled,
+            speculative_disabled: plan_opts.speculative_disabled,
+            external_drafter_bytes: 0,
+            lookup_window_tokens: 0,
+            expert_residency: blocks::ExpertResidencyPolicy::Auto,
+            mode: planner::PlannerMode::Serve,
+            ..planner::PlannerConstraints::default()
+        };
+        let p_plan = planner::plan_runtime(&host, &profile, &plan_constraints);
+
+        // 2, 3, 4. `genie serve`, `genie start`, `genie attach` all parse via `parse_serve_with_env`
+        //          and construct identical `PlannerConstraints`.
+        let serve_opts = parse_serve(&arguments(&[
+            "--model",
+            dir_str,
+            "--concurrency",
+            "1",
+            "--no-prefix-cache",
+        ]))
+        .expect("parse serve");
+        let serve_constraints = planner::PlannerConstraints {
+            context: serve_opts.context,
+            kv_format: serve_opts
+                .kv_format_explicit
+                .then_some(serve_opts.kv_format),
+            activation_format: serve_opts
+                .activation_format_explicit
+                .then_some(serve_opts.activation_format),
+            cached_state_format: serve_opts
+                .cached_state_format_explicit
+                .then_some(serve_opts.cached_state_format),
+            concurrency: serve_opts
+                .concurrency_explicit
+                .then_some(serve_opts.concurrency),
+            prefix_cache_enabled: !serve_opts.prefix_cache.disabled,
+            speculative_disabled: serve_opts.speculative.disabled,
+            external_drafter_bytes: 0,
+            lookup_window_tokens: 0,
+            expert_residency: blocks::ExpertResidencyPolicy::Auto,
+            mode: planner::PlannerMode::Serve,
+            ..planner::PlannerConstraints::default()
+        };
+        let p_serve = planner::plan_runtime(&host, &profile, &serve_constraints);
+        let p_start = planner::plan_runtime(&host, &profile, &serve_constraints);
+        let p_attach = planner::plan_runtime(&host, &profile, &serve_constraints);
+
+        // 5. `genie generate` constructs constraints via `build_generate_planner_constraints`.
+        let gen_opts =
+            parse(&arguments(&["--model", dir_str, "--prompt", "hi"])).expect("parse generate");
+        let gen_constraints = build_generate_planner_constraints(
+            model_dir.path(),
+            &gen_opts,
+            None,
+            0,
+            blocks::ExpertResidencyPolicy::Auto,
+        );
+        let p_generate = planner::plan_runtime(&host, &profile, &gen_constraints);
+
+        for (label, other) in [
+            ("serve", &p_serve),
+            ("start", &p_start),
+            ("attach", &p_attach),
+            ("generate", &p_generate),
+        ] {
+            assert_eq!(p_plan.context, other.context, "{label} context mismatch");
+            assert_eq!(
+                p_plan.kv_format, other.kv_format,
+                "{label} kv_format mismatch"
+            );
+            assert_eq!(
+                p_plan.cached_state_format, other.cached_state_format,
+                "{label} cached_state_format mismatch"
+            );
+            assert_eq!(
+                p_plan.concurrency, other.concurrency,
+                "{label} concurrency mismatch"
+            );
+            assert_eq!(
+                p_plan.expert_pool_budget_bytes, other.expert_pool_budget_bytes,
+                "{label} expert_pool_budget_bytes mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_expert_streaming_flag_invariant_and_no_lazy_rejection() {
+        // 1. `--no-expert-streaming` and `GENIE_NO_EXPERT_STREAMING=1` map to ForceResident.
+        let serve_flag =
+            parse_serve(&arguments(&["--model", "m", "--no-expert-streaming"])).expect("serve");
+        assert!(serve_flag.disable_expert_streaming);
+        assert_eq!(
+            resolve_expert_residency_policy(serve_flag.disable_expert_streaming, None).unwrap(),
+            blocks::ExpertResidencyPolicy::ForceResident
+        );
+
+        let serve_env = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_EXPERT_STREAMING").then(|| "1".to_string())
+        })
+        .expect("serve env");
+        assert!(serve_env.disable_expert_streaming);
+        assert_eq!(
+            resolve_expert_residency_policy(serve_env.disable_expert_streaming, None).unwrap(),
+            blocks::ExpertResidencyPolicy::ForceResident
+        );
+
+        let gen_flag = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hi",
+            "--no-expert-streaming",
+        ]))
+        .expect("generate");
+        assert!(gen_flag.disable_expert_streaming);
+
+        let gen_env = parse_with_env(&arguments(&["--model", "m", "--prompt", "hi"]), |k| {
+            (k == "GENIE_NO_EXPERT_STREAMING").then(|| "1".to_string())
+        })
+        .expect("generate env");
+        assert!(gen_env.disable_expert_streaming);
+
+        let plan_flag =
+            parse_plan_cli(&arguments(&["--model", "m", "--no-expert-streaming"])).expect("plan");
+        assert!(plan_flag.disable_expert_streaming);
+
+        let plan_env = parse_plan_cli_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_EXPERT_STREAMING").then(|| "1".to_string())
+        })
+        .expect("plan env GENIE_NO_EXPERT_STREAMING=1");
+        assert!(plan_env.disable_expert_streaming);
+        assert_eq!(
+            resolve_expert_residency_policy(plan_env.disable_expert_streaming, None).unwrap(),
+            blocks::ExpertResidencyPolicy::ForceResident
+        );
+        let plan_env_conflict =
+            resolve_expert_residency_policy(plan_env.disable_expert_streaming, Some("4G"))
+                .expect_err(
+                    "plan GENIE_NO_EXPERT_STREAMING=1 + GENIE_EXPERT_CACHE_BYTES must fail",
+                );
+        assert!(plan_env_conflict.contains("--no-expert-streaming"));
+        assert!(plan_env_conflict.contains("GENIE_EXPERT_CACHE_BYTES"));
+
+        let plan_cli_over_env = parse_plan_cli_with_env(
+            &arguments(&["--model", "m", "--no-expert-streaming"]),
+            |k| (k == "GENIE_NO_EXPERT_STREAMING").then(|| "0".to_string()),
+        )
+        .expect("plan CLI --no-expert-streaming overrides GENIE_NO_EXPERT_STREAMING=0");
+        assert!(plan_cli_over_env.disable_expert_streaming);
+        assert!(
+            format_plan_source_flags(&plan_cli_over_env).contains("--no-expert-streaming"),
+            "READY COMMANDS source flags must include --no-expert-streaming when disabled"
+        );
+        let plan_auto = parse_plan_cli_with_env(&arguments(&["--model", "m"]), |_| None)
+            .expect("plan default auto");
+        assert!(!plan_auto.disable_expert_streaming);
+        assert!(
+            !format_plan_source_flags(&plan_auto).contains("--no-expert-streaming"),
+            "READY COMMANDS source flags must omit --no-expert-streaming under Auto"
+        );
+
+        // 2. Combining `--no-expert-streaming` with `GENIE_EXPERT_CACHE_BYTES` fails with conflict.
+        let err = resolve_expert_residency_policy(true, Some("4G"))
+            .expect_err("--no-expert-streaming + GENIE_EXPERT_CACHE_BYTES must fail");
+        assert!(err.contains("--no-expert-streaming"));
+        assert!(err.contains("GENIE_EXPERT_CACHE_BYTES"));
+
+        // 3. `--no-lazy` MUST NOT exist and MUST be rejected on plan, serve, and generate!
+        let err_serve = parse_serve(&arguments(&["--model", "m", "--no-lazy"]))
+            .expect_err("serve must reject --no-lazy");
+        assert!(err_serve.contains("--no-lazy"), "got: {err_serve}");
+
+        let err_gen = parse(&arguments(&["--model", "m", "--prompt", "hi", "--no-lazy"]))
+            .expect_err("generate must reject --no-lazy");
+        assert!(err_gen.contains("--no-lazy"), "got: {err_gen}");
+
+        let err_plan = parse_plan_cli(&arguments(&["--model", "m", "--no-lazy"]))
+            .expect_err("plan must reject --no-lazy");
+        assert!(err_plan.contains("--no-lazy"), "got: {err_plan}");
+
+        assert!(!SERVE_USAGE.contains("--no-lazy"));
+        assert!(!GENERATE_USAGE.contains("--no-lazy"));
+        assert!(!PLAN_USAGE.contains("--no-lazy"));
     }
 }

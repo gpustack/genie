@@ -357,7 +357,7 @@ Five execution frontiers with strictly disjoint `Owns:` globs inside every concu
 
 #### Frontier 4 — Unified Context-First Planner, Co-Residency Cap & CLI (`T7`)
 
-- [ ] **T7 · Unified Context-First Default-Lazy Planner, Co-Residency Cap & CLI Wiring**
+- [x] **T7 · Unified Context-First Default-Lazy Planner, Co-Residency Cap & CLI Wiring**
       Blocked by: T3, T4, T5, T6
       Owns: `crates/genie/**`, `docs/serve.md`, `README.md`
       Gate: review

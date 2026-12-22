@@ -80,6 +80,11 @@ impl ResidentEngine {
         })
     }
 
+    /// Actual post-open planned GPU UMA footprint in bytes, when reported by the resident engine.
+    pub fn planned_uma_bytes(&self) -> Option<u64> {
+        self.inner.planned_uma_bytes()
+    }
+
     /// Shut down the underlying [`engine::Engine`] and join its execution thread.
     pub fn shutdown(&self) {
         self.inner.shutdown();
@@ -289,6 +294,11 @@ impl ResidentDecisionEngine {
         let inner = engine::ClefEngine::open_with_options(directory, config, options)
             .map_err(|error| error.to_string())?;
         Ok(Self { inner })
+    }
+
+    /// Actual post-open planned GPU UMA footprint in bytes, when reported by the resident engine.
+    pub fn planned_uma_bytes(&self) -> Option<u64> {
+        self.inner.planned_uma_bytes()
     }
 
     /// Shut down the underlying [`engine::ClefEngine`] and join its execution thread.
