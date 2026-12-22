@@ -1998,19 +1998,24 @@ impl MoeLayerCache {
         }
 
         // Fast 100%-hit path: pin hits at next_epoch, update hotness, return 1 wave.
-        // In Identity-Slot Mode, also complete the final `<= top_k` absent experts
-        // so layers left just shy of full residency by `seed_probation` or
-        // `claim_lookahead_probation` finish promoting on a 100%-hit step.
+        // In Identity-Slot Mode (`slot_count == num_experts`), once a layer has faulted
+        // at least half its experts (or has `<= top_k` absent experts remaining), drain
+        // up to `top_k` absent experts per 100%-hit step asynchronously alongside Wave 0.
+        // This preserves demand-paged lazy memory savings on narrow 1-turn prompts
+        // (`< 50%` touched) while guaranteeing finite `O(E / top_k)` convergence to
+        // in-place `FullResident` promotion instead of stalling on the Zipf rare-expert
+        // tail (`remaining > top_k`).
         if misses.is_empty() {
             let mut loads = Vec::new();
             let mut requires_fence_before_load = false;
             let mut wait_epoch = 0u64;
+            let remaining = self.num_experts.saturating_sub(self.resident_count);
             if self.identity_mode
-                && self.resident_count < self.num_experts
-                && self.num_experts - self.resident_count <= top_k
+                && remaining > 0
+                && (remaining <= top_k || self.resident_count.saturating_mul(2) >= self.num_experts)
             {
-                let remaining = self.num_experts - self.resident_count;
-                loads.reserve(remaining);
+                let take = remaining.min(top_k);
+                loads.reserve(take);
                 for tail_eid in 0..self.num_experts {
                     if self.slot_table[tail_eid] == SLOT_ABSENT {
                         let old_pin = self.pin_epoch[tail_eid];
@@ -2020,6 +2025,9 @@ impl MoeLayerCache {
                         }
                         self.install_expert(tail_eid, tail_eid as u32, 0);
                         loads.push((tail_eid as u32, tail_eid as u32));
+                        if loads.len() >= take {
+                            break;
+                        }
                     }
                 }
             }
@@ -4527,6 +4535,49 @@ mod tests {
         assert_eq!(waves[0].loads, vec![(6, 6), (7, 7)]);
         assert!(!waves[0].requires_fence_before_load);
         assert_eq!(waves[0].wait_epoch, 0);
+        assert!(cache.is_fully_resident());
+    }
+
+    #[test]
+    fn identity_slot_amortized_hydration_converges_above_half_and_stays_lazy_below_half() {
+        // Below 50% residency (5 of 16, remaining = 11 > top_k = 4): a 100%-hit step
+        // must NOT hydrate cold experts so narrow 1-turn prompts keep lazy RAM savings.
+        let mut cache = MoeLayerCache::new(16, 16).unwrap();
+        for eid in 0..5u32 {
+            assert_eq!(cache.seed_probation(eid).unwrap(), Some(eid));
+        }
+        let w_lazy = cache
+            .plan_step_waves_with_phase(&[0, 1, 2, 3], 1, 4, 1, StepPhase::DecodeOrVerify)
+            .unwrap();
+        assert_eq!(w_lazy.len(), 1);
+        assert!(w_lazy[0].loads.is_empty());
+        assert_eq!(cache.resident_count(), 5);
+
+        // Once >= 50% resident (10 of 16, remaining = 6 > top_k = 4): consecutive
+        // 100%-hit steps drain up to `top_k` absent experts per step until promoted.
+        for eid in 5..10u32 {
+            assert_eq!(cache.seed_probation(eid).unwrap(), Some(eid));
+        }
+        cache.advance_completed_epoch(1);
+
+        let w_step1 = cache
+            .plan_step_waves_with_phase(&[0, 1, 2, 3], 1, 4, 2, StepPhase::DecodeOrVerify)
+            .unwrap();
+        assert_eq!(w_step1.len(), 1);
+        assert_eq!(
+            w_step1[0].loads,
+            vec![(10, 10), (11, 11), (12, 12), (13, 13)]
+        );
+        assert_eq!(cache.resident_count(), 14);
+        assert!(!cache.is_fully_resident());
+
+        cache.advance_completed_epoch(2);
+        let w_step2 = cache
+            .plan_step_waves_with_phase(&[0, 1, 2, 3], 1, 4, 3, StepPhase::DecodeOrVerify)
+            .unwrap();
+        assert_eq!(w_step2.len(), 1);
+        assert_eq!(w_step2[0].loads, vec![(14, 14), (15, 15)]);
+        assert_eq!(cache.resident_count(), 16);
         assert!(cache.is_fully_resident());
     }
 
