@@ -382,7 +382,8 @@ genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]
 ";
 
 const PS_USAGE: &str = "\
-genie ps [-w|--watch] [--interval <duration>] [--args [model]] [--control-socket <path>]
+genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]
+genie ps --args [model] [--control-socket <path>]
 
   Show an htop-style live status dashboard for running Genie services
   (macOS `launchd` LaunchAgent or foreground `genie serve`), including
@@ -394,6 +395,7 @@ genie ps [-w|--watch] [--interval <duration>] [--args [model]] [--control-socket
                             default: 1s, minimum: 200ms)
   --args [model]            print copy-pasteable `genie attach ... --replace`
                             commands for all (or one named) attached models
+                            (mutually exclusive with -w/--watch)
   --control-socket <path>   override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
@@ -5771,6 +5773,13 @@ fn completion_command(arguments: &[String]) -> Result<(), String> {
                 completion::CompletionUninstallOutcome::Removed { shell, rc_path } => {
                     println!(
                         "genie: removed {} completion from {}",
+                        shell.as_str(),
+                        status::display_path_tilde(&rc_path)
+                    );
+                }
+                completion::CompletionUninstallOutcome::ManualConfigFound { shell, rc_path } => {
+                    println!(
+                        "genie: found unmanaged {} completion line in {}; remove it manually",
                         shell.as_str(),
                         status::display_path_tilde(&rc_path)
                     );

@@ -70,6 +70,10 @@ pub enum CompletionUninstallOutcome {
         shell: CompletionShell,
         rc_path: PathBuf,
     },
+    ManualConfigFound {
+        shell: CompletionShell,
+        rc_path: PathBuf,
+    },
     NotConfigured {
         shell: CompletionShell,
         rc_path: PathBuf,
@@ -138,6 +142,28 @@ pub fn detect_shell_from_env(shell_env: Option<&str>) -> Result<CompletionShell,
     })
 }
 
+fn bash_profile_sources_bashrc(contents: &str) -> bool {
+    for line in contents.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = code.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if !matches!(pair[0], "source" | ".") {
+                continue;
+            }
+            let target = pair[1]
+                .trim_matches(|c| matches!(c, '"' | '\'' | ';' | ')'))
+                .trim_end_matches(';');
+            if target == ".bashrc" || target.ends_with("/.bashrc") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Resolve the shell RC file path for `shell`.
 ///
 /// - For Zsh: `${ZDOTDIR:-$HOME}/.zshrc`.
@@ -151,7 +177,7 @@ pub fn resolve_rc_path(shell: CompletionShell, home: &Path, zdotdir: Option<&Pat
             let bash_profile = home.join(".bash_profile");
             let bashrc = home.join(".bashrc");
             if let Ok(profile_contents) = fs::read_to_string(&bash_profile) {
-                if profile_contents.contains(".bashrc") {
+                if bash_profile_sources_bashrc(&profile_contents) {
                     return bashrc;
                 }
                 return bash_profile;
@@ -246,18 +272,18 @@ pub fn uninstall_completion_in_file(
     }
     let existing = fs::read_to_string(rc_path)
         .map_err(|err| format!("failed to read '{}': {err}", rc_path.display()))?;
-    let Some((updated, removed)) = strip_completion_block(&existing) else {
+    let Some(updated) = strip_completion_block(&existing, rc_path)? else {
+        if has_existing_completion_config(&existing, shell) {
+            return Ok(CompletionUninstallOutcome::ManualConfigFound {
+                shell,
+                rc_path: rc_path.to_path_buf(),
+            });
+        }
         return Ok(CompletionUninstallOutcome::NotConfigured {
             shell,
             rc_path: rc_path.to_path_buf(),
         });
     };
-    if !removed {
-        return Ok(CompletionUninstallOutcome::NotConfigured {
-            shell,
-            rc_path: rc_path.to_path_buf(),
-        });
-    }
     fs::write(rc_path, updated)
         .map_err(|err| format!("failed to write '{}': {err}", rc_path.display()))?;
     Ok(CompletionUninstallOutcome::Removed {
@@ -266,7 +292,7 @@ pub fn uninstall_completion_in_file(
     })
 }
 
-fn strip_completion_block(contents: &str) -> Option<(String, bool)> {
+fn strip_completion_block(contents: &str, rc_path: &Path) -> Result<Option<String>, String> {
     let mut out_lines: Vec<&str> = Vec::new();
     let mut in_block = false;
     let mut removed = false;
@@ -290,15 +316,22 @@ fn strip_completion_block(contents: &str) -> Option<(String, bool)> {
         out_lines.push(line);
     }
 
+    if in_block {
+        return Err(format!(
+            "found '{BLOCK_START_MARKER}' without matching '{BLOCK_END_MARKER}' in '{}'; refusing to modify file",
+            rc_path.display()
+        ));
+    }
+
     if !removed {
-        return None;
+        return Ok(None);
     }
 
     let mut rendered = out_lines.join("\n");
     if !rendered.is_empty() && contents.ends_with('\n') {
         rendered.push('\n');
     }
-    Some((rendered, true))
+    Ok(Some(rendered))
 }
 
 fn current_user_home() -> Result<PathBuf, String> {
@@ -1034,6 +1067,28 @@ mod tests {
             dir.join(".bash_profile")
         );
 
+        // Comments or unrelated `.bashrc.d` paths must not trigger `.bashrc` selection.
+        fs::write(
+            dir.join(".bash_profile"),
+            "# TODO: source ~/.bashrc\nexport BASHRC_D=~/.bashrc.d/foo\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_rc_path(CompletionShell::Bash, &dir, None),
+            dir.join(".bash_profile")
+        );
+
+        // Dot-sourcing quoted ~/.bashrc selects ~/.bashrc.
+        fs::write(
+            dir.join(".bash_profile"),
+            "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_rc_path(CompletionShell::Bash, &dir, None),
+            dir.join(".bashrc")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1089,7 +1144,7 @@ mod tests {
             }
         );
 
-        // Manual user line without markers is still detected as AlreadyConfigured.
+        // Manual user line without markers is detected by both install and uninstall.
         fs::write(&zshrc, "eval \"$(genie completion zsh)\"\n").unwrap();
         let manual = install_completion_in_file(CompletionShell::Zsh, &zshrc).unwrap();
         assert_eq!(
@@ -1099,6 +1154,25 @@ mod tests {
                 rc_path: zshrc.clone(),
             }
         );
+        let manual_uninstall = uninstall_completion_in_file(CompletionShell::Zsh, &zshrc).unwrap();
+        assert_eq!(
+            manual_uninstall,
+            CompletionUninstallOutcome::ManualConfigFound {
+                shell: CompletionShell::Zsh,
+                rc_path: zshrc.clone(),
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&zshrc).unwrap(),
+            "eval \"$(genie completion zsh)\"\n"
+        );
+
+        // Unterminated start marker refuses to modify the file so trailing user lines are never lost.
+        let malformed = format!("export A=1\n{BLOCK_START_MARKER}\nexport KEEP_ME=1\n");
+        fs::write(&zshrc, &malformed).unwrap();
+        let err = uninstall_completion_in_file(CompletionShell::Zsh, &zshrc).unwrap_err();
+        assert!(err.contains("without matching"));
+        assert_eq!(fs::read_to_string(&zshrc).unwrap(), malformed);
 
         let _ = fs::remove_dir_all(&dir);
     }

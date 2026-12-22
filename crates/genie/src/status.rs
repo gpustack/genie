@@ -722,7 +722,16 @@ pub(crate) fn discover_active_control_socket(
         plist_sock.unwrap_or_else(registry::default_control_socket_path)
     };
 
-    (socket, has_live_service, plist_registry)
+    let fg_registry = foreground_procs
+        .iter()
+        .find_map(|p| extract_serve_flag_value(&p.command, "--registry").map(PathBuf::from));
+    let active_registry = if has_running_launchd {
+        plist_registry.or(fg_registry)
+    } else {
+        fg_registry.or(plist_registry)
+    };
+
+    (socket, has_live_service, active_registry)
 }
 
 fn is_genie_serve_command(command: &str) -> bool {
@@ -774,6 +783,7 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
         .map(PathBuf::from);
     let has_running_launchd = services.iter().any(|svc| svc.pid.is_some());
     let mut foreground_control_socket: Option<PathBuf> = None;
+    let mut foreground_registry: Option<PathBuf> = None;
 
     let processes = query_processes();
     let mut rows = Vec::new();
@@ -861,6 +871,10 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
             foreground_control_socket =
                 extract_serve_flag_value(&proc.command, "--control-socket").map(PathBuf::from);
         }
+        if foreground_registry.is_none() {
+            foreground_registry =
+                extract_serve_flag_value(&proc.command, "--registry").map(PathBuf::from);
+        }
         rows.push(ServiceProcessRow {
             pid: Some(chosen.pid),
             mode: "foreground".to_string(),
@@ -916,7 +930,12 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
     // Hydrate `arguments` from the persisted registry when connected to an older
     // running Genie daemon whose `/v1/admin/status` payload omits `arguments`.
     if attached_models.iter().any(|m| m.arguments.is_empty()) {
-        let reg_path = plist_registry.unwrap_or_else(registry::default_registry_path);
+        let reg_path = if has_running_launchd {
+            plist_registry.or(foreground_registry)
+        } else {
+            foreground_registry.or(plist_registry)
+        }
+        .unwrap_or_else(registry::default_registry_path);
         if let Ok(persisted) = registry::load_persisted_registry(&reg_path) {
             hydrate_attached_arguments(&mut attached_models, &persisted);
         }
@@ -2099,8 +2118,14 @@ mod tests {
                 model_filter: Some("qwen4".to_string()),
             }
         );
-        assert!(parse_status_args(&["--args".to_string(), "--watch".to_string()]).is_err());
-        assert!(parse_status_args(&["qwen4".to_string()]).is_err());
+        assert!(
+            parse_status_args(&["--args".to_string(), "--watch".to_string()])
+                .unwrap_err()
+                .contains("--args cannot be combined with --watch")
+        );
+        assert!(parse_status_args(&["qwen4".to_string()])
+            .unwrap_err()
+            .contains("pass --args"));
         assert!(parse_status_args(&["--interval".to_string(), "50ms".to_string()]).is_err());
         assert!(parse_status_args(&["--bogus".to_string()]).is_err());
     }
