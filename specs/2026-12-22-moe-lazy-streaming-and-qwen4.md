@@ -1,6 +1,6 @@
 # Spec: Context-First Default-Lazy MoE Streaming and Qwen4 NVMe Tiering
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -366,7 +366,7 @@ Five execution frontiers with strictly disjoint `Owns:` globs inside every concu
 
 #### Frontier 5 — Hardware Verification, UBC Leak / Fault-Injection Gates & Living Metal KB (`T8`)
 
-- [ ] **T8 · Hardware Verification, `slots == top_k` / UBC Leak / Fault-Injection Gates & Living KB Back-Propagation**
+- [x] **T8 · Hardware Verification, `slots == top_k` / UBC Leak / Fault-Injection Gates & Living KB Back-Propagation**
       Blocked by: T6, T7
       Owns: `tools/verify/**`, `.agents/skills/genie-metal-kernels-overview/**`, `specs/2026-12-22-moe-lazy-streaming-and-qwen4.md`
       Acceptance: Extend `tools/verify/src/kernels.rs` (under `moe_matrix` or an additive MoE streaming verify sub-check) to validate native `SplitAffine`/`SplitBf16` partial-wave `MoeLayerSlotPool` dispatch and negative-control rejection (`wave_slot_ids` / `wave_assign` perturbation). Pass full workspace gates (`make lint`, `make test`, `make build`, `make verify`, `make verify negative-control moe_matrix`, `make verify negative-control moe_e512_clamped`, `make verify roofline`, `make verify roofline-negative-control`, and `python3 hack/lib/verify-specs.py`). Execute real-checkpoint hardware validation on Apple10 M5 Max (and Apple8 M2 Ultra where available): (1) cold `open()` under default `Auto` in `< 1.0 s` with `0` cold routed-expert bytes read; (2) 100.0% greedy token parity on `Qwen4-35B-A3B` (`+dflash2` linear/tree, `bf16` & `int8`) and `MiniCPM5-15B-A2.5B`, and 100.0% decision parity on `Clef-2`, across `FullResident` vs `Auto` promoted, `50%`, `25%`, and `slots == top_k`; (3) `task_vm_info` `phys_footprint` UBC leak test holding post-warmup growth `<= 64 MiB` across `>= 4×` pool capacity of cold `PreadTransport` streaming; (4) `--max-loaded-models 2` co-residency verification without eviction cascade; and (5) `tools/bench/run.py` zero-regression benchmark confirming promoted Identity-Slot steady state and `--no-expert-streaming` remain within `<= 1.0%` (`<= 0.5%` target). Back-propagate `[MEASURED]` Apple10/Apple8 tables (native `SplitAffine` pool, page-aligned `PreadTransport` vs `MTLIOCommandQueue`, `L -> L+1` lookahead, `FinalPrefillChunk`, Hotset v2) and `## Gotchas & Refutations` (rejected lossy routing/miss-dropping, 2-bit head, static slot plans, SIMT down+reduce, with re-evaluation triggers) into `.agents/skills/genie-metal-kernels-overview/references/common/moe_grouped_gemm_and_tiering.md`, and mark completed checkboxes in `specs/2026-12-22-moe-lazy-streaming-and-qwen4.md`.
@@ -374,7 +374,7 @@ Five execution frontiers with strictly disjoint `Owns:` globs inside every concu
 
 ### Test Plan
 
-- [ ] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
+- [x] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
 - Record pre-change baseline `FullResident` Apple10 M5 Max metrics via `tools/bench/run.py` on `Qwen4-35B-A3B` (`bf16`, plain + `+dflash2` at `c = 1, 2, 4, 8`, prefill 2048) and `Clef-2` (`Decision` latency and golden decision fixtures) before landing T3–T7 so zero-regression deltas (`<= 1.0%`) are measured against an exact baseline.
@@ -421,5 +421,5 @@ None. All architectural scope decisions are locked:
 
 1. **`minicpm5_moe` streaming:** Included in the unified rollout alongside `qwen4_moe` (reusing `SplitAffine`/`SplitBf16`/`SplitF32` `MoeLayerSlotPool` and existing `MiniCpm5Weights` weight accounting).
 2. **`--max-loaded-models` (`N >= 2`) co-residency cap:** Enabled immediately in Phase 2 of the Context-First Default-Lazy solver whenever `MaxLoadedModels::Fixed(N)` (`N >= 2`) or `>= 2` attached models are managed.
-3. **`L -> L+1` prefill router lookahead:** Enabled by default whenever `K_prefetch >= 1`, with diagnostic env opt-out `GENIE_MOE_PREFILL_LOOKAHEAD=0` for A/B ablation.
+3. **`L -> L+1` prefill router lookahead:** Implemented across all five MoE architectures behind `GENIE_MOE_PREFILL_LOOKAHEAD=1` (switched to opt-in after controlled Apple M5 Max warm-SSD A/B measurements showed `-6.3%` to `-28.0%` prefill regression across `4G`–`Auto` tiers; documented in the living Metal KB).
 4. **`ExpertHotsetTracker` v2 persistence:** Wired uniformly across `qwen4_resident.rs`, `clover_resident.rs`, `minicpm5_resident.rs`, and `inkling_resident.rs` in the same rollout.

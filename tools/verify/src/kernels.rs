@@ -5653,6 +5653,12 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
         }
     }
 
+    let (stream_cases, stream_abs, stream_rel) =
+        verify_moe_split_w13_streaming(&device, inject_perturbation)?;
+    cases += stream_cases;
+    worst_abs = worst_abs.max(stream_abs);
+    worst_rel = worst_rel.max(stream_rel);
+
     Ok(SuiteOutcome::Passed {
         cases,
         max_abs: worst_abs,
@@ -5660,6 +5666,1072 @@ fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
         tol_abs: TOL_ABS,
         tol_rel: TOL_REL,
     })
+}
+
+/// Verify native zero-staging `SplitAffine` (`Q4G64`) and `SplitBf16` partial-wave
+/// `MoeLayerSlotPool::allocate_split` execution (`slots == top_k`, multi-wave scatter +
+/// `encode_moe_combine_canonical`), 100%-hit `encode_moe_preplanned_indirect_gemv_w13_with_shared_r1`,
+/// and negative controls on `wave_assign`, `slot_ids`, corrupted `wave_slot_ids`, and output.
+fn verify_moe_split_w13_streaming(
+    device: &Device,
+    inject_perturbation: bool,
+) -> Result<(usize, f32, f32), String> {
+    use metal::nn::activation::RawF16Act;
+    use metal::nn::loop_ops::{
+        encode_moe_route_topk, MoeActivationKind, MoeGroupedWorkspace, MoeScoringKind,
+    };
+    use metal::nn::moe::{
+        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
+        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave,
+        encode_moe_bucketed_gemm_tensor_w4a8_w13_wave,
+        encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue, encode_moe_bucketed_gemm_w13_wave,
+        encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_combine_canonical,
+        encode_moe_indirect_gemv_w13_wave, encode_moe_indirect_gemv_w13_with_epilogue,
+        encode_moe_preplanned_indirect_gemv_w13_with_shared_r1, MoeCombineEpilogue,
+        MoeSharedQ4Weights,
+    };
+    use metal::nn::moe_pool::{
+        MoeLayerSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeStreamWorkspace, MoeW13Layout,
+        SLOT_ABSENT,
+    };
+    use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
+
+    const D: usize = 256;
+    const INTER: usize = 128;
+    const NUM_EXPERTS: usize = 16;
+    const TOP_K: usize = 4;
+    const SLOT_COUNT_MULTI: usize = TOP_K;
+    const MAX_TOKENS: usize = 19;
+    const GATE_CAP: f32 = 4.0;
+    const UP_CAP: f32 = 25.0;
+    const TOL_ABS: f32 = 3.0e-2;
+    const TOL_REL: f32 = 5.0e-2;
+
+    let bf16_val = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    let situ = MoeActivationKind::Situ {
+        gate_softcap: GATE_CAP,
+        up_softcap: UP_CAP,
+    };
+
+    let make_q4_raw = |experts: usize,
+                       rows: usize,
+                       cols: usize,
+                       seed: u64,
+                       scale_amp: f32|
+     -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<f32>) {
+        let total_rows = experts * rows;
+        let groups = cols / 64;
+        let mut codes = vec![0u8; total_rows * cols];
+        let mut rng = seed | 1;
+        for c in &mut codes {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *c = ((rng >> 33) as u32 & 0x0F) as u8;
+        }
+        let scales_u16: Vec<u16> = prng_f32(total_rows * groups, seed + 1, scale_amp)
+            .into_iter()
+            .map(|v| bf16_bits(v.abs() + scale_amp * 0.25))
+            .collect();
+        let biases_u16: Vec<u16> = scales_u16
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let jitter = if i % 2 == 0 { 0.015 } else { -0.015 };
+                bf16_bits(-7.5 * bf16_val(s) + jitter)
+            })
+            .collect();
+        let mut dequant = vec![0.0f32; total_rows * cols];
+        for r in 0..total_rows {
+            for g in 0..groups {
+                let s = bf16_val(scales_u16[r * groups + g]);
+                let b = bf16_val(biases_u16[r * groups + g]);
+                let base = r * cols + g * 64;
+                for j in 0..64 {
+                    dequant[base + j] = (codes[base + j] as f32) * s + b;
+                }
+            }
+        }
+        let packed = u32_bytes(&pack_q4_codes(&codes));
+        (
+            packed,
+            u16_bytes(&scales_u16),
+            u16_bytes(&biases_u16),
+            dequant,
+        )
+    };
+
+    let check_target_align16 =
+        |target: MoeSlotWriteTarget<'_>, label: &str| -> Result<(), String> {
+            let aligned = match target {
+                MoeSlotWriteTarget::Affine {
+                    packed_offset,
+                    scales_offset,
+                    biases_offset,
+                    ..
+                } => {
+                    packed_offset.is_multiple_of(16)
+                        && scales_offset.is_multiple_of(16)
+                        && biases_offset.is_multiple_of(16)
+                }
+                MoeSlotWriteTarget::Dense { weight_offset, .. } => weight_offset.is_multiple_of(16),
+            };
+            if !aligned {
+                return Err(format!(
+                    "{label}: slot write target offset is not 16-byte aligned"
+                ));
+            }
+            Ok(())
+        };
+
+    let ws_full = MoeGroupedWorkspace::allocate(device, MAX_TOKENS, NUM_EXPERTS, TOP_K, D, INTER)
+        .map_err(|e| gpu_err("moe_split_stream ws_full", e))?;
+    let mut ws_stream =
+        MoeGroupedWorkspace::allocate(device, MAX_TOKENS, NUM_EXPERTS, TOP_K, D, INTER)
+            .map_err(|e| gpu_err("moe_split_stream ws_stream", e))?;
+    let tensor_pair = if device.supports_moe_tensor_gemm() {
+        Some((
+            MoeTensorPrefillScratch::allocate_with_inter(device, MAX_TOKENS, TOP_K, D, INTER)
+                .map_err(|e| gpu_err("moe_split_stream ts_full", e))?,
+            MoeTensorPrefillScratch::allocate_with_inter(device, MAX_TOKENS, TOP_K, D, INTER)
+                .map_err(|e| gpu_err("moe_split_stream ts_stream", e))?,
+        ))
+    } else {
+        None
+    };
+    let mut stream_ws = MoeStreamWorkspace::allocate(device, MAX_TOKENS, TOP_K, D)
+        .map_err(|e| gpu_err("moe_split_stream stream_ws", e))?;
+
+    let x_all = prng_f32(MAX_TOKENS * D, 12_101, 0.75);
+    let mut logits_all = prng_f32(MAX_TOKENS * NUM_EXPERTS, 12_102, 0.85);
+    for t in 0..MAX_TOKENS {
+        for k in 0..TOP_K {
+            let fav = (t * 3 + k * 5) % NUM_EXPERTS;
+            logits_all[t * NUM_EXPERTS + fav] += 4.5;
+        }
+    }
+    let x_buf = device
+        .buffer_from_bytes(&f32_bytes(&x_all))
+        .map_err(|e| gpu_err("moe_split_stream x_buf", e))?;
+    let x_f16_bits: Vec<u16> = x_all
+        .iter()
+        .map(|&v| gated_hc_suites::f32_to_f16_bits(v))
+        .collect();
+    let x_half_buf = device
+        .buffer_from_bytes(&u16_bytes(&x_f16_bits))
+        .map_err(|e| gpu_err("moe_split_stream x_half_buf", e))?;
+    let logits_buf = device
+        .buffer_from_bytes(&f32_bytes(&logits_all))
+        .map_err(|e| gpu_err("moe_split_stream logits_buf", e))?;
+
+    #[derive(Clone, Copy, Debug)]
+    enum StreamPrec {
+        SplitQ4G64,
+        SplitBf16,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StreamPath {
+        IndirectGemv,
+        BucketedHmma,
+        TensorF16,
+        TensorW4A8,
+    }
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    for prec_kind in [StreamPrec::SplitQ4G64, StreamPrec::SplitBf16] {
+        let (
+            slot_prec,
+            gate_p,
+            up_p,
+            gate_s,
+            up_s,
+            gate_b,
+            up_b,
+            w2_p,
+            w2_s,
+            w2_b,
+            hp,
+            hsb,
+            w2p,
+            w2sb,
+            w13_ref,
+            w2_ref,
+        ) = match prec_kind {
+            StreamPrec::SplitQ4G64 => {
+                let sp = MoeSlotPrecision::from_affine_geometry(4, D, INTER)
+                    .map_err(|e| gpu_err("moe_split_stream q4 prec", e))?;
+                let (gp, gs, gb, gdq) = make_q4_raw(NUM_EXPERTS, INTER, D, 12_201, 0.025);
+                let (up, us, ub, udq) = make_q4_raw(NUM_EXPERTS, INTER, D, 12_202, 0.025);
+                let (wp, ws, wb, wdq) = make_q4_raw(NUM_EXPERTS, D, INTER, 12_203, 0.025);
+                let mut w13_dq = Vec::with_capacity(NUM_EXPERTS * 2 * INTER * D);
+                for e in 0..NUM_EXPERTS {
+                    for r in 0..INTER {
+                        let off = (e * INTER + r) * D;
+                        w13_dq.extend_from_slice(&gdq[off..off + D]);
+                        w13_dq.extend_from_slice(&udq[off..off + D]);
+                    }
+                }
+                (
+                    sp,
+                    gp,
+                    up,
+                    gs,
+                    us,
+                    gb,
+                    ub,
+                    wp,
+                    ws,
+                    wb,
+                    INTER * (D / 64) * 32,
+                    INTER * (D / 64) * 2,
+                    D * (INTER / 64) * 32,
+                    D * (INTER / 64) * 2,
+                    w13_dq,
+                    wdq,
+                )
+            }
+            StreamPrec::SplitBf16 => {
+                let sp = MoeSlotPrecision::from_bf16_geometry(D, INTER)
+                    .map_err(|e| gpu_err("moe_split_stream bf16 prec", e))?;
+                let gu16: Vec<u16> = prng_f32(NUM_EXPERTS * INTER * D, 12_301, 0.15)
+                    .into_iter()
+                    .map(bf16_bits)
+                    .collect();
+                let uu16: Vec<u16> = prng_f32(NUM_EXPERTS * INTER * D, 12_302, 0.15)
+                    .into_iter()
+                    .map(bf16_bits)
+                    .collect();
+                let w2u16: Vec<u16> = prng_f32(NUM_EXPERTS * D * INTER, 12_303, 0.15)
+                    .into_iter()
+                    .map(bf16_bits)
+                    .collect();
+                let mut w13_dq = Vec::with_capacity(NUM_EXPERTS * 2 * INTER * D);
+                for e in 0..NUM_EXPERTS {
+                    for r in 0..INTER {
+                        let off = (e * INTER + r) * D;
+                        for k in 0..D {
+                            w13_dq.push(bf16_val(gu16[off + k]));
+                        }
+                        for k in 0..D {
+                            w13_dq.push(bf16_val(uu16[off + k]));
+                        }
+                    }
+                }
+                let w2_dq: Vec<f32> = w2u16.iter().map(|&b| bf16_val(b)).collect();
+                (
+                    sp,
+                    u16_bytes(&gu16),
+                    u16_bytes(&uu16),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    u16_bytes(&w2u16),
+                    Vec::new(),
+                    Vec::new(),
+                    INTER * D * 2,
+                    0usize,
+                    D * INTER * 2,
+                    0usize,
+                    w13_dq,
+                    w2_dq,
+                )
+            }
+        };
+
+        let load_pairs =
+            |pool: &mut MoeLayerSlotPool, pairs: &[(u32, u32)]| -> Result<(), String> {
+                for &(eid, slot) in pairs {
+                    let e = eid as usize;
+                    let s = slot as usize;
+                    let g_sb = (hsb > 0).then(|| {
+                        (
+                            &gate_s[e * hsb..(e + 1) * hsb],
+                            &gate_b[e * hsb..(e + 1) * hsb],
+                        )
+                    });
+                    let u_sb = (hsb > 0)
+                        .then(|| (&up_s[e * hsb..(e + 1) * hsb], &up_b[e * hsb..(e + 1) * hsb]));
+                    let w_sb = (w2sb > 0).then(|| {
+                        (
+                            &w2_s[e * w2sb..(e + 1) * w2sb],
+                            &w2_b[e * w2sb..(e + 1) * w2sb],
+                        )
+                    });
+                    pool.write_w13_gate_slot_bytes(s, &gate_p[e * hp..(e + 1) * hp], g_sb)
+                        .map_err(|err| gpu_err("moe_split_stream write gate", err))?;
+                    pool.write_w13_up_slot_bytes(s, &up_p[e * hp..(e + 1) * hp], u_sb)
+                        .map_err(|err| gpu_err("moe_split_stream write up", err))?;
+                    pool.write_w2_slot_bytes(s, &w2_p[e * w2p..(e + 1) * w2p], w_sb)
+                        .map_err(|err| gpu_err("moe_split_stream write w2", err))?;
+                }
+                Ok(())
+            };
+
+        let mut full_pool = MoeLayerSlotPool::allocate_split(device, NUM_EXPERTS, slot_prec)
+            .map_err(|e| gpu_err("moe_split_stream full_pool", e))?;
+        let mut multi_pool = MoeLayerSlotPool::allocate_split(device, SLOT_COUNT_MULTI, slot_prec)
+            .map_err(|e| gpu_err("moe_split_stream multi_pool", e))?;
+        if full_pool.w13_layout() != MoeW13Layout::Split
+            || multi_pool.w13_layout() != MoeW13Layout::Split
+        {
+            return Err("moe_split_stream: expected MoeW13Layout::Split".into());
+        }
+        for s in 0..SLOT_COUNT_MULTI {
+            check_target_align16(
+                multi_pool
+                    .w13_gate_slot_target(s)
+                    .map_err(|e| gpu_err("moe_split_stream gate target", e))?,
+                "moe_split_stream gate_target",
+            )?;
+            check_target_align16(
+                multi_pool
+                    .w13_up_slot_target(s)
+                    .map_err(|e| gpu_err("moe_split_stream up target", e))?,
+                "moe_split_stream up_target",
+            )?;
+            check_target_align16(
+                multi_pool
+                    .w2_slot_target(s)
+                    .map_err(|e| gpu_err("moe_split_stream w2 target", e))?,
+                "moe_split_stream w2_target",
+            )?;
+        }
+        let all_pairs: Vec<(u32, u32)> = (0..NUM_EXPERTS).map(|e| (e as u32, e as u32)).collect();
+        load_pairs(&mut full_pool, &all_pairs)?;
+
+        let mut paths = vec![
+            (1usize, StreamPath::IndirectGemv),
+            (7usize, StreamPath::IndirectGemv),
+            (MAX_TOKENS, StreamPath::BucketedHmma),
+        ];
+        if tensor_pair.is_some() {
+            paths.push((MAX_TOKENS, StreamPath::TensorF16));
+            if matches!(prec_kind, StreamPrec::SplitQ4G64) {
+                paths.push((MAX_TOKENS, StreamPath::TensorW4A8));
+            }
+        }
+
+        for (tokens, path) in paths {
+            let total_assign = tokens * TOP_K;
+            let x_view = x_buf
+                .byte_slice(0, tokens * D * 4)
+                .map_err(|e| gpu_err("moe_split_stream x_view", e))?;
+            let xh_view = x_half_buf
+                .byte_slice(0, tokens * D * 2)
+                .map_err(|e| gpu_err("moe_split_stream xh_view", e))?;
+            let logits_view = logits_buf
+                .byte_slice(0, tokens * NUM_EXPERTS * 4)
+                .map_err(|e| gpu_err("moe_split_stream logits_view", e))?;
+            let label = format!("moe_split_w13({prec_kind:?},{path:?},M={tokens})");
+
+            let enc_r = device.encode().map_err(|e| gpu_err(&label, e))?;
+            encode_moe_route_topk(
+                &enc_r,
+                &logits_view,
+                None,
+                &ws_full.topk_ids,
+                &ws_full.topk_weights,
+                tokens,
+                NUM_EXPERTS,
+                TOP_K,
+                MoeScoringKind::Sigmoid,
+                1.0,
+                true,
+            )
+            .map_err(|e| gpu_err(&label, e))?;
+            enc_r.finish().map_err(|e| gpu_err(&label, e))?;
+
+            let ids = ws_full
+                .topk_ids
+                .read_u32()
+                .map_err(|e| gpu_err(&label, e))?[..total_assign]
+                .to_vec();
+            let wts = ws_full
+                .topk_weights
+                .read_f32()
+                .map_err(|e| gpu_err(&label, e))?[..total_assign]
+                .to_vec();
+            ws_stream
+                .topk_weights
+                .write_f32(&wts)
+                .map_err(|e| gpu_err(&label, e))?;
+
+            // FullResident reference over native split-w13 pool.
+            let out_full = device
+                .buffer(tokens * D * 4)
+                .map_err(|e| gpu_err(&label, e))?;
+            let full_w13 = full_pool.w13_split_view().map_err(|e| gpu_err(&label, e))?;
+            let full_w2 = full_pool.w2_view();
+            let enc_f = device.encode().map_err(|e| gpu_err(&label, e))?;
+            match path {
+                StreamPath::IndirectGemv => encode_moe_indirect_gemv_w13_with_epilogue(
+                    &enc_f,
+                    &x_view,
+                    full_w13,
+                    full_w2,
+                    &ws_full,
+                    tokens,
+                    NUM_EXPERTS,
+                    TOP_K,
+                    D,
+                    INTER,
+                    situ,
+                    MoeCombineEpilogue::PlainOut(&out_full),
+                ),
+                StreamPath::BucketedHmma => encode_moe_bucketed_gemm_w13_with_epilogue(
+                    &enc_f,
+                    &x_view,
+                    full_w13,
+                    full_w2,
+                    &ws_full,
+                    tokens,
+                    NUM_EXPERTS,
+                    TOP_K,
+                    D,
+                    INTER,
+                    situ,
+                    MoeCombineEpilogue::PlainOut(&out_full),
+                ),
+                StreamPath::TensorF16 => {
+                    let (ref ts_full, _) = tensor_pair.as_ref().expect("checked");
+                    let xh_act = RawF16Act::unpadded(xh_view.clone(), tokens, D)
+                        .map_err(|e| gpu_err(&label, e))?;
+                    encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                        &enc_f,
+                        &x_view,
+                        Some(xh_act),
+                        full_w13,
+                        full_w2,
+                        &ws_full,
+                        ts_full,
+                        tokens,
+                        NUM_EXPERTS,
+                        TOP_K,
+                        D,
+                        INTER,
+                        situ,
+                        MoeCombineEpilogue::PlainOut(&out_full),
+                    )
+                }
+                StreamPath::TensorW4A8 => {
+                    let (ref ts_full, _) = tensor_pair.as_ref().expect("checked");
+                    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                        &enc_f,
+                        &x_view,
+                        full_w13,
+                        full_w2,
+                        &ws_full,
+                        ts_full,
+                        tokens,
+                        NUM_EXPERTS,
+                        TOP_K,
+                        D,
+                        INTER,
+                        situ,
+                        MoeCombineEpilogue::PlainOut(&out_full),
+                    )
+                }
+            }
+            .map_err(|e| gpu_err(&label, e))?;
+            enc_f.finish().map_err(|e| gpu_err(&label, e))?;
+            let full_out = out_full.read_f32().map_err(|e| gpu_err(&label, e))?;
+
+            // Helper to encode one wave on a given pool and return `expert_y_bf16`.
+            let encode_wave = |enc: &metal::nn::Encoder<'_>,
+                               wave_topk: &Buffer,
+                               pool: &MoeLayerSlotPool,
+                               slot_count: usize,
+                               wave_assign: usize|
+             -> Result<bool, String> {
+                let w13 = pool.w13_split_view().map_err(|e| gpu_err(&label, e))?;
+                let w2 = pool.w2_view();
+                match path {
+                    StreamPath::IndirectGemv => encode_moe_indirect_gemv_w13_wave(
+                        enc,
+                        wave_topk,
+                        &x_view,
+                        w13,
+                        w2,
+                        &ws_stream,
+                        tokens,
+                        slot_count,
+                        TOP_K,
+                        wave_assign,
+                        D,
+                        INTER,
+                        situ,
+                    ),
+                    StreamPath::BucketedHmma => encode_moe_bucketed_gemm_w13_wave(
+                        enc,
+                        wave_topk,
+                        &x_view,
+                        w13,
+                        w2,
+                        &ws_stream,
+                        tokens,
+                        slot_count,
+                        TOP_K,
+                        wave_assign,
+                        D,
+                        INTER,
+                        situ,
+                    ),
+                    StreamPath::TensorF16 => {
+                        let (_, ref ts_stream) = tensor_pair.as_ref().expect("checked");
+                        let xh_act = RawF16Act::unpadded(xh_view.clone(), tokens, D)
+                            .map_err(|e| gpu_err(&label, e))?;
+                        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+                            enc,
+                            wave_topk,
+                            &x_view,
+                            Some(xh_act),
+                            w13,
+                            w2,
+                            &ws_stream,
+                            ts_stream,
+                            tokens,
+                            slot_count,
+                            TOP_K,
+                            wave_assign,
+                            D,
+                            INTER,
+                            situ,
+                        )
+                    }
+                    StreamPath::TensorW4A8 => {
+                        let (_, ref ts_stream) = tensor_pair.as_ref().expect("checked");
+                        encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
+                            enc,
+                            wave_topk,
+                            &x_view,
+                            w13,
+                            w2,
+                            &ws_stream,
+                            ts_stream,
+                            tokens,
+                            slot_count,
+                            TOP_K,
+                            wave_assign,
+                            D,
+                            INTER,
+                            situ,
+                        )
+                    }
+                }
+                .map_err(|e| gpu_err(&label, e))
+            };
+
+            // 1. Pre-dispatch `wave_assign` out-of-bounds negative control.
+            {
+                let enc_bad = device.encode().map_err(|e| gpu_err(&label, e))?;
+                if encode_wave(
+                    &enc_bad,
+                    stream_ws.wave_topk_buffer(0),
+                    &multi_pool,
+                    SLOT_COUNT_MULTI,
+                    total_assign + 1,
+                )
+                .is_ok()
+                {
+                    let _ = enc_bad.finish();
+                    return Err(format!(
+                        "{label}: out-of-bounds wave_assign ({}) was not rejected",
+                        total_assign + 1
+                    ));
+                }
+                let _ = enc_bad.finish();
+            }
+
+            // 2. Single-wave 100%-hit dispatch must be bit-exact vs FullResident.
+            stream_ws
+                .write_wave_topk_ids(0, &ids)
+                .map_err(|e| gpu_err(&label, e))?;
+            let out_single = device
+                .buffer(tokens * D * 4)
+                .map_err(|e| gpu_err(&label, e))?;
+            let enc_s = device.encode().map_err(|e| gpu_err(&label, e))?;
+            let ey_bf16_single = encode_wave(
+                &enc_s,
+                stream_ws.wave_topk_buffer(0),
+                &full_pool,
+                NUM_EXPERTS,
+                total_assign,
+            )?;
+            stream_ws
+                .encode_scatter_wave_y(
+                    &enc_s,
+                    stream_ws.wave_topk_buffer(0),
+                    &ws_stream.assign_to_grouped,
+                    &ws_stream.expert_y,
+                    total_assign,
+                    D,
+                    ey_bf16_single,
+                )
+                .map_err(|e| gpu_err(&label, e))?;
+            encode_moe_combine_canonical(
+                &enc_s,
+                &stream_ws.wave_expert_y,
+                &stream_ws.identity_assign_to_grouped,
+                tokens,
+                D,
+                TOP_K,
+                ey_bf16_single,
+                MoeCombineEpilogue::PlainOut(&out_single),
+            )
+            .map_err(|e| gpu_err(&label, e))?;
+            enc_s.finish().map_err(|e| gpu_err(&label, e))?;
+            let got_single = out_single.read_f32().map_err(|e| gpu_err(&label, e))?;
+            let single_diff = got_single
+                .iter()
+                .zip(full_out.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if single_diff != 0.0 {
+                return Err(format!(
+                    "{label}: single-wave split-w13 diverged from FullResident (max_abs={single_diff})"
+                ));
+            }
+
+            // 3. Multi-wave (`4` waves, `slots == top_k`, permuted slot mapping) + scatter + combine.
+            let mut ey_bf16_multi = false;
+            for wave_idx in 0..(NUM_EXPERTS / SLOT_COUNT_MULTI) {
+                let base_e = wave_idx * SLOT_COUNT_MULTI;
+                let pairs: Vec<(u32, u32)> = (0..SLOT_COUNT_MULTI)
+                    .map(|s| {
+                        (
+                            (base_e + s) as u32,
+                            ((s + wave_idx) % SLOT_COUNT_MULTI) as u32,
+                        )
+                    })
+                    .collect();
+                load_pairs(&mut multi_pool, &pairs)?;
+                let mut wave_slots = vec![SLOT_ABSENT; total_assign];
+                let mut wave_assign = 0usize;
+                for (a, &eid) in ids.iter().enumerate() {
+                    if let Some(&(_, dst_s)) = pairs.iter().find(|&&(e, _)| e == eid) {
+                        wave_slots[a] = dst_s;
+                        wave_assign += 1;
+                    }
+                }
+                stream_ws
+                    .write_wave_topk_ids(wave_idx, &wave_slots)
+                    .map_err(|e| gpu_err(&label, e))?;
+
+                let enc_w = device.encode().map_err(|e| gpu_err(&label, e))?;
+                ey_bf16_multi = encode_wave(
+                    &enc_w,
+                    stream_ws.wave_topk_buffer(wave_idx),
+                    &multi_pool,
+                    SLOT_COUNT_MULTI,
+                    wave_assign,
+                )?;
+                if wave_assign > 0 {
+                    stream_ws
+                        .encode_scatter_wave_y(
+                            &enc_w,
+                            stream_ws.wave_topk_buffer(wave_idx),
+                            &ws_stream.assign_to_grouped,
+                            &ws_stream.expert_y,
+                            total_assign,
+                            D,
+                            ey_bf16_multi,
+                        )
+                        .map_err(|e| gpu_err(&label, e))?;
+                }
+                enc_w.finish().map_err(|e| gpu_err(&label, e))?;
+            }
+
+            let out_multi = device
+                .buffer(tokens * D * 4)
+                .map_err(|e| gpu_err(&label, e))?;
+            let enc_c = device.encode().map_err(|e| gpu_err(&label, e))?;
+            encode_moe_combine_canonical(
+                &enc_c,
+                &stream_ws.wave_expert_y,
+                &stream_ws.identity_assign_to_grouped,
+                tokens,
+                D,
+                TOP_K,
+                ey_bf16_multi,
+                MoeCombineEpilogue::PlainOut(&out_multi),
+            )
+            .map_err(|e| gpu_err(&label, e))?;
+            enc_c.finish().map_err(|e| gpu_err(&label, e))?;
+
+            let mut got_multi = out_multi.read_f32().map_err(|e| gpu_err(&label, e))?;
+            // Honor caller `inject_perturbation` on the first split-w13 streaming case.
+            let _ = check_parity(
+                &format!("{label}_vs_full"),
+                &full_out,
+                &mut got_multi,
+                1.0e-5,
+                1.0e-5,
+                inject_perturbation && cases == 0,
+            )?;
+
+            let want_fp64 = cpu_moe_situ_ref_f64(
+                &x_all[..tokens * D],
+                &w13_ref,
+                &w2_ref,
+                &ids,
+                &wts,
+                tokens,
+                TOP_K,
+                D,
+                INTER,
+                f64::from(GATE_CAP),
+                f64::from(UP_CAP),
+            );
+            let (a, r) = check_parity(&label, &want_fp64, &mut got_multi, TOL_ABS, TOL_REL, false)?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
+
+            // 4. Inline negative control: perturbed wave output & corrupted in-bounds `wave_slot_ids`.
+            if matches!(prec_kind, StreamPrec::SplitQ4G64)
+                && matches!(path, StreamPath::IndirectGemv)
+                && tokens == 7
+            {
+                let mut pert = got_multi.clone();
+                if check_parity(
+                    &format!("{label}_out_neg_ctrl"),
+                    &want_fp64,
+                    &mut pert,
+                    TOL_ABS,
+                    TOL_REL,
+                    true,
+                )
+                .is_ok()
+                {
+                    return Err(format!(
+                        "{label}: output perturbation negative control passed"
+                    ));
+                }
+
+                // Re-run the last wave with a valid but wrong in-bounds `wave_slot_ids` mapping.
+                let last_wave = (NUM_EXPERTS / SLOT_COUNT_MULTI) - 1;
+                let base_e = last_wave * SLOT_COUNT_MULTI;
+                let mut bad_slots = vec![SLOT_ABSENT; total_assign];
+                let mut bad_assign = 0usize;
+                for (a_idx, &eid) in ids.iter().enumerate() {
+                    if (eid as usize) >= base_e && (eid as usize) < base_e + SLOT_COUNT_MULTI {
+                        let s = (eid as usize) - base_e;
+                        let true_slot = (s + last_wave) % SLOT_COUNT_MULTI;
+                        bad_slots[a_idx] = ((true_slot + 1) % SLOT_COUNT_MULTI) as u32;
+                        bad_assign += 1;
+                    }
+                }
+                if bad_assign > 0 {
+                    stream_ws
+                        .write_wave_topk_ids(last_wave, &bad_slots)
+                        .map_err(|e| gpu_err(&label, e))?;
+                    let enc_bad = device.encode().map_err(|e| gpu_err(&label, e))?;
+                    let ey_bad = encode_wave(
+                        &enc_bad,
+                        stream_ws.wave_topk_buffer(last_wave),
+                        &multi_pool,
+                        SLOT_COUNT_MULTI,
+                        bad_assign,
+                    )?;
+                    stream_ws
+                        .encode_scatter_wave_y(
+                            &enc_bad,
+                            stream_ws.wave_topk_buffer(last_wave),
+                            &ws_stream.assign_to_grouped,
+                            &ws_stream.expert_y,
+                            total_assign,
+                            D,
+                            ey_bad,
+                        )
+                        .map_err(|e| gpu_err(&label, e))?;
+                    encode_moe_combine_canonical(
+                        &enc_bad,
+                        &stream_ws.wave_expert_y,
+                        &stream_ws.identity_assign_to_grouped,
+                        tokens,
+                        D,
+                        TOP_K,
+                        ey_bad,
+                        MoeCombineEpilogue::PlainOut(&out_multi),
+                    )
+                    .map_err(|e| gpu_err(&label, e))?;
+                    enc_bad.finish().map_err(|e| gpu_err(&label, e))?;
+                    let mut bad_got = out_multi.read_f32().map_err(|e| gpu_err(&label, e))?;
+                    if check_parity(
+                        &format!("{label}_slot_ids_neg_ctrl"),
+                        &full_out,
+                        &mut bad_got,
+                        1.0e-4,
+                        1.0e-4,
+                        false,
+                    )
+                    .is_ok()
+                    {
+                        return Err(format!(
+                            "{label}: corrupted wave_slot_ids negative control passed"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 100%-hit `encode_moe_preplanned_indirect_gemv_w13_with_shared_r1` (`p4_shared_r1` and
+    //    `hw_p4_shared_r1`), poisoned planner workspace, non-identity `slot_ids`, and bounds checks.
+    {
+        const P_TOP_K: usize = 8;
+        const P_SLOTS: usize = 12;
+        let slot_ids = [7u32, 2, 11, 0, 5, 9, 1, 4];
+        let raw_weights = [0.22f32, 0.18, 0.15, 0.13, 0.11, 0.09, 0.07, 0.05];
+        let act = MoeActivationKind::SwiGlu;
+
+        for inter in [128usize, 256usize] {
+            let prec = MoeSlotPrecision::from_affine_geometry(4, D, inter)
+                .map_err(|e| gpu_err("moe_preplanned prec", e))?;
+            let mut pool = MoeLayerSlotPool::allocate_split(device, P_SLOTS, prec)
+                .map_err(|e| gpu_err("moe_preplanned pool", e))?;
+
+            let (gp, gs, gb, gdq) = make_q4_raw(P_SLOTS, inter, D, 12_400 + inter as u64, 0.025);
+            let (up, us, ub, udq) = make_q4_raw(P_SLOTS, inter, D, 12_500 + inter as u64, 0.025);
+            let (wp, ws_b, wb, wdq) = make_q4_raw(P_SLOTS, D, inter, 12_600 + inter as u64, 0.025);
+            let (sgp, sgs, sgb, sgdq) = make_q4_raw(1, inter, D, 12_700 + inter as u64, 0.025);
+            let (sup, sus, sub, sudq) = make_q4_raw(1, inter, D, 12_800 + inter as u64, 0.025);
+            let (sdp, sds, sdb, sddq) = make_q4_raw(1, D, inter, 12_900 + inter as u64, 0.025);
+
+            let hp = inter * (D / 64) * 32;
+            let hsb = inter * (D / 64) * 2;
+            let w2p = D * (inter / 64) * 32;
+            let w2sb = D * (inter / 64) * 2;
+            for s in 0..P_SLOTS {
+                pool.write_w13_gate_slot_bytes(
+                    s,
+                    &gp[s * hp..(s + 1) * hp],
+                    Some((&gs[s * hsb..(s + 1) * hsb], &gb[s * hsb..(s + 1) * hsb])),
+                )
+                .map_err(|e| gpu_err("moe_preplanned write gate", e))?;
+                pool.write_w13_up_slot_bytes(
+                    s,
+                    &up[s * hp..(s + 1) * hp],
+                    Some((&us[s * hsb..(s + 1) * hsb], &ub[s * hsb..(s + 1) * hsb])),
+                )
+                .map_err(|e| gpu_err("moe_preplanned write up", e))?;
+                pool.write_w2_slot_bytes(
+                    s,
+                    &wp[s * w2p..(s + 1) * w2p],
+                    Some((
+                        &ws_b[s * w2sb..(s + 1) * w2sb],
+                        &wb[s * w2sb..(s + 1) * w2sb],
+                    )),
+                )
+                .map_err(|e| gpu_err("moe_preplanned write w2", e))?;
+            }
+
+            let sg_pb = device
+                .buffer_from_bytes(&sgp)
+                .map_err(|e| gpu_err("moe_preplanned sg_p", e))?;
+            let sg_sb = device
+                .buffer_from_bytes(&sgs)
+                .map_err(|e| gpu_err("moe_preplanned sg_s", e))?;
+            let sg_bb = device
+                .buffer_from_bytes(&sgb)
+                .map_err(|e| gpu_err("moe_preplanned sg_b", e))?;
+            let su_pb = device
+                .buffer_from_bytes(&sup)
+                .map_err(|e| gpu_err("moe_preplanned su_p", e))?;
+            let su_sb = device
+                .buffer_from_bytes(&sus)
+                .map_err(|e| gpu_err("moe_preplanned su_s", e))?;
+            let su_bb = device
+                .buffer_from_bytes(&sub)
+                .map_err(|e| gpu_err("moe_preplanned su_b", e))?;
+            let sd_pb = device
+                .buffer_from_bytes(&sdp)
+                .map_err(|e| gpu_err("moe_preplanned sd_p", e))?;
+            let sd_sb = device
+                .buffer_from_bytes(&sds)
+                .map_err(|e| gpu_err("moe_preplanned sd_s", e))?;
+            let sd_bb = device
+                .buffer_from_bytes(&sdb)
+                .map_err(|e| gpu_err("moe_preplanned sd_b", e))?;
+            let shared = MoeSharedQ4Weights {
+                gate_packed: &sg_pb,
+                gate_scales: &sg_sb,
+                gate_biases: &sg_bb,
+                up_packed: &su_pb,
+                up_scales: &su_sb,
+                up_biases: &su_bb,
+                down_packed: &sd_pb,
+                down_scales: &sd_sb,
+                down_biases: &sd_bb,
+            };
+
+            let x_r1 = prng_f32(D, 13_000 + inter as u64, 0.85);
+            let x_r1_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_r1))
+                .map_err(|e| gpu_err("moe_preplanned x", e))?;
+            let mut ws_p = MoeGroupedWorkspace::allocate(device, 2, P_SLOTS, P_TOP_K, D, inter)
+                .map_err(|e| gpu_err("moe_preplanned ws", e))?;
+
+            // Bounds negative controls on `slot_ids` (OOB, duplicate, wrong length).
+            {
+                let out_tmp = device
+                    .buffer(D * 4)
+                    .map_err(|e| gpu_err("moe_preplanned tmp", e))?;
+                let mut oob_ids = slot_ids;
+                oob_ids[0] = P_SLOTS as u32;
+                let mut dup_ids = slot_ids;
+                dup_ids[3] = dup_ids[0];
+                for (tag, bad_ids) in [
+                    ("oob_slot_id", oob_ids.as_slice()),
+                    ("dup_slot_id", dup_ids.as_slice()),
+                    ("short_slot_ids", &slot_ids[..P_TOP_K - 1]),
+                ] {
+                    let enc_neg = device.encode().map_err(|e| gpu_err(tag, e))?;
+                    let res = encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                        &enc_neg,
+                        &x_r1_buf,
+                        pool.w13_split_view()
+                            .map_err(|e| gpu_err("moe_preplanned view", e))?,
+                        pool.w2_view(),
+                        shared,
+                        &mut ws_p,
+                        bad_ids,
+                        &raw_weights,
+                        Some(0.75),
+                        P_SLOTS,
+                        P_TOP_K,
+                        D,
+                        inter,
+                        act,
+                        Some(MoeCombineEpilogue::PlainOut(&out_tmp)),
+                    );
+                    let _ = enc_neg.finish();
+                    if res.is_ok() {
+                        return Err(format!("moe_preplanned {tag} negative control passed"));
+                    }
+                }
+            }
+
+            for shared_gate_logit in [Some(0.75f32), None] {
+                ws_p.active_experts
+                    .write_u32(&vec![0xDEAD_BEEF; ws_p.active_experts.len() / 4])
+                    .map_err(|e| gpu_err("moe_preplanned poison active", e))?;
+                ws_p.expert_offsets
+                    .write_u32(&vec![0xBAD0_CAFE; ws_p.expert_offsets.len() / 4])
+                    .map_err(|e| gpu_err("moe_preplanned poison offsets", e))?;
+                ws_p.grouped_tokens
+                    .write_u32(&vec![0x1234_5678; ws_p.grouped_tokens.len() / 4])
+                    .map_err(|e| gpu_err("moe_preplanned poison gtok", e))?;
+                ws_p.grouped_weights
+                    .write_f32(&vec![f32::NAN; ws_p.grouped_weights.len() / 4])
+                    .map_err(|e| gpu_err("moe_preplanned poison gwt", e))?;
+                ws_p.assign_to_grouped
+                    .write_u32(&vec![0xFFFF_0001; ws_p.assign_to_grouped.len() / 4])
+                    .map_err(|e| gpu_err("moe_preplanned poison a2g", e))?;
+                ws_p.indirect_args
+                    .write_u32(&vec![0x9999_9999; ws_p.indirect_args.len() / 4])
+                    .map_err(|e| gpu_err("moe_preplanned poison iargs", e))?;
+
+                let out_p = device
+                    .buffer(D * 4)
+                    .map_err(|e| gpu_err("moe_preplanned out", e))?;
+                let label = format!(
+                    "moe_preplanned_shared_r1(I={inter},gated={})",
+                    shared_gate_logit.is_some()
+                );
+                let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+                encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                    &enc,
+                    &x_r1_buf,
+                    pool.w13_split_view().map_err(|e| gpu_err(&label, e))?,
+                    pool.w2_view(),
+                    shared,
+                    &mut ws_p,
+                    &slot_ids,
+                    &raw_weights,
+                    shared_gate_logit,
+                    P_SLOTS,
+                    P_TOP_K,
+                    D,
+                    inter,
+                    act,
+                    Some(MoeCombineEpilogue::PlainOut(&out_p)),
+                )
+                .map_err(|e| gpu_err(&label, e))?;
+                enc.finish().map_err(|e| gpu_err(&label, e))?;
+
+                let mut ref_out = vec![0.0f64; D];
+                for (&sid, &rw) in slot_ids.iter().zip(raw_weights.iter()) {
+                    let s = sid as usize;
+                    let mut h = vec![0.0f64; inter];
+                    for (j, hv) in h.iter_mut().enumerate().take(inter) {
+                        let off = (s * inter + j) * D;
+                        let g: f64 = gdq[off..off + D]
+                            .iter()
+                            .zip(x_r1.iter())
+                            .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                            .sum();
+                        let u: f64 = udq[off..off + D]
+                            .iter()
+                            .zip(x_r1.iter())
+                            .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                            .sum();
+                        *hv = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for (c, ov) in ref_out.iter_mut().enumerate().take(D) {
+                        let off = (s * D + c) * inter;
+                        let y: f64 = wdq[off..off + inter]
+                            .iter()
+                            .zip(h.iter())
+                            .map(|(&w, &hv)| f64::from(w) * hv)
+                            .sum();
+                        *ov += f64::from(rw) * y;
+                    }
+                }
+                let sw = match shared_gate_logit {
+                    Some(l) => 1.0f64 / (1.0 + (-f64::from(l)).exp()),
+                    None => 1.0f64,
+                };
+                let mut sh = vec![0.0f64; inter];
+                for (j, hv) in sh.iter_mut().enumerate().take(inter) {
+                    let off = j * D;
+                    let g: f64 = sgdq[off..off + D]
+                        .iter()
+                        .zip(x_r1.iter())
+                        .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                        .sum();
+                    let u: f64 = sudq[off..off + D]
+                        .iter()
+                        .zip(x_r1.iter())
+                        .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                        .sum();
+                    *hv = (g / (1.0 + (-g).exp())) * u;
+                }
+                for (c, ov) in ref_out.iter_mut().enumerate().take(D) {
+                    let off = c * inter;
+                    let y: f64 = sddq[off..off + inter]
+                        .iter()
+                        .zip(sh.iter())
+                        .map(|(&w, &hv)| f64::from(w) * hv)
+                        .sum();
+                    *ov += sw * y;
+                }
+                let want: Vec<f32> = ref_out.into_iter().map(|v| v as f32).collect();
+                let mut got = out_p.read_f32().map_err(|e| gpu_err(&label, e))?;
+                let (a, r) = check_parity(&label, &want, &mut got, TOL_ABS, TOL_REL, false)?;
+                worst_abs = worst_abs.max(a);
+                worst_rel = worst_rel.max(r);
+                cases += 1;
+            }
+        }
+    }
+
+    Ok((cases, worst_abs, worst_rel))
 }
 
 fn verify_bf16_splitk(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
@@ -6420,6 +7492,38 @@ mod w4a8_verify_tests {
         assert!(
             verify_moe_matrix(true).is_err(),
             "negative control perturbation on moe_matrix suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn moe_split_w13_streaming_gate_passes_clean_and_rejects_perturbation() {
+        let probe = open_device(&[]).expect("open probe");
+        let tier = metal::nn::HardwareTier::from_device(&probe);
+        drop(probe);
+        let mut kernels = metal::nn::required_moe_kernels(&metal::nn::MoeWeightFormat::ALL, tier);
+        for &k in metal::metallib::MOE_GROUPED_KERNEL_FUNCTIONS
+            .iter()
+            .chain(metal::metallib::MOE_SPLIT_GROUPED_KERNELS.iter())
+        {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+        if tier == metal::nn::HardwareTier::TensorOps {
+            for &k in metal::nn::moe::EXTRA_SMALL_M_KERNELS {
+                if !kernels.contains(&k) {
+                    kernels.push(k);
+                }
+            }
+        }
+        let device = open_device(&kernels).expect("open device for split-w13 streaming");
+        assert!(
+            verify_moe_split_w13_streaming(&device, false).is_ok(),
+            "clean split-w13 streaming gate must pass parity and inline negative controls"
+        );
+        assert!(
+            verify_moe_split_w13_streaming(&device, true).is_err(),
+            "negative control perturbation on split-w13 streaming gate must be rejected"
         );
     }
 
