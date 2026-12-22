@@ -1266,6 +1266,49 @@ impl MoeGeometryBounds {
             .saturating_add(self.shared_staging_bytes)
     }
 
+    /// Physical pool bytes required so every routed MoE layer holds at least
+    /// `ceil(E_l / target_waves)` slots (clamped to `[top_k_l, E_l]`).
+    fn wave_target_pool_bytes(&self, target_waves: usize) -> u64 {
+        let w = target_waves.max(1);
+        let routed_plus_staging = self.routed_plus_staging_bytes();
+        if w == 1 {
+            return routed_plus_staging;
+        }
+        let mut sum = self.shared_staging_bytes;
+        for spec in &self.layer_specs {
+            let slots = spec
+                .num_experts
+                .div_ceil(w)
+                .clamp(spec.top_k, spec.num_experts);
+            let layer_bytes = (slots as u64).saturating_mul(spec.bytes_per_expert as u64);
+            sum = sum.saturating_add(layer_bytes);
+        }
+        sum.clamp(self.moe_min_bytes, routed_plus_staging)
+    }
+
+    /// Worst-case cold prefill wave count `W_prefill = max_l ceil(E_l / S_l)`
+    /// for a candidate expert-pool budget (`1` when full Identity-Slot capacity
+    /// fits, `usize::MAX` if below `B_moe_min`).
+    fn estimate_prefill_waves(&self, pool_budget_bytes: u64) -> usize {
+        let routed_plus_staging = self.routed_plus_staging_bytes();
+        if pool_budget_bytes >= routed_plus_staging {
+            return 1;
+        }
+        if pool_budget_bytes < self.moe_min_bytes {
+            return usize::MAX;
+        }
+        let slot_budget =
+            usize::try_from(pool_budget_bytes.saturating_sub(self.shared_staging_bytes))
+                .unwrap_or(usize::MAX);
+        let slots = blocks::distribute_layer_slots(&self.layer_specs, slot_budget);
+        self.layer_specs
+            .iter()
+            .zip(slots.iter())
+            .map(|(spec, &s)| spec.num_experts.div_ceil(s.max(1)))
+            .max()
+            .unwrap_or(1)
+    }
+
     fn sustain_bytes(
         &self,
         model: &ModelProfile,
@@ -1409,190 +1452,22 @@ pub fn plan_runtime(
     // Phase 1: Solve (kv_format, cached_state_format, activation_format, concurrency, context).
     let (kv_format, cached_state_format, activation_format, concurrency, context) =
         match (&moe_bounds, constraints.expert_residency) {
-            (Some(bounds), ExpertResidencyPolicy::Auto) => {
-                if let Some(explicit_ctx) = constraints.context {
-                    // Explicit `--context <C>`: evaluate tiers against `B_trunk + B_moe_min`
-                    // so explicit user context requests succeed at highest precision whenever
-                    // physically feasible.
-                    let phase1_weights =
-                        bounds.non_expert_bytes.saturating_add(bounds.moe_min_bytes);
-                    search_phase1_tiers(
-                        phase1_budget,
-                        host.supports_tensor_ops,
-                        model,
-                        phase1_weights,
-                        drafter_weight_bytes,
-                        &tiers,
-                        &conc_candidates,
-                        constraints,
-                        effective_lookup_window,
-                        max_cap,
-                        explicit_ctx,
-                        Some(explicit_ctx),
-                    )
-                } else {
-                    // Automatic context: reserve `B_trunk + B_moe_sustain` first to hit
-                    // `target_context` (`256K` Generation, `64K` Decision). Keep `B_moe_sustain`
-                    // whenever it yields a viable session window; step linearly toward `B_moe_min`
-                    // only when `B_moe_sustain` cannot fit even `MINIMAL_SESSION_CONTEXT` (16K)
-                    // or exceeds budget.
-                    let mut chosen: Option<(
-                        KvFormat,
-                        CachedStateFormat,
-                        ActivationFormat,
-                        usize,
-                        usize,
-                    )> = None;
-                    let mut best_sustain: Option<(
-                        KvFormat,
-                        CachedStateFormat,
-                        ActivationFormat,
-                        usize,
-                        usize,
-                    )> = None;
-
-                    for &(kv, cached, act) in &tiers {
-                        for &conc in &conc_candidates {
-                            let b_sustain = bounds.sustain_bytes(
-                                model,
-                                drafter_weight_bytes,
-                                constraints,
-                                conc,
-                            );
-                            let w = bounds.non_expert_bytes.saturating_add(b_sustain);
-                            let w_total = w.saturating_add(drafter_weight_bytes);
-                            let max_ctx = max_context_for_budget(
-                                phase1_budget,
-                                model,
-                                w,
-                                drafter_weight_bytes,
-                                kv,
-                                cached,
-                                conc,
-                                constraints.prefix_cache_enabled,
-                                constraints.speculative_disabled,
-                                constraints.mode,
-                                effective_lookup_window,
-                                max_cap,
-                            );
-                            let effective_ctx = max_ctx.min(target_context);
-                            if max_ctx >= target_context && w_total <= phase1_budget {
-                                chosen = Some((kv, cached, act, conc, effective_ctx));
-                                break;
-                            }
-                            if max_ctx > 0 && w_total <= phase1_budget {
-                                let replace = match best_sustain {
-                                    None => true,
-                                    Some((_, _, _, prev_c, prev_ctx)) => {
-                                        effective_ctx > prev_ctx
-                                            || (effective_ctx == prev_ctx && conc > prev_c)
-                                    }
-                                };
-                                if replace {
-                                    best_sustain = Some((kv, cached, act, conc, effective_ctx));
-                                }
-                            }
-                        }
-                        if chosen.is_some() {
-                            break;
-                        }
-                    }
-
-                    let minimal_ctx = MINIMAL_SESSION_CONTEXT.min(target_context);
-                    let viable_ctx = VIABLE_MULTITURN_CONTEXT.min(target_context);
-
-                    if let Some(hit) = chosen {
-                        hit
-                    } else if let Some(sustain_pick) =
-                        best_sustain.filter(|&(_, _, _, _, ctx)| ctx >= minimal_ctx)
-                    {
-                        sustain_pick
-                    } else {
-                        // Linear step-down from `B_moe_sustain` toward `B_moe_min`.
-                        let mut step_hit: Option<(
-                            KvFormat,
-                            CachedStateFormat,
-                            ActivationFormat,
-                            usize,
-                            usize,
-                        )> = None;
-                        let mut step_fallback: Option<(
-                            KvFormat,
-                            CachedStateFormat,
-                            ActivationFormat,
-                            usize,
-                            usize,
-                        )> = None;
-                        for step in (0..MOE_STEPDOWN_STEPS).rev() {
-                            for &(kv, cached, act) in &tiers {
-                                for &conc in &conc_candidates {
-                                    let b_sustain = bounds.sustain_bytes(
-                                        model,
-                                        drafter_weight_bytes,
-                                        constraints,
-                                        conc,
-                                    );
-                                    let span = b_sustain.saturating_sub(bounds.moe_min_bytes);
-                                    let moe_res = bounds.moe_min_bytes.saturating_add(
-                                        span.saturating_mul(step as u64)
-                                            / (MOE_STEPDOWN_STEPS as u64),
-                                    );
-                                    let w = bounds.non_expert_bytes.saturating_add(moe_res);
-                                    let w_total = w.saturating_add(drafter_weight_bytes);
-                                    let max_ctx = max_context_for_budget(
-                                        phase1_budget,
-                                        model,
-                                        w,
-                                        drafter_weight_bytes,
-                                        kv,
-                                        cached,
-                                        conc,
-                                        constraints.prefix_cache_enabled,
-                                        constraints.speculative_disabled,
-                                        constraints.mode,
-                                        effective_lookup_window,
-                                        max_cap,
-                                    );
-                                    let effective_ctx = max_ctx.min(target_context);
-                                    if effective_ctx >= viable_ctx && w_total <= phase1_budget {
-                                        step_hit = Some((kv, cached, act, conc, effective_ctx));
-                                        break;
-                                    }
-                                    if effective_ctx > 0 && w_total <= phase1_budget {
-                                        let replace = match step_fallback {
-                                            None => true,
-                                            Some((_, _, _, prev_c, prev_ctx)) => {
-                                                effective_ctx > prev_ctx
-                                                    || (effective_ctx == prev_ctx && conc > prev_c)
-                                            }
-                                        };
-                                        if replace {
-                                            step_fallback =
-                                                Some((kv, cached, act, conc, effective_ctx));
-                                        }
-                                    }
-                                }
-                                if step_hit.is_some() {
-                                    break;
-                                }
-                            }
-                            if step_hit.is_some() {
-                                break;
-                            }
-                        }
-                        step_hit
-                            .or(step_fallback)
-                            .or(best_sustain)
-                            .unwrap_or_else(|| {
-                                fallback_minimal_choice(
-                                    host.supports_tensor_ops,
-                                    model,
-                                    constraints,
-                                )
-                            })
-                    }
-                }
-            }
+            (Some(bounds), ExpertResidencyPolicy::Auto) => solve_auto_moe_joint(
+                bounds,
+                host,
+                model,
+                drafter_weight_bytes,
+                &tiers,
+                &conc_candidates,
+                constraints,
+                effective_lookup_window,
+                phase1_budget,
+                safe_budget,
+                anon_ceil,
+                n_eff,
+                max_cap,
+                target_context,
+            ),
             (Some(bounds), ExpertResidencyPolicy::CappedBytes(cap)) => {
                 let moe_reserve =
                     (cap as u64).clamp(bounds.moe_min_bytes, bounds.routed_plus_staging_bytes());
@@ -2104,6 +1979,232 @@ fn fallback_minimal_choice(
         constraints.concurrency.unwrap_or(1).max(1),
         constraints.context.unwrap_or(PLANNER_CONTEXT_ALIGN).max(1),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Wave-First Joint UMA solver for `ExpertResidencyPolicy::Auto` sparse MoE models.
+///
+/// Jointly evaluates `(kv_format, cached_state_format, activation_format, concurrency,
+/// context)` against the real Phase-2 expert-pool budget (`post_context_auto_pool_budget_bytes`)
+/// and physical prefill wave count (`W_prefill = max_l ceil(E_l / S_l)`), prioritizing:
+/// 1. Context viability (exact explicit `--context`, or `>= 32K` viable / `>= 16K` minimal session)
+/// 2. Single-wave decode/verify burst sustainability (`pool_bytes >= B_moe_sustain(concurrency)`)
+/// 3. Minimum prefill wave count `W_prefill` (`1` = Identity-Slot full residency, trading down
+///    `concurrency` / precision when needed to avoid multi-wave compute fragmentation)
+/// 4. Maximum context window up to `target_context`
+/// 5. Highest KV/state precision (`BF16+Exact` > `BF16+Int8` > `Int8`)
+/// 6. Highest `concurrency` (`8 > 4 > 2 > 1`) and largest expert-pool budget.
+fn solve_auto_moe_joint(
+    bounds: &MoeGeometryBounds,
+    host: &HostProfile,
+    model: &ModelProfile,
+    drafter_weight_bytes: u64,
+    tiers: &[(KvFormat, CachedStateFormat, ActivationFormat)],
+    conc_candidates: &[usize],
+    constraints: &PlannerConstraints,
+    effective_lookup_window: usize,
+    phase1_budget: u64,
+    safe_budget: u64,
+    anon_ceil: u64,
+    n_eff: usize,
+    max_cap: usize,
+    target_context: usize,
+) -> (KvFormat, CachedStateFormat, ActivationFormat, usize, usize) {
+    use std::cmp::Reverse;
+
+    const DISCRETE_WAVE_TARGETS: [usize; 4] = [1, 2, 3, 4];
+
+    let routed_plus_staging = bounds.routed_plus_staging_bytes();
+    let safe_usize = usize::try_from(safe_budget).unwrap_or(usize::MAX);
+    let anon_usize = usize::try_from(anon_ceil).unwrap_or(usize::MAX);
+    let moe_min_usize = usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX);
+    let routed_usize = usize::try_from(routed_plus_staging).unwrap_or(usize::MAX);
+    let minimal_ctx = MINIMAL_SESSION_CONTEXT.min(target_context);
+    let viable_ctx = VIABLE_MULTITURN_CONTEXT.min(target_context);
+
+    type RankKey = (
+        usize,          // viability bucket (explicit fit, or 2: >=32K, 1: >=16K, 0: >0)
+        bool,           // meets_sustain (pool >= B_moe_sustain(conc))
+        Reverse<usize>, // fewer prefill waves (1 = Identity-Slot full residency)
+        usize,          // effective_ctx (up to target_context)
+        Reverse<usize>, // higher precision tier (0 = BF16+Exact best)
+        usize,          // higher concurrency (8 > 4 > 2 > 1)
+        u64,            // larger expert pool tie-breaker
+    );
+    type Choice = (KvFormat, CachedStateFormat, ActivationFormat, usize, usize);
+
+    let mut best: Option<(RankKey, Choice)> = None;
+
+    let mut consider = |tier_idx: usize,
+                        kv: KvFormat,
+                        cached: CachedStateFormat,
+                        act: ActivationFormat,
+                        conc: usize,
+                        ctx: usize,
+                        fits_budget_check: bool| {
+        if ctx == 0 {
+            return;
+        }
+        let non_moe = estimate_non_moe_runtime_bytes(
+            model,
+            bounds.non_expert_bytes,
+            drafter_weight_bytes,
+            kv,
+            cached,
+            conc,
+            ctx,
+            constraints.prefix_cache_enabled,
+            constraints.speculative_disabled,
+            constraints.mode,
+            effective_lookup_window,
+        );
+        let phase2_non_moe = if n_eff >= 2 {
+            non_moe.saturating_add(SCRATCH_RESERVE_BYTES)
+        } else {
+            non_moe
+        };
+        let b_sustain = bounds.sustain_bytes(model, drafter_weight_bytes, constraints, conc);
+        let pool_opt = blocks::post_context_auto_pool_budget_bytes(
+            safe_usize,
+            anon_usize,
+            usize::try_from(phase2_non_moe).unwrap_or(usize::MAX),
+            moe_min_usize,
+            usize::try_from(b_sustain).unwrap_or(usize::MAX),
+            routed_usize,
+            n_eff,
+        );
+        let (pool_u64, pool_fits) = match pool_opt {
+            Some(p) => (p as u64, true),
+            None => (bounds.moe_min_bytes, false),
+        };
+        let total_fits = fits_budget_check && pool_fits;
+        let viability = if let Some(explicit_ctx) = constraints.context {
+            usize::from(total_fits && ctx >= explicit_ctx)
+        } else if !total_fits {
+            0
+        } else if ctx >= viable_ctx {
+            3
+        } else if ctx >= minimal_ctx {
+            2
+        } else {
+            1
+        };
+        let meets_sustain = total_fits && pool_u64 >= b_sustain;
+        let waves = if total_fits {
+            bounds.estimate_prefill_waves(pool_u64)
+        } else {
+            usize::MAX
+        };
+        let chosen_ctx = constraints.context.unwrap_or(ctx);
+        let key: RankKey = (
+            viability,
+            meets_sustain,
+            Reverse(waves),
+            ctx,
+            Reverse(tier_idx),
+            conc,
+            pool_u64,
+        );
+        let replace = match &best {
+            None => true,
+            Some((prev_key, _)) => key > *prev_key,
+        };
+        if replace {
+            best = Some((key, (kv, cached, act, conc, chosen_ctx)));
+        }
+    };
+
+    if let Some(explicit_ctx) = constraints.context {
+        let min_weights = bounds.non_expert_bytes.saturating_add(bounds.moe_min_bytes);
+        let min_weights_total = min_weights.saturating_add(drafter_weight_bytes);
+        for (tier_idx, &(kv, cached, act)) in tiers.iter().enumerate() {
+            for &conc in conc_candidates {
+                let max_ctx = max_context_for_budget(
+                    phase1_budget,
+                    model,
+                    min_weights,
+                    drafter_weight_bytes,
+                    kv,
+                    cached,
+                    conc,
+                    constraints.prefix_cache_enabled,
+                    constraints.speculative_disabled,
+                    constraints.mode,
+                    effective_lookup_window,
+                    max_cap,
+                );
+                let fits = max_ctx >= explicit_ctx && min_weights_total <= phase1_budget;
+                consider(
+                    tier_idx,
+                    kv,
+                    cached,
+                    act,
+                    conc,
+                    if fits { explicit_ctx } else { max_ctx.max(1) },
+                    fits,
+                );
+            }
+        }
+    } else {
+        let wave_reserves: [u64; 4] =
+            DISCRETE_WAVE_TARGETS.map(|w| bounds.wave_target_pool_bytes(w));
+        for (tier_idx, &(kv, cached, act)) in tiers.iter().enumerate() {
+            for &conc in conc_candidates {
+                let b_sustain =
+                    bounds.sustain_bytes(model, drafter_weight_bytes, constraints, conc);
+
+                // Collect unique physical MoE pool reservations to probe:
+                // discrete wave targets W in {1, 2, 3, 4}, B_moe_sustain, and
+                // linear step-down points toward B_moe_min for ultra-tight hosts.
+                let mut probe_reserves: Vec<u64> = Vec::with_capacity(6 + MOE_STEPDOWN_STEPS);
+                for &r in &wave_reserves {
+                    probe_reserves.push(r);
+                }
+                probe_reserves.push(b_sustain);
+                probe_reserves.push(bounds.moe_min_bytes);
+                let span = b_sustain.saturating_sub(bounds.moe_min_bytes);
+                if span > 0 {
+                    for step in 1..MOE_STEPDOWN_STEPS {
+                        let r = bounds.moe_min_bytes.saturating_add(
+                            span.saturating_mul(step as u64) / (MOE_STEPDOWN_STEPS as u64),
+                        );
+                        probe_reserves.push(r);
+                    }
+                }
+                probe_reserves.sort_unstable();
+                probe_reserves.dedup();
+
+                for moe_res in probe_reserves {
+                    let w = bounds.non_expert_bytes.saturating_add(moe_res);
+                    let w_total = w.saturating_add(drafter_weight_bytes);
+                    if w_total > phase1_budget {
+                        continue;
+                    }
+                    let max_ctx = max_context_for_budget(
+                        phase1_budget,
+                        model,
+                        w,
+                        drafter_weight_bytes,
+                        kv,
+                        cached,
+                        conc,
+                        constraints.prefix_cache_enabled,
+                        constraints.speculative_disabled,
+                        constraints.mode,
+                        effective_lookup_window,
+                        max_cap,
+                    );
+                    let effective_ctx = max_ctx.min(target_context);
+                    if effective_ctx > 0 {
+                        consider(tier_idx, kv, cached, act, conc, effective_ctx, true);
+                    }
+                }
+            }
+        }
+    }
+
+    best.map(|(_, choice)| choice)
+        .unwrap_or_else(|| fallback_minimal_choice(host.supports_tensor_ops, model, constraints))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6174,16 +6275,40 @@ mod tests {
         );
         assert!(!p_qwen4_16.expert_identity_full_capacity);
 
-        //    - 24 GiB & 32 GiB: Context-first default-lazy fits cleanly without manual cache caps.
+        //    - 24 GiB & 32 GiB: Wave-first joint solver fits >= 32K viable context while
+        //      maximizing expert-pool wave efficiency (minimizing W_prefill, trading concurrency
+        //      and precision before fragmenting compute into extra waves).
         let p_qwen4_24 = plan_runtime(&hosts[1], &qwen4_gen, &PlannerConstraints::default());
         let p_qwen4_32 = plan_runtime(&hosts[2], &qwen4_gen, &PlannerConstraints::default());
         assert!(p_qwen4_24.fits_safe_budget && p_qwen4_24.expert_streaming_expected);
         assert!(p_qwen4_32.fits_safe_budget && p_qwen4_32.expert_streaming_expected);
-        assert!(p_qwen4_24.context >= 65_536);
-        assert!(p_qwen4_32.context >= 131_072);
+        assert!(
+            p_qwen4_24.context >= VIABLE_MULTITURN_CONTEXT,
+            "24 GiB Qwen4 must keep >= 32K viable context while minimizing waves, got {}",
+            p_qwen4_24.context
+        );
+        assert!(
+            p_qwen4_32.context >= VIABLE_MULTITURN_CONTEXT,
+            "32 GiB Qwen4 must keep >= 32K viable context while minimizing waves, got {}",
+            p_qwen4_32.context
+        );
+        assert!(
+            p_qwen4_32.context >= p_qwen4_24.context,
+            "32 GiB Qwen4 must achieve >= context of 24 GiB at equal or fewer waves (24G={} vs 32G={})",
+            p_qwen4_24.context,
+            p_qwen4_32.context
+        );
+        let qwen4_bounds = MoeGeometryBounds::from_model(&qwen4_gen).expect("qwen4 bounds");
+        let w24 = qwen4_bounds.estimate_prefill_waves(p_qwen4_24.expert_pool_budget_bytes.unwrap());
+        let w32 = qwen4_bounds.estimate_prefill_waves(p_qwen4_32.expert_pool_budget_bytes.unwrap());
+        assert!(
+            w32 <= w24,
+            "32 GiB Qwen4 waves ({w32}) must be <= 24 GiB Qwen4 waves ({w24})"
+        );
 
-        //    - Explicit `--context 131072` on 24 GiB evaluates against `B_trunk + B_moe_min`,
-        //      succeeding cleanly instead of being starved by full routed experts.
+        //    - Explicit `--context 131072` on 24 GiB jointly optimizes `(waves, precision,
+        //      concurrency)` against `B_trunk + B_moe_min`, stepping concurrency down so the
+        //      expert pool is strictly larger (fewer waves) than pinning `--concurrency 8`.
         let p_qwen4_24_explicit = plan_runtime(
             &hosts[1],
             &qwen4_gen,
@@ -6192,21 +6317,54 @@ mod tests {
                 ..PlannerConstraints::default()
             },
         );
+        let p_qwen4_24_explicit_c8 = plan_runtime(
+            &hosts[1],
+            &qwen4_gen,
+            &PlannerConstraints {
+                context: Some(131_072),
+                concurrency: Some(8),
+                ..PlannerConstraints::default()
+            },
+        );
         assert_eq!(p_qwen4_24_explicit.context, 131_072);
         assert!(p_qwen4_24_explicit.fits_safe_budget);
         assert!(p_qwen4_24_explicit.expert_streaming_expected);
+        assert!(
+            p_qwen4_24_explicit.expert_pool_budget_bytes.unwrap()
+                >= p_qwen4_24_explicit_c8.expert_pool_budget_bytes.unwrap(),
+            "auto concurrency must yield >= expert pool bytes vs pinned c=8 at explicit 128K"
+        );
 
-        //    - 64 GiB single-model `serve` (Context-First): hits full 256K BF16 KV at high
-        //      concurrency (`>= 4`) first, allocating remaining headroom under the 60% anon VM
-        //      ceiling (~38.4 GiB) to the expert pool; `generate` (c=1, no prefix cache) and
-        //      192 GiB `serve` (c=8) both reach full Identity-Slot capacity (`pool_bytes == B_routed`).
+        //    - 48 GiB & 64 GiB single-model `serve`: wave-first joint solver steps concurrency
+        //      as needed to unlock full Identity-Slot capacity (`W_prefill = 1`, 16.88 GiB)
+        //      alongside full 256K BF16 KV!
+        let host_48 = mock_host(48, true);
+        let p_qwen4_48 = plan_runtime(&host_48, &qwen4_gen, &PlannerConstraints::default());
+        assert!(p_qwen4_48.fits_safe_budget);
+        assert!(
+            p_qwen4_48.context >= 131_072,
+            "48 GiB Qwen4 must reach >= 128K context alongside W=1 Identity-Slot, got {}",
+            p_qwen4_48.context
+        );
+        assert!(
+            p_qwen4_48.expert_identity_full_capacity,
+            "48 GiB Qwen4 must jointly trade concurrency/kv to reach W=1 Identity-Slot full residency"
+        );
+
         let p_qwen4_64 = plan_runtime(&hosts[3], &qwen4_gen, &PlannerConstraints::default());
         assert!(p_qwen4_64.fits_safe_budget);
         assert_eq!(p_qwen4_64.context, DEFAULT_TARGET_CONTEXT);
         assert_eq!(p_qwen4_64.kv_format, KvFormat::Bf16);
-        assert!(p_qwen4_64.concurrency >= 4);
+        assert!(p_qwen4_64.concurrency >= 1);
         assert!(p_qwen4_64.expert_streaming_expected);
-        assert!(p_qwen4_64.expert_pool_budget_bytes.unwrap() >= 10 * GIB);
+        assert!(
+            p_qwen4_64.expert_identity_full_capacity,
+            "64 GiB Qwen4 must jointly optimize concurrency to unlock W=1 Identity-Slot full residency"
+        );
+        assert_eq!(
+            p_qwen4_64.expert_pool_budget_bytes,
+            qwen4_gen.routed_expert_weight_bytes
+        );
 
         let p_qwen4_64_gen = plan_runtime(
             &hosts[3],
@@ -6235,9 +6393,10 @@ mod tests {
 
         // 3. Clef-2 (`ModelKind::Decision` on Qwen4Moe): W_step = 1 -> B_moe_sustain = B_moe_min (~0.53 GiB),
         //    target context = 64K, BF16 + Auto activations on Apple10, full Identity-Slot on 64 GiB!
+        //    On 16 GiB, wave-first joint solver keeps >= 32K viable context while minimizing waves.
         let p_clef_16 = plan_runtime(&hosts[0], &clef2_dec, &PlannerConstraints::default());
         assert!(p_clef_16.fits_safe_budget);
-        assert_eq!(p_clef_16.context, DEFAULT_DECISION_TARGET_CONTEXT);
+        assert!(p_clef_16.context >= VIABLE_MULTITURN_CONTEXT);
         assert!(p_clef_16.expert_streaming_expected);
 
         let p_clef_64 = plan_runtime(&hosts[3], &clef2_dec, &PlannerConstraints::default());
