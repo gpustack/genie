@@ -662,6 +662,20 @@ fn extract_serve_flag_value(command: &str, flag: &str) -> Option<String> {
     found
 }
 
+fn resolve_active_registry(
+    has_running_launchd: bool,
+    plist_registry: Option<PathBuf>,
+    foreground_registry: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if has_running_launchd {
+        // When launchd is the active daemon, omitting `--registry` means it uses
+        // the default registry path — never a foreign foreground serve process.
+        plist_registry
+    } else {
+        foreground_registry.or(plist_registry)
+    }
+}
+
 /// Discover the active Genie control socket and whether any live Genie service
 /// (LaunchAgent or standalone `genie serve`) is currently running.
 ///
@@ -725,11 +739,7 @@ pub(crate) fn discover_active_control_socket(
     let fg_registry = foreground_procs
         .iter()
         .find_map(|p| extract_serve_flag_value(&p.command, "--registry").map(PathBuf::from));
-    let active_registry = if has_running_launchd {
-        plist_registry.or(fg_registry)
-    } else {
-        fg_registry.or(plist_registry)
-    };
+    let active_registry = resolve_active_registry(has_running_launchd, plist_registry, fg_registry);
 
     (socket, has_live_service, active_registry)
 }
@@ -930,12 +940,9 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
     // Hydrate `arguments` from the persisted registry when connected to an older
     // running Genie daemon whose `/v1/admin/status` payload omits `arguments`.
     if attached_models.iter().any(|m| m.arguments.is_empty()) {
-        let reg_path = if has_running_launchd {
-            plist_registry.or(foreground_registry)
-        } else {
-            foreground_registry.or(plist_registry)
-        }
-        .unwrap_or_else(registry::default_registry_path);
+        let reg_path =
+            resolve_active_registry(has_running_launchd, plist_registry, foreground_registry)
+                .unwrap_or_else(registry::default_registry_path);
         if let Ok(persisted) = registry::load_persisted_registry(&reg_path) {
             hydrate_attached_arguments(&mut attached_models, &persisted);
         }
@@ -2005,8 +2012,8 @@ pub fn format_attached_args_report(
 fn collect_attached_models_for_args(
     control_socket: Option<&Path>,
 ) -> Result<Vec<ManagedModelInfo>, String> {
-    let (sock, _has_live, plist_registry) = discover_active_control_socket(control_socket);
-    let reg_path = plist_registry.unwrap_or_else(registry::default_registry_path);
+    let (sock, _has_live, active_registry) = discover_active_control_socket(control_socket);
+    let reg_path = active_registry.unwrap_or_else(registry::default_registry_path);
     if sock.exists() {
         if let Ok(ctrl) = ControlClient::new(sock)
             .with_timeout(Some(STATUS_PROBE_TIMEOUT))
@@ -2177,6 +2184,23 @@ mod tests {
         assert!(format_attached_args_report(&[], None)
             .unwrap()
             .contains("no attached models"));
+    }
+
+    #[test]
+    fn resolve_active_registry_isolates_launchd_from_foreground_fallback() {
+        let plist = Some(PathBuf::from("/tmp/launchd-reg.json"));
+        let fg = Some(PathBuf::from("/tmp/fg-reg.json"));
+
+        assert_eq!(
+            resolve_active_registry(true, plist.clone(), fg.clone()),
+            plist
+        );
+        assert_eq!(resolve_active_registry(true, None, fg.clone()), None);
+        assert_eq!(
+            resolve_active_registry(false, plist.clone(), fg.clone()),
+            fg
+        );
+        assert_eq!(resolve_active_registry(false, plist.clone(), None), plist);
     }
 
     #[test]
