@@ -1,6 +1,6 @@
 # Spec: Context-First Default-Lazy MoE Streaming and Qwen4 NVMe Tiering
 
-Status: Planned
+Status: Building
 Type: Feature
 
 ## Summary
@@ -312,7 +312,7 @@ Five execution frontiers with strictly disjoint `Owns:` globs inside every concu
 
 #### Frontier 1 — Pure-Rust Policy & Metal Runtime Foundations (`T1 || T2`)
 
-- [ ] **T1 · Pure-Rust Context-First Policy, Identity-Slot Promotion, Tail-Row Ordering & Hotset v2**
+- [x] **T1 · Pure-Rust Context-First Policy, Identity-Slot Promotion, Tail-Row Ordering & Hotset v2**
       Blocked by: None
       Owns: `crates/models/blocks/**`
       Gate: review

@@ -11,6 +11,8 @@
 //!   with scan-resistant Probation/Protected eviction and monotonic GPU
 //!   completion-epoch pinning so NVMe DMA never races in-flight GPU waves.
 
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,7 +28,23 @@ use crate::looped::LoopSchedule;
 pub const SLOT_ABSENT: u32 = u32::MAX;
 
 /// Current on-disk schema version for [`ExpertHotsetProfile`].
-pub const EXPERT_HOTSET_VERSION: u32 = 1;
+pub const EXPERT_HOTSET_VERSION: u32 = 2;
+
+/// Oldest backward-compatible schema version accepted by
+/// [`ExpertHotsetProfile::load_validated`].
+const MIN_EXPERT_HOTSET_VERSION: u32 = 1;
+
+/// Minimum explicit OS and desktop-application memory reserve (`2 GiB`).
+pub const MIN_OS_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Default runtime scratch reserve subtracted by [`safe_uma_budget_bytes`] (`512 MiB`).
+pub const DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum per-expert probability tolerance when validating persisted `sorted_mass`.
+const MAX_SORTED_MASS_PROB: f32 = 1.0 + 1.0e-4;
+
+/// Maximum aggregate mass slack above `top_k` when validating persisted `sorted_mass`.
+const MAX_SORTED_MASS_SUM_SLACK: f64 = 1.0e-2;
 
 /// Filename for the per-checkpoint streamed MoE hot-expert profile inside the
 /// scoped cold-tier cache directory.
@@ -55,8 +73,10 @@ const MAX_SLOT_FREQ: u8 = 3;
 /// User/runtime policy controlling routed MoE expert residency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExpertResidencyPolicy {
-    /// Automatically keep experts full-resident when they fit within usable
-    /// UMA, or stream with a conservative 60% host-RAM ceiling otherwise.
+    /// Context-First Default-Lazy residency: prefer full user context first,
+    /// allocate demand-paged streaming pools (with Identity-Slot in-place
+    /// promotion when full capacity fits) rather than eagerly faulting cold
+    /// experts at startup.
     #[default]
     Auto,
     /// Opt out of streaming and force full residency (`--no-expert-streaming`).
@@ -143,6 +163,215 @@ impl UmaResidencyPlan {
         self.total_pool_bytes
             .saturating_add(self.shared_staging_bytes)
     }
+
+    /// Whether every MoE layer in a streamed plan has full identity capacity
+    /// (`layer_slots[l] == num_experts` across all layers).
+    pub fn is_identity_full_capacity(&self) -> bool {
+        self.is_streamed()
+            && self
+                .layer_slots
+                .iter()
+                .try_fold(0usize, |acc, &s| acc.checked_add(s))
+                == Some(self.total_experts)
+    }
+}
+
+/// Workload kind determining the burst step width `W_step` for coupon-collector
+/// `B_moe_sustain` estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeStepWorkload {
+    /// Prefill-only decision model (e.g. `Clef-2`): `W_step = 1` (`S_l = k_l`).
+    Decision,
+    /// Speculative generative model: `W_step = max_spec_width.max(1)` (typically `16`).
+    SpeculativeGeneration { max_spec_width: usize },
+    /// Non-speculative generative model: `W_step = concurrency.max(1)`.
+    Generation { concurrency: usize },
+}
+
+impl MoeStepWorkload {
+    /// Effective step width `W_step >= 1` for coupon-collector burst working-set sizing.
+    pub const fn step_width(self) -> usize {
+        match self {
+            Self::Decision => 1,
+            Self::SpeculativeGeneration { max_spec_width } => {
+                if max_spec_width == 0 {
+                    1
+                } else {
+                    max_spec_width
+                }
+            }
+            Self::Generation { concurrency } => {
+                if concurrency == 0 {
+                    1
+                } else {
+                    concurrency
+                }
+            }
+        }
+    }
+}
+
+/// Bandwidth and trunk-footprint parameters for empirical hotset mass-knee
+/// working-set sizing (`S_{l,hotset}`).
+#[derive(Debug, Clone, Copy)]
+pub struct HotsetKneeInputs<'a> {
+    /// Validated `ExpertHotsetProfile` v2 carrying per-layer `sorted_mass`.
+    pub profile: &'a ExpertHotsetProfile,
+    /// Non-expert resident trunk bytes read per step (`B_trunk`).
+    pub trunk_bytes: usize,
+    /// Measured or hardware-derived UMA memory bandwidth (`BW_UMA`, bytes/sec).
+    pub uma_bandwidth_bytes_per_sec: f64,
+    /// Measured or hardware-derived NVMe read bandwidth (`BW_NVMe`, bytes/sec).
+    pub nvme_bandwidth_bytes_per_sec: f64,
+}
+
+/// Inputs to [`plan_moe_residency_context_first`] for Context-First Default-Lazy
+/// MoE expert residency planning.
+#[derive(Debug, Clone)]
+pub struct ContextFirstResidencyInputs<'a> {
+    /// Metal `recommendedMaxWorkingSetSize` reported by the device.
+    pub recommended_max_working_set_bytes: u64,
+    /// Physical unified memory size of the host in bytes.
+    pub total_uma_bytes: u64,
+    /// Fixed non-expert reservations (trunk weights, embeddings, attention,
+    /// routers, shared experts, KV pool, workspace, drafter, PLE slab, etc.).
+    pub fixed_non_expert_bytes: usize,
+    /// Shared cross-layer split-interleave staging buffer bytes required when
+    /// streamed (`0` for native split-`w13` or fused-interleaved layouts).
+    pub shared_staging_bytes: usize,
+    /// Per-MoE-layer expert geometry and visit-frequency specs.
+    pub layer_specs: Vec<LayerExpertSpec>,
+    /// Residency policy (`Auto`, `ForceResident`, or `CappedBytes`).
+    pub policy: ExpertResidencyPolicy,
+    /// Optional cap applied strictly to [`ExpertResidencyPolicy::Auto`] pools
+    /// (e.g. from `genie plan` or `ModelManager` co-residency planning). Never
+    /// alters `ForceResident` or `CappedBytes`. Clamped to at least `B_moe_min`
+    /// when physical headroom permits so `Auto` stays runnable.
+    pub auto_expert_pool_cap_bytes: Option<usize>,
+    /// Optional explicit safe UMA budget (`B_safe`). When `None`, derived via
+    /// [`safe_uma_budget_bytes`] with [`DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES`].
+    pub safe_budget_bytes_override: Option<usize>,
+    /// Effective number of co-resident models (`N_eff >= 1`). Values `>= 2`
+    /// enforce the Phase-2 co-residency cap `min(B_safe, B_anon_ceil) / N_eff`
+    /// under [`ExpertResidencyPolicy::Auto`].
+    pub co_resident_models: usize,
+    /// Step width `W_step` for coupon-collector `B_moe_sustain` (`1` for
+    /// Decision, `16` for speculative generation, `concurrency` for plain).
+    pub burst_step_width: usize,
+    /// Optional validated `ExpertHotsetProfile` (v2) used for concave
+    /// marginal-miss-bytes slot distribution.
+    pub hotset_profile: Option<&'a ExpertHotsetProfile>,
+    /// Optional empirical mass-knee inputs overriding coupon-collector
+    /// `B_moe_sustain` when a validated v2 hotset profile is present.
+    pub hotset_knee: Option<HotsetKneeInputs<'a>>,
+}
+
+impl<'a> ContextFirstResidencyInputs<'a> {
+    /// Construct Context-First Default-Lazy inputs with single-model defaults
+    /// (`co_resident_models = 1`, `burst_step_width = 1`, no overrides).
+    pub fn new(
+        recommended_max_working_set_bytes: u64,
+        total_uma_bytes: u64,
+        fixed_non_expert_bytes: usize,
+        shared_staging_bytes: usize,
+        layer_specs: Vec<LayerExpertSpec>,
+        policy: ExpertResidencyPolicy,
+    ) -> Self {
+        Self {
+            recommended_max_working_set_bytes,
+            total_uma_bytes,
+            fixed_non_expert_bytes,
+            shared_staging_bytes,
+            layer_specs,
+            policy,
+            auto_expert_pool_cap_bytes: None,
+            safe_budget_bytes_override: None,
+            co_resident_models: 1,
+            burst_step_width: 1,
+            hotset_profile: None,
+            hotset_knee: None,
+        }
+    }
+
+    /// Set an optional [`ExpertResidencyPolicy::Auto`]-only pool byte cap.
+    pub fn with_auto_expert_pool_cap_bytes(mut self, cap_bytes: Option<usize>) -> Self {
+        self.auto_expert_pool_cap_bytes = cap_bytes;
+        self
+    }
+
+    /// Override the derived `B_safe` budget (for callers that already computed
+    /// `HostProfile::safe_budget_bytes` or synthetic test hosts).
+    pub fn with_safe_budget_bytes_override(mut self, safe_bytes: Option<usize>) -> Self {
+        self.safe_budget_bytes_override = safe_bytes;
+        self
+    }
+
+    /// Set the effective co-resident model count `N_eff`.
+    pub fn with_co_resident_models(mut self, co_resident_models: usize) -> Self {
+        self.co_resident_models = co_resident_models.max(1);
+        self
+    }
+
+    /// Set the burst step width `W_step` for coupon-collector `B_moe_sustain`.
+    pub fn with_burst_step_width(mut self, burst_step_width: usize) -> Self {
+        self.burst_step_width = burst_step_width.max(1);
+        self
+    }
+
+    /// Attach a validated `ExpertHotsetProfile` for concave water-filling.
+    pub fn with_hotset_profile(mut self, hotset_profile: Option<&'a ExpertHotsetProfile>) -> Self {
+        self.hotset_profile = hotset_profile;
+        self
+    }
+
+    /// Attach empirical hotset mass-knee bandwidth inputs.
+    pub fn with_hotset_knee(mut self, hotset_knee: Option<HotsetKneeInputs<'a>>) -> Self {
+        self.hotset_knee = hotset_knee;
+        self
+    }
+}
+
+/// Execution phase supplied to [`MoeLayerCache::plan_step_waves_with_phase`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepPhase {
+    /// Decode or speculative verify step: promotes hits into `Protected` tier.
+    DecodeOrVerify,
+    /// Non-final prefill chunk (or prefill-only `ModelKind::Decision`): scan-resistant,
+    /// never promotes out of `Probation`.
+    IntermediatePrefillScan,
+    /// Final prefill chunk before generation: scan-resistant against `Protected`,
+    /// orders misses so prompt-tail experts execute last and remain resident for Token 1.
+    FinalPrefillChunk,
+}
+
+/// Result of [`MoeLayerCache::claim_lookahead_probation`], carrying the exact
+/// `(expert_id, dst_slot)` pairs claimed for speculative NVMe prefetch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LookaheadClaim {
+    /// `(expert_id, dst_slot)` pairs claimed in free or unpinned `Probation` (`freq = 0`) slots.
+    pub loads: Vec<(u32, u32)>,
+}
+
+impl LookaheadClaim {
+    /// Whether zero experts were claimed.
+    pub fn is_empty(&self) -> bool {
+        self.loads.is_empty()
+    }
+
+    /// Number of claimed `(expert_id, dst_slot)` pairs.
+    pub fn len(&self) -> usize {
+        self.loads.len()
+    }
+
+    /// Borrow the claimed `(expert_id, dst_slot)` pairs.
+    pub fn loads(&self) -> &[(u32, u32)] {
+        &self.loads
+    }
+
+    /// Extract the claimed `expert_id`s in claim order.
+    pub fn expert_ids(&self) -> Vec<u32> {
+        self.loads.iter().map(|&(eid, _)| eid).collect()
+    }
 }
 
 /// Errors produced by UMA residency planning or [`MoeLayerCache`] operations.
@@ -192,17 +421,61 @@ pub fn visit_weights_from_schedule(schedule: &LoopSchedule) -> Vec<usize> {
     weights
 }
 
-/// Plan MoE expert residency and per-layer slot budgets from UMA headroom.
-///
-/// Computes `usable_uma_bytes = min(recommended_max_working_set_bytes, 3/4 * total_uma_bytes)`.
-/// - [`ExpertResidencyPolicy::ForceResident`] always returns [`ExpertResidencyMode::FullResident`].
-/// - [`ExpertResidencyPolicy::Auto`] returns [`ExpertResidencyMode::FullResident`] when all
-///   routed experts fit inside `usable_uma_bytes - fixed_non_expert_bytes`; otherwise switches
-///   to [`ExpertResidencyMode::Streamed`] under a conservative `3/5` (60%) host-RAM ceiling.
-/// - [`ExpertResidencyPolicy::CappedBytes`] plans [`ExpertResidencyMode::Streamed`] with
-///   `total_pool_bytes + shared_staging_bytes <= min(cap, usable_uma_bytes - fixed_non_expert_bytes)`.
-pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPlan, MoeCacheError> {
-    if inputs.layer_specs.is_empty() {
+/// Compute usable UMA working set `B_usable = min(recommendedMaxWorkingSetSize, 3/4 * B_UMA)`.
+pub fn usable_uma_bytes(recommended_max_working_set_bytes: u64, total_uma_bytes: u64) -> usize {
+    let three_quarter_uma = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
+    let usable_u64 = if total_uma_bytes == 0 {
+        recommended_max_working_set_bytes
+    } else if recommended_max_working_set_bytes == 0 {
+        three_quarter_uma
+    } else {
+        recommended_max_working_set_bytes.min(three_quarter_uma)
+    };
+    usize::try_from(usable_u64).unwrap_or(usize::MAX)
+}
+
+/// Compute macOS XNU anonymous VM compressor ceiling `B_anon_ceil = min(B_usable, 3/5 * B_UMA)`.
+pub fn anon_vm_ceiling_bytes(
+    recommended_max_working_set_bytes: u64,
+    total_uma_bytes: u64,
+) -> usize {
+    let usable = usable_uma_bytes(recommended_max_working_set_bytes, total_uma_bytes);
+    if total_uma_bytes == 0 {
+        return usable;
+    }
+    let sixty_pct_u64 = ((u128::from(total_uma_bytes) * 3) / 5) as u64;
+    let sixty_pct = usize::try_from(sixty_pct_u64).unwrap_or(usize::MAX);
+    usable.min(sixty_pct)
+}
+
+/// Compute OS and desktop-application memory reserve `max(1/10 * B_UMA, 2 GiB)`.
+pub fn os_reserve_bytes(total_uma_bytes: u64) -> u64 {
+    (total_uma_bytes / 10).max(MIN_OS_RESERVE_BYTES)
+}
+
+/// Compute safe planner UMA budget `B_safe = B_usable - max(1/10 * B_UMA, 2 GiB) - scratch_reserve_bytes`.
+pub fn safe_uma_budget_bytes(
+    recommended_max_working_set_bytes: u64,
+    total_uma_bytes: u64,
+    scratch_reserve_bytes: u64,
+) -> usize {
+    let usable = usable_uma_bytes(recommended_max_working_set_bytes, total_uma_bytes) as u64;
+    let safe_u64 = usable
+        .saturating_sub(os_reserve_bytes(total_uma_bytes))
+        .saturating_sub(scratch_reserve_bytes);
+    usize::try_from(safe_u64).unwrap_or(usize::MAX)
+}
+
+struct ValidatedLayerTotals {
+    total_experts: usize,
+    total_expert_bytes: usize,
+    min_expert_bytes: usize,
+}
+
+fn validate_layer_specs(
+    layer_specs: &[LayerExpertSpec],
+) -> Result<ValidatedLayerTotals, MoeCacheError> {
+    if layer_specs.is_empty() {
         return Err(MoeCacheError::InvalidConfig(
             "layer_specs must be non-empty".to_string(),
         ));
@@ -211,7 +484,7 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
     let mut total_expert_bytes = 0usize;
     let mut min_expert_bytes = 0usize;
     let mut total_experts = 0usize;
-    for (idx, spec) in inputs.layer_specs.iter().enumerate() {
+    for (idx, spec) in layer_specs.iter().enumerate() {
         if spec.num_experts == 0 {
             return Err(MoeCacheError::InvalidConfig(format!(
                 "layer {idx}: num_experts must be non-zero"
@@ -270,6 +543,414 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
             MoeCacheError::InvalidConfig("minimum staging bytes overflow usize".to_string())
         })?;
     }
+
+    Ok(ValidatedLayerTotals {
+        total_experts,
+        total_expert_bytes,
+        min_expert_bytes,
+    })
+}
+
+/// Compute the physical single-wave execution floor `B_moe_min = B_stage + sum_l(k_l * b_l)`.
+pub fn moe_min_working_set_bytes(
+    layer_specs: &[LayerExpertSpec],
+    shared_staging_bytes: usize,
+) -> Result<usize, MoeCacheError> {
+    let totals = validate_layer_specs(layer_specs)?;
+    totals
+        .min_expert_bytes
+        .checked_add(shared_staging_bytes)
+        .ok_or_else(|| {
+            MoeCacheError::InvalidConfig("minimum staging + shared staging overflow".to_string())
+        })
+}
+
+/// Compute the coupon-collector burst working set for one MoE layer:
+/// `S_{l,burst}(W_step) = clamp(ceil(E_l * (1 - (1 - k_l / E_l)^W_step)), k_l, E_l)`.
+pub fn coupon_collector_burst_slots(num_experts: usize, top_k: usize, step_width: usize) -> usize {
+    if num_experts == 0 {
+        return 0;
+    }
+    let clamped_k = top_k.min(num_experts);
+    if clamped_k == 0 || clamped_k == num_experts || step_width <= 1 {
+        return clamped_k;
+    }
+    let e_f = num_experts as f64;
+    let p_miss = 1.0 - (clamped_k as f64) / e_f;
+    let expected = e_f * (1.0 - p_miss.powf(step_width as f64));
+    if !expected.is_finite() {
+        return num_experts;
+    }
+    (expected.ceil() as usize).clamp(clamped_k, num_experts)
+}
+
+/// Compute the coupon-collector burst-sustainable working set
+/// `B_moe_sustain = B_stage + sum_l(S_{l,burst}(W_step) * b_l)`.
+pub fn moe_burst_working_set_bytes(
+    layer_specs: &[LayerExpertSpec],
+    shared_staging_bytes: usize,
+    step_width: usize,
+) -> Result<usize, MoeCacheError> {
+    let _ = validate_layer_specs(layer_specs)?;
+    let mut sum = shared_staging_bytes;
+    for (idx, spec) in layer_specs.iter().enumerate() {
+        let slots = coupon_collector_burst_slots(spec.num_experts, spec.top_k, step_width);
+        let layer_bytes = slots.checked_mul(spec.bytes_per_expert).ok_or_else(|| {
+            MoeCacheError::InvalidConfig(format!("layer {idx}: burst working set overflow usize"))
+        })?;
+        sum = sum.checked_add(layer_bytes).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("burst working set overflow usize".to_string())
+        })?;
+    }
+    Ok(sum)
+}
+
+/// Compute the empirical hotset mass-knee per-layer slot counts `S_{l,hotset}`
+/// satisfying:
+/// `sum_l(v_l * b_l * M_l(S_l) / BW_NVMe) <= (B_trunk + sum_l(v_l * k_l * b_l)) / BW_UMA`
+/// where `M_l(S_l) = sum_{r = S_l + 1}^{E_l} pi_{l,(r)}`.
+///
+/// Allocates slots greedily in descending order of marginal NVMe time reduction
+/// per UMA byte (`g_l(S_l) = v_l * pi_{l,(S_l + 1)}`). Returns `None` when
+/// bandwidth inputs are non-positive/non-finite or when `profile` lacks a valid
+/// full-length v2 `sorted_mass` vector for every layer in `layer_specs`.
+pub fn hotset_mass_knee_slots(
+    layer_specs: &[LayerExpertSpec],
+    knee: HotsetKneeInputs<'_>,
+) -> Option<Vec<usize>> {
+    validate_layer_specs(layer_specs).ok()?;
+    if !knee.uma_bandwidth_bytes_per_sec.is_finite()
+        || knee.uma_bandwidth_bytes_per_sec <= 0.0
+        || !knee.nvme_bandwidth_bytes_per_sec.is_finite()
+        || knee.nvme_bandwidth_bytes_per_sec <= 0.0
+    {
+        return None;
+    }
+
+    let num_layers = layer_specs.len();
+    let mut layer_masses: Vec<Option<&[f32]>> = vec![None; num_layers];
+    for lh in &knee.profile.layers {
+        if lh.layer >= num_layers || layer_masses[lh.layer].is_some() {
+            continue;
+        }
+        let spec = &layer_specs[lh.layer];
+        if !lh.sorted_mass.is_empty()
+            && is_valid_sorted_mass(&lh.sorted_mass, spec.num_experts, Some(spec.top_k))
+        {
+            layer_masses[lh.layer] = Some(lh.sorted_mass.as_slice());
+        }
+    }
+
+    // Require valid empirical mass distributions on all MoE layers before
+    // overriding the coupon-collector prior.
+    let masses: Vec<&[f32]> = layer_masses.into_iter().collect::<Option<Vec<_>>>()?;
+
+    let mut suffix_masses: Vec<Vec<f64>> = Vec::with_capacity(num_layers);
+    for mass in &masses {
+        let mut suffix = vec![0.0f64; mass.len() + 1];
+        for i in (0..mass.len()).rev() {
+            suffix[i] = suffix[i + 1] + f64::from(mass[i]);
+        }
+        suffix_masses.push(suffix);
+    }
+
+    let mut slots: Vec<usize> = layer_specs.iter().map(|s| s.top_k).collect();
+    let mut active_routed_bytes = 0.0f64;
+    let mut nvme_miss_bytes = 0.0f64;
+    let mut heap = BinaryHeap::with_capacity(num_layers);
+
+    for (l, spec) in layer_specs.iter().enumerate() {
+        let visit_f = spec.visit_weight as f64;
+        let b_f = spec.bytes_per_expert as f64;
+        active_routed_bytes += visit_f * (spec.top_k as f64) * b_f;
+        nvme_miss_bytes += visit_f * b_f * suffix_masses[l][slots[l]];
+        if slots[l] < spec.num_experts {
+            let gain = visit_f * f64::from(masses[l][slots[l]]);
+            if gain > 0.0 {
+                heap.push(MarginalGainEntry {
+                    gain,
+                    visit_weight: spec.visit_weight,
+                    layer: l,
+                });
+            }
+        }
+    }
+
+    let uma_compute_time =
+        (knee.trunk_bytes as f64 + active_routed_bytes) / knee.uma_bandwidth_bytes_per_sec;
+    let nvme_miss_time_budget_bytes = uma_compute_time * knee.nvme_bandwidth_bytes_per_sec;
+
+    while nvme_miss_bytes > nvme_miss_time_budget_bytes {
+        let Some(entry) = heap.pop() else {
+            break;
+        };
+        let l = entry.layer;
+        let spec = &layer_specs[l];
+        let old_tail = suffix_masses[l][slots[l]];
+        slots[l] += 1;
+        let new_tail = suffix_masses[l][slots[l]];
+        let delta_mass = (old_tail - new_tail).max(0.0);
+        nvme_miss_bytes = (nvme_miss_bytes
+            - (spec.visit_weight as f64) * (spec.bytes_per_expert as f64) * delta_mass)
+            .max(0.0);
+
+        if slots[l] < spec.num_experts {
+            let next_gain = (spec.visit_weight as f64) * f64::from(masses[l][slots[l]]);
+            if next_gain > 0.0 {
+                heap.push(MarginalGainEntry {
+                    gain: next_gain,
+                    visit_weight: spec.visit_weight,
+                    layer: l,
+                });
+            }
+        }
+    }
+
+    Some(slots)
+}
+
+/// Compute `B_moe_sustain`, preferring the empirical hotset mass knee when
+/// `hotset_knee` supplies a valid v2 [`ExpertHotsetProfile`] and falling back
+/// to the coupon-collector working set [`moe_burst_working_set_bytes`].
+pub fn moe_sustain_working_set_bytes(
+    layer_specs: &[LayerExpertSpec],
+    shared_staging_bytes: usize,
+    step_width: usize,
+    hotset_knee: Option<HotsetKneeInputs<'_>>,
+) -> Result<usize, MoeCacheError> {
+    let _ = validate_layer_specs(layer_specs)?;
+    if let Some(knee) = hotset_knee {
+        if let Some(slots) = hotset_mass_knee_slots(layer_specs, knee) {
+            let mut sum = shared_staging_bytes;
+            for (idx, (&s, spec)) in slots.iter().zip(layer_specs.iter()).enumerate() {
+                let layer_bytes = s.checked_mul(spec.bytes_per_expert).ok_or_else(|| {
+                    MoeCacheError::InvalidConfig(format!(
+                        "layer {idx}: hotset knee working set overflow usize"
+                    ))
+                })?;
+                sum = sum.checked_add(layer_bytes).ok_or_else(|| {
+                    MoeCacheError::InvalidConfig(
+                        "hotset knee working set overflow usize".to_string(),
+                    )
+                })?;
+            }
+            return Ok(sum);
+        }
+    }
+    moe_burst_working_set_bytes(layer_specs, shared_staging_bytes, step_width)
+}
+
+/// Compute Phase-2 post-context elastic `Auto` expert pool + staging target bytes.
+///
+/// Respects both `B_anon_ceil` (60% UMA compressor ceiling) and `B_safe`, and
+/// applies the multi-model co-residency cap when `co_resident_models >= 2`:
+/// - `N_eff <= 1`: `min(B_headroom, B_routed + B_stage)`
+/// - `N_eff >= 2`: `min(B_routed + B_stage, max(B_moe_sustain, min(B_safe, B_anon_ceil) / N_eff - B_non_moe_total)).min(B_headroom)`
+///
+/// Returns `None` when `B_headroom < B_moe_min`.
+pub fn post_context_auto_pool_budget_bytes(
+    safe_budget_bytes: usize,
+    anon_ceil_bytes: usize,
+    non_moe_total_bytes: usize,
+    moe_min_bytes: usize,
+    moe_sustain_bytes: usize,
+    routed_plus_staging_bytes: usize,
+    co_resident_models: usize,
+) -> Option<usize> {
+    let ceiling = safe_budget_bytes.min(anon_ceil_bytes);
+    if non_moe_total_bytes > ceiling {
+        return None;
+    }
+    let headroom = ceiling - non_moe_total_bytes;
+    if headroom < moe_min_bytes {
+        return None;
+    }
+    let n_eff = co_resident_models.max(1);
+    let target = if n_eff >= 2 {
+        let per_model_share = (ceiling / n_eff).saturating_sub(non_moe_total_bytes);
+        let sustain = moe_sustain_bytes.max(moe_min_bytes);
+        routed_plus_staging_bytes
+            .min(sustain.max(per_model_share))
+            .min(headroom)
+    } else {
+        headroom.min(routed_plus_staging_bytes)
+    };
+    Some(target.max(moe_min_bytes))
+}
+
+/// Plan MoE expert residency under Context-First Default-Lazy policy.
+///
+/// - [`ExpertResidencyPolicy::ForceResident`] (`--no-expert-streaming`) always
+///   returns [`ExpertResidencyMode::FullResident`], ignoring `auto_expert_pool_cap_bytes`
+///   and `co_resident_models`.
+/// - [`ExpertResidencyPolicy::CappedBytes`] plans [`ExpertResidencyMode::Streamed`]
+///   capped to `min(cap, B_usable - fixed_non_expert_bytes)`, ignoring
+///   `auto_expert_pool_cap_bytes` and `co_resident_models`.
+/// - [`ExpertResidencyPolicy::Auto`] ALWAYS selects demand-paged
+///   [`ExpertResidencyMode::Streamed`] (never eager `FullResident`), sizing the
+///   pool elastically from post-context headroom under `min(B_safe, B_anon_ceil)`,
+///   enforcing multi-model co-residency caps for `co_resident_models >= 2`, and
+///   applying `auto_expert_pool_cap_bytes` when set. When headroom covers all
+///   routed experts, every layer receives `slot_count == num_experts`
+///   (Identity-Slot Mode for zero-copy in-place `FullResident` promotion).
+pub fn plan_moe_residency_context_first(
+    inputs: &ContextFirstResidencyInputs<'_>,
+) -> Result<UmaResidencyPlan, MoeCacheError> {
+    let totals = validate_layer_specs(&inputs.layer_specs)?;
+    let usable_bytes = usable_uma_bytes(
+        inputs.recommended_max_working_set_bytes,
+        inputs.total_uma_bytes,
+    );
+
+    if matches!(inputs.policy, ExpertResidencyPolicy::ForceResident) {
+        let full_expert_budget = usable_bytes.saturating_sub(inputs.fixed_non_expert_bytes);
+        return Ok(UmaResidencyPlan {
+            mode: ExpertResidencyMode::FullResident,
+            layer_slots: inputs.layer_specs.iter().map(|s| s.num_experts).collect(),
+            total_experts: totals.total_experts,
+            expert_budget_bytes: full_expert_budget,
+            shared_staging_bytes: 0,
+            total_pool_bytes: totals.total_expert_bytes,
+        });
+    }
+
+    let min_required = totals
+        .min_expert_bytes
+        .checked_add(inputs.shared_staging_bytes)
+        .ok_or_else(|| {
+            MoeCacheError::InvalidConfig("minimum staging + shared staging overflow".to_string())
+        })?;
+    let routed_plus_staging = totals
+        .total_expert_bytes
+        .saturating_add(inputs.shared_staging_bytes);
+
+    let streamed_budget = match inputs.policy {
+        ExpertResidencyPolicy::Auto => {
+            let anon_ceil = anon_vm_ceiling_bytes(
+                inputs.recommended_max_working_set_bytes,
+                inputs.total_uma_bytes,
+            );
+            let safe_budget = inputs.safe_budget_bytes_override.unwrap_or_else(|| {
+                safe_uma_budget_bytes(
+                    inputs.recommended_max_working_set_bytes,
+                    inputs.total_uma_bytes,
+                    DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
+                )
+            });
+            let ceiling = safe_budget.min(anon_ceil);
+            if inputs.fixed_non_expert_bytes > ceiling {
+                return Err(MoeCacheError::InsufficientUma {
+                    required_bytes: inputs.fixed_non_expert_bytes.saturating_add(min_required),
+                    available_bytes: ceiling,
+                });
+            }
+            let headroom = ceiling - inputs.fixed_non_expert_bytes;
+            if min_required > headroom {
+                return Err(MoeCacheError::InsufficientUma {
+                    required_bytes: min_required,
+                    available_bytes: headroom,
+                });
+            }
+            let moe_sustain = if inputs.co_resident_models >= 2 {
+                moe_sustain_working_set_bytes(
+                    &inputs.layer_specs,
+                    inputs.shared_staging_bytes,
+                    inputs.burst_step_width.max(1),
+                    inputs.hotset_knee,
+                )?
+            } else {
+                min_required
+            };
+            let mut target = post_context_auto_pool_budget_bytes(
+                safe_budget,
+                anon_ceil,
+                inputs.fixed_non_expert_bytes,
+                min_required,
+                moe_sustain,
+                routed_plus_staging,
+                inputs.co_resident_models,
+            )
+            .ok_or(MoeCacheError::InsufficientUma {
+                required_bytes: min_required,
+                available_bytes: headroom,
+            })?;
+            if let Some(cap) = inputs.auto_expert_pool_cap_bytes {
+                target = target.min(cap).max(min_required);
+            }
+            target
+        }
+        ExpertResidencyPolicy::CappedBytes(cap) => {
+            if inputs.fixed_non_expert_bytes > usable_bytes {
+                return Err(MoeCacheError::InsufficientUma {
+                    required_bytes: inputs.fixed_non_expert_bytes.saturating_add(min_required),
+                    available_bytes: usable_bytes,
+                });
+            }
+            let usable_headroom = usable_bytes - inputs.fixed_non_expert_bytes;
+            let budget = cap.min(usable_headroom);
+            if min_required > budget {
+                return Err(MoeCacheError::InsufficientUma {
+                    required_bytes: min_required,
+                    available_bytes: budget,
+                });
+            }
+            budget
+        }
+        ExpertResidencyPolicy::ForceResident => unreachable!("handled above"),
+    };
+
+    let pool_budget_bytes = streamed_budget - inputs.shared_staging_bytes;
+    let layer_slots = distribute_layer_slots_with_hotset(
+        &inputs.layer_specs,
+        pool_budget_bytes,
+        inputs.hotset_profile,
+    );
+
+    let mut total_pool_bytes = 0usize;
+    let mut slot_count = 0usize;
+    for (&slots, spec) in layer_slots.iter().zip(inputs.layer_specs.iter()) {
+        let layer_pool = slots.checked_mul(spec.bytes_per_expert).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("total pool bytes overflow usize".to_string())
+        })?;
+        total_pool_bytes = total_pool_bytes.checked_add(layer_pool).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("total pool bytes overflow usize".to_string())
+        })?;
+        slot_count = slot_count.checked_add(slots).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("total slot count overflow usize".to_string())
+        })?;
+    }
+
+    Ok(UmaResidencyPlan {
+        mode: ExpertResidencyMode::Streamed {
+            resident_bytes: total_pool_bytes,
+            total_expert_bytes: totals.total_expert_bytes,
+            slot_count,
+        },
+        layer_slots,
+        total_experts: totals.total_experts,
+        expert_budget_bytes: pool_budget_bytes,
+        shared_staging_bytes: inputs.shared_staging_bytes,
+        total_pool_bytes,
+    })
+}
+
+/// Plan MoE expert residency and per-layer slot budgets from UMA headroom.
+///
+/// Legacy backward-compatible entry point; new Context-First Default-Lazy
+/// callers should prefer [`plan_moe_residency_context_first`].
+///
+/// Computes `usable_uma_bytes = min(recommended_max_working_set_bytes, 3/4 * total_uma_bytes)`.
+/// - [`ExpertResidencyPolicy::ForceResident`] always returns [`ExpertResidencyMode::FullResident`].
+/// - [`ExpertResidencyPolicy::Auto`] returns [`ExpertResidencyMode::FullResident`] when all
+///   routed experts fit inside `usable_uma_bytes - fixed_non_expert_bytes`; otherwise switches
+///   to [`ExpertResidencyMode::Streamed`] under a conservative `3/5` (60%) host-RAM ceiling.
+/// - [`ExpertResidencyPolicy::CappedBytes`] plans [`ExpertResidencyMode::Streamed`] with
+///   `total_pool_bytes + shared_staging_bytes <= min(cap, usable_uma_bytes - fixed_non_expert_bytes)`.
+pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPlan, MoeCacheError> {
+    let totals = validate_layer_specs(&inputs.layer_specs)?;
+    let total_experts = totals.total_experts;
+    let total_expert_bytes = totals.total_expert_bytes;
+    let min_expert_bytes = totals.min_expert_bytes;
 
     let three_quarter_uma = ((u128::from(inputs.total_uma_bytes) * 3) / 4) as u64;
     let usable_uma_u64 = inputs
@@ -369,18 +1050,174 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
     })
 }
 
+/// Max-heap entry ranking layers by marginal NVMe miss-byte savings per UMA byte
+/// `g_l(S_l) = v_l * pi_{l,(S_l + 1)}`, tie-breaking in residency priority order
+/// (descending `visit_weight`, ascending `layer`).
+#[derive(Debug, Clone, Copy)]
+struct MarginalGainEntry {
+    gain: f64,
+    visit_weight: usize,
+    layer: usize,
+}
+
+impl PartialEq for MarginalGainEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.gain.to_bits() == other.gain.to_bits()
+            && self.visit_weight == other.visit_weight
+            && self.layer == other.layer
+    }
+}
+
+impl Eq for MarginalGainEntry {}
+
+impl PartialOrd for MarginalGainEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MarginalGainEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.gain
+            .total_cmp(&other.gain)
+            .then_with(|| self.visit_weight.cmp(&other.visit_weight))
+            .then_with(|| other.layer.cmp(&self.layer))
+    }
+}
+
+/// Distribute per-layer slots via concave marginal-miss-bytes water-filling
+/// using a `BinaryHeap` max-heap over `g_l(S_l) = v_l * pi_{l,(S_l + 1)}`
+/// (`O(L + S_total log L)`).
+///
+/// Degrades identically to [`distribute_layer_slots`] when `hotset` is `None`
+/// or contains no valid non-empty `sorted_mass` distributions (including all v1
+/// hotset profiles). Any remaining budget after all positive-mass experts are
+/// covered is distributed via visit-weighted proportional water-filling so
+/// full-capacity budgets still reach `num_experts` (Identity-Slot Mode).
+pub fn distribute_layer_slots_with_hotset(
+    specs: &[LayerExpertSpec],
+    pool_budget_bytes: usize,
+    hotset: Option<&ExpertHotsetProfile>,
+) -> Vec<usize> {
+    let Some(profile) = hotset else {
+        return distribute_layer_slots(specs, pool_budget_bytes);
+    };
+    let num_layers = specs.len();
+    if num_layers == 0 {
+        return Vec::new();
+    }
+
+    let mut layer_masses: Vec<Option<&[f32]>> = vec![None; num_layers];
+    let mut any_valid_mass = false;
+    for lh in &profile.layers {
+        if lh.layer >= num_layers || layer_masses[lh.layer].is_some() {
+            continue;
+        }
+        let spec = &specs[lh.layer];
+        if !lh.sorted_mass.is_empty()
+            && is_valid_sorted_mass(&lh.sorted_mass, spec.num_experts, Some(spec.top_k))
+        {
+            layer_masses[lh.layer] = Some(lh.sorted_mass.as_slice());
+            any_valid_mass = true;
+        }
+    }
+
+    if !any_valid_mass {
+        return distribute_layer_slots(specs, pool_budget_bytes);
+    }
+
+    let mut slots: Vec<usize> = specs.iter().map(|s| s.top_k.min(s.num_experts)).collect();
+    let min_bytes: usize = specs
+        .iter()
+        .zip(slots.iter())
+        .map(|(s, &base)| base.saturating_mul(s.bytes_per_expert))
+        .fold(0usize, usize::saturating_add);
+    let mut remaining_bytes = pool_budget_bytes.saturating_sub(min_bytes);
+
+    let marginal_prob = |layer: usize, next_slot_idx: usize| -> f64 {
+        if let Some(mass) = layer_masses[layer] {
+            f64::from(mass[next_slot_idx])
+        } else {
+            let spec = &specs[layer];
+            (spec.top_k.min(spec.num_experts) as f64) / (spec.num_experts.max(1) as f64)
+        }
+    };
+
+    let mut heap = BinaryHeap::with_capacity(num_layers);
+    for (idx, spec) in specs.iter().enumerate() {
+        if slots[idx] < spec.num_experts
+            && spec.bytes_per_expert > 0
+            && spec.visit_weight > 0
+            && spec.bytes_per_expert <= remaining_bytes
+        {
+            let gain = (spec.visit_weight as f64) * marginal_prob(idx, slots[idx]);
+            if gain > 0.0 {
+                heap.push(MarginalGainEntry {
+                    gain,
+                    visit_weight: spec.visit_weight,
+                    layer: idx,
+                });
+            }
+        }
+    }
+
+    while let Some(entry) = heap.pop() {
+        if entry.gain <= 0.0 {
+            break;
+        }
+        let idx = entry.layer;
+        let spec = &specs[idx];
+        if slots[idx] >= spec.num_experts
+            || spec.bytes_per_expert == 0
+            || spec.bytes_per_expert > remaining_bytes
+        {
+            continue;
+        }
+        slots[idx] += 1;
+        remaining_bytes -= spec.bytes_per_expert;
+        if slots[idx] < spec.num_experts && spec.bytes_per_expert <= remaining_bytes {
+            let next_gain = (spec.visit_weight as f64) * marginal_prob(idx, slots[idx]);
+            if next_gain > 0.0 {
+                heap.push(MarginalGainEntry {
+                    gain: next_gain,
+                    visit_weight: spec.visit_weight,
+                    layer: idx,
+                });
+            }
+        }
+    }
+
+    // Spend any leftover budget (e.g. when positive-mass experts are exhausted on
+    // ample UMA) proportionally by visit weight so full-capacity pools saturate cleanly.
+    distribute_remaining_slots_proportional(specs, &mut slots, remaining_bytes);
+    slots
+}
+
 /// Water-filling visit-weighted slot distribution honoring
 /// `top_k <= slots[l] <= num_experts` and tie-breaking in
 /// [`LoopSchedule::expert_residency_order`] (descending `visit_weight`,
 /// ascending layer index).
-fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -> Vec<usize> {
-    let num_layers = specs.len();
-    let mut slots: Vec<usize> = specs.iter().map(|s| s.top_k).collect();
+pub fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -> Vec<usize> {
+    let mut slots: Vec<usize> = specs.iter().map(|s| s.top_k.min(s.num_experts)).collect();
     let min_bytes: usize = specs
         .iter()
-        .map(|s| s.top_k.saturating_mul(s.bytes_per_expert))
+        .zip(slots.iter())
+        .map(|(s, &base)| base.saturating_mul(s.bytes_per_expert))
         .fold(0usize, usize::saturating_add);
-    let mut remaining_bytes = pool_budget_bytes.saturating_sub(min_bytes);
+    let remaining_bytes = pool_budget_bytes.saturating_sub(min_bytes);
+    distribute_remaining_slots_proportional(specs, &mut slots, remaining_bytes);
+    slots
+}
+
+fn distribute_remaining_slots_proportional(
+    specs: &[LayerExpertSpec],
+    slots: &mut [usize],
+    mut remaining_bytes: usize,
+) {
+    let num_layers = specs.len();
+    if num_layers == 0 || remaining_bytes == 0 {
+        return;
+    }
 
     // Priority order matches LoopSchedule::expert_residency_order():
     // descending visit_weight, then ascending physical layer index.
@@ -397,8 +1234,12 @@ fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -
     loop {
         let mut total_weight = 0u128;
         for (idx, spec) in specs.iter().enumerate() {
-            let cap = spec.num_experts - slots[idx];
-            if cap > 0 && spec.bytes_per_expert <= remaining_bytes {
+            let cap = spec.num_experts.saturating_sub(slots[idx]);
+            if cap > 0
+                && spec.bytes_per_expert > 0
+                && spec.visit_weight > 0
+                && spec.bytes_per_expert <= remaining_bytes
+            {
                 let w = (spec.visit_weight as u128)
                     .saturating_mul(cap as u128)
                     .saturating_mul(spec.bytes_per_expert as u128);
@@ -413,8 +1254,12 @@ fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -
         let mut added_any = false;
         for &idx in &priority_order {
             let spec = &specs[idx];
-            let cap = spec.num_experts - slots[idx];
-            if cap == 0 || spec.bytes_per_expert > remaining_bytes {
+            let cap = spec.num_experts.saturating_sub(slots[idx]);
+            if cap == 0
+                || spec.bytes_per_expert == 0
+                || spec.visit_weight == 0
+                || spec.bytes_per_expert > remaining_bytes
+            {
                 continue;
             }
             let layer_weight = (spec.visit_weight as u128)
@@ -443,7 +1288,11 @@ fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -
         let mut added_any = false;
         for &idx in &priority_order {
             let spec = &specs[idx];
-            if slots[idx] < spec.num_experts && spec.bytes_per_expert <= remaining_bytes {
+            if slots[idx] < spec.num_experts
+                && spec.bytes_per_expert > 0
+                && spec.visit_weight > 0
+                && spec.bytes_per_expert <= remaining_bytes
+            {
                 slots[idx] += 1;
                 remaining_bytes -= spec.bytes_per_expert;
                 added_any = true;
@@ -453,8 +1302,6 @@ fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -
             break;
         }
     }
-
-    slots
 }
 
 /// One execution wave emitted by [`MoeLayerCache::plan_step_waves`].
@@ -533,6 +1380,7 @@ impl Default for SlotMeta {
 pub struct MoeLayerCache {
     num_experts: usize,
     slot_count: usize,
+    identity_mode: bool,
     slot_table: Vec<u32>,
     slot_to_expert: Vec<Option<u32>>,
     pin_epoch: Vec<u64>,
@@ -545,6 +1393,7 @@ pub struct MoeLayerCache {
     expert_scores: Vec<f32>,
     routed_tokens: u64,
     tokens_since_decay: u64,
+    last_observed_top_k: usize,
 }
 
 impl MoeLayerCache {
@@ -578,10 +1427,12 @@ impl MoeLayerCache {
         } else {
             ((slot_count * 3) / 4).min(slot_count - 1)
         };
+        let identity_mode = slot_count == num_experts;
 
         Ok(Self {
             num_experts,
             slot_count,
+            identity_mode,
             slot_table: vec![SLOT_ABSENT; num_experts],
             slot_to_expert: vec![None; slot_count],
             pin_epoch: vec![0; slot_count],
@@ -594,7 +1445,21 @@ impl MoeLayerCache {
             expert_scores: vec![0.0; num_experts],
             routed_tokens: 0,
             tokens_since_decay: 0,
+            last_observed_top_k: 0,
         })
+    }
+
+    /// Whether this layer cache operates in Identity-Slot Mode (`slot_count == num_experts`),
+    /// enforcing `dst_slot == expert_id` and disabling eviction for zero-copy in-place
+    /// `FullResident` promotion.
+    pub fn is_identity_mode(&self) -> bool {
+        self.identity_mode
+    }
+
+    /// Whether every logical expert in this layer is currently resident
+    /// (`resident_count == num_experts`).
+    pub fn is_fully_resident(&self) -> bool {
+        self.resident_count == self.num_experts
     }
 
     /// Look up the resident slot of `expert_id`, if currently cached.
@@ -691,9 +1556,51 @@ impl MoeLayerCache {
         ranked.into_iter().map(|(eid, _)| eid).collect()
     }
 
+    /// Export a [`LayerHotset`] snapshot including full `num_experts`-length
+    /// descending normalized per-token activation mass
+    /// `pi_{l,(r)} = min(1.0, top_k * score / sum_scores)`.
+    pub fn export_layer_hotset(&self, layer: usize, top_k: usize) -> LayerHotset {
+        let hot_experts = self.ranked_hot_experts(self.slot_count);
+        let sum_scores: f64 = self
+            .expert_scores
+            .iter()
+            .filter(|s| s.is_finite() && **s > 0.0)
+            .map(|&s| f64::from(s))
+            .sum();
+
+        let sorted_mass = if sum_scores > 0.0 && top_k > 0 {
+            let k_f = top_k as f64;
+            let mut mass: Vec<f32> = self
+                .expert_scores
+                .iter()
+                .map(|&score| {
+                    let s = if score.is_finite() && score > 0.0 {
+                        f64::from(score)
+                    } else {
+                        0.0
+                    };
+                    ((k_f * s) / sum_scores).min(1.0) as f32
+                })
+                .collect();
+            mass.sort_by(|a, b| b.total_cmp(a));
+            mass
+        } else {
+            Vec::new()
+        };
+
+        LayerHotset {
+            layer,
+            hot_experts,
+            sorted_mass,
+        }
+    }
+
     /// Seed `expert_id` into a free GPU slot strictly inside the `Probation` zone
     /// (`freq = 0`, unpinned) so prewarmed experts promote on their first real hit
     /// yet evict cleanly under domain shift without sticking in `Protected`.
+    ///
+    /// In Identity-Slot Mode (`slot_count == num_experts`), always binds
+    /// `dst_slot = expert_id`.
     ///
     /// Returns `Ok(Some(slot))` when a free slot was claimed, `Ok(None)` when
     /// `expert_id` is already resident or no free slots remain, and
@@ -709,14 +1616,22 @@ impl MoeLayerCache {
         if self.slot_table[eid] != SLOT_ABSENT {
             return Ok(None);
         }
-        let Some(free_slot) = self.slot_to_expert.iter().position(Option::is_none) else {
-            return Ok(None);
+        let free_slot = if self.identity_mode {
+            if self.slot_to_expert[eid].is_some() {
+                return Ok(None);
+            }
+            eid
+        } else {
+            let Some(slot) = self.slot_to_expert.iter().position(Option::is_none) else {
+                return Ok(None);
+            };
+            slot
         };
 
         self.slot_table[eid] = free_slot as u32;
         self.slot_to_expert[free_slot] = Some(expert_id);
         self.resident_count += 1;
-        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock = self.access_clock.wrapping_add(1).max(1);
         self.meta[free_slot] = SlotMeta {
             tier: SlotTier::Probation,
             freq: 0,
@@ -724,6 +1639,149 @@ impl MoeLayerCache {
         };
         self.pin_epoch[free_slot] = 0;
         Ok(Some(free_slot as u32))
+    }
+
+    /// Claim up to `limit` free or unpinned `Probation` (`freq == 0`,
+    /// `pin_epoch <= completed_epoch`) slots for speculative `L -> L+1` NVMe
+    /// lookahead prefetch.
+    ///
+    /// Never evicts `Protected` slots, `freq > 0` slots, or slots pinned above
+    /// `completed_epoch`. Installs claimed experts with `tier = Probation`,
+    /// `freq = 0`, `last_touch = 0`, `pin_epoch = 0` so unused false-positive
+    /// predictions are reclaimed first while true hits refresh `last_touch` in
+    /// `touch_hit`. Enforces `dst_slot = expert_id` in Identity-Slot Mode.
+    pub fn claim_lookahead_probation(
+        &mut self,
+        expert_ids: &[u32],
+        limit: usize,
+    ) -> LookaheadClaim {
+        if limit == 0 || expert_ids.is_empty() || self.is_fully_resident() {
+            return LookaheadClaim::default();
+        }
+
+        let mut loads = Vec::with_capacity(limit.min(expert_ids.len()));
+        let mut claimed_slots = vec![false; self.slot_count];
+        let mut seen_eids = Vec::with_capacity(limit.min(expert_ids.len()));
+
+        for &eid in expert_ids {
+            if loads.len() >= limit {
+                break;
+            }
+            let eid_usize = eid as usize;
+            if eid_usize >= self.num_experts || self.slot_table[eid_usize] != SLOT_ABSENT {
+                continue;
+            }
+            if seen_eids.contains(&eid) {
+                continue;
+            }
+
+            let target_slot = if self.identity_mode {
+                if self.slot_to_expert[eid_usize].is_some()
+                    || self.pin_epoch[eid_usize] > self.completed_epoch
+                    || claimed_slots[eid_usize]
+                {
+                    continue;
+                }
+                Some(eid_usize)
+            } else {
+                let mut best: Option<(u8, u64, usize)> = None;
+                for (s, &already_claimed) in claimed_slots.iter().enumerate() {
+                    if already_claimed || self.pin_epoch[s] > self.completed_epoch {
+                        continue;
+                    }
+                    let key = if self.slot_to_expert[s].is_none() {
+                        (0u8, 0u64, s)
+                    } else if self.meta[s].tier == SlotTier::Probation && self.meta[s].freq == 0 {
+                        (1u8, self.meta[s].last_touch, s)
+                    } else {
+                        continue;
+                    };
+                    if best.is_none_or(|cur| key < cur) {
+                        best = Some(key);
+                    }
+                }
+                best.map(|(_, _, s)| s)
+            };
+
+            let Some(slot) = target_slot else {
+                if !self.identity_mode {
+                    break;
+                }
+                continue;
+            };
+
+            if let Some(old_eid) = self.slot_to_expert[slot] {
+                self.slot_table[old_eid as usize] = SLOT_ABSENT;
+                self.resident_count -= 1;
+            }
+
+            claimed_slots[slot] = true;
+            seen_eids.push(eid);
+            self.slot_table[eid_usize] = slot as u32;
+            self.slot_to_expert[slot] = Some(eid);
+            self.resident_count += 1;
+            self.meta[slot] = SlotMeta {
+                tier: SlotTier::Probation,
+                freq: 0,
+                last_touch: 0,
+            };
+            self.pin_epoch[slot] = 0;
+            loads.push((eid, slot as u32));
+        }
+
+        LookaheadClaim { loads }
+    }
+
+    /// Roll back unverified loads (e.g. after an `MTLIOCommandQueue` or `Pread`
+    /// `IoError`) by marking every listed `expert_id` absent and vacating its
+    /// slot cleanly so unverified weights are never treated as resident.
+    ///
+    /// Returns the number of resident slots vacated.
+    pub fn rollback_unverified_loads(&mut self, expert_ids: &[u32]) -> usize {
+        let mut rolled_back = 0usize;
+        for &eid in expert_ids {
+            let Some(&slot) = self.slot_table.get(eid as usize) else {
+                continue;
+            };
+            if slot == SLOT_ABSENT {
+                continue;
+            }
+            let slot_idx = slot as usize;
+            if self.slot_to_expert.get(slot_idx).copied().flatten() == Some(eid) {
+                self.vacate_slot(slot_idx);
+                rolled_back += 1;
+            }
+        }
+        rolled_back
+    }
+
+    /// Roll back unverified `(expert_id, dst_slot)` pairs (such as
+    /// `StreamedWavePlan::loads` or `LookaheadClaim::loads`) when a DMA batch
+    /// fails, vacating only slots still bound to those exact unverified experts.
+    ///
+    /// Returns the number of resident slots vacated.
+    pub fn rollback_unverified_pairs(&mut self, loads: &[(u32, u32)]) -> usize {
+        let mut rolled_back = 0usize;
+        for &(eid, slot) in loads {
+            let slot_idx = slot as usize;
+            if self.slot_to_expert.get(slot_idx).copied().flatten() == Some(eid) {
+                self.vacate_slot(slot_idx);
+                rolled_back += 1;
+            }
+        }
+        rolled_back
+    }
+
+    fn vacate_slot(&mut self, slot: usize) {
+        if let Some(old_eid) = self.slot_to_expert[slot].take() {
+            self.slot_table[old_eid as usize] = SLOT_ABSENT;
+            self.resident_count -= 1;
+            if self.meta[slot].tier == SlotTier::Protected {
+                self.protected_count -= 1;
+            }
+        }
+        self.meta[slot] = SlotMeta::default();
+        self.pin_epoch[slot] = 0;
     }
 
     /// Plan execution waves for `topk_ids` starting at `next_epoch`.
@@ -757,6 +1815,44 @@ impl MoeLayerCache {
         next_epoch: u64,
         is_prefill_scan: bool,
     ) -> Result<Vec<StreamedWavePlan>, MoeCacheError> {
+        let phase = if is_prefill_scan {
+            StepPhase::IntermediatePrefillScan
+        } else {
+            StepPhase::DecodeOrVerify
+        };
+        let inferred_top_k = if num_tokens > 0 && topk_ids.len() >= num_tokens {
+            (topk_ids.len() / num_tokens).clamp(1, self.num_experts)
+        } else {
+            topk_ids.len().clamp(1, self.num_experts)
+        };
+        self.plan_step_waves_with_phase(topk_ids, num_tokens, inferred_top_k, next_epoch, phase)
+    }
+
+    /// Plan execution waves for `topk_ids` covering `num_tokens` rows with
+    /// explicit `top_k` and [`StepPhase`].
+    ///
+    /// - [`StepPhase::DecodeOrVerify`]: promotes hits into `Protected` when
+    ///   unique experts fit in `slot_count`.
+    /// - [`StepPhase::IntermediatePrefillScan`]: scan-resistant (`is_scan = true`),
+    ///   never evicts `Protected` decode slots.
+    /// - [`StepPhase::FinalPrefillChunk`]: scan-resistant (`is_scan = true`),
+    ///   computes `W_tail = min(num_tokens, max(1, floor(U_prob / top_k)))`,
+    ///   protects and refreshes `last_touch` on Wave-0 hits used inside `W_tail`,
+    ///   and sorts misses ascending by `(used_in_last_W_tail_rows, chunk_occurrence_count, last_token_pos)`
+    ///   so prompt-tail + highest-frequency experts land in the final sub-wave
+    ///   and remain resident in `Probation` for Decode Token 1.
+    /// - In Identity-Slot Mode (`slot_count == num_experts`), enforces
+    ///   `dst_slot = expert_id`, forbids eviction, and triggers single-wave tail
+    ///   completion appending all remaining unpopulated experts into `loads`
+    ///   once `num_experts - (resident_count + wave_misses) <= top_k`.
+    pub fn plan_step_waves_with_phase(
+        &mut self,
+        topk_ids: &[u32],
+        num_tokens: usize,
+        top_k: usize,
+        next_epoch: u64,
+        phase: StepPhase,
+    ) -> Result<Vec<StreamedWavePlan>, MoeCacheError> {
         if next_epoch == 0 {
             return Err(MoeCacheError::InvalidConfig(
                 "next_epoch must be greater than zero".to_string(),
@@ -766,6 +1862,12 @@ impl MoeLayerCache {
             return Err(MoeCacheError::InvalidConfig(format!(
                 "next_epoch ({next_epoch}) must exceed completed_epoch ({})",
                 self.completed_epoch
+            )));
+        }
+        if top_k == 0 || top_k > self.num_experts {
+            return Err(MoeCacheError::InvalidConfig(format!(
+                "top_k ({top_k}) must be in 1..={}",
+                self.num_experts
             )));
         }
 
@@ -783,10 +1885,14 @@ impl MoeLayerCache {
         if unique_experts.is_empty() {
             return Ok(Vec::new());
         }
-        self.record_routing_observation(topk_ids, num_tokens);
+        self.record_routing_observation(topk_ids, num_tokens, top_k);
         unique_experts.sort_unstable();
         unique_experts.dedup();
 
+        let is_prefill_scan = matches!(
+            phase,
+            StepPhase::IntermediatePrefillScan | StepPhase::FinalPrefillChunk
+        );
         let is_scan = is_prefill_scan || unique_experts.len() > self.slot_count;
 
         let mut hits: Vec<(u32, u32)> = Vec::new();
@@ -799,6 +1905,70 @@ impl MoeLayerCache {
             }
         }
 
+        // Compute FinalPrefillChunk per-expert tail/frequency ordering metadata
+        // without copying `topk_ids`.
+        let mut final_chunk_tail_hit_mask: Option<Vec<bool>> = None;
+        let mut final_chunk_tail_hit_slots: Vec<(usize, usize, usize)> = Vec::new();
+        if matches!(phase, StepPhase::FinalPrefillChunk) {
+            let effective_tokens = if num_tokens > 0 {
+                num_tokens
+            } else {
+                (topk_ids.len() / top_k).max(1)
+            };
+            let u_prob = self.slot_count.saturating_sub(self.protected_count);
+            let w_tail = effective_tokens.min((u_prob / top_k).max(1));
+            let tail_start_row = effective_tokens.saturating_sub(w_tail);
+
+            let mut used_in_tail = vec![false; self.num_experts];
+            let mut occurrence_count = vec![0usize; self.num_experts];
+            let mut last_token_pos = vec![0usize; self.num_experts];
+            let max_row = effective_tokens.saturating_sub(1);
+
+            for (pos, &eid) in topk_ids.iter().enumerate() {
+                let idx = eid as usize;
+                let row = (pos / top_k).min(max_row);
+                if row >= tail_start_row {
+                    used_in_tail[idx] = true;
+                }
+                occurrence_count[idx] += 1;
+                if row > last_token_pos[idx] {
+                    last_token_pos[idx] = row;
+                }
+            }
+
+            // Sort misses ascending by (used_in_last_W_tail_rows, chunk_occurrence_count, last_token_pos, eid)
+            // so prompt-tail and highest-frequency experts land in the final sub-wave.
+            misses.sort_unstable_by_key(|&eid| {
+                let idx = eid as usize;
+                (
+                    used_in_tail[idx],
+                    occurrence_count[idx],
+                    last_token_pos[idx],
+                    eid,
+                )
+            });
+
+            if !hits.is_empty() {
+                let mut mask = vec![false; self.slot_count];
+                for &(eid, slot) in &hits {
+                    let idx = eid as usize;
+                    if used_in_tail[idx] {
+                        mask[slot as usize] = true;
+                        final_chunk_tail_hit_slots.push((
+                            occurrence_count[idx],
+                            last_token_pos[idx],
+                            slot as usize,
+                        ));
+                    }
+                }
+                // Order tail hits ascending by (occurrence_count, last_token_pos)
+                // so refreshing them leaves the hottest/latest tail hits with the
+                // newest `last_touch` timestamps.
+                final_chunk_tail_hit_slots.sort_unstable();
+                final_chunk_tail_hit_mask = Some(mask);
+            }
+        }
+
         // Mark all Wave 0 hit slots so promotions within the same step never
         // demote a sibling hit from the same step.
         let mut hit_slot_mask = vec![false; self.slot_count];
@@ -806,18 +1976,59 @@ impl MoeLayerCache {
             hit_slot_mask[slot as usize] = true;
         }
 
+        // Update hotness and pin all Wave-0 hits at `next_epoch` once before
+        // branching on `misses.is_empty()`.
+        if !hits.is_empty() {
+            if let Some(ref tail_mask) = final_chunk_tail_hit_mask {
+                for &(_, slot) in &hits {
+                    if !tail_mask[slot as usize] {
+                        self.touch_hit(slot as usize, is_scan, &hit_slot_mask);
+                    }
+                    self.pin_epoch[slot as usize] = self.pin_epoch[slot as usize].max(next_epoch);
+                }
+                for &(_, _, slot) in &final_chunk_tail_hit_slots {
+                    self.touch_hit(slot, is_scan, &hit_slot_mask);
+                }
+            } else {
+                for &(_, slot) in &hits {
+                    self.touch_hit(slot as usize, is_scan, &hit_slot_mask);
+                    self.pin_epoch[slot as usize] = self.pin_epoch[slot as usize].max(next_epoch);
+                }
+            }
+        }
+
         // Fast 100%-hit path: pin hits at next_epoch, update hotness, return 1 wave.
+        // In Identity-Slot Mode, also complete the final `<= top_k` absent experts
+        // so layers left just shy of full residency by `seed_probation` or
+        // `claim_lookahead_probation` finish promoting on a 100%-hit step.
         if misses.is_empty() {
-            for &(_, slot) in &hits {
-                self.touch_hit(slot as usize, is_scan, &hit_slot_mask);
-                self.pin_epoch[slot as usize] = self.pin_epoch[slot as usize].max(next_epoch);
+            let mut loads = Vec::new();
+            let mut requires_fence_before_load = false;
+            let mut wait_epoch = 0u64;
+            if self.identity_mode
+                && self.resident_count < self.num_experts
+                && self.num_experts - self.resident_count <= top_k
+            {
+                let remaining = self.num_experts - self.resident_count;
+                loads.reserve(remaining);
+                for tail_eid in 0..self.num_experts {
+                    if self.slot_table[tail_eid] == SLOT_ABSENT {
+                        let old_pin = self.pin_epoch[tail_eid];
+                        if old_pin > self.completed_epoch {
+                            requires_fence_before_load = true;
+                            wait_epoch = wait_epoch.max(old_pin);
+                        }
+                        self.install_expert(tail_eid, tail_eid as u32, 0);
+                        loads.push((tail_eid as u32, tail_eid as u32));
+                    }
+                }
             }
             return Ok(vec![StreamedWavePlan {
-                loads: Vec::new(),
+                loads,
                 active_pairs: hits,
                 wave_epoch: next_epoch,
-                requires_fence_before_load: false,
-                wait_epoch: 0,
+                requires_fence_before_load,
+                wait_epoch,
             }]);
         }
 
@@ -828,10 +2039,6 @@ impl MoeLayerCache {
 
         // Wave 0: execute all resident hits first so NVMe miss loads can overlap.
         if !hits.is_empty() {
-            for &(_, slot) in &hits {
-                self.touch_hit(slot as usize, is_scan, &hit_slot_mask);
-                self.pin_epoch[slot as usize] = self.pin_epoch[slot as usize].max(wave_epoch);
-            }
             waves.push(StreamedWavePlan {
                 loads: Vec::new(),
                 active_pairs: hits,
@@ -844,10 +2051,73 @@ impl MoeLayerCache {
             })?;
         }
 
+        if self.identity_mode {
+            // Identity-Slot Mode: every miss binds `dst_slot = expert_id`,
+            // eviction is disabled, and all misses execute in one single wave.
+            let remaining_after_misses = self
+                .num_experts
+                .saturating_sub(self.resident_count.saturating_add(misses.len()));
+            let trigger_tail_completion =
+                remaining_after_misses > 0 && remaining_after_misses <= top_k;
+
+            let mut loads = Vec::with_capacity(
+                misses.len()
+                    + if trigger_tail_completion {
+                        remaining_after_misses
+                    } else {
+                        0
+                    },
+            );
+            let mut active_pairs = Vec::with_capacity(misses.len());
+            let mut requires_fence_before_load = false;
+            let mut wait_epoch = 0u64;
+
+            for &eid in &misses {
+                let slot = eid as usize;
+                let old_pin = self.pin_epoch[slot];
+                if old_pin > effective_completed_epoch {
+                    requires_fence_before_load = true;
+                    wait_epoch = wait_epoch.max(old_pin);
+                }
+                self.install_expert(slot, eid, wave_epoch);
+                let pair = (eid, eid);
+                loads.push(pair);
+                active_pairs.push(pair);
+            }
+
+            if trigger_tail_completion {
+                for tail_eid in 0..self.num_experts {
+                    if self.slot_table[tail_eid] == SLOT_ABSENT {
+                        let old_pin = self.pin_epoch[tail_eid];
+                        if old_pin > effective_completed_epoch {
+                            requires_fence_before_load = true;
+                            wait_epoch = wait_epoch.max(old_pin);
+                        }
+                        self.install_expert(tail_eid, tail_eid as u32, 0);
+                        loads.push((tail_eid as u32, tail_eid as u32));
+                    }
+                }
+            }
+
+            active_pairs.sort_unstable_by_key(|&(eid, _)| eid);
+            waves.push(StreamedWavePlan {
+                loads,
+                active_pairs,
+                wave_epoch,
+                requires_fence_before_load,
+                wait_epoch,
+            });
+            return Ok(waves);
+        }
+
         let mut remaining_misses = misses.as_slice();
         while !remaining_misses.is_empty() {
-            let wave_capacity =
-                self.choose_miss_wave_capacity(is_scan, effective_completed_epoch, step_base_epoch);
+            let wave_capacity = self.choose_miss_wave_capacity(
+                is_scan,
+                effective_completed_epoch,
+                step_base_epoch,
+                final_chunk_tail_hit_mask.as_deref(),
+            );
             let take = remaining_misses.len().min(wave_capacity).max(1);
             let chunk = &remaining_misses[..take];
 
@@ -863,8 +2133,12 @@ impl MoeLayerCache {
                     effective_completed_epoch,
                     step_base_epoch,
                     is_scan,
+                    final_chunk_tail_hit_mask.as_deref(),
                 );
                 locked[victim] = true;
+                if let Some(ref mut tail_mask) = final_chunk_tail_hit_mask {
+                    tail_mask[victim] = false;
+                }
 
                 let old_pin = self.pin_epoch[victim];
                 if old_pin > effective_completed_epoch {
@@ -882,6 +2156,7 @@ impl MoeLayerCache {
                 effective_completed_epoch = effective_completed_epoch.max(wait_epoch);
             }
 
+            active_pairs.sort_unstable_by_key(|&(eid, _)| eid);
             waves.push(StreamedWavePlan {
                 loads,
                 active_pairs,
@@ -898,11 +2173,22 @@ impl MoeLayerCache {
             }
         }
 
+        // Refresh `last_touch` on surviving Wave-0 hits used inside `W_tail` so
+        // they stay fresh alongside the final tail miss sub-wave for Token 1.
+        if let Some(ref tail_mask) = final_chunk_tail_hit_mask {
+            for &(_, _, slot) in &final_chunk_tail_hit_slots {
+                if tail_mask[slot] && self.slot_to_expert[slot].is_some() {
+                    self.access_clock = self.access_clock.wrapping_add(1).max(1);
+                    self.meta[slot].last_touch = self.access_clock;
+                }
+            }
+        }
+
         Ok(waves)
     }
 
     fn touch_hit(&mut self, slot: usize, is_scan: bool, current_hit_mask: &[bool]) {
-        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock = self.access_clock.wrapping_add(1).max(1);
         self.meta[slot].last_touch = self.access_clock;
 
         if is_scan {
@@ -950,30 +2236,44 @@ impl MoeLayerCache {
         is_scan: bool,
         effective_completed_epoch: u64,
         step_base_epoch: u64,
+        tail_hit_mask: Option<&[bool]>,
     ) -> usize {
         let mut unpinned_total = 0usize;
         let mut unpinned_non_protected = 0usize;
+        let mut unpinned_non_tail_non_protected = 0usize;
         let mut total_non_protected = 0usize;
+        let mut total_non_tail_non_protected = 0usize;
         let mut older_pinned = 0usize;
 
         for s in 0..self.slot_count {
             let unpinned = self.pin_epoch[s] <= effective_completed_epoch;
             let non_prot = self.is_non_protected(s);
+            let is_tail_hit = tail_hit_mask.is_some_and(|m| m[s]);
             if unpinned {
                 unpinned_total += 1;
                 if non_prot {
                     unpinned_non_protected += 1;
+                    if !is_tail_hit {
+                        unpinned_non_tail_non_protected += 1;
+                    }
                 }
             } else if self.pin_epoch[s] < step_base_epoch {
                 older_pinned += 1;
             }
             if non_prot {
                 total_non_protected += 1;
+                if !is_tail_hit {
+                    total_non_tail_non_protected += 1;
+                }
             }
         }
 
         if is_scan {
-            if unpinned_non_protected > 0 {
+            if unpinned_non_tail_non_protected > 0 {
+                unpinned_non_tail_non_protected
+            } else if total_non_tail_non_protected > 0 {
+                total_non_tail_non_protected
+            } else if unpinned_non_protected > 0 {
                 unpinned_non_protected
             } else if total_non_protected > 0 {
                 total_non_protected
@@ -1014,6 +2314,7 @@ impl MoeLayerCache {
         effective_completed_epoch: u64,
         step_base_epoch: u64,
         is_scan: bool,
+        tail_hit_mask: Option<&[bool]>,
     ) -> usize {
         let mut best_slot = 0usize;
         let mut best_key: Option<(u8, u8, u64, u8, u64, usize)> = None;
@@ -1027,21 +2328,31 @@ impl MoeLayerCache {
             let unpinned = pin <= effective_completed_epoch;
             let meta = self.meta[s];
             let is_protected_rank: u8 = u8::from(!is_empty && meta.tier == SlotTier::Protected);
+            let is_tail_hit_rank: u8 = u8::from(!is_empty && tail_hit_mask.is_some_and(|m| m[s]));
 
             let key = if is_empty && unpinned {
                 (0u8, 0u8, 0u64, 0u8, 0u64, s)
-            } else if unpinned && is_protected_rank == 0 {
+            } else if unpinned && is_protected_rank == 0 && is_tail_hit_rank == 0 {
                 (1u8, 0u8, 0u64, meta.freq, meta.last_touch, s)
             } else if is_scan {
                 if is_protected_rank == 0 {
-                    // Pinned Probation beats any Protected slot during a scan so
-                    // hot decode experts are never evicted by a prefill flood.
-                    (2u8, 0u8, pin, meta.freq, meta.last_touch, s)
+                    if is_tail_hit_rank == 0 {
+                        // Pinned non-tail Probation beats any tail hit or Protected
+                        // slot during a scan so hot decode experts and FinalPrefillChunk
+                        // tail hits are not evicted by earlier scan waves.
+                        (2u8, 0u8, pin, meta.freq, meta.last_touch, s)
+                    } else if unpinned {
+                        (3u8, 0u8, 0u64, meta.freq, meta.last_touch, s)
+                    } else {
+                        (4u8, 0u8, pin, meta.freq, meta.last_touch, s)
+                    }
                 } else if unpinned {
-                    (3u8, 0u8, 0u64, meta.freq, meta.last_touch, s)
+                    (5u8, 0u8, 0u64, meta.freq, meta.last_touch, s)
                 } else {
-                    (4u8, 0u8, pin, meta.freq, meta.last_touch, s)
+                    (6u8, 0u8, pin, meta.freq, meta.last_touch, s)
                 }
+            } else if unpinned && is_protected_rank == 0 {
+                (1u8, 0u8, 0u64, meta.freq, meta.last_touch, s)
             } else if unpinned {
                 (2u8, 0u8, 0u64, meta.freq, meta.last_touch, s)
             } else {
@@ -1061,7 +2372,10 @@ impl MoeLayerCache {
         best_slot
     }
 
-    fn record_routing_observation(&mut self, topk_ids: &[u32], num_tokens: usize) {
+    fn record_routing_observation(&mut self, topk_ids: &[u32], num_tokens: usize, top_k: usize) {
+        if top_k > 0 {
+            self.last_observed_top_k = top_k;
+        }
         for &eid in topk_ids {
             self.expert_scores[eid as usize] += 1.0;
         }
@@ -1091,7 +2405,7 @@ impl MoeLayerCache {
         self.slot_table[expert_id as usize] = slot as u32;
         self.slot_to_expert[slot] = Some(expert_id);
         self.resident_count += 1;
-        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock = self.access_clock.wrapping_add(1).max(1);
         self.meta[slot] = SlotMeta {
             tier: SlotTier::Probation,
             freq: 0,
@@ -1101,17 +2415,53 @@ impl MoeLayerCache {
     }
 }
 
-/// Ranked hot routed-expert IDs for one streamed MoE layer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Validate a non-empty per-layer descending `sorted_mass` vector against
+/// `expected_num_experts` and an optional `expected_top_k`.
+fn is_valid_sorted_mass(
+    sorted_mass: &[f32],
+    expected_num_experts: usize,
+    expected_top_k: Option<usize>,
+) -> bool {
+    if sorted_mass.len() != expected_num_experts || expected_num_experts == 0 {
+        return false;
+    }
+    if let Some(0) = expected_top_k {
+        return false;
+    }
+    let mut prev = f32::INFINITY;
+    let mut sum = 0.0f64;
+    for &val in sorted_mass {
+        if !val.is_finite() || val < 0.0 || val > MAX_SORTED_MASS_PROB || val > prev {
+            return false;
+        }
+        prev = val;
+        sum += f64::from(val);
+    }
+    let max_sum = match expected_top_k {
+        Some(k) => (k as f64) + MAX_SORTED_MASS_SUM_SLACK,
+        None => (expected_num_experts as f64) + MAX_SORTED_MASS_SUM_SLACK,
+    };
+    sum <= max_sum
+}
+
+/// Ranked hot routed-expert IDs and optional normalized activation mass for one
+/// streamed MoE layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerHotset {
     /// Zero-based streamed MoE layer index.
     pub layer: usize,
     /// Expert IDs ordered from hottest to coldest.
     pub hot_experts: Vec<u32>,
+    /// Full `num_experts`-length descending normalized per-token activation
+    /// probabilities `pi_{l,(r)} = min(1.0, top_k * score / sum_scores)`.
+    /// Empty for v1 JSON profiles or layers with zero observed routing mass.
+    #[serde(default)]
+    pub sorted_mass: Vec<f32>,
 }
 
-/// Persisted streamed-MoE hot-expert profile used to prewarm probation slots at startup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted streamed-MoE hot-expert profile used to prewarm probation slots at
+/// startup and drive concave marginal-miss-bytes slot distribution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpertHotsetProfile {
     /// Schema version ([`EXPERT_HOTSET_VERSION`]).
     pub version: u32,
@@ -1121,22 +2471,49 @@ pub struct ExpertHotsetProfile {
     pub num_layers: usize,
     /// Number of routed experts per MoE layer.
     pub num_experts: usize,
-    /// Per-layer ranked hot expert lists.
+    /// Per-layer ranked hot expert lists and optional `sorted_mass`.
     pub layers: Vec<LayerHotset>,
 }
 
 impl ExpertHotsetProfile {
-    /// Snapshot ranked hot experts from every streamed layer cache (capped at
-    /// each layer's resident slot count).
+    /// Snapshot ranked hot experts and `sorted_mass` from every streamed layer
+    /// cache (capped at each layer's resident slot count for `hot_experts`),
+    /// using each cache's most recently observed `top_k`.
     pub fn from_caches(weights_digest: impl Into<String>, caches: &[MoeLayerCache]) -> Self {
         let num_layers = caches.len();
         let num_experts = caches.first().map_or(0, MoeLayerCache::num_experts);
         let layers = caches
             .iter()
             .enumerate()
-            .map(|(layer, cache)| LayerHotset {
-                layer,
-                hot_experts: cache.ranked_hot_experts(cache.slot_count()),
+            .map(|(layer, cache)| cache.export_layer_hotset(layer, cache.last_observed_top_k))
+            .collect();
+        Self {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: weights_digest.into(),
+            num_layers,
+            num_experts,
+            layers,
+        }
+    }
+
+    /// Snapshot ranked hot experts and normalized `sorted_mass` from every
+    /// streamed layer cache using explicit per-layer `top_k` values.
+    pub fn from_caches_with_top_k(
+        weights_digest: impl Into<String>,
+        caches: &[MoeLayerCache],
+        top_k_per_layer: &[usize],
+    ) -> Self {
+        let num_layers = caches.len();
+        let num_experts = caches.first().map_or(0, MoeLayerCache::num_experts);
+        let layers = caches
+            .iter()
+            .enumerate()
+            .map(|(layer, cache)| {
+                let k = top_k_per_layer
+                    .get(layer)
+                    .copied()
+                    .unwrap_or(cache.last_observed_top_k);
+                cache.export_layer_hotset(layer, k)
             })
             .collect();
         Self {
@@ -1189,27 +2566,76 @@ impl ExpertHotsetProfile {
         write_result
     }
 
-    /// Load and validate a persisted hotset profile fail-open.
+    /// Load and validate a persisted hotset profile fail-open (accepting v1 and
+    /// v2 schema versions).
     ///
-    /// Returns `None` on missing/unreadable files, oversized or malformed JSON,
-    /// schema/digest/geometry mismatch, duplicate layer indices, or out-of-range
-    /// expert IDs. Deduplicates `hot_experts` per layer while preserving rank order.
+    /// Returns `None` on missing/unreadable files, oversized (`> 64 MiB`) or
+    /// malformed JSON, unsupported schema version, digest/geometry mismatch,
+    /// duplicate layer indices, out-of-range expert IDs, or invalid/unsorted
+    /// `sorted_mass`. Deduplicates `hot_experts` per layer while preserving rank order.
     pub fn load_validated(
         path: &Path,
         expected_weights_digest: &str,
         expected_num_layers: usize,
         expected_num_experts: usize,
     ) -> Option<Self> {
+        Self::load_validated_inner(
+            path,
+            expected_weights_digest,
+            expected_num_layers,
+            expected_num_experts,
+            None,
+        )
+    }
+
+    /// Load and validate a persisted hotset profile fail-open, additionally
+    /// enforcing `sum(sorted_mass) <= expected_top_k + 1e-2` when `sorted_mass`
+    /// is non-empty.
+    pub fn load_validated_with_top_k(
+        path: &Path,
+        expected_weights_digest: &str,
+        expected_num_layers: usize,
+        expected_num_experts: usize,
+        expected_top_k: usize,
+    ) -> Option<Self> {
+        Self::load_validated_inner(
+            path,
+            expected_weights_digest,
+            expected_num_layers,
+            expected_num_experts,
+            Some(expected_top_k),
+        )
+    }
+
+    fn load_validated_inner(
+        path: &Path,
+        expected_weights_digest: &str,
+        expected_num_layers: usize,
+        expected_num_experts: usize,
+        expected_top_k: Option<usize>,
+    ) -> Option<Self> {
         if expected_num_layers == 0 || expected_num_experts == 0 {
             return None;
         }
-        let meta = std::fs::metadata(path).ok()?;
+        if let Some(0) = expected_top_k {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_HOTSET_FILE_BYTES {
             return None;
         }
-        let bytes = std::fs::read(path).ok()?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_HOTSET_FILE_BYTES + 1),
+            &mut bytes,
+        )
+        .ok()?;
+        if bytes.len() as u64 > MAX_HOTSET_FILE_BYTES {
+            return None;
+        }
         let mut profile: Self = serde_json::from_slice(&bytes).ok()?;
-        if profile.version != EXPERT_HOTSET_VERSION
+        if !(MIN_EXPERT_HOTSET_VERSION..=EXPERT_HOTSET_VERSION).contains(&profile.version)
             || profile.weights_digest != expected_weights_digest
             || profile.num_layers != expected_num_layers
             || profile.num_experts != expected_num_experts
@@ -1225,6 +2651,16 @@ impl ExpertHotsetProfile {
                 return None;
             }
             seen_layers[layer_hotset.layer] = true;
+
+            if !layer_hotset.sorted_mass.is_empty()
+                && !is_valid_sorted_mass(
+                    &layer_hotset.sorted_mass,
+                    expected_num_experts,
+                    expected_top_k,
+                )
+            {
+                return None;
+            }
 
             let mut deduped = Vec::with_capacity(layer_hotset.hot_experts.len());
             for &eid in &layer_hotset.hot_experts {
@@ -1360,6 +2796,12 @@ mod tests {
         for (slot, maybe_eid) in cache.slot_to_expert.iter().enumerate() {
             if let Some(eid) = *maybe_eid {
                 occupied += 1;
+                if cache.identity_mode {
+                    assert_eq!(
+                        eid as usize, slot,
+                        "identity_mode must enforce dst_slot == expert_id"
+                    );
+                }
                 assert_eq!(cache.slot_table[eid as usize], slot as u32);
                 if cache.meta[slot].tier == SlotTier::Protected {
                     protected += 1;
@@ -2299,10 +3741,12 @@ mod tests {
                 LayerHotset {
                     layer: 0,
                     hot_experts: vec![1, 2],
+                    sorted_mass: Vec::new(),
                 },
                 LayerHotset {
                     layer: 0,
                     hot_experts: vec![3, 4],
+                    sorted_mass: Vec::new(),
                 },
             ],
         };
@@ -2318,6 +3762,7 @@ mod tests {
             layers: vec![LayerHotset {
                 layer: 0,
                 hot_experts: vec![1, 16],
+                sorted_mass: Vec::new(),
             }],
         };
         oob_expert.save_atomic(&path).unwrap();
@@ -2332,6 +3777,7 @@ mod tests {
             layers: vec![LayerHotset {
                 layer: 1,
                 hot_experts: vec![12, 5, 12, 3, 5, 12],
+                sorted_mass: Vec::new(),
             }],
         };
         dup_experts.save_atomic(&path).unwrap();
@@ -2365,6 +3811,7 @@ mod tests {
             layers: vec![LayerHotset {
                 layer: 0,
                 hot_experts: hot,
+                sorted_mass: Vec::new(),
             }],
         };
 
@@ -2428,5 +3875,702 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn context_first_physical_bounds_coupon_collector_and_hotset_knee() {
+        // Host ceilings across 16 GiB and 64 GiB Macs.
+        assert_eq!(usable_uma_bytes(48 * GIB_U64, 64 * GIB_U64), 48 * GIB);
+        assert_eq!(usable_uma_bytes(20 * GIB_U64, 64 * GIB_U64), 20 * GIB);
+        let sixty_pct_64g = ((u128::from(64 * GIB_U64) * 3) / 5) as usize;
+        assert_eq!(
+            anon_vm_ceiling_bytes(48 * GIB_U64, 64 * GIB_U64),
+            sixty_pct_64g
+        );
+        assert_eq!(anon_vm_ceiling_bytes(20 * GIB_U64, 64 * GIB_U64), 20 * GIB);
+        assert_eq!(os_reserve_bytes(16 * GIB_U64), 2 * GIB_U64);
+        assert_eq!(os_reserve_bytes(64 * GIB_U64), (64 * GIB_U64) / 10);
+        let safe_16g = safe_uma_budget_bytes(
+            12 * GIB_U64,
+            16 * GIB_U64,
+            DEFAULT_PLANNER_SCRATCH_RESERVE_BYTES,
+        );
+        assert_eq!(safe_16g, 12 * GIB - 2 * GIB - 512 * MIB);
+
+        // Coupon-collector exact matches against spec geometry:
+        // Qwen4-35B-A3B: E=256, k=8, W=16 -> S=102; Decision W=1 -> S=8.
+        assert_eq!(coupon_collector_burst_slots(256, 8, 1), 8);
+        assert_eq!(coupon_collector_burst_slots(256, 8, 16), 102);
+        // Hy4-flash: E=512, k=16, W=16 -> S=204.
+        assert_eq!(coupon_collector_burst_slots(512, 16, 16), 204);
+        // Boundary clamps: W=0 -> k, huge W -> E, k >= E -> E.
+        assert_eq!(coupon_collector_burst_slots(64, 4, 0), 4);
+        assert_eq!(coupon_collector_burst_slots(64, 4, 100_000), 64);
+        assert_eq!(coupon_collector_burst_slots(8, 8, 16), 8);
+
+        assert_eq!(MoeStepWorkload::Decision.step_width(), 1);
+        assert_eq!(
+            MoeStepWorkload::SpeculativeGeneration { max_spec_width: 16 }.step_width(),
+            16
+        );
+        assert_eq!(
+            MoeStepWorkload::Generation { concurrency: 4 }.step_width(),
+            4
+        );
+        assert_eq!(
+            MoeStepWorkload::Generation { concurrency: 0 }.step_width(),
+            1
+        );
+
+        let qwen4_specs = uniform_specs(40, 256, 8, 1_769_472);
+        let b_min = moe_min_working_set_bytes(&qwen4_specs, 0).unwrap();
+        assert_eq!(b_min, 40 * 8 * 1_769_472);
+        let b_sustain_dec = moe_burst_working_set_bytes(&qwen4_specs, 0, 1).unwrap();
+        assert_eq!(b_sustain_dec, b_min);
+        let b_sustain_spec = moe_burst_working_set_bytes(&qwen4_specs, 0, 16).unwrap();
+        assert_eq!(b_sustain_spec, 40 * 102 * 1_769_472);
+
+        // Empirical hotset mass-knee override: concentrated hotset where top 16 experts
+        // hold 99.9% of mass yields far fewer slots than coupon-collector 102.
+        let mut peaked_mass = vec![0.0f32; 256];
+        for m in &mut peaked_mass[..16] {
+            *m = 8.0 * 0.999 / 16.0;
+        }
+        for m in &mut peaked_mass[16..] {
+            *m = 8.0 * 0.001 / 240.0;
+        }
+        let peaked_profile = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: "sha-q4".to_string(),
+            num_layers: 40,
+            num_experts: 256,
+            layers: (0..40)
+                .map(|layer| LayerHotset {
+                    layer,
+                    hot_experts: (0..16).collect(),
+                    sorted_mass: peaked_mass.clone(),
+                })
+                .collect(),
+        };
+        let knee = HotsetKneeInputs {
+            profile: &peaked_profile,
+            trunk_bytes: 3 * GIB,
+            uma_bandwidth_bytes_per_sec: 546.0e9,
+            nvme_bandwidth_bytes_per_sec: 6.0e9,
+        };
+        let knee_slots = hotset_mass_knee_slots(&qwen4_specs, knee).expect("valid hotset knee");
+        assert_eq!(knee_slots.len(), 40);
+        assert!(
+            knee_slots.iter().all(|&s| (8..=20).contains(&s)),
+            "peaked hotset knee should cluster near top 16 experts, got {knee_slots:?}"
+        );
+        let b_sustain_hotset =
+            moe_sustain_working_set_bytes(&qwen4_specs, 0, 16, Some(knee)).unwrap();
+        assert!(b_sustain_hotset < b_sustain_spec);
+
+        // Invalid bandwidth or empty v1 sorted_mass falls back cleanly to coupon-collector.
+        let bad_bw = HotsetKneeInputs {
+            uma_bandwidth_bytes_per_sec: 0.0,
+            ..knee
+        };
+        assert!(hotset_mass_knee_slots(&qwen4_specs, bad_bw).is_none());
+        assert_eq!(
+            moe_sustain_working_set_bytes(&qwen4_specs, 0, 16, Some(bad_bw)).unwrap(),
+            b_sustain_spec
+        );
+    }
+
+    #[test]
+    fn context_first_default_lazy_auto_coresidency_and_auto_cap() {
+        // 64 GiB Mac, Qwen4-like 40L x 256E x 1.7 MiB (~16.9 GiB routed), 6 GiB non-expert.
+        let specs = uniform_specs(40, 256, 8, 1_769_472);
+        let routed_total = 40 * 256 * 1_769_472;
+        let b_min = moe_min_working_set_bytes(&specs, 0).unwrap();
+
+        // 1. Default Auto on ample 64 GiB UMA stays Streamed in Identity-Slot Mode (slot_count == E).
+        let auto_single = plan_moe_residency_context_first(&ContextFirstResidencyInputs::new(
+            48 * GIB_U64,
+            64 * GIB_U64,
+            6 * GIB,
+            0,
+            specs.clone(),
+            ExpertResidencyPolicy::Auto,
+        ))
+        .expect("ample 64 GiB Auto plans default-lazy Identity-Slot Streamed");
+        assert!(auto_single.is_streamed());
+        assert!(auto_single.is_identity_full_capacity());
+        assert_eq!(auto_single.layer_slots, vec![256; 40]);
+        assert_eq!(auto_single.total_pool_bytes, routed_total);
+
+        // 2. Multi-model co-residency (N_eff = 2): caps Auto expansion to
+        //    min(B_routed, max(B_moe_sustain, min(B_safe, B_anon_ceil) / 2 - B_non_moe)).
+        let co_res = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                6 * GIB,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::Auto,
+            )
+            .with_co_resident_models(2)
+            .with_burst_step_width(16),
+        )
+        .expect("co-resident N=2 plans cleanly");
+        assert!(co_res.is_streamed());
+        assert!(!co_res.is_identity_full_capacity());
+        let sixty_pct_64g = anon_vm_ceiling_bytes(48 * GIB_U64, 64 * GIB_U64);
+        let per_model_cap = (sixty_pct_64g / 2) - 6 * GIB;
+        assert!(
+            co_res.total_streamed_bytes() <= per_model_cap,
+            "co-resident pool ({}) must stay <= half of 60% anon ceiling minus non-expert ({per_model_cap})",
+            co_res.total_streamed_bytes()
+        );
+        assert!(co_res.total_streamed_bytes() < auto_single.total_streamed_bytes());
+
+        // 3. auto_expert_pool_cap_bytes clamps Auto without altering ForceResident or CappedBytes.
+        let explicit_auto_cap = 4 * GIB;
+        let auto_capped = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                6 * GIB,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::Auto,
+            )
+            .with_auto_expert_pool_cap_bytes(Some(explicit_auto_cap)),
+        )
+        .expect("auto cap clamps cleanly");
+        assert!(auto_capped.is_streamed());
+        assert!(auto_capped.total_streamed_bytes() <= explicit_auto_cap);
+        assert!(explicit_auto_cap - auto_capped.total_streamed_bytes() < 1_769_472);
+
+        // Sub-floor auto cap clamps at B_moe_min while headroom suffices.
+        let auto_tiny_cap = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                6 * GIB,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::Auto,
+            )
+            .with_auto_expert_pool_cap_bytes(Some(1)),
+        )
+        .expect("sub-floor auto cap floors at B_moe_min");
+        assert_eq!(auto_tiny_cap.total_streamed_bytes(), b_min);
+        assert_eq!(auto_tiny_cap.layer_slots, vec![8; 40]);
+
+        // ForceResident ignores auto_expert_pool_cap_bytes and co_resident_models.
+        let forced = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                6 * GIB,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::ForceResident,
+            )
+            .with_auto_expert_pool_cap_bytes(Some(2 * GIB))
+            .with_co_resident_models(4),
+        )
+        .expect("ForceResident bypasses caps");
+        assert_eq!(forced.mode, ExpertResidencyMode::FullResident);
+        assert!(!forced.is_streamed());
+        assert_eq!(forced.layer_slots, vec![256; 40]);
+
+        // CappedBytes ignores auto_expert_pool_cap_bytes and co_resident_models.
+        let capped = plan_moe_residency_context_first(
+            &ContextFirstResidencyInputs::new(
+                48 * GIB_U64,
+                64 * GIB_U64,
+                6 * GIB,
+                0,
+                specs.clone(),
+                ExpertResidencyPolicy::CappedBytes(8 * GIB),
+            )
+            .with_auto_expert_pool_cap_bytes(Some(2 * GIB))
+            .with_co_resident_models(4),
+        )
+        .expect("CappedBytes ignores auto cap");
+        assert!(capped.is_streamed());
+        assert!(
+            capped.total_streamed_bytes() > 7 * GIB && capped.total_streamed_bytes() <= 8 * GIB
+        );
+
+        // Insufficient UMA under 60% ceiling fails fast.
+        let oom = plan_moe_residency_context_first(&ContextFirstResidencyInputs::new(
+            12 * GIB_U64,
+            16 * GIB_U64,
+            9 * GIB + 300 * MIB,
+            0,
+            specs,
+            ExpertResidencyPolicy::Auto,
+        ));
+        assert!(matches!(oom, Err(MoeCacheError::InsufficientUma { .. })));
+    }
+
+    #[test]
+    fn identity_slot_mode_invariants_tail_completion_and_rollback() {
+        let mut cache = MoeLayerCache::new(16, 16).expect("identity cache");
+        assert!(cache.is_identity_mode());
+        assert!(!cache.is_fully_resident());
+
+        // seed_probation MUST bind dst_slot == expert_id even when seeded out of order.
+        assert_eq!(cache.seed_probation(15).unwrap(), Some(15));
+        assert_eq!(cache.seed_probation(7).unwrap(), Some(7));
+        assert_eq!(cache.seed_probation(0).unwrap(), Some(0));
+        assert_eq!(cache.seed_probation(7).unwrap(), None);
+        assert_eq!(cache.resident_count(), 3);
+        assert_cache_invariants(&cache);
+
+        // claim_lookahead_probation MUST bind dst_slot == expert_id and respect limit.
+        let claim = cache.claim_lookahead_probation(&[12, 7, 3, 9, 3], 2);
+        assert_eq!(claim.loads, vec![(12, 12), (3, 3)]);
+        assert_eq!(cache.resident_count(), 5);
+        assert_cache_invariants(&cache);
+
+        // Simulate failed lookahead DMA rollback.
+        assert_eq!(cache.rollback_unverified_pairs(&claim.loads), 2);
+        assert_eq!(cache.resident_count(), 3);
+        assert_eq!(cache.slot_of(12), None);
+        assert_eq!(cache.slot_of(3), None);
+        assert_cache_invariants(&cache);
+
+        // Step 1: 7 misses [1, 2, 3, 4, 5, 6, 8] -> resident becomes 10, remaining = 6 > top_k=4.
+        // Must NOT trigger tail completion yet, and all 7 misses load at dst_slot == eid in 1 wave.
+        let w1 = cache
+            .plan_step_waves_with_phase(
+                &[0, 1, 2, 3, 4, 5, 6, 8],
+                2,
+                4,
+                1,
+                StepPhase::DecodeOrVerify,
+            )
+            .unwrap();
+        assert_eq!(w1.len(), 2);
+        assert!(w1[0].loads.is_empty());
+        assert_eq!(w1[0].active_pairs, vec![(0, 0)]);
+        assert_eq!(
+            w1[1].loads,
+            vec![(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (8, 8)]
+        );
+        assert_eq!(w1[1].active_pairs, w1[1].loads);
+        assert_eq!(cache.resident_count(), 10);
+        assert!(!cache.is_fully_resident());
+        assert_cache_invariants(&cache);
+        cache.advance_completed_epoch(w1.last().unwrap().wave_epoch);
+
+        // Step 2: 2 misses [9, 10] with top_k=4 -> remaining = 16 - (10 + 2) = 4 <= top_k (4)!
+        // Must trigger single-wave tail completion appending [11, 12, 13, 14] into `loads`
+        // at dst_slot == eid while keeping `active_pairs` strictly to [9, 10].
+        let w2 = cache
+            .plan_step_waves_with_phase(&[0, 7, 9, 10], 1, 4, 3, StepPhase::DecodeOrVerify)
+            .unwrap();
+        assert_eq!(w2.len(), 2);
+        assert_eq!(w2[0].active_pairs, vec![(0, 0), (7, 7)]);
+        assert_eq!(
+            w2[1].loads,
+            vec![(9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14)]
+        );
+        assert_eq!(w2[1].active_pairs, vec![(9, 9), (10, 10)]);
+        assert!(cache.is_fully_resident());
+        assert_cache_invariants(&cache);
+
+        // Simulate MTLIOCommandQueue failure on Wave 1: rollback reverts both routed misses
+        // and piggybacked tail experts so layer does NOT falsely appear fully resident.
+        let failed_eids: Vec<u32> = w2[1].loads.iter().map(|&(e, _)| e).collect();
+        assert_eq!(cache.rollback_unverified_loads(&failed_eids), 6);
+        assert!(!cache.is_fully_resident());
+        assert_eq!(cache.resident_count(), 10);
+        for &eid in &failed_eids {
+            assert_eq!(cache.slot_of(eid), None);
+        }
+        assert_cache_invariants(&cache);
+    }
+
+    #[test]
+    fn final_prefill_chunk_tail_row_ordering_preserves_protected_and_tail_experts() {
+        let mut cache = MoeLayerCache::new(64, 16).unwrap();
+        let mut ep = 1u64;
+
+        // Warm 4 hot decode experts [0, 1, 2, 3] into Protected.
+        for _ in 0..3 {
+            let w = cache
+                .plan_step_waves_with_phase(&[0, 1, 2, 3], 1, 4, ep, StepPhase::DecodeOrVerify)
+                .unwrap();
+            ep = w.last().unwrap().wave_epoch + 1;
+            cache.advance_completed_epoch(ep - 1);
+        }
+        for eid in 0..4 {
+            assert!(cache.is_protected(eid));
+        }
+
+        // Seed Probation expert 5 that will be a Wave-0 hit inside W_tail!
+        assert!(cache.seed_probation(5).unwrap().is_some());
+        assert!(!cache.is_protected(5));
+
+        // FinalPrefillChunk: num_tokens = 12, top_k = 4, U_prob = 16 - 4 = 12 -> W_tail = 3 rows (rows 9, 10, 11).
+        // Rows 0..9: non-tail misses 10..45 (with expert 12 appearing repeatedly to test freq tiebreak).
+        // Rows 9..12 (tail): Wave-0 hit 5 + tail misses [50, 51, 52, 53, 54, 55, 56, 57].
+        let mut topk_ids = Vec::with_capacity(12 * 4);
+        for row in 0..9u32 {
+            let base = 10 + row * 3;
+            topk_ids.extend_from_slice(&[base, base + 1, base + 2, if row < 4 { 12 } else { 0 }]);
+        }
+        // Tail rows 9, 10, 11:
+        topk_ids.extend_from_slice(&[5, 50, 51, 52]);
+        topk_ids.extend_from_slice(&[0, 53, 54, 55]);
+        topk_ids.extend_from_slice(&[1, 56, 57, 50]);
+
+        let waves = cache
+            .plan_step_waves_with_phase(&topk_ids, 12, 4, ep, StepPhase::FinalPrefillChunk)
+            .unwrap();
+        assert!(waves.len() >= 3);
+        assert_cache_invariants(&cache);
+
+        // Verify every assignment in topk_ids is covered exactly once and active_pairs are sorted.
+        let mut covered = vec![0usize; topk_ids.len()];
+        for w in &waves {
+            assert!(w.active_pairs.windows(2).all(|p| p[0].0 < p[1].0));
+            let (slots, _) = w.remap_topk_ids(&topk_ids, 64);
+            for (i, &s) in slots.iter().enumerate() {
+                if s != SLOT_ABSENT {
+                    covered[i] += 1;
+                }
+            }
+        }
+        assert!(covered.iter().all(|&c| c == 1));
+
+        // 1. All 4 Protected decode experts MUST remain resident and Protected.
+        for eid in 0..4 {
+            assert!(cache.is_protected(eid), "Protected expert {eid} evicted!");
+        }
+        // 2. Wave-0 tail hit (expert 5) MUST remain resident in Probation with refreshed last_touch.
+        let slot5 = cache
+            .slot_of(5)
+            .expect("Wave-0 tail hit expert 5 must survive FinalPrefillChunk");
+        assert!(!cache.is_protected(5));
+        assert!(cache.meta[slot5 as usize].last_touch > 0);
+
+        // 3. All 8 tail misses [50..57] MUST remain resident in Probation for Decode Token 1!
+        for tail_eid in 50u32..=57 {
+            assert!(
+                cache.slot_of(tail_eid).is_some(),
+                "prompt-tail expert {tail_eid} must stay resident after FinalPrefillChunk"
+            );
+            assert!(!cache.is_protected(tail_eid));
+        }
+
+        // Contrast: IntermediatePrefillScan sorts misses by expert_id, so low-numbered prompt-tail
+        // experts [6, 7, 8, 9] would be evicted by high-numbered non-tail experts [40..55].
+        let mut scan_cache = MoeLayerCache::new(64, 8).unwrap();
+        let mut scan_topk = Vec::new();
+        for row in 0..6u32 {
+            let b = 20 + row * 4;
+            scan_topk.extend_from_slice(&[b, b + 1, b + 2, b + 3]);
+        }
+        scan_topk.extend_from_slice(&[6, 7, 8, 9]); // low-ID prompt tail!
+        let _ = scan_cache
+            .plan_step_waves_with_phase(&scan_topk, 7, 4, 1, StepPhase::IntermediatePrefillScan)
+            .unwrap();
+        assert!(
+            scan_cache.slot_of(6).is_none(),
+            "IntermediatePrefillScan evicts low-ID tail expert"
+        );
+
+        let mut final_cache = MoeLayerCache::new(64, 8).unwrap();
+        let _ = final_cache
+            .plan_step_waves_with_phase(&scan_topk, 7, 4, 1, StepPhase::FinalPrefillChunk)
+            .unwrap();
+        for tail_eid in 6u32..=9 {
+            assert!(
+                final_cache.slot_of(tail_eid).is_some(),
+                "FinalPrefillChunk keeps low-ID prompt-tail expert {tail_eid} resident"
+            );
+        }
+    }
+
+    #[test]
+    fn lookahead_probation_claim_rules_last_touch_zero_and_rollback() {
+        let mut cache = MoeLayerCache::new(32, 6).unwrap();
+
+        // Warm 2 Protected experts [0, 1] (protected_limit = 4).
+        for ep in 1..=2 {
+            let _ = cache
+                .plan_step_waves_with_phase(&[0, 1], 1, 2, ep, StepPhase::DecodeOrVerify)
+                .unwrap();
+            cache.advance_completed_epoch(ep);
+        }
+        assert!(cache.is_protected(0));
+        assert!(cache.is_protected(1));
+
+        // Load 2 Probation experts [2, 3] and keep them pinned at epoch 3 (completed=2).
+        let _ = cache
+            .plan_step_waves_with_phase(&[2, 3], 1, 2, 3, StepPhase::IntermediatePrefillScan)
+            .unwrap();
+        // Now 2 slots are Protected (0,1), 2 slots are pinned Probation (2,3), 2 slots are FREE!
+
+        // Claim lookahead for [0 (already resident), 99 (oob), 10, 11, 12, 10 (dup)] with limit=4:
+        // Only the 2 free unpinned slots are eligible!
+        let claim1 = cache.claim_lookahead_probation(&[0, 99, 10, 11, 12, 10], 4);
+        assert_eq!(claim1.len(), 2);
+        assert_eq!(claim1.expert_ids(), vec![10, 11]);
+        for &(eid, slot) in claim1.loads() {
+            assert_eq!(cache.slot_of(eid), Some(slot));
+            assert!(!cache.is_protected(eid));
+            assert_eq!(cache.meta[slot as usize].freq, 0);
+            assert_eq!(cache.meta[slot as usize].last_touch, 0);
+            assert_eq!(cache.pin_epoch[slot as usize], 0);
+        }
+        // Protected [0, 1] and pinned [2, 3] remain untouched.
+        assert!(cache.is_protected(0) && cache.is_protected(1));
+        assert!(cache.slot_of(2).is_some() && cache.slot_of(3).is_some());
+        assert_cache_invariants(&cache);
+
+        // False-positive lookahead [10, 11] (last_touch=0) must be evicted BEFORE
+        // genuinely used Probation [2, 3] (last_touch >= 1) once [2, 3] unpin!
+        cache.advance_completed_epoch(3);
+        let w = cache
+            .plan_step_waves_with_phase(&[10, 20], 1, 2, 4, StepPhase::IntermediatePrefillScan)
+            .unwrap();
+        // 10 was a TRUE positive hit -> Wave 0 hit, refreshed last_touch > 0!
+        // 20 is a miss -> Wave 1 evicts false-positive 11 (last_touch == 0), NOT 2 or 3!
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].active_pairs.len(), 1);
+        assert_eq!(w[0].active_pairs[0].0, 10);
+        assert!(
+            cache.slot_of(11).is_none(),
+            "false-positive 11 evicted first"
+        );
+        assert!(cache.slot_of(10).is_some(), "true-positive 10 survived");
+        assert!(cache.slot_of(2).is_some() && cache.slot_of(3).is_some());
+        assert!(cache.meta[cache.slot_of(10).unwrap() as usize].last_touch > 0);
+        assert_cache_invariants(&cache);
+
+        // Also ensure freq > 0 Probation slots are never evicted by lookahead.
+        cache.advance_completed_epoch(w.last().unwrap().wave_epoch);
+        let slot2 = cache.slot_of(2).unwrap() as usize;
+        let slot3 = cache.slot_of(3).unwrap() as usize;
+        let slot10 = cache.slot_of(10).unwrap() as usize;
+        cache.meta[slot2].freq = 1;
+        cache.meta[slot3].freq = 1;
+        cache.meta[slot10].freq = 1;
+        // Only slot holding expert 20 has tier=Probation, freq=0, unpinned -> limit=4 claims at most 1!
+        let claim2 = cache.claim_lookahead_probation(&[21, 22, 23, 24], 4);
+        assert_eq!(claim2.expert_ids(), vec![21]);
+        assert!(
+            cache.slot_of(2).is_some() && cache.slot_of(3).is_some() && cache.slot_of(10).is_some()
+        );
+        assert_eq!(cache.rollback_unverified_pairs(&claim2.loads), 1);
+        assert_eq!(cache.slot_of(21), None);
+        assert_cache_invariants(&cache);
+    }
+
+    #[test]
+    fn hotset_v2_sorted_mass_concave_water_filling_and_fail_open_controls() {
+        let base =
+            std::env::temp_dir().join(format!("genie-hotset-v2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join(EXPERT_HOTSET_FILENAME);
+
+        // 1. Export full E-length normalized descending sorted_mass from MoeLayerCache.
+        let mut c0 = MoeLayerCache::new(8, 4).unwrap();
+        let mut c1 = MoeLayerCache::new(8, 4).unwrap();
+        // Layer 0: heavily concentrated on experts 0 and 1 (top_k = 2).
+        for ep in 1..=10 {
+            let _ = c0
+                .plan_step_waves_with_phase(&[0, 1], 1, 2, ep, StepPhase::DecodeOrVerify)
+                .unwrap();
+            c0.advance_completed_epoch(ep);
+        }
+        // Layer 1: uniform across all 8 experts (top_k = 2).
+        let _ = c1
+            .plan_step_waves_with_phase(
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                4,
+                2,
+                1,
+                StepPhase::DecodeOrVerify,
+            )
+            .unwrap();
+        let lh0 = c0.export_layer_hotset(0, 2);
+        assert_eq!(lh0.sorted_mass.len(), 8);
+        assert!((lh0.sorted_mass[0] - 1.0).abs() < 1e-5);
+        assert!((lh0.sorted_mass[1] - 1.0).abs() < 1e-5);
+        assert!(lh0.sorted_mass[2..].iter().all(|&v| v == 0.0));
+
+        let lh1 = c1.export_layer_hotset(1, 2);
+        assert_eq!(lh1.sorted_mass.len(), 8);
+        assert!(lh1.sorted_mass.iter().all(|&v| (v - 0.25).abs() < 1e-5));
+
+        let profile_v2 = ExpertHotsetProfile::from_caches_with_top_k("sha-v2", &[c0, c1], &[2, 2]);
+        assert_eq!(profile_v2.version, 2);
+        profile_v2.save_atomic(&path).unwrap();
+        let loaded_v2 = ExpertHotsetProfile::load_validated_with_top_k(&path, "sha-v2", 2, 8, 2)
+            .expect("v2 profile roundtrips cleanly");
+        assert_eq!(loaded_v2, profile_v2);
+
+        // 2. Concave marginal-miss-bytes water-filling allocates extra slots to Layer 1
+        //    (which still has pi = 0.25 at slot 2..7) rather than Layer 0 (already 0.0 miss mass after top_k=2)!
+        let specs = uniform_specs(2, 8, 2, MIB);
+        let budget = 8 * MIB; // 4 baseline slots (2 each) + 4 extra slots
+        let concave_slots = distribute_layer_slots_with_hotset(&specs, budget, Some(&loaded_v2));
+        let uniform_slots = distribute_layer_slots(&specs, budget);
+        assert_eq!(uniform_slots, vec![4, 4]);
+        assert_eq!(concave_slots, vec![2, 6]);
+
+        // Under ample budget covering all 16 slots, trailing zeros in Layer 0 still fill to 8 each!
+        let full_slots = distribute_layer_slots_with_hotset(&specs, 16 * MIB, Some(&loaded_v2));
+        assert_eq!(full_slots, vec![8, 8]);
+
+        // 3. Backward-compatible v1 JSON (version=1, no sorted_mass field) loads cleanly
+        //    and degrades identically to distribute_layer_slots.
+        let v1_json = r#"{
+            "version": 1,
+            "weights_digest": "sha-v2",
+            "num_layers": 2,
+            "num_experts": 8,
+            "layers": [
+                { "layer": 0, "hot_experts": [0, 1] },
+                { "layer": 1, "hot_experts": [2, 3] }
+            ]
+        }"#;
+        std::fs::write(&path, v1_json).unwrap();
+        let loaded_v1 = ExpertHotsetProfile::load_validated_with_top_k(&path, "sha-v2", 2, 8, 2)
+            .expect("v1 JSON must load cleanly");
+        assert_eq!(loaded_v1.version, 1);
+        assert!(loaded_v1.layers.iter().all(|l| l.sorted_mass.is_empty()));
+        assert_eq!(
+            distribute_layer_slots_with_hotset(&specs, budget, Some(&loaded_v1)),
+            uniform_slots
+        );
+        assert_eq!(
+            distribute_layer_slots_with_hotset(&specs, budget, None),
+            uniform_slots
+        );
+
+        // 4. Fail-open negative controls on sorted_mass and schema version.
+        let bad_cases = [
+            // version 0
+            r#"{"version":0,"weights_digest":"sha-v2","num_layers":1,"num_experts":4,"layers":[]}"#,
+            // version 3
+            r#"{"version":3,"weights_digest":"sha-v2","num_layers":1,"num_experts":4,"layers":[]}"#,
+            // negative probability
+            r#"{"version":2,"weights_digest":"sha-v2","num_layers":1,"num_experts":4,"layers":[{"layer":0,"hot_experts":[0],"sorted_mass":[0.5,0.2,0.0,-0.01]}]}"#,
+            // probability > 1.0 + 1e-4
+            r#"{"version":2,"weights_digest":"sha-v2","num_layers":1,"num_experts":4,"layers":[{"layer":0,"hot_experts":[0],"sorted_mass":[1.01,0.5,0.0,0.0]}]}"#,
+            // unsorted sorted_mass
+            r#"{"version":2,"weights_digest":"sha-v2","num_layers":1,"num_experts":4,"layers":[{"layer":0,"hot_experts":[0],"sorted_mass":[0.4,0.5,0.1,0.0]}]}"#,
+            // wrong length (3 != 4)
+            r#"{"version":2,"weights_digest":"sha-v2","num_layers":1,"num_experts":4,"layers":[{"layer":0,"hot_experts":[0],"sorted_mass":[0.5,0.3,0.2]}]}"#,
+            // sum > top_k (2.0) + 1e-2 -> sum = 2.5
+            r#"{"version":2,"weights_digest":"sha-v2","num_layers":1,"num_experts":4,"layers":[{"layer":0,"hot_experts":[0],"sorted_mass":[0.8,0.7,0.6,0.4]}]}"#,
+        ];
+        for (idx, payload) in bad_cases.iter().enumerate() {
+            std::fs::write(&path, payload).unwrap();
+            assert!(
+                ExpertHotsetProfile::load_validated_with_top_k(&path, "sha-v2", 1, 4, 2).is_none(),
+                "negative control #{idx} must fail open"
+            );
+        }
+
+        // Direct in-memory NaN / Inf checks on validator helper.
+        assert!(!is_valid_sorted_mass(
+            &[f32::NAN, 0.5, 0.0, 0.0],
+            4,
+            Some(2)
+        ));
+        assert!(!is_valid_sorted_mass(
+            &[f32::INFINITY, 0.5, 0.0, 0.0],
+            4,
+            Some(2)
+        ));
+        assert!(!is_valid_sorted_mass(
+            &[0.5, f32::NEG_INFINITY, 0.0, 0.0],
+            4,
+            Some(2)
+        ));
+
+        // 5. Oversized (> 64 MiB) sparse file negative control must fail open without OOM.
+        let oversized_path = base.join("oversized-hotset.json");
+        {
+            let file = std::fs::File::create(&oversized_path).unwrap();
+            file.set_len(MAX_HOTSET_FILE_BYTES + 1).unwrap();
+        }
+        assert!(
+            ExpertHotsetProfile::load_validated_with_top_k(&oversized_path, "sha-v2", 1, 4, 2)
+                .is_none(),
+            "oversized (> 64 MiB) hotset file must fail open"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn identity_slot_tail_completion_fires_on_100_percent_hit_step() {
+        // Seed 6 of 8 experts via probation (leaving 2 <= top_k = 2 absent).
+        // A 100%-hit step must still emit the 2 tail loads at dst_slot = eid
+        // so the layer reaches full residency instead of stalling unpromoted.
+        let mut cache = MoeLayerCache::new(8, 8).unwrap();
+        for eid in 0..6u32 {
+            assert_eq!(cache.seed_probation(eid).unwrap(), Some(eid));
+        }
+        assert!(!cache.is_fully_resident());
+
+        let waves = cache
+            .plan_step_waves_with_phase(&[0, 1], 1, 2, 1, StepPhase::DecodeOrVerify)
+            .unwrap();
+        assert_eq!(waves.len(), 1);
+        assert_eq!(waves[0].active_pairs, vec![(0, 0), (1, 1)]);
+        assert_eq!(waves[0].loads, vec![(6, 6), (7, 7)]);
+        assert!(!waves[0].requires_fence_before_load);
+        assert_eq!(waves[0].wait_epoch, 0);
+        assert!(cache.is_fully_resident());
+    }
+
+    #[test]
+    fn slot_distributors_handle_unvalidated_specs_without_panicking() {
+        let bad_specs = vec![
+            LayerExpertSpec {
+                num_experts: 2,
+                top_k: 4, // invalid: top_k > num_experts
+                bytes_per_expert: 0,
+                visit_weight: 0,
+            },
+            LayerExpertSpec {
+                num_experts: 4,
+                top_k: 2,
+                bytes_per_expert: MIB,
+                visit_weight: 1,
+            },
+        ];
+        assert_eq!(distribute_layer_slots(&bad_specs, 10 * MIB), vec![2, 4]);
+        let profile = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: "d".to_string(),
+            num_layers: 2,
+            num_experts: 4,
+            layers: vec![LayerHotset {
+                layer: 1,
+                hot_experts: vec![0, 1, 2, 3],
+                sorted_mass: vec![0.9, 0.7, 0.3, 0.1],
+            }],
+        };
+        assert_eq!(
+            distribute_layer_slots_with_hotset(&bad_specs, 10 * MIB, Some(&profile)),
+            vec![2, 4]
+        );
+        assert!(hotset_mass_knee_slots(
+            &bad_specs,
+            HotsetKneeInputs {
+                profile: &profile,
+                trunk_bytes: MIB,
+                uma_bandwidth_bytes_per_sec: 400e9,
+                nvme_bandwidth_bytes_per_sec: 6e9,
+            }
+        )
+        .is_none());
     }
 }

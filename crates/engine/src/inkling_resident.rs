@@ -17741,6 +17741,7 @@ mod tests {
                 .map(|layer| LayerHotset {
                     layer,
                     hot_experts: vec![0, 1],
+                    sorted_mass: Vec::new(),
                 })
                 .collect(),
         };
