@@ -17864,7 +17864,7 @@ mod tests {
 
     #[test]
     fn default_moe_q4_fp16_m128_cut_is_invariant_across_pool_slot_counts() {
-        // On Clef-2 / Qwen4-35B-A3B (`E = 256, top_k = 8, inter = 512`), `w13_gx = 16 <= 16`.
+        // On narrow-intermediate sparse MoE (`E = 256, top_k = 8, inter = 512`), `w13_gx = 16 <= 16`.
         // At `M = 158`, layer-wide `total_assign = 1264 < 256 * 24 = 6144`, so `FullResident`
         // disables `m128` (`u32::MAX`). Computing the cutoff from `logical_num_experts = 256`
         // keeps `m128` off regardless of pool slot count; using a tiny `slot_count = 8` without
