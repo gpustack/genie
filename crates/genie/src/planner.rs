@@ -1393,7 +1393,7 @@ pub fn plan_runtime(
     } else {
         safe_budget
     };
-    let phase1_budget = if n_eff >= 2 {
+    let phase1_budget = if is_auto_streamed && n_eff >= 2 {
         (base_budget / n_eff_u64).saturating_sub(SCRATCH_RESERVE_BYTES)
     } else {
         base_budget
@@ -6494,6 +6494,31 @@ mod tests {
         assert!(
             p_clef_co2_fixed.estimated_peak_uma_bytes
                 <= hosts[3].safe_budget_bytes() / 2 + SCRATCH_RESERVE_BYTES
+        );
+
+        // Dense (non-MoE) models must NOT have their Phase-1 budget halved under
+        // `--max-loaded-models 2` (ModelManager evicts idle dense models on demand
+        // rather than starving a 30B dense model down to 1024 context).
+        let mut dense_30b = qwen4_gen.clone();
+        dense_30b.architecture = ModelArchitecture::Qwen35;
+        dense_30b.resident_weight_bytes = 18 * GIB;
+        dense_30b.routed_expert_weight_bytes = None;
+        dense_30b.non_expert_weight_bytes = None;
+        dense_30b.moe_layer_specs.clear();
+        let p_dense_co2 = plan_runtime(
+            &hosts[3],
+            &dense_30b,
+            &PlannerConstraints {
+                kv_format: Some(KvFormat::Int8),
+                concurrency: Some(4),
+                max_loaded_models: MaxLoadedModels::Fixed(2),
+                attached_model_count: 4,
+                ..PlannerConstraints::default()
+            },
+        );
+        assert_eq!(
+            p_dense_co2.context, DEFAULT_TARGET_CONTEXT,
+            "dense 30B model must keep full 256K context under --max-loaded-models 2"
         );
 
         // 6. ForceResident (--no-expert-streaming) & CappedBytes (GENIE_EXPERT_CACHE_BYTES):
