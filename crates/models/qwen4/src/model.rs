@@ -22032,11 +22032,10 @@ impl StreamedSharedPlan {
 }
 
 fn prefill_lookahead_enabled() -> bool {
-    std::env::var(PREFILL_LOOKAHEAD_ENV)
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        != Some("0")
+    std::env::var(PREFILL_LOOKAHEAD_ENV).ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+    })
 }
 
 fn push_projection_dma_ops<'a>(
@@ -25125,10 +25124,10 @@ mod tests {
             .unwrap();
         let vocab = ref_model.text_config().vocab_size;
 
-        // 1. Enabled lookahead (`GENIE_MOE_PREFILL_LOOKAHEAD` unset).
+        // 1. Enabled lookahead (`GENIE_MOE_PREFILL_LOOKAHEAD=1`).
         let prev_la = std::env::var(PREFILL_LOOKAHEAD_ENV).ok();
         let _guard_la = EnvGuard(PREFILL_LOOKAHEAD_ENV, prev_la);
-        std::env::remove_var(PREFILL_LOOKAHEAD_ENV);
+        std::env::set_var(PREFILL_LOOKAHEAD_ENV, "1");
 
         let mut model_en = Qwen4Model::open(
             &dir,
@@ -25171,8 +25170,8 @@ mod tests {
             "lookahead-enabled prefill argmax mismatch vs ForceResident"
         );
 
-        // 2. Disabled lookahead (`GENIE_MOE_PREFILL_LOOKAHEAD=0`).
-        std::env::set_var(PREFILL_LOOKAHEAD_ENV, "0");
+        // 2. Default disabled lookahead (`GENIE_MOE_PREFILL_LOOKAHEAD` unset).
+        std::env::remove_var(PREFILL_LOOKAHEAD_ENV);
         let mut model_dis = Qwen4Model::open(
             &dir,
             Qwen4RuntimeOptions::default()
@@ -25193,7 +25192,7 @@ mod tests {
                 .borrow()
                 .lookahead_submissions,
             0,
-            "GENIE_MOE_PREFILL_LOOKAHEAD=0 must suppress lookahead submissions"
+            "unset GENIE_MOE_PREFILL_LOOKAHEAD must keep lookahead disabled by default"
         );
         let last_dis = &dis_logits[(prompt.len() - 1) * vocab..];
         assert_eq!(
@@ -25203,7 +25202,7 @@ mod tests {
         );
 
         // 3. Lookahead `IoError` fault-injection rollback (MetalIoTransport path).
-        std::env::remove_var(PREFILL_LOOKAHEAD_ENV);
+        std::env::set_var(PREFILL_LOOKAHEAD_ENV, "1");
         if !is_pread {
             let mut model_fault = Qwen4Model::open(
                 &dir,

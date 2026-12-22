@@ -1776,15 +1776,14 @@ struct Inkling2PendingPrefetch {
 const PREFILL_LOOKAHEAD_ENV: &str = "GENIE_MOE_PREFILL_LOOKAHEAD";
 
 fn prefill_lookahead_enabled() -> bool {
-    match std::env::var(PREFILL_LOOKAHEAD_ENV) {
-        Ok(val) => {
+    std::env::var(PREFILL_LOOKAHEAD_ENV)
+        .ok()
+        .is_some_and(|val| {
             let trimmed = val.trim();
-            !(trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
-    }
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+        })
 }
 
 struct Inkling2MoeStreamState {

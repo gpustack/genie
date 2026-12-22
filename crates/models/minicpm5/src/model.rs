@@ -837,8 +837,13 @@ impl MiniCpm5MoeStreamState {
             return ov;
         }
         std::env::var(MOE_PREFILL_LOOKAHEAD_ENV)
-            .map(|v| v.trim() != "0")
-            .unwrap_or(true)
+            .ok()
+            .is_some_and(|v| {
+                let trimmed = v.trim();
+                trimmed == "1"
+                    || trimmed.eq_ignore_ascii_case("true")
+                    || trimmed.eq_ignore_ascii_case("on")
+            })
     }
 
     fn record_gpu_wave_time(&mut self, elapsed_secs: f64) {
