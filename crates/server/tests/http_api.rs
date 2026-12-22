@@ -2427,3 +2427,152 @@ async fn empty_boot_and_multi_model_router_dispatches_openai_and_anthropic() {
     token.cancel();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn chat_completions_without_tools_leaves_tool_call_prose_literal() {
+    let raw_prose = "Example: <tool_call>\n{\"name\":\"foo\"}\n</tool_call> and <tool_call> raw";
+
+    // Case 1: no `tools` field at all (e.g., structured-output evals or prose quoting XML).
+    let engine = FakeEngine::new();
+    engine.push_fixed(vec![
+        StreamEvent::Delta(format!("<think>plan</think>\n{raw_prose}")),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(5, 12),
+        },
+    ]);
+    let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+    let (status, body) = post_json(addr, &prose_body()).await;
+    assert_eq!(status, 200, "body={body}");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["choices"][0]["message"]["reasoning_content"], "plan");
+    assert_eq!(body["choices"][0]["message"]["content"], raw_prose);
+    assert!(body["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array")
+        .is_empty());
+    token.cancel();
+    handle.await.unwrap();
+
+    // Case 2: `tools` declared, `tool_choice: "none"`.
+    let engine = FakeEngine::new();
+    engine.push_fixed(vec![
+        StreamEvent::Delta(raw_prose.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(5, 12),
+        },
+    ]);
+    let body_none = prose_body().replacen(
+        "{",
+        &format!(
+            "{{\"tools\": [{}],\"tool_choice\":\"none\",",
+            weather_tool()
+        ),
+        1,
+    );
+    let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+    let (status, body) = post_json(addr, &body_none).await;
+    assert_eq!(status, 200, "body={body}");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["choices"][0]["message"]["content"], raw_prose);
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_completions_maps_text_only_client_engine_errors_to_400() {
+    for (kind, msg) in [
+        (
+            EngineErrorKind::PromptTooLong,
+            "prompt uses 300000 tokens, exceeding context 262144",
+        ),
+        (
+            EngineErrorKind::InvalidRequest,
+            "GenerationRequest.messages[1] answers unknown tool_call_id",
+        ),
+        (
+            EngineErrorKind::Unsupported,
+            "requested feature is not supported by this model",
+        ),
+    ] {
+        let engine = FakeEngine::new();
+        engine.push_failure_first(EngineError {
+            kind,
+            message: msg.to_string(),
+        });
+        let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+        let (status, body) = post_json(addr, &prose_body()).await;
+        assert_eq!(status, 400, "kind={kind:?} body={body}");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["param"], "messages");
+        assert!(body["error"]["message"].as_str().unwrap().contains(msg));
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    // Streaming SSE must classify client engine errors identically to non-streaming.
+    let engine = FakeEngine::new();
+    engine.push_failure_first(EngineError {
+        kind: EngineErrorKind::PromptTooLong,
+        message: "prompt uses 300000 tokens, exceeding context 262144".to_string(),
+    });
+    let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+    let mut stream = connect(addr).await;
+    stream
+        .write_all(post_bytes(&prose_body(), true).as_bytes())
+        .await
+        .unwrap();
+    let raw = read_until(&mut stream, "data: [DONE]\n\n").await;
+    let lines = data_lines(&raw);
+    let err_event: Value = lines
+        .iter()
+        .filter(|line| *line != "[DONE]")
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|val| !val["error"].is_null())
+        .unwrap_or_else(|| panic!("missing SSE error event: {raw}"));
+    assert_eq!(err_event["error"]["type"], "invalid_request_error");
+    assert_eq!(err_event["error"]["param"], "messages");
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_completions_accepts_empty_tool_result() {
+    for tool_content in [json!(""), Value::Null] {
+        let engine = FakeEngine::new();
+        engine.push_fixed(vec![
+            StreamEvent::Delta("Done.".to_string()),
+            StreamEvent::Finished {
+                reason: FinishReason::Stop,
+                usage: Usage::new(20, 2),
+            },
+        ]);
+        let (addr, token, handle) = spawn_server(engine.clone(), Limits::default()).await;
+        let req = json!({
+            "model": MODEL,
+            "enable_thinking": false,
+            "max_completion_tokens": 256,
+            "tools": [serde_json::from_str::<Value>(&weather_tool()).unwrap()],
+            "messages": [
+                {"role": "user", "content": "create dir"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": tool_content}
+            ]
+        })
+        .to_string();
+        let (status, body) = post_json(addr, &req).await;
+        assert_eq!(status, 200, "body={body}");
+        assert_eq!(body["choices"][0]["message"]["content"], "Done.");
+        token.cancel();
+        handle.await.unwrap();
+    }
+}

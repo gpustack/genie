@@ -1034,7 +1034,8 @@ fn validate_message(index: usize, message: &Message) -> Result<(), GenerationErr
         }
     }
 
-    if message.content.says_nothing()
+    if message.role != Role::Tool
+        && message.content.says_nothing()
         && message.tool_calls.is_empty()
         && message
             .reasoning_content
@@ -1043,7 +1044,9 @@ fn validate_message(index: usize, message: &Message) -> Result<(), GenerationErr
             .is_empty()
     {
         // A thinking turn with nothing else is still a turn: with thinking
-        // on, a tool round trip can carry one.
+        // on, a tool round trip can carry one. Tool results may also carry
+        // empty content (e.g. silent shell commands) and are validated below
+        // by their required `tool_call_id`.
         return Err(invalid(format!(
             "{at} has no content, no tool_calls and no reasoning_content"
         )));
@@ -1338,6 +1341,36 @@ mod tests {
             ..GenerationRequest::from_user("")
         };
         assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn an_empty_tool_result_validates() {
+        // Silent shell commands (mkdir, rm, touch) return empty tool output;
+        // the server accepts content: "" / null on tool messages, and engine
+        // validation must allow them when tool_call_id binds to an earlier call.
+        for content in [
+            Content::text(""),
+            Content::default(),
+            Content::from_parts(vec![]),
+        ] {
+            let request = GenerationRequest {
+                messages: vec![
+                    Message {
+                        role: Role::Assistant,
+                        content: Content::default(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_1".to_string(),
+                            name: "bash".to_string(),
+                            arguments: json!({"command": "mkdir -p /tmp/x"}),
+                        }],
+                        ..Default::default()
+                    },
+                    Message::tool_result_with_content("call_1", content),
+                ],
+                ..GenerationRequest::from_user("")
+            };
+            assert!(request.validate().is_ok());
+        }
     }
 
     #[test]

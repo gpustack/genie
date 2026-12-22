@@ -2205,10 +2205,11 @@ async fn start_generation(
         ));
     }
 
+    let parse_tools = !filtered_tools.is_empty() && !matches!(choice, ResolvedToolChoice::None);
     let assembler = Assembler::new(
         filtered_tools,
         choice,
-        parsers::parser_for_format(output_format, starts_in_thinking),
+        parsers::parser_for_request(output_format, starts_in_thinking, parse_tools),
     );
     let producer_cancel = cancel.clone();
     let producer_timer = timer.clone();
@@ -2604,6 +2605,21 @@ async fn collect_stream_items(
     Err(CollectedFailure::UnexpectedEnd)
 }
 
+fn chat_failure_to_api_error(
+    kind: Option<EngineErrorKind>,
+    code: &'static str,
+    message: String,
+) -> ApiError {
+    match kind {
+        Some(
+            EngineErrorKind::PromptTooLong
+            | EngineErrorKind::InvalidRequest
+            | EngineErrorKind::Unsupported,
+        ) => ApiError::invalid_value("messages", message),
+        _ => ApiError::server(code, message),
+    }
+}
+
 /// The non-streaming sink for `/v1/chat/completions`: accumulate the message, respond once.
 async fn chat_collected_response(
     receiver: tokio::sync::mpsc::Receiver<StreamItem>,
@@ -2622,9 +2638,11 @@ async fn chat_collected_response(
             );
             json_response(StatusCode::OK, body)
         }
-        Err(CollectedFailure::Failed { code, message, .. }) => {
-            error_response(&ApiError::server(code, message))
-        }
+        Err(CollectedFailure::Failed {
+            kind,
+            code,
+            message,
+        }) => error_response(&chat_failure_to_api_error(kind, code, message)),
         Err(CollectedFailure::Shutdown) => error_response(&ApiError::shutting_down()),
         Err(CollectedFailure::UnexpectedEnd) => error_response(&ApiError::internal(
             "the engine stream ended unexpectedly".to_string(),
@@ -2689,7 +2707,11 @@ impl SseMapper for ChatSseState {
                 self.include_usage.then_some(&usage),
                 Some(&timings),
             ),
-            StreamItem::Failed { code, message, .. } => protocol::stream_error_json(&message, code),
+            StreamItem::Failed {
+                kind,
+                code,
+                message,
+            } => chat_failure_to_api_error(kind, code, message).to_json(),
             StreamItem::Shutdown => {
                 protocol::stream_error_json("The server is shutting down.", "shutting_down")
             }

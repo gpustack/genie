@@ -69,6 +69,10 @@ fn trailing_prefix_hold(text: &str, markers: &[&str]) -> usize {
 pub struct QwenXmlToolParser {
     raw: String,
     thinking: bool,
+    /// Whether `<tool_call>` blocks should be parsed as tool invocations.
+    /// Disabled when no tools are offered or `tool_choice` is `none`, so
+    /// literal `<tool_call>` mentions in prose never trigger parser failures.
+    parse_tools: bool,
     /// Whether the last thing the parser produced was a call block, so the
     /// newline that closes the block is not read as prose.
     after_call: bool,
@@ -84,9 +88,17 @@ impl QwenXmlToolParser {
         Self {
             raw: String::new(),
             thinking: starts_in_thinking,
+            parse_tools: true,
             after_call: false,
             after_think: false,
         }
+    }
+
+    /// Enable or disable `<tool_call>` block parsing while preserving
+    /// `<think>...</think>` reasoning extraction.
+    pub fn with_tool_parsing(mut self, enabled: bool) -> Self {
+        self.parse_tools = enabled;
+        self
     }
 
     /// The prose the parser emits, with the newline that terminates a call
@@ -148,14 +160,24 @@ impl QwenXmlToolParser {
                     self.after_think = false;
                 }
             }
-            let next = match (self.raw.find(THINK_OPEN), self.raw.find(CALL_OPEN)) {
+            let call_open = if self.parse_tools {
+                self.raw.find(CALL_OPEN)
+            } else {
+                None
+            };
+            let next = match (self.raw.find(THINK_OPEN), call_open) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
             let Some(position) = next else {
-                let hold = trailing_prefix_hold(&self.raw, &[THINK_OPEN, CALL_OPEN]);
+                let markers: &[&str] = if self.parse_tools {
+                    &[THINK_OPEN, CALL_OPEN]
+                } else {
+                    &[THINK_OPEN]
+                };
+                let hold = trailing_prefix_hold(&self.raw, markers);
                 let cut = self.raw.len() - hold;
                 if cut > 0 {
                     let prose = self.raw[..cut].to_string();
@@ -284,7 +306,7 @@ impl NativeToolParser for QwenXmlToolParser {
             if !self.raw.is_empty() {
                 out.push(Outcome::Reasoning(std::mem::take(&mut self.raw)));
             }
-        } else if self.raw.contains(CALL_OPEN) {
+        } else if self.parse_tools && self.raw.contains(CALL_OPEN) {
             truncated = true;
         } else if !self.raw.is_empty() {
             let trailing = std::mem::take(&mut self.raw);
@@ -615,5 +637,41 @@ mod tests {
         let closed = thinking.feed("nk>\nHi").unwrap();
         assert_eq!(closed.len(), 1);
         assert!(matches!(&closed[0], Outcome::Content(text) if text == "Hi"));
+    }
+
+    #[test]
+    fn disabled_tool_parsing_streams_tool_tags_as_prose_without_truncation() {
+        let mut parser = Box::new(QwenXmlToolParser::new(true).with_tool_parsing(false));
+        let stream =
+            "plan step</think>\nSee <tool_call>\n{\"x\":1}\n</tool_call> and <tool_call> tail";
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for chunk in stream.as_bytes().chunks(3) {
+            let text = std::str::from_utf8(chunk).unwrap();
+            for outcome in parser.feed(text).unwrap() {
+                match outcome {
+                    Outcome::Reasoning(r) => reasoning.push_str(&r),
+                    Outcome::Content(c) => content.push_str(&c),
+                    Outcome::Call(call) => panic!("unexpected call: {call:?}"),
+                }
+            }
+        }
+        let (tail, truncated) = parser.finish();
+        assert!(
+            !truncated,
+            "unclosed <tool_call> must not report truncation"
+        );
+        for outcome in tail {
+            match outcome {
+                Outcome::Reasoning(r) => reasoning.push_str(&r),
+                Outcome::Content(c) => content.push_str(&c),
+                Outcome::Call(call) => panic!("unexpected trailing call: {call:?}"),
+            }
+        }
+        assert_eq!(reasoning, "plan step");
+        assert_eq!(
+            content,
+            "See <tool_call>\n{\"x\":1}\n</tool_call> and <tool_call> tail"
+        );
     }
 }
