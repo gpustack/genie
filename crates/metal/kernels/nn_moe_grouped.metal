@@ -587,15 +587,16 @@ kernel void moe_route_topk_plan_indirect_gemv_f32(device const float* logits [[b
             const float r6 = (e6 < num_e) ? row[e6] : -INFINITY;
             const float r7 = (e7 < num_e) ? row[e7] : -INFINITY;
             const float max_z = simd_max(max(max(max(r0, r1), max(r2, r3)), max(max(r4, r5), max(r6, r7))));
-            p0 = (e0 < num_e) ? exp(r0 - max_z) : 0.0f;
-            p1 = (e1 < num_e) ? exp(r1 - max_z) : 0.0f;
-            p2 = (e2 < num_e) ? exp(r2 - max_z) : 0.0f;
-            p3 = (e3 < num_e) ? exp(r3 - max_z) : 0.0f;
-            p4 = (e4 < num_e) ? exp(r4 - max_z) : 0.0f;
-            p5 = (e5 < num_e) ? exp(r5 - max_z) : 0.0f;
-            p6 = (e6 < num_e) ? exp(r6 - max_z) : 0.0f;
-            p7 = (e7 < num_e) ? exp(r7 - max_z) : 0.0f;
-            const float inv_sum = 1.0f / simd_sum(((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)));
+            p0 = (e0 < num_e) ? precise::exp(r0 - max_z) : 0.0f;
+            p1 = (e1 < num_e) ? precise::exp(r1 - max_z) : 0.0f;
+            p2 = (e2 < num_e) ? precise::exp(r2 - max_z) : 0.0f;
+            p3 = (e3 < num_e) ? precise::exp(r3 - max_z) : 0.0f;
+            p4 = (e4 < num_e) ? precise::exp(r4 - max_z) : 0.0f;
+            p5 = (e5 < num_e) ? precise::exp(r5 - max_z) : 0.0f;
+            p6 = (e6 < num_e) ? precise::exp(r6 - max_z) : 0.0f;
+            p7 = (e7 < num_e) ? precise::exp(r7 - max_z) : 0.0f;
+            const float local_sum = ((((((p0 + p1) + p2) + p3) + p4) + p5) + p6) + p7;
+            const float inv_sum = 1.0f / simd_sum(local_sum);
             if (e0 < num_e) { p0 *= inv_sum; s0 = (p.has_bias != 0u) ? (p0 + bias[e0]) : p0; }
             if (e1 < num_e) { p1 *= inv_sum; s1 = (p.has_bias != 0u) ? (p1 + bias[e1]) : p1; }
             if (e2 < num_e) { p2 *= inv_sum; s2 = (p.has_bias != 0u) ? (p2 + bias[e2]) : p2; }
@@ -6590,7 +6591,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
                 const uint eid = s * 32u + lane;
                 if (eid < num_e) {
-                    const float e = exp(row[eid] - max_z);
+                    const float e = precise::exp(row[eid] - max_z);
                     prob[s] = e;
                     local_sum += e;
                 }
@@ -9914,7 +9915,7 @@ kernel void moe_route_topk_plan_indirect_gemv_r1_f32(device const float* logits 
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float max_z = tg_aux[0];
             if (e < num_e) {
-                prob = exp(l - max_z);
+                prob = precise::exp(l - max_z);
             }
             const float w_sum = simd_sum(prob);
             if (lane == 0u) {
@@ -10084,15 +10085,15 @@ kernel void moe_route_topk_plan_indirect_gemv_r1_f32(device const float* logits 
         const float l7 = (e7 < num_e) ? logits[e7] : -INFINITY;
         const float local_max = max(max(max(l0, l1), max(l2, l3)), max(max(l4, l5), max(l6, l7)));
         const float max_z = simd_max(local_max);
-        if (e0 < num_e) { p0 = exp(l0 - max_z); }
-        if (e1 < num_e) { p1 = exp(l1 - max_z); }
-        if (e2 < num_e) { p2 = exp(l2 - max_z); }
-        if (e3 < num_e) { p3 = exp(l3 - max_z); }
-        if (e4 < num_e) { p4 = exp(l4 - max_z); }
-        if (e5 < num_e) { p5 = exp(l5 - max_z); }
-        if (e6 < num_e) { p6 = exp(l6 - max_z); }
-        if (e7 < num_e) { p7 = exp(l7 - max_z); }
-        const float local_sum = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+        if (e0 < num_e) { p0 = precise::exp(l0 - max_z); }
+        if (e1 < num_e) { p1 = precise::exp(l1 - max_z); }
+        if (e2 < num_e) { p2 = precise::exp(l2 - max_z); }
+        if (e3 < num_e) { p3 = precise::exp(l3 - max_z); }
+        if (e4 < num_e) { p4 = precise::exp(l4 - max_z); }
+        if (e5 < num_e) { p5 = precise::exp(l5 - max_z); }
+        if (e6 < num_e) { p6 = precise::exp(l6 - max_z); }
+        if (e7 < num_e) { p7 = precise::exp(l7 - max_z); }
+        const float local_sum = ((((((p0 + p1) + p2) + p3) + p4) + p5) + p6) + p7;
         const float inv_sum = 1.0f / simd_sum(local_sum);
         if (e0 < num_e) { p0 *= inv_sum; s0 = (p.has_bias != 0u) ? (p0 + bias[e0]) : p0; }
         if (e1 < num_e) { p1 *= inv_sum; s1 = (p.has_bias != 0u) ? (p1 + bias[e1]) : p1; }

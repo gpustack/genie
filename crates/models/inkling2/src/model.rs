@@ -50,7 +50,8 @@ use metal::nn::moe::{
     encode_copy_bf16_unpadded, encode_copy_f32_to_bf16_unpadded, encode_kv_prep_paged_batched_fmt,
     encode_loop_controllers_bf16_batched_with_f16_down, encode_moe_bucketed_gemm_tensor_w4a8_wave,
     encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue,
-    encode_moe_bucketed_gemm_tensor_with_x_half_act_wave, encode_moe_bucketed_gemm_wave,
+    encode_moe_bucketed_gemm_tensor_wave_with_options,
+    encode_moe_bucketed_gemm_tensor_with_options, encode_moe_bucketed_gemm_wave,
     encode_moe_bucketed_gemm_with_epilogue, encode_moe_combine_canonical, encode_moe_combine_rows,
     encode_moe_combine_rows_canonical, encode_moe_indirect_gemv_wave,
     encode_moe_indirect_gemv_with_epilogue, encode_q6_matmul_tensor_f16_fast_typed,
@@ -62,7 +63,8 @@ use metal::nn::moe::{
     encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch, encode_rmsnorm_batched,
     encode_shortconv_compact_tree, encode_shortconv_kv_pair_batched,
     encode_shortconv_kv_pair_tree_batched, encode_shortconv_tree_batched,
-    try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4, MoeCombineEpilogue, EXTRA_SMALL_M_KERNELS,
+    try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4, MoeCombineEpilogue,
+    MoeTensorDispatchOptions, EXTRA_SMALL_M_KERNELS,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
@@ -10901,7 +10903,7 @@ impl Inkling2Model {
                             epilogue,
                         )?;
                     } else {
-                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
+                        encode_moe_bucketed_gemm_tensor_with_options(
                             enc,
                             &ws.mlp_normed,
                             x_pre_half_act,
@@ -10916,6 +10918,11 @@ impl Inkling2Model {
                             inter,
                             self.moe_activation,
                             epilogue,
+                            MoeTensorDispatchOptions {
+                                logical_num_experts: Some(num_experts),
+                                allow_only_m16_up_to_63: false,
+                                chained_counters: None,
+                            },
                         )?;
                     }
                 } else {
@@ -11109,6 +11116,7 @@ impl Inkling2Model {
                 StreamedMoeRegime::TensorF16 {
                     scratch: ts,
                     x_pre_half_act,
+                    logical_num_experts: num_experts,
                 }
             }
         } else {
@@ -11593,6 +11601,7 @@ enum StreamedMoeRegime<'a> {
     TensorF16 {
         scratch: &'a MoeTensorPrefillScratch,
         x_pre_half_act: Option<RawF16Act>,
+        logical_num_experts: usize,
     },
     BucketedHmma,
 }
@@ -11649,7 +11658,8 @@ fn encode_single_moe_wave(
         StreamedMoeRegime::TensorF16 {
             scratch,
             x_pre_half_act,
-        } => encode_moe_bucketed_gemm_tensor_with_x_half_act_wave(
+            logical_num_experts,
+        } => encode_moe_bucketed_gemm_tensor_wave_with_options(
             enc,
             topk_ids_buf,
             x,
@@ -11665,6 +11675,11 @@ fn encode_single_moe_wave(
             hidden_size,
             intermediate_size,
             activation,
+            MoeTensorDispatchOptions {
+                logical_num_experts: Some(*logical_num_experts),
+                allow_only_m16_up_to_63: false,
+                chained_counters: None,
+            },
         ),
         StreamedMoeRegime::BucketedHmma => encode_moe_bucketed_gemm_wave(
             enc,

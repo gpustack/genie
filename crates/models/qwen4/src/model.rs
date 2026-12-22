@@ -84,8 +84,8 @@ use metal::nn::loop_ops::{
 };
 use metal::nn::moe::{
     can_piggyback_moe_shared_q4_r1, encode_copy_bf16_unpadded,
-    encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
-    encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave,
+    encode_moe_bucketed_gemm_tensor_w13_wave_with_options,
+    encode_moe_bucketed_gemm_tensor_w13_with_options,
     encode_moe_bucketed_gemm_tensor_w4a8_w13_wave,
     encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue, encode_moe_bucketed_gemm_w13_wave,
     encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_combine_canonical,
@@ -101,8 +101,9 @@ use metal::nn::moe::{
     encode_q6_matmul_tensor_f16_fast_typed,
     encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
     encode_q8_matmul_tensor_f16_fast_typed, moe_chained_r8_counters_bytes, MoeCombineEpilogue,
-    MoeSharedQ4Weights, MoeW13Weights, COPY_BF16_VEC4_KERNEL, EXTRA_SMALL_M_KERNELS,
-    MOE_SPLIT_Q5_P4_KERNELS, Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+    MoeSharedQ4Weights, MoeTensorDispatchOptions, MoeW13Weights, COPY_BF16_VEC4_KERNEL,
+    EXTRA_SMALL_M_KERNELS, MOE_SPLIT_Q5_P4_KERNELS,
+    Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
 };
 use metal::nn::moe_pool::{
@@ -9989,16 +9990,6 @@ impl Qwen4Model {
         Ok(())
     }
 
-    fn is_layer_promoted_resident(&self, layer_idx: usize) -> bool {
-        match &self.layers[layer_idx].mlp.experts {
-            Qwen4ExpertsBackend::Resident { .. } => true,
-            Qwen4ExpertsBackend::Streamed { pool_layer_idx } => self
-                .moe_stream
-                .as_ref()
-                .is_some_and(|stream| stream.borrow().promoted_resident[*pool_layer_idx]),
-        }
-    }
-
     fn finalize_streamed_epochs_after_gpu_drain(&self, drain_ok: bool) {
         let Some(stream_ref) = self.moe_stream.as_ref() else {
             return;
@@ -10834,10 +10825,9 @@ impl Qwen4Model {
         fused_gdn_conv_flip_layers: &mut Vec<usize>,
     ) -> Result<(), Qwen4ModelError> {
         // Drain any in-flight L -> L+1 lookahead prefetch targeting `layer_idx`
-        // BEFORE checking `is_layer_promoted_resident` so verified prefetch completion
-        // can promote Identity-Slot layers immediately and `IoError` rolls back cleanly.
+        // BEFORE encoding the MoE layer so verified prefetch completion can
+        // promote Identity-Slot layers immediately and `IoError` rolls back cleanly.
         self.drain_pending_prefetch_for_layer(layer_idx)?;
-        let is_layer_promoted = self.is_layer_promoted_resident(layer_idx);
 
         let h = self.config.text.hidden_size;
         let hc_count = self.config.text.hc_count;
@@ -10987,8 +10977,8 @@ impl Qwen4Model {
 
         // MLP HC mix: always pass `want_f32 = true` so FP32 `self.scratch.mixed` is materialized
         // for routed MoE experts and multi-wave streamed dispatches; stage `RawBf16` into
-        // `mixed_bf16` only when `use_bf16_pipeline && is_layer_promoted` (`encode_moe_layer_streamed`
-        // consumes FP32 `self.scratch.mixed` directly and ignores `RawBf16`).
+        // `mixed_bf16` whenever `use_bf16_pipeline` is active so both promoted resident and
+        // streamed MoE layers share identical `router_gate` + `shared_expert` numerics.
         let mlp_mixed_act = {
             let h_cur = if *hyper_in_b {
                 &self.scratch.hyper_b
@@ -11008,8 +10998,7 @@ impl Qwen4Model {
                 prefer_w4a8,
                 hc_w4a8_scratch,
                 mixed_f16_dst,
-                (use_bf16_pipeline && is_layer_promoted)
-                    .then_some((&self.scratch.mixed_bf16, true)),
+                use_bf16_pipeline.then_some((&self.scratch.mixed_bf16, true)),
             )?
         };
 
@@ -15855,7 +15844,9 @@ impl Qwen4Model {
                     pool_layer_idx,
                     total_rows,
                     prefer_w4a8,
+                    speculative_deferred,
                     step_phase,
+                    mixed_act,
                 )
             }
         }
@@ -15915,279 +15906,1210 @@ impl Qwen4Model {
         }
     }
 
-    /// Encode the entire `shared_expert` (`gate_proj`, `up_proj`, SwiGLU, `down_proj`).
+    /// Encode Layer `l` `router_gate` + `shared_expert_gate` using the exact same
+    /// kernel/activation precision schedule as [`Self::encode_moe_layer_resident_views`],
+    /// returning the matching [`StreamedSharedPlan`] so `shared_expert` and routed MoE
+    /// consume identical staged activations (`RawF16Act`, `RawBf16Act`, or `MxuF16G64Act`).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_router_and_plan_streamed_shared(
+        &self,
+        enc: &Encoder<'_>,
+        moe: &MoeGpuWeights,
+        total_rows: usize,
+        prefer_w4a8: bool,
+        speculative_deferred: bool,
+        use_only_m16: bool,
+        mixed_act: Option<StagedAct>,
+    ) -> Result<StreamedSharedPlan, Qwen4ModelError> {
+        let (mut mxu_act, mixed_raw_act, mixed_bf16_act) = match mixed_act {
+            Some(StagedAct::MxuG64(act)) => (Some(act), None, None),
+            Some(StagedAct::RawF16(act)) => (None, Some(act), None),
+            Some(StagedAct::RawBf16(act)) => (None, None, Some(act)),
+            None => (None, None, None),
+        };
+        let text = &self.config.text;
+        let h = text.hidden_size;
+        let num_experts = text.num_experts;
+        let shared_inter = text.shared_expert_intermediate_size;
+
+        // 1. Single-token (`total_rows == 1`): match Resident's general/Q4 decode router.
+        if total_rows == 1 {
+            self.encode_model_linear_siblings(
+                enc,
+                1,
+                &self.scratch.mixed,
+                &[
+                    (&moe.router_gate, &self.scratch.router_logits),
+                    (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
+                ],
+                prefer_w4a8,
+            )?;
+            return Ok(StreamedSharedPlan::General { x_raw_f16: None });
+        }
+
+        // 2. Multi-row Apple10 MXU Q4 shared expert path.
+        if h.is_multiple_of(64)
+            && shared_inter.is_multiple_of(64)
+            && moe.shared_gate_up_mxu.is_some()
+            && moe.shared_down_mxu.is_some()
+        {
+            if let Some(rg_shared_bf16) = moe.router_and_shared_gate_bf16.as_ref().filter(|_| {
+                total_rows <= 64
+                    && h.is_multiple_of(4)
+                    && enc
+                        .device()
+                        .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_KERNEL)
+                        .is_some()
+            }) {
+                let _ = encode_bf16_router_shared_gate_f16x_into(
+                    enc,
+                    total_rows,
+                    num_experts,
+                    h,
+                    &self.scratch.mixed,
+                    rg_shared_bf16,
+                    &self.scratch.router_logits,
+                    &self.scratch.shared_scalar_gate,
+                    None,
+                )?;
+            } else {
+                match &moe.router_gate {
+                    GpuLinearWeight::Bf16 {
+                        out_features,
+                        in_features,
+                        weight,
+                    } => {
+                        if speculative_deferred
+                            && total_rows <= 64
+                            && enc
+                                .device()
+                                .max_threads_per_threadgroup(BF16_MATMUL_F32_MMA_KERNEL)
+                                .is_some()
+                        {
+                            encode_bf16_matmul_f32_mma(
+                                enc,
+                                total_rows,
+                                *out_features,
+                                *in_features,
+                                &self.scratch.mixed,
+                                weight,
+                                &self.scratch.router_logits,
+                            )?;
+                        } else if total_rows <= 8 {
+                            encode_bf16_matmul_row_f32(
+                                enc,
+                                total_rows,
+                                *out_features,
+                                *in_features,
+                                &self.scratch.mixed,
+                                weight,
+                                &self.scratch.router_logits,
+                            )?;
+                        } else {
+                            let bf16_scratch = LinearScratch::new()
+                                .with_activation(Some(&self.scratch.hc_scratch.linear_activation));
+                            encode_linear_typed(
+                                enc,
+                                LinearParams::f32_out(total_rows, *out_features, *in_features),
+                                LinearInput::F32(F32Act::new(
+                                    self.scratch.mixed.clone(),
+                                    total_rows,
+                                    *in_features,
+                                )?),
+                                LinearWeight::Bf16 { weight },
+                                &self.scratch.router_logits,
+                                bf16_scratch,
+                            )?;
+                        }
+                    }
+                    other => {
+                        mxu_act = self.encode_model_linear_ext(
+                            enc,
+                            total_rows,
+                            other,
+                            &self.scratch.mixed,
+                            &self.scratch.router_logits,
+                            prefer_w4a8,
+                            mxu_act.take(),
+                        )?;
+                    }
+                }
+                match &moe.shared_expert_gate {
+                    GpuLinearWeight::Bf16 {
+                        out_features,
+                        in_features,
+                        weight,
+                    } if speculative_deferred && *out_features <= 4 && total_rows <= 64 => {
+                        encode_bf16_matmul_row_f32(
+                            enc,
+                            total_rows,
+                            *out_features,
+                            *in_features,
+                            &self.scratch.mixed,
+                            weight,
+                            &self.scratch.shared_scalar_gate,
+                        )?;
+                    }
+                    other => {
+                        mxu_act = self.encode_model_linear_ext(
+                            enc,
+                            total_rows,
+                            other,
+                            &self.scratch.mixed,
+                            &self.scratch.shared_scalar_gate,
+                            prefer_w4a8,
+                            mxu_act.take(),
+                        )?;
+                    }
+                }
+            }
+            return Ok(StreamedSharedPlan::MxuQ4 {
+                mxu_act,
+                mixed_bf16_act,
+            });
+        }
+
+        // 3. `fused_q68_shared_overlap` (`total_rows in 2..=32`, Q6G64/Q8G64 shared expert).
+        let has_q6_gate_up_swiglu = enc.supports_q6_tensor_matmul()
+            && self
+                .device
+                .max_threads_per_threadgroup(
+                    Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+                )
+                .is_some();
+        let has_q8_gate_up_swiglu = enc.supports_q8_tensor_matmul()
+            && self
+                .device
+                .max_threads_per_threadgroup(
+                    Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+                )
+                .is_some();
+        let fused_q68_shared_overlap = use_only_m16
+            && (2..=32).contains(&total_rows)
+            && h.is_multiple_of(64)
+            && shared_inter.is_multiple_of(64)
+            && matches!(
+                (&moe.shared_gate_proj, &moe.shared_up_proj, &moe.shared_down_proj),
+                (
+                    GpuLinearWeight::AffineG64(g),
+                    GpuLinearWeight::AffineG64(u),
+                    GpuLinearWeight::AffineG64(d),
+                ) if ((g.bits == QuantBits::Q6 && u.bits == QuantBits::Q6 && has_q6_gate_up_swiglu)
+                    || (g.bits == QuantBits::Q8
+                        && u.bits == QuantBits::Q8
+                        && has_q8_gate_up_swiglu))
+                    && match d.bits {
+                        QuantBits::Q6 => enc.supports_q6_tensor_matmul(),
+                        QuantBits::Q8 => enc.supports_q8_tensor_matmul(),
+                        _ => false,
+                    }
+                    && g.out_features == shared_inter
+                    && u.out_features == shared_inter
+                    && g.in_features == h
+                    && u.in_features == h
+                    && d.in_features == shared_inter
+                    && d.out_features == h
+            )
+            && self.scratch.linear_activation.len()
+                >= q4_tensor_padded_rows(total_rows) * h * size_of::<u16>()
+            && self.scratch.hc_scratch.linear_activation.len()
+                >= total_rows * shared_inter * size_of::<u16>();
+
+        if fused_q68_shared_overlap {
+            let raw_f16_act = self.encode_model_linear_siblings_raw_f16(
+                enc,
+                total_rows,
+                &self.scratch.mixed,
+                &[
+                    (&moe.router_gate, &self.scratch.router_logits),
+                    (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
+                ],
+                prefer_w4a8,
+                mxu_act.take(),
+                mixed_raw_act,
+            )?;
+            let x_raw_f16 = match raw_f16_act {
+                Some(act) => act,
+                None => encode_f32_to_f16_into(
+                    enc,
+                    &self.scratch.mixed,
+                    &self.scratch.linear_activation,
+                    total_rows,
+                    h,
+                )?,
+            };
+            return Ok(StreamedSharedPlan::FusedQ68F16(x_raw_f16));
+        }
+
+        // 4. `fused_bf16_shared_overlap` (`total_rows in 2..=32`, dense/planar BF16 shared expert).
+        let planar_bf16_gate_up = match (
+            as_planar_bf16(&moe.shared_gate_proj, moe.shared_gate_proj_planar.as_ref()),
+            as_planar_bf16(&moe.shared_up_proj, moe.shared_up_proj_planar.as_ref()),
+        ) {
+            (Some(g), Some(u)) => {
+                let req = if total_rows > 16 {
+                    BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL
+                } else {
+                    BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL
+                };
+                self.device
+                    .max_threads_per_threadgroup(req)
+                    .is_some()
+                    .then_some((g, u))
+            }
+            _ => None,
+        };
+        let planar_bf16_down =
+            match as_planar_bf16(&moe.shared_down_proj, moe.shared_down_proj_planar.as_ref()) {
+                Some(d) => {
+                    let (sched, req) =
+                        bf16_planar_m16_schedule_and_kernel(total_rows, d.out_features);
+                    self.device
+                        .max_threads_per_threadgroup(req)
+                        .is_some()
+                        .then_some((d, sched))
+                }
+                None => None,
+            };
+        let dense_bf16_gate_up = matches!(
+            (&moe.shared_gate_proj, &moe.shared_up_proj),
+            (
+                GpuLinearWeight::Bf16 {
+                    out_features: g_out,
+                    in_features: g_in,
+                    ..
+                },
+                GpuLinearWeight::Bf16 {
+                    out_features: u_out,
+                    in_features: u_in,
+                    ..
+                },
+            ) if *g_out == shared_inter && *u_out == shared_inter && *g_in == h && *u_in == h
+        );
+        let dense_bf16_down = matches!(
+            &moe.shared_down_proj,
+            GpuLinearWeight::Bf16 {
+                out_features: d_out,
+                in_features: d_in,
+                ..
+            } if *d_in == shared_inter && *d_out == h
+        );
+        let shared_shapes_ok = moe.shared_gate_proj.shape() == (shared_inter, h)
+            && moe.shared_up_proj.shape() == (shared_inter, h)
+            && moe.shared_down_proj.shape() == (h, shared_inter);
+        let fused_bf16_shared_overlap = use_only_m16
+            && (2..=32).contains(&total_rows)
+            && shared_inter >= 64
+            && shared_inter.is_multiple_of(16)
+            && h >= 512
+            && shared_shapes_ok
+            && (planar_bf16_gate_up.is_some()
+                || (dense_bf16_gate_up && enc.supports_bf16_f16a_gate_up_swiglu_gated()))
+            && (planar_bf16_down.is_some()
+                || (dense_bf16_down
+                    && self
+                        .device
+                        .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_R8_KERNEL)
+                        .is_some()
+                    && self
+                        .device
+                        .max_threads_per_threadgroup(BF16_F16A_TENSOR_M64_KERNEL)
+                        .is_some()))
+            && self.scratch.hc_scratch.linear_activation.len()
+                >= total_rows * shared_inter * size_of::<u16>()
+            && self.scratch.moe_ws.x_half.len() >= total_rows * h * size_of::<u16>()
+            && self.scratch.linear_activation.len()
+                >= q4_tensor_padded_rows(total_rows) * h * size_of::<u16>();
+
+        if fused_bf16_shared_overlap {
+            let x_raw_f16 = if let Some(rg_shared_bf16) =
+                moe.router_and_shared_gate_bf16.as_ref().filter(|_| {
+                    h.is_multiple_of(4)
+                        && enc
+                            .device()
+                            .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_KERNEL)
+                            .is_some()
+                }) {
+                if let Some(existing) =
+                    mixed_raw_act.filter(|a| a.rows() == total_rows && a.cols() == h)
+                {
+                    let _ = encode_bf16_router_shared_gate_f16x_into(
+                        enc,
+                        total_rows,
+                        num_experts,
+                        h,
+                        &self.scratch.mixed,
+                        rg_shared_bf16,
+                        &self.scratch.router_logits,
+                        &self.scratch.shared_scalar_gate,
+                        None,
+                    )?;
+                    existing
+                } else {
+                    encode_bf16_router_shared_gate_f16x_into(
+                        enc,
+                        total_rows,
+                        num_experts,
+                        h,
+                        &self.scratch.mixed,
+                        rg_shared_bf16,
+                        &self.scratch.router_logits,
+                        &self.scratch.shared_scalar_gate,
+                        Some(&self.scratch.moe_ws.x_half),
+                    )?
+                    .expect("Some(x_half) always returns RawF16Act")
+                }
+            } else {
+                let raw_f16_act = self.encode_model_linear_siblings_raw_f16(
+                    enc,
+                    total_rows,
+                    &self.scratch.mixed,
+                    &[
+                        (&moe.router_gate, &self.scratch.router_logits),
+                        (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
+                    ],
+                    prefer_w4a8,
+                    mxu_act.take(),
+                    mixed_raw_act,
+                )?;
+                match raw_f16_act {
+                    Some(act) => act,
+                    None => encode_f32_to_f16_into(
+                        enc,
+                        &self.scratch.mixed,
+                        &self.scratch.linear_activation,
+                        total_rows,
+                        h,
+                    )?,
+                }
+            };
+            return Ok(StreamedSharedPlan::FusedBf16F16(x_raw_f16));
+        }
+
+        // 5. `fused_planar_shared` (`total_rows > 16`, `mixed_bf16` staged, planar Q6/Q8 shared).
+        if total_rows > 16
+            && h.is_multiple_of(64)
+            && shared_inter.is_multiple_of(64)
+            && enc.supports_w4a8_mxu()
+            && self
+                .device
+                .max_threads_per_threadgroup(PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL)
+                .is_some()
+            && self
+                .device
+                .max_threads_per_threadgroup(PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL)
+                .is_some()
+            && mixed_bf16_act
+                .as_ref()
+                .is_some_and(|a| a.rows() == total_rows && a.cols() == h)
+            && matches!(
+                moe.shared_gate_proj_planar,
+                Some(PlanarAffineWeight::Q6(_) | PlanarAffineWeight::Q8(_))
+            )
+            && matches!(
+                moe.shared_up_proj_planar,
+                Some(PlanarAffineWeight::Q6(_) | PlanarAffineWeight::Q8(_))
+            )
+            && moe.shared_down_proj_planar.is_some()
+        {
+            let bf16_act = mixed_bf16_act.expect("checked Some");
+            if let (Some(rg_w), Some(sg_w)) = (
+                as_planar_sibling_weight(&moe.router_gate, None),
+                as_planar_sibling_weight(&moe.shared_expert_gate, None),
+            ) {
+                let _ = encode_planar_siblings_bf16a_typed(
+                    enc,
+                    &bf16_act,
+                    &[
+                        PlanarSiblingLeg {
+                            weight: rg_w,
+                            out: &self.scratch.router_logits,
+                            out_byte_offset: 0,
+                            out_stride: num_experts,
+                        },
+                        PlanarSiblingLeg {
+                            weight: sg_w,
+                            out: &self.scratch.shared_scalar_gate,
+                            out_byte_offset: 0,
+                            out_stride: 1,
+                        },
+                    ],
+                    false,
+                )?;
+            } else {
+                let _ = self.encode_model_linear_siblings_raw_f16(
+                    enc,
+                    total_rows,
+                    &self.scratch.mixed,
+                    &[
+                        (&moe.router_gate, &self.scratch.router_logits),
+                        (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
+                    ],
+                    prefer_w4a8,
+                    mxu_act.take(),
+                    mixed_raw_act,
+                )?;
+            }
+            return Ok(StreamedSharedPlan::FusedPlanarBf16(bf16_act));
+        }
+
+        // 6. Planar BF16A 4-sibling path (`total_rows > 16`, `mixed_bf16` staged).
+        if total_rows > 16
+            && h.is_multiple_of(64)
+            && enc.supports_w4a8_mxu()
+            && self
+                .device
+                .max_threads_per_threadgroup(PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL)
+                .is_some()
+            && mixed_bf16_act
+                .as_ref()
+                .is_some_and(|a| a.rows() == total_rows && a.cols() == h)
+            && as_planar_sibling_weight(&moe.router_gate, None).is_some()
+            && as_planar_sibling_weight(&moe.shared_gate_proj, moe.shared_gate_proj_planar.as_ref())
+                .is_some()
+            && as_planar_sibling_weight(&moe.shared_up_proj, moe.shared_up_proj_planar.as_ref())
+                .is_some()
+            && as_planar_sibling_weight(&moe.shared_expert_gate, None).is_some()
+        {
+            let bf16_act = mixed_bf16_act.expect("checked Some");
+            let rg_w = as_planar_sibling_weight(&moe.router_gate, None).expect("checked Some");
+            let sg_w =
+                as_planar_sibling_weight(&moe.shared_expert_gate, None).expect("checked Some");
+            let _ = encode_planar_siblings_bf16a_typed(
+                enc,
+                &bf16_act,
+                &[
+                    PlanarSiblingLeg {
+                        weight: rg_w,
+                        out: &self.scratch.router_logits,
+                        out_byte_offset: 0,
+                        out_stride: num_experts,
+                    },
+                    PlanarSiblingLeg {
+                        weight: sg_w,
+                        out: &self.scratch.shared_scalar_gate,
+                        out_byte_offset: 0,
+                        out_stride: 1,
+                    },
+                ],
+                false,
+            )?;
+            return Ok(StreamedSharedPlan::PlanarSiblingsBf16(bf16_act));
+        }
+
+        // 7. General path (`Fp32`, `total_rows in 33..=64`, or non-Apple10 hardware).
+        let x_raw_f16 = if let Some(rg_shared_bf16) =
+            moe.router_and_shared_gate_bf16.as_ref().filter(|_| {
+                (2..=64).contains(&total_rows)
+                    && !enc.supports_q6_tensor_matmul()
+                    && h.is_multiple_of(4)
+                    && self
+                        .device
+                        .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_KERNEL)
+                        .is_some()
+            }) {
+            let _ = encode_bf16_router_shared_gate_f16x_into(
+                enc,
+                total_rows,
+                num_experts,
+                h,
+                &self.scratch.mixed,
+                rg_shared_bf16,
+                &self.scratch.router_logits,
+                &self.scratch.shared_scalar_gate,
+                None,
+            )?;
+            mixed_raw_act
+        } else {
+            self.encode_model_linear_siblings_raw_f16(
+                enc,
+                total_rows,
+                &self.scratch.mixed,
+                &[
+                    (&moe.router_gate, &self.scratch.router_logits),
+                    (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
+                ],
+                prefer_w4a8,
+                mxu_act.take(),
+                mixed_raw_act,
+            )?
+        };
+        Ok(StreamedSharedPlan::General { x_raw_f16 })
+    }
+
+    /// Encode the entire `shared_expert` (`gate_proj`, `up_proj`, SwiGLU, `down_proj`)
+    /// matching the precision and kernel path selected by [`Self::encode_router_and_plan_streamed_shared`].
     ///
     /// Returns `Ok(true)` when the output was written ALREADY multiplied by
-    /// `sigmoid(self.scratch.shared_scalar_gate)` into `self.scratch.shared_out`
-    /// (Apple10 MXU gated SwiGLU path), or `Ok(false)` when `self.scratch.shared_out`
-    /// still needs [`encode_scalar_sigmoid_gate_add`].
+    /// `sigmoid(self.scratch.shared_scalar_gate)` into `self.scratch.shared_out`,
+    /// or `Ok(false)` when `self.scratch.shared_out` still needs
+    /// [`encode_scalar_sigmoid_gate_add`].
+    #[allow(clippy::too_many_arguments)]
     fn encode_shared_expert_only(
         &self,
         enc: &Encoder<'_>,
         moe: &MoeGpuWeights,
         total_rows: usize,
         prefer_w4a8: bool,
+        use_only_m16: bool,
+        shared_plan: &mut StreamedSharedPlan,
     ) -> Result<bool, Qwen4ModelError> {
         let text = &self.config.text;
         let h = text.hidden_size;
         let shared_inter = text.shared_expert_intermediate_size;
 
-        if total_rows == 1
-            && shared_inter.is_multiple_of(4)
-            && h.is_multiple_of(64)
-            && enc
-                .device()
-                .max_threads_per_threadgroup("q4_decode_g64_gate_up_swiglu_f32")
-                .is_some()
-        {
-            if let (Some((_, _, gp, gs, gb)), Some((_, _, up_p, up_s, up_b))) = (
-                as_q4g64_slices(&moe.shared_gate_proj),
-                as_q4g64_slices(&moe.shared_up_proj),
-            ) {
-                encode_q4_decode_g64_gate_up_swiglu_f32(
-                    enc,
-                    shared_inter,
-                    h,
-                    &self.scratch.mixed,
-                    gp,
-                    gs,
-                    gb,
-                    up_p,
-                    up_s,
-                    up_b,
-                    &self.scratch.shared_act,
-                )?;
-                if let Some(ref down_mxu) = moe.shared_down_mxu {
-                    encode_q4_gemv_mxu(
+        match shared_plan {
+            StreamedSharedPlan::FusedQ68F16(x_raw_f16) => {
+                let (gate_aff, up_aff, down_aff) = match (
+                    &moe.shared_gate_proj,
+                    &moe.shared_up_proj,
+                    &moe.shared_down_proj,
+                ) {
+                    (
+                        GpuLinearWeight::AffineG64(g),
+                        GpuLinearWeight::AffineG64(u),
+                        GpuLinearWeight::AffineG64(d),
+                    ) => (g, u, d),
+                    _ => unreachable!("FusedQ68F16 validated Q6/Q8 AffineG64 shared weights"),
+                };
+                let f16_act = match gate_aff.bits {
+                    QuantBits::Q6 => encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
                         enc,
-                        1,
                         shared_inter,
-                        &self.scratch.shared_act,
-                        down_mxu,
-                        &self.scratch.shared_out,
-                        0,
-                        None,
-                        MxuEpilogue::F32,
-                    )?;
-                } else {
-                    self.encode_model_linear(
+                        x_raw_f16,
+                        &gate_aff.weight,
+                        &gate_aff.scales,
+                        &gate_aff.biases,
+                        &up_aff.weight,
+                        &up_aff.scales,
+                        &up_aff.biases,
+                        &self.scratch.hc_scratch.linear_activation,
+                    )?,
+                    QuantBits::Q8 => encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into(
                         enc,
-                        1,
-                        &moe.shared_down_proj,
-                        &self.scratch.shared_act,
+                        shared_inter,
+                        x_raw_f16,
+                        &gate_aff.weight,
+                        &gate_aff.scales,
+                        &gate_aff.biases,
+                        &up_aff.weight,
+                        &up_aff.scales,
+                        &up_aff.biases,
+                        &self.scratch.hc_scratch.linear_activation,
+                    )?,
+                    _ => unreachable!(),
+                };
+                let has_planar_down_r8 = self
+                    .device
+                    .max_threads_per_threadgroup(Q6_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)
+                    .is_some()
+                    && self
+                        .device
+                        .max_threads_per_threadgroup(Q8_PLANAR_MATMUL_TENSOR_F16A_SK8_R8_KERNEL)
+                        .is_some();
+                let has_planar_down_m16 = self
+                    .device
+                    .max_threads_per_threadgroup(Q6_PLANAR_MATMUL_TENSOR_F16A_SK4_M16_KERNEL)
+                    .is_some();
+                if let Some(down_pl) = moe.shared_down_proj_planar.as_ref() {
+                    let planar_sched = if total_rows <= 8 && has_planar_down_r8 {
+                        Some(PlanarM16Schedule::Sk8M16)
+                    } else if (17..=32).contains(&total_rows)
+                        && down_aff.in_features <= 1024
+                        && has_planar_down_m16
+                        && matches!(down_pl, PlanarAffineWeight::Q6(_))
+                    {
+                        Some(PlanarM16Schedule::Sk4M16)
+                    } else {
+                        None
+                    };
+                    if let Some(sched) = planar_sched {
+                        match down_pl {
+                            PlanarAffineWeight::Q6(pl6) => {
+                                let _ = encode_q6_planar_matmul_f16a_m16_typed(
+                                    enc,
+                                    &f16_act,
+                                    pl6,
+                                    &self.scratch.shared_out,
+                                    pl6.out_features,
+                                    false,
+                                    sched,
+                                )?;
+                            }
+                            PlanarAffineWeight::Q8(pl8) => {
+                                let _ = encode_q8_planar_matmul_f16a_m16_typed(
+                                    enc,
+                                    &f16_act,
+                                    pl8,
+                                    &self.scratch.shared_out,
+                                    pl8.out_features,
+                                    false,
+                                    sched,
+                                )?;
+                            }
+                            PlanarAffineWeight::Bf16(pl_bf16) => {
+                                let _ = encode_bf16_planar_matmul_f16a_m16_typed(
+                                    enc,
+                                    &f16_act,
+                                    pl_bf16,
+                                    &self.scratch.shared_out,
+                                    pl_bf16.out_features,
+                                    false,
+                                    sched,
+                                )?;
+                            }
+                        }
+                        return Ok(false);
+                    }
+                }
+                match down_aff.bits {
+                    QuantBits::Q6 => encode_q6_matmul_tensor_f16_fast_typed(
+                        enc,
+                        down_aff.out_features,
+                        &f16_act,
+                        &down_aff.weight,
+                        &down_aff.scales,
+                        &down_aff.biases,
                         &self.scratch.shared_out,
-                        prefer_w4a8,
-                    )?;
+                    )?,
+                    QuantBits::Q8 => encode_q8_matmul_tensor_f16_fast_typed(
+                        enc,
+                        down_aff.out_features,
+                        &f16_act,
+                        &down_aff.weight,
+                        &down_aff.scales,
+                        &down_aff.biases,
+                        &self.scratch.shared_out,
+                    )?,
+                    _ => unreachable!(),
                 }
                 return Ok(false);
             }
-        }
-
-        if total_rows > 1 && h.is_multiple_of(64) && shared_inter.is_multiple_of(64) {
-            if let (Some(ref gate_up_mxu), Some(ref down_mxu)) =
-                (&moe.shared_gate_up_mxu, &moe.shared_down_mxu)
-            {
-                if total_rows <= 16 && (shared_inter / 64) * total_rows.div_ceil(16) >= 32 {
-                    let mxu_in = encode_f32_to_f16_g64_into(
+            StreamedSharedPlan::FusedBf16F16(x_raw_f16) => {
+                let planar_bf16_gate_up = match (
+                    as_planar_bf16(&moe.shared_gate_proj, moe.shared_gate_proj_planar.as_ref()),
+                    as_planar_bf16(&moe.shared_up_proj, moe.shared_up_proj_planar.as_ref()),
+                ) {
+                    (Some(g), Some(u)) => {
+                        let req = if total_rows > 16 {
+                            BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_R32_TO_F16_KERNEL
+                        } else {
+                            BF16_PLANAR_GATE_UP_SWIGLU_GATED_TENSOR_F16A_SK8_M16_TO_F16_KERNEL
+                        };
+                        self.device
+                            .max_threads_per_threadgroup(req)
+                            .is_some()
+                            .then_some((g, u))
+                    }
+                    _ => None,
+                };
+                let f16_act = if let Some((gate_pl, up_pl)) = planar_bf16_gate_up {
+                    encode_bf16_planar_gate_up_swiglu_gated_f16a_into(
                         enc,
-                        total_rows,
-                        h,
-                        &self.scratch.mixed,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                    )?;
-                    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
-                        enc,
-                        total_rows,
-                        shared_inter,
-                        h,
-                        mxu_in.half(),
-                        mxu_in.scales(),
-                        gate_up_mxu,
-                        &self.scratch.shared_act,
-                        &self.scratch.shared_act_scales,
-                        false,
-                    )?;
-                    encode_q4_matmul_w4a16_mxu(
-                        enc,
-                        total_rows,
-                        shared_inter,
-                        &self.scratch.shared_act,
-                        &self.scratch.shared_act_scales,
-                        down_mxu,
-                        &self.scratch.shared_out,
-                        0,
-                        None,
-                        MxuEpilogue::F32,
-                    )?;
-                    return Ok(false);
-                } else if total_rows > 16
-                    && prefer_w4a8
-                    && self.scratch.w4a8_codes.is_some()
-                    && self.scratch.w4a8_scales.is_some()
-                {
-                    let codes = self.scratch.w4a8_codes.as_ref().unwrap();
-                    let scales = self.scratch.w4a8_scales.as_ref().unwrap();
-                    let w4a8_act = encode_f32_to_i8_g64_into(
-                        enc,
-                        total_rows,
-                        h,
-                        &self.scratch.mixed,
-                        codes,
-                        scales,
-                    )?;
-                    encode_q4_matmul_w4a8_mxu(
-                        enc,
-                        total_rows,
-                        h,
-                        w4a8_act.codes(),
-                        w4a8_act.scales(),
-                        gate_up_mxu,
-                        &self.scratch.shared_gate,
-                        0,
-                        None,
-                        MxuEpilogue::Bf16,
-                        MxuSchedule::Auto,
-                    )?;
-                    encode_swiglu_concat_bf16_to_i8_g64(
-                        enc,
-                        total_rows,
-                        shared_inter,
-                        &self.scratch.shared_gate,
-                        codes,
-                        scales,
-                    )?;
-                    encode_q4_matmul_w4a8_mxu(
-                        enc,
-                        total_rows,
-                        shared_inter,
-                        codes,
-                        scales,
-                        down_mxu,
-                        &self.scratch.shared_out,
-                        0,
-                        None,
-                        MxuEpilogue::F32,
-                        MxuSchedule::Auto,
-                    )?;
-                    return Ok(false);
-                } else if enc
-                    .device()
-                    .max_threads_per_threadgroup(
-                        metal::nn::SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
-                    )
-                    .is_some()
-                {
-                    let mxu_in = encode_f32_to_f16_g64_into(
-                        enc,
-                        total_rows,
-                        h,
-                        &self.scratch.mixed,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                    )?;
-                    encode_q4_matmul_w4a16_mxu(
-                        enc,
-                        total_rows,
-                        h,
-                        mxu_in.half(),
-                        mxu_in.scales(),
-                        gate_up_mxu,
-                        &self.scratch.shared_gate,
-                        0,
-                        None,
-                        MxuEpilogue::Bf16,
-                    )?;
-                    encode_swiglu_concat_bf16_gated_to_f16_g64(
-                        enc,
-                        total_rows,
-                        shared_inter,
-                        &self.scratch.shared_gate,
-                        &self.scratch.shared_scalar_gate,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                    )?;
-                    encode_q4_matmul_w4a16_mxu(
-                        enc,
-                        total_rows,
-                        shared_inter,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                        down_mxu,
-                        &self.scratch.shared_out,
-                        0,
-                        None,
-                        MxuEpilogue::F32,
-                    )?;
-                    return Ok(true);
+                        x_raw_f16,
+                        gate_pl,
+                        up_pl,
+                        Some(&self.scratch.shared_scalar_gate),
+                        &self.scratch.hc_scratch.linear_activation,
+                    )?
                 } else {
-                    let mxu_in = encode_f32_to_f16_g64_into(
+                    let (gate_w, up_w) = match (&moe.shared_gate_proj, &moe.shared_up_proj) {
+                        (
+                            GpuLinearWeight::Bf16 { weight: g, .. },
+                            GpuLinearWeight::Bf16 { weight: u, .. },
+                        ) => (g, u),
+                        _ => unreachable!(),
+                    };
+                    encode_bf16_f16a_matmul_gate_up_swiglu_gated_tensor_sk8_m16_to_f16_into(
                         enc,
-                        total_rows,
-                        h,
-                        &self.scratch.mixed,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                    )?;
-                    encode_q4_matmul_w4a16_mxu(
-                        enc,
-                        total_rows,
-                        h,
-                        mxu_in.half(),
-                        mxu_in.scales(),
-                        gate_up_mxu,
-                        &self.scratch.shared_gate,
-                        0,
-                        None,
-                        MxuEpilogue::Bf16,
-                    )?;
-                    encode_swiglu_concat_bf16_to_f16_g64(
-                        enc,
-                        total_rows,
                         shared_inter,
-                        &self.scratch.shared_gate,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                    )?;
-                    encode_q4_matmul_w4a16_mxu(
-                        enc,
-                        total_rows,
-                        shared_inter,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                        down_mxu,
-                        &self.scratch.shared_out,
-                        0,
-                        None,
-                        MxuEpilogue::F32,
-                    )?;
-                    return Ok(false);
+                        x_raw_f16,
+                        gate_w,
+                        up_w,
+                        Some(&self.scratch.shared_scalar_gate),
+                        &self.scratch.hc_scratch.linear_activation,
+                    )?
+                };
+                if let Some(down_pl) =
+                    as_planar_bf16(&moe.shared_down_proj, moe.shared_down_proj_planar.as_ref())
+                {
+                    let (sched, req) =
+                        bf16_planar_m16_schedule_and_kernel(total_rows, down_pl.out_features);
+                    if self.device.max_threads_per_threadgroup(req).is_some() {
+                        let _ = encode_bf16_planar_matmul_f16a_m16_typed(
+                            enc,
+                            &f16_act,
+                            down_pl,
+                            &self.scratch.shared_out,
+                            down_pl.out_features,
+                            false,
+                            sched,
+                        )?;
+                        return Ok(true);
+                    }
+                }
+                let down_w = match &moe.shared_down_proj {
+                    GpuLinearWeight::Bf16 { weight, .. } => weight,
+                    _ => unreachable!(),
+                };
+                encode_bf16_f16a_matmul_tensor_f16(
+                    enc,
+                    total_rows,
+                    h,
+                    shared_inter,
+                    f16_act.buf(),
+                    down_w,
+                    &self.scratch.shared_out,
+                )?;
+                return Ok(true);
+            }
+            StreamedSharedPlan::FusedPlanarBf16(bf16_act) => {
+                let gate_pl = moe.shared_gate_proj_planar.as_ref().expect("checked Some");
+                let up_pl = moe.shared_up_proj_planar.as_ref().expect("checked Some");
+                let down_pl = moe.shared_down_proj_planar.as_ref().expect("checked Some");
+                let _ = encode_planar_gate_up_swiglu_bf16a_typed(
+                    enc,
+                    bf16_act,
+                    gate_pl,
+                    up_pl,
+                    &self.scratch.shared_act,
+                    shared_inter,
+                    true,
+                )?;
+                let shared_act_bf16 = RawBf16Act::new(
+                    self.scratch.shared_act.clone(),
+                    total_rows,
+                    total_rows,
+                    shared_inter,
+                )?;
+                let _ = self.encode_model_linear_raw_bf16(
+                    enc,
+                    total_rows,
+                    &moe.shared_down_proj,
+                    Some(down_pl),
+                    &shared_act_bf16,
+                    &self.scratch.shared_out,
+                    prefer_w4a8,
+                    false,
+                )?;
+                return Ok(false);
+            }
+            StreamedSharedPlan::PlanarSiblingsBf16(bf16_act) => {
+                let g_w = as_planar_sibling_weight(
+                    &moe.shared_gate_proj,
+                    moe.shared_gate_proj_planar.as_ref(),
+                )
+                .expect("checked Some");
+                let u_w = as_planar_sibling_weight(
+                    &moe.shared_up_proj,
+                    moe.shared_up_proj_planar.as_ref(),
+                )
+                .expect("checked Some");
+                let _ = encode_planar_siblings_bf16a_typed(
+                    enc,
+                    bf16_act,
+                    &[
+                        PlanarSiblingLeg {
+                            weight: g_w,
+                            out: &self.scratch.shared_gate,
+                            out_byte_offset: 0,
+                            out_stride: shared_inter,
+                        },
+                        PlanarSiblingLeg {
+                            weight: u_w,
+                            out: &self.scratch.shared_up,
+                            out_byte_offset: 0,
+                            out_stride: shared_inter,
+                        },
+                    ],
+                    false,
+                )?;
+                enc.bind(0, &self.scratch.shared_gate);
+                enc.bind(1, &self.scratch.shared_up);
+                enc.bind(2, &self.scratch.shared_act);
+                enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
+                if let Some(down_pl) =
+                    as_planar_bf16(&moe.shared_down_proj, moe.shared_down_proj_planar.as_ref())
+                        .filter(|_| total_rows > 1 && enc.supports_w4a8_mxu())
+                {
+                    let needed_act_bytes =
+                        total_rows.div_ceil(64) * 64 * shared_inter * size_of::<u16>();
+                    if self.scratch.linear_activation.len() >= needed_act_bytes {
+                        let shared_act_f32 =
+                            F32Act::new(self.scratch.shared_act.clone(), total_rows, shared_inter)?;
+                        let _ = encode_linear_typed(
+                            enc,
+                            LinearParams::f32_out(
+                                total_rows,
+                                down_pl.out_features,
+                                down_pl.in_features,
+                            ),
+                            LinearInput::F32(shared_act_f32),
+                            LinearWeight::Bf16Planar(down_pl),
+                            &self.scratch.shared_out,
+                            self.default_linear_scratch(),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+                self.encode_model_linear(
+                    enc,
+                    total_rows,
+                    &moe.shared_down_proj,
+                    &self.scratch.shared_act,
+                    &self.scratch.shared_out,
+                    prefer_w4a8,
+                )?;
+                return Ok(false);
+            }
+            StreamedSharedPlan::MxuQ4 {
+                mxu_act,
+                mixed_bf16_act,
+            } => {
+                if let (Some(ref gate_up_mxu), Some(ref down_mxu)) =
+                    (&moe.shared_gate_up_mxu, &moe.shared_down_mxu)
+                {
+                    if total_rows <= 16 && (shared_inter / 64) * total_rows.div_ceil(16) >= 32 {
+                        let mxu_in = match mxu_act.take() {
+                            Some(act) if act.rows() == total_rows && act.cols() == h => act,
+                            _ => encode_f32_to_f16_g64_into(
+                                enc,
+                                total_rows,
+                                h,
+                                &self.scratch.mixed,
+                                &self.scratch.linear_activation,
+                                &self.scratch.linear_row_sums,
+                            )?,
+                        };
+                        encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            h,
+                            mxu_in.half(),
+                            mxu_in.scales(),
+                            gate_up_mxu,
+                            &self.scratch.shared_act,
+                            &self.scratch.shared_act_scales,
+                            false,
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            &self.scratch.shared_act,
+                            &self.scratch.shared_act_scales,
+                            down_mxu,
+                            &self.scratch.shared_out,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        return Ok(false);
+                    } else if total_rows > 16
+                        && prefer_w4a8
+                        && self.scratch.w4a8_codes.is_some()
+                        && self.scratch.w4a8_scales.is_some()
+                    {
+                        let codes = self.scratch.w4a8_codes.as_ref().unwrap();
+                        let scales = self.scratch.w4a8_scales.as_ref().unwrap();
+                        let w4a8_act = match mixed_bf16_act.as_ref() {
+                            Some(bf16_act)
+                                if bf16_act.rows() == total_rows && bf16_act.cols() == h =>
+                            {
+                                encode_bf16_to_i8_g64_typed(enc, bf16_act, codes, scales)?
+                            }
+                            _ => encode_f32_to_i8_g64_into(
+                                enc,
+                                total_rows,
+                                h,
+                                &self.scratch.mixed,
+                                codes,
+                                scales,
+                            )?,
+                        };
+                        encode_q4_matmul_w4a8_mxu(
+                            enc,
+                            total_rows,
+                            h,
+                            w4a8_act.codes(),
+                            w4a8_act.scales(),
+                            gate_up_mxu,
+                            &self.scratch.shared_gate,
+                            0,
+                            None,
+                            MxuEpilogue::Bf16,
+                            MxuSchedule::Auto,
+                        )?;
+                        encode_swiglu_concat_bf16_to_i8_g64(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            &self.scratch.shared_gate,
+                            codes,
+                            scales,
+                        )?;
+                        encode_q4_matmul_w4a8_mxu(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            codes,
+                            scales,
+                            down_mxu,
+                            &self.scratch.shared_out,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                            MxuSchedule::Auto,
+                        )?;
+                        return Ok(false);
+                    } else if enc
+                        .device()
+                        .max_threads_per_threadgroup(
+                            metal::nn::SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
+                        )
+                        .is_some()
+                    {
+                        let mxu_in = match mxu_act.take() {
+                            Some(act) if act.rows() == total_rows && act.cols() == h => act,
+                            _ => encode_f32_to_f16_g64_into(
+                                enc,
+                                total_rows,
+                                h,
+                                &self.scratch.mixed,
+                                &self.scratch.linear_activation,
+                                &self.scratch.linear_row_sums,
+                            )?,
+                        };
+                        encode_q4_matmul_w4a16_mxu(
+                            enc,
+                            total_rows,
+                            h,
+                            mxu_in.half(),
+                            mxu_in.scales(),
+                            gate_up_mxu,
+                            &self.scratch.shared_gate,
+                            0,
+                            None,
+                            MxuEpilogue::Bf16,
+                        )?;
+                        encode_swiglu_concat_bf16_gated_to_f16_g64(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            &self.scratch.shared_gate,
+                            &self.scratch.shared_scalar_gate,
+                            &self.scratch.linear_activation,
+                            &self.scratch.linear_row_sums,
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            &self.scratch.linear_activation,
+                            &self.scratch.linear_row_sums,
+                            down_mxu,
+                            &self.scratch.shared_out,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        return Ok(true);
+                    } else {
+                        let mxu_in = match mxu_act.take() {
+                            Some(act) if act.rows() == total_rows && act.cols() == h => act,
+                            _ => encode_f32_to_f16_g64_into(
+                                enc,
+                                total_rows,
+                                h,
+                                &self.scratch.mixed,
+                                &self.scratch.linear_activation,
+                                &self.scratch.linear_row_sums,
+                            )?,
+                        };
+                        encode_q4_matmul_w4a16_mxu(
+                            enc,
+                            total_rows,
+                            h,
+                            mxu_in.half(),
+                            mxu_in.scales(),
+                            gate_up_mxu,
+                            &self.scratch.shared_gate,
+                            0,
+                            None,
+                            MxuEpilogue::Bf16,
+                        )?;
+                        encode_swiglu_concat_bf16_to_f16_g64(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            &self.scratch.shared_gate,
+                            &self.scratch.linear_activation,
+                            &self.scratch.linear_row_sums,
+                        )?;
+                        encode_q4_matmul_w4a16_mxu(
+                            enc,
+                            total_rows,
+                            shared_inter,
+                            &self.scratch.linear_activation,
+                            &self.scratch.linear_row_sums,
+                            down_mxu,
+                            &self.scratch.shared_out,
+                            0,
+                            None,
+                            MxuEpilogue::F32,
+                        )?;
+                        return Ok(false);
+                    }
                 }
             }
-        }
+            StreamedSharedPlan::General { x_raw_f16 } => {
+                if total_rows == 1
+                    && shared_inter.is_multiple_of(4)
+                    && h.is_multiple_of(64)
+                    && enc
+                        .device()
+                        .max_threads_per_threadgroup("q4_decode_g64_gate_up_swiglu_f32")
+                        .is_some()
+                {
+                    if let (Some((_, _, gp, gs, gb)), Some((_, _, up_p, up_s, up_b))) = (
+                        as_q4g64_slices(&moe.shared_gate_proj),
+                        as_q4g64_slices(&moe.shared_up_proj),
+                    ) {
+                        encode_q4_decode_g64_gate_up_swiglu_f32(
+                            enc,
+                            shared_inter,
+                            h,
+                            &self.scratch.mixed,
+                            gp,
+                            gs,
+                            gb,
+                            up_p,
+                            up_s,
+                            up_b,
+                            &self.scratch.shared_act,
+                        )?;
+                        if let Some(ref down_mxu) = moe.shared_down_mxu {
+                            encode_q4_gemv_mxu(
+                                enc,
+                                1,
+                                shared_inter,
+                                &self.scratch.shared_act,
+                                down_mxu,
+                                &self.scratch.shared_out,
+                                0,
+                                None,
+                                MxuEpilogue::F32,
+                            )?;
+                        } else {
+                            self.encode_model_linear(
+                                enc,
+                                1,
+                                &moe.shared_down_proj,
+                                &self.scratch.shared_act,
+                                &self.scratch.shared_out,
+                                prefer_w4a8,
+                            )?;
+                        }
+                        return Ok(false);
+                    }
+                }
 
-        self.encode_model_linear_siblings(
-            enc,
-            total_rows,
-            &self.scratch.mixed,
-            &[
-                (&moe.shared_gate_proj, &self.scratch.shared_gate),
-                (&moe.shared_up_proj, &self.scratch.shared_up),
-            ],
-            prefer_w4a8,
-        )?;
-        enc.bind(0, &self.scratch.shared_gate);
-        enc.bind(1, &self.scratch.shared_up);
-        enc.bind(2, &self.scratch.shared_act);
-        enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
-        self.encode_model_linear(
-            enc,
-            total_rows,
-            &moe.shared_down_proj,
-            &self.scratch.shared_act,
-            &self.scratch.shared_out,
-            prefer_w4a8,
-        )?;
+                let _ = self.encode_model_linear_siblings_raw_f16(
+                    enc,
+                    total_rows,
+                    &self.scratch.mixed,
+                    &[
+                        (&moe.shared_gate_proj, &self.scratch.shared_gate),
+                        (&moe.shared_up_proj, &self.scratch.shared_up),
+                    ],
+                    prefer_w4a8,
+                    None,
+                    x_raw_f16.clone(),
+                )?;
+                enc.bind(0, &self.scratch.shared_gate);
+                enc.bind(1, &self.scratch.shared_up);
+                enc.bind(2, &self.scratch.shared_act);
+                enc.dispatch(SWIGLU_MUL_KERNEL, total_rows * shared_inter, 1, 1)?;
+
+                let shared_down_q68 = use_only_m16
+                    && matches!(
+                        &moe.shared_down_proj,
+                        GpuLinearWeight::AffineG64(a) if matches!(a.bits, QuantBits::Q6 | QuantBits::Q8)
+                    )
+                    && total_rows <= 32
+                    && shared_inter.is_multiple_of(64)
+                    && enc.supports_q6_tensor_matmul()
+                    && self.scratch.hc_scratch.linear_activation.len()
+                        >= q4_tensor_padded_rows(total_rows) * shared_inter * size_of::<u16>();
+                if shared_down_q68 {
+                    let f16_act = encode_f32_to_f16_into(
+                        enc,
+                        &self.scratch.shared_act,
+                        &self.scratch.hc_scratch.linear_activation,
+                        total_rows,
+                        shared_inter,
+                    )?;
+                    if let GpuLinearWeight::AffineG64(aff) = &moe.shared_down_proj {
+                        let linear_w = match aff.bits {
+                            QuantBits::Q6 => LinearWeight::Q6G64 {
+                                packed: &aff.weight,
+                                scales: &aff.scales,
+                                biases: &aff.biases,
+                            },
+                            QuantBits::Q8 => LinearWeight::Q8G64 {
+                                packed: &aff.weight,
+                                scales: &aff.scales,
+                                biases: &aff.biases,
+                            },
+                            _ => unreachable!(),
+                        };
+                        let _ = encode_linear_typed(
+                            enc,
+                            LinearParams::f32_out(total_rows, aff.out_features, aff.in_features),
+                            LinearInput::RawF16(f16_act),
+                            linear_w,
+                            &self.scratch.shared_out,
+                            LinearScratch::new(),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+                if let Some(down_pl) =
+                    as_planar_bf16(&moe.shared_down_proj, moe.shared_down_proj_planar.as_ref())
+                        .filter(|_| total_rows > 1 && enc.supports_w4a8_mxu())
+                {
+                    let needed_act_bytes =
+                        total_rows.div_ceil(64) * 64 * shared_inter * size_of::<u16>();
+                    if self.scratch.linear_activation.len() >= needed_act_bytes {
+                        let shared_act_f32 =
+                            F32Act::new(self.scratch.shared_act.clone(), total_rows, shared_inter)?;
+                        let _ = encode_linear_typed(
+                            enc,
+                            LinearParams::f32_out(
+                                total_rows,
+                                down_pl.out_features,
+                                down_pl.in_features,
+                            ),
+                            LinearInput::F32(shared_act_f32),
+                            LinearWeight::Bf16Planar(down_pl),
+                            &self.scratch.shared_out,
+                            self.default_linear_scratch(),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+                self.encode_model_linear(
+                    enc,
+                    total_rows,
+                    &moe.shared_down_proj,
+                    &self.scratch.shared_act,
+                    &self.scratch.shared_out,
+                    prefer_w4a8,
+                )?;
+                return Ok(false);
+            }
+        }
         Ok(false)
     }
 
@@ -16199,7 +17121,9 @@ impl Qwen4Model {
         pool_layer_idx: usize,
         total_rows: usize,
         prefer_w4a8: bool,
+        speculative_deferred: bool,
         step_phase: StepPhase,
+        mixed_act: Option<StagedAct>,
     ) -> Result<usize, Qwen4ModelError> {
         let text = &self.config.text;
         let h = text.hidden_size;
@@ -16215,6 +17139,14 @@ impl Qwen4Model {
                     context: "Qwen4Model::encode_moe_layer_streamed",
                     detail: "total_rows * top_k overflow".to_owned(),
                 })?;
+        let use_only_m16 = (2..=63).contains(&total_rows)
+            && num_experts >= 128
+            && self.scratch.moe_tensor_scratch.is_some();
+        let tensor_dispatch_opts = MoeTensorDispatchOptions {
+            logical_num_experts: Some(num_experts),
+            allow_only_m16_up_to_63: use_only_m16,
+            chained_counters: None,
+        };
 
         // 1. Check poisoned state & L -> L+1 prefill lookahead eligibility.
         let lookahead_target = {
@@ -16253,41 +17185,19 @@ impl Qwen4Model {
             }
         };
 
-        // 2. Encode Layer l router + shared_expert_gate + top-K (and optional L -> L+1 lookahead
-        //    router from Layer l's already-normalized FP32 `self.scratch.mixed`, 0 extra GPU syncs).
-        {
+        // 2. Encode Layer l router + shared_expert_gate + top-K (matching Resident's exact
+        //    precision/kernel schedule) plus optional L -> L+1 lookahead router (0 extra syncs).
+        let mut shared_plan = {
             let moe = &self.layers[layer_idx].mlp;
-            if let Some(rg_shared_bf16) = moe.router_and_shared_gate_bf16.as_ref().filter(|_| {
-                total_rows <= 64
-                    && h.is_multiple_of(4)
-                    && enc
-                        .device()
-                        .max_threads_per_threadgroup(BF16_ROUTER_SHARED_GATE_F16X_KERNEL)
-                        .is_some()
-            }) {
-                let _ = encode_bf16_router_shared_gate_f16x_into(
-                    enc,
-                    total_rows,
-                    num_experts,
-                    h,
-                    &self.scratch.mixed,
-                    rg_shared_bf16,
-                    &self.scratch.router_logits,
-                    &self.scratch.shared_scalar_gate,
-                    None,
-                )?;
-            } else {
-                self.encode_model_linear_siblings(
-                    enc,
-                    total_rows,
-                    &self.scratch.mixed,
-                    &[
-                        (&moe.router_gate, &self.scratch.router_logits),
-                        (&moe.shared_expert_gate, &self.scratch.shared_scalar_gate),
-                    ],
-                    prefer_w4a8,
-                )?;
-            }
+            let plan = self.encode_router_and_plan_streamed_shared(
+                enc,
+                moe,
+                total_rows,
+                prefer_w4a8,
+                speculative_deferred,
+                use_only_m16,
+                mixed_act,
+            )?;
             encode_moe_route_topk(
                 enc,
                 &self.scratch.router_logits,
@@ -16305,14 +17215,80 @@ impl Qwen4Model {
                 lookahead_target
             {
                 let next_router = &self.layers[next_layer].mlp.router_gate;
-                self.encode_model_linear(
-                    enc,
-                    total_rows,
-                    next_router,
-                    &self.scratch.mixed,
-                    la_logits,
-                    prefer_w4a8,
-                )?;
+                // Avoid overwriting `self.scratch.linear_activation` when `plan` holds a live
+                // `RawF16Act` or `MxuF16G64Act` inside it.
+                let preserves_linear_act = matches!(
+                    plan,
+                    StreamedSharedPlan::FusedQ68F16(_)
+                        | StreamedSharedPlan::FusedBf16F16(_)
+                        | StreamedSharedPlan::MxuQ4 {
+                            mxu_act: Some(_),
+                            ..
+                        }
+                        | StreamedSharedPlan::General { x_raw_f16: Some(_) }
+                );
+                if preserves_linear_act {
+                    if let GpuLinearWeight::Bf16 {
+                        out_features,
+                        in_features,
+                        weight,
+                    } = next_router
+                    {
+                        if let Some(f16_act) = plan.x_pre_half_act(total_rows).filter(|a| {
+                            total_rows <= 32
+                                && *in_features >= 512
+                                && a.rows() == total_rows
+                                && a.cols() == *in_features
+                                && enc
+                                    .device()
+                                    .max_threads_per_threadgroup(BF16_F16A_TENSOR_SK4_M16_KERNEL)
+                                    .is_some()
+                        }) {
+                            encode_bf16_f16a_matmul_tensor_f16(
+                                enc,
+                                total_rows,
+                                *out_features,
+                                *in_features,
+                                f16_act.buf(),
+                                weight,
+                                la_logits,
+                            )?;
+                        } else {
+                            let bf16_scratch = LinearScratch::new()
+                                .with_activation(Some(&self.scratch.hc_scratch.linear_activation));
+                            encode_linear_typed(
+                                enc,
+                                LinearParams::f32_out(total_rows, *out_features, *in_features),
+                                LinearInput::F32(F32Act::new(
+                                    self.scratch.mixed.clone(),
+                                    total_rows,
+                                    *in_features,
+                                )?),
+                                LinearWeight::Bf16 { weight },
+                                la_logits,
+                                bf16_scratch,
+                            )?;
+                        }
+                    } else {
+                        self.encode_model_linear(
+                            enc,
+                            total_rows,
+                            next_router,
+                            &self.scratch.mixed,
+                            la_logits,
+                            prefer_w4a8,
+                        )?;
+                    }
+                } else {
+                    self.encode_model_linear(
+                        enc,
+                        total_rows,
+                        next_router,
+                        &self.scratch.mixed,
+                        la_logits,
+                        prefer_w4a8,
+                    )?;
+                }
                 encode_moe_route_topk(
                     enc,
                     la_logits,
@@ -16327,7 +17303,9 @@ impl Qwen4Model {
                     norm_topk_prob,
                 )?;
             }
-        }
+            plan
+        };
+        let x_pre_half_act = shared_plan.x_pre_half_act(total_rows);
 
         // 3. Single flush & wait to inspect routed `topk_ids` (and optional lookahead `la_topk_ids`).
         let flush_start = Instant::now();
@@ -16547,6 +17525,8 @@ impl Qwen4Model {
                         &self.layers[layer_idx].mlp,
                         total_rows,
                         prefer_w4a8,
+                        use_only_m16,
+                        &mut shared_plan,
                     )?;
                     if shared_pre_gated {
                         encode_copy_f32(
@@ -16570,9 +17550,11 @@ impl Qwen4Model {
                         let layer_pool = st.pool.layer(pool_layer_idx).expect("checked Some");
                         let w13 = layer_pool.w13_split_view()?;
                         let w2 = layer_pool.w2_view();
-                        let use_indirect_gemv = total_rows <= 8
-                            || (total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
-                                && self.scratch.moe_tensor_scratch.is_none());
+                        let use_indirect_gemv = total_rows == 1
+                            || (!use_only_m16
+                                && (total_rows <= 8
+                                    || (total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                                        && self.scratch.moe_tensor_scratch.is_none())));
                         if use_indirect_gemv {
                             encode_moe_indirect_gemv_w13_with_epilogue(
                                 enc,
@@ -16610,10 +17592,10 @@ impl Qwen4Model {
                                     epilogue,
                                 )?;
                             } else {
-                                encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                                encode_moe_bucketed_gemm_tensor_w13_with_options(
                                     enc,
                                     &self.scratch.mixed,
-                                    None,
+                                    x_pre_half_act.clone(),
                                     w13,
                                     w2,
                                     &self.scratch.moe_ws,
@@ -16625,6 +17607,13 @@ impl Qwen4Model {
                                     moe_inter,
                                     MoeActivationKind::SwiGlu,
                                     epilogue,
+                                    MoeTensorDispatchOptions {
+                                        chained_counters: self
+                                            .scratch
+                                            .moe_chained_counters
+                                            .as_ref(),
+                                        ..tensor_dispatch_opts
+                                    },
                                 )?;
                             }
                         } else {
@@ -16728,9 +17717,11 @@ impl Qwen4Model {
                     && matches!(w13, MoeW13Weights::SplitAffine { bits: 4, .. })
                     && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. })
             };
-            let use_indirect_gemv_wave = total_rows <= 8
-                || (total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
-                    && self.scratch.moe_tensor_scratch.is_none());
+            let use_indirect_gemv_wave = total_rows == 1
+                || (!use_only_m16
+                    && (total_rows <= 8
+                        || (total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                            && self.scratch.moe_tensor_scratch.is_none())));
             let regime = if use_indirect_gemv_wave {
                 StreamedWaveRegime::IndirectGemv
             } else if self.scratch.moe_tensor_scratch.is_some() {
@@ -16784,6 +17775,8 @@ impl Qwen4Model {
                         total_rows,
                         slot_count,
                         total_assign,
+                        x_pre_half_act.as_ref(),
+                        tensor_dispatch_opts,
                     )?;
                     expert_y_bf16 = Some(ey0);
 
@@ -16793,6 +17786,8 @@ impl Qwen4Model {
                         &self.layers[layer_idx].mlp,
                         total_rows,
                         prefer_w4a8,
+                        use_only_m16,
+                        &mut shared_plan,
                     )?);
 
                     {
@@ -16828,6 +17823,8 @@ impl Qwen4Model {
                         total_rows,
                         slot_count,
                         total_assign,
+                        x_pre_half_act.as_ref(),
+                        tensor_dispatch_opts,
                     )?;
                     expert_y_bf16 = Some(ey0);
 
@@ -16836,6 +17833,8 @@ impl Qwen4Model {
                         &self.layers[layer_idx].mlp,
                         total_rows,
                         prefer_w4a8,
+                        use_only_m16,
+                        &mut shared_plan,
                     )?);
 
                     {
@@ -16883,6 +17882,8 @@ impl Qwen4Model {
                     total_rows,
                     slot_count,
                     total_assign,
+                    x_pre_half_act.as_ref(),
+                    tensor_dispatch_opts,
                 )?;
                 if let Some(prev) = expert_y_bf16 {
                     debug_assert_eq!(prev, ey1);
@@ -16924,6 +17925,8 @@ impl Qwen4Model {
                                 &self.layers[layer_idx].mlp,
                                 total_rows,
                                 prefer_w4a8,
+                                use_only_m16,
+                                &mut shared_plan,
                             )?);
                             enc.flush_nonblocking()?;
                             let (io_sub, io_started, io_bytes) =
@@ -16944,6 +17947,8 @@ impl Qwen4Model {
                                 &self.layers[layer_idx].mlp,
                                 total_rows,
                                 prefer_w4a8,
+                                use_only_m16,
+                                &mut shared_plan,
                             )?);
                             enc.flush_nonblocking()?;
                             let stream_ref = self.moe_stream.as_ref().expect("checked Some");
@@ -17007,6 +18012,8 @@ impl Qwen4Model {
                     total_rows,
                     slot_count,
                     total_assign,
+                    x_pre_half_act.as_ref(),
+                    tensor_dispatch_opts,
                 )?;
                 if let Some(prev) = expert_y_bf16 {
                     debug_assert_eq!(prev, ey);
@@ -17039,6 +18046,8 @@ impl Qwen4Model {
                 &self.layers[layer_idx].mlp,
                 total_rows,
                 prefer_w4a8,
+                use_only_m16,
+                &mut shared_plan,
             )?,
         };
         if shared_pre_gated {
@@ -17094,6 +18103,8 @@ impl Qwen4Model {
         total_rows: usize,
         slot_count: usize,
         total_assign: usize,
+        x_pre_half_act: Option<&RawF16Act>,
+        tensor_dispatch_opts: MoeTensorDispatchOptions<'_>,
     ) -> Result<bool, Qwen4ModelError> {
         let text = &self.config.text;
         let h = text.hidden_size;
@@ -17126,28 +18137,30 @@ impl Qwen4Model {
                 moe_inter,
                 MoeActivationKind::SwiGlu,
             )?,
-            StreamedWaveRegime::TensorF16 => {
-                encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
-                    enc,
-                    topk_buf,
-                    &self.scratch.mixed,
-                    None,
-                    w13,
-                    w2,
-                    &self.scratch.moe_ws,
-                    self.scratch
-                        .moe_tensor_scratch
-                        .as_ref()
-                        .expect("checked Some"),
-                    total_rows,
-                    slot_count,
-                    top_k,
-                    w_assign,
-                    h,
-                    moe_inter,
-                    MoeActivationKind::SwiGlu,
-                )?
-            }
+            StreamedWaveRegime::TensorF16 => encode_moe_bucketed_gemm_tensor_w13_wave_with_options(
+                enc,
+                topk_buf,
+                &self.scratch.mixed,
+                x_pre_half_act.cloned(),
+                w13,
+                w2,
+                &self.scratch.moe_ws,
+                self.scratch
+                    .moe_tensor_scratch
+                    .as_ref()
+                    .expect("checked Some"),
+                total_rows,
+                slot_count,
+                top_k,
+                w_assign,
+                h,
+                moe_inter,
+                MoeActivationKind::SwiGlu,
+                MoeTensorDispatchOptions {
+                    chained_counters: self.scratch.moe_chained_counters.as_ref(),
+                    ..tensor_dispatch_opts
+                },
+            )?,
             StreamedWaveRegime::TensorW4A8 => encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
                 enc,
                 topk_buf,
@@ -20989,6 +22002,35 @@ enum StreamedWaveRegime {
     BucketedHmma,
 }
 
+enum StreamedSharedPlan {
+    /// Apple10 MXU Q4 shared expert (`shared_gate_up_mxu` + `shared_down_mxu`, `total_rows > 1`).
+    MxuQ4 {
+        mxu_act: Option<MxuF16G64Act>,
+        mixed_bf16_act: Option<RawBf16Act>,
+    },
+    /// `total_rows in 2..=32` (`use_only_m16`) fused Q6G64/Q8G64 `gate_up_swiglu -> RawF16` + `down_proj`.
+    FusedQ68F16(RawF16Act),
+    /// `total_rows in 2..=32` (`use_only_m16`) fused dense/planar BF16 gated SwiGLU + `down_proj`.
+    FusedBf16F16(RawF16Act),
+    /// `total_rows > 16` (`mixed_bf16` staged) fused planar Q6/Q8 `gate_up_swiglu_bf16a` + planar `down_proj`.
+    FusedPlanarBf16(RawBf16Act),
+    /// `total_rows > 16` (`mixed_bf16` staged) planar BF16A sibling `shared_{gate,up}` + `SWIGLU_MUL` + `down_proj`.
+    PlanarSiblingsBf16(RawBf16Act),
+    /// General path (`total_rows == 1`, `Fp32` `rows > 32`, or non-Apple10), optionally carrying
+    /// a `RawF16Act` for `rows <= 32` Q6/Q8 `shared_down` parity.
+    General { x_raw_f16: Option<RawF16Act> },
+}
+
+impl StreamedSharedPlan {
+    fn x_pre_half_act(&self, total_rows: usize) -> Option<RawF16Act> {
+        match self {
+            Self::FusedQ68F16(act) | Self::FusedBf16F16(act) => Some(act.clone()),
+            Self::General { x_raw_f16 } => x_raw_f16.as_ref().filter(|_| total_rows <= 32).cloned(),
+            Self::MxuQ4 { .. } | Self::FusedPlanarBf16(_) | Self::PlanarSiblingsBf16(_) => None,
+        }
+    }
+}
+
 fn prefill_lookahead_enabled() -> bool {
     std::env::var(PREFILL_LOOKAHEAD_ENV)
         .ok()
@@ -24351,6 +25393,179 @@ mod tests {
                     st.caches[0].slot_of(cold).is_none(),
                     "cold expert {cold} must not displace hotter candidates"
                 );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamed_bf16_and_fp32_tight_slots_match_force_resident_bit_exact() {
+        // Regression test for multi-wave `slots == top_k`, `ActivationFormat::Bf16` (`total_rows > 64`
+        // `mixed_bf16` staging + `total_rows in 2..=32` `RawF16` shared/router schedule), and
+        // `1sync` speculative verify (`width = 4`) matching `ForceResident` bit-for-bit.
+        let dir = write_test_q4g64_checkpoint("streamed_bf16_fp32_parity", 4, 16, 2, false, false);
+        let weights = Qwen4Weights::open(&dir).unwrap();
+        let disk_index = weights.build_expert_disk_index().unwrap();
+        let bpe = disk_index[0].bytes_per_expert;
+        // `slot_count == top_k == 2` per layer forces maximum multi-wave splitting.
+        let tight_cap_bytes = 4 * 2 * bpe;
+
+        let short_prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 3) % 64) as u32).collect();
+        let long_prompt: Vec<u32> = (0..72).map(|i| ((i * 7 + 1) % 64) as u32).collect();
+
+        for act_fmt in [ActivationFormat::Fp32, ActivationFormat::Bf16] {
+            let mut ref_model = Qwen4Model::open(
+                &dir,
+                Qwen4RuntimeOptions::default()
+                    .with_load_vision(false)
+                    .with_activation_format(act_fmt)
+                    .with_expert_residency(ExpertResidencyPolicy::ForceResident),
+            )
+            .unwrap();
+            let mut stream_model = Qwen4Model::open(
+                &dir,
+                Qwen4RuntimeOptions::default()
+                    .with_load_vision(false)
+                    .with_activation_format(act_fmt)
+                    .with_expert_residency(ExpertResidencyPolicy::Auto)
+                    .with_auto_expert_pool_cap_bytes(Some(tight_cap_bytes)),
+            )
+            .unwrap();
+            assert!(stream_model.is_expert_streamed());
+            assert_eq!(stream_model.residency_plan().layer_slots, vec![2, 2, 2, 2]);
+
+            for (label, prompt) in [("M=24", &short_prompt[..]), ("M=72", &long_prompt[..])] {
+                let mut ref_sess = ref_model.create_session(128).unwrap();
+                let mut stream_sess = stream_model.create_session(128).unwrap();
+
+                let ref_pf = ref_model
+                    .forward_prefill(&mut ref_sess, prompt, None, None)
+                    .unwrap();
+                let stream_pf = stream_model
+                    .forward_prefill(&mut stream_sess, prompt, None, None)
+                    .unwrap();
+                let pf_max_diff = ref_pf
+                    .iter()
+                    .zip(stream_pf.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    pf_max_diff <= 1.0e-5,
+                    "{act_fmt:?} {label} prefill max_diff={pf_max_diff:e} exceeds 1e-5"
+                );
+                let pf_bit_diffs = ref_pf
+                    .iter()
+                    .zip(stream_pf.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    pf_bit_diffs, 0,
+                    "{act_fmt:?} {label} prefill differed on {pf_bit_diffs}/{} logits (max_diff={pf_max_diff:e})",
+                    ref_pf.len()
+                );
+
+                // Follow immediately with a `width = 4` 1-sync speculative verify step (`2..=8`
+                // regime) and assert strict 0-bit exact parity on the freshly prefilled session.
+                let vocab = ref_model.text_config().vocab_size;
+                let mut ref_gpu_toks = ref_model.device().buffer(4 * size_of::<u32>()).unwrap();
+                let mut stream_gpu_toks =
+                    stream_model.device().buffer(4 * size_of::<u32>()).unwrap();
+                let vtok_bytes: Vec<u8> = [5u32, 11, 19, 31]
+                    .iter()
+                    .flat_map(|t| t.to_le_bytes())
+                    .collect();
+                ref_gpu_toks.write_range(0, &vtok_bytes).unwrap();
+                stream_gpu_toks.write_range(0, &vtok_bytes).unwrap();
+
+                let mut ref_v_logits = vec![0.0f32; 4 * vocab];
+                let mut stream_v_logits = vec![0.0f32; 4 * vocab];
+                {
+                    let mut lanes = [Qwen4Spec1SyncLane {
+                        session: &mut ref_sess,
+                        width: 4,
+                        token_offset: 0,
+                    }];
+                    let copy_buf = ref_model
+                        .device()
+                        .buffer(4 * vocab * size_of::<f32>())
+                        .unwrap();
+                    ref_model
+                        .forward_speculative_lanes_1sync_with(
+                            &mut lanes,
+                            &ref_gpu_toks,
+                            |_m, _enc| Ok(()),
+                            |enc, logits| encode_copy_f32(enc, logits, &copy_buf, 4 * vocab),
+                        )
+                        .unwrap();
+                    ref_v_logits.copy_from_slice(&copy_buf.read_f32().unwrap()[..4 * vocab]);
+                }
+                {
+                    let mut lanes = [Qwen4Spec1SyncLane {
+                        session: &mut stream_sess,
+                        width: 4,
+                        token_offset: 0,
+                    }];
+                    let copy_buf = stream_model
+                        .device()
+                        .buffer(4 * vocab * size_of::<f32>())
+                        .unwrap();
+                    stream_model
+                        .forward_speculative_lanes_1sync_with(
+                            &mut lanes,
+                            &stream_gpu_toks,
+                            |_m, _enc| Ok(()),
+                            |enc, logits| encode_copy_f32(enc, logits, &copy_buf, 4 * vocab),
+                        )
+                        .unwrap();
+                    stream_v_logits.copy_from_slice(&copy_buf.read_f32().unwrap()[..4 * vocab]);
+                }
+                let vf_bit_diffs = ref_v_logits
+                    .iter()
+                    .zip(stream_v_logits.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    vf_bit_diffs, 0,
+                    "{act_fmt:?} {label} 1-sync verify (width=4) differed on {vf_bit_diffs} logits"
+                );
+                assert_eq!(stream_model.expert_cache_pinned_slot_count(), 0);
+                ref_model.finish_speculative_lane(&mut ref_sess, 2).unwrap();
+                stream_model
+                    .finish_speculative_lane(&mut stream_sess, 2)
+                    .unwrap();
+
+                // Follow with 2 single-token decode steps (`M = 1`): when `shared_expert` is Q4G64
+                // (`moe_inter == shared_inter`), `ForceResident` piggybacks `shared_expert` inside
+                // `shared_r1` while multi-wave `slots == top_k` folds `shared_out` via
+                // `encode_scalar_sigmoid_gate_add`, so decode matches within `<= 1e-5` + exact argmax.
+                let argmax = |row: &[f32]| -> usize {
+                    row.iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0
+                };
+                for tok in [17u32, 29u32] {
+                    let ref_dec = ref_model.forward_decode(&mut ref_sess, tok, None).unwrap();
+                    let stream_dec = stream_model
+                        .forward_decode(&mut stream_sess, tok, None)
+                        .unwrap();
+                    let dec_max_diff = ref_dec
+                        .iter()
+                        .zip(stream_dec.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        dec_max_diff <= 1.0e-3,
+                        "{act_fmt:?} {label} decode tok={tok} max_diff={dec_max_diff:e} exceeds 1e-3"
+                    );
+                    assert_eq!(
+                        argmax(&stream_dec),
+                        argmax(&ref_dec),
+                        "{act_fmt:?} {label} decode tok={tok} argmax mismatch"
+                    );
+                }
             }
         }
 

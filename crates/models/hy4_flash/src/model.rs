@@ -66,11 +66,12 @@ use metal::nn::mla::{
     MlaTreeSpec, MlaVupGateShape, MlaWriteKvShape, MAX_MLA_TREE_NODES,
 };
 use metal::nn::moe::{
-    encode_moe_bucketed_gemm_tensor_with_epilogue,
-    encode_moe_bucketed_gemm_tensor_with_x_half_act_wave, encode_moe_bucketed_gemm_wave,
-    encode_moe_bucketed_gemm_with_epilogue, encode_moe_combine_canonical,
-    encode_moe_indirect_gemv_wave, encode_moe_indirect_gemv_with_epilogue,
-    encode_moe_route_and_indirect_gemv_with_epilogue, MoeCombineEpilogue,
+    encode_moe_bucketed_gemm_tensor_wave_with_options,
+    encode_moe_bucketed_gemm_tensor_with_epilogue, encode_moe_bucketed_gemm_tensor_with_options,
+    encode_moe_bucketed_gemm_wave, encode_moe_bucketed_gemm_with_epilogue,
+    encode_moe_combine_canonical, encode_moe_indirect_gemv_wave,
+    encode_moe_indirect_gemv_with_epilogue, encode_moe_route_and_indirect_gemv_with_epilogue,
+    MoeCombineEpilogue, MoeTensorDispatchOptions,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
@@ -9289,9 +9290,10 @@ impl Hy4GpuTrunk {
                         MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
                     )?;
                 } else if let Some(ts) = &ws.moe_tensor_scratch {
-                    encode_moe_bucketed_gemm_tensor_with_epilogue(
+                    encode_moe_bucketed_gemm_tensor_with_options(
                         enc,
                         &ws.latent_z,
+                        None,
                         layer_pool.w13_view(),
                         layer_pool.w2_view(),
                         &ws.moe_ws,
@@ -9303,6 +9305,11 @@ impl Hy4GpuTrunk {
                         moe_inter,
                         self.moe_activation,
                         MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                        MoeTensorDispatchOptions {
+                            logical_num_experts: Some(num_experts),
+                            allow_only_m16_up_to_63: false,
+                            chained_counters: None,
+                        },
                     )?;
                 } else {
                     encode_moe_bucketed_gemm_with_epilogue(
@@ -9519,7 +9526,7 @@ impl Hy4GpuTrunk {
                     self.moe_activation,
                 )?
             } else if let Some(ts) = &ws.moe_tensor_scratch {
-                encode_moe_bucketed_gemm_tensor_with_x_half_act_wave(
+                encode_moe_bucketed_gemm_tensor_wave_with_options(
                     enc,
                     st.stream_ws.wave_topk_buffer(wave_idx),
                     &ws.latent_z,
@@ -9535,6 +9542,11 @@ impl Hy4GpuTrunk {
                     latent_dim,
                     moe_inter,
                     self.moe_activation,
+                    MoeTensorDispatchOptions {
+                        logical_num_experts: Some(num_experts),
+                        allow_only_m16_up_to_63: false,
+                        chained_counters: None,
+                    },
                 )?
             } else {
                 encode_moe_bucketed_gemm_wave(

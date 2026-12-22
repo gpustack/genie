@@ -43,8 +43,8 @@ use metal::nn::loop_ops::{
     MAX_MOE_INDIRECT_GEMV_TOKENS,
 };
 use metal::nn::moe::{
-    can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
-    encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave,
+    can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w13_wave_with_options,
+    encode_moe_bucketed_gemm_tensor_w13_with_options,
     encode_moe_bucketed_gemm_tensor_w4a8_w13_wave,
     encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue, encode_moe_bucketed_gemm_w13_wave,
     encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_combine_canonical,
@@ -53,7 +53,7 @@ use metal::nn::moe::{
     encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue, MoeCombineEpilogue,
-    MoeSharedQ4Weights, MoeW13Weights,
+    MoeSharedQ4Weights, MoeTensorDispatchOptions, MoeW13Weights,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotWriteTarget, MoeStreamWorkspace,
@@ -4985,7 +4985,7 @@ impl MiniCpm5Model {
                 .moe_tensor_scratch
                 .as_ref()
                 .expect("checked moe_tensor_scratch");
-            encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+            encode_moe_bucketed_gemm_tensor_w13_wave_with_options(
                 encoder,
                 wave_topk_buf,
                 &self.ws.norm_buf,
@@ -5001,6 +5001,11 @@ impl MiniCpm5Model {
                 h,
                 moe_inter,
                 MoeActivationKind::SwiGlu,
+                MoeTensorDispatchOptions {
+                    logical_num_experts: Some(self.config.n_routed_experts),
+                    allow_only_m16_up_to_63: false,
+                    chained_counters: None,
+                },
             )
         } else {
             encode_moe_bucketed_gemm_w13_wave(
@@ -5512,7 +5517,7 @@ impl MiniCpm5Model {
                             .moe_tensor_scratch
                             .as_ref()
                             .expect("checked moe_tensor_scratch");
-                        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                        encode_moe_bucketed_gemm_tensor_w13_with_options(
                             encoder,
                             &self.ws.norm_buf,
                             None,
@@ -5527,6 +5532,11 @@ impl MiniCpm5Model {
                             moe_inter,
                             MoeActivationKind::SwiGlu,
                             epilogue,
+                            MoeTensorDispatchOptions {
+                                logical_num_experts: Some(num_experts),
+                                allow_only_m16_up_to_63: false,
+                                chained_counters: None,
+                            },
                         )?;
                     } else {
                         encode_moe_bucketed_gemm_w13_with_epilogue(
