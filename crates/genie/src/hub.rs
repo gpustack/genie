@@ -1198,6 +1198,11 @@ pub async fn fetch_remote_repo_metadata_async(
         if let Some(hdr) = fetch_remote_safetensors_header(&repo, &shard_repo_path, revision).await
         {
             safetensors_headers.insert(shard, hdr);
+        } else {
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                "failed to fetch remote safetensors header for shard '{shard_repo_path}'; falling back to analytical weight estimate"
+            );
         }
     }
 
@@ -1240,7 +1245,7 @@ pub(crate) fn select_remote_header_shards(
         || matches!(text_type, "qwen4_moe" | "qwen4_moe_text" | "minicpm5_moe")
         || archs
             .iter()
-            .any(|a| a.contains("Qwen4") || a.contains("MiniCPM5"));
+            .any(|a| a.contains("Qwen4Moe") || a.contains("MiniCPM5MoE"));
     let needs_expert_shards = matches!(top_type, "inkling2_loop" | "clover_moe" | "hy_v4_flash")
         || matches!(
             text_type,

@@ -4284,11 +4284,7 @@ mod tests {
                 };
                 // Default PlannerConstraints (`context: None, concurrency: None`) matching
                 // real zero-config `genie serve --max-loaded-models 2|auto` + `genie attach`.
-                let constraints = PlannerConstraints {
-                    max_loaded_models: prepare_ctx.max_loaded_models,
-                    attached_model_count: prepare_ctx.attached_model_count,
-                    ..PlannerConstraints::default()
-                };
+                let constraints = PlannerConstraints::default();
                 let plan = plan_runtime(&self.host, profile, &constraints);
                 self.seen_validate_ctxs.lock().unwrap().push((
                     served_model_name.to_string(),
@@ -4319,11 +4315,7 @@ mod tests {
                     &self.qwen4
                 };
                 // Default PlannerConstraints (`context: None, concurrency: None`): zero overrides.
-                let constraints = PlannerConstraints {
-                    max_loaded_models: prepare_ctx.max_loaded_models,
-                    attached_model_count: prepare_ctx.attached_model_count,
-                    ..PlannerConstraints::default()
-                };
+                let constraints = PlannerConstraints::default();
                 let plan = plan_runtime(&self.host, profile, &constraints);
                 self.seen_ctxs.lock().unwrap().push(SeenPrepareRecord {
                     name: served_model_name.to_string(),

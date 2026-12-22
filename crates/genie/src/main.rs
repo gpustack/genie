@@ -1550,8 +1550,6 @@ fn build_generate_planner_constraints(
         lookup_window_tokens,
         expert_residency,
         mode: planner::PlannerMode::Generate,
-        max_loaded_models: registry::MaxLoadedModels::Fixed(1),
-        attached_model_count: 1,
         hotset_profile: None,
         hotset_knee_bandwidths: None,
     }
@@ -1559,19 +1557,21 @@ fn build_generate_planner_constraints(
 
 /// Resolve the active cold-tier directory from environment (`GENIE_NO_PREFIX_CACHE_COLD`,
 /// `GENIE_PREFIX_CACHE_COLD_DIR`, or the default `~/.cache/genie/prefix-cache`).
-fn default_cold_dir_from_env_fn(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+fn default_cold_dir_from_env_fn(
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<PathBuf>, String> {
     if let Some(raw) = env("GENIE_NO_PREFIX_CACHE_COLD") {
-        if parse_env_bool("GENIE_NO_PREFIX_CACHE_COLD", &raw).unwrap_or(false) {
-            return None;
+        if parse_env_bool("GENIE_NO_PREFIX_CACHE_COLD", &raw)? {
+            return Ok(None);
         }
     }
     if let Some(raw) = env("GENIE_PREFIX_CACHE_COLD_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+            return Ok(Some(PathBuf::from(trimmed)));
         }
     }
-    default_cold_cache_dir(env)
+    Ok(default_cold_cache_dir(env))
 }
 
 fn resolve_generate_plan(
@@ -1590,7 +1590,7 @@ fn resolve_generate_plan(
         lookup_window_tokens,
         expert_residency,
     );
-    let cold_dir = default_cold_dir_from_env_fn(&env_lookup);
+    let cold_dir = default_cold_dir_from_env_fn(&env_lookup)?;
     constraints.apply_local_expert_hotset(&host, model_dir, &profile, cold_dir.as_deref());
     let plan = planner::plan_runtime(&host, &profile, &constraints);
     if let Some(warning) = &plan.warning {
@@ -4343,7 +4343,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
             ModelSource::HfRepo(spec) => hub::resolve_cached_hf_snapshot(spec),
         };
         if let Some(dir) = local_model_dir {
-            let cold_dir = default_cold_dir_from_env_fn(&env_lookup);
+            let cold_dir = default_cold_dir_from_env_fn(&env_lookup)?;
             constraints.apply_local_expert_hotset(&host, &dir, &profile, cold_dir.as_deref());
         }
     }
@@ -6174,7 +6174,7 @@ impl registry::ModelLoader for RealModelLoader {
         &self,
         _served_model_name: &str,
         arguments: &[String],
-        prepare_ctx: registry::PrepareContext,
+        _prepare_ctx: registry::PrepareContext,
     ) -> Result<registry::ValidatedModelSpec, String> {
         let options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         validate_model_serve_options(&options, &env_lookup, true)?;
@@ -6213,8 +6213,6 @@ impl registry::ModelLoader for RealModelLoader {
                 lookup_window_tokens,
                 expert_residency,
                 mode: planner::PlannerMode::Serve,
-                max_loaded_models: prepare_ctx.max_loaded_models,
-                attached_model_count: prepare_ctx.attached_model_count,
                 hotset_profile: None,
                 hotset_knee_bandwidths: None,
             };
@@ -6290,7 +6288,7 @@ impl registry::ModelLoader for RealModelLoader {
         &self,
         _served_model_name: &str,
         arguments: &[String],
-        prepare_ctx: registry::PrepareContext,
+        _prepare_ctx: registry::PrepareContext,
     ) -> Result<registry::PreparedModel, String> {
         let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         let Some(model_source) = options.model.clone() else {
@@ -6381,8 +6379,6 @@ impl registry::ModelLoader for RealModelLoader {
             lookup_window_tokens,
             expert_residency,
             mode: planner::PlannerMode::Serve,
-            max_loaded_models: prepare_ctx.max_loaded_models,
-            attached_model_count: prepare_ctx.attached_model_count,
             hotset_profile: None,
             hotset_knee_bandwidths: None,
         };

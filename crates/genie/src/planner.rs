@@ -26,7 +26,6 @@ use serde_json::{json, Value};
 use server::engine::ModelKind;
 
 use crate::hub::{self, HfRepoSpec, RemoteModelMetadata, RemoteRepoFile};
-use crate::registry::MaxLoadedModels;
 
 /// Default subdirectory inside `--model` probed for a bundled DFlash2 drafter.
 pub(crate) const MODEL_SPECULATOR_SUBDIR: &str = "speculator";
@@ -954,12 +953,6 @@ pub struct PlannerConstraints {
     pub lookup_window_tokens: usize,
     pub expert_residency: ExpertResidencyPolicy,
     pub mode: PlannerMode,
-    /// Multi-model co-residency limit (`Fixed(1)` by default).
-    #[allow(dead_code)]
-    pub max_loaded_models: MaxLoadedModels,
-    /// Number of currently attached models in `ModelManager` (`1` by default).
-    #[allow(dead_code)]
-    pub attached_model_count: usize,
     /// Optional validated local `ExpertHotsetProfile` v2 used to compute the
     /// empirical mass-knee `B_moe_sustain` working set when paired with
     /// `hotset_knee_bandwidths`.
@@ -1053,34 +1046,30 @@ pub fn probe_local_expert_hotset(
         return None;
     }
 
-    // For architectures whose `weight_identity()` hashes full shards, avoid reading
-    // multi-GB weight files unless at least one candidate JSON matches `(version >= 2,
-    // num_layers, num_experts)`.
-    if matches!(
-        profile.architecture,
-        ModelArchitecture::Inkling2Loop | ModelArchitecture::Hy4Flash
-    ) {
-        let any_geometry_match = candidates.iter().any(|(_, path)| {
-            let Ok(meta) = std::fs::metadata(path) else {
-                return false;
-            };
-            const MAX_HOTSET_PREFILTER_BYTES: u64 = 64 * 1024 * 1024;
-            if meta.len() > MAX_HOTSET_PREFILTER_BYTES {
-                return false;
-            }
-            let Ok(raw) = std::fs::read_to_string(path) else {
-                return false;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                return false;
-            };
-            val.get("version").and_then(Value::as_u64).unwrap_or(0) >= 2
-                && val.get("num_layers").and_then(Value::as_u64) == Some(num_layers as u64)
-                && val.get("num_experts").and_then(Value::as_u64) == Some(num_experts as u64)
-        });
-        if !any_geometry_match {
-            return None;
+    // Prefilter candidate JSON files by size (<= 64 MiB) and `(version >= 2,
+    // num_layers, num_experts)` across all streaming MoE architectures before
+    // computing weight digests, avoiding unbounded JSON parsing or multi-GB
+    // shard hashing when no valid v2 candidate matches.
+    let any_geometry_match = candidates.iter().any(|(_, path)| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        const MAX_HOTSET_PREFILTER_BYTES: u64 = 64 * 1024 * 1024;
+        if meta.len() > MAX_HOTSET_PREFILTER_BYTES {
+            return false;
         }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        val.get("version").and_then(Value::as_u64).unwrap_or(0) >= 2
+            && val.get("num_layers").and_then(Value::as_u64) == Some(num_layers as u64)
+            && val.get("num_experts").and_then(Value::as_u64) == Some(num_experts as u64)
+    });
+    if !any_geometry_match {
+        return None;
     }
 
     let weights_digest = resolve_local_weights_digest_for_hotset(model_dir, profile.architecture)?;
@@ -1146,8 +1135,6 @@ impl Default for PlannerConstraints {
             lookup_window_tokens: 131_072,
             expert_residency: ExpertResidencyPolicy::Auto,
             mode: PlannerMode::Serve,
-            max_loaded_models: MaxLoadedModels::Fixed(1),
-            attached_model_count: 1,
             hotset_profile: None,
             hotset_knee_bandwidths: None,
         }
@@ -1227,19 +1214,13 @@ impl MoeGeometryBounds {
             return None;
         }
         let shared_staging_bytes = model.moe_shared_staging_bytes;
-        let layer_specs = if !model.moe_layer_specs.is_empty() {
-            model.moe_layer_specs.clone()
-        } else {
-            // Fallback for hand-built profiles without per-layer specs: treat
-            // all routed experts as one layer with top_k = 1 so no magic ratios
-            // are invented.
-            vec![LayerExpertSpec {
-                num_experts: 1,
-                top_k: 1,
-                bytes_per_expert: usize::try_from(routed_expert_bytes).unwrap_or(usize::MAX),
-                visit_weight: 1,
-            }]
-        };
+        if model.moe_layer_specs.is_empty() {
+            // Without per-layer geometry (num_experts/top_k), wave and B_moe_min
+            // sizing cannot be derived cleanly; fall back to non-streamed planning
+            // rather than inventing a degenerate 1-expert floor.
+            return None;
+        }
+        let layer_specs = model.moe_layer_specs.clone();
         let routed_plus_staging = routed_expert_bytes.saturating_add(shared_staging_bytes);
         let moe_min_bytes =
             blocks::moe_min_working_set_bytes(&layer_specs, shared_staging_bytes as usize)
@@ -6445,62 +6426,25 @@ mod tests {
         assert!(p_hy4_192.expert_pool_budget_bytes.unwrap() >= 70 * GIB);
         assert!(p_hy4_192_gen.fits_safe_budget && p_hy4_192_gen.expert_identity_full_capacity);
 
-        // 5. `--max-loaded-models 2` / `Auto` does NOT statically halve per-model context
-        //    or expert-pool budgets: each model keeps its full single-model optimal plan
-        //    (ModelManager co-resides whenever combined footprints fit and evicts idle
-        //    models cleanly on demand when two large models exceed safe UMA).
-        let p_clef_co2_fixed = plan_runtime(
-            &hosts[3],
-            &clef2_dec,
-            &PlannerConstraints {
-                max_loaded_models: MaxLoadedModels::Fixed(2),
-                attached_model_count: 1,
-                ..PlannerConstraints::default()
-            },
-        );
-        let p_clef_co2_auto = plan_runtime(
-            &hosts[3],
-            &clef2_dec,
-            &PlannerConstraints {
-                max_loaded_models: MaxLoadedModels::Auto,
-                attached_model_count: 2,
-                ..PlannerConstraints::default()
-            },
-        );
-        assert_eq!(
-            p_clef_co2_fixed.expert_pool_budget_bytes,
-            p_clef_64.expert_pool_budget_bytes
-        );
-        assert_eq!(
-            p_clef_co2_auto.expert_pool_budget_bytes,
-            p_clef_64.expert_pool_budget_bytes
-        );
-        assert_eq!(p_clef_co2_fixed.context, DEFAULT_DECISION_TARGET_CONTEXT);
-        assert!(p_clef_co2_fixed.expert_identity_full_capacity);
-
-        // Dense (non-MoE) models must NOT have their Phase-1 budget halved under
-        // `--max-loaded-models 2` (ModelManager evicts idle dense models on demand
-        // rather than starving a 30B dense model down to 1024 context).
+        // 5. Dense (non-MoE) 30B model retains full 256K context under Auto planning.
         let mut dense_30b = qwen4_gen.clone();
         dense_30b.architecture = ModelArchitecture::Qwen35;
         dense_30b.resident_weight_bytes = 18 * GIB;
         dense_30b.routed_expert_weight_bytes = None;
         dense_30b.non_expert_weight_bytes = None;
         dense_30b.moe_layer_specs.clear();
-        let p_dense_co2 = plan_runtime(
+        let p_dense = plan_runtime(
             &hosts[3],
             &dense_30b,
             &PlannerConstraints {
                 kv_format: Some(KvFormat::Int8),
                 concurrency: Some(4),
-                max_loaded_models: MaxLoadedModels::Fixed(2),
-                attached_model_count: 4,
                 ..PlannerConstraints::default()
             },
         );
         assert_eq!(
-            p_dense_co2.context, DEFAULT_TARGET_CONTEXT,
-            "dense 30B model must keep full 256K context under --max-loaded-models 2"
+            p_dense.context, DEFAULT_TARGET_CONTEXT,
+            "dense 30B model must keep full 256K context"
         );
 
         // 6. ForceResident (--no-expert-streaming) & CappedBytes (GENIE_EXPERT_CACHE_BYTES):
@@ -7151,46 +7095,22 @@ mod tests {
             11 * GIB,
         );
 
-        let single_qwen4 = plan_runtime(&host_64g, &qwen4, &PlannerConstraints::default());
-        let single_clef2 = plan_runtime(&host_64g, &clef2, &PlannerConstraints::default());
-        for mode in [MaxLoadedModels::Fixed(2), MaxLoadedModels::Auto] {
-            let co_constraints = PlannerConstraints {
-                max_loaded_models: mode,
-                attached_model_count: 2,
-                ..PlannerConstraints::default()
-            };
-            let p_qwen4 = plan_runtime(&host_64g, &qwen4, &co_constraints);
-            let p_clef2 = plan_runtime(&host_64g, &clef2, &co_constraints);
-            // Without explicit GENIE_EXPERT_CACHE_BYTES caps, each model retains its full
-            // single-model optimal plan (full context + W=1 Identity-Slot).
-            assert_eq!(p_qwen4.context, single_qwen4.context);
-            assert_eq!(
-                p_qwen4.expert_pool_budget_bytes,
-                single_qwen4.expert_pool_budget_bytes
-            );
-            assert_eq!(p_clef2.context, single_clef2.context);
-            assert_eq!(
-                p_clef2.expert_pool_budget_bytes,
-                single_clef2.expert_pool_budget_bytes
-            );
-
-            // Explicit `CappedBytes` lets users pin two large MoE models simultaneously
-            // inside `safe_budget_bytes()` when co-residency without eviction is desired.
-            let capped_constraints = PlannerConstraints {
-                expert_residency: ExpertResidencyPolicy::CappedBytes(2 * GIB as usize),
-                ..co_constraints.clone()
-            };
-            let c_qwen4 = plan_runtime(&host_64g, &qwen4, &capped_constraints);
-            let c_clef2 = plan_runtime(&host_64g, &clef2, &capped_constraints);
-            let sum_peak = c_qwen4
-                .estimated_peak_uma_bytes
-                .saturating_add(c_clef2.estimated_peak_uma_bytes);
-            assert!(
-                sum_peak <= host_64g.safe_budget_bytes(),
-                "mode={mode:?}: capped sum(peak)={sum_peak} must fit inside safe_budget={}",
-                host_64g.safe_budget_bytes()
-            );
-        }
+        // Explicit `CappedBytes` lets users pin two large MoE models simultaneously
+        // inside `safe_budget_bytes()` when co-residency without eviction is desired.
+        let capped_constraints = PlannerConstraints {
+            expert_residency: ExpertResidencyPolicy::CappedBytes(2 * GIB as usize),
+            ..PlannerConstraints::default()
+        };
+        let c_qwen4 = plan_runtime(&host_64g, &qwen4, &capped_constraints);
+        let c_clef2 = plan_runtime(&host_64g, &clef2, &capped_constraints);
+        let sum_peak = c_qwen4
+            .estimated_peak_uma_bytes
+            .saturating_add(c_clef2.estimated_peak_uma_bytes);
+        assert!(
+            sum_peak <= host_64g.safe_budget_bytes(),
+            "capped sum(peak)={sum_peak} must fit inside safe_budget={}",
+            host_64g.safe_budget_bytes()
+        );
 
         // 16 GiB host (`B_safe = 9.5 GiB < B_anon_ceil = 9.6 GiB`) keeps full safe_budget
         // planning without static halving while staying within safe UMA.
@@ -7215,15 +7135,7 @@ mod tests {
             0,
             0,
         );
-        let co_16g = plan_runtime(
-            &host_16g,
-            &small_moe,
-            &PlannerConstraints {
-                max_loaded_models: MaxLoadedModels::Fixed(2),
-                attached_model_count: 2,
-                ..PlannerConstraints::default()
-            },
-        );
+        let co_16g = plan_runtime(&host_16g, &small_moe, &PlannerConstraints::default());
         assert!(
             co_16g.estimated_peak_uma_bytes <= host_16g.safe_budget_bytes(),
             "16G peak ({}) must stay <= safe_budget ({})",
