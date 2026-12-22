@@ -2167,7 +2167,6 @@ struct MiniCpm5Resident {
     thinking_boundary: Option<ThinkingBoundary>,
     prefix_cache: MiniCpm5PrefixCache,
     expert_hotset: Option<ExpertHotsetTracker>,
-    routed_tokens_observed: u64,
     planned_uma_bytes: u64,
     prompt_token_cache: Mutex<VecDeque<(RequestPromptFingerprint, Vec<u32>)>>,
     memory_guard: MemoryGuard,
@@ -2504,7 +2503,6 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         thinking_boundary,
         prefix_cache,
         expert_hotset,
-        routed_tokens_observed: 0,
         planned_uma_bytes,
         prompt_token_cache: Mutex::new(VecDeque::with_capacity(PROMPT_TOKEN_CACHE_CAPACITY)),
         memory_guard: MemoryGuard::new(pressure),
@@ -2870,8 +2868,6 @@ impl MiniCpm5Resident {
         intake: &mut ContinuousIntake<'_>,
     ) {
         let events = Arc::clone(&pre.job.events);
-        let prefill_routed = pre.prompt_tokens.len().saturating_sub(pre.cached_tokens) as u64;
-        self.routed_tokens_observed = self.routed_tokens_observed.saturating_add(prefill_routed);
         let captured = pre.session.capture_full_pages();
         let cache_creation_tokens = captured.token_count.saturating_sub(pre.cached_tokens);
         if captured.token_count > pre.cached_tokens {
@@ -4090,21 +4086,18 @@ impl MiniCpm5Resident {
         let outcome = outcome.with_token_ids(lane.generated_ids);
         lane.job.finish(outcome);
         intake.forget_job(&events);
-        // Prompt tokens were already recorded when prefill completed.
-        let decode_routed = lane.generated_ids.len().saturating_sub(1) as u64;
-        self.routed_tokens_observed = self.routed_tokens_observed.saturating_add(decode_routed);
         self.maybe_save_expert_hotset(false);
     }
 
     fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
-        let routed_tokens = self.routed_tokens_observed;
+        let routed_tokens = self.model.expert_hotset_routed_tokens();
         let model = &self.model;
         maybe_save_hotset(
             &mut self.expert_hotset,
             "minicpm5_moe",
             routed_tokens,
             force_shutdown,
-            |digest, _min_tokens| model.export_expert_hotset(digest.to_string()),
+            |digest, min_tokens| model.export_expert_hotset(digest, min_tokens),
         );
     }
 }

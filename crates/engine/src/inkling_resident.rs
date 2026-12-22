@@ -9010,28 +9010,38 @@ pub(crate) fn load_inkling_resident_with_options(
     ) {
         if let Some(pcfg) = config.prefix_cache.as_ref() {
             if let Some(base_root) = pcfg.cold_dir.as_deref() {
-                let id = Inkling2Weights::open(directory)
-                    .and_then(|w| w.weight_identity())
-                    .map_err(|err| EngineError::Model(err.to_string()))?;
-                let layout_tag = format!(
-                    "global-local-{}-w{}-p{}",
-                    config.kv_format.as_str(),
-                    inkling_cfg.text.sliding_window_size,
-                    pcfg.page_size
-                );
-                let instance_ns =
-                    Namespace::new(&model_key, &id, &layout_tag).with_salt(&pcfg.salt);
-                let scoped_root = base_root.join(NamespaceDigest::of(&instance_ns).as_hex());
-                let profile = load_startup_hotset_profile(
-                    options.expert_residency,
-                    Some(base_root),
-                    std::slice::from_ref(&scoped_root),
-                    &id,
-                    inkling_cfg.text.num_hidden_layers,
-                    inkling_cfg.text.n_routed_experts,
-                    inkling_cfg.text.num_experts_per_tok,
-                );
-                (Some(id), profile)
+                match Inkling2Weights::open(directory).and_then(|w| w.weight_identity()) {
+                    Ok(id) => {
+                        let layout_tag = format!(
+                            "global-local-{}-w{}-p{}",
+                            config.kv_format.as_str(),
+                            inkling_cfg.text.sliding_window_size,
+                            pcfg.page_size
+                        );
+                        let instance_ns =
+                            Namespace::new(&model_key, &id, &layout_tag).with_salt(&pcfg.salt);
+                        let scoped_root =
+                            base_root.join(NamespaceDigest::of(&instance_ns).as_hex());
+                        let profile = load_startup_hotset_profile(
+                            options.expert_residency,
+                            Some(base_root),
+                            std::slice::from_ref(&scoped_root),
+                            &id,
+                            inkling_cfg.text.num_hidden_layers,
+                            inkling_cfg.text.n_routed_experts,
+                            inkling_cfg.text.num_experts_per_tok,
+                        );
+                        (Some(id), profile)
+                    }
+                    Err(err) => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Metal,
+                            model = inkling2::MODEL_TYPE,
+                            "startup expert-hotset identity probe failed ({err}); continuing cold"
+                        );
+                        (None, None)
+                    }
+                }
             } else {
                 (None, None)
             }

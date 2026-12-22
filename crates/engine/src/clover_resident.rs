@@ -2828,11 +2828,13 @@ pub(crate) fn load_clover_with_pressure_and_options(
         },
     );
     let rb = model.resident_bytes();
+    let prefix_hot_budget = config.prefix_cache.as_ref().map_or(0u64, |pc| pc.hot_bytes);
     let planned_uma_bytes = rb
         .gpu_weight_bytes
         .saturating_add(rb.moe_pool_bytes)
         .saturating_add(rb.kv_pool_bytes)
-        .saturating_add(rb.scratch_bytes);
+        .saturating_add(rb.scratch_bytes)
+        .saturating_add(prefix_hot_budget);
 
     // Emit unified structured startup banner.
     let speculative_summary = match &engine_cfg.spec {
