@@ -877,6 +877,7 @@ class BenchConfig:
     genie_kv_format: str | None = None
     genie_cached_state_format: str | None = None
     genie_no_ane_accelerate: bool = False
+    genie_no_expert_streaming: bool = False
     genie_mask_eos_on_ignore_eos: bool = False
     genie_prefix_cache_cold: bool = False
     genie_prefix_cache_disk_quota: str = "8g"
@@ -960,6 +961,7 @@ class BenchConfig:
         genie_kv_format: str | None = None,
         genie_cached_state_format: str | None = None,
         genie_no_ane_accelerate: bool = False,
+        genie_no_expert_streaming: bool = False,
         genie_mask_eos_on_ignore_eos: bool = False,
         genie_prefix_cache_cold: bool = False,
         genie_prefix_cache_disk_quota: str = "8g",
@@ -1218,6 +1220,7 @@ class BenchConfig:
         self.genie_kv_format = genie_kv_format
         self.genie_cached_state_format = genie_cached_state_format
         self.genie_no_ane_accelerate = genie_no_ane_accelerate
+        self.genie_no_expert_streaming = bool(genie_no_expert_streaming)
         self.genie_mask_eos_on_ignore_eos = genie_mask_eos_on_ignore_eos
         self.genie_prefix_cache_cold = bool(genie_prefix_cache_cold)
         self.genie_prefix_cache_disk_quota = str(genie_prefix_cache_disk_quota)

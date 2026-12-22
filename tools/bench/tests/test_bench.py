@@ -1141,6 +1141,7 @@ class BenchSuiteTests(unittest.TestCase):
             "--genie-cached-state-format",
             "int8",
             "--genie-no-ane-accelerate",
+            "--genie-no-expert-streaming",
             "--splash-aligned",
             "--suites",
             "prefill,decode,concurrent,multiturn",
@@ -1148,6 +1149,7 @@ class BenchSuiteTests(unittest.TestCase):
         self.assertEqual(cfg.genie_activation_format, "fp32")
         self.assertEqual(cfg.genie_cached_state_format, "int8")
         self.assertTrue(cfg.genie_no_ane_accelerate)
+        self.assertTrue(cfg.genie_no_expert_streaming)
         self.assertTrue(cfg.splash_aligned)
         self.assertIn("multiturn", cfg.suites)
 
@@ -1166,16 +1168,18 @@ class BenchSuiteTests(unittest.TestCase):
             genie_bin = BuiltEngine("genie", Path("/repo/genie"), Path("/bin/genie"), "abc", "0.1")
             splash_bin = BuiltEngine("splash", Path("/repo/splash"), Path("/bin/splash"), "def", "1.7")
 
-            # 1. genie with --genie-no-ane-accelerate forwards --no-ane-accelerate.
+            # 1. genie with --genie-no-ane-accelerate and --genie-no-expert-streaming forwards both.
             cfg_gpu = BenchConfig(
                 paths=paths,
                 model=q38,
                 genie_no_ane_accelerate=True,
+                genie_no_expert_streaming=True,
                 align_concurrency=True,
                 concurrencies=(2, 4, 8),
             )
             g_cmd, _, _ = server_command(genie_bin, Path("/m"), 8000, cfg_gpu, prefix_cache=False)
             self.assertIn("--no-ane-accelerate", g_cmd)
+            self.assertIn("--no-expert-streaming", g_cmd)
             g_align = describe_arm_alignment("genie", q38.key, g_cmd, cfg_gpu, prefix_cache=False)
             self.assertIn("GPU-only", g_align["config_basis"])
             self.assertIn("--no-ane-accelerate", g_align["ane"])

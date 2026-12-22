@@ -364,6 +364,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Forward --no-ane-accelerate to genie serve for explicit pure-GPU comparisons.",
     )
     parser.add_argument(
+        "--genie-no-expert-streaming",
+        action="store_true",
+        help="Forward --no-expert-streaming to genie serve for eager FullResident MoE loading.",
+    )
+    parser.add_argument(
         "--genie-mask-eos-on-ignore-eos",
         action="store_true",
         help="Forward --mask-eos-on-ignore-eos to genie serve (masks EOS logits to -inf when ignore_eos=true, matching Splash excludesStopTokens).",
@@ -675,6 +680,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
     genie_activation_format = args.genie_activation_format
     genie_cached_state_format = args.genie_cached_state_format
     genie_no_ane_accelerate = args.genie_no_ane_accelerate
+    genie_no_expert_streaming = args.genie_no_expert_streaming
     genie_mask_eos_on_ignore_eos = args.genie_mask_eos_on_ignore_eos
     splash_aligned = args.splash_aligned
     splash_disable_ane = args.splash_disable_ane
@@ -814,6 +820,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         genie_kv_format=genie_kv_format,
         genie_cached_state_format=genie_cached_state_format,
         genie_no_ane_accelerate=genie_no_ane_accelerate,
+        genie_no_expert_streaming=genie_no_expert_streaming,
         genie_mask_eos_on_ignore_eos=genie_mask_eos_on_ignore_eos,
         genie_prefix_cache_cold=genie_prefix_cache_cold,
         genie_prefix_cache_disk_quota=genie_prefix_cache_disk_quota,
@@ -887,7 +894,9 @@ def main(argv: list[str] | None = None) -> int:
         f"engines={','.join(config.engines)} speculative_mode={config.speculative_mode} "
         f"profile={config.profile or 'custom'} "
         f"genie=(kv={config.genie_kv_format or 'default'},act={config.genie_activation_format or 'default'},"
-        f"state={config.genie_cached_state_format or 'default'},cold={config.genie_prefix_cache_cold})"
+        f"state={config.genie_cached_state_format or 'default'},"
+        f"no_expert_streaming={config.genie_no_expert_streaming},"
+        f"cold={config.genie_prefix_cache_cold})"
     )
 
     built = prepare_engines(config)

@@ -145,6 +145,7 @@ python3 tools/bench/run.py \
 | `--genie-activation-format <fmt>` | none (engine default `bf16`) | Forward `--activation-format <bf16\|int8\|auto\|fp32>` to `genie serve` |
 | `--genie-cached-state-format <fmt>` | none (follows `--kv-format`: `exact` for `bf16`/`fp32`, `int8` for `int8`) | Forward `--cached-state-format <exact\|int8>` to `genie serve` (dormant GDN snapshot format) |
 | `--genie-no-ane-accelerate` | off | Forward `--no-ane-accelerate` to `genie serve` for explicit pure-GPU comparisons |
+| `--genie-no-expert-streaming` | off | Forward `--no-expert-streaming` to `genie serve` for eager `FullResident` MoE loading (eliminates cold rep-1 lazy NVMe fault overhead when benchmarking GPU-resident roofline) |
 | `--genie-mask-eos-on-ignore-eos` | off (auto-enabled on `--profile splash` AgentX) | Forward `--mask-eos-on-ignore-eos` to `genie serve` (masks EOS logits to `-inf` coherently across target sampling, draft selection, and suffix lookup when `ignore_eos = true`, matching Splash `excludesStopTokens`) |
 | `--genie-prefix-cache-cold` | off | Enable Genie's scoped SSD cold prefix-cache tier inside an isolated per-run directory under `logs/` |
 | `--genie-prefix-cache-disk-quota <size>` | `8g` | Cold-tier SSD quota forwarded to `genie serve` when `--genie-prefix-cache-cold` is set |
