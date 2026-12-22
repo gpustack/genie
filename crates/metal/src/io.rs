@@ -5,13 +5,13 @@
 //! for streaming weight slices and row ranges from indexed shard files directly
 //! into `MTLBuffer` storage.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 #[cfg(unix)]
@@ -19,9 +19,9 @@ use std::os::unix::fs::FileExt;
 
 use mtl::prelude::{ProtocolObject, Retained};
 use mtl::{
-    MTLBuffer, MTLDeviceExt, MTLIOCommandBuffer, MTLIOCommandBufferExt, MTLIOCommandQueue,
-    MTLIOCommandQueueDescriptor, MTLIOCommandQueueExt, MTLIOCommandQueueType, MTLIOFileHandle,
-    MTLIOFileHandleExt, MTLIOPriority, MTLIOStatus, MTLSharedEvent,
+    MTLBuffer, MTLDevice, MTLDeviceExt, MTLIOCommandBuffer, MTLIOCommandBufferExt,
+    MTLIOCommandQueue, MTLIOCommandQueueDescriptor, MTLIOCommandQueueExt, MTLIOCommandQueueType,
+    MTLIOFileHandle, MTLIOFileHandleExt, MTLIOPriority, MTLIOStatus, MTLSharedEvent,
 };
 
 use crate::darwin_vm;
@@ -434,6 +434,40 @@ fn validate_batch_ops(shard_lens: &[u64], ops: &[IoBatchOp<'_>]) -> Result<(), I
     Ok(())
 }
 
+/// Process-wide cache of concurrent `MTLIOCommandQueue` instances keyed by
+/// `MTLDevice::registry_id()`.
+///
+/// On macOS 26 / Metal 4, each `IOGPUMetalIOCommandQueue` spawns and retains
+/// ~8-10 `com.Metal.IOThreads` libdispatch worker threads even after the
+/// queue handle is dropped. Creating a fresh queue on every model open hits
+/// libdispatch's 90-thread soft limit and deadlocks `wait_until_completed()`
+/// after ~9-11 opens in a single process (affecting both multi-model
+/// `genie serve` reload cycles and GPU test suites). Reusing one shared
+/// `MTLIOCommandQueueType::Concurrent` queue per device keeps thread count
+/// bounded while allowing concurrent batches across models.
+fn shared_io_command_queue(
+    device: &Device,
+) -> Result<Retained<ProtocolObject<dyn MTLIOCommandQueue>>, IoError> {
+    type SharedIoQueueMap = Mutex<HashMap<u64, Retained<ProtocolObject<dyn MTLIOCommandQueue>>>>;
+    static QUEUES: OnceLock<SharedIoQueueMap> = OnceLock::new();
+    let registry_id = device.raw_device().registry_id();
+    let map = QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(existing) = guard.get(&registry_id) {
+        return Ok(existing.clone());
+    }
+    let descriptor = MTLIOCommandQueueDescriptor::new();
+    descriptor.set_queue_type(MTLIOCommandQueueType::Concurrent);
+    descriptor.set_priority(MTLIOPriority::High);
+    let queue = device
+        .raw_device()
+        .new_io_command_queue_with_descriptor(&descriptor)
+        .map_err(|error| IoError::QueueCreate(error.to_string()))?;
+    queue.set_label(Some(IO_QUEUE_LABEL));
+    guard.insert(registry_id, queue.clone());
+    Ok(queue)
+}
+
 /// Asynchronous NVMe-to-Metal DMA transport backed by `MTLIOCommandQueue`.
 pub struct MetalIoTransport {
     queue: Retained<ProtocolObject<dyn MTLIOCommandQueue>>,
@@ -443,18 +477,11 @@ pub struct MetalIoTransport {
 }
 
 impl MetalIoTransport {
-    /// Open a concurrent high-priority `MTLIOCommandQueue` and file handles for
-    /// `shard_paths`.
+    /// Open a concurrent high-priority `MTLIOCommandQueue` (shared per
+    /// `MTLDevice`) and file handles for `shard_paths`.
     pub fn open(device: &Device, shard_paths: &[PathBuf]) -> Result<Self, IoError> {
         objc2::rc::autoreleasepool(|_| {
-            let descriptor = MTLIOCommandQueueDescriptor::new();
-            descriptor.set_queue_type(MTLIOCommandQueueType::Concurrent);
-            descriptor.set_priority(MTLIOPriority::High);
-            let queue = device
-                .raw_device()
-                .new_io_command_queue_with_descriptor(&descriptor)
-                .map_err(|error| IoError::QueueCreate(error.to_string()))?;
-            queue.set_label(Some(IO_QUEUE_LABEL));
+            let queue = shared_io_command_queue(device)?;
 
             let mut handles = Vec::with_capacity(shard_paths.len());
             let mut shard_lens = Vec::with_capacity(shard_paths.len());
@@ -2430,6 +2457,38 @@ mod tests {
                 None,
             )
             .expect("MetalIoTransport must handle distinct sub-sliced private buffers");
+    }
+
+    #[test]
+    #[cfg(feature = "device-tests")]
+    fn metal_io_transport_reuses_shared_queue_across_many_opens_without_thread_exhaustion() {
+        // Regression test for macOS 26 IOGPUMetalIOCommandQueue thread-soft-limit
+        // deadlock when opening >= 16 transports in a single process.
+        let device = Device::open(&[]).expect("open Metal device");
+        let dir = TempDir::new("shared_io_queue");
+        let shard = deterministic_bytes(0x5151_9090, 4096);
+        let shard_path = dir.write_file("shard.bin", &shard);
+        let dst = device.buffer_untracked(4096).expect("alloc dst");
+
+        for iter in 0..20usize {
+            let tx = MetalIoTransport::open(&device, std::slice::from_ref(&shard_path))
+                .expect("open MetalIoTransport");
+            let off = (iter % 16) * 256;
+            tx.load_batch_sync(
+                &[IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: off as u64,
+                        byte_len: 256,
+                        dst_offset: 0,
+                    },
+                    dst: &dst,
+                }],
+                None,
+            )
+            .expect("DMA read on shared MTLIOCommandQueue");
+            assert_eq!(&dst.read_bytes()[..256], &shard[off..off + 256]);
+        }
     }
 
     #[cfg(feature = "device-tests")]
