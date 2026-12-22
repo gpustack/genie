@@ -1275,6 +1275,7 @@ impl MiniCpm5Weights {
                         gate_proj,
                         up_proj,
                         down_proj,
+                        routed_experts_placeholder: !include_routed_experts,
                         shared_experts,
                     }))
                 }
@@ -1802,12 +1803,20 @@ pub struct MappedMoeWeights {
     pub gate_proj: GpuExpertLinear3d,
     pub up_proj: GpuExpertLinear3d,
     pub down_proj: GpuExpertLinear3d,
+    /// `true` when routed experts are streamed from disk and `gate_proj`/`up_proj`/`down_proj`
+    /// hold 16-byte placeholder buffers that must never be dispatched directly.
+    pub routed_experts_placeholder: bool,
     pub shared_experts: Option<MappedDenseMlpWeights>,
 }
 
 impl MappedMoeWeights {
     /// Bind split `gate_proj` and `up_proj` as [`MoeW13Weights`].
     pub fn split_w13(&self) -> Result<MoeW13Weights<'_>, MiniCpm5WeightsError> {
+        if self.routed_experts_placeholder {
+            return Err(MiniCpm5WeightsError::MissingTensor(
+                "switch_mlp.{gate_proj,up_proj} (streamed placeholder)".into(),
+            ));
+        }
         match (&self.gate_proj, &self.up_proj) {
             (
                 GpuExpertLinear3d::Affine {

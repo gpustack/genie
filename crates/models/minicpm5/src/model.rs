@@ -111,8 +111,8 @@ pub const DEFAULT_MINICPM5_MAX_CONTEXT_TOKENS: usize = 8192;
 /// Default maximum concurrent lanes supported by [`MiniCpm5Model`].
 pub const DEFAULT_MINICPM5_MAX_LANES: usize = 8;
 
-/// Environment variable controlling `L -> L+1` prefill router lookahead prefetch
-/// (set to `0` to disable).
+/// Environment variable controlling opt-in `L -> L+1` prefill router lookahead
+/// prefetch (off by default; set to `1`, `true`, or `on` to enable).
 pub const MOE_PREFILL_LOOKAHEAD_ENV: &str = "GENIE_MOE_PREFILL_LOOKAHEAD";
 
 /// Conservative fallback NVMe read bandwidth (bytes/sec) used to bound speculative
@@ -189,7 +189,7 @@ impl From<IoError> for MiniCpm5ModelError {
 
 impl From<blocks::moe_cache::MoeCacheError> for MiniCpm5ModelError {
     fn from(error: blocks::moe_cache::MoeCacheError) -> Self {
-        Self::InvalidInput(error.to_string())
+        Self::InvalidInput(format!("MoE cache state error: {error}"))
     }
 }
 
@@ -801,6 +801,7 @@ struct MiniCpm5MoeStreamState {
     topk_weights_scratch: Vec<f32>,
     lookahead_topk_scratch: Vec<u32>,
     pending_prefetch: Option<PendingPrefetch>,
+    lookahead_enabled: bool,
     gpu_wave_ewma_secs: f64,
     poisoned: bool,
     #[cfg(test)]
@@ -836,14 +837,7 @@ impl MiniCpm5MoeStreamState {
         if let Some(ov) = self.lookahead_enabled_override {
             return ov;
         }
-        std::env::var(MOE_PREFILL_LOOKAHEAD_ENV)
-            .ok()
-            .is_some_and(|v| {
-                let trimmed = v.trim();
-                trimmed == "1"
-                    || trimmed.eq_ignore_ascii_case("true")
-                    || trimmed.eq_ignore_ascii_case("on")
-            })
+        self.lookahead_enabled
     }
 
     fn record_gpu_wave_time(&mut self, elapsed_secs: f64) {
@@ -959,8 +953,15 @@ impl Drop for StreamForwardGuard<'_> {
             return;
         }
         if let Some(stream_ref) = self.stream {
-            if let Ok(mut st) = stream_ref.try_borrow_mut() {
-                st.cleanup_on_error(self.device);
+            match stream_ref.try_borrow_mut() {
+                Ok(mut st) => st.cleanup_on_error(self.device),
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "StreamForwardGuard cleanup skipped due to active stream borrow: {err}"
+                    );
+                }
             }
         }
     }
@@ -1464,6 +1465,14 @@ impl MiniCpm5Model {
                 topk_weights_scratch: Vec::with_capacity(max_assign),
                 lookahead_topk_scratch: Vec::with_capacity(max_assign),
                 pending_prefetch: None,
+                lookahead_enabled: std::env::var(MOE_PREFILL_LOOKAHEAD_ENV)
+                    .ok()
+                    .is_some_and(|v| {
+                        let trimmed = v.trim();
+                        trimmed == "1"
+                            || trimmed.eq_ignore_ascii_case("true")
+                            || trimmed.eq_ignore_ascii_case("on")
+                    }),
                 gpu_wave_ewma_secs: 0.0,
                 poisoned: false,
                 #[cfg(test)]
@@ -1544,9 +1553,31 @@ impl MiniCpm5Model {
         }
     }
 
+    /// Maximum routed tokens observed across streamed MoE layer caches (`0` when `FullResident`).
+    pub fn expert_hotset_routed_tokens(&self) -> u64 {
+        let Some(stream) = self.moe_stream.as_ref() else {
+            return 0;
+        };
+        stream
+            .borrow()
+            .caches
+            .iter()
+            .map(MoeLayerCache::routed_tokens)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Export a v2 [`ExpertHotsetProfile`] (including `sorted_mass`) from live
-    /// streamed layer caches. Returns `None` when not streamed or empty.
-    pub fn export_expert_hotset(&self, weights_digest: String) -> Option<ExpertHotsetProfile> {
+    /// streamed layer caches when at least `min_tokens` routed tokens have been
+    /// observed. Returns `None` when not streamed, empty, or below `min_tokens`.
+    pub fn export_expert_hotset(
+        &self,
+        weights_digest: &str,
+        min_tokens: u64,
+    ) -> Option<ExpertHotsetProfile> {
+        if self.expert_hotset_routed_tokens() < min_tokens {
+            return None;
+        }
         let st = self.moe_stream.as_ref()?.borrow();
         if st.caches.is_empty() {
             return None;
@@ -1581,6 +1612,14 @@ impl MiniCpm5Model {
         if !(1..=EXPERT_HOTSET_VERSION).contains(&profile.version)
             || profile.num_layers != st.caches.len()
         {
+            metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                model = crate::MODEL_TYPE,
+                "ignoring incompatible expert-hotset profile during prewarm (version={}, profile_layers={}, model_layers={})",
+                profile.version,
+                profile.num_layers,
+                st.caches.len()
+            );
             return Ok(0);
         }
         st.drain_pending_prefetch(&self.device)?;
@@ -4552,6 +4591,11 @@ impl MiniCpm5Model {
                     );
                 }
 
+                if moe.routed_experts_placeholder {
+                    return Err(MiniCpm5ModelError::InvalidInput(
+                        "cannot dispatch resident MoE kernels against placeholder routed-expert buffers".into(),
+                    ));
+                }
                 let w13 = moe.split_w13()?;
                 let w2 = moe.down_proj.as_moe_w2();
                 self.encode_moe_resident_inner(
@@ -5144,19 +5188,17 @@ impl MiniCpm5Model {
         }
 
         // 3. Flush router (+ optional lookahead router) once and advance completed epochs.
-        let router_epoch = {
+        {
             let mut st = stream_ref.borrow_mut();
             let ep = st.pool.fence_mut().next_epoch();
             st.pool.fence().signal_gpu_epoch(encoder, ep)?;
-            ep
-        };
-        let _ = router_epoch;
+        }
         let flush_start = Instant::now();
         encoder.flush_and_wait()?;
         let router_flush_elapsed = flush_start.elapsed().as_secs_f64();
 
         let mut st = stream_ref.borrow_mut();
-        if rows > MAX_MOE_INDIRECT_GEMV_TOKENS && pool_index > 0 {
+        if rows > MAX_MOE_INDIRECT_GEMV_TOKENS {
             st.record_gpu_wave_time(router_flush_elapsed);
         }
         st.advance_all_completed_epochs();
@@ -7405,8 +7447,11 @@ mod tests {
         }
 
         // Export v2 hotset profile with sorted_mass from live decode statistics.
+        assert!(auto_model
+            .export_expert_hotset("digest-test", u64::MAX)
+            .is_none());
         let profile = auto_model
-            .export_expert_hotset("digest-test".to_string())
+            .export_expert_hotset("digest-test", 1)
             .expect("hotset profile");
         assert_eq!(profile.version, EXPERT_HOTSET_VERSION);
         assert_eq!(profile.num_layers, 2);
