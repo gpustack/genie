@@ -18,6 +18,11 @@ pub mod reference;
 pub mod vision;
 pub mod weights;
 
+pub use blocks::moe_cache::{
+    ExpertHotsetProfile, ExpertResidencyMode, ExpertResidencyPolicy, LayerHotset, MoeCacheError,
+    StepPhase, UmaResidencyPlan,
+};
+
 pub use chat::{
     parse_xml_tool_call, resolve_reasoning_effort, ChatContent, ChatError, ChatMessage, ChatRole,
     ChatToolCall, ContentPart, ParsedToolCall, Qwen4ChatTemplate, Qwen4StreamParser,
@@ -78,9 +83,9 @@ pub use vision::{
 };
 pub use weights::{
     bf16_to_f32, cast_metadata_to_bf16, expand_g128_metadata_to_g64_bf16, f16_to_f32,
-    f32_to_bf16_rne, Dtype, GpuAffineWeight, GpuLinearWeight, HcLayerSpec, HcProjectionLayout,
-    HcSlotKind, LinearFormat, LinearTensorSpec, LoadedLinearBytes, MoeExpertLayout,
-    NormWeightCentering, PleMmapLayout, PleMmapTable, QuantBits, Qwen4UploadContext,
-    Qwen4WeightError, Qwen4Weights, StackedLinearSpec, TensorMeta, PAD_PREFIX,
-    SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
+    f32_to_bf16_rne, Dtype, ExpertDiskSpans, ExpertProjectionSpans, GpuAffineWeight,
+    GpuLinearWeight, HcLayerSpec, HcProjectionLayout, HcSlotKind, LayerExpertDiskIndex,
+    LinearFormat, LinearTensorSpec, LoadedLinearBytes, MoeExpertLayout, NormWeightCentering,
+    PleMmapLayout, PleMmapTable, QuantBits, Qwen4UploadContext, Qwen4WeightError, Qwen4Weights,
+    StackedLinearSpec, TensorMeta, PAD_PREFIX, SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
 };

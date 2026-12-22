@@ -31,8 +31,10 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 pub use blocks::NormWeightCentering;
+use metal::io::ShardReadSpan;
 use metal::nn::gated_hc::{RowCacheAffineBits, RowCacheAffineG64Format, RowCacheScaleDtype};
 use metal::nn::linear_dispatch::{HardwareTier, LinearWeight};
+use metal::nn::moe_pool::MoeSlotPrecision;
 use metal::nn::quant_tensor::{
     encode_bf16_repack_planar_g64, encode_q6_repack_planar_g64, encode_q8_repack_planar_g64,
     planar_bf16_layout, planar_q6_layout, planar_q8_layout, repack_bf16_planar_cpu,
@@ -385,6 +387,204 @@ pub enum MoeExpertLayout {
         up: Vec<LinearTensorSpec>,
         down: Vec<LinearTensorSpec>,
     },
+}
+
+/// Validated on-disk shard read span(s) for one expert's `gate`, `up`, or `down`
+/// projection, preserving source `group_size` and `scale_dtype` for lazy on-miss
+/// `G128 -> G64` and `F16/F32 -> BF16` metadata normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertProjectionSpans {
+    /// Contiguous dense `BF16` expert projection weight.
+    Bf16 { weight: ShardReadSpan },
+    /// Affine quantized expert projection (`U32` packed words always DMA directly;
+    /// `scales`/`biases` DMA directly when `group_size == 64 && scale_dtype == Bf16`,
+    /// otherwise read via `PreadTransport` and normalized on CPU).
+    Affine {
+        bits: QuantBits,
+        group_size: usize,
+        scale_dtype: Dtype,
+        out_features: usize,
+        in_features: usize,
+        packed: ShardReadSpan,
+        scales: ShardReadSpan,
+        biases: ShardReadSpan,
+    },
+}
+
+impl ExpertProjectionSpans {
+    /// Whether this projection requires CPU-side `G128 -> G64` expansion or
+    /// `F16/F32 -> BF16` metadata casting after DMA of packed `U32` words.
+    pub const fn needs_cpu_metadata_norm(&self) -> bool {
+        match *self {
+            Self::Bf16 { .. } => false,
+            Self::Affine {
+                group_size,
+                scale_dtype,
+                ..
+            } => group_size != QUANT_GROUP_64 || !matches!(scale_dtype, Dtype::Bf16),
+        }
+    }
+
+    /// Raw on-disk byte length of this expert projection (weight + metadata).
+    pub const fn on_disk_bytes(&self) -> usize {
+        match *self {
+            Self::Bf16 { weight } => weight.byte_len,
+            Self::Affine {
+                packed,
+                scales,
+                biases,
+                ..
+            } => packed.byte_len + scales.byte_len + biases.byte_len,
+        }
+    }
+
+    /// Primary `(shard_index, file_offset)` key for sequential NVMe read sorting.
+    pub const fn primary_disk_key(&self) -> (usize, u64) {
+        match *self {
+            Self::Bf16 { weight } => (weight.shard_index, weight.file_offset),
+            Self::Affine { packed, .. } => (packed.shard_index, packed.file_offset),
+        }
+    }
+
+    /// Normalize raw on-disk `(scales, biases)` bytes for this single expert
+    /// projection into native `G64` `BF16` metadata (`[out_features, in_features / 64]`
+    /// `u16` little-endian).
+    pub fn normalize_metadata_to_bf16(
+        &self,
+        raw_scales: &[u8],
+        raw_biases: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), Qwen4WeightError> {
+        match *self {
+            Self::Bf16 { .. } => Err(Qwen4WeightError::UnsupportedQuant {
+                name: "expert_metadata".to_owned(),
+                reason: "BF16 expert projection has no scale/bias metadata".to_owned(),
+            }),
+            Self::Affine {
+                group_size,
+                scale_dtype,
+                out_features,
+                in_features,
+                ..
+            } => match group_size {
+                QUANT_GROUP_64 => {
+                    let count = out_features
+                        .checked_mul(in_features / QUANT_GROUP_64)
+                        .ok_or_else(|| Qwen4WeightError::UnsupportedQuant {
+                            name: "expert_metadata".to_owned(),
+                            reason: "G64 metadata element count overflow".to_owned(),
+                        })?;
+                    Ok((
+                        cast_metadata_to_bf16(raw_scales, scale_dtype, count)?,
+                        cast_metadata_to_bf16(raw_biases, scale_dtype, count)?,
+                    ))
+                }
+                QUANT_GROUP_128 => {
+                    let groups_128 = in_features / QUANT_GROUP_128;
+                    Ok((
+                        expand_g128_metadata_to_g64_bf16(
+                            raw_scales,
+                            scale_dtype,
+                            out_features,
+                            groups_128,
+                        )?,
+                        expand_g128_metadata_to_g64_bf16(
+                            raw_biases,
+                            scale_dtype,
+                            out_features,
+                            groups_128,
+                        )?,
+                    ))
+                }
+                other => Err(Qwen4WeightError::UnsupportedQuant {
+                    name: "expert_metadata".to_owned(),
+                    reason: format!(
+                        "streamed MoE expert metadata supports group_size 64 or 128, got {other}"
+                    ),
+                }),
+            },
+        }
+    }
+}
+
+/// Validated on-disk spans for one routed expert (`gate`, `up`, `down`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertDiskSpans {
+    pub gate: ExpertProjectionSpans,
+    pub up: ExpertProjectionSpans,
+    pub down: ExpertProjectionSpans,
+}
+
+impl ExpertDiskSpans {
+    /// Whether any projection of this expert requires CPU metadata normalization.
+    pub const fn needs_cpu_metadata_norm(&self) -> bool {
+        self.gate.needs_cpu_metadata_norm()
+            || self.up.needs_cpu_metadata_norm()
+            || self.down.needs_cpu_metadata_norm()
+    }
+
+    /// Raw on-disk byte length summed across `gate`, `up`, and `down`.
+    pub const fn on_disk_bytes(&self) -> usize {
+        self.gate.on_disk_bytes() + self.up.on_disk_bytes() + self.down.on_disk_bytes()
+    }
+
+    /// Earliest `(shard_index, file_offset)` across this expert's three projections.
+    pub fn primary_disk_key(&self) -> (usize, u64) {
+        self.gate
+            .primary_disk_key()
+            .min(self.up.primary_disk_key())
+            .min(self.down.primary_disk_key())
+    }
+}
+
+/// Validated per-layer, per-expert on-disk byte-span index for zero-staging
+/// native `SplitAffine` / `SplitBf16` MoE streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerExpertDiskIndex {
+    pub layer_idx: usize,
+    pub num_experts: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub precision: MoeSlotPrecision,
+    /// Exact post-normalization GPU slot footprint per expert (`precision.bytes_per_expert()`).
+    pub bytes_per_expert: usize,
+    /// Raw on-disk byte sum of all routed expert tensors in this layer.
+    pub on_disk_total_bytes: usize,
+    /// Whether any expert in this layer needs lazy CPU `G128 -> G64` or `F16/F32 -> BF16`
+    /// metadata normalization on miss.
+    pub needs_cpu_metadata_norm: bool,
+    pub experts: Vec<ExpertDiskSpans>,
+}
+
+impl LayerExpertDiskIndex {
+    /// Borrow the validated disk spans for routed expert `expert_id`.
+    pub fn expert(&self, expert_id: usize) -> Result<&ExpertDiskSpans, Qwen4WeightError> {
+        self.experts
+            .get(expert_id)
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: format!("layer_{}", self.layer_idx),
+                reason: format!(
+                    "expert_id {expert_id} out of bounds for num_experts {}",
+                    self.num_experts
+                ),
+            })
+    }
+
+    /// Primary `(shard_index, file_offset)` key for `expert_id` (used to sort NVMe reads).
+    pub fn primary_disk_key(&self, expert_id: usize) -> (usize, u64) {
+        self.experts
+            .get(expert_id)
+            .map_or((usize::MAX, u64::MAX), ExpertDiskSpans::primary_disk_key)
+    }
+
+    /// Total post-normalization GPU bytes for all experts in this layer.
+    pub fn gpu_total_bytes(&self) -> Result<usize, Qwen4WeightError> {
+        self.num_experts
+            .checked_mul(self.bytes_per_expert)
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: format!("layer_{}", self.layer_idx),
+                reason: "layer routed expert GPU byte size overflow".to_owned(),
+            })
+    }
 }
 
 /// CPU-materialized bytes for a linear weight normalized to Genie's native
@@ -2024,6 +2224,22 @@ impl<'a> Qwen4UploadContext<'a> {
     /// multi-gigabyte PLE tables never enter GPU memory and unaligned shards
     /// never suffer double-residency.
     pub fn new(device: &'a Device, weights: &'a Qwen4Weights) -> Self {
+        Self::new_inner(device, weights, false)
+    }
+
+    /// Like [`Self::new`], additionally treating routed MoE expert tensors as
+    /// offloaded (like PLE tables) so shards dominated by cold routed experts
+    /// skip zero-copy `MTLBuffer` wrapping and read non-expert trunk tensors via
+    /// `F_NOCACHE` `pread` without wiring cold experts into GPU memory.
+    pub fn new_streamed(device: &'a Device, weights: &'a Qwen4Weights) -> Self {
+        Self::new_inner(device, weights, true)
+    }
+
+    fn new_inner(
+        device: &'a Device,
+        weights: &'a Qwen4Weights,
+        exclude_routed_experts: bool,
+    ) -> Self {
         let shard_count = weights.shards.len();
         let mut ple_bytes = vec![0u64; shard_count];
         let mut gpu_aligned_bytes = vec![0u64; shard_count];
@@ -2039,7 +2255,9 @@ impl<'a> Qwen4UploadContext<'a> {
                 continue;
             };
             let byte_len = meta.byte_len as u64;
-            if is_ple_ngram_tensor_name(&meta.name) {
+            if is_ple_ngram_tensor_name(&meta.name)
+                || (exclude_routed_experts && is_routed_expert_tensor_name(&meta.name))
+            {
                 ple_bytes[shard_idx] = ple_bytes[shard_idx].saturating_add(byte_len);
                 continue;
             }
@@ -3754,6 +3972,11 @@ impl Qwen4Weights {
         self.shard_paths.len()
     }
 
+    /// Paths to all safetensors shard files backing this checkpoint.
+    pub fn shard_paths(&self) -> &[PathBuf] {
+        &self.shard_paths
+    }
+
     /// Borrow all parsed tensor metadata entries.
     pub fn tensors(&self) -> &BTreeMap<String, TensorMeta> {
         &self.tensors
@@ -3762,6 +3985,134 @@ impl Qwen4Weights {
     /// Create a zero-copy GPU upload context bound to `device`.
     pub fn upload_context<'a>(&'a self, device: &'a Device) -> Qwen4UploadContext<'a> {
         Qwen4UploadContext::new(device, self)
+    }
+
+    /// Create a GPU upload context for streamed MoE execution that excludes
+    /// routed expert tensors from zero-copy shard `MTLBuffer` wrapping.
+    pub fn upload_context_streamed<'a>(&'a self, device: &'a Device) -> Qwen4UploadContext<'a> {
+        Qwen4UploadContext::new_streamed(device, self)
+    }
+
+    /// Build a validated per-layer, per-expert on-disk byte-span index covering
+    /// `SwitchMlp`, `FusedGateUp`, and `PerExpert` across `Q4`/`Q5`/`Q6`/`Q8`
+    /// (`G64` and `G128`, `scale_dtype ∈ {Bf16, F16, F32}`) and `BF16`.
+    ///
+    /// Validates every span with `checked_add` against canonicalized on-disk
+    /// shard file lengths without reading any expert payload bytes.
+    pub fn build_expert_disk_index(&self) -> Result<Vec<LayerExpertDiskIndex>, Qwen4WeightError> {
+        let mut shard_lens = Vec::with_capacity(self.shard_paths.len());
+        let mut canonical_paths = Vec::with_capacity(self.shard_paths.len());
+        for path in &self.shard_paths {
+            let canonical = fs::canonicalize(path).map_err(|source| Qwen4WeightError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            let len = fs::metadata(&canonical)
+                .map_err(|source| Qwen4WeightError::Io {
+                    path: canonical.display().to_string(),
+                    source,
+                })?
+                .len();
+            canonical_paths.push(canonical);
+            shard_lens.push(len);
+        }
+
+        let text = &self.config.text;
+        let num_layers = text.num_hidden_layers;
+        let num_experts = text.num_experts;
+        let hidden_size = text.hidden_size;
+        let inter = text.moe_intermediate_size;
+        let mut layers = Vec::with_capacity(num_layers);
+
+        for layer_idx in 0..num_layers {
+            let layout = self.resolve_moe_experts(layer_idx)?;
+            let layer_index = build_layer_expert_disk_index(
+                layer_idx,
+                num_experts,
+                hidden_size,
+                inter,
+                &layout,
+                &shard_lens,
+                &canonical_paths,
+            )?;
+            layers.push(layer_index);
+        }
+
+        Ok(layers)
+    }
+
+    /// Exact post-normalization GPU slot bytes for all routed experts computed
+    /// from a prebuilt disk index (`sum_l num_experts * MoeSlotPrecision::bytes_per_expert()`).
+    pub fn routed_expert_weight_bytes_from_index(
+        &self,
+        layers: &[LayerExpertDiskIndex],
+    ) -> Result<usize, Qwen4WeightError> {
+        let mut total = 0usize;
+        for layer in layers {
+            let layer_bytes = layer.gpu_total_bytes()?;
+            total =
+                total
+                    .checked_add(layer_bytes)
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: self.dir.display().to_string(),
+                        reason: "total routed expert GPU byte size overflow".to_owned(),
+                    })?;
+        }
+        Ok(total)
+    }
+
+    /// Exact post-normalization GPU slot bytes for all routed experts across all
+    /// decoder layers (matching `MoeSlotPrecision::bytes_per_expert()`).
+    pub fn routed_expert_weight_bytes(&self) -> Result<usize, Qwen4WeightError> {
+        let layers = self.build_expert_disk_index()?;
+        self.routed_expert_weight_bytes_from_index(&layers)
+    }
+
+    /// Total non-expert GPU weight bytes (excluding offloaded `ple_disk_bytes`
+    /// and all routed expert tensors) computed from a prebuilt disk index.
+    pub fn non_expert_weight_bytes_from_index(
+        &self,
+        layers: &[LayerExpertDiskIndex],
+    ) -> Result<usize, Qwen4WeightError> {
+        let raw_routed_bytes: usize = layers
+            .iter()
+            .map(|layer| layer.on_disk_total_bytes)
+            .fold(0usize, usize::saturating_add);
+        let gpu_weight_usize = usize::try_from(self.gpu_weight_bytes).unwrap_or(usize::MAX);
+        Ok(gpu_weight_usize.saturating_sub(raw_routed_bytes))
+    }
+
+    /// Total non-expert GPU weight bytes (excluding offloaded `ple_disk_bytes`
+    /// and all routed expert tensors).
+    pub fn non_expert_weight_bytes(&self) -> Result<usize, Qwen4WeightError> {
+        let layers = self.build_expert_disk_index()?;
+        self.non_expert_weight_bytes_from_index(&layers)
+    }
+
+    /// Estimate the maximum GPU bytes required by `PleGpuSlab` across all PLE
+    /// layers for `ple_cache_rows` using safetensors header metadata only (`0`
+    /// payload bytes read).
+    pub fn estimate_ple_gpu_slab_bytes(&self, ple_cache_rows: usize) -> usize {
+        if ple_cache_rows == 0 || self.config.text.ple_layer_ids.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        for layer_idx in 0..self.config.text.num_hidden_layers {
+            if !self.config.text.is_ple_layer(layer_idx) {
+                continue;
+            }
+            if let Ok(table) = self.open_ple_table(layer_idx) {
+                let rows = ple_cache_rows.min(table.row_count());
+                let row_width = table.row_width();
+                let layer_bytes = if let Some(fmt) = table.uniform_affine_g64_format() {
+                    rows.saturating_mul(fmt.row_stride_bytes(row_width))
+                } else {
+                    rows.saturating_mul(row_width.saturating_mul(size_of::<u16>()))
+                };
+                total = total.saturating_add(layer_bytes);
+            }
+        }
+        total
     }
 
     /// Resolve a text-backbone tensor by relative suffix (e.g.
@@ -5011,6 +5362,654 @@ fn is_pad_tensor_name(name: &str) -> bool {
 
 fn is_ple_ngram_tensor_name(name: &str) -> bool {
     name.contains(".ple.ple_embedding.ngram_embedding.")
+}
+
+fn is_routed_expert_tensor_name(name: &str) -> bool {
+    name.contains(".mlp.switch_mlp.") || name.contains(".mlp.experts.")
+}
+
+fn slot_precision_for_format(
+    format: LinearFormat,
+    hidden_size: usize,
+    intermediate_size: usize,
+    module_key: &str,
+) -> Result<MoeSlotPrecision, Qwen4WeightError> {
+    match format {
+        LinearFormat::Bf16 => MoeSlotPrecision::from_bf16_geometry(hidden_size, intermediate_size)
+            .map_err(|err| Qwen4WeightError::UnsupportedQuant {
+                name: module_key.to_owned(),
+                reason: format!("invalid BF16 MoE slot geometry: {err}"),
+            }),
+        LinearFormat::Affine {
+            bits,
+            group_size,
+            scale_dtype,
+        } => {
+            if !matches!(group_size, QUANT_GROUP_64 | QUANT_GROUP_128) {
+                return Err(Qwen4WeightError::UnsupportedQuant {
+                    name: module_key.to_owned(),
+                    reason: format!(
+                        "streamed MoE experts support group_size 64 or 128, got {group_size}"
+                    ),
+                });
+            }
+            if !matches!(scale_dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
+                return Err(Qwen4WeightError::DtypeMismatch {
+                    name: module_key.to_owned(),
+                    expected: "BF16, F16, or F32".to_owned(),
+                    actual: scale_dtype,
+                });
+            }
+            MoeSlotPrecision::from_affine_geometry(bits.bits(), hidden_size, intermediate_size)
+                .map_err(|err| Qwen4WeightError::UnsupportedQuant {
+                    name: module_key.to_owned(),
+                    reason: format!("invalid affine MoE slot geometry: {err}"),
+                })
+        }
+    }
+}
+
+fn validate_shard_read_span(
+    shard_lens: &[u64],
+    canonical_paths: &[PathBuf],
+    key: &str,
+    shard_index: usize,
+    file_offset: u64,
+    byte_len: usize,
+) -> Result<ShardReadSpan, Qwen4WeightError> {
+    let Some(&shard_len) = shard_lens.get(shard_index) else {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: key.to_owned(),
+            reason: format!(
+                "tensor '{key}' shard_index {shard_index} out of bounds for {} shards",
+                shard_lens.len()
+            ),
+        });
+    };
+    let path_str = canonical_paths.get(shard_index).map_or_else(
+        || format!("shard_{shard_index}"),
+        |p| p.display().to_string(),
+    );
+    if byte_len == 0 {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: path_str,
+            reason: format!("expert span '{key}' has zero byte_len"),
+        });
+    }
+    let byte_len_u64 = u64::try_from(byte_len).map_err(|_| Qwen4WeightError::InvalidFile {
+        path: path_str.clone(),
+        reason: format!("expert span '{key}' byte_len {byte_len} overflows u64"),
+    })?;
+    let end =
+        file_offset
+            .checked_add(byte_len_u64)
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: path_str.clone(),
+                reason: format!("expert span '{key}' offset overflow ({file_offset} + {byte_len})"),
+            })?;
+    if end > shard_len {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: path_str,
+            reason: format!(
+                "expert span '{key}' [{file_offset}..{end}) exceeds canonical shard length {shard_len}"
+            ),
+        });
+    }
+    Ok(ShardReadSpan {
+        shard_index,
+        file_offset,
+        byte_len,
+        dst_offset: 0,
+    })
+}
+
+fn stacked_expert_projection_span(
+    spec: &StackedLinearSpec,
+    expert_idx: usize,
+    row_offset: usize,
+    rows: usize,
+    shard_lens: &[u64],
+    canonical_paths: &[PathBuf],
+) -> Result<ExpertProjectionSpans, Qwen4WeightError> {
+    let total_rows_per_expert = spec.out_features;
+    let row_end = row_offset
+        .checked_add(rows)
+        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+            path: spec.module_key.clone(),
+            reason: "expert row slice overflow".to_owned(),
+        })?;
+    if expert_idx >= spec.num_experts || row_end > total_rows_per_expert {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: spec.module_key.clone(),
+            expected: format!(
+                "expert < {}, rows <= {total_rows_per_expert}",
+                spec.num_experts
+            ),
+            actual: vec![expert_idx, row_offset, rows],
+        });
+    }
+    let row_start_global = expert_idx
+        .checked_mul(total_rows_per_expert)
+        .and_then(|base| base.checked_add(row_offset))
+        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+            path: spec.module_key.clone(),
+            reason: "stacked expert row offset overflow".to_owned(),
+        })?;
+
+    match spec.format {
+        LinearFormat::Bf16 => {
+            let row_bytes = spec
+                .in_features
+                .checked_mul(Dtype::Bf16.width())
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "BF16 row bytes overflow".to_owned(),
+                })?;
+            let byte_len =
+                rows.checked_mul(row_bytes)
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: spec.module_key.clone(),
+                        reason: "BF16 expert byte_len overflow".to_owned(),
+                    })?;
+            let rel_off =
+                u64::try_from(row_start_global.checked_mul(row_bytes).ok_or_else(|| {
+                    Qwen4WeightError::InvalidFile {
+                        path: spec.module_key.clone(),
+                        reason: "BF16 expert byte offset overflow".to_owned(),
+                    }
+                })?)
+                .map_err(|_| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "BF16 expert byte offset overflows u64".to_owned(),
+                })?;
+            let file_offset = spec
+                .weight
+                .file_offset
+                .checked_add(rel_off)
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "BF16 expert file_offset overflow".to_owned(),
+                })?;
+            let weight = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &spec.weight.name,
+                spec.weight.shard_index,
+                file_offset,
+                byte_len,
+            )?;
+            Ok(ExpertProjectionSpans::Bf16 { weight })
+        }
+        LinearFormat::Affine {
+            bits,
+            group_size,
+            scale_dtype,
+        } => {
+            let s_meta = spec
+                .scales
+                .as_ref()
+                .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                    name: format!("{}.scales", spec.module_key),
+                })?;
+            let b_meta = spec
+                .biases
+                .as_ref()
+                .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                    name: format!("{}.biases", spec.module_key),
+                })?;
+            let w_row_bytes = bits
+                .packed_words(spec.in_features)
+                .checked_mul(4)
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "affine packed row bytes overflow".to_owned(),
+                })?;
+            let w_byte_len =
+                rows.checked_mul(w_row_bytes)
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: spec.module_key.clone(),
+                        reason: "affine packed byte_len overflow".to_owned(),
+                    })?;
+            let w_rel_off =
+                u64::try_from(row_start_global.checked_mul(w_row_bytes).ok_or_else(|| {
+                    Qwen4WeightError::InvalidFile {
+                        path: spec.module_key.clone(),
+                        reason: "affine packed offset overflow".to_owned(),
+                    }
+                })?)
+                .map_err(|_| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "affine packed offset overflows u64".to_owned(),
+                })?;
+            let w_file_off = spec
+                .weight
+                .file_offset
+                .checked_add(w_rel_off)
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "affine packed file_offset overflow".to_owned(),
+                })?;
+            let packed = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &spec.weight.name,
+                spec.weight.shard_index,
+                w_file_off,
+                w_byte_len,
+            )?;
+
+            let groups = spec.in_features / group_size;
+            let sb_row_bytes = groups.checked_mul(scale_dtype.width()).ok_or_else(|| {
+                Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "affine scale/bias row bytes overflow".to_owned(),
+                }
+            })?;
+            let sb_byte_len =
+                rows.checked_mul(sb_row_bytes)
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: spec.module_key.clone(),
+                        reason: "affine scale/bias byte_len overflow".to_owned(),
+                    })?;
+            let sb_rel_off =
+                u64::try_from(row_start_global.checked_mul(sb_row_bytes).ok_or_else(|| {
+                    Qwen4WeightError::InvalidFile {
+                        path: spec.module_key.clone(),
+                        reason: "affine scale/bias offset overflow".to_owned(),
+                    }
+                })?)
+                .map_err(|_| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "affine scale/bias offset overflows u64".to_owned(),
+                })?;
+            let s_file_off = s_meta.file_offset.checked_add(sb_rel_off).ok_or_else(|| {
+                Qwen4WeightError::InvalidFile {
+                    path: s_meta.name.clone(),
+                    reason: "affine scales file_offset overflow".to_owned(),
+                }
+            })?;
+            let b_file_off = b_meta.file_offset.checked_add(sb_rel_off).ok_or_else(|| {
+                Qwen4WeightError::InvalidFile {
+                    path: b_meta.name.clone(),
+                    reason: "affine biases file_offset overflow".to_owned(),
+                }
+            })?;
+            let scales = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &s_meta.name,
+                s_meta.shard_index,
+                s_file_off,
+                sb_byte_len,
+            )?;
+            let biases = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &b_meta.name,
+                b_meta.shard_index,
+                b_file_off,
+                sb_byte_len,
+            )?;
+
+            Ok(ExpertProjectionSpans::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+                out_features: rows,
+                in_features: spec.in_features,
+                packed,
+                scales,
+                biases,
+            })
+        }
+    }
+}
+
+fn per_expert_projection_span(
+    spec: &LinearTensorSpec,
+    shard_lens: &[u64],
+    canonical_paths: &[PathBuf],
+) -> Result<ExpertProjectionSpans, Qwen4WeightError> {
+    match spec.format {
+        LinearFormat::Bf16 => {
+            let expected_bytes = spec
+                .out_features
+                .checked_mul(spec.in_features)
+                .and_then(|n| n.checked_mul(Dtype::Bf16.width()))
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "per-expert BF16 byte_len overflow".to_owned(),
+                })?;
+            if spec.weight.byte_len != expected_bytes {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: spec.weight.name.clone(),
+                    expected: format!("{expected_bytes} bytes"),
+                    actual: vec![spec.weight.byte_len],
+                });
+            }
+            let weight = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &spec.weight.name,
+                spec.weight.shard_index,
+                spec.weight.file_offset,
+                expected_bytes,
+            )?;
+            Ok(ExpertProjectionSpans::Bf16 { weight })
+        }
+        LinearFormat::Affine {
+            bits,
+            group_size,
+            scale_dtype,
+        } => {
+            let s_meta = spec
+                .scales
+                .as_ref()
+                .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                    name: format!("{}.scales", spec.module_key),
+                })?;
+            let b_meta = spec
+                .biases
+                .as_ref()
+                .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                    name: format!("{}.biases", spec.module_key),
+                })?;
+            let expected_w_bytes = spec
+                .out_features
+                .checked_mul(bits.packed_words(spec.in_features))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "per-expert affine packed byte_len overflow".to_owned(),
+                })?;
+            let expected_sb_bytes = spec
+                .out_features
+                .checked_mul(spec.in_features / group_size)
+                .and_then(|n| n.checked_mul(scale_dtype.width()))
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: spec.module_key.clone(),
+                    reason: "per-expert affine metadata byte_len overflow".to_owned(),
+                })?;
+            if spec.weight.byte_len != expected_w_bytes
+                || s_meta.byte_len != expected_sb_bytes
+                || b_meta.byte_len != expected_sb_bytes
+            {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: spec.module_key.clone(),
+                    expected: format!(
+                        "weight={expected_w_bytes}B scales={expected_sb_bytes}B biases={expected_sb_bytes}B"
+                    ),
+                    actual: vec![spec.weight.byte_len, s_meta.byte_len, b_meta.byte_len],
+                });
+            }
+            let packed = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &spec.weight.name,
+                spec.weight.shard_index,
+                spec.weight.file_offset,
+                expected_w_bytes,
+            )?;
+            let scales = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &s_meta.name,
+                s_meta.shard_index,
+                s_meta.file_offset,
+                expected_sb_bytes,
+            )?;
+            let biases = validate_shard_read_span(
+                shard_lens,
+                canonical_paths,
+                &b_meta.name,
+                b_meta.shard_index,
+                b_meta.file_offset,
+                expected_sb_bytes,
+            )?;
+            Ok(ExpertProjectionSpans::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+                out_features: spec.out_features,
+                in_features: spec.in_features,
+                packed,
+                scales,
+                biases,
+            })
+        }
+    }
+}
+
+fn build_layer_expert_disk_index(
+    layer_idx: usize,
+    num_experts: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    layout: &MoeExpertLayout,
+    shard_lens: &[u64],
+    canonical_paths: &[PathBuf],
+) -> Result<LayerExpertDiskIndex, Qwen4WeightError> {
+    let mut experts = Vec::with_capacity(num_experts);
+    let precision = match layout {
+        MoeExpertLayout::SwitchMlp { gate, up, down } => {
+            let p_gate = slot_precision_for_format(
+                gate.format,
+                hidden_size,
+                intermediate_size,
+                &gate.module_key,
+            )?;
+            let p_up = slot_precision_for_format(
+                up.format,
+                hidden_size,
+                intermediate_size,
+                &up.module_key,
+            )?;
+            let p_down = slot_precision_for_format(
+                down.format,
+                hidden_size,
+                intermediate_size,
+                &down.module_key,
+            )?;
+            if p_gate != p_up || p_gate != p_down {
+                return Err(Qwen4WeightError::UnsupportedQuant {
+                    name: format!("layers.{layer_idx}.mlp.switch_mlp"),
+                    reason: format!(
+                        "routed expert projections must share normalized slot precision (gate={p_gate:?}, up={p_up:?}, down={p_down:?})"
+                    ),
+                });
+            }
+            for e in 0..num_experts {
+                let g = stacked_expert_projection_span(
+                    gate,
+                    e,
+                    0,
+                    intermediate_size,
+                    shard_lens,
+                    canonical_paths,
+                )?;
+                let u = stacked_expert_projection_span(
+                    up,
+                    e,
+                    0,
+                    intermediate_size,
+                    shard_lens,
+                    canonical_paths,
+                )?;
+                let d = stacked_expert_projection_span(
+                    down,
+                    e,
+                    0,
+                    hidden_size,
+                    shard_lens,
+                    canonical_paths,
+                )?;
+                experts.push(ExpertDiskSpans {
+                    gate: g,
+                    up: u,
+                    down: d,
+                });
+            }
+            p_gate
+        }
+        MoeExpertLayout::FusedGateUp { gate_up, down } => {
+            if gate_up.out_features != 2 * intermediate_size {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: gate_up.module_key.clone(),
+                    expected: format!("[{num_experts}, {}, {hidden_size}]", 2 * intermediate_size),
+                    actual: vec![
+                        gate_up.num_experts,
+                        gate_up.out_features,
+                        gate_up.in_features,
+                    ],
+                });
+            }
+            let p_gu = slot_precision_for_format(
+                gate_up.format,
+                hidden_size,
+                intermediate_size,
+                &gate_up.module_key,
+            )?;
+            let p_down = slot_precision_for_format(
+                down.format,
+                hidden_size,
+                intermediate_size,
+                &down.module_key,
+            )?;
+            if p_gu != p_down {
+                return Err(Qwen4WeightError::UnsupportedQuant {
+                    name: format!("layers.{layer_idx}.mlp.experts"),
+                    reason: format!(
+                        "fused gate_up and down_proj must share normalized slot precision (gate_up={p_gu:?}, down={p_down:?})"
+                    ),
+                });
+            }
+            for e in 0..num_experts {
+                let g = stacked_expert_projection_span(
+                    gate_up,
+                    e,
+                    0,
+                    intermediate_size,
+                    shard_lens,
+                    canonical_paths,
+                )?;
+                let u = stacked_expert_projection_span(
+                    gate_up,
+                    e,
+                    intermediate_size,
+                    intermediate_size,
+                    shard_lens,
+                    canonical_paths,
+                )?;
+                let d = stacked_expert_projection_span(
+                    down,
+                    e,
+                    0,
+                    hidden_size,
+                    shard_lens,
+                    canonical_paths,
+                )?;
+                experts.push(ExpertDiskSpans {
+                    gate: g,
+                    up: u,
+                    down: d,
+                });
+            }
+            p_gu
+        }
+        MoeExpertLayout::PerExpert { gate, up, down } => {
+            if gate.len() != num_experts || up.len() != num_experts || down.len() != num_experts {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: format!("layers.{layer_idx}.mlp.experts"),
+                    expected: format!("{num_experts} experts each for gate/up/down"),
+                    actual: vec![gate.len(), up.len(), down.len()],
+                });
+            }
+            let mut layer_prec: Option<MoeSlotPrecision> = None;
+            for e in 0..num_experts {
+                let pg = slot_precision_for_format(
+                    gate[e].format,
+                    hidden_size,
+                    intermediate_size,
+                    &gate[e].module_key,
+                )?;
+                let pu = slot_precision_for_format(
+                    up[e].format,
+                    hidden_size,
+                    intermediate_size,
+                    &up[e].module_key,
+                )?;
+                let pd = slot_precision_for_format(
+                    down[e].format,
+                    hidden_size,
+                    intermediate_size,
+                    &down[e].module_key,
+                )?;
+                if pg != pu || pg != pd {
+                    return Err(Qwen4WeightError::UnsupportedQuant {
+                        name: format!("layers.{layer_idx}.mlp.experts.{e}"),
+                        reason: format!(
+                            "per-expert projections must share normalized slot precision (gate={pg:?}, up={pu:?}, down={pd:?})"
+                        ),
+                    });
+                }
+                if let Some(expected) = layer_prec {
+                    if pg != expected {
+                        return Err(Qwen4WeightError::UnsupportedQuant {
+                            name: format!("layers.{layer_idx}.mlp.experts.{e}"),
+                            reason: format!(
+                                "expert {e} precision ({pg:?}) differs from layer precision ({expected:?})"
+                            ),
+                        });
+                    }
+                } else {
+                    layer_prec = Some(pg);
+                }
+                let g = per_expert_projection_span(&gate[e], shard_lens, canonical_paths)?;
+                let u = per_expert_projection_span(&up[e], shard_lens, canonical_paths)?;
+                let d = per_expert_projection_span(&down[e], shard_lens, canonical_paths)?;
+                experts.push(ExpertDiskSpans {
+                    gate: g,
+                    up: u,
+                    down: d,
+                });
+            }
+            layer_prec.ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: format!("layers.{layer_idx}.mlp.experts"),
+                reason: "num_experts must be non-zero".to_owned(),
+            })?
+        }
+    };
+
+    let bytes_per_expert =
+        precision
+            .bytes_per_expert()
+            .map_err(|err| Qwen4WeightError::UnsupportedQuant {
+                name: format!("layers.{layer_idx}.mlp"),
+                reason: format!("invalid MoE slot precision bytes_per_expert: {err}"),
+            })?;
+    let mut on_disk_total_bytes = 0usize;
+    let mut needs_cpu_metadata_norm = false;
+    for exp in &experts {
+        on_disk_total_bytes = on_disk_total_bytes
+            .checked_add(exp.on_disk_bytes())
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: format!("layers.{layer_idx}.mlp"),
+                reason: "layer on_disk_total_bytes overflow".to_owned(),
+            })?;
+        needs_cpu_metadata_norm |= exp.needs_cpu_metadata_norm();
+    }
+
+    Ok(LayerExpertDiskIndex {
+        layer_idx,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        precision,
+        bytes_per_expert,
+        on_disk_total_bytes,
+        needs_cpu_metadata_norm,
+        experts,
+    })
 }
 
 fn detect_text_prefix(tensors: &BTreeMap<String, TensorMeta>) -> String {
@@ -6618,6 +7617,442 @@ mod tests {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_expert_disk_index_all_layouts_precisions_metadata_norm_and_truncation_rejection() {
+        use metal::nn::moe_pool::MoeSlotPrecision;
+
+        fn make_cfg(num_layers: usize, hidden: usize, inter: usize, num_experts: usize) -> String {
+            let layer_types: Vec<&str> = (0..num_layers)
+                .map(|i| {
+                    if i % 4 == 3 {
+                        "full_attention"
+                    } else {
+                        "linear_attention"
+                    }
+                })
+                .collect();
+            let lt_json = serde_json::to_string(&layer_types).unwrap();
+            format!(
+                r#"{{
+                  "architectures": ["Qwen4MoeForConditionalGeneration"],
+                  "model_type": "qwen4_moe",
+                  "text_config": {{
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": {hidden},
+                    "num_hidden_layers": {num_layers},
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 64,
+                    "vocab_size": 32,
+                    "max_position_embeddings": 256,
+                    "rms_norm_eps": 1e-6,
+                    "full_attention_interval": 2,
+                    "layer_types": {lt_json},
+                    "linear_num_key_heads": 2,
+                    "linear_num_value_heads": 2,
+                    "linear_key_head_dim": 32,
+                    "linear_value_head_dim": 32,
+                    "linear_conv_kernel_dim": 4,
+                    "indexer_n_heads": 2,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 32,
+                    "indexer_budget": 16,
+                    "indexer_compress_ratio": 4,
+                    "num_experts": {num_experts},
+                    "num_experts_per_tok": 2,
+                    "moe_intermediate_size": {inter},
+                    "shared_expert_intermediate_size": {inter},
+                    "norm_topk_prob": true,
+                    "hc_count": 4,
+                    "hc_lowrank": 16,
+                    "ple_layer_ids": [2],
+                    "ple_embed_dim": 128,
+                    "ple_conv_kernel_size": 4,
+                    "ngram_size": 3,
+                    "heads_per_ngram": 2,
+                    "ngram_vocab_size_base": 11,
+                    "make_ngram_vocab_size_divisible_by": 4,
+                    "split_ngram_parts": 2,
+                    "seed": 42,
+                    "output_gate_type": "sigmoid",
+                    "eos_token_id": [15],
+                    "rope_parameters": {{
+                      "rope_theta": 10000000.0,
+                      "partial_rotary_factor": 0.5,
+                      "mrope_section": [8, 4, 4],
+                      "mrope_interleaved": true
+                    }}
+                  }}
+                }}"#
+            )
+        }
+
+        fn scale_bytes_for(dtype: &str, vals: &[f32]) -> Vec<u8> {
+            match dtype {
+                "BF16" => bf16_bytes(vals),
+                "F16" => {
+                    let mut out = Vec::with_capacity(vals.len() * 2);
+                    for &v in vals {
+                        let bits = f32_to_f16_bits(v);
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    out
+                }
+                "F32" => f32_bytes(vals),
+                other => unreachable!("unsupported scale dtype {other}"),
+            }
+        }
+
+        fn f32_to_f16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = bits & 0x007f_ffff;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+            }
+        }
+
+        // 5 layers covering ALL 3 layouts (`SwitchMlp`, `FusedGateUp`, `PerExpert`) and
+        // ALL precisions (`Q4G64 BF16`, `Q5G128 F16`, `Q6G64 F32`, `Q8G128 F32`, `BF16`)!
+        let hidden = 128usize;
+        let inter = 128usize;
+        let num_experts = 3usize;
+        let dir = fresh_temp_dir("expert_disk_index");
+        fs::write(
+            dir.join("config.json"),
+            make_cfg(5, hidden, inter, num_experts),
+        )
+        .unwrap();
+
+        let prefix = "model.language_model.";
+        let embed_bytes = bf16_bytes(&vec![0.1f32; 32 * hidden]);
+        let ple_width = 32usize;
+        let ple_w = pack_affine_rows(&vec![3u32; 8 * ple_width], 8, ple_width, QuantBits::Q4);
+        let ple_s = bf16_bytes(&[0.25f32; 8]);
+        let ple_b = bf16_bytes(&[-0.1f32; 8]);
+        let ple_disk_expected = ple_w.len() + ple_s.len() + ple_b.len();
+
+        let mut tensors = vec![
+            raw_tensor(
+                format!("{prefix}embed_tokens.weight"),
+                "BF16",
+                vec![32, hidden],
+                embed_bytes.clone(),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.weight"),
+                "U32",
+                vec![8, ple_width / 8],
+                ple_w,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.scales"),
+                "BF16",
+                vec![8, 1],
+                ple_s,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.biases"),
+                "BF16",
+                vec![8, 1],
+                ple_b,
+            ),
+        ];
+
+        // Helper to push stacked affine tensor.
+        let push_stacked_aff = |tensors: &mut Vec<RawTensor>,
+                                name: &str,
+                                e: usize,
+                                out_f: usize,
+                                in_f: usize,
+                                bits: QuantBits,
+                                gs: usize,
+                                s_dtype: &'static str| {
+            let words = bits.packed_words(in_f);
+            let groups = in_f / gs;
+            let q_vals: Vec<u32> = (0..e * out_f * in_f)
+                .map(|i| (i as u32) & ((1u32 << bits.bits()) - 1))
+                .collect();
+            let packed = pack_affine_rows(&q_vals, e * out_f, in_f, bits);
+            let s_vals: Vec<f32> = (0..e * out_f * groups)
+                .map(|i| 0.0625 + (i % 7) as f32 * 0.03125)
+                .collect();
+            let b_vals: Vec<f32> = (0..e * out_f * groups)
+                .map(|i| ((i % 5) as f32 - 2.0) * 0.0625)
+                .collect();
+            tensors.push(raw_tensor(
+                format!("{name}.weight"),
+                "U32",
+                vec![e, out_f, words],
+                packed,
+            ));
+            tensors.push(raw_tensor(
+                format!("{name}.scales"),
+                s_dtype,
+                vec![e, out_f, groups],
+                scale_bytes_for(s_dtype, &s_vals),
+            ));
+            tensors.push(raw_tensor(
+                format!("{name}.biases"),
+                s_dtype,
+                vec![e, out_f, groups],
+                scale_bytes_for(s_dtype, &b_vals),
+            ));
+        };
+
+        // Layer 0: SwitchMlp Q4G64 BF16 (direct NVMe DMA for packed + scales + biases).
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.0.mlp.switch_mlp.gate_proj"),
+            num_experts,
+            inter,
+            hidden,
+            QuantBits::Q4,
+            64,
+            "BF16",
+        );
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.0.mlp.switch_mlp.up_proj"),
+            num_experts,
+            inter,
+            hidden,
+            QuantBits::Q4,
+            64,
+            "BF16",
+        );
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.0.mlp.switch_mlp.down_proj"),
+            num_experts,
+            hidden,
+            inter,
+            QuantBits::Q4,
+            64,
+            "BF16",
+        );
+
+        // Layer 1: SwitchMlp Q5G128 F16 (requires G128->G64 + F16->BF16 metadata norm).
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.1.mlp.switch_mlp.gate_proj"),
+            num_experts,
+            inter,
+            hidden,
+            QuantBits::Q5,
+            128,
+            "F16",
+        );
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.1.mlp.switch_mlp.up_proj"),
+            num_experts,
+            inter,
+            hidden,
+            QuantBits::Q5,
+            128,
+            "F16",
+        );
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.1.mlp.switch_mlp.down_proj"),
+            num_experts,
+            hidden,
+            inter,
+            QuantBits::Q5,
+            128,
+            "F16",
+        );
+
+        // Layer 2: FusedGateUp Q6G64 F32 (requires F32->BF16 metadata norm + split offsets).
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.2.mlp.experts.gate_up_proj"),
+            num_experts,
+            2 * inter,
+            hidden,
+            QuantBits::Q6,
+            64,
+            "F32",
+        );
+        push_stacked_aff(
+            &mut tensors,
+            &format!("{prefix}layers.2.mlp.experts.down_proj"),
+            num_experts,
+            hidden,
+            inter,
+            QuantBits::Q6,
+            64,
+            "F32",
+        );
+
+        // Layer 3: PerExpert Q8G128 F32 (requires G128->G64 + F32->BF16 metadata norm).
+        for e in 0..num_experts {
+            for (proj, out_f, in_f) in [
+                ("gate_proj", inter, hidden),
+                ("up_proj", inter, hidden),
+                ("down_proj", hidden, inter),
+            ] {
+                let words = QuantBits::Q8.packed_words(in_f);
+                let groups = in_f / 128;
+                let packed =
+                    pack_affine_rows(&vec![7u32; out_f * in_f], out_f, in_f, QuantBits::Q8);
+                let s_vals: Vec<f32> = (0..out_f * groups)
+                    .map(|i| 0.125 + (i % 5) as f32 * 0.0625)
+                    .collect();
+                let b_vals: Vec<f32> = (0..out_f * groups)
+                    .map(|i| ((i % 3) as f32 - 1.0) * 0.125)
+                    .collect();
+                tensors.push(raw_tensor(
+                    format!("{prefix}layers.3.mlp.experts.{e}.{proj}.weight"),
+                    "U32",
+                    vec![out_f, words],
+                    packed,
+                ));
+                tensors.push(raw_tensor(
+                    format!("{prefix}layers.3.mlp.experts.{e}.{proj}.scales"),
+                    "F32",
+                    vec![out_f, groups],
+                    f32_bytes(&s_vals),
+                ));
+                tensors.push(raw_tensor(
+                    format!("{prefix}layers.3.mlp.experts.{e}.{proj}.biases"),
+                    "F32",
+                    vec![out_f, groups],
+                    f32_bytes(&b_vals),
+                ));
+            }
+        }
+
+        // Layer 4: FusedGateUp BF16 (direct BF16 DMA, no metadata).
+        tensors.push(raw_tensor(
+            format!("{prefix}layers.4.mlp.experts.gate_up_proj"),
+            "BF16",
+            vec![num_experts, 2 * inter, hidden],
+            bf16_bytes(&vec![0.25f32; num_experts * 2 * inter * hidden]),
+        ));
+        tensors.push(raw_tensor(
+            format!("{prefix}layers.4.mlp.experts.down_proj"),
+            "BF16",
+            vec![num_experts, hidden, inter],
+            bf16_bytes(&vec![-0.25f32; num_experts * hidden * inter]),
+        ));
+
+        let shard_path = dir.join("model.safetensors");
+        write_safetensors_file(&shard_path, &tensors);
+
+        let weights = Qwen4Weights::open(&dir).unwrap();
+        let disk_index = weights.build_expert_disk_index().unwrap();
+        assert_eq!(disk_index.len(), 5);
+
+        let expected_precisions = [
+            MoeSlotPrecision::from_affine_geometry(4, hidden, inter).unwrap(),
+            MoeSlotPrecision::from_affine_geometry(5, hidden, inter).unwrap(),
+            MoeSlotPrecision::from_affine_geometry(6, hidden, inter).unwrap(),
+            MoeSlotPrecision::from_affine_geometry(8, hidden, inter).unwrap(),
+            MoeSlotPrecision::from_bf16_geometry(hidden, inter).unwrap(),
+        ];
+        let expected_norm_flags = [false, true, true, true, false];
+
+        let mut expected_routed_bytes = 0usize;
+        for l in 0..5 {
+            assert_eq!(disk_index[l].layer_idx, l);
+            assert_eq!(disk_index[l].experts.len(), num_experts);
+            assert_eq!(disk_index[l].precision, expected_precisions[l]);
+            let bpe = expected_precisions[l].bytes_per_expert().unwrap();
+            assert_eq!(disk_index[l].bytes_per_expert, bpe);
+            assert_eq!(
+                disk_index[l].needs_cpu_metadata_norm,
+                expected_norm_flags[l]
+            );
+            expected_routed_bytes += bpe * num_experts;
+        }
+
+        // Post-normalization routed GPU bytes MUST match sum of MoeSlotPrecision::bytes_per_expert() * E.
+        assert_eq!(
+            weights.routed_expert_weight_bytes().unwrap(),
+            expected_routed_bytes
+        );
+        // Non-expert weight bytes MUST exclude routed experts AND PLE disk bytes (leaving only embed_tokens).
+        assert_eq!(weights.ple_disk_bytes(), ple_disk_expected as u64);
+        assert_eq!(
+            weights.non_expert_weight_bytes().unwrap(),
+            embed_bytes.len()
+        );
+
+        // Verify lazy metadata normalization (`G128 + F16 -> G64 BF16` on Layer 1,
+        // `G64 + F32 -> G64 BF16` on Layer 2, `G128 + F32 -> G64 BF16` on Layer 3).
+        let raw_shard = fs::read(&shard_path).unwrap();
+        for (l, exp_groups_out) in [
+            (1usize, hidden / 64),
+            (2usize, hidden / 64),
+            (3usize, hidden / 64),
+        ] {
+            let proj = &disk_index[l].experts[1].gate;
+            let ExpertProjectionSpans::Affine {
+                scales,
+                biases,
+                group_size,
+                ..
+            } = *proj
+            else {
+                panic!("layer {l} expected Affine projection spans");
+            };
+            let raw_s = &raw_shard
+                [scales.file_offset as usize..(scales.file_offset as usize + scales.byte_len)];
+            let raw_b = &raw_shard
+                [biases.file_offset as usize..(biases.file_offset as usize + biases.byte_len)];
+            let (norm_s, norm_b) = proj
+                .normalize_metadata_to_bf16(raw_s, raw_b)
+                .unwrap_or_else(|e| panic!("layer {l} metadata norm failed: {e}"));
+            let want_bytes = inter * exp_groups_out * 2;
+            assert_eq!(norm_s.len(), want_bytes);
+            assert_eq!(norm_b.len(), want_bytes);
+            if group_size == 128 {
+                // Every pair of G64 groups within one G128 group must hold identical BF16 scale/bias.
+                for r in 0..inter {
+                    let row_off = r * exp_groups_out * 2;
+                    let s0 = u16::from_le_bytes([norm_s[row_off], norm_s[row_off + 1]]);
+                    let s1 = u16::from_le_bytes([norm_s[row_off + 2], norm_s[row_off + 3]]);
+                    let b0 = u16::from_le_bytes([norm_b[row_off], norm_b[row_off + 1]]);
+                    let b1 = u16::from_le_bytes([norm_b[row_off + 2], norm_b[row_off + 3]]);
+                    assert_eq!(
+                        s0, s1,
+                        "layer {l} row {r}: G128->G64 scale duplication mismatch"
+                    );
+                    assert_eq!(
+                        b0, b1,
+                        "layer {l} row {r}: G128->G64 bias duplication mismatch"
+                    );
+                }
+            }
+        }
+
+        // Negative control: truncate shard on disk so the final expert span exceeds file_len
+        // (`checked_add` + `file_len` validation MUST reject without panicking).
+        let orig_len = fs::metadata(&shard_path).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&shard_path)
+            .unwrap()
+            .set_len(orig_len - 4)
+            .unwrap();
+        let trunc_err = weights
+            .build_expert_disk_index()
+            .expect_err("truncated shard must be rejected by build_expert_disk_index");
+        assert!(
+            matches!(trunc_err, Qwen4WeightError::InvalidFile { .. }),
+            "expected InvalidFile on truncated shard, got {trunc_err:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

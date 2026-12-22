@@ -328,7 +328,7 @@ Five execution frontiers with strictly disjoint `Owns:` globs inside every concu
 
 #### Frontier 2 — Parallel Model Backends (`T3 || T4 || T5`)
 
-- [ ] **T3 · `qwen4_moe` Disk-Span Index, Streamed Execution, In-Place Promotion & `L -> L+1` Prefill Lookahead**
+- [x] **T3 · `qwen4_moe` Disk-Span Index, Streamed Execution, In-Place Promotion & `L -> L+1` Prefill Lookahead**
       Blocked by: T1, T2
       Owns: `crates/models/qwen4/**`
       Gate: review

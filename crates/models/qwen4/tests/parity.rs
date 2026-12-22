@@ -249,7 +249,8 @@ impl SafetensorsBuilder {
         }
     }
 
-    fn push_stacked_linear(
+    #[allow(clippy::too_many_arguments)]
+    fn push_stacked_linear_with_scale_dtype(
         &mut self,
         base: &str,
         num_experts: usize,
@@ -257,6 +258,7 @@ impl SafetensorsBuilder {
         in_f: usize,
         vals: &[f32],
         mode: LinearWeightMode,
+        scale_dtype: &str,
     ) -> Vec<f32> {
         match mode {
             LinearWeightMode::Bf16 => self.push_bf16(
@@ -265,8 +267,10 @@ impl SafetensorsBuilder {
                 vals,
             ),
             LinearWeightMode::Affine { bits, group_size } => {
-                let (packed, scales, biases, dq) =
+                let (packed, scales_bf16, biases_bf16, dq) =
                     quantize_affine(vals, num_experts * out_f, in_f, bits, group_size);
+                let scales = recast_bf16_meta(&scales_bf16, scale_dtype);
+                let biases = recast_bf16_meta(&biases_bf16, scale_dtype);
                 let words = bits.packed_words(in_f);
                 let groups = in_f / group_size;
                 self.entries.push((
@@ -277,14 +281,57 @@ impl SafetensorsBuilder {
                 ));
                 self.entries.push((
                     format!("{base}.scales"),
-                    "BF16".to_owned(),
+                    scale_dtype.to_owned(),
                     vec![num_experts, out_f, groups],
                     scales,
                 ));
                 self.entries.push((
                     format!("{base}.biases"),
-                    "BF16".to_owned(),
+                    scale_dtype.to_owned(),
                     vec![num_experts, out_f, groups],
+                    biases,
+                ));
+                dq
+            }
+        }
+    }
+
+    fn push_linear_with_scale_dtype(
+        &mut self,
+        base: &str,
+        out_f: usize,
+        in_f: usize,
+        vals: &[f32],
+        mode: LinearWeightMode,
+        scale_dtype: &str,
+    ) -> Vec<f32> {
+        match mode {
+            LinearWeightMode::Bf16 => {
+                self.push_bf16(&format!("{base}.weight"), vec![out_f, in_f], vals)
+            }
+            LinearWeightMode::Affine { bits, group_size } => {
+                let (packed, scales_bf16, biases_bf16, dq) =
+                    quantize_affine(vals, out_f, in_f, bits, group_size);
+                let scales = recast_bf16_meta(&scales_bf16, scale_dtype);
+                let biases = recast_bf16_meta(&biases_bf16, scale_dtype);
+                let words = bits.packed_words(in_f);
+                let groups = in_f / group_size;
+                self.entries.push((
+                    format!("{base}.weight"),
+                    "U32".to_owned(),
+                    vec![out_f, words],
+                    packed,
+                ));
+                self.entries.push((
+                    format!("{base}.scales"),
+                    scale_dtype.to_owned(),
+                    vec![out_f, groups],
+                    scales,
+                ));
+                self.entries.push((
+                    format!("{base}.biases"),
+                    scale_dtype.to_owned(),
+                    vec![out_f, groups],
                     biases,
                 ));
                 dq
@@ -335,6 +382,43 @@ impl SafetensorsBuilder {
     }
 }
 
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+fn recast_bf16_meta(bf16_bytes: &[u8], scale_dtype: &str) -> Vec<u8> {
+    match scale_dtype {
+        "BF16" => bf16_bytes.to_vec(),
+        "F16" => {
+            let mut out = Vec::with_capacity(bf16_bytes.len());
+            for pair in bf16_bytes.as_chunks::<2>().0 {
+                let f = bf16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                out.extend_from_slice(&f32_to_f16_bits(f).to_le_bytes());
+            }
+            out
+        }
+        "F32" => {
+            let mut out = Vec::with_capacity(bf16_bytes.len() * 2);
+            for pair in bf16_bytes.as_chunks::<2>().0 {
+                let f = bf16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            out
+        }
+        other => panic!("unsupported test scale_dtype {other}"),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LinearWeightMode {
     Bf16,
@@ -345,6 +429,7 @@ enum LinearWeightMode {
 enum MoeStorageKind {
     SwitchMlp,
     FusedGateUp,
+    PerExpert,
 }
 
 struct SyntheticFixture {
@@ -425,6 +510,7 @@ struct SyntheticMlpOverrides {
     separate_hc_bf16_inject: bool,
     ple_affine_bits: Option<QuantBits>,
     bf16_trunk_large_geometry: bool,
+    routed_scale_dtype: Option<&'static str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1038,31 +1124,35 @@ fn build_synthetic_checkpoint_inner(
         let up_raw = det_vec(e * inter * h, base + 52, 0.06);
         let down_raw = det_vec(e * h * inter, base + 53, 0.06);
 
+        let scale_dtype = mlp_overrides.routed_scale_dtype.unwrap_or("BF16");
         let (gate_dq, up_dq, down_dq) = match moe_kind {
             MoeStorageKind::SwitchMlp => {
-                let g = sb.push_stacked_linear(
+                let g = sb.push_stacked_linear_with_scale_dtype(
                     &format!("{mp}.switch_mlp.gate_proj"),
                     e,
                     inter,
                     h,
                     &gate_raw,
                     expert_mode,
+                    scale_dtype,
                 );
-                let u = sb.push_stacked_linear(
+                let u = sb.push_stacked_linear_with_scale_dtype(
                     &format!("{mp}.switch_mlp.up_proj"),
                     e,
                     inter,
                     h,
                     &up_raw,
                     expert_mode,
+                    scale_dtype,
                 );
-                let d = sb.push_stacked_linear(
+                let d = sb.push_stacked_linear_with_scale_dtype(
                     &format!("{mp}.switch_mlp.down_proj"),
                     e,
                     h,
                     inter,
                     &down_raw,
                     expert_mode,
+                    scale_dtype,
                 );
                 (g, u, d)
             }
@@ -1072,13 +1162,14 @@ fn build_synthetic_checkpoint_inner(
                     fused_raw.extend_from_slice(&gate_raw[exp * inter * h..(exp + 1) * inter * h]);
                     fused_raw.extend_from_slice(&up_raw[exp * inter * h..(exp + 1) * inter * h]);
                 }
-                let fused_dq = sb.push_stacked_linear(
+                let fused_dq = sb.push_stacked_linear_with_scale_dtype(
                     &format!("{mp}.experts.gate_up_proj"),
                     e,
                     2 * inter,
                     h,
                     &fused_raw,
                     expert_mode,
+                    scale_dtype,
                 );
                 let mut g = Vec::with_capacity(e * inter * h);
                 let mut u = Vec::with_capacity(e * inter * h);
@@ -1087,14 +1178,50 @@ fn build_synthetic_checkpoint_inner(
                     g.extend_from_slice(&fused_dq[b_off..b_off + inter * h]);
                     u.extend_from_slice(&fused_dq[b_off + inter * h..b_off + 2 * inter * h]);
                 }
-                let d = sb.push_stacked_linear(
+                let d = sb.push_stacked_linear_with_scale_dtype(
                     &format!("{mp}.experts.down_proj"),
                     e,
                     h,
                     inter,
                     &down_raw,
                     expert_mode,
+                    scale_dtype,
                 );
+                (g, u, d)
+            }
+            MoeStorageKind::PerExpert => {
+                let mut g = Vec::with_capacity(e * inter * h);
+                let mut u = Vec::with_capacity(e * inter * h);
+                let mut d = Vec::with_capacity(e * h * inter);
+                for exp in 0..e {
+                    let g_exp = sb.push_linear_with_scale_dtype(
+                        &format!("{mp}.experts.{exp}.gate_proj"),
+                        inter,
+                        h,
+                        &gate_raw[exp * inter * h..(exp + 1) * inter * h],
+                        expert_mode,
+                        scale_dtype,
+                    );
+                    let u_exp = sb.push_linear_with_scale_dtype(
+                        &format!("{mp}.experts.{exp}.up_proj"),
+                        inter,
+                        h,
+                        &up_raw[exp * inter * h..(exp + 1) * inter * h],
+                        expert_mode,
+                        scale_dtype,
+                    );
+                    let d_exp = sb.push_linear_with_scale_dtype(
+                        &format!("{mp}.experts.{exp}.down_proj"),
+                        h,
+                        inter,
+                        &down_raw[exp * h * inter..(exp + 1) * h * inter],
+                        expert_mode,
+                        scale_dtype,
+                    );
+                    g.extend_from_slice(&g_exp);
+                    u.extend_from_slice(&u_exp);
+                    d.extend_from_slice(&d_exp);
+                }
                 (g, u, d)
             }
         };
@@ -3634,7 +3761,8 @@ fn q8g64_mlp_quad_r1_and_fused_shared_overlap_parity_vs_cpu() {
         Qwen4RuntimeOptions::default()
             .with_kv_format(KvFormat::Fp32)
             .with_activation_format(ActivationFormat::Auto)
-            .with_load_vision(false),
+            .with_load_vision(false)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
     )
     .expect("open Wave 1 Q8G64-MLP + Q4G64-MoE Qwen4Model");
 
@@ -3900,7 +4028,8 @@ fn fused_router_and_quantized_shared_expert_gate_q5_q6_q8_gpu_parity_vs_cpu() {
             Qwen4RuntimeOptions::default()
                 .with_kv_format(KvFormat::Fp32)
                 .with_activation_format(ActivationFormat::Auto)
-                .with_load_vision(false),
+                .with_load_vision(false)
+                .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
         )
         .unwrap_or_else(|err| {
             panic!(
@@ -4030,7 +4159,9 @@ fn speculative_1sync_q5g64_and_q8g64_ple_matches_2sync_and_plain_decode_greedy_p
 
         let mut model = Qwen4Model::open_with_kernels(
             fixture.dir.path(),
-            Qwen4RuntimeOptions::default().with_load_vision(false),
+            Qwen4RuntimeOptions::default()
+                .with_load_vision(false)
+                .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
             &["gdn_copy_f32"],
         )
         .unwrap_or_else(|e| panic!("open Qwen4Model with Q{}G64 PLE: {e}", ple_bits.bits()));
@@ -4221,6 +4352,7 @@ fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
             separate_hc_bf16_inject: false,
             ple_affine_bits: Some(QuantBits::Q4),
             bf16_trunk_large_geometry: true,
+            ..SyntheticMlpOverrides::default()
         },
     );
 
@@ -4229,7 +4361,8 @@ fn bf16_trunk_and_q4g64_routed_experts_m1_and_m8_gpu_parity_vs_cpu() {
         Qwen4RuntimeOptions::default()
             .with_kv_format(KvFormat::Fp32)
             .with_activation_format(ActivationFormat::Auto)
-            .with_load_vision(false),
+            .with_load_vision(false)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
     )
     .expect("open BF16-trunk + Q4G64-routed Qwen4Model");
     assert!(model.can_use_1sync_ple_gpu_gather());
@@ -5319,7 +5452,9 @@ fn forward_prefill_post_hc_gpu_vision_spans_multi_image_parity() {
 
     let mut model = Qwen4Model::open(
         fx.dir.path(),
-        Qwen4RuntimeOptions::default().with_skip_lm_head_repack(true),
+        Qwen4RuntimeOptions::default()
+            .with_skip_lm_head_repack(true)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
     )
     .unwrap();
     let mut arena = Qwen4VisionScratchArena::new();
@@ -5629,6 +5764,7 @@ fn qwen4_in_loop_gdn_wy_bf16_segmented_parity_and_host_meta_slicing() {
             separate_hc_bf16_inject: false,
             ple_affine_bits: Some(QuantBits::Q4),
             bf16_trunk_large_geometry: true,
+            ..SyntheticMlpOverrides::default()
         },
     );
 
@@ -5777,5 +5913,830 @@ fn qwen4_in_loop_gdn_wy_bf16_segmented_parity_and_host_meta_slicing() {
     assert!(
         diff_replay_vs_seg <= 1e-5 && diff_replay_vs_unsplit <= 1e-5,
         "replayed interior checkpoint tail diff: vs_seg={diff_replay_vs_seg:.6e}, vs_unsplit={diff_replay_vs_unsplit:.6e} (> 1e-5)"
+    );
+}
+
+#[cfg(feature = "device-tests")]
+fn argmax(row: &[f32]) -> usize {
+    row.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("non-empty row")
+        .0
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn streamed_all_layouts_zero_cold_open_g128_f16_f32_norm_and_piggybacked_tail_promotion() {
+    // Reference: Qwen4CpuModel exact dequantized FP32 oracle across all 3 MoE storage layouts
+    // (`SwitchMlp`, `FusedGateUp`, `PerExpert`) and precision/metadata combinations including
+    // `G128 -> G64` + `F16`/`F32 -> BF16` lazy metadata normalization AND rare piggybacked
+    // Identity-Slot tail promotion.
+    // Tolerance: min row cosine >= 0.9995 and 100.0% exact greedy argmax parity before, on,
+    // and after hardware promotion.
+    let cases = [
+        (
+            "stream_switch_q4g64",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q4,
+                group_size: 64,
+            },
+            MoeStorageKind::SwitchMlp,
+            "BF16",
+        ),
+        (
+            "stream_fused_q5g128_f16",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q5,
+                group_size: 128,
+            },
+            MoeStorageKind::FusedGateUp,
+            "F16",
+        ),
+        (
+            "stream_per_expert_q8g128_f32",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q8,
+                group_size: 128,
+            },
+            MoeStorageKind::PerExpert,
+            "F32",
+        ),
+        (
+            "stream_switch_bf16",
+            LinearWeightMode::Bf16,
+            MoeStorageKind::SwitchMlp,
+            "BF16",
+        ),
+    ];
+
+    for (tag, mode, moe_kind, scale_dtype) in cases {
+        let fx = build_synthetic_checkpoint_inner(
+            tag,
+            mode,
+            moe_kind,
+            false,
+            false,
+            0,
+            16,
+            false,
+            &[2],
+            128,
+            false,
+            SyntheticMlpOverrides {
+                num_experts: Some(8),
+                num_experts_per_tok: Some(2),
+                moe_intermediate_size: Some(128),
+                shared_expert_intermediate_size: Some(128),
+                routed_scale_dtype: Some(scale_dtype),
+                ..SyntheticMlpOverrides::default()
+            },
+        );
+        let vocab = fx.cpu_model.config.vocab_size;
+
+        // Default `Auto` on a small checkpoint opens in Identity-Slot lazy mode with 0 cold reads!
+        let mut model = Qwen4Model::open(
+            fx.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(KvFormat::Fp32)
+                .with_load_vision(false)
+                .with_expert_residency(qwen4::ExpertResidencyPolicy::Auto),
+        )
+        .unwrap_or_else(|e| panic!("{tag}: open streamed model failed: {e}"));
+
+        assert!(
+            model.is_expert_streamed(),
+            "{tag}: Auto must open in default-lazy Streamed mode"
+        );
+        assert!(
+            !model.is_fully_promoted_resident(),
+            "{tag}: must not be promoted before any forward"
+        );
+        assert_eq!(
+            model.expert_io_total_bytes_read(),
+            0,
+            "{tag}: open() must read 0 cold expert payload bytes"
+        );
+        assert_eq!(
+            model.expert_cache_resident_counts(),
+            vec![0; 4],
+            "{tag}: all layer caches must start empty at open()"
+        );
+
+        let mut cpu_cache = Qwen4CpuCache::new(&fx.cpu_model.config).unwrap();
+        let mut gpu_sess = model.create_session(64).unwrap();
+
+        // Step token-by-token so Identity-Slot caches fill organically, crossing the
+        // piggybacked tail promotion threshold (`resident_count -> 8`) and continuing
+        // past promotion into the zero-indirection `FullResident` GPU path!
+        // Step 0 while unpromoted must use `device.encode_plain()` (0 attributed forwards).
+        let unpromoted_inst = std::sync::Arc::new(metal::attribution::Instrument::new());
+        let unpromoted_setting = metal::attribution::Setting {
+            instrument: unpromoted_inst.clone(),
+            split: metal::attribution::Split::Off,
+            wait_each: false,
+        };
+        let mut saw_unpromoted = false;
+        let mut saw_promoted = false;
+        for step in 0..24usize {
+            let tok = ((step * 7 + 3) % vocab) as u32;
+            let cpu_logits = fx.cpu_model.forward(&[tok], None, &mut cpu_cache).unwrap();
+            let gpu_logits = if step == 0 {
+                metal::attribution::with_setting(unpromoted_setting.clone(), || {
+                    model.forward_decode(&mut gpu_sess, tok, None).unwrap()
+                })
+            } else {
+                model.forward_decode(&mut gpu_sess, tok, None).unwrap()
+            };
+            if step == 0 {
+                assert!(
+                    unpromoted_inst.take_forwards().is_empty(),
+                    "{tag}: unpromoted forward must open plain encoder without attribution"
+                );
+            }
+            assert_eq!(
+                model.expert_cache_pinned_slot_count(),
+                0,
+                "{tag}: leaked pins at decode step {step}"
+            );
+            let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+            assert!(
+                cos >= 0.9995,
+                "{tag}: decode step {step} cosine={cos} < 0.9995 (promoted={})",
+                model.is_fully_promoted_resident()
+            );
+            assert_eq!(
+                argmax(&gpu_logits),
+                argmax(&cpu_logits),
+                "{tag}: decode step {step} greedy argmax mismatch (promoted={})",
+                model.is_fully_promoted_resident()
+            );
+            if model.is_fully_promoted_resident() {
+                saw_promoted = true;
+            } else {
+                saw_unpromoted = true;
+            }
+        }
+        assert!(
+            saw_unpromoted || model.expert_io_total_bytes_read() > 0,
+            "{tag}: expected on-demand expert reads during warmup"
+        );
+        assert!(
+            saw_promoted,
+            "{tag}: Identity-Slot Auto model should promote all 4 layers within 24 decode steps (promoted_layers={}, counts={:?})",
+            model.expert_promoted_layer_count(),
+            model.expert_cache_resident_counts()
+        );
+        // Once fully promoted, subsequent decode must perform 0 additional NVMe bytes read
+        // and restore full Metal attribution (`device.encode()`).
+        let bytes_after_promo = model.expert_io_total_bytes_read();
+        let promoted_inst = std::sync::Arc::new(metal::attribution::Instrument::new());
+        let promoted_setting = metal::attribution::Setting {
+            instrument: promoted_inst.clone(),
+            split: metal::attribution::Split::Off,
+            wait_each: false,
+        };
+        for step in 24..30usize {
+            let tok = ((step * 11 + 5) % vocab) as u32;
+            let cpu_logits = fx.cpu_model.forward(&[tok], None, &mut cpu_cache).unwrap();
+            let gpu_logits = if step == 24 {
+                metal::attribution::with_setting(promoted_setting.clone(), || {
+                    model.forward_decode(&mut gpu_sess, tok, None).unwrap()
+                })
+            } else {
+                model.forward_decode(&mut gpu_sess, tok, None).unwrap()
+            };
+            if step == 24 {
+                let fwds = promoted_inst.take_forwards();
+                assert_eq!(
+                    fwds.len(),
+                    1,
+                    "{tag}: fully promoted forward must restore Metal attribution"
+                );
+                assert!(
+                    !fwds[0].kernel_dispatches.is_empty(),
+                    "{tag}: promoted attributed forward must record kernel dispatches"
+                );
+            }
+            let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+            assert!(
+                cos >= 0.9995 && argmax(&gpu_logits) == argmax(&cpu_logits),
+                "{tag}: post-promotion step {step} parity failed (cos={cos})"
+            );
+        }
+        assert_eq!(
+            model.expert_io_total_bytes_read(),
+            bytes_after_promo,
+            "{tag}: promoted FullResident path must read 0 additional bytes from disk"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn streamed_vs_resident_cap_matrix_bf16_and_w4a8_and_hotset_v2_prewarm() {
+    // Reference: ForceResident Qwen4Model GPU output (and Qwen4CpuModel).
+    // Verifies 100% Auto promotion, 50%, 25%, and `slots == top_k` floor caps across
+    // `ActivationFormat::Bf16` and `ActivationFormat::Auto` (including M=128 W4A8 prefill),
+    // live `resident_bytes().gpu_total()` accounting, and v2 `ExpertHotsetProfile` (`sorted_mass`)
+    // export + `prewarm_expert_hotset`.
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+    let fx = build_synthetic_checkpoint_inner(
+        "stream_cap_matrix",
+        q4_mode,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+        0,
+        16,
+        false,
+        &[2],
+        128,
+        false,
+        SyntheticMlpOverrides {
+            num_experts: Some(16),
+            num_experts_per_tok: Some(2),
+            moe_intermediate_size: Some(64),
+            shared_expert_intermediate_size: Some(64),
+            ..SyntheticMlpOverrides::default()
+        },
+    );
+    let weights = qwen4::Qwen4Weights::open(fx.dir.path()).unwrap();
+    let disk_index = weights.build_expert_disk_index().unwrap();
+    let bpe = disk_index[0].bytes_per_expert;
+    let num_layers = 4usize;
+    let vocab = fx.cpu_model.config.vocab_size;
+
+    let mut ref_model = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_activation_format(ActivationFormat::Auto)
+            .with_load_vision(false)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
+    )
+    .unwrap();
+    assert!(!ref_model.is_expert_streamed());
+    assert!(ref_model.is_fully_promoted_resident());
+    let resident_gpu_bytes = ref_model.resident_bytes().gpu_total();
+
+    let prefill_128: Vec<u32> = (0..128).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+    let decode_toks: [u32; 6] = [5, 11, 17, 23, 29, 35];
+
+    let mut ref_sess = ref_model.create_session(192).unwrap();
+    let ref_prefill = ref_model
+        .forward_prefill(&mut ref_sess, &prefill_128, None, None)
+        .unwrap();
+    let mut ref_dec = Vec::new();
+    for &tok in &decode_toks {
+        ref_dec.push(ref_model.forward_decode(&mut ref_sess, tok, None).unwrap());
+    }
+
+    // Cap matrix: 100% (None -> Auto Identity-Slot), 50% (8 slots), 25% (4 slots), top_k floor (2 slots).
+    let caps: [(&str, Option<usize>, ActivationFormat); 5] = [
+        ("auto_100pct_auto_act", None, ActivationFormat::Auto),
+        (
+            "cap_50pct_auto_act",
+            Some(num_layers * 8 * bpe),
+            ActivationFormat::Auto,
+        ),
+        (
+            "cap_25pct_bf16_act",
+            Some(num_layers * 4 * bpe),
+            ActivationFormat::Bf16,
+        ),
+        (
+            "cap_topk_floor_auto_act",
+            Some(num_layers * 2 * bpe),
+            ActivationFormat::Auto,
+        ),
+        (
+            "cap_topk_floor_bf16_act",
+            Some(num_layers * 2 * bpe),
+            ActivationFormat::Bf16,
+        ),
+    ];
+
+    let mut gpu_totals = Vec::new();
+    let mut exported_profile = None;
+    for (label, cap_bytes, act_fmt) in caps {
+        let mut model = Qwen4Model::open(
+            fx.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(KvFormat::Fp32)
+                .with_activation_format(act_fmt)
+                .with_load_vision(false)
+                .with_expert_residency(qwen4::ExpertResidencyPolicy::Auto)
+                .with_auto_expert_pool_cap_bytes(cap_bytes),
+        )
+        .unwrap_or_else(|e| panic!("{label}: open failed: {e}"));
+
+        assert!(model.is_expert_streamed());
+        assert_eq!(model.expert_io_total_bytes_read(), 0);
+        let pool_ws_bytes = model.expert_stream_pool_and_workspace_bytes();
+        assert!(pool_ws_bytes > 0);
+        let total_gpu = model.resident_bytes().gpu_total();
+        assert!(
+            total_gpu >= pool_ws_bytes as u64,
+            "{label}: resident_bytes().gpu_total()={total_gpu} must include stream pool+ws ({pool_ws_bytes})"
+        );
+        gpu_totals.push((label, total_gpu));
+
+        let mut sess = model.create_session(192).unwrap();
+        let got_prefill = model
+            .forward_prefill(&mut sess, &prefill_128, None, None)
+            .unwrap();
+        assert_eq!(model.expert_cache_pinned_slot_count(), 0);
+        let cos_pf = min_row_cosine(
+            &ref_prefill[(prefill_128.len() - 1) * vocab..],
+            &got_prefill[(prefill_128.len() - 1) * vocab..],
+            vocab,
+        );
+        assert!(
+            cos_pf >= 0.9995,
+            "{label}: M=128 prefill last-row cos={cos_pf} < 0.9995"
+        );
+        assert_eq!(
+            argmax(&got_prefill[(prefill_128.len() - 1) * vocab..]),
+            argmax(&ref_prefill[(prefill_128.len() - 1) * vocab..]),
+            "{label}: M=128 prefill argmax mismatch"
+        );
+
+        for (step, &tok) in decode_toks.iter().enumerate() {
+            let got = model.forward_decode(&mut sess, tok, None).unwrap();
+            assert_eq!(model.expert_cache_pinned_slot_count(), 0);
+            let cos = min_row_cosine(&ref_dec[step], &got, vocab);
+            assert!(
+                cos >= 0.9995 && argmax(&got) == argmax(&ref_dec[step]),
+                "{label}: decode step {step} parity failed (cos={cos})"
+            );
+        }
+
+        if cap_bytes.is_none() {
+            assert!(
+                model.is_fully_promoted_resident(),
+                "{label}: 100% Auto should promote after M=128 prefill + decode"
+            );
+        } else {
+            assert!(
+                !model.is_fully_promoted_resident(),
+                "{label}: CappedBytes must not promote to FullResident"
+            );
+        }
+
+        if label == "cap_50pct_auto_act" {
+            assert!(model.expert_hotset_routed_tokens() > 0);
+            let profile = model
+                .export_expert_hotset("sha256:test_qwen4", 1)
+                .expect("export v2 ExpertHotsetProfile");
+            assert_eq!(profile.layers.len(), num_layers);
+            for lh in &profile.layers {
+                assert!(!lh.hot_experts.is_empty());
+                assert_eq!(lh.sorted_mass.len(), 16);
+                assert!(lh.hot_experts.len() <= lh.sorted_mass.len());
+                assert!(lh.sorted_mass.windows(2).all(|w| w[0] >= w[1]));
+            }
+            exported_profile = Some(profile);
+        }
+    }
+
+    // Verify `resident_bytes().gpu_total()` shrinks as pool cap decreases (`50% > 25% > top_k`).
+    let gpu_50 = gpu_totals[1].1;
+    let gpu_25 = gpu_totals[2].1;
+    let gpu_topk = gpu_totals[3].1;
+    assert!(
+        gpu_50 > gpu_25 && gpu_25 > gpu_topk && resident_gpu_bytes > gpu_topk,
+        "expected gpu_total to scale with cap: resident={resident_gpu_bytes}, 50%={gpu_50}, 25%={gpu_25}, top_k={gpu_topk}"
+    );
+
+    // Prewarm a fresh 50%-capped model from the exported v2 ExpertHotsetProfile.
+    let profile = exported_profile.expect("captured hotset profile");
+    let mut warmed = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_load_vision(false)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::Auto)
+            .with_auto_expert_pool_cap_bytes(Some(num_layers * 8 * bpe)),
+    )
+    .unwrap();
+    assert_eq!(warmed.expert_cache_resident_counts(), vec![0; num_layers]);
+    let loaded = warmed.prewarm_expert_hotset(&profile);
+    assert!(loaded > 0, "prewarm_expert_hotset must load warm experts");
+    assert!(
+        warmed.expert_cache_resident_counts().iter().all(|&c| c > 0),
+        "all layers must have prewarmed experts: {:?}",
+        warmed.expert_cache_resident_counts()
+    );
+    assert_eq!(warmed.expert_cache_pinned_slot_count(), 0);
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn streamed_dflash2_1sync_linear_and_tree_verify_and_chunked_snapshot_restore() {
+    // Reference: ForceResident Qwen4Model on identical 1-sync linear/tree speculative verify
+    // rounds (including rejected tree branches) and `Qwen4ChunkedSnapshot` restore.
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+    let fx = build_synthetic_checkpoint_inner(
+        "stream_dflash2_tree",
+        q4_mode,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+        0,
+        16,
+        false,
+        &[2],
+        256,
+        true,
+        SyntheticMlpOverrides {
+            num_experts: Some(8),
+            num_experts_per_tok: Some(2),
+            moe_intermediate_size: Some(64),
+            shared_expert_intermediate_size: Some(64),
+            ple_affine_bits: Some(QuantBits::Q4),
+            ..SyntheticMlpOverrides::default()
+        },
+    );
+    let weights = qwen4::Qwen4Weights::open(fx.dir.path()).unwrap();
+    let bpe = weights.build_expert_disk_index().unwrap()[0].bytes_per_expert;
+    let cap_bytes = 4 * 4 * bpe; // 50% cap (4 slots/layer)
+
+    let mut ref_model = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_load_vision(false)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
+    )
+    .unwrap();
+    let mut stream_model = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_load_vision(false)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::Auto)
+            .with_auto_expert_pool_cap_bytes(Some(cap_bytes)),
+    )
+    .unwrap();
+    assert!(stream_model.is_expert_streamed());
+    assert!(stream_model.can_use_1sync_ple_gpu_gather());
+
+    let vocab = ref_model.text_config().vocab_size;
+    let prompt = [3u32, 9, 15, 21, 27, 33];
+
+    // 1. DFlash2 1-sync linear verify (M = 4, partial accept = 2) + branching tree verify
+    //    (M = 6 with rejected branch nodes 3, 4, 5).
+    let mut ref_sess = ref_model.create_session(64).unwrap();
+    let mut st_sess = stream_model.create_session(64).unwrap();
+    ref_model
+        .forward_prefill(&mut ref_sess, &prompt, None, None)
+        .unwrap();
+    stream_model
+        .forward_prefill(&mut st_sess, &prompt, None, None)
+        .unwrap();
+
+    // 1a. Linear 1-sync round (width = 4, accept 2).
+    let lin_toks: [u32; 4] = [7, 13, 19, 25];
+    let mut ref_gpu_toks = ref_model.device().buffer(16 * 4).unwrap();
+    let mut st_gpu_toks = stream_model.device().buffer(16 * 4).unwrap();
+    let lin_bytes: Vec<u8> = lin_toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+    ref_gpu_toks.write_range(0, &lin_bytes).unwrap();
+    st_gpu_toks.write_range(0, &lin_bytes).unwrap();
+    let ref_cap_logits = ref_model.device().buffer(4 * vocab * 4).unwrap();
+    let st_cap_logits = stream_model.device().buffer(4 * vocab * 4).unwrap();
+
+    ref_model
+        .forward_speculative_lanes_1sync_with(
+            &mut [qwen4::Qwen4Spec1SyncLane {
+                session: &mut ref_sess,
+                width: 4,
+                token_offset: 0,
+            }],
+            &ref_gpu_toks,
+            |_, _| Ok(()),
+            |enc, logits| encode_copy_f32(enc, logits, &ref_cap_logits, 4 * vocab),
+        )
+        .unwrap();
+    stream_model
+        .forward_speculative_lanes_1sync_with(
+            &mut [qwen4::Qwen4Spec1SyncLane {
+                session: &mut st_sess,
+                width: 4,
+                token_offset: 0,
+            }],
+            &st_gpu_toks,
+            |_, _| Ok(()),
+            |enc, logits| encode_copy_f32(enc, logits, &st_cap_logits, 4 * vocab),
+        )
+        .unwrap();
+    assert_eq!(stream_model.expert_cache_pinned_slot_count(), 0);
+    let r_lin = ref_cap_logits.read_f32().unwrap();
+    let s_lin = st_cap_logits.read_f32().unwrap();
+    for r in 0..4 {
+        let rr = &r_lin[r * vocab..(r + 1) * vocab];
+        let sr = &s_lin[r * vocab..(r + 1) * vocab];
+        let cos = min_row_cosine(rr, sr, vocab);
+        assert!(
+            cos >= 0.9995 && argmax(sr) == argmax(rr),
+            "1sync linear verify row {r} mismatch: cos={cos}"
+        );
+    }
+    ref_model
+        .finish_speculative_lane_with_tokens(&mut ref_sess, &lin_toks[..2])
+        .unwrap();
+    stream_model
+        .finish_speculative_lane_with_tokens(&mut st_sess, &lin_toks[..2])
+        .unwrap();
+
+    // 1b. Branching 1-sync tree round (width = 6: root 0 -> children 1, 2; 1 -> 3; 2 -> 4 -> 5;
+    //     accept non-contiguous path [0, 2, 4] and reject [1, 3, 5]!).
+    let tree_toks: [u32; 6] = [13, 29, 31, 37, 41, 43];
+    let parents: [i32; 6] = [-1, 0, 0, 1, 2, 4];
+    let depths: [u32; 6] = [0, 1, 1, 2, 2, 3];
+    let anc_masks: [u32; 6] = [
+        0b000001, // 0
+        0b000011, // 0,1
+        0b000101, // 0,2
+        0b001011, // 0,1,3
+        0b010101, // 0,2,4
+        0b110101, // 0,2,4,5
+    ];
+    let mk_tree_bufs = |dev: &metal::nn::Device| {
+        let mut t = dev.buffer(16 * 4).unwrap();
+        let mut p = dev.buffer(16 * 4).unwrap();
+        let mut d = dev.buffer(16 * 4).unwrap();
+        let mut m = dev.buffer(16 * 4).unwrap();
+        t.write_range(
+            0,
+            &tree_toks
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        p.write_range(
+            0,
+            &parents
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        d.write_range(
+            0,
+            &depths
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        m.write_range(
+            0,
+            &anc_masks
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        (t, p, d, m)
+    };
+    let (rt, rp, rd, rm) = mk_tree_bufs(ref_model.device());
+    let (st_t, st_p, st_d, st_m) = mk_tree_bufs(stream_model.device());
+    let ref_tree_out = ref_model.device().buffer(6 * vocab * 4).unwrap();
+    let st_tree_out = stream_model.device().buffer(6 * vocab * 4).unwrap();
+
+    ref_model
+        .forward_speculative_lanes_1sync_tree_with(
+            &mut [qwen4::Qwen4Spec1SyncLane {
+                session: &mut ref_sess,
+                width: 6,
+                token_offset: 0,
+            }],
+            &rt,
+            Some(qwen4::Qwen4GpuTreeBuffers {
+                parents_i32: &rp,
+                depths_u32: &rd,
+                anc_masks_u32: &rm,
+            }),
+            |_, _| Ok(()),
+            |enc, logits| encode_copy_f32(enc, logits, &ref_tree_out, 6 * vocab),
+        )
+        .unwrap();
+    stream_model
+        .forward_speculative_lanes_1sync_tree_with(
+            &mut [qwen4::Qwen4Spec1SyncLane {
+                session: &mut st_sess,
+                width: 6,
+                token_offset: 0,
+            }],
+            &st_t,
+            Some(qwen4::Qwen4GpuTreeBuffers {
+                parents_i32: &st_p,
+                depths_u32: &st_d,
+                anc_masks_u32: &st_m,
+            }),
+            |_, _| Ok(()),
+            |enc, logits| encode_copy_f32(enc, logits, &st_tree_out, 6 * vocab),
+        )
+        .unwrap();
+    assert_eq!(stream_model.expert_cache_pinned_slot_count(), 0);
+    let r_tree = ref_tree_out.read_f32().unwrap();
+    let s_tree = st_tree_out.read_f32().unwrap();
+    for r in 0..6 {
+        let rr = &r_tree[r * vocab..(r + 1) * vocab];
+        let sr = &s_tree[r * vocab..(r + 1) * vocab];
+        let cos = min_row_cosine(rr, sr, vocab);
+        assert!(
+            cos >= 0.9995 && argmax(sr) == argmax(rr),
+            "1sync tree verify node {r} mismatch: cos={cos}"
+        );
+    }
+    let acc_nodes = [0usize, 2, 4];
+    let acc_depths = [0u32, 1, 2];
+    let acc_toks = [tree_toks[0], tree_toks[2], tree_toks[4]];
+    ref_model
+        .finish_speculative_tree_lane_with_depths(
+            &mut ref_sess,
+            &acc_nodes,
+            Some(&acc_depths),
+            &acc_toks,
+            None,
+        )
+        .unwrap();
+    stream_model
+        .finish_speculative_tree_lane_with_depths(
+            &mut st_sess,
+            &acc_nodes,
+            Some(&acc_depths),
+            &acc_toks,
+            None,
+        )
+        .unwrap();
+
+    // 2. Qwen4ChunkedSnapshot capture & restore parity after tree commit under streamed cap!
+    stream_model.flush_speculative_state(&mut st_sess).unwrap();
+    let snap = st_sess.snapshot_chunked(&[], &[]).unwrap();
+    let mut restored_sess = stream_model.create_session(64).unwrap();
+    restored_sess.restore_chunked(&snap, None).unwrap();
+
+    for &tok in &[5u32, 17, 29] {
+        let r_log = ref_model.forward_decode(&mut ref_sess, tok, None).unwrap();
+        let s_log = stream_model
+            .forward_decode(&mut st_sess, tok, None)
+            .unwrap();
+        let c_log = stream_model
+            .forward_decode(&mut restored_sess, tok, None)
+            .unwrap();
+        assert_eq!(stream_model.expert_cache_pinned_slot_count(), 0);
+        assert!(
+            min_row_cosine(&r_log, &s_log, vocab) >= 0.9995 && argmax(&s_log) == argmax(&r_log),
+            "post-tree streamed decode mismatch vs ForceResident"
+        );
+        assert!(
+            min_row_cosine(&s_log, &c_log, vocab) >= 0.9999 && argmax(&c_log) == argmax(&s_log),
+            "chunked snapshot restored decode mismatch vs continuous streamed session"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn streamed_clef2_post_hc_checkpoints_and_gpu_vision_spans_parity() {
+    // Reference: ForceResident Qwen4Model on identical Clef-2 `forward_prefill_post_hc_with_checkpoints_and_tail`
+    // and multimodal `Qwen4VisionInput::GpuSpans` prefill.
+    let q4_mode = LinearWeightMode::Affine {
+        bits: QuantBits::Q4,
+        group_size: 64,
+    };
+    let fx = build_synthetic_checkpoint(
+        "stream_clef2_vis",
+        q4_mode,
+        MoeStorageKind::SwitchMlp,
+        true,
+        true,
+    );
+    let weights = qwen4::Qwen4Weights::open(fx.dir.path()).unwrap();
+    let bpe = weights.build_expert_disk_index().unwrap()[0].bytes_per_expert;
+    let cap_bytes = 4 * 4 * bpe; // 50% cap (4 slots/layer)
+
+    let h = fx.cpu_model.config.hidden_size;
+    let vis_cfg = fx.vision_cfg.as_ref().unwrap();
+    let patch_dim = vis_cfg.patch_dim().unwrap();
+
+    let mut ref_model = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_skip_lm_head_repack(true)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::ForceResident),
+    )
+    .unwrap();
+    let mut stream_model = Qwen4Model::open(
+        fx.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_skip_lm_head_repack(true)
+            .with_expert_residency(qwen4::ExpertResidencyPolicy::Auto)
+            .with_auto_expert_pool_cap_bytes(Some(cap_bytes)),
+    )
+    .unwrap();
+    assert!(stream_model.is_expert_streamed());
+
+    let mut ref_arena = Qwen4VisionScratchArena::new();
+    let mut st_arena = Qwen4VisionScratchArena::new();
+    let g0 = VisionGrid::new(1, 4, 4, vis_cfg.spatial_merge_size).unwrap();
+    let p0 = det_vec(g0.patch_rows() * patch_dim, 9101, 0.5);
+    let (ref_vis_buf, rows0) = ref_model
+        .encode_vision_patches_to_buffer_with_arena(&mut ref_arena, &p0, &[g0])
+        .unwrap();
+    let (st_vis_buf, st_rows0) = stream_model
+        .encode_vision_patches_to_buffer_with_arena(&mut st_arena, &p0, &[g0])
+        .unwrap();
+    assert_eq!(rows0, st_rows0);
+
+    let img_tok = ref_model.config().image_token_id;
+    let input_ids: Vec<u32> = vec![
+        5, 6, img_tok, img_tok, img_tok, img_tok, 7, 8, 9, 10, 11, 12,
+    ];
+    let positions: Vec<[i32; 3]> = vec![
+        [0, 0, 0],
+        [1, 1, 1],
+        [2, 2, 2],
+        [2, 2, 3],
+        [2, 3, 2],
+        [2, 3, 3],
+        [4, 4, 4],
+        [5, 5, 5],
+        [6, 6, 6],
+        [7, 7, 7],
+        [8, 8, 8],
+        [9, 9, 9],
+    ];
+    let ref_spans = [GpuVisionSpan {
+        features: &ref_vis_buf,
+        feature_row_offset: 0,
+        dst_token_offset: 2,
+        rows: rows0,
+    }];
+    let st_spans = [GpuVisionSpan {
+        features: &st_vis_buf,
+        feature_row_offset: 0,
+        dst_token_offset: 2,
+        rows: st_rows0,
+    }];
+
+    let mut ref_sess = ref_model.create_session(64).unwrap();
+    let mut st_sess = stream_model.create_session(64).unwrap();
+    let ref_dst = ref_model.device().buffer(input_ids.len() * h * 4).unwrap();
+    let st_dst = stream_model
+        .device()
+        .buffer(input_ids.len() * h * 4)
+        .unwrap();
+
+    let mut st_cap = stream_model.allocate_gpu_state_capture().unwrap();
+    st_cap
+        .prepare_qsa_capture(stream_model.device(), &st_sess, 0, 8)
+        .unwrap();
+    let ckpts = [Qwen4InLoopCheckpoint {
+        row_end: 8,
+        capture: &st_cap,
+    }];
+
+    ref_model
+        .forward_prefill_post_hc_with_checkpoints_and_tail(
+            &mut ref_sess,
+            &input_ids,
+            Some(&positions),
+            Some(Qwen4VisionInput::GpuSpans(&ref_spans)),
+            &ref_dst,
+            0,
+            &[],
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    stream_model
+        .forward_prefill_post_hc_with_checkpoints_and_tail(
+            &mut st_sess,
+            &input_ids,
+            Some(&positions),
+            Some(Qwen4VisionInput::GpuSpans(&st_spans)),
+            &st_dst,
+            0,
+            &ckpts,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(stream_model.expert_cache_pinned_slot_count(), 0);
+    assert!(!stream_model.is_fully_promoted_resident());
+
+    let ref_hidden = read_buffer_f32(&ref_dst, input_ids.len() * h).unwrap();
+    let st_hidden = read_buffer_f32(&st_dst, input_ids.len() * h).unwrap();
+    let cos = min_row_cosine(&ref_hidden, &st_hidden, h);
+    assert!(
+        cos >= 0.9995,
+        "streamed Clef-2 post-HC + GpuVisionSpans min row cosine={cos} < 0.9995"
     );
 }
