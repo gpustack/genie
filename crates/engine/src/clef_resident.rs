@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use cache::cold::NamespaceDigest;
 use cache::Namespace;
 use joint_schema::{
     collect_option_token_ids, detect_joint_head, encode_record, logits_to_probabilities,
@@ -50,9 +51,13 @@ use vision::positions::{
 use vision::resample::{PROCESSOR_MEAN, PROCESSOR_STD};
 use vision::{RequestLimits, VisualPlan};
 
-use crate::config::{CachedStateFormat, EngineConfig, EngineOpenOptions};
+use crate::config::{CachedStateFormat, EngineConfig, EngineOpenOptions, ExpertResidencyPolicy};
 use crate::engine::LPM_STARVATION_ROUNDS;
 use crate::error::{EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
 use crate::info::EngineInfo;
 use crate::memory_guard::{
     MacOsMemoryPressure, MemoryGuard, MemoryPressureLevel, MemoryPressureSource, ShedAction,
@@ -73,6 +78,11 @@ use crate::qwen4_resident::{
     Qwen4PrefixOpenError,
 };
 use crate::sampling::NEUTRAL;
+use crate::startup_log::{
+    detect_weight_format, DeviceSummary, ExpertResidencySummary, ModelSummary, ModelTopology,
+    PrecisionSummary, PrefillAccelerationSummary, PrefixCacheSummary, SpeculativeSummary,
+    StartupEntryLog,
+};
 use crate::visual_cache::{
     MetalVisualFeatureBuffer, MetalVisualFeatureStorage, VisualCacheConfig, VisualEngineCache,
 };
@@ -1997,6 +2007,7 @@ struct Qwen4ClefResident {
     head_arena: JointHeadArena,
     prefix: Option<Qwen4PrefixCache<Qwen4CachedCheckpoint>>,
     memory_cache: Option<MemoryPageStore>,
+    expert_hotset: Option<ExpertHotsetTracker>,
     /// Exact FP32 GDN + PLE + QSA capture slot for terminal `max_cacheable_depth`.
     full_state_capture: Option<Qwen4GpuStateCapture>,
     /// Lazily allocated exact FP32 capture slot for aligned interior `system_prompt_depth`.
@@ -2058,7 +2069,20 @@ impl Qwen4ClefResident {
         }
     }
 
+    fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
+        let routed_tokens = self.model.expert_hotset_routed_tokens();
+        let model = &self.model;
+        maybe_save_hotset(
+            &mut self.expert_hotset,
+            "clef",
+            routed_tokens,
+            force_shutdown,
+            |digest, min_tokens| model.export_expert_hotset(digest, min_tokens),
+        );
+    }
+
     fn shutdown_cold(&mut self) {
+        self.maybe_save_expert_hotset(true);
         if let Some(prefix) = self.prefix.as_mut() {
             prefix.shutdown_cold();
         }
@@ -3189,7 +3213,11 @@ impl ClefResident {
     ) -> Result<DecisionResponse, GenerationError> {
         match self {
             Self::Qwen3_5(r) => r.execute(prepared, cancel),
-            Self::Qwen4(r) => r.execute(prepared, cancel),
+            Self::Qwen4(r) => {
+                let outcome = r.execute(prepared, cancel);
+                r.maybe_save_expert_hotset(false);
+                outcome
+            }
         }
     }
 
@@ -3327,6 +3355,7 @@ impl ClefKvPagesProbe {
 
 struct ClefEngineInner {
     info: EngineInfo,
+    planned_uma_bytes: Option<u64>,
     head_config: JointHeadConfig,
     tokenizer: Arc<ClefTokenizer>,
     visual_facts: Result<VisualSurfaceFacts, String>,
@@ -3365,6 +3394,7 @@ impl std::fmt::Debug for ClefEngine {
 struct LoadOutput {
     resident: ClefResident,
     info: EngineInfo,
+    planned_uma_bytes: Option<u64>,
     head_config: JointHeadConfig,
     tokenizer: Arc<ClefTokenizer>,
     visual_facts: Result<VisualSurfaceFacts, String>,
@@ -3434,28 +3464,6 @@ fn load_clef_qwen4_resident(
             .map_err(|error| EngineError::Model(format!("cannot open Qwen4 tokenizer: {error}")))?,
     ));
 
-    let ple_cache_rows =
-        resolve_qwen4_clef_ple_cache_rows(directory, &qwen4_cfg, config.context, config.kv_format);
-    let extra_kernels = required_joint_schema_kernels(HardwareTier::TensorOps);
-    let runtime_options = Qwen4RuntimeOptions::default()
-        .with_kv_format(config.kv_format)
-        .with_activation_format(config.activation_format)
-        .with_disable_async_schedule(options.disable_async_schedule)
-        .with_skip_lm_head_repack(true)
-        .with_ple_cache_rows(ple_cache_rows);
-
-    let model = Qwen4Model::open_with_kernels(directory, runtime_options, &extra_kernels).map_err(
-        |err| match err {
-            Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
-            other => EngineError::Model(other.to_string()),
-        },
-    )?;
-    let session = model
-        .create_session(config.context)
-        .map_err(|err| EngineError::Device(err.to_string()))?;
-    let head = JointSchemaHead::open(model.device(), directory)
-        .map_err(|error| EngineError::Model(format!("cannot open JointSchemaHead: {error}")))?;
-
     let effective_prefix_cfg: Option<PrefixCacheConfig> = match (&config.prefix_cache, cold) {
         (Some(pcfg), Some(cold_cfg)) => {
             let mut merged = pcfg.clone();
@@ -3480,83 +3488,208 @@ fn load_clef_qwen4_resident(
         (None, None) => None,
     };
 
-    let (prefix, memory_cache, caller_salt, full_state_capture) = match effective_prefix_cfg {
-        Some(prefix_config) => {
-            let resident_stats = model.resident_bytes();
-            let working_set = usize::try_from(model.device().recommended_max_working_set_bytes())
-                .unwrap_or(usize::MAX);
-            // Exclude offloaded `ple_disk_bytes` from GPU UMA prefix-cache budgeting.
-            let gpu_resident = usize::try_from(resident_stats.gpu_total()).unwrap_or(usize::MAX);
-            let uma_remaining = working_set.saturating_sub(gpu_resident);
-            let single_ckpt_bytes = qwen4_full_context_checkpoint_bytes(
-                &qwen4_cfg,
-                config.context,
-                config.kv_format,
-                CachedStateFormat::Exact,
-                None,
-            );
-            let geometry_target = single_ckpt_bytes
-                .saturating_mul(config.max_concurrency.max(1).saturating_add(1))
-                .max(MIN_QWEN4_CLEF_AUTO_HOT_CACHE_BYTES);
-            let uma_safe_cap = Some((uma_remaining / 4).min(geometry_target).max(16 << 20));
+    let model_key = format!(
+        "clef_qwen4/{}/w{}",
+        qwen4_cfg.text.num_hidden_layers, head_cfg.width
+    );
+    let weights =
+        Qwen4Weights::open(directory).map_err(|err| EngineError::Model(err.to_string()))?;
+    let weights_key = weights.weight_identity().to_string();
 
-            let model_key = format!(
-                "clef_qwen4/{}/w{}",
-                qwen4_cfg.text.num_hidden_layers,
-                head.config().width
-            );
-            let weights_key = model.weight_identity().to_string();
+    let startup_hotset = if !matches!(
+        options.expert_residency,
+        ExpertResidencyPolicy::ForceResident
+    ) {
+        effective_prefix_cfg.as_ref().and_then(|pcfg| {
+            let base_root = pcfg.cold_dir.as_deref()?;
             let layout_key = format!(
                 "kv-{}-idx-bf16-gdn-exact-p{}",
-                config.kv_format, prefix_config.page_size
+                config.kv_format, pcfg.page_size
             );
-
-            let q4_cache = match Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
-                &prefix_config,
-                &model_key,
+            let ns = Namespace::new(&model_key, &weights_key, &layout_key).with_salt(&pcfg.salt);
+            let scoped_root = base_root.join(NamespaceDigest::of(&ns).as_hex());
+            load_startup_hotset_profile(
+                options.expert_residency,
+                Some(base_root),
+                std::slice::from_ref(&scoped_root),
                 &weights_key,
-                &layout_key,
-                uma_safe_cap,
-            ) {
-                Ok(cache) => cache,
-                Err(Qwen4PrefixOpenError::Cold(error)) if options.cold_dir_optional => {
-                    metal::log_warn!(
-                        metal::log::LogDomain::Cache,
-                        model = "clef",
-                        "default cold prefix cache directory unavailable ({error}); continuing with hot cache only"
-                    );
-                    let mut fallback = prefix_config.clone();
-                    fallback.cold_dir = None;
-                    fallback.cold_disk_quota = None;
-                    Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
-                        &fallback,
-                        &model_key,
-                        &weights_key,
-                        &layout_key,
-                        uma_safe_cap,
-                    )
-                    .map_err(|err| EngineError::Model(err.to_string()))?
-                }
-                Err(error) => return Err(EngineError::Model(error.to_string())),
-            };
-
-            let mem_budget =
-                (prefix_config.hot_bytes / MEMORY_CACHE_BUDGET_DIVISOR).max(MIN_MEMORY_CACHE_BYTES);
-            let mem_store =
-                MemoryPageStore::new(q4_cache.page_size(), head.memory_row_bytes(), mem_budget);
-            // Exact FP32 GDN + PLE capture (`quantize_gdn_i8 = false`) for <= 1e-4 parity.
-            let capture = model
-                .allocate_gpu_state_capture()
-                .map_err(|err| EngineError::Device(err.to_string()))?;
-            (
-                Some(q4_cache),
-                Some(mem_store),
-                prefix_config.salt.clone(),
-                Some(capture),
+                qwen4_cfg.text.num_hidden_layers,
+                qwen4_cfg.text.num_experts,
+                qwen4_cfg.text.num_experts_per_tok,
             )
-        }
-        None => (None, None, String::new(), None),
+        })
+    } else {
+        None
     };
+
+    let ple_cache_rows =
+        resolve_qwen4_clef_ple_cache_rows(directory, &qwen4_cfg, config.context, config.kv_format);
+    let extra_kernels = required_joint_schema_kernels(HardwareTier::TensorOps);
+    let runtime_options = Qwen4RuntimeOptions::default()
+        .with_kv_format(config.kv_format)
+        .with_activation_format(config.activation_format)
+        .with_disable_async_schedule(options.disable_async_schedule)
+        .with_expert_residency(options.expert_residency)
+        .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+        .with_skip_lm_head_repack(true)
+        .with_ple_cache_rows(ple_cache_rows);
+
+    let mut model = Qwen4Model::from_weights_with_kernels_and_hotset(
+        &weights,
+        runtime_options,
+        &extra_kernels,
+        startup_hotset.as_ref(),
+    )
+    .map_err(|err| match err {
+        Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+        other => EngineError::Model(other.to_string()),
+    })?;
+    drop(weights);
+    let session = model
+        .create_session(config.context)
+        .map_err(|err| EngineError::Device(err.to_string()))?;
+    let head = JointSchemaHead::open(model.device(), directory)
+        .map_err(|error| EngineError::Model(format!("cannot open JointSchemaHead: {error}")))?;
+
+    let resident_stats = model.resident_bytes();
+    let (prefix, memory_cache, caller_salt, full_state_capture, prefix_hot_budget) =
+        match effective_prefix_cfg {
+            Some(prefix_config) => {
+                let working_set =
+                    usize::try_from(model.device().recommended_max_working_set_bytes())
+                        .unwrap_or(usize::MAX);
+                // Exclude offloaded `ple_disk_bytes` from GPU UMA prefix-cache budgeting.
+                let gpu_resident =
+                    usize::try_from(resident_stats.gpu_total()).unwrap_or(usize::MAX);
+                let uma_remaining = working_set.saturating_sub(gpu_resident);
+                let single_ckpt_bytes = qwen4_full_context_checkpoint_bytes(
+                    &qwen4_cfg,
+                    config.context,
+                    config.kv_format,
+                    CachedStateFormat::Exact,
+                    None,
+                );
+                let geometry_target = single_ckpt_bytes
+                    .saturating_mul(config.max_concurrency.max(1).saturating_add(1))
+                    .max(MIN_QWEN4_CLEF_AUTO_HOT_CACHE_BYTES);
+                let uma_safe_cap = Some((uma_remaining / 4).min(geometry_target).max(16 << 20));
+
+                let layout_key = format!(
+                    "kv-{}-idx-bf16-gdn-exact-p{}",
+                    config.kv_format, prefix_config.page_size
+                );
+
+                let q4_cache = match Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+                    &prefix_config,
+                    &model_key,
+                    &weights_key,
+                    &layout_key,
+                    uma_safe_cap,
+                ) {
+                    Ok(cache) => cache,
+                    Err(Qwen4PrefixOpenError::Cold(error)) if options.cold_dir_optional => {
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = "clef",
+                            "default cold prefix cache directory unavailable ({error}); continuing with hot cache only"
+                        );
+                        let mut fallback = prefix_config.clone();
+                        fallback.cold_dir = None;
+                        fallback.cold_disk_quota = None;
+                        Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+                            &fallback,
+                            &model_key,
+                            &weights_key,
+                            &layout_key,
+                            uma_safe_cap,
+                        )
+                        .map_err(|err| EngineError::Model(err.to_string()))?
+                    }
+                    Err(error) => return Err(EngineError::Model(error.to_string())),
+                };
+
+                let mem_budget = (prefix_config.hot_bytes / MEMORY_CACHE_BUDGET_DIVISOR)
+                    .max(MIN_MEMORY_CACHE_BYTES);
+                let hot_budget = (q4_cache.hot_budget_bytes() as u64).saturating_add(mem_budget);
+                let mem_store =
+                    MemoryPageStore::new(q4_cache.page_size(), head.memory_row_bytes(), mem_budget);
+                // Exact FP32 GDN + PLE capture (`quantize_gdn_i8 = false`) for <= 1e-4 parity.
+                let capture = model
+                    .allocate_gpu_state_capture()
+                    .map_err(|err| EngineError::Device(err.to_string()))?;
+                (
+                    Some(q4_cache),
+                    Some(mem_store),
+                    prefix_config.salt.clone(),
+                    Some(capture),
+                    hot_budget,
+                )
+            }
+            None => (None, None, String::new(), None, 0),
+        };
+
+    let cold_root = prefix
+        .as_ref()
+        .and_then(|cache| cache.cold_root().map(Path::to_path_buf));
+    let expert_hotset = init_hotset_tracker_and_prewarm(
+        "clef",
+        model.is_expert_streamed(),
+        options.expert_residency,
+        cold_root.as_deref(),
+        &weights_key,
+        Some((
+            qwen4_cfg.text.num_hidden_layers,
+            qwen4_cfg.text.num_experts,
+            qwen4_cfg.text.num_experts_per_tok,
+        )),
+        startup_hotset.as_ref(),
+        |profile| model.prewarm_expert_hotset(profile),
+    );
+
+    let ple_summary = if resident_stats.ple_disk_bytes > 0 {
+        let mib = resident_stats.ple_disk_bytes as f64 / (1024.0 * 1024.0);
+        if mib >= 1024.0 {
+            format!("mmap ({:.1} GiB on disk)", mib / 1024.0)
+        } else {
+            format!("mmap ({mib:.1} MiB on disk)")
+        }
+    } else {
+        "mmap".to_string()
+    };
+    let prefix_cache_summary = match prefix.as_ref() {
+        Some(cache) => PrefixCacheSummary::On {
+            page_size: cache.page_size(),
+            hot_budget_bytes: cache.hot_budget_bytes() as u64,
+            cold_tier: cold_root.as_ref().map(|p| p.display().to_string()),
+        },
+        None => PrefixCacheSummary::Off,
+    };
+    StartupEntryLog {
+        device: DeviceSummary::from_device(model.device()),
+        model: ModelSummary {
+            model_type: "clef_qwen4".to_string(),
+            topology: ModelTopology::SparseMoe,
+            context: config.context,
+            concurrency: config.max_concurrency,
+        },
+        precision: PrecisionSummary {
+            weight_format: detect_weight_format(directory),
+            kv_format: config.kv_format.to_string(),
+            activation_format: config.activation_format.to_string(),
+        },
+        prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
+        experts: Some(ExpertResidencySummary::from_residency_plan(
+            model.residency_plan(),
+        )),
+        ple: Some(ple_summary),
+        speculative: SpeculativeSummary::Off {
+            reason: "decision model".to_string(),
+        },
+        prefix_cache: prefix_cache_summary,
+    }
+    .emit();
+
+    let planned_uma_bytes = Some(resident_stats.gpu_total().saturating_add(prefix_hot_budget));
 
     let visual_engine_cache = if let Ok(ref facts) = visual_facts {
         let out_hidden_u32 = u32::try_from(facts.out_hidden_size).map_err(|_| {
@@ -3616,6 +3749,7 @@ fn load_clef_qwen4_resident(
         head_arena: JointHeadArena::default(),
         prefix,
         memory_cache,
+        expert_hotset,
         full_state_capture,
         interior_state_capture: None,
         visual_facts: visual_facts.clone(),
@@ -3635,6 +3769,7 @@ fn load_clef_qwen4_resident(
     Ok(LoadOutput {
         resident,
         info,
+        planned_uma_bytes,
         head_config,
         tokenizer,
         visual_facts,
@@ -3906,6 +4041,7 @@ fn load_clef_qwen3_5_resident(
     Ok(LoadOutput {
         resident,
         info,
+        planned_uma_bytes: None,
         head_config,
         tokenizer,
         visual_facts,
@@ -4149,6 +4285,7 @@ impl ClefEngine {
 
         type ReadyPayload = (
             EngineInfo,
+            Option<u64>,
             JointHeadConfig,
             Arc<ClefTokenizer>,
             Result<VisualSurfaceFacts, String>,
@@ -4177,6 +4314,7 @@ impl ClefEngine {
                 if ready_tx
                     .send(Ok((
                         loaded.info,
+                        loaded.planned_uma_bytes,
                         loaded.head_config,
                         loaded.tokenizer,
                         loaded.visual_facts,
@@ -4193,7 +4331,7 @@ impl ClefEngine {
                 EngineError::Device(format!("cannot start the clef execution thread: {error}"))
             })?;
 
-        let (info, head_config, tokenizer, visual_facts, base_salt, kv_pages) =
+        let (info, planned_uma_bytes, head_config, tokenizer, visual_facts, base_salt, kv_pages) =
             match ready_rx.recv() {
                 Ok(Ok(payload)) => payload,
                 Ok(Err(error)) => {
@@ -4209,6 +4347,7 @@ impl ClefEngine {
         Ok(Self {
             inner: Arc::new(ClefEngineInner {
                 info,
+                planned_uma_bytes,
                 head_config,
                 tokenizer,
                 visual_facts,
@@ -4228,6 +4367,13 @@ impl ClefEngine {
     /// Static description of the resident backbone and runtime limits.
     pub fn info(&self) -> EngineInfo {
         self.inner.info.clone()
+    }
+
+    /// Actual post-open planned GPU UMA footprint in bytes (weights + active
+    /// MoE expert slot pool + workspace + prefix/memory budgets, excluding
+    /// offloaded mmap/NVMe tables), or `None` when unreported.
+    pub fn planned_uma_bytes(&self) -> Option<u64> {
+        self.inner.planned_uma_bytes
     }
 
     /// Validated [`JointHeadConfig`] loaded from `joint_head_config.json`.

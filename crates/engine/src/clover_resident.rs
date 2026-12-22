@@ -29,10 +29,10 @@ use cache::{CacheConfig, Namespace, PrefixCache as RadixPrefixCache};
 use clover::{
     attach_physical_pages, capture_gdn_state, capture_physical_page, restore_gdn_state,
     CloverArLane, CloverCachedStateFormat, CloverGdnSnapshot, CloverGenerationConfig,
-    CloverLayerType, CloverLogitMode, CloverModel, CloverModelGeometry, CloverMoeConfig,
-    CloverPenaltyParams, CloverPenaltyState, CloverPrefillLane, CloverRuntimeOptions,
-    CloverSession, CloverSpecConfig, CloverSpecLane, CloverStateLayout, CloverVerifySampling,
-    MAX_BATCH_LANES, MAX_SPEC_WIDTH,
+    CloverLayerType, CloverLoadOptions, CloverLogitMode, CloverModel, CloverModelGeometry,
+    CloverMoeConfig, CloverPenaltyParams, CloverPenaltyState, CloverPrefillLane,
+    CloverRuntimeOptions, CloverSession, CloverSpecConfig, CloverSpecLane, CloverStateLayout,
+    CloverVerifySampling, CloverWeights, MAX_BATCH_LANES, MAX_SPEC_WIDTH,
 };
 use metal::kv_pool::{KvPagePool, KvPoolLayout, PhysicalPage, DEFAULT_KV_PAGE_SIZE};
 use metal::nn::linear_dispatch::HardwareTier;
@@ -46,9 +46,15 @@ use qwen3_5::chat::{
 use qwen3_5::tokenizer::Tokenizer as Qwen35Tokenizer;
 use qwen4::chat::Qwen4Tokenizer;
 
-use crate::config::{CachedStateFormat, CloverAcceptanceMode, EngineConfig, EngineOpenOptions};
+use crate::config::{
+    CachedStateFormat, CloverAcceptanceMode, EngineConfig, EngineOpenOptions, ExpertResidencyPolicy,
+};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
 use crate::info::EngineInfo;
 use crate::memory_guard::{
     MemoryGuard, MemoryPressureSource, ShedAction, WARN_DEFICIT_SHED_FRACTION, WARN_MAX_SHED_BYTES,
@@ -2558,6 +2564,8 @@ struct CloverResident {
     thinking_boundary: Option<ThinkingBoundary>,
     think_end_token_id: Option<u32>,
     prefix_cache: CloverPrefixCache,
+    expert_hotset: Option<ExpertHotsetTracker>,
+    planned_uma_bytes: u64,
     prompt_token_cache: Mutex<VecDeque<(u64, Vec<u32>)>>,
     memory_guard: MemoryGuard,
     prefill_latency: PrefillLatencyTracker,
@@ -2570,6 +2578,7 @@ struct CloverResident {
 
 impl Drop for CloverResident {
     fn drop(&mut self) {
+        self.maybe_save_expert_hotset(true);
         self.prefix_cache.shutdown_cold();
     }
 }
@@ -2653,6 +2662,53 @@ pub(crate) fn load_clover_with_pressure_and_options(
     )
     .map_err(|err| EngineError::Model(err.to_string()))?;
 
+    let streaming_hint = !matches!(
+        options.expert_residency,
+        ExpertResidencyPolicy::ForceResident
+    );
+    let weights = CloverWeights::open_with_options(
+        directory,
+        CloverLoadOptions {
+            streaming_experts: streaming_hint,
+        },
+    )
+    .map_err(|err| EngineError::Model(err.to_string()))?;
+    let weights_key = weights.weight_identity().to_string();
+
+    let cold_dir = explicit_cold
+        .as_ref()
+        .map(|c| c.root.as_path())
+        .or_else(|| {
+            config
+                .prefix_cache
+                .as_ref()
+                .and_then(|pc| pc.cold_dir.as_deref())
+        });
+    let startup_hotset = if let Some(base_root) = cold_dir {
+        if streaming_hint {
+            let salt = config
+                .prefix_cache
+                .as_ref()
+                .map_or("clover", |pc| pc.salt.as_str());
+            let ns_digest_hex =
+                hex_lower(&layout.namespace_digest(clover::MODEL_TYPE, &weights_key, salt));
+            let scoped_root = base_root.join(ns_digest_hex);
+            load_startup_hotset_profile(
+                options.expert_residency,
+                Some(base_root),
+                std::slice::from_ref(&scoped_root),
+                &weights_key,
+                model_cfg.num_hidden_layers,
+                model_cfg.num_experts,
+                model_cfg.num_experts_per_tok,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let runtime_opts = CloverRuntimeOptions {
         kv_format: config.kv_format,
         page_size,
@@ -2663,8 +2719,14 @@ pub(crate) fn load_clover_with_pressure_and_options(
         disable_private_weights: false,
         extra_kernels: &[],
     };
-    let model = CloverModel::open(directory, runtime_opts)
-        .map_err(|err| EngineError::Device(err.to_string()))?;
+    let mut model = CloverModel::from_weights_with_residency(
+        &weights,
+        runtime_opts,
+        options.auto_expert_pool_cap_bytes,
+        startup_hotset.as_ref(),
+    )
+    .map_err(|err| EngineError::Device(err.to_string()))?;
+    drop(weights);
 
     if config.gpu_keepalive {
         model
@@ -2733,17 +2795,44 @@ pub(crate) fn load_clover_with_pressure_and_options(
     .params;
 
     let mut prefix_cache = if let Some(ref pc_cfg) = config.prefix_cache {
-        let mut cache = CloverPrefixCache::new(
-            pc_cfg,
-            layout.clone(),
-            model.weight_identity().to_string(),
-            max_lanes,
-        )?;
+        let mut cache =
+            CloverPrefixCache::new(pc_cfg, layout.clone(), weights_key.clone(), max_lanes)?;
         cache.open_cold(pc_cfg, explicit_cold.as_ref(), options.cold_dir_optional)?;
         cache
     } else {
         CloverPrefixCache::disabled(layout.clone())
     };
+
+    let expert_hotset = init_hotset_tracker_and_prewarm(
+        clover::MODEL_TYPE,
+        model.is_moe_streamed(),
+        options.expert_residency,
+        prefix_cache.cold_root(),
+        &weights_key,
+        Some((
+            model_cfg.num_hidden_layers,
+            model_cfg.num_experts,
+            model_cfg.num_experts_per_tok,
+        )),
+        startup_hotset.as_ref(),
+        |profile| match model.prewarm_expert_hotset(profile) {
+            Ok(count) => count,
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Metal,
+                    model = clover::MODEL_TYPE,
+                    "expert-hotset prewarm failed ({err}); continuing cold"
+                );
+                0
+            }
+        },
+    );
+    let rb = model.resident_bytes();
+    let planned_uma_bytes = rb
+        .gpu_weight_bytes
+        .saturating_add(rb.moe_pool_bytes)
+        .saturating_add(rb.kv_pool_bytes)
+        .saturating_add(rb.scratch_bytes);
 
     // Emit unified structured startup banner.
     let speculative_summary = match &engine_cfg.spec {
@@ -2843,6 +2932,8 @@ pub(crate) fn load_clover_with_pressure_and_options(
         thinking_boundary,
         think_end_token_id,
         prefix_cache,
+        expert_hotset,
+        planned_uma_bytes,
         prompt_token_cache: Mutex::new(VecDeque::with_capacity(PROMPT_TOKEN_CACHE_CAP)),
         memory_guard: MemoryGuard::new(pressure),
         prefill_latency,
@@ -3893,6 +3984,19 @@ impl CloverResident {
 
         self.recycle_session(lane.session);
         intake.forget_job(&events);
+        self.maybe_save_expert_hotset(false);
+    }
+
+    fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
+        let routed_tokens = self.model.streamed_routed_tokens();
+        let model = &self.model;
+        maybe_save_hotset(
+            &mut self.expert_hotset,
+            clover::MODEL_TYPE,
+            routed_tokens,
+            force_shutdown,
+            |digest, min_tokens| model.export_expert_hotset(digest, min_tokens),
+        );
     }
 
     fn observe_spec_round(&mut self, width: usize, emitted_tokens: usize) {
@@ -4287,6 +4391,10 @@ impl CloverResident {
 impl Resident for CloverResident {
     fn info(&self) -> EngineInfo {
         self.info.clone()
+    }
+
+    fn planned_uma_bytes(&self) -> Option<u64> {
+        Some(self.planned_uma_bytes)
     }
 
     fn run(&mut self, job: Job) {

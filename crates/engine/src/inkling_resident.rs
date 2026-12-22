@@ -32,17 +32,15 @@ use dflash2::{
     Drafter, DrafterContext, DrafterContextSnapshot, DrafterScratch, TargetVocabulary,
     STANDALONE_DRAFTER_KERNELS,
 };
-use inkling2::model::{
-    ExpertHotsetProfile, ExpertHotsetTracker, Inkling2GpuTreeBuffers, Inkling2GpuTreeCompaction,
-    Inkling2GpuTreeLane, EXPERT_HOTSET_FILENAME,
-};
+use inkling2::model::{Inkling2GpuTreeBuffers, Inkling2GpuTreeCompaction, Inkling2GpuTreeLane};
 use inkling2::{
     expand_image_placeholder_tokens, prepare_rgb_image, raw_image_digest, render_chat_prompt,
     ChatContentPart, ChatRenderOptions, ChatRole, ChatToolCall, ChatToolSpec, ChatTurn,
     ChatTurnContent, Inkling2BatchLane, Inkling2Config, Inkling2GpuSession, Inkling2KvConfig,
     Inkling2Model, Inkling2OpenOptions, Inkling2ShortConvCheckpoint, Inkling2TreeLane,
-    Inkling2VisualOverride, InklingSpecialTokenIds, InklingStreamAdapter, PreparedInklingImage,
-    DEFAULT_MAX_MERGED_TOKENS, MODEL_TYPE, SCONV_TREE_SPEC_CAPACITY, TEXT_MODEL_TYPE,
+    Inkling2VisualOverride, Inkling2Weights, InklingSpecialTokenIds, InklingStreamAdapter,
+    PreparedInklingImage, DEFAULT_MAX_MERGED_TOKENS, MODEL_TYPE, SCONV_TREE_SPEC_CAPACITY,
+    TEXT_MODEL_TYPE,
 };
 use metal::dflash::WalkGate;
 use metal::kv_pool::{KvPagePool, PhysicalPage};
@@ -64,9 +62,13 @@ use spec::{
     VerifyCostRegime,
 };
 
-use crate::config::{EngineConfig, EngineOpenOptions, SpeculativeConfig};
+use crate::config::{EngineConfig, EngineOpenOptions, ExpertResidencyPolicy, SpeculativeConfig};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
 use crate::info::EngineInfo;
 use crate::memory_guard::{MemoryGuard, MemoryPressureLevel, MemoryPressureSource};
 use crate::prefix_cache::{cold_refusal_is_ordinary, PrefixCacheConfig};
@@ -8783,6 +8785,7 @@ pub(crate) struct InklingResident {
     spec_max_lanes: usize,
     prefix_cache: Option<InklingPrefixCache>,
     expert_hotset: Option<ExpertHotsetTracker>,
+    planned_uma_bytes: u64,
     rendered_token_cache: RefCell<RenderedPromptTokenCache>,
     prepared_image_cache: RefCell<InklingPreparedImageCache>,
     visual_feature_cache: InklingVisualFeatureCache,
@@ -8997,14 +9000,58 @@ pub(crate) fn load_inkling_resident_with_options(
             Err(err) => return Err(EngineError::Model(err.to_string())),
         }
     }
+    let model_key = format!(
+        "inkling2/{}/{}",
+        inkling_cfg.text.num_hidden_layers, inkling_cfg.text.loop_config.num_passes
+    );
+    let (pre_weight_identity, startup_hotset) = if !matches!(
+        options.expert_residency,
+        ExpertResidencyPolicy::ForceResident
+    ) {
+        if let Some(pcfg) = config.prefix_cache.as_ref() {
+            if let Some(base_root) = pcfg.cold_dir.as_deref() {
+                let id = Inkling2Weights::open(directory)
+                    .and_then(|w| w.weight_identity())
+                    .map_err(|err| EngineError::Model(err.to_string()))?;
+                let layout_tag = format!(
+                    "global-local-{}-w{}-p{}",
+                    config.kv_format.as_str(),
+                    inkling_cfg.text.sliding_window_size,
+                    pcfg.page_size
+                );
+                let instance_ns =
+                    Namespace::new(&model_key, &id, &layout_tag).with_salt(&pcfg.salt);
+                let scoped_root = base_root.join(NamespaceDigest::of(&instance_ns).as_hex());
+                let profile = load_startup_hotset_profile(
+                    options.expert_residency,
+                    Some(base_root),
+                    std::slice::from_ref(&scoped_root),
+                    &id,
+                    inkling_cfg.text.num_hidden_layers,
+                    inkling_cfg.text.n_routed_experts,
+                    inkling_cfg.text.num_experts_per_tok,
+                );
+                (Some(id), profile)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     let extra_kernels = inkling_device_kernels();
     let (mut model, weight_identity) = Inkling2Model::open_with_options(
         directory,
         Inkling2OpenOptions::new()
             .with_kv_config(kv_cfg)
             .with_extra_kernels(&extra_kernels)
-            .with_compute_identity(config.prefix_cache.is_some())
+            .with_compute_identity(config.prefix_cache.is_some() && pre_weight_identity.is_none())
             .with_residency_policy(options.expert_residency)
+            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+            .with_hotset_profile(startup_hotset.as_ref())
             .with_extra_reserve_bytes(drafter_reserve_bytes),
     )
     .map_err(|err| match err {
@@ -9076,11 +9123,9 @@ pub(crate) fn load_inkling_resident_with_options(
         crate::speculative::DEFAULT_SPEC_MAX_LANES
     };
 
-    let model_key = format!(
-        "inkling2/{}/{}",
-        inkling_cfg.text.num_hidden_layers, inkling_cfg.text.loop_config.num_passes
-    );
-    let weights_key = weight_identity.unwrap_or_else(|| "default".to_string());
+    let weights_key = pre_weight_identity
+        .or(weight_identity)
+        .unwrap_or_else(|| "default".to_string());
     let prefix_cache = match &config.prefix_cache {
         Some(cfg) => {
             let mut cache = InklingPrefixCache::new(cfg)
@@ -9096,35 +9141,24 @@ pub(crate) fn load_inkling_resident_with_options(
         }
         None => None,
     };
-    let expert_hotset = if model.is_expert_streamed() {
-        prefix_cache
-            .as_ref()
-            .and_then(|cache| cache.cold_root().map(Path::to_path_buf))
-            .map(|root| {
-                let path = root.join(EXPERT_HOTSET_FILENAME);
-                if let Some((num_layers, num_experts)) = model.expert_hotset_geometry() {
-                    if let Some(profile) = ExpertHotsetProfile::load_validated(
-                        &path,
-                        &weights_key,
-                        num_layers,
-                        num_experts,
-                    ) {
-                        let count = model.prewarm_expert_hotset(&profile);
-                        if count > 0 {
-                            metal::log_debug!(
-                                metal::log::LogDomain::Metal,
-                                model = inkling2::MODEL_TYPE,
-                                "expert-hotset: prewarmed {count} experts from {}",
-                                path.display()
-                            );
-                        }
-                    }
-                }
-                ExpertHotsetTracker::new(path, weights_key.clone())
-            })
-    } else {
-        None
-    };
+    let cold_root = prefix_cache
+        .as_ref()
+        .and_then(|cache| cache.cold_root().map(Path::to_path_buf));
+    let expert_hotset = init_hotset_tracker_and_prewarm(
+        inkling2::MODEL_TYPE,
+        model.is_expert_streamed(),
+        options.expert_residency,
+        cold_root.as_deref(),
+        &weights_key,
+        model
+            .expert_hotset_geometry()
+            .map(|(l, e)| (l, e, inkling_cfg.text.num_experts_per_tok)),
+        startup_hotset.as_ref(),
+        |profile| model.prewarm_expert_hotset(profile),
+    );
+    let planned_uma_bytes = (model.resident_weight_bytes() as u64)
+        .saturating_add(drafter_reserve_bytes as u64)
+        .saturating_add(hot_bytes_capped);
     let full_attn_layers = inkling_cfg
         .text
         .num_hidden_layers
@@ -9220,6 +9254,7 @@ pub(crate) fn load_inkling_resident_with_options(
         spec_max_lanes,
         prefix_cache,
         expert_hotset,
+        planned_uma_bytes,
         prepared_image_cache: RefCell::new(InklingPreparedImageCache::new(
             PREPARED_IMAGE_CACHE_BUDGET_BYTES,
         )),
@@ -11268,21 +11303,15 @@ impl InklingResident {
     }
 
     fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
-        let Some(tracker) = self.expert_hotset.as_mut() else {
-            return;
-        };
         let routed_tokens = self.model.expert_hotset_routed_tokens();
         let model = &self.model;
-        if let Err(err) = tracker.maybe_save(routed_tokens, force_shutdown, |digest, min_tokens| {
-            model.export_expert_hotset(digest, min_tokens)
-        }) {
-            metal::log_warn!(
-                metal::log::LogDomain::Metal,
-                model = inkling2::MODEL_TYPE,
-                "failed to save expert hotset '{}': {err}",
-                tracker.path().display()
-            );
-        }
+        maybe_save_hotset(
+            &mut self.expert_hotset,
+            inkling2::MODEL_TYPE,
+            routed_tokens,
+            force_shutdown,
+            |digest, min_tokens| model.export_expert_hotset(digest, min_tokens),
+        );
     }
 
     fn fail_active_run(
@@ -15664,6 +15693,10 @@ impl Resident for InklingResident {
         self.info.clone()
     }
 
+    fn planned_uma_bytes(&self) -> Option<u64> {
+        Some(self.planned_uma_bytes)
+    }
+
     fn run(&mut self, job: Job) {
         self.serve_continuous(vec![job], None);
     }
@@ -17664,20 +17697,23 @@ mod tests {
             max_images: crate::config::DEFAULT_MAX_IMAGES,
         };
 
-        // 1. FullResident + cold_dir=Some(...) must keep expert_hotset=None and NEVER create expert-hotset.json.
+        // 1. ForceResident + cold_dir=Some(...) must keep expert_hotset=None and NEVER create expert-hotset.json.
         let full_cfg = make_cfg(prefix_with_cold);
         let (full_text, scoped_cold_root, weights_digest) = {
             let mut resident = super::load_inkling_resident_with_options(
                 &model_dir,
                 &full_cfg,
                 Arc::new(NormalPressure),
-                EngineOpenOptions::default(),
+                EngineOpenOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::ForceResident),
             )
             .unwrap();
             assert!(!resident.model.is_expert_streamed());
+            assert!(resident.model.is_fully_promoted_resident());
+            assert!(resident.can_use_full_lookahead());
             assert!(
                 resident.expert_hotset.is_none(),
-                "FullResident must disable expert hotset persistence"
+                "ForceResident must disable expert hotset persistence"
             );
             let root = resident
                 .prefix_cache
@@ -17694,7 +17730,7 @@ mod tests {
         };
         assert!(
             !scoped_cold_root.join(EXPERT_HOTSET_FILENAME).exists(),
-            "FullResident must never create expert-hotset.json"
+            "ForceResident must never create expert-hotset.json"
         );
 
         // Compute synthetic streamed byte cap (2 slots/layer < 4 experts/layer -> Streamed).
@@ -17702,7 +17738,8 @@ mod tests {
         let total_expert_bytes = weights.total_routed_expert_bytes().unwrap();
         let streamed_cap = total_expert_bytes / 2;
 
-        // 2. Streamed + cold_dir=None must keep expert_hotset=None and NEVER create expert-hotset.json.
+        // 2. Streamed + cold_dir=None must keep expert_hotset=None, disable lookahead while unpromoted,
+        //    and NEVER create expert-hotset.json.
         let no_cold_cfg = make_cfg(prefix_no_cold);
         {
             let mut resident = super::load_inkling_resident_with_options(
@@ -17714,6 +17751,8 @@ mod tests {
             )
             .unwrap();
             assert!(resident.model.is_expert_streamed());
+            assert!(!resident.model.is_fully_promoted_resident());
+            assert!(!resident.can_use_full_lookahead());
             assert!(
                 resident.expert_hotset.is_none(),
                 "cold_dir=None must disable expert hotset persistence"
@@ -17729,19 +17768,24 @@ mod tests {
             "cold_dir=None must never create expert-hotset.json"
         );
 
-        // 3. Streamed + cold_dir=Some(...) loads validated expert-hotset.json on startup,
-        //    prewarms Probation slots, and produces 100.0% bit-exact greedy parity vs FullResident.
+        // 3. Auto + auto_expert_pool_cap_bytes + cold_dir=Some(...) loads validated v2
+        //    expert-hotset.json BEFORE open (concave sorted_mass), prewarms Probation slots,
+        //    and produces 100.0% bit-exact greedy parity vs FullResident.
         let hotset_path = scoped_cold_root.join(EXPERT_HOTSET_FILENAME);
         let seeded_profile = ExpertHotsetProfile {
             version: EXPERT_HOTSET_VERSION,
-            weights_digest,
+            weights_digest: weights_digest.clone(),
             num_layers: 4,
             num_experts: 4,
             layers: (0..4)
                 .map(|layer| LayerHotset {
                     layer,
                     hot_experts: vec![0, 1],
-                    sorted_mass: Vec::new(),
+                    sorted_mass: if layer == 0 {
+                        vec![0.95, 0.95, 0.05, 0.05]
+                    } else {
+                        vec![0.5, 0.5, 0.5, 0.5]
+                    },
                 })
                 .collect(),
         };
@@ -17753,10 +17797,13 @@ mod tests {
                 &full_cfg,
                 Arc::new(NormalPressure),
                 EngineOpenOptions::default()
-                    .with_expert_residency(ExpertResidencyPolicy::CappedBytes(streamed_cap)),
+                    .with_expert_residency(ExpertResidencyPolicy::Auto)
+                    .with_auto_expert_pool_cap_bytes(Some(streamed_cap)),
             )
             .unwrap();
             assert!(resident.model.is_expert_streamed());
+            assert!(!resident.model.is_fully_promoted_resident());
+            assert!(!resident.can_use_full_lookahead());
             assert_eq!(
                 resident.expert_hotset.as_ref().map(|s| s.path()),
                 Some(hotset_path.as_path())
@@ -17765,6 +17812,46 @@ mod tests {
             assert_eq!(
                 prewarmed_text, full_text,
                 "Streamed resident prewarmed from expert-hotset.json must match FullResident bit-exactly"
+            );
+        }
+
+        // 4. Unconstrained Auto (Identity-Slot) prewarmed with all 4 experts promotes in-place
+        //    and dynamically re-enables full 1-step GPU lookahead with 100.0% parity!
+        let full_seed = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest,
+            num_layers: 4,
+            num_experts: 4,
+            layers: (0..4)
+                .map(|layer| LayerHotset {
+                    layer,
+                    hot_experts: vec![0, 1, 2, 3],
+                    sorted_mass: vec![0.5, 0.5, 0.5, 0.5],
+                })
+                .collect(),
+        };
+        full_seed.save_atomic(&hotset_path).unwrap();
+        {
+            let mut resident = super::load_inkling_resident_with_options(
+                &model_dir,
+                &full_cfg,
+                Arc::new(NormalPressure),
+                EngineOpenOptions::default().with_expert_residency(ExpertResidencyPolicy::Auto),
+            )
+            .unwrap();
+            assert!(resident.model.is_expert_streamed());
+            assert!(
+                resident.model.is_fully_promoted_resident(),
+                "full Identity-Slot prewarm must promote all layers to FullResident"
+            );
+            assert!(
+                resident.can_use_full_lookahead(),
+                "promoted Identity-Slot resident must dynamically re-enable 1-step GPU lookahead"
+            );
+            let promoted_text = run_greedy_text(&mut resident);
+            assert_eq!(
+                promoted_text, full_text,
+                "promoted Identity-Slot lookahead output must match ForceResident bit-exactly"
             );
         }
 

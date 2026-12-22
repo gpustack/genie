@@ -57,6 +57,7 @@ use qwen4::model::{
     Qwen4SpecLaneInput, VisionInjection, QWEN4_KV_CHUNK_TOKENS,
 };
 use qwen4::vision::VisionGrid;
+use qwen4::weights::Qwen4Weights;
 use sampling::verify_match::StopIds;
 use serde_json::{json, Value as JsonValue};
 use spec::gate::{DeviceReport, GateBytes, MemoryGate};
@@ -71,9 +72,13 @@ use vision::positions::{
 use vision::resample::{PROCESSOR_MEAN, PROCESSOR_STD};
 use vision::{plan_request_with_limits, RequestLimits, VisualPlan};
 
-use crate::config::{EngineConfig, EngineOpenOptions, SpeculativeConfig};
+use crate::config::{EngineConfig, EngineOpenOptions, ExpertResidencyPolicy, SpeculativeConfig};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
 use crate::info::EngineInfo;
 use crate::memory_guard::{
     HotCacheStats, MemoryGuard, MemoryPressureLevel, MemoryPressureSource,
@@ -2075,7 +2080,7 @@ impl<C> Qwen4PrefixCache<C> {
         (ns, ns_hash)
     }
 
-    fn cold_root(&self) -> Option<&Path> {
+    pub(crate) fn cold_root(&self) -> Option<&Path> {
         self.cold.as_ref().and_then(|state| state.tier.root())
     }
 
@@ -5283,8 +5288,9 @@ impl Qwen4Speculator {
         let gdn_state_bytes = gdn_layers.saturating_mul((rec_elems + conv_elems) * 4);
         let gate_bytes = GateBytes {
             drafter: (planned_drafter as u64).saturating_add(capture_bytes),
-            // Strictly exclude offloaded mmap PLE tables (`ple_disk_bytes`) from GPU gate!
-            target: model.resident_bytes().gpu_weight_bytes,
+            // Strictly exclude offloaded mmap PLE tables (`ple_disk_bytes`) from GPU gate,
+            // while using live streamed pool + workspace + scratch GPU bytes (`gpu_total()`).
+            target: model.resident_bytes().gpu_total(),
             kv_cache: qsa_kv_bytes.saturating_add(gdn_state_bytes),
         };
         let dev_report = DeviceReport {
@@ -8874,6 +8880,8 @@ pub(crate) struct Qwen4Resident {
     prefix_cache_ns_hash: Option<u64>,
     prefix_cache_has_cold_tier: bool,
     cold_chunk_store: Option<Arc<Qwen4ColdChunkStore>>,
+    expert_hotset: Option<ExpertHotsetTracker>,
+    planned_uma_bytes: u64,
     /// Small handoff cache (`<= 4` text-only prompts) between `prefix_affinity`
     /// and `admit_job` so 100K prompts are BPE-tokenized once instead of twice.
     rendered_prompt_cache: RenderedPromptHandoffCache,
@@ -8973,10 +8981,104 @@ pub(crate) fn load_qwen4_resident(
         .unwrap_or_default();
     let thinking_boundary = ThinkingBoundary::from_qwen4(open_id, close_id, close_inject);
 
+    let effective_prefix_cfg: Option<PrefixCacheConfig> = match (&config.prefix_cache, cold) {
+        (Some(pcfg), Some(cold_cfg)) => {
+            let mut merged = pcfg.clone();
+            if merged.cold_dir.is_none() {
+                merged.cold_dir = Some(cold_cfg.root);
+                merged.cold_disk_quota = Some(cold_cfg.disk_quota);
+            }
+            Some(merged)
+        }
+        (Some(pcfg), None) => Some(pcfg.clone()),
+        (None, Some(cold_cfg)) => Some(PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 0,
+            ttl_ms: 300_000,
+            admission_total_bytes: (MAX_QWEN4_PREFIX_CACHE_BYTES as u64) * 2,
+            admission_session_bytes: MAX_QWEN4_PREFIX_CACHE_BYTES as u64,
+            salt: "qwen4".to_string(),
+            cold_dir: Some(cold_cfg.root),
+            cold_disk_quota: Some(cold_cfg.disk_quota),
+        }),
+        (None, None) => None,
+    };
+
+    let model_key = format!("{MODEL_TYPE}/{}", qwen4_cfg.text.num_hidden_layers);
+    let weights =
+        Qwen4Weights::open(directory).map_err(|err| EngineError::Model(err.to_string()))?;
+    let weights_key = weights.weight_identity().to_string();
+
+    let startup_hotset = if !matches!(
+        options.expert_residency,
+        ExpertResidencyPolicy::ForceResident
+    ) {
+        effective_prefix_cfg.as_ref().and_then(|pcfg| {
+            let base_root = pcfg.cold_dir.as_deref()?;
+            let mut drafter_tags: Vec<String> = Vec::new();
+            if !options.disable_speculative {
+                if let Some(spec_cfg) = config.speculative.as_ref() {
+                    if let Ok(drafter) = Drafter::open(&spec_cfg.drafter) {
+                        let dcfg = drafter.config();
+                        let label = if dcfg.quant.is_unquantized() {
+                            "dflash2-bf16"
+                        } else {
+                            "dflash2-fp8"
+                        };
+                        let ids_str = dcfg
+                            .target_layer_ids
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        drafter_tags.push(format!(
+                            "{label}:L{}:B{}:W{}:C{}:T[{ids_str}]",
+                            dcfg.num_hidden_layers,
+                            dcfg.block_size,
+                            dcfg.sliding_window,
+                            u8::from(dcfg.is_causal),
+                        ));
+                    }
+                }
+            }
+            drafter_tags.push("none".to_string());
+            let mut scoped_roots = Vec::with_capacity(drafter_tags.len() * 2);
+            for tag in &drafter_tags {
+                for idx_fmt in [QsaIndexerFormat::Bf16, QsaIndexerFormat::Fp32] {
+                    let layout_tag = qwen4_layout_tag(
+                        &qwen4_cfg,
+                        config.kv_format,
+                        idx_fmt,
+                        options.cached_state_format,
+                        tag,
+                        pcfg.page_size,
+                    );
+                    let ns =
+                        Namespace::new(&model_key, &weights_key, &layout_tag).with_salt(&pcfg.salt);
+                    scoped_roots.push(base_root.join(NamespaceDigest::of(&ns).as_hex()));
+                }
+            }
+            load_startup_hotset_profile(
+                options.expert_residency,
+                Some(base_root),
+                &scoped_roots,
+                &weights_key,
+                qwen4_cfg.text.num_hidden_layers,
+                qwen4_cfg.text.num_experts,
+                qwen4_cfg.text.num_experts_per_tok,
+            )
+        })
+    } else {
+        None
+    };
+
     let runtime_options = Qwen4RuntimeOptions::default()
         .with_kv_format(config.kv_format)
         .with_activation_format(config.activation_format)
-        .with_disable_async_schedule(options.disable_async_schedule);
+        .with_disable_async_schedule(options.disable_async_schedule)
+        .with_expert_residency(options.expert_residency)
+        .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes);
     let mut extra_kernels = Vec::with_capacity(
         STANDALONE_DRAFTER_KERNELS.len()
             + metal::nn::DRAFT_SELECT_TREE_KERNELS.len()
@@ -8988,11 +9090,17 @@ pub(crate) fn load_qwen4_resident(
     extra_kernels.push(metal::dflash::DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL);
     extra_kernels.extend_from_slice(metal::nn::DRAFT_SELECT_TREE_KERNELS);
     extra_kernels.extend_from_slice(sampling::KERNELS);
-    let mut model = Qwen4Model::open_with_kernels(directory, runtime_options, &extra_kernels)
-        .map_err(|err| match err {
-            Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
-            other => EngineError::Model(other.to_string()),
-        })?;
+    let mut model = Qwen4Model::from_weights_with_kernels_and_hotset(
+        &weights,
+        runtime_options,
+        &extra_kernels,
+        startup_hotset.as_ref(),
+    )
+    .map_err(|err| match err {
+        Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+        other => EngineError::Model(other.to_string()),
+    })?;
+    drop(weights);
 
     let initial_session = model
         .create_session(config.context)
@@ -9045,30 +9153,6 @@ pub(crate) fn load_qwen4_resident(
         None => Vec::new(),
     };
 
-    let effective_prefix_cfg: Option<PrefixCacheConfig> = match (&config.prefix_cache, cold) {
-        (Some(pcfg), Some(cold_cfg)) => {
-            let mut merged = pcfg.clone();
-            if merged.cold_dir.is_none() {
-                merged.cold_dir = Some(cold_cfg.root);
-                merged.cold_disk_quota = Some(cold_cfg.disk_quota);
-            }
-            Some(merged)
-        }
-        (Some(pcfg), None) => Some(pcfg.clone()),
-        (None, Some(cold_cfg)) => Some(PrefixCacheConfig {
-            page_size: 32,
-            gdn_chunk: 1,
-            hot_bytes: 0,
-            ttl_ms: 300_000,
-            admission_total_bytes: (MAX_QWEN4_PREFIX_CACHE_BYTES as u64) * 2,
-            admission_session_bytes: MAX_QWEN4_PREFIX_CACHE_BYTES as u64,
-            salt: "qwen4".to_string(),
-            cold_dir: Some(cold_cfg.root),
-            cold_disk_quota: Some(cold_cfg.disk_quota),
-        }),
-        (None, None) => None,
-    };
-
     let resident_stats = model.resident_bytes();
     let working_set =
         usize::try_from(model.device().recommended_max_working_set_bytes()).unwrap_or(usize::MAX);
@@ -9089,8 +9173,6 @@ pub(crate) fn load_qwen4_resident(
     let uma_safe_cap =
         qwen4_auto_hot_budget_bytes(single_ckpt_bytes, config.max_concurrency, uma_remaining);
 
-    let model_key = format!("{MODEL_TYPE}/{}", qwen4_cfg.text.num_hidden_layers);
-    let weights_key = model.weight_identity().to_string();
     let drafter_tag = speculator
         .as_ref()
         .map_or("none", |s| s.drafter_tag.as_str());
@@ -9176,20 +9258,46 @@ pub(crate) fn load_qwen4_resident(
         device_name: model.device().name(),
     };
 
-    let cold_tier_summary = prefix_cache.as_ref().and_then(|mtx| {
+    let cold_root = prefix_cache.as_ref().and_then(|mtx| {
         mtx.lock()
             .unwrap_or_else(|p| p.into_inner())
             .cold_root()
-            .map(|p| p.display().to_string())
+            .map(Path::to_path_buf)
+    });
+    let expert_hotset = init_hotset_tracker_and_prewarm(
+        qwen4::MODEL_TYPE,
+        model.is_expert_streamed(),
+        options.expert_residency,
+        cold_root.as_deref(),
+        &weights_key,
+        Some((
+            qwen4_cfg.text.num_hidden_layers,
+            qwen4_cfg.text.num_experts,
+            qwen4_cfg.text.num_experts_per_tok,
+        )),
+        startup_hotset.as_ref(),
+        |profile| model.prewarm_expert_hotset(profile),
+    );
+    let cold_tier_summary = cold_root.as_ref().map(|p| p.display().to_string());
+    let resolved_hot_budget = effective_prefix_cfg.as_ref().map_or(0u64, |pcfg| {
+        resolve_qwen4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64
     });
     let prefix_cache_summary = match &effective_prefix_cfg {
         Some(pcfg) => crate::startup_log::PrefixCacheSummary::On {
             page_size: pcfg.page_size,
-            hot_budget_bytes: resolve_qwen4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64,
+            hot_budget_bytes: resolved_hot_budget,
             cold_tier: cold_tier_summary,
         },
         None => crate::startup_log::PrefixCacheSummary::Off,
     };
+    let drafter_planned_bytes = speculator
+        .as_ref()
+        .and_then(|s| s.drafter.planned_resident_bytes().ok())
+        .unwrap_or(0) as u64;
+    let planned_uma_bytes = resident_stats
+        .gpu_total()
+        .saturating_add(drafter_planned_bytes)
+        .saturating_add(resolved_hot_budget);
 
     let ple_summary = if resident_stats.ple_disk_bytes > 0 {
         let mib = resident_stats.ple_disk_bytes as f64 / (1024.0 * 1024.0);
@@ -9232,7 +9340,9 @@ pub(crate) fn load_qwen4_resident(
             activation_format: config.activation_format.to_string(),
         },
         prefill_acceleration: crate::startup_log::PrefillAccelerationSummary::gpu_non_dense(),
-        experts: Some(crate::startup_log::ExpertResidencySummary::Resident),
+        experts: Some(
+            crate::startup_log::ExpertResidencySummary::from_residency_plan(model.residency_plan()),
+        ),
         ple: Some(ple_summary),
         speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
@@ -9382,6 +9492,8 @@ pub(crate) fn load_qwen4_resident(
         prefix_cache_ns_hash,
         prefix_cache_has_cold_tier,
         cold_chunk_store,
+        expert_hotset,
+        planned_uma_bytes,
         rendered_prompt_cache,
         rendered_token_cache,
         prompt_lookup_cache: VecDeque::with_capacity(MAX_CACHED_PROMPT_LOOKUP_INDICES),
@@ -10172,6 +10284,19 @@ impl Qwen4Resident {
         self.recycle_session(lane.session);
         self.recycle_gpu_sampler(lane.gpu_sampler);
         self.recycle_spec_lane(lane.spec_lane);
+        self.maybe_save_expert_hotset(false);
+    }
+
+    fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
+        let routed_tokens = self.model.expert_hotset_routed_tokens();
+        let model = &self.model;
+        maybe_save_hotset(
+            &mut self.expert_hotset,
+            qwen4::MODEL_TYPE,
+            routed_tokens,
+            force_shutdown,
+            |digest, min_tokens| model.export_expert_hotset(digest, min_tokens),
+        );
     }
 
     fn flush_active_spec_commits(
@@ -13326,7 +13451,8 @@ impl Qwen4Resident {
         });
         let launch_draft_ahead = {
             let spec = self.speculator.as_ref().expect("checked above");
-            spec.is_draft_ahead_enabled()
+            self.model.is_fully_promoted_resident()
+                && spec.is_draft_ahead_enabled()
                 && !spec.drafter.is_uzu_speculator()
                 && spec.drafter.weights().is_some()
                 && block_size > 1
@@ -15684,9 +15810,19 @@ impl Qwen4Resident {
     }
 }
 
+impl Drop for Qwen4Resident {
+    fn drop(&mut self) {
+        self.maybe_save_expert_hotset(true);
+    }
+}
+
 impl Resident for Qwen4Resident {
     fn info(&self) -> EngineInfo {
         self.info.clone()
+    }
+
+    fn planned_uma_bytes(&self) -> Option<u64> {
+        Some(self.planned_uma_bytes)
     }
 
     fn is_lpm_enabled(&self) -> bool {
@@ -21218,6 +21354,279 @@ mod tests {
             }
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn qwen4_streamed_dflash2_1sync_linear_and_tree_parity_memory_gate_startup_log_and_hotset_v2(
+        ) {
+            use crate::expert_hotset::{
+                ExpertHotsetProfile, LayerHotset, EXPERT_HOTSET_FILENAME, EXPERT_HOTSET_VERSION,
+            };
+            use crate::startup_log::ExpertResidencySummary;
+
+            let dir = build_synthetic_qwen4_checkpoint_ex("streamed_dflash2_hotset", 128, true);
+            let draft_dir = temp_dir("streamed_dflash2_hotset_draft");
+            let cold_dir = temp_dir("streamed_dflash2_hotset_cold");
+            write_synthetic_qwen4_dflash2_drafter(&draft_dir, 128, 128, &[0, 1], 2901);
+
+            let weights = Qwen4Weights::open(&dir).expect("open synthetic qwen4 weights");
+            let weights_digest = weights.weight_identity().to_string();
+            let qcfg = weights.config().clone();
+            let total_routed_bytes = weights
+                .routed_expert_weight_bytes()
+                .expect("routed expert bytes");
+            let num_layers = qcfg.text.num_hidden_layers;
+            let num_experts = qcfg.text.num_experts;
+            let top_k = qcfg.text.num_experts_per_tok;
+            // Tight cap fitting ~50% of routed experts across all layers -> forced Streamed.
+            let tight_cap = (total_routed_bytes / 2).max(1);
+            drop(weights);
+
+            let make_cfg = |cold: Option<PathBuf>, salt: &str| {
+                let pcfg = PrefixCacheConfig {
+                    page_size: 16,
+                    gdn_chunk: 1,
+                    hot_bytes: 32 * 1024 * 1024,
+                    ttl_ms: 60_000,
+                    admission_session_bytes: 32 * 1024 * 1024,
+                    admission_total_bytes: 64 * 1024 * 1024,
+                    salt: salt.to_string(),
+                    cold_disk_quota: cold.as_ref().map(|_| 32 * 1024 * 1024),
+                    cold_dir: cold,
+                };
+                let mut cfg = base_engine_config(Some(pcfg));
+                cfg.context = 512;
+                cfg.max_concurrency = 2;
+                cfg.speculative = Some(SpeculativeConfig {
+                    enablement: spec::Enablement::Forced,
+                    ..SpeculativeConfig::new(&draft_dir)
+                });
+                cfg
+            };
+
+            let prompt =
+                "qwen4 streamed dflash2 1sync linear and tree parity test prompt 0123456789";
+            let make_req = || {
+                let mut r = GenerationRequest::from_prompt(prompt);
+                r.max_tokens = Some(12);
+                r.ignore_eos = true;
+                r
+            };
+
+            // 1. ForceResident + cold_dir=Some(...) baseline:
+            //    - `is_expert_streamed() == false`, `expert_hotset == None`
+            //    - `ExpertResidencySummary::Resident`
+            //    - Never writes `expert-hotset.json` even on Drop.
+            let force_cfg = make_cfg(Some(cold_dir.clone()), "q4-force");
+            let (force_text, force_gpu_total, force_cold_root) = {
+                let mut res = load_qwen4_resident(
+                    &dir,
+                    &force_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::ForceResident),
+                )
+                .expect("open ForceResident Qwen4 + DFlash2");
+                assert!(!res.model.is_expert_streamed());
+                assert!(res.model.is_fully_promoted_resident());
+                assert!(
+                    res.expert_hotset.is_none(),
+                    "ForceResident must keep expert_hotset = None"
+                );
+                assert_eq!(
+                    ExpertResidencySummary::from_residency_plan(res.model.residency_plan()),
+                    ExpertResidencySummary::Resident
+                );
+                assert!(res.speculator.is_some(), "DFlash2 must be admitted");
+                let gpu_total = res.model.resident_bytes().gpu_total();
+                let root = res
+                    .prefix_cache
+                    .as_ref()
+                    .and_then(|m| m.lock().unwrap().cold_root().map(Path::to_path_buf))
+                    .expect("cold root");
+                let (j, s) = test_job_pair(make_req());
+                res.run(j);
+                let (txt, out) = collect_stream(s);
+                assert_eq!(out.generated_tokens, 12);
+                assert!(
+                    res.spec_1sync_steps > 0,
+                    "ForceResident must execute DFlash2 1sync steps"
+                );
+                (txt, gpu_total, root)
+            };
+            assert!(
+                !force_cold_root.join(EXPERT_HOTSET_FILENAME).exists(),
+                "ForceResident must never create expert-hotset.json"
+            );
+
+            // 2. Auto + auto_expert_pool_cap_bytes + cold_dir=None:
+            //    - Streamed with `expert_hotset == None`
+            //    - Live `gpu_total()` strictly below ForceResident -> MemoryGate admits DFlash2
+            //    - `StartupEntryLog` summary reports `Streamed { .. }`
+            //    - DFlash2 1sync linear/tree produces 100.0% greedy parity vs ForceResident!
+            let no_cold_cfg = make_cfg(None, "q4-nocold");
+            {
+                let mut res = load_qwen4_resident(
+                    &dir,
+                    &no_cold_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::Auto)
+                        .with_auto_expert_pool_cap_bytes(Some(tight_cap)),
+                )
+                .expect("open Auto-capped Streamed Qwen4 + DFlash2");
+                assert!(res.model.is_expert_streamed());
+                assert!(
+                    !res.model.is_fully_promoted_resident(),
+                    "capped streamed model must not be promoted"
+                );
+                assert!(
+                    res.expert_hotset.is_none(),
+                    "cold_dir=None must keep expert_hotset = None"
+                );
+                assert!(
+                    matches!(
+                        ExpertResidencySummary::from_residency_plan(res.model.residency_plan()),
+                        ExpertResidencySummary::Streamed { .. }
+                    ),
+                    "StartupEntryLog summary must report Streamed"
+                );
+                let streamed_gpu_total = res.model.resident_bytes().gpu_total();
+                assert!(
+                    streamed_gpu_total < force_gpu_total,
+                    "live streamed gpu_total ({streamed_gpu_total}) must be smaller than ForceResident ({force_gpu_total})"
+                );
+                assert!(
+                    res.speculator.is_some(),
+                    "MemoryGate must admit DFlash2 using live streamed gpu_total()"
+                );
+                let (j, s) = test_job_pair(make_req());
+                res.run(j);
+                let (streamed_text, out) = collect_stream(s);
+                assert_eq!(out.generated_tokens, 12);
+                assert!(
+                    res.spec_1sync_steps > 0,
+                    "Streamed Qwen4 must execute DFlash2 1sync verify steps"
+                );
+                assert_eq!(
+                    streamed_text, force_text,
+                    "Streamed Qwen4 DFlash2 1sync must match ForceResident 100.0%"
+                );
+            }
+
+            // 3. CappedBytes + cold_dir=Some(...) with seeded v2 `ExpertHotsetProfile`:
+            //    - Concave `sorted_mass` skews `layer_slots` toward flatter layer (`layer 1 > layer 0`)
+            //    - Prewarms probation slots on startup (`resident_count > 0`)
+            //    - Produces 100.0% greedy parity and persists v2 `expert-hotset.json` on Drop!
+            let cold_stream_dir = temp_dir("streamed_dflash2_hotset_v2");
+            let stream_cfg = make_cfg(Some(cold_stream_dir.clone()), "q4-stream-v2");
+            let mut sharp_mass = vec![0.0_f32; num_experts];
+            let mut flat_mass = vec![0.0_f32; num_experts];
+            sharp_mass[..top_k].fill(0.95);
+            for item in &mut flat_mass {
+                *item = (top_k as f32) / (num_experts as f32);
+            }
+            let seeded_v2 = ExpertHotsetProfile {
+                version: EXPERT_HOTSET_VERSION,
+                weights_digest: weights_digest.clone(),
+                num_layers,
+                num_experts,
+                layers: (0..num_layers)
+                    .map(|l| LayerHotset {
+                        layer: l,
+                        hot_experts: (0..num_experts as u32).take(top_k).collect(),
+                        sorted_mass: if l == 0 {
+                            sharp_mass.clone()
+                        } else {
+                            flat_mass.clone()
+                        },
+                    })
+                    .collect(),
+            };
+            // Save directly under `cold_stream_dir/expert-hotset.json` so startup pre-open load picks it up.
+            seeded_v2
+                .save_atomic(&cold_stream_dir.join(EXPERT_HOTSET_FILENAME))
+                .expect("save seeded v2 hotset");
+
+            let saved_hotset_path = {
+                let mut res = load_qwen4_resident(
+                    &dir,
+                    &stream_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::CappedBytes(tight_cap)),
+                )
+                .expect("open CappedBytes Qwen4 with seeded v2 hotset");
+                assert!(res.model.is_expert_streamed());
+                let tracker_path = res
+                    .expert_hotset
+                    .as_ref()
+                    .expect("streamed + cold_dir must create ExpertHotsetTracker")
+                    .path()
+                    .to_path_buf();
+                let slots = &res.model.residency_plan().layer_slots;
+                if num_layers >= 2 && num_experts > top_k * 2 {
+                    assert!(
+                        slots[1] >= slots[0],
+                        "concave v2 hotset must favor flatter layer 1 over sharper layer 0: {slots:?}"
+                    );
+                }
+                let prewarmed_total: usize = res.model.expert_cache_resident_counts().iter().sum();
+                assert!(
+                    prewarmed_total > 0,
+                    "startup prewarm must populate probation slots from v2 hotset"
+                );
+                let (j, s) = test_job_pair(make_req());
+                res.run(j);
+                let (txt, out) = collect_stream(s);
+                assert_eq!(out.generated_tokens, 12);
+                assert_eq!(
+                    txt, force_text,
+                    "prewarmed streamed Qwen4 DFlash2 must match ForceResident 100.0%"
+                );
+                // Run enough distinct uncached prompts (>= MIN_EXPERT_HOTSET_TOKENS = 4096
+                // routed tokens) so Drop triggers real atomic v2 persistence.
+                for batch_idx in 0..12usize {
+                    let unique_prompt =
+                        format!("hotset_q4_batch_{batch_idx}_ {}", "tok ".repeat(100));
+                    let mut long_req = GenerationRequest::from_prompt(unique_prompt);
+                    long_req.max_tokens = Some(1);
+                    long_req.ignore_eos = true;
+                    let (j2, s2) = test_job_pair(long_req);
+                    res.run(j2);
+                    let _ = collect_stream(s2);
+                }
+                assert!(
+                    res.model.expert_hotset_routed_tokens() >= 4_096,
+                    "expected >= 4096 routed tokens, got {}",
+                    res.model.expert_hotset_routed_tokens()
+                );
+                tracker_path
+            };
+            let reloaded = ExpertHotsetProfile::load_validated_with_top_k(
+                &saved_hotset_path,
+                &weights_digest,
+                num_layers,
+                num_experts,
+                top_k,
+            )
+            .expect("Drop must atomically persist valid v2 expert-hotset.json");
+            assert_eq!(reloaded.version, EXPERT_HOTSET_VERSION);
+            assert!(
+                reloaded
+                    .layers
+                    .iter()
+                    .all(|l| l.sorted_mass.len() == num_experts),
+                "persisted v2 hotset must include full sorted_mass per layer"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
+            let _ = std::fs::remove_dir_all(&cold_dir);
+            let _ = std::fs::remove_dir_all(&cold_stream_dir);
         }
     }
 }

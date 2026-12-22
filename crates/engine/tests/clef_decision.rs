@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use engine::{
     compute_visual_prefix_salt, detect_clef_directory, is_clef_directory, ActivationFormat,
     ClefEngine, DecisionAnswer, DecisionFailure, DecisionRequest, EngineConfig, EngineOpenOptions,
-    GenerationError, JointHeadConfig, JointHeadDetection, KvFormat, NoulCriteria,
-    PrefixCacheConfig, QuestionSpec, SamplingOverrides,
+    ExpertResidencyPolicy, GenerationError, JointHeadConfig, JointHeadDetection, KvFormat,
+    NoulCriteria, PrefixCacheConfig, QuestionSpec, SamplingOverrides,
 };
 use joint_schema::{f32_to_bf16_rne, VisualSpan, JOINT_HEAD_CONFIG_FILE, JOINT_HEAD_WEIGHTS_FILE};
 use serde_json::{json, Value};
@@ -2577,4 +2577,273 @@ fn qwen4_clef_multi_image_batched_uncached_and_partial_cache_hit_parity() {
 
     cached_engine.shutdown();
     cold_engine.shutdown();
+}
+
+fn assert_decision_answers_parity(
+    label: &str,
+    want: &[(String, DecisionAnswer)],
+    got: &[(String, DecisionAnswer)],
+    max_prob_abs: f64,
+) {
+    assert_eq!(want.len(), got.len(), "{label}: answer count mismatch");
+    for ((wk, wa), (gk, ga)) in want.iter().zip(got.iter()) {
+        assert_eq!(wk, gk, "{label}: question key mismatch");
+        match (wa, ga) {
+            (DecisionAnswer::Noul { noul: wn }, DecisionAnswer::Noul { noul: gn }) => {
+                let diff = (wn - gn).abs();
+                assert!(
+                    diff <= max_prob_abs,
+                    "{label}: Noul {wk} prob diff {diff:.6e} > {max_prob_abs:.1e} ({wn} vs {gn})"
+                );
+                assert_eq!(
+                    *wn >= 0.5,
+                    *gn >= 0.5,
+                    "{label}: Noul {wk} decision flipped ({wn} vs {gn})"
+                );
+            }
+            (
+                DecisionAnswer::Choice {
+                    choice: wc,
+                    confidence: wconf,
+                    probabilities: wp,
+                },
+                DecisionAnswer::Choice {
+                    choice: gc,
+                    confidence: gconf,
+                    probabilities: gp,
+                },
+            ) => {
+                assert_eq!(wc, gc, "{label}: Choice {wk} argmax mismatch");
+                assert!(
+                    (wconf - gconf).abs() <= max_prob_abs,
+                    "{label}: Choice {wk} confidence diff {:.6e} > {max_prob_abs:.1e}",
+                    (wconf - gconf).abs()
+                );
+                assert_eq!(wp.len(), gp.len());
+                for ((wopt, wval), (gopt, gval)) in wp.iter().zip(gp.iter()) {
+                    assert_eq!(wopt, gopt);
+                    let diff = (wval - gval).abs();
+                    assert!(
+                        diff <= max_prob_abs,
+                        "{label}: Choice {wk}/{wopt} prob diff {diff:.6e} > {max_prob_abs:.1e}"
+                    );
+                }
+            }
+            (
+                DecisionAnswer::Score {
+                    score: ws,
+                    confidence: wconf,
+                    probabilities: wp,
+                    ..
+                },
+                DecisionAnswer::Score {
+                    score: gs,
+                    confidence: gconf,
+                    probabilities: gp,
+                    ..
+                },
+            ) => {
+                assert!(
+                    (ws - gs).abs() <= max_prob_abs * (wp.len().max(1) as f64),
+                    "{label}: Score {wk} expected score diff {:.6e}",
+                    (ws - gs).abs()
+                );
+                assert!(
+                    (wconf - gconf).abs() <= max_prob_abs,
+                    "{label}: Score {wk} confidence diff {:.6e} > {max_prob_abs:.1e}",
+                    (wconf - gconf).abs()
+                );
+                assert_eq!(wp.len(), gp.len());
+                for ((wopt, wval), (gopt, gval)) in wp.iter().zip(gp.iter()) {
+                    assert_eq!(wopt, gopt);
+                    let diff = (wval - gval).abs();
+                    assert!(
+                        diff <= max_prob_abs,
+                        "{label}: Score {wk}/{wopt} prob diff {diff:.6e} > {max_prob_abs:.1e}"
+                    );
+                }
+            }
+            (w, g) => panic!("{label}: answer variant mismatch for {wk}: {w:?} vs {g:?}"),
+        }
+    }
+}
+
+#[test]
+fn qwen4_clef_streamed_auto_and_capped_decision_multimodal_prefix_cache_and_hotset_v2_parity() {
+    let model_dir = build_synthetic_qwen4_clef_dir("q4-streamed-parity");
+    let cold_root = TempDir::new("q4-streamed-cold");
+    let no_cancel = Arc::new(AtomicBool::new(false));
+
+    // Compute tight routed-expert byte cap (~50% of routed experts) from weights.
+    let weights =
+        qwen4::Qwen4Weights::open(model_dir.path()).expect("open synthetic qwen4 weights");
+    let total_routed_bytes = weights
+        .routed_expert_weight_bytes()
+        .expect("routed expert weight bytes");
+    let tight_cap = (total_routed_bytes / 2).max(1);
+    drop(weights);
+
+    let make_prefix_cfg = |cold: Option<PathBuf>, salt: &str| {
+        let mut p = default_prefix_config(cold);
+        p.page_size = 64;
+        p.salt = salt.to_string();
+        p
+    };
+
+    let mut cfg_force = clef_engine_config(
+        4096,
+        Some(make_prefix_cfg(
+            Some(cold_root.path().to_path_buf()),
+            "force",
+        )),
+        4,
+    );
+    cfg_force.max_images = 16;
+    let force_engine = ClefEngine::open_with_options(
+        model_dir.path(),
+        cfg_force,
+        EngineOpenOptions::default().with_expert_residency(ExpertResidencyPolicy::ForceResident),
+    )
+    .expect("open ForceResident Clef-2 engine");
+
+    let mut cfg_auto = clef_engine_config(
+        4096,
+        Some(make_prefix_cfg(
+            Some(cold_root.path().to_path_buf()),
+            "auto",
+        )),
+        4,
+    );
+    cfg_auto.max_images = 16;
+    let auto_engine = ClefEngine::open_with_options(
+        model_dir.path(),
+        cfg_auto,
+        EngineOpenOptions::default()
+            .with_expert_residency(ExpertResidencyPolicy::Auto)
+            .with_auto_expert_pool_cap_bytes(Some(tight_cap)),
+    )
+    .expect("open Auto-capped Clef-2 engine");
+
+    let mut cfg_capped = clef_engine_config(4096, Some(make_prefix_cfg(None, "capped")), 4);
+    cfg_capped.max_images = 16;
+    let capped_engine = ClefEngine::open_with_options(
+        model_dir.path(),
+        cfg_capped,
+        EngineOpenOptions::default()
+            .with_expert_residency(ExpertResidencyPolicy::CappedBytes(tight_cap)),
+    )
+    .expect("open CappedBytes Clef-2 engine");
+
+    // Reported post-open GPU footprint must reflect bounded streamed pools accurately.
+    let force_uma = force_engine.planned_uma_bytes().expect("force planned UMA");
+    let auto_uma = auto_engine.planned_uma_bytes().expect("auto planned UMA");
+    let capped_uma = capped_engine
+        .planned_uma_bytes()
+        .expect("capped planned UMA");
+    assert!(force_uma > 0 && auto_uma > 0 && capped_uma > 0);
+    assert!(
+        capped_uma < force_uma,
+        "CappedBytes planned_uma_bytes ({capped_uma}) must be smaller than ForceResident ({force_uma})"
+    );
+
+    let imgs = vec![
+        make_rgb_png(32, 32, 30, 120, 210),
+        make_rgb_png(32, 32, 200, 75, 40),
+    ];
+    let req_cold = DecisionRequest {
+        model: "clef-2-streamed".to_string(),
+        state: long_state_text("streamedstate", 18),
+        questions: sample_questions("cold"),
+        assets: Vec::new(),
+        images: imgs.clone(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_warm = DecisionRequest {
+        model: "clef-2-streamed".to_string(),
+        state: long_state_text("streamedstate", 18),
+        questions: sample_questions("warm"),
+        assets: Vec::new(),
+        images: imgs.clone(),
+        max_length: None,
+        max_state_tokens: None,
+    };
+    let req_after_mem_evict = DecisionRequest {
+        model: "clef-2-streamed".to_string(),
+        state: long_state_text("streamedstate", 18),
+        questions: sample_questions("evict"),
+        assets: Vec::new(),
+        images: imgs,
+        max_length: None,
+        max_state_tokens: None,
+    };
+
+    // 1. Cold multimodal `Noul` + `Choice` + `Score` parity (`ForceResident` vs `Auto` vs `CappedBytes`).
+    let force_cold = force_engine
+        .decide(req_cold.clone(), Arc::clone(&no_cancel))
+        .expect("force cold decide");
+    let auto_cold = auto_engine
+        .decide(req_cold.clone(), Arc::clone(&no_cancel))
+        .expect("auto cold decide");
+    let capped_cold = capped_engine
+        .decide(req_cold, Arc::clone(&no_cancel))
+        .expect("capped cold decide");
+
+    for (label, got) in [("auto_cold", &auto_cold), ("capped_cold", &capped_cold)] {
+        let logit_diff = max_abs_logit_diff(&force_cold.logits, &got.logits);
+        assert!(
+            logit_diff <= 1e-4,
+            "{label}: raw logit max_abs {logit_diff:.6e} > 1e-4"
+        );
+        assert_decision_answers_parity(label, &force_cold.answers, &got.answers, 1e-5);
+    }
+
+    // 2. Warm 3-track prefix cache reuse parity (`reuse.hit == true`).
+    let force_warm = force_engine
+        .decide(req_warm.clone(), Arc::clone(&no_cancel))
+        .expect("force warm decide");
+    let auto_warm = auto_engine
+        .decide(req_warm.clone(), Arc::clone(&no_cancel))
+        .expect("auto warm decide");
+    let capped_warm = capped_engine
+        .decide(req_warm, Arc::clone(&no_cancel))
+        .expect("capped warm decide");
+    assert!(force_warm.reuse.hit && auto_warm.reuse.hit && capped_warm.reuse.hit);
+
+    for (label, got) in [("auto_warm", &auto_warm), ("capped_warm", &capped_warm)] {
+        let logit_diff = max_abs_logit_diff(&force_warm.logits, &got.logits);
+        assert!(
+            logit_diff <= 1e-4,
+            "{label}: warm raw logit max_abs {logit_diff:.6e} > 1e-4"
+        );
+        assert_decision_answers_parity(label, &force_warm.answers, &got.answers, 1e-5);
+    }
+
+    // 3. `MemoryPageStore` eviction fallback while `(QSA KV, GDN, PLE)` remains hot.
+    force_engine.clear_memory_prefix_cache();
+    auto_engine.clear_memory_prefix_cache();
+    capped_engine.clear_memory_prefix_cache();
+
+    let force_evict = force_engine
+        .decide(req_after_mem_evict.clone(), Arc::clone(&no_cancel))
+        .expect("force post-mem-evict");
+    let auto_evict = auto_engine
+        .decide(req_after_mem_evict.clone(), Arc::clone(&no_cancel))
+        .expect("auto post-mem-evict");
+    let capped_evict = capped_engine
+        .decide(req_after_mem_evict, Arc::clone(&no_cancel))
+        .expect("capped post-mem-evict");
+
+    for (label, got) in [("auto_evict", &auto_evict), ("capped_evict", &capped_evict)] {
+        let logit_diff = max_abs_logit_diff(&force_evict.logits, &got.logits);
+        assert!(
+            logit_diff <= 1e-4,
+            "{label}: post-memory-evict raw logit max_abs {logit_diff:.6e} > 1e-4"
+        );
+        assert_decision_answers_parity(label, &force_evict.answers, &got.answers, 1e-5);
+    }
+
+    force_engine.shutdown();
+    auto_engine.shutdown();
+    capped_engine.shutdown();
 }

@@ -1143,3 +1143,147 @@ fn cold_tier_hy4_disabled_creates_zero_disk_and_optional_dir_falls_back() {
     assert_eq!(fb2.cached_tokens, 64);
     fallback_engine.shutdown();
 }
+
+#[test]
+fn hy4_streamed_auto_cap_hotset_v2_gating_and_prewarm_parity() {
+    use hy4_flash::model::{
+        ExpertHotsetProfile, LayerHotset, EXPERT_HOTSET_FILENAME, EXPERT_HOTSET_VERSION,
+    };
+
+    let model_tmp = TempDir::new("hy4-hotset-v2");
+    build_hy4_mini_model_dir(&model_tmp.path);
+    let cold_force = TempDir::new("hy4-hotset-force");
+    let cold_v2 = TempDir::new("hy4-hotset-v2-cold");
+
+    let prompt = build_token_prompt(48, 5);
+
+    let make_pcfg = |cold: Option<PathBuf>, salt: &str| PrefixCacheConfig {
+        page_size: 16,
+        gdn_chunk: 1,
+        hot_bytes: 16 * 1024 * 1024,
+        ttl_ms: 60_000,
+        admission_total_bytes: 64 * 1024 * 1024,
+        admission_session_bytes: 64 * 1024 * 1024,
+        salt: salt.to_string(),
+        cold_disk_quota: cold.as_ref().map(|_| 32 * 1024 * 1024),
+        cold_dir: cold,
+    };
+
+    // 1. ForceResident + cold_dir=Some(...) must never write expert-hotset.json.
+    let (force_text, force_uma) = {
+        let eng = Engine::open_with_options(
+            &model_tmp.path,
+            make_engine_config(Some(make_pcfg(
+                Some(cold_force.path.clone()),
+                "hy4-hotset-force",
+            ))),
+            DecodeMlp::default(),
+            EngineOpenOptions::default()
+                .with_expert_residency(ExpertResidencyPolicy::ForceResident),
+        )
+        .expect("open ForceResident Hy4");
+        let uma = eng.planned_uma_bytes().expect("force planned UMA");
+        let (txt, out) = run_greedy_prompt(&eng, &prompt, 6);
+        assert_eq!(out.generated_tokens, 6);
+        eng.shutdown();
+        (txt, uma)
+    };
+    let force_wrote_hotset = fs::read_dir(&cold_force.path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().join(EXPERT_HOTSET_FILENAME).exists());
+    assert!(
+        !force_wrote_hotset && !cold_force.path.join(EXPERT_HOTSET_FILENAME).exists(),
+        "ForceResident Hy4 must never create expert-hotset.json"
+    );
+
+    // 2. Auto + auto_expert_pool_cap_bytes + cold_dir=None: bounded UMA + 100.0% parity.
+    let tight_cap = 1usize; // Clamped cleanly to B_moe_min (`slots == top_k`) inside model planner.
+    {
+        let eng = Engine::open_with_options(
+            &model_tmp.path,
+            make_engine_config(Some(make_pcfg(None, "hy4-hotset-nocold"))),
+            DecodeMlp::default(),
+            EngineOpenOptions::default()
+                .with_expert_residency(ExpertResidencyPolicy::Auto)
+                .with_auto_expert_pool_cap_bytes(Some(tight_cap)),
+        )
+        .expect("open Auto-capped Hy4");
+        let capped_uma = eng.planned_uma_bytes().expect("capped planned UMA");
+        assert!(
+            capped_uma <= force_uma,
+            "Auto-capped Hy4 planned_uma_bytes ({capped_uma}) must not exceed ForceResident ({force_uma})"
+        );
+        let (txt, out) = run_greedy_prompt(&eng, &prompt, 6);
+        assert_eq!(out.generated_tokens, 6);
+        assert_eq!(
+            txt, force_text,
+            "Auto-capped Hy4 without cold_dir must match ForceResident 100.0%"
+        );
+        eng.shutdown();
+    }
+
+    // 3. Auto + auto_expert_pool_cap_bytes + cold_dir=Some(...):
+    //    First run writes v2 expert-hotset.json on shutdown; second run loads it at startup
+    //    before open, prewarms, and matches ForceResident 100.0%.
+    {
+        let eng = Engine::open_with_options(
+            &model_tmp.path,
+            make_engine_config(Some(make_pcfg(Some(cold_v2.path.clone()), "hy4-hotset-v2"))),
+            DecodeMlp::default(),
+            EngineOpenOptions::default()
+                .with_expert_residency(ExpertResidencyPolicy::Auto)
+                .with_auto_expert_pool_cap_bytes(Some(tight_cap)),
+        )
+        .expect("open Hy4 v2 writer");
+        let (txt, _) = run_greedy_prompt(&eng, &prompt, 6);
+        assert_eq!(txt, force_text);
+        // Drive >= MIN_EXPERT_HOTSET_TOKENS (4096) distinct uncached routed tokens so
+        // shutdown persists v2 expert-hotset.json atomically.
+        for seed in 0..4usize {
+            let distinct_long = build_token_prompt(1200, 100 + seed);
+            let _ = run_greedy_prompt(&eng, &distinct_long, 1);
+        }
+        eng.shutdown();
+    }
+
+    let persisted = fs::read_dir(&cold_v2.path)
+        .expect("read hy4 cold_v2")
+        .flatten()
+        .map(|e| e.path().join(EXPERT_HOTSET_FILENAME))
+        .find(|p| p.is_file())
+        .expect("Hy4 shutdown must persist scoped v2 expert-hotset.json");
+    let raw = fs::read(&persisted).expect("read persisted hy4 hotset");
+    let parsed: ExpertHotsetProfile =
+        serde_json::from_slice(&raw).expect("parse persisted hy4 v2 hotset");
+    assert_eq!(parsed.version, EXPERT_HOTSET_VERSION);
+    assert!(!parsed.layers.is_empty());
+    assert!(
+        parsed
+            .layers
+            .iter()
+            .all(|l: &LayerHotset| l.sorted_mass.len() == parsed.num_experts),
+        "persisted Hy4 v2 hotset must include full sorted_mass"
+    );
+
+    // Reopen against the persisted v2 hotset and verify 100.0% parity.
+    {
+        let eng = Engine::open_with_options(
+            &model_tmp.path,
+            make_engine_config(Some(make_pcfg(Some(cold_v2.path.clone()), "hy4-hotset-v2"))),
+            DecodeMlp::default(),
+            EngineOpenOptions::default()
+                .with_expert_residency(ExpertResidencyPolicy::Auto)
+                .with_auto_expert_pool_cap_bytes(Some(tight_cap)),
+        )
+        .expect("reopen Hy4 with persisted v2 hotset");
+        let (txt, _) = run_greedy_prompt(&eng, &prompt, 6);
+        assert_eq!(
+            txt, force_text,
+            "reopened prewarmed Hy4 v2 must match ForceResident 100.0%"
+        );
+        eng.shutdown();
+    }
+}

@@ -1574,4 +1574,181 @@ mod gpu_tests {
         ar_engine.shutdown();
         adaptive_engine.shutdown();
     }
+
+    #[test]
+    fn clover_streamed_auto_cap_hotset_v2_gating_and_prewarm_parity() {
+        use inkling2::model::{
+            ExpertHotsetProfile, LayerHotset, EXPERT_HOTSET_FILENAME, EXPERT_HOTSET_VERSION,
+        };
+
+        let model_dir = build_mini_clover_dir("clover-hotset-v2", MiniCloverOptions::default());
+        let cold_force = TempDir::new("clover-hotset-force");
+        let cold_v2 = TempDir::new("clover-hotset-v2-dir");
+
+        let weights = CloverWeights::open(model_dir.path()).expect("open synthetic clover weights");
+        let weights_digest = weights.weight_identity().to_string();
+        let cfg_model = weights.config().clone();
+        let stream_specs = weights.moe_stream_specs().expect("moe stream specs");
+        let top_k = cfg_model.num_experts_per_tok;
+        let min_pool_bytes: usize = stream_specs
+            .iter()
+            .map(|s| s.bytes_per_expert * top_k)
+            .sum();
+        let tight_cap = min_pool_bytes.saturating_add(4096);
+        drop(weights);
+
+        let make_cfg = |cold: Option<PathBuf>, salt: &str| {
+            base_engine_config(
+                1024,
+                2,
+                Some(PrefixCacheConfig {
+                    page_size: 32,
+                    gdn_chunk: 1,
+                    hot_bytes: 32 * 1024 * 1024,
+                    ttl_ms: 300_000,
+                    admission_total_bytes: 64 * 1024 * 1024,
+                    admission_session_bytes: 64 * 1024 * 1024,
+                    salt: salt.to_string(),
+                    cold_disk_quota: cold.as_ref().map(|_| 32 * 1024 * 1024),
+                    cold_dir: cold,
+                }),
+            )
+        };
+
+        let mut req = GenerationRequest::from_prompt("clover streamed hotset v2 parity prompt");
+        req.max_tokens = Some(12);
+        req.sampling.temperature = Some(0.0);
+
+        // 1. ForceResident + cold_dir=Some(...) must never write expert-hotset.json.
+        let (force_text, force_uma) = {
+            let eng = Engine::open_with_options(
+                model_dir.path(),
+                make_cfg(Some(cold_force.path().to_path_buf()), "clover-force"),
+                DecodeMlp::default(),
+                EngineOpenOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::ForceResident)
+                    .with_speculative_max_proposals(Some(7))
+                    .with_clover_acceptance(CloverAcceptanceMode::Exact),
+            )
+            .expect("open ForceResident clover");
+            let uma = eng.planned_uma_bytes().expect("force planned UMA");
+            let (_, txt, out) = collect_stream(eng.submit(req.clone()).unwrap());
+            assert_eq!(out.generated_tokens, 12);
+            eng.shutdown();
+            (txt, uma)
+        };
+        let force_created_hotset = fs::read_dir(cold_force.path())
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().join(EXPERT_HOTSET_FILENAME).exists());
+        assert!(
+            !force_created_hotset && !cold_force.path().join(EXPERT_HOTSET_FILENAME).exists(),
+            "ForceResident Clover must never create expert-hotset.json"
+        );
+
+        // 2. Auto + auto_expert_pool_cap_bytes + cold_dir=None: bounded UMA + 100.0% parity.
+        {
+            let eng = Engine::open_with_options(
+                model_dir.path(),
+                make_cfg(None, "clover-nocold"),
+                DecodeMlp::default(),
+                EngineOpenOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::Auto)
+                    .with_auto_expert_pool_cap_bytes(Some(tight_cap))
+                    .with_speculative_max_proposals(Some(7))
+                    .with_clover_acceptance(CloverAcceptanceMode::Exact),
+            )
+            .expect("open Auto-capped clover");
+            let capped_uma = eng.planned_uma_bytes().expect("capped planned UMA");
+            assert!(
+                capped_uma < force_uma,
+                "Auto-capped Clover planned_uma_bytes ({capped_uma}) must be < ForceResident ({force_uma})"
+            );
+            let (_, txt, out) = collect_stream(eng.submit(req.clone()).unwrap());
+            assert_eq!(out.generated_tokens, 12);
+            assert_eq!(
+                txt, force_text,
+                "Auto-capped Clover without cold_dir must match ForceResident 100.0%"
+            );
+            eng.shutdown();
+        }
+
+        // 3. Auto + auto_expert_pool_cap_bytes + cold_dir=Some(...) with seeded v2 hotset:
+        //    loads at startup, prewarms, matches ForceResident 100.0%, and persists v2 on shutdown.
+        let seeded = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: weights_digest.clone(),
+            num_layers: cfg_model.num_hidden_layers,
+            num_experts: cfg_model.num_experts,
+            layers: (0..cfg_model.num_hidden_layers)
+                .map(|l| LayerHotset {
+                    layer: l,
+                    hot_experts: (0..cfg_model.num_experts as u32).take(top_k).collect(),
+                    sorted_mass: vec![
+                        (top_k as f32) / (cfg_model.num_experts as f32);
+                        cfg_model.num_experts
+                    ],
+                })
+                .collect(),
+        };
+        seeded
+            .save_atomic(&cold_v2.path().join(EXPERT_HOTSET_FILENAME))
+            .expect("save seeded clover v2 hotset");
+
+        {
+            let eng = Engine::open_with_options(
+                model_dir.path(),
+                make_cfg(Some(cold_v2.path().to_path_buf()), "clover-v2"),
+                DecodeMlp::default(),
+                EngineOpenOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::Auto)
+                    .with_auto_expert_pool_cap_bytes(Some(tight_cap))
+                    .with_speculative_max_proposals(Some(7))
+                    .with_clover_acceptance(CloverAcceptanceMode::Exact),
+            )
+            .expect("open seeded v2 clover");
+            let (_, txt, out) = collect_stream(eng.submit(req).unwrap());
+            assert_eq!(out.generated_tokens, 12);
+            assert_eq!(
+                txt, force_text,
+                "prewarmed v2 Clover must match ForceResident 100.0%"
+            );
+            // Drive >= MIN_EXPERT_HOTSET_TOKENS (4096) uncached routed tokens so
+            // shutdown persists a fresh v2 profile into scoped cold root.
+            for batch_idx in 0..8usize {
+                let unique_prompt =
+                    format!("clover_hotset_{batch_idx}_ {}", "clover token ".repeat(55));
+                let mut r = GenerationRequest::from_prompt(unique_prompt);
+                r.max_tokens = Some(1);
+                r.sampling.temperature = Some(0.0);
+                let _ = collect_stream(eng.submit(r).unwrap());
+            }
+            eng.shutdown();
+        }
+
+        let persisted = fs::read_dir(cold_v2.path())
+            .expect("read clover cold_v2")
+            .flatten()
+            .map(|e| e.path().join(EXPERT_HOTSET_FILENAME))
+            .find(|p| p.is_file())
+            .expect("Clover shutdown must persist scoped v2 expert-hotset.json");
+        let reloaded = ExpertHotsetProfile::load_validated_with_top_k(
+            &persisted,
+            &weights_digest,
+            cfg_model.num_hidden_layers,
+            cfg_model.num_experts,
+            top_k,
+        )
+        .expect("persisted Clover v2 hotset must reload cleanly");
+        assert_eq!(reloaded.version, EXPERT_HOTSET_VERSION);
+        assert!(
+            reloaded
+                .layers
+                .iter()
+                .all(|l| l.sorted_mass.len() == cfg_model.num_experts),
+            "persisted Clover v2 hotset must include sorted_mass"
+        );
+    }
 }

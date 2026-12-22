@@ -79,6 +79,7 @@ mod clover_resident;
 mod config;
 mod engine;
 mod error;
+mod expert_hotset;
 mod hy4_flash_resident;
 mod info;
 mod inkling_resident;

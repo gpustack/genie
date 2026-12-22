@@ -47,6 +47,10 @@ pub struct EngineOpenOptions {
     /// Routed MoE expert UMA residency policy (`Auto` default, `ForceResident`,
     /// or `CappedBytes`).
     pub expert_residency: ExpertResidencyPolicy,
+    /// Optional byte ceiling for [`ExpertResidencyPolicy::Auto`] expert pool
+    /// expansion (used for multi-model co-residency caps; ignored under
+    /// `ForceResident` and `CappedBytes`).
+    pub auto_expert_pool_cap_bytes: Option<usize>,
     /// When `true`, a failure to open `prefix_cache.cold_dir` (for example,
     /// because another running instance already holds the default directory
     /// lock or the directory is unwritable) logs a warning and falls back to
@@ -94,6 +98,13 @@ impl EngineOpenOptions {
     /// Return a copy configured with `policy`.
     pub fn with_expert_residency(mut self, policy: ExpertResidencyPolicy) -> Self {
         self.expert_residency = policy;
+        self
+    }
+
+    /// Return a copy configured with `cap_bytes` as the upper bound for
+    /// [`ExpertResidencyPolicy::Auto`] expert pool expansion.
+    pub fn with_auto_expert_pool_cap_bytes(mut self, cap_bytes: Option<usize>) -> Self {
+        self.auto_expert_pool_cap_bytes = cap_bytes;
         self
     }
 
@@ -605,6 +616,7 @@ mod mlp_tests {
 
         let defaults = EngineOpenOptions::default();
         assert_eq!(defaults.expert_residency, ExpertResidencyPolicy::Auto);
+        assert_eq!(defaults.auto_expert_pool_cap_bytes, None);
 
         let forced = defaults.with_expert_residency(ExpertResidencyPolicy::ForceResident);
         assert_eq!(
@@ -612,10 +624,19 @@ mod mlp_tests {
             ExpertResidencyPolicy::ForceResident
         );
 
-        let capped = defaults.with_expert_residency(ExpertResidencyPolicy::CappedBytes(4096));
+        let capped = defaults
+            .with_expert_residency(ExpertResidencyPolicy::CappedBytes(4096))
+            .with_auto_expert_pool_cap_bytes(Some(1 << 30));
         assert_eq!(
             capped.expert_residency,
             ExpertResidencyPolicy::CappedBytes(4096)
+        );
+        assert_eq!(capped.auto_expert_pool_cap_bytes, Some(1 << 30));
+        assert_eq!(
+            capped
+                .with_auto_expert_pool_cap_bytes(None)
+                .auto_expert_pool_cap_bytes,
+            None
         );
     }
 }

@@ -145,6 +145,13 @@ pub(crate) trait Resident: 'static {
     /// The resolved description a server renders into `/v1/models`.
     fn info(&self) -> EngineInfo;
 
+    /// Actual post-open planned GPU UMA footprint in bytes (weights + active
+    /// MoE expert slot pool + workspace + drafter + KV/prefix budgets,
+    /// excluding offloaded mmap/NVMe tables), or `None` when unreported.
+    fn planned_uma_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Serve one request to completion.
     ///
     /// The default refuses rather than inventing output. It validates first,
@@ -392,6 +399,7 @@ struct IntakeQueue {
 
 struct EngineInner {
     info: EngineInfo,
+    planned_uma_bytes: Option<u64>,
     /// Bounded intake queue shared with the execution thread. Setting `closed`
     /// and notifying the condvar disconnects the worker loop cleanly.
     intake: Arc<(Mutex<IntakeQueue>, Condvar)>,
@@ -679,6 +687,14 @@ impl Engine {
         self.inner.info.clone()
     }
 
+    /// Actual post-open planned GPU UMA footprint in bytes (weights + active
+    /// MoE expert slot pool + workspace + drafter + KV/prefix budgets,
+    /// excluding offloaded mmap/NVMe tables), or `None` for scripted test
+    /// residents.
+    pub fn planned_uma_bytes(&self) -> Option<u64> {
+        self.inner.planned_uma_bytes
+    }
+
     /// Hand a request to the execution thread. Never blocks.
     ///
     /// Field validation happens on the execution thread, so a bad field
@@ -860,7 +876,8 @@ impl Engine {
         config.validate()?;
 
         let max_concurrency = config.max_concurrency;
-        let (ready_tx, ready_rx) = sync_channel::<Result<EngineInfo, EngineError>>(1);
+        let (ready_tx, ready_rx) =
+            sync_channel::<Result<(EngineInfo, Option<u64>), EngineError>>(1);
         let intake = Arc::new((
             Mutex::new(IntakeQueue {
                 entries: VecDeque::with_capacity(config.queue_capacity),
@@ -888,7 +905,10 @@ impl Engine {
                         return;
                     }
                 };
-                if ready_tx.send(Ok(resident.info())).is_err() {
+                if ready_tx
+                    .send(Ok((resident.info(), resident.planned_uma_bytes())))
+                    .is_err()
+                {
                     return;
                 }
                 serve(
@@ -903,8 +923,8 @@ impl Engine {
                 EngineError::Device(format!("cannot start the execution thread: {error}"))
             })?;
 
-        let info = match ready_rx.recv() {
-            Ok(Ok(info)) => info,
+        let (info, planned_uma_bytes) = match ready_rx.recv() {
+            Ok(Ok(payload)) => payload,
             Ok(Err(error)) => {
                 let _ = worker.join();
                 return Err(error);
@@ -918,6 +938,7 @@ impl Engine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 info,
+                planned_uma_bytes,
                 intake,
                 outstanding,
                 worker: Mutex::new(Some(worker)),

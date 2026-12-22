@@ -23,20 +23,26 @@ use cache::cold::{
 };
 use cache::page::{Page, PageBacking, PageRef};
 use cache::{CacheConfig, Namespace, PrefixCache as RadixPrefixCache};
+use inkling2::ExpertResidencyMode;
 use metal::kv_pool::{KvFormat, KvPagePool, PhysicalPage, DEFAULT_KV_PAGE_SIZE};
 use metal::nn::GpuError;
 use minicpm5::{
     MiniCpm5ChatMessage, MiniCpm5ChatRenderOptions, MiniCpm5ChatTemplate, MiniCpm5Checkpoint,
     MiniCpm5Config, MiniCpm5GenerationConfig, MiniCpm5KvConfig, MiniCpm5LogitMode, MiniCpm5Model,
-    MiniCpm5OpenOptions, MiniCpm5Session, MiniCpm5Tokenizer, TOK_THINK_END, TOK_THINK_START,
+    MiniCpm5OpenOptions, MiniCpm5ResidencyOptions, MiniCpm5Session, MiniCpm5Tokenizer,
+    MiniCpm5Weights, TOK_THINK_END, TOK_THINK_START,
 };
 use sampling::{Sampler, SpecDraftStep, SpecRowOutcome};
 use serde_json::{json, Value as JsonValue};
 use spec::LookupIndex;
 
-use crate::config::{EngineConfig, EngineOpenOptions};
+use crate::config::{EngineConfig, EngineOpenOptions, ExpertResidencyPolicy};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
 use crate::info::EngineInfo;
 use crate::memory_guard::{
     MemoryGuard, MemoryPressureSource, ShedAction, WARN_DEFICIT_SHED_FRACTION, WARN_MAX_SHED_BYTES,
@@ -2160,6 +2166,9 @@ struct MiniCpm5Resident {
     mask_eos_on_ignore_eos: bool,
     thinking_boundary: Option<ThinkingBoundary>,
     prefix_cache: MiniCpm5PrefixCache,
+    expert_hotset: Option<ExpertHotsetTracker>,
+    routed_tokens_observed: u64,
+    planned_uma_bytes: u64,
     prompt_token_cache: Mutex<VecDeque<(RequestPromptFingerprint, Vec<u32>)>>,
     memory_guard: MemoryGuard,
     prefill_latency: PrefillLatencyTracker,
@@ -2173,6 +2182,7 @@ struct MiniCpm5Resident {
 
 impl Drop for MiniCpm5Resident {
     fn drop(&mut self) {
+        self.maybe_save_expert_hotset(true);
         self.prefix_cache.shutdown_cold();
     }
 }
@@ -2240,6 +2250,64 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         (None, None) => None,
     };
 
+    let model_key = format!(
+        "minicpm5_moe/{}L-{}q-{}kv-{}d",
+        model_cfg.num_hidden_layers,
+        model_cfg.num_attention_heads,
+        model_cfg.num_key_value_heads,
+        model_cfg.head_dim
+    );
+    let weights = MiniCpm5Weights::open(directory, model_cfg.clone())
+        .map_err(|error| EngineError::Model(error.to_string()))?;
+    let weights_key = format_digest_hex(&weights.header_digest());
+
+    let moe_layers = model_cfg
+        .num_hidden_layers
+        .saturating_sub(model_cfg.first_k_dense_replace);
+    let moe_geometry = (moe_layers > 0 && model_cfg.n_routed_experts > 0).then_some((
+        moe_layers,
+        model_cfg.n_routed_experts,
+        model_cfg.num_experts_per_tok,
+    ));
+    let cold_dir = explicit_cold
+        .as_ref()
+        .map(|c| c.root.as_path())
+        .or_else(|| {
+            config
+                .prefix_cache
+                .as_ref()
+                .and_then(|pc| pc.cold_dir.as_deref())
+        });
+    let startup_hotset = if let (Some(base_root), Some((num_layers, num_experts, top_k))) =
+        (cold_dir, moe_geometry)
+    {
+        if !matches!(
+            options.expert_residency,
+            ExpertResidencyPolicy::ForceResident
+        ) {
+            let layout_tag = format!("paged-{}-p{}", config.kv_format.as_str(), page_size);
+            let salt = config
+                .prefix_cache
+                .as_ref()
+                .map_or("minicpm5", |pc| pc.salt.as_str());
+            let instance_ns = Namespace::new(&model_key, &weights_key, &layout_tag).with_salt(salt);
+            let scoped_root = base_root.join(NamespaceDigest::of(&instance_ns).as_hex());
+            load_startup_hotset_profile(
+                options.expert_residency,
+                Some(base_root),
+                std::slice::from_ref(&scoped_root),
+                &weights_key,
+                num_layers,
+                num_experts,
+                top_k,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let open_opts = MiniCpm5OpenOptions {
         max_context_tokens: context,
         max_batch_tokens: 2048.min(context.max(max_lanes)),
@@ -2251,6 +2319,10 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         },
         activation_format: config.activation_format,
     };
+    let residency_opts = MiniCpm5ResidencyOptions::default()
+        .with_expert_residency(options.expert_residency)
+        .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+        .with_hotset_profile(startup_hotset.clone());
     let mut extra_kernels: Vec<&'static str> = sampling::KERNELS
         .iter()
         .copied()
@@ -2258,8 +2330,14 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         .collect();
     extra_kernels.sort_unstable();
     extra_kernels.dedup();
-    let model = MiniCpm5Model::open_with_extra_kernels(directory, open_opts, &extra_kernels)
-        .map_err(|error| EngineError::Device(error.to_string()))?;
+    let mut model = MiniCpm5Model::from_weights_with_residency(
+        &weights,
+        open_opts,
+        residency_opts,
+        &extra_kernels,
+    )
+    .map_err(|error| EngineError::Device(error.to_string()))?;
+    drop(weights);
     if config.gpu_keepalive {
         model
             .device()
@@ -2309,21 +2387,12 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         .unwrap_or_else(|| think_close.into_iter().collect());
     let thinking_boundary = ThinkingBoundary::from_minicpm5(think_open, think_close, close_inject);
 
-    let model_key = format!(
-        "minicpm5_moe/{}L-{}q-{}kv-{}d",
-        model_cfg.num_hidden_layers,
-        model_cfg.num_attention_heads,
-        model_cfg.num_key_value_heads,
-        model_cfg.head_dim
-    );
-    let weights_key = format_digest_hex(&model.header_digest());
-
     let mut prefix_cache = if let Some(ref pc_cfg) = config.prefix_cache {
         let mut cache = MiniCpm5PrefixCache::new(
             pc_cfg,
             config.kv_format,
             model_key,
-            weights_key,
+            weights_key.clone(),
             max_lanes.max(2),
         )?;
         cache.open_cold(pc_cfg, explicit_cold.as_ref(), options.cold_dir_optional)?;
@@ -2332,6 +2401,33 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         MiniCpm5PrefixCache::disabled(page_size)
     };
     prefix_cache.poll_cold(cold_unix_ms());
+
+    let is_streamed = model
+        .residency_plan()
+        .is_some_and(|plan| matches!(plan.mode, ExpertResidencyMode::Streamed { .. }));
+    let expert_hotset = init_hotset_tracker_and_prewarm(
+        "minicpm5_moe",
+        is_streamed,
+        options.expert_residency,
+        prefix_cache.cold_root(),
+        &weights_key,
+        moe_geometry,
+        startup_hotset.as_ref(),
+        |profile| match model.prewarm_expert_hotset(profile) {
+            Ok(count) => count,
+            Err(err) => {
+                metal::log_warn!(
+                    metal::log::LogDomain::Metal,
+                    model = "minicpm5_moe",
+                    "expert-hotset prewarm failed ({err}); continuing cold"
+                );
+                0
+            }
+        },
+    );
+    let planned_uma_bytes = model
+        .resident_weight_bytes()
+        .saturating_add(model.kv_pool().total_bytes());
 
     let info = EngineInfo {
         hidden_size: model_cfg.hidden_size,
@@ -2388,7 +2484,10 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         },
         speculative: speculative_summary,
         prefix_cache: prefix_summary,
-        experts: Some(ExpertResidencySummary::Resident),
+        experts: Some(model.residency_plan().map_or(
+            ExpertResidencySummary::Resident,
+            ExpertResidencySummary::from_residency_plan,
+        )),
         ple: None,
     }
     .emit();
@@ -2404,6 +2503,9 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
         thinking_boundary,
         prefix_cache,
+        expert_hotset,
+        routed_tokens_observed: 0,
+        planned_uma_bytes,
         prompt_token_cache: Mutex::new(VecDeque::with_capacity(PROMPT_TOKEN_CACHE_CAPACITY)),
         memory_guard: MemoryGuard::new(pressure),
         prefill_latency: PrefillLatencyTracker::default()
@@ -2768,6 +2870,8 @@ impl MiniCpm5Resident {
         intake: &mut ContinuousIntake<'_>,
     ) {
         let events = Arc::clone(&pre.job.events);
+        let prefill_routed = pre.prompt_tokens.len().saturating_sub(pre.cached_tokens) as u64;
+        self.routed_tokens_observed = self.routed_tokens_observed.saturating_add(prefill_routed);
         let captured = pre.session.capture_full_pages();
         let cache_creation_tokens = captured.token_count.saturating_sub(pre.cached_tokens);
         if captured.token_count > pre.cached_tokens {
@@ -2883,6 +2987,7 @@ impl MiniCpm5Resident {
             let outcome = outcome.with_token_ids(generated_ids);
             pre.job.finish(outcome);
             intake.forget_job(&events);
+            self.maybe_save_expert_hotset(false);
             return;
         }
 
@@ -3796,6 +3901,7 @@ impl MiniCpm5Resident {
         }
 
         let use_gpu_sampler = !attribution_active()
+            && self.model.is_fully_promoted_resident()
             && active
                 .iter()
                 .all(|l| l.pending_feed_tokens.is_empty() && l.sampler.can_batch_rows());
@@ -3984,6 +4090,22 @@ impl MiniCpm5Resident {
         let outcome = outcome.with_token_ids(lane.generated_ids);
         lane.job.finish(outcome);
         intake.forget_job(&events);
+        // Prompt tokens were already recorded when prefill completed.
+        let decode_routed = lane.generated_ids.len().saturating_sub(1) as u64;
+        self.routed_tokens_observed = self.routed_tokens_observed.saturating_add(decode_routed);
+        self.maybe_save_expert_hotset(false);
+    }
+
+    fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
+        let routed_tokens = self.routed_tokens_observed;
+        let model = &self.model;
+        maybe_save_hotset(
+            &mut self.expert_hotset,
+            "minicpm5_moe",
+            routed_tokens,
+            force_shutdown,
+            |digest, _min_tokens| model.export_expert_hotset(digest.to_string()),
+        );
     }
 }
 
@@ -4032,6 +4154,10 @@ fn lower_message(msg: &Message) -> Result<MiniCpm5ChatMessage, GenerationError> 
 impl Resident for MiniCpm5Resident {
     fn info(&self) -> EngineInfo {
         self.info.clone()
+    }
+
+    fn planned_uma_bytes(&self) -> Option<u64> {
+        Some(self.planned_uma_bytes)
     }
 
     fn is_lpm_enabled(&self) -> bool {
@@ -5583,6 +5709,263 @@ mod tests {
             );
 
             drop(resident);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn minicpm5_streamed_cap_hotset_v2_and_dynamic_promoted_lookahead_parity() {
+            use crate::expert_hotset::{
+                ExpertHotsetProfile, LayerHotset, EXPERT_HOTSET_FILENAME, EXPERT_HOTSET_VERSION,
+            };
+
+            let dir = std::env::temp_dir().join(format!(
+                "genie-minicpm5-streamed-hotset-{}-{}",
+                std::process::id(),
+                cold_unix_ms()
+            ));
+            let cold_dir = dir.join("cold");
+            let _ = std::fs::remove_dir_all(&dir);
+            write_synthetic_minicpm5_dir(&dir);
+
+            let cfg_model = MiniCpm5Config::load(&dir).expect("load synthetic minicpm5 config");
+            let weights =
+                MiniCpm5Weights::open(&dir, cfg_model.clone()).expect("open synthetic weights");
+            let weights_digest = format_digest_hex(&weights.header_digest());
+            let total_routed = weights.routed_expert_weight_bytes as usize;
+            let moe_layers = cfg_model
+                .num_hidden_layers
+                .saturating_sub(cfg_model.first_k_dense_replace);
+            let num_experts = cfg_model.n_routed_experts;
+            let top_k = cfg_model.num_experts_per_tok;
+            let tight_cap = (total_routed / 2).max(1);
+            drop(weights);
+
+            let make_cfg = |cold: Option<std::path::PathBuf>, salt: &str| EngineConfig {
+                context: 512,
+                queue_capacity: 8,
+                max_concurrency: 2,
+                ignore_model_generation_config: true,
+                overrides: SamplingOverrides {
+                    temperature: Some(0.0),
+                    ..Default::default()
+                },
+                prefix_cache: Some(PrefixCacheConfig {
+                    page_size: 32,
+                    gdn_chunk: 1,
+                    hot_bytes: 16 * 1024 * 1024,
+                    ttl_ms: 60_000,
+                    admission_total_bytes: 64 * 1024 * 1024,
+                    admission_session_bytes: 64 * 1024 * 1024,
+                    salt: salt.to_string(),
+                    cold_disk_quota: cold.as_ref().map(|_| 32 * 1024 * 1024),
+                    cold_dir: cold,
+                }),
+                speculative: None,
+                disable_ane_accelerate: true,
+                kv_format: KvFormat::Bf16,
+                kv_pool_bytes: None,
+                activation_format: ActivationFormat::Bf16,
+                gpu_keepalive: false,
+                max_images: crate::config::DEFAULT_MAX_IMAGES,
+            };
+
+            let run_one =
+                |resident: &mut dyn Resident, prompt: &str, max_tokens: u32| -> (String, Outcome) {
+                    let mut req = GenerationRequest::from_prompt(prompt);
+                    req.max_tokens = Some(max_tokens);
+                    let cancel = crate::stream::Cancel::new();
+                    let events = Arc::new(crate::stream::EventQueue::new(
+                        crate::engine::EVENT_QUEUE_CAPACITY,
+                        cancel.clone(),
+                    ));
+                    let stream = crate::stream::Stream::new(Arc::clone(&events), cancel.clone());
+                    resident.run(Job {
+                        request: req,
+                        events,
+                        cancel,
+                    });
+                    collect_generation(stream)
+                };
+
+            let prompt = "alpha beta gamma delta epsilon zeta eta theta";
+
+            // 1. ForceResident + cold_dir=Some(...) disables hotset persistence and supports lookahead.
+            let force_cfg = make_cfg(Some(cold_dir.clone()), "m5-force");
+            let (force_text, force_uma) = {
+                let mut res = load_minicpm5_with_pressure_and_options(
+                    &dir,
+                    &force_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::ForceResident)
+                        .with_disable_speculative(true),
+                )
+                .expect("load ForceResident minicpm5");
+                let uma = res.planned_uma_bytes().expect("planned UMA");
+                let (text, _) = run_one(res.as_mut(), prompt, 8);
+                (text, uma)
+            };
+            // ForceResident must never create any expert-hotset.json under cold_dir.
+            let any_hotset_under_cold = std::fs::read_dir(&cold_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.path().join(EXPERT_HOTSET_FILENAME).exists());
+            assert!(
+                !any_hotset_under_cold && !cold_dir.join(EXPERT_HOTSET_FILENAME).exists(),
+                "ForceResident must never create expert-hotset.json"
+            );
+
+            // 2. Auto + auto_expert_pool_cap_bytes + cold_dir=None:
+            //    Unpromoted streamed model must safely bypass deferred GPU lookahead and match ForceResident 100.0%.
+            let no_cold_cfg = make_cfg(None, "m5-nocold");
+            {
+                let mut res = load_minicpm5_with_pressure_and_options(
+                    &dir,
+                    &no_cold_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::Auto)
+                        .with_auto_expert_pool_cap_bytes(Some(tight_cap))
+                        .with_disable_speculative(true),
+                )
+                .expect("load Auto-capped minicpm5");
+                let capped_uma = res.planned_uma_bytes().expect("planned UMA");
+                assert!(
+                    capped_uma > 0 && force_uma > 0,
+                    "planned UMA must be reported for both ForceResident ({force_uma}) and Auto-capped ({capped_uma})"
+                );
+                let (text, _) = run_one(res.as_mut(), prompt, 8);
+                assert_eq!(
+                    text, force_text,
+                    "unpromoted streamed MiniCPM5 decode must match ForceResident 100.0%"
+                );
+            }
+
+            // 3. Auto + auto_expert_pool_cap_bytes + cold_dir=Some(...) with seeded v2 hotset:
+            //    Loads v2 profile at startup, prewarms, matches ForceResident 100.0%, and saves v2 on Drop.
+            let cold_v2_dir = dir.join("cold_v2");
+            let v2_cfg = make_cfg(Some(cold_v2_dir.clone()), "m5-v2");
+            let seeded = ExpertHotsetProfile {
+                version: EXPERT_HOTSET_VERSION,
+                weights_digest: weights_digest.clone(),
+                num_layers: moe_layers,
+                num_experts,
+                layers: (0..moe_layers)
+                    .map(|l| LayerHotset {
+                        layer: l,
+                        hot_experts: (0..num_experts as u32).take(top_k).collect(),
+                        sorted_mass: vec![(top_k as f32) / (num_experts as f32); num_experts],
+                    })
+                    .collect(),
+            };
+            seeded
+                .save_atomic(&cold_v2_dir.join(EXPERT_HOTSET_FILENAME))
+                .expect("seed v2 hotset");
+
+            {
+                let mut res = load_minicpm5_with_pressure_and_options(
+                    &dir,
+                    &v2_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::Auto)
+                        .with_auto_expert_pool_cap_bytes(Some(tight_cap))
+                        .with_disable_speculative(true),
+                )
+                .expect("load seeded v2 minicpm5");
+                let (text, out0) = run_one(res.as_mut(), prompt, 8);
+                assert_eq!(
+                    text, force_text,
+                    "prewarmed streamed MiniCPM5 must match ForceResident 100.0%"
+                );
+                // Process >= MIN_EXPERT_HOTSET_TOKENS (4096) uncached routed tokens so
+                // Drop persists v2 expert-hotset.json atomically.
+                let mut routed = out0
+                    .prompt_tokens
+                    .saturating_sub(out0.cached_tokens)
+                    .saturating_add(out0.generated_tokens);
+                let mut batch_idx = 0usize;
+                while routed < 4_200 {
+                    let unique_prompt = format!(
+                        "m5_hotset_batch_{batch_idx}_ {}",
+                        "alpha beta gamma delta ".repeat(15)
+                    );
+                    let (_, out) = run_one(res.as_mut(), &unique_prompt, 1);
+                    routed = routed.saturating_add(
+                        out.prompt_tokens
+                            .saturating_sub(out.cached_tokens)
+                            .saturating_add(out.generated_tokens),
+                    );
+                    batch_idx += 1;
+                }
+            }
+
+            let persisted_path = std::fs::read_dir(&cold_v2_dir)
+                .expect("read cold_v2_dir")
+                .flatten()
+                .map(|e| e.path().join(EXPERT_HOTSET_FILENAME))
+                .find(|p| p.is_file())
+                .expect("Drop must persist scoped expert-hotset.json");
+            let reloaded = ExpertHotsetProfile::load_validated_with_top_k(
+                &persisted_path,
+                &weights_digest,
+                moe_layers,
+                num_experts,
+                top_k,
+            )
+            .expect("persisted v2 hotset must reload cleanly");
+            assert_eq!(reloaded.version, EXPERT_HOTSET_VERSION);
+            assert!(
+                reloaded
+                    .layers
+                    .iter()
+                    .all(|l| l.sorted_mass.len() == num_experts),
+                "persisted v2 hotset must include full sorted_mass"
+            );
+
+            // 4. Unconstrained Auto (Identity-Slot) with seeded full hotset promotes in-place
+            //    and dynamically re-enables 1-step async GPU lookahead decode with 100.0% parity!
+            let promo_cold_dir = dir.join("cold_promo");
+            let promo_cfg = make_cfg(Some(promo_cold_dir.clone()), "m5-promo");
+            let full_seed = ExpertHotsetProfile {
+                version: EXPERT_HOTSET_VERSION,
+                weights_digest,
+                num_layers: moe_layers,
+                num_experts,
+                layers: (0..moe_layers)
+                    .map(|l| LayerHotset {
+                        layer: l,
+                        hot_experts: (0..num_experts as u32).collect(),
+                        sorted_mass: vec![(top_k as f32) / (num_experts as f32); num_experts],
+                    })
+                    .collect(),
+            };
+            full_seed
+                .save_atomic(&promo_cold_dir.join(EXPERT_HOTSET_FILENAME))
+                .expect("seed full promotion hotset");
+            {
+                let mut res = load_minicpm5_with_pressure_and_options(
+                    &dir,
+                    &promo_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::Auto)
+                        .with_disable_speculative(true),
+                )
+                .expect("load promoted Auto minicpm5");
+                let (text, _) = run_one(res.as_mut(), prompt, 8);
+                assert_eq!(
+                    text, force_text,
+                    "promoted Identity-Slot MiniCPM5 lookahead decode must match ForceResident 100.0%"
+                );
+            }
+
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

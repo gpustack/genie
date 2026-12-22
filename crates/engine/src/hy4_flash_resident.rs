@@ -21,7 +21,6 @@ use cache::cold::{
 };
 use cache::page::{Page, PageRef};
 use cache::Namespace;
-use hy4_flash::model::{ExpertHotsetProfile, ExpertHotsetTracker, EXPERT_HOTSET_FILENAME};
 use hy4_flash::{
     build_hy4_mrope_positions, discover_dfly2_dir, expand_image_placeholders,
     prepare_encoded_image, Dfly2Discovery, Dfly2DraftOptions, Dfly2DraftTree, Dfly2Drafter,
@@ -38,9 +37,13 @@ use serde_json::{json, Value as JsonValue};
 use spec::gate::{DeviceReport, GateBytes, MemoryGate, SPEC_FORCE_ENV};
 use spec::verify_budget::{LaneVerifyInput, VerifyBudget, VerifyBudgetConfig, VerifyCostRegime};
 
-use crate::config::{EngineConfig, EngineOpenOptions};
+use crate::config::{EngineConfig, EngineOpenOptions, ExpertResidencyPolicy};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
+use crate::expert_hotset::{
+    init_hotset_tracker_and_prewarm, load_startup_hotset_profile, maybe_save_hotset,
+    ExpertHotsetTracker,
+};
 use crate::info::EngineInfo;
 use crate::memory_guard::{MemoryGuard, MemoryPressureSource};
 use crate::prefix_cache::{cold_refusal_is_ordinary, PrefixCacheConfig};
@@ -1827,6 +1830,7 @@ pub(crate) struct Hy4FlashResident {
     free_samplers: Vec<Sampler>,
     prefix_cache: Option<Mutex<Hy4PrefixCache>>,
     expert_hotset: Option<ExpertHotsetTracker>,
+    planned_uma_bytes: u64,
     memory_guard: MemoryGuard,
     eos: BTreeSet<u32>,
     mask_eos_on_ignore_eos: bool,
@@ -1920,6 +1924,37 @@ pub(crate) fn load_hy4_flash_resident(
         .unwrap_or_default();
     let thinking_boundary = ThinkingBoundary::from_hy4_flash(open_id, close_id, close_inject);
 
+    let model_key = format!("hy4_flash/{}", hy4_cfg.text.num_hidden_layers);
+    let weights_key = derive_hy4_weights_key(directory, None);
+    let moe_layer_count = hy4_cfg
+        .text
+        .mlp_layer_types
+        .iter()
+        .filter(|t| t.as_str() == "sparse")
+        .count();
+    let startup_hotset = if !matches!(
+        options.expert_residency,
+        ExpertResidencyPolicy::ForceResident
+    ) {
+        config.prefix_cache.as_ref().and_then(|pcfg| {
+            let base_root = pcfg.cold_dir.as_deref()?;
+            let layout_tag = hy4_layout_tag(&hy4_cfg, pcfg.page_size);
+            let ns = Namespace::new(&model_key, &weights_key, &layout_tag).with_salt(&pcfg.salt);
+            let scoped_root = base_root.join(NamespaceDigest::of(&ns).as_hex());
+            load_startup_hotset_profile(
+                options.expert_residency,
+                Some(base_root),
+                std::slice::from_ref(&scoped_root),
+                &weights_key,
+                moe_layer_count,
+                hy4_cfg.text.n_routed_experts,
+                hy4_cfg.text.num_experts_per_tok,
+            )
+        })
+    } else {
+        None
+    };
+
     let max_lanes = config
         .max_concurrency
         .clamp(1, metal::nn::loop_ops::MAX_MOE_INDIRECT_GEMV_TOKENS);
@@ -1936,6 +1971,8 @@ pub(crate) fn load_hy4_flash_resident(
             .with_extra_kernels(&extra_kernels)
             .with_compute_identity(false)
             .with_residency_policy(options.expert_residency)
+            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+            .with_hotset_profile(startup_hotset.as_ref())
             .with_disable_async_schedule(options.disable_async_schedule),
     )
     .map_err(|err| match err {
@@ -1976,8 +2013,11 @@ pub(crate) fn load_hy4_flash_resident(
             .map_err(|err| EngineError::Device(err.to_string()))?;
     }
 
-    let model_key = format!("hy4_flash/{}", hy4_cfg.text.num_hidden_layers);
-    let weights_key = derive_hy4_weights_key(directory, weight_identity);
+    let weights_key = if let Some(id) = weight_identity.filter(|s| !s.is_empty()) {
+        id
+    } else {
+        weights_key
+    };
     let working_set =
         usize::try_from(model.device().recommended_max_working_set_bytes()).unwrap_or(usize::MAX);
     let resident_bytes = model
@@ -2065,32 +2105,27 @@ pub(crate) fn load_hy4_flash_resident(
             .cold_root()
             .map(Path::to_path_buf)
     });
-    let expert_hotset = if model.is_expert_streamed() {
-        cold_root.as_ref().map(|root| {
-            let path = root.join(EXPERT_HOTSET_FILENAME);
-            if let Some((num_layers, num_experts)) = model.expert_hotset_geometry() {
-                if let Some(profile) = ExpertHotsetProfile::load_validated(
-                    &path,
-                    &weights_key,
-                    num_layers,
-                    num_experts,
-                ) {
-                    let count = model.prewarm_expert_hotset(&profile);
-                    if count > 0 {
-                        metal::log_debug!(
-                            metal::log::LogDomain::Metal,
-                            model = hy4_flash::MODEL_TYPE,
-                            "expert-hotset: prewarmed {count} experts from {}",
-                            path.display()
-                        );
-                    }
-                }
-            }
-            ExpertHotsetTracker::new(path, weights_key.clone())
-        })
-    } else {
-        None
-    };
+    let expert_hotset = init_hotset_tracker_and_prewarm(
+        hy4_flash::MODEL_TYPE,
+        model.is_expert_streamed(),
+        options.expert_residency,
+        cold_root.as_deref(),
+        &weights_key,
+        model
+            .expert_hotset_geometry()
+            .map(|(l, e)| (l, e, hy4_cfg.text.num_experts_per_tok)),
+        startup_hotset.as_ref(),
+        |profile| model.prewarm_expert_hotset(profile),
+    );
+    let dfly_bytes = spec_rt
+        .as_ref()
+        .map_or(0u64, |rt| rt.drafter.resident_weight_bytes() as u64);
+    let hot_prefix_budget = config.prefix_cache.as_ref().map_or(0u64, |pcfg| {
+        resolve_hy4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64
+    });
+    let planned_uma_bytes = (resident_bytes as u64)
+        .saturating_add(dfly_bytes)
+        .saturating_add(hot_prefix_budget);
 
     let cold_tier_summary = cold_root.as_ref().map(|p| p.display().to_string());
     let prefix_cache_summary = match &config.prefix_cache {
@@ -2138,6 +2173,7 @@ pub(crate) fn load_hy4_flash_resident(
         free_samplers: vec![initial_sampler],
         prefix_cache,
         expert_hotset,
+        planned_uma_bytes,
         memory_guard: MemoryGuard::new(pressure),
         eos,
         mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
@@ -2907,21 +2943,15 @@ impl Hy4FlashResident {
     }
 
     fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
-        let Some(tracker) = self.expert_hotset.as_mut() else {
-            return;
-        };
         let routed_tokens = self.model.expert_hotset_routed_tokens();
         let model = &self.model;
-        if let Err(err) = tracker.maybe_save(routed_tokens, force_shutdown, |digest, min_tokens| {
-            model.export_expert_hotset(digest, min_tokens)
-        }) {
-            metal::log_warn!(
-                metal::log::LogDomain::Metal,
-                model = hy4_flash::MODEL_TYPE,
-                "failed to save expert hotset '{}': {err}",
-                tracker.path().display()
-            );
-        }
+        maybe_save_hotset(
+            &mut self.expert_hotset,
+            hy4_flash::MODEL_TYPE,
+            routed_tokens,
+            force_shutdown,
+            |digest, min_tokens| model.export_expert_hotset(digest, min_tokens),
+        );
     }
 
     fn lane_max_spec_proposals(&self, lane: &ActiveHy4Lane, cap: usize) -> usize {
@@ -3547,6 +3577,10 @@ impl Drop for Hy4FlashResident {
 impl Resident for Hy4FlashResident {
     fn info(&self) -> EngineInfo {
         self.info.clone()
+    }
+
+    fn planned_uma_bytes(&self) -> Option<u64> {
+        Some(self.planned_uma_bytes)
     }
 
     fn is_lpm_enabled(&self) -> bool {
