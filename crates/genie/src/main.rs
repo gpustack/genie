@@ -6174,7 +6174,6 @@ impl registry::ModelLoader for RealModelLoader {
         &self,
         _served_model_name: &str,
         arguments: &[String],
-        _prepare_ctx: registry::PrepareContext,
     ) -> Result<registry::ValidatedModelSpec, String> {
         let options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         validate_model_serve_options(&options, &env_lookup, true)?;
@@ -6288,7 +6287,6 @@ impl registry::ModelLoader for RealModelLoader {
         &self,
         _served_model_name: &str,
         arguments: &[String],
-        _prepare_ctx: registry::PrepareContext,
     ) -> Result<registry::PreparedModel, String> {
         let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         let Some(model_source) = options.model.clone() else {
@@ -11069,7 +11067,6 @@ mod tests {
             &loader,
             "cyber-frost",
             &arguments(&["--model", dir.to_str().unwrap()]),
-            registry::PrepareContext::default(),
         )
         .expect("RealModelLoader::validate accepts bundled dflash2/");
         assert!(validated.default_context.unwrap() > 0);

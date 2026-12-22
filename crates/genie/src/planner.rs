@@ -1363,7 +1363,6 @@ pub fn plan_runtime(
     // `GENIE_EXPERT_CACHE_BYTES` caps), ModelManager keeps both resident;
     // when two large models exceed safe UMA, ModelManager evicts the idle
     // model cleanly so the active model retains full context and W=1 speed.
-    let n_eff = 1usize;
     let moe_bounds = MoeGeometryBounds::from_model(model);
     let is_auto_streamed =
         moe_bounds.is_some() && matches!(constraints.expert_residency, ExpertResidencyPolicy::Auto);
@@ -1439,7 +1438,6 @@ pub fn plan_runtime(
                 phase1_budget,
                 safe_budget,
                 anon_ceil,
-                n_eff,
                 max_cap,
                 target_context,
             ),
@@ -1563,19 +1561,14 @@ pub fn plan_runtime(
             let b_sustain_final =
                 bounds.sustain_bytes(model, drafter_weight_bytes, constraints, concurrency);
             let routed_plus_staging = bounds.routed_plus_staging_bytes();
-            let phase2_non_moe = if n_eff >= 2 {
-                non_moe_runtime_bytes.saturating_add(SCRATCH_RESERVE_BYTES)
-            } else {
-                non_moe_runtime_bytes
-            };
             match blocks::post_context_auto_pool_budget_bytes(
                 usize::try_from(safe_budget).unwrap_or(usize::MAX),
                 usize::try_from(anon_ceil).unwrap_or(usize::MAX),
-                usize::try_from(phase2_non_moe).unwrap_or(usize::MAX),
+                usize::try_from(non_moe_runtime_bytes).unwrap_or(usize::MAX),
                 usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX),
                 usize::try_from(b_sustain_final).unwrap_or(usize::MAX),
                 usize::try_from(routed_plus_staging).unwrap_or(usize::MAX),
-                n_eff,
+                1,
             ) {
                 Some(target) => {
                     let pool_u64 = target as u64;
@@ -1626,7 +1619,6 @@ pub fn plan_runtime(
         constraints.speculative_disabled,
         constraints.mode,
         effective_lookup_window,
-        n_eff,
     );
     let estimated_peak_uma_bytes = estimate_peak_uma_bytes(
         model,
@@ -1685,15 +1677,6 @@ pub fn plan_runtime(
                 rationale.push(format!(
                     "Default-lazy MoE streaming (Identity-Slot full capacity {}; promotes in-place to FullResident once populated)",
                     hub::format_bytes(pool_bytes),
-                ));
-            } else if n_eff >= 2
-                && matches!(constraints.expert_residency, ExpertResidencyPolicy::Auto)
-            {
-                rationale.push(format!(
-                    "Default-lazy MoE streaming capped at {} / {} routed experts for {}-model co-residency (within 60% anon VM ceiling)",
-                    hub::format_bytes(pool_bytes),
-                    hub::format_bytes(bounds.routed_expert_bytes),
-                    n_eff,
                 ));
             } else {
                 rationale.push(format!(
@@ -1826,19 +1809,14 @@ pub fn plan_runtime(
                         constraints.mode,
                         effective_lookup_window,
                     );
-                    let cell_phase2_non_moe = if n_eff >= 2 {
-                        cell_non_moe.saturating_add(SCRATCH_RESERVE_BYTES)
-                    } else {
-                        cell_non_moe
-                    };
                     let cell_pool = blocks::post_context_auto_pool_budget_bytes(
                         usize::try_from(safe_budget).unwrap_or(usize::MAX),
                         usize::try_from(anon_ceil).unwrap_or(usize::MAX),
-                        usize::try_from(cell_phase2_non_moe).unwrap_or(usize::MAX),
+                        usize::try_from(cell_non_moe).unwrap_or(usize::MAX),
                         usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX),
                         usize::try_from(b_sustain).unwrap_or(usize::MAX),
                         usize::try_from(bounds.routed_plus_staging_bytes()).unwrap_or(usize::MAX),
-                        n_eff,
+                        1,
                     )
                     .map(|p| p as u64)
                     .unwrap_or(bounds.moe_min_bytes);
@@ -1977,7 +1955,6 @@ fn solve_auto_moe_joint(
     phase1_budget: u64,
     safe_budget: u64,
     anon_ceil: u64,
-    n_eff: usize,
     max_cap: usize,
     target_context: usize,
 ) -> (KvFormat, CachedStateFormat, ActivationFormat, usize, usize) {
@@ -2029,20 +2006,15 @@ fn solve_auto_moe_joint(
             constraints.mode,
             effective_lookup_window,
         );
-        let phase2_non_moe = if n_eff >= 2 {
-            non_moe.saturating_add(SCRATCH_RESERVE_BYTES)
-        } else {
-            non_moe
-        };
         let b_sustain = bounds.sustain_bytes(model, drafter_weight_bytes, constraints, conc);
         let pool_opt = blocks::post_context_auto_pool_budget_bytes(
             safe_usize,
             anon_usize,
-            usize::try_from(phase2_non_moe).unwrap_or(usize::MAX),
+            usize::try_from(non_moe).unwrap_or(usize::MAX),
             moe_min_usize,
             usize::try_from(b_sustain).unwrap_or(usize::MAX),
             routed_usize,
-            n_eff,
+            1,
         );
         let (pool_u64, pool_fits) = match pool_opt {
             Some(p) => (p as u64, true),
@@ -2913,14 +2885,8 @@ fn compute_prefix_cache_budget(
     speculative_disabled: bool,
     mode: PlannerMode,
     lookup_window_tokens: usize,
-    co_resident_models: usize,
 ) -> u64 {
-    let n_eff = co_resident_models.max(1) as u64;
-    let safe_budget = if n_eff >= 2 {
-        (host.safe_budget_bytes() / n_eff).saturating_sub(SCRATCH_RESERVE_BYTES)
-    } else {
-        host.safe_budget_bytes()
-    };
+    let safe_budget = host.safe_budget_bytes();
     let live_state_bytes = live_state_lanes(model.kind, concurrency)
         .saturating_mul(model.gdn_layers as u64)
         .saturating_mul(model.state_bytes_per_layer(kv_format));

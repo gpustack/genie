@@ -257,23 +257,6 @@ pub struct LoadedModelHandle {
     pub estimated_uma_bytes: u64,
 }
 
-/// Co-residency scheduling context passed to [`ModelLoader::validate`] and
-/// [`ModelLoader::prepare`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrepareContext {
-    pub max_loaded_models: MaxLoadedModels,
-    pub attached_model_count: usize,
-}
-
-impl Default for PrepareContext {
-    fn default() -> Self {
-        Self {
-            max_loaded_models: MaxLoadedModels::Fixed(1),
-            attached_model_count: 1,
-        }
-    }
-}
-
 /// Model validation, preparation/download, and Metal loading seam.
 ///
 /// Production code implements this using `hub::download_hf_specs_async` and
@@ -285,7 +268,6 @@ pub trait ModelLoader: Send + Sync {
         &self,
         served_model_name: &str,
         arguments: &[String],
-        prepare_ctx: PrepareContext,
     ) -> Result<ValidatedModelSpec, String>;
 
     /// Ensure model weights are locally available (downloading HF repos if needed)
@@ -294,7 +276,6 @@ pub trait ModelLoader: Send + Sync {
         &self,
         served_model_name: &str,
         arguments: &[String],
-        prepare_ctx: PrepareContext,
     ) -> Result<PreparedModel, String>;
 }
 
@@ -994,12 +975,8 @@ impl ModelManager {
 
         if let Some(ref reg_path) = config.registry_path {
             let persisted = load_persisted_registry(reg_path)?;
-            let validate_ctx = PrepareContext {
-                max_loaded_models: config.max_loaded_models,
-                attached_model_count: persisted.len().max(1),
-            };
             for spec in persisted {
-                match loader.validate(&spec.served_model_name, &spec.arguments, validate_ctx) {
+                match loader.validate(&spec.served_model_name, &spec.arguments) {
                     Ok(valid) => {
                         let idle_timeout = valid
                             .idle_timeout_override
@@ -1147,7 +1124,7 @@ impl ModelManager {
         }
 
         // Fast conflict check and co-residency context snapshot before validation/draining.
-        let validate_ctx = {
+        {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutting_down {
                 return Err(ControlError::overloaded("server is shutting down"));
@@ -1157,20 +1134,11 @@ impl ModelManager {
                     "model '{name}' is already attached (pass --replace to overwrite)"
                 )));
             }
-            let attached_after = if guard.slots.contains_key(&name) {
-                guard.slots.len()
-            } else {
-                guard.slots.len().saturating_add(1)
-            };
-            PrepareContext {
-                max_loaded_models: self.config.max_loaded_models,
-                attached_model_count: attached_after.max(1),
-            }
-        };
+        }
 
         let valid = self
             .loader
-            .validate(&name, &request.arguments, validate_ctx)
+            .validate(&name, &request.arguments)
             .map_err(ControlError::bad_request)?;
         let idle_timeout = valid
             .idle_timeout_override
@@ -2067,7 +2035,7 @@ impl ModelManager {
         // Step 2: Wait in our model's queue until either cohort-admitted or elected as
         // the wake leader for this sleeping model.
         loop {
-            let (wake_job, prepare_ctx) = {
+            let wake_job = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.shutting_down {
                     return Err(ResolveModelError::ShuttingDown);
@@ -2149,16 +2117,6 @@ impl ModelManager {
                     && is_front
                     && guard.scheduled_wake.as_deref() == Some(model_id)
                 {
-                    let attached_model_count = guard
-                        .slots
-                        .values()
-                        .filter(|s| !s.pending_removal)
-                        .count()
-                        .max(1);
-                    let prepare_ctx = PrepareContext {
-                        max_loaded_models: self.config.max_loaded_models,
-                        attached_model_count,
-                    };
                     let slot = guard
                         .slots
                         .get_mut(model_id)
@@ -2168,7 +2126,7 @@ impl ModelManager {
                     let args = slot.spec.arguments.clone();
                     guard.recompute_cold_waiting();
                     self.cv.notify_all();
-                    (args, prepare_ctx)
+                    args
                 } else {
                     let (_guard, _) = self
                         .cv
@@ -2191,7 +2149,7 @@ impl ModelManager {
             );
 
             // Step 3: Prepare / download weights and estimate physical UMA footprint.
-            let prepared = match self.loader.prepare(model_id, &wake_job, prepare_ctx) {
+            let prepared = match self.loader.prepare(model_id, &wake_job) {
                 Ok(p) => p,
                 Err(err) => {
                     self.mark_wake_failed(model_id, my_gen, &err);
@@ -2575,7 +2533,6 @@ mod tests {
             &self,
             served_model_name: &str,
             arguments: &[String],
-            _prepare_ctx: PrepareContext,
         ) -> Result<ValidatedModelSpec, String> {
             if arguments.is_empty() {
                 return Err("missing model arguments".to_string());
@@ -2612,7 +2569,6 @@ mod tests {
             &self,
             served_model_name: &str,
             _arguments: &[String],
-            _prepare_ctx: PrepareContext,
         ) -> Result<PreparedModel, String> {
             let bytes = self
                 .uma_by_name
@@ -3878,7 +3834,6 @@ mod tests {
                 &self,
                 _served_model_name: &str,
                 arguments: &[String],
-                _prepare_ctx: PrepareContext,
             ) -> Result<ValidatedModelSpec, String> {
                 Ok(ValidatedModelSpec {
                     source_label: arguments.join(" "),
@@ -3895,7 +3850,6 @@ mod tests {
                 &self,
                 _served_model_name: &str,
                 _arguments: &[String],
-                _prepare_ctx: PrepareContext,
             ) -> Result<PreparedModel, String> {
                 let max_images = self.max_images;
                 Ok(PreparedModel {
@@ -4256,7 +4210,6 @@ mod tests {
 
         struct SeenPrepareRecord {
             name: String,
-            ctx: PrepareContext,
             cap: Option<usize>,
             peak_uma_bytes: u64,
         }
@@ -4265,8 +4218,8 @@ mod tests {
             host: HostProfile,
             qwen4: ModelProfile,
             clef2: ModelProfile,
-            seen_validate_ctxs: Mutex<Vec<(String, PrepareContext, usize, usize)>>,
-            seen_ctxs: Mutex<Vec<SeenPrepareRecord>>,
+            seen_validate_plans: Mutex<Vec<(String, usize, usize)>>,
+            seen_prepares: Mutex<Vec<SeenPrepareRecord>>,
             shutdowns: Arc<AtomicUsize>,
         }
 
@@ -4275,7 +4228,6 @@ mod tests {
                 &self,
                 served_model_name: &str,
                 _arguments: &[String],
-                prepare_ctx: PrepareContext,
             ) -> Result<ValidatedModelSpec, String> {
                 let profile = if served_model_name == "clef2" {
                     &self.clef2
@@ -4286,9 +4238,8 @@ mod tests {
                 // real zero-config `genie serve --max-loaded-models 2|auto` + `genie attach`.
                 let constraints = PlannerConstraints::default();
                 let plan = plan_runtime(&self.host, profile, &constraints);
-                self.seen_validate_ctxs.lock().unwrap().push((
+                self.seen_validate_plans.lock().unwrap().push((
                     served_model_name.to_string(),
-                    prepare_ctx,
                     plan.context,
                     plan.concurrency,
                 ));
@@ -4307,7 +4258,6 @@ mod tests {
                 &self,
                 served_model_name: &str,
                 _arguments: &[String],
-                prepare_ctx: PrepareContext,
             ) -> Result<PreparedModel, String> {
                 let profile = if served_model_name == "clef2" {
                     &self.clef2
@@ -4317,9 +4267,8 @@ mod tests {
                 // Default PlannerConstraints (`context: None, concurrency: None`): zero overrides.
                 let constraints = PlannerConstraints::default();
                 let plan = plan_runtime(&self.host, profile, &constraints);
-                self.seen_ctxs.lock().unwrap().push(SeenPrepareRecord {
+                self.seen_prepares.lock().unwrap().push(SeenPrepareRecord {
                     name: served_model_name.to_string(),
-                    ctx: prepare_ctx,
                     cap: plan.auto_expert_pool_cap_bytes,
                     peak_uma_bytes: plan.estimated_peak_uma_bytes,
                 });
@@ -4361,8 +4310,8 @@ mod tests {
                 host: host_64g.clone(),
                 qwen4: qwen4_profile.clone(),
                 clef2: clef2_profile.clone(),
-                seen_validate_ctxs: Mutex::new(Vec::new()),
-                seen_ctxs: Mutex::new(Vec::new()),
+                seen_validate_plans: Mutex::new(Vec::new()),
+                seen_prepares: Mutex::new(Vec::new()),
                 shutdowns: Arc::clone(&shutdowns),
             });
             let mgr = ModelManager::new(
@@ -4391,14 +4340,10 @@ mod tests {
                 .expect("attach sleeping model");
             }
 
-            // Confirm `validate` received `PrepareContext` (2nd attach sees attached_model_count == 2).
+            // Confirm `validate` planned both attached models.
             {
-                let v_ctxs = loader.seen_validate_ctxs.lock().unwrap();
-                assert_eq!(v_ctxs.len(), 2);
-                assert_eq!(v_ctxs[0].1.max_loaded_models, mode);
-                assert_eq!(v_ctxs[0].1.attached_model_count, 1);
-                assert_eq!(v_ctxs[1].1.max_loaded_models, mode);
-                assert_eq!(v_ctxs[1].1.attached_model_count, 2);
+                let v_plans = loader.seen_validate_plans.lock().unwrap();
+                assert_eq!(v_plans.len(), 2);
             }
 
             // Wake qwen4, then wake clef2 while qwen4 is resident.
@@ -4446,12 +4391,10 @@ mod tests {
                 host_64g.safe_budget_bytes()
             );
 
-            // Confirm PrepareContext propagated exact mode, count, and full Identity-Slot cap.
-            let seen = loader.seen_ctxs.lock().unwrap();
+            // Confirm both models planned full single-model Identity-Slot capacity.
+            let seen = loader.seen_prepares.lock().unwrap();
             assert_eq!(seen.len(), 2);
             for rec in seen.iter() {
-                assert_eq!(rec.ctx.max_loaded_models, mode);
-                assert_eq!(rec.ctx.attached_model_count, 2);
                 assert!(rec.peak_uma_bytes <= host_64g.safe_budget_bytes());
                 let cap_bytes = rec
                     .cap
@@ -4466,14 +4409,14 @@ mod tests {
             // Confirm sleeping `validate` metadata for the 2nd attached model (`clef2`) matches
             // its post-wake `prepare` `(context, concurrency)` identically.
             {
-                let v_ctxs = loader.seen_validate_ctxs.lock().unwrap();
+                let v_plans = loader.seen_validate_plans.lock().unwrap();
                 let clef2_status = status
                     .models
                     .iter()
                     .find(|m| m.served_model_name == "clef2")
                     .unwrap();
-                assert_eq!(v_ctxs[1].2, clef2_status.context.unwrap());
-                assert_eq!(v_ctxs[1].3, clef2_status.max_concurrency);
+                assert_eq!(v_plans[1].1, clef2_status.context.unwrap());
+                assert_eq!(v_plans[1].2, clef2_status.max_concurrency);
             }
 
             mgr.shutdown_all();
