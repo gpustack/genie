@@ -978,6 +978,7 @@ fn pytorch_bf16_oracle_parity_ar_preview_and_low_confidence() {
         CloverRuntimeOptions {
             kv_format: KvFormat::Fp32,
             activation_format: ActivationFormat::Fp32,
+            expert_residency: ExpertResidencyPolicy::ForceResident,
             ..CloverRuntimeOptions::default()
         },
     )
@@ -1470,6 +1471,7 @@ fn self_speculative_exact_matches_ar_single_and_batched_lanes() {
         &weights,
         CloverRuntimeOptions {
             activation_format: ActivationFormat::Fp32,
+            expert_residency: ExpertResidencyPolicy::ForceResident,
             ..CloverRuntimeOptions::default()
         },
     )
@@ -1717,6 +1719,7 @@ fn chunked_prefill_matches_full_prefill_and_m1_ar() {
             CloverRuntimeOptions {
                 kv_format,
                 activation_format: ActivationFormat::Fp32,
+                expert_residency: ExpertResidencyPolicy::ForceResident,
                 ..CloverRuntimeOptions::default()
             },
         )
@@ -1835,13 +1838,17 @@ fn streamed_moe_slot_pool_matches_resident_100_percent() {
         let stream_specs = weights.moe_stream_specs().unwrap();
         let top_k = weights.config().num_experts_per_tok;
         let num_layers = weights.config().num_hidden_layers;
-        // Budget strictly enough for `top_k` slots/layer + shared split staging so eviction fires every step!
+        let num_experts = weights.config().num_experts;
         let min_pool_bytes: usize = stream_specs
             .iter()
             .map(|s| s.bytes_per_expert * top_k)
             .sum();
-        let staging_bytes = stream_specs[0].bytes_per_expert * top_k;
-        let tight_cap = min_pool_bytes + staging_bytes + 4096;
+        let total_pool_bytes: usize = stream_specs.iter().map(|s| s.total_expert_bytes).sum();
+        // Native SplitAffine/SplitBf16 requires 0 shared staging bytes:
+        // test exact `slots == top_k` floor, `25%`, `50%`, and `Auto` Identity-Slot promotion!
+        let tight_cap = min_pool_bytes;
+        let cap_25 = (total_pool_bytes / 4).max(min_pool_bytes);
+        let cap_50 = (total_pool_bytes / 2).max(min_pool_bytes);
 
         for activation_format in [ActivationFormat::Fp32, ActivationFormat::Bf16] {
             let resident = CloverModel::from_weights(
@@ -1853,6 +1860,94 @@ fn streamed_moe_slot_pool_matches_resident_100_percent() {
                 },
             )
             .unwrap();
+            let auto_lazy = CloverModel::from_weights(
+                &weights,
+                CloverRuntimeOptions {
+                    activation_format,
+                    expert_residency: ExpertResidencyPolicy::Auto,
+                    ..CloverRuntimeOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                auto_lazy.is_moe_streamed(),
+                "{label} ({activation_format:?}): Auto must default to demand-paged lazy streaming"
+            );
+            assert_eq!(
+                auto_lazy.residency_plan().shared_staging_bytes,
+                0,
+                "{label}: native SplitAffine pool must have 0 shared staging bytes"
+            );
+            assert_eq!(
+                auto_lazy.stream_bytes_read(),
+                0,
+                "{label}: Auto open must perform 0 cold expert reads"
+            );
+            assert!(auto_lazy.residency_plan().is_identity_full_capacity());
+            assert!(!auto_lazy.is_fully_promoted_resident());
+
+            // Verify `open_with_auto_pool_cap` honors Auto-only pool cap.
+            let auto_capped = CloverModel::from_weights_with_auto_pool_cap(
+                &weights,
+                CloverRuntimeOptions {
+                    activation_format,
+                    expert_residency: ExpertResidencyPolicy::Auto,
+                    ..CloverRuntimeOptions::default()
+                },
+                Some(cap_50),
+            )
+            .unwrap();
+            assert!(auto_capped.residency_plan().total_pool_bytes <= cap_50);
+            assert_eq!(auto_capped.stream_bytes_read(), 0);
+            drop(auto_capped);
+
+            // Verify v2 `ExpertHotsetProfile` (`sorted_mass`) concave slot distribution flows
+            // into `residency_plan().layer_slots` via `CloverModel::from_weights_with_residency`.
+            if activation_format == ActivationFormat::Bf16 && num_layers >= 2 {
+                let flat_mass = vec![1.0f32 / num_experts as f32; num_experts];
+                let mut sharp_mass = vec![0.001f32; num_experts];
+                sharp_mass[0] = 1.0 - 0.001 * (num_experts.saturating_sub(1) as f32);
+                let skewed_profile = blocks::ExpertHotsetProfile {
+                    version: blocks::EXPERT_HOTSET_VERSION,
+                    weights_digest: "clover-concave-test".to_owned(),
+                    num_layers,
+                    num_experts,
+                    layers: (0..num_layers)
+                        .map(|layer| blocks::LayerHotset {
+                            layer,
+                            hot_experts: (0..num_experts as u32).collect(),
+                            sorted_mass: if layer == 0 {
+                                flat_mass.clone()
+                            } else {
+                                sharp_mass.clone()
+                            },
+                        })
+                        .collect(),
+                };
+                let concave_cap = min_pool_bytes + (total_pool_bytes - min_pool_bytes) / num_layers;
+                let concave_model = CloverModel::from_weights_with_residency(
+                    &weights,
+                    CloverRuntimeOptions {
+                        activation_format,
+                        expert_residency: ExpertResidencyPolicy::CappedBytes(concave_cap),
+                        ..CloverRuntimeOptions::default()
+                    },
+                    None,
+                    Some(&skewed_profile),
+                )
+                .unwrap();
+                let slots = &concave_model.residency_plan().layer_slots;
+                assert_eq!(slots.len(), num_layers);
+                assert!(
+                    slots[0] > slots[1],
+                    "{label}: expected flat layer 0 ({}) > sharp layer 1 ({}) under v2 sorted_mass: {:?}",
+                    slots[0],
+                    slots[1],
+                    slots
+                );
+                drop(concave_model);
+            }
+
             let streamed = CloverModel::from_weights(
                 &weights,
                 CloverRuntimeOptions {
@@ -1866,38 +1961,47 @@ fn streamed_moe_slot_pool_matches_resident_100_percent() {
                 !resident.is_moe_streamed(),
                 "{label} ({activation_format:?}): resident should not stream"
             );
+            assert!(resident.is_fully_promoted_resident());
             assert!(
                 streamed.is_moe_streamed(),
                 "{label} ({activation_format:?}): streamed model must enable MoeSlotPool"
             );
+            assert_eq!(streamed.residency_plan().shared_staging_bytes, 0);
+            assert_eq!(streamed.stream_bytes_read(), 0);
             assert_eq!(streamed.residency_plan().layer_slots.len(), num_layers);
             for &slots in &streamed.residency_plan().layer_slots {
-                assert!(
-                    slots >= top_k && slots < weights.config().num_experts,
-                    "{label} ({activation_format:?}): expected tight streaming slot count in {top_k}..{}, got {slots}",
-                    weights.config().num_experts
+                assert_eq!(
+                    slots, top_k,
+                    "{label} ({activation_format:?}): tight cap should yield exact slots == top_k ({top_k}), got {slots}",
                 );
             }
 
             let prompt: Vec<u32> = (0..19u32).map(|i| (i * 11 + 3) % 240).collect();
             let mut s_res = resident.create_session(512).unwrap();
             let mut s_str = streamed.create_session(512).unwrap();
+            let mut s_auto = auto_lazy.create_session(512).unwrap();
 
-            // 1. Prefill (> 16 rows -> Bucketed GEMM wave vs TensorOps under Bf16).
+            // 1. Prefill (> 16 rows -> Bucketed GEMM wave + L -> L+1 lookahead + FinalPrefillChunk).
             let pf_res = resident
                 .forward_prefill(&mut s_res, &prompt, CloverLogitMode::LastRowPerLane)
                 .unwrap();
             let pf_str = streamed
                 .forward_prefill(&mut s_str, &prompt, CloverLogitMode::LastRowPerLane)
                 .unwrap();
+            let pf_auto = auto_lazy
+                .forward_prefill(&mut s_auto, &prompt, CloverLogitMode::LastRowPerLane)
+                .unwrap();
             assert_eq!(
                 CloverPenaltyState::greedy_argmax(&pf_res),
                 CloverPenaltyState::greedy_argmax(&pf_str),
-                "{label} ({activation_format:?}): prefill greedy mismatch"
+                "{label} ({activation_format:?}): prefill greedy mismatch (slots == top_k)"
+            );
+            assert_eq!(
+                CloverPenaltyState::greedy_argmax(&pf_res),
+                CloverPenaltyState::greedy_argmax(&pf_auto),
+                "{label} ({activation_format:?}): prefill greedy mismatch (Auto identity)"
             );
             if activation_format == ActivationFormat::Fp32 {
-                // `resident(Fp32)` uses FP32-accumulating chunked indirect GEMV while `streamed`
-                // exercises Metal 3 Wave `bucketed_gemm_wave` (`BF16` MMA accumulators).
                 assert!(
                     max_abs_diff(&pf_res, &pf_str) <= 5e-3,
                     "{label}: prefill logit delta {} > 5e-3",
@@ -1905,17 +2009,81 @@ fn streamed_moe_slot_pool_matches_resident_100_percent() {
                 );
             }
 
-            // 2. AR (M = 1 -> Indirect GEMV path).
+            // 2. AR (M = 1 -> Indirect GEMV + 100%-hit shared piggyback + Identity-Slot promotion).
             let mut tok = CloverPenaltyState::greedy_argmax(&pf_res).unwrap();
             for step in 0..4 {
                 let l_res = resident.forward_ar(&mut s_res, tok).unwrap();
                 let l_str = streamed.forward_ar(&mut s_str, tok).unwrap();
+                let l_auto = auto_lazy.forward_ar(&mut s_auto, tok).unwrap();
                 assert_eq!(
                     CloverPenaltyState::greedy_argmax(&l_res),
                     CloverPenaltyState::greedy_argmax(&l_str),
-                    "{label} ({activation_format:?}): AR step {step} mismatch"
+                    "{label} ({activation_format:?}): AR step {step} mismatch (slots == top_k)"
+                );
+                assert_eq!(
+                    CloverPenaltyState::greedy_argmax(&l_res),
+                    CloverPenaltyState::greedy_argmax(&l_auto),
+                    "{label} ({activation_format:?}): AR step {step} mismatch (Auto identity)"
                 );
                 tok = CloverPenaltyState::greedy_argmax(&l_res).unwrap();
+            }
+            assert_eq!(streamed.total_pinned_stream_slots(), 0);
+            assert_eq!(auto_lazy.total_pinned_stream_slots(), 0);
+
+            // Also verify 50% and 25% caps + Hotset v2 export/prewarm under Bf16.
+            if activation_format == ActivationFormat::Bf16 {
+                for (cap_name, cap) in [("50%", cap_50), ("25%", cap_25)] {
+                    let m_cap = CloverModel::from_weights(
+                        &weights,
+                        CloverRuntimeOptions {
+                            activation_format,
+                            expert_residency: ExpertResidencyPolicy::CappedBytes(cap),
+                            ..CloverRuntimeOptions::default()
+                        },
+                    )
+                    .unwrap();
+                    let mut sc = m_cap.create_session(512).unwrap();
+                    let pf_c = m_cap
+                        .forward_prefill(&mut sc, &prompt, CloverLogitMode::LastRowPerLane)
+                        .unwrap();
+                    assert_eq!(
+                        CloverPenaltyState::greedy_argmax(&pf_res),
+                        CloverPenaltyState::greedy_argmax(&pf_c),
+                        "{label} ({cap_name}): prefill greedy mismatch"
+                    );
+                    if cap_name == "50%" {
+                        let hotset = m_cap
+                            .export_expert_hotset("clover-test-digest", 1)
+                            .expect("Hotset v2 exported");
+                        assert_eq!(hotset.version, blocks::EXPERT_HOTSET_VERSION);
+                        assert_eq!(hotset.num_layers, num_layers);
+                        assert_eq!(hotset.num_experts, num_experts);
+                        assert!(hotset
+                            .layers
+                            .iter()
+                            .all(|lh| lh.sorted_mass.len() == num_experts));
+                        let mut m_pre = CloverModel::from_weights(
+                            &weights,
+                            CloverRuntimeOptions {
+                                activation_format,
+                                expert_residency: ExpertResidencyPolicy::CappedBytes(cap),
+                                ..CloverRuntimeOptions::default()
+                            },
+                        )
+                        .unwrap();
+                        let loaded = m_pre.prewarm_expert_hotset(&hotset).unwrap();
+                        assert!(loaded > 0);
+                        let mut sp = m_pre.create_session(512).unwrap();
+                        let pf_p = m_pre
+                            .forward_prefill(&mut sp, &prompt, CloverLogitMode::LastRowPerLane)
+                            .unwrap();
+                        assert_eq!(
+                            CloverPenaltyState::greedy_argmax(&pf_res),
+                            CloverPenaltyState::greedy_argmax(&pf_p),
+                            "{label}: prewarmed Hotset v2 prefill greedy mismatch"
+                        );
+                    }
+                }
             }
 
             // 3. BD-GDN preview with coreset.
@@ -2004,6 +2172,43 @@ fn streamed_moe_slot_pool_matches_resident_100_percent() {
                 o_res.emitted_tokens, o_str.emitted_tokens,
                 "{label} ({activation_format:?}): self-speculative streamed vs resident mismatch"
             );
+            // Also verify mid-forward `IoError` rollback + 0 leaked pins + clean recovery.
+            if activation_format == ActivationFormat::Bf16 {
+                let fault_model = CloverModel::from_weights(
+                    &weights,
+                    CloverRuntimeOptions {
+                        activation_format,
+                        expert_residency: ExpertResidencyPolicy::CappedBytes(tight_cap),
+                        ..CloverRuntimeOptions::default()
+                    },
+                )
+                .unwrap();
+                fault_model.inject_stream_io_fault_after(0);
+                let mut s_fault = fault_model.create_session(512).unwrap();
+                let fault_res = fault_model.forward_prefill(
+                    &mut s_fault,
+                    &prompt,
+                    CloverLogitMode::LastRowPerLane,
+                );
+                assert!(
+                    fault_res.is_err(),
+                    "{label}: injected IoError must fail streamed prefill"
+                );
+                assert_eq!(
+                    fault_model.total_pinned_stream_slots(),
+                    0,
+                    "{label}: mid-forward IoError must release all pins"
+                );
+                let mut s_rec = fault_model.create_session(512).unwrap();
+                let pf_rec = fault_model
+                    .forward_prefill(&mut s_rec, &prompt, CloverLogitMode::LastRowPerLane)
+                    .unwrap();
+                assert_eq!(
+                    CloverPenaltyState::greedy_argmax(&pf_res),
+                    CloverPenaltyState::greedy_argmax(&pf_rec),
+                    "{label}: recovery forward after IoError must match FullResident"
+                );
+            }
         }
     }
 }
@@ -2021,6 +2226,7 @@ fn prefix_cache_snapshot_roundtrip_and_cold_corruption_rejection() {
         CloverRuntimeOptions {
             kv_format: KvFormat::Bf16,
             page_size: 32,
+            expert_residency: ExpertResidencyPolicy::ForceResident,
             ..CloverRuntimeOptions::default()
         },
     )
@@ -2162,6 +2368,7 @@ fn rollback_and_state_leak_negative_control() {
             activation_format: ActivationFormat::Fp32,
             page_size: 16,
             pool_pages: Some(64),
+            expert_residency: ExpertResidencyPolicy::ForceResident,
             ..CloverRuntimeOptions::default()
         },
     )
@@ -2367,11 +2574,19 @@ fn stage7c_multilane_bf16_gpu_draft_verify_and_geometry_parity() {
     let dir = build_real_dim_q4_fixture(0xC107_7C01);
     let weights = CloverWeights::open(dir.path()).unwrap();
 
-    let model_bf16 = CloverModel::from_weights(&weights, CloverRuntimeOptions::default()).unwrap();
+    let model_bf16 = CloverModel::from_weights(
+        &weights,
+        CloverRuntimeOptions {
+            expert_residency: ExpertResidencyPolicy::ForceResident,
+            ..CloverRuntimeOptions::default()
+        },
+    )
+    .unwrap();
     let model_fp32 = CloverModel::from_weights(
         &weights,
         CloverRuntimeOptions {
             activation_format: ActivationFormat::Fp32,
+            expert_residency: ExpertResidencyPolicy::ForceResident,
             ..CloverRuntimeOptions::default()
         },
     )

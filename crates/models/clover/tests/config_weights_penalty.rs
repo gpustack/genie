@@ -1289,13 +1289,15 @@ fn supports_mixed_precision_q4_q5_q6_q8_bf16_f32_and_streaming_experts() {
     assert!(stream_specs[0].bytes_per_expert > 0);
     let plan = weights
         .plan_expert_residency(
-            64 * 1024 * 1024,
-            64 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
             1024 * 1024,
-            64 * 1024,
+            0,
             ExpertResidencyPolicy::Auto,
         )
         .unwrap();
+    assert!(plan.is_identity_full_capacity());
+    assert_eq!(plan.shared_staging_bytes, 0);
     assert_eq!(plan.layer_slots, vec![e, e]);
 
     #[cfg(feature = "device-tests")]

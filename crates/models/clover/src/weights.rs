@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex};
 
 pub use blocks::NormWeightCentering;
 use blocks::{
-    plan_moe_residency, ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, UmaResidencyInputs,
-    UmaResidencyPlan,
+    plan_moe_residency_context_first, ContextFirstResidencyInputs, ExpertHotsetProfile,
+    ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, UmaResidencyPlan,
 };
 use metal::nn::moe_pool::MoeSlotPrecision;
 use metal::nn::{Buffer, Device, GpuError};
@@ -2078,7 +2078,8 @@ impl CloverWeights {
         Ok(specs)
     }
 
-    /// Compute UMA vs NVMe-streamed MoE residency plan via `blocks::plan_moe_residency`.
+    /// Compute Context-First Default-Lazy MoE residency plan via
+    /// `blocks::plan_moe_residency_context_first`.
     pub fn plan_expert_residency(
         &self,
         recommended_max_working_set_bytes: u64,
@@ -2086,6 +2087,31 @@ impl CloverWeights {
         fixed_non_expert_bytes: usize,
         shared_staging_bytes: usize,
         policy: ExpertResidencyPolicy,
+    ) -> Result<UmaResidencyPlan, CloverWeightsError> {
+        self.plan_expert_residency_context_first(
+            recommended_max_working_set_bytes,
+            total_uma_bytes,
+            fixed_non_expert_bytes,
+            shared_staging_bytes,
+            policy,
+            None,
+            None,
+        )
+    }
+
+    /// Compute Context-First Default-Lazy MoE residency plan with an optional
+    /// [`ExpertResidencyPolicy::Auto`]-only pool byte cap and optional v2
+    /// [`ExpertHotsetProfile`] for concave marginal-miss-bytes slot allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_expert_residency_context_first(
+        &self,
+        recommended_max_working_set_bytes: u64,
+        total_uma_bytes: u64,
+        fixed_non_expert_bytes: usize,
+        shared_staging_bytes: usize,
+        policy: ExpertResidencyPolicy,
+        auto_expert_pool_cap_bytes: Option<usize>,
+        hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<UmaResidencyPlan, CloverWeightsError> {
         let stream_specs = self.moe_stream_specs()?;
         let layer_specs: Vec<LayerExpertSpec> = stream_specs
@@ -2097,14 +2123,17 @@ impl CloverWeights {
                 visit_weight: 1,
             })
             .collect();
-        Ok(plan_moe_residency(&UmaResidencyInputs {
+        let inputs = ContextFirstResidencyInputs::new(
             recommended_max_working_set_bytes,
             total_uma_bytes,
             fixed_non_expert_bytes,
             shared_staging_bytes,
             layer_specs,
             policy,
-        })?)
+        )
+        .with_auto_expert_pool_cap_bytes(auto_expert_pool_cap_bytes)
+        .with_hotset_profile(hotset_profile);
+        Ok(plan_moe_residency_context_first(&inputs)?)
     }
 
     /// Resolve a 2D linear module by relative suffix (e.g. `"layers.0.self_attn.q_proj"`).

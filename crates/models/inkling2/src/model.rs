@@ -18,8 +18,9 @@ use blocks::moe::{MoeActivation, MoeError, MoeRouterConfig};
 use blocks::shortconv::{ShortConvError, DEFAULT_SPEC_CAPACITY};
 use blocks::swa::{SwaError, SwaWindowConfig};
 use blocks::{
-    plan_moe_residency, visit_weights_from_schedule, ExpertResidencyMode, ExpertResidencyPolicy,
-    LayerExpertSpec, MoeCacheError, MoeLayerCache, UmaResidencyInputs, UmaResidencyPlan,
+    plan_moe_residency_context_first, visit_weights_from_schedule, ContextFirstResidencyInputs,
+    ExpertResidencyMode, ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache,
+    StepPhase, UmaResidencyPlan,
 };
 pub use blocks::{
     ExpertHotsetProfile, ExpertHotsetTracker, LayerHotset, EXPERT_HOTSET_FILENAME,
@@ -1764,15 +1765,39 @@ impl GpuExpertsBackend {
     }
 }
 
+struct Inkling2PendingPrefetch {
+    layer_idx: usize,
+    submission: IoSubmission,
+    loads: Vec<(u32, u32)>,
+}
+
+const PREFILL_LOOKAHEAD_ENV: &str = "GENIE_MOE_PREFILL_LOOKAHEAD";
+
+fn prefill_lookahead_enabled() -> bool {
+    match std::env::var(PREFILL_LOOKAHEAD_ENV) {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
 struct Inkling2MoeStreamState {
     disk_index: Vec<LayerExpertDiskIndex>,
     transport: AnyIoTransport,
     is_pread: bool,
     pool: MoeSlotPool,
     caches: Vec<MoeLayerCache>,
+    promoted_resident: Vec<bool>,
     stream_ws: MoeStreamWorkspace,
     topk_scratch: Vec<u32>,
+    lookahead_topk_scratch: Vec<u32>,
     pread_interleave_scratch: Vec<u8>,
+    pending_prefetch: Option<Inkling2PendingPrefetch>,
+    gpu_wave_ewma_secs: f64,
     /// Set if a mid-forward GPU drain (`enc.finish()`) fails so subsequent
     /// streamed forwards refuse to evict slots that an un-drained GPU wave may
     /// still be reading.
@@ -1789,7 +1814,50 @@ impl Inkling2MoeStreamState {
         }
     }
 
+    fn drain_pending_prefetch(&mut self) -> Result<(), ModelError> {
+        let Some(pending) = self.pending_prefetch.take() else {
+            return Ok(());
+        };
+        if let Err(err) = pending.submission.wait_until_completed() {
+            if let Some(cache) = self.caches.get_mut(pending.layer_idx) {
+                cache.rollback_unverified_pairs(&pending.loads);
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn drain_and_rollback_pending_prefetch_on_error(&mut self) {
+        if let Some(pending) = self.pending_prefetch.take() {
+            if pending.submission.wait_until_completed().is_err() {
+                if let Some(cache) = self.caches.get_mut(pending.layer_idx) {
+                    cache.rollback_unverified_pairs(&pending.loads);
+                }
+            }
+        }
+    }
+
+    fn try_promote_layer(&mut self, device: &Device, layer_idx: usize) {
+        if self
+            .promoted_resident
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(cache) = self.caches.get(layer_idx) {
+            if cache.is_identity_mode() && cache.is_fully_resident() {
+                if let Some(layer_pool) = self.pool.layer(layer_idx) {
+                    layer_pool.include_in_residency(device);
+                    self.promoted_resident[layer_idx] = true;
+                }
+            }
+        }
+    }
+
     fn release_all_pins_after_drain(&mut self) {
+        self.drain_and_rollback_pending_prefetch_on_error();
         let done = self.pool.fence().completed_epoch();
         for cache in &mut self.caches {
             cache.advance_completed_epoch(done);
@@ -1808,6 +1876,9 @@ impl Inkling2MoeStreamState {
             model = crate::MODEL_TYPE,
             "resetting streamed MoE layer {layer_idx} slot cache after I/O error (completed epoch {done})"
         );
+        if let Some(promoted) = self.promoted_resident.get_mut(layer_idx) {
+            *promoted = false;
+        }
         if let Some(cache) = self.caches.get_mut(layer_idx) {
             if let Ok(mut fresh) = MoeLayerCache::new(cache.num_experts(), cache.slot_count()) {
                 fresh.advance_completed_epoch(done);
@@ -4498,6 +4569,11 @@ pub struct Inkling2OpenOptions<'a> {
     pub residency_policy: ExpertResidencyPolicy,
     /// Additional UMA bytes reserved for speculative drafters or runtime headroom.
     pub extra_reserve_bytes: usize,
+    /// Optional [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap.
+    pub auto_expert_pool_cap_bytes: Option<usize>,
+    /// Optional [`ExpertHotsetProfile`] (v2 `sorted_mass`) for concave marginal-miss-bytes
+    /// slot allocation across MoE layers.
+    pub hotset_profile: Option<&'a ExpertHotsetProfile>,
     #[cfg(all(test, feature = "device-tests"))]
     force_pread_transport: bool,
 }
@@ -4510,6 +4586,8 @@ impl Default for Inkling2OpenOptions<'_> {
             compute_identity: false,
             residency_policy: ExpertResidencyPolicy::Auto,
             extra_reserve_bytes: 0,
+            auto_expert_pool_cap_bytes: None,
+            hotset_profile: None,
             #[cfg(all(test, feature = "device-tests"))]
             force_pread_transport: false,
         }
@@ -4549,6 +4627,22 @@ impl<'a> Inkling2OpenOptions<'a> {
     /// Reserve additional UMA bytes (e.g. for an attached speculative drafter).
     pub const fn with_extra_reserve_bytes(mut self, extra_reserve_bytes: usize) -> Self {
         self.extra_reserve_bytes = extra_reserve_bytes;
+        self
+    }
+
+    /// Set an optional [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap.
+    pub const fn with_auto_expert_pool_cap_bytes(mut self, cap_bytes: Option<usize>) -> Self {
+        self.auto_expert_pool_cap_bytes = cap_bytes;
+        self
+    }
+
+    /// Attach an optional [`ExpertHotsetProfile`] (v2 `sorted_mass`) for concave
+    /// marginal-miss-bytes slot allocation across MoE layers.
+    pub const fn with_hotset_profile(
+        mut self,
+        hotset_profile: Option<&'a ExpertHotsetProfile>,
+    ) -> Self {
+        self.hotset_profile = hotset_profile;
         self
     }
 
@@ -4800,10 +4894,10 @@ impl Inkling2Model {
                 });
                 row_off += rows;
             }
-            let mut enc = if self.moe_stream.is_some() {
-                self.device.encode_plain()?
-            } else {
+            let mut enc = if self.is_fully_promoted_resident() {
                 self.device.encode()?
+            } else {
+                self.device.encode_plain()?
             };
             let encode_res = (|| -> Result<(), ModelError> {
                 self.encode_forward_graph(
@@ -5066,10 +5160,10 @@ impl Inkling2Model {
             // selection and commits immediately (`finish_deferred`) so the GPU starts
             // executing Part 1 while this thread encodes Part 2 (target verify + GPU
             // rejection sampling) in parallel, hiding CPU command-encoding latency.
-            let part1_enc = if self.moe_stream.is_some() {
-                self.device.encode_plain()?
-            } else {
+            let part1_enc = if self.is_fully_promoted_resident() {
                 self.device.encode()?
+            } else {
+                self.device.encode_plain()?
             };
             let part1_res = (|| -> Result<(), ModelError> {
                 if !comp_items.is_empty() {
@@ -5094,10 +5188,10 @@ impl Inkling2Model {
                 }
             };
 
-            let mut enc = if self.moe_stream.is_some() {
-                self.device.encode_plain()?
-            } else {
+            let mut enc = if self.is_fully_promoted_resident() {
                 self.device.encode()?
+            } else {
+                self.device.encode_plain()?
             };
             let encode_res = (|| -> Result<(), ModelError> {
                 encode_pack_relpos_gpu_tree_inputs(
@@ -5557,6 +5651,8 @@ impl Inkling2Model {
             options.kv_config,
             options.residency_policy,
             options.extra_reserve_bytes,
+            options.auto_expert_pool_cap_bytes,
+            options.hotset_profile,
             #[cfg(all(test, feature = "device-tests"))]
             options.force_pread_transport,
         )?;
@@ -5608,11 +5704,14 @@ impl Inkling2Model {
             kv_config,
             residency_policy,
             extra_reserve_bytes,
+            None,
+            None,
             #[cfg(all(test, feature = "device-tests"))]
             false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_weights_with_residency_impl(
         device: Device,
         config: Inkling2Config,
@@ -5620,6 +5719,8 @@ impl Inkling2Model {
         mut kv_config: Inkling2KvConfig,
         residency_policy: ExpertResidencyPolicy,
         extra_reserve_bytes: usize,
+        auto_expert_pool_cap_bytes: Option<usize>,
+        hotset_profile: Option<&ExpertHotsetProfile>,
         #[cfg(all(test, feature = "device-tests"))] force_pread_transport: bool,
     ) -> Result<Self, ModelError> {
         let schedule = config.loop_schedule()?;
@@ -5782,14 +5883,17 @@ impl Inkling2Model {
                 .saturating_mul(4)
                 .max(recommended_max_working_set_bytes)
         });
-        let residency_plan = plan_moe_residency(&UmaResidencyInputs {
+        let residency_inputs = ContextFirstResidencyInputs::new(
             recommended_max_working_set_bytes,
             total_uma_bytes,
             fixed_non_expert_bytes,
             shared_staging_bytes,
             layer_specs,
-            policy: residency_policy,
-        })?;
+            residency_policy,
+        )
+        .with_auto_expert_pool_cap_bytes(auto_expert_pool_cap_bytes)
+        .with_hotset_profile(hotset_profile);
+        let residency_plan = plan_moe_residency_context_first(&residency_inputs)?;
 
         let global_kv_pool = KvPagePool::new(&device, global_layout, global_pages.max(1))?;
         let local_kv_pool = KvPagePool::new(&device, local_layout, local_pages.max(1))?;
@@ -6014,15 +6118,20 @@ impl Inkling2Model {
             let pool = MoeSlotPool::new(&device, layer_pools, split_staging)?;
             let stream_ws =
                 MoeStreamWorkspace::allocate(&device, initial_ws_batch, t.num_experts_per_tok, d)?;
+            let promoted_resident = vec![false; disk_index.len()];
             Some(RefCell::new(Inkling2MoeStreamState {
                 disk_index,
                 transport,
                 is_pread,
                 pool,
                 caches,
+                promoted_resident,
                 stream_ws,
                 topk_scratch: Vec::with_capacity(initial_ws_batch * t.num_experts_per_tok),
+                lookahead_topk_scratch: Vec::new(),
                 pread_interleave_scratch: Vec::new(),
+                pending_prefetch: None,
+                gpu_wave_ewma_secs: 0.001,
                 poisoned: false,
                 #[cfg(test)]
                 fault_countdown: None,
@@ -6097,6 +6206,26 @@ impl Inkling2Model {
         self.moe_stream.is_some()
     }
 
+    /// Whether every MoE layer is either eagerly `FullResident` or has completed
+    /// verified Identity-Slot in-place `FullResident` promotion.
+    pub fn is_fully_promoted_resident(&self) -> bool {
+        match &self.moe_stream {
+            None => true,
+            Some(cell) => {
+                let st = cell.borrow();
+                !st.poisoned && st.promoted_resident.iter().all(|&p| p)
+            }
+        }
+    }
+
+    /// Total cold expert bytes read from NVMe/storage by the streaming transport
+    /// (`0` when eagerly resident or before any expert miss is faulted).
+    pub fn stream_bytes_read(&self) -> u64 {
+        self.moe_stream
+            .as_ref()
+            .map_or(0, |cell| cell.borrow().transport.total_bytes_read())
+    }
+
     /// Streamed MoE hotset geometry `(num_moe_layers, num_experts)`, or `None`
     /// when all routed experts are `FullResident`.
     pub fn expert_hotset_geometry(&self) -> Option<(usize, usize)> {
@@ -6129,8 +6258,8 @@ impl Inkling2Model {
             .unwrap_or(0)
     }
 
-    /// Export a persisted [`ExpertHotsetProfile`] snapshot when streamed and at
-    /// least `min_tokens` routed tokens have been observed.
+    /// Export a persisted [`ExpertHotsetProfile`] v2 snapshot (with `sorted_mass`)
+    /// when streamed and at least `min_tokens` routed tokens have been observed.
     pub fn export_expert_hotset(
         &self,
         weights_digest: &str,
@@ -6140,12 +6269,17 @@ impl Inkling2Model {
             return None;
         }
         let st = self.moe_stream.as_ref()?.borrow();
-        Some(ExpertHotsetProfile::from_caches(weights_digest, &st.caches))
+        let top_ks = vec![self.router_config.top_k; st.caches.len()];
+        Some(ExpertHotsetProfile::from_caches_with_top_k(
+            weights_digest,
+            &st.caches,
+            &top_ks,
+        ))
     }
 
     /// Prewarm free `Probation` slots in `MoeSlotPool` from a validated
-    /// [`ExpertHotsetProfile`], sorting per-layer reads ascending by safetensors
-    /// shard/file offset for sequential NVMe I/O.
+    /// [`ExpertHotsetProfile`] (v1 or v2), sorting per-layer reads ascending by
+    /// safetensors shard/file offset for sequential NVMe I/O.
     ///
     /// Returns the total number of experts successfully loaded across all layers.
     /// Returns `0` immediately when `FullResident`. Rolls back any failing layer's
@@ -6156,7 +6290,7 @@ impl Inkling2Model {
         };
         let mut st = stream_ref.borrow_mut();
         if st.poisoned
-            || profile.version != EXPERT_HOTSET_VERSION
+            || !(1..=EXPERT_HOTSET_VERSION).contains(&profile.version)
             || profile.num_layers != st.caches.len()
         {
             return 0;
@@ -6171,15 +6305,21 @@ impl Inkling2Model {
             }
             let num_experts = st.caches[pool_layer_idx].num_experts();
             let slot_count = st.caches[pool_layer_idx].slot_count();
+            let free_slots = slot_count.saturating_sub(st.caches[pool_layer_idx].resident_count());
+            if free_slots == 0 {
+                continue;
+            }
 
-            let mut candidates: Vec<u32> = Vec::with_capacity(slot_count);
+            let mut candidates: Vec<u32> = Vec::with_capacity(free_slots);
             for &eid in &layer_hotset.hot_experts {
-                if (eid as usize) >= num_experts || st.caches[pool_layer_idx].slot_of(eid).is_some()
+                if (eid as usize) >= num_experts
+                    || st.caches[pool_layer_idx].slot_of(eid).is_some()
+                    || candidates.contains(&eid)
                 {
                     continue;
                 }
                 candidates.push(eid);
-                if candidates.len() >= slot_count {
+                if candidates.len() >= free_slots {
                     break;
                 }
             }
@@ -6232,6 +6372,7 @@ impl Inkling2Model {
             let finish_res = enc.finish();
             match (load_res, finish_res) {
                 (Ok(()), Ok(())) => {
+                    st.try_promote_layer(&self.device, pool_layer_idx);
                     total_prewarmed += claimed.len();
                 }
                 (Err(err), Ok(())) => {
@@ -7082,7 +7223,7 @@ impl Inkling2Model {
 
     /// Whether 1-step GPU lookahead decode is supported without host-GPU hazards.
     pub fn supports_lookahead_decode(&self) -> bool {
-        self.is_moe_resident() && !self.has_active_capture()
+        self.is_fully_promoted_resident() && !self.has_active_capture()
     }
 
     /// Slot-indexed deferred variant of [`Self::forward_lanes_with`] using
@@ -7155,7 +7296,7 @@ impl Inkling2Model {
                 sessions.len()
             )));
         }
-        if !self.is_moe_resident() {
+        if !self.is_fully_promoted_resident() {
             return Err(ModelError::InvalidRollback(
                 "lookahead token-buffer decode requires resident MoE".into(),
             ));
@@ -7774,10 +7915,10 @@ impl Inkling2Model {
                 row_off += rows;
             }
 
-            let mut enc = if self.moe_stream.is_some() {
-                self.device.encode_plain()?
-            } else {
+            let mut enc = if self.is_fully_promoted_resident() {
                 self.device.encode()?
+            } else {
+                self.device.encode_plain()?
             };
             let encode_res = (|| -> Result<(), ModelError> {
                 self.encode_forward_graph(
@@ -7909,6 +8050,8 @@ impl Inkling2Model {
         let mut num_blocks = 0usize;
         let mut visit_idx = 0usize;
 
+        let prefill_is_final = logit_mode != LogitMode::None;
+
         // 2. Virtual-Layer-First Prelude (`0..core_start`).
         for ip in 0..core_start {
             self.encode_capture_if_requested(enc, visit_idx, &ws.cur, batch)?;
@@ -7922,6 +8065,7 @@ impl Inkling2Model {
                 batch,
                 sconv_stage,
                 is_tree_batch,
+                prefill_is_final,
             )?;
             visit_idx += 1;
             if (visit_idx == 2 && core_start >= 2) || (batch >= 32 && visit_idx.is_multiple_of(6)) {
@@ -7997,6 +8141,7 @@ impl Inkling2Model {
                     batch,
                     sconv_stage,
                     is_tree_batch,
+                    prefill_is_final,
                 )?;
                 visit_idx += 1;
                 if batch >= 32 && visit_idx.is_multiple_of(6) {
@@ -8018,6 +8163,7 @@ impl Inkling2Model {
                 batch,
                 sconv_stage,
                 is_tree_batch,
+                prefill_is_final,
             )?;
             visit_idx += 1;
             if batch >= 32 && visit_idx.is_multiple_of(6) {
@@ -8025,6 +8171,10 @@ impl Inkling2Model {
             }
         }
         debug_assert_eq!(visit_idx, lanes[0].session.visits.len());
+
+        if let Some(stream) = &self.moe_stream {
+            stream.borrow_mut().drain_pending_prefetch()?;
+        }
 
         // 5. Final depth mix + RMSNorm + optional Unembed + in-place Logit Softcapping.
         let need_final_norm = logit_mode != LogitMode::None
@@ -8291,6 +8441,7 @@ impl Inkling2Model {
         batch: usize,
         sconv_stage: Option<&IntraChunkSconvStage<'_>>,
         is_tree_batch: bool,
+        prefill_is_final: bool,
     ) -> Result<(), ModelError> {
         let t = &self.config.text;
         let ws = &self.workspace;
@@ -9900,6 +10051,14 @@ impl Inkling2Model {
         };
 
         // 8. MoE Sublayer: `AttnRes` mix + optional MLP Controller + RMSNorm + Grouped MoE + fused ShortConv.
+        let promoted_pool_idx = match &layer.experts {
+            GpuExpertsBackend::Streamed { pool_layer_idx, .. } => self
+                .moe_stream
+                .as_ref()
+                .is_some_and(|c| c.borrow().promoted_resident[*pool_layer_idx])
+                .then_some(*pool_layer_idx),
+            GpuExpertsBackend::Resident { .. } => None,
+        };
         let (is_affine_moe, both_q4_moe, is_streamed_moe) = match &layer.experts {
             GpuExpertsBackend::Resident { w13, w2 } => (
                 w13.is_affine() && w2.is_affine(),
@@ -9908,7 +10067,7 @@ impl Inkling2Model {
             ),
             GpuExpertsBackend::Streamed {
                 is_affine, both_q4, ..
-            } => (*is_affine, *both_q4, true),
+            } => (*is_affine, *both_q4, promoted_pool_idx.is_none()),
         };
         let moe_tensor_scratch = ws
             .moe_tensor
@@ -10130,10 +10289,20 @@ impl Inkling2Model {
             MoeCombineEpilogue::PlainOut(&ws.moe_out)
         };
 
-        match &layer.experts {
-            GpuExpertsBackend::Resident { w13, w2 } => {
-                let w13 = w13.as_w13_view();
-                let w2 = w2.as_view();
+        let promoted_stream_ref =
+            promoted_pool_idx.and_then(|_| self.moe_stream.as_ref().map(|c| c.borrow()));
+        let direct_resident_views = match &layer.experts {
+            GpuExpertsBackend::Resident { w13, w2 } => Some((w13.as_w13_view(), w2.as_view())),
+            GpuExpertsBackend::Streamed { pool_layer_idx, .. } => {
+                promoted_stream_ref.as_ref().and_then(|st| {
+                    let lp = st.pool.layer(*pool_layer_idx)?;
+                    Some((lp.w13_weights_view(), lp.w2_view()))
+                })
+            }
+        };
+
+        match (&layer.experts, direct_resident_views) {
+            (_, Some((w13, w2))) => {
                 if batch <= gemv_max_tokens {
                     metal::nn::moe::encode_moe_route_and_indirect_gemv_w13_with_epilogue(
                         enc,
@@ -10255,13 +10424,21 @@ impl Inkling2Model {
                     return Ok(());
                 }
             }
-            GpuExpertsBackend::Streamed { pool_layer_idx, .. } => {
+            (GpuExpertsBackend::Streamed { pool_layer_idx, .. }, None) => {
+                let step_phase = if batch <= gemv_max_tokens {
+                    StepPhase::DecodeOrVerify
+                } else if prefill_is_final {
+                    StepPhase::FinalPrefillChunk
+                } else {
+                    StepPhase::IntermediatePrefillScan
+                };
                 let handled_fused_sconv = self.encode_streamed_moe_sublayer(
                     enc,
                     *pool_layer_idx,
                     visit_idx,
                     batch,
                     gemv_max_tokens,
+                    step_phase,
                     use_w4a8_moe,
                     moe_tensor_scratch,
                     moe_x_half_act,
@@ -10272,6 +10449,9 @@ impl Inkling2Model {
                 if handled_fused_sconv {
                     return Ok(());
                 }
+            }
+            (GpuExpertsBackend::Resident { .. }, None) => {
+                unreachable!("resident backend always yields direct views")
             }
         }
 
@@ -10341,6 +10521,7 @@ impl Inkling2Model {
         visit_idx: usize,
         batch: usize,
         gemv_max_tokens: usize,
+        step_phase: StepPhase,
         use_w4a8_moe: bool,
         moe_tensor_scratch: Option<&MoeTensorPrefillScratch>,
         x_pre_half_act: Option<RawF16Act>,
@@ -10357,17 +10538,181 @@ impl Inkling2Model {
         let num_experts = self.router_config.num_experts;
         let total_assign = batch.checked_mul(top_k).ok_or(SwaError::SizeOverflow)?;
 
-        // Commit and wait for the router dispatch so CPU can safely read `ws.moe.topk_ids`.
-        flush_and_wait_encoder(&self.device, enc)?;
-
         let stream_ref = self.moe_stream.as_ref().ok_or_else(|| {
             ModelError::InvalidRollback("missing moe_stream state on streamed MoE layer".into())
         })?;
+
+        // Optional L -> L+1 prefill router lookahead respecting LoopSchedule::physical_layer(visit_idx + 1).
+        let lookahead_next = {
+            let mut st = stream_ref.borrow_mut();
+            if st.poisoned {
+                return Err(ModelError::Gpu(GpuError::Encode(
+                    "streamed MoE slot pool is poisoned after a failed GPU drain".to_string(),
+                )));
+            }
+            let total_visits = self.schedule.total_virtual_layers().unwrap_or(0);
+            let is_prefill_phase = matches!(
+                step_phase,
+                StepPhase::IntermediatePrefillScan | StepPhase::FinalPrefillChunk
+            );
+            if is_prefill_phase
+                && batch > gemv_max_tokens
+                && !st.is_pread
+                && st.pending_prefetch.is_none()
+                && prefill_lookahead_enabled()
+                && visit_idx + 1 < total_visits
+            {
+                if let Ok(next_phys) = self.schedule.physical_layer(visit_idx + 1) {
+                    match &self.layers[next_phys].experts {
+                        GpuExpertsBackend::Streamed {
+                            pool_layer_idx: next_pool_idx,
+                            ..
+                        } if *next_pool_idx != pool_layer_idx
+                            && !st.promoted_resident[*next_pool_idx]
+                            && !st.caches[*next_pool_idx].is_fully_resident()
+                            && !st.disk_index[*next_pool_idx].w13_is_split =>
+                        {
+                            let (la_logits, la_ids, la_weights) = st
+                                .stream_ws
+                                .ensure_lookahead_scratch(&self.device, num_experts)?;
+                            Some((
+                                next_phys,
+                                *next_pool_idx,
+                                la_logits.clone(),
+                                la_ids.clone(),
+                                la_weights.clone(),
+                            ))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((next_phys, _, ref la_logits, ref la_ids, ref la_weights)) = lookahead_next {
+            self.layers[next_phys].router_gate.encode_with_scratch(
+                enc,
+                batch,
+                &ws.mlp_normed,
+                la_logits,
+                None,
+            )?;
+            encode_moe_route_topk(
+                enc,
+                la_logits,
+                self.layers[next_phys].router_bias.as_ref(),
+                la_ids,
+                la_weights,
+                batch,
+                num_experts,
+                top_k,
+                MoeScoringKind::Sigmoid,
+                self.router_config.route_scale,
+                self.router_config.norm_topk_prob,
+            )?;
+        }
+
+        // Commit and wait for the router dispatch (and optional lookahead router)
+        // so CPU can safely read `ws.moe.topk_ids`.
+        let flush_start = std::time::Instant::now();
+        enc.flush_and_wait()?;
+        let flush_elapsed = flush_start.elapsed().as_secs_f64();
+
         let mut st = stream_ref.borrow_mut();
-        if st.poisoned {
-            return Err(ModelError::Gpu(GpuError::Encode(
-                "streamed MoE slot pool is poisoned after a failed GPU drain".to_string(),
-            )));
+        if batch > gemv_max_tokens
+            && visit_idx > 0
+            && flush_elapsed.is_finite()
+            && flush_elapsed > 0.0
+        {
+            st.gpu_wave_ewma_secs = 0.8 * st.gpu_wave_ewma_secs + 0.2 * flush_elapsed;
+        }
+
+        // Drain any pending prefetch before planning waves for this layer.
+        st.drain_pending_prefetch()?;
+
+        // Issue async L -> L+1 lookahead DMA while current layer computes.
+        if let Some((_, next_pool_idx, _, ref la_ids, _)) = lookahead_next {
+            st.lookahead_topk_scratch.clear();
+            st.lookahead_topk_scratch.reserve(total_assign);
+            let raw_la = &la_ids.as_bytes()[..total_assign * 4];
+            for chunk in raw_la.as_chunks::<4>().0 {
+                st.lookahead_topk_scratch.push(u32::from_le_bytes(*chunk));
+            }
+            let done_ep = st.pool.fence().completed_epoch();
+            st.caches[next_pool_idx].advance_completed_epoch(done_ep);
+            let bytes_per_exp = st.disk_index[next_pool_idx].bytes_per_expert.max(1) as f64;
+            const NVME_SHADOW_BW_BYTES_PER_SEC: f64 = 4.0 * 1024.0 * 1024.0 * 1024.0;
+            let k_shadow = ((st.gpu_wave_ewma_secs * NVME_SHADOW_BW_BYTES_PER_SEC) / bytes_per_exp)
+                .floor() as usize;
+            let k_prefetch =
+                k_shadow.clamp(1, st.caches[next_pool_idx].slot_count().min(total_assign));
+            let claim = {
+                let Inkling2MoeStreamState {
+                    ref mut caches,
+                    ref lookahead_topk_scratch,
+                    ..
+                } = *st;
+                caches[next_pool_idx].claim_lookahead_probation(lookahead_topk_scratch, k_prefetch)
+            };
+            if !claim.is_empty() {
+                let prefetch_res: Result<IoSubmission, ModelError> = (|| {
+                    let Inkling2MoeStreamState {
+                        ref disk_index,
+                        ref pool,
+                        ref transport,
+                        #[cfg(test)]
+                        ref mut fault_countdown,
+                        ..
+                    } = *st;
+                    let layer_idx_meta = &disk_index[next_pool_idx];
+                    let next_pool = pool.layer(next_pool_idx).ok_or_else(|| {
+                        ModelError::InvalidRollback(format!(
+                            "missing MoeLayerSlotPool for lookahead layer {next_pool_idx}"
+                        ))
+                    })?;
+                    let mut ops = Vec::with_capacity(claim.len() * 6);
+                    for &(eid, dst_slot) in claim.loads() {
+                        let w2_sp = layer_idx_meta.expert_w2(eid as usize)?;
+                        push_weight_span_ops(
+                            &mut ops,
+                            w2_sp,
+                            next_pool.w2_slot_target(dst_slot as usize)?,
+                        )?;
+                        if let ExpertW13Spans::Fused(w13_sp) =
+                            layer_idx_meta.expert_w13(eid as usize)?
+                        {
+                            push_weight_span_ops(
+                                &mut ops,
+                                w13_sp,
+                                next_pool.w13_slot_target(dst_slot as usize)?,
+                            )?;
+                        }
+                    }
+                    Ok(submit_checked_io_batch(
+                        transport,
+                        #[cfg(test)]
+                        fault_countdown,
+                        &ops,
+                        None,
+                    )?)
+                })();
+                match prefetch_res {
+                    Ok(submission) => {
+                        st.pending_prefetch = Some(Inkling2PendingPrefetch {
+                            layer_idx: next_pool_idx,
+                            submission,
+                            loads: claim.loads,
+                        });
+                    }
+                    Err(err) => {
+                        st.caches[next_pool_idx].rollback_unverified_pairs(claim.loads());
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         st.topk_scratch.clear();
@@ -10381,18 +10726,18 @@ impl Inkling2Model {
         st.caches[pool_layer_idx].advance_completed_epoch(completed_epoch);
 
         let start_epoch = st.pool.fence_mut().next_epoch();
-        let is_prefill_scan = batch > gemv_max_tokens;
         let waves = {
             let Inkling2MoeStreamState {
                 ref mut caches,
                 ref topk_scratch,
                 ..
             } = *st;
-            caches[pool_layer_idx].plan_step_waves_with_tokens(
+            caches[pool_layer_idx].plan_step_waves_with_phase(
                 topk_scratch,
                 batch,
+                top_k,
                 start_epoch,
-                is_prefill_scan,
+                step_phase,
             )?
         };
         for _ in 1..waves.len() {
@@ -10409,39 +10754,127 @@ impl Inkling2Model {
             })?
             .slot_count();
 
-        // Fast 100%-hit single-wave path: zero NVMe I/O and zero scatter.
-        if waves.len() == 1 && waves[0].loads.is_empty() {
-            let (slot_ids, _wave_assign) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
-            let mut topk_buf = ws.moe.topk_ids.clone();
-            topk_buf.write_u32(&slot_ids)?;
+        let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
 
-            let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
-            let w13_view = layer_pool.w13_view();
-            let w2_view = layer_pool.w2_view();
-            if batch <= gemv_max_tokens {
-                encode_moe_indirect_gemv_with_epilogue(
-                    enc,
-                    &ws.mlp_normed,
-                    w13_view,
-                    w2_view,
-                    &ws.moe,
-                    batch,
-                    slot_count,
-                    top_k,
-                    d,
-                    inter,
-                    self.moe_activation,
-                    epilogue,
-                )?;
-            } else if let Some(ts) = moe_tensor_scratch {
-                if use_w4a8_moe {
-                    encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
+        // Fast 100%-hit single-wave path: every active expert in `waves[0]` is
+        // already resident; any entries in `waves[0].loads` are strictly unused
+        // piggybacked Identity-Slot tail experts overlapped with the GPU wave.
+        let is_100pct_hit = waves.len() == 1
+            && waves[0].loads.iter().all(|&(load_eid, _)| {
+                !waves[0]
+                    .active_pairs
+                    .iter()
+                    .any(|&(act_eid, _)| act_eid == load_eid)
+            });
+        if is_100pct_hit {
+            let tail_loads = &waves[0].loads;
+            let tail_wait_epoch = if waves[0].requires_fence_before_load {
+                waves[0].wait_epoch
+            } else {
+                0
+            };
+            let staging_cap = st
+                .pool
+                .staging()
+                .map_or(0, MoeSplitStagingBuffer::capacity_experts);
+            let first_split_n = if w13_is_split {
+                tail_loads.len().min(staging_cap)
+            } else {
+                0
+            };
+            let mut split_geom = (0usize, 0usize, 0usize);
+            let mut tail_io_sub: Option<IoSubmission> = None;
+
+            if !tail_loads.is_empty() && !st.is_pread {
+                let submit_res = (|| -> Result<IoSubmission, ModelError> {
+                    let Inkling2MoeStreamState {
+                        ref disk_index,
+                        ref pool,
+                        ref transport,
+                        #[cfg(test)]
+                        ref mut fault_countdown,
+                        ..
+                    } = *st;
+                    let layer_idx_meta = &disk_index[pool_layer_idx];
+                    let layer_pool = pool.layer(pool_layer_idx).expect("checked above");
+                    let staging_opt = pool.staging();
+                    let wait = pool.fence().io_wait_fence(tail_wait_epoch);
+                    let mut ops = Vec::with_capacity(tail_loads.len() * 9);
+                    for (i, &(eid, dst_slot)) in tail_loads.iter().enumerate() {
+                        let w2_sp = layer_idx_meta.expert_w2(eid as usize)?;
+                        let w2_target = layer_pool.w2_slot_target(dst_slot as usize)?;
+                        push_weight_span_ops(&mut ops, w2_sp, w2_target)?;
+                        match layer_idx_meta.expert_w13(eid as usize)? {
+                            ExpertW13Spans::Fused(w13_sp) => {
+                                let w13_target = layer_pool.w13_slot_target(dst_slot as usize)?;
+                                push_weight_span_ops(&mut ops, w13_sp, w13_target)?;
+                            }
+                            ExpertW13Spans::Split {
+                                gate,
+                                up,
+                                half_rows,
+                                packed_row_bytes,
+                                sb_row_bytes,
+                            } => {
+                                split_geom = (half_rows, packed_row_bytes, sb_row_bytes);
+                                if i < first_split_n {
+                                    let staging = staging_opt.ok_or_else(|| {
+                                        GpuError::Encode(
+                                            "missing MoeSplitStagingBuffer for split MoE checkpoint"
+                                                .into(),
+                                        )
+                                    })?;
+                                    let offsets = staging.expert_staging_offsets(
+                                        first_split_n,
+                                        i,
+                                        half_rows,
+                                        packed_row_bytes,
+                                        sb_row_bytes,
+                                    )?;
+                                    push_split_staging_ops(
+                                        &mut ops,
+                                        staging.staging_buffer(),
+                                        gate,
+                                        up,
+                                        offsets,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(submit_checked_io_batch(
+                        transport,
+                        #[cfg(test)]
+                        fault_countdown,
+                        &ops,
+                        wait,
+                    )?)
+                })();
+                match submit_res {
+                    Ok(sub) => tail_io_sub = Some(sub),
+                    Err(err) => {
+                        st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
+                        return Err(err);
+                    }
+                }
+            }
+
+            let wave0_res: Result<(), ModelError> = (|| {
+                let (slot_ids, _wave_assign) =
+                    waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+                let mut topk_buf = ws.moe.topk_ids.clone();
+                topk_buf.write_u32(&slot_ids)?;
+
+                let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                let w13_view = layer_pool.w13_view();
+                let w2_view = layer_pool.w2_view();
+                if batch <= gemv_max_tokens {
+                    encode_moe_indirect_gemv_with_epilogue(
                         enc,
                         &ws.mlp_normed,
                         w13_view,
                         w2_view,
                         &ws.moe,
-                        ts,
                         batch,
                         slot_count,
                         top_k,
@@ -10450,15 +10883,48 @@ impl Inkling2Model {
                         self.moe_activation,
                         epilogue,
                     )?;
+                } else if let Some(ts) = moe_tensor_scratch {
+                    if use_w4a8_moe {
+                        encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
+                            enc,
+                            &ws.mlp_normed,
+                            w13_view,
+                            w2_view,
+                            &ws.moe,
+                            ts,
+                            batch,
+                            slot_count,
+                            top_k,
+                            d,
+                            inter,
+                            self.moe_activation,
+                            epilogue,
+                        )?;
+                    } else {
+                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
+                            enc,
+                            &ws.mlp_normed,
+                            x_pre_half_act,
+                            w13_view,
+                            w2_view,
+                            &ws.moe,
+                            ts,
+                            batch,
+                            slot_count,
+                            top_k,
+                            d,
+                            inter,
+                            self.moe_activation,
+                            epilogue,
+                        )?;
+                    }
                 } else {
-                    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue(
+                    encode_moe_bucketed_gemm_with_epilogue(
                         enc,
                         &ws.mlp_normed,
-                        x_pre_half_act,
                         w13_view,
                         w2_view,
                         &ws.moe,
-                        ts,
                         batch,
                         slot_count,
                         top_k,
@@ -10468,24 +10934,141 @@ impl Inkling2Model {
                         epilogue,
                     )?;
                 }
-            } else {
-                encode_moe_bucketed_gemm_with_epilogue(
-                    enc,
-                    &ws.mlp_normed,
-                    w13_view,
-                    w2_view,
-                    &ws.moe,
-                    batch,
-                    slot_count,
-                    top_k,
-                    d,
-                    inter,
-                    self.moe_activation,
-                    epilogue,
-                )?;
+
+                st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+                Ok(())
+            })();
+
+            if let Err(err) = wave0_res {
+                if let Some(sub) = tail_io_sub.take() {
+                    let _ = sub.wait_until_completed();
+                }
+                if !tail_loads.is_empty() {
+                    st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
+                }
+                return Err(err);
             }
 
-            st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+            if !tail_loads.is_empty() {
+                let tail_res: Result<(), ModelError> = if let Some(sub) = tail_io_sub.take() {
+                    sub.wait_until_completed()
+                        .map_err(ModelError::from)
+                        .and_then(|()| {
+                            if w13_is_split && first_split_n > 0 {
+                                let (half_rows, packed_row_bytes, sb_row_bytes) = split_geom;
+                                let first_slots: Vec<u32> = tail_loads[..first_split_n]
+                                    .iter()
+                                    .map(|&(_, s)| s)
+                                    .collect();
+                                st.pool
+                                    .staging_mut()
+                                    .expect("checked above")
+                                    .write_dst_slots(&first_slots)?;
+                                {
+                                    let layer_pool =
+                                        st.pool.layer(pool_layer_idx).expect("checked above");
+                                    let staging = st.pool.staging().expect("checked above");
+                                    staging.encode_interleave_into_pool(
+                                        enc,
+                                        layer_pool,
+                                        first_split_n,
+                                        half_rows,
+                                        packed_row_bytes,
+                                        sb_row_bytes,
+                                    )?;
+                                }
+                                if tail_loads.len() > first_split_n {
+                                    for chunk in
+                                        tail_loads[first_split_n..].chunks(staging_cap.max(1))
+                                    {
+                                        enc.flush_and_wait()?;
+                                        let Inkling2MoeStreamState {
+                                            ref disk_index,
+                                            ref pool,
+                                            ref transport,
+                                            #[cfg(test)]
+                                            ref mut fault_countdown,
+                                            ..
+                                        } = *st;
+                                        let layer_idx_meta = &disk_index[pool_layer_idx];
+                                        let staging = pool.staging().expect("checked above");
+                                        let mut ops = Vec::with_capacity(chunk.len() * 6);
+                                        for (ci, &(eid, _)) in chunk.iter().enumerate() {
+                                            let ExpertW13Spans::Split { gate, up, .. } =
+                                                layer_idx_meta.expert_w13(eid as usize)?
+                                            else {
+                                                unreachable!("split checkpoint")
+                                            };
+                                            let offsets = staging.expert_staging_offsets(
+                                                chunk.len(),
+                                                ci,
+                                                half_rows,
+                                                packed_row_bytes,
+                                                sb_row_bytes,
+                                            )?;
+                                            push_split_staging_ops(
+                                                &mut ops,
+                                                staging.staging_buffer(),
+                                                gate,
+                                                up,
+                                                offsets,
+                                            )?;
+                                        }
+                                        submit_checked_io_batch(
+                                            transport,
+                                            #[cfg(test)]
+                                            fault_countdown,
+                                            &ops,
+                                            None,
+                                        )?
+                                        .wait_until_completed()?;
+                                        let chunk_slots: Vec<u32> =
+                                            chunk.iter().map(|&(_, s)| s).collect();
+                                        st.pool
+                                            .staging_mut()
+                                            .expect("checked above")
+                                            .write_dst_slots(&chunk_slots)?;
+                                        let layer_pool =
+                                            st.pool.layer(pool_layer_idx).expect("checked above");
+                                        let staging = st.pool.staging().expect("checked above");
+                                        staging.encode_interleave_into_pool(
+                                            enc,
+                                            layer_pool,
+                                            chunk.len(),
+                                            half_rows,
+                                            packed_row_bytes,
+                                            sb_row_bytes,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                } else {
+                    if tail_wait_epoch > 0 && st.pool.fence().completed_epoch() < tail_wait_epoch {
+                        enc.flush_and_wait()?;
+                    }
+                    let mut split_in_flight = false;
+                    let mut last_interleave = 0u64;
+                    load_wave_misses_into_pool(
+                        &self.device,
+                        enc,
+                        &mut st,
+                        pool_layer_idx,
+                        tail_loads,
+                        0,
+                        waves[0].wave_epoch,
+                        &mut split_in_flight,
+                        &mut last_interleave,
+                    )
+                };
+                if let Err(err) = tail_res {
+                    st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
+                    return Err(err);
+                }
+            }
+
+            st.try_promote_layer(&self.device, pool_layer_idx);
 
             if can_fuse_moe_sconv {
                 if let Some(stage) = sconv_stage {
@@ -10532,7 +11115,6 @@ impl Inkling2Model {
             StreamedMoeRegime::BucketedHmma
         };
 
-        let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
         let mut expert_y_bf16: Option<bool> = None;
         let mut split_staging_in_flight = false;
         let mut last_interleave_epoch = 0u64;
@@ -10631,40 +11213,53 @@ impl Inkling2Model {
                 };
 
                 // Encode and commit Wave 0 immediately while NVMe DMA runs concurrently.
-                let (w0_slots, w0_assign) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
-                st.stream_ws.write_wave_topk_ids(0, &w0_slots)?;
-                let ey0 = {
-                    let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
-                    encode_single_moe_wave(
-                        enc,
-                        &regime,
-                        st.stream_ws.wave_topk_buffer(0),
-                        &ws.mlp_normed,
-                        layer_pool.w13_view(),
-                        layer_pool.w2_view(),
-                        &ws.moe,
-                        batch,
-                        slot_count,
-                        top_k,
-                        w0_assign,
-                        d,
-                        inter,
-                        self.moe_activation,
-                    )?
-                };
-                expert_y_bf16 = Some(ey0);
-                if w0_assign > 0 {
-                    st.stream_ws.encode_scatter_wave_y(
-                        enc,
-                        st.stream_ws.wave_topk_buffer(0),
-                        &ws.moe.assign_to_grouped,
-                        &ws.moe.expert_y,
-                        total_assign,
-                        d,
-                        ey0,
-                    )?;
+                // Capture Wave-0 encoding errors so `io_sub` is always awaited and
+                // unverified Wave-1 slots are rolled back before returning `Err`.
+                let wave0_res: Result<bool, ModelError> = (|| {
+                    let (w0_slots, w0_assign) =
+                        waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+                    st.stream_ws.write_wave_topk_ids(0, &w0_slots)?;
+                    let ey0 = {
+                        let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                        encode_single_moe_wave(
+                            enc,
+                            &regime,
+                            st.stream_ws.wave_topk_buffer(0),
+                            &ws.mlp_normed,
+                            layer_pool.w13_view(),
+                            layer_pool.w2_view(),
+                            &ws.moe,
+                            batch,
+                            slot_count,
+                            top_k,
+                            w0_assign,
+                            d,
+                            inter,
+                            self.moe_activation,
+                        )?
+                    };
+                    if w0_assign > 0 {
+                        st.stream_ws.encode_scatter_wave_y(
+                            enc,
+                            st.stream_ws.wave_topk_buffer(0),
+                            &ws.moe.assign_to_grouped,
+                            &ws.moe.expert_y,
+                            total_assign,
+                            d,
+                            ey0,
+                        )?;
+                    }
+                    st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+                    Ok(ey0)
+                })();
+                match wave0_res {
+                    Ok(ey0) => expert_y_bf16 = Some(ey0),
+                    Err(err) => {
+                        let _ = io_sub.wait_until_completed();
+                        st.reset_layer_cache_on_io_error(pool_layer_idx);
+                        return Err(err);
+                    }
                 }
-                st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
 
                 // Strictly verify MTLIOStatus::Complete before encoding Wave 1.
                 if let Err(io_err) = io_sub.wait_until_completed() {
@@ -10875,14 +11470,16 @@ impl Inkling2Model {
                 required_gpu_epoch = required_gpu_epoch.max(last_interleave_epoch);
             }
             if required_gpu_epoch > 0 && st.pool.fence().completed_epoch() < required_gpu_epoch {
-                flush_and_wait_encoder(&self.device, enc)?;
-                if st.pool.fence().completed_epoch() < required_gpu_epoch {
-                    let wait = st.pool.fence().io_wait_fence(required_gpu_epoch);
-                    st.transport.load_batch_sync(&[], wait)?;
+                if st.is_pread || split_staging_in_flight || wave_idx >= 2 {
+                    enc.flush_and_wait()?;
+                    let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
+                    st.caches[pool_layer_idx].advance_completed_epoch(done);
+                    split_staging_in_flight = false;
+                } else {
+                    // Non-pread hardware-fenced pipelining: commit GPU commands so
+                    // `MetalIoTransport::submit_batch` can wait on `IoWaitFence` directly.
+                    enc.flush_command_buffer()?;
                 }
-                let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
-                st.caches[pool_layer_idx].advance_completed_epoch(done);
-                split_staging_in_flight = false;
             }
 
             if !wave.loads.is_empty() {
@@ -10957,6 +11554,7 @@ impl Inkling2Model {
             ey_bf16,
             epilogue,
         )?;
+        st.try_promote_layer(&self.device, pool_layer_idx);
 
         if can_fuse_moe_sconv {
             if let Some(stage) = sconv_stage {
@@ -12475,15 +13073,171 @@ mod streamed_moe_tests {
         let kv_cfg = small_kv_config();
         let (mut full_model, _) = Inkling2Model::open_with_options(
             dir,
-            Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+            Inkling2OpenOptions::new()
+                .with_kv_config(kv_cfg)
+                .with_residency_policy(ExpertResidencyPolicy::ForceResident),
         )
         .unwrap();
         assert_eq!(
             full_model.expert_residency_mode(),
             ExpertResidencyMode::FullResident,
-            "Auto policy on large-RAM host must select FullResident"
+            "ForceResident policy must select FullResident"
         );
         assert!(full_model.moe_stream.is_none());
+        assert!(full_model.is_fully_promoted_resident());
+
+        // Exercise Context-First Auto lazy open (`0` cold reads), Identity-Slot promotion
+        // transition (`Auto` -> `promoted_resident == true`), and `with_auto_expert_pool_cap_bytes`
+        // once per split mode so we stay well below macOS's per-process MTLIO thread soft limit.
+        if !split_cross_shard {
+            let (mut auto_model, _) = Inkling2Model::open_with_options(
+                dir,
+                Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+            )
+            .unwrap();
+            assert!(
+                auto_model.residency_plan().is_identity_full_capacity(),
+                "Context-First Auto policy on ample UMA must select demand-paged Identity-Slot Streamed"
+            );
+            assert_eq!(
+                auto_model.stream_bytes_read(),
+                0,
+                "Context-First Auto open must read 0 cold expert bytes"
+            );
+            assert!(!auto_model.is_fully_promoted_resident());
+            assert!(
+                !auto_model.supports_lookahead_decode(),
+                "unpromoted Auto model must not report supports_lookahead_decode()"
+            );
+
+            let v_eff_check = full_model.config().text.effective_vocab_size();
+            let promo_prompt: Vec<u32> = (0..24)
+                .map(|i| ((i * 5 + 1) % v_eff_check) as u32)
+                .collect();
+            let mut s_full_promo = full_model.new_session().unwrap();
+            let mut s_auto_promo = auto_model.new_session().unwrap();
+            let pf_f = full_model
+                .prefill(&mut s_full_promo, &promo_prompt)
+                .unwrap();
+            let pf_a = auto_model
+                .prefill(&mut s_auto_promo, &promo_prompt)
+                .unwrap();
+            assert_logits_and_greedy_parity(&pf_a, &pf_f, v_eff_check, "auto_identity_prefill");
+            assert!(auto_model.stream_bytes_read() > 0);
+            let mut promo_tok = argmax(&pf_f[23 * v_eff_check..24 * v_eff_check]);
+            for step in 0..4 {
+                let df = full_model
+                    .decode_step(&mut s_full_promo, promo_tok)
+                    .unwrap();
+                let da = auto_model
+                    .decode_step(&mut s_auto_promo, promo_tok)
+                    .unwrap();
+                assert_logits_and_greedy_parity(
+                    &da,
+                    &df,
+                    v_eff_check,
+                    &format!("auto_identity_decode_{step}"),
+                );
+                promo_tok = argmax(&df);
+            }
+            if !auto_model.is_fully_promoted_resident() {
+                let (n_layers, n_experts) = auto_model.expert_hotset_geometry().unwrap();
+                let all_eids: Vec<u32> = (0..n_experts as u32).collect();
+                let full_profile = super::ExpertHotsetProfile {
+                    version: super::EXPERT_HOTSET_VERSION,
+                    weights_digest: "promo-complete".to_owned(),
+                    num_layers: n_layers,
+                    num_experts: n_experts,
+                    layers: (0..n_layers)
+                        .map(|layer| super::LayerHotset {
+                            layer,
+                            hot_experts: all_eids.clone(),
+                            sorted_mass: Vec::new(),
+                        })
+                        .collect(),
+                };
+                let _ = auto_model.prewarm_expert_hotset(&full_profile);
+            }
+            assert!(
+                auto_model.is_fully_promoted_resident(),
+                "Identity-Slot Auto model should promote to FullResident once all experts are populated"
+            );
+            assert!(
+                auto_model.supports_lookahead_decode(),
+                "Identity-Slot Auto model must restore supports_lookahead_decode() after promotion"
+            );
+            let df_post = full_model
+                .decode_step(&mut s_full_promo, promo_tok)
+                .unwrap();
+            let da_post = auto_model
+                .decode_step(&mut s_auto_promo, promo_tok)
+                .unwrap();
+            assert_logits_and_greedy_parity(
+                &da_post,
+                &df_post,
+                v_eff_check,
+                "auto_promoted_decode",
+            );
+            drop(auto_model);
+
+            let half_auto_cap = staging_bytes + total_expert_bytes / 2;
+            let (auto_capped, _) = Inkling2Model::open_with_options(
+                dir,
+                Inkling2OpenOptions::new()
+                    .with_kv_config(kv_cfg)
+                    .with_auto_expert_pool_cap_bytes(Some(half_auto_cap)),
+            )
+            .unwrap();
+            assert!(auto_capped.residency_plan().total_streamed_bytes() <= half_auto_cap);
+            assert_eq!(auto_capped.stream_bytes_read(), 0);
+            drop(auto_capped);
+
+            // Verify v2 `ExpertHotsetProfile` (`sorted_mass`) concave slot distribution flows
+            // into `residency_plan().layer_slots` via `Inkling2OpenOptions::with_hotset_profile`.
+            let n_layers = 6usize;
+            let n_experts = 20usize;
+            let flat_mass = vec![1.0f32 / n_experts as f32; n_experts];
+            let mut sharp_mass = vec![0.001f32; n_experts];
+            sharp_mass[0] = 0.981;
+            let skewed_profile = super::ExpertHotsetProfile {
+                version: super::EXPERT_HOTSET_VERSION,
+                weights_digest: "inkling2-concave-test".to_owned(),
+                num_layers: n_layers,
+                num_experts: n_experts,
+                layers: (0..n_layers)
+                    .map(|layer| super::LayerHotset {
+                        layer,
+                        hot_experts: (0..n_experts as u32).collect(),
+                        sorted_mass: if layer % 2 == 0 {
+                            flat_mass.clone()
+                        } else {
+                            sharp_mass.clone()
+                        },
+                    })
+                    .collect(),
+            };
+            let (concave_model, _) = Inkling2Model::open_with_options(
+                dir,
+                Inkling2OpenOptions::new()
+                    .with_kv_config(kv_cfg)
+                    .with_residency_policy(ExpertResidencyPolicy::CappedBytes(half_auto_cap))
+                    .with_hotset_profile(Some(&skewed_profile)),
+            )
+            .unwrap();
+            let slots = &concave_model.residency_plan().layer_slots;
+            assert_eq!(slots.len(), n_layers);
+            // Layer 0 (flat, weight=1) vs Layer 5 (sharp, weight=1) have equal visit weight;
+            // concave marginal-miss-bytes allocation must give strictly more slots to the flat layer.
+            assert!(
+                slots[0] > slots[n_layers - 1],
+                "expected flat layer 0 ({}) to receive more slots than sharp layer {} ({}) under v2 sorted_mass: {:?}",
+                slots[0],
+                n_layers - 1,
+                slots[n_layers - 1],
+                slots
+            );
+            drop(concave_model);
+        }
 
         let v_eff = full_model.config().text.effective_vocab_size();
         let bytes_per_layer_expert = total_expert_bytes / (6 * 20);
@@ -12997,7 +13751,9 @@ mod streamed_moe_tests {
 
             let (mut full_model, _) = Inkling2Model::open_with_options(
                 &dir,
-                Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+                Inkling2OpenOptions::new()
+                    .with_kv_config(kv_cfg)
+                    .with_residency_policy(ExpertResidencyPolicy::ForceResident),
             )
             .unwrap();
             assert!(!full_model.is_expert_streamed());
@@ -13033,6 +13789,14 @@ mod streamed_moe_tests {
             let profile = warm_model
                 .export_expert_hotset("digest-1", 16)
                 .expect("hotset profile exported once threshold met");
+            assert_eq!(profile.version, super::EXPERT_HOTSET_VERSION);
+            assert!(
+                profile
+                    .layers
+                    .iter()
+                    .all(|lh| lh.sorted_mass.len() == num_experts),
+                "Hotset v2 must persist full-length sorted_mass per layer"
+            );
             let profile_path = dir.join(super::EXPERT_HOTSET_FILENAME);
             profile.save_atomic(&profile_path).unwrap();
             let loaded_profile = super::ExpertHotsetProfile::load_validated(

@@ -10,8 +10,13 @@ use std::mem::size_of;
 use std::path::Path;
 use std::sync::Arc;
 
-use blocks::{ExpertResidencyPolicy, MoeCacheError, MoeLayerCache, UmaResidencyPlan};
-use metal::io::{AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, ShardReadSpan};
+use blocks::{
+    ExpertHotsetProfile, ExpertResidencyPolicy, MoeCacheError, MoeLayerCache, StepPhase,
+    UmaResidencyPlan, SLOT_ABSENT,
+};
+use metal::io::{
+    AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, IoSubmission, ShardReadSpan,
+};
 use metal::kv_pool::{
     encode_attention_gqa_paged, encode_attention_multirow_paged,
     encode_attention_multirow_paged_batch_tree, encode_attention_paged,
@@ -49,24 +54,25 @@ use metal::nn::linear_dispatch::{
 use metal::nn::loop_ops::{
     encode_bf16_matmul_f32_mma, encode_bf16_matmul_row_f32, encode_moe_route_topk,
     MoeActivationKind, MoeExpertWeights, MoeGroupedWorkspace, MoeScoringKind,
-    BF16_MATMUL_F32_MMA_KERNEL, MAX_MOE_INDIRECT_GEMV_TOKENS, MOE_INTERLEAVE_W13_SLOTS_KERNEL,
-    MOE_SCATTER_WAVE_Y_BF16_KERNEL, MOE_SCATTER_WAVE_Y_F32_KERNEL,
+    BF16_MATMUL_F32_MMA_KERNEL, MAX_MOE_INDIRECT_GEMV_TOKENS, MOE_SCATTER_WAVE_Y_BF16_KERNEL,
+    MOE_SCATTER_WAVE_Y_F32_KERNEL,
 };
 use metal::nn::moe::{
-    encode_moe_block_coreset_mask, encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
-    encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_bucketed_gemm_wave,
-    encode_moe_bucketed_gemm_with_epilogue, encode_moe_combine_canonical,
-    encode_moe_indirect_gemv_w13_with_epilogue, encode_moe_indirect_gemv_wave,
-    encode_moe_indirect_gemv_with_epilogue,
+    can_piggyback_moe_shared_q4_r1, encode_moe_block_coreset_mask,
+    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue, encode_moe_bucketed_gemm_w13_wave,
+    encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_combine_canonical,
+    encode_moe_indirect_gemv_w13_wave, encode_moe_indirect_gemv_w13_with_epilogue,
+    encode_moe_preplanned_indirect_gemv_w13_with_shared_r1,
     encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_chained,
     encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue,
     encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into,
     encode_q8_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16_into, encode_rmsnorm_f16_padded_into,
-    moe_chained_r8_counters_bytes, MoeBlockCoresetLaunch, MoeCombineEpilogue, MoeW13Weights,
-    DEFAULT_MOE_CORESET_EPS, EXTRA_SMALL_M_KERNELS, MOE_BLOCK_CORESET_MASK_F32_KERNEL,
-    MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL, MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_R1_F32_KERNEL,
+    moe_chained_r8_counters_bytes, MoeBlockCoresetLaunch, MoeCombineEpilogue, MoeSharedQ4Weights,
+    MoeW13Weights, DEFAULT_MOE_CORESET_EPS, EXTRA_SMALL_M_KERNELS,
+    MOE_BLOCK_CORESET_MASK_F32_KERNEL, MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL,
+    MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_R1_F32_KERNEL,
     MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_E512_F32_KERNEL,
     MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_F32_KERNEL, MOE_SPLIT_Q4_CHAINED_TENSOR_SK4_R8_KERNEL,
     MOE_SPLIT_Q4_IDX_TENSOR_SK4_R8_KERNEL, MOE_SPLIT_Q5_P4_KERNELS,
@@ -74,8 +80,7 @@ use metal::nn::moe::{
     Q8_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL, RMSNORM_BATCHED_F16_PADDED_KERNEL,
 };
 use metal::nn::moe_pool::{
-    MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
-    MoeSplitStagingBuffer, MoeStreamWorkspace,
+    MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeStreamWorkspace,
 };
 use metal::nn::quant_tensor::{
     encode_gdn_wy_tensor_prefill_ext, encode_q6_repack_planar_g64, encode_q8_repack_planar_g64,
@@ -687,7 +692,6 @@ pub fn required_clover_kernels(
         }
     }
     if streamed_moe {
-        push(MOE_INTERLEAVE_W13_SLOTS_KERNEL);
         push(MOE_SCATTER_WAVE_Y_F32_KERNEL);
         push(MOE_SCATTER_WAVE_Y_BF16_KERNEL);
     }
@@ -1007,12 +1011,40 @@ enum StreamSpanSet {
 
 struct CloverLayerDiskIndex {
     w13_is_split: bool,
-    half_rows: usize,
-    packed_row_bytes: usize,
-    sb_row_bytes: usize,
+    bytes_per_expert: usize,
     w13_gate_or_fused: Vec<StreamSpanSet>,
     w13_up: Vec<Option<StreamSpanSet>>,
     w2: Vec<StreamSpanSet>,
+}
+
+impl CloverLayerDiskIndex {
+    fn primary_disk_offset(&self, eid: usize) -> (usize, u64) {
+        match self.w13_gate_or_fused.get(eid) {
+            Some(StreamSpanSet::Affine { packed, .. }) => (packed.shard_index, packed.file_offset),
+            Some(StreamSpanSet::Dense { weight }) => (weight.shard_index, weight.file_offset),
+            None => (usize::MAX, u64::MAX),
+        }
+    }
+}
+
+struct CloverPendingPrefetch {
+    layer_idx: usize,
+    submission: IoSubmission,
+    loads: Vec<(u32, u32)>,
+}
+
+const PREFILL_LOOKAHEAD_ENV: &str = "GENIE_MOE_PREFILL_LOOKAHEAD";
+
+fn prefill_lookahead_enabled() -> bool {
+    match std::env::var(PREFILL_LOOKAHEAD_ENV) {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
 }
 
 struct CloverMoeStreamState {
@@ -1021,9 +1053,14 @@ struct CloverMoeStreamState {
     is_pread: bool,
     pool: MoeSlotPool,
     caches: Vec<MoeLayerCache>,
+    promoted_resident: Vec<bool>,
     stream_ws: MoeStreamWorkspace,
     topk_scratch: Vec<u32>,
-    pread_interleave_scratch: Vec<u8>,
+    lookahead_topk_scratch: Vec<u32>,
+    pending_prefetch: Option<CloverPendingPrefetch>,
+    gpu_wave_ewma_secs: f64,
+    poisoned: bool,
+    fault_countdown: Option<usize>,
 }
 
 impl CloverMoeStreamState {
@@ -1035,8 +1072,54 @@ impl CloverMoeStreamState {
         }
     }
 
+    fn drain_pending_prefetch(&mut self) -> Result<(), CloverModelError> {
+        let Some(pending) = self.pending_prefetch.take() else {
+            return Ok(());
+        };
+        if let Err(err) = pending.submission.wait_until_completed() {
+            if let Some(cache) = self.caches.get_mut(pending.layer_idx) {
+                cache.rollback_unverified_pairs(&pending.loads);
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn drain_and_rollback_pending_prefetch_on_error(&mut self) {
+        if let Some(pending) = self.pending_prefetch.take() {
+            let res = pending.submission.wait_until_completed();
+            if res.is_err() {
+                if let Some(cache) = self.caches.get_mut(pending.layer_idx) {
+                    cache.rollback_unverified_pairs(&pending.loads);
+                }
+            }
+        }
+    }
+
+    fn try_promote_layer(&mut self, device: &Device, layer_idx: usize) {
+        if self
+            .promoted_resident
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(cache) = self.caches.get(layer_idx) {
+            if cache.is_identity_mode() && cache.is_fully_resident() {
+                if let Some(layer_pool) = self.pool.layer(layer_idx) {
+                    layer_pool.include_in_residency(device);
+                    self.promoted_resident[layer_idx] = true;
+                }
+            }
+        }
+    }
+
     fn reset_layer_cache_on_io_error(&mut self, layer_idx: usize) {
         let done = self.pool.fence().completed_epoch();
+        if let Some(promoted) = self.promoted_resident.get_mut(layer_idx) {
+            *promoted = false;
+        }
         if let Some(cache) = self.caches.get_mut(layer_idx) {
             if let Ok(mut fresh) = MoeLayerCache::new(cache.num_experts(), cache.slot_count()) {
                 fresh.advance_completed_epoch(done);
@@ -1044,6 +1127,58 @@ impl CloverMoeStreamState {
             } else {
                 cache.advance_completed_epoch(done);
                 cache.release_all_pins();
+            }
+        }
+    }
+
+    fn maybe_inject_io_fault(&mut self) -> Result<(), IoError> {
+        if let Some(rem) = self.fault_countdown.as_mut() {
+            if *rem == 0 {
+                self.fault_countdown = None;
+                return Err(IoError::InvalidConfig(
+                    "injected_clover_io_fault".to_owned(),
+                ));
+            }
+            *rem -= 1;
+        }
+        Ok(())
+    }
+}
+
+struct CloverStreamCleanupGuard<'a> {
+    model: &'a CloverModel,
+    enc: &'a Encoder<'a>,
+    active: bool,
+}
+
+impl<'a> CloverStreamCleanupGuard<'a> {
+    fn new(model: &'a CloverModel, enc: &'a Encoder<'a>) -> Self {
+        Self {
+            model,
+            enc,
+            active: model.moe_stream.is_some(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CloverStreamCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let gpu_ok = self.enc.flush_and_wait().is_ok();
+        if let Some(cell) = &self.model.moe_stream {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.drain_and_rollback_pending_prefetch_on_error();
+                if gpu_ok {
+                    st.release_all_pins_after_drain();
+                } else {
+                    st.poisoned = true;
+                }
             }
         }
     }
@@ -1831,9 +1966,31 @@ pub struct CloverModel {
 impl CloverModel {
     /// Open a Clover checkpoint directory and upload it onto Metal.
     pub fn open(dir: &Path, options: CloverRuntimeOptions) -> Result<Self, CloverModelError> {
-        let streaming_hint = matches!(
+        Self::open_with_auto_pool_cap(dir, options, None)
+    }
+
+    /// Open a Clover checkpoint directory with an optional
+    /// [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap.
+    pub fn open_with_auto_pool_cap(
+        dir: &Path,
+        options: CloverRuntimeOptions,
+        auto_expert_pool_cap_bytes: Option<usize>,
+    ) -> Result<Self, CloverModelError> {
+        Self::open_with_residency(dir, options, auto_expert_pool_cap_bytes, None)
+    }
+
+    /// Open a Clover checkpoint directory with an optional
+    /// [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap and optional v2
+    /// [`ExpertHotsetProfile`] for concave marginal-miss-bytes slot allocation.
+    pub fn open_with_residency(
+        dir: &Path,
+        options: CloverRuntimeOptions,
+        auto_expert_pool_cap_bytes: Option<usize>,
+        hotset_profile: Option<&ExpertHotsetProfile>,
+    ) -> Result<Self, CloverModelError> {
+        let streaming_hint = !matches!(
             options.expert_residency,
-            ExpertResidencyPolicy::CappedBytes(_)
+            ExpertResidencyPolicy::ForceResident
         );
         let weights = CloverWeights::open_with_options(
             dir,
@@ -1841,13 +1998,40 @@ impl CloverModel {
                 streaming_experts: streaming_hint,
             },
         )?;
-        Self::from_weights(&weights, options)
+        Self::from_weights_with_residency(
+            &weights,
+            options,
+            auto_expert_pool_cap_bytes,
+            hotset_profile,
+        )
     }
 
     /// Build a [`CloverModel`] from an already-opened [`CloverWeights`] checkpoint.
     pub fn from_weights(
         weights: &CloverWeights,
         options: CloverRuntimeOptions,
+    ) -> Result<Self, CloverModelError> {
+        Self::from_weights_with_residency(weights, options, None, None)
+    }
+
+    /// Build a [`CloverModel`] from an already-opened [`CloverWeights`] checkpoint
+    /// with an optional [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap.
+    pub fn from_weights_with_auto_pool_cap(
+        weights: &CloverWeights,
+        options: CloverRuntimeOptions,
+        auto_expert_pool_cap_bytes: Option<usize>,
+    ) -> Result<Self, CloverModelError> {
+        Self::from_weights_with_residency(weights, options, auto_expert_pool_cap_bytes, None)
+    }
+
+    /// Build a [`CloverModel`] from an already-opened [`CloverWeights`] checkpoint
+    /// with an optional [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap
+    /// and optional v2 [`ExpertHotsetProfile`] for concave slot allocation.
+    pub fn from_weights_with_residency(
+        weights: &CloverWeights,
+        options: CloverRuntimeOptions,
+        auto_expert_pool_cap_bytes: Option<usize>,
+        hotset_profile: Option<&ExpertHotsetProfile>,
     ) -> Result<Self, CloverModelError> {
         let config = weights.config().clone();
         let page_size = if options.page_size == 0 {
@@ -1895,20 +2079,18 @@ impl CloverModel {
         let non_expert_bytes = (weights.gpu_weight_bytes() as usize)
             .saturating_sub(total_expert_bytes)
             .saturating_add(kv_pool_bytes_est);
-        let max_expert_split_bytes = stream_specs
-            .iter()
-            .map(|s| split_staging_bytes_for_precision(s.precision))
-            .max()
-            .unwrap_or(0);
-        let shared_staging_bytes =
-            max_expert_split_bytes.saturating_mul(config.num_experts_per_tok);
 
-        let residency_plan = weights.plan_expert_residency(
+        // Native SplitAffine/SplitBf16/SplitF32 pools require zero split-interleave staging.
+        let shared_staging_bytes = 0usize;
+
+        let residency_plan = weights.plan_expert_residency_context_first(
             recommended_ws,
             total_uma,
             non_expert_bytes,
             shared_staging_bytes,
             options.expert_residency,
+            auto_expert_pool_cap_bytes,
+            hotset_profile,
         )?;
         let is_streamed = residency_plan.is_streamed();
         let enable_w4a8 = options.activation_format.uses_w4a8_prefill();
@@ -2160,30 +2342,20 @@ impl CloverModel {
             let mut layer_pools = Vec::with_capacity(stream_specs.len());
             let mut caches = Vec::with_capacity(stream_specs.len());
             let mut disk_index = Vec::with_capacity(stream_specs.len());
-            let mut max_split_bytes = 0usize;
 
             for (l, spec) in stream_specs.iter().enumerate() {
                 let slots = residency_plan.layer_slots[l];
-                layer_pools.push(MoeLayerSlotPool::allocate(&device, slots, spec.precision)?);
+                let layer_pool = if layer_split_modes[l] {
+                    MoeLayerSlotPool::allocate_split(&device, slots, spec.precision)?
+                } else {
+                    MoeLayerSlotPool::allocate(&device, slots, spec.precision)?
+                };
+                layer_pools.push(layer_pool);
                 caches.push(MoeLayerCache::new(spec.num_experts, slots)?);
-                let idx = build_layer_disk_index(spec, layer_split_modes[l])?;
-                if idx.w13_is_split {
-                    max_split_bytes =
-                        max_split_bytes.max(split_staging_bytes_for_precision(spec.precision));
-                }
-                disk_index.push(idx);
+                disk_index.push(build_layer_disk_index(spec, layer_split_modes[l])?);
             }
 
-            let split_staging = if max_split_bytes > 0 {
-                Some(MoeSplitStagingBuffer::allocate_bytes(
-                    &device,
-                    config.num_experts_per_tok.max(1),
-                    max_split_bytes,
-                )?)
-            } else {
-                None
-            };
-            let pool = MoeSlotPool::new(&device, layer_pools, split_staging)?;
+            let pool = MoeSlotPool::new(&device, layer_pools, None)?;
             let stream_ws = MoeStreamWorkspace::allocate(
                 &device,
                 workspace.max_rows,
@@ -2191,6 +2363,7 @@ impl CloverModel {
                 config.hidden_size,
             )?;
             let pool_bytes = (pool.resident_bytes() + stream_ws.resident_bytes()) as u64;
+            let promoted_resident = vec![false; stream_specs.len()];
             (
                 Some(RefCell::new(CloverMoeStreamState {
                     disk_index,
@@ -2198,11 +2371,16 @@ impl CloverModel {
                     is_pread,
                     pool,
                     caches,
+                    promoted_resident,
                     stream_ws,
                     topk_scratch: Vec::with_capacity(
                         workspace.max_rows * config.num_experts_per_tok,
                     ),
-                    pread_interleave_scratch: Vec::new(),
+                    lookahead_topk_scratch: Vec::new(),
+                    pending_prefetch: None,
+                    gpu_wave_ewma_secs: 0.001,
+                    poisoned: false,
+                    fault_countdown: None,
                 })),
                 pool_bytes,
             )
@@ -2310,6 +2488,214 @@ impl CloverModel {
         self.moe_stream.is_some()
     }
 
+    /// Whether every MoE layer is either eagerly `FullResident` or has completed
+    /// verified Identity-Slot in-place `FullResident` promotion.
+    pub fn is_fully_promoted_resident(&self) -> bool {
+        match &self.moe_stream {
+            None => true,
+            Some(cell) => {
+                let st = cell.borrow();
+                !st.poisoned && st.promoted_resident.iter().all(|&p| p)
+            }
+        }
+    }
+
+    /// Total cold expert bytes read from NVMe/storage by the streaming transport
+    /// (`0` when eagerly resident or before any expert miss is faulted).
+    pub fn stream_bytes_read(&self) -> u64 {
+        self.moe_stream
+            .as_ref()
+            .map_or(0, |cell| cell.borrow().transport.total_bytes_read())
+    }
+
+    /// Total routed tokens observed across streamed MoE layers (minimum across
+    /// layers, matching `ExpertHotsetTracker` gating).
+    pub fn streamed_routed_tokens(&self) -> u64 {
+        let Some(cell) = &self.moe_stream else {
+            return 0;
+        };
+        let st = cell.borrow();
+        st.caches
+            .iter()
+            .map(MoeLayerCache::routed_tokens)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Snapshot ranked hot experts and `sorted_mass` (v2) from all streamed MoE
+    /// layers when streamed and at least `min_tokens` routed tokens have been observed.
+    pub fn export_expert_hotset(
+        &self,
+        weights_digest: impl Into<String>,
+        min_tokens: u64,
+    ) -> Option<ExpertHotsetProfile> {
+        let st = self.moe_stream.as_ref()?.borrow();
+        let observed = st
+            .caches
+            .iter()
+            .map(MoeLayerCache::routed_tokens)
+            .min()
+            .unwrap_or(0);
+        if observed < min_tokens {
+            return None;
+        }
+        let top_ks = vec![self.config.num_experts_per_tok; st.caches.len()];
+        Some(ExpertHotsetProfile::from_caches_with_top_k(
+            weights_digest,
+            &st.caches,
+            &top_ks,
+        ))
+    }
+
+    /// Prewarm free `Probation` slots in `MoeSlotPool` from a validated
+    /// [`ExpertHotsetProfile`] (v1 or v2), sorting per-layer reads ascending by
+    /// `(shard_index, file_offset)` for sequential NVMe I/O. Returns the total
+    /// number of experts loaded; fails open per layer by rolling back unverified
+    /// slot metadata and logging a warning on I/O error.
+    pub fn prewarm_expert_hotset(
+        &mut self,
+        profile: &ExpertHotsetProfile,
+    ) -> Result<usize, CloverModelError> {
+        let Some(cell) = &self.moe_stream else {
+            return Ok(0);
+        };
+        let mut st = cell.borrow_mut();
+        if st.poisoned
+            || !(1..=blocks::EXPERT_HOTSET_VERSION).contains(&profile.version)
+            || profile.num_layers != st.caches.len()
+            || profile.num_experts != self.config.num_experts
+        {
+            return Ok(0);
+        }
+        let done_epoch = st.pool.fence().completed_epoch();
+        for cache in &mut st.caches {
+            cache.advance_completed_epoch(done_epoch);
+        }
+        let mut total_loaded = 0usize;
+        for lh in &profile.layers {
+            let l = lh.layer;
+            if l >= st.caches.len() || l >= st.disk_index.len() || st.promoted_resident[l] {
+                continue;
+            }
+            let num_experts = st.caches[l].num_experts();
+            let slot_count = st.caches[l].slot_count();
+            let free_slots = slot_count.saturating_sub(st.caches[l].resident_count());
+            if free_slots == 0 {
+                continue;
+            }
+            let mut candidates = Vec::with_capacity(free_slots);
+            for &eid in &lh.hot_experts {
+                if (eid as usize) >= num_experts
+                    || st.caches[l].slot_of(eid).is_some()
+                    || candidates.contains(&eid)
+                {
+                    continue;
+                }
+                candidates.push(eid);
+                if candidates.len() >= free_slots {
+                    break;
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            let saved_cache = st.caches[l].clone();
+            let mut loads = Vec::with_capacity(candidates.len());
+            // Seed in reverse rank order so the hottest experts hold the newest
+            // Probation timestamps if partial eviction occurs before first hit.
+            for &eid in candidates.iter().rev() {
+                match st.caches[l].seed_probation(eid) {
+                    Ok(Some(slot)) => loads.push((eid, slot)),
+                    Ok(None) => {
+                        if st.caches[l].resident_count() >= slot_count {
+                            break;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if loads.is_empty() {
+                continue;
+            }
+            {
+                let idx_meta = &st.disk_index[l];
+                loads.sort_by_key(|&(eid, _)| idx_meta.primary_disk_offset(eid as usize));
+            }
+            let load_result: Result<(), CloverModelError> = (|| {
+                let layer_pool = st.pool.layer(l).ok_or_else(|| {
+                    CloverModelError::InvalidState(format!(
+                        "missing MoeLayerSlotPool for layer {l}"
+                    ))
+                })?;
+                let ops = build_clover_layer_batch_ops(&st.disk_index[l], layer_pool, &loads)?;
+                st.transport.load_batch_sync(&ops, None)?;
+                Ok(())
+            })();
+            if let Err(err) = load_result {
+                metal::log_warn!(
+                    metal::log::LogDomain::Metal,
+                    model = crate::MODEL_TYPE,
+                    "expert-hotset prewarm failed on layer {l} ({err}); rolling back layer slots"
+                );
+                st.caches[l] = saved_cache;
+                continue;
+            }
+            st.try_promote_layer(&self.device, l);
+            total_loaded += loads.len();
+        }
+        Ok(total_loaded)
+    }
+
+    fn open_forward_encoder(&self) -> Result<Encoder<'_>, CloverModelError> {
+        if self.is_fully_promoted_resident() {
+            Ok(self.device.encode()?)
+        } else {
+            Ok(self.device.encode_plain()?)
+        }
+    }
+
+    fn drain_pending_prefetch_before_finish(&self) -> Result<(), CloverModelError> {
+        if let Some(cell) = &self.moe_stream {
+            cell.borrow_mut().drain_pending_prefetch()?;
+        }
+        Ok(())
+    }
+
+    fn finish_streamed_encoder(&self, enc: Encoder<'_>) -> Result<(), CloverModelError> {
+        if let Err(err) = enc.finish() {
+            if let Some(cell) = &self.moe_stream {
+                let mut st = cell.borrow_mut();
+                st.drain_and_rollback_pending_prefetch_on_error();
+                st.poisoned = true;
+            }
+            return Err(err.into());
+        }
+        if let Some(cell) = &self.moe_stream {
+            cell.borrow_mut().release_all_pins_after_drain();
+        }
+        Ok(())
+    }
+
+    /// Total currently pinned streaming slots across all MoE layers (`0` when idle or `FullResident`).
+    pub fn total_pinned_stream_slots(&self) -> usize {
+        self.moe_stream.as_ref().map_or(0, |cell| {
+            let mut st = cell.borrow_mut();
+            let done = st.pool.fence().completed_epoch();
+            for cache in &mut st.caches {
+                cache.advance_completed_epoch(done);
+            }
+            st.caches.iter().map(MoeLayerCache::pinned_slot_count).sum()
+        })
+    }
+
+    /// Fault-injection hook for integration tests verifying mid-forward `IoError` rollback.
+    #[doc(hidden)]
+    pub fn inject_stream_io_fault_after(&self, successes_before_fault: usize) {
+        if let Some(cell) = &self.moe_stream {
+            cell.borrow_mut().fault_countdown = Some(successes_before_fault);
+        }
+    }
+
     /// Computed UMA / NVMe expert residency plan.
     pub const fn residency_plan(&self) -> &UmaResidencyPlan {
         &self.residency_plan
@@ -2402,7 +2788,8 @@ impl CloverModel {
         let mut ws = self.workspace.borrow_mut();
         ws.tokens_buf.write_u32(&flat_tokens)?;
 
-        let mut enc = self.device.encode()?;
+        let enc = self.open_forward_encoder()?;
+        let mut stream_guard = CloverStreamCleanupGuard::new(self, &enc);
         {
             let mut sessions_refs: Vec<&mut CloverSession> =
                 lanes.iter_mut().map(|l| &mut *l.session).collect();
@@ -2421,6 +2808,11 @@ impl CloverModel {
 
         let h = self.config.hidden_size;
         let top_k = self.config.num_experts_per_tok;
+        let step_phase = if matches!(logit_mode, CloverLogitMode::None) {
+            StepPhase::IntermediatePrefillScan
+        } else {
+            StepPhase::FinalPrefillChunk
+        };
 
         for layer in &self.layers {
             let attn_skinny = match &layer.attn {
@@ -2479,12 +2871,15 @@ impl CloverModel {
                 h,
                 layer.moe.has_skinny_f16_sibling(&self.device, total_rows),
             )?;
-            let wrote_residual = self
-                .encode_moe_block(&mut enc, &ws, &layer.moe, total_rows, None, top_k, &moe_act)?;
+            let wrote_residual = self.encode_moe_block(
+                &enc, &mut ws, &layer.moe, total_rows, None, top_k, step_phase, &moe_act,
+            )?;
             if !wrote_residual {
                 encode_add(&enc, &ws.hidden, &ws.moe_out, &ws.hidden, total_rows * h)?;
             }
         }
+
+        self.drain_pending_prefetch_before_finish()?;
 
         let logits_rows = self.encode_final_logits(
             &enc,
@@ -2497,7 +2892,9 @@ impl CloverModel {
                 .map(|(i, l)| lane_offsets[i] + l.tokens.len() - 1)
                 .collect::<Vec<_>>(),
         )?;
-        enc.finish()?;
+        stream_guard.disarm();
+        drop(stream_guard);
+        self.finish_streamed_encoder(enc)?;
 
         for lane in lanes.iter_mut() {
             lane.session.pending_commit_count = 0;
@@ -2547,7 +2944,8 @@ impl CloverModel {
         let mut ws = self.workspace.borrow_mut();
         ws.tokens_buf.write_u32(&tokens)?;
 
-        let mut enc = self.device.encode()?;
+        let enc = self.open_forward_encoder()?;
+        let mut stream_guard = CloverStreamCleanupGuard::new(self, &enc);
         {
             let mut sessions_refs: Vec<&mut CloverSession> =
                 lanes.iter_mut().map(|l| &mut *l.session).collect();
@@ -2623,8 +3021,16 @@ impl CloverModel {
                 h,
                 layer.moe.has_skinny_f16_sibling(&self.device, num_lanes),
             )?;
-            let wrote_residual =
-                self.encode_moe_block(&mut enc, &ws, &layer.moe, num_lanes, None, top_k, &moe_act)?;
+            let wrote_residual = self.encode_moe_block(
+                &enc,
+                &mut ws,
+                &layer.moe,
+                num_lanes,
+                None,
+                top_k,
+                StepPhase::DecodeOrVerify,
+                &moe_act,
+            )?;
             if !wrote_residual {
                 encode_add(&enc, &ws.hidden, &ws.moe_out, &ws.hidden, num_lanes * h)?;
             }
@@ -2649,7 +3055,10 @@ impl CloverModel {
             num_lanes,
             &lm_act,
         )?;
-        enc.finish()?;
+        self.drain_pending_prefetch_before_finish()?;
+        stream_guard.disarm();
+        drop(stream_guard);
+        self.finish_streamed_encoder(enc)?;
 
         for lane in lanes.iter_mut() {
             lane.session.pending_commit_count = 0;
@@ -2695,7 +3104,8 @@ impl CloverModel {
         let mut ws = self.workspace.borrow_mut();
         ws.tokens_buf.write_u32(block_tokens)?;
 
-        let mut enc = self.device.encode()?;
+        let enc = self.open_forward_encoder()?;
+        let mut stream_guard = CloverStreamCleanupGuard::new(self, &enc);
         self.encode_flush_pending_commit_with_ws(&enc, &ws, session)?;
 
         let valid_mask = if block_len == 32 {
@@ -2707,7 +3117,7 @@ impl CloverModel {
         let mut sessions_arr = [session];
 
         self.encode_preview_trunk(
-            &mut enc,
+            &enc,
             &mut ws,
             &mut sessions_arr,
             block_len,
@@ -2733,7 +3143,10 @@ impl CloverModel {
             &ws.logits_buf,
             block_len,
         )?;
-        enc.finish()?;
+        self.drain_pending_prefetch_before_finish()?;
+        stream_guard.disarm();
+        drop(stream_guard);
+        self.finish_streamed_encoder(enc)?;
         sessions_arr[0].pending_commit_count = 0;
 
         // Release any temporary scratch tail pages allocated strictly beyond committed_len.
@@ -2816,7 +3229,8 @@ impl CloverModel {
         {
             let mut ws = self.workspace.borrow_mut();
             ws.tokens_buf.write_u32(&draft_blocks)?;
-            let mut enc = self.device.encode()?;
+            let enc = self.open_forward_encoder()?;
+            let mut stream_guard = CloverStreamCleanupGuard::new(self, &enc);
 
             // Step 0: inline batched deferred commit into clean GDN/conv state (zero copy).
             {
@@ -2824,7 +3238,7 @@ impl CloverModel {
                     lanes.iter_mut().map(|l| &mut *l.session).collect();
                 self.encode_flush_sessions_batched(&enc, &ws, &mut sessions_refs)?;
                 self.encode_preview_trunk(
-                    &mut enc,
+                    &enc,
                     &mut ws,
                     &mut sessions_refs,
                     width,
@@ -2919,7 +3333,10 @@ impl CloverModel {
                         },
                     )?;
                 }
-                enc.finish()?;
+                self.drain_pending_prefetch_before_finish()?;
+                stream_guard.disarm();
+                drop(stream_guard);
+                self.finish_streamed_encoder(enc)?;
                 for lane in lanes.iter_mut() {
                     lane.session.pending_commit_count = 0;
                 }
@@ -2930,7 +3347,10 @@ impl CloverModel {
                     per_lane_draft_probs.push(None);
                 }
             } else {
-                enc.finish()?;
+                self.drain_pending_prefetch_before_finish()?;
+                stream_guard.disarm();
+                drop(stream_guard);
+                self.finish_streamed_encoder(enc)?;
                 for lane in lanes.iter_mut() {
                     lane.session.pending_commit_count = 0;
                 }
@@ -3074,7 +3494,8 @@ impl CloverModel {
         let mut ws = self.workspace.borrow_mut();
         ws.tokens_buf.write_u32(&flat_tokens)?;
 
-        let mut enc = self.device.encode()?;
+        let enc = self.open_forward_encoder()?;
+        let mut stream_guard = CloverStreamCleanupGuard::new(self, &enc);
 
         // Flush any stale pending commits before overwriting `pending_slab` / `staged_*`.
         {
@@ -3174,12 +3595,13 @@ impl CloverModel {
             )?;
             // NEVER apply coreset on causal verify; use `spec.verify_top_k`.
             let wrote_residual = self.encode_moe_block(
-                &mut enc,
-                &ws,
+                &enc,
+                &mut ws,
                 &layer.moe,
                 total_rows,
                 None,
                 spec.verify_top_k,
+                StepPhase::DecodeOrVerify,
                 &moe_act,
             )?;
             if !wrote_residual {
@@ -3301,7 +3723,10 @@ impl CloverModel {
                     )?;
                 }
             }
-            enc.finish()?;
+            self.drain_pending_prefetch_before_finish()?;
+            stream_guard.disarm();
+            drop(stream_guard);
+            self.finish_streamed_encoder(enc)?;
             for lane in lanes.iter_mut() {
                 lane.session.pending_commit_count = 0;
             }
@@ -3348,7 +3773,10 @@ impl CloverModel {
         }
 
         // Exact mode with sequential count penalties OR Exact stochastic rejection sampling.
-        enc.finish()?;
+        self.drain_pending_prefetch_before_finish()?;
+        stream_guard.disarm();
+        drop(stream_guard);
+        self.finish_streamed_encoder(enc)?;
         for lane in lanes.iter_mut() {
             lane.session.pending_commit_count = 0;
         }
@@ -3388,7 +3816,7 @@ impl CloverModel {
 
     fn encode_preview_trunk<'a>(
         &'a self,
-        enc: &mut Encoder<'a>,
+        enc: &Encoder<'a>,
         ws: &mut CloverWorkspace,
         sessions: &mut [&mut CloverSession],
         block_len: usize,
@@ -3503,6 +3931,7 @@ impl CloverModel {
                 total_rows,
                 coreset_cfg,
                 top_k,
+                StepPhase::DecodeOrVerify,
                 &moe_act,
             )?;
             if !wrote_residual {
@@ -5143,31 +5572,38 @@ impl CloverModel {
     #[allow(clippy::too_many_arguments)]
     fn encode_moe_block<'a>(
         &'a self,
-        enc: &mut Encoder<'a>,
-        ws: &CloverWorkspace,
+        enc: &Encoder<'a>,
+        ws: &mut CloverWorkspace,
         moe: &GpuMoeWeights,
         total_rows: usize,
         coreset: Option<(&[u32], usize, f32)>,
         top_k: usize,
+        step_phase: StepPhase,
         cached_act: &CachedNormAct,
     ) -> Result<bool, CloverModelError> {
         let h = self.config.hidden_size;
         let e = self.config.num_experts;
         let inter = self.config.moe_intermediate_size;
         let use_fp32_act = self.activation_format == ActivationFormat::Fp32;
-        let is_streamed = matches!(moe.experts, GpuRoutedExperts::Streamed { .. });
+        let promoted_pool_idx = match &moe.experts {
+            GpuRoutedExperts::Streamed { pool_layer_idx } => self
+                .moe_stream
+                .as_ref()
+                .is_some_and(|c| c.borrow().promoted_resident[*pool_layer_idx])
+                .then_some(*pool_layer_idx),
+            _ => None,
+        };
+        let is_streamed =
+            matches!(moe.experts, GpuRoutedExperts::Streamed { .. }) && promoted_pool_idx.is_none();
         let use_residual_epilogue = !use_fp32_act && !is_streamed;
         let epilogue = if use_residual_epilogue {
             MoeCombineEpilogue::ResidualAdd(&ws.hidden)
         } else {
             MoeCombineEpilogue::PlainOut(&ws.moe_out)
         };
-        let target_out = if use_residual_epilogue {
-            &ws.hidden
-        } else {
-            &ws.moe_out
-        };
 
+        let promoted_stream_ref =
+            promoted_pool_idx.and_then(|_| self.moe_stream.as_ref().map(|c| c.borrow()));
         let resident_experts = match &moe.experts {
             GpuRoutedExperts::ResidentSplit { gate, up, down } => {
                 Some((build_split_w13(gate, up)?, down.as_moe_expert_weights()))
@@ -5176,7 +5612,12 @@ impl CloverModel {
                 MoeW13Weights::Interleaved(gate_up.as_moe_expert_weights()),
                 down.as_moe_expert_weights(),
             )),
-            GpuRoutedExperts::Streamed { .. } => None,
+            GpuRoutedExperts::Streamed { pool_layer_idx } => {
+                promoted_stream_ref.as_ref().and_then(|st| {
+                    let lp = st.pool.layer(*pool_layer_idx)?;
+                    Some((lp.w13_weights_view(), lp.w2_view()))
+                })
+            }
         };
         let tensor_eligible = resident_experts.as_ref().is_some_and(|(w13, w2)| {
             ws.moe_tensor_scratch.is_some()
@@ -5280,6 +5721,142 @@ impl CloverModel {
             )?;
             (ws.router_logits.clone(), None, cached_raw_x.clone())
         };
+
+        if let (GpuRoutedExperts::Streamed { pool_layer_idx }, None) =
+            (&moe.experts, &resident_experts)
+        {
+            if let Some((valid_masks, block_len, top_p)) = coreset {
+                encode_moe_block_coreset_mask(
+                    enc,
+                    &MoeBlockCoresetLaunch {
+                        in_logits: &router_logits_buf,
+                        out_logits: &router_logits_buf,
+                        valid_masks,
+                        extra_valid_masks_buf: None,
+                        block_len,
+                        num_experts: e,
+                        top_k,
+                        top_p,
+                        eps: DEFAULT_MOE_CORESET_EPS,
+                    },
+                )?;
+            }
+            let mut shared_scalar_buf = shared_scalar_buf;
+            if total_rows == 1 && shared_scalar_buf.is_none() {
+                if let Some(shared) = &moe.shared {
+                    self.encode_linear_op(
+                        enc,
+                        ws,
+                        &ws.norm_x,
+                        &shared.gate_scalar_proj,
+                        &ws.shared_scalar,
+                        1,
+                    )?;
+                    shared_scalar_buf = Some(ws.shared_scalar.clone());
+                }
+            }
+            let shared_handled = if use_fp32_act && total_rows > MAX_MOE_INDIRECT_GEMV_TOKENS {
+                // Pure-FP32 parity mode: chunk into <= 16-row slices so
+                // `encode_moe_indirect_gemv_w13_wave` never truncates to FP16.
+                let mut row = 0usize;
+                while row < total_rows {
+                    let chunk = (total_rows - row).min(MAX_MOE_INDIRECT_GEMV_TOKENS);
+                    let logits_view = router_logits_buf
+                        .byte_slice(row * e * size_of::<f32>(), chunk * e * size_of::<f32>())?;
+                    let x_view = ws
+                        .norm_x
+                        .byte_slice(row * h * size_of::<f32>(), chunk * h * size_of::<f32>())?;
+                    let out_view = ws
+                        .moe_out
+                        .byte_slice(row * h * size_of::<f32>(), chunk * h * size_of::<f32>())?;
+                    encode_moe_route_topk(
+                        enc,
+                        &logits_view,
+                        None,
+                        &ws.moe_ws.topk_ids,
+                        &ws.moe_ws.topk_weights,
+                        chunk,
+                        e,
+                        top_k,
+                        MoeScoringKind::Softmax,
+                        1.0,
+                        true,
+                    )?;
+                    let chunk_phase = if row + chunk >= total_rows {
+                        step_phase
+                    } else {
+                        StepPhase::IntermediatePrefillScan
+                    };
+                    let _ = self.encode_streamed_moe_layer(
+                        enc,
+                        ws,
+                        moe,
+                        *pool_layer_idx,
+                        &x_view,
+                        &out_view,
+                        chunk,
+                        top_k,
+                        chunk_phase,
+                        cached_act,
+                        None,
+                        false,
+                    )?;
+                    row += chunk;
+                }
+                false
+            } else {
+                encode_moe_route_topk(
+                    enc,
+                    &router_logits_buf,
+                    None,
+                    &ws.moe_ws.topk_ids,
+                    &ws.moe_ws.topk_weights,
+                    total_rows,
+                    e,
+                    top_k,
+                    MoeScoringKind::Softmax,
+                    1.0,
+                    true,
+                )?;
+                let x_buf = ws.norm_x.clone();
+                let out_buf = ws.moe_out.clone();
+                self.encode_streamed_moe_layer(
+                    enc,
+                    ws,
+                    moe,
+                    *pool_layer_idx,
+                    &x_buf,
+                    &out_buf,
+                    total_rows,
+                    top_k,
+                    step_phase,
+                    cached_act,
+                    shared_scalar_buf.as_ref(),
+                    true,
+                )?
+            };
+            if !shared_handled {
+                if let Some(shared) = &moe.shared {
+                    let scalar_buf = self.encode_shared_expert_into_buf(
+                        enc,
+                        ws,
+                        shared,
+                        total_rows,
+                        cached_act,
+                        shared_scalar_buf.as_ref(),
+                    )?;
+                    encode_scalar_sigmoid_gate_add(
+                        enc,
+                        total_rows,
+                        h,
+                        &ws.moe_out,
+                        &ws.shared_down,
+                        &scalar_buf,
+                    )?;
+                }
+            }
+            return Ok(false);
+        }
 
         let s_inter = self.config.shared_expert_intermediate_size;
         let fused_shared_cfg = moe.shared.as_ref().and_then(|shared| {
@@ -5399,24 +5976,12 @@ impl CloverModel {
             )?;
         }
 
-        match (&moe.experts, resident_experts) {
-            (GpuRoutedExperts::Streamed { pool_layer_idx }, _) => {
-                encode_moe_route_topk(
-                    enc,
-                    &router_logits_buf,
-                    None,
-                    &ws.moe_ws.topk_ids,
-                    &ws.moe_ws.topk_weights,
-                    total_rows,
-                    e,
-                    top_k,
-                    MoeScoringKind::Softmax,
-                    1.0,
-                    true,
-                )?;
-                self.encode_streamed_moe_layer(enc, ws, *pool_layer_idx, total_rows, top_k)?;
-            }
-            (_, Some((w13, w2))) => {
+        let Some((w13, w2)) = resident_experts else {
+            unreachable!("streamed unpromoted layers returned above");
+        };
+        let _ = step_phase;
+        {
+            {
                 if use_fp32_act {
                     encode_moe_route_topk(
                         enc,
@@ -5667,7 +6232,6 @@ impl CloverModel {
                     )?;
                 }
             }
-            _ => unreachable!(),
         }
 
         if let Some(shared) = &moe.shared {
@@ -5752,6 +6316,11 @@ impl CloverModel {
                     ws.shared_scalar.clone()
                 }
             };
+            let target_out = if use_residual_epilogue {
+                &ws.hidden
+            } else {
+                &ws.moe_out
+            };
             encode_scalar_sigmoid_gate_add(
                 enc,
                 total_rows,
@@ -5831,26 +6400,303 @@ impl CloverModel {
         Ok(())
     }
 
+    fn try_shared_q4_weights(shared: &GpuSharedExpert) -> Option<MoeSharedQ4Weights<'_>> {
+        let (
+            GpuLinearWeight::AffineG64(gate),
+            GpuLinearWeight::AffineG64(up),
+            GpuLinearWeight::AffineG64(down),
+        ) = (
+            &shared.gate_proj.weight,
+            &shared.up_proj.weight,
+            &shared.down_proj.weight,
+        )
+        else {
+            return None;
+        };
+        if gate.bits != QuantBits::Q4 || up.bits != QuantBits::Q4 || down.bits != QuantBits::Q4 {
+            return None;
+        }
+        let aligned = [
+            &gate.weight,
+            &gate.scales,
+            &gate.biases,
+            &up.weight,
+            &up.scales,
+            &up.biases,
+            &down.weight,
+            &down.scales,
+            &down.biases,
+        ]
+        .iter()
+        .all(|b| b.gpu_address().is_multiple_of(4));
+        if !aligned {
+            return None;
+        }
+        Some(MoeSharedQ4Weights {
+            gate_packed: &gate.weight,
+            gate_scales: &gate.scales,
+            gate_biases: &gate.biases,
+            up_packed: &up.weight,
+            up_scales: &up.scales,
+            up_biases: &up.biases,
+            down_packed: &down.weight,
+            down_scales: &down.scales,
+            down_biases: &down.biases,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_shared_expert_into_buf(
+        &self,
+        enc: &Encoder<'_>,
+        ws: &CloverWorkspace,
+        shared: &GpuSharedExpert,
+        total_rows: usize,
+        cached_act: &CachedNormAct,
+        shared_scalar_buf: Option<&Buffer>,
+    ) -> Result<Buffer, CloverModelError> {
+        let s_inter = self.config.shared_expert_intermediate_size;
+        if let Some(gu_w) = shared.gate_up_stacked.as_ref().filter(|_| {
+            total_rows == 1
+                && (s_inter * size_of::<f32>()).is_multiple_of(WEIGHT_BUFFER_ALIGNMENT)
+                && ws.shared_gate_up.len() >= 2 * s_inter * size_of::<f32>()
+        }) {
+            self.encode_affine_op(enc, ws, &ws.norm_x, gu_w, &ws.shared_gate_up, 1)?;
+            let g_v = ws
+                .shared_gate_up
+                .byte_slice(0, s_inter * size_of::<f32>())?;
+            let u_v = ws
+                .shared_gate_up
+                .byte_slice(s_inter * size_of::<f32>(), s_inter * size_of::<f32>())?;
+            enc.bind(0, &g_v);
+            enc.bind(1, &u_v);
+            enc.bind(2, &ws.shared_gate);
+            enc.dispatch("swiglu_mul", s_inter, 1, 1)?;
+            self.encode_trunk_linear(
+                enc,
+                ws,
+                &ws.shared_gate,
+                &shared.down_proj,
+                &ws.shared_down,
+                1,
+                &CachedNormAct::F32Only,
+            )?;
+        } else {
+            self.encode_trunk_linear(
+                enc,
+                ws,
+                &ws.norm_x,
+                &shared.gate_proj,
+                &ws.shared_gate,
+                total_rows,
+                cached_act,
+            )?;
+            self.encode_trunk_linear(
+                enc,
+                ws,
+                &ws.norm_x,
+                &shared.up_proj,
+                &ws.shared_up,
+                total_rows,
+                cached_act,
+            )?;
+            enc.bind(0, &ws.shared_gate);
+            enc.bind(1, &ws.shared_up);
+            enc.bind(2, &ws.shared_gate);
+            enc.dispatch("swiglu_mul", total_rows * s_inter, 1, 1)?;
+            self.encode_trunk_linear(
+                enc,
+                ws,
+                &ws.shared_gate,
+                &shared.down_proj,
+                &ws.shared_down,
+                total_rows,
+                &CachedNormAct::F32Only,
+            )?;
+        }
+        let scalar_buf = match shared_scalar_buf {
+            Some(buf) => buf.clone(),
+            None => {
+                self.encode_linear_op(
+                    enc,
+                    ws,
+                    &ws.norm_x,
+                    &shared.gate_scalar_proj,
+                    &ws.shared_scalar,
+                    total_rows,
+                )?;
+                ws.shared_scalar.clone()
+            }
+        };
+        Ok(scalar_buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encode_streamed_moe_layer<'a>(
         &'a self,
-        enc: &mut Encoder<'a>,
-        ws: &CloverWorkspace,
+        enc: &Encoder<'a>,
+        ws: &mut CloverWorkspace,
+        moe: &GpuMoeWeights,
         pool_layer_idx: usize,
+        x_buf: &Buffer,
+        out_buf: &Buffer,
         batch: usize,
         top_k: usize,
-    ) -> Result<(), CloverModelError> {
+        step_phase: StepPhase,
+        cached_act: &CachedNormAct,
+        shared_scalar_buf: Option<&Buffer>,
+        allow_shared_overlap: bool,
+    ) -> Result<bool, CloverModelError> {
         let h = self.config.hidden_size;
         let inter = self.config.moe_intermediate_size;
         let num_experts = self.config.num_experts;
         let total_assign = batch * top_k;
 
-        // Flush router dispatch so host can read `ws.moe_ws.topk_ids`.
-        flush_and_wait_encoder(&self.device, enc)?;
-
         let stream_cell = self.moe_stream.as_ref().ok_or_else(|| {
             CloverModelError::InvalidState("missing MoeSlotPool state on streamed layer".to_owned())
         })?;
+
+        // Optionally encode L -> L+1 prefill router lookahead onto the same
+        // router flush (zero extra GPU syncs) using dedicated lookahead scratch.
+        let lookahead_next = {
+            let mut st = stream_cell.borrow_mut();
+            if st.poisoned {
+                return Err(CloverModelError::Gpu(GpuError::Encode(
+                    "streamed MoE slot pool is poisoned after a failed GPU drain".to_owned(),
+                )));
+            }
+            // Ensure `stream_ws` covers `total_assign` before lookahead scratch allocation.
+            if st.stream_ws.wave_topk_buffer(0).len() < total_assign * size_of::<u32>() {
+                st.stream_ws = MoeStreamWorkspace::allocate(&self.device, batch, top_k, h)?;
+            }
+            let next_idx = pool_layer_idx + 1;
+            let is_prefill_phase = matches!(
+                step_phase,
+                StepPhase::IntermediatePrefillScan | StepPhase::FinalPrefillChunk
+            );
+            if is_prefill_phase
+                && batch > MAX_MOE_INDIRECT_GEMV_TOKENS
+                && !st.is_pread
+                && st.pending_prefetch.is_none()
+                && prefill_lookahead_enabled()
+                && next_idx < self.layers.len()
+                && !st.promoted_resident[next_idx]
+                && !st.caches[next_idx].is_fully_resident()
+            {
+                let (la_logits, la_ids, la_weights) = st
+                    .stream_ws
+                    .ensure_lookahead_scratch(&self.device, num_experts)?;
+                Some((
+                    next_idx,
+                    la_logits.clone(),
+                    la_ids.clone(),
+                    la_weights.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((next_idx, ref la_logits, ref la_ids, ref la_weights)) = lookahead_next {
+            self.encode_linear_op(
+                enc,
+                ws,
+                &ws.norm_x,
+                &self.layers[next_idx].moe.router_gate,
+                la_logits,
+                batch,
+            )?;
+            encode_moe_route_topk(
+                enc,
+                la_logits,
+                None,
+                la_ids,
+                la_weights,
+                batch,
+                num_experts,
+                top_k,
+                MoeScoringKind::Softmax,
+                1.0,
+                true,
+            )?;
+        }
+
+        // Flush router dispatch (and optional L+1 lookahead router) so host can
+        // read `ws.moe_ws.topk_ids`.
+        let flush_start = std::time::Instant::now();
+        enc.flush_and_wait()?;
+        let flush_elapsed = flush_start.elapsed().as_secs_f64();
+
         let mut st = stream_cell.borrow_mut();
+        if batch > MAX_MOE_INDIRECT_GEMV_TOKENS
+            && pool_layer_idx > 0
+            && flush_elapsed.is_finite()
+            && flush_elapsed > 0.0
+        {
+            st.gpu_wave_ewma_secs = 0.8 * st.gpu_wave_ewma_secs + 0.2 * flush_elapsed;
+        }
+
+        // Drain any pending prefetch before planning waves for this layer so
+        // prefetched experts are verified resident (or cleanly rolled back on Err).
+        if let Err(err) = st.drain_pending_prefetch() {
+            st.release_all_pins_after_drain();
+            return Err(err);
+        }
+
+        // Issue async L -> L+1 lookahead DMA while Layer L computes.
+        if let Some((next_idx, _, ref la_ids, _)) = lookahead_next {
+            st.lookahead_topk_scratch.clear();
+            st.lookahead_topk_scratch.reserve(total_assign);
+            let raw_la = &la_ids.as_bytes()[..total_assign * 4];
+            for &chunk in raw_la.as_chunks::<4>().0 {
+                st.lookahead_topk_scratch.push(u32::from_le_bytes(chunk));
+            }
+            let done_ep = st.pool.fence().completed_epoch();
+            st.caches[next_idx].advance_completed_epoch(done_ep);
+            let bytes_per_exp = st.disk_index[next_idx].bytes_per_expert.max(1) as f64;
+            // Conservative 4 GiB/s NVMe shadow estimate for prefill compute overlap.
+            const NVME_SHADOW_BW_BYTES_PER_SEC: f64 = 4.0 * 1024.0 * 1024.0 * 1024.0;
+            let k_shadow = ((st.gpu_wave_ewma_secs * NVME_SHADOW_BW_BYTES_PER_SEC) / bytes_per_exp)
+                .floor() as usize;
+            let k_prefetch = k_shadow.clamp(1, st.caches[next_idx].slot_count().min(total_assign));
+            let claim = {
+                let CloverMoeStreamState {
+                    ref mut caches,
+                    ref lookahead_topk_scratch,
+                    ..
+                } = *st;
+                caches[next_idx].claim_lookahead_probation(lookahead_topk_scratch, k_prefetch)
+            };
+            if !claim.is_empty() {
+                let prefetch_res: Result<IoSubmission, CloverModelError> = (|| {
+                    st.maybe_inject_io_fault()?;
+                    let next_pool = st.pool.layer(next_idx).ok_or_else(|| {
+                        CloverModelError::InvalidState(format!(
+                            "missing MoeLayerSlotPool for lookahead layer {next_idx}"
+                        ))
+                    })?;
+                    let ops = build_clover_layer_batch_ops(
+                        &st.disk_index[next_idx],
+                        next_pool,
+                        claim.loads(),
+                    )?;
+                    Ok(st.transport.submit_batch(&ops, None, None)?)
+                })();
+                match prefetch_res {
+                    Ok(submission) => {
+                        st.pending_prefetch = Some(CloverPendingPrefetch {
+                            layer_idx: next_idx,
+                            submission,
+                            loads: claim.loads,
+                        });
+                    }
+                    Err(err) => {
+                        st.caches[next_idx].rollback_unverified_pairs(claim.loads());
+                        st.release_all_pins_after_drain();
+                        return Err(err);
+                    }
+                }
+            }
+        }
 
         // Ensure `stream_ws` covers `total_assign`.
         if st.stream_ws.wave_topk_buffer(0).len() < total_assign * size_of::<u32>() {
@@ -5868,18 +6714,18 @@ impl CloverModel {
         st.caches[pool_layer_idx].advance_completed_epoch(completed_epoch);
 
         let start_epoch = st.pool.fence_mut().next_epoch();
-        let is_prefill_scan = batch > MAX_MOE_INDIRECT_GEMV_TOKENS;
         let waves = {
             let CloverMoeStreamState {
                 ref mut caches,
                 ref topk_scratch,
                 ..
             } = *st;
-            caches[pool_layer_idx].plan_step_waves_with_tokens(
+            caches[pool_layer_idx].plan_step_waves_with_phase(
                 topk_scratch,
                 batch,
+                top_k,
                 start_epoch,
-                is_prefill_scan,
+                step_phase,
             )?
         };
         for _ in 1..waves.len() {
@@ -5896,96 +6742,236 @@ impl CloverModel {
             })?
             .slot_count();
 
-        let epilogue = MoeCombineEpilogue::PlainOut(&ws.moe_out);
-        let run_result: Result<(), CloverModelError> = (|| {
-            if waves.len() == 1 && waves[0].loads.is_empty() {
-                let (slot_ids, _) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
-                let mut topk_buf = ws.moe_ws.topk_ids.clone();
-                topk_buf.write_u32(&slot_ids)?;
-                let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
-                let w13_view = layer_pool.w13_view();
-                let w2_view = layer_pool.w2_view();
-                if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
-                    encode_moe_indirect_gemv_with_epilogue(
-                        enc,
-                        &ws.norm_x,
-                        w13_view,
-                        w2_view,
-                        &ws.moe_ws,
-                        batch,
-                        slot_count,
-                        top_k,
-                        h,
-                        inter,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
+        let mut in_flight_io: Option<(IoSubmission, &[(u32, u32)])> = None;
+        let run_result: Result<bool, CloverModelError> = (|| {
+            // Fast 100%-hit single-wave path: every active expert in `waves[0]` is
+            // already resident; any entries in `waves[0].loads` are strictly unused
+            // piggybacked Identity-Slot tail experts overlapped with the GPU wave.
+            let is_100pct_hit = waves.len() == 1
+                && waves[0].loads.iter().all(|&(load_eid, _)| {
+                    !waves[0]
+                        .active_pairs
+                        .iter()
+                        .any(|&(act_eid, _)| act_eid == load_eid)
+                });
+            if is_100pct_hit {
+                let tail_loads = &waves[0].loads;
+                let tail_wait_epoch = if waves[0].requires_fence_before_load {
+                    waves[0].wait_epoch
                 } else {
-                    encode_moe_bucketed_gemm_with_epilogue(
-                        enc,
-                        &ws.norm_x,
-                        w13_view,
-                        w2_view,
-                        &ws.moe_ws,
-                        batch,
-                        slot_count,
-                        top_k,
-                        h,
-                        inter,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
+                    0
+                };
+                if !tail_loads.is_empty() && !st.is_pread {
+                    st.maybe_inject_io_fault()?;
+                    let wait = st.pool.fence().io_wait_fence(tail_wait_epoch);
+                    let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                    let ops = build_clover_layer_batch_ops(
+                        &st.disk_index[pool_layer_idx],
+                        layer_pool,
+                        tail_loads,
                     )?;
+                    let sub = match st.transport.submit_batch(&ops, wait, None) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
+                            return Err(err.into());
+                        }
+                    };
+                    in_flight_io = Some((sub, tail_loads));
                 }
-                st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
-                return Ok(());
+
+                let (slot_ids, _) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+                let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                let w13_view = layer_pool.w13_weights_view();
+                let w2_view = layer_pool.w2_view();
+
+                // 100%-hit M == 1 shared-expert piggyback (zero `moe_plan_indirect_gemv`, zero scatter).
+                let used_shared_piggyback = if batch == 1
+                    && self.config.moe_intermediate_size
+                        == self.config.shared_expert_intermediate_size
+                    && slot_ids.len() == top_k
+                    && !slot_ids.contains(&SLOT_ABSENT)
+                {
+                    if let (Some(shared), Some(scalar_buf)) = (&moe.shared, shared_scalar_buf) {
+                        if let Some(shared_q4) = Self::try_shared_q4_weights(shared) {
+                            if can_piggyback_moe_shared_q4_r1(
+                                enc, w13_view, w2_view, shared_q4, &ws.moe_ws, slot_count, top_k,
+                                h, inter,
+                            ) {
+                                let mut topk_weights = Vec::with_capacity(top_k);
+                                let raw_w = &ws.moe_ws.topk_weights.as_bytes()[..top_k * 4];
+                                for &chunk in raw_w.as_chunks::<4>().0 {
+                                    topk_weights.push(f32::from_le_bytes(chunk));
+                                }
+                                let shared_logit = f32::from_le_bytes(
+                                    scalar_buf.as_bytes()[..4].try_into().expect("4 bytes"),
+                                );
+                                encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                                    enc,
+                                    x_buf,
+                                    w13_view,
+                                    w2_view,
+                                    shared_q4,
+                                    &mut ws.moe_ws,
+                                    &slot_ids,
+                                    &topk_weights,
+                                    Some(shared_logit),
+                                    slot_count,
+                                    top_k,
+                                    h,
+                                    inter,
+                                    MoeActivationKind::SwiGlu,
+                                    Some(MoeCombineEpilogue::PlainOut(out_buf)),
+                                )?;
+                                st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if !used_shared_piggyback {
+                    let mut topk_buf = ws.moe_ws.topk_ids.clone();
+                    topk_buf.write_u32(&slot_ids)?;
+                    if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                        encode_moe_indirect_gemv_w13_with_epilogue(
+                            enc,
+                            x_buf,
+                            w13_view,
+                            w2_view,
+                            &ws.moe_ws,
+                            batch,
+                            slot_count,
+                            top_k,
+                            h,
+                            inter,
+                            MoeActivationKind::SwiGlu,
+                            MoeCombineEpilogue::PlainOut(out_buf),
+                        )?;
+                    } else {
+                        encode_moe_bucketed_gemm_w13_with_epilogue(
+                            enc,
+                            x_buf,
+                            w13_view,
+                            w2_view,
+                            &ws.moe_ws,
+                            batch,
+                            slot_count,
+                            top_k,
+                            h,
+                            inter,
+                            MoeActivationKind::SwiGlu,
+                            MoeCombineEpilogue::PlainOut(out_buf),
+                        )?;
+                    }
+                    st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+                }
+
+                // Finish and verify any piggybacked Identity-Slot tail loads before promotion.
+                if let Some((sub, pending_loads)) = in_flight_io.take() {
+                    if let Err(err) = sub.wait_until_completed() {
+                        st.caches[pool_layer_idx].rollback_unverified_pairs(pending_loads);
+                        return Err(err.into());
+                    }
+                } else if !tail_loads.is_empty() {
+                    if tail_wait_epoch > 0 && st.pool.fence().completed_epoch() < tail_wait_epoch {
+                        enc.flush_and_wait()?;
+                    }
+                    submit_and_wait_clover_wave(&mut st, pool_layer_idx, tail_loads, 0)?;
+                }
+
+                st.try_promote_layer(&self.device, pool_layer_idx);
+                return Ok(used_shared_piggyback);
             }
 
-            let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
             let mut expert_y_bf16: Option<bool> = None;
-            let mut split_staging_in_flight = false;
-            let mut last_interleave_epoch = 0u64;
+            let mut shared_folded_scalar: Option<Buffer> = None;
+
+            // Async Wave-0 (+ shared expert) || Wave-1 MTLIO overlap (non-pread).
+            if !st.is_pread
+                && waves.len() >= 2
+                && waves[0].loads.is_empty()
+                && !waves[1].loads.is_empty()
+            {
+                let w1_wait_epoch = if waves[1].requires_fence_before_load {
+                    waves[1].wait_epoch
+                } else {
+                    0
+                };
+                if w1_wait_epoch == 0 || st.pool.fence().completed_epoch() >= w1_wait_epoch {
+                    st.maybe_inject_io_fault()?;
+                    let wait = st.pool.fence().io_wait_fence(w1_wait_epoch);
+                    let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                    let ops = build_clover_layer_batch_ops(
+                        &st.disk_index[pool_layer_idx],
+                        layer_pool,
+                        &waves[1].loads,
+                    )?;
+                    let sub = match st.transport.submit_batch(&ops, wait, None) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            st.caches[pool_layer_idx].rollback_unverified_pairs(&waves[1].loads);
+                            return Err(err.into());
+                        }
+                    };
+                    in_flight_io = Some((sub, &waves[1].loads));
+                }
+            }
 
             for (wave_idx, wave) in waves.iter().enumerate() {
-                let mut required_gpu_epoch = 0u64;
-                if wave.requires_fence_before_load {
-                    required_gpu_epoch = required_gpu_epoch.max(wave.wait_epoch);
-                }
-                if wave_idx >= 2 {
-                    required_gpu_epoch = required_gpu_epoch.max(waves[wave_idx - 2].wave_epoch);
-                }
-                if !wave.loads.is_empty() && w13_is_split && !st.is_pread && split_staging_in_flight
-                {
-                    required_gpu_epoch = required_gpu_epoch.max(last_interleave_epoch);
-                }
-                if required_gpu_epoch > 0 && st.pool.fence().completed_epoch() < required_gpu_epoch
-                {
-                    flush_and_wait_encoder(&self.device, enc)?;
-                    if st.pool.fence().completed_epoch() < required_gpu_epoch {
-                        let wait = st.pool.fence().io_wait_fence(required_gpu_epoch);
-                        st.transport.load_batch_sync(&[], wait)?;
+                if wave_idx == 1 {
+                    if let Some((sub, pending_loads)) = in_flight_io.take() {
+                        if let Err(err) = sub.wait_until_completed() {
+                            st.caches[pool_layer_idx].rollback_unverified_pairs(pending_loads);
+                            return Err(err.into());
+                        }
+                    } else if !wave.loads.is_empty() {
+                        // Pread path (or wave-1 fence required GPU flush): ensure
+                        // Wave-0 GPU work is committed before host pread / DMA wait.
+                        let mut req_ep = if wave.requires_fence_before_load {
+                            wave.wait_epoch
+                        } else {
+                            0
+                        };
+                        if st.is_pread {
+                            req_ep = req_ep.max(waves[0].wave_epoch);
+                        }
+                        if req_ep > 0 && st.pool.fence().completed_epoch() < req_ep {
+                            enc.flush_and_wait()?;
+                            let done = st.pool.fence().completed_epoch().max(req_ep);
+                            st.caches[pool_layer_idx].advance_completed_epoch(done);
+                        }
+                        submit_and_wait_clover_wave(&mut st, pool_layer_idx, &wave.loads, 0)?;
                     }
-                    let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
-                    st.caches[pool_layer_idx].advance_completed_epoch(done);
-                    split_staging_in_flight = false;
-                }
-
-                if !wave.loads.is_empty() {
-                    let wait_ep = if wave.requires_fence_before_load {
+                } else if !wave.loads.is_empty() {
+                    let mut required_gpu_epoch = 0u64;
+                    if wave.requires_fence_before_load {
+                        required_gpu_epoch = required_gpu_epoch.max(wave.wait_epoch);
+                    }
+                    if wave_idx >= 2 {
+                        required_gpu_epoch = required_gpu_epoch.max(waves[wave_idx - 2].wave_epoch);
+                    }
+                    if required_gpu_epoch > 0
+                        && st.pool.fence().completed_epoch() < required_gpu_epoch
+                    {
+                        enc.flush_and_wait()?;
+                        let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
+                        st.caches[pool_layer_idx].advance_completed_epoch(done);
+                    }
+                    let wait_ep = if !st.is_pread && wave.requires_fence_before_load {
                         wave.wait_epoch
                     } else {
                         0
                     };
-                    load_clover_wave_misses(
-                        &self.device,
-                        enc,
-                        &mut st,
-                        pool_layer_idx,
-                        &wave.loads,
-                        wait_ep,
-                        wave.wave_epoch,
-                        &mut split_staging_in_flight,
-                        &mut last_interleave_epoch,
-                    )?;
+                    submit_and_wait_clover_wave(&mut st, pool_layer_idx, &wave.loads, wait_ep)?;
                 }
 
                 let (w_slots, w_assign) = wave.remap_topk_ids(&st.topk_scratch, num_experts);
@@ -5993,11 +6979,11 @@ impl CloverModel {
                 let ey = {
                     let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
                     if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
-                        encode_moe_indirect_gemv_wave(
+                        encode_moe_indirect_gemv_w13_wave(
                             enc,
                             st.stream_ws.wave_topk_buffer(wave_idx),
-                            &ws.norm_x,
-                            layer_pool.w13_view(),
+                            x_buf,
+                            layer_pool.w13_weights_view(),
                             layer_pool.w2_view(),
                             &ws.moe_ws,
                             batch,
@@ -6009,11 +6995,11 @@ impl CloverModel {
                             MoeActivationKind::SwiGlu,
                         )?
                     } else {
-                        encode_moe_bucketed_gemm_wave(
+                        encode_moe_bucketed_gemm_w13_wave(
                             enc,
                             st.stream_ws.wave_topk_buffer(wave_idx),
-                            &ws.norm_x,
-                            layer_pool.w13_view(),
+                            x_buf,
+                            layer_pool.w13_weights_view(),
                             layer_pool.w2_view(),
                             &ws.moe_ws,
                             batch,
@@ -6039,6 +7025,26 @@ impl CloverModel {
                     )?;
                 }
                 st.pool.fence().signal_gpu_epoch(enc, wave.wave_epoch)?;
+
+                // Overlap the entire shared expert with Wave-1 MTLIO DMA right
+                // after Wave-0 routed hits.
+                if allow_shared_overlap
+                    && wave_idx == 0
+                    && waves.len() >= 2
+                    && shared_folded_scalar.is_none()
+                {
+                    if let Some(shared) = &moe.shared {
+                        let scalar_buf = self.encode_shared_expert_into_buf(
+                            enc,
+                            ws,
+                            shared,
+                            batch,
+                            cached_act,
+                            shared_scalar_buf,
+                        )?;
+                        shared_folded_scalar = Some(scalar_buf);
+                    }
+                }
             }
 
             let ey_bf16 = expert_y_bf16.unwrap_or(false);
@@ -6050,17 +7056,44 @@ impl CloverModel {
                 h,
                 top_k,
                 ey_bf16,
-                epilogue,
+                MoeCombineEpilogue::PlainOut(out_buf),
             )?;
-            Ok(())
+
+            let shared_handled = if let Some(scalar_buf) = shared_folded_scalar {
+                encode_scalar_sigmoid_gate_add(
+                    enc,
+                    batch,
+                    h,
+                    out_buf,
+                    &ws.shared_down,
+                    &scalar_buf,
+                )?;
+                true
+            } else {
+                false
+            };
+
+            // Verified in-place Identity-Slot FullResident promotion: only after
+            // every wave's `wait_until_completed() == Ok(())`.
+            st.try_promote_layer(&self.device, pool_layer_idx);
+            Ok(shared_handled)
         })();
         if let Err(err) = run_result {
-            let _ = flush_and_wait_encoder(&self.device, enc);
+            if let Some((sub, pending_loads)) = in_flight_io.take() {
+                let _ = sub.wait_until_completed();
+                st.caches[pool_layer_idx].rollback_unverified_pairs(pending_loads);
+            }
+            let gpu_ok = enc.flush_and_wait().is_ok();
+            st.drain_and_rollback_pending_prefetch_on_error();
             st.reset_layer_cache_on_io_error(pool_layer_idx);
-            st.release_all_pins_after_drain();
+            if gpu_ok {
+                st.release_all_pins_after_drain();
+            } else {
+                st.poisoned = true;
+            }
             return Err(err);
         }
-        Ok(())
+        run_result
     }
 
     // -----------------------------------------------------------------------
@@ -7652,19 +8685,6 @@ fn encode_gdn_norm_gate(
 // NVMe `MoeSlotPool` streaming helpers
 // ---------------------------------------------------------------------------
 
-fn split_staging_bytes_for_precision(prec: MoeSlotPrecision) -> usize {
-    match prec {
-        MoeSlotPrecision::Affine {
-            w13_packed_stride,
-            w13_sb_stride,
-            ..
-        } => w13_packed_stride + 2 * w13_sb_stride,
-        MoeSlotPrecision::Bf16 { w13_stride, .. } | MoeSlotPrecision::F32 { w13_stride, .. } => {
-            w13_stride
-        }
-    }
-}
-
 fn split_disk_span_halves(
     span: DiskByteSpan,
 ) -> Result<(DiskByteSpan, DiskByteSpan), CloverModelError> {
@@ -7693,21 +8713,9 @@ fn build_layer_disk_index(
     spec: &CloverMoeLayerStreamSpec,
     w13_is_split: bool,
 ) -> Result<CloverLayerDiskIndex, CloverModelError> {
-    let half_rows = spec.intermediate_size;
-    let (packed_row_bytes, sb_row_bytes, affine_bits) = match spec.precision {
-        MoeSlotPrecision::Affine {
-            bits,
-            w13_packed_stride,
-            w13_sb_stride,
-            ..
-        } => (
-            w13_packed_stride / (2 * half_rows),
-            w13_sb_stride / (2 * half_rows),
-            Some(bits),
-        ),
-        MoeSlotPrecision::Bf16 { w13_stride, .. } | MoeSlotPrecision::F32 { w13_stride, .. } => {
-            (w13_stride / (2 * half_rows), 0, None)
-        }
+    let affine_bits = match spec.precision {
+        MoeSlotPrecision::Affine { bits, .. } => Some(bits),
+        MoeSlotPrecision::Bf16 { .. } | MoeSlotPrecision::F32 { .. } => None,
     };
 
     let mut w13_gate_or_fused = Vec::with_capacity(spec.num_experts);
@@ -7761,9 +8769,7 @@ fn build_layer_disk_index(
 
     Ok(CloverLayerDiskIndex {
         w13_is_split,
-        half_rows,
-        packed_row_bytes,
-        sb_row_bytes,
+        bytes_per_expert: spec.bytes_per_expert,
         w13_gate_or_fused,
         w13_up,
         w2,
@@ -7792,12 +8798,6 @@ fn build_span_set(
     } else {
         Ok(StreamSpanSet::Dense { weight })
     }
-}
-
-fn flush_and_wait_encoder<'a>(device: &'a Device, enc: &mut Encoder<'a>) -> Result<(), GpuError> {
-    let next = device.encode()?;
-    let prev = std::mem::replace(enc, next);
-    prev.finish()
 }
 
 fn push_slot_span_ops<'a>(
@@ -7882,359 +8882,71 @@ fn push_slot_span_ops<'a>(
     }
 }
 
-fn push_split_staging_span_ops<'a>(
-    ops: &mut Vec<IoBatchOp<'a>>,
-    staging_buf: &'a Buffer,
-    gate: StreamSpanSet,
-    up: StreamSpanSet,
-    offsets: MoeSplitExpertOffsets,
-) -> Result<(), CloverModelError> {
-    match (gate, up, offsets) {
-        (
-            StreamSpanSet::Affine {
-                packed: gp,
-                scales: gs,
-                biases: gb,
-                ..
-            },
-            StreamSpanSet::Affine {
-                packed: up_p,
-                scales: up_s,
-                biases: up_b,
-                ..
-            },
-            MoeSplitExpertOffsets::Affine {
-                gate_packed_offset,
-                up_packed_offset,
-                packed_bytes,
-                gate_scales_offset,
-                up_scales_offset,
-                gate_biases_offset,
-                up_biases_offset,
-                sb_bytes,
-            },
-        ) => {
-            if gp.byte_len != packed_bytes
-                || up_p.byte_len != packed_bytes
-                || gs.byte_len != sb_bytes
-                || up_s.byte_len != sb_bytes
-                || gb.byte_len != sb_bytes
-                || up_b.byte_len != sb_bytes
-            {
-                return Err(CloverModelError::InvalidState(
-                    "split affine staging byte lengths mismatch".to_owned(),
-                ));
-            }
-            for (sp, dst_offset) in [
-                (gp, gate_packed_offset),
-                (up_p, up_packed_offset),
-                (gs, gate_scales_offset),
-                (up_s, up_scales_offset),
-                (gb, gate_biases_offset),
-                (up_b, up_biases_offset),
-            ] {
-                ops.push(IoBatchOp {
-                    span: ShardReadSpan {
-                        shard_index: sp.shard_index,
-                        file_offset: sp.file_offset,
-                        byte_len: sp.byte_len,
-                        dst_offset,
-                    },
-                    dst: staging_buf,
-                });
-            }
-            Ok(())
+fn build_clover_layer_batch_ops<'a>(
+    idx_meta: &CloverLayerDiskIndex,
+    layer_pool: &'a MoeLayerSlotPool,
+    loads: &[(u32, u32)],
+) -> Result<Vec<IoBatchOp<'a>>, CloverModelError> {
+    let ops_per_expert = if idx_meta.w13_is_split { 9 } else { 6 };
+    let mut ops = Vec::with_capacity(loads.len() * ops_per_expert);
+    for &(eid, dst_slot) in loads {
+        let e = eid as usize;
+        if idx_meta.w13_is_split {
+            let up_sp = idx_meta.w13_up[e].ok_or_else(|| {
+                CloverModelError::InvalidState("missing up span in split streamed MoE".into())
+            })?;
+            push_slot_span_ops(
+                &mut ops,
+                idx_meta.w13_gate_or_fused[e],
+                layer_pool.w13_gate_slot_target(dst_slot as usize)?,
+            )?;
+            push_slot_span_ops(
+                &mut ops,
+                up_sp,
+                layer_pool.w13_up_slot_target(dst_slot as usize)?,
+            )?;
+        } else {
+            push_slot_span_ops(
+                &mut ops,
+                idx_meta.w13_gate_or_fused[e],
+                layer_pool.w13_slot_target(dst_slot as usize)?,
+            )?;
         }
-        (
-            StreamSpanSet::Dense { weight: gw },
-            StreamSpanSet::Dense { weight: uw },
-            MoeSplitExpertOffsets::Dense {
-                gate_weight_offset,
-                up_weight_offset,
-                weight_bytes,
-            },
-        ) => {
-            if gw.byte_len != weight_bytes || uw.byte_len != weight_bytes {
-                return Err(CloverModelError::InvalidState(
-                    "split dense staging byte lengths mismatch".to_owned(),
-                ));
-            }
-            for (sp, dst_offset) in [(gw, gate_weight_offset), (uw, up_weight_offset)] {
-                ops.push(IoBatchOp {
-                    span: ShardReadSpan {
-                        shard_index: sp.shard_index,
-                        file_offset: sp.file_offset,
-                        byte_len: sp.byte_len,
-                        dst_offset,
-                    },
-                    dst: staging_buf,
-                });
-            }
-            Ok(())
-        }
-        _ => Err(CloverModelError::InvalidState(
-            "split staging format mismatch".to_owned(),
-        )),
+        push_slot_span_ops(
+            &mut ops,
+            idx_meta.w2[e],
+            layer_pool.w2_slot_target(dst_slot as usize)?,
+        )?;
     }
+    Ok(ops)
 }
 
-fn interleave_rows_into(
-    gate_bytes: &[u8],
-    up_bytes: &[u8],
-    half_rows: usize,
-    row_bytes: usize,
-    scratch: &mut Vec<u8>,
-) {
-    scratch.clear();
-    scratch.reserve(2 * half_rows * row_bytes);
-    for r in 0..half_rows {
-        let off = r * row_bytes;
-        scratch.extend_from_slice(&gate_bytes[off..off + row_bytes]);
-        scratch.extend_from_slice(&up_bytes[off..off + row_bytes]);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_clover_wave_misses<'a>(
-    device: &'a Device,
-    enc: &mut Encoder<'a>,
+fn submit_and_wait_clover_wave(
     st: &mut CloverMoeStreamState,
     pool_layer_idx: usize,
     loads: &[(u32, u32)],
     wait_epoch: u64,
-    wave_epoch: u64,
-    split_staging_in_flight: &mut bool,
-    last_interleave_epoch: &mut u64,
 ) -> Result<(), CloverModelError> {
     if loads.is_empty() {
         return Ok(());
     }
-    let idx_meta = &st.disk_index[pool_layer_idx];
-    let w13_is_split = idx_meta.w13_is_split;
-    let half_rows = idx_meta.half_rows;
-    let packed_row_bytes = idx_meta.packed_row_bytes;
-    let sb_row_bytes = idx_meta.sb_row_bytes;
-
-    if !w13_is_split {
-        let wait = st.pool.fence().io_wait_fence(wait_epoch);
+    let res: Result<(), CloverModelError> = (|| {
+        st.maybe_inject_io_fault()?;
+        let wait = if !st.is_pread && wait_epoch > 0 {
+            st.pool.fence().io_wait_fence(wait_epoch)
+        } else {
+            None
+        };
         let layer_pool = st.pool.layer(pool_layer_idx).expect("valid layer pool");
-        let mut ops = Vec::with_capacity(loads.len() * 6);
-        for &(eid, dst_slot) in loads {
-            let e = eid as usize;
-            push_slot_span_ops(
-                &mut ops,
-                st.disk_index[pool_layer_idx].w13_gate_or_fused[e],
-                layer_pool.w13_slot_target(dst_slot as usize)?,
-            )?;
-            push_slot_span_ops(
-                &mut ops,
-                st.disk_index[pool_layer_idx].w2[e],
-                layer_pool.w2_slot_target(dst_slot as usize)?,
-            )?;
-        }
-        st.transport.load_batch_sync(&ops, wait)?;
-        return Ok(());
+        let ops = build_clover_layer_batch_ops(&st.disk_index[pool_layer_idx], layer_pool, loads)?;
+        let sub = st.transport.submit_batch(&ops, wait, None)?;
+        sub.wait_until_completed()?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        st.caches[pool_layer_idx].rollback_unverified_pairs(loads);
+        return Err(err);
     }
-
-    // 1. Load all `w2` slices directly into `layer_pool.w2`.
-    {
-        let wait = st.pool.fence().io_wait_fence(wait_epoch);
-        let layer_pool = st.pool.layer(pool_layer_idx).expect("valid layer pool");
-        let mut ops = Vec::with_capacity(loads.len() * 3);
-        for &(eid, dst_slot) in loads {
-            push_slot_span_ops(
-                &mut ops,
-                st.disk_index[pool_layer_idx].w2[eid as usize],
-                layer_pool.w2_slot_target(dst_slot as usize)?,
-            )?;
-        }
-        st.transport.load_batch_sync(&ops, wait)?;
-    }
-
-    // 2. Interleave split `gate`/`up` into `layer_pool.w13`.
-    if st.is_pread {
-        for &(eid, dst_slot) in loads {
-            let e = eid as usize;
-            let gate_sp = st.disk_index[pool_layer_idx].w13_gate_or_fused[e];
-            let up_sp = st.disk_index[pool_layer_idx].w13_up[e].ok_or_else(|| {
-                CloverModelError::InvalidState("missing up span in split streamed MoE".into())
-            })?;
-            let offsets = {
-                let staging = st.pool.staging().ok_or_else(|| {
-                    CloverModelError::InvalidState("missing MoeSplitStagingBuffer".into())
-                })?;
-                let offsets = staging.expert_staging_offsets(
-                    1,
-                    0,
-                    half_rows,
-                    packed_row_bytes,
-                    sb_row_bytes,
-                )?;
-                let mut ops = Vec::with_capacity(6);
-                push_split_staging_span_ops(
-                    &mut ops,
-                    staging.staging_buffer(),
-                    gate_sp,
-                    up_sp,
-                    offsets,
-                )?;
-                st.transport.load_batch_sync(&ops, None)?;
-                offsets
-            };
-
-            let CloverMoeStreamState {
-                ref pool,
-                ref mut pread_interleave_scratch,
-                ..
-            } = *st;
-            let staging_bytes = pool.staging().expect("checked").staging_buffer().as_bytes();
-            let layer_pool = pool.layer(pool_layer_idx).expect("valid layer pool");
-            let w13_target = layer_pool.w13_slot_target(dst_slot as usize)?;
-            match (offsets, w13_target) {
-                (
-                    MoeSplitExpertOffsets::Affine {
-                        gate_packed_offset,
-                        up_packed_offset,
-                        packed_bytes,
-                        gate_scales_offset,
-                        up_scales_offset,
-                        gate_biases_offset,
-                        up_biases_offset,
-                        sb_bytes,
-                    },
-                    MoeSlotWriteTarget::Affine {
-                        packed: dst_p,
-                        packed_offset,
-                        scales: dst_s,
-                        scales_offset,
-                        biases: dst_b,
-                        biases_offset,
-                        ..
-                    },
-                ) => {
-                    interleave_rows_into(
-                        &staging_bytes[gate_packed_offset..gate_packed_offset + packed_bytes],
-                        &staging_bytes[up_packed_offset..up_packed_offset + packed_bytes],
-                        half_rows,
-                        packed_row_bytes,
-                        pread_interleave_scratch,
-                    );
-                    let mut p_view =
-                        device.buffer_view(dst_p, packed_offset, pread_interleave_scratch.len())?;
-                    p_view.write_bytes(pread_interleave_scratch)?;
-
-                    interleave_rows_into(
-                        &staging_bytes[gate_scales_offset..gate_scales_offset + sb_bytes],
-                        &staging_bytes[up_scales_offset..up_scales_offset + sb_bytes],
-                        half_rows,
-                        sb_row_bytes,
-                        pread_interleave_scratch,
-                    );
-                    let mut s_view =
-                        device.buffer_view(dst_s, scales_offset, pread_interleave_scratch.len())?;
-                    s_view.write_bytes(pread_interleave_scratch)?;
-
-                    interleave_rows_into(
-                        &staging_bytes[gate_biases_offset..gate_biases_offset + sb_bytes],
-                        &staging_bytes[up_biases_offset..up_biases_offset + sb_bytes],
-                        half_rows,
-                        sb_row_bytes,
-                        pread_interleave_scratch,
-                    );
-                    let mut b_view =
-                        device.buffer_view(dst_b, biases_offset, pread_interleave_scratch.len())?;
-                    b_view.write_bytes(pread_interleave_scratch)?;
-                }
-                (
-                    MoeSplitExpertOffsets::Dense {
-                        gate_weight_offset,
-                        up_weight_offset,
-                        weight_bytes,
-                    },
-                    MoeSlotWriteTarget::Dense {
-                        weight: dst_w,
-                        weight_offset,
-                        ..
-                    },
-                ) => {
-                    interleave_rows_into(
-                        &staging_bytes[gate_weight_offset..gate_weight_offset + weight_bytes],
-                        &staging_bytes[up_weight_offset..up_weight_offset + weight_bytes],
-                        half_rows,
-                        packed_row_bytes,
-                        pread_interleave_scratch,
-                    );
-                    let mut w_view =
-                        device.buffer_view(dst_w, weight_offset, pread_interleave_scratch.len())?;
-                    w_view.write_bytes(pread_interleave_scratch)?;
-                }
-                _ => {
-                    return Err(CloverModelError::InvalidState(
-                        "split pread interleave target format mismatch".to_owned(),
-                    ));
-                }
-            }
-        }
-    } else {
-        let staging_cap = st
-            .pool
-            .staging()
-            .ok_or_else(|| CloverModelError::InvalidState("missing MoeSplitStagingBuffer".into()))?
-            .capacity_experts()
-            .max(1);
-        for (chunk_idx, chunk) in loads.chunks(staging_cap).enumerate() {
-            if chunk_idx > 0 || *split_staging_in_flight {
-                flush_and_wait_encoder(device, enc)?;
-                *split_staging_in_flight = false;
-            }
-            {
-                let staging = st.pool.staging().expect("checked");
-                let mut ops = Vec::with_capacity(chunk.len() * 6);
-                for (ci, &(eid, _)) in chunk.iter().enumerate() {
-                    let e = eid as usize;
-                    let gate_sp = st.disk_index[pool_layer_idx].w13_gate_or_fused[e];
-                    let up_sp = st.disk_index[pool_layer_idx].w13_up[e].ok_or_else(|| {
-                        CloverModelError::InvalidState(
-                            "missing up span in split streamed MoE".into(),
-                        )
-                    })?;
-                    let offsets = staging.expert_staging_offsets(
-                        chunk.len(),
-                        ci,
-                        half_rows,
-                        packed_row_bytes,
-                        sb_row_bytes,
-                    )?;
-                    push_split_staging_span_ops(
-                        &mut ops,
-                        staging.staging_buffer(),
-                        gate_sp,
-                        up_sp,
-                        offsets,
-                    )?;
-                }
-                st.transport.load_batch_sync(&ops, None)?;
-            }
-            let dst_slots: Vec<u32> = chunk.iter().map(|&(_, s)| s).collect();
-            st.pool
-                .staging_mut()
-                .expect("checked")
-                .write_dst_slots(&dst_slots)?;
-            let layer_pool = st.pool.layer(pool_layer_idx).expect("valid layer pool");
-            let staging = st.pool.staging().expect("checked");
-            staging.encode_interleave_into_pool(
-                enc,
-                layer_pool,
-                chunk.len(),
-                half_rows,
-                packed_row_bytes,
-                sb_row_bytes,
-            )?;
-            *split_staging_in_flight = true;
-            *last_interleave_epoch = wave_epoch;
-        }
-    }
-
     Ok(())
 }
 

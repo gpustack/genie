@@ -26,8 +26,8 @@ use blocks::engram::{
     mask_engram_valid, EngramError as BlocksEngramError, EngramHasher, EngramModuleSpec,
 };
 use blocks::{
-    plan_moe_residency, ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache,
-    UmaResidencyInputs, UmaResidencyPlan,
+    plan_moe_residency_context_first, ContextFirstResidencyInputs, ExpertResidencyPolicy,
+    LayerExpertSpec, MoeCacheError, MoeLayerCache, StepPhase, UmaResidencyPlan,
 };
 pub use blocks::{
     ExpertHotsetProfile, ExpertHotsetTracker, LayerHotset, EXPERT_HOTSET_FILENAME,
@@ -36,7 +36,9 @@ pub use blocks::{
 use metal::dflash::{TOP_K_CHUNK_STAGE1_KERNEL, TOP_K_CHUNK_STAGE2_KERNEL, TOP_K_POOL_KERNEL};
 #[cfg(all(test, feature = "device-tests"))]
 use metal::io::PreadTransport;
-use metal::io::{AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, ShardReadSpan};
+use metal::io::{
+    AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, IoSubmission, ShardReadSpan,
+};
 use metal::nn::dsa::{
     encode_dsa_idx_compact_kv_ivg, encode_dsa_idx_pool, encode_dsa_idx_pool_mrope,
     encode_dsa_idx_pool_tree, encode_dsa_idx_q_mrope, encode_dsa_idx_q_rope,
@@ -254,6 +256,11 @@ pub struct Hy4OpenOptions<'a> {
     pub residency_policy: ExpertResidencyPolicy,
     /// Extra UMA bytes reserved for KV caches, speculative drafters, or runtime headroom.
     pub extra_reserve_bytes: usize,
+    /// Optional [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap.
+    pub auto_expert_pool_cap_bytes: Option<usize>,
+    /// Optional [`ExpertHotsetProfile`] (v2 `sorted_mass`) for concave marginal-miss-bytes
+    /// slot allocation across MoE layers.
+    pub hotset_profile: Option<&'a ExpertHotsetProfile>,
     /// Optional host-RAM Engram LRU row cache capacity override.
     pub engram_cache_rows: Option<usize>,
     /// Linear prefill activation format (`Auto` by default).
@@ -278,6 +285,8 @@ impl Default for Hy4OpenOptions<'_> {
             max_lanes: DEFAULT_HY4_MAX_LANES,
             residency_policy: ExpertResidencyPolicy::Auto,
             extra_reserve_bytes: 0,
+            auto_expert_pool_cap_bytes: None,
+            hotset_profile: None,
             engram_cache_rows: None,
             activation_format: ActivationFormat::Auto,
             extra_kernels: &[],
@@ -322,6 +331,22 @@ impl<'a> Hy4OpenOptions<'a> {
     /// Reserve additional UMA bytes when planning `Auto` / `Streamed` MoE slot counts.
     pub const fn with_extra_reserve_bytes(mut self, extra_reserve_bytes: usize) -> Self {
         self.extra_reserve_bytes = extra_reserve_bytes;
+        self
+    }
+
+    /// Set an optional [`ExpertResidencyPolicy::Auto`]-only expert pool byte cap.
+    pub const fn with_auto_expert_pool_cap_bytes(mut self, cap_bytes: Option<usize>) -> Self {
+        self.auto_expert_pool_cap_bytes = cap_bytes;
+        self
+    }
+
+    /// Attach an optional [`ExpertHotsetProfile`] (v2 `sorted_mass`) for concave
+    /// marginal-miss-bytes slot allocation across MoE layers.
+    pub const fn with_hotset_profile(
+        mut self,
+        hotset_profile: Option<&'a ExpertHotsetProfile>,
+    ) -> Self {
+        self.hotset_profile = hotset_profile;
         self
     }
 
@@ -2637,18 +2662,45 @@ impl MoeStreamStats {
     }
 }
 
+struct Hy4PendingPrefetch {
+    layer_idx: usize,
+    submission: IoSubmission,
+    loads: Vec<(u32, u32)>,
+}
+
+const PREFILL_LOOKAHEAD_ENV: &str = "GENIE_MOE_PREFILL_LOOKAHEAD";
+
+fn prefill_lookahead_enabled() -> bool {
+    match std::env::var(PREFILL_LOOKAHEAD_ENV) {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
 struct Hy4MoeStreamState {
     disk_index: Vec<LayerExpertDiskIndex>,
     transport: AnyIoTransport,
     is_pread: bool,
     pool: MoeSlotPool,
     caches: Vec<MoeLayerCache>,
+    promoted_resident: Vec<bool>,
     stream_ws: MoeStreamWorkspace,
     topk_scratch: Vec<u32>,
+    lookahead_topk_scratch: Vec<u32>,
     pread_interleave_scratch: Vec<u8>,
+    pending_prefetch: Option<Hy4PendingPrefetch>,
+    gpu_wave_ewma_secs: f64,
+    poisoned: bool,
     stats_enabled: bool,
     step_stats: MoeStreamStats,
     cum_stats: MoeStreamStats,
+    #[cfg(test)]
+    fault_countdown: Option<usize>,
 }
 
 impl Hy4MoeStreamState {
@@ -2656,12 +2708,71 @@ impl Hy4MoeStreamState {
         std::env::var(MOE_STREAM_STATS_ENV).is_ok_and(|v| v != "0" && !v.is_empty())
     }
 
+    fn is_fully_promoted_resident(&self) -> bool {
+        !self.poisoned && self.promoted_resident.iter().all(|&p| p)
+    }
+
+    fn drain_pending_prefetch(&mut self) -> Result<(), Hy4ModelError> {
+        let Some(pending) = self.pending_prefetch.take() else {
+            return Ok(());
+        };
+        if let Err(err) = pending.submission.wait_until_completed() {
+            if let Some(cache) = self.caches.get_mut(pending.layer_idx) {
+                cache.rollback_unverified_pairs(&pending.loads);
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn drain_and_rollback_pending_prefetch_on_error(&mut self) {
+        if let Some(pending) = self.pending_prefetch.take() {
+            if pending.submission.wait_until_completed().is_err() {
+                if let Some(cache) = self.caches.get_mut(pending.layer_idx) {
+                    cache.rollback_unverified_pairs(&pending.loads);
+                }
+            }
+        }
+    }
+
+    fn try_promote_layer(&mut self, device: &Device, layer_idx: usize) {
+        if self
+            .promoted_resident
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(cache) = self.caches.get(layer_idx) {
+            if cache.is_identity_mode() && cache.is_fully_resident() {
+                if let Some(layer_pool) = self.pool.layer(layer_idx) {
+                    layer_pool.include_in_residency(device);
+                    self.promoted_resident[layer_idx] = true;
+                }
+            }
+        }
+    }
+
     fn release_all_pins_after_drain(&mut self) {
+        self.drain_and_rollback_pending_prefetch_on_error();
         let done = self.pool.fence().completed_epoch();
         for cache in &mut self.caches {
             cache.advance_completed_epoch(done);
             cache.release_all_pins();
         }
+    }
+
+    #[cfg(test)]
+    fn maybe_inject_io_fault(&mut self) -> Result<(), IoError> {
+        if let Some(rem) = self.fault_countdown.as_mut() {
+            if *rem == 0 {
+                self.fault_countdown = None;
+                return Err(IoError::InvalidConfig("injected_hy4_io_fault".to_owned()));
+            }
+            *rem -= 1;
+        }
+        Ok(())
     }
 
     fn finish_forward_and_release_pins(&mut self, batch: usize) {
@@ -2701,6 +2812,9 @@ impl Hy4MoeStreamState {
 
     fn reset_layer_cache_on_io_error(&mut self, pool_layer_idx: usize) {
         let done = self.pool.fence().completed_epoch();
+        if let Some(promoted) = self.promoted_resident.get_mut(pool_layer_idx) {
+            *promoted = false;
+        }
         if let Some(cache) = self.caches.get_mut(pool_layer_idx) {
             if let Ok(mut fresh) = MoeLayerCache::new(cache.num_experts(), cache.slot_count()) {
                 fresh.advance_completed_epoch(done);
@@ -4461,14 +4575,17 @@ impl Hy4FlashModel {
                 total_pool_bytes: 0,
             }
         } else {
-            match plan_moe_residency(&UmaResidencyInputs {
+            let primary_inputs = ContextFirstResidencyInputs::new(
                 recommended_max_working_set_bytes,
                 total_uma_bytes,
                 fixed_non_expert_bytes,
                 shared_staging_bytes,
-                layer_specs: layer_specs.clone(),
-                policy: options.residency_policy,
-            }) {
+                layer_specs.clone(),
+                options.residency_policy,
+            )
+            .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+            .with_hotset_profile(options.hotset_profile);
+            match plan_moe_residency_context_first(&primary_inputs) {
                 Ok(plan) => plan,
                 Err(blocks::MoeCacheError::InsufficientUma { .. })
                     if k_stage > config.text.num_experts_per_tok =>
@@ -4479,14 +4596,17 @@ impl Hy4FlashModel {
                     } else {
                         0
                     };
-                    plan_moe_residency(&UmaResidencyInputs {
+                    let fallback_inputs = ContextFirstResidencyInputs::new(
                         recommended_max_working_set_bytes,
                         total_uma_bytes,
                         fixed_non_expert_bytes,
-                        shared_staging_bytes: fallback_staging_bytes,
+                        fallback_staging_bytes,
                         layer_specs,
-                        policy: options.residency_policy,
-                    })?
+                        options.residency_policy,
+                    )
+                    .with_auto_expert_pool_cap_bytes(options.auto_expert_pool_cap_bytes)
+                    .with_hotset_profile(options.hotset_profile);
+                    plan_moe_residency_context_first(&fallback_inputs)?
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -4627,20 +4747,28 @@ impl Hy4FlashModel {
             } else {
                 Vec::new()
             };
+            let promoted_resident = vec![false; moe_disk_layers.len()];
             Some(Hy4MoeStreamState {
                 disk_index: moe_disk_layers,
                 transport,
                 is_pread,
                 pool,
                 caches,
+                promoted_resident,
                 stream_ws,
                 topk_scratch: Vec::with_capacity(
                     max_batch_tokens * config.text.num_experts_per_tok,
                 ),
+                lookahead_topk_scratch: Vec::new(),
                 pread_interleave_scratch,
+                pending_prefetch: None,
+                gpu_wave_ewma_secs: 0.001,
+                poisoned: false,
                 stats_enabled: Hy4MoeStreamState::stats_enabled_from_env(),
                 step_stats: MoeStreamStats::default(),
                 cum_stats: MoeStreamStats::default(),
+                #[cfg(test)]
+                fault_countdown: None,
             })
         } else {
             None
@@ -4844,8 +4972,8 @@ impl Hy4FlashModel {
             .unwrap_or(0)
     }
 
-    /// Export a persisted [`ExpertHotsetProfile`] snapshot when streamed and at
-    /// least `min_tokens` routed tokens have been observed.
+    /// Export a persisted [`ExpertHotsetProfile`] v2 snapshot (with `sorted_mass`)
+    /// when streamed and at least `min_tokens` routed tokens have been observed.
     pub fn export_expert_hotset(
         &self,
         weights_digest: &str,
@@ -4855,12 +4983,47 @@ impl Hy4FlashModel {
             return None;
         }
         let st = self.moe_stream.as_ref()?;
-        Some(ExpertHotsetProfile::from_caches(weights_digest, &st.caches))
+        let top_ks = vec![self.trunk.config.text.num_experts_per_tok; st.caches.len()];
+        Some(ExpertHotsetProfile::from_caches_with_top_k(
+            weights_digest,
+            &st.caches,
+            &top_ks,
+        ))
+    }
+
+    /// Whether every MoE layer is either eagerly `FullResident` or has completed
+    /// verified Identity-Slot in-place `FullResident` promotion.
+    pub fn is_fully_promoted_resident(&self) -> bool {
+        self.moe_stream
+            .as_ref()
+            .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+    }
+
+    /// Total cold expert bytes read from NVMe/storage by the streaming transport
+    /// (`0` when eagerly resident or before any expert miss is faulted).
+    pub fn stream_bytes_read(&self) -> u64 {
+        self.moe_stream
+            .as_ref()
+            .map_or(0, |st| st.transport.total_bytes_read())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_stream_io_fault_after(&mut self, successes_before_fault: usize) {
+        if let Some(st) = &mut self.moe_stream {
+            st.fault_countdown = Some(successes_before_fault);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_pinned_stream_slots(&self) -> usize {
+        self.moe_stream.as_ref().map_or(0, |st| {
+            st.caches.iter().map(MoeLayerCache::pinned_slot_count).sum()
+        })
     }
 
     /// Prewarm free `Probation` slots in `MoeSlotPool` from a validated
-    /// [`ExpertHotsetProfile`], sorting per-layer reads ascending by safetensors
-    /// shard/file offset for sequential NVMe I/O.
+    /// [`ExpertHotsetProfile`] (v1 or v2), sorting per-layer reads ascending by
+    /// safetensors shard/file offset for sequential NVMe I/O.
     ///
     /// Returns the total number of experts successfully loaded across all layers.
     /// Returns `0` immediately when `FullResident`. Rolls back any failing layer's
@@ -4874,7 +5037,10 @@ impl Hy4FlashModel {
         let Some(st) = moe_stream.as_mut() else {
             return 0;
         };
-        if profile.version != EXPERT_HOTSET_VERSION || profile.num_layers != st.caches.len() {
+        if st.poisoned
+            || !(1..=EXPERT_HOTSET_VERSION).contains(&profile.version)
+            || profile.num_layers != st.caches.len()
+        {
             return 0;
         }
         let done = st.pool.fence().completed_epoch();
@@ -4893,15 +5059,21 @@ impl Hy4FlashModel {
             }
             let num_experts = st.caches[pool_layer_idx].num_experts();
             let slot_count = st.caches[pool_layer_idx].slot_count();
+            let free_slots = slot_count.saturating_sub(st.caches[pool_layer_idx].resident_count());
+            if free_slots == 0 {
+                continue;
+            }
 
-            let mut candidates: Vec<u32> = Vec::with_capacity(slot_count);
+            let mut candidates: Vec<u32> = Vec::with_capacity(free_slots);
             for &eid in &layer_hotset.hot_experts {
-                if (eid as usize) >= num_experts || st.caches[pool_layer_idx].slot_of(eid).is_some()
+                if (eid as usize) >= num_experts
+                    || st.caches[pool_layer_idx].slot_of(eid).is_some()
+                    || candidates.contains(&eid)
                 {
                     continue;
                 }
                 candidates.push(eid);
-                if candidates.len() >= slot_count {
+                if candidates.len() >= free_slots {
                     break;
                 }
             }
@@ -4941,7 +5113,6 @@ impl Hy4FlashModel {
             let mut split_staging_in_flight = false;
             let mut last_interleave_epoch = 0u64;
             let load_res = load_hy4_wave_misses(
-                device,
                 &mut enc,
                 st,
                 pool_layer_idx,
@@ -4954,6 +5125,7 @@ impl Hy4FlashModel {
             let finish_res = enc.finish();
             match (load_res, finish_res) {
                 (Ok(()), Ok(())) => {
+                    st.try_promote_layer(device, pool_layer_idx);
                     total_prewarmed += claimed.len();
                 }
                 (Err(err), Ok(())) => {
@@ -5535,89 +5707,117 @@ impl Hy4FlashModel {
             }
         }
 
-        let mut enc = self.device.encode()?;
-        self.trunk.embed_tokens.encode(
-            &enc,
-            total_rows,
-            &self.ws.tokens_u32,
-            &self.ws.embed_out,
-        )?;
-        if tc.enable_ihc {
-            encode_ihc_expand_4stream(&enc, total_rows, h, &self.ws.embed_out, &self.ws.x_4stream)?;
+        let mut enc = if self
+            .moe_stream
+            .as_ref()
+            .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+        {
+            self.device.encode()?
         } else {
-            encode_copy_f32(&enc, &self.ws.embed_out, &self.ws.x_4stream, total_rows * h)?;
-        }
-
-        let ihc_shape = IhcShape::new(total_rows, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
-
-        for l in 0..self.trunk.layers.len() {
-            if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
-                if !self.disable_async_schedule
-                    && total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
-                    && self.moe_stream.is_none()
-                    && l > 0
-                    && eng_mod_idx <= 1
-                {
-                    enc.flush_nonblocking()?;
-                }
-                let rt = self.engram_rt.as_mut().ok_or_else(|| {
-                    Hy4ModelError::InvalidState("missing Engram runtime".to_string())
-                })?;
-                self.trunk.encode_engram_step(
+            self.device.encode_plain()?
+        };
+        let encode_res: Result<(), Hy4ModelError> = (|| {
+            self.trunk.embed_tokens.encode(
+                &enc,
+                total_rows,
+                &self.ws.tokens_u32,
+                &self.ws.embed_out,
+            )?;
+            if tc.enable_ihc {
+                encode_ihc_expand_4stream(
                     &enc,
-                    &mut self.ws,
-                    rt,
-                    l,
-                    eng_mod_idx,
                     total_rows,
-                    engram_batches
-                        .as_ref()
-                        .and_then(|b| b.get(eng_mod_idx))
-                        .ok_or_else(|| {
-                            Hy4ModelError::InvalidState(
-                                "missing multi-lane verify Engram batch".to_string(),
-                            )
-                        })?,
+                    h,
+                    &self.ws.embed_out,
+                    &self.ws.x_4stream,
                 )?;
+            } else {
+                encode_copy_f32(&enc, &self.ws.embed_out, &self.ws.x_4stream, total_rows * h)?;
+            }
+
+            let ihc_shape = IhcShape::new(total_rows, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
+
+            for l in 0..self.trunk.layers.len() {
+                if let Some(eng_mod_idx) =
+                    self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx)
+                {
+                    if !self.disable_async_schedule
+                        && total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                        && self
+                            .moe_stream
+                            .as_ref()
+                            .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+                        && l > 0
+                        && eng_mod_idx <= 1
+                    {
+                        enc.flush_nonblocking()?;
+                    }
+                    let rt = self.engram_rt.as_mut().ok_or_else(|| {
+                        Hy4ModelError::InvalidState("missing Engram runtime".to_string())
+                    })?;
+                    self.trunk.encode_engram_step(
+                        &enc,
+                        &mut self.ws,
+                        rt,
+                        l,
+                        eng_mod_idx,
+                        total_rows,
+                        engram_batches
+                            .as_ref()
+                            .and_then(|b| b.get(eng_mod_idx))
+                            .ok_or_else(|| {
+                                Hy4ModelError::InvalidState(
+                                    "missing multi-lane verify Engram batch".to_string(),
+                                )
+                            })?,
+                    )?;
+                }
+
+                self.trunk
+                    .encode_pre_branch(&enc, &self.ws, l, true, total_rows, ihc_shape)?;
+                self.trunk.encode_attention_multi_lane_verify(
+                    &enc,
+                    &self.ws,
+                    &self.mrope_selector,
+                    lanes,
+                    &lane_specs,
+                    &lane_mrope_meta,
+                    l,
+                    total_rows,
+                    attn_scale,
+                )?;
+                self.trunk
+                    .encode_post_branch(&enc, &self.ws, l, true, total_rows)?;
+
+                self.trunk
+                    .encode_pre_branch(&enc, &self.ws, l, false, total_rows, ihc_shape)?;
+                self.trunk.encode_mlp_sublayer(
+                    &self.device,
+                    &mut enc,
+                    &self.ws,
+                    &mut self.moe_stream,
+                    l,
+                    total_rows,
+                    StepPhase::DecodeOrVerify,
+                )?;
+                self.trunk
+                    .encode_post_branch(&enc, &self.ws, l, false, total_rows)?;
+            }
+
+            if let Some(st) = &mut self.moe_stream {
+                st.drain_pending_prefetch()?;
             }
 
             self.trunk
-                .encode_pre_branch(&enc, &self.ws, l, true, total_rows, ihc_shape)?;
-            self.trunk.encode_attention_multi_lane_verify(
-                &enc,
-                &self.ws,
-                &self.mrope_selector,
-                lanes,
-                &lane_specs,
-                &lane_mrope_meta,
-                l,
-                total_rows,
-                attn_scale,
-            )?;
-            self.trunk
-                .encode_post_branch(&enc, &self.ws, l, true, total_rows)?;
-
-            self.trunk
-                .encode_pre_branch(&enc, &self.ws, l, false, total_rows, ihc_shape)?;
-            self.trunk.encode_mlp_sublayer(
-                &self.device,
-                &mut enc,
-                &self.ws,
-                &mut self.moe_stream,
-                l,
-                total_rows,
-            )?;
-            self.trunk
-                .encode_post_branch(&enc, &self.ws, l, false, total_rows)?;
+                .encode_final_head(&enc, &self.ws, total_rows, 0)?;
+            epilogue(&enc, &self.ws.logits_out)?;
+            Ok(())
+        })();
+        if let Err(err) = encode_res {
+            cleanup_hy4_stream_on_error(enc, &mut self.moe_stream);
+            return Err(err);
         }
-
-        self.trunk
-            .encode_final_head(&enc, &self.ws, total_rows, 0)?;
-        epilogue(&enc, &self.ws.logits_out)?;
-        enc.finish()?;
-        if let Some(st) = &mut self.moe_stream {
-            st.finish_forward_and_release_pins(total_rows);
-        }
+        finish_hy4_stream_encoder(enc, &mut self.moe_stream, total_rows)?;
         Ok(())
     }
 
@@ -5789,128 +5989,167 @@ impl Hy4FlashModel {
                 .collect::<Vec<u8>>(),
         )?;
 
-        let mut enc = self.device.encode()?;
-        self.trunk
-            .embed_tokens
-            .encode(&enc, batch, &self.ws.tokens_u32, &self.ws.embed_out)?;
+        let mut enc = if self
+            .moe_stream
+            .as_ref()
+            .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+        {
+            self.device.encode()?
+        } else {
+            self.device.encode_plain()?
+        };
+        let encode_res: Result<Option<usize>, Hy4ModelError> = (|| {
+            self.trunk
+                .embed_tokens
+                .encode(&enc, batch, &self.ws.tokens_u32, &self.ws.embed_out)?;
 
-        // Overwrite image-body token embeddings in `embed_out` BEFORE 4-stream iHC expansion
-        // so all 4 iHC streams receive the exact `[oh * (ow + 1), hidden_size]` visual vectors.
-        if let Some(mm) = &multimodal {
-            let chunk_start = p0;
-            let chunk_end = p0 + batch;
-            for span in &mm.mrope.spans {
-                let span_end = span.start + span.len;
-                let ov_start = span.start.max(chunk_start);
-                let ov_end = span_end.min(chunk_end);
-                if ov_start < ov_end {
-                    let count_rows = ov_end - ov_start;
-                    let src_row = span.visual_row_offset + (ov_start - span.start);
-                    let dst_row = ov_start - chunk_start;
-                    encode_gdn_copy_f32_offsets(
+            // Overwrite image-body token embeddings in `embed_out` BEFORE 4-stream iHC expansion
+            // so all 4 iHC streams receive the exact `[oh * (ow + 1), hidden_size]` visual vectors.
+            if let Some(mm) = &multimodal {
+                let chunk_start = p0;
+                let chunk_end = p0 + batch;
+                for span in &mm.mrope.spans {
+                    let span_end = span.start + span.len;
+                    let ov_start = span.start.max(chunk_start);
+                    let ov_end = span_end.min(chunk_end);
+                    if ov_start < ov_end {
+                        let count_rows = ov_end - ov_start;
+                        let src_row = span.visual_row_offset + (ov_start - span.start);
+                        let dst_row = ov_start - chunk_start;
+                        encode_gdn_copy_f32_offsets(
+                            &enc,
+                            mm.visual_embeddings,
+                            src_row * h * size_of::<f32>(),
+                            &self.ws.embed_out,
+                            dst_row * h * size_of::<f32>(),
+                            count_rows * h,
+                        )?;
+                    }
+                }
+            }
+
+            if tc.enable_ihc {
+                encode_ihc_expand_4stream(&enc, batch, h, &self.ws.embed_out, &self.ws.x_4stream)?;
+            } else {
+                encode_copy_f32(&enc, &self.ws.embed_out, &self.ws.x_4stream, batch * h)?;
+            }
+
+            let ihc_shape = IhcShape::new(batch, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
+            let tree_spec = tree.map(|(spec, _)| spec);
+            let capture_last_only = commit_session;
+
+            for l in 0..self.trunk.layers.len() {
+                // 1. Optional Engram at layer start (`layers.{1, 11, 21, 31}`):
+                if let Some(eng_mod_idx) =
+                    self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx)
+                {
+                    if !self.disable_async_schedule
+                        && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                        && self
+                            .moe_stream
+                            .as_ref()
+                            .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+                        && l > 0
+                        && eng_mod_idx <= 1
+                    {
+                        enc.flush_nonblocking()?;
+                    }
+                    let rt = self.engram_rt.as_mut().ok_or_else(|| {
+                        Hy4ModelError::InvalidState("missing Engram runtime".to_string())
+                    })?;
+                    self.trunk.encode_engram_step(
                         &enc,
-                        mm.visual_embeddings,
-                        src_row * h * size_of::<f32>(),
-                        &self.ws.embed_out,
-                        dst_row * h * size_of::<f32>(),
-                        count_rows * h,
+                        &mut self.ws,
+                        rt,
+                        l,
+                        eng_mod_idx,
+                        batch,
+                        engram_batches
+                            .as_ref()
+                            .and_then(|b| b.get(eng_mod_idx))
+                            .ok_or_else(|| {
+                                Hy4ModelError::InvalidState(
+                                    "missing prepared Engram batch".to_string(),
+                                )
+                            })?,
                     )?;
                 }
-            }
-        }
 
-        if tc.enable_ihc {
-            encode_ihc_expand_4stream(&enc, batch, h, &self.ws.embed_out, &self.ws.x_4stream)?;
-        } else {
-            encode_copy_f32(&enc, &self.ws.embed_out, &self.ws.x_4stream, batch * h)?;
-        }
-
-        let ihc_shape = IhcShape::new(batch, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
-        let tree_spec = tree.map(|(spec, _)| spec);
-        let capture_last_only = commit_session;
-
-        for l in 0..self.trunk.layers.len() {
-            // 1. Optional Engram at layer start (`layers.{1, 11, 21, 31}`):
-            if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
-                if !self.disable_async_schedule
-                    && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS
-                    && self.moe_stream.is_none()
-                    && l > 0
-                    && eng_mod_idx <= 1
-                {
-                    enc.flush_nonblocking()?;
-                }
-                let rt = self.engram_rt.as_mut().ok_or_else(|| {
-                    Hy4ModelError::InvalidState("missing Engram runtime".to_string())
-                })?;
-                self.trunk.encode_engram_step(
+                // 2. Attention sublayer:
+                self.trunk
+                    .encode_pre_branch(&enc, &self.ws, l, true, batch, ihc_shape)?;
+                let mrope_arg =
+                    mrope_ctx.map(|(pos_base_token, pos_row_offset)| MropeAttentionContext {
+                        positions: &self.ws.mrope_positions,
+                        selector: &self.mrope_selector,
+                        pos_base_token,
+                        pos_row_offset,
+                    });
+                self.trunk.encode_attention_contiguous(
                     &enc,
-                    &mut self.ws,
-                    rt,
+                    &self.ws,
+                    session,
                     l,
-                    eng_mod_idx,
+                    p0,
                     batch,
-                    engram_batches
-                        .as_ref()
-                        .and_then(|b| b.get(eng_mod_idx))
-                        .ok_or_else(|| {
-                            Hy4ModelError::InvalidState("missing prepared Engram batch".to_string())
-                        })?,
+                    attn_scale,
+                    mrope_arg,
+                    tree_spec,
+                    capture_last_only,
                 )?;
+                self.trunk
+                    .encode_post_branch(&enc, &self.ws, l, true, batch)?;
+
+                // 3. Dense MLP / 512-Expert LatentMoE sublayer:
+                self.trunk
+                    .encode_pre_branch(&enc, &self.ws, l, false, batch, ihc_shape)?;
+                let step_phase = if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                    StepPhase::DecodeOrVerify
+                } else if logit_mode.is_some() {
+                    StepPhase::FinalPrefillChunk
+                } else {
+                    StepPhase::IntermediatePrefillScan
+                };
+                self.trunk.encode_mlp_sublayer(
+                    &self.device,
+                    &mut enc,
+                    &self.ws,
+                    &mut self.moe_stream,
+                    l,
+                    batch,
+                    step_phase,
+                )?;
+                self.trunk
+                    .encode_post_branch(&enc, &self.ws, l, false, batch)?;
             }
 
-            // 2. Attention sublayer:
-            self.trunk
-                .encode_pre_branch(&enc, &self.ws, l, true, batch, ihc_shape)?;
-            let mrope_arg =
-                mrope_ctx.map(|(pos_base_token, pos_row_offset)| MropeAttentionContext {
-                    positions: &self.ws.mrope_positions,
-                    selector: &self.mrope_selector,
-                    pos_base_token,
-                    pos_row_offset,
-                });
-            self.trunk.encode_attention_contiguous(
-                &enc,
-                &self.ws,
-                session,
-                l,
-                p0,
-                batch,
-                attn_scale,
-                mrope_arg,
-                tree_spec,
-                capture_last_only,
-            )?;
-            self.trunk
-                .encode_post_branch(&enc, &self.ws, l, true, batch)?;
-
-            // 3. Dense MLP / 512-Expert LatentMoE sublayer:
-            self.trunk
-                .encode_pre_branch(&enc, &self.ws, l, false, batch, ihc_shape)?;
-            self.trunk.encode_mlp_sublayer(
-                &self.device,
-                &mut enc,
-                &self.ws,
-                &mut self.moe_stream,
-                l,
-                batch,
-            )?;
-            self.trunk
-                .encode_post_branch(&enc, &self.ws, l, false, batch)?;
-        }
-
-        let (logits, captured_hidden_row) = if let Some(mode) = logit_mode {
-            let (head_rows, row_offset) = match mode {
-                Hy4LogitMode::LastToken => (1usize, batch - 1),
-                Hy4LogitMode::AllTokens => (batch, 0usize),
-            };
-            self.trunk
-                .encode_final_head(&enc, &self.ws, head_rows, row_offset)?;
-            epilogue(&enc, &self.ws.logits_out)?;
-            enc.finish()?;
             if let Some(st) = &mut self.moe_stream {
-                st.finish_forward_and_release_pins(batch);
+                st.drain_pending_prefetch()?;
             }
+
+            if let Some(mode) = logit_mode {
+                let (head_rows, row_offset) = match mode {
+                    Hy4LogitMode::LastToken => (1usize, batch - 1),
+                    Hy4LogitMode::AllTokens => (batch, 0usize),
+                };
+                self.trunk
+                    .encode_final_head(&enc, &self.ws, head_rows, row_offset)?;
+                epilogue(&enc, &self.ws.logits_out)?;
+                Ok(Some(head_rows))
+            } else {
+                Ok(None)
+            }
+        })();
+        let head_rows_opt = match encode_res {
+            Ok(hr) => hr,
+            Err(err) => {
+                cleanup_hy4_stream_on_error(enc, &mut self.moe_stream);
+                return Err(err);
+            }
+        };
+        finish_hy4_stream_encoder(enc, &mut self.moe_stream, batch)?;
+
+        let (logits, captured_hidden_row) = if let Some(head_rows) = head_rows_opt {
             let out = if read_logits_to_host {
                 let raw = &self.ws.logits_out.as_bytes()[..head_rows * tc.vocab_size * 4];
                 let mut out = Vec::with_capacity(head_rows * tc.vocab_size);
@@ -5923,10 +6162,6 @@ impl Hy4FlashModel {
             };
             (out, Some(head_rows - 1))
         } else {
-            enc.finish()?;
-            if let Some(st) = &mut self.moe_stream {
-                st.finish_forward_and_release_pins(batch);
-            }
             (Vec::new(), None)
         };
 
@@ -6101,81 +6336,112 @@ impl Hy4FlashModel {
             .collect();
         self.ws.tokens_u32.write_range(0, &token_bytes)?;
 
-        let mut enc = self.device.encode()?;
-        self.trunk
-            .embed_tokens
-            .encode(&enc, num_lanes, &self.ws.tokens_u32, &self.ws.embed_out)?;
-        if tc.enable_ihc {
-            encode_ihc_expand_4stream(&enc, num_lanes, h, &self.ws.embed_out, &self.ws.x_4stream)?;
+        let mut enc = if self
+            .moe_stream
+            .as_ref()
+            .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+        {
+            self.device.encode()?
         } else {
-            encode_copy_f32(&enc, &self.ws.embed_out, &self.ws.x_4stream, num_lanes * h)?;
-        }
-
-        let ihc_shape = IhcShape::new(num_lanes, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
-
-        for l in 0..self.trunk.layers.len() {
-            if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
-                if !self.disable_async_schedule
-                    && num_lanes <= MAX_MOE_INDIRECT_GEMV_TOKENS
-                    && self.moe_stream.is_none()
-                    && l > 0
-                    && eng_mod_idx <= 1
-                {
-                    enc.flush_nonblocking()?;
-                }
-                let rt = self.engram_rt.as_mut().ok_or_else(|| {
-                    Hy4ModelError::InvalidState("missing Engram runtime".to_string())
-                })?;
-                self.trunk.encode_engram_step(
+            self.device.encode_plain()?
+        };
+        let encode_res: Result<(), Hy4ModelError> = (|| {
+            self.trunk.embed_tokens.encode(
+                &enc,
+                num_lanes,
+                &self.ws.tokens_u32,
+                &self.ws.embed_out,
+            )?;
+            if tc.enable_ihc {
+                encode_ihc_expand_4stream(
                     &enc,
-                    &mut self.ws,
-                    rt,
-                    l,
-                    eng_mod_idx,
                     num_lanes,
-                    engram_batches
-                        .as_ref()
-                        .and_then(|b| b.get(eng_mod_idx))
-                        .ok_or_else(|| {
-                            Hy4ModelError::InvalidState("missing lane Engram batch".to_string())
-                        })?,
+                    h,
+                    &self.ws.embed_out,
+                    &self.ws.x_4stream,
                 )?;
+            } else {
+                encode_copy_f32(&enc, &self.ws.embed_out, &self.ws.x_4stream, num_lanes * h)?;
             }
 
-            self.trunk
-                .encode_pre_branch(&enc, &self.ws, l, true, num_lanes, ihc_shape)?;
-            self.trunk.encode_attention_multi_lane(
-                &enc,
-                &self.ws,
-                &self.mrope_selector,
-                lanes,
-                &lane_mrope_meta,
-                l,
-                attn_scale,
-            )?;
-            self.trunk
-                .encode_post_branch(&enc, &self.ws, l, true, num_lanes)?;
+            let ihc_shape = IhcShape::new(num_lanes, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
 
-            self.trunk
-                .encode_pre_branch(&enc, &self.ws, l, false, num_lanes, ihc_shape)?;
-            self.trunk.encode_mlp_sublayer(
-                &self.device,
-                &mut enc,
-                &self.ws,
-                &mut self.moe_stream,
-                l,
-                num_lanes,
-            )?;
-            self.trunk
-                .encode_post_branch(&enc, &self.ws, l, false, num_lanes)?;
-        }
+            for l in 0..self.trunk.layers.len() {
+                if let Some(eng_mod_idx) =
+                    self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx)
+                {
+                    if !self.disable_async_schedule
+                        && num_lanes <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                        && self
+                            .moe_stream
+                            .as_ref()
+                            .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+                        && l > 0
+                        && eng_mod_idx <= 1
+                    {
+                        enc.flush_nonblocking()?;
+                    }
+                    let rt = self.engram_rt.as_mut().ok_or_else(|| {
+                        Hy4ModelError::InvalidState("missing Engram runtime".to_string())
+                    })?;
+                    self.trunk.encode_engram_step(
+                        &enc,
+                        &mut self.ws,
+                        rt,
+                        l,
+                        eng_mod_idx,
+                        num_lanes,
+                        engram_batches
+                            .as_ref()
+                            .and_then(|b| b.get(eng_mod_idx))
+                            .ok_or_else(|| {
+                                Hy4ModelError::InvalidState("missing lane Engram batch".to_string())
+                            })?,
+                    )?;
+                }
 
-        self.trunk.encode_final_head(&enc, &self.ws, num_lanes, 0)?;
-        epilogue(&enc, &self.ws.logits_out)?;
-        enc.finish()?;
-        if let Some(st) = &mut self.moe_stream {
-            st.finish_forward_and_release_pins(num_lanes);
+                self.trunk
+                    .encode_pre_branch(&enc, &self.ws, l, true, num_lanes, ihc_shape)?;
+                self.trunk.encode_attention_multi_lane(
+                    &enc,
+                    &self.ws,
+                    &self.mrope_selector,
+                    lanes,
+                    &lane_mrope_meta,
+                    l,
+                    attn_scale,
+                )?;
+                self.trunk
+                    .encode_post_branch(&enc, &self.ws, l, true, num_lanes)?;
+
+                self.trunk
+                    .encode_pre_branch(&enc, &self.ws, l, false, num_lanes, ihc_shape)?;
+                self.trunk.encode_mlp_sublayer(
+                    &self.device,
+                    &mut enc,
+                    &self.ws,
+                    &mut self.moe_stream,
+                    l,
+                    num_lanes,
+                    StepPhase::DecodeOrVerify,
+                )?;
+                self.trunk
+                    .encode_post_branch(&enc, &self.ws, l, false, num_lanes)?;
+            }
+
+            if let Some(st) = &mut self.moe_stream {
+                st.drain_pending_prefetch()?;
+            }
+
+            self.trunk.encode_final_head(&enc, &self.ws, num_lanes, 0)?;
+            epilogue(&enc, &self.ws.logits_out)?;
+            Ok(())
+        })();
+        if let Err(err) = encode_res {
+            cleanup_hy4_stream_on_error(enc, &mut self.moe_stream);
+            return Err(err);
         }
+        finish_hy4_stream_encoder(enc, &mut self.moe_stream, num_lanes)?;
 
         for (b, (sess, tok)) in lanes.iter_mut().enumerate() {
             if sess.dfly_capture.is_some() {
@@ -6327,29 +6593,59 @@ impl Hy4FlashModel {
 
             let is_moe = matches!(self.trunk.layers[l].mlp, GpuMlp::LatentMoe(_));
             {
-                let mut enc = self.device.encode()?;
-                self.trunk
-                    .encode_pre_branch(&enc, &self.ws, l, false, batch, ihc_shape)?;
-                self.trunk.encode_mlp_sublayer(
-                    &self.device,
-                    &mut enc,
-                    &self.ws,
-                    &mut self.moe_stream,
-                    l,
-                    batch,
-                )?;
-                self.trunk
-                    .encode_post_branch(&enc, &self.ws, l, false, batch)?;
-                enc.finish()?;
-                if let Some(st) = &mut self.moe_stream {
-                    st.finish_forward_and_release_pins(batch);
+                let mut enc = if self
+                    .moe_stream
+                    .as_ref()
+                    .is_none_or(Hy4MoeStreamState::is_fully_promoted_resident)
+                {
+                    self.device.encode()?
+                } else {
+                    self.device.encode_plain()?
+                };
+                let encode_res: Result<(), Hy4ModelError> = (|| {
+                    self.trunk
+                        .encode_pre_branch(&enc, &self.ws, l, false, batch, ihc_shape)?;
+                    let step_phase = if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                        StepPhase::DecodeOrVerify
+                    } else {
+                        StepPhase::FinalPrefillChunk
+                    };
+                    self.trunk.encode_mlp_sublayer(
+                        &self.device,
+                        &mut enc,
+                        &self.ws,
+                        &mut self.moe_stream,
+                        l,
+                        batch,
+                        step_phase,
+                    )?;
+                    self.trunk
+                        .encode_post_branch(&enc, &self.ws, l, false, batch)?;
+                    if let Some(st) = &mut self.moe_stream {
+                        st.drain_pending_prefetch()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = encode_res {
+                    cleanup_hy4_stream_on_error(enc, &mut self.moe_stream);
+                    return Err(err);
                 }
+                finish_hy4_stream_encoder(enc, &mut self.moe_stream, batch)?;
             }
             let post_mlp_state = read_f32_prefix(&self.ws.x_4stream, state_floats);
             let (router_topk_ids, router_topk_weights) = if is_moe {
                 let assign = batch * tc.num_experts_per_tok;
-                let ids: Vec<u32> = if let Some(st) = &self.moe_stream {
-                    st.topk_scratch[..assign].to_vec()
+                let use_stream_scratch = match (&self.trunk.layers[l].mlp, &self.moe_stream) {
+                    (GpuMlp::LatentMoe(moe), Some(st)) => match moe.experts {
+                        GpuExpertsBackend::Streamed { pool_layer_idx } => {
+                            !st.promoted_resident[pool_layer_idx] && st.topk_scratch.len() >= assign
+                        }
+                        GpuExpertsBackend::Resident { .. } => false,
+                    },
+                    _ => false,
+                };
+                let ids: Vec<u32> = if use_stream_scratch {
+                    self.moe_stream.as_ref().unwrap().topk_scratch[..assign].to_vec()
                 } else {
                     self.ws.moe_ws.topk_ids.as_bytes()[..assign * 4]
                         .as_chunks::<4>()
@@ -8241,6 +8537,7 @@ impl Hy4GpuTrunk {
         enc.dispatch_1d(SWIGLU_MUL_KERNEL, elements)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_mlp_sublayer<'a>(
         &self,
         device: &'a Device,
@@ -8249,6 +8546,7 @@ impl Hy4GpuTrunk {
         moe_stream: &mut Option<Hy4MoeStreamState>,
         layer_idx: usize,
         batch: usize,
+        step_phase: StepPhase,
     ) -> Result<(), Hy4ModelError> {
         let tc = &self.config.text;
         let h = tc.hidden_size;
@@ -8390,10 +8688,18 @@ impl Hy4GpuTrunk {
                 return Ok(());
             }
             GpuMlp::LatentMoe(moe) => {
+                let is_layer_promoted = match &moe.experts {
+                    GpuExpertsBackend::Streamed { pool_layer_idx } => moe_stream
+                        .as_ref()
+                        .is_some_and(|st| st.promoted_resident[*pool_layer_idx]),
+                    GpuExpertsBackend::Resident { .. } => false,
+                };
                 moe.gate
                     .encode_router_f32(enc, batch, &ws.normed, &ws.router_logits)?;
-                let use_fused_indirect = matches!(moe.experts, GpuExpertsBackend::Resident { .. })
-                    && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS;
+                let use_fused_indirect =
+                    (matches!(moe.experts, GpuExpertsBackend::Resident { .. })
+                        || is_layer_promoted)
+                        && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS;
                 if !use_fused_indirect {
                     encode_moe_route_topk(
                         enc,
@@ -8465,8 +8771,19 @@ impl Hy4GpuTrunk {
                         .encode_with_ws(enc, batch, &ws.normed, &ws.latent_z, ws)?;
                 }
 
-                match &moe.experts {
-                    GpuExpertsBackend::Resident { w13, w2 } => {
+                let direct_views = match &moe.experts {
+                    GpuExpertsBackend::Resident { w13, w2 } => Some((w13.as_view(), w2.as_view())),
+                    GpuExpertsBackend::Streamed { pool_layer_idx } if is_layer_promoted => {
+                        moe_stream.as_ref().and_then(|st| {
+                            let lp = st.pool.layer(*pool_layer_idx)?;
+                            Some((lp.w13_view(), lp.w2_view()))
+                        })
+                    }
+                    GpuExpertsBackend::Streamed { .. } => None,
+                };
+
+                match (&moe.experts, direct_views) {
+                    (_, Some((w13_view, w2_view))) => {
                         let latent_dim = tc.latent_expert_dim();
                         let moe_inter = tc.moe_intermediate_size;
                         if use_fused_indirect {
@@ -8478,8 +8795,8 @@ impl Hy4GpuTrunk {
                                 tc.routed_scaling_factor,
                                 tc.norm_topk_prob,
                                 &ws.latent_z,
-                                w13.as_view(),
-                                w2.as_view(),
+                                w13_view,
+                                w2_view,
                                 &ws.moe_ws,
                                 batch,
                                 tc.n_routed_experts,
@@ -8493,8 +8810,8 @@ impl Hy4GpuTrunk {
                             encode_moe_bucketed_gemm_tensor_with_epilogue(
                                 enc,
                                 &ws.latent_z,
-                                w13.as_view(),
-                                w2.as_view(),
+                                w13_view,
+                                w2_view,
                                 &ws.moe_ws,
                                 ts,
                                 batch,
@@ -8509,8 +8826,8 @@ impl Hy4GpuTrunk {
                             encode_moe_bucketed_gemm_with_epilogue(
                                 enc,
                                 &ws.latent_z,
-                                w13.as_view(),
-                                w2.as_view(),
+                                w13_view,
+                                w2_view,
                                 &ws.moe_ws,
                                 batch,
                                 tc.n_routed_experts,
@@ -8523,13 +8840,25 @@ impl Hy4GpuTrunk {
                         }
                         None
                     }
-                    GpuExpertsBackend::Streamed { pool_layer_idx } => Some(*pool_layer_idx),
+                    (GpuExpertsBackend::Streamed { pool_layer_idx }, None) => Some(*pool_layer_idx),
+                    (GpuExpertsBackend::Resident { .. }, None) => {
+                        unreachable!("resident backend always yields direct views")
+                    }
                 }
             }
         };
 
         if let Some(pool_layer_idx) = streamed_pool_idx {
-            self.encode_streamed_moe_waves(device, enc, ws, moe_stream, pool_layer_idx, batch)?;
+            self.encode_streamed_moe_waves(
+                device,
+                enc,
+                ws,
+                moe_stream,
+                layer_idx,
+                pool_layer_idx,
+                batch,
+                step_phase,
+            )?;
         }
 
         let GpuMlp::LatentMoe(moe) = &self.layers[layer_idx].mlp else {
@@ -8604,14 +8933,17 @@ impl Hy4GpuTrunk {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_streamed_moe_waves<'a>(
         &self,
         device: &'a Device,
         enc: &mut Encoder<'a>,
         ws: &Hy4ForwardWorkspace,
         moe_stream: &mut Option<Hy4MoeStreamState>,
+        layer_idx: usize,
         pool_layer_idx: usize,
         batch: usize,
+        step_phase: StepPhase,
     ) -> Result<(), Hy4ModelError> {
         let tc = &self.config.text;
         let num_experts = tc.n_routed_experts;
@@ -8620,18 +8952,168 @@ impl Hy4GpuTrunk {
         let moe_inter = tc.moe_intermediate_size;
         let total_assign = batch * top_k;
 
-        let stats_enabled = moe_stream.as_ref().is_some_and(|s| s.stats_enabled);
-        let t_router_drain = stats_enabled.then(Instant::now);
-
-        // Commit router + latent_down so `topk_ids` can be read on host for LRU wave planning.
-        let prev = std::mem::replace(enc, device.encode()?);
-        prev.finish()?;
-
         let st = moe_stream
             .as_mut()
             .ok_or_else(|| Hy4ModelError::InvalidState("missing Hy4MoeStreamState".to_string()))?;
+        if st.poisoned {
+            return Err(Hy4ModelError::Gpu(GpuError::Encode(
+                "streamed MoE slot pool is poisoned after a failed GPU drain".to_string(),
+            )));
+        }
+
+        // Optional L -> L+1 prefill router lookahead onto the same router flush
+        // (zero extra GPU syncs) using dedicated `MoeStreamWorkspace` lookahead scratch.
+        let is_prefill_scan = matches!(
+            step_phase,
+            StepPhase::IntermediatePrefillScan | StepPhase::FinalPrefillChunk
+        );
+        let lookahead_next = if is_prefill_scan
+            && batch > MAX_MOE_INDIRECT_GEMV_TOKENS
+            && !st.is_pread
+            && st.pending_prefetch.is_none()
+            && prefill_lookahead_enabled()
+        {
+            self.layers[(layer_idx + 1)..]
+                .iter()
+                .enumerate()
+                .find_map(|(offset, lyr)| match &lyr.mlp {
+                    GpuMlp::LatentMoe(next_moe) => match next_moe.experts {
+                        GpuExpertsBackend::Streamed {
+                            pool_layer_idx: next_pool_idx,
+                        } if next_pool_idx != pool_layer_idx
+                            && !st.promoted_resident[next_pool_idx]
+                            && !st.caches[next_pool_idx].is_fully_resident()
+                            && !st.disk_index[next_pool_idx].w13_is_split =>
+                        {
+                            Some((layer_idx + 1 + offset, next_pool_idx, next_moe))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let lookahead_ids_buf = if let Some((_, next_pool_idx, next_moe)) = lookahead_next {
+            let (la_logits, la_ids, la_weights) =
+                st.stream_ws.ensure_lookahead_scratch(device, num_experts)?;
+            let la_logits = la_logits.clone();
+            let la_ids = la_ids.clone();
+            let la_weights = la_weights.clone();
+            next_moe
+                .gate
+                .encode_router_f32(enc, batch, &ws.normed, &la_logits)?;
+            encode_moe_route_topk(
+                enc,
+                &la_logits,
+                next_moe.bias.as_ref(),
+                &la_ids,
+                &la_weights,
+                batch,
+                num_experts,
+                top_k,
+                self.moe_scoring,
+                tc.routed_scaling_factor,
+                tc.norm_topk_prob,
+            )?;
+            Some((next_pool_idx, la_ids))
+        } else {
+            None
+        };
+
+        let stats_enabled = st.stats_enabled;
+        let t_router_drain = stats_enabled.then(Instant::now);
+
+        // Commit router + latent_down (+ optional L+1 lookahead router) so
+        // `topk_ids` can be read on host for LRU wave planning.
+        let flush_start = Instant::now();
+        enc.flush_and_wait()?;
+        let flush_elapsed = flush_start.elapsed().as_secs_f64();
         if let Some(t0) = t_router_drain {
             st.step_stats.router_drain_ns += t0.elapsed().as_nanos() as u64;
+        }
+        if batch > MAX_MOE_INDIRECT_GEMV_TOKENS
+            && layer_idx > 0
+            && flush_elapsed.is_finite()
+            && flush_elapsed > 0.0
+        {
+            st.gpu_wave_ewma_secs = 0.8 * st.gpu_wave_ewma_secs + 0.2 * flush_elapsed;
+        }
+
+        // Drain any pending prefetch before planning waves for this layer.
+        if let Err(err) = st.drain_pending_prefetch() {
+            st.release_all_pins_after_drain();
+            return Err(err);
+        }
+
+        // Issue async L -> L+1 lookahead DMA while current layer computes.
+        if let Some((next_pool_idx, ref la_ids)) = lookahead_ids_buf {
+            st.lookahead_topk_scratch.clear();
+            let raw_la = &la_ids.as_bytes()[..total_assign * 4];
+            for c in raw_la.as_chunks::<4>().0 {
+                st.lookahead_topk_scratch.push(u32::from_le_bytes(*c));
+            }
+            let done_ep = st.pool.fence().completed_epoch();
+            st.caches[next_pool_idx].advance_completed_epoch(done_ep);
+            let bytes_per_exp = st.disk_index[next_pool_idx].bytes_per_expert.max(1) as f64;
+            const NVME_SHADOW_BW_BYTES_PER_SEC: f64 = 4.0 * 1024.0 * 1024.0 * 1024.0;
+            let k_shadow = ((st.gpu_wave_ewma_secs * NVME_SHADOW_BW_BYTES_PER_SEC) / bytes_per_exp)
+                .floor() as usize;
+            let k_prefetch =
+                k_shadow.clamp(1, st.caches[next_pool_idx].slot_count().min(total_assign));
+            let claim = {
+                let Hy4MoeStreamState {
+                    ref mut caches,
+                    ref lookahead_topk_scratch,
+                    ..
+                } = *st;
+                caches[next_pool_idx].claim_lookahead_probation(lookahead_topk_scratch, k_prefetch)
+            };
+            if !claim.is_empty() {
+                let prefetch_res: Result<IoSubmission, Hy4ModelError> = (|| {
+                    #[cfg(test)]
+                    st.maybe_inject_io_fault()?;
+                    let layer_meta = &st.disk_index[next_pool_idx];
+                    let next_pool = st.pool.layer(next_pool_idx).ok_or_else(|| {
+                        Hy4ModelError::InvalidState(format!(
+                            "missing MoE layer pool for lookahead layer {next_pool_idx}"
+                        ))
+                    })?;
+                    let mut ops = Vec::with_capacity(claim.len() * 6);
+                    for &(eid, dst_slot) in claim.loads() {
+                        if let ExpertW13Spans::Fused(w13_sp) =
+                            layer_meta.expert_w13(eid as usize)?
+                        {
+                            push_weight_span_ops(
+                                &mut ops,
+                                w13_sp,
+                                next_pool.w13_slot_target(dst_slot as usize)?,
+                            )?;
+                        }
+                        let w2_sp = layer_meta.expert_w2(eid as usize)?;
+                        push_weight_span_ops(
+                            &mut ops,
+                            w2_sp,
+                            next_pool.w2_slot_target(dst_slot as usize)?,
+                        )?;
+                    }
+                    Ok(st.transport.submit_batch(&ops, None, None)?)
+                })();
+                match prefetch_res {
+                    Ok(submission) => {
+                        st.pending_prefetch = Some(Hy4PendingPrefetch {
+                            layer_idx: next_pool_idx,
+                            submission,
+                            loads: claim.loads,
+                        });
+                    }
+                    Err(err) => {
+                        st.caches[next_pool_idx].rollback_unverified_pairs(claim.loads());
+                        st.release_all_pins_after_drain();
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         st.topk_scratch.clear();
@@ -8644,106 +9126,325 @@ impl Hy4GpuTrunk {
         let done_epoch = st.pool.fence().completed_epoch();
         st.caches[pool_layer_idx].advance_completed_epoch(done_epoch);
         let start_epoch = st.pool.fence_mut().next_epoch();
-        let is_prefill_scan = batch > MAX_MOE_INDIRECT_GEMV_TOKENS;
         let waves = {
             let Hy4MoeStreamState {
                 ref mut caches,
                 ref topk_scratch,
                 ..
             } = *st;
-            caches[pool_layer_idx].plan_step_waves_with_tokens(
+            caches[pool_layer_idx].plan_step_waves_with_phase(
                 topk_scratch,
                 batch,
+                top_k,
                 start_epoch,
-                is_prefill_scan,
+                step_phase,
             )?
         };
         for _ in 1..waves.len() {
             let _ = st.pool.fence_mut().next_epoch();
         }
+        let is_100pct_hit = waves.len() == 1
+            && waves[0].loads.iter().all(|&(load_eid, _)| {
+                !waves[0]
+                    .active_pairs
+                    .iter()
+                    .any(|&(act_eid, _)| act_eid == load_eid)
+            });
         if st.stats_enabled {
             st.step_stats.layer_calls += 1;
             st.step_stats.waves_total += waves.len() as u64;
             if is_prefill_scan {
                 st.step_stats.prefill_scan_layers += 1;
             }
-            if waves.len() == 1 && waves[0].loads.is_empty() {
+            if is_100pct_hit {
                 st.step_stats.full_hit_layers += 1;
-            }
-            for w in &waves {
-                if w.loads.is_empty() {
-                    st.step_stats.hit_experts += w.active_pairs.len() as u64;
-                } else {
-                    st.step_stats.miss_experts += w.loads.len() as u64;
-                    if w.requires_fence_before_load {
-                        st.step_stats.fence_waits += 1;
+                st.step_stats.hit_experts += waves[0].active_pairs.len() as u64;
+            } else {
+                for w in &waves {
+                    if w.loads.is_empty() {
+                        st.step_stats.hit_experts += w.active_pairs.len() as u64;
+                    } else {
+                        st.step_stats.miss_experts += w.loads.len() as u64;
+                        if w.requires_fence_before_load {
+                            st.step_stats.fence_waits += 1;
+                        }
                     }
                 }
             }
         }
 
-        // Fast 100%-hit single-wave path: zero NVMe I/O and zero scatter/combine copy.
-        if waves.len() == 1 && waves[0].loads.is_empty() {
-            let (slot_ids, _wave_assign) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
-            let mut topk_buf = ws.moe_ws.topk_ids.clone();
-            topk_buf.write_u32(&slot_ids)?;
+        let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
 
-            let layer_pool = st
-                .pool
-                .layer(pool_layer_idx)
-                .ok_or_else(|| Hy4ModelError::InvalidState("missing MoE layer pool".to_string()))?;
-            if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
-                encode_moe_indirect_gemv_with_epilogue(
-                    enc,
-                    &ws.latent_z,
-                    layer_pool.w13_view(),
-                    layer_pool.w2_view(),
-                    &ws.moe_ws,
-                    batch,
-                    slot_count,
-                    top_k,
-                    latent_dim,
-                    moe_inter,
-                    self.moe_activation,
-                    MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
-                )?;
-            } else if let Some(ts) = &ws.moe_tensor_scratch {
-                encode_moe_bucketed_gemm_tensor_with_epilogue(
-                    enc,
-                    &ws.latent_z,
-                    layer_pool.w13_view(),
-                    layer_pool.w2_view(),
-                    &ws.moe_ws,
-                    ts,
-                    batch,
-                    slot_count,
-                    top_k,
-                    latent_dim,
-                    moe_inter,
-                    self.moe_activation,
-                    MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
-                )?;
+        // Fast 100%-hit single-wave path: every active expert in `waves[0]` is
+        // already resident; any entries in `waves[0].loads` are strictly unused
+        // piggybacked Identity-Slot tail experts overlapped with the GPU wave.
+        if is_100pct_hit {
+            let tail_loads = &waves[0].loads;
+            let tail_wait_epoch = if waves[0].requires_fence_before_load {
+                waves[0].wait_epoch
             } else {
-                encode_moe_bucketed_gemm_with_epilogue(
-                    enc,
-                    &ws.latent_z,
-                    layer_pool.w13_view(),
-                    layer_pool.w2_view(),
-                    &ws.moe_ws,
-                    batch,
-                    slot_count,
-                    top_k,
-                    latent_dim,
-                    moe_inter,
-                    self.moe_activation,
-                    MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
-                )?;
+                0
+            };
+            let staging_cap = st
+                .pool
+                .staging()
+                .map_or(0, MoeSplitStagingBuffer::capacity_experts);
+            let first_split_n = if w13_is_split {
+                tail_loads.len().min(staging_cap)
+            } else {
+                0
+            };
+            let mut split_geom = (0usize, 0usize, 0usize);
+            let mut tail_io_sub: Option<IoSubmission> = None;
+
+            if !tail_loads.is_empty() && !st.is_pread {
+                let submit_res = (|| -> Result<IoSubmission, Hy4ModelError> {
+                    #[cfg(test)]
+                    st.maybe_inject_io_fault()?;
+                    let layer_meta = &st.disk_index[pool_layer_idx];
+                    let layer_pool = st.pool.layer(pool_layer_idx).ok_or_else(|| {
+                        Hy4ModelError::InvalidState("missing MoE layer pool".to_string())
+                    })?;
+                    let staging_opt = st.pool.staging();
+                    let wait = st.pool.fence().io_wait_fence(tail_wait_epoch);
+                    let mut ops = Vec::with_capacity(tail_loads.len() * 9);
+                    for (i, &(eid, dst_slot)) in tail_loads.iter().enumerate() {
+                        let w2_sp = layer_meta.expert_w2(eid as usize)?;
+                        push_weight_span_ops(
+                            &mut ops,
+                            w2_sp,
+                            layer_pool.w2_slot_target(dst_slot as usize)?,
+                        )?;
+                        match layer_meta.expert_w13(eid as usize)? {
+                            ExpertW13Spans::Fused(w13_sp) => {
+                                push_weight_span_ops(
+                                    &mut ops,
+                                    w13_sp,
+                                    layer_pool.w13_slot_target(dst_slot as usize)?,
+                                )?;
+                            }
+                            ExpertW13Spans::Split {
+                                gate,
+                                up,
+                                half_rows,
+                                packed_row_bytes,
+                                sb_row_bytes,
+                            } => {
+                                split_geom = (half_rows, packed_row_bytes, sb_row_bytes);
+                                if i < first_split_n {
+                                    let staging = staging_opt.ok_or_else(|| {
+                                        GpuError::Encode("missing MoeSplitStagingBuffer".into())
+                                    })?;
+                                    let offsets = staging.expert_staging_offsets(
+                                        first_split_n,
+                                        i,
+                                        half_rows,
+                                        packed_row_bytes,
+                                        sb_row_bytes,
+                                    )?;
+                                    push_split_staging_ops(
+                                        &mut ops,
+                                        staging.staging_buffer(),
+                                        gate,
+                                        up,
+                                        offsets,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(st.transport.submit_batch(&ops, wait, None)?)
+                })();
+                match submit_res {
+                    Ok(sub) => tail_io_sub = Some(sub),
+                    Err(err) => {
+                        st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
+                        return Err(err);
+                    }
+                }
             }
-            st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+
+            let wave0_res: Result<(), Hy4ModelError> = (|| {
+                let (slot_ids, _wave_assign) =
+                    waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+                let mut topk_buf = ws.moe_ws.topk_ids.clone();
+                topk_buf.write_u32(&slot_ids)?;
+
+                let layer_pool = st.pool.layer(pool_layer_idx).ok_or_else(|| {
+                    Hy4ModelError::InvalidState("missing MoE layer pool".to_string())
+                })?;
+                if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                    encode_moe_indirect_gemv_with_epilogue(
+                        enc,
+                        &ws.latent_z,
+                        layer_pool.w13_view(),
+                        layer_pool.w2_view(),
+                        &ws.moe_ws,
+                        batch,
+                        slot_count,
+                        top_k,
+                        latent_dim,
+                        moe_inter,
+                        self.moe_activation,
+                        MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                    )?;
+                } else if let Some(ts) = &ws.moe_tensor_scratch {
+                    encode_moe_bucketed_gemm_tensor_with_epilogue(
+                        enc,
+                        &ws.latent_z,
+                        layer_pool.w13_view(),
+                        layer_pool.w2_view(),
+                        &ws.moe_ws,
+                        ts,
+                        batch,
+                        slot_count,
+                        top_k,
+                        latent_dim,
+                        moe_inter,
+                        self.moe_activation,
+                        MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                    )?;
+                } else {
+                    encode_moe_bucketed_gemm_with_epilogue(
+                        enc,
+                        &ws.latent_z,
+                        layer_pool.w13_view(),
+                        layer_pool.w2_view(),
+                        &ws.moe_ws,
+                        batch,
+                        slot_count,
+                        top_k,
+                        latent_dim,
+                        moe_inter,
+                        self.moe_activation,
+                        MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                    )?;
+                }
+                st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+                Ok(())
+            })();
+
+            if let Err(err) = wave0_res {
+                if let Some(sub) = tail_io_sub.take() {
+                    let _ = sub.wait_until_completed();
+                }
+                if !tail_loads.is_empty() {
+                    st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
+                }
+                return Err(err);
+            }
+
+            if !tail_loads.is_empty() {
+                let tail_res: Result<(), Hy4ModelError> = if let Some(sub) = tail_io_sub.take() {
+                    sub.wait_until_completed()
+                        .map_err(Hy4ModelError::from)
+                        .and_then(|()| {
+                            if w13_is_split && first_split_n > 0 {
+                                let (half_rows, packed_row_bytes, sb_row_bytes) = split_geom;
+                                let first_slots: Vec<u32> = tail_loads[..first_split_n]
+                                    .iter()
+                                    .map(|&(_, s)| s)
+                                    .collect();
+                                st.pool
+                                    .staging_mut()
+                                    .expect("checked above")
+                                    .write_dst_slots(&first_slots)?;
+                                {
+                                    let layer_pool =
+                                        st.pool.layer(pool_layer_idx).expect("checked above");
+                                    let staging = st.pool.staging().expect("checked above");
+                                    staging.encode_interleave_into_pool(
+                                        enc,
+                                        layer_pool,
+                                        first_split_n,
+                                        half_rows,
+                                        packed_row_bytes,
+                                        sb_row_bytes,
+                                    )?;
+                                }
+                                if tail_loads.len() > first_split_n {
+                                    for chunk in
+                                        tail_loads[first_split_n..].chunks(staging_cap.max(1))
+                                    {
+                                        enc.flush_and_wait()?;
+                                        #[cfg(test)]
+                                        st.maybe_inject_io_fault()?;
+                                        let layer_meta = &st.disk_index[pool_layer_idx];
+                                        let staging = st.pool.staging().expect("checked above");
+                                        let mut ops = Vec::with_capacity(chunk.len() * 6);
+                                        for (ci, &(eid, _)) in chunk.iter().enumerate() {
+                                            let ExpertW13Spans::Split { gate, up, .. } =
+                                                layer_meta.expert_w13(eid as usize)?
+                                            else {
+                                                unreachable!("split checkpoint")
+                                            };
+                                            let offsets = staging.expert_staging_offsets(
+                                                chunk.len(),
+                                                ci,
+                                                half_rows,
+                                                packed_row_bytes,
+                                                sb_row_bytes,
+                                            )?;
+                                            push_split_staging_ops(
+                                                &mut ops,
+                                                staging.staging_buffer(),
+                                                gate,
+                                                up,
+                                                offsets,
+                                            )?;
+                                        }
+                                        st.transport
+                                            .submit_batch(&ops, None, None)?
+                                            .wait_until_completed()?;
+                                        let chunk_slots: Vec<u32> =
+                                            chunk.iter().map(|&(_, s)| s).collect();
+                                        st.pool
+                                            .staging_mut()
+                                            .expect("checked above")
+                                            .write_dst_slots(&chunk_slots)?;
+                                        let layer_pool =
+                                            st.pool.layer(pool_layer_idx).expect("checked above");
+                                        let staging = st.pool.staging().expect("checked above");
+                                        staging.encode_interleave_into_pool(
+                                            enc,
+                                            layer_pool,
+                                            chunk.len(),
+                                            half_rows,
+                                            packed_row_bytes,
+                                            sb_row_bytes,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                } else {
+                    if tail_wait_epoch > 0 && st.pool.fence().completed_epoch() < tail_wait_epoch {
+                        enc.flush_and_wait()?;
+                    }
+                    let mut split_in_flight = false;
+                    let mut last_interleave = 0u64;
+                    load_hy4_wave_misses(
+                        enc,
+                        st,
+                        pool_layer_idx,
+                        tail_loads,
+                        0,
+                        waves[0].wave_epoch,
+                        &mut split_in_flight,
+                        &mut last_interleave,
+                    )
+                };
+                if let Err(err) = tail_res {
+                    st.caches[pool_layer_idx].rollback_unverified_pairs(tail_loads);
+                    return Err(err);
+                }
+            }
+
+            st.try_promote_layer(device, pool_layer_idx);
             return Ok(());
         }
 
-        let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
         let mut split_staging_in_flight = false;
         let mut last_interleave_epoch = 0u64;
         let mut expert_y_bf16 = false;
@@ -8760,25 +9461,25 @@ impl Hy4GpuTrunk {
                 required_gpu_epoch = required_gpu_epoch.max(last_interleave_epoch);
             }
             if required_gpu_epoch > 0 && st.pool.fence().completed_epoch() < required_gpu_epoch {
-                let drained = std::mem::replace(enc, device.encode()?);
-                drained.finish()?;
-                if st.pool.fence().completed_epoch() < required_gpu_epoch {
-                    let wait = st.pool.fence().io_wait_fence(required_gpu_epoch);
-                    st.transport.load_batch_sync(&[], wait)?;
+                if st.is_pread || split_staging_in_flight || wave_idx >= 2 {
+                    enc.flush_and_wait()?;
+                    let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
+                    st.caches[pool_layer_idx].advance_completed_epoch(done);
+                    split_staging_in_flight = false;
+                } else {
+                    // Non-pread hardware-fenced pipelining: commit GPU commands so
+                    // `MetalIoTransport::submit_batch` waits directly on `IoWaitFence`.
+                    enc.flush_command_buffer()?;
                 }
-                let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
-                st.caches[pool_layer_idx].advance_completed_epoch(done);
-                split_staging_in_flight = false;
             }
 
             if !wave.loads.is_empty() {
-                let wait_ep = if wave.requires_fence_before_load {
+                let wait_ep = if !st.is_pread && wave.requires_fence_before_load {
                     wave.wait_epoch
                 } else {
                     0
                 };
                 if let Err(err) = load_hy4_wave_misses(
-                    device,
                     enc,
                     st,
                     pool_layer_idx,
@@ -8788,7 +9489,9 @@ impl Hy4GpuTrunk {
                     &mut split_staging_in_flight,
                     &mut last_interleave_epoch,
                 ) {
+                    let _ = enc.flush_and_wait();
                     st.reset_layer_cache_on_io_error(pool_layer_idx);
+                    st.release_all_pins_after_drain();
                     return Err(err);
                 }
             }
@@ -8875,6 +9578,7 @@ impl Hy4GpuTrunk {
             expert_y_bf16,
             MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
         )?;
+        st.try_promote_layer(device, pool_layer_idx);
         Ok(())
     }
 
@@ -8929,9 +9633,38 @@ impl Hy4GpuTrunk {
     }
 }
 
+fn cleanup_hy4_stream_on_error(enc: Encoder<'_>, moe_stream: &mut Option<Hy4MoeStreamState>) {
+    let gpu_ok = enc.flush_and_wait().is_ok();
+    if let Some(st) = moe_stream.as_mut() {
+        st.drain_and_rollback_pending_prefetch_on_error();
+        if gpu_ok {
+            st.release_all_pins_after_drain();
+        } else {
+            st.poisoned = true;
+        }
+    }
+}
+
+fn finish_hy4_stream_encoder(
+    enc: Encoder<'_>,
+    moe_stream: &mut Option<Hy4MoeStreamState>,
+    batch_rows: usize,
+) -> Result<(), Hy4ModelError> {
+    if let Err(err) = enc.finish() {
+        if let Some(st) = moe_stream.as_mut() {
+            st.drain_and_rollback_pending_prefetch_on_error();
+            st.poisoned = true;
+        }
+        return Err(err.into());
+    }
+    if let Some(st) = moe_stream.as_mut() {
+        st.finish_forward_and_release_pins(batch_rows);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_hy4_wave_misses<'a>(
-    device: &'a Device,
     enc: &mut Encoder<'a>,
     st: &mut Hy4MoeStreamState,
     pool_layer_idx: usize,
@@ -8944,6 +9677,8 @@ fn load_hy4_wave_misses<'a>(
     if loads.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    st.maybe_inject_io_fault()?;
     let stats_enabled = st.stats_enabled;
     let t_io = stats_enabled.then(Instant::now);
     if stats_enabled {
@@ -9155,8 +9890,7 @@ fn load_hy4_wave_misses<'a>(
             if stats_enabled {
                 st.step_stats.staging_drains += 1;
             }
-            let drained = std::mem::replace(enc, device.encode()?);
-            drained.finish()?;
+            enc.flush_and_wait()?;
         }
         let mut split_geom = (0usize, 0usize, 0usize);
         let sub = {
@@ -10813,6 +11547,49 @@ mod tests {
             assert!(streamed.residency_plan().is_streamed());
             assert_eq!(streamed.residency_plan().layer_slots, vec![slots, slots]);
 
+            if slots == 8 && !force_pread {
+                // Verify v2 `ExpertHotsetProfile` (`sorted_mass`) concave slot distribution flows
+                // into `residency_plan().layer_slots` via `Hy4OpenOptions::with_hotset_profile`.
+                let flat_mass = vec![1.0f32 / 16.0; 16];
+                let mut sharp_mass = vec![0.001f32; 16];
+                sharp_mass[0] = 1.0 - 0.001 * 15.0;
+                let skewed_profile = ExpertHotsetProfile {
+                    version: EXPERT_HOTSET_VERSION,
+                    weights_digest: "hy4-concave-test".to_owned(),
+                    num_layers: 2,
+                    num_experts: 16,
+                    layers: vec![
+                        blocks::LayerHotset {
+                            layer: 0,
+                            hot_experts: (0..16u32).collect(),
+                            sorted_mass: flat_mass,
+                        },
+                        blocks::LayerHotset {
+                            layer: 1,
+                            hot_experts: (0..16u32).collect(),
+                            sorted_mass: sharp_mass,
+                        },
+                    ],
+                };
+                let concave_opts = Hy4OpenOptions::new()
+                    .with_max_context_tokens(128)
+                    .with_max_batch_tokens(32)
+                    .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap_bytes))
+                    .with_hotset_profile(Some(&skewed_profile));
+                let concave = Hy4FlashModel::open_with_options(&dir, concave_opts)
+                    .unwrap()
+                    .0;
+                let concave_slots = &concave.residency_plan().layer_slots;
+                assert_eq!(concave_slots.len(), 2);
+                assert!(
+                    concave_slots[0] > concave_slots[1],
+                    "expected flat layer 0 ({}) > sharp layer 1 ({}) under v2 sorted_mass: {:?}",
+                    concave_slots[0],
+                    concave_slots[1],
+                    concave_slots
+                );
+            }
+
             // Prefill parity (`T = 24`):
             let mut s_prefill = streamed.new_session().unwrap();
             let st_prefill_logits = streamed
@@ -10875,6 +11652,14 @@ mod tests {
             let exported = streamed
                 .export_expert_hotset("hy4-digest", 16)
                 .expect("hotset exported");
+            assert_eq!(exported.version, EXPERT_HOTSET_VERSION);
+            assert!(
+                exported
+                    .layers
+                    .iter()
+                    .all(|lh| lh.sorted_mass.len() == hot_experts),
+                "Hy4 Hotset v2 must persist full-length sorted_mass per layer"
+            );
             let hotset_path = dir.join(EXPERT_HOTSET_FILENAME);
             exported.save_atomic(&hotset_path).unwrap();
             let loaded = ExpertHotsetProfile::load_validated(
@@ -10945,7 +11730,114 @@ mod tests {
                 assert_eq!(greedy_f, greedy_p, "prewarmed hy4 greedy mismatch");
                 tok2 = greedy_f;
             }
+
+            // 6c. Mid-forward `IoError` fault injection -> 0 leaked pins + clean recovery.
+            if slots == 4 && !force_pread {
+                prewarmed.inject_stream_io_fault_after(0);
+                let mut s_fault = prewarmed.new_session().unwrap();
+                let fault_res = prewarmed.forward(&mut s_fault, &seq, Hy4LogitMode::LastToken);
+                assert!(fault_res.is_err(), "injected IoError must fail forward");
+                assert_eq!(
+                    prewarmed.total_pinned_stream_slots(),
+                    0,
+                    "mid-forward IoError must release all slot pins"
+                );
+                let mut s_recover = prewarmed.new_session().unwrap();
+                let rec_logits = prewarmed
+                    .forward(&mut s_recover, &seq, Hy4LogitMode::LastToken)
+                    .unwrap();
+                assert!(
+                    cosine_similarity(&rec_logits, &insp.last_logits) >= 0.99999,
+                    "recovery forward after IoError must match FullResident"
+                );
+            }
         }
+
+        // 6d. Context-First `Auto` lazy open (`0` cold reads) -> Identity-Slot in-place
+        //     `FullResident` promotion transition + `with_auto_expert_pool_cap_bytes` check.
+        let mut auto_model = Hy4FlashModel::open_with_options(
+            &dir,
+            Hy4OpenOptions::new()
+                .with_max_context_tokens(128)
+                .with_max_batch_tokens(32),
+        )
+        .unwrap()
+        .0;
+        assert!(auto_model.residency_plan().is_identity_full_capacity());
+        assert_eq!(auto_model.stream_bytes_read(), 0);
+        assert!(!auto_model.is_fully_promoted_resident());
+        let mut s_auto = auto_model.new_session().unwrap();
+        let auto_pf = auto_model
+            .forward(&mut s_auto, &seq, Hy4LogitMode::LastToken)
+            .unwrap();
+        assert!(
+            cosine_similarity(&auto_pf, &insp.last_logits) >= 0.99999,
+            "Auto Identity-Slot prefill must match FullResident"
+        );
+        assert!(auto_model.stream_bytes_read() > 0);
+        let mut full_after = model.new_session().unwrap();
+        full_after
+            .restore_checkpoint(&s_auto.snapshot_checkpoint())
+            .unwrap();
+        let mut auto_tok = 11u32;
+        for _ in 0..6 {
+            let lf = model
+                .forward(&mut full_after, &[auto_tok], Hy4LogitMode::LastToken)
+                .unwrap();
+            let la = auto_model
+                .forward(&mut s_auto, &[auto_tok], Hy4LogitMode::LastToken)
+                .unwrap();
+            assert!(cosine_similarity(&lf, &la) >= 0.99999);
+            auto_tok = lf
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+        }
+        if !auto_model.is_fully_promoted_resident() {
+            let (n_layers, n_experts) = auto_model.expert_hotset_geometry().unwrap();
+            let all_eids: Vec<u32> = (0..n_experts as u32).collect();
+            let full_profile = ExpertHotsetProfile {
+                version: EXPERT_HOTSET_VERSION,
+                weights_digest: "hy4-promo-complete".to_owned(),
+                num_layers: n_layers,
+                num_experts: n_experts,
+                layers: (0..n_layers)
+                    .map(|layer| LayerHotset {
+                        layer,
+                        hot_experts: all_eids.clone(),
+                        sorted_mass: Vec::new(),
+                    })
+                    .collect(),
+            };
+            let _ = auto_model.prewarm_expert_hotset(&full_profile);
+        }
+        assert!(
+            auto_model.is_fully_promoted_resident(),
+            "Hy4 Auto Identity-Slot model must promote to FullResident once populated"
+        );
+        // Verify post-promotion zero-indirection decode matches ForceResident.
+        let lf_post = model
+            .forward(&mut full_after, &[auto_tok], Hy4LogitMode::LastToken)
+            .unwrap();
+        let la_post = auto_model
+            .forward(&mut s_auto, &[auto_tok], Hy4LogitMode::LastToken)
+            .unwrap();
+        assert!(cosine_similarity(&lf_post, &la_post) >= 0.99999);
+        let half_cap = auto_model.residency_plan().shared_staging_bytes
+            + auto_model.residency_plan().total_pool_bytes / 2;
+        let auto_capped = Hy4FlashModel::open_with_options(
+            &dir,
+            Hy4OpenOptions::new()
+                .with_max_context_tokens(128)
+                .with_max_batch_tokens(32)
+                .with_auto_expert_pool_cap_bytes(Some(half_cap)),
+        )
+        .unwrap()
+        .0;
+        assert!(auto_capped.residency_plan().total_streamed_bytes() <= half_cap);
+        assert_eq!(auto_capped.stream_bytes_read(), 0);
 
         // 7. Reject OOV tokens and context overflow cleanly without panicking:
         let mut s_err = model.new_session_with_context(16).unwrap();
