@@ -84,6 +84,11 @@ const MINIMAL_SESSION_CONTEXT: usize = 16 * PLANNER_CONTEXT_ALIGN;
 /// when `B_moe_sustain` cannot fit [`MINIMAL_SESSION_CONTEXT`] or exceeds budget.
 const MOE_STEPDOWN_STEPS: usize = 16;
 
+/// Single-model co-residency divisor (`1`) passed to `blocks::post_context_auto_pool_budget_bytes`.
+/// Each model plans against the full host UMA budget; `ModelManager` eviction
+/// arbitrates multi-model co-residency dynamically when combined footprints exceed safe UMA.
+const PLANNER_SINGLE_MODEL_CO_RESIDENCY: usize = 1;
+
 /// Default prefix-cache page size (tokens) used for minimum-prefix budgeting.
 const DEFAULT_PAGE_SIZE: usize = 32;
 
@@ -1495,7 +1500,7 @@ pub fn plan_runtime(
             ),
         };
 
-    // Phase 2: Post-Context Elastic Pool Expansion & Multi-Model Co-Residency Cap.
+    // Phase 2: Post-Context Elastic Pool Expansion.
     let non_moe_runtime_bytes = if let Some(ref bounds) = moe_bounds {
         estimate_non_moe_runtime_bytes(
             model,
@@ -1568,7 +1573,7 @@ pub fn plan_runtime(
                 usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX),
                 usize::try_from(b_sustain_final).unwrap_or(usize::MAX),
                 usize::try_from(routed_plus_staging).unwrap_or(usize::MAX),
-                1,
+                PLANNER_SINGLE_MODEL_CO_RESIDENCY,
             ) {
                 Some(target) => {
                     let pool_u64 = target as u64;
@@ -1816,7 +1821,7 @@ pub fn plan_runtime(
                         usize::try_from(bounds.moe_min_bytes).unwrap_or(usize::MAX),
                         usize::try_from(b_sustain).unwrap_or(usize::MAX),
                         usize::try_from(bounds.routed_plus_staging_bytes()).unwrap_or(usize::MAX),
-                        1,
+                        PLANNER_SINGLE_MODEL_CO_RESIDENCY,
                     )
                     .map(|p| p as u64)
                     .unwrap_or(bounds.moe_min_bytes);
@@ -2014,7 +2019,7 @@ fn solve_auto_moe_joint(
             moe_min_usize,
             usize::try_from(b_sustain).unwrap_or(usize::MAX),
             routed_usize,
-            1,
+            PLANNER_SINGLE_MODEL_CO_RESIDENCY,
         );
         let (pool_u64, pool_fits) = match pool_opt {
             Some(p) => (p as u64, true),

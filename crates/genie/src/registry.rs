@@ -1123,7 +1123,7 @@ impl ModelManager {
             ));
         }
 
-        // Fast conflict check and co-residency context snapshot before validation/draining.
+        // Fast conflict check before validation/draining; drop the lock before I/O.
         {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutting_down {
