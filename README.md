@@ -86,11 +86,15 @@ genie attach --served-model-name inkling2 --model-hf gpustack/Inkling-2-Mini-MLX
 # genie serve --model /path/to/checkpoint
 
 genie ps -w                              # live CPU/GPU/UMA/SSD dashboard + attached models
+genie ps --args                          # print copy-pasteable `genie attach ... --replace` commands
 genie logs -f                            # stream logs and download progress
 genie model ls                           # list cached models (`genie model rm <name>` / `--all`)
 genie cache ls                           # list SSD prefix caches (`genie cache rm <id>` / `--all`)
 genie detach --served-model-name inkling2 # unload & detach one model (or `genie detach --all`)
 genie stop                               # stop the background service
+
+# Enable Zsh or Bash tab completion (also auto-installed by `genie start`):
+genie completion install
 ```
 
 ### Generate

@@ -204,6 +204,9 @@ install_local() {
   genie::log::info "installing ${tarball} locally via npm"
   npm install -g --ignore-scripts "${tarball}"
   "${BINARY_NAME}" --version
+  if [[ -z "${CI:-}" && "${GENIE_NO_SHELL_COMPLETION:-0}" != "1" ]]; then
+    "${BINARY_NAME}" completion install || true
+  fi
 }
 
 genie::log::info "+++ PACKAGE +++"

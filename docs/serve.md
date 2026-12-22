@@ -72,13 +72,34 @@ genie cache rm --all
 genie ps
 genie ps --watch
 genie ps --watch --interval 500ms
+
+# Print copy-pasteable `genie attach ... --replace` commands for attached models:
+genie ps --args
+genie ps --args qwen4
 ```
 
 - `genie model ls` (`list`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, bundled speculator status, readiness, size, and cache source.
 - `genie model rm (<name>... | --all) [-y|--yes] [--control-socket <path>]` deletes selected (or all) cached models and prunes unreferenced shared HF blobs while strictly preserving `datasets--*` and other cached models. It refuses to delete models or drafters referenced by a running Genie service or `attached-models.json` and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie cache ls [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]` (`list`) inspects `~/.cache/genie/prefix-cache` (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing each scoped prefix cache's short ID, model label, entry count, chunk count, disk usage, and last update time (with optional live refresh until Ctrl-C).
 - `genie cache rm (<id|model>... | --all) [-y|--yes] [--prefix-cache-cold-dir <path>] [--control-socket <path>]` removes selected (or all) SSD cold-tier prefix caches. It accepts a full cache ID, unique ID prefix, or unique model label, refuses removal while a loaded model actively holds the cache directory, and prompts for confirmation unless `-y` / `--yes` is passed.
-- `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its kind (`generation` / `decision` / `transcription`) and live wake state (`loaded` / `loading` / `sleeping`).
+- `genie ps [-w|--watch] [--interval <duration>] [--args [model]] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its kind (`generation` / `decision` / `transcription`) and live wake state (`loaded` / `loading` / `sleeping`). Passing `--args` (optionally followed by one model name) prints ready-to-copy `genie attach ... --replace` commands so you can inspect, tweak flags, and re-apply a model's configuration cleanly.
+
+## Shell Completion (`genie completion`)
+
+Genie ships built-in completion scripts for `zsh` and `bash` covering all subcommands, flags, enum values, path arguments, and attached model names from `attached-models.json`. `genie start` and `make package install` automatically detect `$SHELL` and install completion idempotently (pass `--no-completion` or set `GENIE_NO_SHELL_COMPLETION=1` to opt out):
+
+```sh
+# Auto-detect your shell ($SHELL) and install idempotently into ~/.zshrc or ~/.bash_profile:
+genie completion install
+
+# Or target a specific shell, or remove Genie's completion block cleanly:
+genie completion install zsh
+genie completion uninstall
+
+# Manual setup without editing RC files:
+eval "$(genie completion zsh)"
+# eval "$(genie completion bash)"
+```
 
 ## On-Demand Model Wake (`genie attach` / `genie detach`)
 
@@ -95,8 +116,9 @@ genie attach --served-model-name inkling --model-hf gpustack/Inkling-2-Mini-MLX-
 # Replace an existing attached model name:
 genie attach --served-model-name qwen4 --model /path/to/checkpoint --replace
 
-# Inspect attached models and live wake states:
+# Inspect attached models, live wake states, and copy-pasteable attach flags:
 genie ps
+genie ps --args
 
 # Detach and unload one or all models from Metal memory:
 genie detach --served-model-name inkling
@@ -131,7 +153,7 @@ genie logs --level error -f
 genie stop
 ```
 
-- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--draft-model`, `--prefix-cache-cold-dir`, `--control-socket`, `--registry`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so the background service downloads any uncached Hugging Face model in the background and forwards structured events into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, per-domain categories `server`, `scheduler`, `hub`, `engine`, `cache`, `speculative`, `metal`) filtered by `--log-level` / `GENIE_LOG_LEVEL` (default: `info`). Foreground `genie serve` mirrors its terminal output into the same Unified Logging stream unless `GENIE_LOG_SINK=stderr` is set. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
+- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--draft-model`, `--prefix-cache-cold-dir`, `--control-socket`, `--registry`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so the background service downloads any uncached Hugging Face model in the background and forwards structured events into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, per-domain categories `server`, `scheduler`, `hub`, `engine`, `cache`, `speculative`, `metal`) filtered by `--log-level` / `GENIE_LOG_LEVEL` (default: `info`). It also idempotently installs shell tab completion for `$SHELL` (`zsh` / `bash`) unless `--no-completion` or `GENIE_NO_SHELL_COMPLETION=1` is set. Foreground `genie serve` mirrors its terminal output into the same Unified Logging stream unless `GENIE_LOG_SINK=stderr` is set. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
 - `genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>] [-d|--domain <name,...>] [-m|--model <name,...>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log --style ndjson` for `subsystem == "ai.gpustack.genie"`, covering both background `genie start` services and foreground `genie serve` sessions (set `GENIE_LOG_SINK=stderr` to opt out of Unified Logging for foreground `genie serve`). It strips system banner headers and process prefixes, filters by `--level` (default: `info`), `--domain` (`server`, `scheduler`, `hub`, `engine`, `cache`, `speculative`, `metal`), and `--model`, and prints aligned lines formatted as `YYYY-MM-DD HH:MM:SS.mmm [LEVEL] [domain] [model=<name>] <message>` (logs are also visible in Console.app).
 - `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout`, removes the plist so it does not restart on login, and stops any standalone foreground `genie serve` processes. When no service is running, it exits with status `0`.
 - `genie ps [-w|--watch]` shows the live `htop`-style status dashboard covering both `launchd` LaunchAgents and foreground `genie serve` processes alongside CPU/GPU/UMA and cold-tier cache metrics.
@@ -218,6 +240,28 @@ Precedence per field is: **request > launch override > `generation_config.json` 
 | `--frequency-penalty <f>` | `0.0` |
 | `--suffix-repetition-length <n>` | unbounded (full request history) |
 | `--banned-tokens <id,id,...>` | empty |
+
+#### Preventing Overthinking & Repetitive Reasoning Loops
+
+Reasoning and thinking models can occasionally enter repetitive self-second-guessing ("overthinking") loops on long multi-turn coding-agent tasks, re-verifying the same branch or repeating phrasing inside `<think>...</think>` until hitting `max_tokens`. Configuring mild **sliding-window penalties** at launch/attach time breaks these loops cleanly without degrading long-context recall:
+
+- `--presence-penalty <f>` (e.g. `0.2`): applies a flat logit deduction once to every token that appeared inside the recent window, discouraging the model from cycling back to the same reasoning phrases.
+- `--frequency-penalty <f>` (e.g. `0.15`): scales the logit deduction proportionally to each token's repeat count in the window, quickly damping runaway phrase loops.
+- `--suffix-repetition-length <n>` (e.g. `256` or `512`): bounds penalty tracking to only the trailing `n` tokens instead of the full prompt + history, so symbols, file paths, and identifiers from earlier turns remain unpenalized during code generation.
+- For hard reasoning caps per request, combine launch penalties with request-level thinking budgets (`chat_template_kwargs.thinking_budget` on OpenAI endpoints or `thinking.budget_tokens` on Anthropic `/v1/messages`).
+
+```sh
+# Example: attach or replace a reasoning model with bounded anti-overthinking penalties
+genie attach --served-model-name qwen4 \
+  --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic \
+  --kv-format int8 \
+  --presence-penalty 0.2 \
+  --frequency-penalty 0.15 \
+  --suffix-repetition-length 256 \
+  --replace
+```
+
+To inspect an existing attached model's active launch flags and add or adjust penalties, run `genie ps --args <model>`, edit the flags, and re-run the printed `--replace` command.
 
 ### Speculative Decoding Flags
 

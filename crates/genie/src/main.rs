@@ -14,6 +14,7 @@
 //! not implemented, and the command does not pretend otherwise.
 
 mod adapter;
+mod completion;
 mod hub;
 mod launchd;
 mod models;
@@ -56,6 +57,7 @@ Commands:
   logs       Show or stream service logs (`genie start` and `genie serve`)
   model      Manage locally cached models (`genie model ls`, `genie model rm`)
   cache      Manage SSD prefix caches (`genie cache ls`, `genie cache rm`)
+  completion Generate or install shell completions (`genie completion install|bash|zsh`)
 
 Options:
   -V, --version   the version and git short SHA of this binary and the SHA-256
@@ -313,7 +315,7 @@ Environment variables:
 
 const START_USAGE: &str = "\
 genie start [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
-               [same options as `genie serve`]
+               [--no-completion] [same options as `genie serve`]
 
   Install and start Genie as a macOS LaunchAgent (`ai.gpustack.genie`) with
   auto-start on login (`RunAtLoad = true`). Can be started empty (no `--model`
@@ -322,9 +324,12 @@ genie start [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
   LaunchAgent downloads it automatically while streaming progress to Apple
   Unified Logging (follow with `genie logs -f` or inspect with `genie model ls`).
   Accepts the exact same options and `GENIE_*` environment variables as
-  `genie serve` (run `genie serve --help` for the full list). Logs are routed
-  to Apple Unified Logging (`subsystem == \"ai.gpustack.genie\"`, query via
-  `genie logs`) and mirrored to `~/Library/Logs/genie/genie.{out,err}.log`.
+  `genie serve` (run `genie serve --help` for the full list). Automatically
+  installs shell tab completion into your shell RC file (`~/.zshrc` or
+  `~/.bash_profile`) idempotently unless `--no-completion` or
+  `GENIE_NO_SHELL_COMPLETION=1` is set. Logs are routed to Apple Unified Logging
+  (`subsystem == \"ai.gpustack.genie\"`, query via `genie logs`) and mirrored to
+  `~/Library/Logs/genie/genie.{out,err}.log`.
 ";
 
 const ATTACH_USAGE: &str = "\
@@ -377,7 +382,7 @@ genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]
 ";
 
 const PS_USAGE: &str = "\
-genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]
+genie ps [-w|--watch] [--interval <duration>] [--args [model]] [--control-socket <path>]
 
   Show an htop-style live status dashboard for running Genie services
   (macOS `launchd` LaunchAgent or foreground `genie serve`), including
@@ -387,7 +392,31 @@ genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]
   -w, --watch               continuously refresh status until Ctrl-C
   -n, --interval <dur>      refresh interval for --watch (e.g. 500ms, 1s, 2s;
                             default: 1s, minimum: 200ms)
+  --args [model]            print copy-pasteable `genie attach ... --replace`
+                            commands for all (or one named) attached models
   --control-socket <path>   override control UDS path (env: GENIE_CONTROL_SOCKET)
+";
+
+const COMPLETION_USAGE: &str = "\
+genie completion (<bash|zsh> | install [bash|zsh] | uninstall [bash|zsh])
+
+  Generate or install shell tab completion for Bash or Zsh, covering all Genie
+  subcommands, flags, enum values, paths, and attached model names.
+
+  Commands:
+    bash                  print the Bash completion script to standard output
+    zsh                   print the Zsh completion script to standard output
+    install [bash|zsh]    idempotently add completion to your shell RC file
+                          (auto-detects $SHELL when omitted)
+    uninstall [bash|zsh]  remove Genie's completion block from your shell RC file
+
+  Examples:
+    # Auto-detect your shell ($SHELL) and install idempotently:
+    genie completion install
+
+    # Or load manually without editing RC files:
+    eval \"$(genie completion zsh)\"
+    eval \"$(genie completion bash)\"
 ";
 
 const STOP_USAGE: &str = "\
@@ -581,6 +610,7 @@ fn subcommand_usage(name: &str) -> Option<&'static str> {
         "logs" => Some(LOGS_USAGE),
         "model" => Some(MODEL_USAGE),
         "cache" => Some(CACHE_USAGE),
+        "completion" => Some(COMPLETION_USAGE),
         _ => None,
     }
 }
@@ -1861,6 +1891,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
     }
     if first == "cache" {
         return cache_command(&arguments[1..]);
+    }
+    if first == "completion" {
+        return completion_command(&arguments[1..]);
     }
     if first != "generate" {
         return Err(format!("unknown subcommand '{first}'\n\n{TOP_LEVEL_USAGE}"));
@@ -5305,12 +5338,26 @@ fn validate_start_arguments(
     Ok(options)
 }
 
+fn split_start_only_flags(arguments: &[String]) -> (Vec<String>, bool) {
+    let mut disable_completion = false;
+    let mut forwarded = Vec::with_capacity(arguments.len());
+    for arg in arguments {
+        if arg == "--no-completion" {
+            disable_completion = true;
+        } else {
+            forwarded.push(arg.clone());
+        }
+    }
+    (forwarded, disable_completion)
+}
+
 fn start_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
         print!("{START_USAGE}");
         return Ok(());
     }
-    let options = validate_start_arguments(arguments, env_lookup)?;
+    let (serve_arguments, disable_completion) = split_start_only_flags(arguments);
+    let options = validate_start_arguments(&serve_arguments, env_lookup)?;
     let has_hf_source = matches!(options.model, Some(ModelSource::HfRepo(_)))
         || options.speculative.drafter_hf.is_some();
     let cwd = std::env::current_dir()
@@ -5325,7 +5372,7 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
         &paths,
         launchd::DEFAULT_LAUNCHD_LABEL,
         &exe,
-        arguments,
+        &serve_arguments,
         &cwd,
         env_vars,
     )?;
@@ -5362,6 +5409,19 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
         println!(
             "genie: uncached Hugging Face weights download in the background; follow with `genie logs -f`"
         );
+    }
+    if !disable_completion {
+        if let Some(completion::CompletionInstallOutcome::Installed { shell, rc_path }) =
+            completion::maybe_auto_install_completion()
+        {
+            let rc_display = status::display_path_tilde(&rc_path);
+            println!(
+                "genie: shell completion: installed for {} in {} (run `source {}` or open a new terminal)",
+                shell.as_str(),
+                rc_display,
+                rc_display
+            );
+        }
     }
     Ok(())
 }
@@ -5671,6 +5731,61 @@ fn ps_command(arguments: &[String]) -> Result<(), String> {
     let options =
         status::parse_status_args(arguments).map_err(|err| format!("{err}\n\n{PS_USAGE}"))?;
     status::run_status(&options)
+}
+
+fn completion_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{COMPLETION_USAGE}");
+        return Ok(());
+    }
+    match completion::parse_completion_args(arguments)
+        .map_err(|err| format!("{err}\n\n{COMPLETION_USAGE}"))?
+    {
+        completion::CompletionAction::Print(shell) => {
+            print!("{}", completion::generate_completion_script(shell));
+            Ok(())
+        }
+        completion::CompletionAction::Install(explicit_shell) => {
+            match completion::install_completion(explicit_shell)? {
+                completion::CompletionInstallOutcome::Installed { shell, rc_path } => {
+                    let rc_display = status::display_path_tilde(&rc_path);
+                    println!(
+                        "genie: installed {} completion in {} (run `source {}` or open a new terminal)",
+                        shell.as_str(),
+                        rc_display,
+                        rc_display
+                    );
+                }
+                completion::CompletionInstallOutcome::AlreadyConfigured { shell, rc_path } => {
+                    println!(
+                        "genie: {} completion is already configured in {}",
+                        shell.as_str(),
+                        status::display_path_tilde(&rc_path)
+                    );
+                }
+            }
+            Ok(())
+        }
+        completion::CompletionAction::Uninstall(explicit_shell) => {
+            match completion::uninstall_completion(explicit_shell)? {
+                completion::CompletionUninstallOutcome::Removed { shell, rc_path } => {
+                    println!(
+                        "genie: removed {} completion from {}",
+                        shell.as_str(),
+                        status::display_path_tilde(&rc_path)
+                    );
+                }
+                completion::CompletionUninstallOutcome::NotConfigured { shell, rc_path } => {
+                    println!(
+                        "genie: {} completion is not configured in {}",
+                        shell.as_str(),
+                        status::display_path_tilde(&rc_path)
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

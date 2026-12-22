@@ -637,6 +637,7 @@ impl ManagedModelSlot {
                 .last_active_at
                 .map(|ts| now.saturating_duration_since(ts).as_secs()),
             last_error: self.last_error.clone(),
+            arguments: self.spec.arguments.clone(),
         }
     }
 }

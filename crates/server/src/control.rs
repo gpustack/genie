@@ -48,6 +48,9 @@ pub struct ManagedModelInfo {
     pub idle_timeout_secs: Option<u64>,
     pub last_active_secs_ago: Option<u64>,
     pub last_error: Option<String>,
+    /// Canonical per-model `genie serve` flags persisted for this attached model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
 }
 
 /// Live server + attached-model snapshot returned by `GET /v1/admin/status`.
@@ -525,6 +528,7 @@ mod tests {
                 idle_timeout_secs: Some(600),
                 last_active_secs_ago: None,
                 last_error: None,
+                arguments: request.arguments,
             };
             map.insert(request.served_model_name, info.clone());
             Ok(AttachResponse {
