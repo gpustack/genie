@@ -6,10 +6,24 @@
 //! (`linear_dispatch`, `nn_core`, `nn_attn`, `nn_attn_paged`, `nn_moe_grouped`)
 //! and `KvPagePool` / `RadixCache` with zero edits to tuned Metal shaders.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+
+use blocks::moe_cache::{
+    plan_moe_residency_context_first, ContextFirstResidencyInputs, ExpertHotsetProfile,
+    ExpertResidencyPolicy, LayerExpertSpec, MoeLayerCache, StepPhase, UmaResidencyPlan,
+    EXPERT_HOTSET_VERSION, SLOT_ABSENT,
+};
+use metal::io::{
+    configure_cold_file_nocache, AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError,
+    IoSubmission, IoWaitFence, PreadTransport,
+};
 use metal::kv_pool::{
     encode_attention_paged, encode_attention_paged_batch_decode,
     encode_attention_split_online_paged, encode_cache_write_v_paged, encode_rope_k_paged,
@@ -25,15 +39,25 @@ use metal::nn::linear_dispatch::{
 };
 use metal::nn::loop_ops::{
     encode_bf16_matmul_row_f32, encode_moe_route_topk, required_loop_ops_kernels,
-    MoeActivationKind, MoeGroupedWorkspace, MoeScoringKind, MAX_MOE_INDIRECT_GEMV_TOKENS,
+    MoeActivationKind, MoeExpertWeights, MoeGroupedWorkspace, MoeScoringKind,
+    MAX_MOE_INDIRECT_GEMV_TOKENS,
 };
 use metal::nn::moe::{
-    can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
-    encode_moe_bucketed_gemm_w13_with_epilogue,
+    can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
+    encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave,
+    encode_moe_bucketed_gemm_tensor_w4a8_w13_wave,
+    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue, encode_moe_bucketed_gemm_w13_wave,
+    encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_combine_canonical,
+    encode_moe_indirect_gemv_w13_wave, encode_moe_indirect_gemv_w13_with_epilogue,
+    encode_moe_preplanned_indirect_gemv_w13_with_shared_r1,
     encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue, MoeCombineEpilogue,
-    MoeSharedQ4Weights,
+    MoeSharedQ4Weights, MoeW13Weights,
+};
+use metal::nn::moe_pool::{
+    MoeLayerSlotPool, MoeSlotPool, MoeSlotWriteTarget, MoeStreamWorkspace,
+    MOE_SCATTER_WAVE_Y_BF16_KERNEL, MOE_SCATTER_WAVE_Y_F32_KERNEL,
 };
 use metal::nn::quant_tensor::{
     encode_attention_decode_tensor_paged_split, encode_attention_prefill_tensor_paged,
@@ -73,8 +97,9 @@ use metal::nn::{
 
 use crate::config::{MiniCpm5Config, MiniCpm5ConfigError};
 use crate::weights::{
-    GpuLinear2d, MappedDenseMlpWeights, MappedMiniCpm5Weights, MappedMlpWeights, MiniCpm5Weights,
-    MiniCpm5WeightsError,
+    expand_affine_meta_to_g64_bf16, DiskSpan, ExpertProjDiskIndex, GpuLinear2d,
+    MappedDenseMlpWeights, MappedMiniCpm5Weights, MappedMlpWeights, MiniCpm5LayerExpertDiskIndex,
+    MiniCpm5Weights, MiniCpm5WeightsError,
 };
 
 /// Default maximum batch size allocated in workspace buffers.
@@ -85,6 +110,14 @@ pub const DEFAULT_MINICPM5_MAX_CONTEXT_TOKENS: usize = 8192;
 
 /// Default maximum concurrent lanes supported by [`MiniCpm5Model`].
 pub const DEFAULT_MINICPM5_MAX_LANES: usize = 8;
+
+/// Environment variable controlling `L -> L+1` prefill router lookahead prefetch
+/// (set to `0` to disable).
+pub const MOE_PREFILL_LOOKAHEAD_ENV: &str = "GENIE_MOE_PREFILL_LOOKAHEAD";
+
+/// Conservative fallback NVMe read bandwidth (bytes/sec) used to bound speculative
+/// `L -> L+1` lookahead prefetch depth against the measured GPU wave compute shadow.
+const ASSUMED_NVME_BANDWIDTH_BYTES_PER_SEC: f64 = 3.0e9;
 
 /// Kernel names dispatched directly by [`MiniCpm5Model`].
 const SPLIT_QGATE_KERNEL: &str = "split_qgate";
@@ -105,6 +138,7 @@ pub enum MiniCpm5ModelError {
     Config(String),
     Weights(String),
     Gpu(String),
+    Io(String),
     ContextExceeded { requested: usize, limit: usize },
     InvalidInput(String),
 }
@@ -115,6 +149,7 @@ impl fmt::Display for MiniCpm5ModelError {
             Self::Config(reason) => write!(formatter, "MiniCPM5 config error: {reason}"),
             Self::Weights(reason) => write!(formatter, "MiniCPM5 weights error: {reason}"),
             Self::Gpu(reason) => write!(formatter, "MiniCPM5 GPU error: {reason}"),
+            Self::Io(reason) => write!(formatter, "MiniCPM5 I/O error: {reason}"),
             Self::ContextExceeded { requested, limit } => {
                 write!(
                     formatter,
@@ -143,6 +178,18 @@ impl From<MiniCpm5WeightsError> for MiniCpm5ModelError {
 impl From<GpuError> for MiniCpm5ModelError {
     fn from(error: GpuError) -> Self {
         Self::Gpu(error.to_string())
+    }
+}
+
+impl From<IoError> for MiniCpm5ModelError {
+    fn from(error: IoError) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+impl From<blocks::moe_cache::MoeCacheError> for MiniCpm5ModelError {
+    fn from(error: blocks::moe_cache::MoeCacheError) -> Self {
+        Self::InvalidInput(error.to_string())
     }
 }
 
@@ -185,6 +232,51 @@ impl Default for MiniCpm5OpenOptions {
             kv: MiniCpm5KvConfig::default(),
             activation_format: ActivationFormat::default(),
         }
+    }
+}
+
+/// Expert residency and streaming options passed alongside [`MiniCpm5OpenOptions`].
+///
+/// Kept as a separate struct so existing [`MiniCpm5OpenOptions`] struct literals
+/// outside `crates/models/minicpm5` continue to compile unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct MiniCpm5ResidencyOptions {
+    pub expert_residency: ExpertResidencyPolicy,
+    pub auto_expert_pool_cap_bytes: Option<usize>,
+    pub co_resident_models: usize,
+    pub burst_step_width: usize,
+    pub hotset_profile: Option<ExpertHotsetProfile>,
+}
+
+impl MiniCpm5ResidencyOptions {
+    /// Set the routed-expert residency policy (`Auto`, `ForceResident`, or `CappedBytes`).
+    pub fn with_expert_residency(mut self, policy: ExpertResidencyPolicy) -> Self {
+        self.expert_residency = policy;
+        self
+    }
+
+    /// Set an optional [`ExpertResidencyPolicy::Auto`]-only expert pool cap in bytes.
+    pub fn with_auto_expert_pool_cap_bytes(mut self, cap_bytes: Option<usize>) -> Self {
+        self.auto_expert_pool_cap_bytes = cap_bytes;
+        self
+    }
+
+    /// Set the effective co-resident model count `N_eff` for multi-model `Auto` caps.
+    pub fn with_co_resident_models(mut self, co_resident_models: usize) -> Self {
+        self.co_resident_models = co_resident_models.max(1);
+        self
+    }
+
+    /// Set the coupon-collector burst step width `W_step` for `B_moe_sustain`.
+    pub fn with_burst_step_width(mut self, burst_step_width: usize) -> Self {
+        self.burst_step_width = burst_step_width.max(1);
+        self
+    }
+
+    /// Attach a validated [`ExpertHotsetProfile`] (v2) for concave slot allocation.
+    pub fn with_hotset_profile(mut self, profile: Option<ExpertHotsetProfile>) -> Self {
+        self.hotset_profile = profile;
+        self
     }
 }
 
@@ -255,6 +347,8 @@ pub fn required_minicpm5_kernels() -> Vec<&'static str> {
     out.extend_from_slice(QUANT_TENSOR_KERNELS);
     out.extend_from_slice(Q4_DECODE_G64_KERNELS);
     out.extend_from_slice(&[
+        MOE_SCATTER_WAVE_Y_BF16_KERNEL,
+        MOE_SCATTER_WAVE_Y_F32_KERNEL,
         SPLIT_QGATE_KERNEL,
         ROPE_Q_KERNEL,
         MUL_SIGMOID_KERNEL,
@@ -478,7 +572,7 @@ struct MiniCpm5Workspace {
     linear_row_sums: Buffer,
     linear_w4a8_codes: Buffer,
     linear_w4a8_scales: Buffer,
-    moe_ws: Option<MoeGroupedWorkspace>,
+    moe_ws: Option<RefCell<MoeGroupedWorkspace>>,
     moe_tensor_scratch: Option<MoeTensorPrefillScratch>,
 }
 
@@ -541,7 +635,7 @@ impl MiniCpm5Workspace {
             } else {
                 None
             };
-            (Some(ws), tensor_scratch)
+            (Some(RefCell::new(ws)), tensor_scratch)
         } else {
             (None, None)
         };
@@ -621,9 +715,483 @@ impl MiniCpm5Workspace {
                 .with_mxu_or_w4a8_scales(Some(&self.linear_w4a8_scales)),
         }
     }
+
+    fn resident_bytes(&self) -> usize {
+        self.token_ids[0].len()
+            + self.token_ids[1].len()
+            + self.hidden.len()
+            + self.norm_buf.len()
+            + self.qkv_out.len()
+            + self.q_proj_out.len()
+            + self.q_buf.len()
+            + self.gate_buf.len()
+            + self.k_buf.len()
+            + self.v_buf.len()
+            + self.attn_out.len()
+            + self.o_out.len()
+            + self.mlp_gate_up.len()
+            + self.mlp_gate.len()
+            + self.mlp_up.len()
+            + self.mlp_act.len()
+            + self.mlp_act_half.len()
+            + self.mlp_act_scales.len()
+            + self.mlp_out.len()
+            + self.shared_out.len()
+            + self.router_logits.len()
+            + self.logits_out.len()
+            + self.page_table[0].len()
+            + self.page_table[1].len()
+            + self.batch_lanes[0].len()
+            + self.batch_lanes[1].len()
+            + self.split_partial.len()
+            + self.split_meta.len()
+            + self.linear_act_scratch.len()
+            + self.linear_row_sums.len()
+            + self.linear_w4a8_codes.len()
+            + self.linear_w4a8_scales.len()
+    }
 }
 
-/// GPU-resident `minicpm5_moe` inference model.
+struct PendingPrefetch {
+    pool_index: usize,
+    loads: Vec<(u32, u32)>,
+    submission: IoSubmission,
+}
+
+/// Ensures an in-flight `MTLIOCommandQueue` submission is waited to completion
+/// even if an intermediate GPU encoding step returns `Err` or unwinds.
+struct InFlightIoGuard {
+    submission: Option<IoSubmission>,
+}
+
+impl InFlightIoGuard {
+    fn new(submission: IoSubmission) -> Self {
+        Self {
+            submission: Some(submission),
+        }
+    }
+
+    fn wait(mut self) -> Result<(), IoError> {
+        match self.submission.take() {
+            Some(sub) => sub.wait_until_completed(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for InFlightIoGuard {
+    fn drop(&mut self) {
+        if let Some(sub) = self.submission.take() {
+            let _ = sub.wait_until_completed();
+        }
+    }
+}
+
+struct MiniCpm5MoeStreamState {
+    disk_index: Vec<MiniCpm5LayerExpertDiskIndex>,
+    model_layer_to_pool: Vec<Option<usize>>,
+    transport: AnyIoTransport,
+    is_pread: bool,
+    meta_files: Vec<std::fs::File>,
+    pool: MoeSlotPool,
+    caches: Vec<MoeLayerCache>,
+    promoted_resident: Vec<bool>,
+    stream_ws: MoeStreamWorkspace,
+    topk_scratch: Vec<u32>,
+    topk_weights_scratch: Vec<f32>,
+    lookahead_topk_scratch: Vec<u32>,
+    pending_prefetch: Option<PendingPrefetch>,
+    gpu_wave_ewma_secs: f64,
+    poisoned: bool,
+    #[cfg(test)]
+    fault_next_io: bool,
+    #[cfg(test)]
+    fault_next_lookahead_io: bool,
+    #[cfg(test)]
+    lookahead_enabled_override: Option<bool>,
+    #[cfg(test)]
+    lookahead_submissions: usize,
+    #[cfg(test)]
+    lookahead_rollbacks: usize,
+    #[cfg(test)]
+    last_wave_count: usize,
+    #[cfg(test)]
+    preplanned_shared_r1_hits: usize,
+}
+
+impl MiniCpm5MoeStreamState {
+    fn is_all_promoted(&self) -> bool {
+        self.promoted_resident.iter().all(|&p| p)
+    }
+
+    fn advance_all_completed_epochs(&mut self) {
+        let completed = self.pool.fence().completed_epoch();
+        for cache in &mut self.caches {
+            cache.advance_completed_epoch(completed);
+        }
+    }
+
+    fn lookahead_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ov) = self.lookahead_enabled_override {
+            return ov;
+        }
+        std::env::var(MOE_PREFILL_LOOKAHEAD_ENV)
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    }
+
+    fn record_gpu_wave_time(&mut self, elapsed_secs: f64) {
+        if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+            return;
+        }
+        self.gpu_wave_ewma_secs = if self.gpu_wave_ewma_secs > 0.0 {
+            0.7 * self.gpu_wave_ewma_secs + 0.3 * elapsed_secs
+        } else {
+            elapsed_secs
+        };
+    }
+
+    fn drain_pending_prefetch(&mut self, device: &Device) -> Result<(), MiniCpm5ModelError> {
+        let Some(pf) = self.pending_prefetch.take() else {
+            return Ok(());
+        };
+        if let Err(err) = pf.submission.wait_until_completed() {
+            self.caches[pf.pool_index].rollback_unverified_pairs(&pf.loads);
+            #[cfg(test)]
+            {
+                self.lookahead_rollbacks += 1;
+            }
+            return Err(MiniCpm5ModelError::Io(err.to_string()));
+        }
+        if let Err(err) = normalize_affine_meta_for_loads(
+            &self.disk_index[pf.pool_index],
+            self.pool.layer(pf.pool_index).expect("valid pool_index"),
+            &self.meta_files,
+            &pf.loads,
+        ) {
+            self.caches[pf.pool_index].rollback_unverified_pairs(&pf.loads);
+            #[cfg(test)]
+            {
+                self.lookahead_rollbacks += 1;
+            }
+            return Err(err);
+        }
+        self.verify_and_promote_layer(device, pf.pool_index);
+        Ok(())
+    }
+
+    fn cleanup_on_error(&mut self, device: &Device) {
+        let drain_ok = device
+            .encode_plain()
+            .and_then(|enc| enc.flush_and_wait())
+            .is_ok();
+        if let Some(pf) = self.pending_prefetch.take() {
+            let dma_ok = pf.submission.wait_until_completed().is_ok();
+            let norm_ok = drain_ok
+                && dma_ok
+                && normalize_affine_meta_for_loads(
+                    &self.disk_index[pf.pool_index],
+                    self.pool.layer(pf.pool_index).expect("valid pool_index"),
+                    &self.meta_files,
+                    &pf.loads,
+                )
+                .is_ok();
+            if !norm_ok {
+                self.caches[pf.pool_index].rollback_unverified_pairs(&pf.loads);
+            }
+        }
+        self.advance_all_completed_epochs();
+        for cache in &mut self.caches {
+            cache.release_all_pins();
+        }
+        if !drain_ok {
+            self.poisoned = true;
+        }
+    }
+
+    fn verify_and_promote_layer(&mut self, device: &Device, pool_index: usize) {
+        if self.promoted_resident[pool_index] {
+            return;
+        }
+        if !self.caches[pool_index].is_identity_mode()
+            || !self.caches[pool_index].is_fully_resident()
+        {
+            return;
+        }
+        if let Some(layer_pool) = self.pool.layer(pool_index) {
+            layer_pool.include_in_residency(device);
+            self.promoted_resident[pool_index] = true;
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring mid-forward errors or panics drain GPU work,
+/// await/roll back any in-flight `L -> L+1` prefetch, and release all pins.
+struct StreamForwardGuard<'a> {
+    stream: Option<&'a RefCell<MiniCpm5MoeStreamState>>,
+    device: &'a Device,
+    armed: bool,
+}
+
+impl<'a> StreamForwardGuard<'a> {
+    fn new(stream: Option<&'a RefCell<MiniCpm5MoeStreamState>>, device: &'a Device) -> Self {
+        Self {
+            stream,
+            device,
+            armed: stream.is_some(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StreamForwardGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(stream_ref) = self.stream {
+            if let Ok(mut st) = stream_ref.try_borrow_mut() {
+                st.cleanup_on_error(self.device);
+            }
+        }
+    }
+}
+
+fn open_nocache_meta_files(
+    shard_paths: &[std::path::PathBuf],
+) -> Result<Vec<std::fs::File>, IoError> {
+    let mut files = Vec::with_capacity(shard_paths.len());
+    for path in shard_paths {
+        let file = std::fs::File::open(path).map_err(|err| IoError::FileOpen {
+            path: path.clone(),
+            reason: err.to_string(),
+        })?;
+        configure_cold_file_nocache(&file);
+        files.push(file);
+    }
+    Ok(files)
+}
+
+fn read_span_exact_at(
+    meta_files: &[std::fs::File],
+    span: DiskSpan,
+) -> Result<Vec<u8>, MiniCpm5ModelError> {
+    let Some(file) = meta_files.get(span.shard_index) else {
+        return Err(MiniCpm5ModelError::Io(format!(
+            "metadata shard index {} out of bounds",
+            span.shard_index
+        )));
+    };
+    let mut buf = vec![0u8; span.byte_len];
+    #[cfg(unix)]
+    file.read_exact_at(&mut buf, span.file_offset)
+        .map_err(|e| MiniCpm5ModelError::Io(format!("pread metadata failed: {e}")))?;
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        return Err(MiniCpm5ModelError::Io(
+            "metadata pread requires unix".into(),
+        ));
+    }
+    Ok(buf)
+}
+
+fn push_proj_dma_ops<'a>(
+    ops: &mut Vec<IoBatchOp<'a>>,
+    proj: &ExpertProjDiskIndex,
+    eid: usize,
+    target: MoeSlotWriteTarget<'a>,
+) {
+    let skip_meta_dma = proj.needs_cpu_meta_norm();
+    match (proj, target) {
+        (
+            ExpertProjDiskIndex::Affine {
+                packed,
+                scales,
+                biases,
+                ..
+            },
+            MoeSlotWriteTarget::Affine {
+                packed: dst_p,
+                packed_offset,
+                scales: dst_s,
+                scales_offset,
+                biases: dst_b,
+                biases_offset,
+                ..
+            },
+        ) => {
+            ops.push(IoBatchOp {
+                span: packed[eid].to_read_span(packed_offset),
+                dst: dst_p,
+            });
+            if !skip_meta_dma {
+                ops.push(IoBatchOp {
+                    span: scales[eid].to_read_span(scales_offset),
+                    dst: dst_s,
+                });
+                ops.push(IoBatchOp {
+                    span: biases[eid].to_read_span(biases_offset),
+                    dst: dst_b,
+                });
+            }
+        }
+        (
+            ExpertProjDiskIndex::Bf16 { weight } | ExpertProjDiskIndex::F32 { weight },
+            MoeSlotWriteTarget::Dense {
+                weight: dst_w,
+                weight_offset,
+                ..
+            },
+        ) => {
+            ops.push(IoBatchOp {
+                span: weight[eid].to_read_span(weight_offset),
+                dst: dst_w,
+            });
+        }
+        _ => unreachable!("disk index precision matches pool slot target"),
+    }
+}
+
+fn build_loads_dma_ops<'a>(
+    idx: &MiniCpm5LayerExpertDiskIndex,
+    layer_pool: &'a MoeLayerSlotPool,
+    loads: &[(u32, u32)],
+) -> Result<Vec<IoBatchOp<'a>>, MiniCpm5ModelError> {
+    let mut ops = Vec::with_capacity(loads.len() * 9);
+    for &(eid_u32, slot_u32) in loads {
+        let eid = eid_u32 as usize;
+        let slot = slot_u32 as usize;
+        push_proj_dma_ops(
+            &mut ops,
+            &idx.gate,
+            eid,
+            layer_pool.w13_gate_slot_target(slot)?,
+        );
+        push_proj_dma_ops(&mut ops, &idx.up, eid, layer_pool.w13_up_slot_target(slot)?);
+        push_proj_dma_ops(&mut ops, &idx.down, eid, layer_pool.w2_slot_target(slot)?);
+    }
+    Ok(ops)
+}
+
+fn normalize_proj_meta(
+    proj: &ExpertProjDiskIndex,
+    eid: usize,
+    target: MoeSlotWriteTarget<'_>,
+    meta_files: &[std::fs::File],
+) -> Result<(), MiniCpm5ModelError> {
+    if !proj.needs_cpu_meta_norm() {
+        return Ok(());
+    }
+    match (proj, target) {
+        (
+            ExpertProjDiskIndex::Affine {
+                group_size,
+                scales_dtype,
+                biases_dtype,
+                scales,
+                biases,
+                ..
+            },
+            MoeSlotWriteTarget::Affine {
+                scales: dst_s,
+                scales_offset,
+                scales_bytes,
+                biases: dst_b,
+                biases_offset,
+                biases_bytes,
+                ..
+            },
+        ) => {
+            let raw_s = read_span_exact_at(meta_files, scales[eid])?;
+            let exp_s = expand_affine_meta_to_g64_bf16(&raw_s, *scales_dtype, *group_size);
+            if exp_s.len() != scales_bytes {
+                return Err(MiniCpm5ModelError::Io(format!(
+                    "expanded scales length {} != slot capacity {scales_bytes}",
+                    exp_s.len()
+                )));
+            }
+            let mut dst_s = dst_s.clone();
+            dst_s.write_range(scales_offset, &exp_s)?;
+
+            let raw_b = read_span_exact_at(meta_files, biases[eid])?;
+            let exp_b = expand_affine_meta_to_g64_bf16(&raw_b, *biases_dtype, *group_size);
+            if exp_b.len() != biases_bytes {
+                return Err(MiniCpm5ModelError::Io(format!(
+                    "expanded biases length {} != slot capacity {biases_bytes}",
+                    exp_b.len()
+                )));
+            }
+            let mut dst_b = dst_b.clone();
+            dst_b.write_range(biases_offset, &exp_b)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn normalize_affine_meta_for_loads(
+    idx: &MiniCpm5LayerExpertDiskIndex,
+    layer_pool: &MoeLayerSlotPool,
+    meta_files: &[std::fs::File],
+    loads: &[(u32, u32)],
+) -> Result<(), MiniCpm5ModelError> {
+    if !idx.needs_cpu_meta_norm() || loads.is_empty() {
+        return Ok(());
+    }
+    for &(eid_u32, slot_u32) in loads {
+        let eid = eid_u32 as usize;
+        let slot = slot_u32 as usize;
+        normalize_proj_meta(
+            &idx.gate,
+            eid,
+            layer_pool.w13_gate_slot_target(slot)?,
+            meta_files,
+        )?;
+        normalize_proj_meta(
+            &idx.up,
+            eid,
+            layer_pool.w13_up_slot_target(slot)?,
+            meta_files,
+        )?;
+        normalize_proj_meta(&idx.down, eid, layer_pool.w2_slot_target(slot)?, meta_files)?;
+    }
+    Ok(())
+}
+
+fn load_and_normalize_wave_sync(
+    st: &mut MiniCpm5MoeStreamState,
+    pool_index: usize,
+    loads: &[(u32, u32)],
+    requires_fence_before_load: bool,
+    wait_epoch: u64,
+) -> Result<(), MiniCpm5ModelError> {
+    if loads.is_empty() {
+        return Ok(());
+    }
+    let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+    let ops = build_loads_dma_ops(&st.disk_index[pool_index], layer_pool, loads)?;
+    if !ops.is_empty() {
+        let wait_fence: Option<IoWaitFence<'_>> = if requires_fence_before_load {
+            st.pool.fence().io_wait_fence(wait_epoch)
+        } else {
+            None
+        };
+        st.transport.load_batch_sync(&ops, wait_fence)?;
+    }
+    normalize_affine_meta_for_loads(
+        &st.disk_index[pool_index],
+        layer_pool,
+        &st.meta_files,
+        loads,
+    )
+}
+
+/// GPU-resident or NVMe-streamed `minicpm5_moe` inference model.
 pub struct MiniCpm5Model {
     device: Device,
     config: MiniCpm5Config,
@@ -631,10 +1199,13 @@ pub struct MiniCpm5Model {
     kv_pool: Arc<KvPagePool>,
     kv_layout: KvPoolLayout,
     ws: MiniCpm5Workspace,
+    residency_plan: Option<UmaResidencyPlan>,
+    moe_stream: Option<RefCell<MiniCpm5MoeStreamState>>,
     max_context_tokens: usize,
     max_lanes: usize,
     activation_format: ActivationFormat,
     weight_format_label: String,
+    non_expert_weight_bytes: u64,
     total_weight_bytes: u64,
     header_digest: [u8; 32],
 }
@@ -661,7 +1232,8 @@ fn format_weight_label(config: &MiniCpm5Config) -> String {
 }
 
 impl MiniCpm5Model {
-    /// Open a `minicpm5_moe` checkpoint directory and map weights onto Metal GPU.
+    /// Open a `minicpm5_moe` checkpoint directory and map weights onto Metal GPU
+    /// using default Context-First Default-Lazy expert residency (`Auto`).
     pub fn open(dir: &Path, options: MiniCpm5OpenOptions) -> Result<Self, MiniCpm5ModelError> {
         Self::open_with_extra_kernels(dir, options, &[])
     }
@@ -673,9 +1245,25 @@ impl MiniCpm5Model {
         options: MiniCpm5OpenOptions,
         extra_kernels: &[&'static str],
     ) -> Result<Self, MiniCpm5ModelError> {
+        Self::open_with_residency(
+            dir,
+            options,
+            MiniCpm5ResidencyOptions::default(),
+            extra_kernels,
+        )
+    }
+
+    /// Open a `minicpm5_moe` checkpoint directory onto Metal GPU with explicit
+    /// [`MiniCpm5ResidencyOptions`] and `extra_kernels`.
+    pub fn open_with_residency(
+        dir: &Path,
+        options: MiniCpm5OpenOptions,
+        residency: MiniCpm5ResidencyOptions,
+        extra_kernels: &[&'static str],
+    ) -> Result<Self, MiniCpm5ModelError> {
         let config = MiniCpm5Config::load(dir)?;
         let weights = MiniCpm5Weights::open(dir, config)?;
-        Self::from_weights_with_extra_kernels(&weights, options, extra_kernels)
+        Self::from_weights_with_residency(&weights, options, residency, extra_kernels)
     }
 
     /// Build a GPU model from already-validated [`MiniCpm5Weights`].
@@ -693,6 +1281,41 @@ impl MiniCpm5Model {
         options: MiniCpm5OpenOptions,
         extra_kernels: &[&'static str],
     ) -> Result<Self, MiniCpm5ModelError> {
+        Self::from_weights_with_residency(
+            weights,
+            options,
+            MiniCpm5ResidencyOptions::default(),
+            extra_kernels,
+        )
+    }
+
+    /// Build a GPU model from already-validated [`MiniCpm5Weights`] with explicit
+    /// [`MiniCpm5ResidencyOptions`] and `extra_kernels`.
+    pub fn from_weights_with_residency(
+        weights: &MiniCpm5Weights,
+        options: MiniCpm5OpenOptions,
+        residency: MiniCpm5ResidencyOptions,
+        extra_kernels: &[&'static str],
+    ) -> Result<Self, MiniCpm5ModelError> {
+        Self::from_weights_inner(weights, options, residency, extra_kernels, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_weights_with_residency_pread(
+        weights: &MiniCpm5Weights,
+        options: MiniCpm5OpenOptions,
+        residency: MiniCpm5ResidencyOptions,
+    ) -> Result<Self, MiniCpm5ModelError> {
+        Self::from_weights_inner(weights, options, residency, &[], true)
+    }
+
+    fn from_weights_inner(
+        weights: &MiniCpm5Weights,
+        options: MiniCpm5OpenOptions,
+        residency: MiniCpm5ResidencyOptions,
+        extra_kernels: &[&'static str],
+        force_pread: bool,
+    ) -> Result<Self, MiniCpm5ModelError> {
         if weights.config.topk_group < weights.config.n_group {
             return Err(MiniCpm5ModelError::InvalidInput(format!(
                 "GPU MoE router currently supports ungrouped routing (topk_group == n_group); got topk_group={}, n_group={}",
@@ -709,7 +1332,6 @@ impl MiniCpm5Model {
             kernels.dedup();
         }
         let device = Device::open(&kernels)?;
-        let mapped = weights.upload_to_gpu(&device)?;
 
         let kv_layout = KvPoolLayout::new(
             options.kv.format,
@@ -735,6 +1357,129 @@ impl MiniCpm5Model {
             max_context_tokens,
             options.kv.page_size,
         )?;
+
+        let disk_index = weights.build_expert_disk_index()?;
+        let residency_plan = if disk_index.is_empty() {
+            None
+        } else {
+            let layer_specs: Vec<LayerExpertSpec> = disk_index
+                .iter()
+                .map(|idx| LayerExpertSpec {
+                    num_experts: idx.num_experts,
+                    top_k: idx.top_k,
+                    bytes_per_expert: idx.bytes_per_expert,
+                    visit_weight: 1,
+                })
+                .collect();
+            let recommended_max_working_set_bytes = device.recommended_max_working_set_bytes();
+            let total_uma_bytes =
+                metal::os::total_memory_bytes().unwrap_or(recommended_max_working_set_bytes);
+            let fixed_non_expert_bytes = (weights.non_expert_weight_bytes as usize)
+                .saturating_add(kv_pool.buffer().len())
+                .saturating_add(ws.resident_bytes());
+            let mut inputs = ContextFirstResidencyInputs::new(
+                recommended_max_working_set_bytes,
+                total_uma_bytes,
+                fixed_non_expert_bytes,
+                0, // Native split-w13 pool requires zero interleave staging.
+                layer_specs,
+                residency.expert_residency,
+            )
+            .with_auto_expert_pool_cap_bytes(residency.auto_expert_pool_cap_bytes)
+            .with_co_resident_models(residency.co_resident_models)
+            .with_burst_step_width(residency.burst_step_width)
+            .with_hotset_profile(residency.hotset_profile.as_ref());
+            // Keep explicit CappedBytes/Auto plans deterministic on synthetic tests
+            // where host total_uma_bytes is always huge.
+            if inputs.burst_step_width == 0 {
+                inputs.burst_step_width = 1;
+            }
+            Some(plan_moe_residency_context_first(&inputs)?)
+        };
+
+        let is_streamed = residency_plan
+            .as_ref()
+            .is_some_and(UmaResidencyPlan::is_streamed);
+        let mapped = if is_streamed {
+            weights.upload_trunk_to_gpu(&device)?
+        } else {
+            weights.upload_to_gpu(&device)?
+        };
+
+        let moe_stream = if is_streamed {
+            let plan = residency_plan.as_ref().expect("streamed plan exists");
+            let transport = if force_pread {
+                AnyIoTransport::Pread(PreadTransport::open(weights.shard_paths())?)
+            } else {
+                AnyIoTransport::open_auto(&device, weights.shard_paths())?
+            };
+            let is_pread = matches!(transport, AnyIoTransport::Pread(_));
+            let needs_meta_files = disk_index
+                .iter()
+                .any(MiniCpm5LayerExpertDiskIndex::needs_cpu_meta_norm);
+            let meta_files = if needs_meta_files {
+                open_nocache_meta_files(weights.shard_paths())?
+            } else {
+                Vec::new()
+            };
+
+            let mut model_layer_to_pool = vec![None; weights.config.num_hidden_layers];
+            let mut layer_pools = Vec::with_capacity(disk_index.len());
+            let mut caches = Vec::with_capacity(disk_index.len());
+            for (pool_idx, idx) in disk_index.iter().enumerate() {
+                model_layer_to_pool[idx.model_layer] = Some(pool_idx);
+                let slots = plan.layer_slots[pool_idx];
+                layer_pools.push(MoeLayerSlotPool::allocate_split(
+                    &device,
+                    slots,
+                    idx.precision,
+                )?);
+                caches.push(MoeLayerCache::new(idx.num_experts, slots)?);
+            }
+            let pool = MoeSlotPool::new(&device, layer_pools, None)?;
+            let stream_ws = MoeStreamWorkspace::allocate(
+                &device,
+                max_batch_tokens,
+                weights.config.num_experts_per_tok,
+                weights.config.hidden_size,
+            )?;
+            let max_assign = max_batch_tokens.saturating_mul(weights.config.num_experts_per_tok);
+            let num_moe_layers = disk_index.len();
+            Some(RefCell::new(MiniCpm5MoeStreamState {
+                disk_index,
+                model_layer_to_pool,
+                transport,
+                is_pread,
+                meta_files,
+                pool,
+                caches,
+                promoted_resident: vec![false; num_moe_layers],
+                stream_ws,
+                topk_scratch: Vec::with_capacity(max_assign),
+                topk_weights_scratch: Vec::with_capacity(max_assign),
+                lookahead_topk_scratch: Vec::with_capacity(max_assign),
+                pending_prefetch: None,
+                gpu_wave_ewma_secs: 0.0,
+                poisoned: false,
+                #[cfg(test)]
+                fault_next_io: false,
+                #[cfg(test)]
+                fault_next_lookahead_io: false,
+                #[cfg(test)]
+                lookahead_enabled_override: None,
+                #[cfg(test)]
+                lookahead_submissions: 0,
+                #[cfg(test)]
+                lookahead_rollbacks: 0,
+                #[cfg(test)]
+                last_wave_count: 0,
+                #[cfg(test)]
+                preplanned_shared_r1_hits: 0,
+            }))
+        } else {
+            None
+        };
+
         let weight_format_label = format_weight_label(&weights.config);
 
         Ok(Self {
@@ -744,10 +1489,13 @@ impl MiniCpm5Model {
             kv_pool,
             kv_layout,
             ws,
+            residency_plan,
+            moe_stream,
             max_context_tokens,
             max_lanes,
             activation_format: options.activation_format,
             weight_format_label,
+            non_expert_weight_bytes: weights.non_expert_weight_bytes,
             total_weight_bytes: weights.total_weight_bytes(),
             header_digest: weights.header_digest(),
         })
@@ -761,6 +1509,169 @@ impl MiniCpm5Model {
     /// Borrow the underlying Metal device.
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Resolved startup UMA residency plan for routed MoE experts, if any.
+    pub fn residency_plan(&self) -> Option<&UmaResidencyPlan> {
+        self.residency_plan.as_ref()
+    }
+
+    /// Whether every MoE layer is running on the zero-indirection full-resident
+    /// path (`ForceResident` or verified in-place Identity-Slot promotion).
+    pub fn is_fully_promoted_resident(&self) -> bool {
+        match &self.moe_stream {
+            None => true,
+            Some(stream_ref) => stream_ref.borrow().is_all_promoted(),
+        }
+    }
+
+    /// Live GPU weight footprint in bytes (non-expert weights + active streamed
+    /// pool/staging/lookahead bytes, or full `total_weight_bytes()` when `ForceResident`).
+    pub fn resident_weight_bytes(&self) -> u64 {
+        match &self.moe_stream {
+            None => self.total_weight_bytes,
+            Some(stream_ref) => {
+                let st = stream_ref.borrow();
+                self.non_expert_weight_bytes
+                    .saturating_add(st.pool.resident_bytes() as u64)
+                    .saturating_add(st.stream_ws.resident_bytes() as u64)
+            }
+        }
+    }
+
+    /// Export a v2 [`ExpertHotsetProfile`] (including `sorted_mass`) from live
+    /// streamed layer caches. Returns `None` when not streamed or empty.
+    pub fn export_expert_hotset(&self, weights_digest: String) -> Option<ExpertHotsetProfile> {
+        let st = self.moe_stream.as_ref()?.borrow();
+        if st.caches.is_empty() {
+            return None;
+        }
+        let top_k_per_layer: Vec<usize> = st.disk_index.iter().map(|idx| idx.top_k).collect();
+        Some(ExpertHotsetProfile::from_caches_with_top_k(
+            weights_digest,
+            &st.caches,
+            &top_k_per_layer,
+        ))
+    }
+
+    /// Prewarm free `Probation` slots in the streamed `MoeSlotPool` from a
+    /// validated [`ExpertHotsetProfile`], sorting per-layer reads ascending by
+    /// safetensors shard/file offset for sequential NVMe I/O.
+    ///
+    /// Returns the number of experts loaded across all layers (`Ok(0)` when not
+    /// streamed). Rolls back any failing layer's cache state cleanly.
+    pub fn prewarm_expert_hotset(
+        &mut self,
+        profile: &ExpertHotsetProfile,
+    ) -> Result<usize, MiniCpm5ModelError> {
+        let Some(stream_ref) = self.moe_stream.as_ref() else {
+            return Ok(0);
+        };
+        let mut st = stream_ref.borrow_mut();
+        if st.poisoned {
+            return Err(MiniCpm5ModelError::Io(
+                "cannot prewarm poisoned MoE stream state".into(),
+            ));
+        }
+        if !(1..=EXPERT_HOTSET_VERSION).contains(&profile.version)
+            || profile.num_layers != st.caches.len()
+        {
+            return Ok(0);
+        }
+        st.drain_pending_prefetch(&self.device)?;
+        st.advance_all_completed_epochs();
+
+        let mut total_prewarmed = 0usize;
+        for layer_hotset in &profile.layers {
+            let pool_idx = layer_hotset.layer;
+            if pool_idx >= st.caches.len()
+                || pool_idx >= st.disk_index.len()
+                || st.promoted_resident[pool_idx]
+            {
+                continue;
+            }
+            let num_experts = st.caches[pool_idx].num_experts();
+            let slot_count = st.caches[pool_idx].slot_count();
+            let free_slots = slot_count.saturating_sub(st.caches[pool_idx].resident_count());
+            if free_slots == 0 {
+                continue;
+            }
+            let mut candidates: Vec<u32> = Vec::with_capacity(free_slots);
+            for &eid in &layer_hotset.hot_experts {
+                if (eid as usize) >= num_experts
+                    || st.caches[pool_idx].slot_of(eid).is_some()
+                    || candidates.contains(&eid)
+                {
+                    continue;
+                }
+                candidates.push(eid);
+                if candidates.len() >= free_slots {
+                    break;
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let saved_cache = st.caches[pool_idx].clone();
+            let mut claimed: Vec<(u32, u32)> = Vec::with_capacity(candidates.len());
+            let mut seed_err: Option<blocks::moe_cache::MoeCacheError> = None;
+            for &eid in candidates.iter().rev() {
+                match st.caches[pool_idx].seed_probation(eid) {
+                    Ok(Some(slot)) => claimed.push((eid, slot)),
+                    Ok(None) => {
+                        if st.caches[pool_idx].resident_count() >= slot_count {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        seed_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = seed_err {
+                metal::log_warn!(
+                    metal::log::LogDomain::Metal,
+                    model = crate::MODEL_TYPE,
+                    "expert-hotset seed failed on layer {pool_idx} ({err}); rolling back layer slots"
+                );
+                st.caches[pool_idx] = saved_cache;
+                continue;
+            }
+            if claimed.is_empty() {
+                continue;
+            }
+            let idx_ref = &st.disk_index[pool_idx];
+            claimed.sort_unstable_by_key(|&(eid, _)| idx_ref.sort_key(eid as usize));
+
+            let load_res: Result<(), MiniCpm5ModelError> = (|| {
+                let layer_pool = st.pool.layer(pool_idx).expect("valid pool_idx");
+                let ops = build_loads_dma_ops(&st.disk_index[pool_idx], layer_pool, &claimed)?;
+                if !ops.is_empty() {
+                    st.transport.load_batch_sync(&ops, None)?;
+                }
+                normalize_affine_meta_for_loads(
+                    &st.disk_index[pool_idx],
+                    layer_pool,
+                    &st.meta_files,
+                    &claimed,
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = load_res {
+                metal::log_warn!(
+                    metal::log::LogDomain::Metal,
+                    model = crate::MODEL_TYPE,
+                    "expert-hotset prewarm failed on layer {pool_idx} ({err}); rolling back layer slots"
+                );
+                st.caches[pool_idx] = saved_cache;
+                continue;
+            }
+            total_prewarmed += claimed.len();
+            st.verify_and_promote_layer(&self.device, pool_idx);
+        }
+        Ok(total_prewarmed)
     }
 
     /// Total mapped weight bytes.
@@ -871,7 +1782,14 @@ impl MiniCpm5Model {
                 MiniCpm5LogitMode::LastRow if is_last_chunk => Some(MiniCpm5LogitMode::LastRow),
                 MiniCpm5LogitMode::LastRow => None,
             };
-            let chunk_logits = self.forward_chunk(session, chunk, chunk_mode)?;
+            let phase = if chunk.len() == 1 {
+                StepPhase::DecodeOrVerify
+            } else if is_last_chunk {
+                StepPhase::FinalPrefillChunk
+            } else {
+                StepPhase::IntermediatePrefillScan
+            };
+            let chunk_logits = self.forward_chunk_with_phase(session, chunk, chunk_mode, phase)?;
             if logit_mode == MiniCpm5LogitMode::AllRows {
                 all_logits.extend_from_slice(&chunk_logits);
             } else if is_last_chunk {
@@ -950,7 +1868,12 @@ impl MiniCpm5Model {
             } else {
                 None
             };
-            let logits = self.forward_chunk(sess, toks, mode)?;
+            let phase = if toks.len() == 1 {
+                StepPhase::DecodeOrVerify
+            } else {
+                StepPhase::FinalPrefillChunk
+            };
+            let logits = self.forward_chunk_with_phase(sess, toks, mode, phase)?;
             return Ok(vec![need_logits.then_some(logits)]);
         }
         self.forward_lanes_inner(lanes)
@@ -1014,8 +1937,11 @@ impl MiniCpm5Model {
     }
 
     /// Whether 1-step async GPU lookahead decode is supported without host-GPU hazards.
-    pub const fn supports_lookahead_decode(&self) -> bool {
-        true
+    ///
+    /// Dynamically enabled once all MoE layers are promoted to the zero-indirection
+    /// full-resident path (`ForceResident` or verified Identity-Slot promotion).
+    pub fn supports_lookahead_decode(&self) -> bool {
+        self.is_fully_promoted_resident()
     }
 
     /// Encode and commit a 1-token-per-lane batched decode step (`1..=self.max_lanes()`)
@@ -1188,6 +2114,11 @@ impl MiniCpm5Model {
         }
         self.ws.batch_lanes[slot].write_range(0, &desc_bytes)?;
 
+        if !self.is_fully_promoted_resident() {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "deferred lookahead decode requires fully promoted resident MoE".into(),
+            ));
+        }
         let encoder = self.device.encode()?;
         let encode_result: Result<(), MiniCpm5ModelError> = (|| {
             // 1. Embedding gather -> ws.hidden [num_lanes, h].
@@ -1376,7 +2307,14 @@ impl MiniCpm5Model {
                 } else {
                     None
                 };
-                input_norm_ready = self.encode_layer_mlp(&encoder, layer, num_lanes, next_norm)?;
+                input_norm_ready = self.encode_layer_mlp(
+                    &encoder,
+                    layer_idx,
+                    layer,
+                    num_lanes,
+                    next_norm,
+                    StepPhase::DecodeOrVerify,
+                )?;
             }
 
             // 3. Final RMSNorm + lm_head -> ws.logits_out [num_lanes, vocab_size].
@@ -1419,11 +2357,12 @@ impl MiniCpm5Model {
         }
     }
 
-    fn forward_chunk(
+    fn forward_chunk_with_phase(
         &mut self,
         session: &mut MiniCpm5Session,
         tokens: &[u32],
         logit_mode: Option<MiniCpm5LogitMode>,
+        phase: StepPhase,
     ) -> Result<Vec<f32>, MiniCpm5ModelError> {
         if tokens.is_empty() {
             return Err(MiniCpm5ModelError::InvalidInput(
@@ -1436,6 +2375,13 @@ impl MiniCpm5Model {
                 tokens.len(),
                 self.ws.max_tokens
             )));
+        }
+        if let Some(ref stream_ref) = self.moe_stream {
+            if stream_ref.borrow().poisoned {
+                return Err(MiniCpm5ModelError::Io(
+                    "MoE stream state poisoned after failed GPU drain".into(),
+                ));
+            }
         }
         let t_len = tokens.len();
         let offset = session.seq_len;
@@ -1499,7 +2445,18 @@ impl MiniCpm5Model {
             self.ws.batch_lanes[0].write_range(0, &desc_bytes)?;
         }
 
-        let encoder = self.device.encode()?;
+        let all_promoted = self.is_fully_promoted_resident();
+        let encoder = if all_promoted {
+            self.device.encode()?
+        } else {
+            self.device.encode_plain()?
+        };
+        let mut guard = StreamForwardGuard::new(
+            (!all_promoted)
+                .then_some(self.moe_stream.as_ref())
+                .flatten(),
+            &self.device,
+        );
 
         let encode_result: Result<usize, MiniCpm5ModelError> = (|| {
             // 1. Embedding gather -> ws.hidden [t_len, h].
@@ -1661,7 +2618,8 @@ impl MiniCpm5Model {
                 } else {
                     None
                 };
-                input_norm_ready = self.encode_layer_mlp(&encoder, layer, t_len, next_norm)?;
+                input_norm_ready =
+                    self.encode_layer_mlp(&encoder, layer_idx, layer, t_len, next_norm, phase)?;
             }
 
             // 3. Final RMSNorm + lm_head (only for requested rows).
@@ -1719,11 +2677,28 @@ impl MiniCpm5Model {
 
         let read_rows = match encode_result {
             Ok(rows) => {
+                if let Some(ref stream_ref) = self.moe_stream {
+                    if let Err(err) = stream_ref.borrow_mut().drain_pending_prefetch(&self.device) {
+                        if all_promoted {
+                            let _ = encoder.finish();
+                        } else {
+                            drop(encoder);
+                        }
+                        drop(guard);
+                        return Err(err);
+                    }
+                }
                 encoder.finish()?;
+                guard.disarm();
                 rows
             }
             Err(err) => {
-                let _ = encoder.finish();
+                if all_promoted {
+                    let _ = encoder.finish();
+                } else {
+                    drop(encoder);
+                }
+                drop(guard);
                 return Err(err);
             }
         };
@@ -1869,7 +2844,30 @@ impl MiniCpm5Model {
         let all_single_row_logits =
             max_lane_rows == 1 && logit_lane_indices.len() == num_lanes && total_rows == num_lanes;
 
-        let encoder = self.device.encode()?;
+        if let Some(ref stream_ref) = self.moe_stream {
+            if stream_ref.borrow().poisoned {
+                return Err(MiniCpm5ModelError::Io(
+                    "MoE stream state poisoned after failed GPU drain".into(),
+                ));
+            }
+        }
+        let all_promoted = self.is_fully_promoted_resident();
+        let encoder = if all_promoted {
+            self.device.encode()?
+        } else {
+            self.device.encode_plain()?
+        };
+        let mut guard = StreamForwardGuard::new(
+            (!all_promoted)
+                .then_some(self.moe_stream.as_ref())
+                .flatten(),
+            &self.device,
+        );
+        let phase = if max_lane_rows == 1 {
+            StepPhase::DecodeOrVerify
+        } else {
+            StepPhase::FinalPrefillChunk
+        };
 
         let encode_result: Result<(), MiniCpm5ModelError> = (|| {
             // 1. Batched embedding gather -> ws.hidden [total_rows, h].
@@ -2078,7 +3076,8 @@ impl MiniCpm5Model {
                 } else {
                     None
                 };
-                input_norm_ready = self.encode_layer_mlp(&encoder, layer, total_rows, next_norm)?;
+                input_norm_ready = self
+                    .encode_layer_mlp(&encoder, layer_idx, layer, total_rows, next_norm, phase)?;
             }
 
             // 3. Final RMSNorm + batched lm_head across logit-requesting lanes.
@@ -2132,9 +3131,28 @@ impl MiniCpm5Model {
         })();
 
         match encode_result {
-            Ok(()) => encoder.finish()?,
+            Ok(()) => {
+                if let Some(ref stream_ref) = self.moe_stream {
+                    if let Err(err) = stream_ref.borrow_mut().drain_pending_prefetch(&self.device) {
+                        if all_promoted {
+                            let _ = encoder.finish();
+                        } else {
+                            drop(encoder);
+                        }
+                        drop(guard);
+                        return Err(err);
+                    }
+                }
+                encoder.finish()?;
+                guard.disarm();
+            }
             Err(err) => {
-                let _ = encoder.finish();
+                if all_promoted {
+                    let _ = encoder.finish();
+                } else {
+                    drop(encoder);
+                }
+                drop(guard);
                 return Err(err);
             }
         }
@@ -2294,7 +3312,25 @@ impl MiniCpm5Model {
             self.ws.batch_lanes[0].write_range(0, &desc_bytes)?;
         }
 
-        let encoder = self.device.encode()?;
+        if let Some(ref stream_ref) = self.moe_stream {
+            if stream_ref.borrow().poisoned {
+                return Err(MiniCpm5ModelError::Io(
+                    "MoE stream state poisoned after failed GPU drain".into(),
+                ));
+            }
+        }
+        let all_promoted = self.is_fully_promoted_resident();
+        let encoder = if all_promoted {
+            self.device.encode()?
+        } else {
+            self.device.encode_plain()?
+        };
+        let mut guard = StreamForwardGuard::new(
+            (!all_promoted)
+                .then_some(self.moe_stream.as_ref())
+                .flatten(),
+            &self.device,
+        );
 
         let encode_result: Result<(), MiniCpm5ModelError> = (|| {
             // 1. Batched embedding gather -> ws.hidden [total_rows, h].
@@ -2453,7 +3489,14 @@ impl MiniCpm5Model {
                 } else {
                     None
                 };
-                input_norm_ready = self.encode_layer_mlp(&encoder, layer, total_rows, next_norm)?;
+                input_norm_ready = self.encode_layer_mlp(
+                    &encoder,
+                    layer_idx,
+                    layer,
+                    total_rows,
+                    next_norm,
+                    StepPhase::DecodeOrVerify,
+                )?;
             }
 
             // 3. Final RMSNorm + batched lm_head across ALL verify rows.
@@ -2482,9 +3525,28 @@ impl MiniCpm5Model {
         })();
 
         match encode_result {
-            Ok(()) => encoder.finish()?,
+            Ok(()) => {
+                if let Some(ref stream_ref) = self.moe_stream {
+                    if let Err(err) = stream_ref.borrow_mut().drain_pending_prefetch(&self.device) {
+                        if all_promoted {
+                            let _ = encoder.finish();
+                        } else {
+                            drop(encoder);
+                        }
+                        drop(guard);
+                        return Err(err);
+                    }
+                }
+                encoder.finish()?;
+                guard.disarm();
+            }
             Err(err) => {
-                let _ = encoder.finish();
+                if all_promoted {
+                    let _ = encoder.finish();
+                } else {
+                    drop(encoder);
+                }
+                drop(guard);
                 return Err(err);
             }
         }
@@ -3296,9 +4358,11 @@ impl MiniCpm5Model {
     fn encode_layer_mlp(
         &self,
         encoder: &Encoder<'_>,
+        model_layer: usize,
         layer: &crate::weights::MappedLayerWeights,
         rows: usize,
         next_norm_weight: Option<&Buffer>,
+        phase: StepPhase,
     ) -> Result<bool, MiniCpm5ModelError> {
         let h = self.config.hidden_size;
         let can_mxu =
@@ -3412,149 +4476,975 @@ impl MiniCpm5Model {
                 Ok(false)
             }
             MappedMlpWeights::Moe(moe) => {
-                let moe_ws = self.ws.moe_ws.as_ref().ok_or_else(|| {
-                    MiniCpm5ModelError::InvalidInput("missing MoE workspace".into())
-                })?;
+                if let Some(ref stream_ref) = self.moe_stream {
+                    let pool_index = stream_ref
+                        .borrow()
+                        .model_layer_to_pool
+                        .get(model_layer)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| {
+                            MiniCpm5ModelError::InvalidInput(format!(
+                                "missing MoE pool mapping for layer {model_layer}"
+                            ))
+                        })?;
+                    let is_promoted = {
+                        let mut st = stream_ref.borrow_mut();
+                        if let Some(pf) = st.pending_prefetch.take() {
+                            let pf_idx = pf.pool_index;
+                            let pf_loads = pf.loads;
+                            if let Err(err) = pf.submission.wait_until_completed() {
+                                st.caches[pf_idx].rollback_unverified_pairs(&pf_loads);
+                                #[cfg(test)]
+                                {
+                                    st.lookahead_rollbacks += 1;
+                                }
+                                return Err(MiniCpm5ModelError::Io(err.to_string()));
+                            }
+                            if let Err(err) = normalize_affine_meta_for_loads(
+                                &st.disk_index[pf_idx],
+                                st.pool.layer(pf_idx).expect("valid pool_index"),
+                                &st.meta_files,
+                                &pf_loads,
+                            ) {
+                                st.caches[pf_idx].rollback_unverified_pairs(&pf_loads);
+                                #[cfg(test)]
+                                {
+                                    st.lookahead_rollbacks += 1;
+                                }
+                                return Err(err);
+                            }
+                            st.verify_and_promote_layer(&self.device, pf_idx);
+                        }
+                        st.promoted_resident[pool_index]
+                    };
+                    if is_promoted {
+                        let st = stream_ref.borrow();
+                        let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                        let w13 = layer_pool.w13_split_view()?;
+                        let w2 = layer_pool.w2_view();
+                        let slot_count = layer_pool.slot_count();
+                        return self.encode_moe_resident_inner(
+                            encoder,
+                            layer,
+                            moe,
+                            rows,
+                            next_norm_weight,
+                            w13,
+                            w2,
+                            slot_count,
+                        );
+                    }
+                    return self.encode_moe_streamed_layer(
+                        encoder,
+                        model_layer,
+                        pool_index,
+                        layer,
+                        moe,
+                        rows,
+                        next_norm_weight,
+                        phase,
+                    );
+                }
+
                 let w13 = moe.split_w13()?;
                 let w2 = moe.down_proj.as_moe_w2();
-
-                // Single-token decode piggyback: when the shared expert is Q4G64
-                // with the same intermediate width as routed experts, fold it as
-                // slice `group.y == top_k` of routed `w13`/`w2`/`combine` directly
-                // (eliminating 2 standalone shared-expert dispatches per MoE layer).
-                let piggyback_shared =
-                    if rows == 1 && self.activation_format != ActivationFormat::Fp32 {
-                        moe.shared_experts
-                            .as_ref()
-                            .and_then(|s| as_shared_q4_p4(s, h, self.config.moe_intermediate_size))
-                            .filter(|&shared_w| {
-                                can_piggyback_moe_shared_q4_r1(
-                                    encoder,
-                                    w13,
-                                    w2,
-                                    shared_w,
-                                    moe_ws,
-                                    self.config.n_routed_experts,
-                                    self.config.num_experts_per_tok,
-                                    h,
-                                    self.config.moe_intermediate_size,
-                                )
-                            })
-                    } else {
-                        None
-                    };
-
-                // Compute post-attention RMSNorm (+ optional F16/I8 prep) and run
-                // standalone shared experts when not piggybacked into routed MoE,
-                // keeping `ws.norm_buf` intact for Router + Routed MoE.
-                let mut shared_done = piggyback_shared.is_some();
-                if piggyback_shared.is_some() {
-                    encode_rmsnorm(
-                        encoder,
-                        &self.ws.hidden,
-                        &layer.post_attention_layernorm,
-                        &self.ws.norm_buf,
-                        h,
-                        1,
-                        self.config.rms_norm_eps,
-                    )?;
-                } else if rows == 1 {
-                    if let Some(ref shared) = moe.shared_experts {
-                        if self.activation_format != ActivationFormat::Fp32
-                            && encoder.supports_q4_decode_g64()
-                        {
-                            encode_rmsnorm(
-                                encoder,
-                                &self.ws.hidden,
-                                &layer.post_attention_layernorm,
-                                &self.ws.norm_buf,
-                                h,
-                                1,
-                                self.config.rms_norm_eps,
-                            )?;
-                            if self.encode_q4_decode_g64_dense_swiglu_add(encoder, shared)? {
-                                shared_done = true;
-                            }
-                        }
-                    }
-                }
-                if !shared_done && can_mxu {
-                    if let Some(ref shared) = moe.shared_experts {
-                        let (si, _) = shared.gate_proj.shape();
-                        if si.is_multiple_of(64) {
-                            if let (Some(ref gu_mxu), Some(ref dn_mxu)) =
-                                (&shared.gate_up_mxu, &shared.down_mxu)
-                            {
-                                let use_w4a8 =
-                                    self.activation_format.uses_w4a8_prefill() && rows > 16;
-                                if rows == 1 || (rows <= 4 && si <= 1024) {
-                                    encode_rmsnorm(
-                                        encoder,
-                                        &self.ws.hidden,
-                                        &layer.post_attention_layernorm,
-                                        &self.ws.norm_buf,
-                                        h,
-                                        rows,
-                                        self.config.rms_norm_eps,
-                                    )?;
-                                } else if use_w4a8 {
-                                    encode_rmsnorm_to_i8_g64(
-                                        encoder,
-                                        rows,
-                                        h,
-                                        self.config.rms_norm_eps,
-                                        &self.ws.hidden,
-                                        &layer.post_attention_layernorm,
-                                        &self.ws.linear_w4a8_codes,
-                                        &self.ws.linear_w4a8_scales,
-                                        Some(&self.ws.norm_buf),
-                                    )?;
-                                } else {
-                                    encode_rmsnorm_to_f16_g64(
-                                        encoder,
-                                        rows,
-                                        h,
-                                        self.config.rms_norm_eps,
-                                        &self.ws.hidden,
-                                        &layer.post_attention_layernorm,
-                                        &self.ws.linear_act_scratch,
-                                        &self.ws.linear_w4a8_scales,
-                                        Some(&self.ws.norm_buf),
-                                    )?;
-                                }
-                                self.encode_mxu_dense_swiglu_add(
-                                    encoder, gu_mxu, dn_mxu, si, rows, use_w4a8,
-                                )?;
-                                shared_done = true;
-                            }
-                        }
-                    }
-                }
-                if !shared_done {
-                    encode_rmsnorm(
-                        encoder,
-                        &self.ws.hidden,
-                        &layer.post_attention_layernorm,
-                        &self.ws.norm_buf,
-                        h,
-                        rows,
-                        self.config.rms_norm_eps,
-                    )?;
-                }
-
-                // Router logits: `[rows, n_routed_experts]`.
-                self.encode_linear_proj(
+                self.encode_moe_resident_inner(
                     encoder,
-                    &moe.router_weight,
+                    layer,
+                    moe,
+                    rows,
+                    next_norm_weight,
+                    w13,
+                    w2,
+                    self.config.n_routed_experts,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_moe_resident_inner(
+        &self,
+        encoder: &Encoder<'_>,
+        layer: &crate::weights::MappedLayerWeights,
+        moe: &crate::weights::MappedMoeWeights,
+        rows: usize,
+        next_norm_weight: Option<&Buffer>,
+        w13: MoeW13Weights<'_>,
+        w2: MoeExpertWeights<'_>,
+        expert_count: usize,
+    ) -> Result<bool, MiniCpm5ModelError> {
+        let h = self.config.hidden_size;
+        let can_mxu =
+            self.activation_format != ActivationFormat::Fp32 && encoder.supports_w4a8_mxu();
+        let moe_ws_ref = self
+            .ws
+            .moe_ws
+            .as_ref()
+            .ok_or_else(|| MiniCpm5ModelError::InvalidInput("missing MoE workspace".into()))?;
+        let moe_ws = moe_ws_ref.borrow();
+
+        // Single-token decode piggyback: when the shared expert is Q4G64
+        // with the same intermediate width as routed experts, fold it as
+        // slice `group.y == top_k` of routed `w13`/`w2`/`combine` directly
+        // (eliminating 2 standalone shared-expert dispatches per MoE layer).
+        let piggyback_shared = if rows == 1 && self.activation_format != ActivationFormat::Fp32 {
+            moe.shared_experts
+                .as_ref()
+                .and_then(|s| as_shared_q4_p4(s, h, self.config.moe_intermediate_size))
+                .filter(|&shared_w| {
+                    can_piggyback_moe_shared_q4_r1(
+                        encoder,
+                        w13,
+                        w2,
+                        shared_w,
+                        &moe_ws,
+                        expert_count,
+                        self.config.num_experts_per_tok,
+                        h,
+                        self.config.moe_intermediate_size,
+                    )
+                })
+        } else {
+            None
+        };
+
+        // Compute post-attention RMSNorm (+ optional F16/I8 prep) and run
+        // standalone shared experts when not piggybacked into routed MoE,
+        // keeping `ws.norm_buf` intact for Router + Routed MoE.
+        let mut shared_done = piggyback_shared.is_some();
+        if piggyback_shared.is_some() {
+            encode_rmsnorm(
+                encoder,
+                &self.ws.hidden,
+                &layer.post_attention_layernorm,
+                &self.ws.norm_buf,
+                h,
+                1,
+                self.config.rms_norm_eps,
+            )?;
+        } else {
+            shared_done = self.encode_shared_expert_fast(
+                encoder,
+                layer,
+                moe.shared_experts.as_ref(),
+                rows,
+                can_mxu,
+            )?;
+        }
+        if !shared_done {
+            encode_rmsnorm(
+                encoder,
+                &self.ws.hidden,
+                &layer.post_attention_layernorm,
+                &self.ws.norm_buf,
+                h,
+                rows,
+                self.config.rms_norm_eps,
+            )?;
+        }
+
+        // Router logits: `[rows, n_routed_experts]`.
+        self.encode_linear_proj(
+            encoder,
+            &moe.router_weight,
+            rows,
+            &self.ws.norm_buf,
+            &self.ws.router_logits,
+        )?;
+
+        // Fuse routed MoE top-k combine directly into `ws.hidden`
+        // (`hidden += sum(expert_y)`), and when `next_norm_weight` is provided
+        // (and no trailing fallback shared-expert pass remains) also fuse the
+        // subsequent layer/final RMSNorm into `ws.norm_buf`!
+        let can_fuse_next_norm = shared_done || moe.shared_experts.is_none();
+        let (epilogue, fused_next_norm) = match next_norm_weight.filter(|_| can_fuse_next_norm) {
+            Some(w) => (
+                MoeCombineEpilogue::ResidualAddRmsNorm {
+                    residual: &self.ws.hidden,
+                    weight: w,
+                    norm_out: &self.ws.norm_buf,
+                    eps: self.config.rms_norm_eps,
+                },
+                true,
+            ),
+            None => (MoeCombineEpilogue::ResidualAdd(&self.ws.hidden), false),
+        };
+        let both_q4 = w13_is_q4(w13) && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. });
+        let min_w4a8_moe_batch = if h >= 512 { 128 } else { 16 };
+        let can_tensor_shape = both_q4
+            && encoder.supports_split_moe()
+            && self.config.moe_intermediate_size.is_multiple_of(64)
+            && h.is_multiple_of(64);
+        let use_w4a8_moe = self.activation_format.uses_w4a8_prefill()
+            && rows >= min_w4a8_moe_batch
+            && can_tensor_shape
+            && encoder.supports_w4a8_tensor_matmul()
+            && self.ws.moe_tensor_scratch.is_some();
+        let use_fp16_tensor_moe = self.activation_format != ActivationFormat::Fp32
+            && can_tensor_shape
+            && self.ws.moe_tensor_scratch.is_some();
+
+        let max_indirect_gemv_rows = if use_fp16_tensor_moe {
+            8
+        } else {
+            MAX_MOE_INDIRECT_GEMV_TOKENS
+        };
+        if let Some(shared_w) = piggyback_shared {
+            encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
+                encoder,
+                &self.ws.router_logits,
+                Some(&moe.e_score_correction_bias),
+                MoeScoringKind::Sigmoid,
+                self.config.routed_scaling_factor,
+                self.config.norm_topk_prob,
+                &self.ws.norm_buf,
+                w13,
+                w2,
+                shared_w,
+                &moe_ws,
+                expert_count,
+                self.config.num_experts_per_tok,
+                h,
+                self.config.moe_intermediate_size,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else if rows <= max_indirect_gemv_rows {
+            encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                encoder,
+                &self.ws.router_logits,
+                Some(&moe.e_score_correction_bias),
+                MoeScoringKind::Sigmoid,
+                self.config.routed_scaling_factor,
+                self.config.norm_topk_prob,
+                &self.ws.norm_buf,
+                w13,
+                w2,
+                &moe_ws,
+                rows,
+                expert_count,
+                self.config.num_experts_per_tok,
+                h,
+                self.config.moe_intermediate_size,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else if use_w4a8_moe {
+            let tensor_scratch = self
+                .ws
+                .moe_tensor_scratch
+                .as_ref()
+                .expect("checked moe_tensor_scratch");
+            encode_moe_route_topk(
+                encoder,
+                &self.ws.router_logits,
+                Some(&moe.e_score_correction_bias),
+                &moe_ws.topk_ids,
+                &moe_ws.topk_weights,
+                rows,
+                expert_count,
+                self.config.num_experts_per_tok,
+                MoeScoringKind::Sigmoid,
+                self.config.routed_scaling_factor,
+                self.config.norm_topk_prob,
+            )?;
+            encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                encoder,
+                &self.ws.norm_buf,
+                w13,
+                w2,
+                &moe_ws,
+                tensor_scratch,
+                rows,
+                expert_count,
+                self.config.num_experts_per_tok,
+                h,
+                self.config.moe_intermediate_size,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else if use_fp16_tensor_moe {
+            let tensor_scratch = self
+                .ws
+                .moe_tensor_scratch
+                .as_ref()
+                .expect("checked moe_tensor_scratch");
+            encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                encoder,
+                &self.ws.router_logits,
+                Some(&moe.e_score_correction_bias),
+                MoeScoringKind::Sigmoid,
+                self.config.routed_scaling_factor,
+                self.config.norm_topk_prob,
+                &self.ws.norm_buf,
+                None,
+                w13,
+                w2,
+                &moe_ws,
+                tensor_scratch,
+                rows,
+                expert_count,
+                self.config.num_experts_per_tok,
+                h,
+                self.config.moe_intermediate_size,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        } else {
+            encode_moe_route_topk(
+                encoder,
+                &self.ws.router_logits,
+                Some(&moe.e_score_correction_bias),
+                &moe_ws.topk_ids,
+                &moe_ws.topk_weights,
+                rows,
+                expert_count,
+                self.config.num_experts_per_tok,
+                MoeScoringKind::Sigmoid,
+                self.config.routed_scaling_factor,
+                self.config.norm_topk_prob,
+            )?;
+            encode_moe_bucketed_gemm_w13_with_epilogue(
+                encoder,
+                &self.ws.norm_buf,
+                w13,
+                w2,
+                &moe_ws,
+                rows,
+                expert_count,
+                self.config.num_experts_per_tok,
+                h,
+                self.config.moe_intermediate_size,
+                MoeActivationKind::SwiGlu,
+                epilogue,
+            )?;
+        }
+
+        // Fallback shared expert when fast Q4G64/MXU path was ineligible.
+        if !shared_done {
+            if let Some(ref shared) = moe.shared_experts {
+                self.encode_dense_swiglu(
+                    encoder,
+                    shared,
                     rows,
                     &self.ws.norm_buf,
-                    &self.ws.router_logits,
+                    &self.ws.shared_out,
                 )?;
+                encode_add(
+                    encoder,
+                    &self.ws.hidden,
+                    &self.ws.shared_out,
+                    &self.ws.hidden,
+                    rows * h,
+                )?;
+            }
+        }
+        Ok(fused_next_norm)
+    }
 
-                // Fuse routed MoE top-k combine directly into `ws.hidden`
-                // (`hidden += sum(expert_y)`), and when `next_norm_weight` is provided
-                // (and no trailing fallback shared-expert pass remains) also fuse the
-                // subsequent layer/final RMSNorm into `ws.norm_buf`!
+    fn encode_shared_expert_fast(
+        &self,
+        encoder: &Encoder<'_>,
+        layer: &crate::weights::MappedLayerWeights,
+        shared_opt: Option<&MappedDenseMlpWeights>,
+        rows: usize,
+        can_mxu: bool,
+    ) -> Result<bool, GpuError> {
+        let h = self.config.hidden_size;
+        let Some(shared) = shared_opt else {
+            return Ok(false);
+        };
+        if rows == 1
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_q4_decode_g64()
+        {
+            encode_rmsnorm(
+                encoder,
+                &self.ws.hidden,
+                &layer.post_attention_layernorm,
+                &self.ws.norm_buf,
+                h,
+                1,
+                self.config.rms_norm_eps,
+            )?;
+            if self.encode_q4_decode_g64_dense_swiglu_add(encoder, shared)? {
+                return Ok(true);
+            }
+        }
+        if can_mxu {
+            let (si, _) = shared.gate_proj.shape();
+            if si.is_multiple_of(64) {
+                if let (Some(ref gu_mxu), Some(ref dn_mxu)) =
+                    (&shared.gate_up_mxu, &shared.down_mxu)
+                {
+                    let use_w4a8 = self.activation_format.uses_w4a8_prefill() && rows > 16;
+                    if rows == 1 || (rows <= 4 && si <= 1024) {
+                        encode_rmsnorm(
+                            encoder,
+                            &self.ws.hidden,
+                            &layer.post_attention_layernorm,
+                            &self.ws.norm_buf,
+                            h,
+                            rows,
+                            self.config.rms_norm_eps,
+                        )?;
+                    } else if use_w4a8 {
+                        encode_rmsnorm_to_i8_g64(
+                            encoder,
+                            rows,
+                            h,
+                            self.config.rms_norm_eps,
+                            &self.ws.hidden,
+                            &layer.post_attention_layernorm,
+                            &self.ws.linear_w4a8_codes,
+                            &self.ws.linear_w4a8_scales,
+                            Some(&self.ws.norm_buf),
+                        )?;
+                    } else {
+                        encode_rmsnorm_to_f16_g64(
+                            encoder,
+                            rows,
+                            h,
+                            self.config.rms_norm_eps,
+                            &self.ws.hidden,
+                            &layer.post_attention_layernorm,
+                            &self.ws.linear_act_scratch,
+                            &self.ws.linear_w4a8_scales,
+                            Some(&self.ws.norm_buf),
+                        )?;
+                    }
+                    self.encode_mxu_dense_swiglu_add(encoder, gu_mxu, dn_mxu, si, rows, use_w4a8)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_moe_wave_dispatch(
+        &self,
+        encoder: &Encoder<'_>,
+        wave_topk_buf: &Buffer,
+        w13: MoeW13Weights<'_>,
+        w2: MoeExpertWeights<'_>,
+        moe_ws: &MoeGroupedWorkspace,
+        rows: usize,
+        slot_count: usize,
+        wave_assign: usize,
+        use_w4a8_moe: bool,
+        use_fp16_tensor_moe: bool,
+        max_indirect_gemv_rows: usize,
+    ) -> Result<bool, GpuError> {
+        let h = self.config.hidden_size;
+        let top_k = self.config.num_experts_per_tok;
+        let moe_inter = self.config.moe_intermediate_size;
+        if rows <= max_indirect_gemv_rows {
+            encode_moe_indirect_gemv_w13_wave(
+                encoder,
+                wave_topk_buf,
+                &self.ws.norm_buf,
+                w13,
+                w2,
+                moe_ws,
+                rows,
+                slot_count,
+                top_k,
+                wave_assign,
+                h,
+                moe_inter,
+                MoeActivationKind::SwiGlu,
+            )
+        } else if use_w4a8_moe {
+            let tensor_scratch = self
+                .ws
+                .moe_tensor_scratch
+                .as_ref()
+                .expect("checked moe_tensor_scratch");
+            encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
+                encoder,
+                wave_topk_buf,
+                &self.ws.norm_buf,
+                w13,
+                w2,
+                moe_ws,
+                tensor_scratch,
+                rows,
+                slot_count,
+                top_k,
+                wave_assign,
+                h,
+                moe_inter,
+                MoeActivationKind::SwiGlu,
+            )
+        } else if use_fp16_tensor_moe {
+            let tensor_scratch = self
+                .ws
+                .moe_tensor_scratch
+                .as_ref()
+                .expect("checked moe_tensor_scratch");
+            encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+                encoder,
+                wave_topk_buf,
+                &self.ws.norm_buf,
+                None,
+                w13,
+                w2,
+                moe_ws,
+                tensor_scratch,
+                rows,
+                slot_count,
+                top_k,
+                wave_assign,
+                h,
+                moe_inter,
+                MoeActivationKind::SwiGlu,
+            )
+        } else {
+            encode_moe_bucketed_gemm_w13_wave(
+                encoder,
+                wave_topk_buf,
+                &self.ws.norm_buf,
+                w13,
+                w2,
+                moe_ws,
+                rows,
+                slot_count,
+                top_k,
+                wave_assign,
+                h,
+                moe_inter,
+                MoeActivationKind::SwiGlu,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_moe_streamed_layer(
+        &self,
+        encoder: &Encoder<'_>,
+        model_layer: usize,
+        pool_index: usize,
+        layer: &crate::weights::MappedLayerWeights,
+        moe: &crate::weights::MappedMoeWeights,
+        rows: usize,
+        next_norm_weight: Option<&Buffer>,
+        phase: StepPhase,
+    ) -> Result<bool, MiniCpm5ModelError> {
+        let h = self.config.hidden_size;
+        let top_k = self.config.num_experts_per_tok;
+        let num_experts = self.config.n_routed_experts;
+        let moe_inter = self.config.moe_intermediate_size;
+        let total_assign = rows * top_k;
+        let can_mxu =
+            self.activation_format != ActivationFormat::Fp32 && encoder.supports_w4a8_mxu();
+        let stream_ref = self.moe_stream.as_ref().expect("streamed state present");
+        let moe_ws_ref = self
+            .ws
+            .moe_ws
+            .as_ref()
+            .ok_or_else(|| MiniCpm5ModelError::InvalidInput("missing MoE workspace".into()))?;
+
+        // 1. Compute post-attention RMSNorm + Layer l router logits & top-k.
+        encode_rmsnorm(
+            encoder,
+            &self.ws.hidden,
+            &layer.post_attention_layernorm,
+            &self.ws.norm_buf,
+            h,
+            rows,
+            self.config.rms_norm_eps,
+        )?;
+        self.encode_linear_proj(
+            encoder,
+            &moe.router_weight,
+            rows,
+            &self.ws.norm_buf,
+            &self.ws.router_logits,
+        )?;
+        {
+            let moe_ws = moe_ws_ref.borrow();
+            encode_moe_route_topk(
+                encoder,
+                &self.ws.router_logits,
+                Some(&moe.e_score_correction_bias),
+                &moe_ws.topk_ids,
+                &moe_ws.topk_weights,
+                rows,
+                num_experts,
+                top_k,
+                MoeScoringKind::Sigmoid,
+                self.config.routed_scaling_factor,
+                self.config.norm_topk_prob,
+            )?;
+        }
+
+        // 2. Opportunistic L -> L+1 prefill router lookahead inside Layer l's router flush.
+        let mut lookahead_target: Option<usize> = None;
+        {
+            let mut st = stream_ref.borrow_mut();
+            let next_pool_opt = st
+                .model_layer_to_pool
+                .get(model_layer + 1)
+                .copied()
+                .flatten();
+            let eligible = rows > MAX_MOE_INDIRECT_GEMV_TOKENS
+                && !st.is_pread
+                && st.lookahead_enabled()
+                && st.pending_prefetch.is_none()
+                && matches!(
+                    phase,
+                    StepPhase::IntermediatePrefillScan | StepPhase::FinalPrefillChunk
+                )
+                && next_pool_opt
+                    .is_some_and(|n| n != pool_index && !st.caches[n].is_fully_resident());
+            if eligible {
+                let next_pool_idx = next_pool_opt.expect("checked Some");
+                if let MappedMlpWeights::Moe(ref next_moe) =
+                    self.weights.layers[model_layer + 1].mlp
+                {
+                    let (la_logits, la_ids, la_weights) = st
+                        .stream_ws
+                        .ensure_lookahead_scratch(&self.device, num_experts)?;
+                    self.encode_linear_proj(
+                        encoder,
+                        &next_moe.router_weight,
+                        rows,
+                        &self.ws.norm_buf,
+                        la_logits,
+                    )?;
+                    encode_moe_route_topk(
+                        encoder,
+                        la_logits,
+                        Some(&next_moe.e_score_correction_bias),
+                        la_ids,
+                        la_weights,
+                        rows,
+                        num_experts,
+                        top_k,
+                        MoeScoringKind::Sigmoid,
+                        self.config.routed_scaling_factor,
+                        self.config.norm_topk_prob,
+                    )?;
+                    lookahead_target = Some(next_pool_idx);
+                }
+            }
+        }
+
+        // 3. Flush router (+ optional lookahead router) once and advance completed epochs.
+        let router_epoch = {
+            let mut st = stream_ref.borrow_mut();
+            let ep = st.pool.fence_mut().next_epoch();
+            st.pool.fence().signal_gpu_epoch(encoder, ep)?;
+            ep
+        };
+        let _ = router_epoch;
+        let flush_start = Instant::now();
+        encoder.flush_and_wait()?;
+        let router_flush_elapsed = flush_start.elapsed().as_secs_f64();
+
+        let mut st = stream_ref.borrow_mut();
+        if rows > MAX_MOE_INDIRECT_GEMV_TOKENS && pool_index > 0 {
+            st.record_gpu_wave_time(router_flush_elapsed);
+        }
+        st.advance_all_completed_epochs();
+
+        // Read Layer l routed expert IDs.
+        let raw_topk = moe_ws_ref
+            .borrow()
+            .topk_ids
+            .read_range(0, total_assign * 4)?;
+        st.topk_scratch.clear();
+        for &c in raw_topk.as_chunks::<4>().0 {
+            st.topk_scratch.push(u32::from_le_bytes(c));
+        }
+
+        // Plan execution waves for Layer l.
+        let wave_base_epoch = st.pool.fence_mut().next_epoch();
+        let waves = {
+            let st_ref = &mut *st;
+            st_ref.caches[pool_index].plan_step_waves_with_phase(
+                &st_ref.topk_scratch[..total_assign],
+                rows,
+                top_k,
+                wave_base_epoch,
+                phase,
+            )?
+        };
+        for _ in 1..waves.len() {
+            let _ = st.pool.fence_mut().next_epoch();
+        }
+        #[cfg(test)]
+        {
+            st.last_wave_count = waves.len();
+        }
+        if waves.is_empty() {
+            return Ok(false);
+        }
+
+        let slot_count = st
+            .pool
+            .layer(pool_index)
+            .expect("valid pool_index")
+            .slot_count();
+        let (both_q4, min_w4a8_moe_batch) = {
+            let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+            let w13_q4 = w13_is_q4(layer_pool.w13_split_view()?);
+            let w2_q4 = matches!(
+                layer_pool.w2_view(),
+                MoeExpertWeights::Affine { bits: 4, .. }
+            );
+            (w13_q4 && w2_q4, if h >= 512 { 128 } else { 16 })
+        };
+        let can_tensor_shape = both_q4
+            && encoder.supports_split_moe()
+            && moe_inter.is_multiple_of(64)
+            && h.is_multiple_of(64);
+        let use_w4a8_moe = self.activation_format.uses_w4a8_prefill()
+            && rows >= min_w4a8_moe_batch
+            && can_tensor_shape
+            && encoder.supports_w4a8_tensor_matmul()
+            && self.ws.moe_tensor_scratch.is_some();
+        let use_fp16_tensor_moe = self.activation_format != ActivationFormat::Fp32
+            && can_tensor_shape
+            && self.ws.moe_tensor_scratch.is_some();
+        let max_indirect_gemv_rows = if use_fp16_tensor_moe {
+            8
+        } else {
+            MAX_MOE_INDIRECT_GEMV_TOKENS
+        };
+
+        // Helper closure: launch speculative L -> L+1 lookahead DMA into unpinned
+        // Probation slots while Layer l executes (skipped when tail loads compete for NVMe).
+        let launch_lookahead = |st: &mut MiniCpm5MoeStreamState| -> Result<(), MiniCpm5ModelError> {
+            let Some(next_pool_idx) = lookahead_target else {
+                return Ok(());
+            };
+            if st.pending_prefetch.is_some() || st.caches[next_pool_idx].is_fully_resident() {
+                return Ok(());
+            }
+            let Some((_, la_ids, _)) = st.stream_ws.lookahead_buffers() else {
+                return Ok(());
+            };
+            let raw_la = la_ids.read_range(0, total_assign * 4)?;
+            st.lookahead_topk_scratch.clear();
+            let mut counts = vec![0usize; num_experts];
+            for &c in raw_la.as_chunks::<4>().0 {
+                let eid = u32::from_le_bytes(c);
+                st.lookahead_topk_scratch.push(eid);
+                if (eid as usize) < num_experts {
+                    counts[eid as usize] += 1;
+                }
+            }
+            let mut ranked: Vec<(usize, u32)> = counts
+                .into_iter()
+                .enumerate()
+                .filter_map(|(eid, cnt)| (cnt > 0).then_some((cnt, eid as u32)))
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let candidates: Vec<u32> = ranked.into_iter().map(|(_, eid)| eid).collect();
+
+            let next_slot_count = st.caches[next_pool_idx].slot_count();
+            let next_pinned = st.caches[next_pool_idx].pinned_slot_count();
+            let unpinned_prob = next_slot_count.saturating_sub(next_pinned);
+            let next_b = st.disk_index[next_pool_idx].bytes_per_expert.max(1);
+            let k_prefetch = if st.gpu_wave_ewma_secs > 0.0 {
+                let shadow = ((st.gpu_wave_ewma_secs * ASSUMED_NVME_BANDWIDTH_BYTES_PER_SEC)
+                    / (next_b as f64))
+                    .floor() as usize;
+                shadow.min(unpinned_prob)
+            } else {
+                unpinned_prob.min(top_k)
+            };
+            let claim = st.caches[next_pool_idx].claim_lookahead_probation(&candidates, k_prefetch);
+            if claim.loads.is_empty() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            let inject_la_fault = if st.fault_next_lookahead_io {
+                st.fault_next_lookahead_io = false;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(test))]
+            let inject_la_fault = false;
+
+            if inject_la_fault {
+                st.caches[next_pool_idx].rollback_unverified_pairs(&claim.loads);
+                #[cfg(test)]
+                {
+                    st.lookahead_rollbacks += 1;
+                }
+                return Ok(());
+            }
+            let next_pool = st.pool.layer(next_pool_idx).expect("valid pool_index");
+            if let Ok(ops) =
+                build_loads_dma_ops(&st.disk_index[next_pool_idx], next_pool, &claim.loads)
+            {
+                match st.transport.submit_batch(&ops, None, None) {
+                    Ok(sub) => {
+                        #[cfg(test)]
+                        {
+                            st.lookahead_submissions += 1;
+                        }
+                        st.pending_prefetch = Some(PendingPrefetch {
+                            pool_index: next_pool_idx,
+                            loads: claim.loads,
+                            submission: sub,
+                        });
+                    }
+                    Err(_) => {
+                        st.caches[next_pool_idx].rollback_unverified_pairs(&claim.loads);
+                        #[cfg(test)]
+                        {
+                            st.lookahead_rollbacks += 1;
+                        }
+                    }
+                }
+            } else {
+                st.caches[next_pool_idx].rollback_unverified_pairs(&claim.loads);
+            }
+            Ok(())
+        };
+
+        // 4. 100%-hit single-wave fast path (including disjoint Identity-Slot tail completion):
+        //    every expert in `waves[0].active_pairs` is already resident; any entries in
+        //    `waves[0].loads` are strictly unused piggybacked tail experts overlapping Wave 0.
+        let is_100pct_hit = waves.len() == 1
+            && waves[0].loads.iter().all(|&(load_eid, _)| {
+                !waves[0]
+                    .active_pairs
+                    .iter()
+                    .any(|&(act_eid, _)| act_eid == load_eid)
+            });
+        if is_100pct_hit {
+            let tail_loads = &waves[0].loads;
+            let tail_io_sub = if !tail_loads.is_empty() && !st.is_pread {
+                let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                let ops =
+                    match build_loads_dma_ops(&st.disk_index[pool_index], layer_pool, tail_loads) {
+                        Ok(ops) => ops,
+                        Err(err) => {
+                            st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                            return Err(err);
+                        }
+                    };
+                let wait_fence = if waves[0].requires_fence_before_load {
+                    st.pool.fence().io_wait_fence(waves[0].wait_epoch)
+                } else {
+                    None
+                };
+                match st.transport.submit_batch(&ops, wait_fence, None) {
+                    Ok(sub) => Some(InFlightIoGuard::new(sub)),
+                    Err(err) => {
+                        st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                None
+            };
+
+            if tail_loads.is_empty() {
+                if let Err(err) = launch_lookahead(&mut st) {
+                    drop(tail_io_sub);
+                    return Err(err);
+                }
+            }
+
+            let wave0_res: Result<bool, MiniCpm5ModelError> = (|| {
+                let (slot_ids, wave_assign) =
+                    waves[0].remap_topk_ids(&st.topk_scratch[..total_assign], num_experts);
+                if slot_ids.len() != total_assign
+                    || wave_assign != total_assign
+                    || slot_ids.contains(&SLOT_ABSENT)
+                {
+                    return Err(MiniCpm5ModelError::InvalidInput(
+                        "100%-hit wave remap produced absent slot".into(),
+                    ));
+                }
+
+                // 4a. M == 1 Q4G64 shared-expert piggyback (CPU-preplanned metadata).
+                if rows == 1 && self.activation_format != ActivationFormat::Fp32 {
+                    let maybe_shared = moe
+                        .shared_experts
+                        .as_ref()
+                        .and_then(|s| as_shared_q4_p4(s, h, moe_inter));
+                    if let Some(shared_w) = maybe_shared {
+                        let can_piggy = {
+                            let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                            let w13 = layer_pool.w13_split_view()?;
+                            let w2 = layer_pool.w2_view();
+                            let moe_ws = moe_ws_ref.borrow();
+                            can_piggyback_moe_shared_q4_r1(
+                                encoder, w13, w2, shared_w, &moe_ws, slot_count, top_k, h,
+                                moe_inter,
+                            )
+                        };
+                        if can_piggy && slot_ids.len() == top_k && !slot_ids.contains(&SLOT_ABSENT)
+                        {
+                            let raw_w =
+                                moe_ws_ref.borrow().topk_weights.read_range(0, top_k * 4)?;
+                            st.topk_weights_scratch.clear();
+                            for &c in raw_w.as_chunks::<4>().0 {
+                                st.topk_weights_scratch.push(f32::from_le_bytes(c));
+                            }
+                            let (epilogue, fused_next_norm) = match next_norm_weight {
+                                Some(w) => (
+                                    MoeCombineEpilogue::ResidualAddRmsNorm {
+                                        residual: &self.ws.hidden,
+                                        weight: w,
+                                        norm_out: &self.ws.norm_buf,
+                                        eps: self.config.rms_norm_eps,
+                                    },
+                                    true,
+                                ),
+                                None => (MoeCombineEpilogue::ResidualAdd(&self.ws.hidden), false),
+                            };
+                            let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                            let w13 = layer_pool.w13_split_view()?;
+                            let w2 = layer_pool.w2_view();
+                            let mut moe_ws_mut = moe_ws_ref.borrow_mut();
+                            encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                                encoder,
+                                &self.ws.norm_buf,
+                                w13,
+                                w2,
+                                shared_w,
+                                &mut moe_ws_mut,
+                                &slot_ids,
+                                &st.topk_weights_scratch[..top_k],
+                                None,
+                                slot_count,
+                                top_k,
+                                h,
+                                moe_inter,
+                                MoeActivationKind::SwiGlu,
+                                Some(epilogue),
+                            )?;
+                            st.pool
+                                .fence()
+                                .signal_gpu_epoch(encoder, waves[0].wave_epoch)?;
+                            #[cfg(test)]
+                            {
+                                st.preplanned_shared_r1_hits += 1;
+                            }
+                            return Ok(fused_next_norm);
+                        }
+                    }
+                }
+
+                // 4b. General 100%-hit single wave (zero scatter, zero separate combine).
+                let shared_done = self.encode_shared_expert_fast(
+                    encoder,
+                    layer,
+                    moe.shared_experts.as_ref(),
+                    rows,
+                    can_mxu,
+                )?;
                 let can_fuse_next_norm = shared_done || moe.shared_experts.is_none();
                 let (epilogue, fused_next_norm) =
                     match next_norm_weight.filter(|_| can_fuse_next_norm) {
@@ -3569,174 +5459,95 @@ impl MiniCpm5Model {
                         ),
                         None => (MoeCombineEpilogue::ResidualAdd(&self.ws.hidden), false),
                     };
-                let both_q4 = matches!(
-                    (&moe.gate_proj, &moe.down_proj),
-                    (
-                        crate::weights::GpuExpertLinear3d::Affine {
-                            bits: crate::weights::QuantBits::Q4,
-                            ..
-                        },
-                        crate::weights::GpuExpertLinear3d::Affine {
-                            bits: crate::weights::QuantBits::Q4,
-                            ..
-                        }
-                    )
-                );
-                let min_w4a8_moe_batch = if h >= 512 { 128 } else { 16 };
-                let can_tensor_shape = both_q4
-                    && encoder.supports_split_moe()
-                    && self.config.moe_intermediate_size.is_multiple_of(64)
-                    && h.is_multiple_of(64);
-                let use_w4a8_moe = self.activation_format.uses_w4a8_prefill()
-                    && rows >= min_w4a8_moe_batch
-                    && can_tensor_shape
-                    && encoder.supports_w4a8_tensor_matmul()
-                    && self.ws.moe_tensor_scratch.is_some();
-                let use_fp16_tensor_moe = self.activation_format != ActivationFormat::Fp32
-                    && can_tensor_shape
-                    && self.ws.moe_tensor_scratch.is_some();
-
-                // For Apple10+ Q4 TensorOps MoE (`use_fp16_tensor_moe`), route
-                // `rows = 9..=32` directly to `only_m16` (`SK4_M16` with
-                // Sigmoid + `e_score_correction_bias`) instead of falling back
-                // to slower `C2_R16`/`HW2_R16` indirect GEMV above `rows = 8`.
-                let max_indirect_gemv_rows = if use_fp16_tensor_moe {
-                    8
-                } else {
-                    MAX_MOE_INDIRECT_GEMV_TOKENS
-                };
-                if let Some(shared_w) = piggyback_shared {
-                    encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
-                        encoder,
-                        &self.ws.router_logits,
-                        Some(&moe.e_score_correction_bias),
-                        MoeScoringKind::Sigmoid,
-                        self.config.routed_scaling_factor,
-                        self.config.norm_topk_prob,
-                        &self.ws.norm_buf,
-                        w13,
-                        w2,
-                        shared_w,
-                        moe_ws,
-                        self.config.n_routed_experts,
-                        self.config.num_experts_per_tok,
-                        h,
-                        self.config.moe_intermediate_size,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else if rows <= max_indirect_gemv_rows {
-                    encode_moe_route_and_indirect_gemv_w13_with_epilogue(
-                        encoder,
-                        &self.ws.router_logits,
-                        Some(&moe.e_score_correction_bias),
-                        MoeScoringKind::Sigmoid,
-                        self.config.routed_scaling_factor,
-                        self.config.norm_topk_prob,
-                        &self.ws.norm_buf,
-                        w13,
-                        w2,
-                        moe_ws,
-                        rows,
-                        self.config.n_routed_experts,
-                        self.config.num_experts_per_tok,
-                        h,
-                        self.config.moe_intermediate_size,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else if use_w4a8_moe {
-                    let tensor_scratch = self
-                        .ws
-                        .moe_tensor_scratch
-                        .as_ref()
-                        .expect("checked moe_tensor_scratch");
-                    encode_moe_route_topk(
-                        encoder,
-                        &self.ws.router_logits,
-                        Some(&moe.e_score_correction_bias),
-                        &moe_ws.topk_ids,
-                        &moe_ws.topk_weights,
-                        rows,
-                        self.config.n_routed_experts,
-                        self.config.num_experts_per_tok,
-                        MoeScoringKind::Sigmoid,
-                        self.config.routed_scaling_factor,
-                        self.config.norm_topk_prob,
-                    )?;
-                    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
-                        encoder,
-                        &self.ws.norm_buf,
-                        w13,
-                        w2,
-                        moe_ws,
-                        tensor_scratch,
-                        rows,
-                        self.config.n_routed_experts,
-                        self.config.num_experts_per_tok,
-                        h,
-                        self.config.moe_intermediate_size,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else if use_fp16_tensor_moe {
-                    let tensor_scratch = self
-                        .ws
-                        .moe_tensor_scratch
-                        .as_ref()
-                        .expect("checked moe_tensor_scratch");
-                    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
-                        encoder,
-                        &self.ws.router_logits,
-                        Some(&moe.e_score_correction_bias),
-                        MoeScoringKind::Sigmoid,
-                        self.config.routed_scaling_factor,
-                        self.config.norm_topk_prob,
-                        &self.ws.norm_buf,
-                        None,
-                        w13,
-                        w2,
-                        moe_ws,
-                        tensor_scratch,
-                        rows,
-                        self.config.n_routed_experts,
-                        self.config.num_experts_per_tok,
-                        h,
-                        self.config.moe_intermediate_size,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
-                } else {
-                    encode_moe_route_topk(
-                        encoder,
-                        &self.ws.router_logits,
-                        Some(&moe.e_score_correction_bias),
-                        &moe_ws.topk_ids,
-                        &moe_ws.topk_weights,
-                        rows,
-                        self.config.n_routed_experts,
-                        self.config.num_experts_per_tok,
-                        MoeScoringKind::Sigmoid,
-                        self.config.routed_scaling_factor,
-                        self.config.norm_topk_prob,
-                    )?;
-                    encode_moe_bucketed_gemm_w13_with_epilogue(
-                        encoder,
-                        &self.ws.norm_buf,
-                        w13,
-                        w2,
-                        moe_ws,
-                        rows,
-                        self.config.n_routed_experts,
-                        self.config.num_experts_per_tok,
-                        h,
-                        self.config.moe_intermediate_size,
-                        MoeActivationKind::SwiGlu,
-                        epilogue,
-                    )?;
+                {
+                    let mut topk_buf = moe_ws_ref.borrow().topk_ids.clone();
+                    let mut slot_bytes = Vec::with_capacity(slot_ids.len() * 4);
+                    for &sid in &slot_ids {
+                        slot_bytes.extend_from_slice(&sid.to_le_bytes());
+                    }
+                    topk_buf.write_range(0, &slot_bytes)?;
+                    let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                    let w13 = layer_pool.w13_split_view()?;
+                    let w2 = layer_pool.w2_view();
+                    let moe_ws = moe_ws_ref.borrow();
+                    if rows <= max_indirect_gemv_rows {
+                        encode_moe_indirect_gemv_w13_with_epilogue(
+                            encoder,
+                            &self.ws.norm_buf,
+                            w13,
+                            w2,
+                            &moe_ws,
+                            rows,
+                            slot_count,
+                            top_k,
+                            h,
+                            moe_inter,
+                            MoeActivationKind::SwiGlu,
+                            epilogue,
+                        )?;
+                    } else if use_w4a8_moe {
+                        let tensor_scratch = self
+                            .ws
+                            .moe_tensor_scratch
+                            .as_ref()
+                            .expect("checked moe_tensor_scratch");
+                        encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                            encoder,
+                            &self.ws.norm_buf,
+                            w13,
+                            w2,
+                            &moe_ws,
+                            tensor_scratch,
+                            rows,
+                            slot_count,
+                            top_k,
+                            h,
+                            moe_inter,
+                            MoeActivationKind::SwiGlu,
+                            epilogue,
+                        )?;
+                    } else if use_fp16_tensor_moe {
+                        let tensor_scratch = self
+                            .ws
+                            .moe_tensor_scratch
+                            .as_ref()
+                            .expect("checked moe_tensor_scratch");
+                        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                            encoder,
+                            &self.ws.norm_buf,
+                            None,
+                            w13,
+                            w2,
+                            &moe_ws,
+                            tensor_scratch,
+                            rows,
+                            slot_count,
+                            top_k,
+                            h,
+                            moe_inter,
+                            MoeActivationKind::SwiGlu,
+                            epilogue,
+                        )?;
+                    } else {
+                        encode_moe_bucketed_gemm_w13_with_epilogue(
+                            encoder,
+                            &self.ws.norm_buf,
+                            w13,
+                            w2,
+                            &moe_ws,
+                            rows,
+                            slot_count,
+                            top_k,
+                            h,
+                            moe_inter,
+                            MoeActivationKind::SwiGlu,
+                            epilogue,
+                        )?;
+                    }
+                    st.pool
+                        .fence()
+                        .signal_gpu_epoch(encoder, waves[0].wave_epoch)?;
                 }
-
-                // Fallback shared expert when fast Q4G64/MXU path was ineligible.
                 if !shared_done {
                     if let Some(ref shared) = moe.shared_experts {
                         self.encode_dense_swiglu(
@@ -3756,8 +5567,421 @@ impl MiniCpm5Model {
                     }
                 }
                 Ok(fused_next_norm)
+            })();
+
+            // Always await any async tail DMA before returning an error or promoting.
+            if let Some(sub) = tail_io_sub {
+                let wait_res = sub.wait();
+                if let Err(err) = wave0_res {
+                    st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                    return Err(err);
+                }
+                if let Err(err) = wait_res {
+                    st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                    return Err(err.into());
+                }
+                if let Err(err) = normalize_affine_meta_for_loads(
+                    &st.disk_index[pool_index],
+                    st.pool.layer(pool_index).expect("valid pool_index"),
+                    &st.meta_files,
+                    tail_loads,
+                ) {
+                    st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                    return Err(err);
+                }
+            }
+            let fused_next_norm = match wave0_res {
+                Ok(f) => f,
+                Err(err) => {
+                    if !tail_loads.is_empty() {
+                        st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                    }
+                    return Err(err);
+                }
+            };
+            if !tail_loads.is_empty() && st.is_pread {
+                // `PreadTransport`: commit & complete GPU Wave 0 before synchronous tail pread.
+                let flush_t0 = Instant::now();
+                if let Err(err) = encoder.flush_and_wait() {
+                    st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                    return Err(err.into());
+                }
+                if rows > MAX_MOE_INDIRECT_GEMV_TOKENS {
+                    st.record_gpu_wave_time(flush_t0.elapsed().as_secs_f64());
+                }
+                st.advance_all_completed_epochs();
+                if let Err(err) = load_and_normalize_wave_sync(
+                    &mut st,
+                    pool_index,
+                    tail_loads,
+                    waves[0].requires_fence_before_load,
+                    waves[0].wait_epoch,
+                ) {
+                    st.caches[pool_index].rollback_unverified_pairs(tail_loads);
+                    return Err(err);
+                }
+            }
+            st.verify_and_promote_layer(&self.device, pool_index);
+            return Ok(fused_next_norm);
+        }
+
+        // 5. General multi-wave (or cold-start single-wave) execution with Wave-0 (+ shared) || Wave-1 overlap.
+        launch_lookahead(&mut st)?;
+
+        let shared_done: bool;
+        let mut expert_y_bf16 = false;
+        let mut last_wave_epoch = waves[0].wave_epoch;
+
+        if waves.len() >= 2 && waves[0].loads.is_empty() {
+            // Wave 0 (hits) || Wave 1 (misses) overlap with exact `is_pread` commit ordering.
+            let (w0_slot_ids, w0_assign) =
+                waves[0].remap_topk_ids(&st.topk_scratch[..total_assign], num_experts);
+
+            #[cfg(test)]
+            let inject_wave1_fault = if st.fault_next_io {
+                st.fault_next_io = false;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(test))]
+            let inject_wave1_fault = false;
+
+            let wave1_metal_sub = if !st.is_pread && !waves[1].loads.is_empty() {
+                if inject_wave1_fault {
+                    for w in &waves[1..] {
+                        st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                    }
+                    return Err(MiniCpm5ModelError::Io(
+                        "injected mid-forward IoError".into(),
+                    ));
+                }
+                let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                let ops = match build_loads_dma_ops(
+                    &st.disk_index[pool_index],
+                    layer_pool,
+                    &waves[1].loads,
+                ) {
+                    Ok(ops) => ops,
+                    Err(err) => {
+                        for w in &waves[1..] {
+                            st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                        }
+                        return Err(err);
+                    }
+                };
+                let wait_fence = if waves[1].requires_fence_before_load {
+                    st.pool.fence().io_wait_fence(waves[1].wait_epoch)
+                } else {
+                    None
+                };
+                match st.transport.submit_batch(&ops, wait_fence, None) {
+                    Ok(sub) => Some(InFlightIoGuard::new(sub)),
+                    Err(err) => {
+                        for w in &waves[1..] {
+                            st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                        }
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Encode Wave 0 + fast shared expert + flush inside a closure so no early `?`
+            // can drop `wave1_metal_sub` without waiting and rolling back `&waves[1..]`.
+            let wave0_res: Result<(bool, bool, f64), MiniCpm5ModelError> = (|| {
+                let mut y_bf16 = false;
+                if w0_assign > 0 {
+                    st.stream_ws.write_wave_topk_ids(0, &w0_slot_ids)?;
+                    let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                    let moe_ws = moe_ws_ref.borrow();
+                    y_bf16 = self.encode_moe_wave_dispatch(
+                        encoder,
+                        st.stream_ws.wave_topk_buffer(0),
+                        layer_pool.w13_split_view()?,
+                        layer_pool.w2_view(),
+                        &moe_ws,
+                        rows,
+                        slot_count,
+                        w0_assign,
+                        use_w4a8_moe,
+                        use_fp16_tensor_moe,
+                        max_indirect_gemv_rows,
+                    )?;
+                    st.stream_ws.encode_scatter_wave_y(
+                        encoder,
+                        st.stream_ws.wave_topk_buffer(0),
+                        &moe_ws.assign_to_grouped,
+                        &moe_ws.expert_y,
+                        total_assign,
+                        h,
+                        y_bf16,
+                    )?;
+                }
+                let s_done = self.encode_shared_expert_fast(
+                    encoder,
+                    layer,
+                    moe.shared_experts.as_ref(),
+                    rows,
+                    can_mxu,
+                )?;
+                st.pool
+                    .fence()
+                    .signal_gpu_epoch(encoder, waves[0].wave_epoch)?;
+                let flush_t0 = Instant::now();
+                encoder.flush_and_wait()?;
+                let elapsed_secs = flush_t0.elapsed().as_secs_f64();
+                Ok((s_done, y_bf16, elapsed_secs))
+            })();
+
+            let wave1_wait_res = wave1_metal_sub.map(InFlightIoGuard::wait);
+            let (s_done, y_bf16, w0_elapsed_secs) = match wave0_res {
+                Ok(v) => v,
+                Err(err) => {
+                    for w in &waves[1..] {
+                        st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                    }
+                    return Err(err);
+                }
+            };
+            shared_done = s_done;
+            expert_y_bf16 = y_bf16;
+            if rows > MAX_MOE_INDIRECT_GEMV_TOKENS {
+                st.record_gpu_wave_time(w0_elapsed_secs);
+            }
+            st.advance_all_completed_epochs();
+
+            if let Some(wait_res) = wave1_wait_res {
+                if let Err(err) = wait_res {
+                    for w in &waves[1..] {
+                        st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                    }
+                    return Err(err.into());
+                }
+                if let Err(err) = normalize_affine_meta_for_loads(
+                    &st.disk_index[pool_index],
+                    st.pool.layer(pool_index).expect("valid pool_index"),
+                    &st.meta_files,
+                    &waves[1].loads,
+                ) {
+                    for w in &waves[1..] {
+                        st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                    }
+                    return Err(err);
+                }
+            } else if !waves[1].loads.is_empty() {
+                // `PreadTransport`: GPU Wave 0 + shared expert committed & completed first.
+                if inject_wave1_fault {
+                    for w in &waves[1..] {
+                        st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                    }
+                    return Err(MiniCpm5ModelError::Io(
+                        "injected mid-forward IoError".into(),
+                    ));
+                }
+                if let Err(err) = load_and_normalize_wave_sync(
+                    &mut st,
+                    pool_index,
+                    &waves[1].loads,
+                    waves[1].requires_fence_before_load,
+                    waves[1].wait_epoch,
+                ) {
+                    for w in &waves[1..] {
+                        st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                    }
+                    return Err(err);
+                }
+            }
+
+            // Encode remaining waves (1..waves.len()).
+            for w_idx in 1..waves.len() {
+                if w_idx >= 2 {
+                    st.pool.fence().signal_gpu_epoch(encoder, last_wave_epoch)?;
+                    let flush_t0 = Instant::now();
+                    encoder.flush_and_wait()?;
+                    if rows > MAX_MOE_INDIRECT_GEMV_TOKENS {
+                        st.record_gpu_wave_time(flush_t0.elapsed().as_secs_f64());
+                    }
+                    st.advance_all_completed_epochs();
+                    if !waves[w_idx].loads.is_empty() {
+                        if let Err(err) = load_and_normalize_wave_sync(
+                            &mut st,
+                            pool_index,
+                            &waves[w_idx].loads,
+                            waves[w_idx].requires_fence_before_load,
+                            waves[w_idx].wait_epoch,
+                        ) {
+                            for w in &waves[w_idx..] {
+                                st.caches[pool_index].rollback_unverified_pairs(&w.loads);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                let (w_slot_ids, w_assign) =
+                    waves[w_idx].remap_topk_ids(&st.topk_scratch[..total_assign], num_experts);
+                if w_assign > 0 {
+                    st.stream_ws.write_wave_topk_ids(w_idx, &w_slot_ids)?;
+                    let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                    let moe_ws = moe_ws_ref.borrow();
+                    expert_y_bf16 = self.encode_moe_wave_dispatch(
+                        encoder,
+                        st.stream_ws.wave_topk_buffer(w_idx),
+                        layer_pool.w13_split_view()?,
+                        layer_pool.w2_view(),
+                        &moe_ws,
+                        rows,
+                        slot_count,
+                        w_assign,
+                        use_w4a8_moe,
+                        use_fp16_tensor_moe,
+                        max_indirect_gemv_rows,
+                    )?;
+                    st.stream_ws.encode_scatter_wave_y(
+                        encoder,
+                        st.stream_ws.wave_topk_buffer(w_idx),
+                        &moe_ws.assign_to_grouped,
+                        &moe_ws.expert_y,
+                        total_assign,
+                        h,
+                        expert_y_bf16,
+                    )?;
+                }
+                last_wave_epoch = waves[w_idx].wave_epoch;
+            }
+        } else {
+            // Cold-start single wave or all-miss multi-wave sequence.
+            for (w_idx, wave) in waves.iter().enumerate() {
+                if w_idx > 0 {
+                    st.pool.fence().signal_gpu_epoch(encoder, last_wave_epoch)?;
+                    let flush_t0 = Instant::now();
+                    encoder.flush_and_wait()?;
+                    if rows > MAX_MOE_INDIRECT_GEMV_TOKENS {
+                        st.record_gpu_wave_time(flush_t0.elapsed().as_secs_f64());
+                    }
+                    st.advance_all_completed_epochs();
+                }
+                if !wave.loads.is_empty() {
+                    #[cfg(test)]
+                    let inject_fault = if st.fault_next_io {
+                        st.fault_next_io = false;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(test))]
+                    let inject_fault = false;
+                    if inject_fault {
+                        for rem in &waves[w_idx..] {
+                            st.caches[pool_index].rollback_unverified_pairs(&rem.loads);
+                        }
+                        return Err(MiniCpm5ModelError::Io(
+                            "injected mid-forward IoError".into(),
+                        ));
+                    }
+                    if let Err(err) = load_and_normalize_wave_sync(
+                        &mut st,
+                        pool_index,
+                        &wave.loads,
+                        wave.requires_fence_before_load,
+                        wave.wait_epoch,
+                    ) {
+                        for rem in &waves[w_idx..] {
+                            st.caches[pool_index].rollback_unverified_pairs(&rem.loads);
+                        }
+                        return Err(err);
+                    }
+                }
+                let (w_slot_ids, w_assign) =
+                    wave.remap_topk_ids(&st.topk_scratch[..total_assign], num_experts);
+                if w_assign > 0 {
+                    st.stream_ws.write_wave_topk_ids(w_idx, &w_slot_ids)?;
+                    let layer_pool = st.pool.layer(pool_index).expect("valid pool_index");
+                    let moe_ws = moe_ws_ref.borrow();
+                    expert_y_bf16 = self.encode_moe_wave_dispatch(
+                        encoder,
+                        st.stream_ws.wave_topk_buffer(w_idx),
+                        layer_pool.w13_split_view()?,
+                        layer_pool.w2_view(),
+                        &moe_ws,
+                        rows,
+                        slot_count,
+                        w_assign,
+                        use_w4a8_moe,
+                        use_fp16_tensor_moe,
+                        max_indirect_gemv_rows,
+                    )?;
+                    st.stream_ws.encode_scatter_wave_y(
+                        encoder,
+                        st.stream_ws.wave_topk_buffer(w_idx),
+                        &moe_ws.assign_to_grouped,
+                        &moe_ws.expert_y,
+                        total_assign,
+                        h,
+                        expert_y_bf16,
+                    )?;
+                }
+                last_wave_epoch = wave.wave_epoch;
+            }
+            shared_done = self.encode_shared_expert_fast(
+                encoder,
+                layer,
+                moe.shared_experts.as_ref(),
+                rows,
+                can_mxu,
+            )?;
+        }
+
+        // All wave DMA loads + CPU metadata normalization completed cleanly: promote if full.
+        st.verify_and_promote_layer(&self.device, pool_index);
+
+        // Combine canonical wave_expert_y once.
+        let can_fuse_next_norm = shared_done || moe.shared_experts.is_none();
+        let (epilogue, fused_next_norm) = match next_norm_weight.filter(|_| can_fuse_next_norm) {
+            Some(w) => (
+                MoeCombineEpilogue::ResidualAddRmsNorm {
+                    residual: &self.ws.hidden,
+                    weight: w,
+                    norm_out: &self.ws.norm_buf,
+                    eps: self.config.rms_norm_eps,
+                },
+                true,
+            ),
+            None => (MoeCombineEpilogue::ResidualAdd(&self.ws.hidden), false),
+        };
+        encode_moe_combine_canonical(
+            encoder,
+            &st.stream_ws.wave_expert_y,
+            &st.stream_ws.identity_assign_to_grouped,
+            rows,
+            h,
+            top_k,
+            expert_y_bf16,
+            epilogue,
+        )?;
+        st.pool.fence().signal_gpu_epoch(encoder, last_wave_epoch)?;
+
+        // Fallback shared expert when fast Q4G64/MXU path was ineligible.
+        if !shared_done {
+            if let Some(ref shared) = moe.shared_experts {
+                self.encode_dense_swiglu(
+                    encoder,
+                    shared,
+                    rows,
+                    &self.ws.norm_buf,
+                    &self.ws.shared_out,
+                )?;
+                encode_add(
+                    encoder,
+                    &self.ws.hidden,
+                    &self.ws.shared_out,
+                    &self.ws.hidden,
+                    rows * h,
+                )?;
             }
         }
+        Ok(fused_next_norm)
     }
 
     fn encode_linear_proj(
@@ -4043,6 +6267,14 @@ impl MiniCpm5Model {
     }
 }
 
+fn w13_is_q4(w13: MoeW13Weights<'_>) -> bool {
+    matches!(
+        w13,
+        MoeW13Weights::SplitAffine { bits: 4, .. }
+            | MoeW13Weights::Interleaved(MoeExpertWeights::Affine { bits: 4, .. })
+    )
+}
+
 fn as_aligned_q4g64(linear: &GpuLinear2d) -> Option<(usize, usize, &Buffer, &Buffer, &Buffer)> {
     match linear {
         GpuLinear2d::Affine {
@@ -4126,10 +6358,12 @@ fn encode_split_qgate(
     head_dim: usize,
 ) -> Result<(), GpuError> {
     let total = tokens * heads * head_dim;
-    let mut cfg = Vec::with_capacity(12);
+    // Metal `uint3` has sizeof(uint3) == 16 bytes (padded to 16-byte alignment).
+    let mut cfg = Vec::with_capacity(std::mem::size_of::<[u32; 4]>());
     cfg.extend_from_slice(&(tokens as u32).to_le_bytes());
     cfg.extend_from_slice(&(heads as u32).to_le_bytes());
     cfg.extend_from_slice(&(head_dim as u32).to_le_bytes());
+    cfg.extend_from_slice(&0u32.to_le_bytes());
     encoder.bind(0, qg);
     encoder.bind(1, q);
     encoder.bind(2, gate);
@@ -4150,13 +6384,16 @@ fn encode_rope_q(
     theta_base: f32,
 ) -> Result<(), GpuError> {
     let total = tokens * heads * head_dim;
-    let mut cfg = Vec::with_capacity(12);
+    // Metal `uint3` has sizeof(uint3) == 16 bytes (padded to 16-byte alignment).
+    let mut cfg = Vec::with_capacity(std::mem::size_of::<[u32; 4]>());
     cfg.extend_from_slice(&(heads as u32).to_le_bytes());
     cfg.extend_from_slice(&(head_dim as u32).to_le_bytes());
     cfg.extend_from_slice(&(tokens as u32).to_le_bytes());
-    let mut cfg2 = Vec::with_capacity(12);
+    cfg.extend_from_slice(&0u32.to_le_bytes());
+    let mut cfg2 = Vec::with_capacity(std::mem::size_of::<[u32; 4]>());
     cfg2.extend_from_slice(&(rotary_dim as u32).to_le_bytes());
     cfg2.extend_from_slice(&(offset as u32).to_le_bytes());
+    cfg2.extend_from_slice(&0u32.to_le_bytes());
     cfg2.extend_from_slice(&0u32.to_le_bytes());
     encoder.bind(0, q_in);
     encoder.bind(1, q_out);
@@ -4299,22 +6536,25 @@ mod tests {
         }
     }
 
-    fn build_synthetic_checkpoint(
+    #[allow(clippy::too_many_arguments)]
+    fn build_synthetic_checkpoint_ex(
         dir: &Path,
         quant: Option<QuantBits>,
-        unstacked_bf16_experts: bool,
+        unstacked_experts: bool,
+        dense_f32_experts: bool,
         g128_f32: bool,
+        num_layers: usize,
+        first_k_dense_replace: usize,
+        n_experts: usize,
+        top_k: usize,
     ) -> MiniCpm5Config {
         let hidden = 128usize;
         let inter = 256usize;
         let moe_inter = 128usize;
-        let num_layers = 2usize; // Layer 0 dense + Layer 1 MoE
         let num_q = 16usize; // 16:1 GQA ratio (matches MiniCPM5's 32:2 ratio!)
         let num_kv = 1usize;
         let head_dim = 128usize;
         let vocab = 64usize;
-        let n_experts = 8usize;
-        let top_k = 4usize;
 
         let mut cfg_doc = json!({
             "architectures": ["MiniCPM5MoEForCausalLM"],
@@ -4335,7 +6575,7 @@ mod tests {
             "n_routed_experts": n_experts,
             "n_shared_experts": 1,
             "num_experts_per_tok": top_k,
-            "first_k_dense_replace": 1,
+            "first_k_dense_replace": first_k_dense_replace,
             "routed_scaling_factor": 3.66,
             "rms_norm_eps": 1e-6,
             "rope_theta": 5000000.0,
@@ -4452,7 +6692,7 @@ mod tests {
                 g128_f32,
             );
 
-            if l == 0 {
+            if l < first_k_dense_replace {
                 add_linear_tensors(
                     &mut tensors,
                     &format!("{lp}.mlp.gate_proj"),
@@ -4529,20 +6769,25 @@ mod tests {
                     g128_f32,
                 );
 
-                // Routed experts: stacked or unstacked BF16.
+                // Routed experts: stacked or unstacked BF16/F32 or stacked affine.
                 for (proj, out_f, in_f) in [
                     ("gate_proj", moe_inter, hidden),
                     ("up_proj", moe_inter, hidden),
                     ("down_proj", hidden, moe_inter),
                 ] {
-                    if unstacked_bf16_experts {
+                    if unstacked_experts {
                         for eid in 0..n_experts {
                             let vals = det_vec(out_f * in_f, next_seed(), 0.2);
+                            let (dt, bytes) = if dense_f32_experts {
+                                ("F32", f32s_to_bytes(&vals))
+                            } else {
+                                ("BF16", f32s_to_bf16_bytes(&vals))
+                            };
                             tensors.push((
                                 format!("{lp}.mlp.experts.{eid}.{proj}.weight"),
-                                "BF16".into(),
+                                dt.into(),
                                 vec![out_f, in_f],
-                                f32s_to_bf16_bytes(&vals),
+                                bytes,
                             ));
                         }
                     } else {
@@ -4605,11 +6850,16 @@ mod tests {
                                 ));
                             }
                             None => {
+                                let (dt, bytes) = if dense_f32_experts {
+                                    ("F32", f32s_to_bytes(&vals))
+                                } else {
+                                    ("BF16", f32s_to_bf16_bytes(&vals))
+                                };
                                 tensors.push((
                                     format!("{base}.weight"),
-                                    "BF16".into(),
+                                    dt.into(),
                                     vec![n_experts, out_f, in_f],
-                                    f32s_to_bf16_bytes(&vals),
+                                    bytes,
                                 ));
                             }
                         }
@@ -4643,6 +6893,25 @@ mod tests {
         std::fs::write(dir.join("model.safetensors"), file_bytes).unwrap();
 
         MiniCpm5Config::from_json(&cfg_doc).unwrap()
+    }
+
+    fn build_synthetic_checkpoint(
+        dir: &Path,
+        quant: Option<QuantBits>,
+        unstacked_bf16_experts: bool,
+        g128_f32: bool,
+    ) -> MiniCpm5Config {
+        build_synthetic_checkpoint_ex(
+            dir,
+            quant,
+            unstacked_bf16_experts,
+            false,
+            g128_f32,
+            2,
+            1,
+            8,
+            4,
+        )
     }
 
     #[cfg(feature = "device-tests")]
@@ -5029,6 +7298,536 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn open_auto_zero_cold_bytes_promotion_hotset_v2_and_prewarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = build_synthetic_checkpoint_ex(
+            dir.path(),
+            Some(QuantBits::Q4),
+            false,
+            false,
+            false,
+            4, // 2 dense + 2 MoE layers
+            2, // first_k_dense_replace = 2
+            16,
+            4,
+        );
+        let weights = MiniCpm5Weights::open(dir.path(), cfg).unwrap();
+        let opts = MiniCpm5OpenOptions {
+            max_context_tokens: 256,
+            max_batch_tokens: 64,
+            max_lanes: 2,
+            kv: MiniCpm5KvConfig {
+                format: KvFormat::Bf16,
+                page_size: 32,
+                capacity_pages: Some(32),
+            },
+            activation_format: ActivationFormat::Bf16,
+        };
+
+        let mut full_model = MiniCpm5Model::from_weights_with_residency(
+            &weights,
+            opts,
+            MiniCpm5ResidencyOptions::default()
+                .with_expert_residency(ExpertResidencyPolicy::ForceResident),
+            &[],
+        )
+        .unwrap();
+        assert!(full_model.is_fully_promoted_resident());
+        assert!(full_model.supports_lookahead_decode());
+        assert!(!full_model.residency_plan().unwrap().is_streamed());
+
+        let mut auto_model = MiniCpm5Model::from_weights_with_residency(
+            &weights,
+            opts,
+            MiniCpm5ResidencyOptions::default().with_expert_residency(ExpertResidencyPolicy::Auto),
+            &[],
+        )
+        .unwrap();
+        let plan = auto_model.residency_plan().unwrap();
+        assert!(plan.is_streamed());
+        assert!(plan.is_identity_full_capacity());
+        assert!(!auto_model.is_fully_promoted_resident());
+        assert!(!auto_model.supports_lookahead_decode());
+        {
+            let st = auto_model.moe_stream.as_ref().unwrap().borrow();
+            assert_eq!(st.transport.total_bytes_read(), 0);
+            assert!(st.caches.iter().all(|c| c.resident_count() == 0));
+            assert_eq!(st.pool.staging_bytes(), 0);
+            assert_eq!(
+                auto_model.resident_weight_bytes(),
+                weights.non_expert_weight_bytes
+                    + st.pool.resident_bytes() as u64
+                    + st.stream_ws.resident_bytes() as u64
+            );
+        }
+
+        // Verify 100.0% greedy parity across lazy loading and exact promotion transition.
+        // Because `build_synthetic_checkpoint_ex` uses a monotonic router bias favoring
+        // high-ID experts, also feed diverse prompt chunks to cover all reachable experts
+        // and verify 100%-hit disjoint tail completion promotes cleanly.
+        let mut full_sess = full_model.new_session();
+        let mut auto_sess = auto_model.new_session();
+        let mut next_tok = 3u32;
+        for step in 0..16 {
+            let full_logits = full_model
+                .forward(&mut full_sess, &[next_tok], MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            let auto_logits = auto_model
+                .forward(&mut auto_sess, &[next_tok], MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            assert_eq!(
+                argmax(&full_logits),
+                argmax(&auto_logits),
+                "auto greedy mismatch on step {step} (promoted={})",
+                auto_model.is_fully_promoted_resident()
+            );
+            next_tok = argmax(&full_logits);
+        }
+
+        // Export v2 hotset profile with sorted_mass from live decode statistics.
+        let profile = auto_model
+            .export_expert_hotset("digest-test".to_string())
+            .expect("hotset profile");
+        assert_eq!(profile.version, EXPERT_HOTSET_VERSION);
+        assert_eq!(profile.num_layers, 2);
+        assert!(profile.layers.iter().all(|l| !l.sorted_mass.is_empty()));
+
+        // Invalid schema versions must be ignored cleanly (fail-open Ok(0)).
+        let mut bad_ver = profile.clone();
+        bad_ver.version = 0;
+        assert_eq!(auto_model.prewarm_expert_hotset(&bad_ver).unwrap(), 0);
+        bad_ver.version = EXPERT_HOTSET_VERSION + 1;
+        assert_eq!(auto_model.prewarm_expert_hotset(&bad_ver).unwrap(), 0);
+
+        // Prewarm a partially populated fresh model: verifies `free_slots` cap,
+        // duplicate filtering, v2 profile acceptance, and greedy parity.
+        let mut warm_model = MiniCpm5Model::from_weights_with_residency(
+            &weights,
+            opts,
+            MiniCpm5ResidencyOptions::default().with_expert_residency(ExpertResidencyPolicy::Auto),
+            &[],
+        )
+        .unwrap();
+        let mut warm_sess = warm_model.new_session();
+        let mut ref_sess = full_model.new_session();
+        let _ = warm_model
+            .forward(&mut warm_sess, &[3], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        let _ = full_model
+            .forward(&mut ref_sess, &[3], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        let pre_resident: Vec<usize> = warm_model
+            .moe_stream
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .caches
+            .iter()
+            .map(MoeLayerCache::resident_count)
+            .collect();
+        let mut dup_profile = profile.clone();
+        for layer_hs in &mut dup_profile.layers {
+            if let Some(&first) = layer_hs.hot_experts.first() {
+                layer_hs.hot_experts.insert(0, first);
+            }
+        }
+        let prewarmed = warm_model.prewarm_expert_hotset(&dup_profile).unwrap();
+        assert!(prewarmed > 0);
+        let post_resident: Vec<usize> = warm_model
+            .moe_stream
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .caches
+            .iter()
+            .map(MoeLayerCache::resident_count)
+            .collect();
+        assert!(
+            post_resident
+                .iter()
+                .zip(pre_resident.iter())
+                .all(|(post, pre)| *post >= *pre),
+            "prewarm must never evict existing residents: pre={pre_resident:?}, post={post_resident:?}"
+        );
+        let ref_l = full_model
+            .forward(&mut ref_sess, &[7, 11], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        let warm_l = warm_model
+            .forward(&mut warm_sess, &[7, 11], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        assert_eq!(argmax(&ref_l), argmax(&warm_l));
+
+        // Seed 12 high-ID experts (leaving exactly `top_k = 4` cold tail experts per layer)
+        // on a fresh Identity-Slot Auto model so the next decode step exercises 100%-hit
+        // disjoint tail completion + async DMA overlap + in-place FullResident promotion.
+        let mut tail_model = MiniCpm5Model::from_weights_with_residency(
+            &weights,
+            opts,
+            MiniCpm5ResidencyOptions::default().with_expert_residency(ExpertResidencyPolicy::Auto),
+            &[],
+        )
+        .unwrap();
+        assert!(!tail_model.is_fully_promoted_resident());
+        let mut tail_profile = profile.clone();
+        for layer_hs in &mut tail_profile.layers {
+            layer_hs.hot_experts = (4u32..16).collect();
+        }
+        let seeded = tail_model.prewarm_expert_hotset(&tail_profile).unwrap();
+        assert_eq!(seeded, 24); // 2 layers * 12 experts
+        assert!(!tail_model.is_fully_promoted_resident());
+
+        let mut tail_sess = tail_model.new_session();
+        let mut tail_ref_sess = full_model.new_session();
+        let ref_transition = full_model
+            .forward(&mut tail_ref_sess, &[3], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        let tail_transition = tail_model
+            .forward(&mut tail_sess, &[3], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        assert_eq!(argmax(&ref_transition), argmax(&tail_transition));
+        assert!(
+            tail_model.is_fully_promoted_resident(),
+            "expected 100%-hit disjoint tail completion to promote to FullResident"
+        );
+        assert!(tail_model.supports_lookahead_decode());
+        // Verify subsequent decode step runs on the promoted zero-indirection path with exact parity.
+        let tok_after = argmax(&ref_transition);
+        let ref_post = full_model
+            .forward(&mut tail_ref_sess, &[tok_after], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        let tail_post = tail_model
+            .forward(&mut tail_sess, &[tok_after], MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        assert_eq!(argmax(&ref_post), argmax(&tail_post));
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn streamed_parity_across_caps_all_five_layouts_and_pread() {
+        let prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 3) % 60) as u32).collect();
+        let cases: &[(&str, Option<QuantBits>, bool, bool, bool)] = &[
+            ("Q4G64_stacked", Some(QuantBits::Q4), false, false, false),
+            (
+                "Q4G128_F32_stacked",
+                Some(QuantBits::Q4),
+                false,
+                false,
+                true,
+            ),
+            ("BF16_stacked", None, false, false, false),
+            ("F32_stacked", None, false, true, false),
+            ("BF16_unstacked", None, true, false, false),
+            ("F32_unstacked", None, true, true, false),
+        ];
+
+        for &(label, quant, unstacked, dense_f32, g128_f32) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = build_synthetic_checkpoint_ex(
+                dir.path(),
+                quant,
+                unstacked,
+                dense_f32,
+                g128_f32,
+                2,
+                1,
+                16,
+                4,
+            );
+            let weights = MiniCpm5Weights::open(dir.path(), cfg).unwrap();
+            let index = weights.build_expert_disk_index().unwrap();
+            let b_expert = index[0].bytes_per_expert;
+            assert_eq!(
+                weights.routed_expert_weight_bytes,
+                (16 * b_expert) as u64,
+                "{label} post-norm bytes mismatch"
+            );
+
+            let opts = MiniCpm5OpenOptions {
+                max_context_tokens: 128,
+                max_batch_tokens: 32,
+                max_lanes: 2,
+                kv: MiniCpm5KvConfig {
+                    format: KvFormat::Bf16,
+                    page_size: 32,
+                    capacity_pages: Some(16),
+                },
+                activation_format: if dense_f32 {
+                    ActivationFormat::Fp32
+                } else {
+                    ActivationFormat::Bf16
+                },
+            };
+
+            let mut full = MiniCpm5Model::from_weights_with_residency(
+                &weights,
+                opts,
+                MiniCpm5ResidencyOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::ForceResident),
+                &[],
+            )
+            .unwrap();
+            let mut full_sess = full.new_session();
+            let full_prefill = full
+                .forward(&mut full_sess, &prompt, MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            let mut full_tokens = vec![argmax(&full_prefill)];
+            for _ in 0..5 {
+                let l = full
+                    .forward(
+                        &mut full_sess,
+                        &[*full_tokens.last().unwrap()],
+                        MiniCpm5LogitMode::LastRow,
+                    )
+                    .unwrap();
+                full_tokens.push(argmax(&l));
+            }
+
+            // Test 100%, 50%, 25% (== top_k=4 for E=16) caps.
+            for (cap_label, slot_cap) in [("100pct", 16usize), ("50pct", 8), ("topk_25pct", 4)] {
+                let cap_bytes = slot_cap * b_expert;
+                let mut stream = MiniCpm5Model::from_weights_with_residency(
+                    &weights,
+                    opts,
+                    MiniCpm5ResidencyOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::CappedBytes(cap_bytes)),
+                    &[],
+                )
+                .unwrap();
+                let plan = stream.residency_plan().unwrap();
+                assert!(plan.is_streamed());
+                assert_eq!(plan.layer_slots, vec![slot_cap]);
+                assert!(plan.total_streamed_bytes() <= cap_bytes);
+                assert_eq!(
+                    stream
+                        .moe_stream
+                        .as_ref()
+                        .unwrap()
+                        .borrow()
+                        .pool
+                        .staging_bytes(),
+                    0
+                );
+
+                let mut s_sess = stream.new_session();
+                let s_prefill = stream
+                    .forward(&mut s_sess, &prompt, MiniCpm5LogitMode::LastRow)
+                    .unwrap();
+                assert_eq!(
+                    argmax(&full_prefill),
+                    argmax(&s_prefill),
+                    "{label} {cap_label} prefill greedy mismatch"
+                );
+                for (step, &expected_tok) in full_tokens[..5].iter().enumerate() {
+                    let s_l = stream
+                        .forward(&mut s_sess, &[expected_tok], MiniCpm5LogitMode::LastRow)
+                        .unwrap();
+                    assert_eq!(
+                        argmax(&s_l),
+                        full_tokens[step + 1],
+                        "{label} {cap_label} decode step {step} greedy mismatch"
+                    );
+                }
+            }
+
+            // Exercise explicit PreadTransport at 50% cap and slots == top_k for Q4G64 and Q4G128.
+            if matches!(label, "Q4G64_stacked" | "Q4G128_F32_stacked") {
+                for slot_cap in [8usize, 4usize] {
+                    let cap_bytes = slot_cap * b_expert;
+                    let mut pread_model = MiniCpm5Model::from_weights_with_residency_pread(
+                        &weights,
+                        opts,
+                        MiniCpm5ResidencyOptions::default()
+                            .with_expert_residency(ExpertResidencyPolicy::CappedBytes(cap_bytes)),
+                    )
+                    .unwrap();
+                    assert!(pread_model.moe_stream.as_ref().unwrap().borrow().is_pread);
+                    let mut p_sess = pread_model.new_session();
+                    let p_prefill = pread_model
+                        .forward(&mut p_sess, &prompt, MiniCpm5LogitMode::LastRow)
+                        .unwrap();
+                    assert_eq!(
+                        argmax(&full_prefill),
+                        argmax(&p_prefill),
+                        "{label} pread slot_cap={slot_cap} prefill greedy mismatch"
+                    );
+                    for (step, &expected_tok) in full_tokens[..4].iter().enumerate() {
+                        let p_l = pread_model
+                            .forward(&mut p_sess, &[expected_tok], MiniCpm5LogitMode::LastRow)
+                            .unwrap();
+                        assert_eq!(
+                            argmax(&p_l),
+                            full_tokens[step + 1],
+                            "{label} pread slot_cap={slot_cap} decode step {step} greedy mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn lookahead_parity_and_mid_forward_io_error_releases_all_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = build_synthetic_checkpoint_ex(
+            dir.path(),
+            Some(QuantBits::Q4),
+            false,
+            false,
+            false,
+            4, // 2 dense + 2 MoE layers -> exercises first_k_dense_replace = 2 lookahead
+            2,
+            16,
+            4,
+        );
+        let weights = MiniCpm5Weights::open(dir.path(), cfg).unwrap();
+        let index = weights.build_expert_disk_index().unwrap();
+        let cap_bytes = index.iter().map(|i| 8 * i.bytes_per_expert).sum();
+        let opts = MiniCpm5OpenOptions {
+            max_context_tokens: 128,
+            max_batch_tokens: 32,
+            max_lanes: 1,
+            kv: MiniCpm5KvConfig {
+                format: KvFormat::Bf16,
+                page_size: 32,
+                capacity_pages: Some(16),
+            },
+            activation_format: ActivationFormat::Bf16,
+        };
+        let prompt: Vec<u32> = (0..20).map(|i| ((i * 3 + 7) % 60) as u32).collect();
+
+        let mut full = MiniCpm5Model::from_weights_with_residency(
+            &weights,
+            opts,
+            MiniCpm5ResidencyOptions::default()
+                .with_expert_residency(ExpertResidencyPolicy::ForceResident),
+            &[],
+        )
+        .unwrap();
+        let mut f_sess = full.new_session();
+        let f_logits = full
+            .forward(&mut f_sess, &prompt, MiniCpm5LogitMode::LastRow)
+            .unwrap();
+        let expected_tok = argmax(&f_logits);
+
+        // Lookahead enabled vs disabled must match ForceResident identically.
+        for la_enabled in [false, true] {
+            let mut m = MiniCpm5Model::from_weights_with_residency(
+                &weights,
+                opts,
+                MiniCpm5ResidencyOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::CappedBytes(cap_bytes)),
+                &[],
+            )
+            .unwrap();
+            m.moe_stream
+                .as_ref()
+                .unwrap()
+                .borrow_mut()
+                .lookahead_enabled_override = Some(la_enabled);
+
+            let mut s = m.new_session();
+            let l = m
+                .forward(&mut s, &prompt, MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            assert_eq!(
+                argmax(&l),
+                expected_tok,
+                "lookahead={la_enabled} greedy mismatch"
+            );
+            let st = m.moe_stream.as_ref().unwrap().borrow();
+            if la_enabled {
+                assert!(
+                    st.lookahead_submissions > 0,
+                    "expected L->L+1 lookahead submissions when enabled"
+                );
+            } else {
+                assert_eq!(st.lookahead_submissions, 0);
+            }
+        }
+
+        // Fault injection on lookahead DMA: Layer l succeeds and rolls back metadata cleanly.
+        {
+            let mut m = MiniCpm5Model::from_weights_with_residency(
+                &weights,
+                opts,
+                MiniCpm5ResidencyOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::CappedBytes(cap_bytes)),
+                &[],
+            )
+            .unwrap();
+            {
+                let mut st = m.moe_stream.as_ref().unwrap().borrow_mut();
+                st.lookahead_enabled_override = Some(true);
+                st.fault_next_lookahead_io = true;
+            }
+            let mut s = m.new_session();
+            let l = m
+                .forward(&mut s, &prompt, MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            assert_eq!(argmax(&l), expected_tok);
+            assert!(
+                m.moe_stream.as_ref().unwrap().borrow().lookahead_rollbacks > 0,
+                "expected lookahead rollback on injected lookahead IoError"
+            );
+        }
+
+        // Fault injection on main wave DMA: returns Err(Io), releases ALL pins, recovers cleanly.
+        for use_pread in [false, true] {
+            let mut m = if use_pread {
+                MiniCpm5Model::from_weights_with_residency_pread(
+                    &weights,
+                    opts,
+                    MiniCpm5ResidencyOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::CappedBytes(cap_bytes)),
+                )
+                .unwrap()
+            } else {
+                MiniCpm5Model::from_weights_with_residency(
+                    &weights,
+                    opts,
+                    MiniCpm5ResidencyOptions::default()
+                        .with_expert_residency(ExpertResidencyPolicy::CappedBytes(cap_bytes)),
+                    &[],
+                )
+                .unwrap()
+            };
+            m.moe_stream.as_ref().unwrap().borrow_mut().fault_next_io = true;
+            let mut s = m.new_session();
+            let err = m
+                .forward(&mut s, &prompt, MiniCpm5LogitMode::LastRow)
+                .unwrap_err();
+            assert!(
+                matches!(err, MiniCpm5ModelError::Io(_)),
+                "use_pread={use_pread} expected IoError, got {err:?}"
+            );
+            {
+                let st = m.moe_stream.as_ref().unwrap().borrow();
+                assert!(!st.poisoned);
+                assert!(st.pending_prefetch.is_none());
+                for (l, c) in st.caches.iter().enumerate() {
+                    assert_eq!(
+                        c.pinned_slot_count(),
+                        0,
+                        "use_pread={use_pread} layer {l} leaked pinned slots after IoError"
+                    );
+                }
+            }
+            // Subsequent clean forward must succeed with 100.0% parity.
+            let mut s2 = m.new_session();
+            let ok_l = m
+                .forward(&mut s2, &prompt, MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            assert_eq!(
+                argmax(&ok_l),
+                expected_tok,
+                "use_pread={use_pread} post-recovery greedy mismatch"
+            );
         }
     }
 }

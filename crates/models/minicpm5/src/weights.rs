@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
+use metal::io::ShardReadSpan;
 use metal::nn::linear_dispatch::{EmbedWeight, LinearWeight, WeightFormat};
 use metal::nn::loop_ops::MoeExpertWeights;
 use metal::nn::moe::MoeW13Weights;
+use metal::nn::moe_pool::MoeSlotPrecision;
 use metal::nn::quant_tensor::{
     encode_q4_repack_w4a8_mxu_g64, mxu_q4_bytes, MxuGroupSize, MxuQ4Weight, MXU_OUT_BLOCK,
 };
@@ -247,6 +249,24 @@ impl Linear2d {
         }
     }
 
+    /// Post-normalization GPU-resident byte size (matching `G64 BF16` affine metadata).
+    pub fn gpu_bytes(&self) -> u64 {
+        match self {
+            Self::Affine {
+                out_features,
+                in_features,
+                packed,
+                ..
+            } => {
+                let g64_sb = (*out_features as u64)
+                    .saturating_mul((*in_features / QUANT_GROUP) as u64)
+                    .saturating_mul(2);
+                (packed.byte_len as u64).saturating_add(g64_sb.saturating_mul(2))
+            }
+            Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => weight.byte_len as u64,
+        }
+    }
+
     pub const fn shape(&self) -> (usize, usize) {
         match self {
             Self::Affine {
@@ -332,6 +352,139 @@ impl ExpertLinear3d {
             }
         }
     }
+
+    /// Post-normalization GPU-resident byte size across all experts in this projection
+    /// (matching [`MoeSlotPrecision::bytes_per_expert`], including `G128 -> G64` and
+    /// `F32 -> BF16` affine metadata expansion/casting).
+    pub fn gpu_bytes(&self) -> u64 {
+        match self {
+            Self::StackedAffine {
+                num_experts,
+                out_features,
+                in_features,
+                packed,
+                ..
+            } => {
+                let g64_sb = (*num_experts as u64)
+                    .saturating_mul(*out_features as u64)
+                    .saturating_mul((*in_features / QUANT_GROUP) as u64)
+                    .saturating_mul(2);
+                (packed.byte_len as u64).saturating_add(g64_sb.saturating_mul(2))
+            }
+            Self::StackedBf16 { weight, .. } | Self::StackedF32 { weight, .. } => {
+                weight.byte_len as u64
+            }
+            Self::UnstackedBf16 { experts, .. } | Self::UnstackedF32 { experts, .. } => {
+                experts.iter().map(|m| m.byte_len as u64).sum()
+            }
+        }
+    }
+}
+
+/// On-disk byte span for one routed expert tensor or slice inside a safetensors shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpan {
+    pub shard_index: usize,
+    pub file_offset: u64,
+    pub byte_len: usize,
+}
+
+impl DiskSpan {
+    /// Convert to a [`ShardReadSpan`] targeting `dst_offset` inside a destination GPU buffer.
+    pub const fn to_read_span(self, dst_offset: usize) -> ShardReadSpan {
+        ShardReadSpan {
+            shard_index: self.shard_index,
+            file_offset: self.file_offset,
+            byte_len: self.byte_len,
+            dst_offset,
+        }
+    }
+}
+
+/// Indexed per-expert on-disk spans for one 3D expert projection (`gate`, `up`, or `down`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpertProjDiskIndex {
+    /// Quantized affine projection (`Q4`/`Q5`/`Q6`/`Q8`, native `G64` or `G128` + `BF16`/`F32` meta).
+    Affine {
+        bits: QuantBits,
+        group_size: usize,
+        scales_dtype: Dtype,
+        biases_dtype: Dtype,
+        packed: Vec<DiskSpan>,
+        scales: Vec<DiskSpan>,
+        biases: Vec<DiskSpan>,
+    },
+    /// Dense `BF16` projection (stacked or unstacked).
+    Bf16 { weight: Vec<DiskSpan> },
+    /// Dense `F32` projection (stacked or unstacked).
+    F32 { weight: Vec<DiskSpan> },
+}
+
+impl ExpertProjDiskIndex {
+    /// Whether `scales`/`biases` require lazy CPU `G128 -> G64` / `F32 -> BF16` normalization
+    /// on miss instead of direct DMA into GPU `G64 BF16` slot buffers.
+    pub const fn needs_cpu_meta_norm(&self) -> bool {
+        match self {
+            Self::Affine {
+                group_size,
+                scales_dtype,
+                biases_dtype,
+                ..
+            } => {
+                *group_size != QUANT_GROUP
+                    || !matches!(scales_dtype, Dtype::Bf16)
+                    || !matches!(biases_dtype, Dtype::Bf16)
+            }
+            Self::Bf16 { .. } | Self::F32 { .. } => false,
+        }
+    }
+
+    /// Number of routed experts indexed.
+    pub fn num_experts(&self) -> usize {
+        match self {
+            Self::Affine { packed, .. } => packed.len(),
+            Self::Bf16 { weight } | Self::F32 { weight } => weight.len(),
+        }
+    }
+}
+
+/// Complete validated on-disk span index for one sparse MoE layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiniCpm5LayerExpertDiskIndex {
+    /// Transformer layer index inside `MiniCpm5Weights::layers`.
+    pub model_layer: usize,
+    /// Zero-based index inside the streamed `MoeSlotPool` and `caches` vectors.
+    pub pool_index: usize,
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub precision: MoeSlotPrecision,
+    /// Post-normalization GPU slot size for one expert (`precision.bytes_per_expert()`).
+    pub bytes_per_expert: usize,
+    pub gate: ExpertProjDiskIndex,
+    pub up: ExpertProjDiskIndex,
+    pub down: ExpertProjDiskIndex,
+}
+
+impl MiniCpm5LayerExpertDiskIndex {
+    /// Whether any projection in this layer requires CPU metadata normalization on miss.
+    pub const fn needs_cpu_meta_norm(&self) -> bool {
+        self.gate.needs_cpu_meta_norm()
+            || self.up.needs_cpu_meta_norm()
+            || self.down.needs_cpu_meta_norm()
+    }
+
+    /// Representative shard/file offset used to sort prewarm/load reads sequentially.
+    pub fn sort_key(&self, expert_id: usize) -> (usize, u64) {
+        let span = match &self.gate {
+            ExpertProjDiskIndex::Affine { packed, .. } => packed[expert_id],
+            ExpertProjDiskIndex::Bf16 { weight } | ExpertProjDiskIndex::F32 { weight } => {
+                weight[expert_id]
+            }
+        };
+        (span.shard_index, span.file_offset)
+    }
 }
 
 /// Per-layer attention weight descriptors.
@@ -387,6 +540,8 @@ pub struct MiniCpm5Weights {
     pub layers: Vec<MiniCpm5LayerWeights>,
     pub non_expert_weight_bytes: u64,
     pub routed_expert_weight_bytes: u64,
+    shard_paths: Vec<PathBuf>,
+    shard_lens: Vec<u64>,
     shards: Vec<MappedShard>,
     digest: [u8; 32],
 }
@@ -399,8 +554,10 @@ struct SafetensorsIndexDoc {
 impl MiniCpm5Weights {
     /// Open and validate a `minicpm5_moe` checkpoint directory.
     pub fn open(dir: &Path, config: MiniCpm5Config) -> Result<Self, MiniCpm5WeightsError> {
-        let shard_paths = discover_shard_paths(dir)?;
-        let mut shards = Vec::with_capacity(shard_paths.len());
+        let discovered_paths = discover_shard_paths(dir)?;
+        let mut shard_paths = Vec::with_capacity(discovered_paths.len());
+        let mut shard_lens = Vec::with_capacity(discovered_paths.len());
+        let mut shards = Vec::with_capacity(discovered_paths.len());
         let mut tensors: HashMap<String, TensorMeta> = HashMap::new();
         let mut hasher = Sha256::new();
 
@@ -409,19 +566,27 @@ impl MiniCpm5Weights {
             hasher.update(&cfg_bytes);
         }
 
-        for (shard_index, shard_path) in shard_paths.iter().enumerate() {
-            let mapped =
-                MappedShard::open(shard_path).map_err(|error| MiniCpm5WeightsError::Io {
+        for (shard_index, shard_path) in discovered_paths.iter().enumerate() {
+            let canonical =
+                std::fs::canonicalize(shard_path).map_err(|error| MiniCpm5WeightsError::Io {
                     path: shard_path.display().to_string(),
                     reason: error.to_string(),
                 })?;
+            let mapped =
+                MappedShard::open(&canonical).map_err(|error| MiniCpm5WeightsError::Io {
+                    path: canonical.display().to_string(),
+                    reason: error.to_string(),
+                })?;
+            let file_len = mapped.as_slice().len() as u64;
             parse_safetensors_header(
-                shard_path,
+                &canonical,
                 shard_index,
                 mapped.as_slice(),
                 &mut tensors,
                 &mut hasher,
             )?;
+            shard_paths.push(canonical);
+            shard_lens.push(file_len);
             shards.push(mapped);
         }
 
@@ -471,9 +636,9 @@ impl MiniCpm5Weights {
             )));
         };
 
-        let mut non_expert_weight_bytes = embed_tokens.total_bytes() + final_norm.byte_len as u64;
+        let mut non_expert_weight_bytes = embed_tokens.gpu_bytes() + final_norm.byte_len as u64;
         if !config.tie_word_embeddings || tensors.contains_key(&format!("{lm_head_base}.weight")) {
-            non_expert_weight_bytes += lm_head.total_bytes();
+            non_expert_weight_bytes += lm_head.gpu_bytes();
         }
         let mut routed_expert_weight_bytes = 0u64;
 
@@ -522,10 +687,10 @@ impl MiniCpm5Weights {
 
             non_expert_weight_bytes += input_layernorm.byte_len as u64
                 + post_attention_layernorm.byte_len as u64
-                + q_proj.total_bytes()
-                + k_proj.total_bytes()
-                + v_proj.total_bytes()
-                + o_proj.total_bytes();
+                + q_proj.gpu_bytes()
+                + k_proj.gpu_bytes()
+                + v_proj.gpu_bytes()
+                + o_proj.gpu_bytes();
 
             let mlp = match config.layer_mlp_kind(layer_idx) {
                 MiniCpm5MlpKind::Dense => {
@@ -548,7 +713,7 @@ impl MiniCpm5Weights {
                         config.intermediate_size,
                     )?;
                     non_expert_weight_bytes +=
-                        gate_proj.total_bytes() + up_proj.total_bytes() + down_proj.total_bytes();
+                        gate_proj.gpu_bytes() + up_proj.gpu_bytes() + down_proj.gpu_bytes();
                     MiniCpm5MlpWeights::Dense(Box::new(MiniCpm5DenseMlpWeights {
                         gate_proj,
                         up_proj,
@@ -611,8 +776,7 @@ impl MiniCpm5Weights {
                             config.hidden_size,
                             si,
                         )?;
-                        non_expert_weight_bytes +=
-                            sg.total_bytes() + su.total_bytes() + sd.total_bytes();
+                        non_expert_weight_bytes += sg.gpu_bytes() + su.gpu_bytes() + sd.gpu_bytes();
                         Some(MiniCpm5DenseMlpWeights {
                             gate_proj: sg,
                             up_proj: su,
@@ -623,9 +787,9 @@ impl MiniCpm5Weights {
                     };
 
                     non_expert_weight_bytes +=
-                        router_weight.total_bytes() + e_score_correction_bias.byte_len as u64;
+                        router_weight.gpu_bytes() + e_score_correction_bias.byte_len as u64;
                     routed_expert_weight_bytes +=
-                        gate_proj.total_bytes() + up_proj.total_bytes() + down_proj.total_bytes();
+                        gate_proj.gpu_bytes() + up_proj.gpu_bytes() + down_proj.gpu_bytes();
 
                     MiniCpm5MlpWeights::Moe(Box::new(MiniCpm5MoeWeights {
                         router_weight,
@@ -659,9 +823,140 @@ impl MiniCpm5Weights {
             layers,
             non_expert_weight_bytes,
             routed_expert_weight_bytes,
+            shard_paths,
+            shard_lens,
             shards,
             digest,
         })
+    }
+
+    /// Canonicalized safetensors shard file paths in shard-index order.
+    pub fn shard_paths(&self) -> &[PathBuf] {
+        &self.shard_paths
+    }
+
+    /// Canonicalized safetensors shard file lengths in bytes.
+    pub fn shard_lens(&self) -> &[u64] {
+        &self.shard_lens
+    }
+
+    /// Build a validated per-expert on-disk span index across all sparse MoE layers
+    /// covering all five [`ExpertLinear3d`] variants (`StackedAffine`, `StackedBf16`,
+    /// `StackedF32`, `UnstackedBf16`, `UnstackedF32`) without reading any expert
+    /// payload bytes.
+    ///
+    /// Every span is validated with `checked_add` against canonicalized shard file
+    /// lengths and checked against [`MoeSlotPrecision::bytes_per_expert()`].
+    pub fn build_expert_disk_index(
+        &self,
+    ) -> Result<Vec<MiniCpm5LayerExpertDiskIndex>, MiniCpm5WeightsError> {
+        self.build_expert_disk_index_with_lens(&self.shard_lens)
+    }
+
+    /// Like [`Self::build_expert_disk_index`], validating spans against explicit
+    /// `shard_lens` (useful for deterministic truncation fault tests).
+    pub(crate) fn build_expert_disk_index_with_lens(
+        &self,
+        shard_lens: &[u64],
+    ) -> Result<Vec<MiniCpm5LayerExpertDiskIndex>, MiniCpm5WeightsError> {
+        let mut out = Vec::new();
+        for (model_layer, layer) in self.layers.iter().enumerate() {
+            let MiniCpm5MlpWeights::Moe(ref moe) = layer.mlp else {
+                continue;
+            };
+            let pool_index = out.len();
+            let hidden_size = self.config.hidden_size;
+            let intermediate_size = self.config.moe_intermediate_size;
+            let num_experts = self.config.n_routed_experts;
+            let top_k = self.config.num_experts_per_tok;
+
+            let gate = build_proj_disk_index(
+                &moe.gate_proj,
+                num_experts,
+                intermediate_size,
+                hidden_size,
+                shard_lens,
+                &format!("layers.{model_layer}.mlp.gate_proj"),
+            )?;
+            let up = build_proj_disk_index(
+                &moe.up_proj,
+                num_experts,
+                intermediate_size,
+                hidden_size,
+                shard_lens,
+                &format!("layers.{model_layer}.mlp.up_proj"),
+            )?;
+            let down = build_proj_disk_index(
+                &moe.down_proj,
+                num_experts,
+                hidden_size,
+                intermediate_size,
+                shard_lens,
+                &format!("layers.{model_layer}.mlp.down_proj"),
+            )?;
+
+            let precision = match (&gate, &up, &down) {
+                (
+                    ExpertProjDiskIndex::Affine { bits: gb, .. },
+                    ExpertProjDiskIndex::Affine { bits: ub, .. },
+                    ExpertProjDiskIndex::Affine { bits: db, .. },
+                ) if gb == ub && ub == db => MoeSlotPrecision::from_affine_geometry(
+                    gb.bits(),
+                    hidden_size,
+                    intermediate_size,
+                )?,
+                (
+                    ExpertProjDiskIndex::Bf16 { .. },
+                    ExpertProjDiskIndex::Bf16 { .. },
+                    ExpertProjDiskIndex::Bf16 { .. },
+                ) => MoeSlotPrecision::from_bf16_geometry(hidden_size, intermediate_size)?,
+                (
+                    ExpertProjDiskIndex::F32 { .. },
+                    ExpertProjDiskIndex::F32 { .. },
+                    ExpertProjDiskIndex::F32 { .. },
+                ) => MoeSlotPrecision::from_f32_geometry(hidden_size, intermediate_size)?,
+                _ => {
+                    return Err(MiniCpm5WeightsError::UnsupportedQuantization {
+                        tensor: format!("layers.{model_layer}.mlp.{{gate_proj,up_proj,down_proj}}"),
+                        detail:
+                            "gate_proj, up_proj, and down_proj must share the same precision format for streaming"
+                                .into(),
+                    });
+                }
+            };
+            let bytes_per_expert = precision.bytes_per_expert()?;
+            let expected_layer_gpu_bytes = (num_experts as u64)
+                .checked_mul(bytes_per_expert as u64)
+                .ok_or_else(|| MiniCpm5WeightsError::InvalidHeader {
+                    path: format!("layers.{model_layer}"),
+                    reason: "layer GPU expert bytes overflow u64".into(),
+                })?;
+            let actual_layer_gpu_bytes =
+                moe.gate_proj.gpu_bytes() + moe.up_proj.gpu_bytes() + moe.down_proj.gpu_bytes();
+            if actual_layer_gpu_bytes != expected_layer_gpu_bytes {
+                return Err(MiniCpm5WeightsError::InvalidHeader {
+                    path: format!("layers.{model_layer}"),
+                    reason: format!(
+                        "post-normalization layer GPU bytes {actual_layer_gpu_bytes} disagree with MoeSlotPrecision total {expected_layer_gpu_bytes}"
+                    ),
+                });
+            }
+
+            out.push(MiniCpm5LayerExpertDiskIndex {
+                model_layer,
+                pool_index,
+                num_experts,
+                top_k,
+                hidden_size,
+                intermediate_size,
+                precision,
+                bytes_per_expert,
+                gate,
+                up,
+                down,
+            });
+        }
+        Ok(out)
     }
 
     /// Total GPU-resident weight bytes (non-expert trunk + routed experts).
@@ -861,6 +1156,23 @@ impl MiniCpm5Weights {
         &self,
         device: &Device,
     ) -> Result<MappedMiniCpm5Weights, MiniCpm5WeightsError> {
+        self.upload_to_gpu_inner(device, true)
+    }
+
+    /// Map non-expert trunk weights onto `device` without creating GPU buffers
+    /// or `mmap` views for routed MoE experts (`0` cold expert reads at open).
+    pub(crate) fn upload_trunk_to_gpu(
+        &self,
+        device: &Device,
+    ) -> Result<MappedMiniCpm5Weights, MiniCpm5WeightsError> {
+        self.upload_to_gpu_inner(device, false)
+    }
+
+    fn upload_to_gpu_inner(
+        &self,
+        device: &Device,
+        include_routed_experts: bool,
+    ) -> Result<MappedMiniCpm5Weights, MiniCpm5WeightsError> {
         let shard_buffers: Vec<Option<Buffer>> = self
             .shards
             .iter()
@@ -925,12 +1237,44 @@ impl MiniCpm5Weights {
                         }),
                         None => None,
                     };
+                    let (gate_proj, up_proj, down_proj) = if include_routed_experts {
+                        (
+                            ctx.upload_expert_3d(&m.gate_proj)?,
+                            ctx.upload_expert_3d(&m.up_proj)?,
+                            ctx.upload_expert_3d(&m.down_proj)?,
+                        )
+                    } else {
+                        let placeholder = |e: &ExpertLinear3d| -> Result<GpuExpertLinear3d, MiniCpm5WeightsError> {
+                            let buf = device.buffer_untracked(16)?;
+                            match e {
+                                ExpertLinear3d::StackedAffine { bits, .. } => Ok(GpuExpertLinear3d::Affine {
+                                    bits: *bits,
+                                    packed: buf.clone(),
+                                    scales: buf.clone(),
+                                    biases: buf,
+                                }),
+                                ExpertLinear3d::StackedBf16 { .. }
+                                | ExpertLinear3d::UnstackedBf16 { .. } => {
+                                    Ok(GpuExpertLinear3d::Bf16 { weight: buf })
+                                }
+                                ExpertLinear3d::StackedF32 { .. }
+                                | ExpertLinear3d::UnstackedF32 { .. } => {
+                                    Ok(GpuExpertLinear3d::F32 { weight: buf })
+                                }
+                            }
+                        };
+                        (
+                            placeholder(&m.gate_proj)?,
+                            placeholder(&m.up_proj)?,
+                            placeholder(&m.down_proj)?,
+                        )
+                    };
                     MappedMlpWeights::Moe(Box::new(MappedMoeWeights {
                         router_weight: ctx.upload_linear(&m.router_weight)?,
                         e_score_correction_bias: ctx.upload_f32(&m.e_score_correction_bias)?,
-                        gate_proj: ctx.upload_expert_3d(&m.gate_proj)?,
-                        up_proj: ctx.upload_expert_3d(&m.up_proj)?,
-                        down_proj: ctx.upload_expert_3d(&m.down_proj)?,
+                        gate_proj,
+                        up_proj,
+                        down_proj,
                         shared_experts,
                     }))
                 }
@@ -1521,6 +1865,298 @@ pub struct MappedMiniCpm5Weights {
     pub final_norm: Buffer,
     pub lm_head: GpuLinear2d,
     pub layers: Vec<MappedLayerWeights>,
+}
+
+fn validate_disk_span(
+    meta_name: &str,
+    shard_index: usize,
+    file_offset: u64,
+    byte_len: usize,
+    shard_lens: &[u64],
+) -> Result<DiskSpan, MiniCpm5WeightsError> {
+    let Some(&file_len) = shard_lens.get(shard_index) else {
+        return Err(MiniCpm5WeightsError::InvalidHeader {
+            path: meta_name.to_string(),
+            reason: format!(
+                "shard index {shard_index} out of bounds for {} shard(s)",
+                shard_lens.len()
+            ),
+        });
+    };
+    let byte_len_u64 =
+        u64::try_from(byte_len).map_err(|_| MiniCpm5WeightsError::InvalidHeader {
+            path: meta_name.to_string(),
+            reason: "span byte_len overflows u64".into(),
+        })?;
+    let file_end = file_offset.checked_add(byte_len_u64).ok_or_else(|| {
+        MiniCpm5WeightsError::InvalidHeader {
+            path: meta_name.to_string(),
+            reason: format!("span offset {file_offset} + len {byte_len} overflows u64"),
+        }
+    })?;
+    if file_end > file_len {
+        return Err(MiniCpm5WeightsError::InvalidHeader {
+            path: meta_name.to_string(),
+            reason: format!(
+                "span [{file_offset}..{file_end}) exceeds shard {shard_index} length {file_len}"
+            ),
+        });
+    }
+    Ok(DiskSpan {
+        shard_index,
+        file_offset,
+        byte_len,
+    })
+}
+
+fn build_stacked_spans(
+    meta: &TensorMeta,
+    num_experts: usize,
+    stride: usize,
+    shard_lens: &[u64],
+) -> Result<Vec<DiskSpan>, MiniCpm5WeightsError> {
+    let expected_total =
+        num_experts
+            .checked_mul(stride)
+            .ok_or_else(|| MiniCpm5WeightsError::InvalidHeader {
+                path: meta.name.clone(),
+                reason: "stacked expert tensor size overflow".into(),
+            })?;
+    if meta.byte_len != expected_total {
+        return Err(MiniCpm5WeightsError::InvalidHeader {
+            path: meta.name.clone(),
+            reason: format!(
+                "stacked expert byte_len {} != expected {expected_total} ({num_experts} * {stride})",
+                meta.byte_len
+            ),
+        });
+    }
+    let mut spans = Vec::with_capacity(num_experts);
+    for eid in 0..num_experts {
+        let rel = (eid as u64).checked_mul(stride as u64).ok_or_else(|| {
+            MiniCpm5WeightsError::InvalidHeader {
+                path: meta.name.clone(),
+                reason: "expert relative offset overflow".into(),
+            }
+        })?;
+        let file_offset = meta.file_offset.checked_add(rel).ok_or_else(|| {
+            MiniCpm5WeightsError::InvalidHeader {
+                path: meta.name.clone(),
+                reason: "expert file offset overflow".into(),
+            }
+        })?;
+        spans.push(validate_disk_span(
+            &meta.name,
+            meta.shard_index,
+            file_offset,
+            stride,
+            shard_lens,
+        )?);
+    }
+    Ok(spans)
+}
+
+fn build_proj_disk_index(
+    expert: &ExpertLinear3d,
+    num_experts: usize,
+    out_features: usize,
+    in_features: usize,
+    shard_lens: &[u64],
+    label: &str,
+) -> Result<ExpertProjDiskIndex, MiniCpm5WeightsError> {
+    let overflow = || MiniCpm5WeightsError::InvalidHeader {
+        path: label.to_string(),
+        reason: "expert projection stride overflow".into(),
+    };
+    match expert {
+        ExpertLinear3d::StackedAffine {
+            bits,
+            group_size,
+            num_experts: e,
+            out_features: o,
+            in_features: i,
+            packed,
+            scales,
+            biases,
+        } => {
+            if *e != num_experts || *o != out_features || *i != in_features {
+                return Err(MiniCpm5WeightsError::ShapeMismatch {
+                    tensor: label.to_string(),
+                    expected: vec![num_experts, out_features, in_features],
+                    actual: vec![*e, *o, *i],
+                });
+            }
+            if !in_features.is_multiple_of(QUANT_GROUP) || !in_features.is_multiple_of(*group_size)
+            {
+                return Err(MiniCpm5WeightsError::UnsupportedQuantization {
+                    tensor: label.to_string(),
+                    detail: format!(
+                        "in_features={in_features} incompatible with group_size={group_size}"
+                    ),
+                });
+            }
+            let g64_groups = in_features / QUANT_GROUP;
+            let raw_groups = in_features / *group_size;
+            let packed_stride = out_features
+                .checked_mul(g64_groups)
+                .and_then(|n| n.checked_mul(bits.packed_u32_per_group()))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(overflow)?;
+            let scales_stride = out_features
+                .checked_mul(raw_groups)
+                .and_then(|n| n.checked_mul(scales.dtype.byte_size()))
+                .ok_or_else(overflow)?;
+            let biases_stride = out_features
+                .checked_mul(raw_groups)
+                .and_then(|n| n.checked_mul(biases.dtype.byte_size()))
+                .ok_or_else(overflow)?;
+            Ok(ExpertProjDiskIndex::Affine {
+                bits: *bits,
+                group_size: *group_size,
+                scales_dtype: scales.dtype,
+                biases_dtype: biases.dtype,
+                packed: build_stacked_spans(packed, num_experts, packed_stride, shard_lens)?,
+                scales: build_stacked_spans(scales, num_experts, scales_stride, shard_lens)?,
+                biases: build_stacked_spans(biases, num_experts, biases_stride, shard_lens)?,
+            })
+        }
+        ExpertLinear3d::StackedBf16 {
+            num_experts: e,
+            out_features: o,
+            in_features: i,
+            weight,
+        } => {
+            if *e != num_experts || *o != out_features || *i != in_features {
+                return Err(MiniCpm5WeightsError::ShapeMismatch {
+                    tensor: label.to_string(),
+                    expected: vec![num_experts, out_features, in_features],
+                    actual: vec![*e, *o, *i],
+                });
+            }
+            let stride = out_features
+                .checked_mul(in_features)
+                .and_then(|n| n.checked_mul(Dtype::Bf16.byte_size()))
+                .ok_or_else(overflow)?;
+            Ok(ExpertProjDiskIndex::Bf16 {
+                weight: build_stacked_spans(weight, num_experts, stride, shard_lens)?,
+            })
+        }
+        ExpertLinear3d::StackedF32 {
+            num_experts: e,
+            out_features: o,
+            in_features: i,
+            weight,
+        } => {
+            if *e != num_experts || *o != out_features || *i != in_features {
+                return Err(MiniCpm5WeightsError::ShapeMismatch {
+                    tensor: label.to_string(),
+                    expected: vec![num_experts, out_features, in_features],
+                    actual: vec![*e, *o, *i],
+                });
+            }
+            let stride = out_features
+                .checked_mul(in_features)
+                .and_then(|n| n.checked_mul(Dtype::F32.byte_size()))
+                .ok_or_else(overflow)?;
+            Ok(ExpertProjDiskIndex::F32 {
+                weight: build_stacked_spans(weight, num_experts, stride, shard_lens)?,
+            })
+        }
+        ExpertLinear3d::UnstackedBf16 {
+            num_experts: e,
+            out_features: o,
+            in_features: i,
+            experts,
+        } => {
+            if *e != num_experts || *o != out_features || *i != in_features {
+                return Err(MiniCpm5WeightsError::ShapeMismatch {
+                    tensor: label.to_string(),
+                    expected: vec![num_experts, out_features, in_features],
+                    actual: vec![*e, *o, *i],
+                });
+            }
+            if experts.len() != num_experts {
+                return Err(MiniCpm5WeightsError::InvalidHeader {
+                    path: label.to_string(),
+                    reason: format!(
+                        "unstacked BF16 expert count {} != expected {num_experts}",
+                        experts.len()
+                    ),
+                });
+            }
+            let stride = out_features
+                .checked_mul(in_features)
+                .and_then(|n| n.checked_mul(Dtype::Bf16.byte_size()))
+                .ok_or_else(overflow)?;
+            let mut spans = Vec::with_capacity(num_experts);
+            for meta in experts {
+                if meta.byte_len != stride {
+                    return Err(MiniCpm5WeightsError::InvalidHeader {
+                        path: meta.name.clone(),
+                        reason: format!(
+                            "unstacked expert byte_len {} != expected {stride}",
+                            meta.byte_len
+                        ),
+                    });
+                }
+                spans.push(validate_disk_span(
+                    &meta.name,
+                    meta.shard_index,
+                    meta.file_offset,
+                    stride,
+                    shard_lens,
+                )?);
+            }
+            Ok(ExpertProjDiskIndex::Bf16 { weight: spans })
+        }
+        ExpertLinear3d::UnstackedF32 {
+            num_experts: e,
+            out_features: o,
+            in_features: i,
+            experts,
+        } => {
+            if *e != num_experts || *o != out_features || *i != in_features {
+                return Err(MiniCpm5WeightsError::ShapeMismatch {
+                    tensor: label.to_string(),
+                    expected: vec![num_experts, out_features, in_features],
+                    actual: vec![*e, *o, *i],
+                });
+            }
+            if experts.len() != num_experts {
+                return Err(MiniCpm5WeightsError::InvalidHeader {
+                    path: label.to_string(),
+                    reason: format!(
+                        "unstacked F32 expert count {} != expected {num_experts}",
+                        experts.len()
+                    ),
+                });
+            }
+            let stride = out_features
+                .checked_mul(in_features)
+                .and_then(|n| n.checked_mul(Dtype::F32.byte_size()))
+                .ok_or_else(overflow)?;
+            let mut spans = Vec::with_capacity(num_experts);
+            for meta in experts {
+                if meta.byte_len != stride {
+                    return Err(MiniCpm5WeightsError::InvalidHeader {
+                        path: meta.name.clone(),
+                        reason: format!(
+                            "unstacked expert byte_len {} != expected {stride}",
+                            meta.byte_len
+                        ),
+                    });
+                }
+                spans.push(validate_disk_span(
+                    &meta.name,
+                    meta.shard_index,
+                    meta.file_offset,
+                    stride,
+                    shard_lens,
+                )?);
+            }
+            Ok(ExpertProjDiskIndex::F32 { weight: spans })
+        }
+    }
 }
 
 fn discover_shard_paths(dir: &Path) -> Result<Vec<PathBuf>, MiniCpm5WeightsError> {
@@ -2476,5 +3112,281 @@ mod tests {
             MiniCpm5WeightsError::UnsupportedQuantization { .. }
         ));
         assert!(err_g32.to_string().contains("group_size=32"));
+    }
+
+    #[test]
+    fn disk_index_covers_all_five_variants_validates_gpu_bytes_and_rejects_truncation() {
+        let hidden = 128usize;
+        let inter = 128usize;
+        let n_experts = 4usize;
+        let top_k = 2usize;
+
+        #[derive(Clone, Copy)]
+        enum Variant {
+            StackedAffineG64Bf16,
+            StackedAffineG128F32,
+            StackedAffineG128Bf16,
+            StackedBf16,
+            StackedF32,
+            UnstackedBf16,
+            UnstackedF32,
+        }
+
+        for variant in [
+            Variant::StackedAffineG64Bf16,
+            Variant::StackedAffineG128F32,
+            Variant::StackedAffineG128Bf16,
+            Variant::StackedBf16,
+            Variant::StackedF32,
+            Variant::UnstackedBf16,
+            Variant::UnstackedF32,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg_doc = json!({
+                "architectures": ["MiniCPM5MoEForCausalLM"],
+                "model_type": "minicpm5_moe",
+                "hidden_size": hidden,
+                "intermediate_size": inter,
+                "moe_intermediate_size": inter,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 64,
+                "vocab_size": 32,
+                "n_routed_experts": n_experts,
+                "n_shared_experts": 0,
+                "num_experts_per_tok": top_k,
+                "first_k_dense_replace": 0,
+                "routed_scaling_factor": 1.0,
+                "use_gated_attention": false,
+                "tie_word_embeddings": true
+            });
+            let (is_affine, g_size) = match variant {
+                Variant::StackedAffineG64Bf16 => (true, 64),
+                Variant::StackedAffineG128F32 | Variant::StackedAffineG128Bf16 => (true, 128),
+                _ => (false, 64),
+            };
+            if is_affine {
+                cfg_doc["quantization"] = json!({
+                    "bits": 4,
+                    "group_size": g_size,
+                    "mode": "affine"
+                });
+            }
+            std::fs::write(
+                dir.path().join("config.json"),
+                serde_json::to_vec(&cfg_doc).unwrap(),
+            )
+            .unwrap();
+            let cfg = MiniCpm5Config::from_json(&cfg_doc).unwrap();
+
+            let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+                (
+                    "model.embed_tokens.weight".into(),
+                    "BF16",
+                    vec![32, hidden],
+                    vec![0u8; 32 * hidden * 2],
+                ),
+                (
+                    "model.norm.weight".into(),
+                    "F32",
+                    vec![hidden],
+                    vec![0u8; hidden * 4],
+                ),
+                (
+                    "model.layers.0.input_layernorm.weight".into(),
+                    "F32",
+                    vec![hidden],
+                    vec![0u8; hidden * 4],
+                ),
+                (
+                    "model.layers.0.post_attention_layernorm.weight".into(),
+                    "F32",
+                    vec![hidden],
+                    vec![0u8; hidden * 4],
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight".into(),
+                    "BF16",
+                    vec![128, hidden],
+                    vec![0u8; 128 * hidden * 2],
+                ),
+                (
+                    "model.layers.0.self_attn.k_proj.weight".into(),
+                    "BF16",
+                    vec![64, hidden],
+                    vec![0u8; 64 * hidden * 2],
+                ),
+                (
+                    "model.layers.0.self_attn.v_proj.weight".into(),
+                    "BF16",
+                    vec![64, hidden],
+                    vec![0u8; 64 * hidden * 2],
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.weight".into(),
+                    "BF16",
+                    vec![hidden, 128],
+                    vec![0u8; hidden * 128 * 2],
+                ),
+                (
+                    "model.layers.0.mlp.gate.weight".into(),
+                    "BF16",
+                    vec![n_experts, hidden],
+                    vec![0u8; n_experts * hidden * 2],
+                ),
+                (
+                    "model.layers.0.mlp.gate.e_score_correction_bias".into(),
+                    "F32",
+                    vec![n_experts],
+                    vec![0u8; n_experts * 4],
+                ),
+            ];
+
+            for (proj, out_f, in_f) in [
+                ("gate_proj", inter, hidden),
+                ("up_proj", inter, hidden),
+                ("down_proj", hidden, inter),
+            ] {
+                match variant {
+                    Variant::StackedAffineG64Bf16 => {
+                        let groups = in_f / 64;
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.weight"),
+                            "U32",
+                            vec![n_experts, out_f, groups * 8],
+                            vec![0u8; n_experts * out_f * groups * 8 * 4],
+                        ));
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.scales"),
+                            "BF16",
+                            vec![n_experts, out_f, groups],
+                            vec![0u8; n_experts * out_f * groups * 2],
+                        ));
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.biases"),
+                            "BF16",
+                            vec![n_experts, out_f, groups],
+                            vec![0u8; n_experts * out_f * groups * 2],
+                        ));
+                    }
+                    Variant::StackedAffineG128F32 => {
+                        let g64 = in_f / 64;
+                        let g128 = in_f / 128;
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.weight"),
+                            "U32",
+                            vec![n_experts, out_f, g64 * 8],
+                            vec![0u8; n_experts * out_f * g64 * 8 * 4],
+                        ));
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.scales"),
+                            "F32",
+                            vec![n_experts, out_f, g128],
+                            vec![0u8; n_experts * out_f * g128 * 4],
+                        ));
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.biases"),
+                            "F32",
+                            vec![n_experts, out_f, g128],
+                            vec![0u8; n_experts * out_f * g128 * 4],
+                        ));
+                    }
+                    Variant::StackedAffineG128Bf16 => {
+                        let g64 = in_f / 64;
+                        let g128 = in_f / 128;
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.weight"),
+                            "U32",
+                            vec![n_experts, out_f, g64 * 8],
+                            vec![0u8; n_experts * out_f * g64 * 8 * 4],
+                        ));
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.scales"),
+                            "BF16",
+                            vec![n_experts, out_f, g128],
+                            vec![0u8; n_experts * out_f * g128 * 2],
+                        ));
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.biases"),
+                            "BF16",
+                            vec![n_experts, out_f, g128],
+                            vec![0u8; n_experts * out_f * g128 * 2],
+                        ));
+                    }
+                    Variant::StackedBf16 => {
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.weight"),
+                            "BF16",
+                            vec![n_experts, out_f, in_f],
+                            vec![0u8; n_experts * out_f * in_f * 2],
+                        ));
+                    }
+                    Variant::StackedF32 => {
+                        tensors.push((
+                            format!("model.layers.0.mlp.switch_mlp.{proj}.weight"),
+                            "F32",
+                            vec![n_experts, out_f, in_f],
+                            vec![0u8; n_experts * out_f * in_f * 4],
+                        ));
+                    }
+                    Variant::UnstackedBf16 => {
+                        for eid in 0..n_experts {
+                            tensors.push((
+                                format!("model.layers.0.mlp.experts.{eid}.{proj}.weight"),
+                                "BF16",
+                                vec![out_f, in_f],
+                                vec![0u8; out_f * in_f * 2],
+                            ));
+                        }
+                    }
+                    Variant::UnstackedF32 => {
+                        for eid in 0..n_experts {
+                            tensors.push((
+                                format!("model.layers.0.mlp.experts.{eid}.{proj}.weight"),
+                                "F32",
+                                vec![out_f, in_f],
+                                vec![0u8; out_f * in_f * 4],
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let borrowed: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+                .iter()
+                .map(|(n, dt, sh, d)| (n.as_str(), *dt, sh.clone(), d.clone()))
+                .collect();
+            write_safetensors(&dir.path().join("model.safetensors"), &borrowed);
+
+            let weights = MiniCpm5Weights::open(dir.path(), cfg).unwrap();
+            let index = weights.build_expert_disk_index().unwrap();
+            assert_eq!(index.len(), 1);
+            assert_eq!(index[0].model_layer, 0);
+            assert_eq!(index[0].pool_index, 0);
+            assert_eq!(index[0].num_experts, n_experts);
+            assert_eq!(index[0].top_k, top_k);
+            assert_eq!(
+                weights.routed_expert_weight_bytes,
+                (n_experts * index[0].precision.bytes_per_expert().unwrap()) as u64
+            );
+            assert_eq!(
+                index[0].bytes_per_expert,
+                index[0].precision.bytes_per_expert().unwrap()
+            );
+            match variant {
+                Variant::StackedAffineG64Bf16 => assert!(!index[0].needs_cpu_meta_norm()),
+                Variant::StackedAffineG128F32 | Variant::StackedAffineG128Bf16 => {
+                    assert!(index[0].needs_cpu_meta_norm());
+                }
+                _ => assert!(!index[0].needs_cpu_meta_norm()),
+            }
+
+            // Negative control: truncating the shard by 1 byte must be rejected.
+            let truncated = vec![weights.shard_lens()[0].saturating_sub(1)];
+            assert!(weights
+                .build_expert_disk_index_with_lens(&truncated)
+                .is_err());
+        }
     }
 }
