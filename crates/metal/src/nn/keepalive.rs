@@ -749,6 +749,24 @@ impl super::Device {
         }
     }
 
+    /// Re-include a demand-paged virtual arena buffer (for example, an
+    /// Identity-Slot `MoeLayerSlotPool` promoted to `FullResident`) in the
+    /// keep-alive heartbeat and, when active, the unattached `MTLResidencySet`
+    /// (respecting VM pressure backoff).
+    pub fn include_residency_buffer(&self, buffer: &super::Buffer) {
+        if let Some(tracked) = &buffer._keepalive {
+            tracked
+                .exclude_from_residency
+                .store(false, Ordering::Release);
+            if self.keepalive.shared().residency_slot.is_active() {
+                self.keepalive
+                    .shared()
+                    .residency_slot
+                    .add_buffers(&[&*tracked.buffer]);
+            }
+        }
+    }
+
     /// Number of allocations currently committed to the opt-in unattached
     /// `MTLResidencySet` (`0` when inactive).
     pub fn unattached_residency_allocation_count(&self) -> usize {
@@ -833,8 +851,13 @@ fn run_tick(
     }
 
     // Briefly lock registry, upgrade live weak refs & prune dead ones, then
-    // release the lock before any Metal encoding or GPU wait.
-    let live = shared.snapshot_live_buffers();
+    // filter out demand-paged buffers excluded from residency before any Metal
+    // encoding or GPU wait.
+    let live: Vec<Arc<TrackedBuffer>> = shared
+        .snapshot_live_buffers()
+        .into_iter()
+        .filter(|entry| !entry.exclude_from_residency.load(Ordering::Acquire))
+        .collect();
     if live.is_empty() {
         return;
     }
@@ -1157,5 +1180,149 @@ mod tests {
             drop_start.elapsed() < Duration::from_secs(1),
             "unattached residency heartbeat thread must stop promptly on Device::drop"
         );
+    }
+
+    #[cfg(all(feature = "device-tests", target_os = "macos"))]
+    #[test]
+    fn demand_paged_excluded_buffer_stays_unwired_across_keepalive_and_promotes_on_include() {
+        const DEMAND_PAGED_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_FOOTPRINT_DELTA_BYTES: u64 = 4 * 1024 * 1024;
+
+        let device = Device::open(&[]).expect("Metal device");
+        device
+            .start_gpu_keepalive()
+            .expect("start gpu keepalive heartbeat");
+        let residency_started = device
+            .start_unattached_residency_heartbeat_with_interval(Duration::from_millis(50))
+            .expect("start unattached residency heartbeat");
+
+        // Warm up the command queue (and `MTL_DEBUG_LAYER=1` one-time validation
+        // tables) with a small 1 MiB resident canary before sampling baseline
+        // `phys_footprint`, so driver init does not pollute the 64 MiB delta.
+        let canary = device
+            .buffer(KEEPALIVE_MIN_BUFFER_BYTES)
+            .expect("1 MiB resident canary");
+        let warm_deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < warm_deadline {
+            let ka_warm = device.keepalive_tick_count() >= 1;
+            let rs_warm = !residency_started || device.unattached_residency_tick_count() >= 1;
+            if ka_warm && rs_warm {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        drop(canary);
+        assert_eq!(device.unattached_residency_allocation_count(), 0);
+
+        let footprint_before = crate::os::process_phys_footprint_bytes();
+
+        // Allocate the 64 MiB demand-paged anonymous VM buffer excluded from residency.
+        let page = crate::darwin_vm::os_page_size();
+        let aligned_bytes = DEMAND_PAGED_BYTES.next_multiple_of(page);
+        let ptr =
+            crate::darwin_vm::reserve_anonymous(aligned_bytes).expect("reserve 64 MiB anon VM");
+        let demand_paged = device
+            .buffer_zero_copy_with_residency(ptr, aligned_bytes, false, |raw, len| {
+                crate::darwin_vm::unmap_anonymous(raw, len);
+            })
+            .expect("wrap 64 MiB zero-copy demand-paged buffer");
+
+        assert_eq!(
+            device.unattached_residency_allocation_count(),
+            0,
+            "excluded demand-paged buffer must not join unattached residency set"
+        );
+
+        // Phase 1: With only the excluded 64 MiB buffer live, keepalive must skip
+        // committing empty command buffers across >= 2 heartbeat intervals.
+        let ticks_only_excluded = device.keepalive_tick_count();
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            device.keepalive_tick_count(),
+            ticks_only_excluded,
+            "keepalive must skip committing when all live buffers are excluded from residency"
+        );
+        assert_eq!(device.unattached_residency_allocation_count(), 0);
+
+        // Phase 2: Re-add a 1 MiB resident canary so both keepalive and the
+        // unattached residency heartbeat actively execute >= 2 more ticks while
+        // the 64 MiB excluded buffer stays live and unwired.
+        let ka_base = device.keepalive_tick_count();
+        let rs_base = device.unattached_residency_tick_count();
+        let canary = device
+            .buffer(KEEPALIVE_MIN_BUFFER_BYTES)
+            .expect("1 MiB resident canary");
+        if residency_started {
+            assert_eq!(device.unattached_residency_allocation_count(), 1);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < deadline {
+            let ka_ready = device.keepalive_tick_count() >= ka_base + 2;
+            let rs_ready =
+                !residency_started || device.unattached_residency_tick_count() >= rs_base + 2;
+            if ka_ready && rs_ready {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if crate::os::vm_pressure_level().is_none_or(|level| level <= 1) {
+            assert!(
+                device.keepalive_tick_count() >= ka_base + 2,
+                "expected >= 2 keepalive ticks with resident canary"
+            );
+            if residency_started {
+                assert!(
+                    device.unattached_residency_tick_count() >= rs_base + 2,
+                    "expected >= 2 unattached residency ticks with resident canary"
+                );
+            }
+        }
+
+        drop(canary);
+        assert_eq!(
+            device.unattached_residency_allocation_count(),
+            0,
+            "after dropping canary, excluded 64 MiB buffer must still leave count == 0"
+        );
+
+        if let (Some(before), Some(after)) =
+            (footprint_before, crate::os::process_phys_footprint_bytes())
+        {
+            let delta = after.saturating_sub(before);
+            assert!(
+                delta < MAX_FOOTPRINT_DELTA_BYTES,
+                "demand-paged 64 MiB excluded buffer faulted unexpectedly: phys_footprint delta = {delta} bytes (limit {MAX_FOOTPRINT_DELTA_BYTES})"
+            );
+        }
+
+        // Phase 3: Promote via `include_residency_buffer` and verify it joins
+        // both the unattached residency set and keepalive ticks.
+        let ticks_before_include = device.keepalive_tick_count();
+        device.include_residency_buffer(&demand_paged);
+        if residency_started {
+            assert_eq!(
+                device.unattached_residency_allocation_count(),
+                1,
+                "include_residency_buffer must register promoted buffer in unattached residency set"
+            );
+            assert!(device.unattached_residency_allocated_bytes() >= aligned_bytes as u64);
+        }
+
+        let promote_deadline = Instant::now() + Duration::from_millis(1500);
+        while device.keepalive_tick_count() <= ticks_before_include
+            && Instant::now() < promote_deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if crate::os::vm_pressure_level().is_none_or(|level| level <= 1) {
+            assert!(
+                device.keepalive_tick_count() > ticks_before_include,
+                "promoted buffer must participate in keepalive ticks"
+            );
+        }
+
+        drop(demand_paged);
+        assert_eq!(device.unattached_residency_allocation_count(), 0);
     }
 }

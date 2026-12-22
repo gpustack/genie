@@ -5,15 +5,27 @@
 use mtl::prelude::{ProtocolObject, Retained};
 use mtl::MTLSharedEvent;
 
+use crate::darwin_vm;
 use crate::io::IoWaitFence;
 use crate::nn::loop_ops::MoeExpertWeights;
 pub use crate::nn::loop_ops::{
     MOE_INTERLEAVE_W13_SLOTS_KERNEL, MOE_SCATTER_WAVE_Y_BF16_KERNEL, MOE_SCATTER_WAVE_Y_F32_KERNEL,
 };
+use crate::nn::moe::MoeW13Weights;
 use crate::nn::{Buffer, Device, Encoder, GpuError};
 
 /// Sentinel slot ID marking an out-of-wave or non-resident MoE assignment.
 pub const SLOT_ABSENT: u32 = u32::MAX;
+
+/// Physical storage layout for per-layer `w13` expert slots in [`MoeLayerSlotPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeW13Layout {
+    /// Row-interleaved `[slots, 2 * intermediate_size, hidden_size]`.
+    Interleaved,
+    /// Separate contiguous `gate` and `up` `[slots, intermediate_size, hidden_size]` buffers
+    /// (zero split-interleave staging).
+    Split,
+}
 
 /// Per-expert byte-stride layout and storage format for one MoE layer's slot pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,13 +91,15 @@ impl MoeSlotPrecision {
             .checked_mul(w2_groups)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(overflow)?;
-        Ok(Self::Affine {
+        let prec = Self::Affine {
             bits,
             w13_packed_stride,
             w13_sb_stride,
             w2_packed_stride,
             w2_sb_stride,
-        })
+        };
+        prec.validate()?;
+        Ok(prec)
     }
 
     /// Compute [`MoeSlotPrecision::Bf16`] strides from `(hidden_size, intermediate_size)`.
@@ -104,10 +118,12 @@ impl MoeSlotPrecision {
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(overflow)?;
         let w13_stride = w2_stride.checked_mul(2).ok_or_else(overflow)?;
-        Ok(Self::Bf16 {
+        let prec = Self::Bf16 {
             w13_stride,
             w2_stride,
-        })
+        };
+        prec.validate()?;
+        Ok(prec)
     }
 
     /// Compute [`MoeSlotPrecision::F32`] strides from `(hidden_size, intermediate_size)`.
@@ -126,10 +142,12 @@ impl MoeSlotPrecision {
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(overflow)?;
         let w13_stride = w2_stride.checked_mul(2).ok_or_else(overflow)?;
-        Ok(Self::F32 {
+        let prec = Self::F32 {
             w13_stride,
             w2_stride,
-        })
+        };
+        prec.validate()?;
+        Ok(prec)
     }
 
     /// Total resident GPU bytes occupied by one routed expert (`w13 + w2`).
@@ -164,8 +182,10 @@ impl MoeSlotPrecision {
         }
     }
 
-    /// Validate bit width and 2-byte alignment of all expert strides.
+    /// Validate bit width and strict 16-byte alignment of all per-expert slot strides
+    /// (without padding, since stacked Metal kernels index `slot * stride` contiguously).
     pub fn validate(&self) -> Result<(), GpuError> {
+        const SLOT_STRIDE_ALIGN_BYTES: usize = 16;
         match *self {
             Self::Affine {
                 bits,
@@ -183,13 +203,13 @@ impl MoeSlotPrecision {
                     || w13_sb_stride == 0
                     || w2_packed_stride == 0
                     || w2_sb_stride == 0
-                    || !w13_packed_stride.is_multiple_of(4)
-                    || !w2_packed_stride.is_multiple_of(4)
-                    || !w13_sb_stride.is_multiple_of(2)
-                    || !w2_sb_stride.is_multiple_of(2)
+                    || !w13_packed_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
+                    || !w2_packed_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
+                    || !w13_sb_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
+                    || !w2_sb_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
                 {
                     return Err(GpuError::Encode(
-                        "invalid or misaligned affine MoE slot strides".into(),
+                        "invalid or non-16-byte-aligned affine MoE slot strides".into(),
                     ));
                 }
             }
@@ -199,11 +219,11 @@ impl MoeSlotPrecision {
             } => {
                 if w13_stride == 0
                     || w2_stride == 0
-                    || !w13_stride.is_multiple_of(2)
-                    || !w2_stride.is_multiple_of(2)
+                    || !w13_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
+                    || !w2_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
                 {
                     return Err(GpuError::Encode(
-                        "invalid or misaligned BF16 MoE slot strides".into(),
+                        "invalid or non-16-byte-aligned BF16 MoE slot strides".into(),
                     ));
                 }
             }
@@ -213,11 +233,11 @@ impl MoeSlotPrecision {
             } => {
                 if w13_stride == 0
                     || w2_stride == 0
-                    || !w13_stride.is_multiple_of(4)
-                    || !w2_stride.is_multiple_of(4)
+                    || !w13_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
+                    || !w2_stride.is_multiple_of(SLOT_STRIDE_ALIGN_BYTES)
                 {
                     return Err(GpuError::Encode(
-                        "invalid or misaligned FP32 MoE slot strides".into(),
+                        "invalid or non-16-byte-aligned FP32 MoE slot strides".into(),
                     ));
                 }
             }
@@ -279,33 +299,84 @@ enum MoePoolStorage {
         w2_scales: Buffer,
         w2_biases: Buffer,
     },
+    SplitAffine {
+        bits: u32,
+        w13_gate_packed: Buffer,
+        w13_gate_scales: Buffer,
+        w13_gate_biases: Buffer,
+        w13_up_packed: Buffer,
+        w13_up_scales: Buffer,
+        w13_up_biases: Buffer,
+        w2_packed: Buffer,
+        w2_scales: Buffer,
+        w2_biases: Buffer,
+    },
     Bf16 {
         w13_weight: Buffer,
+        w2_weight: Buffer,
+    },
+    SplitBf16 {
+        w13_gate_weight: Buffer,
+        w13_up_weight: Buffer,
         w2_weight: Buffer,
     },
     F32 {
         w13_weight: Buffer,
         w2_weight: Buffer,
     },
+    SplitF32 {
+        w13_gate_weight: Buffer,
+        w13_up_weight: Buffer,
+        w2_weight: Buffer,
+    },
 }
 
 /// Persistent bounded GPU slot buffers (`[slot_count, ...]`) for one MoE layer's `w13` and `w2`.
 ///
-/// Allocated with [`Device::buffer`] so resident keep-alive tracks persistent slot-pool base
-/// buffers. Imposes no 256-expert cap on `slot_count`.
+/// Backed by demand-paged anonymous VM (`include_in_residency = false`) so unpopulated slots
+/// consume zero physical UMA pages at open, and promoted into keep-alive / `MTLResidencySet`
+/// via [`Self::include_in_residency`] once fully populated. Imposes no 256-expert cap on
+/// `slot_count`.
 pub struct MoeLayerSlotPool {
     slot_count: usize,
     precision: MoeSlotPrecision,
+    w13_layout: MoeW13Layout,
     resident_bytes: usize,
     storage: MoePoolStorage,
 }
 
+fn alloc_slot_buffer(device: &Device, bytes: usize) -> Result<Buffer, GpuError> {
+    let (buf, _, _) = darwin_vm::allocate_demand_paged_buffer(device, bytes, false)?;
+    Ok(buf)
+}
+
 impl MoeLayerSlotPool {
-    /// Allocate persistent `[slot_count, ...]` `w13` and `w2` buffers on `device`.
+    /// Allocate demand-paged `[slot_count, ...]` interleaved `w13` and `w2` buffers on `device`.
     pub fn allocate(
         device: &Device,
         slot_count: usize,
         precision: MoeSlotPrecision,
+    ) -> Result<Self, GpuError> {
+        Self::allocate_with_layout(device, slot_count, precision, MoeW13Layout::Interleaved)
+    }
+
+    /// Allocate demand-paged `[slot_count, ...]` native split `gate`/`up` and `w2` buffers on
+    /// `device` (`shared_staging_bytes == 0`).
+    pub fn allocate_split(
+        device: &Device,
+        slot_count: usize,
+        precision: MoeSlotPrecision,
+    ) -> Result<Self, GpuError> {
+        Self::allocate_with_layout(device, slot_count, precision, MoeW13Layout::Split)
+    }
+
+    /// Allocate demand-paged `[slot_count, ...]` `w13` (`Interleaved` or `Split`) and `w2` buffers
+    /// on `device` with `include_in_residency = false`.
+    pub fn allocate_with_layout(
+        device: &Device,
+        slot_count: usize,
+        precision: MoeSlotPrecision,
+        w13_layout: MoeW13Layout,
     ) -> Result<Self, GpuError> {
         if slot_count == 0 || matches!(u32::try_from(slot_count), Err(_) | Ok(SLOT_ABSENT)) {
             return Err(GpuError::Encode(format!(
@@ -316,56 +387,200 @@ impl MoeLayerSlotPool {
         let per_expert = precision.bytes_per_expert()?;
         let overflow = || GpuError::Encode("MoeLayerSlotPool byte size overflow".into());
         let resident_bytes = slot_count.checked_mul(per_expert).ok_or_else(overflow)?;
-        let storage = match precision {
-            MoeSlotPrecision::Affine {
+        let storage = match (precision, w13_layout) {
+            (
+                MoeSlotPrecision::Affine {
+                    bits,
+                    w13_packed_stride,
+                    w13_sb_stride,
+                    w2_packed_stride,
+                    w2_sb_stride,
+                },
+                MoeW13Layout::Interleaved,
+            ) => MoePoolStorage::Affine {
                 bits,
-                w13_packed_stride,
-                w13_sb_stride,
-                w2_packed_stride,
-                w2_sb_stride,
-            } => MoePoolStorage::Affine {
-                bits,
-                w13_packed: device.buffer(
+                w13_packed: alloc_slot_buffer(
+                    device,
                     slot_count
                         .checked_mul(w13_packed_stride)
                         .ok_or_else(overflow)?,
                 )?,
-                w13_scales: device
-                    .buffer(slot_count.checked_mul(w13_sb_stride).ok_or_else(overflow)?)?,
-                w13_biases: device
-                    .buffer(slot_count.checked_mul(w13_sb_stride).ok_or_else(overflow)?)?,
-                w2_packed: device.buffer(
+                w13_scales: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w13_sb_stride).ok_or_else(overflow)?,
+                )?,
+                w13_biases: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w13_sb_stride).ok_or_else(overflow)?,
+                )?,
+                w2_packed: alloc_slot_buffer(
+                    device,
                     slot_count
                         .checked_mul(w2_packed_stride)
                         .ok_or_else(overflow)?,
                 )?,
-                w2_scales: device
-                    .buffer(slot_count.checked_mul(w2_sb_stride).ok_or_else(overflow)?)?,
-                w2_biases: device
-                    .buffer(slot_count.checked_mul(w2_sb_stride).ok_or_else(overflow)?)?,
+                w2_scales: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w2_sb_stride).ok_or_else(overflow)?,
+                )?,
+                w2_biases: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w2_sb_stride).ok_or_else(overflow)?,
+                )?,
             },
-            MoeSlotPrecision::Bf16 {
-                w13_stride,
-                w2_stride,
-            } => MoePoolStorage::Bf16 {
-                w13_weight: device
-                    .buffer(slot_count.checked_mul(w13_stride).ok_or_else(overflow)?)?,
-                w2_weight: device
-                    .buffer(slot_count.checked_mul(w2_stride).ok_or_else(overflow)?)?,
+            (
+                MoeSlotPrecision::Affine {
+                    bits,
+                    w13_packed_stride,
+                    w13_sb_stride,
+                    w2_packed_stride,
+                    w2_sb_stride,
+                },
+                MoeW13Layout::Split,
+            ) => {
+                if !w13_packed_stride.is_multiple_of(32) || !w13_sb_stride.is_multiple_of(32) {
+                    return Err(GpuError::Encode(
+                        "split affine MoE pool requires 16-byte-aligned per-half w13 strides"
+                            .into(),
+                    ));
+                }
+                let half_packed = w13_packed_stride / 2;
+                let half_sb = w13_sb_stride / 2;
+                MoePoolStorage::SplitAffine {
+                    bits,
+                    w13_gate_packed: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_packed).ok_or_else(overflow)?,
+                    )?,
+                    w13_gate_scales: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_sb).ok_or_else(overflow)?,
+                    )?,
+                    w13_gate_biases: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_sb).ok_or_else(overflow)?,
+                    )?,
+                    w13_up_packed: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_packed).ok_or_else(overflow)?,
+                    )?,
+                    w13_up_scales: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_sb).ok_or_else(overflow)?,
+                    )?,
+                    w13_up_biases: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_sb).ok_or_else(overflow)?,
+                    )?,
+                    w2_packed: alloc_slot_buffer(
+                        device,
+                        slot_count
+                            .checked_mul(w2_packed_stride)
+                            .ok_or_else(overflow)?,
+                    )?,
+                    w2_scales: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(w2_sb_stride).ok_or_else(overflow)?,
+                    )?,
+                    w2_biases: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(w2_sb_stride).ok_or_else(overflow)?,
+                    )?,
+                }
+            }
+            (
+                MoeSlotPrecision::Bf16 {
+                    w13_stride,
+                    w2_stride,
+                },
+                MoeW13Layout::Interleaved,
+            ) => MoePoolStorage::Bf16 {
+                w13_weight: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w13_stride).ok_or_else(overflow)?,
+                )?,
+                w2_weight: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w2_stride).ok_or_else(overflow)?,
+                )?,
             },
-            MoeSlotPrecision::F32 {
-                w13_stride,
-                w2_stride,
-            } => MoePoolStorage::F32 {
-                w13_weight: device
-                    .buffer(slot_count.checked_mul(w13_stride).ok_or_else(overflow)?)?,
-                w2_weight: device
-                    .buffer(slot_count.checked_mul(w2_stride).ok_or_else(overflow)?)?,
+            (
+                MoeSlotPrecision::Bf16 {
+                    w13_stride,
+                    w2_stride,
+                },
+                MoeW13Layout::Split,
+            ) => {
+                if !w13_stride.is_multiple_of(32) {
+                    return Err(GpuError::Encode(
+                        "split BF16 MoE pool requires 16-byte-aligned per-half w13 stride".into(),
+                    ));
+                }
+                let half_stride = w13_stride / 2;
+                MoePoolStorage::SplitBf16 {
+                    w13_gate_weight: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_stride).ok_or_else(overflow)?,
+                    )?,
+                    w13_up_weight: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_stride).ok_or_else(overflow)?,
+                    )?,
+                    w2_weight: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(w2_stride).ok_or_else(overflow)?,
+                    )?,
+                }
+            }
+            (
+                MoeSlotPrecision::F32 {
+                    w13_stride,
+                    w2_stride,
+                },
+                MoeW13Layout::Interleaved,
+            ) => MoePoolStorage::F32 {
+                w13_weight: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w13_stride).ok_or_else(overflow)?,
+                )?,
+                w2_weight: alloc_slot_buffer(
+                    device,
+                    slot_count.checked_mul(w2_stride).ok_or_else(overflow)?,
+                )?,
             },
+            (
+                MoeSlotPrecision::F32 {
+                    w13_stride,
+                    w2_stride,
+                },
+                MoeW13Layout::Split,
+            ) => {
+                if !w13_stride.is_multiple_of(32) {
+                    return Err(GpuError::Encode(
+                        "split FP32 MoE pool requires 16-byte-aligned per-half w13 stride".into(),
+                    ));
+                }
+                let half_stride = w13_stride / 2;
+                MoePoolStorage::SplitF32 {
+                    w13_gate_weight: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_stride).ok_or_else(overflow)?,
+                    )?,
+                    w13_up_weight: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(half_stride).ok_or_else(overflow)?,
+                    )?,
+                    w2_weight: alloc_slot_buffer(
+                        device,
+                        slot_count.checked_mul(w2_stride).ok_or_else(overflow)?,
+                    )?,
+                }
+            }
         };
         Ok(Self {
             slot_count,
             precision,
+            w13_layout,
             resident_bytes,
             storage,
         })
@@ -381,12 +596,94 @@ impl MoeLayerSlotPool {
         self.precision
     }
 
+    /// Physical `w13` storage layout (`Interleaved` or `Split`).
+    pub const fn w13_layout(&self) -> MoeW13Layout {
+        self.w13_layout
+    }
+
     /// Total GPU memory allocated across all `w13` and `w2` slot buffers in bytes.
     pub const fn resident_bytes(&self) -> usize {
         self.resident_bytes
     }
 
-    /// Borrow stacked `[slot_count, ...]` `w13` expert weights for MoE GEMV/GEMM dispatch.
+    /// Re-include all backing buffers of this layer pool in `device`'s keep-alive
+    /// heartbeat and active unattached `MTLResidencySet` after verified in-place
+    /// `FullResident` promotion.
+    pub fn include_in_residency(&self, device: &Device) {
+        match &self.storage {
+            MoePoolStorage::Affine {
+                w13_packed,
+                w13_scales,
+                w13_biases,
+                w2_packed,
+                w2_scales,
+                w2_biases,
+                ..
+            } => {
+                for buf in [
+                    w13_packed, w13_scales, w13_biases, w2_packed, w2_scales, w2_biases,
+                ] {
+                    device.include_residency_buffer(buf);
+                }
+            }
+            MoePoolStorage::SplitAffine {
+                w13_gate_packed,
+                w13_gate_scales,
+                w13_gate_biases,
+                w13_up_packed,
+                w13_up_scales,
+                w13_up_biases,
+                w2_packed,
+                w2_scales,
+                w2_biases,
+                ..
+            } => {
+                for buf in [
+                    w13_gate_packed,
+                    w13_gate_scales,
+                    w13_gate_biases,
+                    w13_up_packed,
+                    w13_up_scales,
+                    w13_up_biases,
+                    w2_packed,
+                    w2_scales,
+                    w2_biases,
+                ] {
+                    device.include_residency_buffer(buf);
+                }
+            }
+            MoePoolStorage::Bf16 {
+                w13_weight,
+                w2_weight,
+            }
+            | MoePoolStorage::F32 {
+                w13_weight,
+                w2_weight,
+            } => {
+                device.include_residency_buffer(w13_weight);
+                device.include_residency_buffer(w2_weight);
+            }
+            MoePoolStorage::SplitBf16 {
+                w13_gate_weight,
+                w13_up_weight,
+                w2_weight,
+            }
+            | MoePoolStorage::SplitF32 {
+                w13_gate_weight,
+                w13_up_weight,
+                w2_weight,
+            } => {
+                device.include_residency_buffer(w13_gate_weight);
+                device.include_residency_buffer(w13_up_weight);
+                device.include_residency_buffer(w2_weight);
+            }
+        }
+    }
+
+    /// Borrow stacked `[slot_count, ...]` interleaved `w13` expert weights for MoE GEMV/GEMM dispatch.
+    ///
+    /// Panics if called on a [`MoeW13Layout::Split`] pool; use [`Self::w13_split_view`] or
+    /// [`Self::w13_weights_view`] for split pools.
     pub fn w13_view(&self) -> MoeExpertWeights<'_> {
         match &self.storage {
             MoePoolStorage::Affine {
@@ -405,6 +702,66 @@ impl MoeLayerSlotPool {
                 MoeExpertWeights::Bf16 { weight: w13_weight }
             }
             MoePoolStorage::F32 { w13_weight, .. } => MoeExpertWeights::F32 { weight: w13_weight },
+            MoePoolStorage::SplitAffine { .. }
+            | MoePoolStorage::SplitBf16 { .. }
+            | MoePoolStorage::SplitF32 { .. } => {
+                panic!("w13_view requires MoeW13Layout::Interleaved; use w13_split_view")
+            }
+        }
+    }
+
+    /// Borrow stacked `[slot_count, ...]` native split `gate` + `up` [`MoeW13Weights`] view.
+    ///
+    /// Returns `Err(GpuError::Encode(_))` when this pool uses [`MoeW13Layout::Interleaved`].
+    pub fn w13_split_view(&self) -> Result<MoeW13Weights<'_>, GpuError> {
+        match &self.storage {
+            MoePoolStorage::SplitAffine {
+                bits,
+                w13_gate_packed,
+                w13_gate_scales,
+                w13_gate_biases,
+                w13_up_packed,
+                w13_up_scales,
+                w13_up_biases,
+                ..
+            } => Ok(MoeW13Weights::SplitAffine {
+                bits: *bits,
+                gate_packed: w13_gate_packed,
+                gate_scales: w13_gate_scales,
+                gate_biases: w13_gate_biases,
+                up_packed: w13_up_packed,
+                up_scales: w13_up_scales,
+                up_biases: w13_up_biases,
+            }),
+            MoePoolStorage::SplitBf16 {
+                w13_gate_weight,
+                w13_up_weight,
+                ..
+            } => Ok(MoeW13Weights::SplitBf16 {
+                gate: w13_gate_weight,
+                up: w13_up_weight,
+            }),
+            MoePoolStorage::SplitF32 {
+                w13_gate_weight,
+                w13_up_weight,
+                ..
+            } => Ok(MoeW13Weights::SplitF32 {
+                gate: w13_gate_weight,
+                up: w13_up_weight,
+            }),
+            MoePoolStorage::Affine { .. }
+            | MoePoolStorage::Bf16 { .. }
+            | MoePoolStorage::F32 { .. } => Err(GpuError::Encode(
+                "w13_split_view requires MoeW13Layout::Split".into(),
+            )),
+        }
+    }
+
+    /// Borrow stacked `[slot_count, ...]` `w13` weights as [`MoeW13Weights`] for either layout.
+    pub fn w13_weights_view(&self) -> MoeW13Weights<'_> {
+        match self.w13_split_view() {
+            Ok(split) => split,
+            Err(_) => MoeW13Weights::Interleaved(self.w13_view()),
         }
     }
 
@@ -417,18 +774,30 @@ impl MoeLayerSlotPool {
                 w2_scales,
                 w2_biases,
                 ..
+            }
+            | MoePoolStorage::SplitAffine {
+                bits,
+                w2_packed,
+                w2_scales,
+                w2_biases,
+                ..
             } => MoeExpertWeights::Affine {
                 bits: *bits,
                 packed: w2_packed,
                 scales: w2_scales,
                 biases: w2_biases,
             },
-            MoePoolStorage::Bf16 { w2_weight, .. } => MoeExpertWeights::Bf16 { weight: w2_weight },
-            MoePoolStorage::F32 { w2_weight, .. } => MoeExpertWeights::F32 { weight: w2_weight },
+            MoePoolStorage::Bf16 { w2_weight, .. }
+            | MoePoolStorage::SplitBf16 { w2_weight, .. } => {
+                MoeExpertWeights::Bf16 { weight: w2_weight }
+            }
+            MoePoolStorage::F32 { w2_weight, .. } | MoePoolStorage::SplitF32 { w2_weight, .. } => {
+                MoeExpertWeights::F32 { weight: w2_weight }
+            }
         }
     }
 
-    /// Byte offsets for `slot` inside `w13`.
+    /// Byte offsets for `slot` inside interleaved `w13`.
     pub fn w13_slot_offsets(&self, slot: usize) -> Result<MoeSlotOffsets, GpuError> {
         if slot >= self.slot_count {
             return Err(GpuError::Encode(format!(
@@ -454,6 +823,47 @@ impl MoeLayerSlotPool {
                 weight_offset: slot * w13_stride,
                 weight_bytes: w13_stride,
             }),
+        }
+    }
+
+    /// Byte offsets for `slot` inside one half (`gate` or `up`) of a [`MoeW13Layout::Split`] pool.
+    pub fn w13_half_slot_offsets(&self, slot: usize) -> Result<MoeSlotOffsets, GpuError> {
+        if self.w13_layout != MoeW13Layout::Split {
+            return Err(GpuError::Encode(
+                "w13_half_slot_offsets requires MoeW13Layout::Split".into(),
+            ));
+        }
+        if slot >= self.slot_count {
+            return Err(GpuError::Encode(format!(
+                "w13 split slot {slot} out of bounds for slot_count {}",
+                self.slot_count
+            )));
+        }
+        match self.precision {
+            MoeSlotPrecision::Affine {
+                w13_packed_stride,
+                w13_sb_stride,
+                ..
+            } => {
+                let half_packed = w13_packed_stride / 2;
+                let half_sb = w13_sb_stride / 2;
+                Ok(MoeSlotOffsets::Affine {
+                    packed_offset: slot * half_packed,
+                    packed_bytes: half_packed,
+                    scales_offset: slot * half_sb,
+                    scales_bytes: half_sb,
+                    biases_offset: slot * half_sb,
+                    biases_bytes: half_sb,
+                })
+            }
+            MoeSlotPrecision::Bf16 { w13_stride, .. }
+            | MoeSlotPrecision::F32 { w13_stride, .. } => {
+                let half_stride = w13_stride / 2;
+                Ok(MoeSlotOffsets::Dense {
+                    weight_offset: slot * half_stride,
+                    weight_bytes: half_stride,
+                })
+            }
         }
     }
 
@@ -487,7 +897,7 @@ impl MoeLayerSlotPool {
         }
     }
 
-    /// Borrowed destination [`Buffer`]s and byte offsets for DMA into `w13[slot]`.
+    /// Borrowed destination [`Buffer`]s and byte offsets for DMA into interleaved `w13[slot]`.
     pub fn w13_slot_target(&self, slot: usize) -> Result<MoeSlotWriteTarget<'_>, GpuError> {
         let offsets = self.w13_slot_offsets(slot)?;
         match (&self.storage, offsets) {
@@ -530,7 +940,121 @@ impl MoeLayerSlotPool {
                 weight_offset,
                 weight_bytes,
             }),
+            (
+                MoePoolStorage::SplitAffine { .. }
+                | MoePoolStorage::SplitBf16 { .. }
+                | MoePoolStorage::SplitF32 { .. },
+                _,
+            ) => Err(GpuError::Encode(
+                "w13_slot_target requires MoeW13Layout::Interleaved; use w13_gate_slot_target/w13_up_slot_target".into(),
+            )),
             _ => unreachable!("precision matches storage"),
+        }
+    }
+
+    /// Borrowed destination [`Buffer`]s and byte offsets for direct zero-staging DMA into
+    /// `w13_gate[slot]` of a [`MoeW13Layout::Split`] pool.
+    pub fn w13_gate_slot_target(&self, slot: usize) -> Result<MoeSlotWriteTarget<'_>, GpuError> {
+        let offsets = self.w13_half_slot_offsets(slot)?;
+        match (&self.storage, offsets) {
+            (
+                MoePoolStorage::SplitAffine {
+                    bits,
+                    w13_gate_packed,
+                    w13_gate_scales,
+                    w13_gate_biases,
+                    ..
+                },
+                MoeSlotOffsets::Affine {
+                    packed_offset,
+                    packed_bytes,
+                    scales_offset,
+                    scales_bytes,
+                    biases_offset,
+                    biases_bytes,
+                },
+            ) => Ok(MoeSlotWriteTarget::Affine {
+                bits: *bits,
+                packed: w13_gate_packed,
+                packed_offset,
+                packed_bytes,
+                scales: w13_gate_scales,
+                scales_offset,
+                scales_bytes,
+                biases: w13_gate_biases,
+                biases_offset,
+                biases_bytes,
+            }),
+            (
+                MoePoolStorage::SplitBf16 {
+                    w13_gate_weight, ..
+                }
+                | MoePoolStorage::SplitF32 {
+                    w13_gate_weight, ..
+                },
+                MoeSlotOffsets::Dense {
+                    weight_offset,
+                    weight_bytes,
+                },
+            ) => Ok(MoeSlotWriteTarget::Dense {
+                weight: w13_gate_weight,
+                weight_offset,
+                weight_bytes,
+            }),
+            _ => Err(GpuError::Encode(
+                "w13_gate_slot_target requires MoeW13Layout::Split".into(),
+            )),
+        }
+    }
+
+    /// Borrowed destination [`Buffer`]s and byte offsets for direct zero-staging DMA into
+    /// `w13_up[slot]` of a [`MoeW13Layout::Split`] pool.
+    pub fn w13_up_slot_target(&self, slot: usize) -> Result<MoeSlotWriteTarget<'_>, GpuError> {
+        let offsets = self.w13_half_slot_offsets(slot)?;
+        match (&self.storage, offsets) {
+            (
+                MoePoolStorage::SplitAffine {
+                    bits,
+                    w13_up_packed,
+                    w13_up_scales,
+                    w13_up_biases,
+                    ..
+                },
+                MoeSlotOffsets::Affine {
+                    packed_offset,
+                    packed_bytes,
+                    scales_offset,
+                    scales_bytes,
+                    biases_offset,
+                    biases_bytes,
+                },
+            ) => Ok(MoeSlotWriteTarget::Affine {
+                bits: *bits,
+                packed: w13_up_packed,
+                packed_offset,
+                packed_bytes,
+                scales: w13_up_scales,
+                scales_offset,
+                scales_bytes,
+                biases: w13_up_biases,
+                biases_offset,
+                biases_bytes,
+            }),
+            (
+                MoePoolStorage::SplitBf16 { w13_up_weight, .. }
+                | MoePoolStorage::SplitF32 { w13_up_weight, .. },
+                MoeSlotOffsets::Dense {
+                    weight_offset,
+                    weight_bytes,
+                },
+            ) => Ok(MoeSlotWriteTarget::Dense {
+                weight: w13_up_weight,
+                weight_offset,
+                weight_bytes,
+            }),
+            _ => Err(GpuError::Encode(
+                "w13_up_slot_target requires MoeW13Layout::Split".into(),
+            )),
         }
     }
 
@@ -540,6 +1064,13 @@ impl MoeLayerSlotPool {
         match (&self.storage, offsets) {
             (
                 MoePoolStorage::Affine {
+                    bits,
+                    w2_packed,
+                    w2_scales,
+                    w2_biases,
+                    ..
+                }
+                | MoePoolStorage::SplitAffine {
                     bits,
                     w2_packed,
                     w2_scales,
@@ -567,7 +1098,10 @@ impl MoeLayerSlotPool {
                 biases_bytes,
             }),
             (
-                MoePoolStorage::Bf16 { w2_weight, .. } | MoePoolStorage::F32 { w2_weight, .. },
+                MoePoolStorage::Bf16 { w2_weight, .. }
+                | MoePoolStorage::SplitBf16 { w2_weight, .. }
+                | MoePoolStorage::F32 { w2_weight, .. }
+                | MoePoolStorage::SplitF32 { w2_weight, .. },
                 MoeSlotOffsets::Dense {
                     weight_offset,
                     weight_bytes,
@@ -581,7 +1115,7 @@ impl MoeLayerSlotPool {
         }
     }
 
-    /// Underlying `w13` packed buffer when affine.
+    /// Underlying `w13` packed buffer when interleaved affine.
     pub fn w13_packed_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
             MoePoolStorage::Affine { w13_packed, .. } => Some(w13_packed),
@@ -589,7 +1123,7 @@ impl MoeLayerSlotPool {
         }
     }
 
-    /// Underlying `w13` scales buffer when affine.
+    /// Underlying `w13` scales buffer when interleaved affine.
     pub fn w13_scales_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
             MoePoolStorage::Affine { w13_scales, .. } => Some(w13_scales),
@@ -597,7 +1131,7 @@ impl MoeLayerSlotPool {
         }
     }
 
-    /// Underlying `w13` biases buffer when affine.
+    /// Underlying `w13` biases buffer when interleaved affine.
     pub fn w13_biases_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
             MoePoolStorage::Affine { w13_biases, .. } => Some(w13_biases),
@@ -605,47 +1139,175 @@ impl MoeLayerSlotPool {
         }
     }
 
-    /// Underlying `w13` dense weight buffer when `Bf16` or `F32`.
+    /// Underlying `w13` dense weight buffer when interleaved `Bf16` or `F32`.
     pub fn w13_weight_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
             MoePoolStorage::Bf16 { w13_weight, .. } | MoePoolStorage::F32 { w13_weight, .. } => {
                 Some(w13_weight)
             }
-            MoePoolStorage::Affine { .. } => None,
+            _ => None,
         }
     }
 
-    /// Underlying `w2` packed buffer when affine.
+    /// Underlying `w2` packed buffer when affine (`Interleaved` or `Split`).
     pub fn w2_packed_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
-            MoePoolStorage::Affine { w2_packed, .. } => Some(w2_packed),
+            MoePoolStorage::Affine { w2_packed, .. }
+            | MoePoolStorage::SplitAffine { w2_packed, .. } => Some(w2_packed),
             _ => None,
         }
     }
 
-    /// Underlying `w2` scales buffer when affine.
+    /// Underlying `w2` scales buffer when affine (`Interleaved` or `Split`).
     pub fn w2_scales_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
-            MoePoolStorage::Affine { w2_scales, .. } => Some(w2_scales),
+            MoePoolStorage::Affine { w2_scales, .. }
+            | MoePoolStorage::SplitAffine { w2_scales, .. } => Some(w2_scales),
             _ => None,
         }
     }
 
-    /// Underlying `w2` biases buffer when affine.
+    /// Underlying `w2` biases buffer when affine (`Interleaved` or `Split`).
     pub fn w2_biases_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
-            MoePoolStorage::Affine { w2_biases, .. } => Some(w2_biases),
+            MoePoolStorage::Affine { w2_biases, .. }
+            | MoePoolStorage::SplitAffine { w2_biases, .. } => Some(w2_biases),
             _ => None,
         }
     }
 
-    /// Underlying `w2` dense weight buffer when `Bf16` or `F32`.
+    /// Underlying `w2` dense weight buffer when `Bf16` or `F32` (`Interleaved` or `Split`).
     pub fn w2_weight_buffer(&self) -> Option<&Buffer> {
         match &self.storage {
-            MoePoolStorage::Bf16 { w2_weight, .. } | MoePoolStorage::F32 { w2_weight, .. } => {
-                Some(w2_weight)
+            MoePoolStorage::Bf16 { w2_weight, .. }
+            | MoePoolStorage::SplitBf16 { w2_weight, .. }
+            | MoePoolStorage::F32 { w2_weight, .. }
+            | MoePoolStorage::SplitF32 { w2_weight, .. } => Some(w2_weight),
+            MoePoolStorage::Affine { .. } | MoePoolStorage::SplitAffine { .. } => None,
+        }
+    }
+
+    /// Write split `w13_gate` bytes into `slot` on host (for tests or host-side metadata normalization).
+    pub fn write_w13_gate_slot_bytes(
+        &mut self,
+        slot: usize,
+        packed_or_weight: &[u8],
+        scales_and_biases: Option<(&[u8], &[u8])>,
+    ) -> Result<(), GpuError> {
+        let offsets = self.w13_half_slot_offsets(slot)?;
+        match (&mut self.storage, offsets, scales_and_biases) {
+            (
+                MoePoolStorage::SplitAffine {
+                    w13_gate_packed,
+                    w13_gate_scales,
+                    w13_gate_biases,
+                    ..
+                },
+                MoeSlotOffsets::Affine {
+                    packed_offset,
+                    packed_bytes,
+                    scales_offset,
+                    scales_bytes,
+                    biases_offset,
+                    biases_bytes,
+                },
+                Some((scales, biases)),
+            ) => {
+                if packed_or_weight.len() != packed_bytes
+                    || scales.len() != scales_bytes
+                    || biases.len() != biases_bytes
+                {
+                    return Err(GpuError::Encode(
+                        "w13_gate affine slot byte length mismatch".into(),
+                    ));
+                }
+                w13_gate_packed.write_range(packed_offset, packed_or_weight)?;
+                w13_gate_scales.write_range(scales_offset, scales)?;
+                w13_gate_biases.write_range(biases_offset, biases)
             }
-            MoePoolStorage::Affine { .. } => None,
+            (
+                MoePoolStorage::SplitBf16 {
+                    w13_gate_weight, ..
+                }
+                | MoePoolStorage::SplitF32 {
+                    w13_gate_weight, ..
+                },
+                MoeSlotOffsets::Dense {
+                    weight_offset,
+                    weight_bytes,
+                },
+                None,
+            ) => {
+                if packed_or_weight.len() != weight_bytes {
+                    return Err(GpuError::Encode(
+                        "w13_gate dense slot byte length mismatch".into(),
+                    ));
+                }
+                w13_gate_weight.write_range(weight_offset, packed_or_weight)
+            }
+            _ => Err(GpuError::Encode(
+                "write_w13_gate_slot_bytes format mismatch".into(),
+            )),
+        }
+    }
+
+    /// Write split `w13_up` bytes into `slot` on host (for tests or host-side metadata normalization).
+    pub fn write_w13_up_slot_bytes(
+        &mut self,
+        slot: usize,
+        packed_or_weight: &[u8],
+        scales_and_biases: Option<(&[u8], &[u8])>,
+    ) -> Result<(), GpuError> {
+        let offsets = self.w13_half_slot_offsets(slot)?;
+        match (&mut self.storage, offsets, scales_and_biases) {
+            (
+                MoePoolStorage::SplitAffine {
+                    w13_up_packed,
+                    w13_up_scales,
+                    w13_up_biases,
+                    ..
+                },
+                MoeSlotOffsets::Affine {
+                    packed_offset,
+                    packed_bytes,
+                    scales_offset,
+                    scales_bytes,
+                    biases_offset,
+                    biases_bytes,
+                },
+                Some((scales, biases)),
+            ) => {
+                if packed_or_weight.len() != packed_bytes
+                    || scales.len() != scales_bytes
+                    || biases.len() != biases_bytes
+                {
+                    return Err(GpuError::Encode(
+                        "w13_up affine slot byte length mismatch".into(),
+                    ));
+                }
+                w13_up_packed.write_range(packed_offset, packed_or_weight)?;
+                w13_up_scales.write_range(scales_offset, scales)?;
+                w13_up_biases.write_range(biases_offset, biases)
+            }
+            (
+                MoePoolStorage::SplitBf16 { w13_up_weight, .. }
+                | MoePoolStorage::SplitF32 { w13_up_weight, .. },
+                MoeSlotOffsets::Dense {
+                    weight_offset,
+                    weight_bytes,
+                },
+                None,
+            ) => {
+                if packed_or_weight.len() != weight_bytes {
+                    return Err(GpuError::Encode(
+                        "w13_up dense slot byte length mismatch".into(),
+                    ));
+                }
+                w13_up_weight.write_range(weight_offset, packed_or_weight)
+            }
+            _ => Err(GpuError::Encode(
+                "write_w13_up_slot_bytes format mismatch".into(),
+            )),
         }
     }
 
@@ -723,6 +1385,12 @@ impl MoeLayerSlotPool {
                     w2_scales,
                     w2_biases,
                     ..
+                }
+                | MoePoolStorage::SplitAffine {
+                    w2_packed,
+                    w2_scales,
+                    w2_biases,
+                    ..
                 },
                 MoeSlotOffsets::Affine {
                     packed_offset,
@@ -747,7 +1415,10 @@ impl MoeLayerSlotPool {
                 w2_biases.write_range(biases_offset, biases)
             }
             (
-                MoePoolStorage::Bf16 { w2_weight, .. } | MoePoolStorage::F32 { w2_weight, .. },
+                MoePoolStorage::Bf16 { w2_weight, .. }
+                | MoePoolStorage::SplitBf16 { w2_weight, .. }
+                | MoePoolStorage::F32 { w2_weight, .. }
+                | MoePoolStorage::SplitF32 { w2_weight, .. },
                 MoeSlotOffsets::Dense {
                     weight_offset,
                     weight_bytes,
@@ -1123,21 +1794,34 @@ impl MoeSplitStagingBuffer {
                     packed_row_bytes,
                 )
             }
+            (
+                MoePoolStorage::SplitAffine { .. }
+                | MoePoolStorage::SplitBf16 { .. }
+                | MoePoolStorage::SplitF32 { .. },
+                _,
+            ) => Err(GpuError::Encode(
+                "cannot interleave into a MoeW13Layout::Split pool".into(),
+            )),
             _ => unreachable!("precision matches storage"),
         }
     }
 }
 
 /// Double-buffered `wave_topk_ids`, canonical `[max_assign, hidden_size]` `wave_expert_y`,
-/// and pre-populated `identity_assign_to_grouped` for streamed multi-wave MoE execution.
+/// pre-populated `identity_assign_to_grouped`, and optional untracked lookahead router scratch
+/// for streamed multi-wave MoE execution.
 pub struct MoeStreamWorkspace {
     max_tokens: usize,
     top_k: usize,
     hidden_size: usize,
     max_assign: usize,
+    lookahead_num_experts: usize,
     pub wave_topk_ids: [Buffer; 2],
     pub wave_expert_y: Buffer,
     pub identity_assign_to_grouped: Buffer,
+    pub lookahead_logits: Option<Buffer>,
+    pub lookahead_topk_ids: Option<Buffer>,
+    pub lookahead_topk_weights: Option<Buffer>,
 }
 
 impl MoeStreamWorkspace {
@@ -1177,10 +1861,72 @@ impl MoeStreamWorkspace {
             top_k,
             hidden_size,
             max_assign,
+            lookahead_num_experts: 0,
             wave_topk_ids,
             wave_expert_y,
             identity_assign_to_grouped,
+            lookahead_logits: None,
+            lookahead_topk_ids: None,
+            lookahead_topk_weights: None,
         })
+    }
+
+    /// Lazily allocate or grow untracked `L -> L+1` prefill router lookahead scratch buffers
+    /// (`lookahead_logits: [max_tokens, num_experts]`, `lookahead_topk_ids: [max_tokens, top_k]`,
+    /// `lookahead_topk_weights: [max_tokens, top_k]`) so Layer `l`'s live `topk_ids`/`topk_weights`
+    /// are never clobbered.
+    pub fn ensure_lookahead_scratch(
+        &mut self,
+        device: &Device,
+        num_experts: usize,
+    ) -> Result<(&Buffer, &Buffer, &Buffer), GpuError> {
+        if num_experts == 0 {
+            return Err(GpuError::Encode(
+                "ensure_lookahead_scratch requires non-zero num_experts".into(),
+            ));
+        }
+        let overflow = || GpuError::Encode("MoeStreamWorkspace lookahead byte overflow".into());
+        let logits_bytes = self
+            .max_tokens
+            .checked_mul(num_experts)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(overflow)?;
+        let topk_bytes = self
+            .max_assign
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(overflow)?;
+
+        if self.lookahead_logits.is_none() || self.lookahead_num_experts < num_experts {
+            self.lookahead_logits = Some(device.buffer_untracked(logits_bytes)?);
+            self.lookahead_num_experts = num_experts;
+        }
+        if self.lookahead_topk_ids.is_none() {
+            self.lookahead_topk_ids = Some(device.buffer_untracked(topk_bytes)?);
+        }
+        if self.lookahead_topk_weights.is_none() {
+            self.lookahead_topk_weights = Some(device.buffer_untracked(topk_bytes)?);
+        }
+        Ok((
+            self.lookahead_logits.as_ref().expect("allocated above"),
+            self.lookahead_topk_ids.as_ref().expect("allocated above"),
+            self.lookahead_topk_weights
+                .as_ref()
+                .expect("allocated above"),
+        ))
+    }
+
+    /// Borrow allocated lookahead scratch buffers (`(logits, topk_ids, topk_weights)`), if any.
+    pub fn lookahead_buffers(&self) -> Option<(&Buffer, &Buffer, &Buffer)> {
+        Some((
+            self.lookahead_logits.as_ref()?,
+            self.lookahead_topk_ids.as_ref()?,
+            self.lookahead_topk_weights.as_ref()?,
+        ))
+    }
+
+    /// Maximum expert count currently accommodated by `lookahead_logits` (`0` if unallocated).
+    pub const fn lookahead_num_experts(&self) -> usize {
+        self.lookahead_num_experts
     }
 
     /// Maximum token batch capacity.
@@ -1203,12 +1949,15 @@ impl MoeStreamWorkspace {
         self.max_assign
     }
 
-    /// Total GPU bytes held by this workspace.
+    /// Total GPU bytes held by this workspace (including optional lookahead scratch).
     pub fn resident_bytes(&self) -> usize {
         self.wave_topk_ids[0].len()
             + self.wave_topk_ids[1].len()
             + self.wave_expert_y.len()
             + self.identity_assign_to_grouped.len()
+            + self.lookahead_logits.as_ref().map_or(0, Buffer::len)
+            + self.lookahead_topk_ids.as_ref().map_or(0, Buffer::len)
+            + self.lookahead_topk_weights.as_ref().map_or(0, Buffer::len)
     }
 
     /// Select double-buffered `wave_topk_ids[wave_index & 1]`.
@@ -1404,6 +2153,14 @@ impl MoeSlotPool {
     pub fn total_slots(&self) -> usize {
         self.layers.iter().map(MoeLayerSlotPool::slot_count).sum()
     }
+
+    /// Re-include every layer pool's backing buffers in `device`'s keep-alive
+    /// heartbeat and active unattached `MTLResidencySet`.
+    pub fn include_in_residency(&self, device: &Device) {
+        for layer in &self.layers {
+            layer.include_in_residency(device);
+        }
+    }
 }
 
 /// Standalone bounds-checked wrapper for `moe_scatter_wave_y_f32` / `moe_scatter_wave_y_bf16`.
@@ -1568,13 +2325,23 @@ mod tests {
         MoeScoringKind, ShortConvLaneSlice,
     };
     use crate::nn::moe::{
+        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue,
+        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave,
+        encode_moe_bucketed_gemm_tensor_w4a8_w13_wave,
+        encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
         encode_moe_bucketed_gemm_tensor_w4a8_wave,
         encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue,
         encode_moe_bucketed_gemm_tensor_with_x_half_act_epilogue,
-        encode_moe_bucketed_gemm_tensor_with_x_half_act_wave, encode_moe_bucketed_gemm_wave,
+        encode_moe_bucketed_gemm_tensor_with_x_half_act_wave, encode_moe_bucketed_gemm_w13_wave,
+        encode_moe_bucketed_gemm_w13_with_epilogue, encode_moe_bucketed_gemm_wave,
         encode_moe_bucketed_gemm_with_epilogue, encode_moe_combine_canonical,
-        encode_moe_combine_rows, encode_moe_combine_rows_canonical, encode_moe_indirect_gemv_wave,
-        encode_moe_indirect_gemv_with_epilogue, MoeCombineEpilogue,
+        encode_moe_combine_rows, encode_moe_combine_rows_canonical,
+        encode_moe_indirect_gemv_w13_wave, encode_moe_indirect_gemv_w13_with_epilogue,
+        encode_moe_indirect_gemv_wave, encode_moe_indirect_gemv_with_epilogue,
+        encode_moe_preplanned_indirect_gemv_w13_with_shared_r1,
+        encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue,
+        encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_and_epilogue,
+        MoeCombineEpilogue, MoeSharedQ4Weights,
     };
     use crate::nn::relpos_prefill::MoeTensorPrefillScratch;
 
@@ -1582,6 +2349,14 @@ mod tests {
 
     fn open_device() -> Device {
         Device::open(&required_loop_ops_kernels()).expect("open Metal device with MoE kernels")
+    }
+
+    fn open_split_device() -> Device {
+        let mut kernels = required_loop_ops_kernels();
+        kernels.extend_from_slice(crate::metallib::MOE_SPLIT_GROUPED_KERNELS);
+        kernels.sort_unstable();
+        kernels.dedup();
+        Device::open(&kernels).expect("open Metal device with split MoE kernels")
     }
 
     fn f32_to_bf16_rne(value: f32) -> u16 {
@@ -1982,11 +2757,11 @@ mod tests {
             }
         }
 
-        // Dense BF16 (unaligned D = 66 -> row_u16s = 66, 66 % 4 == 2) & Dense F32 + >256 slots check (300 slots!)
+        // Dense BF16 (unaligned D = 66 -> row_u16s = 66, 66 % 4 == 2, half_rows = 20 -> 16B slot stride) & Dense F32 + >256 slots check (300 slots!)
         for (is_bf16, d_dense, slots_n) in [(true, 66usize, 300usize), (false, 64usize, 6usize)] {
             let elem_bytes = if is_bf16 { 2usize } else { 4usize };
             let row_bytes = d_dense * elem_bytes;
-            let half_rows = 19usize;
+            let half_rows = 20usize;
             let prec = if is_bf16 {
                 MoeSlotPrecision::from_bf16_geometry(d_dense, half_rows).unwrap()
             } else {
@@ -3663,5 +4438,1725 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn rel_l2_and_cos_sim(got: &[f32], reference: &[f32]) -> (f64, f64) {
+        assert_eq!(got.len(), reference.len());
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        let mut dot = 0.0f64;
+        let mut norm_g = 0.0f64;
+        for (&g, &r) in got.iter().zip(reference.iter()) {
+            let gf = f64::from(g);
+            let rf = f64::from(r);
+            let d = gf - rf;
+            num += d * d;
+            den += rf * rf;
+            dot += gf * rf;
+            norm_g += gf * gf;
+        }
+        let rel_l2 = if den > 0.0 {
+            (num / den).sqrt()
+        } else {
+            num.sqrt()
+        };
+        let cos_sim = if norm_g > 0.0 && den > 0.0 {
+            dot / (norm_g.sqrt() * den.sqrt())
+        } else {
+            1.0
+        };
+        (rel_l2, cos_sim)
+    }
+
+    #[test]
+    fn split_pool_validation_demand_paged_residency_and_lookahead_scratch() {
+        let device = open_device();
+
+        // 1. Strict 16-byte per-slot stride validation rejects non-16B-multiple dense shapes without padding.
+        assert!(matches!(
+            MoeSlotPrecision::from_bf16_geometry(66, 19),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            MoeSlotPrecision::from_f32_geometry(65, 19),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            MoeSlotPrecision::Bf16 {
+                w13_stride: 24,
+                w2_stride: 12,
+            }
+            .validate(),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            MoeSlotPrecision::F32 {
+                w13_stride: 40,
+                w2_stride: 20,
+            }
+            .validate(),
+            Err(GpuError::Encode(_))
+        ));
+        assert!(matches!(
+            MoeSlotPrecision::Affine {
+                bits: 4,
+                w13_packed_stride: 2048,
+                w13_sb_stride: 12,
+                w2_packed_stride: 2048,
+                w2_sb_stride: 12,
+            }
+            .validate(),
+            Err(GpuError::Encode(_))
+        ));
+
+        // 2. Native SplitAffine demand-paged pool (`>= 1 MiB` buffers) starts excluded from
+        //    residency (`unattached_residency_allocation_count() == 0`), has `staging_bytes == 0`,
+        //    strict 16B slot target alignment, and joins residency on `include_in_residency`.
+        let residency_started = device
+            .start_unattached_residency_heartbeat()
+            .expect("start unattached residency heartbeat");
+        assert_eq!(device.unattached_residency_allocation_count(), 0);
+
+        let d = 512usize;
+        let inter = 256usize;
+        let slot_count = 32usize;
+        let prec = MoeSlotPrecision::from_affine_geometry(4, d, inter).unwrap();
+        let split_layer = MoeLayerSlotPool::allocate_split(&device, slot_count, prec).unwrap();
+        assert_eq!(split_layer.w13_layout(), MoeW13Layout::Split);
+        assert!(split_layer.w13_split_view().is_ok());
+        assert!(split_layer.w13_slot_target(0).is_err());
+
+        for slot in 0..slot_count {
+            for target in [
+                split_layer.w13_gate_slot_target(slot).unwrap(),
+                split_layer.w13_up_slot_target(slot).unwrap(),
+                split_layer.w2_slot_target(slot).unwrap(),
+            ] {
+                match target {
+                    MoeSlotWriteTarget::Affine {
+                        packed_offset,
+                        scales_offset,
+                        biases_offset,
+                        ..
+                    } => {
+                        assert_eq!(packed_offset % 16, 0);
+                        assert_eq!(scales_offset % 16, 0);
+                        assert_eq!(biases_offset % 16, 0);
+                    }
+                    MoeSlotWriteTarget::Dense { weight_offset, .. } => {
+                        assert_eq!(weight_offset % 16, 0);
+                    }
+                }
+            }
+        }
+
+        // Interleaved pool rejects `w13_split_view` and `w13_gate_slot_target`.
+        let interleaved_layer = MoeLayerSlotPool::allocate(&device, 4, prec).unwrap();
+        assert_eq!(interleaved_layer.w13_layout(), MoeW13Layout::Interleaved);
+        assert!(interleaved_layer.w13_split_view().is_err());
+        assert!(interleaved_layer.w13_gate_slot_target(0).is_err());
+        assert!(interleaved_layer.w13_up_slot_target(0).is_err());
+        drop(interleaved_layer);
+
+        let pool = MoeSlotPool::new(&device, vec![split_layer], None).unwrap();
+        assert_eq!(pool.staging_bytes(), 0);
+        assert_eq!(pool.resident_bytes(), pool.pool_bytes());
+        assert_eq!(
+            device.unattached_residency_allocation_count(),
+            0,
+            "demand-paged MoeSlotPool must start excluded from residency"
+        );
+
+        pool.include_in_residency(&device);
+        if residency_started {
+            assert!(
+                device.unattached_residency_allocation_count() >= 3,
+                "include_in_residency must register >= 1 MiB split gate/up/w2 buffers"
+            );
+        }
+
+        // 3. `MoeStreamWorkspace` lazy lookahead scratch allocation updates `resident_bytes()`.
+        let mut sws = MoeStreamWorkspace::allocate(&device, 16, 8, d).unwrap();
+        let base_bytes = sws.resident_bytes();
+        assert!(sws.lookahead_buffers().is_none());
+        assert_eq!(sws.lookahead_num_experts(), 0);
+
+        let (logits_len, ids_len, wts_len) = {
+            let (l, i, w) = sws.ensure_lookahead_scratch(&device, 256).unwrap();
+            (l.len(), i.len(), w.len())
+        };
+        assert_eq!(logits_len, 16 * 256 * 4);
+        assert_eq!(ids_len, 16 * 8 * 4);
+        assert_eq!(wts_len, 16 * 8 * 4);
+        assert_eq!(sws.lookahead_num_experts(), 256);
+        assert_eq!(
+            sws.resident_bytes(),
+            base_bytes + logits_len + ids_len + wts_len
+        );
+        assert!(sws.ensure_lookahead_scratch(&device, 0).is_err());
+
+        drop(pool);
+        assert_eq!(device.unattached_residency_allocation_count(), 0);
+    }
+
+    #[test]
+    fn preplanned_shared_r1_poisoned_workspace_parity_and_negative_controls() {
+        let device = open_split_device();
+        let d = 256usize;
+        let top_k = 8usize;
+        let slot_count = 12usize;
+
+        // Exercise both `inter = 128` (`p4_shared_r1`) and `inter = 256` (`hw_p4_shared_r1`,
+        // `hw_gx * (top_k + 1) = 16 * 9 = 144 >= 128`).
+        for inter in [128usize, 256usize] {
+            let prec = MoeSlotPrecision::from_affine_geometry(4, d, inter).unwrap();
+            let mut pool = MoeLayerSlotPool::allocate_split(&device, slot_count, prec).unwrap();
+
+            let gate_m = RawAffineMatrix::generate(4, slot_count, inter, d, 0x3100 + inter as u64);
+            let up_m = RawAffineMatrix::generate(4, slot_count, inter, d, 0x3200 + inter as u64);
+            let w2_m = RawAffineMatrix::generate(4, slot_count, d, inter, 0x3300 + inter as u64);
+            let sg_m = RawAffineMatrix::generate(4, 1, inter, d, 0x3400 + inter as u64);
+            let su_m = RawAffineMatrix::generate(4, 1, inter, d, 0x3500 + inter as u64);
+            let sd_m = RawAffineMatrix::generate(4, 1, d, inter, 0x3600 + inter as u64);
+
+            let hp = inter * gate_m.packed_row_bytes;
+            let hsb = inter * gate_m.sb_row_bytes;
+            let w2p = d * w2_m.packed_row_bytes;
+            let w2sb = d * w2_m.sb_row_bytes;
+            for s in 0..slot_count {
+                pool.write_w13_gate_slot_bytes(
+                    s,
+                    &gate_m.packed_bytes[s * hp..(s + 1) * hp],
+                    Some((
+                        &gate_m.scales_bytes[s * hsb..(s + 1) * hsb],
+                        &gate_m.biases_bytes[s * hsb..(s + 1) * hsb],
+                    )),
+                )
+                .unwrap();
+                pool.write_w13_up_slot_bytes(
+                    s,
+                    &up_m.packed_bytes[s * hp..(s + 1) * hp],
+                    Some((
+                        &up_m.scales_bytes[s * hsb..(s + 1) * hsb],
+                        &up_m.biases_bytes[s * hsb..(s + 1) * hsb],
+                    )),
+                )
+                .unwrap();
+                pool.write_w2_slot_bytes(
+                    s,
+                    &w2_m.packed_bytes[s * w2p..(s + 1) * w2p],
+                    Some((
+                        &w2_m.scales_bytes[s * w2sb..(s + 1) * w2sb],
+                        &w2_m.biases_bytes[s * w2sb..(s + 1) * w2sb],
+                    )),
+                )
+                .unwrap();
+            }
+
+            let sg_p = device.buffer_from_bytes(&sg_m.packed_bytes).unwrap();
+            let sg_s = device.buffer_from_bytes(&sg_m.scales_bytes).unwrap();
+            let sg_b = device.buffer_from_bytes(&sg_m.biases_bytes).unwrap();
+            let su_p = device.buffer_from_bytes(&su_m.packed_bytes).unwrap();
+            let su_s = device.buffer_from_bytes(&su_m.scales_bytes).unwrap();
+            let su_b = device.buffer_from_bytes(&su_m.biases_bytes).unwrap();
+            let sd_p = device.buffer_from_bytes(&sd_m.packed_bytes).unwrap();
+            let sd_s = device.buffer_from_bytes(&sd_m.scales_bytes).unwrap();
+            let sd_b = device.buffer_from_bytes(&sd_m.biases_bytes).unwrap();
+            let shared = MoeSharedQ4Weights {
+                gate_packed: &sg_p,
+                gate_scales: &sg_s,
+                gate_biases: &sg_b,
+                up_packed: &su_p,
+                up_scales: &su_s,
+                up_biases: &su_b,
+                down_packed: &sd_p,
+                down_scales: &sd_s,
+                down_biases: &sd_b,
+            };
+
+            let x_vals = prng_f32(d, 0x3700 + inter as u64, 1.1);
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x_vals)).unwrap();
+
+            // Non-identity permuted slot IDs (proving `moe_plan_indirect_gemv` is skipped and
+            // CPU-written `slot_ids` are respected verbatim).
+            let slot_ids = [7u32, 2, 11, 0, 5, 9, 1, 4];
+            let raw_weights = [0.22f32, 0.18, 0.15, 0.13, 0.11, 0.09, 0.07, 0.05];
+            let activation = MoeActivationKind::SwiGlu;
+
+            // Need `max_tokens >= 2` so `assign_to_grouped`/`grouped_weights` have `>= top_k + 1` slots.
+            let mut ws =
+                MoeGroupedWorkspace::allocate(&device, 2, slot_count, top_k, d, inter).unwrap();
+
+            for shared_gate_logit in [Some(0.75f32), None] {
+                // Poison every planner word in `ws` with sentinel garbage before dispatch!
+                ws.active_experts
+                    .write_u32(&vec![0xDEAD_BEEF; ws.active_experts.len() / 4])
+                    .unwrap();
+                ws.expert_offsets
+                    .write_u32(&vec![0xBAD0_CAFE; ws.expert_offsets.len() / 4])
+                    .unwrap();
+                ws.grouped_tokens
+                    .write_u32(&vec![0x1234_5678; ws.grouped_tokens.len() / 4])
+                    .unwrap();
+                ws.grouped_weights
+                    .write_f32(&vec![f32::NAN; ws.grouped_weights.len() / 4])
+                    .unwrap();
+                ws.assign_to_grouped
+                    .write_u32(&vec![0xFFFF_0001; ws.assign_to_grouped.len() / 4])
+                    .unwrap();
+                ws.indirect_args
+                    .write_u32(&vec![0x9999_9999; ws.indirect_args.len() / 4])
+                    .unwrap();
+                ws.topk_ids
+                    .write_u32(&vec![0x8888_8888; ws.topk_ids.len() / 4])
+                    .unwrap();
+                ws.topk_weights
+                    .write_f32(&vec![f32::NAN; ws.topk_weights.len() / 4])
+                    .unwrap();
+
+                let out_preplanned = device.buffer(d * 4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                    &enc,
+                    &x_buf,
+                    pool.w13_split_view().unwrap(),
+                    pool.w2_view(),
+                    shared,
+                    &mut ws,
+                    &slot_ids,
+                    &raw_weights,
+                    shared_gate_logit,
+                    slot_count,
+                    top_k,
+                    d,
+                    inter,
+                    activation,
+                    Some(MoeCombineEpilogue::PlainOut(&out_preplanned)),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got = out_preplanned.read_f32().unwrap();
+
+                // Exact FP64 CPU reference (routed slots + shared expert).
+                let mut ref_out = vec![0.0f64; d];
+                for (&sid, &rw) in slot_ids.iter().zip(raw_weights.iter()) {
+                    let s = sid as usize;
+                    let mut act = vec![0.0f64; inter];
+                    for (j, act_val) in act.iter_mut().enumerate().take(inter) {
+                        let goff = (s * inter + j) * d;
+                        let g: f64 = gate_m.dequant_f32[goff..goff + d]
+                            .iter()
+                            .zip(x_vals.iter())
+                            .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                            .sum();
+                        let u: f64 = up_m.dequant_f32[goff..goff + d]
+                            .iter()
+                            .zip(x_vals.iter())
+                            .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                            .sum();
+                        *act_val = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for (col, out_val) in ref_out.iter_mut().enumerate().take(d) {
+                        let woff = (s * d + col) * inter;
+                        let y: f64 = w2_m.dequant_f32[woff..woff + inter]
+                            .iter()
+                            .zip(act.iter())
+                            .map(|(&w, &av)| f64::from(w) * av)
+                            .sum();
+                        *out_val += f64::from(rw) * y;
+                    }
+                }
+                let shared_w = match shared_gate_logit {
+                    Some(l) => 1.0f64 / (1.0 + (-f64::from(l)).exp()),
+                    None => 1.0f64,
+                };
+                let mut shared_act = vec![0.0f64; inter];
+                for (j, act_val) in shared_act.iter_mut().enumerate().take(inter) {
+                    let goff = j * d;
+                    let g: f64 = sg_m.dequant_f32[goff..goff + d]
+                        .iter()
+                        .zip(x_vals.iter())
+                        .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                        .sum();
+                    let u: f64 = su_m.dequant_f32[goff..goff + d]
+                        .iter()
+                        .zip(x_vals.iter())
+                        .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                        .sum();
+                    *act_val = (g / (1.0 + (-g).exp())) * u;
+                }
+                for (col, out_val) in ref_out.iter_mut().enumerate().take(d) {
+                    let woff = col * inter;
+                    let y: f64 = sd_m.dequant_f32[woff..woff + inter]
+                        .iter()
+                        .zip(shared_act.iter())
+                        .map(|(&w, &av)| f64::from(w) * av)
+                        .sum();
+                    *out_val += shared_w * y;
+                }
+                let ref_f32: Vec<f32> = ref_out.iter().map(|&v| v as f32).collect();
+                let (rel_l2, cos_sim) = rel_l2_and_cos_sim(&got, &ref_f32);
+                assert!(
+                    rel_l2 <= 2e-3 && cos_sim >= 0.9999,
+                    "preplanned shared r1 (inter={inter}, gated={:?}) failed FP64 parity: rel_l2={rel_l2}, cos_sim={cos_sim}",
+                    shared_gate_logit.is_some()
+                );
+
+                // Also verify deferred combine (`epilogue = None`) matches `PlainOut` via CPU sum of `ws.expert_y[0..=top_k]`.
+                let enc_def = device.encode().unwrap();
+                encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                    &enc_def,
+                    &x_buf,
+                    pool.w13_split_view().unwrap(),
+                    pool.w2_view(),
+                    shared,
+                    &mut ws,
+                    &slot_ids,
+                    &raw_weights,
+                    shared_gate_logit,
+                    slot_count,
+                    top_k,
+                    d,
+                    inter,
+                    activation,
+                    None,
+                )
+                .unwrap();
+                enc_def.finish().unwrap();
+                let ey_bytes = ws.expert_y.read_bytes();
+                let ey_u16: Vec<u16> = ey_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let mut cpu_combined = vec![0.0f32; d];
+                for s in 0..=top_k {
+                    for col in 0..d {
+                        cpu_combined[col] += bf16_to_f64(ey_u16[s * d + col]) as f32;
+                    }
+                }
+                assert!(
+                    max_abs_diff(&got, &cpu_combined) <= 1e-4,
+                    "deferred combine mismatch for inter={inter}, gated={:?}",
+                    shared_gate_logit.is_some()
+                );
+
+                // Compare bit-exact against fused GPU router + shared path using matching logits.
+                let mut logits = vec![-20.0f32; slot_count + 1];
+                for (rank, &sid) in slot_ids.iter().enumerate() {
+                    logits[sid as usize] = 4.0 - (rank as f32) * 0.25;
+                }
+                logits[slot_count] = shared_gate_logit.unwrap_or(0.0);
+                let logits_buf = device.buffer_from_bytes(&f32_bytes(&logits)).unwrap();
+                let ws_ref =
+                    MoeGroupedWorkspace::allocate(&device, 2, slot_count, top_k, d, inter).unwrap();
+                let out_ref = device.buffer(d * 4).unwrap();
+                let enc_r = device.encode().unwrap();
+                if shared_gate_logit.is_some() {
+                    encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_and_epilogue(
+                        &enc_r,
+                        &logits_buf,
+                        None,
+                        MoeScoringKind::Softmax,
+                        1.0,
+                        true,
+                        &x_buf,
+                        pool.w13_split_view().unwrap(),
+                        pool.w2_view(),
+                        shared,
+                        &ws_ref,
+                        slot_count,
+                        top_k,
+                        d,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_ref),
+                    )
+                    .unwrap();
+                } else {
+                    encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
+                        &enc_r,
+                        &logits_buf,
+                        None,
+                        MoeScoringKind::Softmax,
+                        1.0,
+                        true,
+                        &x_buf,
+                        pool.w13_split_view().unwrap(),
+                        pool.w2_view(),
+                        shared,
+                        &ws_ref,
+                        slot_count,
+                        top_k,
+                        d,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_ref),
+                    )
+                    .unwrap();
+                }
+                enc_r.finish().unwrap();
+                let ref_ids = ws_ref.topk_ids.read_u32().unwrap();
+                let ref_wts = ws_ref.topk_weights.read_f32().unwrap();
+                let out_exact = device.buffer(d * 4).unwrap();
+                let enc_e = device.encode().unwrap();
+                encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                    &enc_e,
+                    &x_buf,
+                    pool.w13_split_view().unwrap(),
+                    pool.w2_view(),
+                    shared,
+                    &mut ws,
+                    &ref_ids[..top_k],
+                    &ref_wts[..top_k],
+                    shared_gate_logit,
+                    slot_count,
+                    top_k,
+                    d,
+                    inter,
+                    activation,
+                    Some(MoeCombineEpilogue::PlainOut(&out_exact)),
+                )
+                .unwrap();
+                enc_e.finish().unwrap();
+                assert_eq!(
+                    max_abs_diff(&out_exact.read_f32().unwrap(), &out_ref.read_f32().unwrap()),
+                    0.0,
+                    "preplanned shared r1 must be bit-exact vs fused GPU router path"
+                );
+            }
+
+            // Negative controls: OOB slot_id, duplicate slot_id, wrong lengths rejected before encoding.
+            let enc_neg = device.encode().unwrap();
+            let oob_slots = [7u32, 2, slot_count as u32, 0, 5, 9, 1, 4];
+            assert!(encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                &enc_neg,
+                &x_buf,
+                pool.w13_split_view().unwrap(),
+                pool.w2_view(),
+                shared,
+                &mut ws,
+                &oob_slots,
+                &raw_weights,
+                Some(0.5),
+                slot_count,
+                top_k,
+                d,
+                inter,
+                activation,
+                None,
+            )
+            .is_err());
+
+            let dup_slots = [7u32, 2, 7, 0, 5, 9, 1, 4];
+            assert!(encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                &enc_neg,
+                &x_buf,
+                pool.w13_split_view().unwrap(),
+                pool.w2_view(),
+                shared,
+                &mut ws,
+                &dup_slots,
+                &raw_weights,
+                None,
+                slot_count,
+                top_k,
+                d,
+                inter,
+                activation,
+                None,
+            )
+            .is_err());
+
+            assert!(encode_moe_preplanned_indirect_gemv_w13_with_shared_r1(
+                &enc_neg,
+                &x_buf,
+                pool.w13_split_view().unwrap(),
+                pool.w2_view(),
+                shared,
+                &mut ws,
+                &slot_ids[..top_k - 1],
+                &raw_weights,
+                None,
+                slot_count,
+                top_k,
+                d,
+                inter,
+                activation,
+                None,
+            )
+            .is_err());
+            enc_neg.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn split_w13_wave_single_wave_bit_exact_and_multi_wave_fp64_parity_with_negative_controls() {
+        let device = open_split_device();
+        let d = 128usize;
+        let inter = 64usize;
+        let num_experts = 16usize;
+        let top_k = 4usize;
+        let slot_count_multi = top_k; // 4 waves (`slots == top_k` extreme floor)
+        let max_tokens = 64usize;
+        let activation = MoeActivationKind::Situ {
+            gate_softcap: 4.0,
+            up_softcap: 25.0,
+        };
+
+        let ws_full =
+            MoeGroupedWorkspace::allocate(&device, max_tokens, num_experts, top_k, d, inter)
+                .unwrap();
+        let ws_stream =
+            MoeGroupedWorkspace::allocate(&device, max_tokens, num_experts, top_k, d, inter)
+                .unwrap();
+        let scratch_full =
+            MoeTensorPrefillScratch::allocate_with_inter(&device, max_tokens, top_k, d, inter)
+                .unwrap();
+        let scratch_stream =
+            MoeTensorPrefillScratch::allocate_with_inter(&device, max_tokens, top_k, d, inter)
+                .unwrap();
+        let mut stream_ws = MoeStreamWorkspace::allocate(&device, max_tokens, top_k, d).unwrap();
+
+        let x_all = prng_f32(max_tokens * d, 0x4101, 1.15);
+        let mut logits_all = prng_f32(max_tokens * num_experts, 0x4102, 1.0);
+        for t in 0..max_tokens {
+            for k in 0..top_k {
+                let fav = (t * 3 + k * 5) % num_experts;
+                logits_all[t * num_experts + fav] += 4.5;
+            }
+        }
+        let x_buf = device.buffer_from_bytes(&f32_bytes(&x_all)).unwrap();
+        let x_half_buf = device.buffer((max_tokens + 128) * d * 2).unwrap();
+        {
+            let enc = device.encode().unwrap();
+            encode_f32_to_f16(&enc, &x_buf, &x_half_buf, max_tokens, d).unwrap();
+            enc.finish().unwrap();
+        }
+        let logits_buf = device.buffer_from_bytes(&f32_bytes(&logits_all)).unwrap();
+
+        #[derive(Debug, Clone, Copy)]
+        enum SplitPrecCase {
+            Affine(u32),
+            Bf16,
+            F32,
+        }
+
+        for prec_case in [
+            SplitPrecCase::Affine(4),
+            SplitPrecCase::Affine(5),
+            SplitPrecCase::Affine(6),
+            SplitPrecCase::Affine(8),
+            SplitPrecCase::Bf16,
+            SplitPrecCase::F32,
+        ] {
+            let (
+                slot_prec,
+                gate_p,
+                up_p,
+                gate_s,
+                up_s,
+                gate_b,
+                up_b,
+                w2_p,
+                w2_s,
+                w2_b,
+                hp,
+                hsb,
+                w2p,
+                w2sb,
+                w13_dequant,
+                w2_dequant,
+            ) = match prec_case {
+                SplitPrecCase::Affine(bits) => {
+                    let sp = MoeSlotPrecision::from_affine_geometry(bits, d, inter).unwrap();
+                    let g = RawAffineMatrix::generate(
+                        bits,
+                        num_experts,
+                        inter,
+                        d,
+                        0x5100 + u64::from(bits),
+                    );
+                    let u = RawAffineMatrix::generate(
+                        bits,
+                        num_experts,
+                        inter,
+                        d,
+                        0x5200 + u64::from(bits),
+                    );
+                    let w2 = RawAffineMatrix::generate(
+                        bits,
+                        num_experts,
+                        d,
+                        inter,
+                        0x5300 + u64::from(bits),
+                    );
+                    let mut w13_dq = Vec::with_capacity(num_experts * 2 * inter * d);
+                    for e in 0..num_experts {
+                        for r in 0..inter {
+                            let off = (e * inter + r) * d;
+                            w13_dq.extend_from_slice(&g.dequant_f32[off..off + d]);
+                            w13_dq.extend_from_slice(&u.dequant_f32[off..off + d]);
+                        }
+                    }
+                    (
+                        sp,
+                        g.packed_bytes,
+                        u.packed_bytes,
+                        g.scales_bytes,
+                        u.scales_bytes,
+                        g.biases_bytes,
+                        u.biases_bytes,
+                        w2.packed_bytes,
+                        w2.scales_bytes,
+                        w2.biases_bytes,
+                        inter * g.packed_row_bytes,
+                        inter * g.sb_row_bytes,
+                        d * w2.packed_row_bytes,
+                        d * w2.sb_row_bytes,
+                        w13_dq,
+                        w2.dequant_f32,
+                    )
+                }
+                SplitPrecCase::Bf16 => {
+                    let sp = MoeSlotPrecision::from_bf16_geometry(d, inter).unwrap();
+                    let gf = prng_f32(num_experts * inter * d, 0x5401, 0.12);
+                    let uf = prng_f32(num_experts * inter * d, 0x5402, 0.12);
+                    let w2f = prng_f32(num_experts * d * inter, 0x5403, 0.12);
+                    let gu16: Vec<u16> = gf.into_iter().map(f32_to_bf16_rne).collect();
+                    let uu16: Vec<u16> = uf.into_iter().map(f32_to_bf16_rne).collect();
+                    let w2u16: Vec<u16> = w2f.into_iter().map(f32_to_bf16_rne).collect();
+                    let mut w13_dq = Vec::with_capacity(num_experts * 2 * inter * d);
+                    for e in 0..num_experts {
+                        for r in 0..inter {
+                            let off = (e * inter + r) * d;
+                            for k in 0..d {
+                                w13_dq.push(bf16_to_f64(gu16[off + k]) as f32);
+                            }
+                            for k in 0..d {
+                                w13_dq.push(bf16_to_f64(uu16[off + k]) as f32);
+                            }
+                        }
+                    }
+                    let w2_dq: Vec<f32> = w2u16.iter().map(|&b| bf16_to_f64(b) as f32).collect();
+                    (
+                        sp,
+                        u16_bytes(&gu16),
+                        u16_bytes(&uu16),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        u16_bytes(&w2u16),
+                        Vec::new(),
+                        Vec::new(),
+                        inter * d * 2,
+                        0usize,
+                        d * inter * 2,
+                        0usize,
+                        w13_dq,
+                        w2_dq,
+                    )
+                }
+                SplitPrecCase::F32 => {
+                    let sp = MoeSlotPrecision::from_f32_geometry(d, inter).unwrap();
+                    let gf = prng_f32(num_experts * inter * d, 0x5501, 0.12);
+                    let uf = prng_f32(num_experts * inter * d, 0x5502, 0.12);
+                    let w2f = prng_f32(num_experts * d * inter, 0x5503, 0.12);
+                    let mut w13_dq = Vec::with_capacity(num_experts * 2 * inter * d);
+                    for e in 0..num_experts {
+                        for r in 0..inter {
+                            let off = (e * inter + r) * d;
+                            w13_dq.extend_from_slice(&gf[off..off + d]);
+                            w13_dq.extend_from_slice(&uf[off..off + d]);
+                        }
+                    }
+                    (
+                        sp,
+                        f32_bytes(&gf),
+                        f32_bytes(&uf),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        f32_bytes(&w2f),
+                        Vec::new(),
+                        Vec::new(),
+                        inter * d * 4,
+                        0usize,
+                        d * inter * 4,
+                        0usize,
+                        w13_dq,
+                        w2f,
+                    )
+                }
+            };
+
+            let load_split_experts = |pool: &mut MoeLayerSlotPool, pairs: &[(u32, u32)]| {
+                for &(eid, slot) in pairs {
+                    let e = eid as usize;
+                    let s = slot as usize;
+                    let gate_sb = (hsb > 0).then(|| {
+                        (
+                            &gate_s[e * hsb..(e + 1) * hsb],
+                            &gate_b[e * hsb..(e + 1) * hsb],
+                        )
+                    });
+                    let up_sb = (hsb > 0)
+                        .then(|| (&up_s[e * hsb..(e + 1) * hsb], &up_b[e * hsb..(e + 1) * hsb]));
+                    let w2_sb = (w2sb > 0).then(|| {
+                        (
+                            &w2_s[e * w2sb..(e + 1) * w2sb],
+                            &w2_b[e * w2sb..(e + 1) * w2sb],
+                        )
+                    });
+                    pool.write_w13_gate_slot_bytes(s, &gate_p[e * hp..(e + 1) * hp], gate_sb)
+                        .unwrap();
+                    pool.write_w13_up_slot_bytes(s, &up_p[e * hp..(e + 1) * hp], up_sb)
+                        .unwrap();
+                    pool.write_w2_slot_bytes(s, &w2_p[e * w2p..(e + 1) * w2p], w2_sb)
+                        .unwrap();
+                }
+            };
+
+            // Full-resident identity split pool (`0` staging bytes).
+            let mut full_split_pool =
+                MoeLayerSlotPool::allocate_split(&device, num_experts, slot_prec).unwrap();
+            let all_pairs: Vec<(u32, u32)> =
+                (0..num_experts).map(|e| (e as u32, e as u32)).collect();
+            load_split_experts(&mut full_split_pool, &all_pairs);
+
+            // Multi-wave split pool (`slots == top_k`, `0` staging bytes).
+            let mut multi_split_pool =
+                MoeLayerSlotPool::allocate_split(&device, slot_count_multi, slot_prec).unwrap();
+
+            #[derive(Debug, Clone, Copy)]
+            enum SplitPath {
+                IndirectGemv,
+                BucketedHmma,
+                TensorF16,
+                TensorW4A8,
+            }
+
+            let cases: Vec<(usize, SplitPath)> = {
+                let mut v = vec![
+                    (1, SplitPath::IndirectGemv),
+                    (2, SplitPath::IndirectGemv),
+                    (7, SplitPath::IndirectGemv),
+                    (16, SplitPath::IndirectGemv),
+                    (16, SplitPath::BucketedHmma),
+                    (64, SplitPath::BucketedHmma),
+                ];
+                if device.supports_moe_tensor_gemm() && !matches!(prec_case, SplitPrecCase::F32) {
+                    v.push((16, SplitPath::TensorF16));
+                    v.push((64, SplitPath::TensorF16));
+                }
+                if device.supports_moe_tensor_gemm()
+                    && matches!(prec_case, SplitPrecCase::Affine(4))
+                {
+                    v.push((16, SplitPath::TensorW4A8));
+                    v.push((64, SplitPath::TensorW4A8));
+                }
+                v
+            };
+
+            for (tokens, path) in cases {
+                let total_assign = tokens * top_k;
+                let x_view = x_buf.byte_slice(0, tokens * d * 4).unwrap();
+                let xh_view = x_half_buf.byte_slice(0, tokens * d * 2).unwrap();
+                let logits_view = logits_buf.byte_slice(0, tokens * num_experts * 4).unwrap();
+
+                // Route once into `ws_full`, copy `topk_weights` to `ws_stream`.
+                let enc_r = device.encode().unwrap();
+                encode_moe_route_topk(
+                    &enc_r,
+                    &logits_view,
+                    None,
+                    &ws_full.topk_ids,
+                    &ws_full.topk_weights,
+                    tokens,
+                    num_experts,
+                    top_k,
+                    MoeScoringKind::Sigmoid,
+                    1.0,
+                    true,
+                )
+                .unwrap();
+                enc_r.finish().unwrap();
+
+                let ids = ws_full.topk_ids.read_u32().unwrap()[..total_assign].to_vec();
+                let wts = ws_full.topk_weights.read_f32().unwrap()[..total_assign].to_vec();
+                let mut stream_wts = ws_stream.topk_weights.clone();
+                stream_wts.write_f32(&wts).unwrap();
+
+                // Reference FullResident split-w13 output.
+                let out_full = device.buffer(tokens * d * 4).unwrap();
+                let enc_f = device.encode().unwrap();
+                match path {
+                    SplitPath::IndirectGemv => encode_moe_indirect_gemv_w13_with_epilogue(
+                        &enc_f,
+                        &x_view,
+                        full_split_pool.w13_split_view().unwrap(),
+                        full_split_pool.w2_view(),
+                        &ws_full,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        d,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_full),
+                    )
+                    .unwrap(),
+                    SplitPath::BucketedHmma => encode_moe_bucketed_gemm_w13_with_epilogue(
+                        &enc_f,
+                        &x_view,
+                        full_split_pool.w13_split_view().unwrap(),
+                        full_split_pool.w2_view(),
+                        &ws_full,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        d,
+                        inter,
+                        activation,
+                        MoeCombineEpilogue::PlainOut(&out_full),
+                    )
+                    .unwrap(),
+                    SplitPath::TensorF16 => {
+                        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                            &enc_f,
+                            &x_view,
+                            Some(RawF16Act::unpadded(xh_view.clone(), tokens, d).unwrap()),
+                            full_split_pool.w13_split_view().unwrap(),
+                            full_split_pool.w2_view(),
+                            &ws_full,
+                            &scratch_full,
+                            tokens,
+                            num_experts,
+                            top_k,
+                            d,
+                            inter,
+                            activation,
+                            MoeCombineEpilogue::PlainOut(&out_full),
+                        )
+                        .unwrap()
+                    }
+                    SplitPath::TensorW4A8 => {
+                        encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                            &enc_f,
+                            &x_view,
+                            full_split_pool.w13_split_view().unwrap(),
+                            full_split_pool.w2_view(),
+                            &ws_full,
+                            &scratch_full,
+                            tokens,
+                            num_experts,
+                            top_k,
+                            d,
+                            inter,
+                            activation,
+                            MoeCombineEpilogue::PlainOut(&out_full),
+                        )
+                        .unwrap()
+                    }
+                }
+                enc_f.finish().unwrap();
+                let full_out = out_full.read_f32().unwrap();
+
+                // 1. Single-wave 100%-hit split-w13 dispatch MUST be bit-exact (`max_abs == 0.0`) vs FullResident.
+                stream_ws.write_wave_topk_ids(0, &ids).unwrap();
+                let out_single = device.buffer(tokens * d * 4).unwrap();
+                let enc_s = device.encode().unwrap();
+                let ey_bf16_single = match path {
+                    SplitPath::IndirectGemv => encode_moe_indirect_gemv_w13_wave(
+                        &enc_s,
+                        stream_ws.wave_topk_buffer(0),
+                        &x_view,
+                        full_split_pool.w13_split_view().unwrap(),
+                        full_split_pool.w2_view(),
+                        &ws_stream,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        total_assign,
+                        d,
+                        inter,
+                        activation,
+                    )
+                    .unwrap(),
+                    SplitPath::BucketedHmma => encode_moe_bucketed_gemm_w13_wave(
+                        &enc_s,
+                        stream_ws.wave_topk_buffer(0),
+                        &x_view,
+                        full_split_pool.w13_split_view().unwrap(),
+                        full_split_pool.w2_view(),
+                        &ws_stream,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        total_assign,
+                        d,
+                        inter,
+                        activation,
+                    )
+                    .unwrap(),
+                    SplitPath::TensorF16 => {
+                        encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+                            &enc_s,
+                            stream_ws.wave_topk_buffer(0),
+                            &x_view,
+                            Some(RawF16Act::unpadded(xh_view.clone(), tokens, d).unwrap()),
+                            full_split_pool.w13_split_view().unwrap(),
+                            full_split_pool.w2_view(),
+                            &ws_stream,
+                            &scratch_stream,
+                            tokens,
+                            num_experts,
+                            top_k,
+                            total_assign,
+                            d,
+                            inter,
+                            activation,
+                        )
+                        .unwrap()
+                    }
+                    SplitPath::TensorW4A8 => encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
+                        &enc_s,
+                        stream_ws.wave_topk_buffer(0),
+                        &x_view,
+                        full_split_pool.w13_split_view().unwrap(),
+                        full_split_pool.w2_view(),
+                        &ws_stream,
+                        &scratch_stream,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        total_assign,
+                        d,
+                        inter,
+                        activation,
+                    )
+                    .unwrap(),
+                };
+                stream_ws
+                    .encode_scatter_wave_y(
+                        &enc_s,
+                        stream_ws.wave_topk_buffer(0),
+                        &ws_stream.assign_to_grouped,
+                        &ws_stream.expert_y,
+                        total_assign,
+                        d,
+                        ey_bf16_single,
+                    )
+                    .unwrap();
+                encode_moe_combine_canonical(
+                    &enc_s,
+                    &stream_ws.wave_expert_y,
+                    &stream_ws.identity_assign_to_grouped,
+                    tokens,
+                    d,
+                    top_k,
+                    ey_bf16_single,
+                    MoeCombineEpilogue::PlainOut(&out_single),
+                )
+                .unwrap();
+                enc_s.finish().unwrap();
+                assert_eq!(
+                    max_abs_diff(&out_single.read_f32().unwrap(), &full_out),
+                    0.0,
+                    "single-wave split-w13 ({prec_case:?}, {path:?}, T={tokens}) must be bit-exact vs FullResident"
+                );
+
+                // 2. Multi-wave (`4` waves, `slots == top_k`) split-w13 vs FP64 CPU reference AND FullResident.
+                let mut ey_bf16_multi = false;
+                for wave_idx in 0..(num_experts / slot_count_multi) {
+                    let base_e = wave_idx * slot_count_multi;
+                    let pairs: Vec<(u32, u32)> = (0..slot_count_multi)
+                        .map(|s| {
+                            (
+                                (base_e + s) as u32,
+                                ((s + wave_idx) % slot_count_multi) as u32,
+                            )
+                        })
+                        .collect();
+                    load_split_experts(&mut multi_split_pool, &pairs);
+                    let mut wave_slots = vec![SLOT_ABSENT; total_assign];
+                    let mut wave_assign = 0usize;
+                    for (a, &eid) in ids.iter().enumerate() {
+                        if let Some(&(_, dst_s)) = pairs.iter().find(|&&(e, _)| e == eid) {
+                            wave_slots[a] = dst_s;
+                            wave_assign += 1;
+                        }
+                    }
+                    stream_ws
+                        .write_wave_topk_ids(wave_idx, &wave_slots)
+                        .unwrap();
+
+                    let enc_w = device.encode().unwrap();
+                    ey_bf16_multi = match path {
+                        SplitPath::IndirectGemv => encode_moe_indirect_gemv_w13_wave(
+                            &enc_w,
+                            stream_ws.wave_topk_buffer(wave_idx),
+                            &x_view,
+                            multi_split_pool.w13_split_view().unwrap(),
+                            multi_split_pool.w2_view(),
+                            &ws_stream,
+                            tokens,
+                            slot_count_multi,
+                            top_k,
+                            wave_assign,
+                            d,
+                            inter,
+                            activation,
+                        )
+                        .unwrap(),
+                        SplitPath::BucketedHmma => encode_moe_bucketed_gemm_w13_wave(
+                            &enc_w,
+                            stream_ws.wave_topk_buffer(wave_idx),
+                            &x_view,
+                            multi_split_pool.w13_split_view().unwrap(),
+                            multi_split_pool.w2_view(),
+                            &ws_stream,
+                            tokens,
+                            slot_count_multi,
+                            top_k,
+                            wave_assign,
+                            d,
+                            inter,
+                            activation,
+                        )
+                        .unwrap(),
+                        SplitPath::TensorF16 => {
+                            encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+                                &enc_w,
+                                stream_ws.wave_topk_buffer(wave_idx),
+                                &x_view,
+                                Some(RawF16Act::unpadded(xh_view.clone(), tokens, d).unwrap()),
+                                multi_split_pool.w13_split_view().unwrap(),
+                                multi_split_pool.w2_view(),
+                                &ws_stream,
+                                &scratch_stream,
+                                tokens,
+                                slot_count_multi,
+                                top_k,
+                                wave_assign,
+                                d,
+                                inter,
+                                activation,
+                            )
+                            .unwrap()
+                        }
+                        SplitPath::TensorW4A8 => encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
+                            &enc_w,
+                            stream_ws.wave_topk_buffer(wave_idx),
+                            &x_view,
+                            multi_split_pool.w13_split_view().unwrap(),
+                            multi_split_pool.w2_view(),
+                            &ws_stream,
+                            &scratch_stream,
+                            tokens,
+                            slot_count_multi,
+                            top_k,
+                            wave_assign,
+                            d,
+                            inter,
+                            activation,
+                        )
+                        .unwrap(),
+                    };
+                    if wave_assign > 0 {
+                        stream_ws
+                            .encode_scatter_wave_y(
+                                &enc_w,
+                                stream_ws.wave_topk_buffer(wave_idx),
+                                &ws_stream.assign_to_grouped,
+                                &ws_stream.expert_y,
+                                total_assign,
+                                d,
+                                ey_bf16_multi,
+                            )
+                            .unwrap();
+                    }
+                    enc_w.finish().unwrap();
+                }
+
+                let out_multi = device.buffer(tokens * d * 4).unwrap();
+                let enc_c = device.encode().unwrap();
+                encode_moe_combine_canonical(
+                    &enc_c,
+                    &stream_ws.wave_expert_y,
+                    &stream_ws.identity_assign_to_grouped,
+                    tokens,
+                    d,
+                    top_k,
+                    ey_bf16_multi,
+                    MoeCombineEpilogue::PlainOut(&out_multi),
+                )
+                .unwrap();
+                enc_c.finish().unwrap();
+                let multi_out = out_multi.read_f32().unwrap();
+
+                // Bit-exact vs FullResident on every non-W4A8 path (and W4A8 matches FullResident W4A8 bit-exact!).
+                assert_eq!(
+                    max_abs_diff(&multi_out, &full_out),
+                    0.0,
+                    "multi-wave split-w13 ({prec_case:?}, {path:?}, T={tokens}) must match FullResident bit-exact"
+                );
+
+                // FP64 CPU oracle check.
+                let cpu_ref = cpu_moe_oracle_f64(
+                    &x_all[..tokens * d],
+                    &ids,
+                    &wts,
+                    &w13_dequant,
+                    &w2_dequant,
+                    tokens,
+                    top_k,
+                    d,
+                    inter,
+                );
+                let (rel_l2, cos_sim) = rel_l2_and_cos_sim(&multi_out, &cpu_ref);
+                let diff = max_abs_diff(&multi_out, &cpu_ref);
+                match path {
+                    SplitPath::TensorW4A8 => {
+                        assert!(
+                            rel_l2 <= 2.5e-2 && cos_sim >= 0.999,
+                            "W4A8 split-w13 multi-wave ({prec_case:?}, T={tokens}) FP64 parity failed: rel_l2={rel_l2}, cos_sim={cos_sim}"
+                        );
+                    }
+                    SplitPath::IndirectGemv if !ey_bf16_multi => {
+                        assert!(
+                            diff <= TOLERANCE_ABS,
+                            "FP32-y split-w13 multi-wave ({prec_case:?}, T={tokens}) FP64 parity failed: max_abs={diff}"
+                        );
+                    }
+                    SplitPath::BucketedHmma if matches!(prec_case, SplitPrecCase::F32) => {
+                        assert!(
+                            diff <= TOLERANCE_ABS,
+                            "F32 split-w13 multi-wave (T={tokens}) FP64 parity failed: max_abs={diff}"
+                        );
+                    }
+                    _ => {
+                        assert!(
+                            rel_l2 <= 1e-3 && cos_sim >= 0.9999,
+                            "split-w13 multi-wave ({prec_case:?}, {path:?}, T={tokens}) FP64 parity failed: rel_l2={rel_l2}, cos_sim={cos_sim}, max_abs={diff}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Large-batch `M = 513` split-w13 wave parity check (`Q4G64`, `slots == top_k`) + negative controls
+        //    on `wave_slot_ids` buffer bounds and `wave_assign > total_assign`.
+        let m513 = 513usize;
+        let q4_prec = MoeSlotPrecision::from_affine_geometry(4, d, inter).unwrap();
+        let mut pool_513 =
+            MoeLayerSlotPool::allocate_split(&device, slot_count_multi, q4_prec).unwrap();
+        let mut full_513 = MoeLayerSlotPool::allocate_split(&device, num_experts, q4_prec).unwrap();
+        let g513 = RawAffineMatrix::generate(4, num_experts, inter, d, 0x6101);
+        let u513 = RawAffineMatrix::generate(4, num_experts, inter, d, 0x6102);
+        let w2_513 = RawAffineMatrix::generate(4, num_experts, d, inter, 0x6103);
+        let hp513 = inter * g513.packed_row_bytes;
+        let hsb513 = inter * g513.sb_row_bytes;
+        let w2p513 = d * w2_513.packed_row_bytes;
+        let w2sb513 = d * w2_513.sb_row_bytes;
+        for e in 0..num_experts {
+            full_513
+                .write_w13_gate_slot_bytes(
+                    e,
+                    &g513.packed_bytes[e * hp513..(e + 1) * hp513],
+                    Some((
+                        &g513.scales_bytes[e * hsb513..(e + 1) * hsb513],
+                        &g513.biases_bytes[e * hsb513..(e + 1) * hsb513],
+                    )),
+                )
+                .unwrap();
+            full_513
+                .write_w13_up_slot_bytes(
+                    e,
+                    &u513.packed_bytes[e * hp513..(e + 1) * hp513],
+                    Some((
+                        &u513.scales_bytes[e * hsb513..(e + 1) * hsb513],
+                        &u513.biases_bytes[e * hsb513..(e + 1) * hsb513],
+                    )),
+                )
+                .unwrap();
+            full_513
+                .write_w2_slot_bytes(
+                    e,
+                    &w2_513.packed_bytes[e * w2p513..(e + 1) * w2p513],
+                    Some((
+                        &w2_513.scales_bytes[e * w2sb513..(e + 1) * w2sb513],
+                        &w2_513.biases_bytes[e * w2sb513..(e + 1) * w2sb513],
+                    )),
+                )
+                .unwrap();
+        }
+
+        let x513 = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(m513 * d, 0x6201, 1.0)))
+            .unwrap();
+        let logits513 = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(m513 * num_experts, 0x6202, 1.0)))
+            .unwrap();
+        let ws513_full =
+            MoeGroupedWorkspace::allocate(&device, m513, num_experts, top_k, d, inter).unwrap();
+        let ws513_stream =
+            MoeGroupedWorkspace::allocate(&device, m513, num_experts, top_k, d, inter).unwrap();
+        let scratch513 =
+            MoeTensorPrefillScratch::allocate_with_inter(&device, m513, top_k, d, inter).unwrap();
+        let mut sws513 = MoeStreamWorkspace::allocate(&device, m513, top_k, d).unwrap();
+
+        let enc_r = device.encode().unwrap();
+        encode_moe_route_topk(
+            &enc_r,
+            &logits513,
+            None,
+            &ws513_full.topk_ids,
+            &ws513_full.topk_weights,
+            m513,
+            num_experts,
+            top_k,
+            MoeScoringKind::Sigmoid,
+            1.0,
+            true,
+        )
+        .unwrap();
+        enc_r.finish().unwrap();
+        let ids513 = ws513_full.topk_ids.read_u32().unwrap();
+        let wts513 = ws513_full.topk_weights.read_f32().unwrap();
+        let mut swts513 = ws513_stream.topk_weights.clone();
+        swts513.write_f32(&wts513).unwrap();
+
+        let out513_ref = device.buffer(m513 * d * 4).unwrap();
+        let enc_ref = device.encode().unwrap();
+        if device.supports_moe_tensor_gemm() {
+            encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
+                &enc_ref,
+                &x513,
+                None,
+                full_513.w13_split_view().unwrap(),
+                full_513.w2_view(),
+                &ws513_full,
+                &scratch513,
+                m513,
+                num_experts,
+                top_k,
+                d,
+                inter,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out513_ref),
+            )
+            .unwrap();
+        } else {
+            encode_moe_bucketed_gemm_w13_with_epilogue(
+                &enc_ref,
+                &x513,
+                full_513.w13_split_view().unwrap(),
+                full_513.w2_view(),
+                &ws513_full,
+                m513,
+                num_experts,
+                top_k,
+                d,
+                inter,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out513_ref),
+            )
+            .unwrap();
+        }
+        enc_ref.finish().unwrap();
+
+        let mut ey_bf16_513 = false;
+        let total513 = m513 * top_k;
+        for wave_idx in 0..(num_experts / slot_count_multi) {
+            let base_e = wave_idx * slot_count_multi;
+            for s in 0..slot_count_multi {
+                let e = base_e + s;
+                pool_513
+                    .write_w13_gate_slot_bytes(
+                        s,
+                        &g513.packed_bytes[e * hp513..(e + 1) * hp513],
+                        Some((
+                            &g513.scales_bytes[e * hsb513..(e + 1) * hsb513],
+                            &g513.biases_bytes[e * hsb513..(e + 1) * hsb513],
+                        )),
+                    )
+                    .unwrap();
+                pool_513
+                    .write_w13_up_slot_bytes(
+                        s,
+                        &u513.packed_bytes[e * hp513..(e + 1) * hp513],
+                        Some((
+                            &u513.scales_bytes[e * hsb513..(e + 1) * hsb513],
+                            &u513.biases_bytes[e * hsb513..(e + 1) * hsb513],
+                        )),
+                    )
+                    .unwrap();
+                pool_513
+                    .write_w2_slot_bytes(
+                        s,
+                        &w2_513.packed_bytes[e * w2p513..(e + 1) * w2p513],
+                        Some((
+                            &w2_513.scales_bytes[e * w2sb513..(e + 1) * w2sb513],
+                            &w2_513.biases_bytes[e * w2sb513..(e + 1) * w2sb513],
+                        )),
+                    )
+                    .unwrap();
+            }
+            let mut w_slots = vec![SLOT_ABSENT; total513];
+            let mut w_assign = 0usize;
+            for (a, &eid) in ids513.iter().enumerate() {
+                let eu = eid as usize;
+                if eu >= base_e && eu < base_e + slot_count_multi {
+                    w_slots[a] = (eu - base_e) as u32;
+                    w_assign += 1;
+                }
+            }
+            sws513.write_wave_topk_ids(wave_idx, &w_slots).unwrap();
+            let enc_w = device.encode().unwrap();
+            ey_bf16_513 = if device.supports_moe_tensor_gemm() {
+                encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+                    &enc_w,
+                    sws513.wave_topk_buffer(wave_idx),
+                    &x513,
+                    None,
+                    pool_513.w13_split_view().unwrap(),
+                    pool_513.w2_view(),
+                    &ws513_stream,
+                    &scratch513,
+                    m513,
+                    slot_count_multi,
+                    top_k,
+                    w_assign,
+                    d,
+                    inter,
+                    activation,
+                )
+                .unwrap()
+            } else {
+                encode_moe_bucketed_gemm_w13_wave(
+                    &enc_w,
+                    sws513.wave_topk_buffer(wave_idx),
+                    &x513,
+                    pool_513.w13_split_view().unwrap(),
+                    pool_513.w2_view(),
+                    &ws513_stream,
+                    m513,
+                    slot_count_multi,
+                    top_k,
+                    w_assign,
+                    d,
+                    inter,
+                    activation,
+                )
+                .unwrap()
+            };
+            if w_assign > 0 {
+                sws513
+                    .encode_scatter_wave_y(
+                        &enc_w,
+                        sws513.wave_topk_buffer(wave_idx),
+                        &ws513_stream.assign_to_grouped,
+                        &ws513_stream.expert_y,
+                        total513,
+                        d,
+                        ey_bf16_513,
+                    )
+                    .unwrap();
+            }
+            enc_w.finish().unwrap();
+        }
+        let out513_stream = device.buffer(m513 * d * 4).unwrap();
+        let enc_c = device.encode().unwrap();
+        encode_moe_combine_canonical(
+            &enc_c,
+            &sws513.wave_expert_y,
+            &sws513.identity_assign_to_grouped,
+            m513,
+            d,
+            top_k,
+            ey_bf16_513,
+            MoeCombineEpilogue::PlainOut(&out513_stream),
+        )
+        .unwrap();
+        enc_c.finish().unwrap();
+        assert_eq!(
+            max_abs_diff(
+                &out513_stream.read_f32().unwrap(),
+                &out513_ref.read_f32().unwrap()
+            ),
+            0.0,
+            "M=513 multi-wave split-w13 must match FullResident bit-exact"
+        );
+
+        // Exercise `TensorW4A8` split-w13 wave at `M = 513` (`BM = 128` bucket + `M > 128` 3-pass planner).
+        if device.supports_w4a8_tensor_matmul() {
+            let out513_w4a8_ref = device.buffer(m513 * d * 4).unwrap();
+            let enc_w4a8_ref = device.encode().unwrap();
+            encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                &enc_w4a8_ref,
+                &x513,
+                full_513.w13_split_view().unwrap(),
+                full_513.w2_view(),
+                &ws513_full,
+                &scratch513,
+                m513,
+                num_experts,
+                top_k,
+                d,
+                inter,
+                activation,
+                MoeCombineEpilogue::PlainOut(&out513_w4a8_ref),
+            )
+            .unwrap();
+            enc_w4a8_ref.finish().unwrap();
+
+            let mut ey_bf16_w4a8_513 = false;
+            for wave_idx in 0..(num_experts / slot_count_multi) {
+                let base_e = wave_idx * slot_count_multi;
+                for s in 0..slot_count_multi {
+                    let e = base_e + s;
+                    pool_513
+                        .write_w13_gate_slot_bytes(
+                            s,
+                            &g513.packed_bytes[e * hp513..(e + 1) * hp513],
+                            Some((
+                                &g513.scales_bytes[e * hsb513..(e + 1) * hsb513],
+                                &g513.biases_bytes[e * hsb513..(e + 1) * hsb513],
+                            )),
+                        )
+                        .unwrap();
+                    pool_513
+                        .write_w13_up_slot_bytes(
+                            s,
+                            &u513.packed_bytes[e * hp513..(e + 1) * hp513],
+                            Some((
+                                &u513.scales_bytes[e * hsb513..(e + 1) * hsb513],
+                                &u513.biases_bytes[e * hsb513..(e + 1) * hsb513],
+                            )),
+                        )
+                        .unwrap();
+                    pool_513
+                        .write_w2_slot_bytes(
+                            s,
+                            &w2_513.packed_bytes[e * w2p513..(e + 1) * w2p513],
+                            Some((
+                                &w2_513.scales_bytes[e * w2sb513..(e + 1) * w2sb513],
+                                &w2_513.biases_bytes[e * w2sb513..(e + 1) * w2sb513],
+                            )),
+                        )
+                        .unwrap();
+                }
+                let mut w_slots = vec![SLOT_ABSENT; total513];
+                let mut w_assign = 0usize;
+                for (a, &eid) in ids513.iter().enumerate() {
+                    let eu = eid as usize;
+                    if eu >= base_e && eu < base_e + slot_count_multi {
+                        w_slots[a] = (eu - base_e) as u32;
+                        w_assign += 1;
+                    }
+                }
+                sws513.write_wave_topk_ids(wave_idx, &w_slots).unwrap();
+                let enc_w = device.encode().unwrap();
+                ey_bf16_w4a8_513 = encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
+                    &enc_w,
+                    sws513.wave_topk_buffer(wave_idx),
+                    &x513,
+                    pool_513.w13_split_view().unwrap(),
+                    pool_513.w2_view(),
+                    &ws513_stream,
+                    &scratch513,
+                    m513,
+                    slot_count_multi,
+                    top_k,
+                    w_assign,
+                    d,
+                    inter,
+                    activation,
+                )
+                .unwrap();
+                if w_assign > 0 {
+                    sws513
+                        .encode_scatter_wave_y(
+                            &enc_w,
+                            sws513.wave_topk_buffer(wave_idx),
+                            &ws513_stream.assign_to_grouped,
+                            &ws513_stream.expert_y,
+                            total513,
+                            d,
+                            ey_bf16_w4a8_513,
+                        )
+                        .unwrap();
+                }
+                enc_w.finish().unwrap();
+            }
+            let out513_w4a8_stream = device.buffer(m513 * d * 4).unwrap();
+            let enc_c = device.encode().unwrap();
+            encode_moe_combine_canonical(
+                &enc_c,
+                &sws513.wave_expert_y,
+                &sws513.identity_assign_to_grouped,
+                m513,
+                d,
+                top_k,
+                ey_bf16_w4a8_513,
+                MoeCombineEpilogue::PlainOut(&out513_w4a8_stream),
+            )
+            .unwrap();
+            enc_c.finish().unwrap();
+            assert_eq!(
+                max_abs_diff(
+                    &out513_w4a8_stream.read_f32().unwrap(),
+                    &out513_w4a8_ref.read_f32().unwrap()
+                ),
+                0.0,
+                "M=513 multi-wave TensorW4A8 split-w13 must match FullResident bit-exact"
+            );
+        }
+
+        // Negative controls on `wave_assign > total_assign` and undersized `wave_slot_ids`.
+        let tiny_ids = device.buffer(4).unwrap();
+        let x16 = x_buf.byte_slice(0, 16 * d * 4).unwrap();
+        let enc_neg = device.encode().unwrap();
+        // `wave_assign = 65 > 16 * 4 = 64` rejected on all four `*_w13_wave` entrypoints.
+        assert!(encode_moe_indirect_gemv_w13_wave(
+            &enc_neg,
+            stream_ws.wave_topk_buffer(0),
+            &x16,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            16 * top_k + 1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        assert!(encode_moe_bucketed_gemm_w13_wave(
+            &enc_neg,
+            stream_ws.wave_topk_buffer(0),
+            &x16,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            16 * top_k + 1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        assert!(encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+            &enc_neg,
+            stream_ws.wave_topk_buffer(0),
+            &x16,
+            None,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            &scratch_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            16 * top_k + 1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        assert!(encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
+            &enc_neg,
+            stream_ws.wave_topk_buffer(0),
+            &x16,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            &scratch_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            16 * top_k + 1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        // Undersized `wave_slot_ids` buffer (`4 B < 16 * 4 * 4 = 256 B`) rejected on all four.
+        assert!(encode_moe_indirect_gemv_w13_wave(
+            &enc_neg,
+            &tiny_ids,
+            &x16,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        assert!(encode_moe_bucketed_gemm_w13_wave(
+            &enc_neg,
+            &tiny_ids,
+            &x16,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        assert!(encode_moe_bucketed_gemm_tensor_w13_with_x_half_act_wave(
+            &enc_neg,
+            &tiny_ids,
+            &x16,
+            None,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            &scratch_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        assert!(encode_moe_bucketed_gemm_tensor_w4a8_w13_wave(
+            &enc_neg,
+            &tiny_ids,
+            &x16,
+            pool_513.w13_split_view().unwrap(),
+            pool_513.w2_view(),
+            &ws_stream,
+            &scratch_stream,
+            16,
+            slot_count_multi,
+            top_k,
+            1,
+            d,
+            inter,
+            activation,
+        )
+        .is_err());
+        enc_neg.finish().unwrap();
     }
 }

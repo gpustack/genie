@@ -5,9 +5,14 @@
 //! for streaming weight slices and row ranges from indexed shard files directly
 //! into `MTLBuffer` storage.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -19,6 +24,7 @@ use mtl::{
     MTLIOFileHandleExt, MTLIOPriority, MTLIOStatus, MTLSharedEvent,
 };
 
+use crate::darwin_vm;
 use crate::nn::{Buffer, Device, GpuError};
 
 /// Environment variable selecting the I/O transport backend (`metal`, `pread`,
@@ -35,6 +41,13 @@ pub const IO_COMMAND_BUFFER_LABEL: &str = "genie.io.batch";
 /// fences, exceeding macOS GPU command buffer watchdog limits so failed GPU
 /// work never hangs the host process indefinitely.
 const DEFAULT_EVENT_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// Number of persistent worker threads owned by each [`PreadTransport`].
+const PREAD_WORKER_COUNT: usize = 4;
+
+/// Per-worker page-aligned scratch window size in OS VM pages (`32 * 16 KiB = 512 KiB`,
+/// `4 * 512 KiB = 2 MiB` total across the bounded worker pool).
+const PREAD_SCRATCH_PAGES: usize = 32;
 
 #[cfg(target_os = "macos")]
 const F_RDAHEAD: std::ffi::c_int = 45;
@@ -318,14 +331,19 @@ pub trait ExpertIoTransport: Send + Sync {
         submission.wait_until_completed()
     }
 
+    /// Total payload bytes read through this transport since open.
+    fn total_bytes_read(&self) -> u64;
+
     /// Short backend identifier (`"metal"` or `"pread"`).
     fn name(&self) -> &'static str;
 }
 
-/// Validate every [`IoBatchOp`] against shard bounds and destination [`Buffer`]
-/// bounds before touching hardware queues, waiting on fences, or mutating memory.
+/// Validate every [`IoBatchOp`] against shard bounds, destination [`Buffer`]
+/// bounds, and pairwise destination disjointness before touching hardware
+/// queues, waiting on fences, or mutating memory.
 fn validate_batch_ops(shard_lens: &[u64], ops: &[IoBatchOp<'_>]) -> Result<(), IoError> {
     let count = shard_lens.len();
+    let mut dst_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(ops.len());
     for op in ops {
         let span = op.span;
         let Some(&file_len) = shard_lens.get(span.shard_index) else {
@@ -373,6 +391,45 @@ fn validate_batch_ops(shard_lens: &[u64], ops: &[IoBatchOp<'_>]) -> Result<(), I
                 buffer_len,
             });
         }
+        if span.byte_len > 0 {
+            let (space_key, start, end) = if !op.dst.is_private() {
+                let base = op.dst.contents_ptr() as usize;
+                let start =
+                    base.checked_add(span.dst_offset)
+                        .ok_or(IoError::BufferOutOfBounds {
+                            dst_offset: span.dst_offset,
+                            byte_len: span.byte_len,
+                            buffer_len,
+                        })?;
+                let end = start
+                    .checked_add(span.byte_len)
+                    .ok_or(IoError::BufferOutOfBounds {
+                        dst_offset: span.dst_offset,
+                        byte_len: span.byte_len,
+                        buffer_len,
+                    })?;
+                (0usize, start, end)
+            } else {
+                let key = (op.dst.raw_buffer() as *const ProtocolObject<dyn MTLBuffer>).cast::<()>()
+                    as usize;
+                let start = op.dst.span_offset() + span.dst_offset;
+                let end = start + span.byte_len;
+                (key.max(1), start, end)
+            };
+            dst_ranges.push((space_key, start, end));
+        }
+    }
+    if dst_ranges.len() > 1 {
+        dst_ranges.sort_unstable();
+        for pair in dst_ranges.windows(2) {
+            let (k0, _s0, e0) = pair[0];
+            let (k1, s1, _e1) = pair[1];
+            if k0 == k1 && e0 > s1 {
+                return Err(IoError::InvalidConfig(
+                    "overlapping destination ranges in I/O batch".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -382,6 +439,7 @@ pub struct MetalIoTransport {
     queue: Retained<ProtocolObject<dyn MTLIOCommandQueue>>,
     handles: Vec<Retained<ProtocolObject<dyn MTLIOFileHandle>>>,
     shard_lens: Vec<u64>,
+    bytes_read: AtomicU64,
 }
 
 impl MetalIoTransport {
@@ -433,6 +491,7 @@ impl MetalIoTransport {
                 queue,
                 handles,
                 shard_lens,
+                bytes_read: AtomicU64::new(0),
             })
         })
     }
@@ -471,11 +530,13 @@ impl ExpertIoTransport for MetalIoTransport {
                 command_buffer.wait_for_event_value(wait_fence.event, wait_fence.value);
             }
             let mut has_loads = false;
+            let mut batch_bytes = 0u64;
             for op in ops {
                 if op.span.byte_len == 0 {
                     continue;
                 }
                 has_loads = true;
+                batch_bytes = batch_bytes.saturating_add(op.span.byte_len as u64);
                 let raw_dst_offset = op.dst.span_offset() + op.span.dst_offset;
                 let src_offset = op.span.file_offset as usize;
                 command_buffer.load_buffer_offset_size_source_handle_source_handle_offset(
@@ -493,8 +554,13 @@ impl ExpertIoTransport for MetalIoTransport {
                 command_buffer.signal_event_value(signal_fence.event, signal_fence.value);
             }
             command_buffer.commit();
+            self.bytes_read.fetch_add(batch_bytes, Ordering::Relaxed);
             Ok(IoSubmission::from_metal(command_buffer))
         })
+    }
+
+    fn total_bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
     }
 
     fn name(&self) -> &'static str {
@@ -568,11 +634,454 @@ pub fn configure_cold_file_nocache(file: &File) {
 #[cfg(not(target_os = "macos"))]
 pub fn configure_cold_file_nocache(_file: &File) {}
 
-/// Page-cache-bypassing POSIX `pread` fallback transport into shared Metal
-/// buffers.
+/// Exclusively owned page-aligned scratch buffer for one `PreadWorkerPool` thread.
+enum PageAlignedScratch {
+    Mapped { ptr: NonNull<u8>, len: usize },
+    Heap(Vec<u8>),
+}
+
+impl PageAlignedScratch {
+    fn allocate(aligned_bytes: usize) -> Self {
+        if let Some(raw) = darwin_vm::reserve_anonymous(aligned_bytes) {
+            Self::Mapped {
+                ptr: raw.cast::<u8>(),
+                len: aligned_bytes,
+            }
+        } else {
+            Self::Heap(vec![0u8; aligned_bytes])
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Mapped { len, .. } => *len,
+            Self::Heap(buf) => buf.len(),
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Mapped { ptr, .. } => ptr.as_ptr(),
+            Self::Heap(buf) => buf.as_ptr(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Mapped { ptr, len } => {
+                // SAFETY: `ptr` points to an exclusively owned anonymous VM mapping of `*len` bytes.
+                unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) }
+            }
+            Self::Heap(buf) => buf.as_mut_slice(),
+        }
+    }
+}
+
+impl Drop for PageAlignedScratch {
+    fn drop(&mut self) {
+        if let Self::Mapped { ptr, len } = *self {
+            darwin_vm::unmap_anonymous(ptr.as_ptr().cast(), len);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawReadOp {
+    shard_index: usize,
+    file_offset: u64,
+    byte_len: usize,
+    dst_addr: usize,
+}
+
+struct BatchState {
+    remaining: usize,
+    first_error: Option<IoError>,
+    bytes_read: u64,
+}
+
+struct BatchCompletion {
+    state: Mutex<BatchState>,
+    done: Condvar,
+}
+
+impl BatchCompletion {
+    fn new(worker_tasks: usize) -> Self {
+        Self {
+            state: Mutex::new(BatchState {
+                remaining: worker_tasks,
+                first_error: None,
+                bytes_read: 0,
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    fn complete_one(&self, outcome: Result<u64, IoError>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match outcome {
+            Ok(bytes) => {
+                guard.bytes_read = guard.bytes_read.saturating_add(bytes);
+            }
+            Err(err) => {
+                if guard.first_error.is_none() {
+                    guard.first_error = Some(err);
+                }
+            }
+        }
+        guard.remaining = guard.remaining.saturating_sub(1);
+        if guard.remaining == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    fn wait_all(&self) -> Result<u64, IoError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.remaining > 0 {
+            guard = self
+                .done
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if let Some(err) = guard.first_error.take() {
+            Err(err)
+        } else {
+            Ok(guard.bytes_read)
+        }
+    }
+}
+
+struct WorkerJob {
+    files: Arc<Vec<File>>,
+    shard_lens: Arc<Vec<u64>>,
+    page_size: usize,
+    ops: Vec<RawReadOp>,
+    batch: Arc<BatchCompletion>,
+}
+
+struct PoolQueue {
+    jobs: VecDeque<WorkerJob>,
+    shutdown: bool,
+}
+
+struct PoolShared {
+    queue: Mutex<PoolQueue>,
+    wake: Condvar,
+}
+
+/// Bounded 4-worker thread pool where each worker exclusively owns one
+/// page-aligned `512 KiB` (`32 * os_page_size()`) scratch arena.
+struct PreadWorkerPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl PreadWorkerPool {
+    fn new(page_size: usize) -> Result<Self, IoError> {
+        let scratch_bytes = PREAD_SCRATCH_PAGES
+            .checked_mul(page_size)
+            .ok_or_else(|| IoError::InvalidConfig("pread scratch size overflow".into()))?;
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(PoolQueue {
+                jobs: VecDeque::new(),
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(PREAD_WORKER_COUNT);
+        for worker_idx in 0..PREAD_WORKER_COUNT {
+            let shared_clone = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("genie-pread-{worker_idx}"))
+                .spawn(move || pread_worker_loop(shared_clone, scratch_bytes))
+                .map_err(|error| {
+                    {
+                        let mut queue = shared
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        queue.shutdown = true;
+                        shared.wake.notify_all();
+                    }
+                    IoError::Io(error)
+                })?;
+            workers.push(handle);
+        }
+        Ok(Self { shared, workers })
+    }
+
+    fn dispatch(&self, jobs: Vec<WorkerJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for job in jobs {
+            queue.jobs.push_back(job);
+        }
+        self.shared.wake.notify_all();
+    }
+}
+
+impl Drop for PreadWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut queue = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.shutdown = true;
+            self.shared.wake.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_loop(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<(), std::io::Error> {
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "read offset overflow")
+                })?;
+            }
+            Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_exact_loop(_file: &File, _buf: &mut [u8], _offset: u64) -> Result<(), std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "PreadTransport requires Unix FileExt::read_at",
+    ))
+}
+
+#[inline]
+fn is_direct_page_aligned(op: RawReadOp, page_size: usize) -> bool {
+    let page_u64 = page_size as u64;
+    op.file_offset.is_multiple_of(page_u64)
+        && op.dst_addr.is_multiple_of(page_size)
+        && op.byte_len.is_multiple_of(page_size)
+}
+
+fn execute_worker_job(job: &WorkerJob, scratch: &mut PageAlignedScratch) -> Result<u64, IoError> {
+    let page_size = job.page_size;
+    let page_u64 = page_size as u64;
+    let scratch_cap = scratch.len();
+    let scratch_cap_u64 = scratch_cap as u64;
+    let mut total_bytes = 0u64;
+    let mut idx = 0usize;
+
+    while idx < job.ops.len() {
+        let op = job.ops[idx];
+        let file = &job.files[op.shard_index];
+        let file_len = job.shard_lens[op.shard_index];
+
+        if is_direct_page_aligned(op, page_size) {
+            // SAFETY: `validate_batch_ops` verified every op is in bounds of its
+            // live `Buffer` and pairwise disjoint from every other op in this batch.
+            // `submit_batch` waits until all batch worker tasks complete before returning.
+            let dst_slice =
+                unsafe { std::slice::from_raw_parts_mut(op.dst_addr as *mut u8, op.byte_len) };
+            read_exact_loop(file, dst_slice, op.file_offset)?;
+            total_bytes = total_bytes.saturating_add(op.byte_len as u64);
+            idx += 1;
+            continue;
+        }
+
+        let op_aligned_start = (op.file_offset / page_u64) * page_u64;
+        let op_end = op.file_offset + op.byte_len as u64;
+        let op_aligned_end = op_end.div_ceil(page_u64) * page_u64;
+
+        if op_aligned_end - op_aligned_start > scratch_cap_u64 {
+            // Multi-strip unaligned transfer through the worker's page-aligned scratch buffer.
+            let mut cur_file_off = op.file_offset;
+            let mut cur_dst_off = 0usize;
+            let mut remaining = op.byte_len;
+            while remaining > 0 {
+                let win_start = (cur_file_off / page_u64) * page_u64;
+                let lead = (cur_file_off - win_start) as usize;
+                let copy_len = remaining.min(scratch_cap - lead);
+                let win_raw_end = cur_file_off + copy_len as u64;
+                let win_aligned_end = win_raw_end.div_ceil(page_u64) * page_u64;
+                let read_end = win_aligned_end.min(file_len);
+                let read_len = (read_end - win_start) as usize;
+                debug_assert!(lead + copy_len <= read_len);
+
+                read_exact_loop(file, &mut scratch.as_mut_slice()[..read_len], win_start)?;
+                // SAFETY: `scratch` is exclusively owned by this worker; destination range
+                // `[op.dst_addr + cur_dst_off .. + copy_len]` was validated in-bounds and
+                // pairwise disjoint from every other op in the batch.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        scratch.as_ptr().add(lead),
+                        (op.dst_addr as *mut u8).add(cur_dst_off),
+                        copy_len,
+                    );
+                }
+                cur_file_off += copy_len as u64;
+                cur_dst_off += copy_len;
+                remaining -= copy_len;
+            }
+            total_bytes = total_bytes.saturating_add(op.byte_len as u64);
+            idx += 1;
+            continue;
+        }
+
+        // Coalesce adjacent or overlapping-page unaligned spans on the same shard
+        // within this worker's `512 KiB` page-aligned scratch window.
+        let win_start = op_aligned_start;
+        let mut win_end = op_aligned_end;
+        let mut group_end = idx + 1;
+        while group_end < job.ops.len() {
+            let next = job.ops[group_end];
+            if next.shard_index != op.shard_index || is_direct_page_aligned(next, page_size) {
+                break;
+            }
+            let next_aligned_start = (next.file_offset / page_u64) * page_u64;
+            let next_aligned_end =
+                (next.file_offset + next.byte_len as u64).div_ceil(page_u64) * page_u64;
+            if next_aligned_start > win_end {
+                break;
+            }
+            let merged_end = win_end.max(next_aligned_end);
+            if merged_end - win_start > scratch_cap_u64 {
+                break;
+            }
+            win_end = merged_end;
+            group_end += 1;
+        }
+
+        let read_end = win_end.min(file_len);
+        let read_len = (read_end - win_start) as usize;
+        read_exact_loop(file, &mut scratch.as_mut_slice()[..read_len], win_start)?;
+
+        for item in &job.ops[idx..group_end] {
+            let lead = (item.file_offset - win_start) as usize;
+            debug_assert!(lead + item.byte_len <= read_len);
+            // SAFETY: `scratch` is exclusively owned by this worker and contains
+            // `[win_start..read_end)`; each `item`'s destination range is validated
+            // in-bounds and pairwise disjoint across the entire batch.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    scratch.as_ptr().add(lead),
+                    item.dst_addr as *mut u8,
+                    item.byte_len,
+                );
+            }
+            total_bytes = total_bytes.saturating_add(item.byte_len as u64);
+        }
+        idx = group_end;
+    }
+
+    Ok(total_bytes)
+}
+
+fn pread_worker_loop(shared: Arc<PoolShared>, scratch_bytes: usize) {
+    let mut scratch = PageAlignedScratch::allocate(scratch_bytes);
+    loop {
+        let job = {
+            let mut queue = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while queue.jobs.is_empty() && !queue.shutdown {
+                queue = shared
+                    .wake
+                    .wait(queue)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if let Some(job) = queue.jobs.pop_front() {
+                job
+            } else if queue.shutdown {
+                break;
+            } else {
+                continue;
+            }
+        };
+
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_worker_job(&job, &mut scratch)
+        })) {
+            Ok(result) => result,
+            Err(_) => Err(IoError::TransferFailed {
+                status: "WorkerPanic".to_string(),
+                reason: "PreadTransport worker thread panicked".to_string(),
+            }),
+        };
+        job.batch.complete_one(outcome);
+    }
+}
+
+/// Partition sorted non-zero read ops into up to `max_chunks` contiguous groups
+/// balanced by byte count so adjacent/overlapping pages stay together for coalescing.
+fn partition_ops_for_workers(ops: Vec<RawReadOp>, max_chunks: usize) -> Vec<Vec<RawReadOp>> {
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    let chunk_count = ops.len().min(max_chunks.max(1));
+    if chunk_count == 1 {
+        return vec![ops];
+    }
+    let total_bytes: u64 = ops.iter().map(|op| op.byte_len as u64).sum();
+    let target_per_chunk = total_bytes.div_ceil(chunk_count as u64).max(1);
+
+    let mut chunks = Vec::with_capacity(chunk_count);
+    let mut current = Vec::new();
+    let mut current_bytes = 0u64;
+    let total_ops = ops.len();
+
+    for (index, op) in ops.into_iter().enumerate() {
+        let remaining_ops = total_ops - index;
+        let remaining_chunks = chunk_count - chunks.len();
+        current.push(op);
+        current_bytes = current_bytes.saturating_add(op.byte_len as u64);
+
+        let must_split_for_remaining = remaining_ops == remaining_chunks;
+        let hit_target = current_bytes >= target_per_chunk && chunks.len() + 1 < chunk_count;
+        if (hit_target || must_split_for_remaining) && chunks.len() + 1 < chunk_count {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Page-cache-bypassing, OS-page-aligned POSIX `pread` fallback transport into
+/// shared Metal buffers, backed by a bounded 4-worker pool with per-worker
+/// `512 KiB` anonymous VM scratch arenas.
 pub struct PreadTransport {
-    files: Vec<File>,
-    shard_lens: Vec<u64>,
+    files: Arc<Vec<File>>,
+    shard_lens: Arc<Vec<u64>>,
+    page_size: usize,
+    pool: PreadWorkerPool,
+    bytes_read: AtomicU64,
 }
 
 impl PreadTransport {
@@ -606,7 +1115,20 @@ impl PreadTransport {
             files.push(file);
             shard_lens.push(file_len);
         }
-        Ok(Self { files, shard_lens })
+        let page_size = darwin_vm::os_page_size();
+        let pool = PreadWorkerPool::new(page_size)?;
+        Ok(Self {
+            files: Arc::new(files),
+            shard_lens: Arc::new(shard_lens),
+            page_size,
+            pool,
+            bytes_read: AtomicU64::new(0),
+        })
+    }
+
+    /// Host OS VM page size queried at open (`sysconf(_SC_PAGESIZE)`).
+    pub const fn page_size(&self) -> usize {
+        self.page_size
     }
 }
 
@@ -633,6 +1155,40 @@ impl ExpertIoTransport for PreadTransport {
     ) -> Result<IoSubmission, IoError> {
         validate_batch_ops(&self.shard_lens, ops)?;
 
+        let mut raw_ops = Vec::with_capacity(ops.len());
+        for op in ops {
+            if op.span.byte_len == 0 {
+                continue;
+            }
+            if op.dst.is_private() {
+                return Err(IoError::TransferFailed {
+                    status: "NonHostVisibleBuffer".to_string(),
+                    reason: "destination MTLBuffer is StorageModePrivate (not host-visible)"
+                        .to_string(),
+                });
+            }
+            let base = op.dst.contents_ptr();
+            if base.is_null() {
+                return Err(IoError::TransferFailed {
+                    status: "NonHostVisibleBuffer".to_string(),
+                    reason: "destination MTLBuffer has null CPU contents pointer".to_string(),
+                });
+            }
+            let dst_addr = (base as usize).checked_add(op.span.dst_offset).ok_or(
+                IoError::BufferOutOfBounds {
+                    dst_offset: op.span.dst_offset,
+                    byte_len: op.span.byte_len,
+                    buffer_len: op.dst.len(),
+                },
+            )?;
+            raw_ops.push(RawReadOp {
+                shard_index: op.span.shard_index,
+                file_offset: op.span.file_offset,
+                byte_len: op.span.byte_len,
+                dst_addr,
+            });
+        }
+
         if let Some(wait_fence) = wait {
             let signaled = wait_fence.event.wait_until_signaled_value_timeout_ms(
                 wait_fence.value,
@@ -651,48 +1207,26 @@ impl ExpertIoTransport for PreadTransport {
             }
         }
 
-        for op in ops {
-            if op.span.byte_len == 0 {
-                continue;
-            }
-            let raw_end = op
-                .dst
-                .span_offset()
-                .checked_add(op.span.dst_offset)
-                .and_then(|start| start.checked_add(op.span.byte_len));
-            if raw_end.is_none_or(|end| end > op.dst.raw_buffer().length()) {
-                return Err(IoError::BufferOutOfBounds {
-                    dst_offset: op.span.dst_offset,
-                    byte_len: op.span.byte_len,
-                    buffer_len: op.dst.len(),
-                });
-            }
-            let base = op.dst.contents_ptr();
-            if base.is_null() {
-                return Err(IoError::TransferFailed {
-                    status: "NonHostVisibleBuffer".to_string(),
-                    reason: "destination MTLBuffer has null CPU contents pointer".to_string(),
-                });
-            }
-            // SAFETY: `validate_batch_ops` verified `dst_offset + byte_len <= dst.len()`
-            // and `span_offset() + dst_offset + byte_len <= raw_buffer().length()`.
-            // `Buffer::contents_ptr()` already points to `raw_buffer.contents() + span_offset()`,
-            // any preceding GPU reader was fenced by `wait` above, and `dst_slice` lives
-            // strictly for this single `read_exact_at` call so sequential ops in `ops`
-            // never alias mutably.
-            let dst_slice = unsafe {
-                std::slice::from_raw_parts_mut(base.add(op.span.dst_offset), op.span.byte_len)
-            };
-            #[cfg(unix)]
-            self.files[op.span.shard_index].read_exact_at(dst_slice, op.span.file_offset)?;
-            #[cfg(not(unix))]
-            {
-                let _ = dst_slice;
-                return Err(IoError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "PreadTransport requires Unix FileExt::read_exact_at",
-                )));
-            }
+        if !raw_ops.is_empty() {
+            raw_ops.sort_unstable_by_key(|op| (op.shard_index, op.file_offset));
+            let chunks = partition_ops_for_workers(raw_ops, PREAD_WORKER_COUNT);
+            let batch = Arc::new(BatchCompletion::new(chunks.len()));
+            let jobs: Vec<WorkerJob> = chunks
+                .into_iter()
+                .map(|chunk| WorkerJob {
+                    files: Arc::clone(&self.files),
+                    shard_lens: Arc::clone(&self.shard_lens),
+                    page_size: self.page_size,
+                    ops: chunk,
+                    batch: Arc::clone(&batch),
+                })
+                .collect();
+            self.pool.dispatch(jobs);
+            // Unconditionally join all dispatched worker tasks for this batch before
+            // returning so no worker can access destination buffers after return.
+            let completed_bytes = batch.wait_all()?;
+            self.bytes_read
+                .fetch_add(completed_bytes, Ordering::Relaxed);
         }
 
         if let Some(signal_fence) = signal {
@@ -700,6 +1234,10 @@ impl ExpertIoTransport for PreadTransport {
         }
 
         Ok(IoSubmission::completed())
+    }
+
+    fn total_bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
     }
 
     fn name(&self) -> &'static str {
@@ -794,6 +1332,13 @@ impl ExpertIoTransport for AnyIoTransport {
         match self {
             Self::Metal(inner) => inner.load_batch_sync(ops, wait),
             Self::Pread(inner) => inner.load_batch_sync(ops, wait),
+        }
+    }
+
+    fn total_bytes_read(&self) -> u64 {
+        match self {
+            Self::Metal(inner) => inner.total_bytes_read(),
+            Self::Pread(inner) => inner.total_bytes_read(),
         }
     }
 
@@ -1446,6 +1991,445 @@ mod tests {
         drop(tracked_large);
         drop(untracked_large);
         assert_eq!(device.keepalive_tracked_count(), 0);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn overlapping_destination_ranges_rejected_including_aliased_subslices() {
+        let device = Device::open(&[RMSNORM_KERNEL]).expect("open Metal device");
+        let dir = TempDir::new("overlap");
+        let shard = deterministic_bytes(0xDEAD_BEEF, 8192);
+        let shard_paths = vec![dir.write_file("shard.bin", &shard)];
+
+        let metal_tx =
+            MetalIoTransport::open(&device, &shard_paths).expect("open MetalIoTransport");
+        let pread_tx = PreadTransport::open(&shard_paths).expect("open PreadTransport");
+        let unsignaled = device.new_shared_event().expect("create event");
+
+        let mut parent = device.buffer_untracked(4096).expect("alloc parent");
+        let canary = vec![0x99u8; 4096];
+        parent.write_range(0, &canary).expect("fill canary");
+        let sub_a = parent.byte_slice(100, 512).expect("sub_a");
+        let sub_b = parent.byte_slice(300, 512).expect("sub_b");
+
+        for tx in [
+            &metal_tx as &dyn ExpertIoTransport,
+            &pread_tx as &dyn ExpertIoTransport,
+        ] {
+            // Direct overlap within same buffer (`[64..192)` vs `[191..255)`).
+            let same_buf_overlap = [
+                IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: 0,
+                        byte_len: 128,
+                        dst_offset: 64,
+                    },
+                    dst: &parent,
+                },
+                IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: 256,
+                        byte_len: 64,
+                        dst_offset: 191,
+                    },
+                    dst: &parent,
+                },
+            ];
+            let err = tx.submit_batch(
+                &same_buf_overlap,
+                Some(IoWaitFence {
+                    event: &unsignaled,
+                    value: 1,
+                }),
+                None,
+            );
+            assert!(
+                matches!(err, Err(IoError::InvalidConfig(ref msg)) if msg.contains("overlapping")),
+                "expected overlapping InvalidConfig on same buffer"
+            );
+
+            // Aliased sub-slice overlap (`parent[100+150..100+250]` overlaps `parent[300+0..300+100]`
+            // -> wait: `100+220..100+320 = 320..420` overlaps `300+0..300+100 = 300..400`).
+            let subslice_overlap = [
+                IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: 16,
+                        byte_len: 100,
+                        dst_offset: 220,
+                    },
+                    dst: &sub_a,
+                },
+                IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: 512,
+                        byte_len: 100,
+                        dst_offset: 0,
+                    },
+                    dst: &sub_b,
+                },
+            ];
+            let err = tx.submit_batch(
+                &subslice_overlap,
+                Some(IoWaitFence {
+                    event: &unsignaled,
+                    value: 1,
+                }),
+                None,
+            );
+            assert!(
+                matches!(err, Err(IoError::InvalidConfig(ref msg)) if msg.contains("overlapping")),
+                "expected overlapping InvalidConfig on aliased sub-slices"
+            );
+
+            assert_eq!(tx.total_bytes_read(), 0);
+            assert_eq!(parent.read_bytes(), canary);
+        }
+
+        // Adjacent non-overlapping sub-slices (`parent[100+0..300]` and `parent[300+0..400]`) succeed.
+        let adjacent_ok = [
+            IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: 0,
+                    file_offset: 13,
+                    byte_len: 200,
+                    dst_offset: 0,
+                },
+                dst: &sub_a,
+            },
+            IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: 0,
+                    file_offset: 213,
+                    byte_len: 100,
+                    dst_offset: 0,
+                },
+                dst: &sub_b,
+            },
+        ];
+        pread_tx
+            .load_batch_sync(&adjacent_ok, None)
+            .expect("adjacent non-overlapping sub-slices must succeed");
+        assert_eq!(pread_tx.total_bytes_read(), 300);
+        let got = parent.read_bytes();
+        assert_eq!(&got[100..300], &shard[13..213]);
+        assert_eq!(&got[300..400], &shard[213..313]);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn pread_4_thread_concurrent_unaligned_multistrip_and_eof_tail_stress() {
+        let device = Arc::new(Device::open(&[RMSNORM_KERNEL]).expect("open Metal device"));
+        let dir = TempDir::new("pread_stress");
+        let page = darwin_vm::os_page_size();
+        assert!(page >= 4096 && page.is_power_of_two());
+
+        // Shard 0: ~3.1 MiB with a non-page-multiple EOF tail (`+ 137` bytes).
+        let big_len = 3 * 1024 * 1024 + page + 137;
+        let shard0 = Arc::new(deterministic_bytes(0x5150_AAAA, big_len));
+        // Shard 1: 4 pages + 313 bytes (non-page-multiple EOF tail).
+        let small_len = 4 * page + 313;
+        let shard1 = Arc::new(deterministic_bytes(0x6261_BBBB, small_len));
+
+        let shard_paths = vec![
+            dir.write_file("big.safetensors", &shard0),
+            dir.write_file("tail.safetensors", &shard1),
+        ];
+        let pread_tx = Arc::new(PreadTransport::open(&shard_paths).expect("open PreadTransport"));
+        assert_eq!(pread_tx.page_size(), page);
+        assert_eq!(pread_tx.total_bytes_read(), 0);
+
+        let multi_strip_len = (5 * 512 * 1024) + 73; // ~2.5 MiB + odd tail (> 512 KiB window)
+        let unaligned_off = (page - 7) as u64;
+        let eof_tail_off = (small_len - (2 * page + 19)) as u64;
+        let eof_tail_len = 2 * page + 19; // ends exactly at non-page-multiple EOF
+
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let dev = Arc::clone(&device);
+            let tx = Arc::clone(&pread_tx);
+            let s0 = Arc::clone(&shard0);
+            let s1 = Arc::clone(&shard1);
+            handles.push(thread::spawn(move || -> u64 {
+                // Allocate demand-paged destination buffers (page-aligned base for direct-aligned test too).
+                let (dst_big, _, _) =
+                    darwin_vm::allocate_demand_paged_buffer(&dev, multi_strip_len + 64, false)
+                        .expect("alloc dst_big");
+                let (dst_coalesce, _, _) =
+                    darwin_vm::allocate_demand_paged_buffer(&dev, 64 * 1024, false)
+                        .expect("alloc dst_coalesce");
+                let (dst_aligned, _, _) =
+                    darwin_vm::allocate_demand_paged_buffer(&dev, 2 * page, false)
+                        .expect("alloc dst_aligned");
+                let (dst_eof, _, _) =
+                    darwin_vm::allocate_demand_paged_buffer(&dev, eof_tail_len + 32, false)
+                        .expect("alloc dst_eof");
+
+                let big_off = unaligned_off + (tid as u64) * 31;
+                let ops = [
+                    // 1. 2.5 MiB unaligned multi-strip transfer (`offset = page - 7 + 31*tid`).
+                    IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 0,
+                            file_offset: big_off,
+                            byte_len: multi_strip_len,
+                            dst_offset: 17,
+                        },
+                        dst: &dst_big,
+                    },
+                    // 2. Adjacent/overlapping-page unaligned spans for coalescing.
+                    IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 1,
+                            file_offset: (page - 7) as u64,
+                            byte_len: 1024,
+                            dst_offset: 11,
+                        },
+                        dst: &dst_coalesce,
+                    },
+                    IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 1,
+                            file_offset: (page + 512) as u64,
+                            byte_len: page + 19,
+                            dst_offset: 2048,
+                        },
+                        dst: &dst_coalesce,
+                    },
+                    // 3. Direct zero-copy page-aligned span (`file_offset`, `dst_addr`, `byte_len` all % page == 0).
+                    IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 0,
+                            file_offset: (2 * page) as u64,
+                            byte_len: 2 * page,
+                            dst_offset: 0,
+                        },
+                        dst: &dst_aligned,
+                    },
+                    // 4. Non-page-multiple EOF tail read (`ends exactly at shard1.len()`).
+                    IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 1,
+                            file_offset: eof_tail_off,
+                            byte_len: eof_tail_len,
+                            dst_offset: 9,
+                        },
+                        dst: &dst_eof,
+                    },
+                ];
+
+                tx.load_batch_sync(&ops, None)
+                    .expect("concurrent pread load_batch_sync");
+
+                assert_eq!(
+                    &dst_big.read_bytes()[17..17 + multi_strip_len],
+                    &s0[big_off as usize..big_off as usize + multi_strip_len],
+                    "thread {tid} multi-strip mismatch"
+                );
+                let coal = dst_coalesce.read_bytes();
+                assert_eq!(
+                    &coal[11..11 + 1024],
+                    &s1[page - 7..page - 7 + 1024],
+                    "thread {tid} coalesce span 0 mismatch"
+                );
+                assert_eq!(
+                    &coal[2048..2048 + page + 19],
+                    &s1[page + 512..page + 512 + page + 19],
+                    "thread {tid} coalesce span 1 mismatch"
+                );
+                assert_eq!(
+                    dst_aligned.read_bytes(),
+                    &s0[2 * page..4 * page],
+                    "thread {tid} direct page-aligned mismatch"
+                );
+                assert_eq!(
+                    &dst_eof.read_bytes()[9..9 + eof_tail_len],
+                    &s1[eof_tail_off as usize..eof_tail_off as usize + eof_tail_len],
+                    "thread {tid} EOF tail mismatch"
+                );
+
+                (multi_strip_len + 1024 + (page + 19) + (2 * page) + eof_tail_len) as u64
+            }));
+        }
+
+        let mut expected_total = 0u64;
+        for h in handles {
+            expected_total += h.join().expect("pread stress thread panicked");
+        }
+        assert_eq!(pread_tx.total_bytes_read(), expected_total);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn metal_and_pread_into_unfaulted_demand_paged_buffers_and_flush_and_wait() {
+        let device = Device::open(&[RMSNORM_KERNEL]).expect("open Metal device");
+        let dir = TempDir::new("demand_paged_io");
+        let page = darwin_vm::os_page_size();
+
+        let shard = deterministic_bytes(0x7373_4242, 4 * page + 517);
+        let shard_paths = vec![dir.write_file("dp.safetensors", &shard)];
+        let metal_tx =
+            MetalIoTransport::open(&device, &shard_paths).expect("open MetalIoTransport");
+        let pread_tx = PreadTransport::open(&shard_paths).expect("open PreadTransport");
+
+        for tx in [
+            &metal_tx as &dyn ExpertIoTransport,
+            &pread_tx as &dyn ExpertIoTransport,
+        ] {
+            let (dp_buf, is_dp, _) =
+                darwin_vm::allocate_demand_paged_buffer(&device, 3 * page + 128, false)
+                    .expect("alloc unfaulted demand-paged target");
+            if cfg!(target_os = "macos") {
+                assert!(is_dp, "expected demand-paged buffer on macOS");
+            }
+            let ops = [
+                IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: page as u64,
+                        byte_len: page,
+                        dst_offset: 0,
+                    },
+                    dst: &dp_buf,
+                },
+                IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: 0,
+                        file_offset: (2 * page + 13) as u64,
+                        byte_len: page + 111,
+                        dst_offset: page + 7,
+                    },
+                    dst: &dp_buf,
+                },
+            ];
+            tx.load_batch_sync(&ops, None)
+                .expect("DMA into unfaulted demand-paged buffer");
+            assert_eq!(tx.total_bytes_read(), (2 * page + 111) as u64);
+
+            let got = dp_buf.read_bytes();
+            assert_eq!(&got[..page], &shard[page..2 * page]);
+            assert_eq!(
+                &got[page + 7..page + 7 + page + 111],
+                &shard[2 * page + 13..3 * page + 124]
+            );
+        }
+
+        // Verify interior-mutable `Encoder::flush_and_wait(&self)` inside `host_step_beside`
+        // completes prior GPU work for host readback without breaking `HostStepTicket::finish()`.
+        let runner =
+            crate::nn::host_step::HostStepRunner::new(&device).expect("create HostStepRunner");
+        let width = 64usize;
+        let x = device
+            .buffer_from_bytes(&bytemuck_f32_bytes(&vec![3.0f32; width]))
+            .expect("alloc x");
+        let weight = device
+            .buffer_from_bytes(&bytemuck_f32_bytes(&vec![1.0f32; width]))
+            .expect("alloc weight");
+        let mid_out = device
+            .buffer_untracked(width * std::mem::size_of::<f32>())
+            .expect("alloc mid_out");
+        let tail_out = device
+            .buffer_untracked(width * std::mem::size_of::<f32>())
+            .expect("alloc tail_out");
+
+        let enc = device.encode_plain().expect("open plain encoder");
+        let (mid_first, ticket) = enc
+            .host_step_beside(
+                &runner,
+                || Ok(()),
+                |beside_enc| -> Result<f32, GpuError> {
+                    encode_rmsnorm(beside_enc, &x, &weight, &mid_out, width, 1, 1e-5)?;
+                    beside_enc.flush_and_wait()?;
+                    let readback = mid_out.read_f32()?;
+                    encode_rmsnorm(beside_enc, &mid_out, &weight, &tail_out, width, 1, 1e-5)?;
+                    Ok(readback[0])
+                },
+            )
+            .expect("host_step_beside with flush_and_wait");
+        assert!(
+            (mid_first - 1.0).abs() <= 1e-4,
+            "mid readback after flush_and_wait got {mid_first}, expected ~1.0"
+        );
+        enc.finish().expect("finish enclosing encoder");
+        ticket
+            .finish()
+            .expect("HostStepTicket::finish must succeed");
+        let tail_vals = tail_out.read_f32().expect("read tail_out");
+        assert!(
+            (tail_vals[0] - 1.0).abs() <= 1e-4,
+            "tail output got {}, expected ~1.0",
+            tail_vals[0]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "device-tests")]
+    fn storage_mode_private_root_and_subslice_io_guards() {
+        let device = Device::open(&[]).expect("open Metal device");
+        let dir = TempDir::new("private_guard");
+        let shard: Vec<u8> = (0..1024usize).map(|i| (i & 0xFF) as u8).collect();
+        let shard_path = dir.write_file("shard.bin", &shard);
+
+        let pread_tx =
+            PreadTransport::open(std::slice::from_ref(&shard_path)).expect("open PreadTransport");
+        let priv_a = device.buffer_private(256).expect("alloc private buffer a");
+        let priv_a_slice = priv_a.byte_slice(64, 128).expect("sub-slice private a");
+        let priv_b = device.buffer_private(256).expect("alloc private buffer b");
+        let priv_b_slice = priv_b.byte_slice(64, 128).expect("sub-slice private b");
+
+        // PreadTransport must reject both root and sub-sliced StorageModePrivate buffers cleanly.
+        for dst in [&priv_a, &priv_a_slice] {
+            let err = pread_tx
+                .load_batch_sync(
+                    &[IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 0,
+                            file_offset: 0,
+                            byte_len: 64,
+                            dst_offset: 0,
+                        },
+                        dst,
+                    }],
+                    None,
+                )
+                .expect_err("PreadTransport must reject StorageModePrivate buffer");
+            assert!(
+                matches!(err, IoError::TransferFailed { ref status, .. } if status == "NonHostVisibleBuffer"),
+                "unexpected error for private buffer: {err:?}"
+            );
+        }
+
+        // MetalIoTransport accepts two distinct sub-sliced StorageModePrivate buffers at identical offset 64.
+        let mtl_tx = MetalIoTransport::open(&device, std::slice::from_ref(&shard_path))
+            .expect("open MetalIoTransport");
+        mtl_tx
+            .load_batch_sync(
+                &[
+                    IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 0,
+                            file_offset: 0,
+                            byte_len: 64,
+                            dst_offset: 0,
+                        },
+                        dst: &priv_a_slice,
+                    },
+                    IoBatchOp {
+                        span: ShardReadSpan {
+                            shard_index: 0,
+                            file_offset: 64,
+                            byte_len: 64,
+                            dst_offset: 0,
+                        },
+                        dst: &priv_b_slice,
+                    },
+                ],
+                None,
+            )
+            .expect("MetalIoTransport must handle distinct sub-sliced private buffers");
     }
 
     #[cfg(feature = "device-tests")]

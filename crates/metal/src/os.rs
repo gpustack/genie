@@ -317,6 +317,79 @@ pub fn available_memory_bytes() -> Option<u64> {
     None
 }
 
+/// Read the current process's physical memory footprint (`task_vm_info.phys_footprint`)
+/// in bytes via Mach `task_info(mach_task_self_, TASK_VM_INFO, ...)` on macOS.
+///
+/// Returns `Some(bytes)` on macOS, or `None` on non-macOS targets or if the
+/// kernel query fails.
+#[cfg(target_os = "macos")]
+pub fn process_phys_footprint_bytes() -> Option<u64> {
+    const TASK_VM_INFO: u32 = 22;
+    const KERN_SUCCESS: i32 = 0;
+
+    /// Prefix of macOS `<mach/task_info.h>` `struct task_vm_info` through `rev1` (`phys_footprint`).
+    #[repr(C)]
+    struct TaskVmInfoRev1 {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+    }
+
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut i32,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    let mut info = std::mem::MaybeUninit::<TaskVmInfoRev1>::zeroed();
+    let mut count = (std::mem::size_of::<TaskVmInfoRev1>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `mach_task_self_` is the calling task's Mach port; `info` is a
+    // zeroed `#[repr(C)]` `TaskVmInfoRev1` buffer whose size in `natural_t`
+    // (`u32`) words matches `TASK_VM_INFO_REV1_COUNT`.
+    let rc = unsafe {
+        task_info(
+            mach_task_self_,
+            TASK_VM_INFO,
+            info.as_mut_ptr().cast::<i32>(),
+            &mut count,
+        )
+    };
+    if rc == KERN_SUCCESS {
+        // SAFETY: `task_info` succeeded and initialized the rev1 prefix.
+        let info = unsafe { info.assume_init() };
+        Some(info.phys_footprint)
+    } else {
+        None
+    }
+}
+
+/// Non-macOS fallback for [`process_phys_footprint_bytes`].
+#[cfg(not(target_os = "macos"))]
+pub fn process_phys_footprint_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

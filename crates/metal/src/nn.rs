@@ -4416,6 +4416,109 @@ impl Encoder<'_> {
         Ok(())
     }
 
+    /// Commit the open command buffer to the serial device queue, wait for GPU
+    /// completion (`MTLCommandBufferStatus::Completed`), and immediately open a
+    /// fresh compute encoder without consuming `self` or setting
+    /// `host_step_committed`.
+    ///
+    /// Safe to invoke inside `host_step_beside` or `&Encoder<'_>` readback
+    /// boundaries so host code can inspect GPU-written `StorageModeShared`
+    /// outputs and continue encoding on the same [`Encoder`].
+    pub fn flush_and_wait(&self) -> Result<(), GpuError> {
+        let closed = {
+            let mut open = self.open.borrow_mut();
+            if open.is_none() {
+                drop(open);
+                let closed = self.closed.borrow();
+                if let Some(last) = closed.last() {
+                    if !self
+                        .setting
+                        .as_ref()
+                        .is_some_and(|setting| setting.wait_each)
+                    {
+                        self.wait(&last.command);
+                    }
+                    let status = last.command.status();
+                    if status != MTLCommandBufferStatus::Completed {
+                        let reason = last
+                            .command
+                            .error()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "no device error was reported".to_string());
+                        return Err(GpuError::Encode(format!(
+                            "the command buffer finished with status {status:?}: {reason}"
+                        )));
+                    }
+                }
+                return Ok(());
+            }
+            // Create the replacement command buffer and encoder before ending
+            // the current buffer so a `NoDevice` failure never drops encoded
+            // work or strands `self.open` as `None`.
+            let was_concurrent = open.as_ref().is_some_and(|b| b.concurrent.get());
+            let next_command = self
+                .device
+                .queue
+                .command_buffer()
+                .ok_or(GpuError::NoDevice)?;
+            next_command.set_label(Some(COMMAND_BUFFER_LABEL));
+            let next_encoder = if was_concurrent {
+                next_command
+                    .compute_command_encoder_with_dispatch_type(MTLDispatchType::CONCURRENT)
+                    .ok_or(GpuError::NoDevice)?
+            } else {
+                next_command
+                    .compute_command_encoder()
+                    .ok_or(GpuError::NoDevice)?
+            };
+            let buffer = open.take().expect("checked above");
+            buffer.encoder.end_encoding();
+            if let Some(setting) = &self.setting {
+                setting.instrument.record_buffer();
+            }
+            *open = Some(OpenBuffer {
+                family: None,
+                kernel: None,
+                command: next_command,
+                encoder: next_encoder,
+                last_pipeline: Cell::new(0),
+                concurrent: Cell::new(was_concurrent),
+            });
+            buffer
+        };
+        self.commit(&closed.command);
+        if !self
+            .setting
+            .as_ref()
+            .is_some_and(|setting| setting.wait_each)
+        {
+            self.wait(&closed.command);
+        }
+        let status = closed.command.status();
+        let command_err = if status != MTLCommandBufferStatus::Completed {
+            let reason = closed
+                .command
+                .error()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no device error was reported".to_string());
+            Some(GpuError::Encode(format!(
+                "the command buffer finished with status {status:?}: {reason}"
+            )))
+        } else {
+            None
+        };
+        self.closed.borrow_mut().push(ClosedBuffer {
+            family: closed.family.unwrap_or(KernelFamily::Other),
+            kernel: closed.kernel,
+            command: closed.command,
+        });
+        if let Some(err) = command_err {
+            return Err(err);
+        }
+        self.replay_arguments();
+        Ok(())
+    }
+
     /// End the encoder, commit it to the queue, and leave the wait to the
     /// caller.
     ///

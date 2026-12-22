@@ -21,6 +21,10 @@ pub(crate) mod params;
 pub mod ane_ffn;
 pub mod bench;
 pub mod cache;
+// Shared Darwin virtual-memory helpers (`sysconf`, `mmap`, `munmap`, `madvise`)
+// for demand-paged Metal buffers and page-aligned I/O scratch arenas.
+#[allow(unsafe_code)]
+pub(crate) mod darwin_vm;
 pub mod dflash;
 pub mod identity;
 #[allow(unsafe_code)]

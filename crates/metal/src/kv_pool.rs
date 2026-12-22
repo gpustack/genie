@@ -257,144 +257,7 @@ const fn align64(bytes: usize) -> usize {
 }
 
 #[cfg(target_os = "macos")]
-mod darwin_vm {
-    use std::ffi::{c_int, c_void};
-    use std::ptr::NonNull;
-
-    const PROT_READ: c_int = 0x01;
-    const PROT_WRITE: c_int = 0x02;
-    const MAP_PRIVATE: c_int = 0x0002;
-    const MAP_ANON: c_int = 0x1000;
-    const MADV_FREE_REUSABLE: c_int = 7;
-
-    extern "C" {
-        fn getpagesize() -> c_int;
-        fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: c_int,
-            flags: c_int,
-            fd: c_int,
-            offset: i64,
-        ) -> *mut c_void;
-        fn munmap(addr: *mut c_void, len: usize) -> c_int;
-        fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
-    }
-
-    pub(super) fn os_page_size() -> usize {
-        // SAFETY: `getpagesize` is a thread-safe POSIX/BSD query with no preconditions.
-        let size = unsafe { getpagesize() };
-        if size > 0 {
-            size as usize
-        } else if cfg!(target_arch = "aarch64") {
-            16384
-        } else {
-            4096
-        }
-    }
-
-    /// Reserve a page-aligned anonymous virtual arena without faulting physical RAM.
-    pub(super) fn reserve_anonymous(aligned_bytes: usize) -> Option<NonNull<c_void>> {
-        if aligned_bytes == 0 {
-            return None;
-        }
-        // SAFETY: `MAP_PRIVATE | MAP_ANON` with `fd = -1` creates a fresh private
-        // demand-zero anonymous mapping owned exclusively by this caller.
-        let raw = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                aligned_bytes,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        let map_failed = !0usize as *mut c_void;
-        if raw.is_null() || raw == map_failed {
-            return None;
-        }
-        NonNull::new(raw)
-    }
-
-    /// Release an anonymous virtual arena reserved by [`reserve_anonymous`].
-    pub(super) fn unmap_anonymous(ptr: *mut c_void, aligned_bytes: usize) {
-        if !ptr.is_null() && aligned_bytes > 0 {
-            // SAFETY: `ptr` and `aligned_bytes` match the original `mmap` reservation
-            // and are called once from Metal's zero-copy buffer deallocator after the
-            // GPU has finished referencing the buffer.
-            let _ = unsafe { munmap(ptr, aligned_bytes) };
-        }
-    }
-
-    /// Mark an exclusively owned, page-aligned byte subrange as reusable so macOS
-    /// drops its physical footprint without disturbing neighboring slots.
-    /// Returns the number of page-aligned bytes advised reusable.
-    pub(super) fn advise_reusable(
-        base: *mut u8,
-        slot_start: usize,
-        slot_bytes: usize,
-        page: usize,
-    ) -> usize {
-        if base.is_null() || slot_bytes == 0 || page == 0 {
-            return 0;
-        }
-        let Some(slot_end) = slot_start.checked_add(slot_bytes) else {
-            return 0;
-        };
-        let aligned_start = slot_start.div_ceil(page).saturating_mul(page);
-        let aligned_end = (slot_end / page) * page;
-        if aligned_end <= aligned_start {
-            return 0;
-        }
-        let len = aligned_end - aligned_start;
-        // SAFETY: `[aligned_start..aligned_end)` is strictly contained within this
-        // exclusively owned `[slot_start..slot_end)` slot inside the live anonymous
-        // mapping, and is page-aligned for `madvise(MADV_FREE_REUSABLE)`.
-        unsafe {
-            let _ = madvise(
-                base.add(aligned_start).cast::<c_void>(),
-                len,
-                MADV_FREE_REUSABLE,
-            );
-        }
-        len
-    }
-}
-
-fn allocate_pool_buffer(
-    device: &crate::nn::Device,
-    alloc_bytes: usize,
-    include_in_residency: bool,
-) -> Result<(Buffer, bool, usize), GpuError> {
-    #[cfg(target_os = "macos")]
-    {
-        let page = darwin_vm::os_page_size();
-        if alloc_bytes >= page {
-            if let Some(aligned_bytes) = alloc_bytes.checked_next_multiple_of(page) {
-                if let Some(ptr) = darwin_vm::reserve_anonymous(aligned_bytes) {
-                    match device.buffer_zero_copy_with_residency(
-                        ptr,
-                        aligned_bytes,
-                        include_in_residency,
-                        |raw, len| {
-                            darwin_vm::unmap_anonymous(raw, len);
-                        },
-                    ) {
-                        Ok(backing) => {
-                            let view = device.buffer_view(&backing, 0, alloc_bytes)?;
-                            return Ok((view, true, page));
-                        }
-                        Err(_) => {
-                            darwin_vm::unmap_anonymous(ptr.as_ptr(), aligned_bytes);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok((device.buffer(alloc_bytes)?, false, 0))
-}
+use crate::darwin_vm;
 
 /// Byte offsets of every full-attention layer inside one physical page slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,7 +408,8 @@ impl KvPagePool {
             .ok_or_else(|| GpuError::Encode("KV page pool byte size overflow".into()))?;
         // A model with 0 full-attention layers still allocates a 64-byte dummy buffer.
         let alloc_bytes = total_bytes.max(64);
-        let (buffer, demand_paged, os_page_size) = allocate_pool_buffer(device, alloc_bytes, true)?;
+        let (buffer, demand_paged, os_page_size) =
+            crate::darwin_vm::allocate_demand_paged_buffer(device, alloc_bytes, true)?;
         // Store slots in reverse so pop() hands out 0, 1, 2, ... sequentially.
         let free_list: Vec<u32> = (0..capacity_pages as u32).rev().collect();
         Ok(Arc::new(Self {
@@ -924,10 +788,7 @@ impl PagedArenaBuffer {
         // wiring prior to registration so untouched tail pages are never added
         // even when the residency heartbeat is already active.
         let (buffer, demand_paged, os_page_size) =
-            allocate_pool_buffer(device, alloc_bytes, false)?;
-        if demand_paged {
-            device.exclude_residency_buffer(&buffer);
-        }
+            crate::darwin_vm::allocate_demand_paged_buffer(device, alloc_bytes, false)?;
         Ok(Self {
             buffer,
             capacity_tokens,
