@@ -745,7 +745,7 @@ pub fn moe_sustain_working_set_bytes(
 /// Respects both `B_anon_ceil` (60% UMA compressor ceiling) and `B_safe`, and
 /// applies the multi-model co-residency cap when `co_resident_models >= 2`:
 /// - `N_eff <= 1`: `min(B_headroom, B_routed + B_stage)`
-/// - `N_eff >= 2`: `min(B_routed + B_stage, max(B_moe_sustain, min(B_safe, B_anon_ceil) / N_eff - B_non_moe_total)).min(B_headroom)`
+/// - `N_eff >= 2`: `min(B_routed + B_stage, max(B_moe_min, min(B_safe, B_anon_ceil) / N_eff - B_non_moe_total)).min(B_headroom)`
 ///
 /// Returns `None` when `B_headroom < B_moe_min`.
 pub fn post_context_auto_pool_budget_bytes(
@@ -753,7 +753,7 @@ pub fn post_context_auto_pool_budget_bytes(
     anon_ceil_bytes: usize,
     non_moe_total_bytes: usize,
     moe_min_bytes: usize,
-    moe_sustain_bytes: usize,
+    _moe_sustain_bytes: usize,
     routed_plus_staging_bytes: usize,
     co_resident_models: usize,
 ) -> Option<usize> {
@@ -768,9 +768,8 @@ pub fn post_context_auto_pool_budget_bytes(
     let n_eff = co_resident_models.max(1);
     let target = if n_eff >= 2 {
         let per_model_share = (ceiling / n_eff).saturating_sub(non_moe_total_bytes);
-        let sustain = moe_sustain_bytes.max(moe_min_bytes);
         routed_plus_staging_bytes
-            .min(sustain.max(per_model_share))
+            .min(per_model_share.max(moe_min_bytes))
             .min(headroom)
     } else {
         headroom.min(routed_plus_staging_bytes)
@@ -1820,6 +1819,12 @@ impl MoeLayerCache {
         } else {
             StepPhase::DecodeOrVerify
         };
+        if num_tokens > 0 && !topk_ids.len().is_multiple_of(num_tokens) {
+            return Err(MoeCacheError::InvalidConfig(format!(
+                "topk_ids length ({}) must be a multiple of num_tokens ({num_tokens})",
+                topk_ids.len()
+            )));
+        }
         let inferred_top_k = if num_tokens > 0 && topk_ids.len() >= num_tokens {
             (topk_ids.len() / num_tokens).clamp(1, self.num_experts)
         } else {
@@ -3574,11 +3579,11 @@ mod tests {
         // Tie-breaking must sort descending by score, then ascending by expert ID.
         let mut ep = 1u64;
         let w = cache
-            .plan_step_waves_with_tokens(&[10, 3, 10, 7, 3, 2], 4, ep, false)
+            .plan_step_waves_with_tokens(&[10, 3, 10, 7, 3, 2], 3, ep, false)
             .unwrap();
         ep = w.last().unwrap().wave_epoch + 1;
         cache.advance_completed_epoch(ep - 1);
-        assert_eq!(cache.routed_tokens(), 4);
+        assert_eq!(cache.routed_tokens(), 3);
         // Scores: expert 3 -> 2.0, expert 10 -> 2.0, expert 2 -> 1.0, expert 7 -> 1.0.
         assert_eq!(cache.ranked_hot_experts(10), vec![3, 10, 2, 7]);
         assert_eq!(cache.ranked_hot_experts(2), vec![3, 10]);
@@ -3598,11 +3603,12 @@ mod tests {
         // Old expert 5 decays by 0.5^3 = 12.5, while expert 42 accumulates fresh weight and wins.
         for _ in 0..3 {
             let w = cache
-                .plan_step_waves_with_tokens(
+                .plan_step_waves_with_phase(
                     &[42; 32],
                     HOTSET_DECAY_INTERVAL_TOKENS as usize,
+                    1,
                     ep,
-                    false,
+                    StepPhase::DecodeOrVerify,
                 )
                 .unwrap();
             ep = w.last().unwrap().wave_epoch + 1;
@@ -3610,7 +3616,7 @@ mod tests {
         }
         assert_eq!(
             cache.routed_tokens(),
-            4 + 100 + 3 * HOTSET_DECAY_INTERVAL_TOKENS
+            3 + 100 + 3 * HOTSET_DECAY_INTERVAL_TOKENS
         );
         let ranked = cache.ranked_hot_experts(2);
         assert_eq!(ranked, vec![42, 5]);
@@ -4035,6 +4041,25 @@ mod tests {
             co_res.total_streamed_bytes()
         );
         assert!(co_res.total_streamed_bytes() < auto_single.total_streamed_bytes());
+
+        // Even when B_moe_sustain exceeds per_model_share, N_eff >= 2 must stay bounded
+        // by per_model_share.max(moe_min_bytes) so N co-resident models do not overshoot ceiling.
+        let tight_share = post_context_auto_pool_budget_bytes(
+            20 * GIB,
+            18 * GIB,
+            6 * GIB,
+            512 * MIB,
+            8 * GIB, // sustain > per_model_share (9 GiB - 6 GiB = 3 GiB)
+            16 * GIB,
+            2,
+        )
+        .expect("tight share fits above moe_min");
+        assert_eq!(tight_share, 3 * GIB);
+
+        // Ragged topk_ids length not divisible by num_tokens must return InvalidConfig.
+        let mut ragged_cache = MoeLayerCache::new(16, 8).unwrap();
+        let ragged_err = ragged_cache.plan_step_waves_with_tokens(&[0, 1, 2, 3, 4], 2, 1, false);
+        assert!(matches!(ragged_err, Err(MoeCacheError::InvalidConfig(_))));
 
         // 3. auto_expert_pool_cap_bytes clamps Auto without altering ForceResident or CappedBytes.
         let explicit_auto_cap = 4 * GIB;
