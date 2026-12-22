@@ -878,6 +878,7 @@ struct Qwen4MoeStreamState {
     topk_weights_scratch: Vec<f32>,
     lookahead_topk_scratch: Vec<u32>,
     pending_prefetch: Option<PendingLookaheadPrefetch>,
+    lookahead_enabled: bool,
     t_gpu_ewma_secs: f64,
     nvme_bw_ewma_bytes_per_sec: f64,
     poisoned: bool,
@@ -5544,6 +5545,7 @@ impl Qwen4Model {
                 topk_weights_scratch: Vec::new(),
                 lookahead_topk_scratch: Vec::new(),
                 pending_prefetch: None,
+                lookahead_enabled: prefill_lookahead_enabled(),
                 t_gpu_ewma_secs: 0.0,
                 nvme_bw_ewma_bytes_per_sec: DEFAULT_NVME_BW_BYTES_PER_SEC,
                 poisoned: false,
@@ -6072,7 +6074,7 @@ impl Qwen4Model {
         })
     }
 
-    /// Total routed tokens observed by streamed MoE layer caches (`0` when `FullResident`).
+    /// Maximum routed tokens observed across streamed MoE layer caches (`0` when `FullResident`).
     pub fn expert_hotset_routed_tokens(&self) -> u64 {
         let Some(stream) = self.moe_stream.as_ref() else {
             return 0;
@@ -6117,10 +6119,20 @@ impl Qwen4Model {
             return 0;
         };
         let mut st = stream_ref.borrow_mut();
-        if st.poisoned
-            || !(1..=EXPERT_HOTSET_VERSION).contains(&profile.version)
+        if st.poisoned {
+            return 0;
+        }
+        if !(1..=EXPERT_HOTSET_VERSION).contains(&profile.version)
             || profile.num_layers != st.caches.len()
         {
+            metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                model = crate::MODEL_TYPE,
+                "ignoring incompatible expert-hotset profile during prewarm (version={}, profile_layers={}, model_layers={})",
+                profile.version,
+                profile.num_layers,
+                st.caches.len()
+            );
             return 0;
         }
         st.advance_all_completed_epochs();
@@ -17169,7 +17181,7 @@ impl Qwen4Model {
                 && !st.promoted_resident[next_layer]
                 && !st.caches[next_layer].is_fully_resident()
                 && st.pending_prefetch.is_none()
-                && prefill_lookahead_enabled();
+                && st.lookahead_enabled;
             if eligible {
                 let (la_logits, la_topk_ids, la_topk_weights) = st
                     .stream_ws
@@ -17391,10 +17403,10 @@ impl Qwen4Model {
         //    run Path 5 so DMA + CPU metadata normalization complete before GPU execution.
         let is_100pct_hit = waves.len() == 1
             && waves[0].loads.iter().all(|&(load_eid, _)| {
-                !waves[0]
+                waves[0]
                     .active_pairs
-                    .iter()
-                    .any(|&(act_eid, _)| act_eid == load_eid)
+                    .binary_search_by_key(&load_eid, |&(act_eid, _)| act_eid)
+                    .is_err()
             });
         if is_100pct_hit {
             let tail_loads = &waves[0].loads;
@@ -17886,7 +17898,14 @@ impl Qwen4Model {
                     tensor_dispatch_opts,
                 )?;
                 if let Some(prev) = expert_y_bf16 {
-                    debug_assert_eq!(prev, ey1);
+                    if prev != ey1 {
+                        return Err(Qwen4ModelError::InvalidShape {
+                            context: "streamed MoE wave 1 precision mismatch",
+                            detail: format!(
+                                "wave 0 produced bf16={prev} but wave 1 produced bf16={ey1}"
+                            ),
+                        });
+                    }
                 }
                 expert_y_bf16 = Some(ey1);
                 {
@@ -18016,7 +18035,12 @@ impl Qwen4Model {
                     tensor_dispatch_opts,
                 )?;
                 if let Some(prev) = expert_y_bf16 {
-                    debug_assert_eq!(prev, ey);
+                    if prev != ey {
+                        return Err(Qwen4ModelError::InvalidShape {
+                            context: "streamed MoE wave precision mismatch",
+                            detail: format!("prior wave produced bf16={prev} but wave {w_idx} produced bf16={ey}"),
+                        });
+                    }
                 }
                 expert_y_bf16 = Some(ey);
                 {

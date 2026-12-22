@@ -4101,15 +4101,24 @@ impl Qwen4Weights {
             if !self.config.text.is_ple_layer(layer_idx) {
                 continue;
             }
-            if let Ok(table) = self.open_ple_table(layer_idx) {
-                let rows = ple_cache_rows.min(table.row_count());
-                let row_width = table.row_width();
-                let layer_bytes = if let Some(fmt) = table.uniform_affine_g64_format() {
-                    rows.saturating_mul(fmt.row_stride_bytes(row_width))
-                } else {
-                    rows.saturating_mul(row_width.saturating_mul(size_of::<u16>()))
-                };
-                total = total.saturating_add(layer_bytes);
+            match self.open_ple_table(layer_idx) {
+                Ok(table) => {
+                    let rows = ple_cache_rows.min(table.row_count());
+                    let row_width = table.row_width();
+                    let layer_bytes = if let Some(fmt) = table.uniform_affine_g64_format() {
+                        rows.saturating_mul(fmt.row_stride_bytes(row_width))
+                    } else {
+                        rows.saturating_mul(row_width.saturating_mul(size_of::<u16>()))
+                    };
+                    total = total.saturating_add(layer_bytes);
+                }
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "failed to open PLE table for layer {layer_idx} during GPU slab estimation: {err}"
+                    );
+                }
             }
         }
         total
