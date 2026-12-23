@@ -1206,6 +1206,37 @@ async fn a_truncated_call_reports_length_never_tool_calls() {
 }
 
 #[tokio::test]
+async fn an_unclosed_tool_call_at_eos_reports_stop_not_length() {
+    let engine = FakeEngine::new();
+    let mut block = native_call("weather", "city", "lisbon");
+    block.truncate(block.len() - 8);
+    engine.push_fixed(vec![
+        StreamEvent::Delta(block),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(1, 1),
+        },
+    ]);
+    let body = prose_body().replacen("{", &format!("{{\"tools\": [{}],", weather_tool()), 1);
+    let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+    let (status, completion) = post_json(addr, &body).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        completion["choices"][0]["finish_reason"], "stop",
+        "unclosed tool-call text at EOS must never fabricate finish_reason=length"
+    );
+    assert!(
+        completion["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("the message always carries the tool_calls list")
+            .is_empty(),
+        "an unclosed tool call must never be emitted as a complete call"
+    );
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_malformed_block_fails_as_malformed_tool_call() {
     let engine = FakeEngine::new();
     engine.push_fixed(vec![

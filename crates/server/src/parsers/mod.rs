@@ -285,10 +285,12 @@ impl Assembler {
 
     /// Flush the tail and decide the finish reason.
     ///
-    /// A truncated call wins over everything: it must never masquerade as a
-    /// complete call, so the response reports `length`. A `required` or
-    /// named choice without a matching call fails the request instead of
-    /// returning plain content and claiming compliance.
+    /// A call truncated by the generation budget (`FinishReason::Length`) wins
+    /// over everything: it must never masquerade as a complete call, so the
+    /// response reports `length`. When the engine stopped naturally at EOS
+    /// (`FinishReason::Stop`) with an unclosed tool-call marker, never fabricate
+    /// `length`: return `tool_calls` if earlier calls completed, enforce
+    /// `required`/named choices honestly, or report `stop` otherwise.
     pub fn finish(
         &mut self,
         engine_reason: FinishReason,
@@ -307,7 +309,7 @@ impl Assembler {
                 _ => {}
             }
         }
-        let stop = if truncated {
+        let stop = if truncated && engine_reason == FinishReason::Length {
             CompletionStop::Length
         } else if self.call_count > 0 {
             CompletionStop::ToolCalls
@@ -544,6 +546,48 @@ mod tests {
         );
         let (_, stop) = assembler.finish(FinishReason::Stop).unwrap();
         assert_eq!(stop, CompletionStop::Stop);
+    }
+
+    #[test]
+    fn unclosed_tool_call_at_eos_never_fabricates_length() {
+        let offered = vec![ToolSpec {
+            name: "weather".to_string(),
+            description: None,
+            parameters: None,
+        }];
+        let whole = block("weather", &[]);
+        let unclosed = &whole[..whole.len() - 6];
+
+        // 1. Auto choice + unclosed block + EOS -> Stop (never Length).
+        let mut auto_asm = Assembler::new(
+            offered.clone(),
+            ResolvedToolChoice::Auto,
+            parser_for_current_model(false),
+        );
+        auto_asm.on_text(unclosed).unwrap();
+        let (_, stop) = auto_asm.finish(FinishReason::Stop).unwrap();
+        assert_eq!(stop, CompletionStop::Stop);
+
+        // 2. Prior complete call + trailing unclosed block + EOS -> ToolCalls.
+        let mut partial_asm = Assembler::new(
+            offered.clone(),
+            ResolvedToolChoice::Auto,
+            parser_for_current_model(false),
+        );
+        let events = partial_asm.on_text(&format!("{whole}{unclosed}")).unwrap();
+        assert_eq!(events.len(), 1);
+        let (_, stop) = partial_asm.finish(FinishReason::Stop).unwrap();
+        assert_eq!(stop, CompletionStop::ToolCalls);
+
+        // 3. Required choice + unclosed block + EOS -> Unsatisfied (no valid call).
+        let mut req_asm = Assembler::new(
+            offered,
+            ResolvedToolChoice::Required,
+            parser_for_current_model(false),
+        );
+        req_asm.on_text(unclosed).unwrap();
+        let err = req_asm.finish(FinishReason::Stop).unwrap_err();
+        assert!(matches!(err, ToolError::Unsatisfied { .. }));
     }
 
     #[test]
