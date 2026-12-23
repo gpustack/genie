@@ -2269,7 +2269,19 @@ impl PagedKvTable {
     /// Ensure physical pages exist for tokens `[token_base .. token_base + rows)`
     /// and synchronize page-table slot `0`.
     fn ensure_pages_for_write(&mut self, token_base: usize, rows: usize) -> Result<(), GpuError> {
-        self.ensure_pages_for_write_slot(token_base, rows, 0)
+        self.ensure_pages_for_write_slot(token_base, rows, 0, &[])
+    }
+
+    /// Ensure physical pages exist for tokens `[token_base .. token_base + rows)`
+    /// while ignoring `Arc` references held solely by `retained_by_queued` (the
+    /// caller's own in-flight queued tree compaction) when deciding copy-on-write.
+    fn ensure_pages_for_write_with_retained(
+        &mut self,
+        token_base: usize,
+        rows: usize,
+        retained_by_queued: &[Arc<PhysicalPage>],
+    ) -> Result<(), GpuError> {
+        self.ensure_pages_for_write_slot(token_base, rows, 0, retained_by_queued)
     }
 
     /// Ensure physical pages exist for tokens `[token_base .. token_base + rows)`
@@ -2280,6 +2292,7 @@ impl PagedKvTable {
         token_base: usize,
         rows: usize,
         slot: usize,
+        retained_by_queued: &[Arc<PhysicalPage>],
     ) -> Result<(), GpuError> {
         if rows == 0 {
             return self.sync_slot(slot);
@@ -2302,9 +2315,15 @@ impl PagedKvTable {
             self.dirty = [true, true];
         }
         // Copy-on-write guard for any page touched by this write that is still
-        // shared with the radix tree or another request.
+        // shared with the radix tree or another request. Exclude references held
+        // solely by our own pending queued compaction so we never copy uncompacted
+        // bytes into a fresh page while Part 1 compacts the abandoned original.
         for idx in first_page..needed_pages {
-            if Arc::strong_count(&self.pages[idx]) > 1 {
+            let self_retained = retained_by_queued
+                .iter()
+                .filter(|held| Arc::ptr_eq(held, &self.pages[idx]))
+                .count();
+            if Arc::strong_count(&self.pages[idx]) > 1 + self_retained {
                 let fresh = Arc::new(self.pool.allocate()?);
                 fresh.write_bytes(self.pages[idx].as_bytes())?;
                 let slot_id = fresh.slot_id();
@@ -3664,7 +3683,7 @@ struct QueuedTreeCompaction {
     lanes: Vec<QueuedCompactionLane>,
     conv_dim: usize,
     v_heads: usize,
-    _retained_pages: Vec<Arc<PhysicalPage>>,
+    retained_pages: Vec<Arc<PhysicalPage>>,
 }
 
 enum PendingTreeCompaction {
@@ -6051,7 +6070,7 @@ impl Model {
         }
         self.flush_pending_gdn()?;
         self.kv
-            .ensure_pages_for_write_slot(target_counter, 1, slot)?;
+            .ensure_pages_for_write_slot(target_counter, 1, slot, &[])?;
         self.prepare_mtp_capture(1)?;
         let mut state = self.take_request_state()?;
         if slot & 1 == 1 {
@@ -6417,7 +6436,7 @@ impl Model {
             let target_pos = request.rotary.counter() + pos_offset;
             request
                 .kv
-                .ensure_pages_for_write_slot(target_pos, 1, slot)?;
+                .ensure_pages_for_write_slot(target_pos, 1, slot, &[])?;
             if slot & 1 == 1 {
                 let alt_pt = request.kv.page_table_slot(1);
                 for layer_state in &mut request.layers {
@@ -20091,11 +20110,16 @@ impl Model {
             plan.fits(total_rows)?;
         }
 
+        let queued_retained: &[Arc<PhysicalPage>] = queued_compaction
+            .as_ref()
+            .map_or(&[], |q| q.retained_pages.as_slice());
         for (state, (&base_pos, &w)) in states
             .iter_mut()
             .zip(base_positions.iter().zip(lane_widths.iter()))
         {
-            state.kv.ensure_pages_for_write(base_pos, w)?;
+            state
+                .kv
+                .ensure_pages_for_write_with_retained(base_pos, w, queued_retained)?;
             self.ensure_request_delta_pending(state, w)?;
         }
 
@@ -20718,7 +20742,7 @@ impl Model {
                 lanes: queued_lanes,
                 conv_dim,
                 v_heads,
-                _retained_pages: retained_pages,
+                retained_pages,
             })));
         Ok(())
     }
@@ -29341,6 +29365,18 @@ mod zero_copy_mmap_tests {
             .commit_batch_speculative_queued(&mut st_gpu, &acc_r1)
             .unwrap();
         assert!(gpu_model.has_pending_compaction());
+        // Record the surviving tail page slot ID for both lanes before Round 2
+        // (without holding an extra `Arc` clone that would itself trigger COW):
+        // queued compaction retains those pages until Round 2 finishes, so
+        // `ensure_pages_for_write_with_retained` must NOT falsely COW them onto
+        // fresh uncompacted pages while Part 1 compacts the originals.
+        let r1_surviving_page_slots: Vec<(usize, u32)> = st_gpu
+            .iter()
+            .map(|s| {
+                let page_idx = s.kv.pages.len() - 1;
+                (page_idx, s.kv.pages[page_idx].slot_id())
+            })
+            .collect();
 
         // Round 2: queued compaction executes at start of single CB before target verify!
         let toks_a2: Vec<u32> = vec![31, 32, 33, 34, 35, 36];
@@ -29399,6 +29435,13 @@ mod zero_copy_mmap_tests {
             !gpu_model.has_pending_compaction(),
             "single-CB GPU-tree forward must consume queued compaction"
         );
+        for (lane_i, &(page_idx, prev_slot)) in r1_surviving_page_slots.iter().enumerate() {
+            assert_eq!(
+                st_gpu[lane_i].kv.pages[page_idx].slot_id(),
+                prev_slot,
+                "lane {lane_i} surviving KV page {page_idx} must not be falsely COW-copied during queued compaction"
+            );
+        }
 
         let l_cpu2 = cpu_model.block_logits().unwrap().read_f32().unwrap();
         let l_gpu2 = gpu_model.block_logits().unwrap().read_f32().unwrap();
@@ -29474,6 +29517,66 @@ mod zero_copy_mmap_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_pages_for_write_with_retained_avoids_false_cow_and_still_cows_external_shares() {
+        use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
+
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let layout = KvPoolLayout::new(KvFormat::Int8, 1, 32, 2, 64).unwrap();
+        let pool = Arc::new(KvPagePool::new(&device, layout, 8).unwrap());
+        let mut kv = super::PagedKvTable::new(&device, Arc::clone(&pool), 256).unwrap();
+
+        // Allocate pages 0 and 1 (`tokens 0..44` spans page 0 `[0..32)` and page 1 `[32..44)`).
+        kv.ensure_pages_for_write(0, 44).unwrap();
+        let page0_before = Arc::clone(&kv.pages[0]);
+        let page1_before = Arc::clone(&kv.pages[1]);
+
+        // Simulate `commit_batch_speculative_queued` across a page boundary:
+        // staged `28..44` touched pages 0 and 1; rewind to `32` pops page 1 while
+        // `retained` holds both `page0_before` and `page1_before`.
+        let retained = kv.pages_in_token_range(28, 16);
+        assert_eq!(retained.len(), 2);
+        kv.truncate_to_position(32);
+        assert_eq!(kv.pages.len(), 1);
+        assert_eq!(Arc::strong_count(&kv.pages[0]), 3); // kv + page0_before + retained[0]
+
+        // Drop our test-local probe clone so only `kv` + `retained[0]` hold page 0.
+        let page0_slot = page0_before.slot_id();
+        let page1_slot = page1_before.slot_id();
+        drop(page0_before);
+        drop(page1_before);
+        assert_eq!(Arc::strong_count(&kv.pages[0]), 2);
+
+        // Next round writes `30..46` (touches surviving page 0 and allocates a fresh page 1).
+        kv.ensure_pages_for_write_with_retained(30, 16, &retained)
+            .unwrap();
+        assert_eq!(
+            kv.pages[0].slot_id(),
+            page0_slot,
+            "surviving page held only by queued compaction must NOT trigger COW"
+        );
+        assert_ne!(
+            kv.pages[1].slot_id(),
+            page1_slot,
+            "popped page held by queued compaction must NOT be recycled before compaction finishes"
+        );
+
+        // Negative control: an external shared holder (e.g. radix prefix cache) MUST still
+        // trigger COW even when `retained` also holds a reference to the same page.
+        let external_holder = Arc::clone(&kv.pages[0]);
+        kv.ensure_pages_for_write_with_retained(30, 2, &retained)
+            .unwrap();
+        assert_ne!(
+            kv.pages[0].slot_id(),
+            external_holder.slot_id(),
+            "externally shared page must still COW even when queued compaction also retains it"
+        );
+        drop(external_holder);
+        drop(retained);
     }
 
     #[test]
