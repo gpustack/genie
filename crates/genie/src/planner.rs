@@ -312,7 +312,14 @@ pub struct ModelProfile {
     pub gdn_layers: usize,
     /// Per-layer FP32 GDN convolution state bytes (`0` for non-GDN architectures).
     pub gdn_conv_bytes_per_layer: u64,
+    /// Per-layer live recurrent or SWA ring-buffer bytes when `kv_format == KvFormat::Bf16`.
+    /// For GDN architectures (`architecture.has_gdn_cached_state()`), this holds total
+    /// FP32 live state bytes (`conv + recurrent`); `cached_gdn_snapshot_bytes` subtracts
+    /// `gdn_conv_bytes_per_layer` from it to recover exact FP32 recurrent state bytes.
     pub gdn_state_bytes_per_layer_bf16: u64,
+    /// Per-layer live recurrent or SWA ring-buffer bytes when `kv_format == KvFormat::Int8`
+    /// (equals `gdn_state_bytes_per_layer_bf16` for FP32 GDN architectures; differs for
+    /// architectures with Int8-quantized SWA ring buffers such as `inkling2_loop`).
     pub gdn_state_bytes_per_layer_int8: u64,
     /// Per-lane self-speculative staging buffers (`clover_moe` deferred GDN staging
     /// + GPU response penalty count table; `0` for non-Clover architectures).
