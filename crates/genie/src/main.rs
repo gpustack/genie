@@ -6287,6 +6287,7 @@ impl registry::ModelLoader for RealModelLoader {
         &self,
         _served_model_name: &str,
         arguments: &[String],
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<registry::PreparedModel, String> {
         let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         let Some(model_source) = options.model.clone() else {
@@ -6320,11 +6321,7 @@ impl registry::ModelLoader for RealModelLoader {
 
         let (downloaded_model, downloaded_drafter) =
             if model_to_fetch.is_some() || drafter_to_fetch.is_some() {
-                tokio::runtime::Handle::current()
-                    .block_on(hub::download_hf_specs_async(
-                        model_to_fetch,
-                        drafter_to_fetch,
-                    ))
+                hub::download_hf_specs_cancelable(model_to_fetch, drafter_to_fetch, cancel)
                     .map_err(|err| err.to_string())?
             } else {
                 (None, None)
