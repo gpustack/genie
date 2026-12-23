@@ -4180,6 +4180,7 @@ mod tests {
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
             gdn_layers: 30,
+            gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 13 * MIB,
             gdn_state_bytes_per_layer_int8: 13 * MIB,
             self_spec_staging_bytes_per_lane: 0,

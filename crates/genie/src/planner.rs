@@ -310,6 +310,8 @@ pub struct ModelProfile {
     /// not `2 * layers * kv_heads * head_dim * elem_bytes` (e.g. `hy_v4_flash` DSA).
     pub fixed_kv_bytes_per_token: Option<u64>,
     pub gdn_layers: usize,
+    /// Per-layer FP32 GDN convolution state bytes (`0` for non-GDN architectures).
+    pub gdn_conv_bytes_per_layer: u64,
     pub gdn_state_bytes_per_layer_bf16: u64,
     pub gdn_state_bytes_per_layer_int8: u64,
     /// Per-lane self-speculative staging buffers (`clover_moe` deferred GDN staging
@@ -2711,18 +2713,25 @@ fn cached_gdn_snapshot_bytes(model: &ModelProfile, cached_state_format: CachedSt
     if !model.architecture.has_gdn_cached_state() || model.gdn_layers == 0 {
         return 0;
     }
-    let live_per_lane =
-        (model.gdn_layers as u64).saturating_mul(model.gdn_state_bytes_per_layer_bf16);
-    match (model.architecture, cached_state_format) {
-        // Clover stores ExactF32 snapshots at 1.0x FP32 (vs 0.5x BF16 on Qwen) and
-        // Int8B32 snapshots at ~0.30x (FP32 conv + block-32 INT8 + BF16 scale SSM).
-        (ModelArchitecture::CloverMoe, CachedStateFormat::Exact) => live_per_lane,
-        (ModelArchitecture::CloverMoe, CachedStateFormat::Int8) => {
-            live_per_lane.saturating_mul(3) / 10
+    let conv_per_layer = model.gdn_conv_bytes_per_layer;
+    let rec_bytes_f32 = model
+        .gdn_state_bytes_per_layer_bf16
+        .saturating_sub(conv_per_layer);
+    let rec_elems = (rec_bytes_f32 / (std::mem::size_of::<f32>() as u64)) as usize;
+    let cached_rec_per_layer = match (model.architecture, cached_state_format) {
+        // Clover and Qwen4 retain Exact snapshots in raw FP32; Qwen3.5 encodes Exact as BF16.
+        (ModelArchitecture::CloverMoe | ModelArchitecture::Qwen4Moe, CachedStateFormat::Exact) => {
+            rec_bytes_f32
         }
-        (_, CachedStateFormat::Exact) => live_per_lane / 2,
-        (_, CachedStateFormat::Int8) => live_per_lane / 4,
-    }
+        (_, CachedStateFormat::Exact) => {
+            (rec_elems as u64).saturating_mul(std::mem::size_of::<u16>() as u64)
+        }
+        (_, CachedStateFormat::Int8) => {
+            // Exact block-32 symmetric INT8 codes + BF16 scales matching `StateLayout`.
+            metal::nn::state_codec_i8_b32_layer_bytes(rec_elems) as u64
+        }
+    };
+    (model.gdn_layers as u64).saturating_mul(conv_per_layer.saturating_add(cached_rec_per_layer))
 }
 
 fn gdn_cache_overhead_bytes(
@@ -3050,6 +3059,8 @@ fn build_profile_from_config(
                 .linear_num_value_heads
                 .saturating_mul(cfg.text.linear_key_head_dim)
                 .saturating_mul(cfg.text.linear_value_head_dim);
+            let conv_bytes =
+                (conv_state_elems as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
             let gdn_state_bytes =
                 (conv_state_elems.saturating_add(rec_state_elems) as u64).saturating_mul(4);
             Ok(ModelProfile {
@@ -3064,6 +3075,7 @@ fn build_profile_from_config(
                 head_dim: cfg.text.head_dim,
                 fixed_kv_bytes_per_token: None,
                 gdn_layers,
+                gdn_conv_bytes_per_layer: conv_bytes,
                 gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_state_bytes,
                 self_spec_staging_bytes_per_lane: 0,
@@ -3107,6 +3119,7 @@ fn build_profile_from_config(
                     .unwrap_or(0),
                 fixed_kv_bytes_per_token: Some(dsa_kv_per_tok),
                 gdn_layers: swa_layers,
+                gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: swa_bytes_per_layer,
                 gdn_state_bytes_per_layer_int8: swa_bytes_per_layer,
                 self_spec_staging_bytes_per_lane: 0,
@@ -3140,6 +3153,7 @@ fn build_profile_from_config(
                 head_dim: cfg.head_dim,
                 fixed_kv_bytes_per_token: None,
                 gdn_layers: 0,
+                gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: 0,
                 gdn_state_bytes_per_layer_int8: 0,
                 self_spec_staging_bytes_per_lane: 0,
@@ -3204,6 +3218,7 @@ fn build_profile_from_config(
                 head_dim: cfg.text.head_dim,
                 fixed_kv_bytes_per_token: None,
                 gdn_layers: local_visits,
+                gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: swa_bf16,
                 gdn_state_bytes_per_layer_int8: swa_int8,
                 self_spec_staging_bytes_per_lane: 0,
@@ -3239,6 +3254,7 @@ fn build_profile_from_config(
                 .linear_num_value_heads
                 .saturating_mul(cfg.text.linear_key_head_dim)
                 .saturating_mul(cfg.text.linear_value_head_dim);
+            let conv_bytes = (conv_elems as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
             let gdn_bytes = (conv_elems.saturating_add(rec_elems) as u64).saturating_mul(4);
             Ok(ModelProfile {
                 source_label,
@@ -3252,6 +3268,7 @@ fn build_profile_from_config(
                 head_dim: cfg.text.head_dim,
                 fixed_kv_bytes_per_token: None,
                 gdn_layers,
+                gdn_conv_bytes_per_layer: conv_bytes,
                 gdn_state_bytes_per_layer_bf16: gdn_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_bytes,
                 self_spec_staging_bytes_per_lane: 0,
@@ -3276,6 +3293,10 @@ fn build_profile_from_config(
             let planning = clover::planning_bytes(&cfg);
             let full_attention_layers = planning.full_attention_layers;
             let gdn_layers = planning.gdn_layers;
+            let conv_elems = cfg
+                .gdn_conv_dim()
+                .saturating_mul(cfg.linear_conv_kernel_dim.saturating_sub(1));
+            let conv_bytes = (conv_elems as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
             let gdn_state_bytes = planning.live_gdn_bytes_per_layer;
             let self_spec_staging_bytes_per_lane = planning.self_spec_staging_bytes_per_lane;
 
@@ -3291,6 +3312,7 @@ fn build_profile_from_config(
                 head_dim: cfg.head_dim,
                 fixed_kv_bytes_per_token: None,
                 gdn_layers,
+                gdn_conv_bytes_per_layer: conv_bytes,
                 gdn_state_bytes_per_layer_bf16: gdn_state_bytes,
                 gdn_state_bytes_per_layer_int8: gdn_state_bytes,
                 self_spec_staging_bytes_per_lane,
@@ -3336,6 +3358,7 @@ fn build_profile_from_config(
                 head_dim: tc.head_dim,
                 fixed_kv_bytes_per_token: None,
                 gdn_layers: local_layers,
+                gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: swa_bytes_per_layer,
                 gdn_state_bytes_per_layer_int8: swa_bytes_per_layer,
                 self_spec_staging_bytes_per_lane: 0,
@@ -3371,6 +3394,7 @@ fn build_profile_from_config(
                 head_dim: cfg.decoder_config.head_dim,
                 fixed_kv_bytes_per_token: Some(0),
                 gdn_layers: 0,
+                gdn_conv_bytes_per_layer: 0,
                 gdn_state_bytes_per_layer_bf16: 0,
                 gdn_state_bytes_per_layer_int8: 0,
                 self_spec_staging_bytes_per_lane: 0,
@@ -4681,6 +4705,7 @@ mod tests {
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
             gdn_layers: 30,
+            gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 13 * MIB,
             gdn_state_bytes_per_layer_int8: 13 * MIB,
             self_spec_staging_bytes_per_lane: 0,
@@ -4713,6 +4738,7 @@ mod tests {
             head_dim: 256,
             fixed_kv_bytes_per_token: None,
             gdn_layers: 48,
+            gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: 16 * MIB,
             gdn_state_bytes_per_layer_int8: 16 * MIB,
             self_spec_staging_bytes_per_lane: 0,
@@ -5988,6 +6014,7 @@ mod tests {
                 None
             },
             gdn_layers,
+            gdn_conv_bytes_per_layer: 0,
             gdn_state_bytes_per_layer_bf16: gdn_state_per_layer,
             gdn_state_bytes_per_layer_int8: gdn_state_per_layer,
             self_spec_staging_bytes_per_lane: if arch == ModelArchitecture::CloverMoe {
@@ -7956,5 +7983,103 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qwen35_27b_cached_gdn_snapshot_bytes_matches_state_layout_with_zero_residual() {
+        let cfg_json = json!({
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "vocab_size": 248320,
+                "hidden_size": 5120,
+                "intermediate_size": 17408,
+                "num_hidden_layers": 64,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "full_attention_interval": 4
+            }
+        });
+        let raw_cfg = cfg_json.to_string();
+        let dir = std::env::temp_dir().join(format!(
+            "genie-planner-qwen35-gdn-exact-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), &raw_cfg).unwrap();
+        // Minimal valid safetensors header so `from_local_dir` parses the profile.
+        let hdr = br#"{"model.embed_tokens.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[0,512]}}"#;
+        let mut st = Vec::new();
+        st.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        st.extend_from_slice(hdr);
+        st.resize(st.len() + 512, 0);
+        std::fs::write(dir.join("model.safetensors"), &st).unwrap();
+
+        let mut profile = ModelProfile::from_local_dir(&dir).unwrap();
+        profile.resident_weight_bytes = 15 * GIB;
+        let parsed = qwen3_5::config::Config::from_json(&raw_cfg).unwrap();
+
+        let layout_int8 = qwen3_5::prefix::StateLayout::new_with_formats(
+            &parsed.text,
+            262_144,
+            DEFAULT_PAGE_SIZE,
+            KvFormat::Int8,
+            CachedStateFormat::Int8,
+        )
+        .unwrap();
+        let layout_exact = qwen3_5::prefix::StateLayout::new_with_formats(
+            &parsed.text,
+            262_144,
+            DEFAULT_PAGE_SIZE,
+            KvFormat::Bf16,
+            CachedStateFormat::Exact,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cached_gdn_snapshot_bytes(&profile, CachedStateFormat::Int8),
+            layout_int8.snapshot_bytes() as u64,
+            "planner Int8 GDN snapshot bytes must match StateLayout with 0-byte residual"
+        );
+        assert_eq!(
+            cached_gdn_snapshot_bytes(&profile, CachedStateFormat::Exact),
+            layout_exact.snapshot_bytes() as u64,
+            "planner Exact GDN snapshot bytes must match StateLayout with 0-byte residual"
+        );
+
+        // Exercise the exact `one_prefix_kv + one_prefix_state` floor branch on a tight
+        // 48 GiB host where `remaining / 3` (~4.8 GiB) is below one full 256K prefix (~8.17 GiB).
+        let tight_host = mock_host(48, true);
+        let hot_bytes = compute_prefix_cache_budget(
+            &tight_host,
+            &profile,
+            profile.resident_weight_bytes,
+            3_850_000_000, // ~3.58 GiB DFlash2 drafter
+            KvFormat::Int8,
+            CachedStateFormat::Int8,
+            1,
+            262_144,
+            false,
+            PlannerMode::Serve,
+            131_072,
+        );
+        let one_full_prefix = (layout_int8.pages() as u64)
+            .saturating_mul(layout_int8.page_bytes() as u64)
+            .saturating_add(layout_int8.snapshot_bytes() as u64);
+        assert_eq!(
+            hot_bytes, one_full_prefix,
+            "auto hot_bytes {hot_bytes} must hit the exact one-prefix floor ({one_full_prefix})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
