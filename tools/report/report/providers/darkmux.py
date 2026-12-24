@@ -45,24 +45,11 @@ DARKMUX_LATEST_RELEASE_URL = (
 )
 DARKMUX_UPGRADE_COMMAND = "brew update && brew upgrade kstrat2001/tap/darkmux"
 
-# Default Genie-supported checkpoints targeted for darkmux leaderboard reporting.
-DEFAULT_GENIE_MODELS: tuple[dict[str, Any], ...] = (
-    {
-        "model_id": "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
-        "served_model_name": "qwen4-35b-a3b",
-        "quant": "4bit-dynamic",
-        "min_uma_gb": 48.0,
-        "min_disk_gb": 45.0,
-        "drafter": None,
-    },
-    {
-        "model_id": "mlx-community/Qwen3.8-27B-4bit",
-        "served_model_name": "qwen3.8-27b",
-        "quant": "4bit",
-        "min_uma_gb": 32.0,
-        "min_disk_gb": 30.0,
-        "drafter": None,
-    },
+_MODEL_TYPE_CONST_RE = re.compile(
+    r'pub\s+const\s+[A-Z0-9_]*MODEL_TYPE\s*:\s*&str\s*=\s*"([^"]+)"'
+)
+_GGUF_OR_CUSTOM_QUANT_RE = re.compile(
+    r"(?i)^(?:q[2-8]_[0-9a-z_]+|iq[1-4]_[0-9a-z_]+|[0-9.]+bpw|int4|int8)$"
 )
 
 # Default mapping from evals.darkmux.com evalSlug -> darkmux lab workload IDs.
@@ -618,10 +605,118 @@ def _infer_quant_from_name(model_id: str) -> str:
     return "unknown"
 
 
+def discover_supported_genie_model_types(repo_root: Path | None = None) -> set[str]:
+    """Scan `crates/models/*/src/config.rs` for Genie's supported `model_type`s."""
+    root = repo_root or Path(__file__).resolve().parents[4]
+    models_dir = root / "crates" / "models"
+    if not models_dir.is_dir():
+        return set()
+    supported: set[str] = set()
+    for cfg in sorted(models_dir.glob("*/src/config.rs")):
+        try:
+            text = cfg.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in _MODEL_TYPE_CONST_RE.finditer(text):
+            mt = match.group(1).strip()
+            if mt:
+                supported.add(mt)
+    return supported
+
+
+def read_checkpoint_model_type(weights_dir: Path) -> str | None:
+    """Read `model_type` (or `text_config.model_type`) from a checkpoint's `config.json`."""
+    cfg_path = weights_dir / "config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    top_mt = doc.get("model_type")
+    if isinstance(top_mt, str) and top_mt.strip():
+        return top_mt.strip()
+    text_cfg = doc.get("text_config")
+    if isinstance(text_cfg, dict):
+        text_mt = text_cfg.get("model_type")
+        if isinstance(text_mt, str) and text_mt.strip():
+            return text_mt.strip()
+    return None
+
+
+def _find_cached_hf_repo_by_family(
+    label: str,
+    *,
+    hf_home: Path | None = None,
+) -> tuple[str, Path, str] | None:
+    """Best-effort match from a leaderboard model label to a locally cached HF repo."""
+    target_key = _normalize_model_key(label)
+    if not target_key:
+        return None
+    hub_root = resolve_hf_hub_root(hf_home)
+    if not hub_root.is_dir():
+        return None
+    for child in sorted(hub_root.iterdir()):
+        if not child.is_dir() or not child.name.startswith("models--"):
+            continue
+        parts = child.name[len("models--") :].split("--", 1)
+        if len(parts) != 2:
+            continue
+        repo_id = f"{parts[0]}/{parts[1]}"
+        repo_key = _normalize_model_key(repo_id)
+        if repo_key != target_key:
+            continue
+        try:
+            snap_dir, rev = _pick_snapshot_under_repo_dir(child)
+            return repo_id, snap_dir, rev
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def discover_leaderboard_models(
+    snapshot: SyncSnapshot,
+    *,
+    target_engines: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover distinct `(model, quant)` candidates directly from synced leaderboard rows."""
+    engine_filter = (
+        {e.strip().lower() for e in target_engines if e.strip()}
+        if target_engines
+        else None
+    )
+    discovered: dict[tuple[str, str], dict[str, Any]] = {}
+    for ev in snapshot.current_evals:
+        for row in ev.rows:
+            if not row.model:
+                continue
+            if engine_filter is not None and row.engine.lower() not in engine_filter:
+                continue
+            key = (row.model.strip(), (row.quant or _infer_quant_from_name(row.model)).strip())
+            entry = discovered.get(key)
+            if entry is None:
+                entry = {
+                    "model_id": key[0],
+                    "quant": key[1] or _infer_quant_from_name(key[0]),
+                    "source": "leaderboard",
+                    "leaderboard_engines": [],
+                    "leaderboard_evals": [],
+                }
+                discovered[key] = entry
+            if row.engine and row.engine not in entry["leaderboard_engines"]:
+                entry["leaderboard_engines"].append(row.engine)
+            if ev.eval_slug and ev.eval_slug not in entry["leaderboard_evals"]:
+                entry["leaderboard_evals"].append(ev.eval_slug)
+    return list(discovered.values())
+
+
 def build_plan(
     snapshot: SyncSnapshot,
     *,
     model_specs: list[dict[str, Any]] | None = None,
+    target_engines: list[str] | None = None,
     eval_filter: list[str] | None = None,
     replicates: int = DEFAULT_REPLICATES,
     cooldown_secs: int = DEFAULT_COOLDOWN_SECS,
@@ -632,8 +727,10 @@ def build_plan(
     genie_version: str = "",
     serve_host: str = DEFAULT_SERVE_HOST,
     serve_port: int = DEFAULT_SERVE_PORT,
+    supported_model_types: set[str] | None = None,
+    drafter: str | None = None,
 ) -> RunPlan:
-    """Create a hardware- and HF-cache-aware sequential RunPlan."""
+    """Create a leaderboard-driven, hardware- and HF-cache-aware sequential RunPlan."""
     if replicates < 1:
         raise ValueError("replicates must be >= 1")
     if cooldown_secs < 0:
@@ -647,6 +744,16 @@ def build_plan(
             free_disk_gb = det_disk
 
     selected_evals = list(snapshot.current_evals)
+    if target_engines and not eval_filter:
+        engine_set = {e.strip().lower() for e in target_engines if e.strip()}
+        matched_evals = [
+            ev
+            for ev in selected_evals
+            if any(r.engine.lower() in engine_set for r in ev.rows)
+        ]
+        if matched_evals:
+            selected_evals = matched_evals
+
     if eval_filter:
         wanted = {e.strip() for e in eval_filter if e.strip()}
         selected_evals = [
@@ -677,77 +784,181 @@ def build_plan(
         for ev in selected_evals
     }
 
-    specs = model_specs if model_specs else [dict(m) for m in DEFAULT_GENIE_MODELS]
+    if model_specs:
+        specs = [dict(m) for m in model_specs]
+    else:
+        specs = discover_leaderboard_models(snapshot, target_engines=target_engines)
+        if drafter:
+            for spec in specs:
+                spec.setdefault("drafter", drafter)
+    if not specs:
+        raise ValueError(
+            "no models to plan: pass --snapshot with leaderboard rows (optionally "
+            "--target-engines) or specify one or more --model values"
+        )
+
+    known_supported = (
+        supported_model_types
+        if supported_model_types is not None
+        else discover_supported_genie_model_types()
+    )
+
     candidates: list[ModelCandidate] = []
     for spec in specs:
-        model_id = str(spec["model_id"])
-        quant = str(spec.get("quant") or _infer_quant_from_name(model_id))
-        served_name = str(spec.get("served_model_name") or _infer_served_name(model_id))
-        min_uma = float(spec.get("min_uma_gb", 32.0))
-        min_disk = float(spec.get("min_disk_gb", 30.0))
-        drafter = spec.get("drafter")
+        raw_model_id = str(spec["model_id"])
+        source = str(spec.get("source") or "explicit")
+        quant = str(spec.get("quant") or _infer_quant_from_name(raw_model_id))
+        lb_engines = [str(e) for e in spec.get("leaderboard_engines", [])]
+        lb_evals = [str(e) for e in spec.get("leaderboard_evals", [])]
+        spec_drafter = spec.get("drafter") or drafter
         notes: list[str] = []
 
+        resolved_model_id = raw_model_id
         weights_dir = ""
         hf_rev: str | None = None
         weights_bytes: int | None = None
         cached_ok = False
         try:
-            snap_dir, hf_rev = resolve_hf_snapshot_dir(model_id, hf_home=hf_home)
+            snap_dir, hf_rev = resolve_hf_snapshot_dir(raw_model_id, hf_home=hf_home)
             weights_dir = str(snap_dir)
             weights_bytes = dir_size_bytes(snap_dir)
             cached_ok = True
         except (FileNotFoundError, ValueError) as exc:
-            notes.append(str(exc))
+            family_match = (
+                _find_cached_hf_repo_by_family(raw_model_id, hf_home=hf_home)
+                if source == "leaderboard"
+                else None
+            )
+            if family_match is not None:
+                matched_repo, snap_dir, hf_rev = family_match
+                resolved_model_id = matched_repo
+                weights_dir = str(snap_dir)
+                weights_bytes = dir_size_bytes(snap_dir)
+                cached_ok = True
+                if matched_repo != raw_model_id:
+                    notes.append(
+                        f"aligned leaderboard label {raw_model_id!r} to local HF cache {matched_repo!r}"
+                    )
+            else:
+                notes.append(str(exc))
+
+        served_name = str(
+            spec.get("served_model_name") or _infer_served_name(resolved_model_id)
+        )
+
+        model_type: str | None = None
+        arch_supported = True
+        if cached_ok and weights_dir:
+            model_type = read_checkpoint_model_type(Path(weights_dir))
+            if model_type and known_supported and model_type not in known_supported:
+                arch_supported = False
+                notes.append(
+                    f"unsupported model_type {model_type!r} in Genie "
+                    "(bring-up candidate via .agents/skills/genie-model-bringup/SKILL.md)"
+                )
+
+        # Derive UMA/disk needs from actual checkpoint byte size unless explicitly overridden.
+        if "min_uma_gb" in spec and spec["min_uma_gb"] is not None:
+            min_uma = float(spec["min_uma_gb"])
+        elif weights_bytes:
+            weights_gib = weights_bytes / float(1024**3)
+            min_uma = round(max(weights_gib * 1.25 + 4.0, 8.0), 1)
+        else:
+            min_uma = 0.0
+
+        if "min_disk_gb" in spec and spec["min_disk_gb"] is not None:
+            min_disk = float(spec["min_disk_gb"])
+        else:
+            min_disk = 5.0 if cached_ok else 0.0
 
         drafter_dir: str | None = None
         drafter_rev: str | None = None
-        if drafter:
+        if spec_drafter:
             try:
                 d_snap, drafter_rev = resolve_hf_snapshot_dir(
-                    str(drafter), hf_home=hf_home
+                    str(spec_drafter), hf_home=hf_home
                 )
                 drafter_dir = str(d_snap)
             except (FileNotFoundError, ValueError) as exc:
                 notes.append(f"drafter: {exc}")
 
-        fits_uma = host_uma_gb >= min_uma if host_uma_gb > 0 else True
-        # Already-cached weights only need headroom for logs/caches (~5 GiB);
-        # uncached weights need min_disk_gb free.
+        fits_uma = host_uma_gb >= min_uma if (host_uma_gb > 0 and min_uma > 0) else True
         needed_disk = 5.0 if cached_ok else min_disk
-        fits_disk = free_disk_gb >= needed_disk if free_disk_gb > 0 else True
+        fits_disk = (
+            free_disk_gb >= needed_disk
+            if (free_disk_gb > 0 and needed_disk > 0)
+            else True
+        )
         if not fits_uma:
             notes.append(f"UMA {host_uma_gb:.1f} GiB < required {min_uma:.1f} GiB")
         if not fits_disk:
             notes.append(f"free disk {free_disk_gb:.1f} GiB < needed {needed_disk:.1f} GiB")
 
-        feasible = cached_ok and fits_uma and fits_disk
-        candidates.append(
-            ModelCandidate(
-                model_id=model_id,
-                served_model_name=served_name,
-                quant=quant,
-                weights_dir=weights_dir,
-                hf_repo=model_id if "/" in model_id and not model_id.startswith("/") else "",
-                hf_revision=hf_rev,
-                weights_bytes=weights_bytes,
-                drafter=str(drafter) if drafter else None,
-                drafter_dir=drafter_dir,
-                drafter_revision=drafter_rev,
-                min_uma_gb=min_uma,
-                min_disk_gb=min_disk,
-                fits_uma=fits_uma,
-                fits_disk=fits_disk,
-                feasible=feasible,
-                notes=notes,
-                extra_serve_args=[str(a) for a in spec.get("extra_serve_args", [])],
-            )
+        if not arch_supported:
+            support_status = "bringup_candidate"
+        elif not cached_ok:
+            if "/" in raw_model_id and not _GGUF_OR_CUSTOM_QUANT_RE.match(quant):
+                support_status = "needs_download"
+            else:
+                support_status = "needs_mapping_or_bringup"
+                notes.append(
+                    "pass --model <aligned-hf-repo> if Genie supports this family, "
+                    "or implement support via genie-model-bringup first"
+                )
+        elif not fits_uma or not fits_disk:
+            support_status = "resource_limited"
+        else:
+            support_status = "ready"
+
+        feasible = cached_ok and arch_supported and fits_uma and fits_disk
+        candidate = ModelCandidate(
+            model_id=resolved_model_id,
+            served_model_name=served_name,
+            quant=quant,
+            weights_dir=weights_dir,
+            hf_repo=(
+                resolved_model_id
+                if "/" in resolved_model_id and not resolved_model_id.startswith("/")
+                else ""
+            ),
+            hf_revision=hf_rev,
+            weights_bytes=weights_bytes,
+            drafter=str(spec_drafter) if spec_drafter else None,
+            drafter_dir=drafter_dir,
+            drafter_revision=drafter_rev,
+            min_uma_gb=min_uma,
+            min_disk_gb=min_disk,
+            fits_uma=fits_uma,
+            fits_disk=fits_disk,
+            feasible=feasible,
+            source=source,
+            support_status=support_status,
+            model_type=model_type,
+            leaderboard_engines=lb_engines,
+            leaderboard_evals=lb_evals,
+            notes=notes,
+            extra_serve_args=[str(a) for a in spec.get("extra_serve_args", [])],
         )
+
+        # Deduplicate leaderboard labels that resolve to the same local checkpoint.
+        if source == "leaderboard" and weights_dir:
+            existing = next(
+                (c for c in candidates if c.weights_dir == weights_dir and c.drafter == candidate.drafter),
+                None,
+            )
+            if existing is not None:
+                for eng in candidate.leaderboard_engines:
+                    if eng not in existing.leaderboard_engines:
+                        existing.leaderboard_engines.append(eng)
+                for ev_s in candidate.leaderboard_evals:
+                    if ev_s not in existing.leaderboard_evals:
+                        existing.leaderboard_evals.append(ev_s)
+                continue
+        candidates.append(candidate)
 
     total_workloads = sum(len(ws) for ws in eval_workloads.values())
     feasible_models = [c for c in candidates if c.feasible]
-    # Count scheduled runs across feasible models (or all listed models if dry planning).
-    active_model_count = len(feasible_models) if feasible_models else len(candidates)
+    active_model_count = len(feasible_models)
     total_scheduled_runs = active_model_count * total_workloads * replicates
 
     resolved_ver = genie_version or str(snapshot.environment.get("genie_version", ""))
@@ -771,7 +982,7 @@ def build_plan(
 
 
 def render_plan_markdown(plan: RunPlan) -> str:
-    """Render a concise Markdown plan table with feasibility and snapshot details."""
+    """Render a concise Markdown plan table with leaderboard discovery and feasibility details."""
     lines = [
         f"## Evaluation Run Plan ({plan.provider} / {plan.machine})",
         "",
@@ -779,12 +990,18 @@ def render_plan_markdown(plan: RunPlan) -> str:
         f"- **Host UMA**: `{plan.host_uma_gb:.1f} GiB` | **Free disk**: `{plan.free_disk_gb:.1f} GiB`",
         f"- **Replicates**: `{plan.replicates}` | **Cooldown**: `{plan.cooldown_secs}s` | **Clear prefix cache**: `{plan.clear_cache}`",
         f"- **Evals ({len(plan.evals)})**: {', '.join(f'`{e}`' for e in plan.evals) or '(none)'}",
-        f"- **Total scheduled runs**: `{plan.total_scheduled_runs}`",
+        f"- **Ready models**: `{sum(1 for m in plan.models if m.feasible)}/{len(plan.models)}` | **Total scheduled runs**: `{plan.total_scheduled_runs}`",
         "",
-        "| Model | Quant | Snapshot Dir | Drafter (Rev) | UMA / Disk | Feasible | Notes |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Quant | Source / Engines | Arch | Status | Snapshot Dir | Drafter (Rev) | UMA / Disk | Feasible | Notes |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for m in plan.models:
+        src_cell = (
+            f"leaderboard ({', '.join(m.leaderboard_engines)})"
+            if m.source == "leaderboard" and m.leaderboard_engines
+            else m.source
+        )
+        arch_cell = f"`{m.model_type}`" if m.model_type else "—"
         snap = f"`{m.weights_dir}`" if m.weights_dir else "_not cached_"
         if m.drafter:
             rev = m.drafter_revision[:12] if m.drafter_revision else "unpinned"
@@ -795,8 +1012,30 @@ def render_plan_markdown(plan: RunPlan) -> str:
         feas_cell = "YES" if m.feasible else "NO"
         note_cell = "; ".join(m.notes) if m.notes else "—"
         lines.append(
-            f"| `{m.model_id}` | `{m.quant}` | {snap} | {drafter_cell} | {res_cell} | {feas_cell} | {note_cell} |"
+            f"| `{m.model_id}` | `{m.quant}` | {src_cell} | {arch_cell} | "
+            f"`{m.support_status}` | {snap} | {drafter_cell} | {res_cell} | {feas_cell} | {note_cell} |"
         )
+
+    bringup_or_unready = [
+        m
+        for m in plan.models
+        if m.support_status in {"bringup_candidate", "needs_mapping_or_bringup", "needs_download"}
+    ]
+    if bringup_or_unready:
+        lines.extend(
+            [
+                "",
+                "### Leaderboard Alignment & Bring-Up Candidates",
+                "",
+            ]
+        )
+        for m in bringup_or_unready:
+            eval_count = len(m.leaderboard_evals)
+            eval_info = f" ({eval_count} eval(s))" if eval_count else ""
+            lines.append(
+                f"- `{m.model_id}` (`{m.quant}`){eval_info} -> `{m.support_status}`"
+                + (f": {'; '.join(m.notes)}" if m.notes else "")
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -2004,19 +2243,6 @@ class DarkmuxProvider(ReportProvider):
                     file=sys.stderr,
                 )
 
-        if snapshot.environment.get("darkmux_outdated") is True:
-            inst = snapshot.environment.get("darkmux_installed_version", "unknown")
-            latest = snapshot.environment.get("darkmux_latest_version", "unknown")
-            upgrade_cmd = snapshot.environment.get(
-                "darkmux_upgrade_command", DARKMUX_UPGRADE_COMMAND
-            )
-            print(
-                f"WARNING: snapshot was synced with outdated darkmux {inst} "
-                f"(latest: {latest}). Upgrade first (`{upgrade_cmd}`) and re-run sync "
-                f"before executing formal evals.",
-                file=sys.stderr,
-            )
-
         out_path = getattr(args, "out", None)
         payload = json.dumps(snapshot.to_dict(), indent=2) + "\n"
         if out_path:
@@ -2057,9 +2283,12 @@ class DarkmuxProvider(ReportProvider):
                         "drafter": getattr(args, "drafter", None),
                     }
                 )
-        elif getattr(args, "drafter", None):
-            model_specs = [dict(m) for m in DEFAULT_GENIE_MODELS]
-            model_specs[0]["drafter"] = args.drafter
+
+        target_engines: list[str] | None = None
+        if getattr(args, "target_engines", None):
+            target_engines = [
+                e.strip() for e in str(args.target_engines).split(",") if e.strip()
+            ]
 
         eval_filter: list[str] | None = None
         if getattr(args, "evals", None):
@@ -2075,6 +2304,7 @@ class DarkmuxProvider(ReportProvider):
         run_plan = build_plan(
             snapshot,
             model_specs=model_specs,
+            target_engines=target_engines,
             eval_filter=eval_filter,
             replicates=int(getattr(args, "replicates", DEFAULT_REPLICATES)),
             cooldown_secs=int(getattr(args, "cooldown_secs", DEFAULT_COOLDOWN_SECS)),
@@ -2083,6 +2313,7 @@ class DarkmuxProvider(ReportProvider):
             genie_version=getattr(args, "engine_version", None) or "",
             serve_host=getattr(args, "serve_host", DEFAULT_SERVE_HOST),
             serve_port=int(getattr(args, "serve_port", DEFAULT_SERVE_PORT)),
+            drafter=getattr(args, "drafter", None),
         )
 
         if snapshot.environment.get("darkmux_outdated") is True:

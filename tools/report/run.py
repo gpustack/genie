@@ -107,7 +107,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         action="append",
         default=None,
-        help="Model HF repo ID or exact snapshots/<hash> path (repeatable; overrides defaults).",
+        help=(
+            "Explicit model HF repo ID or exact snapshots/<hash> path (repeatable). "
+            "When omitted, candidate models are discovered dynamically from --snapshot."
+        ),
+    )
+    p_plan.add_argument(
+        "--target-engines",
+        default=None,
+        help=(
+            "Optional comma-separated leaderboard engine names (e.g. splash,tensorfold) "
+            "to filter dynamically discovered models and evals from --snapshot."
+        ),
     )
     p_plan.add_argument(
         "--quant",

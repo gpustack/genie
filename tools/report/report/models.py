@@ -163,6 +163,11 @@ class ModelCandidate:
     fits_uma: bool = True
     fits_disk: bool = True
     feasible: bool = True
+    source: str = "explicit"
+    support_status: str = "ready"
+    model_type: str | None = None
+    leaderboard_engines: list[str] = field(default_factory=list)
+    leaderboard_evals: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     extra_serve_args: list[str] = field(default_factory=list)
 
@@ -191,6 +196,15 @@ class ModelCandidate:
             fits_uma=bool(data.get("fits_uma", True)),
             fits_disk=bool(data.get("fits_disk", True)),
             feasible=bool(data.get("feasible", True)),
+            source=str(data.get("source", "explicit")),
+            support_status=str(data.get("support_status", "ready")),
+            model_type=(
+                str(data["model_type"])
+                if data.get("model_type") is not None
+                else None
+            ),
+            leaderboard_engines=[str(e) for e in data.get("leaderboard_engines", [])],
+            leaderboard_evals=[str(e) for e in data.get("leaderboard_evals", [])],
             notes=[str(n) for n in data.get("notes", [])],
             extra_serve_args=[str(a) for a in data.get("extra_serve_args", [])],
         )

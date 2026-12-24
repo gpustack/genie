@@ -75,9 +75,9 @@ Check two freshness gates from `sync.json` before moving to Phase 2:
 - If `environment.darkmux_outdated` is `true`, stop and push the operator to run `environment.darkmux_upgrade_command` (`brew update && brew upgrade kstrat2001/tap/darkmux`) and re-run `sync`.
 - For every eval where `checkout_matches` is `false` or `null`, update local fixture checkouts to the leaderboard's pinned `commitSha` before running formal replicates.
 
-### Phase 2: `plan` — Hardware, Cache & Matrix Approval Gate
+### Phase 2: `plan` — Dynamic Leaderboard Model Discovery, Bring-Up Triage & Approval Gate
 
-Inspect local host UMA, free disk space, exact HF `snapshots/<hash>` weight paths, and Genie-supported checkpoints:
+Never lock target models to a fixed list. Discover candidate models directly from the synced leaderboard (`sync.json`), optionally filtered to specific rival engines via `--target-engines`:
 
 ```bash
 python3 tools/report/run.py plan \
@@ -88,7 +88,15 @@ python3 tools/report/run.py plan \
   --out <work-dir>/plan.json
 ```
 
-Present the generated Markdown matrix (models, quant labels, exact snapshot dirs, drafter revisions if any, UMA/disk feasibility, eval subset, and total scheduled runs) to the operator and obtain explicit approval via `AskUserQuestion` before executing Phase 3.
+Inspect the generated Markdown matrix (`support_status`, `model_type`, local HF `snapshots/<hash>` resolution, UMA/disk feasibility, and leaderboard engines/evals) and triage discovered models with the operator into three buckets:
+
+1. **Ready to align (`ready`)**: Leaderboard models whose architecture Genie already supports, whose checkpoint is cached locally, and that fit host UMA/disk.
+2. **Supported architecture, needs checkpoint download or mapping (`needs_download` / `needs_mapping_or_bringup`)**: Leaderboard models whose architecture Genie supports (or can run via an aligned MLX/HF checkpoint / `tools/convert`), where the operator can download the checkpoint or pass explicit `--model <hf-repo>` (plus `--quant` / `--drafter` if desired) to regenerate `plan.json`.
+3. **Unsupported architecture — bring-up candidate (`bringup_candidate`)**: Leaderboard models whose `model_type` or format Genie does not yet support. Present these candidates clearly to the operator so they can choose either to:
+   - skip them for this reporting cycle, OR
+   - pause reporting and invoke `.agents/skills/genie-model-bringup/SKILL.md` to implement Genie support first, then return to evaluate and align on the leaderboard.
+
+Once the operator confirms the chosen model(s), eval subset, drafter (if any), and replicate count via `AskUserQuestion`, regenerate `plan.json` with the selected `--model` (or `--target-engines` / `--evals`) flags before executing Phase 3.
 
 ### Phase 3: `run` — Cold-Start Sequential Execution
 

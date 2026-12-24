@@ -20,18 +20,20 @@ Use `--snapshot-file <page.html|snapshot.json> --offline` for deterministic offl
 
 ### 2. `plan`
 
-Inspect host UMA (`sysctl hw.memsize`), free disk space, and exact Hugging Face Hub cache `snapshots/<hash>` directories (refusing parent `models--<org>--<repo>` directories), then emit a machine-readable JSON plan and Markdown feasibility matrix:
+Discover candidate models dynamically from the synced leaderboard (`sync.json`), check `config.json` `model_type` against Genie's supported model crates (`crates/models/*/src/config.rs`), inspect host UMA (`sysctl hw.memsize`), free disk space, and exact Hugging Face Hub cache `snapshots/<hash>` directories (refusing parent `models--<org>--<repo>` directories), then emit a machine-readable JSON plan and Markdown feasibility matrix:
 
 ```sh
+# Dynamic discovery from the synced leaderboard (optionally filter by rival engines):
 python3 tools/report/run.py plan \
   --snapshot <work-dir>/sync.json \
+  --target-engines splash,tensorfold \
   --replicates 3 \
   --cooldown-secs 30 \
   --clear-cache \
   --out <work-dir>/plan.json
 ```
 
-Override defaults (`gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`, `mlx-community/Qwen3.8-27B-4bit`) with repeatable `--model <repo-or-snapshot-dir>`, `--quant <label>`, `--drafter <repo-or-snapshot-dir>`, and `--evals <slug1,slug2>`.
+No model list is hardcoded: models discovered on the leaderboard are classified as `ready`, `needs_download`, `needs_mapping_or_bringup`, `bringup_candidate` (unsupported architecture that can be implemented via `.agents/skills/genie-model-bringup/SKILL.md` before testing), or `resource_limited`. Pass repeatable `--model <repo-or-snapshot-dir>`, `--quant <label>`, `--drafter <repo-or-snapshot-dir>`, and `--evals <slug1,slug2>` to plan explicit checkpoints.
 
 ### 3. `run`
 

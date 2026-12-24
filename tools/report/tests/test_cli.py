@@ -67,6 +67,8 @@ class TestCliAndRegistry(unittest.TestCase):
                 "snap.json",
                 "--model",
                 "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                "--target-engines",
+                "splash,tensorfold",
                 "--quant",
                 "4bit-dynamic",
                 "--drafter",

@@ -15,6 +15,8 @@ from report.providers.darkmux import (
     DARKMUX_UPGRADE_COMMAND,
     build_plan,
     build_submit_command,
+    discover_leaderboard_models,
+    discover_supported_genie_model_types,
     execute_plan,
     format_drafter_disclosure,
     is_version_outdated,
@@ -267,6 +269,14 @@ class TestPlanAndRun(unittest.TestCase):
             # Negative control: insufficient UMA marks model infeasible.
             tight_plan = build_plan(
                 snapshot,
+                model_specs=[
+                    {
+                        "model_id": "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                        "quant": "4bit-dynamic",
+                        "min_uma_gb": 48.0,
+                        "min_disk_gb": 45.0,
+                    }
+                ],
                 eval_filter=["pepper-grinder"],
                 hf_home=Path(tmp),
                 host_uma_gb=16.0,
@@ -275,6 +285,91 @@ class TestPlanAndRun(unittest.TestCase):
             )
             self.assertFalse(tight_plan.models[0].fits_uma)
             self.assertFalse(tight_plan.models[0].feasible)
+            self.assertEqual(tight_plan.models[0].support_status, "resource_limited")
+
+    def test_plan_discovers_leaderboard_models_and_flags_bringup_candidates(self) -> None:
+        snapshot = parse_darkmux_leaderboard(parse_inertia_page(_make_inertia_html()))
+        supported = discover_supported_genie_model_types()
+        self.assertIn("qwen4_moe", supported)
+        self.assertIn("qwen3_5", supported)
+
+        discovered = discover_leaderboard_models(snapshot)
+        self.assertEqual(
+            [d["model_id"] for d in discovered],
+            ["Qwen4-35B-A3B-genie", "OtherModel"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            q4_rev = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+            _create_fake_hf_snapshot(
+                hub, "gpustack", "Qwen4-35B-A3B-MLX-4bit-dynamic", q4_rev
+            )
+            # Unsupported model_type cached locally -> bringup_candidate.
+            llama_snap = _create_fake_hf_snapshot(
+                hub, "meta-llama", "Llama-3-8B-4bit", "1111" * 10
+            )
+            (llama_snap / "config.json").write_text(
+                '{"model_type":"llama"}\n', encoding="utf-8"
+            )
+
+            # Dynamic leaderboard discovery without hardcoded defaults:
+            plan = build_plan(
+                snapshot,
+                hf_home=Path(tmp),
+                host_uma_gb=128.0,
+                free_disk_gb=250.0,
+                genie_version="0.8.2",
+            )
+            by_id = {m.model_id: m for m in plan.models}
+            self.assertIn("gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic", by_id)
+            q4 = by_id["gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic"]
+            self.assertEqual(q4.source, "leaderboard")
+            self.assertEqual(q4.support_status, "ready")
+            self.assertEqual(q4.model_type, "qwen4_moe")
+            self.assertTrue(q4.feasible)
+
+            other = by_id["OtherModel"]
+            self.assertEqual(other.support_status, "needs_mapping_or_bringup")
+            self.assertFalse(other.feasible)
+
+            md = render_plan_markdown(plan)
+            self.assertIn("Leaderboard Alignment & Bring-Up Candidates", md)
+            self.assertIn("OtherModel", md)
+
+            # Explicit unsupported model_type -> bringup_candidate.
+            bringup_plan = build_plan(
+                snapshot,
+                model_specs=[{"model_id": "meta-llama/Llama-3-8B-4bit", "quant": "4bit"}],
+                hf_home=Path(tmp),
+                host_uma_gb=128.0,
+                free_disk_gb=250.0,
+                genie_version="0.8.2",
+            )
+            self.assertEqual(bringup_plan.models[0].support_status, "bringup_candidate")
+            self.assertFalse(bringup_plan.models[0].feasible)
+
+            # Target-engine filtering narrows discovered models and evals.
+            filtered = build_plan(
+                snapshot,
+                target_engines=["mlx-serve"],
+                hf_home=Path(tmp),
+                host_uma_gb=128.0,
+                free_disk_gb=250.0,
+                genie_version="0.8.2",
+            )
+            self.assertEqual([m.model_id for m in filtered.models], ["OtherModel"])
+            self.assertEqual(filtered.evals, ["pepper-grinder"])
+
+            # Empty snapshot with no --model fails cleanly instead of using a locked list.
+            empty_snap = SyncSnapshot(
+                provider="darkmux",
+                site_url="https://evals.darkmux.com",
+                machine="apple-m5-max",
+                source_url="",
+            )
+            with self.assertRaises(ValueError):
+                build_plan(empty_snap, hf_home=Path(tmp))
 
     def test_run_dry_run_commands_and_zero_dropped_failed_runs(self) -> None:
         snapshot = parse_darkmux_leaderboard(parse_inertia_page(_make_inertia_html()))
