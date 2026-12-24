@@ -788,8 +788,8 @@ mod tests {
             text: "fills it".to_string()
         }));
 
-        // The producer is parked because nobody is reading. Only a cancel
-        // through the queue's own path wakes it, which is what shutdown uses.
+        // The producer is parked because nobody is reading. A cancel through
+        // the queue's own path wakes it, which is what shutdown uses.
         let parked = {
             let queue = Arc::clone(&queue);
             std::thread::spawn(move || {
@@ -822,12 +822,11 @@ mod tests {
                 })
             })
         };
-        // A clone held outside the crate only sets the flag, so this path
-        // relies on the bounded wait rather than on a nudge.
+        // An external clone wakes the registered queue directly.
         cancel.cancel();
         assert!(
             !parked.join().expect("the producer was released"),
-            "an external cancel is honoured within the poll interval"
+            "an external cancel releases the producer"
         );
     }
 
@@ -1050,23 +1049,89 @@ mod tests {
         let stream = Stream::new(Arc::clone(&queue), cancel);
         let cancel_handle = stream.cancel_handle();
 
-        let started = std::time::Instant::now();
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
+            let cancelled_at = std::time::Instant::now();
             cancel_handle.cancel();
+            cancelled_at
         });
 
         let result = stream.wait_admitted();
-        let elapsed = started.elapsed();
-        canceller.join().expect("canceller joined");
+        let returned_at = std::time::Instant::now();
+        let cancelled_at = canceller.join().expect("canceller joined");
+        let observed_delay = returned_at.saturating_duration_since(cancelled_at);
 
         assert!(matches!(
             result,
             Err(crate::error::GenerationError::Cancelled)
         ));
         assert!(
-            elapsed < Duration::from_millis(200),
-            "wait_admitted took {elapsed:?} to observe external cancel"
+            observed_delay < Duration::from_secs(1),
+            "wait_admitted took {observed_delay:?} to observe external cancel"
+        );
+    }
+
+    #[test]
+    fn wait_admitted_wakes_directly_on_external_cancel_without_polling() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(4, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&queue), cancel);
+        let cancel_handle = stream.cancel_handle();
+
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let cancelled_at = std::time::Instant::now();
+            cancel_handle.cancel();
+            cancelled_at
+        });
+
+        let result = queue.wait_admitted_with_poll_interval(Duration::from_secs(10));
+        let returned_at = std::time::Instant::now();
+        let cancelled_at = canceller.join().expect("canceller joined");
+        let observed_delay = returned_at.saturating_duration_since(cancelled_at);
+
+        assert!(matches!(
+            result,
+            Err(crate::error::GenerationError::Cancelled)
+        ));
+        assert!(
+            observed_delay < Duration::from_secs(2),
+            "wait_admitted took {observed_delay:?} after external cancel (expected direct wakeup)"
+        );
+    }
+
+    #[test]
+    fn send_chunk_wakes_directly_on_external_cancel_without_polling() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(1, cancel.clone()));
+        assert!(queue.send_chunk(StreamEvent::Chunk {
+            text: "fills it".to_string(),
+        }));
+
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let cancelled_at = std::time::Instant::now();
+                cancel.cancel();
+                cancelled_at
+            })
+        };
+
+        let accepted = queue.send_chunk_with_poll_interval(
+            StreamEvent::Chunk {
+                text: "late".to_string(),
+            },
+            Duration::from_secs(10),
+        );
+        let returned_at = std::time::Instant::now();
+        let cancelled_at = canceller.join().expect("canceller joined");
+        let observed_delay = returned_at.saturating_duration_since(cancelled_at);
+
+        assert!(!accepted, "cancelled producer must stop offering");
+        assert!(
+            observed_delay < Duration::from_secs(2),
+            "send_chunk took {observed_delay:?} after external cancel (expected direct wakeup)"
         );
     }
 
