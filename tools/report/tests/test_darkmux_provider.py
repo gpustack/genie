@@ -12,12 +12,16 @@ import unittest
 
 from report.models import SyncSnapshot
 from report.providers.darkmux import (
+    DARKMUX_UPGRADE_COMMAND,
     build_plan,
     build_submit_command,
     execute_plan,
     format_drafter_disclosure,
+    is_version_outdated,
     parse_darkmux_leaderboard,
     parse_inertia_page,
+    parse_semver_tuple,
+    probe_local_environment,
     render_plan_markdown,
     resolve_hf_snapshot_dir,
     submit_runs,
@@ -148,6 +152,43 @@ class TestInertiaSync(unittest.TestCase):
         self.assertEqual(snapshot.machine, "apple-m5-max")
         self.assertEqual(snapshot.total_evals_seen, 3)
         self.assertEqual(len(snapshot.current_evals), 2)
+
+    def test_detects_outdated_local_darkmux_version(self) -> None:
+        self.assertEqual(parse_semver_tuple("darkmux 5.13.2 (release abc)"), (5, 13, 2))
+        self.assertEqual(parse_semver_tuple("v5.14.0"), (5, 14, 0))
+        self.assertTrue(is_version_outdated("5.13.2", "v5.14.0"))
+        self.assertFalse(is_version_outdated("5.14.0", "v5.14.0"))
+        self.assertFalse(is_version_outdated("5.15.0", "v5.14.0"))
+
+        def fake_runner(cmd, **_kwargs):
+            if cmd == ["darkmux", "--version"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="darkmux 5.13.2 (release abc123)\n", stderr=""
+                )
+            if cmd == ["darkmux", "lab", "doctor"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+            if cmd == ["genie", "--version"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="genie 0.8.2 (1275a577)\n", stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        env = probe_local_environment(
+            [],
+            runner=fake_runner,
+            fetch_latest_fn=lambda: "5.14.0",
+        )
+        self.assertEqual(env["darkmux_installed_version"], "5.13.2")
+        self.assertEqual(env["darkmux_latest_version"], "5.14.0")
+        self.assertTrue(env["darkmux_outdated"])
+        self.assertEqual(env["darkmux_upgrade_command"], DARKMUX_UPGRADE_COMMAND)
+
+        env_fresh = probe_local_environment(
+            [],
+            runner=fake_runner,
+            fetch_latest_fn=lambda: "5.13.2",
+        )
+        self.assertFalse(env_fresh["darkmux_outdated"])
 
 
 class TestHfSnapshotResolution(unittest.TestCase):

@@ -40,6 +40,10 @@ DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 8000
 DEFAULT_ENGINE = "Genie"
 DEFAULT_BACKEND = "Metal"
+DARKMUX_LATEST_RELEASE_URL = (
+    "https://api.github.com/repos/kstrat2001/darkmux/releases/latest"
+)
+DARKMUX_UPGRADE_COMMAND = "brew update && brew upgrade kstrat2001/tap/darkmux"
 
 # Default Genie-supported checkpoints targeted for darkmux leaderboard reporting.
 DEFAULT_GENIE_MODELS: tuple[dict[str, Any], ...] = (
@@ -286,11 +290,48 @@ def parse_genie_version(raw_output: str) -> str:
     return match.group(1) if match else raw_output.strip()
 
 
+def parse_semver_tuple(raw: str) -> tuple[int, ...] | None:
+    """Extract a numeric `(major, minor, patch)` tuple from a version string."""
+    match = re.search(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)", raw or "")
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def is_version_outdated(installed: str, latest: str) -> bool | None:
+    """Return True when `installed` SemVer is strictly older than `latest`."""
+    inst_t = parse_semver_tuple(installed)
+    lat_t = parse_semver_tuple(latest)
+    if inst_t is None or lat_t is None:
+        return None
+    return inst_t < lat_t
+
+
+def fetch_latest_darkmux_version(
+    *,
+    fetch_fn: Callable[[str, int], str] = fetch_url_text,
+    timeout_secs: int = 10,
+) -> str | None:
+    """Best-effort fetch of the latest upstream `darkmux` release version."""
+    try:
+        payload = json.loads(fetch_fn(DARKMUX_LATEST_RELEASE_URL, timeout_secs))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    tag = str(payload.get("tag_name") or "").strip()
+    if not tag:
+        return None
+    match = _GENIE_VERSION_RE.search(tag)
+    return match.group(1) if match else tag.lstrip("v")
+
+
 def probe_local_environment(
     evals: list[EvalSpec],
     *,
     fixtures_dir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    fetch_latest_fn: Callable[[], str | None] | None = None,
 ) -> dict[str, Any]:
     """Probe local `darkmux`, `genie`, and eval repo checkouts against pinned SHAs."""
     dm_ok, dm_rc, dm_out, dm_err = _run_capture(
@@ -331,10 +372,23 @@ def probe_local_environment(
                 if ev.commit_sha:
                     ev.checkout_matches = ev.local_commit.lower() == ev.commit_sha.lower()
 
+    installed_dm_ver = parse_genie_version(dm_out) if (dm_ok and dm_rc == 0) else ""
+    latest_fn = fetch_latest_fn or fetch_latest_darkmux_version
+    latest_dm_ver = latest_fn() or ""
+    dm_outdated = (
+        is_version_outdated(installed_dm_ver, latest_dm_ver)
+        if installed_dm_ver and latest_dm_ver
+        else None
+    )
+
     return {
         "offline": False,
         "darkmux_available": dm_ok and dm_rc == 0,
         "darkmux_version": dm_out if dm_rc == 0 else dm_err,
+        "darkmux_installed_version": installed_dm_ver,
+        "darkmux_latest_version": latest_dm_ver,
+        "darkmux_outdated": dm_outdated,
+        "darkmux_upgrade_command": DARKMUX_UPGRADE_COMMAND,
         "doctor_ok": doc_ok and doc_rc == 0,
         "doctor_summary": (doc_out or doc_err).splitlines()[:10],
         "genie_available": genie_ok and genie_rc == 0,
@@ -1938,6 +1992,30 @@ class DarkmuxProvider(ReportProvider):
             snapshot.environment = probe_local_environment(
                 snapshot.current_evals, fixtures_dir=fixtures_dir
             )
+            if snapshot.environment.get("darkmux_outdated") is True:
+                inst = snapshot.environment.get("darkmux_installed_version", "unknown")
+                latest = snapshot.environment.get("darkmux_latest_version", "unknown")
+                upgrade_cmd = snapshot.environment.get(
+                    "darkmux_upgrade_command", DARKMUX_UPGRADE_COMMAND
+                )
+                print(
+                    f"WARNING: local darkmux {inst} is older than latest release "
+                    f"{latest}. Upgrade before running formal evals: {upgrade_cmd}",
+                    file=sys.stderr,
+                )
+
+        if snapshot.environment.get("darkmux_outdated") is True:
+            inst = snapshot.environment.get("darkmux_installed_version", "unknown")
+            latest = snapshot.environment.get("darkmux_latest_version", "unknown")
+            upgrade_cmd = snapshot.environment.get(
+                "darkmux_upgrade_command", DARKMUX_UPGRADE_COMMAND
+            )
+            print(
+                f"WARNING: snapshot was synced with outdated darkmux {inst} "
+                f"(latest: {latest}). Upgrade first (`{upgrade_cmd}`) and re-run sync "
+                f"before executing formal evals.",
+                file=sys.stderr,
+            )
 
         out_path = getattr(args, "out", None)
         payload = json.dumps(snapshot.to_dict(), indent=2) + "\n"
@@ -2006,6 +2084,19 @@ class DarkmuxProvider(ReportProvider):
             serve_host=getattr(args, "serve_host", DEFAULT_SERVE_HOST),
             serve_port=int(getattr(args, "serve_port", DEFAULT_SERVE_PORT)),
         )
+
+        if snapshot.environment.get("darkmux_outdated") is True:
+            inst = snapshot.environment.get("darkmux_installed_version", "unknown")
+            latest = snapshot.environment.get("darkmux_latest_version", "unknown")
+            upgrade_cmd = snapshot.environment.get(
+                "darkmux_upgrade_command", DARKMUX_UPGRADE_COMMAND
+            )
+            print(
+                f"WARNING: snapshot was synced with outdated darkmux {inst} "
+                f"(latest: {latest}). Upgrade first (`{upgrade_cmd}`) and re-run sync "
+                f"before executing formal evals.",
+                file=sys.stderr,
+            )
 
         out_path = getattr(args, "out", None)
         if out_path:

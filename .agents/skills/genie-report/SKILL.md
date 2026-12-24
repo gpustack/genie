@@ -19,35 +19,51 @@ Drive a reproducible, honest Genie external evaluation run from leaderboard sync
 
 1. **Explicit-only invocation (`disable-model-invocation: true`, `allow_implicit_invocation: false`)**:
    - Never invoke this workflow implicitly during routine development or benchmarking.
-2. **Never cherry-pick, drop, or overwrite failed formal runs**:
+2. **Always upgrade the local evaluation tool and refresh stale fixtures before formal runs**:
+   - Before planning or executing formal evaluations, check the installed evaluation CLI version (e.g., `darkmux --version`) against the latest upstream release and push the operator to upgrade locally (e.g., `brew update && brew upgrade kstrat2001/tap/darkmux`) whenever outdated, plus update any eval fixture checkouts whose commit does not match the leaderboard's pinned `commitSha`.
+   - Never run formal evaluations on an outdated evaluation CLI unless the operator explicitly approves staying on the older version.
+3. **Never cherry-pick, drop, or overwrite failed formal runs**:
    - Record every formal replicate (both pass and fail) in `runs-manifest.json` and include all formal runs in the dry-run bundle and final submission.
-3. **Never read, print, prompt for, or store upload tokens**:
+4. **Never read, print, prompt for, or store upload tokens**:
    - Instruct the operator to run `darkmux lab submit login` interactively in their own terminal. Never inspect credential files or echo tokens in commands, logs, or artifacts.
-4. **Zero PII or local path leaks and strict metadata integrity**:
+5. **Zero PII or local path leaks and strict metadata integrity**:
    - Every dry-run bundle MUST pass `tools/report/report/audit.py`: zero home paths, `.claude/` paths, emails, `Bearer` headers, or token patterns; valid `formatVersion`, `engine="Genie"`, `engineBackend="Metal"`, exact `engineVersion`, 64-hex `weightsHash`, non-empty `quant`, and positive `contextLength`.
    - `not reported` lines may contain at most `kvCacheDtype` (reject missing `weightsHash` or `quant`).
    - Always pass the exact Hugging Face `snapshots/<hash>` directory to `--weights-dir`, never the parent `models--<org>--<repo>` folder.
-5. **Separate explicit operator confirmation for every consequential gate**:
+6. **Separate explicit operator confirmation for every consequential gate**:
    - Obtain explicit approval before launching long formal runs (Phase 2 → Phase 3), before executing live uploads with `--confirm-upload` (Phase 5), and before editing `README.md` (Phase 6).
 
 ## Reporting Phases (Phases 0–6)
 
-### Phase 0: Preconditions (Read-Only)
+### Phase 0: Preconditions & Local Eval Tool Upgrade Gate
 
-Verify the installed Genie binary, provider CLI health, and clean repository state:
+Before syncing or running anything, check that the local evaluation tool (`darkmux`) and target `genie` binary are up to date, and push the operator to upgrade the local evaluation tool if a newer release is available:
 
 ```bash
 genie --version
 darkmux --version
-darkmux lab doctor
-make lint dirty
+brew outdated kstrat2001/tap/darkmux || true
 ```
 
-If `darkmux lab doctor` reports broken fixtures or missing prerequisites, resolve them before starting formal runs.
+1. **Upgrade local evaluation tool first**:
+   - Compare installed `darkmux --version` against the latest upstream release (also surfaced automatically by Phase 1 `sync` via `environment.darkmux_outdated` / `darkmux_latest_version`).
+   - Whenever `darkmux` is outdated (or Homebrew metadata is stale), prompt the operator to upgrade locally before continuing:
+     ```bash
+     brew update && brew upgrade kstrat2001/tap/darkmux
+     darkmux --version
+     darkmux lab doctor
+     ```
+   - Do **not** proceed to formal runs on an outdated evaluation tool unless the operator explicitly confirms pinning to the older version.
+2. **Verify Genie & workspace health**:
+   ```bash
+   darkmux lab doctor
+   make lint dirty
+   ```
+   If `darkmux lab doctor` reports broken fixtures or missing prerequisites, resolve them before starting formal runs.
 
 ### Phase 1: `sync` — Leaderboard & Pinned Commit Audit (Read-Only)
 
-Fetch the target leaderboard page, extract all `current: true` evaluations and pinned commits, and check local eval repository checkouts against the pinned SHAs:
+Fetch the target leaderboard page, extract all `current: true` evaluations and pinned commits, compare installed `darkmux` against the latest upstream release, and check local eval repository checkouts against the pinned SHAs:
 
 ```bash
 python3 tools/report/run.py sync \
@@ -55,7 +71,9 @@ python3 tools/report/run.py sync \
   --out <work-dir>/sync.json
 ```
 
-Review every eval where `checkout_matches` is `false` or `null` and update local fixture checkouts before running formal replicates.
+Check two freshness gates from `sync.json` before moving to Phase 2:
+- If `environment.darkmux_outdated` is `true`, stop and push the operator to run `environment.darkmux_upgrade_command` (`brew update && brew upgrade kstrat2001/tap/darkmux`) and re-run `sync`.
+- For every eval where `checkout_matches` is `false` or `null`, update local fixture checkouts to the leaderboard's pinned `commitSha` before running formal replicates.
 
 ### Phase 2: `plan` — Hardware, Cache & Matrix Approval Gate
 

@@ -8,7 +8,7 @@ Run via `python3 tools/report/run.py [--provider <name>] <subcommand>` (default 
 
 ### 1. `sync`
 
-Fetch `current: true` evaluations, pinned commits, and existing leaderboard rows from the target machine page (default: `https://evals.darkmux.com/machines/apple-m5-max`), and probe local `darkmux`, `genie`, and fixture checkouts:
+Fetch `current: true` evaluations, pinned commits, and existing leaderboard rows from the target machine page (default: `https://evals.darkmux.com/machines/apple-m5-max`), probe local `darkmux`, `genie`, and fixture checkouts, and compare installed `darkmux --version` against the latest upstream release (printing the upgrade command `brew update && brew upgrade kstrat2001/tap/darkmux` when outdated):
 
 ```sh
 python3 tools/report/run.py sync \
