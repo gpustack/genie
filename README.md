@@ -55,6 +55,8 @@ Real-World AgentX Coding Replay (`semianalysis_cc_traces_weka_062126`, `128K` co
 
 See [docs/bench.md](./docs/bench.md#benchmark-results) for per-model text, prefix-cache, speculative, and vision benchmarks (including [Muse-Glimmer-1.5-30B](./docs/assets/diagrams/bench-muse-glimmer-1.5-30b.svg)) and reproduction scripts.
 
+Independent end-to-end coding and extraction evaluations of Genie on Apple Silicon (using [`darkmux`](https://github.com/kstrat2001/darkmux) across sandboxed real-world tasks) are published on the [darkmux Apple M5 Max leaderboard](https://evals.darkmux.com/machines/apple-m5-max).
+
 ## Quick Start
 
 ### Install
