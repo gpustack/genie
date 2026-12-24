@@ -562,7 +562,7 @@ impl ChatRequest {
     /// approved merge order.
     pub fn into_generate(self) -> GenerateParams {
         let tools = self.filtered_tools();
-        let mut messages: Vec<Message> = self
+        let messages: Vec<Message> = self
             .messages
             .into_iter()
             .map(|message| Message {
@@ -591,6 +591,7 @@ impl ChatRequest {
                 reasoning_content: message.reasoning_content,
             })
             .collect();
+        let mut messages = normalize_system_messages(messages);
         if self.preserve_thinking == Some(false) {
             prune_thinking_history(&mut messages, ThinkingHistoryPolicy::ClearAll);
         }
@@ -627,6 +628,69 @@ impl ChatRequest {
             ignore_eos: self.ignore_eos,
         }
     }
+}
+
+pub(crate) fn content_plain_text(content: &Content) -> String {
+    let mut text = String::new();
+    for part in content.parts() {
+        if let ContentPart::Text(segment) = part {
+            text.push_str(segment.as_str());
+        }
+    }
+    text
+}
+
+/// Normalize system/developer messages so strict templates (such as Qwen3.5)
+/// never reject multi-system or mid-conversation system payloads:
+/// - Merge leading consecutive `Role::System` turns (before any non-system
+///   turn) into a single `messages[0]` `Role::System` turn joined by `"\n\n"`,
+///   skipping empty leading system text.
+/// - Downgrade mid-conversation `Role::System` turns (occurring after any
+///   `user`, `assistant`, or `tool` turn) to `Role::User` in chronological
+///   order while preserving content.
+pub(crate) fn normalize_system_messages(messages: Vec<Message>) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
+    let mut leading_system: Vec<String> = Vec::new();
+    let mut seen_non_system = false;
+
+    for mut msg in messages {
+        if msg.role == Role::System {
+            if !seen_non_system {
+                let text = content_plain_text(&msg.content);
+                if !text.is_empty() {
+                    leading_system.push(text);
+                }
+            } else {
+                msg.role = Role::User;
+                out.push(msg);
+            }
+        } else {
+            if !seen_non_system && !leading_system.is_empty() {
+                out.push(Message {
+                    role: Role::System,
+                    content: Content::text(leading_system.join("\n\n")),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+                leading_system.clear();
+            }
+            seen_non_system = true;
+            out.push(msg);
+        }
+    }
+
+    if !leading_system.is_empty() {
+        out.push(Message {
+            role: Role::System,
+            content: Content::text(leading_system.join("\n\n")),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+    }
+
+    out
 }
 
 pub(crate) fn string_field(value: Option<&Value>, field: &str) -> Result<String, ApiError> {
@@ -3019,5 +3083,67 @@ mod tests {
         );
         assert_eq!(bad_type.status, 400);
         assert_eq!(bad_type.param.as_deref(), Some("reasoning"));
+    }
+
+    #[test]
+    fn into_generate_merges_leading_system_and_downgrades_mid_conversation_system() {
+        let req = parse(
+            r#"{
+                "model": "m",
+                "messages": [
+                    {"role": "system", "content": ""},
+                    {"role": "system", "content": "Base policy."},
+                    {"role": "developer", "content": "Extra policy."},
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello"},
+                    {"role": "system", "content": "Mid reminder"},
+                    {"role": "developer", "content": [{"type": "text", "text": "Tool note"}]},
+                    {"role": "user", "content": "Next"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let params = req.into_generate();
+        assert_eq!(params.messages.len(), 6);
+        assert_eq!(params.messages[0].role, Role::System);
+        assert_eq!(
+            content_plain_text(&params.messages[0].content),
+            "Base policy.\n\nExtra policy."
+        );
+        assert_eq!(params.messages[1].role, Role::User);
+        assert_eq!(params.messages[2].role, Role::Assistant);
+        assert_eq!(params.messages[3].role, Role::User);
+        assert_eq!(
+            content_plain_text(&params.messages[3].content),
+            "Mid reminder"
+        );
+        assert_eq!(params.messages[4].role, Role::User);
+        assert_eq!(content_plain_text(&params.messages[4].content), "Tool note");
+        assert_eq!(params.messages[5].role, Role::User);
+        assert!(params
+            .messages
+            .iter()
+            .skip(1)
+            .all(|msg| msg.role != Role::System));
+    }
+
+    #[test]
+    fn into_generate_skips_all_empty_leading_system_messages() {
+        let req = parse(
+            r#"{
+                "model": "m",
+                "messages": [
+                    {"role": "system", "content": ""},
+                    {"role": "user", "content": "Hi"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let params = req.into_generate();
+        assert_eq!(params.messages.len(), 1);
+        assert_eq!(params.messages[0].role, Role::User);
+        assert_eq!(content_plain_text(&params.messages[0].content), "Hi");
     }
 }

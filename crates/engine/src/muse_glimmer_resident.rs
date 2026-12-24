@@ -3184,6 +3184,7 @@ impl MuseGlimmerResident {
             });
             return None;
         }
+        job.mark_admitted();
 
         let resolved = SamplingResolution::resolve(
             &job.request.sampling,

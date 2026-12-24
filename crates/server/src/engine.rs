@@ -304,8 +304,14 @@ impl Usage {
 /// applied by the engine before this point.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
+    /// Request validation, template rendering, tokenization, context-bound
+    /// check, and visual planning succeeded; prefill is about to run.
+    Admitted,
     Delta(String),
-    Finished { reason: FinishReason, usage: Usage },
+    Finished {
+        reason: FinishReason,
+        usage: Usage,
+    },
 }
 
 /// The engine failed and the request cannot continue.

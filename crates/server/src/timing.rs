@@ -5,9 +5,9 @@
 //! first sampled token completes. The difference is the time to first token.
 //!
 //! The measurement lives here rather than in the handler because the handler
-//! is not the only place a token arrives: the visual preflight pulls the
-//! first event before the producer starts, so the mark has to sit on the
-//! stream itself rather than on one code path.
+//! is not the only place a token arrives: pre-prefill admission preflight
+//! pulls the first event before the producer starts, so the mark has to sit on
+//! the stream itself rather than on one code path.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -94,7 +94,7 @@ impl RequestTimer {
 /// A job that records when its first sampled token completed.
 ///
 /// The wrapper is the one place that knows when a token arrived, so the
-/// visual preflight and the producer mark the same clock.
+/// admission preflight and the producer mark the same clock.
 pub struct TimedJob {
     inner: Box<dyn Job + Send>,
     timer: Arc<RequestTimer>,

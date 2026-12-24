@@ -19,9 +19,12 @@ use crate::engine::{
     VisualPart,
 };
 use crate::error::ApiError;
+#[cfg(test)]
+use crate::protocol::content_plain_text;
 use crate::protocol::{
-    base64_decode, base64_encode, integer_u32, parse_image_url, require_tools, sampling_number,
-    string_field, AssistantMessage, CompletionStop, ResolvedToolChoice,
+    base64_decode, base64_encode, integer_u32, normalize_system_messages, parse_image_url,
+    require_tools, sampling_number, string_field, AssistantMessage, CompletionStop,
+    ResolvedToolChoice,
 };
 use crate::thinking::{
     merge_non_conflicting_usize, parse_optional_bool, parse_optional_non_negative_usize,
@@ -778,67 +781,6 @@ fn qualified_tool_name(namespace: &str, name: &str) -> String {
 
 fn is_ignored_hosted_tool(kind: &str) -> bool {
     kind == "web_search" || kind == "web_search_preview" || kind.starts_with("web_search_preview_")
-}
-
-fn content_plain_text(content: &Content) -> String {
-    let mut text = String::new();
-    for part in content.parts() {
-        if let ContentPart::Text(segment) = part {
-            text.push_str(segment.as_str());
-        }
-    }
-    text
-}
-
-/// Normalize system/developer messages so templates that require at most one
-/// leading `Role::System` turn (such as Qwen3.5) never reject Codex payloads:
-/// - Merge leading consecutive `Role::System` turns (including `instructions`
-///   and leading `developer` messages) into a single `messages[0]` system turn.
-/// - Downgrade mid-conversation `Role::System` turns (occurring after any
-///   `user`, `assistant`, or `tool` turn) to `Role::User` while preserving text.
-fn normalize_system_messages(messages: Vec<Message>) -> Vec<Message> {
-    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
-    let mut leading_system: Vec<String> = Vec::new();
-    let mut seen_non_system = false;
-
-    for mut msg in messages {
-        if msg.role == Role::System {
-            if !seen_non_system {
-                let text = content_plain_text(&msg.content);
-                if !text.is_empty() {
-                    leading_system.push(text);
-                }
-            } else {
-                msg.role = Role::User;
-                out.push(msg);
-            }
-        } else {
-            if !seen_non_system && !leading_system.is_empty() {
-                out.push(Message {
-                    role: Role::System,
-                    content: Content::text(leading_system.join("\n\n")),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    reasoning_content: None,
-                });
-                leading_system.clear();
-            }
-            seen_non_system = true;
-            out.push(msg);
-        }
-    }
-
-    if !leading_system.is_empty() {
-        out.push(Message {
-            role: Role::System,
-            content: Content::text(leading_system.join("\n\n")),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            reasoning_content: None,
-        });
-    }
-
-    out
 }
 
 fn parse_function_tool(

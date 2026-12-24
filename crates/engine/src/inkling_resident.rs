@@ -9992,6 +9992,7 @@ impl InklingResident {
                 return AdmitOutcome::Settled;
             }
         }
+        job.mark_admitted();
 
         let mut session = match self.checkout_session() {
             Ok(s) => s,

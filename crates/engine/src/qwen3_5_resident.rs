@@ -785,7 +785,7 @@ fn should_hold_prefill_for_short_tail(
             matches!(
                 slot,
                 PrefillSlot::Preprocessing { .. } | PrefillSlot::PendingVisual { .. }
-            ) || matches!(slot, PrefillSlot::PendingColdAdopt(s) if s.visual.is_some())
+            ) || matches!(slot, PrefillSlot::PendingColdAdopt(s) if s.is_visual())
                 || matches!(slot, PrefillSlot::Running(p) if p.visual.is_some())
         });
     active.iter().any(|run| {
@@ -3877,17 +3877,62 @@ impl PrefillRun {
 
 /// Request waiting on asynchronous Cold Tier SSD adoption (`ColdTier` worker
 /// read + CRC32C verification) so active decode lanes never stall on disk I/O.
+struct PreparedTextAdmission {
+    prompt_tokens: Vec<u32>,
+    rotary_room: usize,
+}
+
+struct PreparedVisualCpuAdmission {
+    prompt_tokens: Vec<u32>,
+    visual_table: PositionTable,
+    visual_spans: Vec<(usize, usize, usize)>,
+    rotary_room: usize,
+}
+
+enum PendingColdAdoptPayload {
+    Text(PreparedTextAdmission),
+    Visual {
+        preprocessed: Box<PreprocessedVisualAdmission>,
+        prepared: Box<PreparedVisualCpuAdmission>,
+        keep_post_image_ckpt: bool,
+    },
+}
+
 struct PendingColdAdoptState {
     job: Job,
     namespace: cache::Namespace,
-    prompt_tokens: Vec<u32>,
     deadline: std::time::Instant,
     resolved_match: Option<crate::prefix_cache::PrefixMatch>,
-    visual: Option<(Box<PreprocessedVisualAdmission>, bool)>,
+    payload: PendingColdAdoptPayload,
+}
+
+impl PendingColdAdoptState {
+    fn prompt_tokens(&self) -> &[u32] {
+        match &self.payload {
+            PendingColdAdoptPayload::Text(prepared) => &prepared.prompt_tokens,
+            PendingColdAdoptPayload::Visual { prepared, .. } => &prepared.prompt_tokens,
+        }
+    }
+
+    fn is_visual(&self) -> bool {
+        matches!(self.payload, PendingColdAdoptPayload::Visual { .. })
+    }
+
+    fn visual_image_group_key(&self) -> Option<u64> {
+        match &self.payload {
+            PendingColdAdoptPayload::Visual { preprocessed, .. } => {
+                Some(preprocessed.image_group_key)
+            }
+            PendingColdAdoptPayload::Text(_) => None,
+        }
+    }
 }
 
 enum PrefillSlot {
-    Pending(Box<Job>),
+    Pending {
+        job: Box<Job>,
+        prepared: Option<PreparedTextAdmission>,
+    },
     Preprocessing {
         events: Arc<crate::stream::EventQueue>,
         rx: std::sync::mpsc::Receiver<PreprocessReply>,
@@ -3895,6 +3940,7 @@ enum PrefillSlot {
     PendingVisual {
         job: Box<Job>,
         preprocessed: Box<PreprocessedVisualAdmission>,
+        prepared: Option<Box<PreparedVisualCpuAdmission>>,
     },
     PendingColdAdopt(Box<PendingColdAdoptState>),
     Running(Box<PrefillRun>),
@@ -4654,6 +4700,132 @@ impl QwenResident {
         })
     }
 
+    fn prepare_text_admission_cpu(
+        &self,
+        request: &GenerationRequest,
+    ) -> Result<PreparedTextAdmission, GenerationError> {
+        request.validate()?;
+        reject_unserved(request, &self.visual_facts)?;
+        request
+            .sampling
+            .validate_banned("GenerationRequest.sampling", self.vocab)?;
+        self.startup
+            .validate_banned("EngineConfig.overrides", self.vocab)?;
+        let prompt = self.render(request, None)?;
+        let prompt_tokens = self
+            .tokenizer
+            .encode(&prompt)
+            .map_err(|error| GenerationError::Tokenizer(error.to_string()))?;
+        let context = self.model.context();
+        if prompt_tokens.is_empty() {
+            return Err(GenerationError::InvalidRequest(
+                "the rendered prompt is empty".to_string(),
+            ));
+        }
+        if prompt_tokens.len() >= context {
+            return Err(GenerationError::PromptTooLong {
+                prompt_tokens: prompt_tokens.len(),
+                context,
+            });
+        }
+        let rotary_room = rotary_room(context, prompt_tokens.len(), 0).ok_or_else(|| {
+            GenerationError::InvalidRequest(
+                "rotary coordinate is negative or does not fit i64".to_string(),
+            )
+        })?;
+        Ok(PreparedTextAdmission {
+            prompt_tokens,
+            rotary_room,
+        })
+    }
+
+    fn prepare_visual_admission_cpu(
+        &self,
+        request: &GenerationRequest,
+        admission: &VisualAdmission,
+    ) -> Result<PreparedVisualCpuAdmission, GenerationError> {
+        request
+            .sampling
+            .validate_banned("GenerationRequest.sampling", self.vocab)?;
+        self.startup
+            .validate_banned("EngineConfig.overrides", self.vocab)?;
+        let prompt = self.render(request, Some(admission))?;
+        let prompt_tokens = self
+            .tokenizer
+            .encode(&prompt)
+            .map_err(|error| GenerationError::Tokenizer(error.to_string()))?;
+        check_token_id_domain(admission, &prompt_tokens)?;
+        let context = self.model.context();
+        if prompt_tokens.is_empty() {
+            return Err(GenerationError::InvalidRequest(
+                "the rendered prompt is empty".to_string(),
+            ));
+        }
+        if prompt_tokens.len() >= context {
+            return Err(GenerationError::PromptTooLong {
+                prompt_tokens: prompt_tokens.len(),
+                context,
+            });
+        }
+        let visual_table = build_position_table_for_admission(admission, &prompt_tokens)?;
+        last_token_is_placeholder(&prompt_tokens, &admission.token_ids)?;
+        let rotary_offset = visual_table.offset();
+        let rotary_room =
+            rotary_room(context, prompt_tokens.len(), rotary_offset).ok_or_else(|| {
+                GenerationError::InvalidRequest(
+                    "rotary coordinate is negative or does not fit i64".to_string(),
+                )
+            })?;
+        let visual_spans =
+            visual_spans_for_prompt(&prompt_tokens, &admission.token_ids, &admission.plans)?;
+        Ok(PreparedVisualCpuAdmission {
+            prompt_tokens,
+            visual_table,
+            visual_spans,
+            rotary_room,
+        })
+    }
+
+    fn stage_pending_visual(
+        &self,
+        job: Box<Job>,
+        preprocessed: PreprocessedVisualAdmission,
+        target: &mut VecDeque<PrefillSlot>,
+        intake: &ContinuousIntake<'_>,
+    ) {
+        let events = Arc::clone(&job.events);
+        if let Some(admission) = preprocessed.admission.as_ref() {
+            match self.prepare_visual_admission_cpu(&job.request, admission) {
+                Ok(prepared) => {
+                    job.mark_admitted();
+                    target.push_back(PrefillSlot::PendingVisual {
+                        job,
+                        preprocessed: Box::new(preprocessed),
+                        prepared: Some(Box::new(prepared)),
+                    });
+                }
+                Err(error) => {
+                    job.fail(error);
+                    intake.forget_job(&events);
+                }
+            }
+        } else {
+            match self.prepare_text_admission_cpu(&job.request) {
+                Ok(prepared) => {
+                    job.mark_admitted();
+                    target.push_back(PrefillSlot::Pending {
+                        job,
+                        prepared: Some(prepared),
+                    });
+                }
+                Err(error) => {
+                    job.fail(error);
+                    intake.forget_job(&events);
+                }
+            }
+        }
+    }
+
     fn enqueue_admitted_jobs(
         &self,
         jobs: Vec<Job>,
@@ -4685,10 +4857,12 @@ impl QwenResident {
                     let events = Arc::clone(&job.events);
                     match pool.try_preprocess_cached(&job.request) {
                         Ok(Some(preprocessed)) => {
-                            prefilling.push_back(PrefillSlot::PendingVisual {
-                                job: Box::new(job),
-                                preprocessed: Box::new(preprocessed),
-                            });
+                            self.stage_pending_visual(
+                                Box::new(job),
+                                preprocessed,
+                                prefilling,
+                                intake,
+                            );
                             continue;
                         }
                         Err(error) => {
@@ -4704,28 +4878,48 @@ impl QwenResident {
                             continue;
                         }
                         Err(returned_job) => {
-                            prefilling.push_back(PrefillSlot::Pending(returned_job));
+                            prefilling.push_back(PrefillSlot::Pending {
+                                job: returned_job,
+                                prepared: None,
+                            });
                             continue;
                         }
                     }
                 }
-                prefilling.push_back(PrefillSlot::Pending(Box::new(job)));
+                prefilling.push_back(PrefillSlot::Pending {
+                    job: Box::new(job),
+                    prepared: None,
+                });
                 continue;
             }
+            let events = Arc::clone(&job.events);
             job.mark_started();
-            prefilling.push_back(PrefillSlot::Pending(Box::new(job)));
+            match self.prepare_text_admission_cpu(&job.request) {
+                Ok(prepared) => {
+                    job.mark_admitted();
+                    prefilling.push_back(PrefillSlot::Pending {
+                        job: Box::new(job),
+                        prepared: Some(prepared),
+                    });
+                }
+                Err(error) => {
+                    job.fail(error);
+                    intake.forget_job(&events);
+                }
+            }
         }
     }
 
     /// Initialize an admitted job for continuous batching: both text and visual
     /// requests restore any cached prefix and enter staged [`PrefillRun`] chunking
     /// (or promote immediately when `consumed >= last`).
+    #[cfg(test)]
     fn begin_prefill(
         &mut self,
         job: Job,
         single_stream: bool,
     ) -> Result<PrefillStart, GenerationError> {
-        self.begin_prefill_with_cold_match(job, single_stream, None)
+        self.begin_prefill_with_cold_match(job, single_stream, None, None)
     }
 
     fn begin_prefill_with_cold_match(
@@ -4733,6 +4927,7 @@ impl QwenResident {
         job: Job,
         single_stream: bool,
         pre_resolved: Option<crate::prefix_cache::PrefixMatch>,
+        prepared: Option<PreparedTextAdmission>,
     ) -> Result<PrefillStart, GenerationError> {
         if job.is_cancelled() {
             let outcome =
@@ -4741,63 +4936,78 @@ impl QwenResident {
             return Ok(PrefillStart::Cancelled);
         }
 
-        let request = &job.request;
-        request.validate()?;
-        reject_unserved(request, &self.visual_facts)?;
+        let PreparedTextAdmission {
+            prompt_tokens,
+            rotary_room,
+        } = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                let request = &job.request;
+                request.validate()?;
+                reject_unserved(request, &self.visual_facts)?;
 
-        if Self::request_has_visuals(request) {
-            let preprocessed = if let Some(pool) = self.visual_preprocess_pool.as_ref() {
-                pool.preprocess_sync(request)?
-            } else {
-                let facts = self.visual_facts.as_ref().map_err(|reason| {
-                    GenerationError::InvalidRequest(format!("visual request refused: {reason}"))
-                })?;
-                let geometry = PatchGeometry::new(
-                    facts.patch_size,
-                    facts.temporal_patch_size,
-                    facts.spatial_merge_size,
-                )
-                .map_err(|error| {
-                    GenerationError::InvalidRequest(format!(
-                        "the surface's patch geometry refuses: {error:?}"
-                    ))
-                })?;
-                let token_ids = VisionTokenIds {
-                    vision_start: facts.vision_start_token_id,
-                    vision_end: facts.vision_end_token_id,
-                    image_pad: facts.image_token_id,
-                    video_pad: facts.video_token_id,
-                };
-                let limits = RequestLimits::for_geometry(
-                    self.max_images as u64,
-                    self.model.context() as u64,
-                    geometry,
-                );
-                let admission = admit_visuals_with_limits(
-                    request,
-                    geometry,
-                    limits,
-                    token_ids,
-                    |id| self.tokenizer.decode(&[id]).ok(),
-                    |spelling| self.tokenizer.id_of(spelling),
-                )?;
-                let slot_len = admission.as_ref().map_or(0, |a| a.plans.len());
-                let image_group_key = admission.as_ref().map_or(0, visual_admission_image_key);
-                PreprocessedVisualAdmission {
-                    admission,
-                    slots: vec![None; slot_len],
-                    image_group_key,
+                if Self::request_has_visuals(request) {
+                    let preprocessed = if let Some(pool) = self.visual_preprocess_pool.as_ref() {
+                        pool.preprocess_sync(request)?
+                    } else {
+                        let facts = self.visual_facts.as_ref().map_err(|reason| {
+                            GenerationError::InvalidRequest(format!(
+                                "visual request refused: {reason}"
+                            ))
+                        })?;
+                        let geometry = PatchGeometry::new(
+                            facts.patch_size,
+                            facts.temporal_patch_size,
+                            facts.spatial_merge_size,
+                        )
+                        .map_err(|error| {
+                            GenerationError::InvalidRequest(format!(
+                                "the surface's patch geometry refuses: {error:?}"
+                            ))
+                        })?;
+                        let token_ids = VisionTokenIds {
+                            vision_start: facts.vision_start_token_id,
+                            vision_end: facts.vision_end_token_id,
+                            image_pad: facts.image_token_id,
+                            video_pad: facts.video_token_id,
+                        };
+                        let limits = RequestLimits::for_geometry(
+                            self.max_images as u64,
+                            self.model.context() as u64,
+                            geometry,
+                        );
+                        let admission = admit_visuals_with_limits(
+                            request,
+                            geometry,
+                            limits,
+                            token_ids,
+                            |id| self.tokenizer.decode(&[id]).ok(),
+                            |spelling| self.tokenizer.id_of(spelling),
+                        )?;
+                        let slot_len = admission.as_ref().map_or(0, |a| a.plans.len());
+                        let image_group_key =
+                            admission.as_ref().map_or(0, visual_admission_image_key);
+                        PreprocessedVisualAdmission {
+                            admission,
+                            slots: vec![None; slot_len],
+                            image_group_key,
+                        }
+                    };
+                    return self.begin_visual_prefill_with_cold_match(
+                        job,
+                        preprocessed,
+                        single_stream,
+                        false,
+                        pre_resolved,
+                        None,
+                    );
                 }
-            };
-            return self.begin_visual_prefill_with_cold_match(
-                job,
-                preprocessed,
-                single_stream,
-                false,
-                pre_resolved,
-            );
-        }
 
+                self.prepare_text_admission_cpu(request)?
+            }
+        };
+
+        let request = &job.request;
         let resolved =
             SamplingResolution::resolve(&request.sampling, &self.startup, &self.model_sampling);
         let mut banned: BTreeSet<u32> = resolved.banned_tokens.iter().copied().collect();
@@ -4805,36 +5015,10 @@ impl QwenResident {
             banned.extend(self.eos.iter().copied());
         }
         let params = sampler_params(&resolved.params);
-        request
-            .sampling
-            .validate_banned("GenerationRequest.sampling", self.vocab)?;
-        self.startup
-            .validate_banned("EngineConfig.overrides", self.vocab)?;
         let seed = resolve_sampling_seed(request.seed);
 
-        let prompt = self.render(request, None)?;
-        let prompt_tokens = self
-            .tokenizer
-            .encode(&prompt)
-            .map_err(|error| GenerationError::Tokenizer(error.to_string()))?;
-
         let context = self.model.context();
-        if prompt_tokens.is_empty() {
-            return Err(GenerationError::InvalidRequest(
-                "the rendered prompt is empty".to_string(),
-            ));
-        }
-        if prompt_tokens.len() >= context {
-            return Err(GenerationError::PromptTooLong {
-                prompt_tokens: prompt_tokens.len(),
-                context,
-            });
-        }
-        let rotary_room = rotary_room(context, prompt_tokens.len(), 0).ok_or_else(|| {
-            GenerationError::InvalidRequest(
-                "rotary coordinate is negative or does not fit i64".to_string(),
-            )
-        })?;
+        job.mark_admitted();
         let context_room = (context - prompt_tokens.len()).min(rotary_room);
         let stop_strings = request.stop.clone().unwrap_or_default();
         let max_tokens = request.max_tokens.map(|value| value as usize);
@@ -4858,10 +5042,12 @@ impl QwenResident {
                         PendingColdAdoptState {
                             job,
                             namespace,
-                            prompt_tokens,
                             deadline,
                             resolved_match: None,
-                            visual: None,
+                            payload: PendingColdAdoptPayload::Text(PreparedTextAdmission {
+                                prompt_tokens,
+                                rotary_room,
+                            }),
                         },
                     )));
                 }
@@ -5154,8 +5340,9 @@ impl QwenResident {
         job: Job,
         preprocessed: PreprocessedVisualAdmission,
         single_stream: bool,
+        prepared: Option<PreparedVisualCpuAdmission>,
     ) -> Result<PrefillStart, GenerationError> {
-        self.begin_visual_prefill_with_policy(job, preprocessed, single_stream, false)
+        self.begin_visual_prefill_with_policy(job, preprocessed, single_stream, false, prepared)
     }
 
     fn begin_visual_prefill_with_policy(
@@ -5164,6 +5351,7 @@ impl QwenResident {
         preprocessed: PreprocessedVisualAdmission,
         single_stream: bool,
         keep_post_image_ckpt: bool,
+        prepared: Option<PreparedVisualCpuAdmission>,
     ) -> Result<PrefillStart, GenerationError> {
         self.begin_visual_prefill_with_cold_match(
             job,
@@ -5171,6 +5359,7 @@ impl QwenResident {
             single_stream,
             keep_post_image_ckpt,
             None,
+            prepared,
         )
     }
 
@@ -5182,6 +5371,7 @@ impl QwenResident {
         single_stream: bool,
         keep_post_image_ckpt: bool,
         pre_resolved: Option<crate::prefix_cache::PrefixMatch>,
+        prepared: Option<PreparedVisualCpuAdmission>,
     ) -> Result<PrefillStart, GenerationError> {
         if job.is_cancelled() {
             let outcome =
@@ -5190,16 +5380,27 @@ impl QwenResident {
             return Ok(PrefillStart::Cancelled);
         }
 
-        job.request.validate()?;
-        reject_unserved(&job.request, &self.visual_facts)?;
-
         let PreprocessedVisualAdmission {
             admission: maybe_admission,
             slots: preprocessed_slots,
             image_group_key,
         } = preprocessed;
         let Some(admission) = maybe_admission else {
-            return self.begin_prefill_with_cold_match(job, single_stream, pre_resolved);
+            return self.begin_prefill_with_cold_match(job, single_stream, pre_resolved, None);
+        };
+
+        let PreparedVisualCpuAdmission {
+            prompt_tokens,
+            visual_table,
+            visual_spans,
+            rotary_room,
+        } = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                job.request.validate()?;
+                reject_unserved(&job.request, &self.visual_facts)?;
+                self.prepare_visual_admission_cpu(&job.request, &admission)?
+            }
         };
 
         let request = &job.request;
@@ -5210,49 +5411,15 @@ impl QwenResident {
             banned.extend(self.eos.iter().copied());
         }
         let params = sampler_params(&resolved.params);
-        request
-            .sampling
-            .validate_banned("GenerationRequest.sampling", self.vocab)?;
-        self.startup
-            .validate_banned("EngineConfig.overrides", self.vocab)?;
         let seed = resolve_sampling_seed(request.seed);
 
-        let prompt = self.render(request, Some(&admission))?;
-        let prompt_tokens = self
-            .tokenizer
-            .encode(&prompt)
-            .map_err(|error| GenerationError::Tokenizer(error.to_string()))?;
-        check_token_id_domain(&admission, &prompt_tokens)?;
-
         let context = self.model.context();
-        if prompt_tokens.is_empty() {
-            return Err(GenerationError::InvalidRequest(
-                "the rendered prompt is empty".to_string(),
-            ));
-        }
-        if prompt_tokens.len() >= context {
-            return Err(GenerationError::PromptTooLong {
-                prompt_tokens: prompt_tokens.len(),
-                context,
-            });
-        }
-        let visual_table = build_position_table_for_admission(&admission, &prompt_tokens)?;
-        last_token_is_placeholder(&prompt_tokens, &admission.token_ids)?;
-
-        let rotary_offset = visual_table.offset();
-        let rotary_room =
-            rotary_room(context, prompt_tokens.len(), rotary_offset).ok_or_else(|| {
-                GenerationError::InvalidRequest(
-                    "rotary coordinate is negative or does not fit i64".to_string(),
-                )
-            })?;
         let context_room = (context - prompt_tokens.len()).min(rotary_room);
         let stop_strings = request.stop.clone().unwrap_or_default();
         let max_tokens = request.max_tokens.map(|value| value as usize);
         let last = prompt_tokens.len() - 1;
 
-        let visual_spans =
-            visual_spans_for_prompt(&prompt_tokens, &admission.token_ids, &admission.plans)?;
+        job.mark_admitted();
         let salt = derive_visual_salt(&admission, &visual_table, &visual_spans);
 
         let mut plan = if let Some(cache) = self.prefix.as_ref() {
@@ -5273,14 +5440,23 @@ impl QwenResident {
                         slots: preprocessed_slots,
                         image_group_key,
                     };
+                    let restored_prepared = PreparedVisualCpuAdmission {
+                        prompt_tokens,
+                        visual_table,
+                        visual_spans,
+                        rotary_room,
+                    };
                     return Ok(PrefillStart::PendingColdAdopt(Box::new(
                         PendingColdAdoptState {
                             job,
                             namespace,
-                            prompt_tokens,
                             deadline,
                             resolved_match: None,
-                            visual: Some((Box::new(restored_preprocessed), keep_post_image_ckpt)),
+                            payload: PendingColdAdoptPayload::Visual {
+                                preprocessed: Box::new(restored_preprocessed),
+                                prepared: Box::new(restored_prepared),
+                                keep_post_image_ckpt,
+                            },
                         },
                     )));
                 }
@@ -7207,7 +7383,7 @@ impl QwenResident {
                                 plan,
                                 prefilling.iter_mut().filter_map(|slot| match slot {
                                     PrefillSlot::Running(p) => p.spec_lane.as_mut(),
-                                    PrefillSlot::Pending(_)
+                                    PrefillSlot::Pending { .. }
                                     | PrefillSlot::Preprocessing { .. }
                                     | PrefillSlot::PendingVisual { .. }
                                     | PrefillSlot::PendingColdAdopt(_) => None,
@@ -9694,7 +9870,7 @@ impl QwenResident {
                 let mut kept = VecDeque::with_capacity(prefilling.len());
                 while let Some(slot) = prefilling.pop_front() {
                     match slot {
-                        PrefillSlot::Pending(job) if job.is_cancelled() => {
+                        PrefillSlot::Pending { job, .. } if job.is_cancelled() => {
                             let events = Arc::clone(&job.events);
                             let outcome = Outcome::new(FinishReason::Cancelled, 0, 0, None)
                                 .with_token_ids(Vec::new());
@@ -9728,10 +9904,7 @@ impl QwenResident {
                                     job.finish(outcome);
                                     intake.forget_job(&events);
                                 } else {
-                                    kept.push_back(PrefillSlot::PendingVisual {
-                                        job,
-                                        preprocessed: Box::new(preprocessed),
-                                    });
+                                    self.stage_pending_visual(job, preprocessed, &mut kept, intake);
                                 }
                             }
                             Ok((job, Err(error))) => {
@@ -9813,10 +9986,12 @@ impl QwenResident {
                                     job.finish(outcome);
                                     intake.forget_job(&events);
                                 } else {
-                                    prefilling.push_back(PrefillSlot::PendingVisual {
+                                    self.stage_pending_visual(
                                         job,
-                                        preprocessed: Box::new(preprocessed),
-                                    });
+                                        preprocessed,
+                                        &mut prefilling,
+                                        intake,
+                                    );
                                 }
                             }
                             Ok((job, Err(error))) => {
@@ -9866,7 +10041,7 @@ impl QwenResident {
                     let has_pending = prefilling.iter().any(|s| {
                         matches!(
                             s,
-                            PrefillSlot::Pending(_) | PrefillSlot::PendingVisual { .. }
+                            PrefillSlot::Pending { .. } | PrefillSlot::PendingVisual { .. }
                         )
                     });
                     if has_pending && (active.len() + prefilling.len() >= 2) {
@@ -9914,10 +10089,12 @@ impl QwenResident {
                         let mut initialized = VecDeque::with_capacity(prefilling.len());
                         while let Some(slot) = prefilling.pop_front() {
                             match slot {
-                                PrefillSlot::Pending(job) => {
+                                PrefillSlot::Pending { job, prepared } => {
                                     promoted_any = true;
                                     let events = Arc::clone(&job.events);
-                                    match self.begin_prefill(*job, false) {
+                                    match self
+                                        .begin_prefill_with_cold_match(*job, false, None, prepared)
+                                    {
                                         Ok(PrefillStart::Cancelled) => {
                                             intake.forget_job(&events);
                                         }
@@ -9939,12 +10116,17 @@ impl QwenResident {
                                         }
                                     }
                                 }
-                                PrefillSlot::PendingVisual { job, preprocessed } => {
+                                PrefillSlot::PendingVisual {
+                                    job,
+                                    preprocessed,
+                                    prepared,
+                                } => {
                                     let key = preprocessed.image_group_key;
                                     if key != 0 && blocked_image_keys.contains(&key) {
                                         initialized.push_back(PrefillSlot::PendingVisual {
                                             job,
                                             preprocessed,
+                                            prepared,
                                         });
                                         continue;
                                     }
@@ -9956,6 +10138,7 @@ impl QwenResident {
                                         initialized.push_back(PrefillSlot::PendingVisual {
                                             job,
                                             preprocessed,
+                                            prepared,
                                         });
                                         continue;
                                     }
@@ -9966,6 +10149,7 @@ impl QwenResident {
                                         *preprocessed,
                                         false,
                                         has_same_image_siblings,
+                                        prepared.map(|p| *p),
                                     ) {
                                         Ok(PrefillStart::Cancelled) => {
                                             intake.forget_job(&events);
@@ -10025,7 +10209,7 @@ impl QwenResident {
                         }
                         if (promoted_any || admitted_new)
                             && prefilling.iter().any(|s| match s {
-                                PrefillSlot::Pending(_) => true,
+                                PrefillSlot::Pending { .. } => true,
                                 PrefillSlot::PendingVisual { preprocessed, .. } => {
                                     let key = preprocessed.image_group_key;
                                     let blocked = key != 0 && blocked_image_keys.contains(&key);
@@ -10113,11 +10297,10 @@ impl QwenResident {
                         PrefillSlot::PendingColdAdopt(state) => {
                             if state.resolved_match.is_some() {
                                 let visual_blocked =
-                                    state.visual.as_ref().is_some_and(|(prep, _)| {
-                                        prep.image_group_key != 0
-                                            && blocked_keys_runnable.contains(&prep.image_group_key)
+                                    state.visual_image_group_key().is_some_and(|key| {
+                                        key != 0 && blocked_keys_runnable.contains(&key)
                                     });
-                                let text_blocked = state.visual.is_none() && has_text_lcp_leader;
+                                let text_blocked = !state.is_visual() && has_text_lcp_leader;
                                 if !visual_blocked && !text_blocked {
                                     entries.push(SrptPrefillEntry {
                                         slot_index,
@@ -10131,7 +10314,7 @@ impl QwenResident {
                                 }
                             }
                         }
-                        PrefillSlot::Pending(_) => {
+                        PrefillSlot::Pending { .. } => {
                             if !has_text_lcp_leader {
                                 entries.push(SrptPrefillEntry {
                                     slot_index,
@@ -10205,23 +10388,29 @@ impl QwenResident {
                         let PendingColdAdoptState {
                             job,
                             resolved_match,
-                            visual,
+                            payload,
                             ..
                         } = *state;
-                        let start_res = match visual {
-                            Some((preprocessed, keep_post_image_ckpt)) => self
-                                .begin_visual_prefill_with_cold_match(
-                                    job,
-                                    *preprocessed,
-                                    single_stream,
-                                    keep_post_image_ckpt,
-                                    resolved_match,
-                                ),
-                            None => self.begin_prefill_with_cold_match(
+                        let start_res = match payload {
+                            PendingColdAdoptPayload::Visual {
+                                preprocessed,
+                                prepared,
+                                keep_post_image_ckpt,
+                            } => self.begin_visual_prefill_with_cold_match(
                                 job,
+                                *preprocessed,
                                 single_stream,
+                                keep_post_image_ckpt,
                                 resolved_match,
+                                Some(*prepared),
                             ),
+                            PendingColdAdoptPayload::Text(prepared) => self
+                                .begin_prefill_with_cold_match(
+                                    job,
+                                    single_stream,
+                                    resolved_match,
+                                    Some(prepared),
+                                ),
                         };
                         match start_res {
                             Ok(PrefillStart::Cancelled) => {
@@ -10265,7 +10454,7 @@ impl QwenResident {
                                     }
                                     let next_is_short =
                                         prefilling.front().is_some_and(|next| match next {
-                                            PrefillSlot::Pending(_)
+                                            PrefillSlot::Pending { .. }
                                             | PrefillSlot::PendingVisual { .. } => true,
                                             PrefillSlot::PendingColdAdopt(s) => {
                                                 s.resolved_match.is_some()
@@ -10308,10 +10497,15 @@ impl QwenResident {
                             }
                         }
                     }
-                    PrefillSlot::Pending(job) => {
+                    PrefillSlot::Pending { job, prepared } => {
                         let events = Arc::clone(&job.events);
                         let t_prefill = std::time::Instant::now();
-                        match self.begin_prefill(*job, single_stream) {
+                        match self.begin_prefill_with_cold_match(
+                            *job,
+                            single_stream,
+                            None,
+                            prepared,
+                        ) {
                             Ok(PrefillStart::Cancelled) => {
                                 intake.forget_job(&events);
                             }
@@ -10353,7 +10547,7 @@ impl QwenResident {
                                     }
                                     let next_is_short =
                                         prefilling.front().is_some_and(|next| match next {
-                                            PrefillSlot::Pending(_)
+                                            PrefillSlot::Pending { .. }
                                             | PrefillSlot::PendingVisual { .. } => true,
                                             PrefillSlot::PendingColdAdopt(s) => {
                                                 s.resolved_match.is_some()
@@ -10396,10 +10590,19 @@ impl QwenResident {
                             }
                         }
                     }
-                    PrefillSlot::PendingVisual { job, preprocessed } => {
+                    PrefillSlot::PendingVisual {
+                        job,
+                        preprocessed,
+                        prepared,
+                    } => {
                         let events = Arc::clone(&job.events);
                         let t_prefill = std::time::Instant::now();
-                        match self.begin_visual_prefill(*job, *preprocessed, single_stream) {
+                        match self.begin_visual_prefill(
+                            *job,
+                            *preprocessed,
+                            single_stream,
+                            prepared.map(|p| *p),
+                        ) {
                             Ok(PrefillStart::Cancelled) => {
                                 intake.forget_job(&events);
                             }
@@ -10441,7 +10644,7 @@ impl QwenResident {
                                     }
                                     let next_is_short =
                                         prefilling.front().is_some_and(|next| match next {
-                                            PrefillSlot::Pending(_)
+                                            PrefillSlot::Pending { .. }
                                             | PrefillSlot::PendingVisual { .. } => true,
                                             PrefillSlot::PendingColdAdopt(s) => {
                                                 s.resolved_match.is_some()
@@ -10554,7 +10757,7 @@ impl QwenResident {
                                 }
                                 let next_is_short =
                                     prefilling.front().is_some_and(|next| match next {
-                                        PrefillSlot::Pending(_)
+                                        PrefillSlot::Pending { .. }
                                         | PrefillSlot::PendingVisual { .. } => true,
                                         PrefillSlot::PendingColdAdopt(s) => {
                                             s.resolved_match.is_some()
@@ -11450,7 +11653,7 @@ impl QwenResident {
         };
         match cache.poll_match_with_cold_fallback(
             &state.namespace,
-            &state.prompt_tokens,
+            state.prompt_tokens(),
             now_ms,
             Some(state.deadline),
         ) {
@@ -12667,6 +12870,7 @@ impl QwenResident {
             )?),
             _ => None,
         };
+        job.mark_admitted();
 
         // T15 R2 W4 — the bypass predicate is **deleted** (D4 改判);
         // visual and text requests both go through `plan_prefix_reuse`.

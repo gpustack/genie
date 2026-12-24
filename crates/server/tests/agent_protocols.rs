@@ -43,8 +43,12 @@ enum Driven {
 
 enum JobSpec {
     Fixed(VecDeque<StreamEvent>),
-    Driven(mpsc::Receiver<Driven>),
+    Driven {
+        rx: mpsc::Receiver<Driven>,
+        admitted: bool,
+    },
     FailFirst(EngineError),
+    FailAfter(VecDeque<StreamEvent>, EngineError),
 }
 
 #[derive(Default)]
@@ -80,7 +84,10 @@ impl FakeEngine {
 
     fn push_driven(&self) -> mpsc::Sender<Driven> {
         let (tx, rx) = mpsc::channel();
-        self.specs.lock().unwrap().push_back(JobSpec::Driven(rx));
+        self.specs.lock().unwrap().push_back(JobSpec::Driven {
+            rx,
+            admitted: false,
+        });
         tx
     }
 
@@ -89,6 +96,14 @@ impl FakeEngine {
             .lock()
             .unwrap()
             .push_back(JobSpec::FailFirst(failure));
+        self
+    }
+
+    fn push_failure_after(&self, events: Vec<StreamEvent>, failure: EngineError) -> &Self {
+        self.specs
+            .lock()
+            .unwrap()
+            .push_back(JobSpec::FailAfter(events.into_iter().collect(), failure));
         self
     }
 
@@ -182,7 +197,11 @@ impl Job for FakeJob {
                 }
                 Ok(event)
             }
-            JobSpec::Driven(rx) => {
+            JobSpec::Driven { rx, admitted } => {
+                if !admitted {
+                    self.spec = Some(JobSpec::Driven { rx, admitted: true });
+                    return Ok(Some(StreamEvent::Admitted));
+                }
                 let next = loop {
                     if self.cancel.load(Ordering::SeqCst) {
                         return Err(self.cancelled_err());
@@ -195,7 +214,7 @@ impl Job for FakeJob {
                 };
                 match next {
                     Some(Driven::Delta(text)) => {
-                        self.spec = Some(JobSpec::Driven(rx));
+                        self.spec = Some(JobSpec::Driven { rx, admitted: true });
                         Ok(Some(StreamEvent::Delta(text)))
                     }
                     Some(Driven::Finish(reason, usage)) => {
@@ -214,6 +233,15 @@ impl Job for FakeJob {
             JobSpec::FailFirst(failure) => {
                 self.end();
                 Err(failure)
+            }
+            JobSpec::FailAfter(mut events, failure) => {
+                let event = events.pop_front();
+                if events.is_empty() {
+                    self.spec = Some(JobSpec::FailFirst(failure));
+                } else {
+                    self.spec = Some(JobSpec::FailAfter(events, failure));
+                }
+                Ok(event)
             }
         }
     }
@@ -653,11 +681,55 @@ async fn anthropic_errors_prompt_too_long_overloaded_and_not_found() {
     assert_eq!(status, 200);
     assert_eq!(resp["stop_reason"], "max_tokens");
 
-    // 5. Streaming prompt-too-long emits SSE error event with "prompt is too long"
-    engine.push_failure_first(EngineError {
-        kind: EngineErrorKind::PromptTooLong,
-        message: "the prompt needs 800 tokens but the context admits 512".to_string(),
-    });
+    // 5. Streaming pre-prefill client errors return HTTP 400 JSON before opening SSE.
+    for (kind, msg, expected_substr) in [
+        (
+            EngineErrorKind::PromptTooLong,
+            "the prompt needs 800 tokens but the context admits 512",
+            "prompt is too long",
+        ),
+        (
+            EngineErrorKind::InvalidRequest,
+            "GenerationRequest.messages[1] answers unknown tool_call_id",
+            "unknown tool_call_id",
+        ),
+        (
+            EngineErrorKind::Unsupported,
+            "requested feature is not supported by this model",
+            "not supported",
+        ),
+    ] {
+        engine.push_failure_first(EngineError {
+            kind,
+            message: msg.to_string(),
+        });
+        let stream_req = json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (status, err) = http_post_json(addr, "/v1/messages", &stream_req).await;
+        assert_eq!(status, 400, "kind={kind:?} err={err}");
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_substr),
+            "kind={kind:?} err={err}"
+        );
+    }
+
+    // 6. Mid-stream device failure after Admitted still emits an SSE `event: error` (`api_error`).
+    engine.push_failure_after(
+        vec![StreamEvent::Admitted],
+        EngineError {
+            kind: EngineErrorKind::Device,
+            message: "metal command buffer aborted".to_string(),
+        },
+    );
     let stream_req = json!({
         "model": MODEL,
         "max_tokens": 64,
@@ -671,12 +743,12 @@ async fn anthropic_errors_prompt_too_long_overloaded_and_not_found() {
         .iter()
         .find(|(n, _)| n.as_deref() == Some("error"))
         .map(|(_, v)| v)
-        .expect("expected SSE error event");
-    assert_eq!(err_event["error"]["type"], "invalid_request_error");
+        .expect("expected SSE error event after Admitted");
+    assert_eq!(err_event["error"]["type"], "api_error");
     assert!(err_event["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("prompt is too long"));
+        .contains("metal command buffer aborted"));
 
     token.cancel();
     handle.await.unwrap();
@@ -1480,4 +1552,213 @@ async fn hy4_opensource_format_serves_reasoning_and_tool_calls_across_all_three_
 
     token.cancel();
     handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_protocols_pass_through_unknown_tool_calls_and_duplicate_parameters() {
+    let engine = FakeEngine::new();
+    let (addr, _shared, token, handle) =
+        spawn_test_server(engine.clone(), Limits::default(), Duration::from_secs(15)).await;
+
+    let unknown_block = "<tool_call>\n<function=unoffered_tool>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>\n";
+    let dup_block = "<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call>\n";
+
+    // 1. Anthropic Messages (/v1/messages): unknown tool + duplicate parameters.
+    engine.push_fixed(vec![
+        StreamEvent::Delta(unknown_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(10, 6),
+        },
+    ]);
+    let msg_req = json!({
+        "model": MODEL,
+        "max_tokens": 64,
+        "thinking": {"type": "disabled"},
+        "tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+        "messages": [{"role": "user", "content": "check"}]
+    });
+    let (status_m1, msg_val1) = http_post_json(addr, "/v1/messages", &msg_req).await;
+    assert_eq!(status_m1, 200, "anthropic unknown failed: {msg_val1}");
+    assert_eq!(msg_val1["stop_reason"], "tool_use");
+    assert_eq!(msg_val1["content"][0]["type"], "tool_use");
+    assert_eq!(msg_val1["content"][0]["name"], "unoffered_tool");
+    assert_eq!(msg_val1["content"][0]["input"], json!({"limit": 5}));
+
+    engine.push_fixed(vec![
+        StreamEvent::Delta(dup_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(10, 6),
+        },
+    ]);
+    let (status_m2, msg_val2) = http_post_json(addr, "/v1/messages", &msg_req).await;
+    assert_eq!(status_m2, 200, "anthropic dup failed: {msg_val2}");
+    assert_eq!(msg_val2["stop_reason"], "tool_use");
+    assert_eq!(msg_val2["content"][0]["name"], "bash");
+    assert_eq!(msg_val2["content"][0]["input"], json!({"cmd": "pwd"}));
+
+    // 2. OpenAI Responses (/v1/responses): unknown tool + duplicate parameters.
+    engine.push_fixed(vec![
+        StreamEvent::Delta(unknown_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(10, 6),
+        },
+    ]);
+    let resp_req = json!({
+        "model": MODEL,
+        "reasoning": {"effort": "none"},
+        "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+        "input": "check"
+    });
+    let (status_r1, resp_val1) = http_post_json(addr, "/v1/responses", &resp_req).await;
+    assert_eq!(status_r1, 200, "responses unknown failed: {resp_val1}");
+    assert_eq!(resp_val1["status"], "completed");
+    assert_eq!(resp_val1["output"][0]["type"], "function_call");
+    assert_eq!(resp_val1["output"][0]["name"], "unoffered_tool");
+    let r1_args: Value =
+        serde_json::from_str(resp_val1["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(r1_args, json!({"limit": 5}));
+
+    engine.push_fixed(vec![
+        StreamEvent::Delta(dup_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(10, 6),
+        },
+    ]);
+    let (status_r2, resp_val2) = http_post_json(addr, "/v1/responses", &resp_req).await;
+    assert_eq!(status_r2, 200, "responses dup failed: {resp_val2}");
+    assert_eq!(resp_val2["status"], "completed");
+    assert_eq!(resp_val2["output"][0]["type"], "function_call");
+    assert_eq!(resp_val2["output"][0]["name"], "bash");
+    let r2_args: Value =
+        serde_json::from_str(resp_val2["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(r2_args, json!({"cmd": "pwd"}));
+
+    // 3. Anthropic Messages (/v1/messages) streaming SSE: unknown tool + duplicate parameters.
+    let mut msg_stream_req = msg_req.clone();
+    msg_stream_req["stream"] = json!(true);
+    for (block, expected_name, expected_input) in [
+        (unknown_block, "unoffered_tool", json!({"limit": 5})),
+        (dup_block, "bash", json!({"cmd": "pwd"})),
+    ] {
+        engine.push_fixed(vec![
+            StreamEvent::Delta(block.to_string()),
+            StreamEvent::Finished {
+                reason: FinishReason::Stop,
+                usage: Usage::new(10, 6),
+            },
+        ]);
+        let mut sse = http_open_sse(addr, "/v1/messages", &msg_stream_req).await;
+        let body = read_sse_to_end(&mut sse).await;
+        let events = parse_sse_events(&body);
+        let start = events
+            .iter()
+            .find(|(n, v)| {
+                n.as_deref() == Some("content_block_start")
+                    && v["content_block"]["type"] == "tool_use"
+            })
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("missing tool_use content_block_start: {body}"));
+        assert_eq!(start["content_block"]["name"], expected_name);
+        let partial_json: String = events
+            .iter()
+            .filter(|(n, v)| {
+                n.as_deref() == Some("content_block_delta")
+                    && v["delta"]["type"] == "input_json_delta"
+            })
+            .filter_map(|(_, v)| v["delta"]["partial_json"].as_str())
+            .collect();
+        let parsed_input: Value = serde_json::from_str(&partial_json)
+            .unwrap_or_else(|e| panic!("invalid input_json_delta {partial_json:?}: {e}"));
+        assert_eq!(parsed_input, expected_input);
+        let msg_delta = events
+            .iter()
+            .find(|(n, _)| n.as_deref() == Some("message_delta"))
+            .map(|(_, v)| v)
+            .expect("missing message_delta");
+        assert_eq!(msg_delta["delta"]["stop_reason"], "tool_use");
+    }
+
+    // 4. OpenAI Responses (/v1/responses) streaming SSE: unknown tool + duplicate parameters.
+    let mut resp_stream_req = resp_req.clone();
+    resp_stream_req["stream"] = json!(true);
+    for (block, expected_name, expected_args) in [
+        (unknown_block, "unoffered_tool", json!({"limit": 5})),
+        (dup_block, "bash", json!({"cmd": "pwd"})),
+    ] {
+        engine.push_fixed(vec![
+            StreamEvent::Delta(block.to_string()),
+            StreamEvent::Finished {
+                reason: FinishReason::Stop,
+                usage: Usage::new(10, 6),
+            },
+        ]);
+        let mut sse = http_open_sse(addr, "/v1/responses", &resp_stream_req).await;
+        let body = read_sse_to_end(&mut sse).await;
+        let events = parse_sse_events(&body);
+        let done_item = events
+            .iter()
+            .find(|(n, v)| {
+                n.as_deref() == Some("response.output_item.done")
+                    && v["item"]["type"] == "function_call"
+            })
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("missing function_call response.output_item.done: {body}"));
+        assert_eq!(done_item["item"]["name"], expected_name);
+        let parsed_args: Value =
+            serde_json::from_str(done_item["item"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_args, expected_args);
+    }
+
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn responses_endpoint_maps_engine_client_errors_to_400_on_json_and_stream() {
+    let cases = [
+        (
+            EngineErrorKind::PromptTooLong,
+            "the prompt needs 900 tokens but the context admits 512",
+        ),
+        (
+            EngineErrorKind::InvalidRequest,
+            "GenerationRequest.messages[1] answers unknown tool_call_id",
+        ),
+        (
+            EngineErrorKind::Unsupported,
+            "requested feature is not supported by this model",
+        ),
+    ];
+
+    for (kind, msg) in cases {
+        for want_stream in [false, true] {
+            let engine = FakeEngine::new();
+            engine.push_failure_first(EngineError {
+                kind,
+                message: msg.to_string(),
+            });
+            let (addr, _shared, token, handle) =
+                spawn_test_server(engine, Limits::default(), Duration::from_secs(15)).await;
+            let req = json!({
+                "model": MODEL,
+                "input": "hello",
+                "stream": want_stream
+            });
+            let (status, err) = http_post_json(addr, "/v1/responses", &req).await;
+            assert_eq!(status, 400, "kind={kind:?} stream={want_stream} err={err}");
+            assert_eq!(err["error"]["type"], "invalid_request_error");
+            assert_eq!(err["error"]["code"], "invalid_value");
+            assert_eq!(err["error"]["param"], "input");
+            assert!(
+                err["error"]["message"].as_str().unwrap().contains(msg),
+                "kind={kind:?} stream={want_stream} err={err}"
+            );
+            token.cancel();
+            handle.await.unwrap();
+        }
+    }
 }

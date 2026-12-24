@@ -475,14 +475,6 @@ fn parse_atem_invoke(raw: &str) -> Result<Option<(ParsedCall, usize)>, ToolParse
             };
             let param_name =
                 parse_name_attribute(&raw[param_after_tag..param_gt], "<atem:parameter>")?;
-            if parameters
-                .iter()
-                .any(|(existing, _)| existing == &param_name)
-            {
-                return Err(ToolParseError::Malformed(format!(
-                    "parameter '{param_name}' appears more than once in '<atem:invoke name=\"{name}\">'"
-                )));
-            }
             let val_start = param_gt + 1;
             let val_rest = &raw[val_start..];
             let param_close = val_rest.find(ATEM_PARAM_CLOSE);
@@ -1108,7 +1100,6 @@ mod tests {
         for bad in [
             "<|start|>assistant to=fn<|message|><atem:function_calls></atem:function_calls><|eom|>",
             "<|start|>assistant to=fn<|message|><atem:function_calls><atem:invoke name=\"\"></atem:invoke></atem:function_calls><|eom|>",
-            "<|start|>assistant to=fn<|message|><atem:function_calls><atem:invoke name=\"fn\"><atem:parameter name=\"x\">1</atem:parameter><atem:parameter name=\"x\">2</atem:parameter></atem:invoke></atem:function_calls><|eom|>",
             "<|start|>assistant to=fn<|message|><atem:function_calls><atem:invoke name=\"fn\"><atem:parameter name=\"x\">1<|eom|>",
             "<|start|>assistant to=fn<|message|><|eom|>",
         ] {
@@ -1148,6 +1139,38 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn duplicate_parameters_are_preserved_in_order_and_last_value_wins() {
+        let raw = "<|start|>assistant to=fn<|message|><atem:function_calls><atem:invoke name=\"fn\"><atem:parameter name=\"x\">1</atem:parameter><atem:parameter name=\"y\">keep</atem:parameter><atem:parameter name=\"x\">2</atem:parameter></atem:invoke></atem:function_calls><|eom|>";
+        let (outcomes, truncated) = feed_chunks(false, &[raw]);
+        assert!(!truncated);
+        assert_eq!(
+            outcomes,
+            vec![Outcome::Call(ParsedCall {
+                name: "fn".to_string(),
+                parameters: vec![
+                    ("x".to_string(), "1".to_string()),
+                    ("y".to_string(), "keep".to_string()),
+                    ("x".to_string(), "2".to_string()),
+                ],
+            })]
+        );
+
+        let mut assembler = Assembler::new(
+            Vec::new(),
+            ResolvedToolChoice::Auto,
+            parser_for_format(OutputFormat::MuseGlimmer, false),
+        );
+        let events = assembler.on_text(raw).unwrap();
+        let OutEvent::ToolCall(tc) = &events[0] else {
+            panic!("expected tool call");
+        };
+        let args: Value =
+            serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["x"], 2);
+        assert_eq!(args["y"], "keep");
     }
 
     #[test]

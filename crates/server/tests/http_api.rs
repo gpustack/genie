@@ -17,8 +17,8 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use server::api::Shared;
 use server::engine::{
-    CancelToken, Engine, EngineError, EngineErrorKind, FinishReason, GenerateParams, Job,
-    Overloaded, SamplingDefaults, StreamEvent, Usage,
+    CancelToken, ContentPart, Engine, EngineError, EngineErrorKind, FinishReason, GenerateParams,
+    Job, Overloaded, Role, SamplingDefaults, StreamEvent, Usage,
 };
 use server::serve::{self, ServeConfig};
 use server::Limits;
@@ -66,8 +66,15 @@ enum Driven {
 /// One accepted job's script.
 enum JobSpec {
     Fixed(VecDeque<StreamEvent>),
-    Driven(mpsc::Receiver<Driven>),
-    Blocked,
+    Driven {
+        receiver: mpsc::Receiver<Driven>,
+        admitted: bool,
+    },
+    Blocked {
+        admitted: bool,
+    },
+    /// Blocks before emitting `Admitted` until `self.cancel` is raised.
+    BlockedAdmission,
     /// First event returned is `Err(EngineError)`; the job ends
     /// after the failure, regardless of any further events queued.
     FailFirst(EngineError),
@@ -116,15 +123,26 @@ impl FakeEngine {
 
     fn push_driven(&self) -> mpsc::Sender<Driven> {
         let (sender, receiver) = mpsc::channel();
-        self.specs
-            .lock()
-            .unwrap()
-            .push_back(JobSpec::Driven(receiver));
+        self.specs.lock().unwrap().push_back(JobSpec::Driven {
+            receiver,
+            admitted: false,
+        });
         sender
     }
 
     fn push_blocked(&self) -> &Self {
-        self.specs.lock().unwrap().push_back(JobSpec::Blocked);
+        self.specs
+            .lock()
+            .unwrap()
+            .push_back(JobSpec::Blocked { admitted: false });
+        self
+    }
+
+    fn push_blocked_admission(&self) -> &Self {
+        self.specs
+            .lock()
+            .unwrap()
+            .push_back(JobSpec::BlockedAdmission);
         self
     }
 
@@ -252,7 +270,14 @@ impl Job for FakeJob {
                 }
                 Ok(event)
             }
-            JobSpec::Driven(receiver) => {
+            JobSpec::Driven { receiver, admitted } => {
+                if !admitted {
+                    self.spec = Some(JobSpec::Driven {
+                        receiver,
+                        admitted: true,
+                    });
+                    return Ok(Some(StreamEvent::Admitted));
+                }
                 // `recv` alone never returns on a cancel, because the cancel
                 // token lives beside the queue and not in it. Polled, so a
                 // request that is cancelled while the test has nothing to
@@ -269,7 +294,10 @@ impl Job for FakeJob {
                 };
                 match next {
                     Some(Driven::Delta(text)) => {
-                        self.spec = Some(JobSpec::Driven(receiver));
+                        self.spec = Some(JobSpec::Driven {
+                            receiver,
+                            admitted: true,
+                        });
                         Ok(Some(StreamEvent::Delta(text)))
                     }
                     Some(Driven::Finish(reason, usage)) => {
@@ -285,8 +313,21 @@ impl Job for FakeJob {
                     }
                 }
             }
-            JobSpec::Blocked => {
-                self.spec = Some(JobSpec::Blocked);
+            JobSpec::Blocked { admitted } => {
+                if !admitted {
+                    self.spec = Some(JobSpec::Blocked { admitted: true });
+                    return Ok(Some(StreamEvent::Admitted));
+                }
+                self.spec = Some(JobSpec::Blocked { admitted: true });
+                loop {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        return Err(self.refused());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            JobSpec::BlockedAdmission => {
+                self.spec = Some(JobSpec::BlockedAdmission);
                 loop {
                     if self.cancel.load(Ordering::SeqCst) {
                         return Err(self.refused());
@@ -378,7 +419,7 @@ fn request_bytes(body: &str, stream: bool, close: bool) -> String {
     )
 }
 
-async fn read_head(stream: &mut TcpStream) -> (u16, usize) {
+async fn read_head_raw(stream: &mut TcpStream) -> (u16, usize, String) {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -406,6 +447,11 @@ async fn read_head(stream: &mut TcpStream) -> (u16, usize) {
                 .then(|| value.trim().parse().ok())?
         })
         .unwrap_or(0);
+    (status, length, head)
+}
+
+async fn read_head(stream: &mut TcpStream) -> (u16, usize) {
+    let (status, length, _) = read_head_raw(stream).await;
     (status, length)
 }
 
@@ -2513,7 +2559,7 @@ async fn chat_completions_without_tools_leaves_tool_call_prose_literal() {
 
 #[tokio::test]
 async fn chat_completions_maps_text_only_client_engine_errors_to_400() {
-    for (kind, msg) in [
+    let cases = [
         (
             EngineErrorKind::PromptTooLong,
             "prompt uses 300000 tokens, exceeding context 262144",
@@ -2526,44 +2572,146 @@ async fn chat_completions_maps_text_only_client_engine_errors_to_400() {
             EngineErrorKind::Unsupported,
             "requested feature is not supported by this model",
         ),
-    ] {
-        let engine = FakeEngine::new();
-        engine.push_failure_first(EngineError {
-            kind,
-            message: msg.to_string(),
-        });
-        let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
-        let (status, body) = post_json(addr, &prose_body()).await;
-        assert_eq!(status, 400, "kind={kind:?} body={body}");
-        assert_eq!(body["error"]["type"], "invalid_request_error");
-        assert_eq!(body["error"]["param"], "messages");
-        assert!(body["error"]["message"].as_str().unwrap().contains(msg));
-        token.cancel();
-        handle.await.unwrap();
-    }
+    ];
 
-    // Streaming SSE must classify client engine errors identically to non-streaming.
+    for (label, req_body) in [("text", prose_body()), ("visual", visual_body())] {
+        for (kind, msg) in cases {
+            for want_stream in [false, true] {
+                let engine = FakeEngine::new();
+                engine.push_failure_first(EngineError {
+                    kind,
+                    message: msg.to_string(),
+                });
+                let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+                let mut stream = connect(addr).await;
+                stream
+                    .write_all(post_bytes(&req_body, want_stream).as_bytes())
+                    .await
+                    .unwrap();
+                let (status, length, head) = read_head_raw(&mut stream).await;
+                let mut raw = vec![0u8; length];
+                if length > 0 {
+                    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut raw))
+                        .await
+                        .expect("400 body must not time out")
+                        .expect("400 body must be readable");
+                }
+                let content_type = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-type")
+                            .then(|| value.trim().to_ascii_lowercase())
+                    })
+                    .unwrap_or_default();
+                assert_eq!(
+                    status, 400,
+                    "label={label} kind={kind:?} stream={want_stream} head={head}"
+                );
+                assert!(
+                    content_type.contains("application/json"),
+                    "label={label} kind={kind:?} stream={want_stream} content-type={content_type}"
+                );
+                let body: Value = serde_json::from_slice(&raw).expect("JSON error body");
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert_eq!(body["error"]["code"], "invalid_value");
+                assert_eq!(body["error"]["param"], "messages");
+                assert!(body["error"]["message"].as_str().unwrap().contains(msg));
+                token.cancel();
+                handle.await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn streaming_admission_flushes_200_headers_before_prefill_delta_and_disconnect_during_blocked_admission_cancels_job(
+) {
+    // Part A: Admitted flushes HTTP 200 headers + initial assistant role chunk
+    // before the engine emits its first prefill/decode Delta, and TTFT is still
+    // measured on the first Delta.
     let engine = FakeEngine::new();
-    engine.push_failure_first(EngineError {
-        kind: EngineErrorKind::PromptTooLong,
-        message: "prompt uses 300000 tokens, exceeding context 262144".to_string(),
-    });
-    let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+    let driver = engine.push_driven();
+    let (addr, token, handle) = spawn_server(engine.clone(), Limits::default()).await;
+
     let mut stream = connect(addr).await;
+    let body = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream_options": {"include_usage": true}
+    })
+    .to_string();
     stream
-        .write_all(post_bytes(&prose_body(), true).as_bytes())
+        .write_all(post_bytes(&body, true).as_bytes())
         .await
         .unwrap();
-    let raw = read_until(&mut stream, "data: [DONE]\n\n").await;
-    let lines = data_lines(&raw);
-    let err_event: Value = lines
+
+    // Must receive HTTP 200 headers and initial role chunk BEFORE sending any Delta.
+    let prefix = read_until(&mut stream, "\"role\":\"assistant\"").await;
+    assert!(
+        prefix.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 headers before first Delta, got: {prefix}"
+    );
+    assert!(
+        prefix.to_ascii_lowercase().contains("text/event-stream"),
+        "expected text/event-stream content type: {prefix}"
+    );
+
+    driver.send(Driven::Delta("hello".to_string())).unwrap();
+    driver
+        .send(Driven::Finish(FinishReason::Stop, Usage::new(10, 1)))
+        .unwrap();
+    let rest = read_until(&mut stream, "data: [DONE]\n\n").await;
+    let full = format!("{prefix}{rest}");
+    let lines = data_lines(&full);
+    let usage_event: Value = lines
         .iter()
         .filter(|line| *line != "[DONE]")
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|val| !val["error"].is_null())
-        .unwrap_or_else(|| panic!("missing SSE error event: {raw}"));
-    assert_eq!(err_event["error"]["type"], "invalid_request_error");
-    assert_eq!(err_event["error"]["param"], "messages");
+        .find(|val| !val["genie.timings"].is_null())
+        .unwrap_or_else(|| panic!("missing genie.timings chunk: {full}"));
+    assert!(
+        usage_event["genie.timings"]["ttft_ms"].as_f64().is_some(),
+        "expected ttft_ms on first Delta: {usage_event}"
+    );
+
+    token.cancel();
+    handle.await.unwrap();
+
+    // Part B: Client TCP disconnect while blocked in pre-prefill admission
+    // cancels the job and drains active count cleanly via WakeCancelGuard.
+    let engine = FakeEngine::new();
+    engine.push_blocked_admission();
+    let (addr, token, handle) = spawn_server(engine.clone(), Limits::default()).await;
+
+    let mut client = connect(addr).await;
+    client
+        .write_all(post_bytes(&prose_body(), true).as_bytes())
+        .await
+        .unwrap();
+    // Wait until the engine job is actively pulled inside preflight_admission.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while engine.pulled() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "blocked admission job was never polled"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    drop(client);
+
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !engine.cancel_seen() || !engine.idle() {
+        assert!(
+            tokio::time::Instant::now() < cancel_deadline,
+            "disconnect during blocked admission did not cancel job in time (cancel_seen={}, idle={})",
+            engine.cancel_seen(),
+            engine.idle()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     token.cancel();
     handle.await.unwrap();
 }
@@ -2606,4 +2754,196 @@ async fn chat_completions_accepts_empty_tool_result() {
         token.cancel();
         handle.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn unknown_tool_call_and_duplicate_parameters_pass_through_in_json_and_sse() {
+    let unknown_block = "\n<tool_call>\n<function=unoffered_tool>\n<parameter=count>\n3\n</parameter>\n<parameter=city>\nlisbon\n</parameter>\n</function>\n</tool_call>\n";
+    let dup_block = "\n<tool_call>\n<function=weather>\n<parameter=city>\nporto\n</parameter>\n<parameter=city>\nlisbon\n</parameter>\n</function>\n</tool_call>\n";
+
+    // 1. Non-streaming unknown tool call passes through with best-effort JSON parsing.
+    let engine = FakeEngine::new();
+    engine.push_fixed(vec![
+        StreamEvent::Delta(unknown_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(5, 7),
+        },
+    ]);
+    // 2. Streaming SSE unknown tool call emits delta.tool_calls and finish_reason=tool_calls.
+    engine.push_fixed(vec![
+        StreamEvent::Delta(unknown_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(5, 7),
+        },
+    ]);
+    // 3. Duplicate parameters use last-value-wins instead of 500 malformed_tool_call.
+    engine.push_fixed(vec![
+        StreamEvent::Delta(dup_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(5, 6),
+        },
+    ]);
+
+    let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+    let body = prose_body().replacen("{", &format!("{{\"tools\": [{}],", weather_tool()), 1);
+
+    let (status, completion) = post_json(addr, &body).await;
+    assert_eq!(status, 200, "completion={completion}");
+    assert_eq!(completion["choices"][0]["finish_reason"], "tool_calls");
+    let call = &completion["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "unoffered_tool");
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["count"], 3);
+    assert_eq!(args["city"], "lisbon");
+
+    let mut stream = connect(addr).await;
+    stream
+        .write_all(post_bytes(&body, true).as_bytes())
+        .await
+        .unwrap();
+    let raw = read_until(&mut stream, "data: [DONE]\n\n").await;
+    let lines = data_lines(&raw);
+    let chunks: Vec<Value> = lines[..lines.len() - 1]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let carrying = chunks
+        .iter()
+        .find(|chunk| !chunk["choices"][0]["delta"]["tool_calls"].is_null())
+        .unwrap_or_else(|| panic!("missing tool_calls delta in SSE: {raw}"));
+    assert_eq!(
+        carrying["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+        "unoffered_tool"
+    );
+    assert_eq!(
+        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+
+    let (dup_status, dup_completion) = post_json(addr, &body).await;
+    assert_eq!(dup_status, 200, "dup_completion={dup_completion}");
+    assert_eq!(dup_completion["choices"][0]["finish_reason"], "tool_calls");
+    let dup_call = &dup_completion["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(dup_call["function"]["name"], "weather");
+    let dup_args: Value =
+        serde_json::from_str(dup_call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(dup_args["city"], "lisbon");
+
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_completions_normalizes_leading_and_mid_conversation_system_messages() {
+    let engine = FakeEngine::new();
+    engine.push_fixed(hello_events());
+    let (addr, token, handle) = spawn_server(engine.clone(), Limits::default()).await;
+
+    let req = json!({
+        "model": MODEL,
+        "enable_thinking": false,
+        "messages": [
+            {"role": "system", "content": "System A."},
+            {"role": "developer", "content": "Developer B."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "system", "content": "Mid reminder"},
+            {"role": "developer", "content": "Mid developer"},
+            {"role": "user", "content": "Go"}
+        ]
+    })
+    .to_string();
+
+    let (status, body) = post_json(addr, &req).await;
+    assert_eq!(status, 200, "body={body}");
+
+    let params = engine.last_params().expect("engine order submitted");
+    assert_eq!(params.messages.len(), 6);
+    assert_eq!(params.messages[0].role, Role::System);
+    let ContentPart::Text(sys_text) = &params.messages[0].content.parts()[0] else {
+        panic!("expected text part");
+    };
+    assert_eq!(sys_text.as_str(), "System A.\n\nDeveloper B.");
+    assert_eq!(params.messages[1].role, Role::User);
+    assert_eq!(params.messages[2].role, Role::Assistant);
+    assert_eq!(params.messages[3].role, Role::User);
+    assert_eq!(params.messages[4].role, Role::User);
+    assert_eq!(params.messages[5].role, Role::User);
+    assert!(params
+        .messages
+        .iter()
+        .skip(1)
+        .all(|msg| msg.role != Role::System));
+
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn named_tool_choice_preserves_declared_sibling_tool_schema_on_passthrough() {
+    let sibling_block = "\n<tool_call>\n<function=run_cmd>\n<parameter=cmd>\n123\n</parameter>\n</function>\n</tool_call>\n";
+    let engine = FakeEngine::new();
+    engine.push_fixed(vec![
+        StreamEvent::Delta(sibling_block.to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(14, 7),
+        },
+    ]);
+    let (addr, token, handle) = spawn_server(engine.clone(), Limits::default()).await;
+
+    let req = json!({
+        "model": MODEL,
+        "enable_thinking": false,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}}
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_cmd",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}}
+                    }
+                }
+            }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "weather"}},
+        "messages": [{"role": "user", "content": "run 123"}]
+    })
+    .to_string();
+
+    let (status, body) = post_json(addr, &req).await;
+    assert_eq!(status, 200, "body={body}");
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    let call = &body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "run_cmd");
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        args,
+        json!({"cmd": "123"}),
+        "declared string schema for sibling tool must prevent numeric coercion"
+    );
+
+    // Prompt rendering still receives only the named tool via filtered_tools().
+    let params = engine.last_params().expect("engine order submitted");
+    let offered_names: Vec<&str> = params.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(offered_names, vec!["weather"]);
+
+    token.cancel();
+    handle.await.unwrap();
 }

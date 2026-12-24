@@ -802,7 +802,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
         .stream_options
         .and_then(|opts| opts.include_usage)
         .unwrap_or(true);
-    let filtered_tools = request.filtered_tools();
+    let declared_tools = declared_tools_for_choice(&request.tools, &request.tool_choice);
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     // The template treats an unset thinking switch as enabled, and its
@@ -830,7 +830,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
         resolved.lease,
         params,
         pending_videos,
-        filtered_tools,
+        declared_tools,
         choice,
         starts_in_thinking,
         wants_stream,
@@ -838,7 +838,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
     .await
     {
         Ok(started) => started,
-        Err(error) => return error_response(&error),
+        Err(error) => return error.into_chat_response(),
     };
 
     let render = Render {
@@ -914,7 +914,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
     let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
     let estimated_input_tokens = request.estimated_input_tokens;
-    let filtered_tools = request.filtered_tools();
+    let declared_tools = declared_tools_for_choice(&request.tools, &request.tool_choice);
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     let starts_in_thinking = request_starts_in_thinking(&params);
@@ -938,7 +938,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
         resolved.lease,
         params,
         pending_videos,
-        filtered_tools,
+        declared_tools,
         choice,
         starts_in_thinking,
         wants_stream,
@@ -946,7 +946,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
     .await
     {
         Ok(started) => started,
-        Err(error) => return AnthropicError::from_api_error(&error).into_response(),
+        Err(error) => return error.into_messages_response(),
     };
 
     let id = anthropic::message_id();
@@ -1104,7 +1104,7 @@ async fn responses_handler(
     }
     let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
-    let filtered_tools = request.filtered_tools();
+    let declared_tools = declared_tools_for_choice(&request.tools, &request.tool_choice);
     let tool_namespaces = request.tool_namespaces.clone();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
@@ -1129,7 +1129,7 @@ async fn responses_handler(
         resolved.lease,
         params,
         pending_videos,
-        filtered_tools,
+        declared_tools,
         choice,
         starts_in_thinking,
         wants_stream,
@@ -1137,7 +1137,7 @@ async fn responses_handler(
     .await
     {
         Ok(started) => started,
-        Err(error) => return error_response(&error),
+        Err(error) => return error.into_responses_response(),
     };
 
     let id = responses::response_id();
@@ -2121,8 +2121,65 @@ async fn resolve_visual_references(
     Ok(())
 }
 
-/// Shared submission, visual preflight, and blocking producer spawn for every
-/// generation endpoint.
+fn declared_tools_for_choice(
+    tools: &[crate::engine::ToolSpec],
+    choice: &ResolvedToolChoice,
+) -> Vec<crate::engine::ToolSpec> {
+    if matches!(choice, ResolvedToolChoice::None) {
+        Vec::new()
+    } else {
+        tools.to_vec()
+    }
+}
+
+enum StartGenerationError {
+    Api(ApiError),
+    EngineClient {
+        kind: EngineErrorKind,
+        message: String,
+    },
+}
+
+impl StartGenerationError {
+    fn into_chat_response(self) -> Response {
+        match self {
+            Self::Api(error) => error_response(&error),
+            Self::EngineClient { kind, message } => error_response(&chat_failure_to_api_error(
+                Some(kind),
+                "internal_error",
+                message,
+            )),
+        }
+    }
+
+    fn into_messages_response(self) -> Response {
+        match self {
+            Self::Api(error) => AnthropicError::from_api_error(&error).into_response(),
+            Self::EngineClient { kind, message } => {
+                anthropic::failure_to_anthropic_error(Some(kind), "internal_error", message)
+                    .into_response()
+            }
+        }
+    }
+
+    fn into_responses_response(self) -> Response {
+        match self {
+            Self::Api(error) => error_response(&error),
+            Self::EngineClient { kind, message } => error_response(
+                &responses::failure_to_api_error(Some(kind), "internal_error", message),
+            ),
+        }
+    }
+}
+
+impl From<ApiError> for StartGenerationError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+/// Shared submission, pre-prefill admission preflight, and blocking producer
+/// spawn for every generation endpoint.
 #[allow(clippy::too_many_arguments)]
 async fn start_generation(
     shared: &Arc<Shared>,
@@ -2131,11 +2188,11 @@ async fn start_generation(
     lease: Option<Box<dyn Send + Sync>>,
     mut params: GenerateParams,
     pending_videos: Vec<PendingVideo>,
-    filtered_tools: Vec<crate::engine::ToolSpec>,
+    declared_tools: Vec<crate::engine::ToolSpec>,
     choice: ResolvedToolChoice,
     starts_in_thinking: bool,
     wants_stream: bool,
-) -> Result<(tokio::sync::mpsc::Receiver<StreamItem>, CancelToken), ApiError> {
+) -> Result<(tokio::sync::mpsc::Receiver<StreamItem>, CancelToken), StartGenerationError> {
     // The clock starts when the request reaches the handler, so the time to
     // first token is measured against the request rather than against the
     // engine's own admission.
@@ -2156,58 +2213,54 @@ async fn start_generation(
     // Resolve any remote `http(s)://` visual URLs into inline bytes at the
     // HTTP boundary before engine admission.
     resolve_visual_references(&mut params.messages, shared.blocks_private_image_urls()).await?;
-    // Visual requests get a synchronous preflight: the engine's admission
-    // can refuse a request before the first token, and a 400 with the
-    // engine's named limit and demand is the only way the client can
-    // downscale its input. A text request bypasses the preflight
-    // completely — its byte-path is unchanged.
-    let has_visual = params.messages.iter().any(|message| {
-        use crate::engine::ContentPart;
-        message
-            .content
-            .parts()
-            .iter()
-            .any(|part| matches!(part, ContentPart::Visual(_)))
-    });
 
     let ignore_eos = params.ignore_eos;
     let cancel: CancelToken = Arc::new(AtomicBool::new(false));
-    let submitted = {
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || engine.submit(params, cancel)).await
-    };
-    let job = match submitted {
-        Ok(Ok(job)) => job,
-        Ok(Err(Overloaded)) => return Err(ApiError::overloaded()),
+    let mut preflight_guard = WakeCancelGuard::register(Arc::clone(shared), Arc::clone(&cancel))?;
+    let submit_cancel = cancel.clone();
+    let preflight_cancel = cancel.clone();
+    let preflight_shared = Arc::clone(shared);
+    let preflight_timer = timer.clone();
+    let submitted = tokio::task::spawn_blocking(move || {
+        let job = engine
+            .submit(params, submit_cancel)
+            .map_err(|Overloaded| StartGenerationError::Api(ApiError::overloaded()))?;
+        // The wrapper marks the clock when the first sampled token arrives. It
+        // sits on the stream rather than on one code path, so pre-prefill
+        // admission preflight and the producer mark the same instant.
+        let mut job = TimedJob::new(job, preflight_timer);
+        preflight_admission(&mut job, &preflight_cancel, &preflight_shared)?;
+        Ok::<_, StartGenerationError>((job, lease))
+    })
+    .await;
+    let (mut job, lease) = match submitted {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(error)) => return Err(error),
         Err(join_error) => {
-            return Err(ApiError::internal(format!(
+            return Err(StartGenerationError::Api(ApiError::internal(format!(
                 "the engine task failed: {join_error}"
-            )));
+            ))));
         }
     };
-    // The wrapper marks the clock when the first sampled token arrives. It
-    // sits on the stream rather than on one code path, so the visual
-    // preflight and the producer mark the same instant.
-    let mut job = TimedJob::new(job, timer.clone());
 
-    if has_visual {
-        if let Some(preflight_error) = preflight_visual(&mut job, &cancel, shared) {
-            return Err(preflight_error);
-        }
-    }
-
+    preflight_guard.disarm();
+    drop(preflight_guard);
     let guard = ActiveGuard::register(shared.clone(), cancel.clone(), lease);
+    if shared.shutdown.load(Ordering::SeqCst) {
+        cancel.store(true, Ordering::SeqCst);
+        return Err(StartGenerationError::Api(ApiError::shutting_down()));
+    }
     let (sender, receiver) = tokio::sync::mpsc::channel::<StreamItem>(STREAM_BUFFER_EVENTS);
 
     if wants_stream && sender.send(StreamItem::Role).await.is_err() {
-        return Err(ApiError::internal(
+        return Err(StartGenerationError::Api(ApiError::internal(
             "the client stream closed before the first event".to_string(),
-        ));
+        )));
     }
 
-    let parse_tools = !filtered_tools.is_empty() && !matches!(choice, ResolvedToolChoice::None);
+    let parse_tools = !declared_tools.is_empty() && !matches!(choice, ResolvedToolChoice::None);
     let assembler = Assembler::new(
-        filtered_tools,
+        declared_tools,
         choice,
         parsers::parser_for_request(output_format, starts_in_thinking, parse_tools),
     );
@@ -2230,71 +2283,53 @@ async fn start_generation(
     Ok((receiver, cancel))
 }
 
-/// Synchronous preflight: pull the first event off the job and decide
-/// whether the visual request is rejected by admission. Returns
-/// `Some(response)` when a 400 / shutdown response must be sent now;
-/// `None` when the first event is in-band (a delta, a finish, an empty
-/// stream, or an error kind that is not a client fault) and the
-/// producer should proceed.
+/// Blocking pre-prefill admission preflight: pull the first event off the job
+/// and decide whether the request is rejected before HTTP 200 headers are
+/// flushed. Returns `Err(...)` when a 400 / shutdown response must be sent
+/// now; `Ok(())` when admission succeeded (`StreamEvent::Admitted`) or when an
+/// in-band event / server-side error should be replayed into `producer`.
 ///
-/// D4: no timeout. The wait is bounded only by `cancel` and `shutdown`.
-/// Slow admission turns into a slow TTFB; the only way to short-circuit
-/// it is a client disconnect, which `was_cancelled` already detects.
+/// No timeout: the wait is bounded only by `cancel` and `shutdown`.
 ///
-/// `kind: Cancelled` alone does **not** route the request to
-/// `shutting_down` (R2b F1 fix). The same principle is stated on the
-/// producer's mid-stream `Err` arm: the `Cancelled` variant from the
-/// engine does not necessarily mean the *client* cancelled — a closed
-/// driven stream or a stream that ended without a finish is also
-/// reported as `Cancelled` by the bridge. Only the cancel token (or a
-/// shutdown signal) carries the truth about the client, so the gate
-/// stays on `cancel || shutdown` alone. Without this, a client that
-/// gets a 503 from a 200-equivalent request would be told the server
-/// is shutting down when it is not.
-fn preflight_visual(job: &mut TimedJob, cancel: &CancelToken, shared: &Shared) -> Option<ApiError> {
+/// `kind: Cancelled` alone does **not** route the request to `shutting_down`.
+/// The `Cancelled` variant from the engine can also report an unexpected
+/// closed stream; only `cancel || shutdown` proves a client disconnect or
+/// server shutdown.
+fn preflight_admission(
+    job: &mut TimedJob,
+    cancel: &CancelToken,
+    shared: &Shared,
+) -> Result<(), StartGenerationError> {
     let first = job.next_event();
     match first {
+        Ok(Some(crate::engine::StreamEvent::Admitted)) => Ok(()),
         Ok(Some(crate::engine::StreamEvent::Delta(_)))
         | Ok(Some(crate::engine::StreamEvent::Finished { .. }))
         | Ok(None) => {
-            // Admission passed (or the engine finished before a delta);
-            // replay this event to the producer. The `first` is an
-            // `Ok(...)`; box it back up so the wrapper can replay it
-            // without losing the inner value.
+            // Backwards-compatible path for engines or test doubles that emit
+            // output directly without an explicit `Admitted` event.
             job_boxed_with_first(job, first);
-            None
+            Ok(())
         }
         Err(failure) => {
-            // Client-side cancel or server shutdown is the only thing
-            // that turns `kind: Cancelled` into a real cancel/shutdown
-            // response. Without the `cancel` / `shutdown` check, an
-            // engine that simply reports a closed stream (the
-            // `Driven` receiver going `Disconnected`, for example)
-            // would surface as a misleading 503.
             let client_cancelled =
                 cancel.load(Ordering::SeqCst) || shared.shutdown.load(Ordering::SeqCst);
             if matches!(failure.kind, EngineErrorKind::Cancelled) && client_cancelled {
-                return Some(ApiError::shutting_down());
+                return Err(StartGenerationError::Api(ApiError::shutting_down()));
             }
             match failure.kind {
                 EngineErrorKind::InvalidRequest
                 | EngineErrorKind::Unsupported
-                | EngineErrorKind::PromptTooLong => {
-                    // 400 with the engine's named message. The `param`
-                    // is `messages` because admission cannot point at
-                    // a specific request field; the engine's text
-                    // already names the limit and the demand (D5).
-                    Some(ApiError::invalid_value("messages", failure.message))
-                }
+                | EngineErrorKind::PromptTooLong => Err(StartGenerationError::EngineClient {
+                    kind: failure.kind,
+                    message: failure.message,
+                }),
                 // Cancelled (no client cancel / no shutdown), Device,
-                // NoCandidates, Tokenizer: the producer's mid-stream
-                // path is the right place for these, so replay the
-                // failure there. The end result is 500, emitted
-                // through the SSE / collected path rather than a
-                // synchronous 400.
+                // NoCandidates, Tokenizer: replay to producer so it flows
+                // through the 500 internal_error path.
                 _ => {
                     job_boxed_with_first(job, Err(failure));
-                    None
+                    Ok(())
                 }
             }
         }
@@ -2404,6 +2439,7 @@ fn producer(
             break ProducerEnd::Shutdown;
         }
         match job.next_event() {
+            Ok(Some(crate::engine::StreamEvent::Admitted)) => {}
             Ok(Some(crate::engine::StreamEvent::Delta(text))) => {
                 let events = match assembler.on_text(&text) {
                     Ok(events) => events,
@@ -2549,7 +2585,6 @@ fn send_event(sender: &tokio::sync::mpsc::Sender<StreamItem>, event: OutEvent) -
 fn tool_failure_item(failure: ToolError) -> StreamItem {
     let error = match failure {
         ToolError::Malformed(detail) => ApiError::malformed_tool_call(detail),
-        ToolError::UnknownTool(name) => ApiError::unknown_tool_call(name),
         ToolError::Unsatisfied { choice } => ApiError::tool_choice_unsatisfied(choice),
     };
     StreamItem::Failed {

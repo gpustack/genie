@@ -3272,6 +3272,7 @@ impl CloverResident {
                 return None;
             }
         };
+        job.mark_admitted();
 
         let remaining_ctx = self.info.context.saturating_sub(prompt_tokens.len());
         let requested_max = job.request.max_tokens.map(|m| m as usize);

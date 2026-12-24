@@ -2442,6 +2442,7 @@ impl Hy4FlashResident {
             });
             return None;
         }
+        job.mark_admitted();
 
         let multimodal = if let Some(mrope) = rendered.mrope {
             let visual_embeddings = match self.model.encode_images(&rendered.prepared_images) {
