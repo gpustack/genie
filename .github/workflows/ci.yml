@@ -96,10 +96,11 @@ jobs:
           cache-dependency-path: tools/convert/requirements-dev.txt
       - name: Install converter test dependencies
         run: python3 -m pip install -r tools/convert/requirements-dev.txt
-      - name: Run converter and benchmark harness tests
+      - name: Run converter, benchmark harness, and report toolkit tests
         run: |
           make test convert
           make test harness
+          make test report
 
   package:
     runs-on: macos-26

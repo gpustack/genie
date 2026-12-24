@@ -89,6 +89,13 @@ function test_harness() {
     --top-level-directory tools/bench
 }
 
+function test_report() {
+  genie::log::info "running report toolkit unit tests"
+  PYTHONPATH=tools/report python3 -m unittest discover \
+    --start-directory tools/report/tests \
+    --top-level-directory tools/report
+}
+
 genie::log::info "+++ TEST +++"
 case "${1:-}" in
   "")
@@ -103,8 +110,11 @@ case "${1:-}" in
   harness)
     test_harness
     ;;
+  report)
+    test_report
+    ;;
   *)
-    genie::log::fatal "unknown test target '${1}'; expected: [cpu|convert|harness]"
+    genie::log::fatal "unknown test target '${1}'; expected: [cpu|convert|harness|report]"
     ;;
 esac
 genie::log::info "--- TEST ---"

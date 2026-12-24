@@ -24,6 +24,7 @@ help:
 	#           - `make test cpu`, run device-free workspace tests.
 	#           - `make test convert`, run converter unit tests.
 	#           - `make test harness`, run benchmark harness unit tests.
+	#           - `make test report`, run external evaluation reporting toolkit unit tests.
 	#
 	#   * [dev] `make build`, build the release binary.
 	#           - `make build metallib`, rebuild the Metal kernel libraries.

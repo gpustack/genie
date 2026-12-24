@@ -42,6 +42,7 @@ Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [
 | `tools/verify` | [tools/verify](../../../tools/verify/) | Shipped Metal kernel correctness and `--negative-control` verification runner against embedded `.metallib` archives (`make verify`, `make verify negative-control`) |
 | `tools/convert` | [tools/convert](../../../tools/convert/) | Safetensors quantization/conversion, `--preserve-sensitive`, portable tokenizer/model-card packaging, and validation-gated HF Hub upload toolkit ([tools/convert/README.md](../../../tools/convert/README.md), [docs/convert.md](../../../docs/convert.md)) |
 | `tools/bench` | [tools/bench](../../../tools/bench/) | Cross-engine benchmark & time-bounded accuracy eval harness (`prefill`/`decode`/`cached`/`concurrent`/`multiturn`/`vision`/`agentx` + `seceval`/`humaneval`/`math500`/`aime2024`; [tools/bench/README.md](../../../tools/bench/README.md), [docs/bench.md](../../../docs/bench.md)) |
+| `tools/report` | [tools/report](../../../tools/report/) | Pure-stdlib external evaluation & leaderboard reporting toolkit (`sync`/`plan`/`run`/`summarize`/`submit`, PII & metadata audit gates; [tools/report/README.md](../../../tools/report/README.md), `make test report`) |
 
 ## Repository Skill Routing
 
@@ -53,6 +54,7 @@ Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [
 | Review a branch or pull-request diff (`Standards` + `Spec`) | [genie-code-review](../genie-code-review/SKILL.md) |
 | File a GitHub issue or open a pull request | [genie-issue-pr](../genie-issue-pr/SKILL.md) |
 | Run explicit-only SemVer2 release preflight, packaging, tagging, or publication | [genie-release](../genie-release/SKILL.md) |
+| Run explicit-only external evaluation reporting, bundle audit, and gated leaderboard upload | [genie-report](../genie-report/SKILL.md) |
 
 ## Contributor Invariants
 

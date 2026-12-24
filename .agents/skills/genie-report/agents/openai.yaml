@@ -1,0 +1,6 @@
+interface:
+  display_name: "Genie Report"
+  short_description: "Run explicit-only external eval reporting, bundle audit, and gated leaderboard upload"
+  default_prompt: "Sync current leaderboard evals, plan a clean Genie evaluation run, audit dry-run bundles, and prepare a gated upload summary."
+policy:
+  allow_implicit_invocation: false
