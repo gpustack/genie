@@ -28,6 +28,7 @@ from report.providers.darkmux import (
     resolve_hf_snapshot_dir,
     submit_runs,
     summarize_runs,
+    verify_served_model,
 )
 
 VALID_HASH = "c" * 64
@@ -191,6 +192,20 @@ class TestInertiaSync(unittest.TestCase):
             fetch_latest_fn=lambda: "5.13.2",
         )
         self.assertFalse(env_fresh["darkmux_outdated"])
+
+        # Unparsable non-SemVer version output normalizes to "" instead of leaking raw text.
+        def unparsable_runner(cmd, **_kwargs):
+            if cmd == ["darkmux", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="darkmux dev-build\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        env_unparsable = probe_local_environment(
+            [],
+            runner=unparsable_runner,
+            fetch_latest_fn=lambda: "5.14.0",
+        )
+        self.assertEqual(env_unparsable["darkmux_installed_version"], "")
+        self.assertIsNone(env_unparsable["darkmux_outdated"])
 
 
 class TestHfSnapshotResolution(unittest.TestCase):
@@ -371,6 +386,49 @@ class TestPlanAndRun(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_plan(empty_snap, hf_home=Path(tmp))
 
+            # Unmatched --target-engines warns instead of silently falling back.
+            from unittest import mock
+
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf:
+                build_plan(
+                    snapshot,
+                    model_specs=[
+                        {"model_id": "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic", "quant": "4bit-dynamic"}
+                    ],
+                    target_engines=["nonexistent-engine"],
+                    hf_home=Path(tmp),
+                    host_uma_gb=128.0,
+                    free_disk_gb=250.0,
+                )
+            self.assertIn("matched no eval rows", err_buf.getvalue())
+
+            # Family matching refuses aligning mismatched bit-width quant (e.g. 8bit vs 4bit).
+            mismatched_snap = SyncSnapshot.from_dict(snapshot.to_dict())
+            mismatched_snap.current_evals[0].rows[0].quant = "8bit"
+            mismatched_plan = build_plan(
+                mismatched_snap,
+                target_engines=["Genie"],
+                hf_home=Path(tmp),
+                host_uma_gb=128.0,
+                free_disk_gb=250.0,
+            )
+            self.assertEqual(mismatched_plan.models[0].support_status, "needs_mapping_or_bringup")
+            self.assertFalse(mismatched_plan.models[0].feasible)
+
+            # Empty 0-byte snapshot dir cannot silently pass UMA check.
+            empty_dir = Path(tmp) / "empty-snap"
+            empty_dir.mkdir()
+            empty_plan = build_plan(
+                snapshot,
+                model_specs=[{"model_id": str(empty_dir), "quant": "4bit"}],
+                eval_filter=["pepper-grinder"],
+                hf_home=Path(tmp),
+                host_uma_gb=128.0,
+                free_disk_gb=250.0,
+            )
+            self.assertFalse(empty_plan.models[0].feasible)
+            self.assertTrue(any("0 bytes" in n for n in empty_plan.models[0].notes))
+
     def test_run_dry_run_commands_and_zero_dropped_failed_runs(self) -> None:
         snapshot = parse_darkmux_leaderboard(parse_inertia_page(_make_inertia_html()))
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,6 +512,142 @@ class TestPlanAndRun(unittest.TestCase):
             )
             statuses = [r["status"] for r in live_manifest["runs"]]
             self.assertEqual(statuses, ["passed", "failed", "passed"])
+
+    def test_execute_plan_fails_fast_on_infeasible_models_and_persists_partial_runs(self) -> None:
+        from unittest import mock
+
+        snapshot = parse_darkmux_leaderboard(parse_inertia_page(_make_inertia_html()))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hub = root / "hub"
+            _create_fake_hf_snapshot(
+                hub, "gpustack", "Qwen4-35B-A3B-MLX-4bit-dynamic", "1234" * 10
+            )
+            # 1. Zero feasible models in non-dry-run mode raises RuntimeError.
+            infeasible_plan = build_plan(
+                snapshot,
+                model_specs=[
+                    {
+                        "model_id": "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                        "quant": "4bit-dynamic",
+                        "min_uma_gb": 512.0,
+                    }
+                ],
+                eval_filter=["pepper-grinder"],
+                hf_home=root,
+                host_uma_gb=64.0,
+                free_disk_gb=250.0,
+                genie_version="0.8.2",
+            )
+            with self.assertRaises(RuntimeError):
+                execute_plan(
+                    infeasible_plan,
+                    out_manifest=root / "none.json",
+                    dry_run=False,
+                )
+
+            # 2. Mid-plan failure (eval #2 readiness timeout) persists eval #1 runs
+            #    and redirects server stderr to a file (not subprocess.PIPE).
+            two_eval_plan = build_plan(
+                snapshot,
+                model_specs=[
+                    {
+                        "model_id": "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                        "quant": "4bit-dynamic",
+                    }
+                ],
+                eval_filter=["pepper-grinder", "salt-shaker"],
+                replicates=2,
+                cooldown_secs=0,
+                hf_home=root,
+                host_uma_gb=128.0,
+                free_disk_gb=250.0,
+                genie_version="0.8.2",
+            )
+
+            seen_stderr: list[object] = []
+            ready_calls = {"n": 0}
+            run_counter = {"n": 0}
+
+            def fake_runner(cmd, **_kwargs):
+                if cmd[:3] == ["darkmux", "lab", "run"]:
+                    run_counter["n"] += 1
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=f"run_id: run-ok-00{run_counter['n']}\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+            class FakeProc:
+                def terminate(self) -> None:
+                    return
+
+                def wait(self, timeout: int = 15) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    return
+
+            def spy_popen(cmd, **kwargs):
+                seen_stderr.append(kwargs.get("stderr"))
+                return FakeProc()
+
+            def flaky_ready(_h, _p, _t):
+                ready_calls["n"] += 1
+                return ready_calls["n"] == 1
+
+            partial_manifest = root / "partial-manifest.json"
+            with self.assertRaises(RuntimeError):
+                execute_plan(
+                    two_eval_plan,
+                    out_manifest=partial_manifest,
+                    dry_run=False,
+                    runner=fake_runner,
+                    popen_fn=spy_popen,
+                    sleep_fn=lambda _s: None,
+                    poll_ready_fn=flaky_ready,
+                    stream=io.StringIO(),
+                )
+
+            # Stderr was redirected to real file handles (never subprocess.PIPE) and closed.
+            self.assertEqual(len(seen_stderr), 2)
+            for fh in seen_stderr:
+                self.assertNotEqual(fh, subprocess.PIPE)
+                self.assertTrue(getattr(fh, "closed", False))
+
+            # Eval #1 runs were persisted on disk with aborted=True.
+            self.assertTrue(partial_manifest.is_file())
+            saved = json.loads(partial_manifest.read_text(encoding="utf-8"))
+            self.assertTrue(saved["aborted"])
+            self.assertEqual(len(saved["runs"]), 2)
+            self.assertEqual(saved["groups"][0]["run_ids"], ["run-ok-001", "run-ok-002"])
+
+            # 3. verify_served_model rejects stale server serving a different model ID.
+            class FakeResp:
+                status = 200
+
+                def __init__(self, body: str) -> None:
+                    self._body = body.encode("utf-8")
+
+                def read(self) -> bytes:
+                    return self._body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with mock.patch(
+                "urllib.request.urlopen",
+                return_value=FakeResp('{"data": [{"id": "wrong-model"}]}'),
+            ):
+                self.assertFalse(verify_served_model("127.0.0.1", 8000, "qwen4-35b-a3b"))
+
+            with mock.patch(
+                "urllib.request.urlopen",
+                return_value=FakeResp('{"data": [{"id": "qwen4-35b-a3b"}]}'),
+            ):
+                self.assertTrue(verify_served_model("127.0.0.1", 8000, "qwen4-35b-a3b"))
 
 
 class TestSummarizeAndSubmit(unittest.TestCase):
@@ -750,6 +944,40 @@ class TestSummarizeAndSubmit(unittest.TestCase):
             self.assertIn("audit: PASS", out_buf.getvalue())
             tsv = (out_dir / "summary.tsv").read_text(encoding="utf-8")
             self.assertIn("pepper-grinder\tmlx-community/Qwen3.8-27B-4bit\t4bit\tGenie\t0.8.0\t1\t1\t210.00\t95.50\t\t\t\tmlx-serve", tsv)
+
+            # Corrupted JSON bundle in --bundles-dir surfaces a failed audit cleanly.
+            (bundles_dir / "corrupted.json").write_text("{not valid json", encoding="utf-8")
+            with mock.patch("sys.stdout", new_callable=io.StringIO), mock.patch(
+                "sys.stderr", new_callable=io.StringIO
+            ) as err_buf:
+                rc_bad = report_cli.main(
+                    [
+                        "summarize",
+                        "--bundles-dir",
+                        str(bundles_dir),
+                        "--out-dir",
+                        str(root / "summary-bad"),
+                    ]
+                )
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("unreadable or invalid bundle corrupted.json", err_buf.getvalue())
+
+    def test_summarize_handles_missing_version_or_quant_as_failed_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest, snapshot, bundles_dir = self._setup_manifest_and_bundle(root)
+            manifest["genie_version"] = ""
+            manifest["groups"][0]["genie_version"] = ""
+
+            audits, _, all_passed = summarize_runs(
+                manifest,
+                snapshot=snapshot,
+                bundles_dir=bundles_dir,
+                out_dir=root / "summary-missing-ver",
+            )
+            self.assertFalse(all_passed)
+            self.assertFalse(audits[0].ok)
+            self.assertTrue(any("engine_version" in e for e in audits[0].errors))
 
 
 if __name__ == "__main__":

@@ -215,6 +215,41 @@ class TestBundleAudit(unittest.TestCase):
         self.assertEqual(result.quant, "4bit-dynamic")
         self.assertEqual(result.context_length, 262144)
 
+    def test_cli_allow_paths_permits_local_cli_echo_but_keeps_bundle_strict(self) -> None:
+        weights_path = "/Users/" + "alice/.cache/huggingface/hub/models--org--m/snapshots/abc"
+        out_path = "/Users/" + "alice/out/bundle.json"
+        bundle = _make_valid_bundle()
+        cli_out = f"Using --weights-dir {weights_path}\nWrote {out_path}\nnot reported: kvCacheDtype\n"
+
+        # Clean bundle + allowlisted local CLI paths passes.
+        ok_res = audit_bundle(
+            bundle,
+            expected_engine="Genie",
+            expected_backend="Metal",
+            expected_version="0.5.0",
+            expected_quant="4bit-dynamic",
+            cli_output=cli_out,
+            cli_allow_paths=(weights_path,),
+            bundle_path=out_path,
+        )
+        self.assertTrue(ok_res.ok, f"unexpected failure: {ok_res.pii_leaks} {ok_res.errors}")
+
+        # Same path leaked inside the uploaded bundle JSON MUST still fail.
+        leaked_bundle = _make_valid_bundle()
+        leaked_bundle["runs"][0]["notes"] = weights_path
+        bad_res = audit_bundle(
+            leaked_bundle,
+            expected_engine="Genie",
+            expected_backend="Metal",
+            expected_version="0.5.0",
+            expected_quant="4bit-dynamic",
+            cli_output=cli_out,
+            cli_allow_paths=(weights_path,),
+            bundle_path=out_path,
+        )
+        self.assertFalse(bad_res.ok)
+        self.assertTrue(any("home_path_macos" in leak for leak in bad_res.pii_leaks))
+
     def test_parse_not_reported_bulleted_output(self) -> None:
         cli_out = "Summary:\nnot reported:\n  - kvCacheDtype\n  - weightsHash\nDone\n"
         parsed = parse_not_reported_fields(cli_output=cli_out)

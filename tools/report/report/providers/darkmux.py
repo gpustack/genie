@@ -360,6 +360,8 @@ def probe_local_environment(
                     ev.checkout_matches = ev.local_commit.lower() == ev.commit_sha.lower()
 
     installed_dm_ver = parse_genie_version(dm_out) if (dm_ok and dm_rc == 0) else ""
+    if parse_semver_tuple(installed_dm_ver) is None:
+        installed_dm_ver = ""
     latest_fn = fetch_latest_fn or fetch_latest_darkmux_version
     latest_dm_ver = latest_fn() or ""
     dm_outdated = (
@@ -646,18 +648,44 @@ def read_checkpoint_model_type(weights_dir: Path) -> str | None:
     return None
 
 
+def _quant_bit_family(quant: str) -> str | None:
+    """Extract base bit-width/dtype family (e.g. `4bit`, `8bit`, `bf16`, `fp16`)."""
+    lower = (quant or "").strip().lower()
+    m = re.search(r"(?:^|[^0-9])([2-8])bit", lower)
+    if m:
+        return f"{m.group(1)}bit"
+    m_q = re.match(r"^i?q([2-8])(?:_|$)", lower)
+    if m_q:
+        return f"{m_q.group(1)}bit"
+    for token in ("bf16", "fp16", "fp8", "int4", "int8"):
+        if token in lower:
+            return "4bit" if token == "int4" else ("8bit" if token == "int8" else token)
+    return None
+
+
 def _find_cached_hf_repo_by_family(
     label: str,
     *,
+    desired_quant: str | None = None,
     hf_home: Path | None = None,
 ) -> tuple[str, Path, str] | None:
-    """Best-effort match from a leaderboard model label to a locally cached HF repo."""
+    """Best-effort match from a leaderboard model label to a locally cached HF repo.
+
+    Prefers exact quant matches and refuses aligning across incompatible
+    bit-width families (e.g. an 8bit leaderboard row to a 4bit local checkpoint).
+    """
     target_key = _normalize_model_key(label)
     if not target_key:
         return None
     hub_root = resolve_hf_hub_root(hf_home)
     if not hub_root.is_dir():
         return None
+
+    desired_norm = (desired_quant or "").strip().lower()
+    desired_family = _quant_bit_family(desired_norm) if desired_norm else None
+    exact_matches: list[tuple[str, Path, str]] = []
+    family_matches: list[tuple[str, Path, str]] = []
+
     for child in sorted(hub_root.iterdir()):
         if not child.is_dir() or not child.name.startswith("models--"):
             continue
@@ -670,9 +698,23 @@ def _find_cached_hf_repo_by_family(
             continue
         try:
             snap_dir, rev = _pick_snapshot_under_repo_dir(child)
-            return repo_id, snap_dir, rev
         except FileNotFoundError:
             continue
+
+        cached_quant = _infer_quant_from_name(repo_id).lower()
+        cached_family = _quant_bit_family(cached_quant)
+        if desired_family and cached_family and desired_family != cached_family:
+            # Refuse silently aligning mismatched bit-widths (e.g. 8bit vs 4bit).
+            continue
+        if desired_norm and cached_quant == desired_norm:
+            exact_matches.append((repo_id, snap_dir, rev))
+        else:
+            family_matches.append((repo_id, snap_dir, rev))
+
+    if exact_matches:
+        return exact_matches[0]
+    if family_matches:
+        return family_matches[0]
     return None
 
 
@@ -753,6 +795,12 @@ def build_plan(
         ]
         if matched_evals:
             selected_evals = matched_evals
+        else:
+            print(
+                f"WARNING: --target-engines {sorted(engine_set)} matched no eval rows "
+                "in snapshot; falling back to all current evals",
+                file=sys.stderr,
+            )
 
     if eval_filter:
         wanted = {e.strip() for e in eval_filter if e.strip()}
@@ -825,7 +873,9 @@ def build_plan(
             cached_ok = True
         except (FileNotFoundError, ValueError) as exc:
             family_match = (
-                _find_cached_hf_repo_by_family(raw_model_id, hf_home=hf_home)
+                _find_cached_hf_repo_by_family(
+                    raw_model_id, desired_quant=quant, hf_home=hf_home
+                )
                 if source == "leaderboard"
                 else None
             )
@@ -835,10 +885,17 @@ def build_plan(
                 weights_dir = str(snap_dir)
                 weights_bytes = dir_size_bytes(snap_dir)
                 cached_ok = True
+                cached_quant = _infer_quant_from_name(matched_repo)
                 if matched_repo != raw_model_id:
                     notes.append(
                         f"aligned leaderboard label {raw_model_id!r} to local HF cache {matched_repo!r}"
                     )
+                if cached_quant != "unknown" and cached_quant.lower() != quant.lower():
+                    notes.append(
+                        f"leaderboard quant {quant!r} differs from cached checkpoint "
+                        f"quant {cached_quant!r}; using cached quant {cached_quant!r}"
+                    )
+                    quant = cached_quant
             else:
                 notes.append(str(exc))
 
@@ -858,11 +915,18 @@ def build_plan(
                 )
 
         # Derive UMA/disk needs from actual checkpoint byte size unless explicitly overridden.
+        empty_checkpoint = False
         if "min_uma_gb" in spec and spec["min_uma_gb"] is not None:
             min_uma = float(spec["min_uma_gb"])
         elif weights_bytes:
             weights_gib = weights_bytes / float(1024**3)
             min_uma = round(max(weights_gib * 1.25 + 4.0, 8.0), 1)
+        elif cached_ok:
+            min_uma = 0.0
+            empty_checkpoint = True
+            notes.append(
+                "cached checkpoint size is 0 bytes (empty or unreadable); UMA check cannot be verified"
+            )
         else:
             min_uma = 0.0
 
@@ -896,6 +960,8 @@ def build_plan(
 
         if not arch_supported:
             support_status = "bringup_candidate"
+        elif empty_checkpoint:
+            support_status = "needs_mapping_or_bringup"
         elif not cached_ok:
             if "/" in raw_model_id and not _GGUF_OR_CUSTOM_QUANT_RE.match(quant):
                 support_status = "needs_download"
@@ -910,7 +976,7 @@ def build_plan(
         else:
             support_status = "ready"
 
-        feasible = cached_ok and arch_supported and fits_uma and fits_disk
+        feasible = cached_ok and not empty_checkpoint and arch_supported and fits_uma and fits_disk
         candidate = ModelCandidate(
             model_id=resolved_model_id,
             served_model_name=served_name,
@@ -943,7 +1009,13 @@ def build_plan(
         # Deduplicate leaderboard labels that resolve to the same local checkpoint.
         if source == "leaderboard" and weights_dir:
             existing = next(
-                (c for c in candidates if c.weights_dir == weights_dir and c.drafter == candidate.drafter),
+                (
+                    c
+                    for c in candidates
+                    if c.source == "leaderboard"
+                    and c.weights_dir == weights_dir
+                    and c.drafter == candidate.drafter
+                ),
                 None,
             )
             if existing is not None:
@@ -1103,23 +1175,61 @@ def extract_run_id(output: str, fallback: str) -> str:
     return fallback
 
 
+def verify_served_model(
+    host: str,
+    port: int,
+    expected_model: str,
+    *,
+    timeout_secs: float = 5.0,
+) -> bool:
+    """Return True when `/v1/models` returns HTTP 200 listing `expected_model`."""
+    url = f"http://{host}:{port}/v1/models"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_secs) as resp:
+            if resp.status != 200:
+                return False
+            raw = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return False
+    served_ids = {
+        str(item.get("id"))
+        for item in data
+        if isinstance(item, dict) and item.get("id") is not None
+    }
+    return expected_model in served_ids
+
+
 def wait_for_models_ready(
     host: str,
     port: int,
     *,
     timeout_secs: int = 300,
     poll_interval_secs: float = 1.0,
+    expected_model: str | None = None,
 ) -> bool:
-    """Poll `http://<host>:<port>/v1/models` until HTTP 200 or timeout."""
+    """Poll `http://<host>:<port>/v1/models` until ready (and matching model if set)."""
     url = f"http://{host}:{port}/v1/models"
     deadline = time.monotonic() + timeout_secs
     while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                if resp.status == 200:
-                    return True
-        except (urllib.error.URLError, TimeoutError, OSError):
-            pass
+        if expected_model:
+            if verify_served_model(host, port, expected_model, timeout_secs=5.0):
+                return True
+        else:
+            try:
+                with urllib.request.urlopen(url, timeout=5) as resp:
+                    if resp.status == 200:
+                        return True
+            except (urllib.error.URLError, TimeoutError, OSError):
+                pass
         time.sleep(poll_interval_secs)
     return False
 
@@ -1134,145 +1244,101 @@ def execute_plan(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     sleep_fn: Callable[[float], None] = time.sleep,
-    poll_ready_fn: Callable[[str, int, int], bool] | None = None,
+    poll_ready_fn: Callable[..., bool] | None = None,
     stream: Any = None,
 ) -> dict[str, Any]:
-    """Execute a RunPlan sequentially, recording EVERY run ID (pass and fail)."""
+    """Execute a RunPlan sequentially, persisting EVERY run ID incrementally."""
     out = stream or sys.stdout
-    ready_fn = poll_ready_fn or (
-        lambda h, p, t: wait_for_models_ready(h, p, timeout_secs=t)
-    )
 
     records: list[RunRecord] = []
     groups: list[dict[str, Any]] = []
     planned_commands: list[list[str]] = []
 
     active_models = [m for m in plan.models if m.feasible]
-    if dry_run and not active_models:
-        active_models = list(plan.models)
-
-    for model in active_models:
-        if not model.weights_dir:
-            raise ValueError(
-                f"model {model.model_id!r} cannot run without a resolved weights_dir"
+    if not active_models:
+        if dry_run:
+            active_models = list(plan.models)
+        else:
+            infeasible = ", ".join(m.model_id for m in plan.models) or "(none)"
+            raise RuntimeError(
+                f"no feasible models to execute (infeasible: {infeasible}); "
+                f"re-run `plan` after resolving cache/disk/UMA/architecture constraints"
             )
-        serve_cmd = build_serve_command(
-            model, host=plan.serve_host, port=plan.serve_port
+
+    def _build_manifest_payload(
+        *,
+        aborted: bool = False,
+        abort_reason: str | None = None,
+        extra_group: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        all_groups = list(groups)
+        if extra_group is not None and extra_group.get("run_ids"):
+            all_groups.append(extra_group)
+        payload: dict[str, Any] = {
+            "provider": plan.provider,
+            "site_url": plan.site_url,
+            "machine": plan.machine,
+            "genie_version": plan.genie_version,
+            "dry_run": dry_run,
+            "aborted": aborted,
+            "cooldown_secs": plan.cooldown_secs,
+            "clear_cache": plan.clear_cache,
+            "groups": all_groups,
+            "runs": [r.to_dict() for r in records],
+            "commands": planned_commands,
+        }
+        if abort_reason:
+            payload["abort_reason"] = abort_reason
+        return payload
+
+    def _persist_manifest(
+        *,
+        aborted: bool = False,
+        abort_reason: str | None = None,
+        extra_group: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload = _build_manifest_payload(
+            aborted=aborted, abort_reason=abort_reason, extra_group=extra_group
         )
+        out_manifest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_manifest.with_suffix(out_manifest.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, out_manifest)
+        return payload
 
-        for eval_slug in plan.evals:
-            workloads = plan.eval_workloads.get(eval_slug) or [eval_slug]
-            transition_cmds = build_transition_commands(clear_cache=plan.clear_cache)
-
-            for tcmd in transition_cmds:
-                planned_commands.append(tcmd)
-                if dry_run:
-                    print(f"[dry-run] {shlex.join(tcmd)}", file=out)
-                else:
-                    runner(tcmd, capture_output=True, text=True, check=False)
-
-            if plan.cooldown_secs > 0:
-                if dry_run:
-                    print(f"[dry-run] cooldown {plan.cooldown_secs}s", file=out)
-                else:
-                    sleep_fn(float(plan.cooldown_secs))
-
-            planned_commands.append(serve_cmd)
-            server_proc = None
-            if dry_run:
-                print(f"[dry-run] {shlex.join(serve_cmd)}", file=out)
-                print(
-                    f"[dry-run] wait http://{plan.serve_host}:{plan.serve_port}/v1/models",
-                    file=out,
+    current_group: dict[str, Any] | None = None
+    try:
+        for model in active_models:
+            if not model.weights_dir:
+                raise ValueError(
+                    f"model {model.model_id!r} cannot run without a resolved weights_dir"
                 )
-            else:
-                server_proc = popen_fn(
-                    serve_cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                ready = ready_fn(plan.serve_host, plan.serve_port, ready_timeout_secs)
-                if not ready:
-                    server_proc.terminate()
-                    runner(["genie", "stop"], capture_output=True, text=True, check=False)
-                    raise RuntimeError(
-                        f"genie serve failed to become ready on "
-                        f"http://{plan.serve_host}:{plan.serve_port}/v1/models"
-                    )
+            serve_cmd = build_serve_command(
+                model, host=plan.serve_host, port=plan.serve_port
+            )
 
-            group_run_ids: list[str] = []
-            try:
-                for workload in workloads:
-                    lab_cmd = build_lab_run_command(workload, profile=profile, repeat=1)
-                    for rep_idx in range(1, plan.replicates + 1):
-                        planned_commands.append(lab_cmd)
-                        fallback_id = (
-                            f"dryrun-{model.served_model_name}-{workload}-r{rep_idx}"
-                            if dry_run
-                            else f"unparsed-{model.served_model_name}-{workload}-r{rep_idx}"
-                        )
-                        if dry_run:
-                            print(
-                                f"[dry-run] {shlex.join(lab_cmd)}  # replicate {rep_idx}/{plan.replicates}",
-                                file=out,
-                            )
-                            run_id = fallback_id
-                            status = "dry_run"
-                            rc = 0
-                            notes = "dry-run placeholder"
-                        else:
-                            proc = runner(
-                                lab_cmd,
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                            )
-                            combined = "\n".join(
-                                part for part in (proc.stdout, proc.stderr) if part
-                            )
-                            run_id = extract_run_id(combined, fallback_id)
-                            rc = proc.returncode
-                            status = "passed" if rc == 0 else "failed"
-                            notes = "" if rc == 0 else f"nonzero exit code {rc}"
+            for eval_slug in plan.evals:
+                workloads = plan.eval_workloads.get(eval_slug) or [eval_slug]
+                transition_cmds = build_transition_commands(clear_cache=plan.clear_cache)
 
-                        # Hard rule: record EVERY formal run ID (both pass and fail).
-                        group_run_ids.append(run_id)
-                        records.append(
-                            RunRecord(
-                                model_id=model.model_id,
-                                served_model_name=model.served_model_name,
-                                eval_slug=eval_slug,
-                                workload=workload,
-                                replicate_index=rep_idx,
-                                run_id=run_id,
-                                status=status,
-                                exit_code=rc,
-                                weights_dir=model.weights_dir,
-                                quant=model.quant,
-                                genie_version=plan.genie_version,
-                                drafter=model.drafter,
-                                drafter_revision=model.drafter_revision,
-                                command=list(lab_cmd),
-                                notes=notes,
-                            )
-                        )
-            finally:
-                stop_cmd = ["genie", "stop"]
-                planned_commands.append(stop_cmd)
-                if dry_run:
-                    print(f"[dry-run] {shlex.join(stop_cmd)}", file=out)
-                else:
-                    if server_proc is not None:
-                        server_proc.terminate()
-                        try:
-                            server_proc.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
-                            server_proc.kill()
-                    runner(stop_cmd, capture_output=True, text=True, check=False)
+                for tcmd in transition_cmds:
+                    planned_commands.append(tcmd)
+                    if dry_run:
+                        print(f"[dry-run] {shlex.join(tcmd)}", file=out)
+                    else:
+                        runner(tcmd, capture_output=True, text=True, check=False)
 
-            groups.append(
-                {
+                if plan.cooldown_secs > 0:
+                    if dry_run:
+                        print(f"[dry-run] cooldown {plan.cooldown_secs}s", file=out)
+                    else:
+                        sleep_fn(float(plan.cooldown_secs))
+
+                planned_commands.append(serve_cmd)
+                server_proc = None
+                serve_log_fh = None
+                group_run_ids: list[str] = []
+                current_group = {
                     "model_id": model.model_id,
                     "served_model_name": model.served_model_name,
                     "eval_slug": eval_slug,
@@ -1283,23 +1349,132 @@ def execute_plan(
                     "drafter_revision": model.drafter_revision,
                     "genie_version": plan.genie_version,
                 }
-            )
 
-    manifest = {
-        "provider": plan.provider,
-        "site_url": plan.site_url,
-        "machine": plan.machine,
-        "genie_version": plan.genie_version,
-        "dry_run": dry_run,
-        "cooldown_secs": plan.cooldown_secs,
-        "clear_cache": plan.clear_cache,
-        "groups": groups,
-        "runs": [r.to_dict() for r in records],
-        "commands": planned_commands,
-    }
-    out_manifest.parent.mkdir(parents=True, exist_ok=True)
-    out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return manifest
+                try:
+                    if dry_run:
+                        print(f"[dry-run] {shlex.join(serve_cmd)}", file=out)
+                        print(
+                            f"[dry-run] wait http://{plan.serve_host}:{plan.serve_port}/v1/models "
+                            f"(model={model.served_model_name})",
+                            file=out,
+                        )
+                    else:
+                        logs_dir = out_manifest.parent / "logs"
+                        logs_dir.mkdir(parents=True, exist_ok=True)
+                        serve_log_path = logs_dir / (
+                            f"{_safe_filename(model.served_model_name)}__{_safe_filename(eval_slug)}.serve.log"
+                        )
+                        # Redirect stderr to a log file instead of PIPE to prevent 64 KiB pipe deadlocks.
+                        serve_log_fh = serve_log_path.open("ab")
+                        server_proc = popen_fn(
+                            serve_cmd,
+                            stdout=subprocess.DEVNULL,
+                            stderr=serve_log_fh,
+                        )
+                        if poll_ready_fn is not None:
+                            ready = poll_ready_fn(
+                                plan.serve_host, plan.serve_port, ready_timeout_secs
+                            )
+                        else:
+                            ready = wait_for_models_ready(
+                                plan.serve_host,
+                                plan.serve_port,
+                                timeout_secs=ready_timeout_secs,
+                                expected_model=model.served_model_name,
+                            )
+                        if not ready:
+                            raise RuntimeError(
+                                f"genie serve failed to become ready with model "
+                                f"{model.served_model_name!r} on "
+                                f"http://{plan.serve_host}:{plan.serve_port}/v1/models "
+                                f"(see {serve_log_path})"
+                            )
+
+                    for workload in workloads:
+                        lab_cmd = build_lab_run_command(workload, profile=profile, repeat=1)
+                        for rep_idx in range(1, plan.replicates + 1):
+                            planned_commands.append(lab_cmd)
+                            fallback_id = (
+                                f"dryrun-{model.served_model_name}-{workload}-r{rep_idx}"
+                                if dry_run
+                                else f"unparsed-{model.served_model_name}-{workload}-r{rep_idx}"
+                            )
+                            if dry_run:
+                                print(
+                                    f"[dry-run] {shlex.join(lab_cmd)}  # replicate {rep_idx}/{plan.replicates}",
+                                    file=out,
+                                )
+                                run_id = fallback_id
+                                status = "dry_run"
+                                rc = 0
+                                notes = "dry-run placeholder"
+                            else:
+                                proc = runner(
+                                    lab_cmd,
+                                    capture_output=True,
+                                    text=True,
+                                    check=False,
+                                )
+                                combined = "\n".join(
+                                    part for part in (proc.stdout, proc.stderr) if part
+                                )
+                                run_id = extract_run_id(combined, fallback_id)
+                                rc = proc.returncode
+                                status = "passed" if rc == 0 else "failed"
+                                notes = "" if rc == 0 else f"nonzero exit code {rc}"
+
+                            # Hard rule: record EVERY formal run ID (both pass and fail)
+                            # and persist incrementally so a later failure never drops runs.
+                            group_run_ids.append(run_id)
+                            records.append(
+                                RunRecord(
+                                    model_id=model.model_id,
+                                    served_model_name=model.served_model_name,
+                                    eval_slug=eval_slug,
+                                    workload=workload,
+                                    replicate_index=rep_idx,
+                                    run_id=run_id,
+                                    status=status,
+                                    exit_code=rc,
+                                    weights_dir=model.weights_dir,
+                                    quant=model.quant,
+                                    genie_version=plan.genie_version,
+                                    drafter=model.drafter,
+                                    drafter_revision=model.drafter_revision,
+                                    command=list(lab_cmd),
+                                    notes=notes,
+                                )
+                            )
+                            if not dry_run:
+                                _persist_manifest(extra_group=current_group)
+                finally:
+                    stop_cmd = ["genie", "stop"]
+                    planned_commands.append(stop_cmd)
+                    if dry_run:
+                        print(f"[dry-run] {shlex.join(stop_cmd)}", file=out)
+                    else:
+                        if server_proc is not None:
+                            server_proc.terminate()
+                            try:
+                                server_proc.wait(timeout=15)
+                            except subprocess.TimeoutExpired:
+                                server_proc.kill()
+                        if serve_log_fh is not None:
+                            serve_log_fh.close()
+                        runner(stop_cmd, capture_output=True, text=True, check=False)
+
+                groups.append(current_group)
+                current_group = None
+    except Exception as exc:
+        if records or groups:
+            _persist_manifest(
+                aborted=True,
+                abort_reason=str(exc),
+                extra_group=current_group,
+            )
+        raise
+
+    return _persist_manifest(aborted=False)
 
 
 def build_submit_command(
@@ -1669,10 +1844,12 @@ def manifest_from_bundles_dir(
         served_name = _infer_served_name(bpath.stem)
         quant = cli_quant or ""
         engine_version = cli_version or ""
+        load_error: str | None = None
         try:
             data = json.loads(bpath.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
             data = {}
+            load_error = f"unreadable or invalid bundle {bpath.name}: {exc}"
 
         if isinstance(data, dict):
             fixture = data.get("fixture")
@@ -1693,20 +1870,21 @@ def manifest_from_bundles_dir(
                 if not engine_version and stack.get("engineVersion"):
                     engine_version = str(stack["engineVersion"])
 
-        groups.append(
-            {
-                "model_id": model_id,
-                "served_model_name": served_name,
-                "eval_slug": eval_slug,
-                "run_ids": [],
-                "weights_dir": "",
-                "quant": quant,
-                "drafter": getattr(args, "drafter", None),
-                "drafter_revision": getattr(args, "drafter_revision", None),
-                "genie_version": engine_version,
-                "bundle_path": str(bpath),
-            }
-        )
+        group_entry: dict[str, Any] = {
+            "model_id": model_id,
+            "served_model_name": served_name,
+            "eval_slug": eval_slug,
+            "run_ids": [],
+            "weights_dir": "",
+            "quant": quant,
+            "drafter": getattr(args, "drafter", None),
+            "drafter_revision": getattr(args, "drafter_revision", None),
+            "genie_version": engine_version,
+            "bundle_path": str(bpath),
+        }
+        if load_error:
+            group_entry["load_error"] = load_error
+        groups.append(group_entry)
 
     return {
         "provider": "darkmux",
@@ -1793,15 +1971,41 @@ def _audit_manifest_groups(
             grp.get("genie_version") or manifest.get("genie_version") or ""
         )
 
-        if run_ids and weights_dir:
-            live_cmd = build_submit_command(
-                run_ids,
-                weights_dir=weights_dir,
-                quant=quant,
-                engine_version=engine_version,
-                site_url=site_url,
-                dry_run=False,
+        if grp.get("load_error"):
+            audits.append(
+                BundleAudit(
+                    bundle_path=str(grp.get("bundle_path") or ""),
+                    eval_slug=eval_slug,
+                    model_id=model_id,
+                    ok=False,
+                    errors=[str(grp["load_error"])],
+                )
             )
+            bundle_payloads.append({})
+            continue
+
+        if run_ids and weights_dir:
+            try:
+                live_cmd = build_submit_command(
+                    run_ids,
+                    weights_dir=weights_dir,
+                    quant=quant,
+                    engine_version=engine_version,
+                    site_url=site_url,
+                    dry_run=False,
+                )
+            except ValueError as exc:
+                audits.append(
+                    BundleAudit(
+                        bundle_path=str(grp.get("bundle_path") or ""),
+                        eval_slug=eval_slug,
+                        model_id=model_id,
+                        ok=False,
+                        errors=[f"cannot build submit command: {exc}"],
+                    )
+                )
+                bundle_payloads.append({})
+                continue
             live_commands.append(live_cmd)
 
         bundle_path: Path
@@ -1849,15 +2053,28 @@ def _audit_manifest_groups(
             bundle_path = bundles_out / (
                 f"{_safe_filename(served_name)}__{_safe_filename(eval_slug)}.json"
             )
-            dry_cmd = build_submit_command(
-                run_ids,
-                weights_dir=weights_dir,
-                quant=quant,
-                engine_version=engine_version,
-                site_url=site_url,
-                dry_run=True,
-                out_bundle=str(bundle_path),
-            )
+            try:
+                dry_cmd = build_submit_command(
+                    run_ids,
+                    weights_dir=weights_dir,
+                    quant=quant,
+                    engine_version=engine_version,
+                    site_url=site_url,
+                    dry_run=True,
+                    out_bundle=str(bundle_path),
+                )
+            except ValueError as exc:
+                audits.append(
+                    BundleAudit(
+                        bundle_path=str(bundle_path),
+                        eval_slug=eval_slug,
+                        model_id=model_id,
+                        ok=False,
+                        errors=[f"cannot build dry-run submit command: {exc}"],
+                    )
+                )
+                bundle_payloads.append({})
+                continue
             ok_bin, rc, stdout_txt, stderr_txt = _run_capture(
                 dry_cmd, runner=runner, timeout=120
             )
@@ -1878,17 +2095,17 @@ def _audit_manifest_groups(
                 bundle_payloads.append({})
                 continue
 
-        raw_text = bundle_path.read_text(encoding="utf-8")
         try:
+            raw_text = bundle_path.read_text(encoding="utf-8")
             bundle_json = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             audits.append(
                 BundleAudit(
                     bundle_path=str(bundle_path),
                     eval_slug=eval_slug,
                     model_id=model_id,
                     ok=False,
-                    errors=[f"invalid JSON in bundle: {exc}"],
+                    errors=[f"invalid or unreadable bundle: {exc}"],
                 )
             )
             bundle_payloads.append({})
@@ -1902,6 +2119,7 @@ def _audit_manifest_groups(
             expected_quant=quant or None,
             raw_text=raw_text,
             cli_output=cli_output,
+            cli_allow_paths=(weights_dir,) if weights_dir else (),
             bundle_path=str(bundle_path),
             eval_slug=eval_slug,
             model_id=model_id,
@@ -2197,6 +2415,34 @@ def submit_runs(
     )
 
 
+def _warn_outdated_darkmux(
+    environment: dict[str, Any],
+    *,
+    context: str = "local",
+    stream: Any = None,
+) -> None:
+    """Emit a single clear warning when `environment` reports an outdated darkmux CLI."""
+    if environment.get("darkmux_outdated") is not True:
+        return
+    inst = environment.get("darkmux_installed_version", "unknown")
+    latest = environment.get("darkmux_latest_version", "unknown")
+    upgrade_cmd = environment.get("darkmux_upgrade_command", DARKMUX_UPGRADE_COMMAND)
+    out = stream or sys.stderr
+    if context == "snapshot":
+        print(
+            f"WARNING: snapshot was synced with outdated darkmux {inst} "
+            f"(latest: {latest}). Upgrade first (`{upgrade_cmd}`) and re-run sync "
+            f"before executing formal evals.",
+            file=out,
+        )
+    else:
+        print(
+            f"WARNING: local darkmux {inst} is older than latest release "
+            f"{latest}. Upgrade before running formal evals: {upgrade_cmd}",
+            file=out,
+        )
+
+
 class DarkmuxProvider(ReportProvider):
     """External evaluation & leaderboard reporting provider for evals.darkmux.com."""
 
@@ -2231,17 +2477,7 @@ class DarkmuxProvider(ReportProvider):
             snapshot.environment = probe_local_environment(
                 snapshot.current_evals, fixtures_dir=fixtures_dir
             )
-            if snapshot.environment.get("darkmux_outdated") is True:
-                inst = snapshot.environment.get("darkmux_installed_version", "unknown")
-                latest = snapshot.environment.get("darkmux_latest_version", "unknown")
-                upgrade_cmd = snapshot.environment.get(
-                    "darkmux_upgrade_command", DARKMUX_UPGRADE_COMMAND
-                )
-                print(
-                    f"WARNING: local darkmux {inst} is older than latest release "
-                    f"{latest}. Upgrade before running formal evals: {upgrade_cmd}",
-                    file=sys.stderr,
-                )
+            _warn_outdated_darkmux(snapshot.environment, context="local")
 
         out_path = getattr(args, "out", None)
         payload = json.dumps(snapshot.to_dict(), indent=2) + "\n"
@@ -2316,18 +2552,7 @@ class DarkmuxProvider(ReportProvider):
             drafter=getattr(args, "drafter", None),
         )
 
-        if snapshot.environment.get("darkmux_outdated") is True:
-            inst = snapshot.environment.get("darkmux_installed_version", "unknown")
-            latest = snapshot.environment.get("darkmux_latest_version", "unknown")
-            upgrade_cmd = snapshot.environment.get(
-                "darkmux_upgrade_command", DARKMUX_UPGRADE_COMMAND
-            )
-            print(
-                f"WARNING: snapshot was synced with outdated darkmux {inst} "
-                f"(latest: {latest}). Upgrade first (`{upgrade_cmd}`) and re-run sync "
-                f"before executing formal evals.",
-                file=sys.stderr,
-            )
+        _warn_outdated_darkmux(snapshot.environment, context="snapshot")
 
         out_path = getattr(args, "out", None)
         if out_path:

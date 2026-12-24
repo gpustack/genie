@@ -46,17 +46,28 @@ _NOT_REPORTED_LINE_RE = re.compile(
 )
 
 
-def scan_bundle_for_leaks(raw_text: str) -> list[str]:
-    """Scan raw bundle text for home paths, emails, tokens, and local .claude paths.
+def scan_bundle_for_leaks(
+    raw_text: str,
+    *,
+    allow_paths: tuple[str, ...] = (),
+) -> list[str]:
+    """Scan raw text for home paths, emails, tokens, and local .claude paths.
 
-    Returns a list of finding descriptions (empty when clean). Never echoes
-    secret values verbatim in the returned descriptions.
+    `allow_paths` may be supplied ONLY for non-uploaded local CLI output (such
+    as `--weights-dir` or `--out` echoed by a dry-run command), never for
+    uploaded bundle JSON payloads. Returns a list of finding descriptions
+    (empty when clean) without echoing secret values verbatim.
     """
     findings: list[str] = []
     if not raw_text:
         return findings
 
-    for line_no, line in enumerate(raw_text.splitlines(), start=1):
+    cleaned = raw_text
+    for allowed in allow_paths:
+        if allowed:
+            cleaned = cleaned.replace(allowed, "<allowed_local_path>")
+
+    for line_no, line in enumerate(cleaned.splitlines(), start=1):
         for kind, pattern in _LEAK_PATTERNS:
             if pattern.search(line):
                 findings.append(f"{kind} detected on line {line_no}")
@@ -153,6 +164,7 @@ def audit_bundle(
     expected_weights_hash: str | None = None,
     raw_text: str | None = None,
     cli_output: str | None = None,
+    cli_allow_paths: tuple[str, ...] = (),
     bundle_path: str = "",
     eval_slug: str = "",
     model_id: str = "",
@@ -169,10 +181,12 @@ def audit_bundle(
             errors=["bundle_json must be a JSON object"],
         )
 
+    # Uploaded bundle JSON is ALWAYS scanned strictly with zero allowlisted paths.
     serialized = raw_text if raw_text is not None else json.dumps(bundle_json, sort_keys=True)
     pii_leaks = scan_bundle_for_leaks(serialized)
     if cli_output:
-        cli_leaks = scan_bundle_for_leaks(cli_output)
+        allow = tuple(p for p in (*cli_allow_paths, bundle_path) if p)
+        cli_leaks = scan_bundle_for_leaks(cli_output, allow_paths=allow)
         for leak in cli_leaks:
             pii_leaks.append(f"cli_output: {leak}")
 
