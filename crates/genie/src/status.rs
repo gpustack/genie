@@ -717,7 +717,7 @@ pub(crate) fn discover_active_control_socket(
     let processes = query_processes();
     let foreground_procs: Vec<&ProcessMetrics> = processes
         .iter()
-        .filter(|p| p.pid != self_pid && is_genie_serve_command(&p.command))
+        .filter(|p| is_live_genie_serve_process(p, self_pid))
         .collect();
     let has_live_service = has_running_launchd || !foreground_procs.is_empty();
 
@@ -742,6 +742,22 @@ pub(crate) fn discover_active_control_socket(
     let active_registry = resolve_active_registry(has_running_launchd, plist_registry, fg_registry);
 
     (socket, has_live_service, active_registry)
+}
+
+/// Returns `false` for zombie (`Z`) or exiting (`E`) processes reported by
+/// `ps -axo ... state=...`.
+fn is_live_process_state(state: &str) -> bool {
+    let trimmed = state.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !trimmed.starts_with('Z') && !trimmed.contains('E')
+}
+
+fn is_live_genie_serve_process(proc: &ProcessMetrics, self_pid: u32) -> bool {
+    proc.pid != self_pid
+        && is_live_process_state(&proc.state)
+        && is_genie_serve_command(&proc.command)
 }
 
 fn is_genie_serve_command(command: &str) -> bool {
@@ -839,10 +855,9 @@ pub fn collect_status_with(control_socket: Option<&Path>) -> Result<GenieStatusS
     let standalone_procs: Vec<&ProcessMetrics> = processes
         .iter()
         .filter(|proc| {
-            proc.pid != self_pid
+            is_live_genie_serve_process(proc, self_pid)
                 && !launchd_pids.contains(&proc.pid)
                 && !launchd_pids.contains(&proc.ppid)
-                && is_genie_serve_command(&proc.command)
         })
         .collect();
     let standalone_pids: Vec<u32> = standalone_procs.iter().map(|p| p.pid).collect();
@@ -1789,15 +1804,67 @@ pub fn format_status_report(
     lines.join("\n")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalOutcome {
+    Signaled,
+    NoSuchProcess,
+    Failed,
+}
+
+fn classify_kill_output(success: bool, stderr: &str) -> SignalOutcome {
+    if success {
+        SignalOutcome::Signaled
+    } else if stderr.to_ascii_lowercase().contains("no such process") {
+        SignalOutcome::NoSuchProcess
+    } else {
+        SignalOutcome::Failed
+    }
+}
+
+fn send_sigterm(pid: u32) -> (SignalOutcome, String) {
+    match Command::new("/bin/kill")
+        .args(["-TERM", &pid.to_string()])
+        .output()
+    {
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            (
+                classify_kill_output(output.status.success(), &stderr),
+                stderr,
+            )
+        }
+        Err(err) => (SignalOutcome::Failed, err.to_string()),
+    }
+}
+
 /// Gracefully stop any standalone `genie serve` processes (not owned by `launchd`)
 /// via `SIGTERM` and wait until they exit. Returns the number of stopped top-level
 /// servers, or an error if any `genie serve` process failed to exit in time.
 pub fn stop_standalone_serve_processes() -> Result<usize, String> {
-    let self_pid = std::process::id();
-    let procs = query_processes();
+    stop_standalone_serve_processes_with(
+        std::process::id(),
+        query_processes,
+        send_sigterm,
+        Duration::from_secs(5),
+        Duration::from_millis(100),
+    )
+}
+
+fn stop_standalone_serve_processes_with<Q, S>(
+    self_pid: u32,
+    mut query_fn: Q,
+    mut signal_fn: S,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<usize, String>
+where
+    Q: FnMut() -> Vec<ProcessMetrics>,
+    S: FnMut(u32) -> (SignalOutcome, String),
+{
+    let procs = query_fn();
     let all_serve: Vec<&ProcessMetrics> = procs
         .iter()
-        .filter(|p| p.pid != self_pid && is_genie_serve_command(&p.command))
+        .filter(|p| is_live_genie_serve_process(p, self_pid))
         .collect();
     if all_serve.is_empty() {
         return Ok(0);
@@ -1809,43 +1876,79 @@ pub fn stop_standalone_serve_processes() -> Result<usize, String> {
         .filter(|p| !all_pids.contains(&p.ppid))
         .map(|p| p.pid)
         .collect();
-    let stopped_count = roots.len().max(1);
+    let mut signaled_roots = std::collections::HashSet::new();
+    let mut signaled_orphans = std::collections::HashSet::new();
+    let mut signal_errors = Vec::new();
 
     for &pid in &roots {
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+        match signal_fn(pid) {
+            (SignalOutcome::Signaled, _) => {
+                signaled_roots.insert(pid);
+            }
+            (SignalOutcome::NoSuchProcess, _) => {}
+            (SignalOutcome::Failed, detail) => {
+                signal_errors.push(format!("pid {pid}: {detail}"));
+            }
+        }
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        let surviving: Vec<u32> = query_processes()
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut first_poll = true;
+    loop {
+        if first_poll && !signaled_roots.is_empty() && !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
+        first_poll = false;
+
+        let surviving: Vec<u32> = query_fn()
             .into_iter()
-            .filter(|p| all_pids.contains(&p.pid))
+            .filter(|p| all_pids.contains(&p.pid) && is_live_process_state(&p.state))
             .map(|p| p.pid)
             .collect();
         if surviving.is_empty() {
+            let stopped_count = if !signaled_roots.is_empty() {
+                signaled_roots.len()
+            } else {
+                signaled_orphans.len()
+            };
             return Ok(stopped_count);
         }
-        for &pid in &surviving {
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
 
-    let remaining: Vec<u32> = query_processes()
-        .into_iter()
-        .filter(|p| all_pids.contains(&p.pid))
-        .map(|p| p.pid)
-        .collect();
-    if remaining.is_empty() {
-        Ok(stopped_count)
-    } else {
-        Err(format!(
-            "timed out waiting for `genie serve` process(es) {:?} to stop",
-            remaining
-        ))
+        if std::time::Instant::now() >= deadline {
+            if !signal_errors.is_empty() {
+                return Err(format!(
+                    "failed to stop `genie serve` process(es) {:?}: {}",
+                    surviving,
+                    signal_errors.join("; ")
+                ));
+            }
+            return Err(format!(
+                "timed out waiting for `genie serve` process(es) {:?} to stop",
+                surviving
+            ));
+        }
+
+        for &pid in &surviving {
+            match signal_fn(pid) {
+                (SignalOutcome::Signaled, _) => {
+                    if roots.contains(&pid) {
+                        signaled_roots.insert(pid);
+                    } else {
+                        signaled_orphans.insert(pid);
+                    }
+                }
+                (SignalOutcome::NoSuchProcess, _) => {}
+                (SignalOutcome::Failed, detail) => {
+                    let msg = format!("pid {pid}: {detail}");
+                    if !signal_errors.contains(&msg) {
+                        signal_errors.push(msg);
+                    }
+                }
+            }
+        }
+        if !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
     }
 }
 
@@ -2401,6 +2504,147 @@ mod tests {
         assert!(
             rendered.contains("decision"),
             "expected decision kind in attached models table:\n{rendered}"
+        );
+    }
+
+    fn make_serve_proc(pid: u32, ppid: u32, state: &str) -> ProcessMetrics {
+        ProcessMetrics {
+            pid,
+            ppid,
+            rss_bytes: 1024,
+            cpu_percent: 0.0,
+            elapsed: "00:05".to_string(),
+            state: state.to_string(),
+            command: "/opt/homebrew/bin/genie-darwin-arm64 serve".to_string(),
+        }
+    }
+
+    #[test]
+    fn live_process_state_filters_zombies_and_exiting_processes() {
+        for dead in ["Z", "ZN", "Z+", "SE", "RE", ""] {
+            assert!(
+                !is_live_process_state(dead),
+                "expected state {dead:?} to be treated as non-live"
+            );
+        }
+        for live in ["S", "S+", "Ss", "SN", "R", "R+", "U", "I"] {
+            assert!(
+                is_live_process_state(live),
+                "expected state {live:?} to be treated as live"
+            );
+        }
+        assert_eq!(classify_kill_output(true, ""), SignalOutcome::Signaled);
+        assert_eq!(
+            classify_kill_output(false, "kill: 15730: No such process"),
+            SignalOutcome::NoSuchProcess
+        );
+        assert_eq!(
+            classify_kill_output(false, "kill: 15730: Operation not permitted"),
+            SignalOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn stop_standalone_skips_zombies_and_does_not_count_already_exited_pids() {
+        // 4 processes seen in initial ps snapshot: 2 zombies (filtered out immediately)
+        // and 2 exiting races that return NoSuchProcess when signaled.
+        let mut snapshots = vec![
+            vec![
+                make_serve_proc(15730, 1, "S"),
+                make_serve_proc(66622, 1, "S"),
+                make_serve_proc(73092, 1, "Z"),
+                make_serve_proc(93989, 1, "SE"),
+            ],
+            vec![make_serve_proc(73092, 1, "Z")],
+        ]
+        .into_iter();
+        let mut signaled = Vec::new();
+        let stopped = stop_standalone_serve_processes_with(
+            99999,
+            || snapshots.next().unwrap_or_default(),
+            |pid| {
+                signaled.push(pid);
+                (
+                    SignalOutcome::NoSuchProcess,
+                    format!("kill: {pid}: No such process"),
+                )
+            },
+            Duration::from_millis(50),
+            Duration::ZERO,
+        )
+        .expect("already-exited processes must not fail stop");
+
+        assert_eq!(signaled, vec![15730, 66622]);
+        assert_eq!(
+            stopped, 0,
+            "processes that were already gone must not be counted as stopped"
+        );
+    }
+
+    #[test]
+    fn stop_standalone_counts_live_root_and_handles_orphaned_worker_and_timeout() {
+        // 1. Live supervisor root + worker child: signaling root stops both and counts 1.
+        let mut snapshots = vec![
+            vec![
+                make_serve_proc(46396, 1, "S"),
+                make_serve_proc(46406, 46396, "S"),
+            ],
+            vec![],
+        ]
+        .into_iter();
+        let mut signaled = Vec::new();
+        let stopped = stop_standalone_serve_processes_with(
+            99999,
+            || snapshots.next().unwrap_or_default(),
+            |pid| {
+                signaled.push(pid);
+                (SignalOutcome::Signaled, String::new())
+            },
+            Duration::from_millis(50),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(signaled, vec![46396]);
+        assert_eq!(stopped, 1);
+
+        // 2. Root vanished before SIGTERM, orphaned child still live -> child gets signaled & counted.
+        let mut orphan_snapshots = vec![
+            vec![make_serve_proc(100, 1, "S"), make_serve_proc(101, 100, "S")],
+            vec![make_serve_proc(101, 100, "S")],
+            vec![],
+        ]
+        .into_iter();
+        let mut orphan_signaled = Vec::new();
+        let orphan_stopped = stop_standalone_serve_processes_with(
+            99999,
+            || orphan_snapshots.next().unwrap_or_default(),
+            |pid| {
+                orphan_signaled.push(pid);
+                if pid == 100 {
+                    (SignalOutcome::NoSuchProcess, "No such process".to_string())
+                } else {
+                    (SignalOutcome::Signaled, String::new())
+                }
+            },
+            Duration::from_millis(50),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(orphan_signaled, vec![100, 101]);
+        assert_eq!(orphan_stopped, 1);
+
+        // 3. Process refuses to exit -> returns timeout error naming remaining pid.
+        let err = stop_standalone_serve_processes_with(
+            99999,
+            || vec![make_serve_proc(5555, 1, "S")],
+            |_| (SignalOutcome::Signaled, String::new()),
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("5555"),
+            "expected remaining pid in error: {err}"
         );
     }
 }
