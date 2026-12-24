@@ -482,9 +482,13 @@ impl Engine for ResidentEngine {
                 return Err(Overloaded);
             }
         };
-        spawn_cancel_bridge(stream.cancel_handle(), cancel);
         let done = Arc::new(AtomicBool::new(false));
-        Ok(Box::new(ResidentJob { stream, done }))
+        spawn_cancel_bridge(stream.cancel_handle(), cancel, Arc::clone(&done));
+        Ok(Box::new(ResidentJob {
+            stream,
+            admitted_emitted: false,
+            done,
+        }))
     }
 
     fn sampling_defaults(&self) -> SamplingDefaults {
@@ -515,6 +519,7 @@ impl Engine for ResidentEngine {
 /// One running generation over the engine's stream.
 struct ResidentJob {
     stream: engine::Stream,
+    admitted_emitted: bool,
     /// Set on drop so the cancel bridge stops polling.
     done: Arc<AtomicBool>,
 }
@@ -527,6 +532,13 @@ impl Drop for ResidentJob {
 
 impl Job for ResidentJob {
     fn next_event(&mut self) -> Result<Option<StreamEvent>, EngineError> {
+        if !self.admitted_emitted {
+            self.admitted_emitted = true;
+            return match self.stream.wait_admitted() {
+                Ok(()) => Ok(Some(StreamEvent::Admitted)),
+                Err(error) => Err(engine_failure(error)),
+            };
+        }
         match self.stream.next_event() {
             Some(engine::StreamEvent::Chunk { text }) => Ok(Some(StreamEvent::Delta(text))),
             Some(engine::StreamEvent::Done(outcome)) => match outcome.finish_reason {
@@ -609,9 +621,11 @@ fn engine_failure(error: engine::GenerationError) -> EngineError {
 ///
 /// Exits within one poll of the request ending, so no thread outlives its
 /// request by more than the poll interval.
-fn spawn_cancel_bridge(engine_cancel: engine::Cancel, cancel: CancelToken) {
-    let done = Arc::new(AtomicBool::new(false));
-    let bridge_done = Arc::clone(&done);
+fn spawn_cancel_bridge(
+    engine_cancel: engine::Cancel,
+    cancel: CancelToken,
+    bridge_done: Arc<AtomicBool>,
+) {
     let bridge = {
         let engine_cancel = engine_cancel.clone();
         std::thread::Builder::new()
@@ -621,11 +635,11 @@ fn spawn_cancel_bridge(engine_cancel: engine::Cancel, cancel: CancelToken) {
                     engine_cancel.cancel();
                     return;
                 }
-                if engine_cancel.is_cancelled() {
-                    cancel.store(true, Ordering::SeqCst);
+                if bridge_done.load(Ordering::SeqCst) {
                     return;
                 }
-                if bridge_done.load(Ordering::SeqCst) {
+                if engine_cancel.is_cancelled() {
+                    cancel.store(true, Ordering::SeqCst);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -640,7 +654,6 @@ fn spawn_cancel_bridge(engine_cancel: engine::Cancel, cancel: CancelToken) {
         );
         engine_cancel.cancel();
     }
-    drop(done);
 }
 
 /// Carry the server's ordered content across to the engine's.

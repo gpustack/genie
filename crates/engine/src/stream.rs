@@ -240,6 +240,9 @@ struct EventState {
     terminal: Option<StreamEvent>,
     /// The execution thread has started serving this request.
     started: bool,
+    /// Pre-prefill admission (validation, template rendering, tokenization,
+    /// context-bound checks, and visual planning) succeeded.
+    admitted: bool,
     closed: bool,
 }
 
@@ -307,6 +310,17 @@ impl EventQueue {
         state.started = true;
     }
 
+    /// Record that request validation, prompt rendering, tokenization,
+    /// context-length checks, and visual planning succeeded.
+    pub(crate) fn mark_admitted(&self) {
+        let mut state = self.lock();
+        if state.closed || state.admitted {
+            return;
+        }
+        state.admitted = true;
+        self.not_empty.notify_all();
+    }
+
     /// Answer this request at shutdown, unless the execution thread has it.
     ///
     /// Reports whether it answered. A request the worker never reached has no
@@ -354,6 +368,54 @@ impl EventQueue {
         self.not_full.notify_all();
     }
 
+    /// Block until request admission succeeds (`mark_admitted`), output or
+    /// non-cancelled completion is queued, a pre-admission failure arrives, or
+    /// cancellation is requested.
+    pub(crate) fn wait_admitted(&self) -> Result<(), crate::error::GenerationError> {
+        let mut state = self.lock();
+        loop {
+            if state.admitted || !state.events.is_empty() {
+                state.admitted = true;
+                return Ok(());
+            }
+            if let Some(ref terminal) = state.terminal {
+                match terminal {
+                    StreamEvent::Failed(_) => {
+                        let Some(StreamEvent::Failed(error)) = state.terminal.take() else {
+                            unreachable!();
+                        };
+                        return Err(error);
+                    }
+                    StreamEvent::Done(outcome)
+                        if outcome.finish_reason == FinishReason::Cancelled =>
+                    {
+                        let _ = state.terminal.take();
+                        return Err(crate::error::GenerationError::Cancelled);
+                    }
+                    StreamEvent::Done(_) | StreamEvent::Chunk { .. } => {
+                        // Zero-token normal completion (e.g. max_tokens == 0 or immediate Eos)
+                        // or scripted resident: leave `state.terminal` intact for `recv()`.
+                        state.admitted = true;
+                        return Ok(());
+                    }
+                }
+            }
+            if state.closed {
+                // Closed via `EventQueue::close()` without terminal; let `recv()` see `None`.
+                state.admitted = true;
+                return Ok(());
+            }
+            if self.cancel.is_cancelled() {
+                return Err(crate::error::GenerationError::Cancelled);
+            }
+            let (next, _) = self
+                .not_empty
+                .wait_timeout(state, CANCEL_POLL_INTERVAL)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+
     /// The next event, or `None` once the stream has ended and drained.
     pub(crate) fn recv(&self) -> Option<StreamEvent> {
         let mut state = self.lock();
@@ -398,6 +460,11 @@ pub struct Stream {
 impl Stream {
     pub(crate) fn new(queue: Arc<EventQueue>, cancel: Cancel) -> Self {
         Self { queue, cancel }
+    }
+
+    /// Block until pre-prefill request admission succeeds or fails.
+    pub fn wait_admitted(&self) -> Result<(), crate::error::GenerationError> {
+        self.queue.wait_admitted()
     }
 
     /// Block for the next event. `None` once the stream has ended.
@@ -851,5 +918,127 @@ mod tests {
         let bounded = default.with_cache_usage(120, 40);
         assert_eq!(bounded.cached_tokens, 100);
         assert_eq!(bounded.cache_creation_tokens, 0);
+    }
+
+    #[test]
+    fn wait_admitted_unblocks_before_chunks_and_preserves_subsequent_stream() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(4, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&queue), cancel);
+
+        let worker = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                queue.mark_admitted();
+            })
+        };
+
+        assert!(stream.wait_admitted().is_ok());
+        worker.join().expect("worker joined");
+
+        assert!(queue.send_chunk(StreamEvent::Chunk {
+            text: "hello".to_string(),
+        }));
+        queue.send_terminal(StreamEvent::Done(Outcome::new(
+            FinishReason::Eos,
+            5,
+            1,
+            None,
+        )));
+
+        assert_eq!(
+            stream
+                .next_event()
+                .as_ref()
+                .and_then(StreamEvent::chunk_text),
+            Some("hello")
+        );
+        assert!(matches!(stream.next_event(), Some(StreamEvent::Done(_))));
+        assert!(stream.next_event().is_none());
+    }
+
+    #[test]
+    fn wait_admitted_returns_pre_admission_failure_and_closes_cleanly() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(4, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&queue), cancel);
+
+        queue.send_terminal(StreamEvent::Failed(
+            crate::error::GenerationError::PromptTooLong {
+                prompt_tokens: 100,
+                context: 64,
+            },
+        ));
+
+        assert!(matches!(
+            stream.wait_admitted(),
+            Err(crate::error::GenerationError::PromptTooLong {
+                prompt_tokens: 100,
+                context: 64,
+            })
+        ));
+        assert!(stream.next_event().is_none());
+    }
+
+    #[test]
+    fn wait_admitted_aborts_promptly_on_external_cancel_when_unadmitted() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(4, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&queue), cancel);
+        let cancel_handle = stream.cancel_handle();
+
+        let started = std::time::Instant::now();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            cancel_handle.cancel();
+        });
+
+        let result = stream.wait_admitted();
+        let elapsed = started.elapsed();
+        canceller.join().expect("canceller joined");
+
+        assert!(matches!(
+            result,
+            Err(crate::error::GenerationError::Cancelled)
+        ));
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "wait_admitted took {elapsed:?} to observe external cancel"
+        );
+    }
+
+    #[test]
+    fn wait_admitted_is_non_destructive_when_chunk_or_done_arrives_without_mark_admitted() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(4, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&queue), cancel);
+
+        assert!(queue.send_chunk(StreamEvent::Chunk {
+            text: "hi".to_string(),
+        }));
+        assert!(stream.wait_admitted().is_ok());
+        assert_eq!(
+            stream
+                .next_event()
+                .as_ref()
+                .and_then(StreamEvent::chunk_text),
+            Some("hi")
+        );
+
+        let done_cancel = Cancel::new();
+        let done_queue = Arc::new(EventQueue::new(4, done_cancel.clone()));
+        let done_stream = Stream::new(Arc::clone(&done_queue), done_cancel);
+        done_queue.send_terminal(StreamEvent::Done(Outcome::new(
+            FinishReason::MaxTokens,
+            3,
+            0,
+            None,
+        )));
+        assert!(done_stream.wait_admitted().is_ok());
+        assert!(matches!(
+            done_stream.next_event(),
+            Some(StreamEvent::Done(outcome)) if outcome.finish_reason == FinishReason::MaxTokens
+        ));
     }
 }

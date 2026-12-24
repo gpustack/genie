@@ -303,11 +303,6 @@ impl Hy4OpensourceToolParser {
                     return Ok(None);
                 };
                 let value = self.raw[val_start..val_start + val_end].to_string();
-                if parameters.iter().any(|(existing, _)| existing == &key) {
-                    return Err(malformed(&format!(
-                        "parameter '{key}' appears more than once"
-                    )));
-                }
                 parameters.push((key, value));
                 cursor = val_start + val_end + ARG_VALUE_CLOSE.len();
                 continue;
@@ -510,10 +505,44 @@ mod tests {
             "<tool_calls:opensource></tool_calls:opensource>",
             "<tool_calls:opensource><tool_call:opensource></tool_call:opensource></tool_calls:opensource>",
             "<tool_calls:opensource><tool_call:opensource>fn<arg_key:opensource></arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
-            "<tool_calls:opensource><tool_call:opensource>fn<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>1</arg_value:opensource><arg_key:opensource>x</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
         ] {
             let mut p = Hy4OpensourceToolParser::new(false);
             assert!(p.feed(bad).is_err(), "expected malformed error for: {bad}");
         }
+    }
+
+    #[test]
+    fn duplicate_parameters_are_preserved_in_order_and_last_value_wins() {
+        let raw = wrapped_calls(&[("fn_dup", &[("x", "1"), ("y", "keep"), ("x", "2")])]);
+        let mut parser = Box::new(Hy4OpensourceToolParser::new(false));
+        let mut outcomes = parser.feed(&raw).unwrap();
+        let (tail, truncated) = parser.finish();
+        assert!(!truncated);
+        outcomes.extend(tail);
+        assert_eq!(
+            outcomes,
+            vec![Outcome::Call(ParsedCall {
+                name: "fn_dup".to_string(),
+                parameters: vec![
+                    ("x".to_string(), "1".to_string()),
+                    ("y".to_string(), "keep".to_string()),
+                    ("x".to_string(), "2".to_string()),
+                ],
+            })]
+        );
+
+        let mut assembler = crate::parsers::Assembler::new(
+            Vec::new(),
+            crate::protocol::ResolvedToolChoice::Auto,
+            Box::new(Hy4OpensourceToolParser::new(false)),
+        );
+        let events = assembler.on_text(&raw).unwrap();
+        let crate::parsers::OutEvent::ToolCall(tc) = &events[0] else {
+            panic!("expected tool call");
+        };
+        let args: serde_json::Value =
+            serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["x"], 2);
+        assert_eq!(args["y"], "keep");
     }
 }

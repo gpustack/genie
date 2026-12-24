@@ -509,10 +509,13 @@ OpenAI endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) return 
 | `413` | `request_too_large` | Body exceeds `1 MiB` |
 | `500` | `internal_error` | Engine or stream failure |
 | `500` | `malformed_tool_call` | Model emitted unparseable tool call |
-| `500` | `unknown_tool_call` | Model called an unoffered tool |
-| `500` | `tool_choice_unsatisfied` | Required or named `tool_choice` not emitted |
+| `500` | `tool_choice_unsatisfied` | No tool call emitted when `tool_choice` is required or named |
 | `503` | `overloaded` | Engine queue is full |
 | `503` | `shutting_down` | Server is shutting down |
+
+- **Pre-prefill admission errors**: Engine admission rejections (`PromptTooLong`, `InvalidRequest`, `Unsupported`) return HTTP `400` JSON before opening an SSE stream on both `"stream": false` and `"stream": true` across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`. Mid-generation device or tool-call framing errors occurring after HTTP `200` SSE headers flush emit an in-stream SSE error event.
+- **Tool-call passthrough and duplicate parameters**: Syntactically valid tool calls targeting unoffered tool names are passed through to the client rather than failing with `500`, and duplicate parameter keys keep the last value.
+- **Mid-conversation `system`/`developer` messages**: Any `system` or `developer` message appearing after the leading system prefix is normalized to a `user` turn in chronological order to preserve prefix caching and strict chat templates.
 
 Reserved error shapes defined in [crates/server/src/error.rs](../crates/server/src/error.rs) (`headers_too_large`, `content_length_required`, `chunked_not_supported`, `malformed_request`, `http_version_not_supported`) are not emitted by the HTTP layer.
 

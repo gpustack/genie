@@ -54,6 +54,7 @@ impl Resident for ScriptedResident {
             job.fail(error);
             return;
         }
+        job.mark_admitted();
 
         match self.script {
             Script::Chunks(chunks) => {
@@ -1396,5 +1397,29 @@ fn continuous_intake_admits_mid_run_with_lpm_starvation_guard_and_immediate_forg
     );
 
     *engine_slot.lock().expect("engine slot") = None;
+    engine.shutdown();
+}
+
+#[test]
+fn scripted_resident_signals_admitted_before_long_generation_finishes() {
+    let (engine, _served) = open_scripted(Script::UntilCancelled, config(64, 4));
+
+    let stream = engine
+        .submit(GenerationRequest::from_user("keep going"))
+        .expect("submit succeeds");
+
+    assert!(stream.wait_admitted().is_ok());
+
+    stream.cancel();
+    let (_chunks, terminal) = collect(&stream);
+    assert_eq!(
+        terminal
+            .as_ref()
+            .and_then(StreamEvent::outcome)
+            .map(|o| o.finish_reason),
+        Some(FinishReason::Cancelled),
+        "long generation must terminate cleanly when cancelled after admission"
+    );
+
     engine.shutdown();
 }

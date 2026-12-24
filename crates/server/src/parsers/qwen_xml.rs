@@ -265,11 +265,6 @@ impl QwenXmlToolParser {
                         value.pop();
                     }
                     cursor += value_end + PARAMETER_CLOSE.len();
-                    if parameters.iter().any(|(name, _)| name == &parameter) {
-                        return Err(malformed(&format!(
-                            "parameter '{parameter}' appears more than once"
-                        )));
-                    }
                     parameters.push((parameter, value));
                 }
                 BlockToken::Incomplete => return Ok(None),
@@ -583,9 +578,28 @@ mod tests {
 
         let mut parser = QwenXmlToolParser::new(false);
         let error = parser
-            .feed("<tool_call>\n<function=a>\n<parameter=x>1</parameter>\n<parameter=x>2</parameter>\n</function>\n</tool_call>\n")
+            .feed("<tool_call>\n<function=>\n</function>\n</tool_call>\n")
             .unwrap_err();
         assert!(matches!(error, ToolParseError::Malformed(_)));
+    }
+
+    #[test]
+    fn duplicate_parameters_are_preserved_in_order_for_last_value_wins() {
+        let mut parser = QwenXmlToolParser::new(false);
+        let outcomes = feed_all(
+            &mut parser,
+            "<tool_call>\n<function=a>\n<parameter=x>1</parameter>\n<parameter=x>2</parameter>\n</function>\n</tool_call>\n",
+        );
+        assert_eq!(
+            outcomes,
+            vec![Outcome::Call(ParsedCall {
+                name: "a".to_string(),
+                parameters: vec![
+                    ("x".to_string(), "1".to_string()),
+                    ("x".to_string(), "2".to_string()),
+                ],
+            })]
+        );
     }
 
     #[test]

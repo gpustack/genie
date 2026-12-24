@@ -13,9 +13,10 @@
 //!
 //! Failure policy (coordinator-ruled): a block the stream ends on before
 //! it closes is truncated, never a call, and truncation wins over
-//! `tool_choice` enforcement; anything malformed or naming an unknown
-//! function fails the request with a named error instead of fabricating a
-//! success.
+//! `tool_choice` enforcement; structurally malformed blocks fail the request
+//! with a named error, while syntactically valid calls for unoffered tool
+//! names pass through with best-effort JSON parameter parsing so agent
+//! harnesses can return a tool error and let the model self-correct.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -165,7 +166,6 @@ pub enum OutEvent {
 #[derive(Debug, Clone)]
 pub enum ToolError {
     Malformed(String),
-    UnknownTool(String),
     Unsatisfied { choice: String },
 }
 
@@ -233,9 +233,10 @@ pub fn parser_for_request(
 
 /// Converts parsed output into OpenAI tool calls with the response shapes.
 ///
-/// The tool set offered to the model decides two things: a call naming a
-/// function outside it fails as unknown (a success must never be
-/// fabricated), and parameter values decode by the offered JSON Schema.
+/// The tool set offered to the model decides parameter schema decoding:
+/// calls matching an offered tool decode parameters against its JSON Schema,
+/// while calls naming a function outside `offered` pass through with `schema
+/// = None` (best-effort JSON parsing) so clients can handle unknown tools.
 pub struct Assembler {
     parser: Option<Box<dyn NativeToolParser>>,
     offered: Vec<ToolSpec>,
@@ -276,7 +277,7 @@ impl Assembler {
                 Outcome::Content(text) if !text.is_empty() => {
                     events.push(OutEvent::Content(text));
                 }
-                Outcome::Call(call) => events.push(OutEvent::ToolCall(self.render(call)?)),
+                Outcome::Call(call) => events.push(OutEvent::ToolCall(self.render(call))),
                 _ => {}
             }
         }
@@ -334,26 +335,24 @@ impl Assembler {
         Ok((events, stop))
     }
 
-    fn render(&mut self, call: ParsedCall) -> Result<Value, ToolError> {
+    fn render(&mut self, call: ParsedCall) -> Value {
         let schema = self
             .offered
             .iter()
             .find(|tool| tool.name == call.name)
-            .ok_or_else(|| ToolError::UnknownTool(call.name.clone()))?
-            .parameters
-            .clone();
+            .and_then(|tool| tool.parameters.as_ref());
         let mut arguments = serde_json::Map::new();
         for (name, raw_value) in call.parameters {
-            arguments.insert(name.clone(), typed_value(&name, raw_value, schema.as_ref()));
+            arguments.insert(name.clone(), typed_value(&name, raw_value, schema));
         }
         let index = self.call_count;
         self.call_count += 1;
-        Ok(tool_call_json(
+        tool_call_json(
             index,
             &new_call_id(),
             &call.name,
             &Value::Object(arguments).to_string(),
-        ))
+        )
     }
 }
 
@@ -499,19 +498,87 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_function_fails_instead_of_fabricating() {
+    fn an_unknown_function_passes_through_with_best_effort_args() {
         let offered = vec![ToolSpec {
             name: "weather".to_string(),
             description: None,
-            parameters: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                },
+            })),
+        }];
+        let call_text = block(
+            "nope",
+            &[("count", "3"), ("flag", "true"), ("city", "lisbon")],
+        );
+        for choice in [
+            ResolvedToolChoice::Auto,
+            ResolvedToolChoice::Required,
+            ResolvedToolChoice::Named("weather".into()),
+        ] {
+            let mut assembler =
+                Assembler::new(offered.clone(), choice, parser_for_current_model(false));
+            let events = assembler.on_text(&call_text).unwrap();
+            assert_eq!(events.len(), 1);
+            match &events[0] {
+                OutEvent::ToolCall(call) => {
+                    assert_eq!(call["function"]["name"], "nope");
+                    let args: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(args["count"], 3);
+                    assert_eq!(args["flag"], true);
+                    assert_eq!(args["city"], "lisbon");
+                }
+                other => panic!("expected a tool call, got {other:?}"),
+            }
+            let (_, stop) = assembler.finish(FinishReason::Stop).unwrap();
+            assert_eq!(stop, CompletionStop::ToolCalls);
+        }
+    }
+
+    #[test]
+    fn duplicate_parameters_keep_last_value_across_schema_and_unknown_tools() {
+        let offered = vec![ToolSpec {
+            name: "weather".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "days": {"type": "integer"},
+                },
+            })),
         }];
         let mut assembler = Assembler::new(
             offered,
             ResolvedToolChoice::Auto,
             parser_for_current_model(false),
         );
-        let error = assembler.on_text(&block("nope", &[])).unwrap_err();
-        assert!(matches!(error, ToolError::UnknownTool(name) if name == "nope"));
+        let events = assembler
+            .on_text(&block(
+                "weather",
+                &[
+                    ("city", "porto"),
+                    ("days", "1"),
+                    ("city", "lisbon"),
+                    ("days", "5"),
+                ],
+            ))
+            .unwrap();
+        match &events[0] {
+            OutEvent::ToolCall(call) => {
+                let args: Value =
+                    serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+                assert_eq!(args["city"], "lisbon");
+                assert_eq!(args["days"], 5);
+            }
+            other => panic!("expected a tool call, got {other:?}"),
+        }
+        let (_, stop) = assembler.finish(FinishReason::Stop).unwrap();
+        assert_eq!(stop, CompletionStop::ToolCalls);
     }
 
     #[test]

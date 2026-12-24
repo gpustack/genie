@@ -8782,6 +8782,7 @@ impl Qwen4AdmissionWorker {
                         let _ = ready_tx.send(AsyncAdmitOutput::FinishedOrFailed(Box::new(job)));
                         continue;
                     }
+                    job.mark_admitted();
 
                     let match_t0 = Instant::now();
                     let (page_size, maybe_hit, lcp_anchor) = if rendered.multimodal.is_none() {
@@ -10493,6 +10494,7 @@ impl Qwen4Resident {
             job.finish(Outcome::new(FinishReason::MaxTokens, prompt_len, 0, None));
             return None;
         }
+        job.mark_admitted();
 
         let is_multimodal = rendered.multimodal.is_some();
         let match_t0 = Instant::now();

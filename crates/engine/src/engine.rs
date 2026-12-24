@@ -127,6 +127,12 @@ impl Job {
     pub(crate) fn mark_started(&self) {
         self.events.mark_started();
     }
+
+    /// Signal that pre-prefill request validation, template rendering,
+    /// tokenization, context-bound checks, and visual planning succeeded.
+    pub(crate) fn mark_admitted(&self) {
+        self.events.mark_admitted();
+    }
 }
 
 /// The resident model, owned by the execution thread.

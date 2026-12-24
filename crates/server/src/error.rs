@@ -253,13 +253,6 @@ impl ApiError {
         )
     }
 
-    pub fn unknown_tool_call(name: String) -> Self {
-        Self::server(
-            "unknown_tool_call",
-            format!("The model called '{name}' which is not among the offered tools"),
-        )
-    }
-
     pub fn tool_choice_unsatisfied(choice: String) -> Self {
         Self::server(
             "tool_choice_unsatisfied",

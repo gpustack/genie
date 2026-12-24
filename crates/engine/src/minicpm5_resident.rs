@@ -2603,6 +2603,14 @@ impl MiniCpm5Resident {
             job.fail(error);
             return None;
         }
+        if let Err(error) = job
+            .request
+            .sampling
+            .validate_banned("GenerationRequest.sampling", self.info.vocab_size)
+        {
+            job.fail(error);
+            return None;
+        }
         if job.is_cancelled() {
             job.finish(Outcome::new(FinishReason::Cancelled, 0, 0, None));
             return None;
@@ -2649,6 +2657,7 @@ impl MiniCpm5Resident {
             });
             return None;
         }
+        job.mark_admitted();
 
         let mut resolution = SamplingResolution::resolve(
             &job.request.sampling,
