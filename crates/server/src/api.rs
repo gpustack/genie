@@ -2144,9 +2144,11 @@ impl StartGenerationError {
     fn into_chat_response(self) -> Response {
         match self {
             Self::Api(error) => error_response(&error),
-            Self::EngineClient { kind, message } => {
-                error_response(&chat_failure_to_api_error(Some(kind), "", message))
-            }
+            Self::EngineClient { kind, message } => error_response(&chat_failure_to_api_error(
+                Some(kind),
+                "internal_error",
+                message,
+            )),
         }
     }
 
@@ -2154,7 +2156,8 @@ impl StartGenerationError {
         match self {
             Self::Api(error) => AnthropicError::from_api_error(&error).into_response(),
             Self::EngineClient { kind, message } => {
-                anthropic::failure_to_anthropic_error(Some(kind), "", message).into_response()
+                anthropic::failure_to_anthropic_error(Some(kind), "internal_error", message)
+                    .into_response()
             }
         }
     }
@@ -2162,9 +2165,9 @@ impl StartGenerationError {
     fn into_responses_response(self) -> Response {
         match self {
             Self::Api(error) => error_response(&error),
-            Self::EngineClient { kind, message } => {
-                error_response(&responses::failure_to_api_error(Some(kind), "", message))
-            }
+            Self::EngineClient { kind, message } => error_response(
+                &responses::failure_to_api_error(Some(kind), "internal_error", message),
+            ),
         }
     }
 }
