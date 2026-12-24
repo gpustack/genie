@@ -13,7 +13,7 @@ Genie is a macOS inference engine for Apple Silicon. It ships as one Rust binary
 - `crates/spec/` — speculative decoding.
 - `crates/vision/` — visual input processing.
 - `crates/server/` — API protocols and request handling.
-- `tools/` — development tools: `bench/` for multi-engine performance benchmarks, `convert/` for model conversion, and `verify/` for shipped Metal kernel correctness and negative-control verification (`make verify`).
+- `tools/` — development tools: `bench/` for multi-engine performance benchmarks, `convert/` for model conversion, `report/` for external evaluation and leaderboard reporting, and `verify/` for shipped Metal kernel correctness and negative-control verification (`make verify`).
 - `hack/` — scripts behind the Makefile and developer checks.
 - `docs/` — usage guides for serving, conversion, and benchmarking.
 - `specs/` — specifications named `yyyy-MM-dd-slug.md` by initial creation date.
@@ -28,7 +28,7 @@ Read the owning repository skill before changing a subsystem, and check `specs/`
 - **Architecture & crate map**: [`.agents/skills/genie-overview/SKILL.md`](.agents/skills/genie-overview/SKILL.md)
 - **Metal kernels, hardware routing & Roofline KB**: [`.agents/skills/genie-metal-kernels-overview/SKILL.md`](.agents/skills/genie-metal-kernels-overview/SKILL.md)
 - **New model bring-up (KV, prefix cache + SSD cold tier, speculators, parity)**: [`.agents/skills/genie-model-bringup/SKILL.md`](.agents/skills/genie-model-bringup/SKILL.md)
-- **Code review / Issues & PRs / Release**: [`.agents/skills/genie-code-review/SKILL.md`](.agents/skills/genie-code-review/SKILL.md), [`.agents/skills/genie-issue-pr/SKILL.md`](.agents/skills/genie-issue-pr/SKILL.md), [`.agents/skills/genie-release/SKILL.md`](.agents/skills/genie-release/SKILL.md)
+- **Code review / Issues & PRs / Release / Reporting**: [`.agents/skills/genie-code-review/SKILL.md`](.agents/skills/genie-code-review/SKILL.md), [`.agents/skills/genie-issue-pr/SKILL.md`](.agents/skills/genie-issue-pr/SKILL.md), [`.agents/skills/genie-release/SKILL.md`](.agents/skills/genie-release/SKILL.md), [`.agents/skills/genie-report/SKILL.md`](.agents/skills/genie-report/SKILL.md) *(explicit-only)*
 
 ## Finding sources
 
