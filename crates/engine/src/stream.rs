@@ -6,47 +6,83 @@
 //!
 //! The queue handles the first by refusing chunks once the request is
 //! cancelled, and by making room for the terminal event instead of waiting
-//! for it. It handles the second by waking a blocked reader on cancel and
-//! re-reading the cancel flag on every wake, so a `Cancel` clone held
-//! elsewhere still takes effect.
+//! for it. It handles the second by waking blocked waiters whenever a cancel
+//! is raised—including through a `Cancel` clone held outside the crate—and
+//! re-reading the cancel flag on every wake.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
-/// How long a blocked thread sleeps before it re-reads the cancel flag.
+/// Safety-net poll interval for condition-variable waits.
 ///
-/// `Cancel` is a bare flag, so a cancel raised through a clone held outside
-/// the crate cannot nudge the queue's condition variables directly. This is
-/// the upper bound on how long that path takes to be observed. A cancel that
-/// travels through [`EventQueue::cancel`] wakes both waiters at once.
+/// [`Cancel::cancel`] wakes registered queues directly through their condition
+/// variables after synchronizing with the queue mutex, so external cancels
+/// unblock waiters immediately. This bounded timeout remains as a fallback
+/// guard against unexpected waits.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Shared cancellation flag and weak handles to attached queues.
+#[derive(Debug, Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    waiters: Mutex<Vec<Weak<QueueSync>>>,
+}
 
 /// A shared stop flag.
 ///
 /// A server that owns the client connection can hold its own `Cancel` and hand
 /// a clone to the engine, or simply drop the `Stream`. Both stop the worker at
-/// the next token boundary, and the next request is then served on the same
-/// engine.
+/// the next token boundary, wake any queue waiter parked on admission or
+/// backpressure, and let the next request run on the same engine.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<CancelInner>);
 
 impl Cancel {
     /// A flag that is not yet cancelled.
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self(Arc::new(CancelInner::default()))
     }
 
-    /// Ask the worker to stop. Idempotent.
+    /// Ask the worker to stop and wake any attached queue waiters. Idempotent.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
+        let waiters = {
+            let mut guard = self
+                .0
+                .waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for weak in waiters {
+            if let Some(sync) = weak.upgrade() {
+                sync.wake_all();
+            }
+        }
     }
 
     /// Whether a stop has been asked for.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    fn register(&self, sync: &Arc<QueueSync>) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut guard = self
+            .0
+            .waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_cancelled() {
+            return;
+        }
+        guard.retain(|entry| entry.strong_count() > 0);
+        guard.push(Arc::downgrade(sync));
     }
 }
 
@@ -221,12 +257,34 @@ impl StreamEvent {
     }
 }
 
-/// The bounded queue between the execution thread and one reader.
-#[derive(Debug)]
-pub(crate) struct EventQueue {
+/// Synchronization primitives shared between [`EventQueue`] and [`Cancel`].
+#[derive(Debug, Default)]
+struct QueueSync {
     state: Mutex<EventState>,
     not_empty: Condvar,
     not_full: Condvar,
+}
+
+impl QueueSync {
+    fn lock(&self) -> std::sync::MutexGuard<'_, EventState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Synchronize with waiters checking the cancel flag under `state`, then
+    /// wake every blocked reader and producer.
+    fn wake_all(&self) {
+        drop(self.lock());
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+/// The bounded queue between the execution thread and one reader.
+#[derive(Debug)]
+pub(crate) struct EventQueue {
+    sync: Arc<QueueSync>,
     capacity: usize,
     cancel: Cancel,
 }
@@ -250,10 +308,10 @@ impl EventQueue {
     /// `capacity` is raised to at least one, because a queue that can never
     /// hold an event would make every send wait.
     pub(crate) fn new(capacity: usize, cancel: Cancel) -> Self {
+        let sync = Arc::new(QueueSync::default());
+        cancel.register(&sync);
         Self {
-            state: Mutex::new(EventState::default()),
-            not_empty: Condvar::new(),
-            not_full: Condvar::new(),
+            sync,
             capacity: capacity.max(1),
             cancel,
         }
@@ -264,17 +322,22 @@ impl EventQueue {
     /// Returns false once the request is cancelled or the reader has closed
     /// the stream. That is what keeps a worker from blocking forever on a
     /// consumer that stopped reading: after a cancel it simply stops offering.
-    /// The wait is bounded and re-checks the flag, so a cancel raised through
-    /// a clone held outside this crate also releases the producer.
+    /// An external `Cancel` wakes `not_full` directly, with `CANCEL_POLL_INTERVAL`
+    /// retained as a fallback safety net.
     pub(crate) fn send_chunk(&self, event: StreamEvent) -> bool {
+        self.send_chunk_with_poll_interval(event, CANCEL_POLL_INTERVAL)
+    }
+
+    fn send_chunk_with_poll_interval(&self, event: StreamEvent, poll_interval: Duration) -> bool {
         let mut state = self.lock();
         while state.events.len() >= self.capacity {
             if state.closed || self.cancel.is_cancelled() {
                 return false;
             }
             let (next, _) = self
+                .sync
                 .not_full
-                .wait_timeout(state, CANCEL_POLL_INTERVAL)
+                .wait_timeout(state, poll_interval)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
         }
@@ -285,7 +348,7 @@ impl EventQueue {
             return false;
         }
         state.events.push_back(event);
-        self.not_empty.notify_one();
+        self.sync.not_empty.notify_one();
         true
     }
 
@@ -301,7 +364,7 @@ impl EventQueue {
         }
         state.terminal = Some(event);
         state.closed = true;
-        self.not_empty.notify_all();
+        self.sync.not_empty.notify_all();
     }
 
     /// The execution thread has taken this request and owns its outcome.
@@ -318,7 +381,7 @@ impl EventQueue {
             return;
         }
         state.admitted = true;
-        self.not_empty.notify_all();
+        self.sync.not_empty.notify_all();
     }
 
     /// Answer this request at shutdown, unless the execution thread has it.
@@ -346,7 +409,7 @@ impl EventQueue {
             None,
         )));
         state.closed = true;
-        self.not_empty.notify_all();
+        self.sync.not_empty.notify_all();
         true
     }
 
@@ -354,8 +417,6 @@ impl EventQueue {
     /// producer at once.
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
-        self.not_empty.notify_all();
-        self.not_full.notify_all();
     }
 
     /// Close without an outcome. The reader stops waiting at once.
@@ -364,14 +425,21 @@ impl EventQueue {
         state.closed = true;
         state.events.clear();
         state.terminal = None;
-        self.not_empty.notify_all();
-        self.not_full.notify_all();
+        self.sync.not_empty.notify_all();
+        self.sync.not_full.notify_all();
     }
 
     /// Block until request admission succeeds (`mark_admitted`), output or
     /// non-cancelled completion is queued, a pre-admission failure arrives, or
     /// cancellation is requested.
     pub(crate) fn wait_admitted(&self) -> Result<(), crate::error::GenerationError> {
+        self.wait_admitted_with_poll_interval(CANCEL_POLL_INTERVAL)
+    }
+
+    fn wait_admitted_with_poll_interval(
+        &self,
+        poll_interval: Duration,
+    ) -> Result<(), crate::error::GenerationError> {
         let mut state = self.lock();
         loop {
             if state.admitted || !state.events.is_empty() {
@@ -403,8 +471,9 @@ impl EventQueue {
                 return Err(crate::error::GenerationError::Cancelled);
             }
             let (next, _) = self
+                .sync
                 .not_empty
-                .wait_timeout(state, CANCEL_POLL_INTERVAL)
+                .wait_timeout(state, poll_interval)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
         }
@@ -415,7 +484,7 @@ impl EventQueue {
         let mut state = self.lock();
         loop {
             if let Some(event) = state.events.pop_front() {
-                self.not_full.notify_one();
+                self.sync.not_full.notify_one();
                 return Some(event);
             }
             if let Some(terminal) = state.terminal.take() {
@@ -424,9 +493,10 @@ impl EventQueue {
             if state.closed {
                 return None;
             }
-            // Waking on a timeout is what lets a `Cancel` raised through a
-            // clone outside this crate reach a reader that is already blocked.
+            // Waking on a timeout keeps a blocked reader bounded even if an
+            // unexpected wake is missed.
             let (next, _) = self
+                .sync
                 .not_empty
                 .wait_timeout(state, CANCEL_POLL_INTERVAL)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -435,9 +505,7 @@ impl EventQueue {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, EventState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.sync.lock()
     }
 }
 
@@ -720,8 +788,8 @@ mod tests {
             text: "fills it".to_string()
         }));
 
-        // The producer is parked because nobody is reading. Only a cancel
-        // through the queue's own path wakes it, which is what shutdown uses.
+        // The producer is parked because nobody is reading. A cancel through
+        // the queue's own path wakes it, which is what shutdown uses.
         let parked = {
             let queue = Arc::clone(&queue);
             std::thread::spawn(move || {
@@ -754,12 +822,11 @@ mod tests {
                 })
             })
         };
-        // A clone held outside the crate only sets the flag, so this path
-        // relies on the bounded wait rather than on a nudge.
+        // An external clone wakes the registered queue directly.
         cancel.cancel();
         assert!(
             !parked.join().expect("the producer was released"),
-            "an external cancel is honoured within the poll interval"
+            "an external cancel releases the producer"
         );
     }
 
@@ -982,23 +1049,89 @@ mod tests {
         let stream = Stream::new(Arc::clone(&queue), cancel);
         let cancel_handle = stream.cancel_handle();
 
-        let started = std::time::Instant::now();
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
+            let cancelled_at = std::time::Instant::now();
             cancel_handle.cancel();
+            cancelled_at
         });
 
         let result = stream.wait_admitted();
-        let elapsed = started.elapsed();
-        canceller.join().expect("canceller joined");
+        let returned_at = std::time::Instant::now();
+        let cancelled_at = canceller.join().expect("canceller joined");
+        let observed_delay = returned_at.saturating_duration_since(cancelled_at);
 
         assert!(matches!(
             result,
             Err(crate::error::GenerationError::Cancelled)
         ));
         assert!(
-            elapsed < Duration::from_millis(200),
-            "wait_admitted took {elapsed:?} to observe external cancel"
+            observed_delay < Duration::from_secs(1),
+            "wait_admitted took {observed_delay:?} to observe external cancel"
+        );
+    }
+
+    #[test]
+    fn wait_admitted_wakes_directly_on_external_cancel_without_polling() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(4, cancel.clone()));
+        let stream = Stream::new(Arc::clone(&queue), cancel);
+        let cancel_handle = stream.cancel_handle();
+
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let cancelled_at = std::time::Instant::now();
+            cancel_handle.cancel();
+            cancelled_at
+        });
+
+        let result = queue.wait_admitted_with_poll_interval(Duration::from_secs(10));
+        let returned_at = std::time::Instant::now();
+        let cancelled_at = canceller.join().expect("canceller joined");
+        let observed_delay = returned_at.saturating_duration_since(cancelled_at);
+
+        assert!(matches!(
+            result,
+            Err(crate::error::GenerationError::Cancelled)
+        ));
+        assert!(
+            observed_delay < Duration::from_secs(2),
+            "wait_admitted took {observed_delay:?} after external cancel (expected direct wakeup)"
+        );
+    }
+
+    #[test]
+    fn send_chunk_wakes_directly_on_external_cancel_without_polling() {
+        let cancel = Cancel::new();
+        let queue = Arc::new(EventQueue::new(1, cancel.clone()));
+        assert!(queue.send_chunk(StreamEvent::Chunk {
+            text: "fills it".to_string(),
+        }));
+
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let cancelled_at = std::time::Instant::now();
+                cancel.cancel();
+                cancelled_at
+            })
+        };
+
+        let accepted = queue.send_chunk_with_poll_interval(
+            StreamEvent::Chunk {
+                text: "late".to_string(),
+            },
+            Duration::from_secs(10),
+        );
+        let returned_at = std::time::Instant::now();
+        let cancelled_at = canceller.join().expect("canceller joined");
+        let observed_delay = returned_at.saturating_duration_since(cancelled_at);
+
+        assert!(!accepted, "cancelled producer must stop offering");
+        assert!(
+            observed_delay < Duration::from_secs(2),
+            "send_chunk took {observed_delay:?} after external cancel (expected direct wakeup)"
         );
     }
 
