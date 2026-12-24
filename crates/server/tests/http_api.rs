@@ -419,7 +419,7 @@ fn request_bytes(body: &str, stream: bool, close: bool) -> String {
     )
 }
 
-async fn read_head(stream: &mut TcpStream) -> (u16, usize) {
+async fn read_head_raw(stream: &mut TcpStream) -> (u16, usize, String) {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -447,6 +447,11 @@ async fn read_head(stream: &mut TcpStream) -> (u16, usize) {
                 .then(|| value.trim().parse().ok())?
         })
         .unwrap_or(0);
+    (status, length, head)
+}
+
+async fn read_head(stream: &mut TcpStream) -> (u16, usize) {
+    let (status, length, _) = read_head_raw(stream).await;
     (status, length)
 }
 
@@ -2583,21 +2588,14 @@ async fn chat_completions_maps_text_only_client_engine_errors_to_400() {
                     .write_all(post_bytes(&req_body, want_stream).as_bytes())
                     .await
                     .unwrap();
-                let mut raw = Vec::new();
-                tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
-                    .await
-                    .expect("400 response must not time out")
-                    .expect("400 response must be readable");
-                let text = String::from_utf8(raw).expect("valid utf-8 HTTP response");
-                let (head, body_raw) = text
-                    .split_once("\r\n\r\n")
-                    .expect("HTTP response head/body separator");
-                let status: u16 = head
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .and_then(|code| code.parse().ok())
-                    .expect("HTTP status code");
+                let (status, length, head) = read_head_raw(&mut stream).await;
+                let mut raw = vec![0u8; length];
+                if length > 0 {
+                    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut raw))
+                        .await
+                        .expect("400 body must not time out")
+                        .expect("400 body must be readable");
+                }
                 let content_type = head
                     .lines()
                     .find_map(|line| {
@@ -2608,13 +2606,13 @@ async fn chat_completions_maps_text_only_client_engine_errors_to_400() {
                     .unwrap_or_default();
                 assert_eq!(
                     status, 400,
-                    "label={label} kind={kind:?} stream={want_stream} raw={text}"
+                    "label={label} kind={kind:?} stream={want_stream} head={head}"
                 );
                 assert!(
                     content_type.contains("application/json"),
                     "label={label} kind={kind:?} stream={want_stream} content-type={content_type}"
                 );
-                let body: Value = serde_json::from_str(body_raw).expect("JSON error body");
+                let body: Value = serde_json::from_slice(&raw).expect("JSON error body");
                 assert_eq!(body["error"]["type"], "invalid_request_error");
                 assert_eq!(body["error"]["code"], "invalid_value");
                 assert_eq!(body["error"]["param"], "messages");

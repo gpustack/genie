@@ -785,7 +785,7 @@ fn should_hold_prefill_for_short_tail(
             matches!(
                 slot,
                 PrefillSlot::Preprocessing { .. } | PrefillSlot::PendingVisual { .. }
-            ) || matches!(slot, PrefillSlot::PendingColdAdopt(s) if s.visual.is_some())
+            ) || matches!(slot, PrefillSlot::PendingColdAdopt(s) if s.is_visual())
                 || matches!(slot, PrefillSlot::Running(p) if p.visual.is_some())
         });
     active.iter().any(|run| {
@@ -3889,18 +3889,43 @@ struct PreparedVisualCpuAdmission {
     rotary_room: usize,
 }
 
+enum PendingColdAdoptPayload {
+    Text(PreparedTextAdmission),
+    Visual {
+        preprocessed: Box<PreprocessedVisualAdmission>,
+        prepared: Box<PreparedVisualCpuAdmission>,
+        keep_post_image_ckpt: bool,
+    },
+}
+
 struct PendingColdAdoptState {
     job: Job,
     namespace: cache::Namespace,
-    prompt_tokens: Vec<u32>,
-    rotary_room: usize,
     deadline: std::time::Instant,
     resolved_match: Option<crate::prefix_cache::PrefixMatch>,
-    visual: Option<(
-        Box<PreprocessedVisualAdmission>,
-        Option<Box<PreparedVisualCpuAdmission>>,
-        bool,
-    )>,
+    payload: PendingColdAdoptPayload,
+}
+
+impl PendingColdAdoptState {
+    fn prompt_tokens(&self) -> &[u32] {
+        match &self.payload {
+            PendingColdAdoptPayload::Text(prepared) => &prepared.prompt_tokens,
+            PendingColdAdoptPayload::Visual { prepared, .. } => &prepared.prompt_tokens,
+        }
+    }
+
+    fn is_visual(&self) -> bool {
+        matches!(self.payload, PendingColdAdoptPayload::Visual { .. })
+    }
+
+    fn visual_image_group_key(&self) -> Option<u64> {
+        match &self.payload {
+            PendingColdAdoptPayload::Visual { preprocessed, .. } => {
+                Some(preprocessed.image_group_key)
+            }
+            PendingColdAdoptPayload::Text(_) => None,
+        }
+    }
 }
 
 enum PrefillSlot {
@@ -5017,11 +5042,12 @@ impl QwenResident {
                         PendingColdAdoptState {
                             job,
                             namespace,
-                            prompt_tokens,
-                            rotary_room,
                             deadline,
                             resolved_match: None,
-                            visual: None,
+                            payload: PendingColdAdoptPayload::Text(PreparedTextAdmission {
+                                prompt_tokens,
+                                rotary_room,
+                            }),
                         },
                     )));
                 }
@@ -5414,7 +5440,6 @@ impl QwenResident {
                         slots: preprocessed_slots,
                         image_group_key,
                     };
-                    let cached_prompt_tokens = prompt_tokens.clone();
                     let restored_prepared = PreparedVisualCpuAdmission {
                         prompt_tokens,
                         visual_table,
@@ -5425,15 +5450,13 @@ impl QwenResident {
                         PendingColdAdoptState {
                             job,
                             namespace,
-                            prompt_tokens: cached_prompt_tokens,
-                            rotary_room,
                             deadline,
                             resolved_match: None,
-                            visual: Some((
-                                Box::new(restored_preprocessed),
-                                Some(Box::new(restored_prepared)),
+                            payload: PendingColdAdoptPayload::Visual {
+                                preprocessed: Box::new(restored_preprocessed),
+                                prepared: Box::new(restored_prepared),
                                 keep_post_image_ckpt,
-                            )),
+                            },
                         },
                     )));
                 }
@@ -10274,11 +10297,10 @@ impl QwenResident {
                         PrefillSlot::PendingColdAdopt(state) => {
                             if state.resolved_match.is_some() {
                                 let visual_blocked =
-                                    state.visual.as_ref().is_some_and(|(prep, _, _)| {
-                                        prep.image_group_key != 0
-                                            && blocked_keys_runnable.contains(&prep.image_group_key)
+                                    state.visual_image_group_key().is_some_and(|key| {
+                                        key != 0 && blocked_keys_runnable.contains(&key)
                                     });
-                                let text_blocked = state.visual.is_none() && has_text_lcp_leader;
+                                let text_blocked = !state.is_visual() && has_text_lcp_leader;
                                 if !visual_blocked && !text_blocked {
                                     entries.push(SrptPrefillEntry {
                                         slot_index,
@@ -10365,31 +10387,30 @@ impl QwenResident {
                         let t_prefill = std::time::Instant::now();
                         let PendingColdAdoptState {
                             job,
-                            prompt_tokens,
-                            rotary_room,
                             resolved_match,
-                            visual,
+                            payload,
                             ..
                         } = *state;
-                        let start_res = match visual {
-                            Some((preprocessed, prepared, keep_post_image_ckpt)) => self
-                                .begin_visual_prefill_with_cold_match(
-                                    job,
-                                    *preprocessed,
-                                    single_stream,
-                                    keep_post_image_ckpt,
-                                    resolved_match,
-                                    prepared.map(|p| *p),
-                                ),
-                            None => self.begin_prefill_with_cold_match(
+                        let start_res = match payload {
+                            PendingColdAdoptPayload::Visual {
+                                preprocessed,
+                                prepared,
+                                keep_post_image_ckpt,
+                            } => self.begin_visual_prefill_with_cold_match(
                                 job,
+                                *preprocessed,
                                 single_stream,
+                                keep_post_image_ckpt,
                                 resolved_match,
-                                Some(PreparedTextAdmission {
-                                    prompt_tokens,
-                                    rotary_room,
-                                }),
+                                Some(*prepared),
                             ),
+                            PendingColdAdoptPayload::Text(prepared) => self
+                                .begin_prefill_with_cold_match(
+                                    job,
+                                    single_stream,
+                                    resolved_match,
+                                    Some(prepared),
+                                ),
                         };
                         match start_res {
                             Ok(PrefillStart::Cancelled) => {
@@ -11632,7 +11653,7 @@ impl QwenResident {
         };
         match cache.poll_match_with_cold_fallback(
             &state.namespace,
-            &state.prompt_tokens,
+            state.prompt_tokens(),
             now_ms,
             Some(state.deadline),
         ) {

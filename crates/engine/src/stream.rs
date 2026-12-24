@@ -378,27 +378,21 @@ impl EventQueue {
                 state.admitted = true;
                 return Ok(());
             }
-            if let Some(ref terminal) = state.terminal {
-                match terminal {
-                    StreamEvent::Failed(_) => {
-                        let Some(StreamEvent::Failed(error)) = state.terminal.take() else {
-                            unreachable!();
-                        };
-                        return Err(error);
-                    }
-                    StreamEvent::Done(outcome)
-                        if outcome.finish_reason == FinishReason::Cancelled =>
-                    {
-                        let _ = state.terminal.take();
-                        return Err(crate::error::GenerationError::Cancelled);
-                    }
-                    StreamEvent::Done(_) | StreamEvent::Chunk { .. } => {
-                        // Zero-token normal completion (e.g. max_tokens == 0 or immediate Eos)
-                        // or scripted resident: leave `state.terminal` intact for `recv()`.
-                        state.admitted = true;
-                        return Ok(());
-                    }
+            match state.terminal.take() {
+                Some(StreamEvent::Failed(error)) => return Err(error),
+                Some(StreamEvent::Done(outcome))
+                    if outcome.finish_reason == FinishReason::Cancelled =>
+                {
+                    return Err(crate::error::GenerationError::Cancelled);
                 }
+                Some(other) => {
+                    // Zero-token normal completion (e.g. max_tokens == 0 or immediate Eos)
+                    // or scripted resident: restore `state.terminal` for `recv()`.
+                    state.terminal = Some(other);
+                    state.admitted = true;
+                    return Ok(());
+                }
+                None => {}
             }
             if state.closed {
                 // Closed via `EventQueue::close()` without terminal; let `recv()` see `None`.

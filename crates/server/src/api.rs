@@ -802,11 +802,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
         .stream_options
         .and_then(|opts| opts.include_usage)
         .unwrap_or(true);
-    let declared_tools = if matches!(request.tool_choice, ResolvedToolChoice::None) {
-        Vec::new()
-    } else {
-        request.tools.clone()
-    };
+    let declared_tools = declared_tools_for_choice(&request.tools, &request.tool_choice);
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     // The template treats an unset thinking switch as enabled, and its
@@ -842,14 +838,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
     .await
     {
         Ok(started) => started,
-        Err(StartGenerationError::Api(error)) => return error_response(&error),
-        Err(StartGenerationError::EngineClient { kind, message }) => {
-            return error_response(&chat_failure_to_api_error(
-                Some(kind),
-                "invalid_value",
-                message,
-            ));
-        }
+        Err(error) => return error.into_chat_response(),
     };
 
     let render = Render {
@@ -925,11 +914,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
     let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
     let estimated_input_tokens = request.estimated_input_tokens;
-    let declared_tools = if matches!(request.tool_choice, ResolvedToolChoice::None) {
-        Vec::new()
-    } else {
-        request.tools.clone()
-    };
+    let declared_tools = declared_tools_for_choice(&request.tools, &request.tool_choice);
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     let starts_in_thinking = request_starts_in_thinking(&params);
@@ -961,13 +946,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
     .await
     {
         Ok(started) => started,
-        Err(StartGenerationError::Api(error)) => {
-            return AnthropicError::from_api_error(&error).into_response();
-        }
-        Err(StartGenerationError::EngineClient { kind, message }) => {
-            return anthropic::failure_to_anthropic_error(Some(kind), "invalid_value", message)
-                .into_response();
-        }
+        Err(error) => return error.into_messages_response(),
     };
 
     let id = anthropic::message_id();
@@ -1125,11 +1104,7 @@ async fn responses_handler(
     }
     let pending_videos = std::mem::take(&mut request.pending_videos);
     let wants_stream = request.stream;
-    let declared_tools = if matches!(request.tool_choice, ResolvedToolChoice::None) {
-        Vec::new()
-    } else {
-        request.tools.clone()
-    };
+    let declared_tools = declared_tools_for_choice(&request.tools, &request.tool_choice);
     let tool_namespaces = request.tool_namespaces.clone();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
@@ -1162,14 +1137,7 @@ async fn responses_handler(
     .await
     {
         Ok(started) => started,
-        Err(StartGenerationError::Api(error)) => return error_response(&error),
-        Err(StartGenerationError::EngineClient { kind, message }) => {
-            return error_response(&responses::failure_to_api_error(
-                Some(kind),
-                "invalid_value",
-                message,
-            ));
-        }
+        Err(error) => return error.into_responses_response(),
     };
 
     let id = responses::response_id();
@@ -2153,12 +2121,52 @@ async fn resolve_visual_references(
     Ok(())
 }
 
+fn declared_tools_for_choice(
+    tools: &[crate::engine::ToolSpec],
+    choice: &ResolvedToolChoice,
+) -> Vec<crate::engine::ToolSpec> {
+    if matches!(choice, ResolvedToolChoice::None) {
+        Vec::new()
+    } else {
+        tools.to_vec()
+    }
+}
+
 enum StartGenerationError {
     Api(ApiError),
     EngineClient {
         kind: EngineErrorKind,
         message: String,
     },
+}
+
+impl StartGenerationError {
+    fn into_chat_response(self) -> Response {
+        match self {
+            Self::Api(error) => error_response(&error),
+            Self::EngineClient { kind, message } => {
+                error_response(&chat_failure_to_api_error(Some(kind), "", message))
+            }
+        }
+    }
+
+    fn into_messages_response(self) -> Response {
+        match self {
+            Self::Api(error) => AnthropicError::from_api_error(&error).into_response(),
+            Self::EngineClient { kind, message } => {
+                anthropic::failure_to_anthropic_error(Some(kind), "", message).into_response()
+            }
+        }
+    }
+
+    fn into_responses_response(self) -> Response {
+        match self {
+            Self::Api(error) => error_response(&error),
+            Self::EngineClient { kind, message } => {
+                error_response(&responses::failure_to_api_error(Some(kind), "", message))
+            }
+        }
+    }
 }
 
 impl From<ApiError> for StartGenerationError {
