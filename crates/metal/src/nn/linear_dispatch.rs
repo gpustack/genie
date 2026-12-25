@@ -19,6 +19,13 @@ use super::activation::{
     encode_f32_to_bf16_into, encode_f32_to_f16_into, encode_skinny_f32_to_f16_rowsums_into,
     ensure_disjoint_buffers, F32Act, LinearInput,
 };
+use super::ggml_linear::{
+    GgmlLinearBackend, GgmlWeightFormat, GGML_Q5_K_DEQUANT_F16_TILED_KERNEL,
+    GGML_Q5_K_EMBED_GATHER_F32_KERNEL, GGML_Q5_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL,
+    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL, GGML_Q8_0_F32_GEMV_R1_KERNEL,
+};
 use super::loop_ops::{
     encode_f32_matmul_row, MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL, MOE_SCAN_4B_E512_KERNEL, MOE_SCAN_E512_KERNEL,
@@ -3144,6 +3151,460 @@ const fn build_embed_dispatch_table() -> [EmbedDispatchEntry; 6] {
 
 /// Complete 6-cell compile-time embedding gather dispatch table.
 pub const EMBED_DISPATCH_TABLE: [EmbedDispatchEntry; 6] = build_embed_dispatch_table();
+
+// ---------------------------------------------------------------------------
+// GGML dense linear & embedding dispatch tables (2 x 5 x 3 = 30 cells + 2 embed)
+// ---------------------------------------------------------------------------
+
+/// One cell of the compile-time GGML dense 2D linear dispatch table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlLinearDispatchEntry {
+    pub weight: GgmlWeightFormat,
+    pub regime: RowRegime,
+    pub tier: HardwareTier,
+    pub activation: ActivationFormat,
+    pub output: OutputFormat,
+    pub backend: GgmlLinearBackend,
+    pub status: EntryStatus,
+    pub required_kernels: &'static [&'static str],
+}
+
+const K_GGML_Q8_0_GEMV_R1: &[&str] = &[GGML_Q8_0_F32_GEMV_R1_KERNEL];
+const K_GGML_Q8_0_SKINNY_R8: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL];
+const K_GGML_Q8_0_MATMUL_M64: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q8_0_F16_MATMUL_M64_KERNEL];
+const K_GGML_Q8_0_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q8_0_F16_MATMUL_M64_KERNEL,
+    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
+const K_GGML_Q5_K_GEMV_R1: &[&str] = &[GGML_Q5_K_F32_GEMV_R1_KERNEL];
+const K_GGML_Q5_K_SKINNY_R8: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q5_K_F16_SKINNY_R8_KERNEL];
+const K_GGML_Q5_K_MATMUL_M64: &[&str] = &[MMA_F32_TO_F16_KERNEL, GGML_Q5_K_F16_MATMUL_M64_KERNEL];
+const K_GGML_Q5_K_LARGE: &[&str] = &[
+    MMA_F32_TO_F16_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL,
+    GGML_Q5_K_DEQUANT_F16_TILED_KERNEL,
+    F16_MATMUL_MMA_TILED_KERNEL,
+];
+
+const fn ggml_linear_entry(
+    weight: GgmlWeightFormat,
+    regime: RowRegime,
+    tier: HardwareTier,
+    activation: ActivationFormat,
+    backend: GgmlLinearBackend,
+    status: EntryStatus,
+    required_kernels: &'static [&'static str],
+) -> GgmlLinearDispatchEntry {
+    GgmlLinearDispatchEntry {
+        weight,
+        regime,
+        tier,
+        activation,
+        output: OutputFormat::F32,
+        backend,
+        status,
+        required_kernels,
+    }
+}
+
+/// Wildcard-free compile-time resolver covering all `2 × 5 × 3 = 30` cells of
+/// `(GgmlWeightFormat, RowRegime, HardwareTier)`.
+pub const fn resolve_ggml_linear_entry(
+    weight: GgmlWeightFormat,
+    regime: RowRegime,
+    tier: HardwareTier,
+) -> GgmlLinearDispatchEntry {
+    use ActivationFormat as Act;
+    use EntryStatus::Optimal;
+    use GgmlLinearBackend as Back;
+    use GgmlWeightFormat::{Q5K, Q8_0};
+    use HardwareTier::{BaselineMma, HalfMma, TensorOps};
+    use RowRegime::{Decode, LargeBlock, MedBlock, Skinny, SmallBlock};
+
+    match (weight, regime, tier) {
+        // =====================================================================
+        // 1. GGML Q8_0 (15 cells)
+        // =====================================================================
+        (Q8_0, Decode, BaselineMma) => ggml_linear_entry(
+            Q8_0,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Q8_0GemvR1,
+            Optimal,
+            K_GGML_Q8_0_GEMV_R1,
+        ),
+        (Q8_0, Decode, HalfMma) => ggml_linear_entry(
+            Q8_0,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Q8_0GemvR1,
+            Optimal,
+            K_GGML_Q8_0_GEMV_R1,
+        ),
+        (Q8_0, Decode, TensorOps) => ggml_linear_entry(
+            Q8_0,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Q8_0GemvR1,
+            Optimal,
+            K_GGML_Q8_0_GEMV_R1,
+        ),
+
+        (Q8_0, Skinny, BaselineMma) => ggml_linear_entry(
+            Q8_0,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Q8_0SkinnyR8,
+            Optimal,
+            K_GGML_Q8_0_SKINNY_R8,
+        ),
+        (Q8_0, Skinny, HalfMma) => ggml_linear_entry(
+            Q8_0,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Q8_0SkinnyR8,
+            Optimal,
+            K_GGML_Q8_0_SKINNY_R8,
+        ),
+        (Q8_0, Skinny, TensorOps) => ggml_linear_entry(
+            Q8_0,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Q8_0SkinnyR8,
+            Optimal,
+            K_GGML_Q8_0_SKINNY_R8,
+        ),
+
+        (Q8_0, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Q8_0,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q8_0MatmulM64,
+            Optimal,
+            K_GGML_Q8_0_MATMUL_M64,
+        ),
+        (Q8_0, SmallBlock, HalfMma) => ggml_linear_entry(
+            Q8_0,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q8_0MatmulM64,
+            Optimal,
+            K_GGML_Q8_0_MATMUL_M64,
+        ),
+        (Q8_0, SmallBlock, TensorOps) => ggml_linear_entry(
+            Q8_0,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q8_0MatmulM64,
+            Optimal,
+            K_GGML_Q8_0_MATMUL_M64,
+        ),
+
+        (Q8_0, MedBlock, BaselineMma) => ggml_linear_entry(
+            Q8_0,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q8_0MatmulM64,
+            Optimal,
+            K_GGML_Q8_0_MATMUL_M64,
+        ),
+        (Q8_0, MedBlock, HalfMma) => ggml_linear_entry(
+            Q8_0,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q8_0MatmulM64,
+            Optimal,
+            K_GGML_Q8_0_MATMUL_M64,
+        ),
+        (Q8_0, MedBlock, TensorOps) => ggml_linear_entry(
+            Q8_0,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q8_0MatmulM64,
+            Optimal,
+            K_GGML_Q8_0_MATMUL_M64,
+        ),
+
+        (Q8_0, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Q8_0,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q8_0TiledF16,
+            Optimal,
+            K_GGML_Q8_0_LARGE,
+        ),
+        (Q8_0, LargeBlock, HalfMma) => ggml_linear_entry(
+            Q8_0,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q8_0TiledF16,
+            Optimal,
+            K_GGML_Q8_0_LARGE,
+        ),
+        (Q8_0, LargeBlock, TensorOps) => ggml_linear_entry(
+            Q8_0,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q8_0TiledF16,
+            Optimal,
+            K_GGML_Q8_0_LARGE,
+        ),
+
+        // =====================================================================
+        // 2. GGML Q5_K (15 cells)
+        // =====================================================================
+        (Q5K, Decode, BaselineMma) => ggml_linear_entry(
+            Q5K,
+            Decode,
+            BaselineMma,
+            Act::F32,
+            Back::Q5KGemvR1,
+            Optimal,
+            K_GGML_Q5_K_GEMV_R1,
+        ),
+        (Q5K, Decode, HalfMma) => ggml_linear_entry(
+            Q5K,
+            Decode,
+            HalfMma,
+            Act::F32,
+            Back::Q5KGemvR1,
+            Optimal,
+            K_GGML_Q5_K_GEMV_R1,
+        ),
+        (Q5K, Decode, TensorOps) => ggml_linear_entry(
+            Q5K,
+            Decode,
+            TensorOps,
+            Act::F32,
+            Back::Q5KGemvR1,
+            Optimal,
+            K_GGML_Q5_K_GEMV_R1,
+        ),
+
+        (Q5K, Skinny, BaselineMma) => ggml_linear_entry(
+            Q5K,
+            Skinny,
+            BaselineMma,
+            Act::F16,
+            Back::Q5KSkinnyR8,
+            Optimal,
+            K_GGML_Q5_K_SKINNY_R8,
+        ),
+        (Q5K, Skinny, HalfMma) => ggml_linear_entry(
+            Q5K,
+            Skinny,
+            HalfMma,
+            Act::F16,
+            Back::Q5KSkinnyR8,
+            Optimal,
+            K_GGML_Q5_K_SKINNY_R8,
+        ),
+        (Q5K, Skinny, TensorOps) => ggml_linear_entry(
+            Q5K,
+            Skinny,
+            TensorOps,
+            Act::F16,
+            Back::Q5KSkinnyR8,
+            Optimal,
+            K_GGML_Q5_K_SKINNY_R8,
+        ),
+
+        (Q5K, SmallBlock, BaselineMma) => ggml_linear_entry(
+            Q5K,
+            SmallBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q5KMatmulM64,
+            Optimal,
+            K_GGML_Q5_K_MATMUL_M64,
+        ),
+        (Q5K, SmallBlock, HalfMma) => ggml_linear_entry(
+            Q5K,
+            SmallBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q5KMatmulM64,
+            Optimal,
+            K_GGML_Q5_K_MATMUL_M64,
+        ),
+        (Q5K, SmallBlock, TensorOps) => ggml_linear_entry(
+            Q5K,
+            SmallBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q5KMatmulM64,
+            Optimal,
+            K_GGML_Q5_K_MATMUL_M64,
+        ),
+
+        (Q5K, MedBlock, BaselineMma) => ggml_linear_entry(
+            Q5K,
+            MedBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q5KMatmulM64,
+            Optimal,
+            K_GGML_Q5_K_MATMUL_M64,
+        ),
+        (Q5K, MedBlock, HalfMma) => ggml_linear_entry(
+            Q5K,
+            MedBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q5KMatmulM64,
+            Optimal,
+            K_GGML_Q5_K_MATMUL_M64,
+        ),
+        (Q5K, MedBlock, TensorOps) => ggml_linear_entry(
+            Q5K,
+            MedBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q5KMatmulM64,
+            Optimal,
+            K_GGML_Q5_K_MATMUL_M64,
+        ),
+
+        (Q5K, LargeBlock, BaselineMma) => ggml_linear_entry(
+            Q5K,
+            LargeBlock,
+            BaselineMma,
+            Act::F16,
+            Back::Q5KTiledF16,
+            Optimal,
+            K_GGML_Q5_K_LARGE,
+        ),
+        (Q5K, LargeBlock, HalfMma) => ggml_linear_entry(
+            Q5K,
+            LargeBlock,
+            HalfMma,
+            Act::F16,
+            Back::Q5KTiledF16,
+            Optimal,
+            K_GGML_Q5_K_LARGE,
+        ),
+        (Q5K, LargeBlock, TensorOps) => ggml_linear_entry(
+            Q5K,
+            LargeBlock,
+            TensorOps,
+            Act::F16,
+            Back::Q5KTiledF16,
+            Optimal,
+            K_GGML_Q5_K_LARGE,
+        ),
+    }
+}
+
+const fn build_ggml_linear_dispatch_table() -> [GgmlLinearDispatchEntry; 30] {
+    let placeholder = resolve_ggml_linear_entry(
+        GgmlWeightFormat::Q8_0,
+        RowRegime::Decode,
+        HardwareTier::BaselineMma,
+    );
+    let mut table = [placeholder; 30];
+    let mut idx = 0;
+    let mut wi = 0;
+    while wi < GgmlWeightFormat::ALL.len() {
+        let mut ri = 0;
+        while ri < RowRegime::ALL.len() {
+            let mut ti = 0;
+            while ti < HardwareTier::ALL.len() {
+                table[idx] = resolve_ggml_linear_entry(
+                    GgmlWeightFormat::ALL[wi],
+                    RowRegime::ALL[ri],
+                    HardwareTier::ALL[ti],
+                );
+                idx += 1;
+                ti += 1;
+            }
+            ri += 1;
+        }
+        wi += 1;
+    }
+    table
+}
+
+/// Complete `2 × 5 × 3 = 30` compile-time GGML dense linear dispatch matrix.
+pub const GGML_LINEAR_DISPATCH_TABLE: [GgmlLinearDispatchEntry; 30] =
+    build_ggml_linear_dispatch_table();
+
+/// One cell of the compile-time GGML embedding gather dispatch table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlEmbedDispatchEntry {
+    pub weight: GgmlWeightFormat,
+    pub kernel: &'static str,
+    pub status: EntryStatus,
+}
+
+/// Wildcard-free compile-time resolver for all GGML embedding gather formats.
+pub const fn resolve_ggml_embed_entry(weight: GgmlWeightFormat) -> GgmlEmbedDispatchEntry {
+    let kernel = match weight {
+        GgmlWeightFormat::Q8_0 => GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
+        GgmlWeightFormat::Q5K => GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
+    };
+    GgmlEmbedDispatchEntry {
+        weight,
+        kernel,
+        status: EntryStatus::Optimal,
+    }
+}
+
+/// Complete 2-cell compile-time GGML embedding gather dispatch table.
+pub const GGML_EMBED_DISPATCH_TABLE: [GgmlEmbedDispatchEntry; 2] = [
+    resolve_ggml_embed_entry(GgmlWeightFormat::Q8_0),
+    resolve_ggml_embed_entry(GgmlWeightFormat::Q5K),
+];
+
+/// Return the deduplicated list of Metal kernel names needed to serve every
+/// [`RowRegime`] for GGML `formats` on `tier`.
+pub fn required_ggml_linear_kernels(
+    formats: &[GgmlWeightFormat],
+    tier: HardwareTier,
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for &format in formats {
+        for &regime in &RowRegime::ALL {
+            let entry = resolve_ggml_linear_entry(format, regime, tier);
+            for &kernel in entry.required_kernels {
+                if !out.contains(&kernel) {
+                    out.push(kernel);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Return the deduplicated list of Metal kernel names needed for GGML
+/// embedding gathers.
+pub fn required_ggml_embed_kernels(formats: &[GgmlWeightFormat]) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(formats.len());
+    for &format in formats {
+        let kernel = resolve_ggml_embed_entry(format).kernel;
+        if !out.contains(&kernel) {
+            out.push(kernel);
+        }
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // Kernel requirement collectors
@@ -6728,9 +7189,10 @@ mod tests {
     use crate::identity::GpuFamily::{Apple10, Apple7, Apple8, Apple9, Metal3, Metal4};
     use crate::metallib::{
         BF16_KERNEL_FUNCTIONS, CORE_EMBED_KERNEL_FUNCTIONS, DFLASH_LINEAR_KERNEL_FUNCTIONS,
-        FWHT32_KERNEL_FUNCTIONS, HALF_MMA_KERNEL_FUNCTIONS, LOOP_OPS_KERNELS,
-        MOE_GROUPED_KERNEL_FUNCTIONS, Q5_KERNEL_FUNCTIONS, Q6_Q8_KERNEL_FUNCTIONS,
-        ROW_KERNEL_FUNCTIONS, SHIPPED_LINEAR_KERNEL_FUNCTIONS, TENSOR_KERNEL_FUNCTIONS,
+        FWHT32_KERNEL_FUNCTIONS, GGML_DEQUANT_KERNELS, GGML_LINEAR_KERNELS,
+        HALF_MMA_KERNEL_FUNCTIONS, LOOP_OPS_KERNELS, MOE_GROUPED_KERNEL_FUNCTIONS,
+        Q5_KERNEL_FUNCTIONS, Q6_Q8_KERNEL_FUNCTIONS, ROW_KERNEL_FUNCTIONS,
+        SHIPPED_LINEAR_KERNEL_FUNCTIONS, TENSOR_KERNEL_FUNCTIONS,
     };
     use crate::routing::{DeviceFacts, RoutingPlan};
 
@@ -6752,6 +7214,8 @@ mod tests {
             || super::super::relpos_attention_split::RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS
                 .contains(&name)
             || FWHT32_KERNEL_FUNCTIONS.contains(&name)
+            || GGML_DEQUANT_KERNELS.contains(&name)
+            || GGML_LINEAR_KERNELS.contains(&name)
     }
 
     #[test]
@@ -6841,6 +7305,74 @@ mod tests {
                 entry.kernel
             );
         }
+        for entry in GGML_LINEAR_DISPATCH_TABLE {
+            for &kernel in entry.required_kernels {
+                assert!(
+                    is_in_metallib_registry(kernel),
+                    "GGML_LINEAR_DISPATCH_TABLE kernel '{kernel}' is missing from metallib.rs"
+                );
+            }
+        }
+        for entry in GGML_EMBED_DISPATCH_TABLE {
+            assert!(
+                is_in_metallib_registry(entry.kernel),
+                "GGML_EMBED_DISPATCH_TABLE kernel '{}' is missing from metallib.rs",
+                entry.kernel
+            );
+        }
+    }
+
+    #[test]
+    fn ggml_linear_and_embed_dispatch_tables_are_exhaustive_and_universal() {
+        assert_eq!(
+            GGML_LINEAR_DISPATCH_TABLE.len(),
+            GgmlWeightFormat::ALL.len() * RowRegime::ALL.len() * HardwareTier::ALL.len()
+        );
+        let mut seen = HashSet::new();
+        for entry in GGML_LINEAR_DISPATCH_TABLE {
+            assert!(
+                seen.insert((entry.weight, entry.regime, entry.tier)),
+                "duplicate GGML linear dispatch cell ({:?}, {:?}, {:?})",
+                entry.weight,
+                entry.regime,
+                entry.tier
+            );
+            assert!(!entry.required_kernels.is_empty());
+            for &kernel in entry.required_kernels {
+                assert!(
+                    !TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
+                    "GGML dense kernel '{kernel}' must live in baseline genie.metallib, not tensor"
+                );
+            }
+        }
+        for &w in &GgmlWeightFormat::ALL {
+            for &r in &RowRegime::ALL {
+                for &t in &HardwareTier::ALL {
+                    assert!(seen.contains(&(w, r, t)));
+                }
+            }
+        }
+
+        assert_eq!(GGML_EMBED_DISPATCH_TABLE.len(), GgmlWeightFormat::ALL.len());
+        let mut embed_seen = HashSet::new();
+        for entry in GGML_EMBED_DISPATCH_TABLE {
+            assert!(embed_seen.insert(entry.weight));
+            assert!(!entry.kernel.is_empty());
+        }
+
+        for &tier in &HardwareTier::ALL {
+            let lin = required_ggml_linear_kernels(&GgmlWeightFormat::ALL, tier);
+            let unique: HashSet<&str> = lin.iter().copied().collect();
+            assert_eq!(unique.len(), lin.len());
+            assert!(lin.contains(&F16_MATMUL_MMA_TILED_KERNEL));
+            assert!(lin.contains(&MMA_F32_TO_F16_KERNEL));
+            assert!(lin.contains(&GGML_Q8_0_DEQUANT_F16_TILED_KERNEL));
+            assert!(lin.contains(&GGML_Q5_K_DEQUANT_F16_TILED_KERNEL));
+        }
+        let emb = required_ggml_embed_kernels(&GgmlWeightFormat::ALL);
+        assert_eq!(emb.len(), 2);
+        assert!(emb.contains(&GGML_Q8_0_EMBED_GATHER_F32_KERNEL));
+        assert!(emb.contains(&GGML_Q5_K_EMBED_GATHER_F32_KERNEL));
     }
 
     #[test]

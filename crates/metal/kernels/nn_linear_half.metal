@@ -913,6 +913,7 @@ MMA_HALF_INLINE void f16_matmul_mma_tiled_impl(device const half* x_half,
     uint rows = dims.x;
     uint out_features = dims.y;
     uint in_features = dims.z;
+    uint out_stride = (dims.w == 0u) ? out_features : dims.w;
 
     uint lane = tid.x;
     uint sg = sgi;
@@ -1014,11 +1015,23 @@ MMA_HALF_INLINE void f16_matmul_mma_tiled_impl(device const half* x_half,
             if constexpr (OUT_BF16) {
                 ushort2 pair = ushort2(mma_half_f32_to_bf16(frag.x), mma_half_f32_to_bf16(frag.y));
                 if (full_m || r0 < rows) {
-                    *(device ushort2*)(out + ulong(r0) * ulong(out_features) + ulong(c0)) = pair;
+                    ulong out_idx = ulong(r0) * ulong(out_stride) + ulong(c0);
+                    if ((out_stride & 1u) == 0u) {
+                        *(device ushort2*)(out + out_idx) = pair;
+                    } else {
+                        out[out_idx] = pair.x;
+                        out[out_idx + 1ul] = pair.y;
+                    }
                 }
             } else {
                 if (full_m || r0 < rows) {
-                    *(device float2*)(out + ulong(r0) * ulong(out_features) + ulong(c0)) = frag;
+                    ulong out_idx = ulong(r0) * ulong(out_stride) + ulong(c0);
+                    if ((out_stride & 1u) == 0u) {
+                        *(device float2*)(out + out_idx) = frag;
+                    } else {
+                        out[out_idx] = frag.x;
+                        out[out_idx + 1ul] = frag.y;
+                    }
                 }
             }
         }

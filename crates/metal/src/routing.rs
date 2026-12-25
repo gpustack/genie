@@ -341,6 +341,24 @@ impl RoutingPlan {
             && !self.runs(TENSOR_KERNEL_STEM)
     }
 
+    /// Whether this device supports two-pass pre-tiled FP16 `simdgroup_matrix`
+    /// matmul (`mma_f32_to_f16` + `f16_matmul_mma_tiled`), decoupled from
+    /// Apple8-only [`Self::supports_wide_gemm`].
+    ///
+    /// Enabled across Apple7+ (`Apple7`, `Apple8`, `Apple9`, `Apple10+`) on
+    /// Metal 3 and Metal 4 because `f16_matmul_mma_tiled` is compiled into
+    /// baseline `genie.metallib` using portable `simdgroup_half8x8` MMA.
+    /// Keeping this predicate separate preserves `supports_wide_gemm()`
+    /// unchanged for SafeTensors/MLX models.
+    pub fn supports_f16_matmul_mma_tiled(&self) -> bool {
+        self.architecture
+            .is_some_and(|arch| arch.is_architecture() && arch >= GpuFamily::Apple7)
+            && matches!(
+                self.metal_version,
+                Some(GpuFamily::Metal3 | GpuFamily::Metal4)
+            )
+    }
+
     /// Whether this device's GPU architecture family is eligible for automatic
     /// startup-calibrated ANE prefill acceleration (`Apple9`, `Apple10`, and
     /// newer Apple Silicon generations).
@@ -798,6 +816,38 @@ mod tests {
                     plan.supports_wide_gemm(),
                     expected,
                     "arch={arch:?}, metal={metal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn routing_plan_supports_f16_matmul_mma_tiled_cross_family_without_changing_wide_gemm() {
+        for arch in [
+            None,
+            Some(Apple7),
+            Some(Apple8),
+            Some(Apple9),
+            Some(Apple10),
+        ] {
+            for metal in [None, Some(Metal3), Some(Metal4)] {
+                let plan = RoutingPlan::resolve(DeviceFacts {
+                    architecture: arch,
+                    metal_version: metal,
+                })
+                .expect("routing resolves");
+                let expected_tiled = matches!(arch, Some(Apple7 | Apple8 | Apple9 | Apple10))
+                    && matches!(metal, Some(Metal3 | Metal4));
+                assert_eq!(
+                    plan.supports_f16_matmul_mma_tiled(),
+                    expected_tiled,
+                    "supports_f16_matmul_mma_tiled arch={arch:?}, metal={metal:?}"
+                );
+                let expected_wide = arch == Some(Apple8) && metal == Some(Metal4);
+                assert_eq!(
+                    plan.supports_wide_gemm(),
+                    expected_wide,
+                    "supports_wide_gemm must stay unchanged for arch={arch:?}, metal={metal:?}"
                 );
             }
         }

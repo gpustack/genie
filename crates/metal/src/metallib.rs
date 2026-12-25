@@ -1198,6 +1198,34 @@ pub const RESPONSE_VERIFY_KERNEL_FUNCTIONS: &[&str] = &[
     "sample_verify_entropy_final_f32",
 ];
 
+// ---------------------------------------------------------------------------
+// GGML dense dequantization & linear kernels (isolated additive block)
+// ---------------------------------------------------------------------------
+
+/// The file stem whose sidecar declares GGML dense FP16-tiled dequantization
+/// kernels (`nn_ggml_dequant.metal`).
+pub const GGML_DEQUANT_KERNEL_STEM: &str = "nn_ggml_dequant";
+
+/// The MSL functions committed unconditionally in `nn_ggml_dequant.metal`.
+pub const GGML_DEQUANT_KERNELS: &[&str] =
+    &["ggml_q8_0_dequant_f16_tiled", "ggml_q5_k_dequant_f16_tiled"];
+
+/// The file stem whose sidecar declares GGML dense linear and embedding gather
+/// kernels (`nn_ggml_linear.metal`).
+pub const GGML_LINEAR_KERNEL_STEM: &str = "nn_ggml_linear";
+
+/// The MSL functions committed unconditionally in `nn_ggml_linear.metal`.
+pub const GGML_LINEAR_KERNELS: &[&str] = &[
+    "ggml_q8_0_f32_gemv_r1",
+    "ggml_q5_k_f32_gemv_r1",
+    "ggml_q8_0_f16_skinny_r8",
+    "ggml_q5_k_f16_skinny_r8",
+    "ggml_q8_0_f16_matmul_m64",
+    "ggml_q5_k_f16_matmul_m64",
+    "ggml_q8_0_embed_gather_f32",
+    "ggml_q5_k_embed_gather_f32",
+];
+
 /// The GPU families the selection table declares for one kernel.
 ///
 /// The families are the ones the kernel's own sidecar declares, so this is a
@@ -1783,6 +1811,8 @@ mod tests {
             ("NORM_QK_KERNELS", super::NORM_QK_KERNELS),
             ("SWA_ATTN_KERNELS", super::SWA_ATTN_KERNELS),
             ("SWA_ATTN_TENSOR_KERNELS", super::SWA_ATTN_TENSOR_KERNELS),
+            ("GGML_DEQUANT_KERNELS", super::GGML_DEQUANT_KERNELS),
+            ("GGML_LINEAR_KERNELS", super::GGML_LINEAR_KERNELS),
         ];
 
         for &(table_name, kernels) in tables {
@@ -2368,6 +2398,30 @@ mod tests {
             assert!(
                 !super::TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
                 "Metal 3.1 kernel {kernel:?} must not be listed in TENSOR_KERNEL_FUNCTIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn ggml_dense_sidecars_are_universal_and_outside_tensor_library() {
+        for stem in [
+            super::GGML_DEQUANT_KERNEL_STEM,
+            super::GGML_LINEAR_KERNEL_STEM,
+        ] {
+            for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+                assert!(
+                    kernel_serves_family(stem, family),
+                    "universal stem {stem} must serve {family}"
+                );
+            }
+        }
+        for &kernel in super::GGML_DEQUANT_KERNELS
+            .iter()
+            .chain(super::GGML_LINEAR_KERNELS.iter())
+        {
+            assert!(
+                !super::TENSOR_KERNEL_FUNCTIONS.contains(&kernel),
+                "Metal 3.1 GGML kernel {kernel:?} must not be listed in TENSOR_KERNEL_FUNCTIONS"
             );
         }
     }

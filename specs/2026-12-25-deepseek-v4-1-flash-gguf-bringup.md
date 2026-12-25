@@ -239,7 +239,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: Additively extends `blocks::engram` to support `max_ngram <= 4` (3-token history, 4 rolling-XOR multipliers), variable raw row byte widths (`144 B` `IQ4_NL` alongside `192 B` BF16), a generic `RawEngramRowSource` trait, and bounded raw-byte `ClockCache` with zero regressions in `hy4_flash`; adds an exact FP64/FP32 lagged-`pre_prev` 4-stream Sinkhorn-20 mHC reference to `blocks::ihc`.
       Verify: `cargo test -p blocks && cargo test -p hy4_flash --lib engram`
 
-- [ ] **T3 · Metal GGML Dense `Q8_0`/`Q5_K` Kernels & `f16_matmul_mma_tiled` Decoupling**
+- [x] **T3 · Metal GGML Dense `Q8_0`/`Q5_K` Kernels & `f16_matmul_mma_tiled` Decoupling**
       Blocked by: T0
       Owns: `crates/metal/build.rs`, `crates/metal/kernels/nn_ggml_dequant.{metal,family}`, `crates/metal/kernels/nn_ggml_linear.{metal,family}`, `crates/metal/kernels/nn_linear_half.{metal,family}`, `crates/metal/src/nn/ggml_linear.rs`, `crates/metal/src/nn/linear_dispatch.rs`, `crates/metal/src/nn.rs`, `crates/metal/tests/test_ggml_linear.rs`
       Gate: review
