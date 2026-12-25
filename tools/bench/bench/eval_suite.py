@@ -1946,7 +1946,7 @@ def _send_eval_request_with_meta(
     payload = json.dumps(body_obj).encode("utf-8")
     conn: http.client.HTTPConnection | None = None
     resp: http.client.HTTPResponse | None = None
-    t_req = time.monotonic()
+    t_req = 0.0
 
     for attempt in range(4):
         if cancel_event.is_set():
@@ -1971,6 +1971,7 @@ def _send_eval_request_with_meta(
                     raise InterruptedError("canceled at deadline")
                 active_conns.add(conn)
                 registered = True
+            t_req = time.monotonic()
             conn.request(
                 "POST",
                 "/v1/chat/completions",
@@ -2308,25 +2309,36 @@ def run_eval_suite(
         else:
             passed, extracted = _grade_eval_item(item, parsed.answer)
 
-        if req_meta.usage_completion_tokens is not None and req_meta.usage_completion_tokens > 0:
+        completion_tokens: int | None
+        reasoning_tokens: int | None
+        if req_meta.usage_completion_tokens is not None:
             completion_tokens = req_meta.usage_completion_tokens
-        else:
-            completion_tokens = req_meta.reasoning_chunks + req_meta.content_chunks
-
-        if req_meta.usage_reasoning_tokens is not None:
-            reasoning_tokens = req_meta.usage_reasoning_tokens
-        elif req_meta.reasoning_chunks > 0:
-            reasoning_tokens = req_meta.reasoning_chunks
-        elif parsed.reasoning:
-            reasoning_tokens = int(
-                round(
-                    completion_tokens
-                    * len(parsed.reasoning)
-                    / max(1, len(parsed.reasoning) + len(parsed.answer))
+            token_count_source = "usage"
+            if req_meta.usage_reasoning_tokens is not None:
+                reasoning_tokens = req_meta.usage_reasoning_tokens
+                reasoning_token_source = "usage"
+            elif not parsed.reasoning:
+                reasoning_tokens = 0
+                reasoning_token_source = "usage"
+            elif not parsed.answer:
+                reasoning_tokens = completion_tokens
+                reasoning_token_source = "usage"
+            else:
+                reasoning_tokens = int(
+                    round(
+                        completion_tokens
+                        * len(parsed.reasoning)
+                        / max(1, len(parsed.reasoning) + len(parsed.answer))
+                    )
                 )
-            )
+                reasoning_token_source = "estimated"
         else:
-            reasoning_tokens = 0
+            completion_tokens = None
+            token_count_source = "unavailable"
+            reasoning_tokens = req_meta.usage_reasoning_tokens
+            reasoning_token_source = (
+                "usage" if req_meta.usage_reasoning_tokens is not None else "unavailable"
+            )
 
         return {
             "item_id": item.item_id,
@@ -2338,6 +2350,8 @@ def run_eval_suite(
             "prompt_tokens": req_meta.prompt_tokens,
             "completion_tokens": completion_tokens,
             "reasoning_tokens": reasoning_tokens,
+            "token_count_source": token_count_source,
+            "reasoning_token_source": reasoning_token_source,
             "reasoning_chars": len(parsed.reasoning),
             "answer_chars": len(parsed.answer),
             "repetition_collapse": rep_collapse,
@@ -2422,7 +2436,8 @@ def run_eval_suite(
     finally:
         pool.shutdown(wait=False)
 
-    wall_s = round(max(0.0, time.monotonic() - t_start), 2)
+    raw_wall_s = max(0.0, time.monotonic() - t_start)
+    wall_s = round(raw_wall_s, 2)
     graded_rows = [r for r in records if r["status"] == "graded"]
     canceled_rows = [r for r in records if r["status"] == "canceled_at_deadline"]
     error_rows = [r for r in records if r["status"] == "error"]
@@ -2432,21 +2447,50 @@ def run_eval_suite(
 
     rep_collapse_count = sum(1 for r in graded_rows if r["repetition_collapse"])
     trunc_thinking_count = sum(1 for r in graded_rows if r["truncated_thinking"])
+    mean_comp_tokens: float | None
+    median_comp_tokens: float | None
+    mean_reas_tokens: float | None
+    median_reas_tokens: float | None
+    agg_tok_s: float | None
+    mean_tok_s: float | None
+    median_tok_s: float | None
     if graded_count > 0:
-        comp_toks = [int(r.get("completion_tokens", 0)) for r in graded_rows]
-        reas_toks = [int(r.get("reasoning_tokens", 0)) for r in graded_rows]
+        comp_toks = [
+            int(r["completion_tokens"])
+            for r in graded_rows
+            if isinstance(r.get("completion_tokens"), int)
+            and not isinstance(r.get("completion_tokens"), bool)
+        ]
+        reas_toks = [
+            int(r["reasoning_tokens"])
+            for r in graded_rows
+            if isinstance(r.get("reasoning_tokens"), int)
+            and not isinstance(r.get("reasoning_tokens"), bool)
+        ]
         latencies = [float(r.get("latency_s", 0.0)) for r in graded_rows]
-        mean_comp_tokens = round(float(statistics.mean(comp_toks)), 2)
-        median_comp_tokens = round(float(statistics.median(comp_toks)), 2)
-        mean_reas_tokens = round(float(statistics.mean(reas_toks)), 2)
-        median_reas_tokens = round(float(statistics.median(reas_toks)), 2)
+        mean_comp_tokens = round(float(statistics.mean(comp_toks)), 2) if comp_toks else None
+        median_comp_tokens = round(float(statistics.median(comp_toks)), 2) if comp_toks else None
+        mean_reas_tokens = round(float(statistics.mean(reas_toks)), 2) if reas_toks else None
+        median_reas_tokens = round(float(statistics.median(reas_toks)), 2) if reas_toks else None
         mean_latency_s = round(float(statistics.mean(latencies)), 2)
         median_latency_s = round(float(statistics.median(latencies)), 2)
         total_comp_tokens = sum(comp_toks)
-        agg_tok_s = round(total_comp_tokens / wall_s, 2) if wall_s > 0.0 and total_comp_tokens > 0 else 0.0
-        item_tok_s = [ct / lat for ct, lat in zip(comp_toks, latencies) if lat > 0.0 and ct > 0]
-        mean_tok_s = round(float(statistics.mean(item_tok_s)), 2) if item_tok_s else 0.0
-        median_tok_s = round(float(statistics.median(item_tok_s)), 2) if item_tok_s else 0.0
+        if len(comp_toks) == graded_count and raw_wall_s > 0.0 and total_comp_tokens > 0:
+            agg_tok_s = round(total_comp_tokens / raw_wall_s, 2)
+        else:
+            agg_tok_s = None
+        item_tok_s = [
+            int(r["completion_tokens"]) / float(r["latency_s"])
+            for r in graded_rows
+            if isinstance(r.get("completion_tokens"), int)
+            and not isinstance(r.get("completion_tokens"), bool)
+            and int(r["completion_tokens"]) > 0
+            and isinstance(r.get("latency_s"), (int, float))
+            and not isinstance(r.get("latency_s"), bool)
+            and float(r["latency_s"]) > 0.0
+        ]
+        mean_tok_s = round(float(statistics.mean(item_tok_s)), 2) if item_tok_s else None
+        median_tok_s = round(float(statistics.median(item_tok_s)), 2) if item_tok_s else None
     else:
         mean_comp_tokens = 0.0
         median_comp_tokens = 0.0
@@ -2468,15 +2512,8 @@ def run_eval_suite(
         f"{prefix}_errors": len(error_rows),
         f"{prefix}_accuracy_pct": acc_pct,
         f"{prefix}_duration_s": wall_s,
-        f"{prefix}_mean_completion_tokens": mean_comp_tokens,
-        f"{prefix}_median_completion_tokens": median_comp_tokens,
-        f"{prefix}_mean_reasoning_tokens": mean_reas_tokens,
-        f"{prefix}_median_reasoning_tokens": median_reas_tokens,
         f"{prefix}_mean_latency_s": mean_latency_s,
         f"{prefix}_median_latency_s": median_latency_s,
-        f"{prefix}_agg_tok_s": agg_tok_s,
-        f"{prefix}_mean_tok_s": mean_tok_s,
-        f"{prefix}_median_tok_s": median_tok_s,
         f"{prefix}_repetition_collapse": rep_collapse_count,
         f"{prefix}_repetition_collapse_count": rep_collapse_count,
         f"{prefix}_truncated_thinking": trunc_thinking_count,
@@ -2484,6 +2521,20 @@ def run_eval_suite(
         f"{prefix}_cjk_drift": sum(1 for r in graded_rows if r["cjk_drift"]),
         f"{prefix}_empty_answer": sum(1 for r in graded_rows if r["empty_answer"]),
     }
+    if mean_comp_tokens is not None:
+        metrics[f"{prefix}_mean_completion_tokens"] = mean_comp_tokens
+    if median_comp_tokens is not None:
+        metrics[f"{prefix}_median_completion_tokens"] = median_comp_tokens
+    if mean_reas_tokens is not None:
+        metrics[f"{prefix}_mean_reasoning_tokens"] = mean_reas_tokens
+    if median_reas_tokens is not None:
+        metrics[f"{prefix}_median_reasoning_tokens"] = median_reas_tokens
+    if agg_tok_s is not None:
+        metrics[f"{prefix}_agg_tok_s"] = agg_tok_s
+    if mean_tok_s is not None:
+        metrics[f"{prefix}_mean_tok_s"] = mean_tok_s
+    if median_tok_s is not None:
+        metrics[f"{prefix}_median_tok_s"] = median_tok_s
     atem_rows = [r for r in graded_rows if "atem_well_formed" in r]
     if atem_rows:
         atem_ok = sum(1 for r in atem_rows if r["atem_well_formed"])

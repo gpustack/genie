@@ -3687,13 +3687,27 @@ class BenchSuiteTests(unittest.TestCase):
                             },
                         },
                     ]
-                elif "CASE_FALLBACK_CHUNKS" in prompt:
-                    # Server omits usage -> fallback to non-empty delta chunk counts.
+                elif "CASE_NO_USAGE" in prompt:
+                    # Server omits usage -> must NOT substitute SSE chunk counts for tokens.
                     events = [
                         {"choices": [{"delta": {"reasoning_content": "a"}, "finish_reason": None}]},
                         {"choices": [{"delta": {"reasoning_content": "b"}, "finish_reason": None}]},
                         {"choices": [{"delta": {"reasoning_content": ""}, "finish_reason": None}]},
                         {"choices": [{"delta": {"content": r"\boxed{3}"}, "finish_reason": "stop"}]},
+                    ]
+                elif "CASE_CHUNKS_WITH_USAGE" in prompt:
+                    # Server emits usage.completion_tokens without reasoning_tokens while streaming
+                    # multi-token reasoning_content chunks -> proportional split (NOT chunk count).
+                    events = [
+                        {"choices": [{"delta": {"reasoning_content": "1234567890"}, "finish_reason": None}]},
+                        {"choices": [{"delta": {"content": r"\boxed{5}1"}, "finish_reason": "stop"}]},
+                        {
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 12,
+                                "completion_tokens": 40,
+                            },
+                        },
                     ]
                 else:
                     # CASE_INLINE_THINK: usage.completion_tokens present without reasoning_tokens,
@@ -3735,8 +3749,9 @@ class BenchSuiteTests(unittest.TestCase):
                 items = [
                     {"unique_id": "u1", "problem": "CASE_USAGE_DETAILS", "answer": "1"},
                     {"unique_id": "u2", "problem": "CASE_USAGE_TOPLEVEL", "answer": "2"},
-                    {"unique_id": "u3", "problem": "CASE_FALLBACK_CHUNKS", "answer": "3"},
+                    {"unique_id": "u3", "problem": "CASE_NO_USAGE", "answer": "3"},
                     {"unique_id": "u4", "problem": "CASE_INLINE_THINK", "answer": "4"},
+                    {"unique_id": "u5", "problem": "CASE_CHUNKS_WITH_USAGE", "answer": "5"},
                 ]
                 (ds_dir / "math500.jsonl").write_text(
                     "\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8"
@@ -3760,7 +3775,7 @@ class BenchSuiteTests(unittest.TestCase):
                 )
 
                 # Default include_usage=True sends stream_options.include_usage=True.
-                self.assertEqual(len(recorded_reqs), 4)
+                self.assertEqual(len(recorded_reqs), 5)
                 self.assertTrue(
                     all(r.get("stream_options") == {"include_usage": True} for r in recorded_reqs)
                 )
@@ -3769,6 +3784,8 @@ class BenchSuiteTests(unittest.TestCase):
                 self.assertEqual(by_id["u1"]["prompt_tokens"], 20)
                 self.assertEqual(by_id["u1"]["completion_tokens"], 100)
                 self.assertEqual(by_id["u1"]["reasoning_tokens"], 70)
+                self.assertEqual(by_id["u1"]["token_count_source"], "usage")
+                self.assertEqual(by_id["u1"]["reasoning_token_source"], "usage")
                 self.assertEqual(by_id["u1"]["reasoning_chars"], len("step1"))
                 self.assertEqual(by_id["u1"]["answer_chars"], len(r"\boxed{1}"))
                 self.assertGreaterEqual(by_id["u1"]["latency_s"], 0.0)
@@ -3777,28 +3794,88 @@ class BenchSuiteTests(unittest.TestCase):
                 self.assertEqual(by_id["u2"]["completion_tokens"], 60)
                 self.assertEqual(by_id["u2"]["reasoning_tokens"], 40)
 
+                # u3 omitted usage: tokens must remain None rather than mixing SSE chunk counts.
                 self.assertIsNone(by_id["u3"]["prompt_tokens"])
-                self.assertEqual(by_id["u3"]["completion_tokens"], 3)
-                self.assertEqual(by_id["u3"]["reasoning_tokens"], 2)
+                self.assertIsNone(by_id["u3"]["completion_tokens"])
+                self.assertIsNone(by_id["u3"]["reasoning_tokens"])
+                self.assertEqual(by_id["u3"]["token_count_source"], "unavailable")
+                self.assertEqual(by_id["u3"]["reasoning_token_source"], "unavailable")
 
                 # u4: reasoning="1234567890" (len 10), answer="\\boxed{4}1" (len 10) -> 20 * 10 / 20 = 10.
                 self.assertEqual(by_id["u4"]["prompt_tokens"], 10)
                 self.assertEqual(by_id["u4"]["completion_tokens"], 20)
                 self.assertEqual(by_id["u4"]["reasoning_tokens"], 10)
+                self.assertEqual(by_id["u4"]["reasoning_token_source"], "estimated")
                 self.assertEqual(by_id["u4"]["reasoning_chars"], 10)
                 self.assertEqual(by_id["u4"]["answer_chars"], 10)
 
-                # Mean/median completion tokens: [3, 20, 60, 100] -> mean=45.75, median=40.0
-                self.assertAlmostEqual(metrics["eval_math500_mean_completion_tokens"], 45.75, places=2)
-                self.assertAlmostEqual(metrics["eval_math500_median_completion_tokens"], 40.0, places=2)
-                # Mean/median reasoning tokens: [2, 10, 40, 70] -> mean=30.5, median=25.0
-                self.assertAlmostEqual(metrics["eval_math500_mean_reasoning_tokens"], 30.5, places=2)
-                self.assertAlmostEqual(metrics["eval_math500_median_reasoning_tokens"], 25.0, places=2)
+                # u5: 1 reasoning chunk of 10 chars + 1 content chunk of 10 chars, usage=40 -> 20 (NOT 1).
+                self.assertEqual(by_id["u5"]["completion_tokens"], 40)
+                self.assertEqual(by_id["u5"]["reasoning_tokens"], 20)
+                self.assertEqual(by_id["u5"]["reasoning_token_source"], "estimated")
+
+                # Usage-backed completion tokens: [20, 40, 60, 100] -> mean=55.0, median=50.0.
+                self.assertAlmostEqual(metrics["eval_math500_mean_completion_tokens"], 55.0, places=2)
+                self.assertAlmostEqual(metrics["eval_math500_median_completion_tokens"], 50.0, places=2)
+                # Usage/estimated reasoning tokens: [10, 20, 40, 70] -> mean=35.0, median=30.0.
+                self.assertAlmostEqual(metrics["eval_math500_mean_reasoning_tokens"], 35.0, places=2)
+                self.assertAlmostEqual(metrics["eval_math500_median_reasoning_tokens"], 30.0, places=2)
                 self.assertIn("eval_math500_mean_latency_s", metrics)
                 self.assertIn("eval_math500_median_latency_s", metrics)
-                self.assertIn("eval_math500_agg_tok_s", metrics)
+                # Mixed usage coverage omits aggregate tok/s to avoid dividing partial tokens by full wall_s.
+                self.assertNotIn("eval_math500_agg_tok_s", metrics)
                 self.assertIn("eval_math500_mean_tok_s", metrics)
                 self.assertIn("eval_math500_median_tok_s", metrics)
+
+                # All-usage suite emits aggregate tok/s alongside per-item tok/s.
+                ds_usage = root / "ds_usage"
+                ds_usage.mkdir()
+                (ds_usage / "math500.jsonl").write_text(
+                    json.dumps({"unique_id": "u1", "problem": "CASE_USAGE_DETAILS", "answer": "1"}) + "\n",
+                    encoding="utf-8",
+                )
+                cfg_usage = parse_config([
+                    "--home",
+                    str(paths.home),
+                    "--suites",
+                    "math500",
+                    "--eval-dataset-dir",
+                    str(ds_usage),
+                ])
+                usage_metrics, _ = run_eval_suite(
+                    port=port,
+                    model_id="mock-model",
+                    suite="math500",
+                    config=cfg_usage,
+                )
+                self.assertIn("eval_math500_agg_tok_s", usage_metrics)
+
+                # All-no-usage suite omits token and tok/s metrics cleanly instead of substituting chunks.
+                ds_no_usage = root / "ds_no_usage"
+                ds_no_usage.mkdir()
+                (ds_no_usage / "math500.jsonl").write_text(
+                    json.dumps({"unique_id": "u3", "problem": "CASE_NO_USAGE", "answer": "3"}) + "\n",
+                    encoding="utf-8",
+                )
+                cfg_no_usage = parse_config([
+                    "--home",
+                    str(paths.home),
+                    "--suites",
+                    "math500",
+                    "--eval-dataset-dir",
+                    str(ds_no_usage),
+                ])
+                no_usage_metrics, _ = run_eval_suite(
+                    port=port,
+                    model_id="mock-model",
+                    suite="math500",
+                    config=cfg_no_usage,
+                )
+                self.assertNotIn("eval_math500_mean_completion_tokens", no_usage_metrics)
+                self.assertNotIn("eval_math500_mean_reasoning_tokens", no_usage_metrics)
+                self.assertNotIn("eval_math500_agg_tok_s", no_usage_metrics)
+                self.assertNotIn("eval_math500_mean_tok_s", no_usage_metrics)
+                self.assertIn("eval_math500_mean_latency_s", no_usage_metrics)
 
                 # Zero graded items safely emits 0.0 aggregates without StatisticsError.
                 ds_empty = root / "ds_empty"
@@ -3830,6 +3907,69 @@ class BenchSuiteTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_eval_request_latency_excludes_retry_backoff(self) -> None:
+        from bench.eval_suite import _send_eval_request_with_meta
+
+        clock = [100.0]
+        attempts = [0]
+
+        class _FakeResponse:
+            status = 200
+
+            def getheader(self, name: str, default: str | None = None) -> str | None:
+                return "application/json" if name.lower() == "content-type" else default
+
+            def read(self) -> bytes:
+                # Simulate 0.25s request processing on the winning attempt.
+                clock[0] += 0.25
+                return json.dumps({
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 10},
+                }).encode("utf-8")
+
+        class _FakeConn:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self.sock = None
+
+            def connect(self) -> None:
+                attempts[0] += 1
+                if attempts[0] < 3:
+                    clock[0] += 1.0
+                    raise ConnectionRefusedError("transient startup error")
+
+            def request(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def getresponse(self) -> _FakeResponse:
+                return _FakeResponse()
+
+            def close(self) -> None:
+                pass
+
+        def _fake_sleep(secs: float) -> None:
+            clock[0] += secs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = parse_config(["--home", str(Path(tmp) / "bench"), "--suites", "math500"])
+            with (
+                mock.patch("http.client.HTTPConnection", _FakeConn),
+                mock.patch("bench.eval_suite.time.monotonic", side_effect=lambda: clock[0]),
+                mock.patch("bench.eval_suite.time.sleep", side_effect=_fake_sleep),
+            ):
+                meta = _send_eval_request_with_meta(
+                    port=12345,
+                    model_id="mock",
+                    prompt="hi",
+                    config=cfg,
+                    include_usage=True,
+                    cache_salt=None,
+                    active_conns=set(),
+                    conns_lock=threading.Lock(),
+                    cancel_event=threading.Event(),
+                )
+        self.assertEqual(attempts[0], 3)
+        self.assertAlmostEqual(meta.latency_s, 0.25, places=3)
 
     def test_eval_cross_model_paired_comparisons_and_reporting(self) -> None:
         from bench.report import (
