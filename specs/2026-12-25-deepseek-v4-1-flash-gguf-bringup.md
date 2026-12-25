@@ -1,6 +1,6 @@
 # Spec: DeepSeek-V4.1-Flash-1214 GSQ-RCO GGUF Bring-Up
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -294,7 +294,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: `--model` accepts a `.gguf` shard path or directory across `generate`, `serve`, `start`, `plan`, `attach`, and `eval-ppl` (auto-discovering split shards and single sibling/parent PLE-only GGUF; failing fast with a candidate list on ambiguous multi-build dirs); repeatable `--gguf-shard` + `--ple` alias + `GENIE_GGUF_SHARDS` / `GENIE_PLE` env vars; `genie attach` canonicalizes absolute shard paths over UDS (`AttachRequest.arguments`); `genie plan` reads GGUF metadata without `config.json` and excludes external NVMe Engram bytes from GPU UMA weight budgets; actionable error message on `--model-hf` for GGUF-only repos; shell completions updated.
       Verify: `cargo test -p genie && cargo clippy -p genie --all-targets -- -D warnings`
 
-- [ ] **T11 · `tools/bench` `AgentX` Integration, M2 Ultra Parity/Perf Validation, Docs & Living KB**
+- [x] **T11 · `tools/bench` `AgentX` Integration, M2 Ultra Parity/Perf Validation, Docs & Living KB**
       Blocked by: T6, T10
       Owns: `tools/bench/bench/{config,models,runner,agentx}.py`, `tools/bench/tests/test_deepseek_v4_bench.py`, `docs/{serve,bench}.md`, `tools/bench/README.md`, `.agents/skills/genie-metal-kernels-overview/**`, `.agents/skills/genie-model-bringup/**`
       Gate: review
@@ -339,5 +339,5 @@ Every new crate and module includes deterministic CPU/GPU unit coverage (all run
 
 ## Open Questions
 
-- **M2 Ultra local storage readiness**: Confirm available disk space and final model directory layout on `<apple8-ssh-host>` before integration and `AgentX` benchmarking (the user is managing existing checkpoint cleanup separately).
+- **Post-download M2 Ultra live verification (deferred pending user weight-download notice)**: All code, Metal kernels, unit tests, synthetic 6-layer GGUF GPU integration tests, `tools/verify` suites, `tools/bench` wiring, docs, and living-KB updates (`T0`–`T11`) are built and verified offline. Live 40-layer `IQ1_M`/`IQ2_XXS` + `Engram-IQ4_NL.gguf` parity vs `llama.cpp`, `IQ4_NL` anti-collapse quality eval, `GENIE_TRACE_ATTRIBUTION`, and `AgentX` (`c = 2`, `131K`) runs on `<apple8-ssh-host>` will execute once weights are downloaded.
 - **`IQ4_NL` Engram accuracy delta**: Upstream GSQ-RCO benchmarks ran with a BF16 Engram table rather than the distributed `Engram-IQ4_NL.gguf`. Measure whether `IQ4_NL` Engram introduces any quality degradation on coding/reasoning evals during v1 verification.

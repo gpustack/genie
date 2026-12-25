@@ -116,7 +116,7 @@ python3 tools/bench/run.py \
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--home <dir>` | `$BENCH_HOME` or `~/.cache/genie-bench` | Unified cache root for models, drafters, engines, and results |
-| `--model <key>` | `qwen3.8-27b` | Single catalog model (`muse-glimmer-1.5-30b`, `clover-35b-a3b`, `swift-qwen4-35b-a3b`, `cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`, `clef-2`, `cohere-transcribe-2.0-nano`, `cohere-transcribe-2.0`) |
+| `--model <key>` | `qwen3.8-27b` | Single catalog model (`deepseek-v4.1-flash-iq1m`, `deepseek-v4.1-flash-iq2xxs`, `muse-glimmer-1.5-30b`, `clover-35b-a3b`, `swift-qwen4-35b-a3b`, `cyber-frost-35b`, `qwen4-35b-a3b`, `hy4-flash`, `minicpm5-15b-a2.5b`, `qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`, `clef-flash`, `clef-2`, `cohere-transcribe-2.0-nano`, `cohere-transcribe-2.0`) |
 | `--models <list>` | none (uses `--model`) | Comma-separated catalog models for multi-model runs (overrides `--model`) |
 | `--engines <list>` | `genie,dllm.cpp,llama.cpp,mlx-lm,mlx-vlm,mlx-dspark,uzu,splash,strata,omlx,kapitsa` | Comma-separated engines to benchmark |
 | `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` / `+self-spec` arms only), or `both` |
@@ -205,6 +205,7 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 
 | Model | Shared MLX 4-bit (`genie`, `splash`, `omlx`, `mlx-lm`, `mlx-dspark`) | Shared DFlash2 Drafter | Native Alternative Formats |
 | --- | --- | --- | --- |
+| **DeepSeek-V4.1-Flash-1214** | — *(GGUF-only `deepseek41`)* | — | [`ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) (`IQ1_M/*.gguf` primary 5 shards or `IQ2_XXS/*.gguf` secondary 5 shards + root `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, shared by `genie` `--ple` and `llama.cpp` `--ple --lazy-mode auto`) |
 | **Muse-Glimmer-1.5-30B** | [`gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Muse-Glimmer-1.5-30B-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` via `--mlx-variant`, bundled `speculator/`) | [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) (`BF16`) | `splash` factory reference: `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` (`+mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`) |
 | **Clover-35B-A3B-Preview** | [`gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Clover-35B-A3B-Preview-MLX-4bit-dynamic) (`5bit-dynamic` / `8bit-dynamic` via `--mlx-variant`) | — *(native self-speculative)* | `dllm.cpp`: [`Diffuspace/Clover-35B-A3B-Preview-GGUF`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview-GGUF) (`Clover-35B-A3B-Preview-Q4_0.gguf`) |
 | **Qwen4-35B-A3B** | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) (`Q4G64`, and dynamic [`gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic) with bundled `speculator/`) | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) | `llama.cpp`: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_M`, 2-shard, `32.8 GiB`) |
@@ -260,7 +261,14 @@ python3 tools/bench/run.py --model qwen3.8-27b --engines genie \
 python3 tools/bench/run.py --model inkling-2-mini --engines genie \
   --speculative-mode on --agentx --agentx-duration 180 --agentx-concurrency 2 \
   --genie-kv-format int8 --align-concurrency --skip-build --no-update
+
+# DeepSeek-V4.1-Flash-1214 (IQ1_M primary / IQ2_XXS secondary + NVMe Engram-IQ4_NL.gguf) AgentX vs llama.cpp on Apple M2 Ultra (60-core apple8, 192 GiB UMA)
+python3 tools/bench/run.py --model deepseek-v4.1-flash-iq1m --engines genie,llama.cpp \
+  --speculative-mode off --agentx --agentx-duration 900 --agentx-concurrency 2 \
+  --align-concurrency --skip-build --no-update
 ```
+
+For GGUF-only models (`mlx_repo == ""`, such as `deepseek-v4.1-flash-iq1m` and `deepseek-v4.1-flash-iq2xxs`), `tools/bench/` downloads or links all split backbone shards plus the root `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf` table, passes `--model <shard-1.gguf> --ple <engram.gguf>` to `genie serve`, and passes `-m <shard-1.gguf> --ple <engram.gguf> --lazy-mode auto` to `llama-server` for CPU-resident lazy Engram parity.
 
 ---
 

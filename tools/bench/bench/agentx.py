@@ -41,11 +41,17 @@ def resolve_agentx_command(explicit_bin: Path | None = None) -> list[str]:
 def resolve_agentx_tokenizer(model_path: Path, model: ModelSpec) -> str:
     """Resolve a tokenizer directory or Hugging Face repo id for AgentX trace replay."""
 
-    if model_path.is_dir() and (
-        (model_path / "tokenizer.json").is_file()
-        or (model_path / "tokenizer_config.json").is_file()
-    ):
-        return str(model_path)
+    search_dirs: list[Path] = []
+    if model_path.is_dir():
+        search_dirs.append(model_path)
+    elif model_path.is_file() or model_path.suffix.lower() == ".gguf":
+        search_dirs.extend([model_path.parent, model_path.parent.parent])
+
+    for candidate in search_dirs:
+        if (candidate / "tokenizer.json").is_file() or (
+            candidate / "tokenizer_config.json"
+        ).is_file():
+            return str(candidate)
     return model.mlx_repo or model.base_repo
 
 

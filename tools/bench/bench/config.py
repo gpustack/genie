@@ -213,13 +213,17 @@ class ModelSpec:
 
     key: str
     display_name: str
-    # GGUF (shared by llama.cpp and splash)
+    # GGUF (shared by llama.cpp, splash, and GGUF-only genie models)
     gguf_repo: str
     gguf_file: str
     # MLX 4-bit safetensors (shared by genie and mlx-lm)
     mlx_repo: str
     # Base HF weights for Genie conversion (tools/convert)
     base_repo: str
+    # Optional multi-shard GGUF glob pattern (e.g. "IQ1_M/*.gguf") when split shards exist
+    gguf_include: str = ""
+    # Optional root/auxiliary PLE/Engram GGUF file in `gguf_repo`
+    ple_file: str = ""
     # Optional GGUF multimodal projector sibling (`mmproj-*.gguf`) in `gguf_repo`
     mmproj_file: str = ""
     # uzu / Mirai registry identifier (empty when unavailable upstream)
@@ -687,6 +691,46 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             )
             for eng in ALL_ENGINES
             if eng != "genie"
+        ),
+    ),
+    "deepseek-v4.1-flash-iq1m": ModelSpec(
+        key="deepseek-v4.1-flash-iq1m",
+        display_name="DeepSeek-V4.1-Flash-1214 (IQ1_M)",
+        gguf_repo="ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        gguf_file="",
+        gguf_include="IQ1_M/*.gguf",
+        ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        mlx_repo="",
+        base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        is_sparse_moe=True,
+        has_gdn_cached_state=False,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support deepseek41 GGUF architecture (IQ1_M + NVMe IQ4_NL Engram)",
+            )
+            for eng in ALL_ENGINES
+            if eng not in ("genie", "llama.cpp")
+        ),
+    ),
+    "deepseek-v4.1-flash-iq2xxs": ModelSpec(
+        key="deepseek-v4.1-flash-iq2xxs",
+        display_name="DeepSeek-V4.1-Flash-1214 (IQ2_XXS)",
+        gguf_repo="ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        gguf_file="",
+        gguf_include="IQ2_XXS/*.gguf",
+        ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        mlx_repo="",
+        base_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        is_sparse_moe=True,
+        has_gdn_cached_state=False,
+        unsupported_engines=tuple(
+            (
+                eng,
+                f"{eng} does not support deepseek41 GGUF architecture (IQ2_XXS + NVMe IQ4_NL Engram)",
+            )
+            for eng in ALL_ENGINES
+            if eng not in ("genie", "llama.cpp")
         ),
     ),
 }

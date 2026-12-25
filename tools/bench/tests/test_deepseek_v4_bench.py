@@ -1,0 +1,388 @@
+"""Deterministic offline unit tests for DeepSeek-V4.1-Flash GGUF + Engram bench support."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from bench.agentx import build_agentx_command, resolve_agentx_tokenizer
+from bench.config import BenchConfig, BenchPaths, MODEL_CATALOG
+from bench.engines import BuiltEngine
+from bench.models import (
+    ensure_genie,
+    ensure_gguf,
+    find_gguf_shard1,
+    find_ple_sibling,
+    prepare_models,
+)
+from bench.runner import (
+    benchmark_engine,
+    describe_arm_alignment,
+    plan_arms,
+    server_command,
+)
+from run import parse_config
+
+
+def _create_split_gguf_repo(
+    root: Path,
+    quant_subdir: str,
+    prefix: str,
+    num_shards: int = 5,
+    ple_file: str = "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+) -> tuple[Path, Path]:
+    """Create a synthetic multi-shard GGUF directory plus root PLE Engram file."""
+
+    quant_dir = root / quant_subdir
+    quant_dir.mkdir(parents=True, exist_ok=True)
+    shard1: Path | None = None
+    for idx in range(1, num_shards + 1):
+        p = quant_dir / f"{prefix}-{idx:05d}-of-{num_shards:05d}.gguf"
+        p.write_bytes(b"GGUF-SHARD")
+        if idx == 1:
+            shard1 = p
+    ple_path = root / ple_file
+    ple_path.write_bytes(b"GGUF-PLE-ENGRAM")
+    assert shard1 is not None
+    return shard1, ple_path
+
+
+class DeepSeekV4BenchTests(unittest.TestCase):
+    def test_catalog_entries_and_agentx_cli_defaults(self) -> None:
+        iq1m = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
+        self.assertEqual(iq1m.display_name, "DeepSeek-V4.1-Flash-1214 (IQ1_M)")
+        self.assertEqual(iq1m.gguf_repo, "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
+        self.assertEqual(iq1m.gguf_include, "IQ1_M/*.gguf")
+        self.assertEqual(iq1m.ple_file, "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf")
+        self.assertEqual(iq1m.mlx_repo, "")
+        self.assertEqual(iq1m.base_repo, "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+        self.assertTrue(iq1m.is_sparse_moe)
+        self.assertFalse(iq1m.has_gdn_cached_state)
+        self.assertIsNone(iq1m.unsupported_engine_reason("genie"))
+        self.assertIsNone(iq1m.unsupported_engine_reason("llama.cpp"))
+        self.assertIsNotNone(iq1m.unsupported_engine_reason("mlx-lm"))
+        self.assertIsNotNone(iq1m.unsupported_engine_reason("splash"))
+
+        iq2xxs = MODEL_CATALOG["deepseek-v4.1-flash-iq2xxs"]
+        self.assertEqual(iq2xxs.display_name, "DeepSeek-V4.1-Flash-1214 (IQ2_XXS)")
+        self.assertEqual(iq2xxs.gguf_repo, "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
+        self.assertEqual(iq2xxs.gguf_include, "IQ2_XXS/*.gguf")
+        self.assertEqual(iq2xxs.ple_file, "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf")
+        self.assertEqual(iq2xxs.mlx_repo, "")
+        self.assertIsNone(iq2xxs.unsupported_engine_reason("genie"))
+        self.assertIsNone(iq2xxs.unsupported_engine_reason("llama.cpp"))
+
+        cfg = parse_config([
+            "--home",
+            "/tmp/test-dsv4-bench",
+            "--model",
+            "deepseek-v4.1-flash-iq1m",
+            "--engines",
+            "genie,llama.cpp",
+            "--agentx",
+        ])
+        self.assertEqual(cfg.model.key, "deepseek-v4.1-flash-iq1m")
+        self.assertEqual(cfg.suites, ("agentx",))
+        self.assertEqual(cfg.context_length, 131072)
+        self.assertEqual(cfg.agentx_concurrency, 2)
+
+    def test_multishard_and_ple_resolution_and_incomplete_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard1, ple_path = _create_split_gguf_repo(
+                root,
+                "IQ1_M",
+                "DeepSeek-V4.1-Flash-1214-IQ1_M",
+                num_shards=5,
+            )
+
+            resolved = find_gguf_shard1(
+                root,
+                "IQ1_M/*.gguf",
+                ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+            )
+            self.assertEqual(resolved, shard1)
+            self.assertEqual(
+                find_ple_sibling(shard1, MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]),
+                ple_path,
+            )
+            self.assertEqual(
+                find_ple_sibling(shard1.parent, MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]),
+                ple_path,
+            )
+
+            # Negative control: missing shard 3 invalidates incomplete split set.
+            shard3 = shard1.parent / "DeepSeek-V4.1-Flash-1214-IQ1_M-00003-of-00005.gguf"
+            shard3.unlink()
+            self.assertIsNone(
+                find_gguf_shard1(
+                    root,
+                    "IQ1_M/*.gguf",
+                    ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+                )
+            )
+
+            # Empty shard also fails completeness check.
+            shard3.write_bytes(b"")
+            self.assertIsNone(
+                find_gguf_shard1(
+                    root,
+                    "IQ1_M/*.gguf",
+                    ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+                )
+            )
+
+    def test_ensure_gguf_and_ensure_genie_hf_cache_and_download_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+            hf_hub = root / "hf-hub"
+            iq1m = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
+            iq2xxs = MODEL_CATALOG["deepseek-v4.1-flash-iq2xxs"]
+
+            # 1. Dry-run download command includes both IQ1_M/*.gguf and root Engram GGUF.
+            dry_cmds: list[list[str]] = []
+
+            def _record_dry(cmd: list[str], env=None, dry_run: bool = False) -> None:
+                dry_cmds.append(cmd)
+
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_hub)}, clear=False),
+                mock.patch("bench.models._run", side_effect=_record_dry),
+            ):
+                cfg_dry = BenchConfig(
+                    paths=paths,
+                    model=iq1m,
+                    engines=("genie", "llama.cpp"),
+                    dry_run=True,
+                )
+                resolved_dry = prepare_models(cfg_dry)
+
+            self.assertEqual(len(dry_cmds), 1)
+            self.assertIn("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", dry_cmds[0])
+            self.assertIn("IQ1_M/*.gguf", dry_cmds[0])
+            self.assertIn("DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf", dry_cmds[0])
+            self.assertEqual(resolved_dry["genie"], resolved_dry["llama.cpp"])
+            self.assertIsNotNone(resolved_dry["genie"])
+
+            # 2. Cached HF Hub snapshot links ALL 5 split shards + root Engram GGUF into BENCH_HOME.
+            repo_slug = f"models--{iq1m.gguf_repo.replace('/', '--')}"
+            snap_dir = hf_hub / repo_slug / "snapshots" / "rev001"
+            refs_dir = hf_hub / repo_slug / "refs"
+            refs_dir.mkdir(parents=True)
+            (refs_dir / "main").write_text("rev001\n", encoding="utf-8")
+            snap_shard1, snap_ple = _create_split_gguf_repo(
+                snap_dir,
+                "IQ1_M",
+                "DeepSeek-V4.1-Flash-1214-IQ1_M",
+                num_shards=5,
+            )
+
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_hub)}, clear=False),
+                mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")),
+            ):
+                cfg_snap = BenchConfig(
+                    paths=paths,
+                    model=iq1m,
+                    engines=("genie", "llama.cpp"),
+                )
+                resolved_snap = prepare_models(cfg_snap)
+
+            self.assertEqual(resolved_snap["genie"], snap_shard1)
+            self.assertEqual(resolved_snap["llama.cpp"], snap_shard1)
+            dest_gguf = paths.model_format_dir("gguf", iq1m.key)
+            for idx in range(1, 6):
+                link_shard = dest_gguf / "IQ1_M" / f"DeepSeek-V4.1-Flash-1214-IQ1_M-{idx:05d}-of-00005.gguf"
+                self.assertTrue(link_shard.is_symlink())
+                self.assertEqual(link_shard.resolve(), snap_shard1.parent / link_shard.name)
+            link_ple = dest_gguf / iq1m.ple_file
+            self.assertTrue(link_ple.is_symlink())
+            self.assertEqual(link_ple.resolve(), snap_ple)
+
+            # 3. Simulated download for IQ2_XXS populates dest and verifies completeness;
+            #    missing PLE raises RuntimeError.
+            def _fake_download_complete(cmd: list[str], env=None, dry_run: bool = False) -> None:
+                local_dir = Path(cmd[cmd.index("--local-dir") + 1])
+                _create_split_gguf_repo(
+                    local_dir,
+                    "IQ2_XXS",
+                    "DeepSeek-V4.1-Flash-1214-IQ2_XXS",
+                    num_shards=5,
+                )
+
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_hub)}, clear=False),
+                mock.patch("bench.models._hf_cli", return_value=["hf", "download"]),
+                mock.patch("bench.models._run", side_effect=_fake_download_complete),
+            ):
+                cfg_iq2 = BenchConfig(paths=paths, model=iq2xxs, engines=("genie",))
+                shard1_iq2 = ensure_genie(cfg_iq2, iq2xxs)
+            self.assertEqual(
+                shard1_iq2,
+                paths.model_format_dir("gguf", iq2xxs.key)
+                / "IQ2_XXS"
+                / "DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00005.gguf",
+            )
+            self.assertEqual(
+                find_ple_sibling(shard1_iq2, iq2xxs),
+                paths.model_format_dir("gguf", iq2xxs.key) / iq2xxs.ple_file,
+            )
+
+            # Remove cached PLE and confirm ensure_gguf rejects incomplete state if download leaves PLE missing.
+            (paths.model_format_dir("gguf", iq2xxs.key) / iq2xxs.ple_file).unlink()
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_hub)}, clear=False),
+                mock.patch("bench.models._hf_cli", return_value=["hf", "download"]),
+                mock.patch("bench.models._run", return_value=None),
+            ):
+                with self.assertRaises(RuntimeError):
+                    ensure_gguf(cfg_iq2, iq2xxs)
+
+    def test_genie_and_llama_server_commands_with_ple_and_agentx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+
+            def eng(name: str, exe: str) -> BuiltEngine:
+                return BuiltEngine(name, Path(exe), root, "deadbeef", "1.0")
+
+            for model_key, quant_subdir, prefix in (
+                ("deepseek-v4.1-flash-iq1m", "IQ1_M", "DeepSeek-V4.1-Flash-1214-IQ1_M"),
+                ("deepseek-v4.1-flash-iq2xxs", "IQ2_XXS", "DeepSeek-V4.1-Flash-1214-IQ2_XXS"),
+            ):
+                with self.subTest(model_key=model_key):
+                    spec = MODEL_CATALOG[model_key]
+                    repo_dir = root / model_key
+                    shard1, ple_path = _create_split_gguf_repo(
+                        repo_dir,
+                        quant_subdir,
+                        prefix,
+                        num_shards=5,
+                    )
+
+                    cfg = BenchConfig(
+                        paths=paths,
+                        model=spec,
+                        engines=("genie", "llama.cpp", "mlx-lm"),
+                        suites=("prefill", "decode", "cached", "concurrent", "multiturn", "agentx"),
+                        context_length=131072,
+                        agentx_concurrency=2,
+                        align_concurrency=True,
+                        speculative_mode="both",
+                        genie_prefix_cache_cold=True,
+                    )
+
+                    # Genie serve command: --model <shard-1.gguf> --ple <engram.gguf>
+                    cmd_g, mid_g, _ = server_command(
+                        eng("genie", "/bin/genie"),
+                        shard1,
+                        8010,
+                        cfg,
+                        prefix_cache=True,
+                        model=spec,
+                        prefix_cache_cold_dir=root / "cold",
+                    )
+                    self.assertEqual(cmd_g[:4], ["/bin/genie", "serve", "--model", str(shard1)])
+                    self.assertIn("--ple", cmd_g)
+                    self.assertEqual(cmd_g[cmd_g.index("--ple") + 1], str(ple_path))
+                    self.assertIn("--context", cmd_g)
+                    self.assertEqual(cmd_g[cmd_g.index("--context") + 1], "131072")
+                    self.assertIn("--concurrency", cmd_g)
+                    self.assertEqual(cmd_g[cmd_g.index("--concurrency") + 1], "4")
+                    self.assertIn("--no-speculative", cmd_g)
+                    self.assertEqual(mid_g, shard1.name)
+
+                    # Directory override also resolves shard 1 + root PLE cleanly.
+                    cmd_g_dir, _, _ = server_command(
+                        eng("genie", "/bin/genie"),
+                        shard1.parent,
+                        8010,
+                        cfg,
+                        prefix_cache=False,
+                        model=spec,
+                    )
+                    self.assertEqual(cmd_g_dir[cmd_g_dir.index("--model") + 1], str(shard1))
+                    self.assertEqual(cmd_g_dir[cmd_g_dir.index("--ple") + 1], str(ple_path))
+                    self.assertIn("--no-prefix-cache", cmd_g_dir)
+
+                    # llama.cpp serve command: -m <shard-1.gguf> --ple <engram.gguf> --lazy-mode auto
+                    cmd_l, mid_l, _ = server_command(
+                        eng("llama.cpp", "/bin/llama-server"),
+                        shard1,
+                        8011,
+                        cfg,
+                        prefix_cache=True,
+                        model=spec,
+                    )
+                    self.assertEqual(cmd_l[:3], ["/bin/llama-server", "-m", str(shard1)])
+                    self.assertIn("--ple", cmd_l)
+                    self.assertEqual(cmd_l[cmd_l.index("--ple") + 1], str(ple_path))
+                    self.assertIn("--lazy-mode", cmd_l)
+                    self.assertEqual(cmd_l[cmd_l.index("--lazy-mode") + 1], "auto")
+                    self.assertEqual(mid_l, shard1.name)
+
+                    # Alignment omits raw --ple path from concise flags summary.
+                    align_g = describe_arm_alignment("genie", spec.key, cmd_g, cfg, True)
+                    self.assertNotIn(str(ple_path), align_g["flags"])
+
+                    # AgentX tokenizer falls back to base_repo for GGUF files without local tokenizer.json,
+                    # and picks up local tokenizer.json if provided beside shards.
+                    self.assertEqual(
+                        resolve_agentx_tokenizer(shard1, spec),
+                        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                    )
+                    ax_cmd = build_agentx_command(
+                        ["agentx"],
+                        base_url="http://127.0.0.1:8010",
+                        served_model=mid_g,
+                        tokenizer=resolve_agentx_tokenizer(shard1, spec),
+                        artifact_dir=root / "ax-artifacts",
+                        duration_s=900,
+                        concurrency=2,
+                        max_context_length=131072,
+                    )
+                    self.assertIn("--tokenizer", ax_cmd)
+                    self.assertEqual(
+                        ax_cmd[ax_cmd.index("--tokenizer") + 1],
+                        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                    )
+                    (repo_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                    self.assertEqual(resolve_agentx_tokenizer(shard1, spec), str(repo_dir))
+
+                    # Arm planning schedules baseline genie & llama.cpp and skips unsupported arms.
+                    arms = plan_arms(
+                        cfg,
+                        spec,
+                        {"genie": shard1, "llama.cpp": shard1, "mlx-lm": None},
+                        {"genie": None, "llama.cpp": None, "mlx-lm": None},
+                    )
+                    active = [a.display_name for a in arms if a.skip_reason is None]
+                    self.assertEqual(active, ["genie", "llama.cpp"])
+
+                    # Dry-run execution through benchmark_engine emits valid server_cmd + agentx cmd.
+                    cfg_dry = BenchConfig(
+                        paths=paths,
+                        model=spec,
+                        engines=("genie", "llama.cpp"),
+                        suites=("agentx",),
+                        align_concurrency=True,
+                        speculative_mode="off",
+                        dry_run=True,
+                    )
+                    row = benchmark_engine(
+                        eng("genie", "/bin/genie"),
+                        shard1,
+                        cfg_dry,
+                        root / "logs",
+                        model=spec,
+                    )
+                    self.assertEqual(row["status"], "dry-run")
+                    self.assertIn("--ple", row["server_cmd"])
+
+
+if __name__ == "__main__":
+    unittest.main()

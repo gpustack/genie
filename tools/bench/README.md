@@ -11,7 +11,7 @@ $BENCH_HOME/
 ├── models/
 │   └── <model>/
 │       ├── mlx/                    # Shared by genie, mlx-lm, and mlx-dspark (skipped if present)
-│       ├── gguf/                   # Shared by llama.cpp and splash (skipped if present)
+│       ├── gguf/                   # Shared by llama.cpp, splash, and GGUF-only genie models (incl. split shards + root Engram PLE)
 │       ├── uzu/                    # Used by uzu (bundled target + speculator)
 │       ├── genie/                  # Optional converted Q4G64 override for genie
 │       ├── dflash2-bf16/           # Shared DFlash2 drafter for genie, mlx-dspark, and splash
@@ -113,6 +113,18 @@ python3 tools/bench/run.py \
   --eval-concurrency 4 \
   --eval-seed 42
 
+# DeepSeek-V4.1-Flash-1214 (IQ1_M primary / IQ2_XXS secondary, 5 split shards + root Engram-IQ4_NL.gguf) AgentX c=2 131K vs llama.cpp
+python3 tools/bench/run.py \
+  --model deepseek-v4.1-flash-iq1m \
+  --engines genie,llama.cpp \
+  --speculative-mode off \
+  --agentx \
+  --agentx-duration 900 \
+  --agentx-concurrency 2 \
+  --align-concurrency \
+  --skip-build \
+  --no-update
+
 # Dry-run planned build, download, and server commands
 python3 tools/bench/run.py \
   --models qwen3.8-27b,qwen3.5-9b \
@@ -168,7 +180,7 @@ Key controls and guardrails for dataset eval suites:
 ## Sampling & Config Alignment
 
 - **8K suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`)**: every request sends `"temperature": 0.0` (greedy argmax), verified by lossless `Greedy Match` against each model's `genie` baseline.
-- **AgentX (`--agentx`, `128K`, `c = 2`)**: `reproduce.sh` passes identical stochastic sampling parameters (`--agentx-temperature 0.6 --agentx-top-p 0.95 --agentx-top-k 20 --agentx-seed 42`, forwarded as `--extra-inputs '{"temperature":0.6,"top_p":0.95,"top_k":20,"seed":42}'` alongside AIPerf's `ignore_eos=true` and `--random-seed 42`) and aligned server concurrency (`--align-concurrency --concurrency 2`) to every engine.
+- **AgentX (`--agentx`, `128K` / `131K`, `c = 2`)**: `reproduce.sh` passes identical stochastic sampling parameters (`--agentx-temperature 0.6 --agentx-top-p 0.95 --agentx-top-k 20 --agentx-seed 42`, forwarded as `--extra-inputs '{"temperature":0.6,"top_p":0.95,"top_k":20,"seed":42}'` alongside AIPerf's `ignore_eos=true` and `--random-seed 42`) and aligned server concurrency (`--align-concurrency --concurrency 2`) to every engine. For GGUF-only multi-shard models (`deepseek-v4.1-flash-iq1m` primary and `deepseek-v4.1-flash-iq2xxs` secondary from `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`), `tools/bench` resolves all 5 split shards plus root `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, launching `genie serve --model <shard-1.gguf> --ple <engram.gguf>` against `llama-server -m <shard-1.gguf> --ple <engram.gguf> --lazy-mode auto` (for example on an Apple M2 Ultra 60-core `apple8`, 192 GiB UMA host).
 - **Symmetric config matrix (`--profile native|genie|splash|uzu`)**: bare engine names always denote factory defaults (`--profile native`); aligned arms use `--profile <engine>` and are labeled `(<engine> config)` (for example `--profile splash` for `genie+dflash2 (splash config)`, `--profile genie` for `splash+dflash2 (genie config)`, and `--profile uzu` for same-model `uzu` checkpoint pure-GPU PK). Run `python3 tools/bench/run.py --list-profiles` to print the full table.
 
 ## Measured Metrics
