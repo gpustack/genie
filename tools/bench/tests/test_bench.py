@@ -3796,6 +3796,9 @@ class BenchSuiteTests(unittest.TestCase):
                 self.assertAlmostEqual(metrics["eval_math500_median_reasoning_tokens"], 25.0, places=2)
                 self.assertIn("eval_math500_mean_latency_s", metrics)
                 self.assertIn("eval_math500_median_latency_s", metrics)
+                self.assertIn("eval_math500_agg_tok_s", metrics)
+                self.assertIn("eval_math500_mean_tok_s", metrics)
+                self.assertIn("eval_math500_median_tok_s", metrics)
 
                 # Zero graded items safely emits 0.0 aggregates without StatisticsError.
                 ds_empty = root / "ds_empty"
@@ -3818,6 +3821,8 @@ class BenchSuiteTests(unittest.TestCase):
                 self.assertEqual(empty_records, [])
                 self.assertEqual(empty_metrics["eval_math500_mean_completion_tokens"], 0.0)
                 self.assertEqual(empty_metrics["eval_math500_median_completion_tokens"], 0.0)
+                self.assertEqual(empty_metrics["eval_math500_agg_tok_s"], 0.0)
+                self.assertEqual(empty_metrics["eval_math500_mean_tok_s"], 0.0)
                 self.assertEqual(empty_metrics["eval_math500_mean_reasoning_tokens"], 0.0)
                 self.assertEqual(empty_metrics["eval_math500_median_reasoning_tokens"], 0.0)
                 self.assertEqual(empty_metrics["eval_math500_mean_latency_s"], 0.0)

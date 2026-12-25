@@ -1398,8 +1398,8 @@ def _render_eval_table(results: list[dict], *, include_model_col: bool = False) 
         for row in results
         for suite in suites
     )
-    tok_lat_cols = ["Comp Tok (Mean/Med)", "Reas Tok (Mean/Med)", "Lat (Mean/Med)"] if has_tok_lat else []
-    tok_lat_align = ["---:", "---:", "---:"] if has_tok_lat else []
+    tok_lat_cols = ["Comp Tok (Mean/Med)", "Reas Tok (Mean/Med)", "Lat (Mean/Med)", "Tok/s (Agg/Item)"] if has_tok_lat else []
+    tok_lat_align = ["---:", "---:", "---:", "---:"] if has_tok_lat else []
     header_cols = (["Model"] if include_model_col else []) + [
         "Engine",
         "Mode",
@@ -1460,6 +1460,10 @@ def _render_eval_table(results: list[dict], *, include_model_col: bool = False) 
                         m.get(f"{prefix}mean_latency_s"),
                         m.get(f"{prefix}median_latency_s"),
                         suffix=" s",
+                    ),
+                    _fmt_mean_med_pair(
+                        m.get(f"{prefix}agg_tok_s"),
+                        m.get(f"{prefix}mean_tok_s"),
                     ),
                 ]
             cells = ([f"`{row.get('model', '')}`"] if include_model_col else []) + [

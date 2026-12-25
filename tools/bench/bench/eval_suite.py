@@ -2442,6 +2442,11 @@ def run_eval_suite(
         median_reas_tokens = round(float(statistics.median(reas_toks)), 2)
         mean_latency_s = round(float(statistics.mean(latencies)), 2)
         median_latency_s = round(float(statistics.median(latencies)), 2)
+        total_comp_tokens = sum(comp_toks)
+        agg_tok_s = round(total_comp_tokens / wall_s, 2) if wall_s > 0.0 and total_comp_tokens > 0 else 0.0
+        item_tok_s = [ct / lat for ct, lat in zip(comp_toks, latencies) if lat > 0.0 and ct > 0]
+        mean_tok_s = round(float(statistics.mean(item_tok_s)), 2) if item_tok_s else 0.0
+        median_tok_s = round(float(statistics.median(item_tok_s)), 2) if item_tok_s else 0.0
     else:
         mean_comp_tokens = 0.0
         median_comp_tokens = 0.0
@@ -2449,6 +2454,9 @@ def run_eval_suite(
         median_reas_tokens = 0.0
         mean_latency_s = 0.0
         median_latency_s = 0.0
+        agg_tok_s = 0.0
+        mean_tok_s = 0.0
+        median_tok_s = 0.0
 
     prefix = f"eval_{suite}"
     metrics: dict[str, float | int | str] = {
@@ -2466,6 +2474,9 @@ def run_eval_suite(
         f"{prefix}_median_reasoning_tokens": median_reas_tokens,
         f"{prefix}_mean_latency_s": mean_latency_s,
         f"{prefix}_median_latency_s": median_latency_s,
+        f"{prefix}_agg_tok_s": agg_tok_s,
+        f"{prefix}_mean_tok_s": mean_tok_s,
+        f"{prefix}_median_tok_s": median_tok_s,
         f"{prefix}_repetition_collapse": rep_collapse_count,
         f"{prefix}_repetition_collapse_count": rep_collapse_count,
         f"{prefix}_truncated_thinking": trunc_thinking_count,
