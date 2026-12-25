@@ -42,6 +42,19 @@ pub const DSA_IDX_SELECT_KERNEL: &str = "dsa_idx_select_i32";
 pub const DSA_IDX_SELECT_TREE_KERNEL: &str = "dsa_idx_select_tree_i32";
 pub const DSA_IDX_COMPACT_KV_IVG_KERNEL: &str = "dsa_idx_compact_kv_ivg_f16";
 
+/// Default finite pin added to the newest visible candidate block (`+1e30f`).
+pub const DEFAULT_DSA_CAND_PIN: f32 = 1.0e30;
+
+pub const DSA_TWOLEVEL_SCORE_F16K_KERNEL: &str = "dsa_twolevel_score_f16k_f32";
+pub const DSA_TWOLEVEL_SCORE_F32K_KERNEL: &str = "dsa_twolevel_score_f32k_f32";
+pub const DSA_TWOLEVEL_BLOCK_TOPK_KERNEL: &str = "dsa_twolevel_block_topk_i32";
+pub const DSA_TWOLEVEL_FINE_TOPK_KERNEL: &str = "dsa_twolevel_fine_topk_i32";
+pub const DSA_TWOLEVEL_SCORE_CANDIDATES_F16K_KERNEL: &str =
+    "dsa_twolevel_score_candidates_f16k_f32";
+pub const DSA_TWOLEVEL_SCORE_CANDIDATES_F32K_KERNEL: &str =
+    "dsa_twolevel_score_candidates_f32k_f32";
+pub const DSA_TWOLEVEL_SELECT_CANDIDATES_KERNEL: &str = "dsa_twolevel_select_candidates_i32";
+
 /// Every MSL entry point compiled from `nn_dsa_indexer.metal`.
 pub const DSA_INDEXER_KERNELS: &[&str] = &[
     DSA_IDX_STORE_KERNEL,
@@ -56,6 +69,24 @@ pub const DSA_INDEXER_KERNELS: &[&str] = &[
     DSA_IDX_SELECT_KERNEL,
     DSA_IDX_SELECT_TREE_KERNEL,
     DSA_IDX_COMPACT_KV_IVG_KERNEL,
+    DSA_TWOLEVEL_SCORE_F16K_KERNEL,
+    DSA_TWOLEVEL_SCORE_F32K_KERNEL,
+    DSA_TWOLEVEL_BLOCK_TOPK_KERNEL,
+    DSA_TWOLEVEL_FINE_TOPK_KERNEL,
+    DSA_TWOLEVEL_SCORE_CANDIDATES_F16K_KERNEL,
+    DSA_TWOLEVEL_SCORE_CANDIDATES_F32K_KERNEL,
+    DSA_TWOLEVEL_SELECT_CANDIDATES_KERNEL,
+];
+
+/// Zero-CPU-sync two-level direct GPU DSA indexer entry points in `nn_dsa_indexer.metal`.
+pub const TWOLEVEL_DSA_KERNELS: &[&str] = &[
+    DSA_TWOLEVEL_SCORE_F16K_KERNEL,
+    DSA_TWOLEVEL_SCORE_F32K_KERNEL,
+    DSA_TWOLEVEL_BLOCK_TOPK_KERNEL,
+    DSA_TWOLEVEL_FINE_TOPK_KERNEL,
+    DSA_TWOLEVEL_SCORE_CANDIDATES_F16K_KERNEL,
+    DSA_TWOLEVEL_SCORE_CANDIDATES_F32K_KERNEL,
+    DSA_TWOLEVEL_SELECT_CANDIDATES_KERNEL,
 ];
 
 /// Collect all DSA IndexPool kernels for [`super::Device::open`].
@@ -994,4 +1025,764 @@ pub fn encode_dsa_idx_compact_kv_ivg(
     encoder.bind(1, ivg_cache);
     encoder.set_bytes(2, params.as_bytes());
     encoder.dispatch_threadgroups(DSA_IDX_COMPACT_KV_IVG_KERNEL, 1, 1, 256)
+}
+
+// ============================================================================
+// Two-Level Zero-CPU-Sync Direct GPU DSA Indexer (No Hadamard)
+// ============================================================================
+
+/// Indexer key (`ik`) cache storage precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DsaKeyDtype {
+    F16,
+    F32,
+}
+
+impl DsaKeyDtype {
+    const fn elem_bytes(self) -> usize {
+        match self {
+            Self::F16 => size_of::<u16>(),
+            Self::F32 => size_of::<f32>(),
+        }
+    }
+}
+
+/// Shape descriptor for Level-1 full-range direct indexer scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsaTwoLevelScoreShape {
+    pub tokens: usize,
+    pub num_heads: usize,
+    pub key_dim: usize,
+    pub p0: usize,
+    pub compress_ratio: usize,
+    pub n_comp: usize,
+    pub ik_row_stride: usize,
+    pub ik_col_offset: usize,
+    pub score_stride: usize,
+}
+
+impl DsaTwoLevelScoreShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tokens: usize,
+        num_heads: usize,
+        key_dim: usize,
+        p0: usize,
+        compress_ratio: usize,
+        n_comp: usize,
+        ik_row_stride: usize,
+        ik_col_offset: usize,
+        score_stride: usize,
+    ) -> Result<Self, GpuError> {
+        let s = Self {
+            tokens,
+            num_heads,
+            key_dim,
+            p0,
+            compress_ratio,
+            n_comp,
+            ik_row_stride,
+            ik_col_offset,
+            score_stride,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+
+    fn validate(&self) -> Result<(), GpuError> {
+        if self.tokens == 0 || self.num_heads == 0 || self.key_dim == 0 || self.compress_ratio == 0
+        {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelScoreShape requires non-zero tokens, num_heads, key_dim, compress_ratio"
+                    .to_owned(),
+            ));
+        }
+        if self.ik_col_offset + self.key_dim > self.ik_row_stride {
+            return Err(GpuError::Encode(format!(
+                "DsaTwoLevelScoreShape ik_col_offset ({}) + key_dim ({}) > ik_row_stride ({})",
+                self.ik_col_offset, self.key_dim, self.ik_row_stride
+            )));
+        }
+        if self.score_stride < self.n_comp {
+            return Err(GpuError::Encode(format!(
+                "DsaTwoLevelScoreShape score_stride ({}) < n_comp ({})",
+                self.score_stride, self.n_comp
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Shape descriptor for Level-1 block max-pooling + `cand_pin` + GPU top-K blocks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DsaTwoLevelBlockTopkShape {
+    pub tokens: usize,
+    pub p0: usize,
+    pub compress_ratio: usize,
+    pub n_comp: usize,
+    pub score_stride: usize,
+    pub block_size: usize,
+    pub top_k_blocks: usize,
+    pub block_score_stride: usize,
+    pub cand_blocks_stride: usize,
+    pub apply_cand_pin: bool,
+    pub cand_pin_value: f32,
+}
+
+impl DsaTwoLevelBlockTopkShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tokens: usize,
+        p0: usize,
+        compress_ratio: usize,
+        n_comp: usize,
+        score_stride: usize,
+        block_size: usize,
+        top_k_blocks: usize,
+        block_score_stride: usize,
+        cand_blocks_stride: usize,
+    ) -> Result<Self, GpuError> {
+        let s = Self {
+            tokens,
+            p0,
+            compress_ratio,
+            n_comp,
+            score_stride,
+            block_size,
+            top_k_blocks,
+            block_score_stride,
+            cand_blocks_stride,
+            apply_cand_pin: true,
+            cand_pin_value: DEFAULT_DSA_CAND_PIN,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+
+    fn validate(&self) -> Result<(), GpuError> {
+        if self.tokens == 0
+            || self.compress_ratio == 0
+            || self.block_size == 0
+            || self.top_k_blocks == 0
+        {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelBlockTopkShape requires non-zero tokens, compress_ratio, block_size, top_k_blocks"
+                    .to_owned(),
+            ));
+        }
+        let max_blocks = self.n_comp.div_ceil(self.block_size);
+        if self.score_stride < self.n_comp
+            || self.block_score_stride < max_blocks
+            || self.cand_blocks_stride < self.top_k_blocks.min(max_blocks)
+        {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelBlockTopkShape strides are smaller than logical extents".to_owned(),
+            ));
+        }
+        if !self.cand_pin_value.is_finite() {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelBlockTopkShape cand_pin_value must be finite".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Shape descriptor for Level-1 fine token top-K selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsaTwoLevelFineTopkShape {
+    pub tokens: usize,
+    pub p0: usize,
+    pub compress_ratio: usize,
+    pub n_comp: usize,
+    pub score_stride: usize,
+    pub top_k: usize,
+    pub sel_stride: usize,
+}
+
+impl DsaTwoLevelFineTopkShape {
+    pub fn new(
+        tokens: usize,
+        p0: usize,
+        compress_ratio: usize,
+        n_comp: usize,
+        score_stride: usize,
+        top_k: usize,
+        sel_stride: usize,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0 || compress_ratio == 0 || top_k == 0 {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelFineTopkShape requires non-zero tokens, compress_ratio, top_k"
+                    .to_owned(),
+            ));
+        }
+        if score_stride < n_comp || sel_stride < top_k.min(n_comp) {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelFineTopkShape strides are smaller than logical extents".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            p0,
+            compress_ratio,
+            n_comp,
+            score_stride,
+            top_k,
+            sel_stride,
+        })
+    }
+}
+
+/// Shape descriptor for Level-2 candidate-block-restricted indexer scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsaTwoLevelScoreCandShape {
+    pub tokens: usize,
+    pub num_heads: usize,
+    pub key_dim: usize,
+    pub p0: usize,
+    pub compress_ratio: usize,
+    pub n_comp: usize,
+    pub ik_row_stride: usize,
+    pub ik_col_offset: usize,
+    pub block_size: usize,
+    pub max_cand_blocks: usize,
+    pub cand_blocks_stride: usize,
+    pub cand_stride: usize,
+}
+
+impl DsaTwoLevelScoreCandShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tokens: usize,
+        num_heads: usize,
+        key_dim: usize,
+        p0: usize,
+        compress_ratio: usize,
+        n_comp: usize,
+        ik_row_stride: usize,
+        ik_col_offset: usize,
+        block_size: usize,
+        max_cand_blocks: usize,
+        cand_blocks_stride: usize,
+        cand_stride: usize,
+    ) -> Result<Self, GpuError> {
+        let s = Self {
+            tokens,
+            num_heads,
+            key_dim,
+            p0,
+            compress_ratio,
+            n_comp,
+            ik_row_stride,
+            ik_col_offset,
+            block_size,
+            max_cand_blocks,
+            cand_blocks_stride,
+            cand_stride,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+
+    fn validate(&self) -> Result<(), GpuError> {
+        if self.tokens == 0
+            || self.num_heads == 0
+            || self.key_dim == 0
+            || self.compress_ratio == 0
+            || self.block_size == 0
+            || self.max_cand_blocks == 0
+        {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelScoreCandShape requires non-zero dims".to_owned(),
+            ));
+        }
+        if self.ik_col_offset + self.key_dim > self.ik_row_stride {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelScoreCandShape ik_col_offset + key_dim > ik_row_stride".to_owned(),
+            ));
+        }
+        if self.cand_blocks_stride < self.max_cand_blocks
+            || self.cand_stride < self.max_cand_blocks * self.block_size
+        {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelScoreCandShape candidate strides too small".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Shape descriptor for Level-2 candidate-restricted fine top-K selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsaTwoLevelSelectCandShape {
+    pub tokens: usize,
+    pub block_size: usize,
+    pub cand_stride: usize,
+    pub top_k: usize,
+    pub sel_stride: usize,
+}
+
+impl DsaTwoLevelSelectCandShape {
+    pub fn new(
+        tokens: usize,
+        block_size: usize,
+        cand_stride: usize,
+        top_k: usize,
+        sel_stride: usize,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0 || block_size == 0 || cand_stride == 0 || top_k == 0 || sel_stride < top_k {
+            return Err(GpuError::Encode(
+                "DsaTwoLevelSelectCandShape invalid dims or sel_stride < top_k".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            block_size,
+            cand_stride,
+            top_k,
+            sel_stride,
+        })
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaTwoLevelScoreParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaTwoLevelScoreParams {
+        tokens: u32,
+        num_heads: u32,
+        key_dim: u32,
+        p0: u32,
+        compress_ratio: u32,
+        n_comp: u32,
+        ik_row_stride: u32,
+        ik_col_offset: u32,
+        score_stride: u32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaTwoLevelBlockTopkParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaTwoLevelBlockTopkParams {
+        tokens: u32,
+        p0: u32,
+        compress_ratio: u32,
+        n_comp: u32,
+        score_stride: u32,
+        block_size: u32,
+        top_k_blocks: u32,
+        block_score_stride: u32,
+        cand_blocks_stride: u32,
+        flags: u32,
+        cand_pin_value: f32,
+        pad0: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaTwoLevelFineTopkParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaTwoLevelFineTopkParams {
+        tokens: u32,
+        p0: u32,
+        compress_ratio: u32,
+        n_comp: u32,
+        score_stride: u32,
+        top_k: u32,
+        sel_stride: u32,
+        flags: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaTwoLevelScoreCandParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaTwoLevelScoreCandParams {
+        tokens: u32,
+        num_heads: u32,
+        key_dim: u32,
+        p0: u32,
+        compress_ratio: u32,
+        n_comp: u32,
+        ik_row_stride: u32,
+        ik_col_offset: u32,
+        block_size: u32,
+        max_cand_blocks: u32,
+        cand_blocks_stride: u32,
+        cand_stride: u32,
+        flags: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+metal_params! {
+    /// Mirrors `struct DsaTwoLevelSelectCandParams` in `crates/metal/kernels/nn_dsa_indexer.metal`.
+    struct DsaTwoLevelSelectCandParams {
+        tokens: u32,
+        block_size: u32,
+        cand_stride: u32,
+        top_k: u32,
+        sel_stride: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+}
+
+const _: () = {
+    assert!(size_of::<DsaTwoLevelScoreParams>() == 48);
+    assert!(size_of::<DsaTwoLevelBlockTopkParams>() == 48);
+    assert!(size_of::<DsaTwoLevelFineTopkParams>() == 32);
+    assert!(size_of::<DsaTwoLevelScoreCandParams>() == 64);
+    assert!(size_of::<DsaTwoLevelSelectCandParams>() == 32);
+};
+
+/// Level-1 full-range direct indexer scoring (no Hadamard):
+/// `score[t, j] = sum_h iw[t, h] * max(0, dot(iq[t, h], ik[j]))` for `j < n_visible[t]`, else `-inf`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dsa_twolevel_score(
+    encoder: &Encoder<'_>,
+    shape: DsaTwoLevelScoreShape,
+    key_dtype: DsaKeyDtype,
+    iq_f32: &Buffer,
+    iw_f32: &Buffer,
+    ik_cache: &Buffer,
+    positions: Option<&Buffer>,
+    scores_out: &Buffer,
+) -> Result<(), GpuError> {
+    shape.validate()?;
+    if shape.n_comp == 0 {
+        return Ok(());
+    }
+    check_min_bytes(
+        iq_f32,
+        shape.tokens * shape.num_heads * shape.key_dim * size_of::<f32>(),
+        "dsa_twolevel_score iq_f32",
+    )?;
+    check_min_bytes(
+        iw_f32,
+        shape.tokens * shape.num_heads * size_of::<f32>(),
+        "dsa_twolevel_score iw_f32",
+    )?;
+    check_min_bytes(
+        ik_cache,
+        shape.n_comp * shape.ik_row_stride * key_dtype.elem_bytes(),
+        "dsa_twolevel_score ik_cache",
+    )?;
+    if let Some(pos) = positions {
+        check_min_bytes(
+            pos,
+            shape.tokens * size_of::<i32>(),
+            "dsa_twolevel_score positions",
+        )?;
+    }
+    let score_elems = (shape.tokens - 1) * shape.score_stride + shape.n_comp;
+    check_min_bytes(
+        scores_out,
+        score_elems * size_of::<f32>(),
+        "dsa_twolevel_score scores_out",
+    )?;
+
+    let pos_buf = positions.unwrap_or(iw_f32);
+    let params = DsaTwoLevelScoreParams {
+        tokens: shape.tokens as u32,
+        num_heads: shape.num_heads as u32,
+        key_dim: shape.key_dim as u32,
+        p0: shape.p0 as u32,
+        compress_ratio: shape.compress_ratio as u32,
+        n_comp: shape.n_comp as u32,
+        ik_row_stride: shape.ik_row_stride as u32,
+        ik_col_offset: shape.ik_col_offset as u32,
+        score_stride: shape.score_stride as u32,
+        flags: u32::from(positions.is_some()),
+        pad0: 0,
+        pad1: 0,
+    };
+    encoder.bind(0, iq_f32);
+    encoder.bind(1, iw_f32);
+    encoder.bind(2, ik_cache);
+    encoder.bind(3, pos_buf);
+    encoder.bind(4, scores_out);
+    encoder.set_bytes(5, params.as_bytes());
+    let kernel = match key_dtype {
+        DsaKeyDtype::F16 => DSA_TWOLEVEL_SCORE_F16K_KERNEL,
+        DsaKeyDtype::F32 => DSA_TWOLEVEL_SCORE_F32K_KERNEL,
+    };
+    encoder.dispatch_threadgroups(kernel, shape.n_comp.div_ceil(4), shape.tokens, 128)
+}
+
+/// Level-1 block max-pooling + `cand_pin = +1e30f` on newest partial block + GPU radix top-K blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dsa_twolevel_block_topk(
+    encoder: &Encoder<'_>,
+    shape: DsaTwoLevelBlockTopkShape,
+    scores_f32: &Buffer,
+    positions: Option<&Buffer>,
+    block_scores_scratch: &Buffer,
+    cand_blocks_out: &Buffer,
+    cand_counts_out: &Buffer,
+) -> Result<(), GpuError> {
+    shape.validate()?;
+    let max_blocks = shape.n_comp.div_ceil(shape.block_size);
+    if shape.n_comp > 0 {
+        check_min_bytes(
+            scores_f32,
+            ((shape.tokens - 1) * shape.score_stride + shape.n_comp) * size_of::<f32>(),
+            "dsa_twolevel_block_topk scores_f32",
+        )?;
+        check_min_bytes(
+            block_scores_scratch,
+            ((shape.tokens - 1) * shape.block_score_stride + max_blocks) * size_of::<f32>(),
+            "dsa_twolevel_block_topk block_scores_scratch",
+        )?;
+    }
+    if let Some(pos) = positions {
+        check_min_bytes(
+            pos,
+            shape.tokens * size_of::<i32>(),
+            "dsa_twolevel_block_topk positions",
+        )?;
+    }
+    check_min_bytes(
+        cand_blocks_out,
+        shape.tokens * shape.cand_blocks_stride * size_of::<i32>(),
+        "dsa_twolevel_block_topk cand_blocks_out",
+    )?;
+    check_min_bytes(
+        cand_counts_out,
+        shape.tokens * size_of::<i32>(),
+        "dsa_twolevel_block_topk cand_counts_out",
+    )?;
+
+    let pos_buf = positions.unwrap_or(scores_f32);
+    let flags = u32::from(positions.is_some()) | (u32::from(shape.apply_cand_pin) << 1);
+    let params = DsaTwoLevelBlockTopkParams {
+        tokens: shape.tokens as u32,
+        p0: shape.p0 as u32,
+        compress_ratio: shape.compress_ratio as u32,
+        n_comp: shape.n_comp as u32,
+        score_stride: shape.score_stride as u32,
+        block_size: shape.block_size as u32,
+        top_k_blocks: shape.top_k_blocks as u32,
+        block_score_stride: shape.block_score_stride as u32,
+        cand_blocks_stride: shape.cand_blocks_stride as u32,
+        flags,
+        cand_pin_value: shape.cand_pin_value,
+        pad0: 0,
+    };
+    encoder.bind(0, scores_f32);
+    encoder.bind(1, pos_buf);
+    encoder.bind(2, block_scores_scratch);
+    encoder.bind(3, cand_blocks_out);
+    encoder.bind(4, cand_counts_out);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(DSA_TWOLEVEL_BLOCK_TOPK_KERNEL, shape.tokens, 1, 256)
+}
+
+/// Level-1 fine token GPU radix top-K over visible compressed indices (`0..n_visible[t]`).
+pub fn encode_dsa_twolevel_fine_topk(
+    encoder: &Encoder<'_>,
+    shape: DsaTwoLevelFineTopkShape,
+    scores_f32: &Buffer,
+    positions: Option<&Buffer>,
+    sel_indices_out: &Buffer,
+    sel_counts_out: &Buffer,
+) -> Result<(), GpuError> {
+    if shape.n_comp > 0 {
+        check_min_bytes(
+            scores_f32,
+            ((shape.tokens - 1) * shape.score_stride + shape.n_comp) * size_of::<f32>(),
+            "dsa_twolevel_fine_topk scores_f32",
+        )?;
+    }
+    if let Some(pos) = positions {
+        check_min_bytes(
+            pos,
+            shape.tokens * size_of::<i32>(),
+            "dsa_twolevel_fine_topk positions",
+        )?;
+    }
+    check_min_bytes(
+        sel_indices_out,
+        shape.tokens * shape.sel_stride * size_of::<i32>(),
+        "dsa_twolevel_fine_topk sel_indices_out",
+    )?;
+    check_min_bytes(
+        sel_counts_out,
+        shape.tokens * size_of::<i32>(),
+        "dsa_twolevel_fine_topk sel_counts_out",
+    )?;
+
+    let pos_buf = positions.unwrap_or(scores_f32);
+    let params = DsaTwoLevelFineTopkParams {
+        tokens: shape.tokens as u32,
+        p0: shape.p0 as u32,
+        compress_ratio: shape.compress_ratio as u32,
+        n_comp: shape.n_comp as u32,
+        score_stride: shape.score_stride as u32,
+        top_k: shape.top_k as u32,
+        sel_stride: shape.sel_stride as u32,
+        flags: u32::from(positions.is_some()),
+    };
+    encoder.bind(0, scores_f32);
+    encoder.bind(1, pos_buf);
+    encoder.bind(2, sel_indices_out);
+    encoder.bind(3, sel_counts_out);
+    encoder.set_bytes(4, params.as_bytes());
+    encoder.dispatch_threadgroups(DSA_TWOLEVEL_FINE_TOPK_KERNEL, shape.tokens, 1, 256)
+}
+
+/// Level-2 candidate-block-restricted direct indexer scoring (`<= max_cand_blocks * block_size` tokens).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dsa_twolevel_score_candidates(
+    encoder: &Encoder<'_>,
+    shape: DsaTwoLevelScoreCandShape,
+    key_dtype: DsaKeyDtype,
+    iq_f32: &Buffer,
+    iw_f32: &Buffer,
+    ik_cache: &Buffer,
+    cand_blocks: &Buffer,
+    cand_counts: &Buffer,
+    positions: Option<&Buffer>,
+    cand_scores_out: &Buffer,
+    cand_tok_ids_out: &Buffer,
+) -> Result<(), GpuError> {
+    shape.validate()?;
+    check_min_bytes(
+        iq_f32,
+        shape.tokens * shape.num_heads * shape.key_dim * size_of::<f32>(),
+        "dsa_twolevel_score_candidates iq_f32",
+    )?;
+    check_min_bytes(
+        iw_f32,
+        shape.tokens * shape.num_heads * size_of::<f32>(),
+        "dsa_twolevel_score_candidates iw_f32",
+    )?;
+    if shape.n_comp > 0 {
+        check_min_bytes(
+            ik_cache,
+            shape.n_comp * shape.ik_row_stride * key_dtype.elem_bytes(),
+            "dsa_twolevel_score_candidates ik_cache",
+        )?;
+    }
+    check_min_bytes(
+        cand_blocks,
+        shape.tokens * shape.cand_blocks_stride * size_of::<i32>(),
+        "dsa_twolevel_score_candidates cand_blocks",
+    )?;
+    check_min_bytes(
+        cand_counts,
+        shape.tokens * size_of::<i32>(),
+        "dsa_twolevel_score_candidates cand_counts",
+    )?;
+    if let Some(pos) = positions {
+        check_min_bytes(
+            pos,
+            shape.tokens * size_of::<i32>(),
+            "dsa_twolevel_score_candidates positions",
+        )?;
+    }
+    let max_cand_tokens = shape.max_cand_blocks * shape.block_size;
+    let cand_elems = (shape.tokens - 1) * shape.cand_stride + max_cand_tokens;
+    check_min_bytes(
+        cand_scores_out,
+        cand_elems * size_of::<f32>(),
+        "dsa_twolevel_score_candidates cand_scores_out",
+    )?;
+    check_min_bytes(
+        cand_tok_ids_out,
+        cand_elems * size_of::<i32>(),
+        "dsa_twolevel_score_candidates cand_tok_ids_out",
+    )?;
+
+    let pos_buf = positions.unwrap_or(iw_f32);
+    let params = DsaTwoLevelScoreCandParams {
+        tokens: shape.tokens as u32,
+        num_heads: shape.num_heads as u32,
+        key_dim: shape.key_dim as u32,
+        p0: shape.p0 as u32,
+        compress_ratio: shape.compress_ratio as u32,
+        n_comp: shape.n_comp as u32,
+        ik_row_stride: shape.ik_row_stride as u32,
+        ik_col_offset: shape.ik_col_offset as u32,
+        block_size: shape.block_size as u32,
+        max_cand_blocks: shape.max_cand_blocks as u32,
+        cand_blocks_stride: shape.cand_blocks_stride as u32,
+        cand_stride: shape.cand_stride as u32,
+        flags: u32::from(positions.is_some()),
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
+    encoder.bind(0, iq_f32);
+    encoder.bind(1, iw_f32);
+    encoder.bind(2, ik_cache);
+    encoder.bind(3, cand_blocks);
+    encoder.bind(4, cand_counts);
+    encoder.bind(5, pos_buf);
+    encoder.bind(6, cand_scores_out);
+    encoder.bind(7, cand_tok_ids_out);
+    encoder.set_bytes(8, params.as_bytes());
+    let kernel = match key_dtype {
+        DsaKeyDtype::F16 => DSA_TWOLEVEL_SCORE_CANDIDATES_F16K_KERNEL,
+        DsaKeyDtype::F32 => DSA_TWOLEVEL_SCORE_CANDIDATES_F32K_KERNEL,
+    };
+    encoder.dispatch_threadgroups(kernel, max_cand_tokens.div_ceil(4), shape.tokens, 128)
+}
+
+/// Level-2 candidate-restricted GPU radix top-K fine selection emitting strictly ascending token IDs.
+pub fn encode_dsa_twolevel_select_candidates(
+    encoder: &Encoder<'_>,
+    shape: DsaTwoLevelSelectCandShape,
+    cand_scores: &Buffer,
+    cand_tok_ids: &Buffer,
+    cand_counts: &Buffer,
+    sel_indices_out: &Buffer,
+    sel_counts_out: &Buffer,
+) -> Result<(), GpuError> {
+    check_min_bytes(
+        cand_scores,
+        shape.tokens * shape.cand_stride * size_of::<f32>(),
+        "dsa_twolevel_select_candidates cand_scores",
+    )?;
+    check_min_bytes(
+        cand_tok_ids,
+        shape.tokens * shape.cand_stride * size_of::<i32>(),
+        "dsa_twolevel_select_candidates cand_tok_ids",
+    )?;
+    check_min_bytes(
+        cand_counts,
+        shape.tokens * size_of::<i32>(),
+        "dsa_twolevel_select_candidates cand_counts",
+    )?;
+    check_min_bytes(
+        sel_indices_out,
+        shape.tokens * shape.sel_stride * size_of::<i32>(),
+        "dsa_twolevel_select_candidates sel_indices_out",
+    )?;
+    check_min_bytes(
+        sel_counts_out,
+        shape.tokens * size_of::<i32>(),
+        "dsa_twolevel_select_candidates sel_counts_out",
+    )?;
+
+    let params = DsaTwoLevelSelectCandParams {
+        tokens: shape.tokens as u32,
+        block_size: shape.block_size as u32,
+        cand_stride: shape.cand_stride as u32,
+        top_k: shape.top_k as u32,
+        sel_stride: shape.sel_stride as u32,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
+    encoder.bind(0, cand_scores);
+    encoder.bind(1, cand_tok_ids);
+    encoder.bind(2, cand_counts);
+    encoder.bind(3, sel_indices_out);
+    encoder.bind(4, sel_counts_out);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(DSA_TWOLEVEL_SELECT_CANDIDATES_KERNEL, shape.tokens, 1, 256)
 }

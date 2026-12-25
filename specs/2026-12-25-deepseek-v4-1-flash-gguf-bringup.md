@@ -253,7 +253,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: Self-contained `static constant` MIT-derived `IQ1_S`, `IQ1_M` (`56 B` nibble-reconstructed `d`), `IQ2_XXS`, `IQ2_XS`, `IQ2_S` (`2 KiB` 2-bit-packed grid) 384-expert indirect GEMV (`M <= 16`) and grouped HMMA (`T > 16`, using the `T0`-winning TG-SRAM tile schedule) with `ClampedSwiGlu(10.0)`, 2-byte-safe `% 4 == 2` (`K = 2304`) strides, and `ulong` 64-bit offsets; additive `sqrtsoftplus` + `noaux_tc` scoring in both standalone and fused 512E router+planner with 0-ULP agreement and zero regression on `Sigmoid`/`Softmax` models.
       Verify: `make build metallib && cargo test -p metal --test test_ggml_moe && cargo test -p metal --lib moe`
 
-- [ ] **T5 · Model-Agnostic YaRN RoPE, Hybrid SWA+Compressed-KV Attention, Two-Level GPU DSA & Lagged mHC/Engram Kernels**
+- [x] **T5 · Model-Agnostic YaRN RoPE, Hybrid SWA+Compressed-KV Attention, Two-Level GPU DSA & Lagged mHC/Engram Kernels**
       Blocked by: T0
       Owns: `crates/metal/kernels/nn_mla.metal`, `crates/metal/kernels/nn_dsa_indexer.metal`, `crates/metal/kernels/nn_ihc_engram.metal`, `crates/metal/src/nn/mla.rs`, `crates/metal/src/nn/dsa.rs`, `crates/metal/src/nn/ihc_engram.rs`, `crates/metal/tests/test_deepseek_v4_primitives.rs`
       Gate: review
