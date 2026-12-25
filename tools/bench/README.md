@@ -104,6 +104,15 @@ genie eval-ppl \
   --corpus /path/to/corpus.txt \
   --kv-format bf16
 
+# Swift-Qwen4-35B-A3B vs stock Qwen4-35B-A3B cross-model paired eval (accuracy, token reduction, latency)
+python3 tools/bench/run.py \
+  --models swift-qwen4-35b-a3b,qwen4-35b-a3b \
+  --engines genie \
+  --suites livecodebench,humaneval,gpqa-diamond \
+  --eval-reasoning-effort xhigh \
+  --eval-concurrency 4 \
+  --eval-seed 42
+
 # Dry-run planned build, download, and server commands
 python3 tools/bench/run.py \
   --models qwen3.8-27b,qwen3.5-9b \
@@ -153,8 +162,8 @@ Eval datasets are downloaded on demand into `$BENCH_HOME/datasets/<suite>/` usin
 
 Key controls and guardrails for dataset eval suites:
 - **Time-bounded execution**: `--eval-duration <sec>` stops dispatching new items when the budget expires (`0` runs the full dataset); `--eval-drain-timeout <sec>` bounds draining of in-flight requests and cancels stragglers cleanly. `--eval-max-items` caps shuffled item counts, and `--eval-seed` guarantees identical item ordering across arms.
-- **Reasoning & collapse diagnostics**: `--eval-reasoning-effort off|low|high|xhigh` (`off` maps to wire `"none"`; `high`/`xhigh` auto-raise `--eval-max-tokens` to `32768`). Streaming separates `<think>` traces from final answers and records `repetition_collapse_count`, `truncated_thinking_count`, and `empty_answer_count`.
-- **Paired intersection reporting**: When multiple arms or checkpoints run under a time budget, `summary.md` and `results.json` report paired accuracy deltas (`Delta pp`) strictly over the exact `item_id` intersection completed by both arms.
+- **Reasoning, token/latency & collapse diagnostics**: `--eval-reasoning-effort off|low|high|xhigh` (`off` maps to wire `"none"`; `high`/`xhigh` auto-raise `--eval-max-tokens` to `32768`). Streaming separates `<think>` traces from final answers, records per-item `completion_tokens`, `reasoning_tokens` (SSE `usage` with chunk/proportional fallbacks), `reasoning_chars`, `answer_chars`, and `latency_s` (plus mean/median suite aggregates `eval_<suite>_{mean,median}_{completion_tokens,reasoning_tokens,latency_s}`), and tracks `repetition_collapse_count`, `truncated_thinking_count`, and `empty_answer_count`.
+- **Paired intersection & cross-model reporting**: When multiple arms or checkpoints run under a time budget, `summary.md` and `results.json` report per-model paired accuracy deltas (`Delta pp`, plus paired token/latency deltas when available) and additive cross-model comparisons (`eval_cross_model_paired_comparisons` across models sharing `(suite, engine, variant)`, e.g. `swift-qwen4-35b-a3b` vs `qwen4-35b-a3b`) strictly over the exact `item_id` intersection completed by both arms.
 
 ## Sampling & Config Alignment
 

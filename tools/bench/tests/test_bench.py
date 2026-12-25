@@ -3577,6 +3577,411 @@ class BenchSuiteTests(unittest.TestCase):
                 self.assertEqual(active_conns, set())
                 fake_conn.close.assert_called_once()
 
+    def test_swift_qwen4_35b_a3b_catalog_variants_and_dry_run(self) -> None:
+        from bench.config import resolve_bench_profile
+
+        swift = MODEL_CATALOG["swift-qwen4-35b-a3b"]
+        self.assertEqual(swift.key, "swift-qwen4-35b-a3b")
+        self.assertEqual(swift.display_name, "Swift-Qwen4-35B-A3B (4-bit)")
+        self.assertEqual(swift.gguf_repo, "ukisai/Swift-Qwen4-35B-A3B-GGUF")
+        self.assertEqual(swift.gguf_file, "")
+        self.assertEqual(swift.mlx_repo, "gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic")
+        self.assertEqual(swift.base_repo, "ukisai/Swift-Qwen4-35B-A3B")
+        self.assertEqual(swift.dflash2_bf16_repo, "RadixArk/Qwen4-35B-A3B-Dflash2")
+        self.assertEqual(swift.bundled_speculator_subdir, "speculator")
+        self.assertTrue(swift.has_gdn_cached_state)
+        self.assertTrue(swift.kapitsa_uses_mtp)
+        self.assertEqual(
+            swift.resolve_mlx_repo("4bit-dynamic"),
+            "gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic",
+        )
+        self.assertEqual(
+            swift.resolve_mlx_repo("5bit-dynamic"),
+            "gpustack/Swift-Qwen4-35B-A3B-MLX-5bit-dynamic",
+        )
+        self.assertEqual(
+            swift.resolve_mlx_repo("8bit-dynamic"),
+            "gpustack/Swift-Qwen4-35B-A3B-MLX-8bit-dynamic",
+        )
+        self.assertEqual(
+            swift.unsupported_engines,
+            MODEL_CATALOG["qwen4-35b-a3b"].unsupported_engines,
+        )
+
+        prof = resolve_bench_profile("splash", ("swift-qwen4-35b-a3b",), ("agentx",))
+        self.assertEqual(prof["genie_cached_state_format"], "int8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+            ckpt = root / "Swift-Qwen4-35B-A3B-MLX-4bit-dynamic"
+            (ckpt / "speculator").mkdir(parents=True)
+            (ckpt / "config.json").write_text("{}", encoding="utf-8")
+            (ckpt / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (ckpt / "model.safetensors").write_bytes(b"SW")
+            (ckpt / "speculator" / "config.json").write_text("{}", encoding="utf-8")
+            (ckpt / "speculator" / "model.safetensors").write_bytes(b"DF2")
+
+            with mock.patch("sys.stdout", new=io.StringIO()):
+                rc = bench_main([
+                    "--home",
+                    str(paths.home),
+                    "--model",
+                    "swift-qwen4-35b-a3b",
+                    "--engines",
+                    "genie,kapitsa",
+                    "--model-dir",
+                    f"genie={ckpt}",
+                    "--model-dir",
+                    f"kapitsa={ckpt}",
+                    "--suites",
+                    "humaneval,math500",
+                    "--eval-reasoning-effort",
+                    "xhigh",
+                    "--dry-run",
+                ])
+                self.assertEqual(rc, 0)
+
+    def test_eval_suite_token_and_latency_usage_and_fallbacks(self) -> None:
+        from bench.eval_suite import run_eval_suite
+
+        recorded_reqs: list[dict] = []
+
+        class _TokenUsageHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                recorded_reqs.append(req)
+                prompt = req["messages"][0]["content"]
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                if "CASE_USAGE_DETAILS" in prompt:
+                    events = [
+                        {"choices": [{"delta": {"reasoning_content": "step1 "}, "finish_reason": None}]},
+                        {"choices": [{"delta": {"content": r"\boxed{1}"}, "finish_reason": "stop"}]},
+                        {
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 20,
+                                "completion_tokens": 100,
+                                "completion_tokens_details": {"reasoning_tokens": 70},
+                            },
+                        },
+                    ]
+                elif "CASE_USAGE_TOPLEVEL" in prompt:
+                    events = [
+                        {"choices": [{"delta": {"reasoning_content": "think"}, "finish_reason": None}]},
+                        {"choices": [{"delta": {"content": r"\boxed{2}"}, "finish_reason": "stop"}]},
+                        {
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 15,
+                                "completion_tokens": 60,
+                                "reasoning_tokens": 40,
+                            },
+                        },
+                    ]
+                elif "CASE_FALLBACK_CHUNKS" in prompt:
+                    # Server omits usage -> fallback to non-empty delta chunk counts.
+                    events = [
+                        {"choices": [{"delta": {"reasoning_content": "a"}, "finish_reason": None}]},
+                        {"choices": [{"delta": {"reasoning_content": "b"}, "finish_reason": None}]},
+                        {"choices": [{"delta": {"reasoning_content": ""}, "finish_reason": None}]},
+                        {"choices": [{"delta": {"content": r"\boxed{3}"}, "finish_reason": "stop"}]},
+                    ]
+                else:
+                    # CASE_INLINE_THINK: usage.completion_tokens present without reasoning_tokens,
+                    # inline <think>...</think> with 0 reasoning_content chunks -> proportional estimate.
+                    events = [
+                        {
+                            "choices": [
+                                {
+                                    "delta": {"content": "<think>1234567890</think>\\boxed{4}1"},
+                                    "finish_reason": "stop",
+                                }
+                            ]
+                        },
+                        {
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 10,
+                                "completion_tokens": 20,
+                            },
+                        },
+                    ]
+
+                for ev in events:
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _TokenUsageHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = BenchPaths(home=root / "bench", repo_root=root)
+                ds_dir = root / "ds"
+                ds_dir.mkdir()
+                items = [
+                    {"unique_id": "u1", "problem": "CASE_USAGE_DETAILS", "answer": "1"},
+                    {"unique_id": "u2", "problem": "CASE_USAGE_TOPLEVEL", "answer": "2"},
+                    {"unique_id": "u3", "problem": "CASE_FALLBACK_CHUNKS", "answer": "3"},
+                    {"unique_id": "u4", "problem": "CASE_INLINE_THINK", "answer": "4"},
+                ]
+                (ds_dir / "math500.jsonl").write_text(
+                    "\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8"
+                )
+                cfg = parse_config([
+                    "--home",
+                    str(paths.home),
+                    "--suites",
+                    "math500",
+                    "--eval-concurrency",
+                    "2",
+                    "--eval-dataset-dir",
+                    str(ds_dir),
+                ])
+
+                metrics, records = run_eval_suite(
+                    port=port,
+                    model_id="mock-model",
+                    suite="math500",
+                    config=cfg,
+                )
+
+                # Default include_usage=True sends stream_options.include_usage=True.
+                self.assertEqual(len(recorded_reqs), 4)
+                self.assertTrue(
+                    all(r.get("stream_options") == {"include_usage": True} for r in recorded_reqs)
+                )
+
+                by_id = {r["item_id"]: r for r in records}
+                self.assertEqual(by_id["u1"]["prompt_tokens"], 20)
+                self.assertEqual(by_id["u1"]["completion_tokens"], 100)
+                self.assertEqual(by_id["u1"]["reasoning_tokens"], 70)
+                self.assertEqual(by_id["u1"]["reasoning_chars"], len("step1"))
+                self.assertEqual(by_id["u1"]["answer_chars"], len(r"\boxed{1}"))
+                self.assertGreaterEqual(by_id["u1"]["latency_s"], 0.0)
+
+                self.assertEqual(by_id["u2"]["prompt_tokens"], 15)
+                self.assertEqual(by_id["u2"]["completion_tokens"], 60)
+                self.assertEqual(by_id["u2"]["reasoning_tokens"], 40)
+
+                self.assertIsNone(by_id["u3"]["prompt_tokens"])
+                self.assertEqual(by_id["u3"]["completion_tokens"], 3)
+                self.assertEqual(by_id["u3"]["reasoning_tokens"], 2)
+
+                # u4: reasoning="1234567890" (len 10), answer="\\boxed{4}1" (len 10) -> 20 * 10 / 20 = 10.
+                self.assertEqual(by_id["u4"]["prompt_tokens"], 10)
+                self.assertEqual(by_id["u4"]["completion_tokens"], 20)
+                self.assertEqual(by_id["u4"]["reasoning_tokens"], 10)
+                self.assertEqual(by_id["u4"]["reasoning_chars"], 10)
+                self.assertEqual(by_id["u4"]["answer_chars"], 10)
+
+                # Mean/median completion tokens: [3, 20, 60, 100] -> mean=45.75, median=40.0
+                self.assertAlmostEqual(metrics["eval_math500_mean_completion_tokens"], 45.75, places=2)
+                self.assertAlmostEqual(metrics["eval_math500_median_completion_tokens"], 40.0, places=2)
+                # Mean/median reasoning tokens: [2, 10, 40, 70] -> mean=30.5, median=25.0
+                self.assertAlmostEqual(metrics["eval_math500_mean_reasoning_tokens"], 30.5, places=2)
+                self.assertAlmostEqual(metrics["eval_math500_median_reasoning_tokens"], 25.0, places=2)
+                self.assertIn("eval_math500_mean_latency_s", metrics)
+                self.assertIn("eval_math500_median_latency_s", metrics)
+
+                # Zero graded items safely emits 0.0 aggregates without StatisticsError.
+                ds_empty = root / "ds_empty"
+                ds_empty.mkdir()
+                (ds_empty / "math500.jsonl").write_text("", encoding="utf-8")
+                cfg_empty = parse_config([
+                    "--home",
+                    str(paths.home),
+                    "--suites",
+                    "math500",
+                    "--eval-dataset-dir",
+                    str(ds_empty),
+                ])
+                empty_metrics, empty_records = run_eval_suite(
+                    port=port,
+                    model_id="mock-model",
+                    suite="math500",
+                    config=cfg_empty,
+                )
+                self.assertEqual(empty_records, [])
+                self.assertEqual(empty_metrics["eval_math500_mean_completion_tokens"], 0.0)
+                self.assertEqual(empty_metrics["eval_math500_median_completion_tokens"], 0.0)
+                self.assertEqual(empty_metrics["eval_math500_mean_reasoning_tokens"], 0.0)
+                self.assertEqual(empty_metrics["eval_math500_median_reasoning_tokens"], 0.0)
+                self.assertEqual(empty_metrics["eval_math500_mean_latency_s"], 0.0)
+                self.assertEqual(empty_metrics["eval_math500_median_latency_s"], 0.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_eval_cross_model_paired_comparisons_and_reporting(self) -> None:
+        from bench.report import (
+            compute_eval_cross_model_paired_comparisons,
+            compute_eval_paired_comparisons,
+            render_multi_model_markdown,
+        )
+
+        # Put swift BEFORE qwen4 to verify qwen4-35b-a3b is still chosen as reference.
+        swift_row = {
+            "model": "swift-qwen4-35b-a3b",
+            "model_display_name": "Swift-Qwen4-35B-A3B (4-bit)",
+            "engine": "genie",
+            "variant": "baseline",
+            "display_name": "genie",
+            "metrics": {
+                "eval_math500_passed": 3,
+                "eval_math500_graded": 3,
+                "eval_math500_completed": 3,
+                "eval_math500_canceled": 0,
+                "eval_math500_errors": 0,
+                "eval_math500_accuracy_pct": 100.0,
+                "eval_math500_duration_s": 6.0,
+                "eval_math500_mean_completion_tokens": 500.0,
+                "eval_math500_median_completion_tokens": 500.0,
+                "eval_math500_mean_reasoning_tokens": 300.0,
+                "eval_math500_median_reasoning_tokens": 300.0,
+                "eval_math500_mean_latency_s": 2.0,
+                "eval_math500_median_latency_s": 2.0,
+                "eval_math500_repetition_collapse": 0,
+                "eval_math500_truncated_thinking": 0,
+                "eval_math500_cjk_drift": 0,
+                "eval_math500_empty_answer": 0,
+            },
+            "eval_items": {
+                "math500": [
+                    {"item_id": "m1", "status": "graded", "passed": True, "completion_tokens": 400, "reasoning_tokens": 200, "latency_s": 1.5},
+                    {"item_id": "m2", "status": "graded", "passed": True, "completion_tokens": 600, "reasoning_tokens": 400, "latency_s": 2.5},
+                    {"item_id": "m3", "status": "graded", "passed": True, "completion_tokens": 500, "reasoning_tokens": 300, "latency_s": 2.0},
+                ]
+            },
+        }
+        qwen4_row = {
+            "model": "qwen4-35b-a3b",
+            "model_display_name": "Qwen4-35B-A3B (4-bit)",
+            "engine": "genie",
+            "variant": "baseline",
+            "display_name": "genie",
+            "metrics": {
+                "eval_math500_passed": 1,
+                "eval_math500_graded": 2,
+                "eval_math500_completed": 2,
+                "eval_math500_canceled": 1,
+                "eval_math500_errors": 0,
+                "eval_math500_accuracy_pct": 50.0,
+                "eval_math500_duration_s": 8.0,
+                "eval_math500_mean_completion_tokens": 1000.0,
+                "eval_math500_median_completion_tokens": 1000.0,
+                "eval_math500_mean_reasoning_tokens": 600.0,
+                "eval_math500_median_reasoning_tokens": 600.0,
+                "eval_math500_mean_latency_s": 4.0,
+                "eval_math500_median_latency_s": 4.0,
+                "eval_math500_repetition_collapse": 0,
+                "eval_math500_truncated_thinking": 0,
+                "eval_math500_cjk_drift": 0,
+                "eval_math500_empty_answer": 0,
+            },
+            "eval_items": {
+                "math500": [
+                    {"item_id": "m1", "status": "graded", "passed": True, "completion_tokens": 800, "reasoning_tokens": 400, "latency_s": 3.0},
+                    {"item_id": "m2", "status": "graded", "passed": False, "completion_tokens": 1200, "reasoning_tokens": 800, "latency_s": 5.0},
+                    {"item_id": "m3", "status": "canceled_at_deadline", "passed": False},
+                ]
+            },
+        }
+
+        # Existing per-model comparison remains empty (1 arm per model).
+        self.assertEqual(compute_eval_paired_comparisons([swift_row, qwen4_row]), [])
+
+        # Cross-model comparison pairs on exact graded intersection {m1, m2} with qwen4 as ref.
+        cross = compute_eval_cross_model_paired_comparisons([swift_row, qwen4_row])
+        self.assertEqual(len(cross), 1)
+        c = cross[0]
+        self.assertEqual(c["suite"], "math500")
+        self.assertEqual(c["engine"], "genie")
+        self.assertEqual(c["variant"], "baseline")
+        self.assertEqual(c["ref_model"], "qwen4-35b-a3b")
+        self.assertEqual(c["arm_model"], "swift-qwen4-35b-a3b")
+        self.assertEqual(c["shared_count"], 2)
+        self.assertAlmostEqual(c["delta_pp"], 50.0, places=2)
+        # Completion tokens: ref [800, 1200] (mean=1000, med=1000) vs arm [400, 600] (mean=500, med=500) -> -50.0%
+        self.assertAlmostEqual(c["mean_completion_token_delta_pct"], -50.0, places=2)
+        self.assertAlmostEqual(c["median_completion_token_delta_pct"], -50.0, places=2)
+        # Reasoning tokens: ref [400, 800] (mean=600, med=600) vs arm [200, 400] (mean=300, med=300) -> -50.0%
+        self.assertAlmostEqual(c["mean_reasoning_token_delta_pct"], -50.0, places=2)
+        self.assertAlmostEqual(c["median_reasoning_token_delta_pct"], -50.0, places=2)
+        # Latency: ref [3.0, 5.0] (mean=4.0, med=4.0) vs arm [1.5, 2.5] (mean=2.0, med=2.0) -> 2.0x speedup
+        self.assertAlmostEqual(c["latency_speedup_x"], 2.0, places=2)
+        self.assertAlmostEqual(c["median_latency_speedup_x"], 2.0, places=2)
+
+        # Without qwen4-35b-a3b present, first model in results order is chosen as reference.
+        first_ref = compute_eval_cross_model_paired_comparisons([
+            {**swift_row, "model": "model-alpha"},
+            {**qwen4_row, "model": "model-beta"},
+        ])
+        self.assertEqual(len(first_ref), 1)
+        self.assertEqual(first_ref[0]["ref_model"], "model-alpha")
+        self.assertEqual(first_ref[0]["arm_model"], "model-beta")
+
+        # Per-model enrichment when two arms of same model carry token/latency fields.
+        swift_spec_row = {
+            **swift_row,
+            "variant": "dflash2",
+            "display_name": "genie+dflash2",
+            "eval_items": {
+                "math500": [
+                    {"item_id": "m1", "status": "graded", "passed": True, "completion_tokens": 400, "reasoning_tokens": 200, "latency_s": 0.75},
+                    {"item_id": "m2", "status": "graded", "passed": True, "completion_tokens": 600, "reasoning_tokens": 400, "latency_s": 1.25},
+                ]
+            },
+        }
+        per_model = compute_eval_paired_comparisons([swift_row, swift_spec_row])
+        self.assertEqual(len(per_model), 1)
+        self.assertAlmostEqual(per_model[0]["latency_speedup_x"], 2.0, places=2)
+        self.assertAlmostEqual(per_model[0]["mean_completion_token_delta_pct"], 0.0, places=2)
+
+        models = (MODEL_CATALOG["swift-qwen4-35b-a3b"], MODEL_CATALOG["qwen4-35b-a3b"])
+        md = render_multi_model_markdown(
+            models,
+            {"chip": "Apple M2 Ultra", "memory_gib": 192, "os": "macOS"},
+            [swift_row, qwen4_row],
+            (512,),
+            (4,),
+        )
+        self.assertIn("## Cross-Model Paired Evaluation Comparison", md)
+        self.assertIn("`qwen4-35b-a3b`", md)
+        self.assertIn("`swift-qwen4-35b-a3b`", md)
+        self.assertIn("-50.0% / -50.0%", md)
+        self.assertIn("2.00× / 2.00×", md)
+        self.assertIn("Comp Tok (Mean/Med)", md)
+        self.assertIn("Lat (Mean/Med)", md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path, json_path = write_outputs(
+                Path(tmp) / "out",
+                "multi-model",
+                {"chip": "Apple M2 Ultra"},
+                [swift_row, qwen4_row],
+                (512,),
+                (4,),
+                models=models,
+            )
+            self.assertIn("## Cross-Model Paired Evaluation Comparison", md_path.read_text(encoding="utf-8"))
+            js = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(js["eval_cross_model_paired_comparisons"]), 1)
+            self.assertEqual(js["eval_cross_model_paired_comparisons"][0]["ref_model"], "qwen4-35b-a3b")
+
 
 if __name__ == "__main__":
     unittest.main()
