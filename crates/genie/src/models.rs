@@ -236,11 +236,58 @@ fn resolve_hf_snapshot_dir(repo_cache_dir: &Path) -> Option<PathBuf> {
 /// Placeholder displayed when a checkpoint metadata field is unavailable.
 const UNKNOWN_METADATA_FIELD: &str = "-";
 
+fn dir_has_direct_gguf_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let p = entry.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    })
+}
+
+fn parse_gguf_dir_metadata(model_dir: &Path) -> Option<(String, String, String)> {
+    match blocks::gguf::discover_gguf_shards(model_dir) {
+        Ok(discovered) => {
+            let shards =
+                blocks::gguf::GgufShardSet::open_explicit(&discovered.backbone_shards, &[]).ok()?;
+            let arch = shards
+                .primary()
+                .metadata_str("general.architecture")
+                .unwrap_or("gguf")
+                .to_string();
+            let quant = crate::planner::detect_gguf_quant_label(&shards);
+            Some((arch, quant, "-".to_string()))
+        }
+        Err(blocks::gguf::GgufError::AmbiguousBackbone { candidates, .. }) => {
+            let arch = candidates
+                .first()
+                .and_then(|first| blocks::gguf::GgufFile::open(first).ok())
+                .and_then(|file| {
+                    file.metadata_str("general.architecture")
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "gguf".to_string());
+            Some((arch, "multi-GGUF".to_string(), "-".to_string()))
+        }
+        Err(_) => None,
+    }
+}
+
 fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
     let config_path = model_dir.join("config.json");
     let config_val: Option<Value> = fs::read_to_string(&config_path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok());
+
+    if config_val.is_none() {
+        if let Some(gguf_meta) = parse_gguf_dir_metadata(model_dir) {
+            return gguf_meta;
+        }
+    }
 
     let architecture = config_val
         .as_ref()
@@ -462,7 +509,9 @@ pub fn list_local_models_in(
                 if owner_name.starts_with('.') {
                     continue;
                 }
-                if owner_path.join("config.json").is_file() {
+                if owner_path.join("config.json").is_file()
+                    || dir_has_direct_gguf_files(&owner_path)
+                {
                     let (arch, quant, spec) = parse_model_metadata(&owner_path);
                     let size_bytes = dir_real_size_bytes(&owner_path, false);
                     let has_weights = dir_contains_weight_files(&owner_path);
@@ -2068,6 +2117,29 @@ mod tests {
         assert!(summary.contains("qwen4_moe"));
         assert!(summary.contains("spec=bundled"));
         assert!(summary.contains("ready"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_local_models_detects_gguf_metadata_without_config_json() {
+        let root = temp_dir("gguf-meta");
+        let genie_models = root.join("genie-models");
+        let dsv4_dir = genie_models.join("DeepSeek-V4.1-IQ1_M");
+        fs::create_dir_all(&dsv4_dir).unwrap();
+        crate::planner::tests::gguf_test_fixtures::write_single_backbone(
+            &dsv4_dir.join("DeepSeek-V4.1-IQ1_M.gguf"),
+            crate::planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+
+        let entries = list_local_models_in(None, Some(&genie_models));
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "DeepSeek-V4.1-IQ1_M")
+            .expect("GGUF entry must be listed without config.json");
+        assert_eq!(entry.architecture, "deepseek41");
+        assert_eq!(entry.quantization, "IQ1_M");
+        assert!(entry.complete);
 
         let _ = fs::remove_dir_all(&root);
     }

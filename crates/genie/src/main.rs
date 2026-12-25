@@ -68,14 +68,19 @@ Run 'genie <command> --help' for detailed options on a subcommand.
 ";
 
 const GENERATE_USAGE: &str = "\
-genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+genie generate (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
+                  [--gguf-shard <path> ... | --ple <path>]
                   --prompt <text> [--max-tokens <n>] [--context <n|auto>]
+                  [--reasoning-effort <0..=100|off|none|low|medium|high|xhigh|max>]
                   [--speculative <dir> | --speculative-hf <owner/repo[/subdir][@rev]> | --no-speculative]
                   [--image <path> ...] [--frames <directory> ...]
 
   --model       a directory holding index.json (or an mlx-community 4-bit
-                group-64 layout), the shards it names, config.json and
-                tokenizer.json of one quantized model
+                group-64 layout, config.json and tokenizer.json), a directory
+                holding one GGUF build, or a `.gguf` backbone shard file
+                (auto-discovers sibling split shards and sibling/parent PLE)
+  --gguf-shard  additional GGUF shard file (repeatable; alias: --ple; env:
+                GENIE_GGUF_SHARDS colon/comma-separated, GENIE_PLE single path)
   --model-hf    Hugging Face Hub repo (and optional /subdir and @revision)
                 downloaded into the standard HF Hub cache via hf-hub/Xet;
                 mutually exclusive with --model (env: GENIE_MODEL_HF)
@@ -84,6 +89,9 @@ genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                 to be at least 1
   --context     how many tokens the caches hold, or \"auto\" (default: auto,
                 UMA-aware and 1024-aligned)
+  --reasoning-effort
+                thinking/reasoning effort level (`1..=100`, `0`/`off`/`none`,
+                or `low`/`medium`/`high`/`xhigh`/`max`; env: GENIE_REASONING_EFFORT)
   --kv-format   full-attention KV cache precision: bf16 (default), int8, or fp32;
                 Gated DeltaNet states always stay fp32
   --activation-format
@@ -134,7 +142,8 @@ Environment variables:
 ";
 
 const SERVE_USAGE: &str = "\
-genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
+genie serve [--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>]
+               [--gguf-shard <path> ... | --ple <path>]
                [--served-model-name <name>] [--host <addr>] [--port <n>]
                [--control-socket <path>] [--registry <path>]
                [--idle-timeout <dur|off>] [--max-loaded-models <n|auto>]
@@ -144,7 +153,10 @@ genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
   any persisted attached models in `sleeping` state) and wakes models on demand
   when requests arrive or via `genie attach`.
 
-  --model            a local model directory, preloaded at startup
+  --model            a local model directory or `.gguf` backbone shard file,
+                     preloaded at startup (auto-discovers split shards & PLE)
+  --gguf-shard       additional GGUF shard file (repeatable; alias: --ple; env:
+                     GENIE_GGUF_SHARDS colon/comma-separated, GENIE_PLE single)
   --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
                      downloaded into the standard HF Hub cache via hf-hub/Xet;
                      mutually exclusive with --model (env: GENIE_MODEL_HF)
@@ -334,7 +346,8 @@ genie start [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
 
 const ATTACH_USAGE: &str = "\
 genie attach --served-model-name <name>
-             (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+             (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
+             [--gguf-shard <path> ... | --ple <path>]
              [--preload] [--replace] [--idle-timeout <dur|off>]
              [--control-socket <path>] [per-model `genie serve` options...]
 
@@ -345,7 +358,10 @@ genie attach --served-model-name <name>
 
   --served-model-name <name>  required model name exposed by `/v1/models` and
                               matched by API requests
-  --model <dir>               local model directory (absolutized before sending)
+  --model <dir-or-gguf>       local model directory or `.gguf` shard file
+                              (canonicalized to an absolute path before sending)
+  --gguf-shard <path>         additional GGUF shard file (repeatable; alias:
+                              --ple; canonicalized before sending)
   --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
   --preload                   download (if needed) and load into Metal memory
                               immediately instead of waiting for the first request
@@ -530,7 +546,8 @@ genie cache rm (<id|model>... | --all) [-y|--yes]
 ";
 
 const PLAN_USAGE: &str = "\
-genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-or-hf-repo>)
+genie plan (--model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]> | <path-or-hf-repo>)
+           [--gguf-shard <path> ... | --ple <path>]
            [--context <n|auto>] [--kv-format <bf16|int8|fp32>]
            [--activation-format <bf16|int8|auto|fp32>]
            [--cached-state-format <exact|int8>] [--concurrency <n>]
@@ -538,8 +555,9 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
            [--no-prefix-cache] [--no-expert-streaming] [--json]
 
   Inspect this Mac's unified memory and GPU architecture alongside a local
-  model directory or remote Hugging Face repository (fetching only lightweight
-  config.json and safetensors headers — no weights are downloaded), then print:
+  model directory, local `.gguf` shard, or remote Hugging Face repository
+  (fetching only lightweight config.json and safetensors headers — no weights
+  are downloaded), then print:
   - Safe UMA budget reserving >= 35% of total memory for macOS and other apps
   - Model weight footprint (GPU-resident vs disk-backed PLE/Engrams)
   - Recommended runtime configuration (context, KV/activation/state formats,
@@ -550,7 +568,9 @@ genie plan (--model <directory> | --model-hf <owner/repo[/subdir][@rev]> | <dir-
   Any explicitly supplied option acts as a hard constraint so you can preview
   exact UMA headroom and achievable context under your preferred overrides.
 
-  --model <dir>               local model directory
+  --model <dir-or-gguf>       local model directory or `.gguf` backbone shard
+  --gguf-shard <path>         additional GGUF shard file (repeatable; alias:
+                              --ple; env: GENIE_GGUF_SHARDS, GENIE_PLE)
   --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
   --context <n|auto>          pin a target context window (default: model max,
                               capped at 256k)
@@ -601,7 +621,8 @@ genie transcribe (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
 ";
 
 const EVAL_PPL_USAGE: &str = "\
-genie eval-ppl (<model-dir-or-hf> | --model <dir> | --model-hf <owner/repo[/subdir][@rev]>)
+genie eval-ppl (<path-or-hf> | --model <dir-or-gguf> | --model-hf <owner/repo[/subdir][@rev]>)
+               [--gguf-shard <path> ... | --ple <path>]
                --corpus <path> [--max-tokens <n>] [--kv-format <bf16|int8|fp32>]
                [--activation-format <auto|bf16|int8|fp32>]
 
@@ -609,8 +630,9 @@ genie eval-ppl (<model-dir-or-hf> | --model <dir> | --model-hf <owner/repo[/subd
   text corpus and print one JSON line to stdout:
     {\"perplexity\": <f64>, \"token_count\": <usize>, \"mean_nll\": <f64>}
 
-  <model-dir-or-hf>        local checkpoint directory or Hugging Face repo spec
-  --model <dir>            local checkpoint directory
+  <path-or-hf>             local checkpoint directory, `.gguf` file, or HF repo spec
+  --model <dir-or-gguf>    local checkpoint directory or `.gguf` shard file
+  --gguf-shard <path>      additional GGUF shard file (repeatable; alias: --ple)
   --model-hf <repo>        Hugging Face Hub repo (`owner/repo[/subdir][@rev]`)
   --corpus <path>          UTF-8 text file evaluated with teacher forcing
   --max-tokens <n>         optional maximum tokenized corpus length (>= 2)
@@ -800,6 +822,181 @@ fn directory_weight_bytes(directory: &Path) -> u64 {
     0
 }
 
+/// Colon/comma-separated auxiliary GGUF shard paths fallback environment variable.
+const GGUF_SHARDS_ENV: &str = "GENIE_GGUF_SHARDS";
+
+/// Single PLE/Engram GGUF shard path fallback environment variable.
+const PLE_ENV: &str = "GENIE_PLE";
+
+/// Detect whether `path` is a `.gguf` file on disk.
+fn is_gguf_file_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+/// Detect whether `dir` directly contains at least one `.gguf` file.
+fn dir_contains_gguf_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| is_gguf_file_path(&entry.path()))
+}
+
+/// Detect whether `path` (a `.gguf` file or directory without `config.json`)
+/// declares a `DeepSeek-V4.1-Flash` (`deepseek41`) checkpoint.
+fn is_deepseek_v4_flash_model(path: &Path) -> bool {
+    engine::is_deepseek_v4_flash_path(path)
+}
+
+/// Parse colon- or comma-separated paths from `GENIE_GGUF_SHARDS`.
+fn parse_gguf_shards_env(raw: &str) -> Vec<PathBuf> {
+    raw.split([':', ','])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Resolve auxiliary GGUF shards (`--gguf-shard` / `--ple`), with explicit CLI
+/// flags overriding `GENIE_GGUF_SHARDS` and `GENIE_PLE` environment fallbacks.
+fn resolve_extra_gguf_shards(
+    cli_shards: Vec<PathBuf>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Vec<PathBuf>, String> {
+    if !cli_shards.is_empty() {
+        for shard in &cli_shards {
+            if shard.as_os_str().is_empty() {
+                return Err("--gguf-shard / --ple path must not be empty".to_string());
+            }
+        }
+        return Ok(cli_shards);
+    }
+    let mut out = Vec::new();
+    if let Some(raw) = env(GGUF_SHARDS_ENV) {
+        out.extend(parse_gguf_shards_env(&raw));
+    }
+    if let Some(raw) = env(PLE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a local `--model` path (directory or `.gguf` shard file) and any
+/// explicit `--gguf-shard` / `--ple` auxiliary shard files.
+fn validate_local_model_path_and_shards(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+) -> Result<(), String> {
+    validate_extra_gguf_shards(extra_gguf_shards)?;
+    if model_path.is_file() {
+        if !is_gguf_file_path(model_path) {
+            return Err(format!(
+                "model path '{}' is a file, not a model directory or .gguf shard",
+                model_path.display()
+            ));
+        }
+        if matches!(blocks::gguf::is_ple_only_shard(model_path), Ok(true)) {
+            return Err(format!(
+                "'{}' is a PLE-only Engram shard ({}); pass the backbone .gguf shard to --model and this file to --ple / --gguf-shard",
+                model_path.display(),
+                blocks::gguf::PLE_TENSOR_NAME,
+            ));
+        }
+        blocks::gguf::discover_gguf_shards(model_path)
+            .map_err(|err| planner::format_gguf_discovery_error(&err))?;
+        return Ok(());
+    }
+    if model_path.is_dir() {
+        if !model_path.join("config.json").is_file() && dir_contains_gguf_files(model_path) {
+            blocks::gguf::discover_gguf_shards(model_path)
+                .map_err(|err| planner::format_gguf_discovery_error(&err))?;
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "model directory or GGUF shard '{}' does not exist",
+        model_path.display()
+    ))
+}
+
+/// Validate every explicit `--gguf-shard` / `--ple` path exists and parses as GGUF v3.
+fn validate_extra_gguf_shards(extra_gguf_shards: &[PathBuf]) -> Result<(), String> {
+    for shard in extra_gguf_shards {
+        if shard.as_os_str().is_empty() {
+            return Err("--gguf-shard / --ple path must not be empty".to_string());
+        }
+        if !shard.is_file() {
+            return Err(format!(
+                "GGUF shard file '{}' does not exist",
+                shard.display()
+            ));
+        }
+        blocks::gguf::GgufFile::open(shard)
+            .map_err(|err| format!("invalid GGUF shard '{}': {err}", shard.display()))?;
+    }
+    Ok(())
+}
+
+/// Validate CLI `--reasoning-effort` against the unified `1..=100`, `0`/`off`/`none`,
+/// and `low`/`medium`/`high`/`xhigh`/`max` contract.
+fn parse_cli_reasoning_effort(raw: &str) -> Result<String, String> {
+    deepseek_v4_flash::parse_reasoning_effort(raw)
+        .map_err(|err| format!("--reasoning-effort: {err}"))?;
+    Ok(raw.trim().to_string())
+}
+
+/// Apply CLI `--reasoning-effort` onto an [`engine::GenerationRequest`].
+fn apply_generate_reasoning_effort(
+    req: &mut engine::GenerationRequest,
+    is_deepseek_v4_flash: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<(), String> {
+    let Some(raw) = reasoning_effort else {
+        return Ok(());
+    };
+    if is_deepseek_v4_flash {
+        let effort = deepseek_v4_flash::parse_reasoning_effort(raw)
+            .map_err(|err| format!("--reasoning-effort: {err}"))?;
+        if req.messages.is_empty() {
+            if let Some(prompt) = req.prompt.take() {
+                req.messages = vec![engine::Message::new(engine::Role::User, prompt)];
+            }
+        }
+        match effort {
+            deepseek_v4_flash::ReasoningEffort::Disabled => {
+                req.enable_thinking = Some(false);
+                req.reasoning_effort = None;
+            }
+            deepseek_v4_flash::ReasoningEffort::Numeric(level) => {
+                req.enable_thinking = None;
+                req.reasoning_effort = Some(level.to_string());
+            }
+        }
+    } else {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "none" | "no_think" => {
+                req.enable_thinking = Some(false);
+                req.reasoning_effort = None;
+            }
+            _ => {
+                req.reasoning_effort = Some(raw.trim().to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Detect whether `directory/config.json` declares a `Hy4-flash` (`hy_v4_flash`) checkpoint.
 fn is_hy4_flash_model(directory: &Path) -> bool {
     engine::is_hy4_flash_directory(directory)
@@ -963,9 +1160,11 @@ impl ExclusiveSource {
 #[derive(Debug)]
 struct Options {
     model: ModelSource,
+    extra_gguf_shards: Vec<PathBuf>,
     prompt: String,
     max_tokens: usize,
     context: Option<usize>,
+    reasoning_effort: Option<String>,
     kv_format: KvFormat,
     kv_format_explicit: bool,
     activation_format: engine::ActivationFormat,
@@ -1082,6 +1281,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         (ModelSource::HfRepo(_), Some(path)) => path,
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
+    validate_local_model_path_and_shards(&model_dir, &options.extra_gguf_shards)?;
     guard_generate_model_dir(&model_dir)?;
     if let Some(drafter_path) = downloaded_drafter {
         options.speculative.drafter = Some(drafter_path);
@@ -1126,6 +1326,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if is_hy4_flash_model(&model_dir)
         || is_minicpm5_model(&model_dir)
         || is_clover_model(&model_dir)
+        || is_deepseek_v4_flash_model(&model_dir)
     {
         let spec_config = options
             .speculative
@@ -1601,7 +1802,7 @@ fn resolve_generate_plan(
     lookup_window_tokens: usize,
     expert_residency: blocks::ExpertResidencyPolicy,
 ) -> Result<ResolvedGeneratePlan, String> {
-    let profile = planner::ModelProfile::from_local_dir(model_dir)?;
+    let profile = planner::ModelProfile::from_local_path(model_dir, &options.extra_gguf_shards)?;
     let host = planner::HostProfile::probe_current();
     let mut constraints = build_generate_planner_constraints(
         model_dir,
@@ -1680,6 +1881,7 @@ fn generate_via_engine(
             .filter(|v| matches!(v.kind, VisualInputKind::Image))
             .count()
             .max(engine::DEFAULT_MAX_IMAGES),
+        extra_gguf_shards: options.extra_gguf_shards.clone(),
     };
     let eng = engine::Engine::open_with_options(
         model_dir,
@@ -1756,6 +1958,14 @@ fn generate_via_engine(
     };
     req.max_tokens = Some(u32::try_from(options.max_tokens).unwrap_or(u32::MAX));
     req.sampling.temperature = Some(0.0);
+    if let Err(err) = apply_generate_reasoning_effort(
+        &mut req,
+        is_deepseek_v4_flash_model(model_dir),
+        options.reasoning_effort.as_deref(),
+    ) {
+        eng.shutdown();
+        return Err(err);
+    }
     let stream = eng
         .submit(req)
         .map_err(|error| format!("cannot submit request: {error}"))?;
@@ -3005,6 +3215,11 @@ const GENERATE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--reasoning-effort",
+        env_var: "GENIE_REASONING_EFFORT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
         flag: "--kv-format",
         env_var: "GENIE_KV_FORMAT",
         is_bool: false,
@@ -3414,9 +3629,11 @@ fn parse_with_env(
     let (arguments, env_arg_count) = prepend_env_args(GENERATE_ENV_FLAGS, &env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut prompt = None;
     let mut max_tokens = 32usize;
     let mut context: Option<usize> = None;
+    let mut reasoning_effort: Option<String> = None;
     let mut kv_format = KvFormat::Bf16;
     let mut kv_format_explicit = false;
     let mut activation_format = engine::ActivationFormat::default();
@@ -3444,6 +3661,15 @@ fn parse_with_env(
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), is_cli);
+                index += 2;
+                continue;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
                 continue;
             }
@@ -3509,6 +3735,10 @@ fn parse_with_env(
             }
             "--context" => {
                 context = parse_context_arg(&value()?)?;
+                index += 2;
+            }
+            "--reasoning-effort" => {
+                reasoning_effort = Some(parse_cli_reasoning_effort(&value()?)?);
                 index += 2;
             }
             "--kv-format" => {
@@ -3590,14 +3820,17 @@ fn parse_with_env(
     };
     speculative.validate_before_download(local_clover_dir.is_none())?;
     validate_clover_options(local_clover_dir, &speculative, &env)?;
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
     let cached_state_format_explicit = cached_state_format.is_some();
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(Options {
         model,
+        extra_gguf_shards,
         prompt,
         max_tokens,
         context,
+        reasoning_effort,
         kv_format,
         kv_format_explicit,
         activation_format,
@@ -3993,6 +4226,7 @@ const DEFAULT_SERVED_MODEL_NAME: &str = "genie";
 #[derive(Debug)]
 struct ServeOptions {
     model: Option<ModelSource>,
+    extra_gguf_shards: Vec<PathBuf>,
     served_model_name: String,
     host: String,
     port: u16,
@@ -4089,6 +4323,7 @@ fn parse_control_socket_arg(arguments: &[String], index: usize) -> Result<PathBu
 #[derive(Debug)]
 struct PlanOptions {
     model: ModelSource,
+    extra_gguf_shards: Vec<PathBuf>,
     drafter: Option<ModelSource>,
     speculative_disabled: bool,
     context: Option<usize>,
@@ -4112,6 +4347,7 @@ fn parse_plan_cli_with_env(
 ) -> Result<PlanOptions, String> {
     let mut model_sources = ExclusiveSource::default();
     let mut drafter_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut positional_model: Option<String> = None;
     let mut speculative_disabled = false;
     let mut context: Option<usize> = None;
@@ -4139,6 +4375,14 @@ fn parse_plan_cli_with_env(
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), true);
+                index += 2;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
             }
             "--model-hf" => {
@@ -4228,13 +4472,13 @@ fn parse_plan_cli_with_env(
 
     if let Some(pos) = positional_model {
         let path = PathBuf::from(&pos);
-        if path.is_dir() {
+        if path.is_dir() || is_gguf_file_path(&path) {
             model_sources.set_local(path, true);
         } else if pos.contains('/') {
             model_sources.set_hf(pos, true);
         } else {
             return Err(format!(
-                "'{pos}' is neither an existing local directory nor a Hugging Face repo (`owner/repo`)"
+                "'{pos}' is neither an existing local directory / .gguf shard nor a Hugging Face repo (`owner/repo`)"
             ));
         }
     }
@@ -4263,8 +4507,11 @@ fn parse_plan_cli_with_env(
         return Err("--context must be at least 1".to_string());
     }
 
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
+
     Ok(PlanOptions {
         model,
+        extra_gguf_shards,
         drafter,
         speculative_disabled,
         context,
@@ -4284,6 +4531,9 @@ fn format_plan_source_flags(options: &PlanOptions) -> String {
         ModelSource::LocalDir(dir) => format!("--model {}", dir.display()),
         ModelSource::HfRepo(spec) => format!("--model-hf {spec}"),
     }];
+    for shard in &options.extra_gguf_shards {
+        source_parts.push(format!("--gguf-shard {}", shard.display()));
+    }
     match &options.drafter {
         Some(ModelSource::LocalDir(dir)) => {
             source_parts.push(format!("--speculative {}", dir.display()))
@@ -4311,7 +4561,10 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
 
     let host = planner::HostProfile::probe_current();
     let profile = match &options.model {
-        ModelSource::LocalDir(dir) => planner::ModelProfile::from_local_dir(dir)?,
+        ModelSource::LocalDir(path) => {
+            validate_local_model_path_and_shards(path, &options.extra_gguf_shards)?;
+            planner::ModelProfile::from_local_path(path, &options.extra_gguf_shards)?
+        }
         ModelSource::HfRepo(spec) => planner::ModelProfile::from_hf_spec(spec)?,
     };
 
@@ -4380,6 +4633,7 @@ fn plan_command(arguments: &[String]) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EvalPplOptions {
     model: ModelSource,
+    extra_gguf_shards: Vec<PathBuf>,
     corpus: PathBuf,
     max_tokens: Option<usize>,
     kv_format: KvFormat,
@@ -4387,7 +4641,15 @@ struct EvalPplOptions {
 }
 
 fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
+    parse_eval_ppl_cli_with_env(arguments, env_lookup)
+}
+
+fn parse_eval_ppl_cli_with_env(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<EvalPplOptions, String> {
     let mut model_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut positional_model: Option<String> = None;
     let mut corpus: Option<PathBuf> = None;
     let mut max_tokens: Option<usize> = None;
@@ -4406,6 +4668,14 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), true);
+                index += 2;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
             }
             "--model-hf" => {
@@ -4449,13 +4719,13 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
 
     if let Some(pos) = positional_model {
         let path = PathBuf::from(&pos);
-        if path.is_dir() {
+        if path.is_dir() || is_gguf_file_path(&path) {
             model_sources.set_local(path, true);
         } else if pos.contains('/') {
             model_sources.set_hf(pos, true);
         } else {
             return Err(format!(
-                "'{pos}' is neither an existing local directory nor a Hugging Face repo (`owner/repo`)"
+                "'{pos}' is neither an existing local directory / .gguf shard nor a Hugging Face repo (`owner/repo`)"
             ));
         }
     }
@@ -4464,16 +4734,18 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
         model_sources.resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
     else {
         return Err(format!(
-            "a model directory or Hugging Face repo is required\n\n{EVAL_PPL_USAGE}"
+            "a model directory, .gguf shard, or Hugging Face repo is required\n\n{EVAL_PPL_USAGE}"
         ));
     };
 
     let Some(corpus) = corpus else {
         return Err(format!("--corpus <path> is required\n\n{EVAL_PPL_USAGE}"));
     };
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
 
     Ok(EvalPplOptions {
         model,
+        extra_gguf_shards,
         corpus,
         max_tokens,
         kv_format,
@@ -4705,6 +4977,7 @@ fn eval_ppl_command(arguments: &[String]) -> Result<(), String> {
         (ModelSource::HfRepo(_), Some(path)) => path,
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
+    validate_local_model_path_and_shards(&model_dir, &options.extra_gguf_shards)?;
     let report = run_eval_ppl_on_dir(
         &model_dir,
         &options.corpus,
@@ -4759,7 +5032,17 @@ fn materialize_per_model_arguments(
     cwd: &Path,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<String>, String> {
-    let (with_env, _) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
+    let (mut with_env, _) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
+    let cli_has_gguf_shards = arguments
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--gguf-shard" | "--ple"));
+    if !cli_has_gguf_shards {
+        let env_shards = resolve_extra_gguf_shards(Vec::new(), &env)?;
+        for shard in env_shards {
+            with_env.push("--gguf-shard".to_string());
+            with_env.push(shard.to_string_lossy().into_owned());
+        }
+    }
     let normalized = launchd::normalize_serve_args(&with_env, cwd);
     let mut out = Vec::with_capacity(normalized.len());
     let mut i = 0usize;
@@ -4811,13 +5094,10 @@ fn validate_model_serve_options(
     if require_model && options.model.is_none() {
         return Err("either --model or --model-hf is required".to_string());
     }
-    if let Some(ModelSource::LocalDir(ref dir)) = options.model {
-        if !dir.is_dir() {
-            return Err(format!(
-                "model directory '{}' does not exist",
-                dir.display()
-            ));
-        }
+    if let Some(ModelSource::LocalDir(ref path)) = options.model {
+        validate_local_model_path_and_shards(path, &options.extra_gguf_shards)?;
+    } else {
+        validate_extra_gguf_shards(&options.extra_gguf_shards)?;
     }
     options.speculative.validate_before_download(false)?;
     let local_clover_dir = match &options.model {
@@ -6077,6 +6357,9 @@ fn cache_command(arguments: &[String]) -> Result<(), String> {
 }
 
 fn detect_model_kind(directory: &Path) -> Result<server::engine::ModelKind, String> {
+    if is_deepseek_v4_flash_model(directory) || is_gguf_file_path(directory) {
+        return Ok(server::engine::ModelKind::Generation);
+    }
     if cohere_asr_v2::is_cohere_asr_v2_directory(directory) {
         return Ok(server::engine::ModelKind::Transcription);
     }
@@ -6440,6 +6723,17 @@ fn format_model_source_label(source: &ModelSource) -> String {
 }
 
 fn read_local_config_context_hint(directory: &Path) -> Option<usize> {
+    if is_deepseek_v4_flash_model(directory) {
+        let shards =
+            deepseek_v4_flash::DeepSeekV4FlashWeights::open_shard_set(directory, &[]).ok()?;
+        let cfg = deepseek_v4_flash::DeepSeekV4FlashConfig::from_shard_set(&shards).ok()?;
+        if cfg.max_context_length > 0 {
+            return Some(cfg.max_context_length.clamp(
+                planner::PLANNER_CONTEXT_ALIGN,
+                planner::DEFAULT_TARGET_CONTEXT,
+            ));
+        }
+    }
     let raw = std::fs::read_to_string(directory.join("config.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let max_pos = value
@@ -6525,7 +6819,8 @@ impl registry::ModelLoader for RealModelLoader {
         let model = options.model.as_ref().expect("validated model exists");
 
         let plan_for_local_dir = |dir: &Path| -> Option<(usize, usize)> {
-            let profile = planner::ModelProfile::from_local_dir(dir).ok()?;
+            let profile =
+                planner::ModelProfile::from_local_path(dir, &options.extra_gguf_shards).ok()?;
             let host = planner::HostProfile::probe_current();
             let resolved_drafter = options.speculative.resolve_drafter(dir);
             let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
@@ -6735,7 +7030,8 @@ impl registry::ModelLoader for RealModelLoader {
             .speculative
             .effective_lookup_window(drafter_dir.is_some());
         let prefix_cache_enabled = !options.prefix_cache.disabled;
-        let profile = planner::ModelProfile::from_local_dir(&model_dir)?;
+        let profile =
+            planner::ModelProfile::from_local_path(&model_dir, &options.extra_gguf_shards)?;
         let host = planner::HostProfile::probe_current();
         let external_drafter_bytes = match drafter_dir {
             Some(dir) if !dir.starts_with(&model_dir) => directory_weight_bytes(dir),
@@ -6841,6 +7137,7 @@ impl registry::ModelLoader for RealModelLoader {
             kv_pool_bytes: options.kv_pool_bytes,
             gpu_keepalive: options.gpu_keepalive,
             max_images,
+            extra_gguf_shards: options.extra_gguf_shards.clone(),
         };
         let open_options = engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
@@ -7089,6 +7386,7 @@ fn parse_serve_with_env(
     let (arguments, env_arg_count) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
+    let mut cli_gguf_shards: Vec<PathBuf> = Vec::new();
     let mut served_model_name = DEFAULT_SERVED_MODEL_NAME.to_string();
     let mut host = "0.0.0.0".to_string();
     let mut port = 8000u16;
@@ -7146,6 +7444,15 @@ fn parse_serve_with_env(
         match flag {
             "--model" => {
                 model_sources.set_local(PathBuf::from(value()?), is_cli);
+                index += 2;
+                continue;
+            }
+            "--gguf-shard" | "--ple" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                cli_gguf_shards.push(PathBuf::from(raw));
                 index += 2;
                 continue;
             }
@@ -7406,6 +7713,7 @@ fn parse_serve_with_env(
     if max_images == 0 {
         return Err("--max-images must be at least 1 (got 0)".to_string());
     }
+    let extra_gguf_shards = resolve_extra_gguf_shards(cli_gguf_shards, &env)?;
     let cached_state_format =
         cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(ServeOptions {
@@ -7418,6 +7726,7 @@ fn parse_serve_with_env(
         gpu_keepalive,
         block_private_image_urls,
         model,
+        extra_gguf_shards,
         served_model_name,
         host,
         port,
@@ -12917,5 +13226,301 @@ mod tests {
         assert!(!SERVE_USAGE.contains("--no-lazy"));
         assert!(!GENERATE_USAGE.contains("--no-lazy"));
         assert!(!PLAN_USAGE.contains("--no-lazy"));
+    }
+
+    #[test]
+    fn gguf_cli_model_and_shard_flags_across_subcommands() {
+        let dir = TempDir::new("cli-gguf-flags");
+        let (shard1, _shard2, _) = planner::tests::gguf_test_fixtures::write_split_backbone(
+            dir.path(),
+            "DeepSeek-V4.1-IQ1_M",
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        let ple1 = dir.path().join("Engram-IQ4_NL.gguf");
+        let ple2 = dir.path().join("Extra-Shard.gguf");
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple1, 64);
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple2, 64);
+        let corpus = dir.path().join("corpus.txt");
+        std::fs::write(&corpus, "hello world").unwrap();
+
+        let s1 = shard1.to_string_lossy().into_owned();
+        let p1 = ple1.to_string_lossy().into_owned();
+        let p2 = ple2.to_string_lossy().into_owned();
+        let cp = corpus.to_string_lossy().into_owned();
+
+        // 1. Repeatable `--gguf-shard` and `--ple` alias across generate, serve, plan, eval-ppl.
+        let gen = parse_with_env(
+            &arguments(&[
+                "--model",
+                &s1,
+                "--gguf-shard",
+                &p1,
+                "--ple",
+                &p2,
+                "--prompt",
+                "hi",
+            ]),
+            |_| None,
+        )
+        .expect("generate parses --model <.gguf>, --gguf-shard, --ple");
+        assert_eq!(gen.model, ModelSource::LocalDir(shard1.clone()));
+        assert_eq!(gen.extra_gguf_shards, vec![ple1.clone(), ple2.clone()]);
+
+        let srv = parse_serve_with_env(
+            &arguments(&["--model", &s1, "--ple", &p1, "--gguf-shard", &p2]),
+            |_| None,
+        )
+        .expect("serve parses --model <.gguf>, --ple, --gguf-shard");
+        assert_eq!(srv.model, Some(ModelSource::LocalDir(shard1.clone())));
+        assert_eq!(srv.extra_gguf_shards, vec![ple1.clone(), ple2.clone()]);
+
+        let pln = parse_plan_cli_with_env(&arguments(&[&s1, "--ple", &p1]), |_| None)
+            .expect("plan accepts positional .gguf and --ple");
+        assert_eq!(pln.model, ModelSource::LocalDir(shard1.clone()));
+        assert_eq!(pln.extra_gguf_shards, vec![ple1.clone()]);
+        assert!(format_plan_source_flags(&pln).contains("--gguf-shard"));
+
+        let ppl =
+            parse_eval_ppl_cli_with_env(&arguments(&[&s1, "--ple", &p1, "--corpus", &cp]), |_| {
+                None
+            })
+            .expect("eval-ppl accepts positional .gguf and --ple");
+        assert_eq!(ppl.model, ModelSource::LocalDir(shard1.clone()));
+        assert_eq!(ppl.extra_gguf_shards, vec![ple1.clone()]);
+
+        // 2. Env fallbacks: GENIE_GGUF_SHARDS (colon/comma separated) and GENIE_PLE.
+        let colon_env = format!("{p1}:{p2}");
+        let from_colon = parse_serve_with_env(&arguments(&["--model", &s1]), |k| match k {
+            "GENIE_GGUF_SHARDS" => Some(colon_env.clone()),
+            _ => None,
+        })
+        .expect("GENIE_GGUF_SHARDS colon-separated");
+        assert_eq!(
+            from_colon.extra_gguf_shards,
+            vec![ple1.clone(), ple2.clone()]
+        );
+
+        let comma_env = format!("{p1},{p2}");
+        let from_comma = parse_plan_cli_with_env(&arguments(&["--model", &s1]), |k| match k {
+            "GENIE_GGUF_SHARDS" => Some(comma_env.clone()),
+            _ => None,
+        })
+        .expect("GENIE_GGUF_SHARDS comma-separated");
+        assert_eq!(
+            from_comma.extra_gguf_shards,
+            vec![ple1.clone(), ple2.clone()]
+        );
+
+        let from_ple_env =
+            parse_with_env(
+                &arguments(&["--model", &s1, "--prompt", "hi"]),
+                |k| match k {
+                    "GENIE_PLE" => Some(p1.clone()),
+                    _ => None,
+                },
+            )
+            .expect("GENIE_PLE fallback");
+        assert_eq!(from_ple_env.extra_gguf_shards, vec![ple1.clone()]);
+
+        // 3. Explicit CLI `--ple` overrides `GENIE_GGUF_SHARDS` and `GENIE_PLE`.
+        let overridden =
+            parse_serve_with_env(&arguments(&["--model", &s1, "--ple", &p2]), |k| match k {
+                "GENIE_GGUF_SHARDS" => Some(p1.clone()),
+                "GENIE_PLE" => Some(p1.clone()),
+                _ => None,
+            })
+            .expect("CLI --ple overrides env shards");
+        assert_eq!(overridden.extra_gguf_shards, vec![ple2.clone()]);
+    }
+
+    #[test]
+    fn gguf_generate_reasoning_effort_cli_and_request_mapping() {
+        for valid in [
+            "0", "1", "25", "50", "75", "90", "100", "off", "none", "no_think", "low", "medium",
+            "high", "xhigh", "max",
+        ] {
+            let parsed = parse(&arguments(&[
+                "--model",
+                "/tmp/m.gguf",
+                "--prompt",
+                "solve 2+2",
+                "--reasoning-effort",
+                valid,
+            ]))
+            .unwrap_or_else(|e| panic!("expected --reasoning-effort {valid} to parse, got {e}"));
+            assert_eq!(parsed.reasoning_effort.as_deref(), Some(valid));
+        }
+
+        for invalid in ["101", "-1", "50.5", "50.0", "ultra", ""] {
+            assert!(
+                parse(&arguments(&[
+                    "--model",
+                    "/tmp/m.gguf",
+                    "--prompt",
+                    "solve 2+2",
+                    "--reasoning-effort",
+                    invalid,
+                ]))
+                .is_err(),
+                "expected --reasoning-effort {invalid:?} to be rejected"
+            );
+        }
+
+        // DeepSeekV4Flash maps aliases and numeric levels cleanly and wraps raw prompt in user turn.
+        let mut req_xhigh = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_xhigh, true, Some("xhigh")).unwrap();
+        assert_eq!(req_xhigh.reasoning_effort.as_deref(), Some("90"));
+        assert_eq!(req_xhigh.enable_thinking, None);
+        assert!(req_xhigh.prompt.is_none());
+        assert_eq!(req_xhigh.messages.len(), 1);
+
+        let mut req_max = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_max, true, Some("max")).unwrap();
+        assert_eq!(req_max.reasoning_effort.as_deref(), Some("100"));
+
+        let mut req_off = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_off, true, Some("off")).unwrap();
+        assert_eq!(req_off.enable_thinking, Some(false));
+        assert_eq!(req_off.reasoning_effort, None);
+
+        let mut req_zero = engine::GenerationRequest::from_prompt("solve 2+2");
+        apply_generate_reasoning_effort(&mut req_zero, true, Some("0")).unwrap();
+        assert_eq!(req_zero.enable_thinking, Some(false));
+        assert_eq!(req_zero.reasoning_effort, None);
+    }
+
+    #[test]
+    fn gguf_attach_canonicalizes_relative_model_and_ple_paths() {
+        let root = TempDir::new("attach-gguf-canon");
+        let build_dir = root.path().join("IQ1_M");
+        let ple_dir = root.path().join("engram");
+        std::fs::create_dir_all(&ple_dir).unwrap();
+
+        let (shard1, _shard2, _) = planner::tests::gguf_test_fixtures::write_split_backbone(
+            &build_dir,
+            "DeepSeek-V4.1-IQ1_M",
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        let ple_path = ple_dir.join("Engram-IQ4_NL.gguf");
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple_path, 128);
+
+        let canon_shard1 = std::fs::canonicalize(&shard1)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_ple = std::fs::canonicalize(&ple_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Pass RELATIVE paths against `root.path()` as cwd.
+        let attached = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "dsv4-flash",
+                "--model",
+                "./IQ1_M/DeepSeek-V4.1-IQ1_M-00001-of-00002.gguf",
+                "--ple",
+                "./engram/Engram-IQ4_NL.gguf",
+            ]),
+            root.path(),
+            |_| None,
+        )
+        .expect("attach with relative .gguf and --ple parses and validates");
+
+        let model_idx = attached
+            .model_arguments
+            .iter()
+            .position(|a| a == "--model")
+            .expect("--model preserved");
+        assert_eq!(
+            attached.model_arguments[model_idx + 1],
+            canon_shard1,
+            "--model must be canonicalized to an absolute path for UDS forwarding"
+        );
+        let ple_idx = attached
+            .model_arguments
+            .iter()
+            .position(|a| a == "--ple")
+            .expect("--ple preserved");
+        assert_eq!(
+            attached.model_arguments[ple_idx + 1],
+            canon_ple,
+            "--ple must be canonicalized to an absolute path for UDS forwarding"
+        );
+
+        // Verify env-supplied relative `GENIE_PLE` is materialized as absolute `--gguf-shard`.
+        let attached_env = parse_attach_cli(
+            &arguments(&["--served-model-name", "dsv4-env", "--model", "./IQ1_M"]),
+            root.path(),
+            |k| match k {
+                "GENIE_PLE" => Some("./engram/Engram-IQ4_NL.gguf".to_string()),
+                _ => None,
+            },
+        )
+        .expect("attach with relative dir + GENIE_PLE materializes and canonicalizes");
+        let shard_idx = attached_env
+            .model_arguments
+            .iter()
+            .position(|a| a == "--gguf-shard")
+            .expect("GENIE_PLE materialized as --gguf-shard");
+        assert_eq!(attached_env.model_arguments[shard_idx + 1], canon_ple);
+
+        // Daemon-side validation works using the canonicalized UDS arguments regardless of cwd.
+        use crate::registry::ModelLoader as _;
+        let loader = RealModelLoader::default();
+        let validated = loader
+            .validate(&attached.served_model_name, &attached.model_arguments)
+            .expect("RealModelLoader validates canonicalized DeepSeek-V4.1 GGUF attach args");
+        assert_eq!(
+            validated.output_format,
+            server::parsers::OutputFormat::DeepSeekV4
+        );
+        assert_eq!(validated.kind, Some(server::engine::ModelKind::Generation));
+    }
+
+    #[test]
+    fn gguf_dir_single_build_auto_resolve_vs_multi_build_fail_fast() {
+        let dir = TempDir::new("gguf-dir-validate");
+        let iq1 = dir.path().join("DeepSeek-V4.1-IQ1_M.gguf");
+        let ple = dir.path().join("Engram-IQ4_NL.gguf");
+        planner::tests::gguf_test_fixtures::write_single_backbone(
+            &iq1,
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        planner::tests::gguf_test_fixtures::write_ple_shard(&ple, 64);
+
+        // Single backbone + sibling PLE in dir resolves cleanly.
+        validate_local_model_path_and_shards(dir.path(), &[])
+            .expect("single-build dir with sibling PLE validates");
+        // Passing the PLE-only shard directly as `--model` is rejected with clear guidance.
+        let ple_err = validate_local_model_path_and_shards(&ple, &[])
+            .expect_err("PLE-only shard as --model must fail");
+        assert!(ple_err.contains("PLE-only"), "got: {ple_err}");
+        assert!(ple_err.contains("--ple"), "got: {ple_err}");
+
+        // Adding a second backbone build (`IQ2_XXS`) causes directory validation to fail fast
+        // with an actionable candidate list.
+        let iq2 = dir.path().join("DeepSeek-V4.1-IQ2_XXS.gguf");
+        planner::tests::gguf_test_fixtures::write_single_backbone(
+            &iq2,
+            planner::tests::gguf_test_fixtures::GGML_TYPE_IQ2_XXS,
+        );
+        let ambig_err = validate_local_model_path_and_shards(dir.path(), &[])
+            .expect_err("multi-build GGUF directory must fail fast");
+        assert!(
+            ambig_err.contains("DeepSeek-V4.1-IQ1_M.gguf"),
+            "got: {ambig_err}"
+        );
+        assert!(
+            ambig_err.contains("DeepSeek-V4.1-IQ2_XXS.gguf"),
+            "got: {ambig_err}"
+        );
+        assert!(ambig_err.contains("--model"), "got: {ambig_err}");
+
+        // Passing either explicit shard file still succeeds.
+        validate_local_model_path_and_shards(&iq1, &[]).expect("explicit IQ1_M shard validates");
+        validate_local_model_path_and_shards(&iq2, std::slice::from_ref(&ple))
+            .expect("explicit IQ2_XXS shard + --ple validates");
     }
 }

@@ -25,20 +25,17 @@ use server::engine::{
     TranscriptMode as ServerTranscriptMode, Usage,
 };
 
-/// Detect the structured output parser format for a local model directory.
-pub fn detect_output_format(directory: &std::path::Path) -> server::parsers::OutputFormat {
-    if engine::is_clover_directory(directory) {
-        server::parsers::OutputFormat::QwenXml
-    } else if engine::is_hy4_flash_directory(directory) {
-        server::parsers::OutputFormat::Hy4Opensource
-    } else if engine::is_minicpm5_directory(directory) {
-        server::parsers::OutputFormat::MiniCpm5Xml
-    } else if engine::is_qwen4_directory(directory) {
-        server::parsers::OutputFormat::Qwen4
-    } else if engine::is_muse_glimmer_directory(directory) {
-        server::parsers::OutputFormat::MuseGlimmer
-    } else {
-        server::parsers::OutputFormat::QwenXml
+/// Detect the structured output parser format for a local model directory or GGUF shard.
+pub fn detect_output_format(path: &std::path::Path) -> server::parsers::OutputFormat {
+    match engine::detect_model_family(path) {
+        engine::ModelFamily::DeepSeekV4Flash => server::parsers::OutputFormat::DeepSeekV4,
+        engine::ModelFamily::Hy4Flash => server::parsers::OutputFormat::Hy4Opensource,
+        engine::ModelFamily::MiniCpm5 => server::parsers::OutputFormat::MiniCpm5Xml,
+        engine::ModelFamily::Qwen4 => server::parsers::OutputFormat::Qwen4,
+        engine::ModelFamily::MuseGlimmer => server::parsers::OutputFormat::MuseGlimmer,
+        engine::ModelFamily::Clover | engine::ModelFamily::Qwen3_5 => {
+            server::parsers::OutputFormat::QwenXml
+        }
     }
 }
 
@@ -968,6 +965,32 @@ mod tests {
         assert_eq!(
             detect_output_format(&dir),
             server::parsers::OutputFormat::MuseGlimmer
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_gguf_file_and_dir_select_deepseek_v4_output_format() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-adapter-deepseek41-fmt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shard = dir.join("DeepSeek-V4.1-IQ1_M.gguf");
+        crate::planner::tests::gguf_test_fixtures::write_single_backbone(
+            &shard,
+            crate::planner::tests::gguf_test_fixtures::GGML_TYPE_IQ1_M,
+        );
+        assert!(engine::is_deepseek_v4_flash_path(&shard));
+        assert!(engine::is_deepseek_v4_flash_path(&dir));
+        assert_eq!(
+            detect_output_format(&shard),
+            server::parsers::OutputFormat::DeepSeekV4
+        );
+        assert_eq!(
+            detect_output_format(&dir),
+            server::parsers::OutputFormat::DeepSeekV4
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -37,6 +37,8 @@ const START_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 /// before writing into a LaunchAgent plist (since `launchd` runs in `$HOME`).
 const PATH_CLI_FLAGS: &[&str] = &[
     "--model",
+    "--gguf-shard",
+    "--ple",
     "--speculative",
     "--draft-model",
     "--prefix-cache-cold-dir",
@@ -48,12 +50,17 @@ const PATH_CLI_FLAGS: &[&str] = &[
 /// capturing into a LaunchAgent plist.
 const PATH_ENV_VARS: &[&str] = &[
     "GENIE_MODEL",
+    "GENIE_PLE",
     "GENIE_SPECULATIVE",
     "GENIE_PREFIX_CACHE_COLD_DIR",
     "GENIE_CACHE_DIR",
     "GENIE_CONTROL_SOCKET",
     "GENIE_REGISTRY",
 ];
+
+/// Delimited path-list environment variable (`:` or `,`) whose entries must each
+/// be absolutized before capturing into a LaunchAgent plist.
+const PATH_LIST_ENV_VAR: &str = "GENIE_GGUF_SHARDS";
 
 /// Exact non-prefix environment variables forwarded from the caller into the
 /// LaunchAgent environment when present.
@@ -290,7 +297,15 @@ where
         if !keep || value.trim().is_empty() {
             continue;
         }
-        let normalized = if PATH_ENV_VARS.contains(&key.as_str()) {
+        let normalized = if key == PATH_LIST_ENV_VAR {
+            value
+                .split([':', ','])
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| absolutize_path(entry, cwd))
+                .collect::<Vec<_>>()
+                .join(":")
+        } else if PATH_ENV_VARS.contains(&key.as_str()) {
             absolutize_path(&value, cwd)
         } else {
             value

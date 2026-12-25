@@ -287,7 +287,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: Adds `OutputFormat::DeepSeekV4` supporting parallel tool-call streaming/non-streaming parsing, `encoding/encoding.py` thinking boundaries (`request_starts_in_thinking`), and numeric `reasoning_effort` (`1..=100` JSON int and string + `low`/`medium`/`high`/`xhigh`/`max` + `none`/`off`/`0` disable, HTTP 400 on floats or out-of-range values) across OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages without breaking existing `OutputFormat` variants.
       Verify: `cargo test -p server && cargo clippy -p server --all-targets -- -D warnings`
 
-- [ ] **T10 · CLI `--model <.gguf|dir>`, `--gguf-shard` / `--ple`, `genie plan` & `genie attach` Wiring**
+- [x] **T10 · CLI `--model <.gguf|dir>`, `--gguf-shard` / `--ple`, `genie plan` & `genie attach` Wiring**
       Blocked by: T8, T9
       Owns: `crates/genie/Cargo.toml`, `crates/genie/src/{main,adapter,planner,registry,models,completion}.rs`
       Gate: review

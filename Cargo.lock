@@ -950,6 +950,7 @@ dependencies = [
  "blocks",
  "clover",
  "cohere_asr_v2",
+ "deepseek_v4_flash",
  "dflash2",
  "engine",
  "hf-hub",
