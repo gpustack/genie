@@ -4510,8 +4510,8 @@ fn format_eval_ppl_json(report: &EvalPplReport) -> Result<String, String> {
         || !report.total_nll.is_finite()
     {
         return Err(format!(
-            "eval-ppl produced invalid non-finite metrics: perplexity={}, mean_nll={}",
-            report.perplexity, report.mean_nll
+            "eval-ppl produced invalid non-finite metrics: perplexity={}, mean_nll={}, total_nll={}",
+            report.perplexity, report.mean_nll, report.total_nll
         ));
     }
     Ok(serde_json::json!({
@@ -12228,10 +12228,14 @@ mod tests {
         let bad_report = EvalPplReport::from(muse_glimmer::PerplexityReport {
             total_nll: f64::NAN,
             token_count: 5,
-            mean_nll: f64::NAN,
-            perplexity: f64::NAN,
+            mean_nll: 2.0,
+            perplexity: 2.0f64.exp(),
         });
-        assert!(format_eval_ppl_json(&bad_report).is_err());
+        let bad_err = format_eval_ppl_json(&bad_report).expect_err("NaN total_nll must fail");
+        assert!(
+            bad_err.contains("total_nll="),
+            "unexpected error: {bad_err}"
+        );
     }
 
     #[test]
