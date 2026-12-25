@@ -660,6 +660,18 @@ impl DeepSeekV4FlashConfig {
                 self.rms_eps
             )));
         }
+        if !self.head_dim.is_multiple_of(8) {
+            return Err(DeepSeekV4ConfigError::InvalidGeometry(format!(
+                "head_dim ({}) must be a multiple of 8 for 16-byte F16/F32 buffer alignment",
+                self.head_dim
+            )));
+        }
+        if self.indexer.key_length == 0 || !self.indexer.key_length.is_multiple_of(8) {
+            return Err(DeepSeekV4ConfigError::InvalidGeometry(format!(
+                "indexer.key_length ({}) must be non-zero and a multiple of 8 for 16-byte F16/F32 buffer alignment",
+                self.indexer.key_length
+            )));
+        }
         if !(self.num_q_heads * self.head_dim).is_multiple_of(self.output_group_count) {
             return Err(DeepSeekV4ConfigError::InvalidGeometry(format!(
                 "num_q_heads * head_dim ({}) must be divisible by output_group_count ({})",
@@ -1204,5 +1216,45 @@ mod tests {
         let mut bad = cfg.clone();
         bad.num_kv_heads = 2;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unaligned_head_dim_and_indexer_key_length() {
+        let cfg = canonical_40l_config();
+
+        // head_dim not divisible by 8 (even when num_q_heads * head_dim is divisible by output_group_count)
+        let mut bad_hd = cfg.clone();
+        bad_hd.head_dim = 68;
+        bad_hd.rope.rotary_dim = 64;
+        let err_hd = bad_hd
+            .validate()
+            .expect_err("unaligned head_dim must fail validation");
+        assert!(
+            matches!(err_hd, DeepSeekV4ConfigError::InvalidGeometry(ref msg) if msg.contains("head_dim")),
+            "unexpected error: {err_hd:?}"
+        );
+
+        // indexer.key_length not divisible by 8
+        let mut bad_ik = cfg.clone();
+        bad_ik.indexer.key_length = 68;
+        bad_ik.rope.rotary_dim = 64;
+        let err_ik = bad_ik
+            .validate()
+            .expect_err("unaligned indexer.key_length must fail validation");
+        assert!(
+            matches!(err_ik, DeepSeekV4ConfigError::InvalidGeometry(ref msg) if msg.contains("indexer.key_length")),
+            "unexpected error: {err_ik:?}"
+        );
+
+        // indexer.key_length == 0
+        let mut zero_ik = cfg;
+        zero_ik.indexer.key_length = 0;
+        let err_zero = zero_ik
+            .validate()
+            .expect_err("zero indexer.key_length must fail validation");
+        assert!(
+            matches!(err_zero, DeepSeekV4ConfigError::InvalidGeometry(ref msg) if msg.contains("indexer.key_length")),
+            "unexpected error: {err_zero:?}"
+        );
     }
 }

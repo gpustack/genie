@@ -1139,3 +1139,122 @@ fn synthetic_6l_full_parity_snapshots_batching_taps_and_engram() {
     assert!(cosine_similarity(&shrunk_out.logits, &ref_logits_per_pos[15]) >= 0.9999);
     assert_eq!(argmax(&shrunk_out.logits), argmax(&ref_logits_per_pos[15]));
 }
+
+#[test]
+fn synthetic_6l_eval_ppl_chunk_parity_validation_and_non_destructive_cache_eviction() {
+    let tmp = TempModelDir::new("eval-ppl");
+    let shard1 = build_synthetic_6l_fixture(&tmp.dir);
+
+    let model = DeepSeekV4FlashModel::open(
+        &shard1,
+        DeepSeekV4OpenOptions {
+            engram_cache_bytes: 512 * 1024,
+            engram_pread_threads: 4,
+            max_batch_tokens: 64,
+            ..Default::default()
+        },
+    )
+    .expect("open synthetic 6L model");
+
+    // 1. Input validation: reject < 2 tokens, chunk_tokens == 0, out-of-vocab token, > max_context_length.
+    assert!(model.eval_ppl(&[], 16).is_err());
+    assert!(model.eval_ppl(&[2], 16).is_err());
+    assert!(model.eval_ppl(&[2, 3, 4], 0).is_err());
+    let oob_tok = model.config().vocab_size as u32;
+    assert!(model.eval_ppl(&[2, oob_tok], 16).is_err());
+    let too_long = vec![2u32; model.config().max_context_length + 2];
+    assert!(model.eval_ppl(&too_long, 16).is_err());
+
+    // 2. Teacher-forced perplexity parity across chunk_tokens = 1 (FP32 GEMV),
+    //    chunk_tokens = 4 (skinny HMMA), and chunk_tokens = 16 (general HMMA),
+    //    plus exact agreement with manual token-by-token decode_step logits.
+    let tokens: Vec<u32> = (0..33).map(|i| ((i * 11 + 5) % 62 + 2) as u32).collect();
+    let ppl_c1 = model.eval_ppl(&tokens, 1).expect("eval_ppl chunk=1");
+    let ppl_c4 = model.eval_ppl(&tokens, 4).expect("eval_ppl chunk=4");
+    let ppl_c16 = model.eval_ppl(&tokens, 16).expect("eval_ppl chunk=16");
+
+    assert_eq!(ppl_c1.token_count, tokens.len() - 1);
+    assert_eq!(ppl_c4.token_count, tokens.len() - 1);
+    assert_eq!(ppl_c16.token_count, tokens.len() - 1);
+    for (label, r) in [("c1", ppl_c1), ("c4", ppl_c4), ("c16", ppl_c16)] {
+        assert!(
+            r.total_nll.is_finite()
+                && r.total_nll > 0.0
+                && r.mean_nll.is_finite()
+                && r.perplexity.is_finite()
+                && r.perplexity > 0.0,
+            "{label}: non-finite or non-positive report: {r:?}"
+        );
+    }
+
+    // Exact FP64 agreement between eval_ppl(chunk=1) and manual decode_step NLL.
+    let mut manual_state = model.new_state(tokens.len()).expect("manual state");
+    let mut manual_total_nll = 0.0f64;
+    for pos in 0..(tokens.len() - 1) {
+        let out = model
+            .decode_step(&mut manual_state, tokens[pos])
+            .expect("manual decode_step");
+        let max_l = out
+            .logits
+            .iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let sum_exp: f64 = out
+            .logits
+            .iter()
+            .map(|&v| (f64::from(v) - max_l).exp())
+            .sum();
+        let target = tokens[pos + 1] as usize;
+        manual_total_nll += (max_l + sum_exp.ln()) - f64::from(out.logits[target]);
+    }
+    let manual_mean_nll = manual_total_nll / ((tokens.len() - 1) as f64);
+    assert!(
+        (ppl_c1.mean_nll - manual_mean_nll).abs() < 1e-10,
+        "eval_ppl(c1) mean_nll={} != manual={}",
+        ppl_c1.mean_nll,
+        manual_mean_nll
+    );
+
+    // Cross-schedule parity: M=1 (FP32 GEMV) vs M=4/M=16 (FP16-activation HMMA)
+    // stays within 1e-3 relative mean_nll and 5e-3 relative perplexity.
+    for (label, report) in [("c4", ppl_c4), ("c16", ppl_c16)] {
+        let mean_rel = (ppl_c1.mean_nll - report.mean_nll).abs() / ppl_c1.mean_nll.abs().max(1.0);
+        let ppl_rel =
+            (ppl_c1.perplexity - report.perplexity).abs() / ppl_c1.perplexity.abs().max(1.0);
+        assert!(
+            mean_rel < 1e-3,
+            "{label}: mean_nll relative diff {mean_rel} >= 1e-3 (c1={} vs {label}={})",
+            ppl_c1.mean_nll,
+            report.mean_nll
+        );
+        assert!(
+            ppl_rel < 5e-3,
+            "{label}: perplexity relative diff {ppl_rel} >= 5e-3 (c1={} vs {label}={})",
+            ppl_c1.perplexity,
+            report.perplexity
+        );
+    }
+
+    // 3. Non-destructive Engram cache eviction & clear on model preserve full capacity.
+    let before = model.engram_cache_stats().expect("engram stats");
+    assert!(before.len > 0);
+    let cap = before.capacity;
+    let evicted = model.evict_engram_cache_bytes(10 * 144);
+    assert_eq!(evicted, 10 * 144);
+    let after_evict = model.engram_cache_stats().expect("engram stats");
+    assert_eq!(after_evict.capacity, cap);
+    assert_eq!(after_evict.len, before.len - 10);
+
+    model.clear_engram_cache();
+    let after_clear = model.engram_cache_stats().expect("engram stats");
+    assert_eq!(after_clear.capacity, cap);
+    assert_eq!(after_clear.len, 0);
+
+    // Re-running eval_ppl refills the cache normally and reproduces the same perplexity.
+    let ppl_after_clear = model.eval_ppl(&tokens, 16).expect("eval_ppl after clear");
+    assert!((ppl_after_clear.mean_nll - ppl_c16.mean_nll).abs() < 1e-6);
+    let refilled = model.engram_cache_stats().expect("engram stats");
+    assert_eq!(refilled.capacity, cap);
+    assert!(refilled.len > 0);
+}

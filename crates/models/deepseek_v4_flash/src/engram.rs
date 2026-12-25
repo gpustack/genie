@@ -130,10 +130,14 @@ struct PreadBatchJob {
     first_error: Mutex<Option<String>>,
 }
 
+struct PreadQueueState {
+    queue: VecDeque<Arc<PreadBatchJob>>,
+    closed: bool,
+}
+
 struct PreadPoolShared {
-    queue: Mutex<VecDeque<Arc<PreadBatchJob>>>,
+    state: Mutex<PreadQueueState>,
     cv: Condvar,
-    closed: Mutex<bool>,
 }
 
 struct PerWorkerFdPreadPool {
@@ -156,9 +160,11 @@ impl PerWorkerFdPreadPool {
         }
 
         let shared = Arc::new(PreadPoolShared {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(PreadQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
             cv: Condvar::new(),
-            closed: Mutex::new(false),
         });
 
         let mut workers = Vec::with_capacity(count);
@@ -212,10 +218,10 @@ impl PerWorkerFdPreadPool {
         });
 
         {
-            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let wake_count = row_ids.len().min(self.workers.len());
             for _ in 0..wake_count {
-                q.push_back(Arc::clone(&job));
+                state.queue.push_back(Arc::clone(&job));
             }
         }
         self.shared.cv.notify_all();
@@ -249,8 +255,8 @@ impl PerWorkerFdPreadPool {
 impl Drop for PerWorkerFdPreadPool {
     fn drop(&mut self) {
         {
-            let mut closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
-            *closed = true;
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
         }
         self.shared.cv.notify_all();
         for handle in self.workers.drain(..) {
@@ -263,15 +269,15 @@ fn worker_loop(file: File, shared: Arc<PreadPoolShared>) {
     let mut local_buf = Vec::new();
     loop {
         let job = {
-            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(job) = q.pop_front() {
+                if let Some(job) = state.queue.pop_front() {
                     break job;
                 }
-                if *shared.closed.lock().unwrap_or_else(|e| e.into_inner()) {
+                if state.closed {
                     return;
                 }
-                q = shared.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
 
@@ -371,10 +377,14 @@ struct PrefetchTask {
     state: Arc<PrefetchState>,
 }
 
+struct PrefetchQueueState {
+    tasks: VecDeque<PrefetchTask>,
+    closed: bool,
+}
+
 struct PrefetchQueue {
-    tasks: Mutex<VecDeque<PrefetchTask>>,
+    state: Mutex<PrefetchQueueState>,
     cv: Condvar,
-    closed: Mutex<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -730,9 +740,11 @@ impl NvmeIq4NlEngramStore {
         });
 
         let prefetch_queue = Arc::new(PrefetchQueue {
-            tasks: Mutex::new(VecDeque::new()),
+            state: Mutex::new(PrefetchQueueState {
+                tasks: VecDeque::new(),
+                closed: false,
+            }),
             cv: Condvar::new(),
-            closed: Mutex::new(false),
         });
 
         let mut prefetch_workers = Vec::with_capacity(DEFAULT_PREFETCH_WORKERS);
@@ -803,15 +815,29 @@ impl NvmeIq4NlEngramStore {
             state: Arc::clone(&state),
         };
         {
-            let mut q = self
+            let mut state = self
                 .prefetch_queue
-                .tasks
+                .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            q.push_back(task);
+            state.tasks.push_back(task);
         }
         self.prefetch_queue.cv.notify_one();
         EngramPrefetchTicket { state }
+    }
+
+    /// Non-destructively evict resident rows in Clock second-chance order to free
+    /// at least `target_evict_bytes` of raw payload bytes without shrinking cache
+    /// capacity, allowing the cache to refill automatically once memory pressure
+    /// returns to `Normal`.
+    ///
+    /// Returns the raw payload bytes evicted.
+    pub fn evict_cache_bytes(&self, target_evict_bytes: usize) -> usize {
+        self.inner
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_bytes(target_evict_bytes)
     }
 
     /// Dynamically shrink the host Clock-LRU cache to fit within `max_bytes`
@@ -857,12 +883,12 @@ impl NvmeIq4NlEngramStore {
 impl Drop for NvmeIq4NlEngramStore {
     fn drop(&mut self) {
         {
-            let mut closed = self
+            let mut state = self
                 .prefetch_queue
-                .closed
+                .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *closed = true;
+            state.closed = true;
         }
         self.prefetch_queue.cv.notify_all();
         for handle in self.prefetch_workers.drain(..) {
@@ -962,15 +988,15 @@ impl RawEngramRowSource for NvmeIq4NlEngramStore {
 fn prefetch_worker_loop(inner: Arc<StoreInner>, queue: Arc<PrefetchQueue>) {
     loop {
         let task = {
-            let mut q = queue.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(t) = q.pop_front() {
+                if let Some(t) = state.tasks.pop_front() {
                     break t;
                 }
-                if *queue.closed.lock().unwrap_or_else(|e| e.into_inner()) {
+                if state.closed {
                     return;
                 }
-                q = queue.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                state = queue.cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
 
@@ -997,5 +1023,195 @@ fn prefetch_worker_loop(inner: Arc<StoreInner>, queue: Arc<PrefetchQueue>) {
             *done = true;
         }
         task.state.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct TempEngramFixture {
+        path: PathBuf,
+        tensor: ExternalEngramTensor,
+        config: DeepSeekV4EngramConfig,
+    }
+
+    impl TempEngramFixture {
+        fn create(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "genie-dsv41-engram-{tag}-{}-{id}.bin",
+                std::process::id()
+            ));
+
+            let head_dim = 256usize;
+            let row_bytes = (head_dim / IQ4_NL_BLOCK_VALUES) * IQ4_NL_BLOCK_BYTES; // 144 B
+            let primes: [u64; 24] = [
+                17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101,
+                103, 107, 109, 113,
+            ];
+            let mut head_offsets = Vec::with_capacity(24);
+            let mut head_vocab_sizes = Vec::with_capacity(24);
+            let mut total_rows = 0u64;
+            for &p in &primes {
+                head_offsets.push(total_rows);
+                head_vocab_sizes.push(p);
+                total_rows += p;
+            }
+
+            let mut payload = vec![0u8; (total_rows as usize) * row_bytes];
+            for row in 0..(total_rows as usize) {
+                let start = row * row_bytes;
+                let tag_byte = ((row * 31 + 7) & 0xFF) as u8;
+                payload[start..start + row_bytes].fill(tag_byte);
+                payload[start..start + 8].copy_from_slice(&(row as u64).to_le_bytes());
+            }
+            let mut file = File::create(&path).expect("create temp engram backing file");
+            file.write_all(&payload).expect("write temp engram rows");
+
+            let tensor = ExternalEngramTensor {
+                path: path.clone(),
+                file_offset: 0,
+                total_rows,
+                head_dim,
+                row_bytes,
+            };
+            let config = DeepSeekV4EngramConfig {
+                layers: vec![1],
+                ngram_size: 4,
+                heads_per_ngram: 8,
+                head_dim,
+                layer_multipliers: vec![101, 211, 307, 401],
+                head_offsets,
+                head_vocab_sizes,
+                pad_token_id: 0,
+                token_map: (0..64i32).collect(),
+            };
+            Self {
+                path,
+                tensor,
+                config,
+            }
+        }
+    }
+
+    impl Drop for TempEngramFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn shutdown_stress_50x_pread_pool_and_engram_store_no_deadlock() {
+        let fixture = TempEngramFixture::create("shutdown-stress");
+        let tokens: Vec<u32> = (1..=16).collect();
+        let row_ids: Vec<u64> = (0..12).collect();
+
+        for iter in 0..50usize {
+            let pool = PerWorkerFdPreadPool::open(&fixture.path, 4).expect("open pread pool");
+            if iter % 2 == 0 {
+                let bytes = pool
+                    .read_rows_batch(
+                        &row_ids,
+                        fixture.tensor.file_offset,
+                        fixture.tensor.row_bytes,
+                        fixture.tensor.total_rows,
+                    )
+                    .expect("pread batch");
+                assert_eq!(bytes.len(), row_ids.len() * fixture.tensor.row_bytes);
+            }
+            drop(pool);
+        }
+
+        for iter in 0..50usize {
+            let store = NvmeIq4NlEngramStore::open(
+                fixture.tensor.clone(),
+                fixture.config.clone(),
+                64 * 1024,
+                4,
+            )
+            .expect("open engram store");
+            let ticket = store.prefetch_tokens(&tokens, &[]);
+            if iter % 3 == 0 {
+                let stats = ticket.wait().expect("prefetch wait");
+                assert!(stats.unique_disk_reads > 0);
+            }
+            // Also deliberately drop store immediately while prefetch may still be queued/running!
+            drop(store);
+        }
+    }
+
+    #[test]
+    fn non_destructive_evict_cache_bytes_and_clear_cache_preserve_capacity() {
+        let fixture = TempEngramFixture::create("evict-preserve-cap");
+        let store = NvmeIq4NlEngramStore::open(
+            fixture.tensor.clone(),
+            fixture.config.clone(),
+            256 * 1024,
+            4,
+        )
+        .expect("open engram store");
+
+        let initial_capacity = store.cache_stats().capacity;
+        assert!(initial_capacity > 256, "capacity={initial_capacity}");
+
+        let tokens: Vec<u32> = (1..=16).collect();
+        let row_bytes = fixture.tensor.row_bytes;
+        let mut buf = vec![0u8; tokens.len() * fixture.config.heads_per_layer() * row_bytes];
+        let mut keep = vec![0.0f32; tokens.len()];
+
+        // Cold gather populates the Clock-LRU cache.
+        let cold = store
+            .gather_raw_rows_into(0, &tokens, &[], &mut buf, Some(&mut keep))
+            .expect("cold gather");
+        assert!(cold.unique_disk_reads > 0);
+        let filled_stats = store.cache_stats();
+        assert_eq!(filled_stats.capacity, initial_capacity);
+        assert!(filled_stats.len > 0);
+
+        // Warm gather hits 100% of rows in cache.
+        let warm = store
+            .gather_raw_rows_into(0, &tokens, &[], &mut buf, None)
+            .expect("warm gather");
+        assert_eq!(warm.misses, 0);
+        assert_eq!(warm.hits, warm.lookups);
+
+        // Partial non-destructive eviction frees payload bytes without shrinking capacity.
+        let target_evict = 10 * row_bytes;
+        let evicted_bytes = store.evict_cache_bytes(target_evict);
+        assert_eq!(evicted_bytes, target_evict);
+        let after_evict = store.cache_stats();
+        assert_eq!(after_evict.capacity, initial_capacity);
+        assert_eq!(after_evict.len, filled_stats.len - 10);
+
+        // Subsequent gather refills the evicted rows and then hits 100% again.
+        let refill = store
+            .gather_raw_rows_into(0, &tokens, &[], &mut buf, None)
+            .expect("refill gather");
+        assert!(refill.misses > 0);
+        assert_eq!(store.cache_stats().len, filled_stats.len);
+        assert_eq!(store.cache_stats().capacity, initial_capacity);
+        let warm_again = store
+            .gather_raw_rows_into(0, &tokens, &[], &mut buf, None)
+            .expect("warm again");
+        assert_eq!(warm_again.misses, 0);
+
+        // Full clear_cache empties resident entries while keeping full capacity intact.
+        store.clear_cache();
+        let after_clear = store.cache_stats();
+        assert_eq!(after_clear.len, 0);
+        assert_eq!(after_clear.capacity, initial_capacity);
+
+        let after_clear_refill = store
+            .gather_raw_rows_into(0, &tokens, &[], &mut buf, None)
+            .expect("refill after clear");
+        assert_eq!(after_clear_refill.hits, 0);
+        assert_eq!(after_clear_refill.misses, after_clear_refill.lookups);
+        assert_eq!(store.cache_stats().len, filled_stats.len);
+        assert_eq!(store.cache_stats().capacity, initial_capacity);
     }
 }

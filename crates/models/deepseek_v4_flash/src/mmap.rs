@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 
 use memmap2::{MmapMut, MmapOptions};
 use metal::nn::{Buffer, Device, GpuError};
-use mtl::{MTLDevice, MTLDeviceExt};
 
 #[cfg(target_os = "macos")]
 const F_RDAHEAD: std::ffi::c_int = 45;
@@ -158,15 +157,13 @@ impl MappedShard {
     /// Wrap this whole shard as one read-only zero-copy Metal [`Buffer`], failing
     /// fast if `aligned_mapping_len() > MTLDevice.maxBufferLength`.
     pub(crate) fn bind_zero_copy_readonly(&self, device: &Device) -> Result<Buffer, MmapError> {
-        if let Some(mtl_dev) = <dyn MTLDevice>::system_default() {
-            let max_buffer_bytes = mtl_dev.max_buffer_length();
-            if self.aligned_len > max_buffer_bytes {
-                return Err(MmapError::ExceedsMaxBufferLength {
-                    path: self.path.clone(),
-                    aligned_bytes: self.aligned_len,
-                    max_buffer_bytes,
-                });
-            }
+        let max_buffer_bytes = device.max_buffer_length();
+        if self.aligned_len > max_buffer_bytes {
+            return Err(MmapError::ExceedsMaxBufferLength {
+                path: self.path.clone(),
+                aligned_bytes: self.aligned_len,
+                max_buffer_bytes,
+            });
         }
         let mapping = Arc::clone(&self.map);
         let ptr = NonNull::new(mapping.as_ptr() as *mut std::ffi::c_void).ok_or_else(|| {

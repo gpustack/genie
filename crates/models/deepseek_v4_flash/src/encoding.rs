@@ -4,10 +4,11 @@
 //! formatting, reasoning-strip rules, and typed `reasoning_effort` parsing
 //! (`1..=100` numeric int/string + aliases + `none`/`off`/`0` disable).
 //!
-//! Designed so `crates/engine` (`T8`) and `crates/server` (`T9`) reuse
-//! [`ReasoningEffort`], [`parse_reasoning_effort`], [`parse_reasoning_effort_json`],
-//! [`resolve_reasoning_effort`], and [`encode_chat_prompt`] directly without
-//! duplicating parsing or template rules.
+//! Aligns character-for-character with upstream
+//! `deepseek-ai/DeepSeek-V4.1-Flash-1214/encoding/encoding.py` while keeping
+//! [`ReasoningEffort`], [`parse_reasoning_effort`],
+//! [`parse_reasoning_effort_json`], [`resolve_reasoning_effort`], and
+//! [`encode_chat_prompt`] directly reusable by `crates/engine` and `crates/server`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,10 +20,16 @@ use serde_json::Value;
 pub const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
 /// Special EOS token (`<｜end▁of▁sentence｜>`).
 pub const EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
+/// System turn delimiter (`<｜System｜>`).
+pub const SYSTEM_TOKEN: &str = "<｜System｜>";
 /// User turn delimiter (`<｜User｜>`).
 pub const USER_TOKEN: &str = "<｜User｜>";
 /// Assistant turn delimiter (`<｜Assistant｜>`).
 pub const ASSISTANT_TOKEN: &str = "<｜Assistant｜>";
+/// Latest-reminder turn delimiter (`<｜latest_reminder｜>`).
+pub const LATEST_REMINDER_TOKEN: &str = "<｜latest_reminder｜>";
+/// Multimodal image placeholder token (`<｜deepseek_image｜>`).
+pub const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 /// Thinking opening tag (`<think>`).
 pub const THINK_START_TOKEN: &str = "<think>";
 /// Thinking closing tag (`</think>`).
@@ -78,10 +85,22 @@ Otherwise, output directly after </think> with tool calls or final response.\n\n
 ### Available Tool Schemas\n\n";
 
 const TOOLS_FOOTER: &str =
-    "\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+    "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
 
 const RESPONSE_FORMAT_HEADER: &str =
     "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
+
+fn task_special_token(task: &str) -> Option<&'static str> {
+    match task {
+        "action" => Some("<｜action｜>"),
+        "query" => Some("<｜query｜>"),
+        "authority" => Some("<｜authority｜>"),
+        "domain" => Some("<｜domain｜>"),
+        "title" => Some("<｜title｜>"),
+        "read_url" => Some("<｜read_url｜>"),
+        _ => None,
+    }
+}
 
 /// Errors returned while parsing `reasoning_effort` or encoding a DeepSeek-V4.1 prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +114,8 @@ pub enum EncodingError {
     },
     /// Tool-call `arguments` JSON string could not be parsed into an object.
     InvalidToolArguments { tool_name: String, reason: String },
+    /// Malformed conversation structure, role, task, or reserved image token in prose.
+    InvalidInput(String),
 }
 
 impl fmt::Display for EncodingError {
@@ -115,6 +136,7 @@ impl fmt::Display for EncodingError {
                 f,
                 "invalid tool_calls arguments for '{tool_name}': {reason}"
             ),
+            Self::InvalidInput(reason) => write!(f, "invalid DeepSeek-V4.1 prompt input: {reason}"),
         }
     }
 }
@@ -174,11 +196,14 @@ impl ReasoningEffort {
         }
     }
 
-    /// Prompt directive emitted before the generation prompt when thinking is enabled.
+    /// Upstream V4.1 reasoning-effort prefix emitted inside the leading
+    /// `<｜System｜>` block when thinking mode is enabled.
     pub fn effort_directive(self) -> Option<String> {
         match self {
             Self::Disabled => None,
-            Self::Numeric(v) => Some(format!("<｜effort={v}｜>")),
+            Self::Numeric(v) => Some(format!(
+                "Reasoning Effort: {v} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+            )),
         }
     }
 }
@@ -423,163 +448,603 @@ pub struct EncodedPrompt {
     pub request_starts_in_thinking: bool,
 }
 
-/// Reorder consecutive `tool` messages inside each `user`/`tool` run to match
-/// the tool-call order of the preceding assistant turn (by `tool_call_id`),
-/// matching `deepseek_v4_sort_tool_results` in `llama.cpp/common/parsers/deepseek.cpp`.
-fn sort_tool_results_by_call_order(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    let mut adjusted = messages.to_vec();
-    let mut call_order: HashMap<String, usize> = HashMap::new();
+// ---------------------------------------------------------------------------
+// Python `json.dumps(..., ensure_ascii=False)` compatible serializer
+// ---------------------------------------------------------------------------
 
-    let mut i = 0usize;
-    while i < adjusted.len() {
-        let role = adjusted[i].role;
-        if role == ChatRole::Assistant && !adjusted[i].tool_calls.is_empty() {
-            call_order.clear();
-            for (idx, tc) in adjusted[i].tool_calls.iter().enumerate() {
-                if !tc.id.is_empty() {
-                    call_order.insert(tc.id.clone(), idx);
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if role != ChatRole::User && role != ChatRole::Tool && role != ChatRole::Developer {
-            i += 1;
-            continue;
-        }
-
-        let mut tool_positions = Vec::new();
-        let mut run_end = i;
-        while run_end < adjusted.len() {
-            match adjusted[run_end].role {
-                ChatRole::Tool => tool_positions.push(run_end),
-                ChatRole::User | ChatRole::Developer => {}
-                _ => break,
-            }
-            run_end += 1;
-        }
-
-        if tool_positions.len() > 1 && !call_order.is_empty() {
-            let mut results: Vec<ChatMessage> = tool_positions
-                .iter()
-                .map(|&pos| adjusted[pos].clone())
-                .collect();
-            results.sort_by_key(|msg| {
-                msg.tool_call_id
-                    .as_deref()
-                    .and_then(|id| call_order.get(id).copied())
-                    .unwrap_or(0)
-            });
-            for (&pos, sorted_msg) in tool_positions.iter().zip(results) {
-                adjusted[pos] = sorted_msg;
-            }
-        }
-
-        i = run_end;
-    }
-
-    adjusted
+fn to_python_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_python_json(value, &mut out);
+    out
 }
 
-/// Encode messages into the authoritative DeepSeek-V4.1 prompt wire format.
-pub fn encode_chat_prompt(
-    messages: &[ChatMessage],
-    options: &EncodePromptOptions,
-) -> Result<EncodedPrompt, EncodingError> {
-    let adjusted = sort_tool_results_by_call_order(messages);
-
-    let mut system_prompt = String::new();
-    let mut first_sp = true;
-    for msg in &adjusted {
-        if msg.role == ChatRole::System {
-            if !first_sp {
-                system_prompt.push_str("\n\n");
+fn write_python_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()));
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_python_json(item, out);
             }
-            system_prompt.push_str(&msg.content);
-            first_sp = false;
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned()));
+                out.push_str(": ");
+                write_python_json(v, out);
+            }
+            out.push('}');
         }
     }
+}
 
-    if !options.tools.is_empty() {
-        let mut schemas = String::new();
-        for tool in &options.tools {
-            if tool.tool_type == "function" {
-                let s = serde_json::to_string(&tool.function).unwrap_or_else(|_| "{}".to_owned());
-                schemas.push_str(&s);
-                schemas.push('\n');
+// ---------------------------------------------------------------------------
+// Internal Upstream-Parity V4.1 Pipeline (`encoding.py`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+    LatestReminder,
+}
+
+#[derive(Debug, Clone)]
+enum WireBlock {
+    Text(String),
+    Image,
+    ToolResult {
+        tool_use_id: String,
+        content: WireToolResultContent,
+    },
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone)]
+enum WireToolResultContent {
+    Text(String),
+    Blocks(Vec<WireBlock>),
+}
+
+#[derive(Debug, Clone)]
+struct WireToolCall {
+    id: String,
+    namespace: Option<String>,
+    name: String,
+    arguments: Value,
+}
+
+#[derive(Debug, Clone)]
+struct WireMessage {
+    role: WireRole,
+    content: String,
+    content_blocks: Option<Vec<WireBlock>>,
+    reasoning_content: Option<String>,
+    tools: Vec<Value>,
+    response_format: Option<Value>,
+    tool_calls: Vec<WireToolCall>,
+    tool_call_id: Option<String>,
+    task: Option<String>,
+    wo_eos: bool,
+}
+
+fn validate_no_image_placeholder(text: &str, field: &str) -> Result<(), EncodingError> {
+    if text.contains(IMAGE_PLACEHOLDER) {
+        return Err(EncodingError::InvalidInput(format!(
+            "{field} contains reserved image placeholder '{IMAGE_PLACEHOLDER}'"
+        )));
+    }
+    Ok(())
+}
+
+fn split_tool_name(
+    name: &str,
+    explicit_ns: Option<&str>,
+) -> Result<(Option<String>, String), EncodingError> {
+    let (ns, bare) = if let Some((prefix, rest)) = name.split_once("::") {
+        if let Some(ens) = explicit_ns {
+            if ens != prefix {
+                return Err(EncodingError::InvalidInput(format!(
+                    "conflicting tool namespaces: '{ens}' != '{prefix}'"
+                )));
             }
         }
-        if !system_prompt.is_empty() {
-            system_prompt.push_str("\n\n");
+        (Some(prefix.to_owned()), rest.to_owned())
+    } else {
+        (explicit_ns.map(str::to_owned), name.to_owned())
+    };
+    if bare.contains("::") {
+        return Err(EncodingError::InvalidInput(format!(
+            "tool name must not contain '::': '{bare}'"
+        )));
+    }
+    if let Some(ref ns_str) = ns {
+        if ns_str.contains("::") {
+            return Err(EncodingError::InvalidInput(format!(
+                "tool namespace must not contain '::': '{ns_str}'"
+            )));
         }
-        system_prompt.push_str(TOOLS_HEADER);
-        system_prompt.push_str(&schemas);
-        system_prompt.push_str(TOOLS_FOOTER);
+    }
+    Ok((ns, bare))
+}
+
+fn tool_name_for_encoding(name: &str, namespace: Option<&str>) -> Result<String, EncodingError> {
+    let (ns, bare) = split_tool_name(name, namespace)?;
+    Ok(match ns {
+        Some(prefix) if !prefix.is_empty() => format!("{prefix}::{bare}"),
+        _ => bare,
+    })
+}
+
+fn normalize_tool_for_encoding(tool: &Value) -> Result<Option<Value>, EncodingError> {
+    let Some(obj) = tool.as_object() else {
+        return Err(EncodingError::InvalidInput(
+            "tool schema entry must be a JSON object".to_owned(),
+        ));
+    };
+    if let Some(t) = obj.get("type").and_then(Value::as_str) {
+        if t != "function" {
+            return Ok(None);
+        }
+    }
+    let Some(func_val) = obj.get("function") else {
+        return Err(EncodingError::InvalidInput(
+            "tool schema entry missing 'function' object".to_owned(),
+        ));
+    };
+    let Some(mut func) = func_val.as_object().cloned() else {
+        return Err(EncodingError::InvalidInput(
+            "tool 'function' field must be a JSON object".to_owned(),
+        ));
+    };
+    if let Some(ns) = obj.get("namespace") {
+        if !ns.is_null() {
+            func.insert("namespace".to_owned(), ns.clone());
+        }
+    }
+    let raw_name = func
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| EncodingError::InvalidInput("tool function missing string 'name'".into()))?
+        .to_owned();
+    let ns_val = func.shift_remove("namespace");
+    let ns_name = match &ns_val {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Object(m)) => m.get("name").and_then(Value::as_str),
+        _ => None,
+    };
+    let encoded_name = tool_name_for_encoding(&raw_name, ns_name)?;
+    func.insert("name".to_owned(), Value::String(encoded_name));
+
+    if let Some(Value::Object(ns_obj)) = ns_val {
+        if let Some(ns_desc) = ns_obj.get("description").and_then(Value::as_str) {
+            if !ns_desc.is_empty() {
+                let existing = func
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let combined = format!("{ns_desc}\n{existing}");
+                func.insert("description".to_owned(), Value::String(combined));
+            }
+        }
     }
 
-    if let Some(schema) = &options.response_format {
-        if !system_prompt.is_empty() {
-            system_prompt.push_str("\n\n");
+    Ok(Some(Value::Object(func)))
+}
+
+fn render_tools_block(tools: &[Value]) -> Result<String, EncodingError> {
+    let mut schemas = Vec::new();
+    for tool in tools {
+        if let Some(norm) = normalize_tool_for_encoding(tool)? {
+            schemas.push(to_python_json(&norm));
         }
-        system_prompt.push_str(RESPONSE_FORMAT_HEADER);
-        system_prompt.push_str(&serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_owned()));
+    }
+    let mut out = String::new();
+    out.push_str(TOOLS_HEADER);
+    out.push_str(&schemas.join("\n"));
+    out.push_str(TOOLS_FOOTER);
+    Ok(out)
+}
+
+fn parse_wire_blocks(items: &[Value]) -> Result<Vec<WireBlock>, EncodingError> {
+    let mut blocks = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(EncodingError::InvalidInput(
+                "content block must be a JSON object".to_owned(),
+            ));
+        };
+        let block_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match block_type {
+            "text" => {
+                let text = obj.get("text").and_then(Value::as_str).unwrap_or("");
+                validate_no_image_placeholder(text, "text block")?;
+                blocks.push(WireBlock::Text(text.to_owned()));
+            }
+            "image" | "image_url" => {
+                let has_source = if block_type == "image_url" {
+                    match obj.get("image_url") {
+                        Some(Value::String(s)) => !s.is_empty(),
+                        Some(Value::Object(m)) => m
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| !u.is_empty()),
+                        _ => false,
+                    }
+                } else {
+                    ["source", "url", "data"]
+                        .iter()
+                        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null() && v != ""))
+                };
+                if !has_source {
+                    return Err(EncodingError::InvalidInput(
+                        "image block does not contain a valid source".to_owned(),
+                    ));
+                }
+                blocks.push(WireBlock::Image);
+            }
+            "tool_result" => {
+                let tool_use_id = obj
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let content = match obj.get("content") {
+                    Some(Value::Array(arr)) => {
+                        WireToolResultContent::Blocks(parse_wire_blocks(arr)?)
+                    }
+                    Some(Value::String(s)) => WireToolResultContent::Text(s.clone()),
+                    _ => WireToolResultContent::Text(String::new()),
+                };
+                blocks.push(WireBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                });
+            }
+            other => blocks.push(WireBlock::Unsupported(other.to_owned())),
+        }
+    }
+    Ok(blocks)
+}
+
+fn replace_image_blocks(blocks: Vec<WireBlock>) -> Vec<WireBlock> {
+    blocks
+        .into_iter()
+        .map(|block| match block {
+            WireBlock::Image => WireBlock::Text(IMAGE_PLACEHOLDER.to_owned()),
+            WireBlock::ToolResult {
+                tool_use_id,
+                content: WireToolResultContent::Blocks(nested),
+            } => WireBlock::ToolResult {
+                tool_use_id,
+                content: WireToolResultContent::Blocks(replace_image_blocks(nested)),
+            },
+            other => other,
+        })
+        .collect()
+}
+
+fn merge_tool_messages(messages: Vec<WireMessage>) -> Vec<WireMessage> {
+    let mut merged: Vec<WireMessage> = Vec::with_capacity(messages.len());
+    for mut msg in messages {
+        match msg.role {
+            WireRole::Tool => {
+                let content = if let Some(blocks) = msg.content_blocks.take() {
+                    if msg.content.is_empty() {
+                        WireToolResultContent::Blocks(blocks)
+                    } else {
+                        WireToolResultContent::Text(msg.content)
+                    }
+                } else {
+                    WireToolResultContent::Text(msg.content)
+                };
+                let tool_block = WireBlock::ToolResult {
+                    tool_use_id: msg.tool_call_id.unwrap_or_default(),
+                    content,
+                };
+                if let Some(prev) = merged.last_mut() {
+                    if prev.role == WireRole::User {
+                        if let Some(ref mut prev_blocks) = prev.content_blocks {
+                            prev_blocks.push(tool_block);
+                            continue;
+                        }
+                    }
+                }
+                merged.push(WireMessage {
+                    role: WireRole::User,
+                    content: String::new(),
+                    content_blocks: Some(vec![tool_block]),
+                    reasoning_content: None,
+                    tools: Vec::new(),
+                    response_format: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    task: None,
+                    wo_eos: false,
+                });
+            }
+            WireRole::User => {
+                let blocks = msg
+                    .content_blocks
+                    .take()
+                    .unwrap_or_else(|| vec![WireBlock::Text(msg.content.clone())]);
+                if let Some(prev) = merged.last_mut() {
+                    if prev.role == WireRole::User && prev.task.is_none() {
+                        if let Some(ref mut prev_blocks) = prev.content_blocks {
+                            prev_blocks.extend(blocks);
+                            continue;
+                        }
+                    }
+                }
+                msg.content_blocks = Some(blocks);
+                merged.push(msg);
+            }
+            _ => merged.push(msg),
+        }
+    }
+    merged
+}
+
+fn sort_wire_tool_results(messages: &mut [WireMessage]) {
+    let mut last_tool_call_order: HashMap<String, usize> = HashMap::new();
+    for msg in messages.iter_mut() {
+        if msg.role == WireRole::Assistant && !msg.tool_calls.is_empty() {
+            last_tool_call_order.clear();
+            for (idx, tc) in msg.tool_calls.iter().enumerate() {
+                if !tc.id.is_empty() {
+                    last_tool_call_order.insert(tc.id.clone(), idx);
+                }
+            }
+        } else if msg.role == WireRole::User {
+            if let Some(ref mut blocks) = msg.content_blocks {
+                let tool_indices: Vec<usize> = blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| matches!(b, WireBlock::ToolResult { .. }).then_some(i))
+                    .collect();
+                if tool_indices.len() > 1 && !last_tool_call_order.is_empty() {
+                    let mut tool_blocks: Vec<WireBlock> =
+                        tool_indices.iter().map(|&i| blocks[i].clone()).collect();
+                    tool_blocks.sort_by_key(|b| match b {
+                        WireBlock::ToolResult { tool_use_id, .. } => {
+                            last_tool_call_order.get(tool_use_id).copied().unwrap_or(0)
+                        }
+                        _ => 0,
+                    });
+                    for (&pos, sorted) in tool_indices.iter().zip(tool_blocks) {
+                        blocks[pos] = sorted;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_last_user_index(messages: &[WireMessage]) -> isize {
+    for idx in (0..messages.len()).rev() {
+        let msg = &messages[idx];
+        if msg.role == WireRole::User || (msg.role == WireRole::System && idx > 0) {
+            if let Some(ref blocks) = msg.content_blocks {
+                if !blocks.is_empty()
+                    && !blocks
+                        .iter()
+                        .any(|b| matches!(b, WireBlock::Text(_) | WireBlock::Image))
+                {
+                    continue;
+                }
+            }
+            return idx as isize;
+        }
+    }
+    -1
+}
+
+fn format_wire_tool_call(
+    out: &mut String,
+    tc: &WireToolCall,
+    strict_args: bool,
+) -> Result<(), EncodingError> {
+    let encoded_name = tool_name_for_encoding(&tc.name, tc.namespace.as_deref())?;
+    out.push_str(INVOKE_OPEN_PREFIX);
+    out.push_str(&encoded_name);
+    out.push_str("\">\n");
+
+    let mut args_val = match &tc.arguments {
+        Value::String(s) if s.trim().is_empty() => Value::Object(serde_json::Map::new()),
+        Value::Null => Value::Object(serde_json::Map::new()),
+        other => other.clone(),
+    };
+    if !args_val.is_object() {
+        for _ in 0..2 {
+            if let Value::String(s) = &args_val {
+                match serde_json::from_str::<Value>(s) {
+                    Ok(parsed) => args_val = parsed,
+                    Err(err) => {
+                        if strict_args {
+                            return Err(EncodingError::InvalidToolArguments {
+                                tool_name: tc.name.clone(),
+                                reason: err.to_string(),
+                            });
+                        }
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
     }
 
-    // Reasoning-strip boundary: latest `user` or `developer` turn (NOT `tool`!),
-    // so assistant tool-calling turns within the active user turn keep reasoning,
-    // while prior tool-free assistant turns before the latest user message drop it.
-    let last_user_idx: isize = adjusted
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| matches!(m.role, ChatRole::User | ChatRole::Developer))
-        .map(|(idx, _)| idx as isize)
-        .next_back()
-        .unwrap_or(-1);
+    let obj = if let Some(map) = args_val.as_object() {
+        map.clone()
+    } else if strict_args {
+        return Err(EncodingError::InvalidToolArguments {
+            tool_name: tc.name.clone(),
+            reason: "tool call arguments must be a JSON object".to_owned(),
+        });
+    } else {
+        let mut fallback = serde_json::Map::new();
+        fallback.insert("arguments".to_owned(), tc.arguments.clone());
+        fallback
+    };
 
-    let thinking = options.reasoning_effort.is_thinking_enabled();
+    let mut first = true;
+    for (key, val) in &obj {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(PARAM_OPEN_PREFIX);
+        out.push_str(key);
+        if let Some(s) = val.as_str() {
+            out.push_str("\" string=\"true\">");
+            out.push_str(s);
+        } else {
+            out.push_str("\" string=\"false\">");
+            out.push_str(&to_python_json(val));
+        }
+        out.push_str(PARAM_CLOSE);
+    }
+    out.push('\n');
+    out.push_str(INVOKE_CLOSE);
+    Ok(())
+}
+
+fn render_wire_messages(
+    raw_messages: Vec<WireMessage>,
+    reasoning_effort: ReasoningEffort,
+    add_bos: bool,
+    add_generation_prompt: bool,
+    drop_thinking: bool,
+    strict_tool_args: bool,
+) -> Result<String, EncodingError> {
+    let mut messages = merge_tool_messages(raw_messages);
+    sort_wire_tool_results(&mut messages);
+    for msg in &mut messages {
+        if let Some(blocks) = msg.content_blocks.take() {
+            msg.content_blocks = Some(replace_image_blocks(blocks));
+        }
+    }
+
+    let thinking = reasoning_effort.is_thinking_enabled();
+    let effective_drop_thinking = drop_thinking && !messages.iter().any(|m| !m.tools.is_empty());
+
+    let last_user_idx = find_last_user_index(&messages);
+    if thinking && effective_drop_thinking {
+        for (idx, msg) in messages.iter_mut().enumerate() {
+            if msg.role == WireRole::Assistant && (idx as isize) < last_user_idx {
+                msg.reasoning_content = None;
+            }
+        }
+    }
 
     let mut out = String::new();
-    if options.add_bos {
+    if add_bos {
         out.push_str(BOS_TOKEN);
     }
-    out.push_str(&system_prompt);
 
-    let mut in_user = false;
-    for (idx, msg) in adjusted.iter().enumerate() {
+    for (idx, msg) in messages.iter().enumerate() {
+        let reasoning_effort_prompt = if idx == 0 {
+            reasoning_effort.effort_directive()
+        } else {
+            None
+        };
+        if idx == 0 && (reasoning_effort_prompt.is_some() || msg.role == WireRole::System) {
+            out.push_str(SYSTEM_TOKEN);
+        }
+        if let Some(ref directive) = reasoning_effort_prompt {
+            out.push_str(directive);
+        }
+
         match msg.role {
-            ChatRole::System => {}
-            ChatRole::User | ChatRole::Developer => {
-                if in_user {
-                    out.push_str("\n\n");
-                } else {
-                    out.push_str(USER_TOKEN);
-                    in_user = true;
+            WireRole::System => {
+                if idx > 0 {
+                    out.push_str(SYSTEM_TOKEN);
                 }
                 out.push_str(&msg.content);
-            }
-            ChatRole::Tool => {
-                if in_user {
+                if !msg.tools.is_empty() {
                     out.push_str("\n\n");
-                } else {
-                    out.push_str(USER_TOKEN);
-                    in_user = true;
+                    out.push_str(&render_tools_block(&msg.tools)?);
                 }
-                out.push_str(TOOL_RESULT_OPEN);
-                out.push_str(&msg.content);
-                out.push_str(TOOL_RESULT_CLOSE);
+                if let Some(ref schema) = msg.response_format {
+                    out.push_str("\n\n");
+                    out.push_str(RESPONSE_FORMAT_HEADER);
+                    out.push_str(&to_python_json(schema));
+                }
             }
-            ChatRole::Assistant => {
-                in_user = false;
-                out.push_str(ASSISTANT_TOKEN);
-                let after_last_user = (idx as isize) > last_user_idx;
-                let keep_reasoning = thinking && (!options.drop_thinking || after_last_user);
-                if keep_reasoning {
-                    out.push_str(THINK_START_TOKEN);
-                    if let Some(rc) = &msg.reasoning_content {
+            WireRole::User => {
+                out.push_str(USER_TOKEN);
+                if let Some(ref blocks) = msg.content_blocks {
+                    for (b_idx, block) in blocks.iter().enumerate() {
+                        if b_idx > 0 {
+                            out.push_str("\n\n");
+                        }
+                        match block {
+                            WireBlock::Text(text) => out.push_str(text),
+                            WireBlock::Image => out.push_str(IMAGE_PLACEHOLDER),
+                            WireBlock::ToolResult { content, .. } => {
+                                out.push_str(TOOL_RESULT_OPEN);
+                                match content {
+                                    WireToolResultContent::Text(s) => out.push_str(s),
+                                    WireToolResultContent::Blocks(nested) => {
+                                        for (n_idx, nb) in nested.iter().enumerate() {
+                                            if n_idx > 0 {
+                                                out.push_str("\n\n");
+                                            }
+                                            match nb {
+                                                WireBlock::Text(t) => out.push_str(t),
+                                                WireBlock::Image => {
+                                                    out.push_str(IMAGE_PLACEHOLDER);
+                                                }
+                                                WireBlock::Unsupported(kind) => {
+                                                    out.push_str(&format!("[Unsupported {kind}]"));
+                                                }
+                                                WireBlock::ToolResult { .. } => {
+                                                    out.push_str("[Unsupported tool_result]");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                out.push_str(TOOL_RESULT_CLOSE);
+                            }
+                            WireBlock::Unsupported(kind) => {
+                                out.push_str(&format!("[Unsupported {kind}]"));
+                            }
+                        }
+                    }
+                } else {
+                    out.push_str(&msg.content);
+                }
+            }
+            WireRole::LatestReminder => {
+                out.push_str(LATEST_REMINDER_TOKEN);
+                out.push_str(&msg.content);
+            }
+            WireRole::Assistant => {
+                let prev_has_task = idx > 0 && messages[idx - 1].task.is_some();
+                if thinking
+                    && !prev_has_task
+                    && (!effective_drop_thinking || (idx as isize) > last_user_idx)
+                {
+                    if let Some(ref rc) = msg.reasoning_content {
                         out.push_str(rc);
                     }
-                    out.push_str(THINK_END_TOKEN);
-                } else {
                     out.push_str(THINK_END_TOKEN);
                 }
                 out.push_str(&msg.content);
@@ -587,85 +1052,351 @@ pub fn encode_chat_prompt(
                     out.push_str("\n\n");
                     out.push_str(TOOL_CALLS_OPEN);
                     out.push('\n');
-                    for tc in &msg.tool_calls {
-                        format_tool_call(&mut out, tc)?;
+                    for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                        if tc_idx > 0 {
+                            out.push('\n');
+                        }
+                        format_wire_tool_call(&mut out, tc, strict_tool_args)?;
                     }
+                    out.push('\n');
                     out.push_str(TOOL_CALLS_CLOSE);
                 }
-                out.push_str(EOS_TOKEN);
+                if !msg.wo_eos {
+                    out.push_str(EOS_TOKEN);
+                }
+            }
+            WireRole::Tool => {
+                unreachable!("tool messages are merged before rendering");
+            }
+        }
+
+        // Transition tokens appended after this message based on what follows.
+        let is_last = idx + 1 == messages.len();
+        if is_last && !add_generation_prompt {
+            continue;
+        }
+        if !is_last
+            && !matches!(
+                messages[idx + 1].role,
+                WireRole::Assistant | WireRole::LatestReminder
+            )
+        {
+            continue;
+        }
+
+        if let Some(ref task) = msg.task {
+            let task_sp = task_special_token(task).ok_or_else(|| {
+                EncodingError::InvalidInput(format!("invalid DeepSeek-V4.1 task '{task}'"))
+            })?;
+            if task != "action" {
+                out.push_str(task_sp);
+            } else {
+                out.push_str(ASSISTANT_TOKEN);
+                if thinking {
+                    out.push_str(THINK_START_TOKEN);
+                } else {
+                    out.push_str(THINK_END_TOKEN);
+                }
+                out.push_str(task_sp);
+            }
+        } else if msg.role == WireRole::User || (msg.role == WireRole::System && idx > 0) {
+            out.push_str(ASSISTANT_TOKEN);
+            if thinking && (!effective_drop_thinking || (idx as isize) >= last_user_idx) {
+                out.push_str(THINK_START_TOKEN);
+            } else {
+                out.push_str(THINK_END_TOKEN);
             }
         }
     }
 
-    if options.add_generation_prompt {
-        if let Some(directive) = options.reasoning_effort.effort_directive() {
-            out.push_str(&directive);
+    Ok(out)
+}
+
+/// Encode messages into the authoritative DeepSeek-V4.1 prompt wire format.
+pub fn encode_chat_prompt(
+    messages: &[ChatMessage],
+    options: &EncodePromptOptions,
+) -> Result<EncodedPrompt, EncodingError> {
+    let mut wire_messages = Vec::with_capacity(messages.len() + 1);
+    for msg in messages {
+        validate_no_image_placeholder(&msg.content, "message content")?;
+        if let Some(ref rc) = msg.reasoning_content {
+            validate_no_image_placeholder(rc, "reasoning_content")?;
         }
-        out.push_str(ASSISTANT_TOKEN);
-        if thinking {
-            out.push_str(THINK_START_TOKEN);
+        let role = match msg.role {
+            ChatRole::System => WireRole::System,
+            ChatRole::User | ChatRole::Developer => WireRole::User,
+            ChatRole::Assistant => WireRole::Assistant,
+            ChatRole::Tool => WireRole::Tool,
+        };
+        let tool_calls = msg
+            .tool_calls
+            .iter()
+            .map(|tc| WireToolCall {
+                id: tc.id.clone(),
+                namespace: tc.namespace.clone(),
+                name: tc.function.name.clone(),
+                arguments: tc.function.arguments.clone(),
+            })
+            .collect();
+        wire_messages.push(WireMessage {
+            role,
+            content: msg.content.clone(),
+            content_blocks: None,
+            reasoning_content: msg.reasoning_content.clone(),
+            tools: Vec::new(),
+            response_format: None,
+            tool_calls,
+            tool_call_id: msg.tool_call_id.clone(),
+            task: None,
+            wo_eos: false,
+        });
+    }
+
+    let tool_values: Vec<Value> = options
+        .tools
+        .iter()
+        .map(|t| {
+            let mut m = serde_json::Map::new();
+            m.insert("type".to_owned(), Value::String(t.tool_type.clone()));
+            m.insert("function".to_owned(), t.function.clone());
+            Value::Object(m)
+        })
+        .collect();
+
+    if !tool_values.is_empty() || options.response_format.is_some() {
+        if wire_messages
+            .first()
+            .is_some_and(|m| m.role == WireRole::System)
+        {
+            wire_messages[0].tools = tool_values;
+            wire_messages[0].response_format = options.response_format.clone();
         } else {
-            out.push_str(THINK_END_TOKEN);
+            wire_messages.insert(
+                0,
+                WireMessage {
+                    role: WireRole::System,
+                    content: String::new(),
+                    content_blocks: None,
+                    reasoning_content: None,
+                    tools: tool_values,
+                    response_format: options.response_format.clone(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    task: None,
+                    wo_eos: false,
+                },
+            );
         }
     }
 
+    let prompt = render_wire_messages(
+        wire_messages,
+        options.reasoning_effort,
+        options.add_bos,
+        options.add_generation_prompt,
+        options.drop_thinking,
+        true,
+    )?;
+
     Ok(EncodedPrompt {
-        prompt: out,
+        prompt,
         reasoning_effort: options.reasoning_effort,
         request_starts_in_thinking: options.request_starts_in_thinking(),
     })
 }
 
-fn format_tool_call(out: &mut String, tc: &ChatToolCall) -> Result<(), EncodingError> {
-    out.push_str(INVOKE_OPEN_PREFIX);
-    if let Some(ns) = &tc.namespace {
-        if !ns.is_empty() {
-            out.push_str(ns);
-            out.push_str("::");
+fn parse_wire_message_json(val: &Value) -> Result<WireMessage, EncodingError> {
+    let Some(obj) = val.as_object() else {
+        return Err(EncodingError::InvalidInput(
+            "message entry must be a JSON object".to_owned(),
+        ));
+    };
+    let role_str = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .ok_or_else(|| EncodingError::InvalidInput("message missing string 'role'".to_owned()))?;
+    let role = match role_str {
+        "system" => WireRole::System,
+        "user" | "developer" => WireRole::User,
+        "assistant" => WireRole::Assistant,
+        "tool" => WireRole::Tool,
+        "latest_reminder" => WireRole::LatestReminder,
+        other => {
+            return Err(EncodingError::InvalidInput(format!(
+                "unsupported role '{other}'"
+            )));
         }
-    }
-    out.push_str(&tc.function.name);
-    out.push_str("\">\n");
-
-    let args_val = match &tc.function.arguments {
-        Value::String(s) if s.trim().is_empty() => Value::Object(serde_json::Map::new()),
-        Value::String(s) => {
-            serde_json::from_str::<Value>(s).map_err(|err| EncodingError::InvalidToolArguments {
-                tool_name: tc.function.name.clone(),
-                reason: err.to_string(),
-            })?
-        }
-        Value::Null => Value::Object(serde_json::Map::new()),
-        other => other.clone(),
     };
 
-    let obj = args_val
-        .as_object()
-        .ok_or_else(|| EncodingError::InvalidToolArguments {
-            tool_name: tc.function.name.clone(),
-            reason: "tool call arguments must be a JSON object".to_owned(),
-        })?;
-
-    if obj.is_empty() {
-        out.push('\n');
-    } else {
-        for (key, val) in obj {
-            out.push_str(PARAM_OPEN_PREFIX);
-            out.push_str(key);
-            if let Some(s) = val.as_str() {
-                out.push_str("\" string=\"true\">");
-                out.push_str(s);
-            } else {
-                out.push_str("\" string=\"false\">");
-                out.push_str(&serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned()));
-            }
-            out.push_str(PARAM_CLOSE);
-            out.push('\n');
+    let mut content = String::new();
+    let mut content_blocks = None;
+    match obj.get("content") {
+        Some(Value::String(s)) => {
+            validate_no_image_placeholder(s, "message content")?;
+            content = s.clone();
+        }
+        Some(Value::Array(arr)) => {
+            content_blocks = Some(parse_wire_blocks(arr)?);
+        }
+        Some(Value::Null) | None => {}
+        Some(other) => {
+            return Err(EncodingError::InvalidInput(format!(
+                "unsupported message content type: {other}"
+            )));
         }
     }
-    out.push_str(INVOKE_CLOSE);
-    out.push('\n');
-    Ok(())
+    if let Some(Value::Array(arr)) = obj.get("content_blocks") {
+        content_blocks = Some(parse_wire_blocks(arr)?);
+    }
+
+    let reasoning_content = obj
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(ref rc) = reasoning_content {
+        validate_no_image_placeholder(rc, "reasoning_content")?;
+    }
+
+    let tools = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let response_format = obj.get("response_format").filter(|v| !v.is_null()).cloned();
+
+    let mut tool_calls = Vec::new();
+    if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
+        for tc in tcs {
+            let Some(tc_obj) = tc.as_object() else {
+                return Err(EncodingError::InvalidInput(
+                    "tool_calls entry must be a JSON object".to_owned(),
+                ));
+            };
+            let Some(func_obj) = tc_obj.get("function").and_then(Value::as_object) else {
+                return Err(EncodingError::InvalidInput(
+                    "tool_calls entry missing 'function' object".to_owned(),
+                ));
+            };
+            let name = func_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    EncodingError::InvalidInput("tool_call function missing string 'name'".into())
+                })?
+                .to_owned();
+            let id = tc_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| func_obj.get("id").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            let namespace = tc_obj
+                .get("namespace")
+                .and_then(Value::as_str)
+                .or_else(|| func_obj.get("namespace").and_then(Value::as_str))
+                .map(str::to_owned);
+            let arguments = func_obj.get("arguments").cloned().unwrap_or(Value::Null);
+            tool_calls.push(WireToolCall {
+                id,
+                namespace,
+                name,
+                arguments,
+            });
+        }
+    }
+
+    let tool_call_id = obj
+        .get("tool_call_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let task = obj.get("task").and_then(Value::as_str).map(str::to_owned);
+    let wo_eos = obj.get("wo_eos").and_then(Value::as_bool).unwrap_or(false);
+
+    Ok(WireMessage {
+        role,
+        content,
+        content_blocks,
+        reasoning_content,
+        tools,
+        response_format,
+        tool_calls,
+        tool_call_id,
+        task,
+        wo_eos,
+    })
+}
+
+/// Encode an upstream `encoding/tests/test_input_*.json` case value
+/// (either a bare JSON array of messages or a `{thinking_mode, reasoning_effort,
+/// tools, messages}` object) using the exact `encoding.py` `load_cases` +
+/// `encode_case` contract.
+pub fn encode_case_json(
+    case_json: &Value,
+    default_thinking: bool,
+) -> Result<EncodedPrompt, EncodingError> {
+    let (messages_arr, top_tools, thinking_mode_str, effort_val) = match case_json {
+        Value::Array(arr) => (arr.as_slice(), None, None, None),
+        Value::Object(obj) => {
+            let msgs = obj
+                .get("messages")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    EncodingError::InvalidInput("case object missing 'messages' array".to_owned())
+                })?;
+            let tools = obj.get("tools").and_then(Value::as_array).cloned();
+            let mode = obj.get("thinking_mode").and_then(Value::as_str);
+            let effort = obj.get("reasoning_effort").filter(|v| !v.is_null());
+            (msgs.as_slice(), tools, mode, effort)
+        }
+        _ => {
+            return Err(EncodingError::InvalidInput(
+                "case JSON must be a message array or case object".to_owned(),
+            ));
+        }
+    };
+
+    let thinking = match thinking_mode_str {
+        Some("thinking") => true,
+        Some("chat") => false,
+        Some(other) => {
+            return Err(EncodingError::InvalidInput(format!(
+                "invalid thinking_mode '{other}'"
+            )));
+        }
+        None => default_thinking,
+    };
+
+    let reasoning_effort = if thinking {
+        match effort_val {
+            Some(v) => parse_reasoning_effort_json(v)?,
+            None => ReasoningEffort::default_enabled(),
+        }
+    } else {
+        ReasoningEffort::Disabled
+    };
+
+    let mut wire_messages = Vec::with_capacity(messages_arr.len());
+    for msg_val in messages_arr {
+        wire_messages.push(parse_wire_message_json(msg_val)?);
+    }
+    if let Some(tools) = top_tools {
+        if wire_messages.is_empty() {
+            return Err(EncodingError::InvalidInput(
+                "a case with tools must contain at least one message".to_owned(),
+            ));
+        }
+        wire_messages[0].tools = tools;
+    }
+
+    let prompt = render_wire_messages(wire_messages, reasoning_effort, true, true, true, false)?;
+    let request_starts_in_thinking = prompt.ends_with(THINK_START_TOKEN);
+
+    Ok(EncodedPrompt {
+        prompt,
+        reasoning_effort,
+        request_starts_in_thinking,
+    })
 }
 
 #[cfg(test)]
@@ -795,9 +1526,11 @@ mod tests {
         let opts = EncodePromptOptions::default();
         let encoded = encode_chat_prompt(&msgs, &opts).unwrap();
         assert!(encoded.request_starts_in_thinking);
-        assert!(encoded
-            .prompt
-            .starts_with("<｜begin▁of▁sentence｜>You are helpful."));
+        assert!(encoded.prompt.starts_with(
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 \
+             (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
+             You are helpful."
+        ));
         assert!(
             encoded.prompt.contains(
                 "<｜Assistant｜></think>The capital of France is Paris.<｜end▁of▁sentence｜>"
@@ -808,15 +1541,20 @@ mod tests {
         assert!(!encoded.prompt.contains("Old turn thinking"));
         assert!(encoded
             .prompt
-            .ends_with("<｜User｜>And Germany?<｜effort=75｜><｜Assistant｜><think>"));
+            .ends_with("<｜User｜>And Germany?<｜Assistant｜><think>"));
 
-        // Thinking disabled ends with bare `</think>` and sets `request_starts_in_thinking = false`.
+        // Thinking disabled ends with bare `</think>`, emits no Reasoning Effort header,
+        // and sets `request_starts_in_thinking = false`.
         let opts_off = EncodePromptOptions {
             reasoning_effort: ReasoningEffort::Disabled,
             ..Default::default()
         };
         let encoded_off = encode_chat_prompt(&msgs, &opts_off).unwrap();
         assert!(!encoded_off.request_starts_in_thinking);
+        assert!(!encoded_off.prompt.contains("Reasoning Effort:"));
+        assert!(encoded_off
+            .prompt
+            .starts_with("<｜begin▁of▁sentence｜><｜System｜>You are helpful."));
         assert!(encoded_off
             .prompt
             .ends_with("<｜User｜>And Germany?<｜Assistant｜></think>"));
@@ -864,6 +1602,10 @@ mod tests {
         let encoded = encode_chat_prompt(&msgs, &opts).unwrap();
         assert!(encoded.request_starts_in_thinking);
 
+        assert!(encoded.prompt.starts_with(
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 80 \
+             (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        ));
         // In-turn tool-calling assistant reasoning MUST be preserved (after last user message).
         assert!(encoded
             .prompt
@@ -884,8 +1626,57 @@ mod tests {
         assert!(encoded.prompt.contains(
             "<｜User｜><tool_result>16:00 JST</tool_result>\n\n<tool_result>Sunny 22C</tool_result>"
         ));
-        assert!(encoded
-            .prompt
-            .ends_with("<｜effort=80｜><｜Assistant｜><think>"));
+        assert!(encoded.prompt.ends_with("<｜Assistant｜><think>"));
+    }
+
+    #[test]
+    fn matches_all_five_upstream_encoding_vectors_character_for_character() {
+        let cases: [(&str, &str, &str, bool); 5] = [
+            (
+                "test_input_1",
+                include_str!("../tests/data/encoding/test_input_1.json"),
+                include_str!("../tests/data/encoding/test_output_1.txt"),
+                false,
+            ),
+            (
+                "test_input_2",
+                include_str!("../tests/data/encoding/test_input_2.json"),
+                include_str!("../tests/data/encoding/test_output_2.txt"),
+                false,
+            ),
+            (
+                "test_input_3",
+                include_str!("../tests/data/encoding/test_input_3.json"),
+                include_str!("../tests/data/encoding/test_output_3.txt"),
+                false,
+            ),
+            (
+                "test_input_4",
+                include_str!("../tests/data/encoding/test_input_4.json"),
+                include_str!("../tests/data/encoding/test_output_4.txt"),
+                false,
+            ),
+            (
+                "test_input_5",
+                include_str!("../tests/data/encoding/test_input_5.json"),
+                include_str!("../tests/data/encoding/test_output_5.txt"),
+                true,
+            ),
+        ];
+
+        for (name, input_raw, expected_output, expect_thinking_entry) in cases {
+            let parsed: Value = serde_json::from_str(input_raw)
+                .unwrap_or_else(|e| panic!("{name}: invalid JSON: {e}"));
+            let encoded = encode_case_json(&parsed, false)
+                .unwrap_or_else(|e| panic!("{name}: encode_case_json failed: {e}"));
+            assert_eq!(
+                encoded.prompt, expected_output,
+                "{name}: encoded prompt diverged from upstream test_output"
+            );
+            assert_eq!(
+                encoded.request_starts_in_thinking, expect_thinking_entry,
+                "{name}: unexpected request_starts_in_thinking"
+            );
+        }
     }
 }

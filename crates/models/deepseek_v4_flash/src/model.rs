@@ -72,6 +72,106 @@ pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 128;
 /// Default maximum tokens sized into the reusable GPU forward scratch pool.
 pub const DEFAULT_MAX_BATCH_TOKENS: usize = 128;
 
+/// Default chunk size for [`DeepSeekV4FlashModel::eval_ppl`] keeping full-vocabulary
+/// FP32 logit scratch bounded while amortizing MoE/dense weight bandwidth.
+pub const DEFAULT_EVAL_PPL_CHUNK_TOKENS: usize = 128;
+
+/// Teacher-forced negative log-likelihood and perplexity summary (`genie eval-ppl`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerplexityReport {
+    pub total_nll: f64,
+    pub token_count: usize,
+    pub mean_nll: f64,
+    pub perplexity: f64,
+}
+
+fn row_nll_f64(row: &[f32], target: usize) -> Result<f64, DeepSeekV4ModelError> {
+    if row.is_empty() {
+        return Err(DeepSeekV4ModelError::InvalidInput(
+            "eval_ppl logit row must be non-empty".to_owned(),
+        ));
+    }
+    if target >= row.len() {
+        return Err(DeepSeekV4ModelError::InvalidInput(format!(
+            "eval_ppl target token {target} >= vocab_size {}",
+            row.len()
+        )));
+    }
+    let mut max_logit = f64::NEG_INFINITY;
+    for (idx, &val) in row.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(DeepSeekV4ModelError::InvalidInput(format!(
+                "eval_ppl encountered non-finite logit {val} at vocab index {idx}"
+            )));
+        }
+        let v = f64::from(val);
+        if v > max_logit {
+            max_logit = v;
+        }
+    }
+    let sum_exp: f64 = row
+        .iter()
+        .map(|&val| (f64::from(val) - max_logit).exp())
+        .sum();
+    let log_sum_exp = max_logit + sum_exp.ln();
+    let nll = log_sum_exp - f64::from(row[target]);
+    if !nll.is_finite() {
+        return Err(DeepSeekV4ModelError::InvalidInput(format!(
+            "eval_ppl produced non-finite NLL {nll} for target token {target}"
+        )));
+    }
+    Ok(nll)
+}
+
+fn chunk_nll_sum_f64(
+    logits: &[f32],
+    targets: &[u32],
+    vocab_size: usize,
+) -> Result<f64, DeepSeekV4ModelError> {
+    let expected = targets.len().checked_mul(vocab_size).ok_or_else(|| {
+        DeepSeekV4ModelError::InvalidInput(
+            "eval_ppl targets.len() * vocab_size overflow".to_owned(),
+        )
+    })?;
+    if logits.len() != expected {
+        return Err(DeepSeekV4ModelError::InvalidInput(format!(
+            "eval_ppl expected {expected} logits ({} rows x {vocab_size} vocab), got {}",
+            targets.len(),
+            logits.len()
+        )));
+    }
+    let mut total = 0.0f64;
+    for (local_row, &target) in targets.iter().enumerate() {
+        let row = &logits[local_row * vocab_size..(local_row + 1) * vocab_size];
+        total += row_nll_f64(row, target as usize)?;
+    }
+    Ok(total)
+}
+
+fn perplexity_report_from_nll(
+    total_nll: f64,
+    token_count: usize,
+) -> Result<PerplexityReport, DeepSeekV4ModelError> {
+    if token_count == 0 {
+        return Err(DeepSeekV4ModelError::InvalidInput(
+            "eval_ppl token_count must be >= 1".to_owned(),
+        ));
+    }
+    let mean_nll = total_nll / (token_count as f64);
+    let perplexity = mean_nll.exp();
+    if !total_nll.is_finite() || !mean_nll.is_finite() || !perplexity.is_finite() {
+        return Err(DeepSeekV4ModelError::InvalidInput(format!(
+            "eval_ppl produced non-finite summary: total_nll={total_nll}, mean_nll={mean_nll}, perplexity={perplexity}"
+        )));
+    }
+    Ok(PerplexityReport {
+        total_nll,
+        token_count,
+        mean_nll,
+        perplexity,
+    })
+}
+
 /// Options for opening [`DeepSeekV4FlashModel`].
 #[derive(Debug, Clone)]
 pub struct DeepSeekV4OpenOptions {
@@ -688,9 +788,107 @@ impl DeepSeekV4FlashModel {
             .map_or(0, |s| s.shrink_to_bytes(max_bytes))
     }
 
+    /// Non-destructively evict resident rows from the host `IQ4_NL` Engram
+    /// Clock-LRU cache without permanently shrinking its capacity.
+    ///
+    /// Returns the raw payload bytes evicted.
+    pub fn evict_engram_cache_bytes(&self, target_evict_bytes: usize) -> usize {
+        self.engram_store
+            .as_ref()
+            .map_or(0, |s| s.evict_cache_bytes(target_evict_bytes))
+    }
+
+    /// Clear all resident rows from the host `IQ4_NL` Engram Clock-LRU cache
+    /// while preserving its configured capacity.
+    pub fn clear_engram_cache(&self) {
+        if let Some(store) = &self.engram_store {
+            store.clear_cache();
+        }
+    }
+
     /// Current host `IQ4_NL` Engram Clock-LRU statistics.
     pub fn engram_cache_stats(&self) -> Option<EngramCacheStats> {
         self.engram_store.as_ref().map(|s| s.cache_stats())
+    }
+
+    /// Evaluate teacher-forced next-token negative log-likelihood and perplexity
+    /// over `tokens` (`genie eval-ppl`).
+    ///
+    /// Allocates a fresh [`DeepSeekV4FlashState`], feeds `tokens[..tokens.len() - 1]`
+    /// in chunks of at most `chunk_tokens` with [`DeepSeekV4LogitMode::AllTokens`],
+    /// and scores each next token `tokens[pos + 1]` in exact FP64 log-softmax.
+    pub fn eval_ppl(
+        &self,
+        tokens: &[u32],
+        chunk_tokens: usize,
+    ) -> Result<PerplexityReport, DeepSeekV4ModelError> {
+        if tokens.len() < 2 {
+            return Err(DeepSeekV4ModelError::InvalidInput(format!(
+                "eval_ppl requires at least 2 tokens, got {}",
+                tokens.len()
+            )));
+        }
+        if chunk_tokens == 0 {
+            return Err(DeepSeekV4ModelError::InvalidInput(
+                "eval_ppl chunk_tokens must be >= 1".to_owned(),
+            ));
+        }
+        let input_len = tokens.len() - 1;
+        let vocab_size = self.config.vocab_size;
+        if input_len > self.config.max_context_length {
+            return Err(DeepSeekV4ModelError::InvalidInput(format!(
+                "eval_ppl input length ({input_len}) exceeds max_context_length ({})",
+                self.config.max_context_length
+            )));
+        }
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if (tok as usize) >= vocab_size {
+                return Err(DeepSeekV4ModelError::InvalidInput(format!(
+                    "eval_ppl tokens[{idx}] = {tok} >= vocab_size {vocab_size}"
+                )));
+            }
+        }
+
+        let mut state = self.new_state(input_len)?;
+        let step = chunk_tokens
+            .min(DEFAULT_EVAL_PPL_CHUNK_TOKENS)
+            .min(state.swa_max_chunk_tokens().max(1));
+
+        let mut total_nll = 0.0f64;
+        let mut cursor = 0usize;
+        let mut pending_prefetch: Option<EngramPrefetchTicket> = None;
+
+        while cursor < input_len {
+            let end = (cursor + step).min(input_len);
+            let chunk = &tokens[cursor..end];
+
+            if let Some(ticket) = pending_prefetch.take() {
+                let _ = ticket.wait();
+            }
+            if end < input_len {
+                let next_end = (end + step).min(input_len);
+                let next_chunk = &tokens[end..next_end];
+                let start_tok = end.saturating_sub(3);
+                let next_hist: Vec<i32> = tokens[start_tok..end]
+                    .iter()
+                    .map(|&tk| i32::try_from(tk).unwrap_or(-1))
+                    .collect();
+                pending_prefetch = self.prefetch_engram_tokens(next_chunk, &next_hist);
+            }
+
+            let mut lanes = [(&mut state, chunk)];
+            let step_out = self.forward_batch(&mut lanes, DeepSeekV4LogitMode::AllTokens)?;
+            let lane_out = step_out.into_iter().next().expect("single lane");
+            total_nll +=
+                chunk_nll_sum_f64(&lane_out.logits, &tokens[cursor + 1..end + 1], vocab_size)?;
+            cursor = end;
+        }
+
+        if let Some(ticket) = pending_prefetch {
+            let _ = ticket.wait();
+        }
+
+        perplexity_report_from_nll(total_nll, input_len)
     }
 
     /// Launch non-blocking Engram async prefetch for upcoming `tokens` given `history`.
@@ -2264,5 +2462,35 @@ impl DeepSeekV4FlashModel {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_ppl_nll_helpers_compute_exact_fp64_and_reject_invalid_inputs() {
+        // Uniform logits [0, 0, 0, 0] -> NLL = ln(4), PPL = 4.0
+        let uniform = [0.0f32; 4];
+        let nll = row_nll_f64(&uniform, 2).expect("uniform nll");
+        assert!((nll - 4.0f64.ln()).abs() < 1e-12);
+
+        // Shift invariance: [1000, 1001, 1002] vs [0, 1, 2]
+        let a = row_nll_f64(&[1000.0, 1001.0, 1002.0], 1).expect("shifted nll");
+        let b = row_nll_f64(&[0.0, 1.0, 2.0], 1).expect("base nll");
+        assert!((a - b).abs() < 1e-12);
+
+        let chunk_logits = [0.0f32, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let sum = chunk_nll_sum_f64(&chunk_logits, &[0, 3], 4).expect("chunk sum");
+        let report = perplexity_report_from_nll(sum, 2).expect("report");
+        assert_eq!(report.token_count, 2);
+        assert!((report.mean_nll - 4.0f64.ln()).abs() < 1e-12);
+        assert!((report.perplexity - 4.0).abs() < 1e-12);
+
+        assert!(row_nll_f64(&[0.0, f32::NAN], 0).is_err());
+        assert!(row_nll_f64(&[0.0, f32::INFINITY], 0).is_err());
+        assert!(row_nll_f64(&[0.0, 1.0], 2).is_err());
+        assert!(perplexity_report_from_nll(0.0, 0).is_err());
     }
 }

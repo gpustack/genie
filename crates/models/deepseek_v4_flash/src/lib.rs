@@ -25,13 +25,14 @@ pub use config::{
     DEFAULT_RMS_EPS, DEFAULT_SWIGLU_CLAMP, EXPERT_GATING_SQRTSOFTPLUS,
 };
 pub use encoding::{
-    encode_chat_prompt, parse_reasoning_effort, parse_reasoning_effort_json,
+    encode_case_json, encode_chat_prompt, parse_reasoning_effort, parse_reasoning_effort_json,
     resolve_reasoning_effort, ChatMessage, ChatRole, ChatToolCall, ChatToolFunction,
     EncodePromptOptions, EncodedPrompt, EncodingError, ReasoningEffort, ToolDefinition,
-    ASSISTANT_TOKEN, BOS_TOKEN, DEFAULT_REASONING_EFFORT, DSML_TOKEN, EOS_TOKEN, INVOKE_CLOSE,
-    INVOKE_OPEN_PREFIX, MAX_REASONING_EFFORT, MIN_REASONING_EFFORT, PARAM_CLOSE, PARAM_OPEN_PREFIX,
-    REASONING_EFFORT_ALIASES, THINK_END_TOKEN, THINK_START_TOKEN, TOOL_CALLS_CLOSE,
-    TOOL_CALLS_OPEN, TOOL_RESULT_CLOSE, TOOL_RESULT_OPEN, USER_TOKEN,
+    ASSISTANT_TOKEN, BOS_TOKEN, DEFAULT_REASONING_EFFORT, DSML_TOKEN, EOS_TOKEN, IMAGE_PLACEHOLDER,
+    INVOKE_CLOSE, INVOKE_OPEN_PREFIX, LATEST_REMINDER_TOKEN, MAX_REASONING_EFFORT,
+    MIN_REASONING_EFFORT, PARAM_CLOSE, PARAM_OPEN_PREFIX, REASONING_EFFORT_ALIASES, SYSTEM_TOKEN,
+    THINK_END_TOKEN, THINK_START_TOKEN, TOOL_CALLS_CLOSE, TOOL_CALLS_OPEN, TOOL_RESULT_CLOSE,
+    TOOL_RESULT_OPEN, USER_TOKEN,
 };
 pub use engram::{
     EngramBatchStats, EngramPrefetchTicket, EngramStoreError, ExternalEngramTensor,
@@ -40,8 +41,8 @@ pub use engram::{
 pub use mmap::MmapError;
 pub use model::{
     required_deepseek_v4_flash_kernels, DeepSeekV4FlashModel, DeepSeekV4ForwardOutput,
-    DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, DEFAULT_MAX_BATCH_TOKENS,
-    DEFAULT_PREFILL_CHUNK_TOKENS,
+    DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, PerplexityReport,
+    DEFAULT_EVAL_PPL_CHUNK_TOKENS, DEFAULT_MAX_BATCH_TOKENS, DEFAULT_PREFILL_CHUNK_TOKENS,
 };
 pub use weights::{
     DeepSeekV4FlashWeights, DeepSeekV4LayerWeights, DeepSeekV4WeightsError, DenseLinearWeight,
