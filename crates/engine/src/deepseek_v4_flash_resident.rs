@@ -1735,6 +1735,9 @@ fn plan_deepseek_v4_checkpoint_depths(
     }
 
     let min_gap = MIN_TURN_CHECKPOINT_GAP_TOKENS.max(page);
+    if final_depth < min_gap {
+        return Vec::new();
+    }
 
     // Locate a trailing `<｜Assistant｜>` generation header closing the user
     // turn. Capturing `assistant_idx - 1` (1-token BPE-merge margin) ensures
@@ -2832,6 +2835,12 @@ impl DeepSeekV4FlashResident {
             }
             pre.cursor = target_end;
             self.capture_reached_checkpoints(&mut pre);
+            // If only the final 1 token remains after capturing `final_depth = prompt_len - 1`,
+            // complete it immediately rather than returning to `prefill_queue` where `time_debt`
+            // could starve a 99.9%-complete prompt behind 15+ decode rounds.
+            if pre.cursor + 1 == prompt_len {
+                return self.step_prefill(pre, has_active_decode, intake);
+            }
             return Some(Err(pre));
         }
 
@@ -3594,13 +3603,13 @@ mod tests {
         );
         assert_eq!(depths.last(), Some(&(long_prompt.len() - 1)));
 
-        // Short prompt (< 64 tokens): skips stable_tail so single-chunk decode stays unsplit.
+        // Short prompt (< 64 tokens): skips checkpointing altogether so single-chunk decode stays unsplit.
         let mut short_prompt: Vec<u32> = (100..130u32).collect();
         short_prompt.push(asst_id);
         short_prompt.push(think_id);
         let short_depths =
             plan_deepseek_v4_checkpoint_depths(&short_prompt, Some(eos_id), Some(asst_id), 0, 32);
-        assert_eq!(short_depths, vec![short_prompt.len() - 1]);
+        assert!(short_depths.is_empty());
     }
 
     #[test]

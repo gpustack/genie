@@ -844,7 +844,7 @@ pub fn encode_ggml_linear(
             (GgmlWeightFormat::Q5K, _) => (
                 GGML_Q5_K_F32_GEMV_R4_KERNEL,
                 GgmlLinearBackend::Q5KGemvR4,
-                8,
+                16,
             ),
         };
         encode_ggml_direct_kernel(
@@ -923,7 +923,7 @@ pub fn encode_ggml_q5_k_grouped_gemv(
     let (kernel, cols_per_tg) = if rows == 1 {
         (GGML_Q5_K_F32_GEMV_R1_KERNEL, 16)
     } else {
-        (GGML_Q5_K_F32_GEMV_R4_KERNEL, 8)
+        (GGML_Q5_K_F32_GEMV_R4_KERNEL, 16)
     };
     encoder.bind(0, x_f32);
     encoder.bind(1, weight.buffer);

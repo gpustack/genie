@@ -280,36 +280,39 @@ kernel void ggml_q5_k_f32_gemv_r1(
             const float m_h0 = float(sc3 & 0xffu);
             const float m_h1 = float(sc3 >> 8u);
 
-            device const uchar* qh = blk + 16ul + ulong(l0);
-            device const uchar* q1 = blk + 48ul + ulong(q_off);
-            device const uchar* q2 = q1 + 64ul;
+            device const packed_uchar4* qh4 = reinterpret_cast<device const packed_uchar4*>(blk + 16ul + ulong(l0));
+            device const packed_uchar4* q1_4 = reinterpret_cast<device const packed_uchar4*>(blk + 48ul + ulong(q_off));
+            device const packed_uchar4* q2_4 = reinterpret_cast<device const packed_uchar4*>(blk + 112ul + ulong(q_off));
+            const packed_uchar4 ha = qh4[0];
+            const packed_uchar4 hb = qh4[1];
+            const packed_uchar4 v1a = q1_4[0];
+            const packed_uchar4 v1b = q1_4[1];
+            const packed_uchar4 v2a = q2_4[0];
+            const packed_uchar4 v2b = q2_4[1];
 
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
 
-            #define Q5K_STEP(IDX, YL0, YL1, YH0, YH1) \
+            #define Q5K_STEP(H, V1, V2, YL0, YL1, YH0, YH1) \
                 { \
-                    const uchar h = qh[IDX]; \
-                    const uchar v1 = q1[IDX]; \
-                    const uchar v2 = q2[IDX]; \
-                    a0 = fma(YL0, float(v1 & 0x0Fu), a0); \
-                    a1 = fma(YL1, float(v1 & 0xF0u), a1); \
-                    a2 = fma(YH0, float(v2 & 0x0Fu), a2); \
-                    a3 = fma(YH1, float(v2 & 0xF0u), a3); \
-                    b0 += ((h & hm1) != 0u) ? YL0 : 0.0f; \
-                    b1 += ((h & hm2) != 0u) ? YL1 : 0.0f; \
-                    b2 += ((h & hm3) != 0u) ? YH0 : 0.0f; \
-                    b3 += ((h & hm4) != 0u) ? YH1 : 0.0f; \
+                    a0 = fma(YL0, float((V1) & 0x0Fu), a0); \
+                    a1 = fma(YL1, float((V1) & 0xF0u), a1); \
+                    a2 = fma(YH0, float((V2) & 0x0Fu), a2); \
+                    a3 = fma(YH1, float((V2) & 0xF0u), a3); \
+                    b0 += (((H) & hm1) != 0u) ? YL0 : 0.0f; \
+                    b1 += (((H) & hm2) != 0u) ? YL1 : 0.0f; \
+                    b2 += (((H) & hm3) != 0u) ? YH0 : 0.0f; \
+                    b3 += (((H) & hm4) != 0u) ? YH1 : 0.0f; \
                 }
 
-            Q5K_STEP(0u, yl0_a.x, yl1_a.x, yh0_a.x, yh1_a.x)
-            Q5K_STEP(1u, yl0_a.y, yl1_a.y, yh0_a.y, yh1_a.y)
-            Q5K_STEP(2u, yl0_a.z, yl1_a.z, yh0_a.z, yh1_a.z)
-            Q5K_STEP(3u, yl0_a.w, yl1_a.w, yh0_a.w, yh1_a.w)
-            Q5K_STEP(4u, yl0_b.x, yl1_b.x, yh0_b.x, yh1_b.x)
-            Q5K_STEP(5u, yl0_b.y, yl1_b.y, yh0_b.y, yh1_b.y)
-            Q5K_STEP(6u, yl0_b.z, yl1_b.z, yh0_b.z, yh1_b.z)
-            Q5K_STEP(7u, yl0_b.w, yl1_b.w, yh0_b.w, yh1_b.w)
+            Q5K_STEP(ha[0], v1a[0], v2a[0], yl0_a.x, yl1_a.x, yh0_a.x, yh1_a.x)
+            Q5K_STEP(ha[1], v1a[1], v2a[1], yl0_a.y, yl1_a.y, yh0_a.y, yh1_a.y)
+            Q5K_STEP(ha[2], v1a[2], v2a[2], yl0_a.z, yl1_a.z, yh0_a.z, yh1_a.z)
+            Q5K_STEP(ha[3], v1a[3], v2a[3], yl0_a.w, yl1_a.w, yh0_a.w, yh1_a.w)
+            Q5K_STEP(hb[0], v1b[0], v2b[0], yl0_b.x, yl1_b.x, yh0_b.x, yh1_b.x)
+            Q5K_STEP(hb[1], v1b[1], v2b[1], yl0_b.y, yl1_b.y, yh0_b.y, yh1_b.y)
+            Q5K_STEP(hb[2], v1b[2], v2b[2], yl0_b.z, yl1_b.z, yh0_b.z, yh1_b.z)
+            Q5K_STEP(hb[3], v1b[3], v2b[3], yl0_b.w, yl1_b.w, yh0_b.w, yh1_b.w)
             #undef Q5K_STEP
 
             const float pos = s_l0 * fma(16.0f, b0, a0)
@@ -424,9 +427,10 @@ kernel void ggml_q8_0_f32_gemv_r4(
 
 /// `Q5_K` small-batch weight-sharing FP32 GEMV (`2 <= rows <= 4`), with optional
 /// batched groups along `grid.z` when `params.reserved0 > 1u`.
-/// Grid: `(ceil(out_features / 8), 1, max(1, groups))`, threadgroup: `128` threads (`4` simdgroups).
-/// Reads each `Q5_K` super-block once across all `rows` tokens (1.0x weight bandwidth,
-/// zero FP16 conversion, zero transpose for grouped projections).
+/// Grid: `(ceil(out_features / 16), 1, max(1, groups))`, threadgroup: `128` threads (`4` simdgroups).
+/// Computes 4 adjacent output columns per simdgroup using factored scale/min math
+/// and packed 4-byte weight loads, sharing each `Q5_K` super-block across pairs
+/// of rows (`r_base`, `r_base + 1`) at low VGPR pressure.
 kernel void ggml_q5_k_f32_gemv_r4(
     device const float* x [[buffer(0)]],
     device const uchar* weights [[buffer(1)]],
@@ -438,7 +442,7 @@ kernel void ggml_q5_k_f32_gemv_r4(
 ) {
     const uint rows = params.rows;
     const uint group_idx = grid.z;
-    const uint col0 = grid.x * 8u + sgi * 2u;
+    const uint col0 = grid.x * 16u + sgi * 4u;
     if (rows == 0u || rows > 4u || col0 >= params.out_features) {
         return;
     }
@@ -454,6 +458,7 @@ kernel void ggml_q5_k_f32_gemv_r4(
     const uint num_groups = (params.reserved0 > 1u) ? params.reserved0 : 1u;
     const ulong x_group_off = ulong(group_idx) * ulong(k);
     const ulong x_row_stride = ulong(num_groups) * ulong(k);
+    const ulong out_stride = ulong((params.out_stride == 0u) ? params.out_features : params.out_stride);
 
     const uint ix = slid & 3u;           // 0..3 parallel super-blocks
     const uint tid8 = slid >> 2u;        // 0..7 lanes within a super-block
@@ -468,184 +473,169 @@ kernel void ggml_q5_k_f32_gemv_r4(
     const uchar hm3 = uchar(hm1 << 4u);
     const uchar hm4 = uchar(hm2 << 4u);
 
-    const uint valid_cols = min(2u, params.out_features - col0);
-    float sumf[4][2] = {
-        {0.0f, 0.0f},
-        {0.0f, 0.0f},
-        {0.0f, 0.0f},
-        {0.0f, 0.0f},
-    };
+    const uint valid_cols = min(4u, params.out_features - col0);
 
-    for (uint sb = ix; sb < num_sb; sb += 4u) {
-        const ulong sb_off = ulong(sb) * GGML_Q5_K_BLOCK_BYTES;
-        const ulong sb_y1_off = ulong(sb) * 256ul + ulong(y_off);
+    for (uint r_base = 0u; r_base < rows; r_base += 2u) {
+        const bool has_r1 = (r_base + 1u) < rows;
+        float sumf0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sumf1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-        #pragma unroll
-        for (uint c = 0u; c < 2u; ++c) {
-            if (c >= valid_cols) {
-                break;
+        for (uint sb = ix; sb < num_sb; sb += 4u) {
+            const ulong sb_off = ulong(sb) * GGML_Q5_K_BLOCK_BYTES;
+            const ulong sb_y_off = ulong(sb) * 256ul + ulong(y_off);
+
+            device const float* y1_0 = x + ulong(r_base) * x_row_stride + x_group_off + sb_y_off;
+            device const float* y2_0 = y1_0 + 128ul;
+            const float4 y0_l0a = *reinterpret_cast<device const float4*>(y1_0 + 0u);
+            const float4 y0_l0b = *reinterpret_cast<device const float4*>(y1_0 + 4u);
+            const float4 y0_l1a = *reinterpret_cast<device const float4*>(y1_0 + 32u);
+            const float4 y0_l1b = *reinterpret_cast<device const float4*>(y1_0 + 36u);
+            const float4 y0_h0a = *reinterpret_cast<device const float4*>(y2_0 + 0u);
+            const float4 y0_h0b = *reinterpret_cast<device const float4*>(y2_0 + 4u);
+            const float4 y0_h1a = *reinterpret_cast<device const float4*>(y2_0 + 32u);
+            const float4 y0_h1b = *reinterpret_cast<device const float4*>(y2_0 + 36u);
+
+            const float4 s0_0 = y0_l0a + y0_l0b;
+            const float4 s0_1 = y0_l1a + y0_l1b;
+            const float4 s0_2 = y0_h0a + y0_h0b;
+            const float4 s0_3 = y0_h1a + y0_h1b;
+            const float sumy0_0 = (s0_0.x + s0_0.y) + (s0_0.z + s0_0.w);
+            const float sumy0_1 = (s0_1.x + s0_1.y) + (s0_1.z + s0_1.w);
+            const float sumy0_2 = (s0_2.x + s0_2.y) + (s0_2.z + s0_2.w);
+            const float sumy0_3 = (s0_3.x + s0_3.y) + (s0_3.z + s0_3.w);
+
+            device const float* y1_1 = has_r1 ? (y1_0 + x_row_stride) : y1_0;
+            device const float* y2_1 = y1_1 + 128ul;
+            float sumy1_0 = 0.0f, sumy1_1 = 0.0f, sumy1_2 = 0.0f, sumy1_3 = 0.0f;
+            if (has_r1) {
+                const float4 t0 = *reinterpret_cast<device const float4*>(y1_1 + 0u)
+                                + *reinterpret_cast<device const float4*>(y1_1 + 4u);
+                const float4 t1 = *reinterpret_cast<device const float4*>(y1_1 + 32u)
+                                + *reinterpret_cast<device const float4*>(y1_1 + 36u);
+                const float4 t2 = *reinterpret_cast<device const float4*>(y2_1 + 0u)
+                                + *reinterpret_cast<device const float4*>(y2_1 + 4u);
+                const float4 t3 = *reinterpret_cast<device const float4*>(y2_1 + 32u)
+                                + *reinterpret_cast<device const float4*>(y2_1 + 36u);
+                sumy1_0 = (t0.x + t0.y) + (t0.z + t0.w);
+                sumy1_1 = (t1.x + t1.y) + (t1.z + t1.w);
+                sumy1_2 = (t2.x + t2.y) + (t2.z + t2.w);
+                sumy1_3 = (t3.x + t3.y) + (t3.z + t3.w);
             }
-            device const uchar* blk = w_base + ulong(c) * row_bytes + sb_off;
-            const float d = ggml_lin_load_f16(blk);
-            const float dmin = ggml_lin_load_f16(blk + 2ul);
-            device const ushort* a = reinterpret_cast<device const ushort*>(blk + 4ul) + iq;
-            const ushort sc0 = a[0] & 0x3f3fu;
-            const ushort sc1 = a[2] & 0x3f3fu;
-            const ushort sc2 = (a[4] & 0x0f0fu) | ((a[0] & 0xc0c0u) >> 2u);
-            const ushort sc3 = ((a[4] >> 4u) & 0x0f0fu) | ((a[2] & 0xc0c0u) >> 2u);
 
-            const float dl_l0 = d * float(sc0 & 0xffu);
-            const float dl_l1 = d * float(sc0 >> 8u);
-            const float ml_l0 = dmin * float(sc1 & 0xffu);
-            const float ml_l1 = dmin * float(sc1 >> 8u);
-            const float dl_h0 = d * float(sc2 & 0xffu);
-            const float dl_h1 = d * float(sc2 >> 8u);
-            const float ml_h0 = dmin * float(sc3 & 0xffu);
-            const float ml_h1 = dmin * float(sc3 >> 8u);
-
-            device const uchar* qh = blk + 16ul + ulong(l0);
-            device const uchar* q1 = blk + 48ul + ulong(q_off);
-            device const uchar* q2 = q1 + 64ul;
-
-            // Half-step 0: indices 0..3 (16 decoded weights live -> low VGPR pressure).
-            {
-                const uchar h0 = qh[0u], h1 = qh[1u], h2 = qh[2u], h3 = qh[3u];
-                const uchar v10 = q1[0u], v11 = q1[1u], v12 = q1[2u], v13 = q1[3u];
-                const uchar v20 = q2[0u], v21 = q2[1u], v22 = q2[2u], v23 = q2[3u];
-
-                const float4 wl0 = fma(
-                    float4(dl_l0),
-                    float4(
-                        float(uint(v10 & 0x0Fu) + (((h0 & hm1) != 0u) ? 16u : 0u)),
-                        float(uint(v11 & 0x0Fu) + (((h1 & hm1) != 0u) ? 16u : 0u)),
-                        float(uint(v12 & 0x0Fu) + (((h2 & hm1) != 0u) ? 16u : 0u)),
-                        float(uint(v13 & 0x0Fu) + (((h3 & hm1) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_l0)
-                );
-                const float4 wl1 = fma(
-                    float4(dl_l1),
-                    float4(
-                        float(uint(v10 >> 4u) + (((h0 & hm2) != 0u) ? 16u : 0u)),
-                        float(uint(v11 >> 4u) + (((h1 & hm2) != 0u) ? 16u : 0u)),
-                        float(uint(v12 >> 4u) + (((h2 & hm2) != 0u) ? 16u : 0u)),
-                        float(uint(v13 >> 4u) + (((h3 & hm2) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_l1)
-                );
-                const float4 wh0 = fma(
-                    float4(dl_h0),
-                    float4(
-                        float(uint(v20 & 0x0Fu) + (((h0 & hm3) != 0u) ? 16u : 0u)),
-                        float(uint(v21 & 0x0Fu) + (((h1 & hm3) != 0u) ? 16u : 0u)),
-                        float(uint(v22 & 0x0Fu) + (((h2 & hm3) != 0u) ? 16u : 0u)),
-                        float(uint(v23 & 0x0Fu) + (((h3 & hm3) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_h0)
-                );
-                const float4 wh1 = fma(
-                    float4(dl_h1),
-                    float4(
-                        float(uint(v20 >> 4u) + (((h0 & hm4) != 0u) ? 16u : 0u)),
-                        float(uint(v21 >> 4u) + (((h1 & hm4) != 0u) ? 16u : 0u)),
-                        float(uint(v22 >> 4u) + (((h2 & hm4) != 0u) ? 16u : 0u)),
-                        float(uint(v23 >> 4u) + (((h3 & hm4) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_h1)
-                );
-
-                #pragma unroll
-                for (uint r = 0u; r < 4u; ++r) {
-                    if (r >= rows) {
-                        break;
-                    }
-                    device const float* y1 = x + ulong(r) * x_row_stride + x_group_off + sb_y1_off;
-                    device const float* y2 = y1 + 128ul;
-                    const float4 yl0 = *reinterpret_cast<device const float4*>(y1 + 0u);
-                    const float4 yl1 = *reinterpret_cast<device const float4*>(y1 + 32u);
-                    const float4 yh0 = *reinterpret_cast<device const float4*>(y2 + 0u);
-                    const float4 yh1 = *reinterpret_cast<device const float4*>(y2 + 32u);
-                    sumf[r][c] += (dot(wl0, yl0) + dot(wl1, yl1)) + (dot(wh0, yh0) + dot(wh1, yh1));
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                if (c >= valid_cols) {
+                    break;
                 }
-            }
+                device const uchar* blk = w_base + ulong(c) * row_bytes + sb_off;
+                const float d = ggml_lin_load_f16(blk);
+                const float dmin = ggml_lin_load_f16(blk + 2ul);
+                device const ushort* a = reinterpret_cast<device const ushort*>(blk + 4ul) + iq;
+                const ushort sc0 = a[0] & 0x3f3fu;
+                const ushort sc1 = a[2] & 0x3f3fu;
+                const ushort sc2 = (a[4] & 0x0f0fu) | ((a[0] & 0xc0c0u) >> 2u);
+                const ushort sc3 = ((a[4] >> 4u) & 0x0f0fu) | ((a[2] & 0xc0c0u) >> 2u);
 
-            // Half-step 1: indices 4..7.
-            {
-                const uchar h0 = qh[4u], h1 = qh[5u], h2 = qh[6u], h3 = qh[7u];
-                const uchar v10 = q1[4u], v11 = q1[5u], v12 = q1[6u], v13 = q1[7u];
-                const uchar v20 = q2[4u], v21 = q2[5u], v22 = q2[6u], v23 = q2[7u];
+                const float s_l0 = float(sc0 & 0xffu);
+                const float s_l1 = float(sc0 >> 8u);
+                const float m_l0 = float(sc1 & 0xffu);
+                const float m_l1 = float(sc1 >> 8u);
+                const float s_h0 = float(sc2 & 0xffu);
+                const float s_h1 = float(sc2 >> 8u);
+                const float m_h0 = float(sc3 & 0xffu);
+                const float m_h1 = float(sc3 >> 8u);
 
-                const float4 wl0 = fma(
-                    float4(dl_l0),
-                    float4(
-                        float(uint(v10 & 0x0Fu) + (((h0 & hm1) != 0u) ? 16u : 0u)),
-                        float(uint(v11 & 0x0Fu) + (((h1 & hm1) != 0u) ? 16u : 0u)),
-                        float(uint(v12 & 0x0Fu) + (((h2 & hm1) != 0u) ? 16u : 0u)),
-                        float(uint(v13 & 0x0Fu) + (((h3 & hm1) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_l0)
-                );
-                const float4 wl1 = fma(
-                    float4(dl_l1),
-                    float4(
-                        float(uint(v10 >> 4u) + (((h0 & hm2) != 0u) ? 16u : 0u)),
-                        float(uint(v11 >> 4u) + (((h1 & hm2) != 0u) ? 16u : 0u)),
-                        float(uint(v12 >> 4u) + (((h2 & hm2) != 0u) ? 16u : 0u)),
-                        float(uint(v13 >> 4u) + (((h3 & hm2) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_l1)
-                );
-                const float4 wh0 = fma(
-                    float4(dl_h0),
-                    float4(
-                        float(uint(v20 & 0x0Fu) + (((h0 & hm3) != 0u) ? 16u : 0u)),
-                        float(uint(v21 & 0x0Fu) + (((h1 & hm3) != 0u) ? 16u : 0u)),
-                        float(uint(v22 & 0x0Fu) + (((h2 & hm3) != 0u) ? 16u : 0u)),
-                        float(uint(v23 & 0x0Fu) + (((h3 & hm3) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_h0)
-                );
-                const float4 wh1 = fma(
-                    float4(dl_h1),
-                    float4(
-                        float(uint(v20 >> 4u) + (((h0 & hm4) != 0u) ? 16u : 0u)),
-                        float(uint(v21 >> 4u) + (((h1 & hm4) != 0u) ? 16u : 0u)),
-                        float(uint(v22 >> 4u) + (((h2 & hm4) != 0u) ? 16u : 0u)),
-                        float(uint(v23 >> 4u) + (((h3 & hm4) != 0u) ? 16u : 0u))
-                    ),
-                    float4(-ml_h1)
-                );
+                device const packed_uchar4* qh4 = reinterpret_cast<device const packed_uchar4*>(blk + 16ul + ulong(l0));
+                device const packed_uchar4* q1_4 = reinterpret_cast<device const packed_uchar4*>(blk + 48ul + ulong(q_off));
+                device const packed_uchar4* q2_4 = reinterpret_cast<device const packed_uchar4*>(blk + 112ul + ulong(q_off));
+                const packed_uchar4 ha = qh4[0];
+                const packed_uchar4 hb = qh4[1];
+                const packed_uchar4 v1a = q1_4[0];
+                const packed_uchar4 v1b = q1_4[1];
+                const packed_uchar4 v2a = q2_4[0];
+                const packed_uchar4 v2b = q2_4[1];
 
-                #pragma unroll
-                for (uint r = 0u; r < 4u; ++r) {
-                    if (r >= rows) {
-                        break;
+                // Row `r_base`: factored low-nibble + high-bit accumulation using cached y0 registers.
+                {
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                    #define Q5K_R4_STEP(H, V1, V2, YL0, YL1, YH0, YH1) \
+                        { \
+                            a0 = fma(YL0, float((V1) & 0x0Fu), a0); \
+                            a1 = fma(YL1, float((V1) & 0xF0u), a1); \
+                            a2 = fma(YH0, float((V2) & 0x0Fu), a2); \
+                            a3 = fma(YH1, float((V2) & 0xF0u), a3); \
+                            b0 += (((H) & hm1) != 0u) ? YL0 : 0.0f; \
+                            b1 += (((H) & hm2) != 0u) ? YL1 : 0.0f; \
+                            b2 += (((H) & hm3) != 0u) ? YH0 : 0.0f; \
+                            b3 += (((H) & hm4) != 0u) ? YH1 : 0.0f; \
+                        }
+                    Q5K_R4_STEP(ha[0], v1a[0], v2a[0], y0_l0a.x, y0_l1a.x, y0_h0a.x, y0_h1a.x)
+                    Q5K_R4_STEP(ha[1], v1a[1], v2a[1], y0_l0a.y, y0_l1a.y, y0_h0a.y, y0_h1a.y)
+                    Q5K_R4_STEP(ha[2], v1a[2], v2a[2], y0_l0a.z, y0_l1a.z, y0_h0a.z, y0_h1a.z)
+                    Q5K_R4_STEP(ha[3], v1a[3], v2a[3], y0_l0a.w, y0_l1a.w, y0_h0a.w, y0_h1a.w)
+                    Q5K_R4_STEP(hb[0], v1b[0], v2b[0], y0_l0b.x, y0_l1b.x, y0_h0b.x, y0_h1b.x)
+                    Q5K_R4_STEP(hb[1], v1b[1], v2b[1], y0_l0b.y, y0_l1b.y, y0_h0b.y, y0_h1b.y)
+                    Q5K_R4_STEP(hb[2], v1b[2], v2b[2], y0_l0b.z, y0_l1b.z, y0_h0b.z, y0_h1b.z)
+                    Q5K_R4_STEP(hb[3], v1b[3], v2b[3], y0_l0b.w, y0_l1b.w, y0_h0b.w, y0_h1b.w)
+                    const float pos = s_l0 * fma(16.0f, b0, a0)
+                                    + s_l1 * fma(16.0f, b1, a1 * 0.0625f)
+                                    + s_h0 * fma(16.0f, b2, a2)
+                                    + s_h1 * fma(16.0f, b3, a3 * 0.0625f);
+                    const float neg = sumy0_0 * m_l0 + sumy0_1 * m_l1 + sumy0_2 * m_h0 + sumy0_3 * m_h1;
+                    sumf0[c] = fma(d, pos, fma(-dmin, neg, sumf0[c]));
+
+                    // Row `r_base + 1`: reuse `ha/hb/v1/v2` and scales/mins already in registers!
+                    if (has_r1) {
+                        const float4 y1_l0a = *reinterpret_cast<device const float4*>(y1_1 + 0u);
+                        const float4 y1_l0b = *reinterpret_cast<device const float4*>(y1_1 + 4u);
+                        const float4 y1_l1a = *reinterpret_cast<device const float4*>(y1_1 + 32u);
+                        const float4 y1_l1b = *reinterpret_cast<device const float4*>(y1_1 + 36u);
+                        const float4 y1_h0a = *reinterpret_cast<device const float4*>(y2_1 + 0u);
+                        const float4 y1_h0b = *reinterpret_cast<device const float4*>(y2_1 + 4u);
+                        const float4 y1_h1a = *reinterpret_cast<device const float4*>(y2_1 + 32u);
+                        const float4 y1_h1b = *reinterpret_cast<device const float4*>(y2_1 + 36u);
+                        a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+                        b0 = 0.0f; b1 = 0.0f; b2 = 0.0f; b3 = 0.0f;
+                        Q5K_R4_STEP(ha[0], v1a[0], v2a[0], y1_l0a.x, y1_l1a.x, y1_h0a.x, y1_h1a.x)
+                        Q5K_R4_STEP(ha[1], v1a[1], v2a[1], y1_l0a.y, y1_l1a.y, y1_h0a.y, y1_h1a.y)
+                        Q5K_R4_STEP(ha[2], v1a[2], v2a[2], y1_l0a.z, y1_l1a.z, y1_h0a.z, y1_h1a.z)
+                        Q5K_R4_STEP(ha[3], v1a[3], v2a[3], y1_l0a.w, y1_l1a.w, y1_h0a.w, y1_h1a.w)
+                        Q5K_R4_STEP(hb[0], v1b[0], v2b[0], y1_l0b.x, y1_l1b.x, y1_h0b.x, y1_h1b.x)
+                        Q5K_R4_STEP(hb[1], v1b[1], v2b[1], y1_l0b.y, y1_l1b.y, y1_h0b.y, y1_h1b.y)
+                        Q5K_R4_STEP(hb[2], v1b[2], v2b[2], y1_l0b.z, y1_l1b.z, y1_h0b.z, y1_h1b.z)
+                        Q5K_R4_STEP(hb[3], v1b[3], v2b[3], y1_l0b.w, y1_l1b.w, y1_h0b.w, y1_h1b.w)
+                        const float pos1 = s_l0 * fma(16.0f, b0, a0)
+                                         + s_l1 * fma(16.0f, b1, a1 * 0.0625f)
+                                         + s_h0 * fma(16.0f, b2, a2)
+                                         + s_h1 * fma(16.0f, b3, a3 * 0.0625f);
+                        const float neg1 = sumy1_0 * m_l0 + sumy1_1 * m_l1 + sumy1_2 * m_h0 + sumy1_3 * m_h1;
+                        sumf1[c] = fma(d, pos1, fma(-dmin, neg1, sumf1[c]));
                     }
-                    device const float* y1 = x + ulong(r) * x_row_stride + x_group_off + sb_y1_off;
-                    device const float* y2 = y1 + 128ul;
-                    const float4 yl0 = *reinterpret_cast<device const float4*>(y1 + 4u);
-                    const float4 yl1 = *reinterpret_cast<device const float4*>(y1 + 36u);
-                    const float4 yh0 = *reinterpret_cast<device const float4*>(y2 + 4u);
-                    const float4 yh1 = *reinterpret_cast<device const float4*>(y2 + 36u);
-                    sumf[r][c] += (dot(wl0, yl0) + dot(wl1, yl1)) + (dot(wh0, yh0) + dot(wh1, yh1));
+                    #undef Q5K_R4_STEP
                 }
             }
         }
-    }
 
-    const ulong out_stride = ulong((params.out_stride == 0u) ? params.out_features : params.out_stride);
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-        if (r >= rows) {
-            break;
-        }
-        const ulong base_out = (ulong(r) * ulong(num_groups) + ulong(group_idx)) * out_stride + ulong(col0);
+        const ulong base_out0 = (ulong(r_base) * ulong(num_groups) + ulong(group_idx)) * out_stride + ulong(col0);
         #pragma unroll
-        for (uint c = 0u; c < 2u; ++c) {
+        for (uint c = 0u; c < 4u; ++c) {
             if (c < valid_cols) {
-                const float tot = simd_sum(sumf[r][c]);
+                const float tot0 = simd_sum(sumf0[c]);
                 if (slid == 0u) {
-                    out[base_out + ulong(c)] = tot;
+                    out[base_out0 + ulong(c)] = tot0;
+                }
+            }
+        }
+        if (has_r1) {
+            const ulong base_out1 = (ulong(r_base + 1u) * ulong(num_groups) + ulong(group_idx)) * out_stride + ulong(col0);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                if (c < valid_cols) {
+                    const float tot1 = simd_sum(sumf1[c]);
+                    if (slid == 0u) {
+                        out[base_out1 + ulong(c)] = tot1;
+                    }
                 }
             }
         }
