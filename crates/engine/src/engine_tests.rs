@@ -112,6 +112,7 @@ fn config(context: usize, queue_capacity: usize) -> EngineConfig {
         kv_pool_bytes: None,
         gpu_keepalive: false,
         max_images: crate::config::DEFAULT_MAX_IMAGES,
+        extra_gguf_shards: Vec::new(),
     }
 }
 

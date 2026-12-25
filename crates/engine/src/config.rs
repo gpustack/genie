@@ -234,6 +234,12 @@ pub struct EngineConfig {
     /// [`DEFAULT_MAX_IMAGES`] = 16). Synchronized with [`vision::RequestLimits`]
     /// and `server::Limits::max_images`.
     pub max_images: usize,
+    /// Optional additional GGUF shard paths passed alongside the primary model
+    /// path (for example, an explicit `--ple` / `--gguf-shard` Engram file).
+    ///
+    /// Placed additively on [`EngineConfig`] rather than [`EngineOpenOptions`]
+    /// so [`EngineOpenOptions`] stays strictly `Copy`.
+    pub extra_gguf_shards: Vec<std::path::PathBuf>,
 }
 
 /// How one engine's speculative decoding is configured.
@@ -333,6 +339,13 @@ impl SpeculativeConfig {
 }
 
 impl EngineConfig {
+    /// Return a copy configured with additional GGUF shard paths (such as an
+    /// explicit external PLE/Engram shard).
+    pub fn with_extra_gguf_shards(mut self, shards: Vec<std::path::PathBuf>) -> Self {
+        self.extra_gguf_shards = shards;
+        self
+    }
+
     /// Reject a configuration the engine cannot honour. Reported at open
     /// time, because a bad startup value is a server fault rather than a bad
     /// request.
@@ -399,6 +412,13 @@ impl EngineConfig {
                 "EngineConfig.max_images must be at least 1".to_string(),
             ));
         }
+        for (index, shard) in self.extra_gguf_shards.iter().enumerate() {
+            if shard.as_os_str().is_empty() {
+                return Err(EngineError::InvalidConfig(format!(
+                    "EngineConfig.extra_gguf_shards[{index}] must not be empty"
+                )));
+            }
+        }
         self.overrides
             .validate("EngineConfig.overrides")
             .map_err(|error: GenerationError| EngineError::InvalidConfig(error.to_string()))
@@ -424,7 +444,30 @@ mod tests {
             kv_pool_bytes: None,
             gpu_keepalive: false,
             max_images: DEFAULT_MAX_IMAGES,
+            extra_gguf_shards: Vec::new(),
         }
+    }
+
+    #[test]
+    fn engine_open_options_remains_copy_and_extra_gguf_shards_validates() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<EngineOpenOptions>();
+
+        let cfg = config().with_extra_gguf_shards(vec![std::path::PathBuf::from("engram.gguf")]);
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.extra_gguf_shards,
+            vec![std::path::PathBuf::from("engram.gguf")]
+        );
+
+        let empty_shard = config().with_extra_gguf_shards(vec![std::path::PathBuf::new()]);
+        let err = empty_shard
+            .validate()
+            .expect_err("empty extra_gguf_shards path must fail validation");
+        assert!(
+            err.to_string().contains("EngineConfig.extra_gguf_shards"),
+            "got {err}"
+        );
     }
 
     #[test]

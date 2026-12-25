@@ -729,6 +729,7 @@ dependencies = [
  "cache",
  "clover",
  "cohere_asr_v2",
+ "deepseek_v4_flash",
  "dflash2",
  "hy4_flash",
  "inkling2",

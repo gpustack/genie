@@ -6272,6 +6272,7 @@ mod tests {
                 activation_format: crate::ActivationFormat::Bf16,
                 gpu_keepalive: false,
                 max_images: crate::DEFAULT_MAX_IMAGES,
+                extra_gguf_shards: Vec::new(),
             }
         }
 

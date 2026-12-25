@@ -162,6 +162,28 @@ impl ThinkingBoundary {
         })
     }
 
+    /// Resolve a `ThinkingBoundary` for `DeepSeek-V4.1-Flash` (`<think>` / `</think>`).
+    ///
+    /// Returns `None` when `close_id` (`</think>`) is absent from the tokenizer.
+    pub fn from_deepseek_v4_flash(
+        open_id: Option<u32>,
+        close_id: Option<u32>,
+        close_inject_tokens: Vec<u32>,
+    ) -> Option<Self> {
+        let close = close_id?;
+        let inject = if close_inject_tokens.is_empty() {
+            vec![close]
+        } else {
+            close_inject_tokens
+        };
+        Some(Self {
+            open_tokens: open_id.into_iter().collect(),
+            close_tokens: vec![close],
+            close_inject_tokens: inject,
+            starts_in_thinking_by_default: true,
+        })
+    }
+
     /// Resolve a `ThinkingBoundary` for `MuseGlimmer` recipient-channel thinking
     /// (`to=self<|message|>...<|eom|>`).
     ///
@@ -753,5 +775,26 @@ mod tests {
         assert_eq!(state.observe_token(42), ThinkingStepOutcome::Continue);
         assert_eq!(state.observe_token(43), ThinkingStepOutcome::TriggerClose);
         assert_eq!(state.take_pending_close(), vec![198, 120_030, 198]);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_boundary_handles_enabled_and_disabled_prompts() {
+        let b = ThinkingBoundary::from_deepseek_v4_flash(Some(10), Some(11), vec![12, 11, 12])
+            .expect("deepseek_v4_flash boundary");
+        let enabled_prompt = vec![0, 5, 6, 10]; // ends in <think>
+        let disabled_prompt = vec![0, 5, 6, 11]; // ends in </think>
+
+        assert!(b.starts_in_thinking_for_prompt(true, None, &enabled_prompt));
+        assert!(!b.starts_in_thinking_for_prompt(true, None, &disabled_prompt));
+        assert!(!b.starts_in_thinking_for_prompt(true, Some(false), &enabled_prompt));
+
+        let mut state = b
+            .build_budget_state(true, None, Some(2), &enabled_prompt)
+            .expect("budget=2 active");
+        assert!(state.is_in_thinking());
+        assert_eq!(state.observe_token(42), ThinkingStepOutcome::Continue);
+        assert_eq!(state.observe_token(43), ThinkingStepOutcome::TriggerClose);
+        assert_eq!(state.take_pending_close(), vec![12, 11, 12]);
+        assert!(state.is_closed());
     }
 }

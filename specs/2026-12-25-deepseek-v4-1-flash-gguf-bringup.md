@@ -273,7 +273,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: New `#![forbid(unsafe_code)]` (except vetted `mmap.rs` using `MAP_PRIVATE` `map_copy` + `16 KiB` whole-shard `newBufferWithBytesNoCopy` + `maxBufferLength` check) model crate implementing: GGUF config/tensor/shard loader (`IQ1_M` & `IQ2_XXS`, `bias_vl` parse, `[37..39]` hidden-state tap hook); `QD = 16` per-worker-`fd` `F_NOCACHE` `pread` `IQ4_NL` Engram reader + bounded compressed-`144 B` host Clock-LRU + token-/chunk-ahead async prefetch; authoritative `encoding/encoding.py` prompt encoder passing all upstream `encoding/tests/test_input_*.json` vectors; exact `M = 1` + batched chunked prefill 40L forward with demand-paged KV/Indexer; synthetic 6-layer GGUF integration test passing `pos = 127 -> 130` SWA/compressed-KV handoff and `pos % 8 != 0` block tails; Rung 2/3 live `IQ1_M` + `Engram-IQ4_NL.gguf` parity on `<apple8-ssh-host>` (`cos_sim >= 0.9999`, `100.0%` greedy token parity vs `llama.cpp` `4d2408eae`).
       Verify: `cargo test -p deepseek_v4_flash && cargo clippy -p deepseek_v4_flash --all-targets -- -D warnings`
 
-- [ ] **T8 · Engine Resident, Chunked Prefix Cache / `ColdTier` & `EngineConfig` / Effort Extension**
+- [x] **T8 · Engine Resident, Chunked Prefix Cache / `ColdTier` & `EngineConfig` / Effort Extension**
       Blocked by: T7
       Owns: `crates/engine/Cargo.toml`, `crates/engine/src/deepseek_v4_flash_resident.rs`, `crates/engine/src/config.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/lib.rs`, `crates/engine/src/request.rs`, `crates/engine/src/startup_log.rs`, `crates/engine/src/thinking.rs`
       Gate: review

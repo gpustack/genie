@@ -419,9 +419,36 @@ impl StartupEntryLog {
     }
 }
 
-/// Inspect a checkpoint directory to derive a concise weight format label
-/// (`"q4g64"`, `"q4g64-dynamic"`, `"uzu-q4g64"`, `"bf16"`, etc.).
+/// Format a single-line PLE / Engram summary distinctly separating backbone
+/// GPU UMA bytes from external NVMe Engram bytes and host Clock-LRU cache size.
+pub fn format_gguf_engram_summary(
+    backbone_uma_bytes: u64,
+    engram_nvme_bytes: u64,
+    engram_cache_bytes: usize,
+) -> String {
+    if engram_nvme_bytes > 0 {
+        format!(
+            "nvme-iq4_nl (backbone_uma={}, engram_nvme={}, lru_cache={})",
+            format_bytes(backbone_uma_bytes),
+            format_bytes(engram_nvme_bytes),
+            format_bytes(engram_cache_bytes as u64),
+        )
+    } else {
+        format!("off (backbone_uma={})", format_bytes(backbone_uma_bytes))
+    }
+}
+
+/// Inspect a checkpoint directory or GGUF path to derive a concise weight
+/// format label (`"q4g64"`, `"q4g64-dynamic"`, `"uzu-q4g64"`, `"gguf"`,
+/// `"bf16"`, etc.).
 pub fn detect_weight_format(directory: &Path) -> String {
+    if directory
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return "gguf".to_string();
+    }
     if qwen3_5::Weights::is_uzu_directory(directory) {
         return "uzu-q4g64".to_string();
     }
@@ -480,6 +507,20 @@ pub fn detect_weight_format(directory: &Path) -> String {
                 }
             }
         }
+    }
+    if directory.is_dir()
+        && std::fs::read_dir(directory).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.ok().is_some_and(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                })
+            })
+        })
+    {
+        return "gguf".to_string();
     }
     "bf16".to_string()
 }
@@ -960,5 +1001,43 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("prefix_cache=off"), "{rendered}");
+    }
+
+    #[test]
+    fn formats_deepseek_v4_flash_gguf_engram_startup_banner() {
+        let ple = format_gguf_engram_summary(42 * GIB, 18 * GIB, 256 * MIB as usize);
+        let log = StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: deepseek_v4_flash::ARCHITECTURE.to_string(),
+                topology: ModelTopology::SparseMoe,
+                context: 65536,
+                concurrency: 8,
+            },
+            precision: PrecisionSummary {
+                weight_format: "gguf".to_string(),
+                kv_format: "fp16-dsa".to_string(),
+                activation_format: "f32".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
+            experts: Some(ExpertResidencySummary::Resident),
+            ple: Some(ple),
+            speculative: SpeculativeSummary::Off {
+                reason: "no drafter".to_string(),
+            },
+            prefix_cache: PrefixCacheSummary::Off,
+        };
+        let rendered = log.format();
+        assert!(!rendered.contains('\n'), "{rendered}");
+        assert!(
+            rendered.contains("model=deepseek41 (sparse-moe, context=65536, concurrency=8)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "ple=nvme-iq4_nl (backbone_uma=42.0 GiB, engram_nvme=18.0 GiB, lru_cache=256.0 MiB)"
+            ),
+            "{rendered}"
+        );
     }
 }

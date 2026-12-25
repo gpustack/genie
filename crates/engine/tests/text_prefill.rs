@@ -125,6 +125,7 @@ fn config() -> EngineConfig {
         kv_pool_bytes: None,
         gpu_keepalive: false,
         max_images: engine::DEFAULT_MAX_IMAGES,
+        extra_gguf_shards: Vec::new(),
     }
 }
 
