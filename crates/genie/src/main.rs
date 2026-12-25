@@ -55,7 +55,7 @@ Commands:
   stop       Stop and unload the background Genie LaunchAgent
   ps         Show live Genie services, attached models, and hardware meters
   logs       Show or stream service logs (`genie start` and `genie serve`)
-  model      Manage locally cached models (`genie model ls`, `genie model rm`)
+  model      Manage locally cached models (`genie model ls`, `genie model pull`, `genie model rm`)
   cache      Manage SSD prefix caches (`genie cache ls`, `genie cache rm`)
   completion Generate or install shell completions (`genie completion install|bash|zsh`)
 
@@ -434,9 +434,29 @@ genie model <subcommand> [options]
 
 Commands:
   ls       List locally downloaded models across HF Hub and Genie caches
+  pull     Pre-download a Hugging Face Hub model into the standard HF cache
   rm       Remove one or more locally cached models (asks for confirmation)
 
 Run 'genie model <subcommand> --help' for detailed options.
+";
+
+const MODEL_PULL_USAGE: &str = "\
+genie model pull --model-hf <owner/repo[/subdir][@rev]>
+                 [--speculative-hf <owner/repo[/subdir][@rev]>]
+
+  Pre-download a Hugging Face Hub model (and optional drafter) into the
+  standard HF Hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or
+  `~/.cache/huggingface/hub`) via hf-hub/Xet without opening a Metal device or
+  starting a server.
+
+  --model-hf <repo>        Hugging Face Hub repo (`<owner/repo[/subdir][@rev]>`)
+                           to download or verify in cache (env: GENIE_MODEL_HF)
+  --speculative-hf <repo>  optional Hugging Face Hub drafter repo
+                           (`owner/repo[/subdir][@rev]`, env: GENIE_SPECULATIVE_HF)
+
+Environment variables:
+  GENIE_MODEL_HF, GENIE_SPECULATIVE_HF, HF_TOKEN, HF_HOME, HF_HUB_CACHE,
+  HF_ENDPOINT, HF_HUB_OFFLINE.
 ";
 
 const MODEL_LS_USAGE: &str = "\
@@ -5026,12 +5046,40 @@ fn attach_command(arguments: &[String]) -> Result<(), String> {
         Some(server::control::DEFAULT_CONTROL_TIMEOUT)
     };
     let client = server::control::ControlClient::new(parsed.control_socket).with_timeout(timeout);
-    let resp = client.attach(&server::control::AttachRequest {
+    let attach_req = server::control::AttachRequest {
         served_model_name: parsed.served_model_name,
         arguments: parsed.model_arguments,
         preload: parsed.preload,
         replace: parsed.replace,
-    })?;
+    };
+    let resp = if parsed.preload {
+        use std::io::IsTerminal;
+        let is_tty = std::io::stderr().is_terminal();
+        let mut in_place_active = false;
+        let result = client.attach_with_progress(&attach_req, |update| {
+            let mut stderr = std::io::stderr().lock();
+            if update.in_place && is_tty {
+                in_place_active = true;
+                let _ = write!(stderr, "\r\x1b[2Kgenie: {}", update.line);
+                let _ = stderr.flush();
+            } else {
+                if in_place_active {
+                    let _ = writeln!(stderr);
+                    in_place_active = false;
+                }
+                let _ = writeln!(stderr, "genie: {}", update.line);
+                let _ = stderr.flush();
+            }
+        });
+        if in_place_active {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr);
+            let _ = stderr.flush();
+        }
+        result?
+    } else {
+        client.attach(&attach_req)?
+    };
 
     let verb = if resp.replaced {
         "replaced"
@@ -5291,6 +5339,140 @@ fn completion_command(arguments: &[String]) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedModelPullCli {
+    model: hub::HfRepoSpec,
+    drafter: Option<hub::HfRepoSpec>,
+}
+
+fn parse_model_pull_cli_with_env(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ParsedModelPullCli, String> {
+    let mut model_raw: Option<String> = None;
+    let mut drafter_raw: Option<String> = None;
+    let mut i = 0usize;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--model-hf" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--model-hf needs a value".to_string())?;
+                model_raw = Some(raw.clone());
+                i += 2;
+            }
+            "--speculative-hf" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--speculative-hf needs a value".to_string())?;
+                drafter_raw = Some(raw.clone());
+                i += 2;
+            }
+            other => {
+                return Err(format!("unknown option '{other}'"));
+            }
+        }
+    }
+
+    let model = match model_raw {
+        Some(raw) => hub::parse_hf_repo_spec(&raw).map_err(|err| format!("--model-hf: {err}"))?,
+        None => match env("GENIE_MODEL_HF").filter(|v| !v.trim().is_empty()) {
+            Some(raw) => {
+                hub::parse_hf_repo_spec(&raw).map_err(|err| format!("GENIE_MODEL_HF: {err}"))?
+            }
+            None => {
+                return Err("--model-hf <owner/repo[/subdir][@rev]> is required".to_string());
+            }
+        },
+    };
+
+    let drafter = match drafter_raw {
+        Some(raw) => {
+            Some(hub::parse_hf_repo_spec(&raw).map_err(|err| format!("--speculative-hf: {err}"))?)
+        }
+        None => match env("GENIE_SPECULATIVE_HF").filter(|v| !v.trim().is_empty()) {
+            Some(raw) => Some(
+                hub::parse_hf_repo_spec(&raw)
+                    .map_err(|err| format!("GENIE_SPECULATIVE_HF: {err}"))?,
+            ),
+            None => None,
+        },
+    };
+
+    Ok(ParsedModelPullCli { model, drafter })
+}
+
+fn spawn_cancel_signal_watcher(
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<(
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+)> {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("genie-pull-signal".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "genie: warning: could not start signal watcher ({err}); Ctrl-C will interrupt the download"
+                    );
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok();
+                    let wait_term = async {
+                        if let Some(ref mut s) = sigterm {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        _ = wait_term => {
+                            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        _ = done_rx => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        _ = done_rx => {}
+                    }
+                }
+            });
+        });
+    match spawned {
+        Ok(handle) => Some((done_tx, handle)),
+        Err(err) => {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "genie: warning: could not spawn signal watcher ({err}); Ctrl-C will interrupt the download"
+            );
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedModelRmCli {
     names: Vec<String>,
     all: bool,
@@ -5427,6 +5609,39 @@ fn model_command(arguments: &[String]) -> Result<(), String> {
                 return Err(format!("unknown option '{extra}'\n\n{MODEL_LS_USAGE}"));
             }
             println!("{}", models::run_list());
+            Ok(())
+        }
+        "pull" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                print!("{MODEL_PULL_USAGE}");
+                return Ok(());
+            }
+            let parsed = parse_model_pull_cli_with_env(rest, env_lookup)
+                .map_err(|err| format!("{err}\n\n{MODEL_PULL_USAGE}"))?;
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let signal_watcher = spawn_cancel_signal_watcher(Arc::clone(&cancel));
+            let download_res = hub::download_hf_specs_cancelable(
+                Some(&parsed.model),
+                parsed.drafter.as_ref(),
+                &cancel,
+            );
+            if let Some((done_tx, handle)) = signal_watcher {
+                let _ = done_tx.send(());
+                let _ = handle.join();
+            }
+            let (model_dir, drafter_dir) = download_res.map_err(|err| err.to_string())?;
+            if let Some(dir) = model_dir {
+                println!(
+                    "{}",
+                    models::format_pulled_model_summary(&parsed.model.to_string(), &dir)
+                );
+            }
+            if let (Some(spec), Some(dir)) = (&parsed.drafter, drafter_dir) {
+                println!(
+                    "{}",
+                    models::format_pulled_model_summary(&spec.to_string(), &dir)
+                );
+            }
             Ok(())
         }
         "rm" | "remove" => {
@@ -6415,9 +6630,19 @@ impl registry::ModelLoader for RealModelLoader {
 
     fn prepare(
         &self,
-        _served_model_name: &str,
+        served_model_name: &str,
         arguments: &[String],
         cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<registry::PreparedModel, String> {
+        self.prepare_with_progress(served_model_name, arguments, cancel, None)
+    }
+
+    fn prepare_with_progress(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: Option<server::control::AttachProgressCallback>,
     ) -> Result<registry::PreparedModel, String> {
         let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
         let Some(model_source) = options.model.clone() else {
@@ -6438,6 +6663,15 @@ impl registry::ModelLoader for RealModelLoader {
             .as_ref()
             .and_then(|spec| self.lookup_cached_snapshot(spec));
 
+        if cached_model_dir.is_some() {
+            if let (Some(spec), Some(cb)) = (model_source.hf_spec(), on_progress.as_ref()) {
+                cb(server::control::AttachProgressUpdate {
+                    line: format!("using cached Hugging Face snapshot for {spec}"),
+                    in_place: false,
+                });
+            }
+        }
+
         let model_to_fetch = if cached_model_dir.is_some() {
             None
         } else {
@@ -6451,8 +6685,27 @@ impl registry::ModelLoader for RealModelLoader {
 
         let (downloaded_model, downloaded_drafter) =
             if model_to_fetch.is_some() || drafter_to_fetch.is_some() {
-                hub::download_hf_specs_cancelable(model_to_fetch, drafter_to_fetch, cancel)
-                    .map_err(|err| err.to_string())?
+                let download_options = hub::HfDownloadOptions {
+                    log_model: Some(served_model_name.to_string()),
+                    on_progress: on_progress.as_ref().map(|cb| {
+                        let cb = Arc::clone(cb);
+                        let forward: hub::DownloadProgressCallback =
+                            Arc::new(move |line: &str, in_place: bool| {
+                                cb(server::control::AttachProgressUpdate {
+                                    line: line.to_string(),
+                                    in_place,
+                                });
+                            });
+                        forward
+                    }),
+                };
+                hub::download_hf_specs_cancelable_with_options(
+                    model_to_fetch,
+                    drafter_to_fetch,
+                    cancel,
+                    &download_options,
+                )
+                .map_err(|err| err.to_string())?
             } else {
                 (None, None)
             };
@@ -11337,11 +11590,74 @@ mod tests {
         );
         assert!(PS_USAGE.contains("--watch"));
         assert!(MODEL_USAGE.contains("genie model"));
+        assert!(MODEL_USAGE.contains("pull"));
         assert!(MODEL_LS_USAGE.contains("genie model ls"));
+        assert!(MODEL_PULL_USAGE.contains("genie model pull"));
         assert!(MODEL_RM_USAGE.contains("genie model rm"));
         assert!(CACHE_USAGE.contains("genie cache"));
         assert!(CACHE_LS_USAGE.contains("genie cache ls"));
         assert!(CACHE_RM_USAGE.contains("genie cache rm"));
+
+        // `genie model pull` argument validation (matches attach/serve `--model-hf` contract).
+        let pull_ok = parse_model_pull_cli_with_env(
+            &arguments(&[
+                "--model-hf",
+                "gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic",
+            ]),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            pull_ok.model.to_string(),
+            "gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic"
+        );
+        assert!(pull_ok.drafter.is_none());
+
+        let pull_with_drafter = parse_model_pull_cli_with_env(
+            &arguments(&[
+                "--model-hf",
+                "owner/model/q4@main",
+                "--speculative-hf",
+                "owner/drafter@rev1",
+            ]),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(pull_with_drafter.model.to_string(), "owner/model/q4@main");
+        assert_eq!(
+            pull_with_drafter.drafter.unwrap().to_string(),
+            "owner/drafter@rev1"
+        );
+
+        let pull_from_env = parse_model_pull_cli_with_env(&[], |k| match k {
+            "GENIE_MODEL_HF" => Some("owner/env-model".to_string()),
+            "GENIE_SPECULATIVE_HF" => Some("owner/env-drafter".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(pull_from_env.model.to_string(), "owner/env-model");
+        assert_eq!(
+            pull_from_env.drafter.unwrap().to_string(),
+            "owner/env-drafter"
+        );
+
+        // Missing `--model-hf`, positional args without `--model-hf`, unknown flags, and invalid specs fail.
+        assert!(parse_model_pull_cli_with_env(&[], |_| None).is_err());
+        assert!(parse_model_pull_cli_with_env(
+            &arguments(&["gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic"]),
+            |_| None
+        )
+        .is_err());
+        assert!(parse_model_pull_cli_with_env(&arguments(&["--model-hf"]), |_| None).is_err());
+        assert!(
+            parse_model_pull_cli_with_env(&arguments(&["--model-hf", "not-a-repo"]), |_| None)
+                .is_err()
+        );
+        assert!(parse_model_pull_cli_with_env(
+            &arguments(&["--model-hf", "owner/repo", "--bogus"]),
+            |_| None
+        )
+        .is_err());
 
         // `genie model rm` argument validation.
         let rm_ok = parse_model_rm_cli(&arguments(&["owner/model-a", "-y"])).unwrap();
@@ -11360,6 +11676,12 @@ mod tests {
         assert!(parse_model_rm_cli(&arguments(&["--force", "owner/model-a"])).is_err());
         assert!(run(&["model".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["model".to_string(), "ls".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&[
+            "model".to_string(),
+            "pull".to_string(),
+            "--help".to_string()
+        ])
+        .is_ok());
         assert!(run(&["model".to_string(), "rm".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["cache".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["cache".to_string(), "ls".to_string(), "--help".to_string()]).is_ok());

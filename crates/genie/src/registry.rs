@@ -45,8 +45,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use server::control::{
-    AttachRequest, AttachResponse, ControlError, ControlHandler, ControlStatusResponse,
-    DetachRequest, DetachResponse, ManagedModelInfo,
+    AttachProgressCallback, AttachProgressUpdate, AttachRequest, AttachResponse, ControlError,
+    ControlHandler, ControlStatusResponse, DetachRequest, DetachResponse, ManagedModelInfo,
 };
 use server::engine::{
     CancelToken, ModelEntry, ModelKind, ModelRouter, ModelRuntime, RequestTokenEstimate,
@@ -281,6 +281,18 @@ pub trait ModelLoader: Send + Sync {
         arguments: &[String],
         cancel: &AtomicBool,
     ) -> Result<PreparedModel, String>;
+
+    /// Like [`ModelLoader::prepare`], additionally forwarding live download/preparation
+    /// status updates to `on_progress` when present (used by `genie attach --preload`).
+    fn prepare_with_progress(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+        cancel: &AtomicBool,
+        _on_progress: Option<AttachProgressCallback>,
+    ) -> Result<PreparedModel, String> {
+        self.prepare(served_model_name, arguments, cancel)
+    }
 }
 
 /// Load persisted attached-model specs from `path` (missing file returns empty vec).
@@ -1124,6 +1136,16 @@ impl ModelManager {
         self: &Arc<Self>,
         request: AttachRequest,
     ) -> Result<AttachResponse, ControlError> {
+        self.attach_model_with_progress(request, None)
+    }
+
+    /// Attach or replace a model spec and optionally preload it into Metal memory,
+    /// streaming incremental download and loading progress to `on_progress`.
+    pub fn attach_model_with_progress(
+        self: &Arc<Self>,
+        request: AttachRequest,
+        on_progress: Option<AttachProgressCallback>,
+    ) -> Result<AttachResponse, ControlError> {
         let name = request.served_model_name.trim().to_string();
         if name.is_empty() {
             return Err(ControlError::bad_request(
@@ -1201,8 +1223,13 @@ impl ModelManager {
             // Wake immediately and drop the temporary lease without poisoning
             // `ewma_request_ms` so the model stays resident and warm.
             let cancel = Arc::new(AtomicBool::new(false));
-            match self.acquire_model_internal(&name, RequestTokenEstimate::default(), cancel, false)
-            {
+            match self.acquire_model_internal(
+                &name,
+                RequestTokenEstimate::default(),
+                cancel,
+                false,
+                on_progress.as_ref(),
+            ) {
                 Ok(_resolved) => {}
                 Err(ResolveModelError::Overloaded(msg)) => {
                     return Err(ControlError::overloaded(msg));
@@ -1946,7 +1973,7 @@ impl ModelManager {
         estimate: RequestTokenEstimate,
         cancel: CancelToken,
     ) -> Result<ResolvedModel, ResolveModelError> {
-        self.acquire_model_internal(model_id, estimate, cancel, true)
+        self.acquire_model_internal(model_id, estimate, cancel, true, None)
     }
 
     fn acquire_model_internal(
@@ -1955,6 +1982,7 @@ impl ModelManager {
         estimate: RequestTokenEstimate,
         cancel: CancelToken,
         record_timing: bool,
+        on_progress: Option<&AttachProgressCallback>,
     ) -> Result<ResolvedModel, ResolveModelError> {
         // Step 1: Fast admission check or enqueue a per-model queue ticket.
         let (my_gen, ticket_id) = {
@@ -2160,7 +2188,12 @@ impl ModelManager {
             );
 
             // Step 3: Prepare / download weights and estimate physical UMA footprint.
-            let prepared = match self.loader.prepare(model_id, &wake_job, &prepare_cancel) {
+            let prepared = match self.loader.prepare_with_progress(
+                model_id,
+                &wake_job,
+                &prepare_cancel,
+                on_progress.cloned(),
+            ) {
                 Ok(p) => p,
                 Err(err) => {
                     let canceled = prepare_cancel.load(Ordering::SeqCst);
@@ -2207,6 +2240,12 @@ impl ModelManager {
             };
 
             // Step 5: Open Metal engine outside the state mutex while holding `transition_guard`.
+            if let Some(cb) = on_progress {
+                cb(AttachProgressUpdate {
+                    line: format!("loading model '{model_id}' into Metal memory..."),
+                    in_place: false,
+                });
+            }
             let load_start = Instant::now();
             let loaded = match (prepared.opener)() {
                 Ok(handle) => handle,
@@ -2396,6 +2435,15 @@ impl ControlHandler for SharedModelManager {
 
     fn attach(&self, request: AttachRequest) -> Result<AttachResponse, ControlError> {
         self.0.attach_model(request)
+    }
+
+    fn attach_with_progress(
+        &self,
+        request: AttachRequest,
+        on_progress: AttachProgressCallback,
+    ) -> Result<AttachResponse, ControlError> {
+        self.0
+            .attach_model_with_progress(request, Some(on_progress))
     }
 
     fn detach(&self, request: DetachRequest) -> Result<DetachResponse, ControlError> {
@@ -4603,5 +4651,103 @@ mod tests {
 
             mgr.shutdown_all();
         }
+    }
+
+    #[test]
+    fn attach_model_with_progress_streams_prepare_and_load_updates() {
+        struct ReportingLoader {
+            inner: MockLoader,
+        }
+
+        impl ModelLoader for ReportingLoader {
+            fn validate(
+                &self,
+                served_model_name: &str,
+                arguments: &[String],
+            ) -> Result<ValidatedModelSpec, String> {
+                self.inner.validate(served_model_name, arguments)
+            }
+
+            fn prepare(
+                &self,
+                served_model_name: &str,
+                arguments: &[String],
+                cancel: &AtomicBool,
+            ) -> Result<PreparedModel, String> {
+                self.inner.prepare(served_model_name, arguments, cancel)
+            }
+
+            fn prepare_with_progress(
+                &self,
+                served_model_name: &str,
+                arguments: &[String],
+                cancel: &AtomicBool,
+                on_progress: Option<AttachProgressCallback>,
+            ) -> Result<PreparedModel, String> {
+                if let Some(cb) = &on_progress {
+                    cb(AttachProgressUpdate {
+                        line: format!("resolving {served_model_name}..."),
+                        in_place: false,
+                    });
+                    cb(AttachProgressUpdate {
+                        line: "downloading owner/repo (1/1 files): 100% |████| 1.0 GiB/1.0 GiB"
+                            .to_string(),
+                        in_place: true,
+                    });
+                }
+                self.inner.prepare(served_model_name, arguments, cancel)
+            }
+        }
+
+        let reg_path = temp_registry_path("attach-progress");
+        let loader = Arc::new(ReportingLoader {
+            inner: MockLoader::new(Duration::from_millis(0)),
+        });
+        let mgr = ModelManager::new(
+            loader as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                registry_path: Some(reg_path.clone()),
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                default_idle_timeout: None,
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                uma_total_bytes: None,
+                uma_budget_bytes: None,
+                idle_switch_grace: Duration::from_secs(0),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+            },
+        )
+        .unwrap();
+
+        let seen: Arc<Mutex<Vec<AttachProgressUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let resp = mgr
+            .attach_model_with_progress(
+                AttachRequest {
+                    served_model_name: "qwen4".to_string(),
+                    arguments: vec!["--model-hf".to_string(), "owner/repo".to_string()],
+                    preload: true,
+                    replace: false,
+                },
+                Some(Arc::new(move |update| {
+                    seen_cb.lock().unwrap().push(update);
+                })),
+            )
+            .expect("attach preload succeeds");
+
+        assert_eq!(resp.model.state, "loaded");
+        let updates = seen.lock().unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].line, "resolving qwen4...");
+        assert!(!updates[0].in_place);
+        assert!(updates[1].in_place);
+        assert!(updates[1].line.contains("downloading owner/repo"));
+        assert_eq!(
+            updates[2].line,
+            "loading model 'qwen4' into Metal memory..."
+        );
+        assert!(!updates[2].in_place);
+
+        mgr.shutdown_all();
+        let _ = fs::remove_file(&reg_path);
     }
 }

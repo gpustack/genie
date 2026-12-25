@@ -233,6 +233,9 @@ fn resolve_hf_snapshot_dir(repo_cache_dir: &Path) -> Option<PathBuf> {
     dirs.pop().map(|(_, p)| p)
 }
 
+/// Placeholder displayed when a checkpoint metadata field is unavailable.
+const UNKNOWN_METADATA_FIELD: &str = "-";
+
 fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
     let config_path = model_dir.join("config.json");
     let config_val: Option<Value> = fs::read_to_string(&config_path)
@@ -256,14 +259,17 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
                         .and_then(|arr| arr.first())
                         .and_then(Value::as_str)
                 })
-                .unwrap_or("-");
-            if val.get("vision_config").is_some() && !base.contains("vision") && base != "-" {
+                .unwrap_or(UNKNOWN_METADATA_FIELD);
+            if val.get("vision_config").is_some()
+                && !base.contains("vision")
+                && base != UNKNOWN_METADATA_FIELD
+            {
                 format!("{base}+vision")
             } else {
                 base.to_string()
             }
         })
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_else(|| UNKNOWN_METADATA_FIELD.to_string());
 
     let quantization = config_val
         .as_ref()
@@ -297,7 +303,7 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
                 .and_then(Value::as_str)?;
             Some(dtype.to_ascii_uppercase())
         })
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_else(|| UNKNOWN_METADATA_FIELD.to_string());
 
     let is_drafter = architecture.to_ascii_lowercase().contains("dflash")
         || architecture.to_ascii_lowercase().contains("dfly")
@@ -319,10 +325,59 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
     } else if is_drafter {
         "drafter".to_string()
     } else {
-        "-".to_string()
+        UNKNOWN_METADATA_FIELD.to_string()
     };
 
     (architecture, quantization, speculator)
+}
+
+/// Metadata summary for one downloaded local model directory (used by `genie model pull`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledModelSummary {
+    pub architecture: String,
+    pub quantization: String,
+    pub speculator: String,
+    pub size_bytes: u64,
+    pub has_weights: bool,
+}
+
+/// Inspect a resolved local checkpoint directory without opening any Metal device.
+pub fn inspect_pulled_model_dir(model_dir: &Path) -> PulledModelSummary {
+    let (architecture, quantization, speculator) = parse_model_metadata(model_dir);
+    let size_bytes = dir_real_size_bytes(model_dir, true);
+    let has_weights = dir_contains_weight_files(model_dir);
+    PulledModelSummary {
+        architecture,
+        quantization,
+        speculator,
+        size_bytes,
+        has_weights,
+    }
+}
+
+/// Format a compact metadata line describing a pulled model or drafter snapshot.
+pub fn format_pulled_model_summary(spec_label: &str, resolved_dir: &Path) -> String {
+    let summary = inspect_pulled_model_dir(resolved_dir);
+    let mut details = vec![format_bytes(summary.size_bytes)];
+    if summary.architecture != UNKNOWN_METADATA_FIELD {
+        details.push(summary.architecture);
+    }
+    if summary.quantization != UNKNOWN_METADATA_FIELD {
+        details.push(summary.quantization);
+    }
+    if summary.speculator != UNKNOWN_METADATA_FIELD {
+        details.push(format!("spec={}", summary.speculator));
+    }
+    details.push(if summary.has_weights {
+        "ready".to_string()
+    } else {
+        "no-weights".to_string()
+    });
+    format!(
+        "genie: pulled {spec_label} ({})\n  path: {}",
+        details.join(", "),
+        display_path_tilde(resolved_dir),
+    )
 }
 
 /// Discover locally cached models across `hf_hub_cache` and `genie_models_dir`.
@@ -803,7 +858,7 @@ pub fn format_models_report(
 
     if entries.is_empty() {
         let empty = truncate_ellipsis(
-            "  (no local models found — pull one with `genie serve --model-hf <owner/repo>`)",
+            "  (no local models found — pull one with `genie model pull --model-hf <owner/repo>`)",
             cols,
         );
         if use_color {
@@ -2007,6 +2062,12 @@ mod tests {
             .find(|e| e.name == "Blackfrost-AI/Cyber-Frost-35B")
             .expect("cyber-frost entry");
         assert_eq!(cf.speculator, "bundled");
+
+        let summary = format_pulled_model_summary("Blackfrost-AI/Cyber-Frost-35B", &with_dflash2);
+        assert!(summary.contains("genie: pulled Blackfrost-AI/Cyber-Frost-35B"));
+        assert!(summary.contains("qwen4_moe"));
+        assert!(summary.contains("spec=bundled"));
+        assert!(summary.contains("ready"));
 
         let _ = fs::remove_dir_all(&root);
     }

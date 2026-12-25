@@ -551,6 +551,20 @@ impl ProgressState {
     }
 }
 
+/// Callback receiving user-facing progress lines (`line`, `in_place`) during a
+/// Hugging Face Hub download.
+pub type DownloadProgressCallback = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+/// Optional logging and live-progress wiring for Hugging Face Hub downloads.
+#[derive(Clone, Default)]
+pub struct HfDownloadOptions {
+    /// Served model label attached to `[hub]` structured logs (`model=<name>`).
+    pub log_model: Option<String>,
+    /// Optional sink mirrored alongside `[hub]` logs for streaming clients
+    /// (such as `genie attach --preload`).
+    pub on_progress: Option<DownloadProgressCallback>,
+}
+
 /// Interactive HF-style TTY progress bar and clean non-TTY progress logger for
 /// `hf-hub` snapshot downloads.
 ///
@@ -561,6 +575,8 @@ impl ProgressState {
 struct HfProgressReporter {
     label: String,
     blobs_dir: Option<PathBuf>,
+    log_model: Option<String>,
+    on_progress: Option<DownloadProgressCallback>,
     is_tty: bool,
     start_seen: AtomicBool,
     total_files: AtomicUsize,
@@ -568,14 +584,26 @@ struct HfProgressReporter {
 }
 
 impl HfProgressReporter {
-    fn new(label: String, blobs_dir: Option<PathBuf>) -> Self {
-        Self::with_tty(label, blobs_dir, std::io::stderr().is_terminal())
+    fn new(label: String, blobs_dir: Option<PathBuf>, options: &HfDownloadOptions) -> Self {
+        Self::with_tty_and_options(label, blobs_dir, std::io::stderr().is_terminal(), options)
     }
 
+    #[cfg(test)]
     fn with_tty(label: String, blobs_dir: Option<PathBuf>, is_tty: bool) -> Self {
+        Self::with_tty_and_options(label, blobs_dir, is_tty, &HfDownloadOptions::default())
+    }
+
+    fn with_tty_and_options(
+        label: String,
+        blobs_dir: Option<PathBuf>,
+        is_tty: bool,
+        options: &HfDownloadOptions,
+    ) -> Self {
         Self {
             label,
             blobs_dir,
+            log_model: options.log_model.clone(),
+            on_progress: options.on_progress.clone(),
             is_tty,
             start_seen: AtomicBool::new(false),
             total_files: AtomicUsize::new(0),
@@ -596,6 +624,47 @@ impl HfProgressReporter {
                 last_rate_bps: None,
                 tty_line_active: false,
             }),
+        }
+    }
+
+    fn emit_log(&self, level: metal::log::LogLevel, message: &str) {
+        metal::log::emit(
+            level,
+            metal::log::LogDomain::Hub,
+            self.log_model.as_deref(),
+            format_args!("{message}"),
+        );
+    }
+
+    fn notify_observer(&self, line: &str, in_place: bool) {
+        if let Some(cb) = &self.on_progress {
+            cb(line, in_place);
+        }
+    }
+
+    fn emit_progress_snapshot(&self, snap: ProgressSnapshot) {
+        let line = format_non_tty_progress_line(&self.label, snap);
+        if self.is_tty {
+            self.render_tty(snap, false);
+        } else {
+            self.emit_log(metal::log::LogLevel::Info, &line);
+        }
+        self.notify_observer(&line, true);
+    }
+
+    /// Periodic tick driven while a download is active so `blobs/` disk growth
+    /// and stall heartbeats continue emitting even when Xet pauses callbacks.
+    fn tick(&self) {
+        if !self.start_seen.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        let emit = match self.state.lock() {
+            Ok(mut guard) => self.maybe_emit_locked(&mut guard, now, false),
+            Err(_) => None,
+        };
+        if let Some(snap) = emit {
+            self.emit_progress_snapshot(snap);
         }
     }
 
@@ -621,6 +690,44 @@ impl HfProgressReporter {
         self.start_seen
             .load(Ordering::Acquire)
             .then(|| self.total_files.load(Ordering::Acquire))
+    }
+
+    /// Emit the final completion line once the entire `snapshot_download()` call
+    /// returns `Ok`.
+    ///
+    /// `hf-hub` 1.0 emits nested `DownloadEvent::Start` / `DownloadEvent::Complete`
+    /// events for every individual non-Xet HTTP file inside `snapshot_download()`,
+    /// so completion cannot be triggered from `on_progress(DownloadEvent::Complete)`.
+    fn finish(&self) {
+        let now = Instant::now();
+        let total_files = self.total_files.load(Ordering::Acquire);
+        let final_snap = self.state.lock().ok().and_then(|mut guard| {
+            let had_transfer = guard.start_total_bytes > 0 || guard.aggregate_total_bytes > 0;
+            if !had_transfer {
+                return None;
+            }
+            let mut snap = guard.snapshot(total_files, now);
+            snap.completed_bytes = snap.total_bytes;
+            if total_files > 0 {
+                snap.completed_files = total_files;
+            }
+            guard.tty_line_active = false;
+            Some(snap)
+        });
+        if let Some(snap) = final_snap {
+            let done_msg = format!(
+                "download complete for {} ({}, {})",
+                self.label,
+                format_bytes(snap.total_bytes),
+                format_clock_duration(snap.elapsed_secs.max(0.0) as u64),
+            );
+            if self.is_tty {
+                self.render_tty(snap, true);
+            } else {
+                self.emit_log(metal::log::LogLevel::Info, &done_msg);
+            }
+            self.notify_observer(&done_msg, false);
+        }
     }
 
     fn render_tty(&self, snap: ProgressSnapshot, finish_line: bool) {
@@ -707,8 +814,14 @@ impl ProgressHandler for HfProgressReporter {
                 total_files,
                 total_bytes,
             } => {
+                // `hf-hub` 1.0 emits one outer `Start` for the full snapshot, then a
+                // nested `Start { total_files: 1, total_bytes: file_size }` for each
+                // non-Xet HTTP file downloaded concurrently. Only the first `Start`
+                // owns the snapshot totals; nested `Start` events must not clobber it.
+                if self.start_seen.swap(true, Ordering::AcqRel) {
+                    return;
+                }
                 self.total_files.store(*total_files, Ordering::Release);
-                self.start_seen.store(true, Ordering::Release);
                 let now = Instant::now();
                 let initial_blobs = self
                     .blobs_dir
@@ -741,21 +854,30 @@ impl ProgressHandler for HfProgressReporter {
                 };
                 if let Some(snap) = initial_tty {
                     self.render_tty(snap, false);
-                } else if *total_bytes > 0 {
-                    metal::log_info!(
-                        metal::log::LogDomain::Hub,
+                    let start_msg = format!(
                         "downloading {} ({total_files} file{}, {})",
                         self.label,
                         if *total_files == 1 { "" } else { "s" },
                         format_bytes(*total_bytes),
                     );
+                    self.notify_observer(&start_msg, false);
+                } else if *total_bytes > 0 {
+                    let start_msg = format!(
+                        "downloading {} ({total_files} file{}, {})",
+                        self.label,
+                        if *total_files == 1 { "" } else { "s" },
+                        format_bytes(*total_bytes),
+                    );
+                    self.emit_log(metal::log::LogLevel::Info, &start_msg);
+                    self.notify_observer(&start_msg, false);
                 } else if *total_files > 0 {
-                    metal::log_debug!(
-                        metal::log::LogDomain::Hub,
+                    let cached_msg = format!(
                         "using cached Hugging Face snapshot for {} ({total_files} file{})",
                         self.label,
                         if *total_files == 1 { "" } else { "s" },
                     );
+                    self.emit_log(metal::log::LogLevel::Debug, &cached_msg);
+                    self.notify_observer(&cached_msg, false);
                 }
             }
             DownloadEvent::AggregateProgress {
@@ -781,15 +903,7 @@ impl ProgressHandler for HfProgressReporter {
                     Err(_) => None,
                 };
                 if let Some(snap) = emit {
-                    if self.is_tty {
-                        self.render_tty(snap, false);
-                    } else {
-                        metal::log_info!(
-                            metal::log::LogDomain::Hub,
-                            "{}",
-                            format_non_tty_progress_line(&self.label, snap)
-                        );
-                    }
+                    self.emit_progress_snapshot(snap);
                 }
             }
             DownloadEvent::Progress { files } => {
@@ -810,47 +924,13 @@ impl ProgressHandler for HfProgressReporter {
                     Err(_) => None,
                 };
                 if let Some(snap) = emit {
-                    if self.is_tty {
-                        self.render_tty(snap, false);
-                    } else {
-                        metal::log_info!(
-                            metal::log::LogDomain::Hub,
-                            "{}",
-                            format_non_tty_progress_line(&self.label, snap)
-                        );
-                    }
+                    self.emit_progress_snapshot(snap);
                 }
             }
             DownloadEvent::Complete => {
-                let now = Instant::now();
-                let total_files = self.total_files.load(Ordering::Acquire);
-                let final_snap = self.state.lock().ok().and_then(|mut guard| {
-                    let had_transfer =
-                        guard.start_total_bytes > 0 || guard.aggregate_total_bytes > 0;
-                    if !had_transfer {
-                        return None;
-                    }
-                    let mut snap = guard.snapshot(total_files, now);
-                    snap.completed_bytes = snap.total_bytes;
-                    if total_files > 0 {
-                        snap.completed_files = total_files;
-                    }
-                    guard.tty_line_active = false;
-                    Some(snap)
-                });
-                if let Some(snap) = final_snap {
-                    if self.is_tty {
-                        self.render_tty(snap, true);
-                    } else {
-                        metal::log_info!(
-                            metal::log::LogDomain::Hub,
-                            "download complete for {} ({}, {})",
-                            self.label,
-                            format_bytes(snap.total_bytes),
-                            format_clock_duration(snap.elapsed_secs.max(0.0) as u64),
-                        );
-                    }
-                }
+                // `hf-hub` 1.0 emits `Complete` twice per nested non-Xet HTTP file
+                // before the snapshot finishes; final completion is emitted once by
+                // `HfProgressReporter::finish()` after `snapshot_download()` returns.
             }
         }
     }
@@ -858,32 +938,80 @@ impl ProgressHandler for HfProgressReporter {
 
 /// Download (or reuse from the standard HF Hub cache) a repository or subdirectory
 /// using an existing [`HFClient`].
+#[allow(dead_code)]
 pub async fn download_hf_repo_with_client(
     client: &HFClient,
     spec: &HfRepoSpec,
 ) -> Result<PathBuf, HfDownloadError> {
+    download_hf_repo_with_client_options(client, spec, &HfDownloadOptions::default()).await
+}
+
+/// Drops an owned tokio [`JoinHandle`] by aborting its task on every exit path
+/// (normal completion, future cancellation/drop, or panic unwind).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Download (or reuse from the standard HF Hub cache) a repository or subdirectory
+/// using an existing [`HFClient`] with explicit logging and progress options.
+pub async fn download_hf_repo_with_client_options(
+    client: &HFClient,
+    spec: &HfRepoSpec,
+    options: &HfDownloadOptions,
+) -> Result<PathBuf, HfDownloadError> {
     let label = spec.to_string();
-    metal::log_info!(metal::log::LogDomain::Hub, "resolving {label}...");
+    let resolving_msg = format!("resolving {label}...");
+    metal::log::emit(
+        metal::log::LogLevel::Info,
+        metal::log::LogDomain::Hub,
+        options.log_model.as_deref(),
+        format_args!("{resolving_msg}"),
+    );
+    if let Some(cb) = &options.on_progress {
+        cb(&resolving_msg, false);
+    }
 
     let repo = client.model(spec.owner(), spec.repo_name());
-    let reporter = Arc::new(HfProgressReporter::new(label.clone(), repo_blobs_dir(spec)));
+    let reporter = Arc::new(HfProgressReporter::new(
+        label.clone(),
+        repo_blobs_dir(spec),
+        options,
+    ));
     let allow_patterns = spec
         .subdir()
         .map(|subdir| vec![subdir_allow_pattern(subdir)]);
     let offline = is_hf_offline();
 
-    let snapshot_root = repo
+    let hb_reporter = Arc::clone(&reporter);
+    let _heartbeat_guard = AbortOnDrop(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(DISK_PROBE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            hb_reporter.tick();
+        }
+    }));
+
+    let snapshot_result = repo
         .snapshot_download()
         .maybe_revision(spec.revision().map(str::to_string))
         .maybe_allow_patterns(allow_patterns)
         .local_files_only(offline)
         .progress(reporter.clone())
         .send()
-        .await
-        .map_err(|err| HfDownloadError::DownloadFailed {
-            spec: label.clone(),
-            detail: err.to_string(),
-        })?;
+        .await;
+    drop(_heartbeat_guard);
+
+    let snapshot_root = snapshot_result.map_err(|err| HfDownloadError::DownloadFailed {
+        spec: label.clone(),
+        detail: err.to_string(),
+    })?;
+    reporter.finish();
 
     if reporter.matched_files() == Some(0) {
         return match spec.subdir() {
@@ -916,10 +1044,11 @@ pub async fn download_hf_repo_with_client(
         };
     }
 
-    metal::log_debug!(
+    metal::log::emit(
+        metal::log::LogLevel::Debug,
         metal::log::LogDomain::Hub,
-        "resolved {label} -> {}",
-        resolved_dir.display()
+        options.log_model.as_deref(),
+        format_args!("resolved {label} -> {}", resolved_dir.display()),
     );
     Ok(resolved_dir)
 }
@@ -930,16 +1059,27 @@ pub async fn download_hf_specs_async(
     model_spec: Option<&HfRepoSpec>,
     drafter_spec: Option<&HfRepoSpec>,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+    download_hf_specs_async_with_options(model_spec, drafter_spec, &HfDownloadOptions::default())
+        .await
+}
+
+/// Resolve an optional model spec and optional drafter spec asynchronously using
+/// one shared [`HFClient`] with explicit logging and progress options.
+pub async fn download_hf_specs_async_with_options(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+    options: &HfDownloadOptions,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
     if model_spec.is_none() && drafter_spec.is_none() {
         return Ok((None, None));
     }
     let client = HFClient::new().map_err(|err| HfDownloadError::ClientInit(err.to_string()))?;
     let model_dir = match model_spec {
-        Some(spec) => Some(download_hf_repo_with_client(&client, spec).await?),
+        Some(spec) => Some(download_hf_repo_with_client_options(&client, spec, options).await?),
         None => None,
     };
     let drafter_dir = match drafter_spec {
-        Some(spec) => Some(download_hf_repo_with_client(&client, spec).await?),
+        Some(spec) => Some(download_hf_repo_with_client_options(&client, spec, options).await?),
         None => None,
     };
     Ok((model_dir, drafter_dir))
@@ -956,10 +1096,39 @@ pub fn download_hf_specs_cancelable(
     drafter_spec: Option<&HfRepoSpec>,
     cancel: &AtomicBool,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
+    download_hf_specs_cancelable_with_options(
+        model_spec,
+        drafter_spec,
+        cancel,
+        &HfDownloadOptions::default(),
+    )
+}
+
+/// Resolve an optional model spec and optional drafter spec on a dedicated tokio
+/// runtime with explicit logging and live-progress options.
+pub fn download_hf_specs_cancelable_with_options(
+    model_spec: Option<&HfRepoSpec>,
+    drafter_spec: Option<&HfRepoSpec>,
+    cancel: &AtomicBool,
+    options: &HfDownloadOptions,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), HfDownloadError> {
     let Some(label) = model_spec.or(drafter_spec).map(ToString::to_string) else {
         return Ok((None, None));
     };
+    let emit_canceled = || {
+        let msg = format!("download canceled for {label}");
+        metal::log::emit(
+            metal::log::LogLevel::Info,
+            metal::log::LogDomain::Hub,
+            options.log_model.as_deref(),
+            format_args!("{msg}"),
+        );
+        if let Some(cb) = &options.on_progress {
+            cb(&msg, false);
+        }
+    };
     if cancel.load(Ordering::SeqCst) {
+        emit_canceled();
         return Err(HfDownloadError::Canceled { spec: label });
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -969,12 +1138,32 @@ pub fn download_hf_specs_cancelable(
     let (sender, receiver) = std::sync::mpsc::channel();
     let model_spec = model_spec.cloned();
     let drafter_spec = drafter_spec.cloned();
+    // Gate task observer callbacks behind `suppress_progress` so canceling
+    // stops further progress lines before `emit_canceled()` fires and while
+    // `runtime.shutdown_timeout()` drains background workers.
+    let suppress_progress = Arc::new(AtomicBool::new(false));
+    let mut task_options = options.clone();
+    if let Some(inner_cb) = task_options.on_progress.take() {
+        let gate = Arc::clone(&suppress_progress);
+        task_options.on_progress = Some(Arc::new(move |line: &str, in_place: bool| {
+            if !gate.load(Ordering::Acquire) {
+                inner_cb(line, in_place);
+            }
+        }));
+    }
     runtime.spawn(async move {
-        let result = download_hf_specs_async(model_spec.as_ref(), drafter_spec.as_ref()).await;
+        let result = download_hf_specs_async_with_options(
+            model_spec.as_ref(),
+            drafter_spec.as_ref(),
+            &task_options,
+        )
+        .await;
         let _ = sender.send(result);
     });
     let outcome = loop {
         if cancel.load(Ordering::SeqCst) {
+            suppress_progress.store(true, Ordering::Release);
+            emit_canceled();
             break Err(HfDownloadError::Canceled { spec: label });
         }
         match receiver.recv_timeout(CANCEL_POLL_INTERVAL) {
@@ -1568,7 +1757,7 @@ mod tests {
     fn progress_reporter_aggregates_per_file_http_progress_without_xet_aggregate() {
         use hf_hub::progress::{FileProgress, FileStatus};
 
-        let reporter = HfProgressReporter::new("owner/repo".to_string(), None);
+        let reporter = HfProgressReporter::with_tty("owner/repo".to_string(), None, false);
         reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
             total_files: 2,
             total_bytes: 1000,
@@ -1766,5 +1955,182 @@ mod tests {
         let dense_shards =
             select_remote_header_shards(r#"{"model_type": "qwen3_5"}"#, Some(&index_json), &files);
         assert!(dense_shards.is_empty());
+    }
+
+    #[test]
+    fn progress_reporter_notifies_observer_and_ticks_from_disk_growth() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-hub-tick-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let observed: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        let options = HfDownloadOptions {
+            log_model: Some("qwen4".to_string()),
+            on_progress: Some(Arc::new(move |line: &str, in_place: bool| {
+                observed_cb
+                    .lock()
+                    .unwrap()
+                    .push((line.to_string(), in_place));
+            })),
+        };
+        let reporter = HfProgressReporter::with_tty_and_options(
+            "gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic".to_string(),
+            Some(dir.clone()),
+            false,
+            &options,
+        );
+
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
+            total_files: 2,
+            total_bytes: 10_000,
+        }));
+
+        // Simulate Xet writing bytes into blobs/*.incomplete without firing on_progress.
+        std::fs::write(dir.join("blob.incomplete"), vec![0u8; 4096]).unwrap();
+        {
+            let mut guard = reporter.state.lock().unwrap();
+            let past = Instant::now() - Duration::from_secs(3);
+            guard.last_disk_probe_at = Some(past);
+            guard.last_reported_at = Some(past);
+        }
+        reporter.tick();
+
+        reporter.finish();
+
+        let events = observed.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(!events[0].1);
+        assert!(events[0]
+            .0
+            .contains("downloading gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic"));
+        assert!(events[1].1);
+        assert!(events[1].0.contains("4.0 KiB"));
+        assert!(!events[2].1);
+        assert!(events[2].0.contains("download complete"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_reporter_ignores_nested_per_file_start_and_complete_events() {
+        use hf_hub::progress::{FileProgress, FileStatus};
+
+        let observed: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        let options = HfDownloadOptions {
+            log_model: Some("qwen4".to_string()),
+            on_progress: Some(Arc::new(move |line: &str, in_place: bool| {
+                observed_cb
+                    .lock()
+                    .unwrap()
+                    .push((line.to_string(), in_place));
+            })),
+        };
+        let full_total = 38 * 1024 * 1024 * 1024u64;
+        let reporter = HfProgressReporter::with_tty_and_options(
+            "gpustack/Swift-Qwen4-35B-A3B-MLX-5bit-dynamic".to_string(),
+            None,
+            false,
+            &options,
+        );
+
+        // 1. Outer snapshot Start.
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
+            total_files: 55,
+            total_bytes: full_total,
+        }));
+
+        // 2. Nested per-file HTTP Start + Progress + double Complete (exact hf-hub 1.0 pattern).
+        for (name, size) in [("config.json", 4096u64), ("tokenizer.json", 280_000u64)] {
+            reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
+                total_files: 1,
+                total_bytes: size,
+            }));
+            reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Progress {
+                files: vec![FileProgress {
+                    filename: name.to_string(),
+                    bytes_completed: size,
+                    total_bytes: size,
+                    status: FileStatus::Complete,
+                }],
+            }));
+            reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Complete));
+            reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Complete));
+        }
+
+        // 3. Xet active-window AggregateProgress (smaller than full snapshot total).
+        {
+            let mut guard = reporter.state.lock().unwrap();
+            guard.last_reported_at = Some(Instant::now() - Duration::from_secs(2));
+        }
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::AggregateProgress {
+            bytes_completed: 2 * 1024 * 1024 * 1024,
+            total_bytes: 10 * 1024 * 1024 * 1024,
+            bytes_per_sec: Some(100.0 * 1024.0 * 1024.0),
+        }));
+
+        // Verify snapshot totals and completed files were never clobbered.
+        assert_eq!(reporter.matched_files(), Some(55));
+        {
+            let guard = reporter.state.lock().unwrap();
+            let snap = guard.snapshot(55, Instant::now());
+            assert_eq!(snap.total_files, 55);
+            assert_eq!(snap.completed_files, 2);
+            assert_eq!(snap.total_bytes, full_total);
+            assert_eq!(snap.completed_bytes, 2 * 1024 * 1024 * 1024);
+        }
+
+        // 4. Final snapshot completion via `finish()`.
+        reporter.finish();
+
+        let events = observed.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            3,
+            "expected exactly start + 1 progress + 1 final complete, got: {events:?}"
+        );
+        assert!(events[0].0.contains("(55 files, 38.00 GiB)"));
+        assert!(events[1].1);
+        assert!(events[1].0.contains("(2/55 files)"));
+        assert!(events[1].0.contains("2.00 GiB/38.00 GiB"));
+        assert!(events[2].0.contains("download complete"));
+        assert!(events[2].0.contains("38.00 GiB"));
+    }
+
+    #[test]
+    fn cancelable_download_with_options_notifies_observer_when_canceled() {
+        let spec = parse_hf_repo_spec("owner/repo").unwrap();
+        let cancel = AtomicBool::new(true);
+        let observed: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        let options = HfDownloadOptions {
+            log_model: Some("qwen4".to_string()),
+            on_progress: Some(Arc::new(move |line: &str, in_place: bool| {
+                observed_cb
+                    .lock()
+                    .unwrap()
+                    .push((line.to_string(), in_place));
+            })),
+        };
+
+        let result =
+            download_hf_specs_cancelable_with_options(Some(&spec), None, &cancel, &options);
+        assert_eq!(
+            result,
+            Err(HfDownloadError::Canceled {
+                spec: "owner/repo".to_string()
+            })
+        );
+        let events = observed.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "download canceled for owner/repo");
+        assert!(!events[0].1);
     }
 }

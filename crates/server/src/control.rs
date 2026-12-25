@@ -8,21 +8,37 @@
 //! `genie ps` commands to manage and inspect models safely.
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
+
+/// Content type used when `genie attach --preload` requests live NDJSON progress streaming.
+pub const ATTACH_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
+
+/// Maximum HTTP header block size accepted from the local control socket.
+const MAX_CONTROL_HEADER_BYTES: usize = 16 * 1024;
+
+/// Maximum cumulative NDJSON stream bytes accepted from a single streaming attach
+/// response (~30 hours of 1 Hz progress lines) to bound client memory and CPU.
+const MAX_CONTROL_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded buffer depth for server-to-client NDJSON attach progress frames.
+/// Intermediate progress updates drop on backpressure while the terminal
+/// `Done` / `Error` event is delivered reliably.
+const ATTACH_PROGRESS_CHANNEL_CAPACITY: usize = 64;
 
 /// Maximum request body size accepted on the local UDS control plane (1 MiB).
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
@@ -161,10 +177,56 @@ impl IntoResponse for ControlError {
     }
 }
 
+/// Incremental status line streamed from server to `genie attach --preload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachProgressUpdate {
+    pub line: String,
+    /// When `true`, interactive TTY clients may update the line in-place.
+    pub in_place: bool,
+}
+
+/// One NDJSON event streamed by `POST /v1/admin/models/attach` when the client
+/// sends `Accept: application/x-ndjson`.
+///
+/// Streaming responses always flush HTTP `200 OK` headers up front so progress
+/// lines arrive incrementally; terminal failures are reported in-band via
+/// [`AttachStreamEvent::Error`] carrying the underlying HTTP status code.
+/// Clients that do not send `Accept: application/x-ndjson` receive regular
+/// `application/json` responses with the error's HTTP status code directly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AttachStreamEvent {
+    Progress {
+        line: String,
+        #[serde(default)]
+        in_place: bool,
+    },
+    Done {
+        response: AttachResponse,
+    },
+    Error {
+        status: u16,
+        message: String,
+    },
+}
+
+/// Shared callback receiving incremental progress lines from `ControlHandler::attach_with_progress`.
+///
+/// Implementations must be non-blocking and panic-free because `ModelManager` may
+/// invoke this callback while holding model transition guards.
+pub type AttachProgressCallback = Arc<dyn Fn(AttachProgressUpdate) + Send + Sync>;
+
 /// Backend invoked by the local UDS control plane.
 pub trait ControlHandler: Send + Sync {
     fn status(&self) -> ControlStatusResponse;
     fn attach(&self, request: AttachRequest) -> Result<AttachResponse, ControlError>;
+    fn attach_with_progress(
+        &self,
+        request: AttachRequest,
+        _on_progress: AttachProgressCallback,
+    ) -> Result<AttachResponse, ControlError> {
+        self.attach(request)
+    }
     fn detach(&self, request: DetachRequest) -> Result<DetachResponse, ControlError>;
 }
 
@@ -199,17 +261,72 @@ async fn handle_status(State(handler): State<Arc<dyn ControlHandler>>) -> Respon
     }
 }
 
+fn wants_ndjson_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains(ATTACH_STREAM_CONTENT_TYPE))
+}
+
 async fn handle_attach(
     State(handler): State<Arc<dyn ControlHandler>>,
+    headers: HeaderMap,
     Json(request): Json<AttachRequest>,
 ) -> Response {
-    match tokio::task::spawn_blocking(move || handler.attach(request)).await {
-        Ok(Ok(response)) => (StatusCode::OK, Json(response)).into_response(),
-        Ok(Err(error)) => error.into_response(),
-        Err(err) => {
-            ControlError::internal(format!("control attach task failed: {err}")).into_response()
-        }
+    if !wants_ndjson_stream(&headers) {
+        return match tokio::task::spawn_blocking(move || handler.attach(request)).await {
+            Ok(Ok(response)) => (StatusCode::OK, Json(response)).into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(err) => {
+                ControlError::internal(format!("control attach task failed: {err}")).into_response()
+            }
+        };
     }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(
+        ATTACH_PROGRESS_CHANNEL_CAPACITY,
+    );
+    let progress_tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let on_progress: AttachProgressCallback = Arc::new(move |update: AttachProgressUpdate| {
+            let event = AttachStreamEvent::Progress {
+                line: update.line,
+                in_place: update.in_place,
+            };
+            if let Ok(mut line) = serde_json::to_string(&event) {
+                line.push('\n');
+                // Strictly non-blocking: drop intermediate progress frames if
+                // the consumer falls behind or disconnects so server transition
+                // guards and worker threads can never stall.
+                let _ = progress_tx.try_send(Ok(line));
+            }
+        });
+        let final_event = match handler.attach_with_progress(request, on_progress) {
+            Ok(response) => AttachStreamEvent::Done { response },
+            Err(error) => AttachStreamEvent::Error {
+                status: error.status,
+                message: error.message,
+            },
+        };
+        if let Ok(mut line) = serde_json::to_string(&final_event) {
+            line.push('\n');
+            // Wait for channel capacity to deliver the terminal event if a
+            // consumer is still attached; returns Err immediately on disconnect.
+            let _ = tx.blocking_send(Ok(line));
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ATTACH_STREAM_CONTENT_TYPE)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+        .unwrap_or_else(|err| {
+            ControlError::internal(format!("failed to build attach progress stream: {err}"))
+                .into_response()
+        })
 }
 
 async fn handle_detach(
@@ -341,11 +458,110 @@ impl ControlClient {
         decode_response(status, &body)
     }
 
+    /// Attach a model while streaming live server-side progress updates (download,
+    /// eviction, Metal load) when supported by the daemon, falling back seamlessly
+    /// to a plain JSON response on older daemons.
+    pub fn attach_with_progress(
+        &self,
+        request: &AttachRequest,
+        mut on_progress: impl FnMut(&AttachProgressUpdate),
+    ) -> Result<AttachResponse, String> {
+        let payload = serde_json::to_vec(request)
+            .map_err(|err| format!("failed to serialize attach request: {err}"))?;
+        let mut stream = self.connect()?;
+        write_http_request(
+            &mut stream,
+            "POST",
+            "/v1/admin/models/attach",
+            Some(&payload),
+            Some(ATTACH_STREAM_CONTENT_TYPE),
+        )?;
+
+        let mut reader = BufReader::new(stream);
+        let head = read_http_response_head(&mut reader)?;
+        if (200..300).contains(&head.status) && head.is_ndjson {
+            // Once the streaming response is established, clear any per-read
+            // timeout so multi-minute Metal loads or slow chunks do not abort
+            // a healthy preload while still keeping header reads bounded.
+            let _ = reader.get_ref().set_read_timeout(None);
+            let mut body_reader: Box<dyn BufRead> = if head.is_chunked {
+                Box::new(BufReader::new(ChunkedStreamReader::new(reader)))
+            } else {
+                Box::new(reader)
+            };
+            let mut line = String::new();
+            let mut total_stream_bytes = 0usize;
+            loop {
+                line.clear();
+                let remaining = MAX_CONTROL_STREAM_BYTES.saturating_sub(total_stream_bytes);
+                let line_cap = remaining.min(MAX_CONTROL_BODY_BYTES);
+                if line_cap == 0 {
+                    return Err(
+                        "attach progress stream from Genie control socket exceeded size limit"
+                            .to_string(),
+                    );
+                }
+                let n =
+                    read_bounded_line(&mut *body_reader, &mut line, line_cap).map_err(|err| {
+                        format!("failed to read attach progress from Genie control socket: {err}")
+                    })?;
+                if n == 0 {
+                    return Err(
+                        "Genie control socket closed attach stream before completion".to_string(),
+                    );
+                }
+                total_stream_bytes = total_stream_bytes.saturating_add(n);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let event: AttachStreamEvent = serde_json::from_str(trimmed).map_err(|err| {
+                    format!("failed to decode attach progress event from control socket: {err}")
+                })?;
+                match event {
+                    AttachStreamEvent::Progress { line, in_place } => {
+                        on_progress(&AttachProgressUpdate { line, in_place });
+                    }
+                    AttachStreamEvent::Done { response } => return Ok(response),
+                    AttachStreamEvent::Error { message, .. } => return Err(message),
+                }
+            }
+        }
+
+        let max_body = MAX_CONTROL_BODY_BYTES as u64;
+        let mut raw_body = Vec::new();
+        reader
+            .take(max_body + 1)
+            .read_to_end(&mut raw_body)
+            .map_err(|err| format!("failed to read response from Genie control socket: {err}"))?;
+        if raw_body.len() as u64 > max_body {
+            return Err("response from Genie control socket exceeded size limit".to_string());
+        }
+        let body = if head.is_chunked {
+            decode_chunked_body(&raw_body)?
+        } else {
+            raw_body
+        };
+        decode_response(head.status, &body)
+    }
+
     pub fn detach(&self, request: &DetachRequest) -> Result<DetachResponse, String> {
         let payload = serde_json::to_vec(request)
             .map_err(|err| format!("failed to serialize detach request: {err}"))?;
         let (status, body) = self.request("POST", "/v1/admin/models/detach", Some(&payload))?;
         decode_response(status, &body)
+    }
+
+    fn connect(&self) -> Result<StdUnixStream, String> {
+        let stream = StdUnixStream::connect(&self.socket_path).map_err(|err| {
+            format!(
+                "cannot connect to Genie control socket '{}' (is `genie serve` or `genie start` running?): {err}",
+                self.socket_path.display()
+            )
+        })?;
+        let _ = stream.set_read_timeout(self.timeout);
+        let _ = stream.set_write_timeout(Some(DEFAULT_CONTROL_TIMEOUT));
+        Ok(stream)
     }
 
     fn request(
@@ -354,32 +570,10 @@ impl ControlClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), String> {
-        let mut stream = StdUnixStream::connect(&self.socket_path).map_err(|err| {
-            format!(
-                "cannot connect to Genie control socket '{}' (is `genie serve` or `genie start` running?): {err}",
-                self.socket_path.display()
-            )
-        })?;
-        let _ = stream.set_read_timeout(self.timeout);
-        let _ = stream.set_write_timeout(Some(DEFAULT_CONTROL_TIMEOUT));
+        let mut stream = self.connect()?;
+        write_http_request(&mut stream, method, path, body, None)?;
 
-        let payload = body.unwrap_or(&[]);
-        let mut raw_req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
-            payload.len()
-        );
-        if body.is_some() {
-            raw_req.push_str("Content-Type: application/json\r\n");
-        }
-        raw_req.push_str("\r\n");
-
-        stream
-            .write_all(raw_req.as_bytes())
-            .and_then(|_| stream.write_all(payload))
-            .and_then(|_| stream.flush())
-            .map_err(|err| format!("failed to send request to Genie control socket: {err}"))?;
-
-        let max_resp_bytes = (MAX_CONTROL_BODY_BYTES + 16 * 1024) as u64;
+        let max_resp_bytes = (MAX_CONTROL_BODY_BYTES + MAX_CONTROL_HEADER_BYTES) as u64;
         let mut raw_resp = Vec::new();
         stream
             .take(max_resp_bytes + 1)
@@ -390,6 +584,200 @@ impl ControlClient {
         }
 
         parse_http_response(&raw_resp)
+    }
+}
+
+fn write_http_request(
+    stream: &mut StdUnixStream,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    accept: Option<&str>,
+) -> Result<(), String> {
+    let payload = body.unwrap_or(&[]);
+    let mut raw_req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if let Some(accept_val) = accept {
+        raw_req.push_str(&format!("Accept: {accept_val}\r\n"));
+    }
+    if body.is_some() {
+        raw_req.push_str("Content-Type: application/json\r\n");
+    }
+    raw_req.push_str("\r\n");
+
+    stream
+        .write_all(raw_req.as_bytes())
+        .and_then(|_| stream.write_all(payload))
+        .and_then(|_| stream.flush())
+        .map_err(|err| format!("failed to send request to Genie control socket: {err}"))
+}
+
+#[derive(Debug)]
+struct ParsedHttpHead {
+    status: u16,
+    is_chunked: bool,
+    is_ndjson: bool,
+}
+
+/// Read one UTF-8 line capped at `max_bytes` before allocation so a buggy or
+/// hostile peer on the socket cannot trigger unbounded memory growth.
+fn read_bounded_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let cap = max_bytes.saturating_add(1) as u64;
+    let n = reader.take(cap).read_line(buf)?;
+    if n > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("line exceeded {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(n)
+}
+
+fn read_http_response_head<R: BufRead>(reader: &mut R) -> Result<ParsedHttpHead, String> {
+    let mut header_bytes = 0usize;
+    let mut status_line = String::new();
+    let n = read_bounded_line(reader, &mut status_line, MAX_CONTROL_HEADER_BYTES)
+        .map_err(|err| format!("failed to read HTTP status line from control socket: {err}"))?;
+    if n == 0 {
+        return Err("empty HTTP response from Genie control socket".to_string());
+    }
+    header_bytes += n;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| format!("invalid HTTP status line '{}'", status_line.trim()))?;
+
+    let mut is_chunked = false;
+    let mut is_ndjson = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let remaining = MAX_CONTROL_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            return Err(
+                "HTTP response headers from Genie control socket exceeded limit".to_string(),
+            );
+        }
+        let n = read_bounded_line(reader, &mut line, remaining)
+            .map_err(|err| format!("failed to read HTTP headers from control socket: {err}"))?;
+        if n == 0 {
+            return Err("malformed HTTP response from Genie control socket".to_string());
+        }
+        header_bytes += n;
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true;
+        } else if lower.starts_with("content-type:") && lower.contains(ATTACH_STREAM_CONTENT_TYPE) {
+            is_ndjson = true;
+        }
+    }
+
+    Ok(ParsedHttpHead {
+        status,
+        is_chunked,
+        is_ndjson,
+    })
+}
+
+/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` body reader that yields
+/// bytes as soon as each chunk arrives rather than buffering until EOF.
+struct ChunkedStreamReader<R> {
+    inner: R,
+    remaining_in_chunk: usize,
+    eof: bool,
+}
+
+impl<R> ChunkedStreamReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining_in_chunk: 0,
+            eof: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedStreamReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining_in_chunk == 0 {
+            let mut size_line = String::new();
+            let n = read_bounded_line(&mut self.inner, &mut size_line, MAX_CONTROL_HEADER_BYTES)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated chunked response from Genie control socket",
+                ));
+            }
+            let size_hex = size_line
+                .trim_end_matches(&['\r', '\n'][..])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid chunk size '{size_hex}'"),
+                )
+            })?;
+            if size == 0 {
+                // Consume trailing empty line (and any optional trailers).
+                let mut trailer = String::new();
+                let mut trailer_bytes = 0usize;
+                loop {
+                    trailer.clear();
+                    let remaining = MAX_CONTROL_HEADER_BYTES.saturating_sub(trailer_bytes);
+                    if remaining == 0 {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "chunked trailers exceeded header size limit",
+                        ));
+                    }
+                    let tn = read_bounded_line(&mut self.inner, &mut trailer, remaining)?;
+                    trailer_bytes = trailer_bytes.saturating_add(tn);
+                    if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
+                self.eof = true;
+                return Ok(0);
+            }
+            self.remaining_in_chunk = size;
+        }
+
+        let to_read = buf.len().min(self.remaining_in_chunk);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "truncated chunk payload from Genie control socket",
+            ));
+        }
+        self.remaining_in_chunk -= n;
+        if self.remaining_in_chunk == 0 {
+            let mut crlf = [0u8; 2];
+            self.inner.read_exact(&mut crlf)?;
+            if &crlf != b"\r\n" {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "malformed chunk delimiter in control socket response",
+                ));
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -668,5 +1056,198 @@ mod tests {
         task.await.unwrap();
         assert!(!sock.exists(), "socket file must be unlinked on shutdown");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct ProgressControl {
+        fail_after_progress: bool,
+    }
+
+    impl ControlHandler for ProgressControl {
+        fn status(&self) -> ControlStatusResponse {
+            ControlStatusResponse {
+                pid: 42,
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                uptime_secs: 1,
+                uma_total_bytes: None,
+                uma_budget_bytes: None,
+                models: Vec::new(),
+            }
+        }
+
+        fn attach(&self, request: AttachRequest) -> Result<AttachResponse, ControlError> {
+            self.attach_with_progress(request, Arc::new(|_| {}))
+        }
+
+        fn attach_with_progress(
+            &self,
+            request: AttachRequest,
+            on_progress: AttachProgressCallback,
+        ) -> Result<AttachResponse, ControlError> {
+            on_progress(AttachProgressUpdate {
+                line: "resolving owner/repo...".to_string(),
+                in_place: false,
+            });
+            on_progress(AttachProgressUpdate {
+                line: "downloading owner/repo (1/2 files):  50% |████| 1.0 GiB/2.0 GiB".to_string(),
+                in_place: true,
+            });
+            if self.fail_after_progress {
+                return Err(ControlError::internal("download failed"));
+            }
+            on_progress(AttachProgressUpdate {
+                line: format!(
+                    "loading model '{}' into Metal memory...",
+                    request.served_model_name
+                ),
+                in_place: false,
+            });
+            Ok(AttachResponse {
+                model: ManagedModelInfo {
+                    served_model_name: request.served_model_name,
+                    source: "hf:owner/repo".to_string(),
+                    kind: crate::engine::ModelKind::Generation,
+                    state: "loaded".to_string(),
+                    active_requests: 0,
+                    estimated_uma_bytes: 2048,
+                    context: Some(8192),
+                    max_concurrency: 1,
+                    idle_timeout_secs: Some(600),
+                    last_active_secs_ago: None,
+                    last_error: None,
+                    arguments: request.arguments,
+                },
+                replaced: false,
+            })
+        }
+
+        fn detach(&self, request: DetachRequest) -> Result<DetachResponse, ControlError> {
+            Ok(DetachResponse {
+                served_model_name: request.served_model_name,
+                was_loaded: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_with_progress_streams_ndjson_events_and_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "gp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let sock = dir.join("c.sock");
+        let bound = bind_control_socket(
+            &sock,
+            Arc::new(ProgressControl {
+                fail_after_progress: false,
+            }),
+        )
+        .expect("bind uds");
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(serve_control_socket(bound, shutdown.clone()));
+
+        let client = ControlClient::new(sock.clone());
+        let (resp, updates) = tokio::task::spawn_blocking(move || {
+            let mut seen = Vec::new();
+            let resp = client.attach_with_progress(
+                &AttachRequest {
+                    served_model_name: "qwen4".to_string(),
+                    arguments: vec!["--model-hf".to_string(), "owner/repo".to_string()],
+                    preload: true,
+                    replace: false,
+                },
+                |u| seen.push(u.clone()),
+            );
+            (resp, seen)
+        })
+        .await
+        .unwrap();
+
+        let resp = resp.expect("streaming attach must succeed");
+        assert_eq!(resp.model.served_model_name, "qwen4");
+        assert_eq!(resp.model.state, "loaded");
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].line, "resolving owner/repo...");
+        assert!(!updates[0].in_place);
+        assert!(updates[1].in_place);
+        assert!(updates[1].line.contains("50%"));
+        assert!(updates[2].line.contains("Metal memory"));
+        assert!(!updates[2].in_place);
+
+        shutdown.cancel();
+        task.await.unwrap();
+
+        // Also verify mid-stream error propagation.
+        let sock_err = dir.join("e.sock");
+        let bound_err = bind_control_socket(
+            &sock_err,
+            Arc::new(ProgressControl {
+                fail_after_progress: true,
+            }),
+        )
+        .expect("bind err uds");
+        let shutdown_err = CancellationToken::new();
+        let task_err = tokio::spawn(serve_control_socket(bound_err, shutdown_err.clone()));
+
+        let client_err = ControlClient::new(sock_err.clone());
+        let (err, updates_err) = tokio::task::spawn_blocking(move || {
+            let mut seen = Vec::new();
+            let res = client_err.attach_with_progress(
+                &AttachRequest {
+                    served_model_name: "qwen4".to_string(),
+                    arguments: vec!["--model-hf".to_string(), "owner/repo".to_string()],
+                    preload: true,
+                    replace: false,
+                },
+                |u| seen.push(u.clone()),
+            );
+            (res.unwrap_err(), seen)
+        })
+        .await
+        .unwrap();
+        assert_eq!(err, "download failed");
+        assert_eq!(updates_err.len(), 2);
+
+        shutdown_err.cancel();
+        task_err.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_stream_reader_decodes_multi_chunk_and_rejects_truncation() {
+        let payload = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut reader = ChunkedStreamReader::new(std::io::Cursor::new(&payload[..]));
+        let mut out = String::new();
+        reader.read_to_string(&mut out).expect("decode chunks");
+        assert_eq!(out, "hello world");
+
+        let truncated = b"5\r\nhel";
+        let mut bad_reader = ChunkedStreamReader::new(std::io::Cursor::new(&truncated[..]));
+        let mut bad_out = String::new();
+        assert!(bad_reader.read_to_string(&mut bad_out).is_err());
+    }
+
+    #[test]
+    fn bounded_line_and_header_reader_reject_oversized_lines_before_allocation() {
+        let mut line = String::new();
+        let oversized = [b'a'; 64];
+        let err = read_bounded_line(&mut std::io::Cursor::new(&oversized[..]), &mut line, 32)
+            .expect_err("line exceeding cap must be rejected");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(
+            line.len() <= 33,
+            "buffered bytes ({}) must stay bounded by cap + 1",
+            line.len()
+        );
+
+        let mut huge_header = b"HTTP/1.1 200 OK\r\nX-Huge: ".to_vec();
+        huge_header.extend(std::iter::repeat_n(b'x', MAX_CONTROL_HEADER_BYTES + 128));
+        huge_header.extend_from_slice(b"\r\n\r\n");
+        let head_err = read_http_response_head(&mut std::io::Cursor::new(&huge_header[..]))
+            .expect_err("oversized header line must be rejected");
+        assert!(head_err.contains("exceeded"));
     }
 }

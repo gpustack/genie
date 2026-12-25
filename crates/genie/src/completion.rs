@@ -598,9 +598,12 @@ _genie_completions() {
             ;;
         model)
             if [[ $cword -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "ls list rm remove -h --help" -- "$cur") )
+                COMPREPLY=( $(compgen -W "ls list pull rm remove -h --help" -- "$cur") )
             else
                 case "${COMP_WORDS[2]}" in
+                    pull)
+                        COMPREPLY=( $(compgen -W "--model-hf --speculative-hf -h --help" -- "$cur") )
+                        ;;
                     rm|remove)
                         COMPREPLY=( $(compgen -W "--all -y --yes --control-socket -h --help" -- "$cur") )
                         ;;
@@ -728,7 +731,7 @@ _genie() {
         'stop:Stop and unload the background Genie LaunchAgent'
         'ps:Show live Genie services, attached models, and hardware meters'
         'logs:Show or stream service logs'
-        'model:Manage locally cached models (ls, rm)'
+        'model:Manage locally cached models (ls, pull, rm)'
         'cache:Manage SSD prefix caches (ls, rm)'
         'completion:Generate or install shell completion scripts (bash, zsh)'
         'help:Show help for a subcommand'
@@ -881,6 +884,7 @@ _genie() {
                     local -a model_cmds
                     model_cmds=(
                         'ls:List locally downloaded models'
+                        'pull:Pre-download a Hugging Face Hub model into the local cache'
                         'rm:Remove locally cached models'
                     )
                     _arguments -C \
@@ -891,6 +895,12 @@ _genie() {
                         sub) _describe -t subcommands 'model subcommand' model_cmds ;;
                         subargs)
                             case "$line[1]" in
+                                pull)
+                                    _arguments -s \
+                                        '--model-hf[Hugging Face Hub repository spec]:repo:' \
+                                        '--speculative-hf[Hugging Face Hub drafter repository spec]:repo:' \
+                                        '(-h --help)'{-h,--help}'[Show help message]'
+                                    ;;
                                 rm|remove)
                                     _arguments -s \
                                         '--all[Remove every locally cached model]' \
@@ -1186,6 +1196,7 @@ mod tests {
         assert!(bash.contains("--args"));
         assert!(bash.contains("install uninstall"));
         assert!(bash.contains("--no-completion"));
+        assert!(bash.contains("ls list pull rm remove"));
 
         let zsh = generate_completion_script(CompletionShell::Zsh);
         assert!(zsh.starts_with("#compdef genie\n"));
@@ -1195,5 +1206,6 @@ mod tests {
         assert!(zsh.contains("--args"));
         assert!(zsh.contains("_genie_attached_models"));
         assert!(zsh.contains("--no-completion"));
+        assert!(zsh.contains("'pull:Pre-download a Hugging Face Hub model into the local cache'"));
     }
 }
