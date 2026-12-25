@@ -278,8 +278,36 @@ fn parse_request_inner(
         })?,
     };
     let (thinking_enabled, thinking_budget) = parse_thinking(object.get("thinking"))?;
-    let (effort_enable_thinking, effort_value) =
+    let (cfg_enable_thinking, cfg_effort_value) =
         parse_output_config_effort(object.get("output_config"), output_format)?;
+    let (top_enable_thinking, top_effort_value) = parse_anthropic_effort_value(
+        object.get("reasoning_effort"),
+        "reasoning_effort",
+        false,
+        output_format,
+    )?;
+    let (effort_enable_thinking, effort_value) = match (
+        (cfg_enable_thinking, cfg_effort_value),
+        (top_enable_thinking, top_effort_value),
+    ) {
+        ((Some(false), _), (_, Some(b))) | ((_, Some(b)), (Some(false), _)) => {
+            return Err(AnthropicError::new(
+                400,
+                "invalid_request_error",
+                format!("'output_config.effort' and 'reasoning_effort' ({b}) disagree on thinking"),
+            ));
+        }
+        ((_, Some(a)), (_, Some(b))) if a != b => {
+            return Err(AnthropicError::new(
+                400,
+                "invalid_request_error",
+                format!("'output_config.effort' ({a}) and 'reasoning_effort' ({b}) disagree"),
+            ));
+        }
+        ((Some(false), _), _) | (_, (Some(false), _)) => (Some(false), None),
+        ((a_et, Some(a)), _) => (a_et, Some(a)),
+        (_, (b_et, b)) => (b_et, b),
+    };
     let (enable_thinking, reasoning_effort) = match (thinking_enabled, effort_enable_thinking) {
         (Some(false), _) => (Some(false), None),
         (Some(true), Some(false)) => {
@@ -1255,6 +1283,29 @@ fn parse_thinking(value: Option<&Value>) -> Result<(Option<bool>, Option<usize>)
     }
 }
 
+fn parse_anthropic_effort_value(
+    value: Option<&Value>,
+    param: &str,
+    anthropic_mode: bool,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<(Option<bool>, Option<String>), AnthropicError> {
+    let Some(effort_val) = value else {
+        return Ok((None, None));
+    };
+    if effort_val.is_null() {
+        return Ok((None, None));
+    }
+    output_format
+        .normalize_reasoning_effort_value(
+            effort_val,
+            param,
+            anthropic_mode,
+            crate::parsers::EffortValidationPolicy::TolerateUnknownNonNumericOnLegacy,
+        )
+        .map(|(et, norm)| (et, norm.map(str::to_string)))
+        .map_err(|detail| AnthropicError::new(400, "invalid_request_error", detail))
+}
+
 fn parse_output_config_effort(
     value: Option<&Value>,
     output_format: crate::parsers::OutputFormat,
@@ -1272,30 +1323,12 @@ fn parse_output_config_effort(
             "'output_config' must be an object",
         )
     })?;
-    let Some(effort_val) = obj.get("effort") else {
-        return Ok((None, None));
-    };
-    if effort_val.is_null() {
-        return Ok((None, None));
-    }
-    let effort = effort_val.as_str().ok_or_else(|| {
-        AnthropicError::new(
-            400,
-            "invalid_request_error",
-            "'output_config.effort' must be a string",
-        )
-    })?;
-    match output_format.normalize_anthropic_effort(effort) {
-        Some((et, norm)) => Ok((et, norm.map(str::to_string))),
-        None if output_format == crate::parsers::OutputFormat::MuseGlimmer => {
-            Err(AnthropicError::new(
-                400,
-                "invalid_request_error",
-                "'output_config.effort' must be one of low, medium, high, xhigh, max; the current model supports no other values",
-            ))
-        }
-        None => Ok((None, None)),
-    }
+    parse_anthropic_effort_value(
+        obj.get("effort"),
+        "output_config.effort",
+        true,
+        output_format,
+    )
 }
 
 /// Deterministic, tokenizer- and video-decoder-free input token estimate for
@@ -1945,5 +1978,96 @@ mod tests {
         .to_string();
         let err = parse_messages_request(bad_role.as_bytes(), "model", &limits).unwrap_err();
         assert_eq!(err.status, 400);
+    }
+
+    #[test]
+    fn anthropic_deepseek_v4_numeric_and_alias_effort() {
+        let limits = Limits::default();
+        let parse_ds = |extra: &str| {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":128,{extra}"messages":[{{"role":"user","content":"hi"}}]}}"#
+            );
+            parse_messages_request_for_format(
+                body.as_bytes(),
+                "m",
+                &limits,
+                crate::parsers::OutputFormat::DeepSeekV4,
+            )
+        };
+
+        for (raw, exp_et, exp_effort) in [
+            ("50", None, Some("50")),
+            ("\"75\"", None, Some("75")),
+            ("\"low\"", None, Some("25")),
+            ("\"medium\"", None, Some("50")),
+            ("\"high\"", None, Some("75")),
+            ("\"xhigh\"", None, Some("90")),
+            ("\"max\"", None, Some("100")),
+            ("0", Some(false), None),
+            ("\"off\"", Some(false), None),
+            ("\"none\"", Some(false), None),
+        ] {
+            let req = parse_ds(&format!(r#""output_config":{{"effort":{raw}}},"#)).unwrap();
+            assert_eq!(req.enable_thinking, exp_et, "raw={raw}");
+            assert_eq!(req.reasoning_effort.as_deref(), exp_effort, "raw={raw}");
+        }
+
+        // Top-level `reasoning_effort` works alongside `output_config.effort`.
+        let top_only = parse_ds(r#""reasoning_effort":60,"#).unwrap();
+        assert_eq!(top_only.reasoning_effort.as_deref(), Some("60"));
+        assert_eq!(top_only.enable_thinking, None);
+
+        let top_zero = parse_ds(r#""reasoning_effort":0,"#).unwrap();
+        assert_eq!(top_zero.enable_thinking, Some(false));
+        assert_eq!(top_zero.reasoning_effort, None);
+
+        // Conflicts return 400.
+        let conflict_thinking = parse_ds(
+            r#""thinking":{"type":"enabled","budget_tokens":64},"output_config":{"effort":0},"#,
+        )
+        .unwrap_err();
+        assert_eq!(conflict_thinking.status, 400);
+
+        let conflict_both =
+            parse_ds(r#""output_config":{"effort":25},"reasoning_effort":75,"#).unwrap_err();
+        assert_eq!(conflict_both.status, 400);
+
+        // `thinking.type: disabled` overrides effort.
+        let disabled =
+            parse_ds(r#""thinking":{"type":"disabled"},"output_config":{"effort":50},"#).unwrap();
+        assert_eq!(disabled.enable_thinking, Some(false));
+        assert_eq!(disabled.reasoning_effort, None);
+
+        // Invalid values return 400.
+        for bad in [
+            "50.5",
+            "50.0",
+            "\"50.5\"",
+            "-1",
+            "\"-1\"",
+            "101",
+            "\"101\"",
+            "true",
+            "[]",
+            "\"turbo\"",
+        ] {
+            let err = parse_ds(&format!(r#""output_config":{{"effort":{bad}}},"#)).unwrap_err();
+            assert_eq!(err.status, 400, "bad={bad}");
+        }
+
+        // Non-DeepSeekV4 formats reject numeric string and integer efforts.
+        for val in ["50", "\"50\""] {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":128,"output_config":{{"effort":{val}}},"messages":[{{"role":"user","content":"hi"}}]}}"#
+            );
+            let err = parse_messages_request_for_format(
+                body.as_bytes(),
+                "m",
+                &limits,
+                crate::parsers::OutputFormat::QwenXml,
+            )
+            .unwrap_err();
+            assert_eq!(err.status, 400, "val={val}");
+        }
     }
 }

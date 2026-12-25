@@ -18,6 +18,8 @@
 //! names pass through with best-effort JSON parameter parsing so agent
 //! harnesses can return a tool error and let the model self-correct.
 
+use std::fmt;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,10 +28,21 @@ use serde_json::Value;
 use crate::engine::{FinishReason, ToolSpec};
 use crate::protocol::{tool_call_json, CompletionStop, ResolvedToolChoice};
 
+pub mod deepseek_v4;
 pub mod hy4_opensource;
 pub mod minicpm5_xml;
 pub mod muse_glimmer_atem;
 pub mod qwen_xml;
+
+const NUMERIC_EFFORT_STRS: [&str; 101] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99", "100",
+];
 
 /// Native assistant output format emitted by the served model's chat template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,10 +62,55 @@ pub enum OutputFormat {
     /// Muse Glimmer 1.5 recipient-channel (`to=self` / `to=commentary` /
     /// `to=<tool>` / `to=user`) reasoning and `<atem:function_calls>` XML tool calls.
     MuseGlimmer,
+    /// DeepSeek-V4.1 `<think>...</think>` reasoning and DSML
+    /// `<｜DSML｜ calls>...</｜DSML｜ calls>` parallel tool calls.
+    DeepSeekV4,
+}
+
+/// Error returned when parsing a string into [`OutputFormat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseOutputFormatError(String);
+
+impl fmt::Display for ParseOutputFormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown output format '{}'", self.0)
+    }
+}
+
+impl std::error::Error for ParseOutputFormatError {}
+
+/// Validation strictness when parsing `reasoning_effort` / `effort` JSON values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortValidationPolicy {
+    /// Reject any unrecognized value with HTTP 400.
+    Strict,
+    /// Reject non-strings and numeric values, while tolerating unknown
+    /// non-numeric strings on legacy non-`DeepSeekV4`/non-`MuseGlimmer` formats.
+    TolerateUnknownNonNumericOnLegacy,
 }
 
 impl OutputFormat {
-    /// Accepted `reasoning_effort` strings for `/v1/chat/completions` on this format.
+    /// Stable canonical identifier for this output format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QwenXml => "qwen_xml",
+            Self::Qwen4 => "qwen4",
+            Self::Hy4Opensource => "hy4_opensource",
+            Self::MiniCpm5Xml => "minicpm5_xml",
+            Self::MuseGlimmer => "muse_glimmer",
+            Self::DeepSeekV4 => "deepseek_v4",
+        }
+    }
+
+    /// Whether this format accepts integer `0..=100` reasoning effort values.
+    pub const fn supports_numeric_reasoning_effort(self) -> bool {
+        matches!(self, Self::DeepSeekV4)
+    }
+
+    /// Accepted `reasoning_effort` string aliases for this format.
+    ///
+    /// Note: [`Self::DeepSeekV4`] additionally accepts integer levels `1..=100`
+    /// as JSON integers or strings.
     pub fn reasoning_efforts(self) -> &'static [&'static str] {
         match self {
             Self::QwenXml | Self::MiniCpm5Xml => {
@@ -65,6 +123,9 @@ impl OutputFormat {
                 "no_think", "none", "minimal", "low", "medium", "high", "xhigh", "max",
             ],
             Self::MuseGlimmer => &["low", "medium", "high", "xhigh"],
+            Self::DeepSeekV4 => &[
+                "none", "off", "no_think", "0", "minimal", "low", "medium", "high", "xhigh", "max",
+            ],
         }
     }
 
@@ -106,6 +167,7 @@ impl OutputFormat {
                 "xhigh" => Some((None, Some("xhigh"))),
                 _ => None,
             },
+            Self::DeepSeekV4 => normalize_deepseek_v4_effort_str(raw),
         }
     }
 
@@ -130,6 +192,159 @@ impl OutputFormat {
             other => other.normalize_reasoning_effort(raw),
         }
     }
+
+    /// Parse and normalize a JSON `reasoning_effort` / `effort` value across
+    /// Chat Completions, Responses, and Anthropic Messages.
+    ///
+    /// For [`Self::DeepSeekV4`], accepts JSON integers `0..=100` (strictly
+    /// rejecting floats such as `50.0` or `50.5`, negatives, and `> 100`) and
+    /// valid numeric/alias strings. For all other formats, rejects non-strings
+    /// and numeric strings with a descriptive error string.
+    pub fn normalize_reasoning_effort_value(
+        self,
+        value: &Value,
+        param: &str,
+        anthropic_mode: bool,
+        policy: EffortValidationPolicy,
+    ) -> Result<(Option<bool>, Option<&'static str>), String> {
+        if self == Self::DeepSeekV4 {
+            return match value {
+                Value::Number(num) => {
+                    if num.is_f64() {
+                        return Err(format!(
+                            "'{param}' must be an integer 0..=100, numeric string '0'..'100', or alias none/off/no_think/minimal/low/medium/high/xhigh/max; floats are not allowed"
+                        ));
+                    }
+                    if let Some(u) = num.as_u64() {
+                        if u == 0 {
+                            return Ok((Some(false), None));
+                        }
+                        if u <= 100 {
+                            return Ok((None, Some(NUMERIC_EFFORT_STRS[u as usize])));
+                        }
+                    }
+                    Err(format!(
+                        "'{param}' integer value must be within 0..=100 for DeepSeek-V4"
+                    ))
+                }
+                Value::String(s) => self.normalize_reasoning_effort(s).ok_or_else(|| {
+                    format!(
+                        "'{param}' value '{s}' is invalid for DeepSeek-V4; expected integer 0..=100, numeric string '0'..'100', or alias none/off/no_think/minimal/low/medium/high/xhigh/max"
+                    )
+                }),
+                _ => Err(format!(
+                    "'{param}' must be an integer 0..=100 or a valid effort string"
+                )),
+            };
+        }
+
+        let Some(text) = value.as_str() else {
+            return Err(format!("'{param}' must be a string"));
+        };
+        let normalized = if anthropic_mode {
+            self.normalize_anthropic_effort(text)
+        } else {
+            self.normalize_reasoning_effort(text)
+        };
+        if let Some(res) = normalized {
+            return Ok(res);
+        }
+        if self == Self::MuseGlimmer {
+            let allowed = if anthropic_mode {
+                "low, medium, high, xhigh, max"
+            } else {
+                "low, medium, high, xhigh"
+            };
+            return Err(format!(
+                "'{param}' must be one of {allowed}; the current model supports no other values"
+            ));
+        }
+        if policy == EffortValidationPolicy::Strict || looks_numeric_effort(text) {
+            return Err(format!(
+                "'{param}' must be one of {}; the current model supports no other values",
+                self.reasoning_efforts().join(", ")
+            ));
+        }
+        Ok((None, None))
+    }
+
+    /// Whether an assistant generation starts inside an open `<think>` (or
+    /// `<think:opensource>`) region at token 0.
+    pub fn request_starts_in_thinking(
+        self,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> bool {
+        if enable_thinking == Some(false) {
+            return false;
+        }
+        match self {
+            Self::DeepSeekV4 => !reasoning_effort.is_some_and(|raw| {
+                matches!(self.normalize_reasoning_effort(raw), Some((Some(false), _)))
+            }),
+            _ => !matches!(reasoning_effort, Some("no_think" | "none")),
+        }
+    }
+}
+
+impl fmt::Display for OutputFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OutputFormat {
+    type Err = ParseOutputFormatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "qwen_xml" | "qwenxml" | "qwen3_5" | "qwen3.5" => Ok(Self::QwenXml),
+            "qwen4" => Ok(Self::Qwen4),
+            "hy4_opensource" | "hy4opensource" | "hy4" => Ok(Self::Hy4Opensource),
+            "minicpm5_xml" | "minicpm5xml" | "minicpm5" => Ok(Self::MiniCpm5Xml),
+            "muse_glimmer" | "museglimmer" => Ok(Self::MuseGlimmer),
+            "deepseek_v4" | "deepseekv4" | "deepseek41" | "deepseek-v4" | "deepseek_v4_flash" => {
+                Ok(Self::DeepSeekV4)
+            }
+            _ => Err(ParseOutputFormatError(s.to_owned())),
+        }
+    }
+}
+
+fn looks_numeric_effort(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    unsigned.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && (trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok())
+}
+
+fn normalize_deepseek_v4_effort_str(raw: &str) -> Option<(Option<bool>, Option<&'static str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "none" | "off" | "no_think" | "0" => return Some((Some(false), None)),
+        "minimal" | "low" => return Some((None, Some("25"))),
+        "medium" => return Some((None, Some("50"))),
+        "high" => return Some((None, Some("75"))),
+        "xhigh" => return Some((None, Some("90"))),
+        "max" => return Some((None, Some("100"))),
+        _ => {}
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let parsed = trimmed.parse::<u16>().ok()?;
+        if parsed == 0 {
+            return Some((Some(false), None));
+        }
+        if parsed <= 100 {
+            return Some((None, Some(NUMERIC_EFFORT_STRS[parsed as usize])));
+        }
+    }
+    None
 }
 
 /// One parsed native call, values still raw.
@@ -137,6 +352,22 @@ impl OutputFormat {
 pub struct ParsedCall {
     pub name: String,
     pub parameters: Vec<(String, String)>,
+}
+
+/// One parsed parameter carrying an optional explicit wire string-vs-JSON flag
+/// (such as DSML `string="true|false"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedParameter {
+    pub name: String,
+    pub value: String,
+    pub is_string: Option<bool>,
+}
+
+/// One parsed native call preserving per-parameter typing hints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedParsedCall {
+    pub name: String,
+    pub parameters: Vec<TypedParameter>,
 }
 
 /// A structural problem in a native call block.
@@ -151,6 +382,36 @@ pub enum Outcome {
     Reasoning(String),
     Content(String),
     Call(ParsedCall),
+}
+
+/// Typed variant of [`Outcome`] preserving explicit wire typing hints when
+/// provided by the parser (e.g. DSML `string="true|false"`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedOutcome {
+    Reasoning(String),
+    Content(String),
+    Call(TypedParsedCall),
+}
+
+impl From<Outcome> for TypedOutcome {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Reasoning(r) => Self::Reasoning(r),
+            Outcome::Content(c) => Self::Content(c),
+            Outcome::Call(call) => Self::Call(TypedParsedCall {
+                name: call.name,
+                parameters: call
+                    .parameters
+                    .into_iter()
+                    .map(|(name, value)| TypedParameter {
+                        name,
+                        value,
+                        is_string: None,
+                    })
+                    .collect(),
+            }),
+        }
+    }
 }
 
 /// A parsed call rendered for the OpenAI wire.
@@ -189,6 +450,24 @@ pub fn new_call_id() -> String {
 pub trait NativeToolParser: Send {
     fn feed(&mut self, delta: &str) -> Result<Vec<Outcome>, ToolParseError>;
     fn finish(self: Box<Self>) -> (Vec<Outcome>, bool);
+
+    /// Streaming feed preserving optional per-parameter typing hints.
+    fn feed_typed(&mut self, delta: &str) -> Result<Vec<TypedOutcome>, ToolParseError> {
+        Ok(self
+            .feed(delta)?
+            .into_iter()
+            .map(TypedOutcome::from)
+            .collect())
+    }
+
+    /// Finish stream preserving optional per-parameter typing hints.
+    fn finish_typed(self: Box<Self>) -> (Vec<TypedOutcome>, bool) {
+        let (outcomes, truncated) = self.finish();
+        (
+            outcomes.into_iter().map(TypedOutcome::from).collect(),
+            truncated,
+        )
+    }
 }
 
 /// The native output parser for the default Qwen XML template format.
@@ -206,10 +485,10 @@ pub fn parser_for_format(
 
 /// Select the streaming native output parser for one request.
 ///
-/// For `QwenXml` and `Qwen4`, `<tool_call>` block parsing is enabled only when
-/// `parse_tools` is true so literal `<tool_call>` tags in prose never fail
-/// requests without offered tools. Other model formats keep their native
-/// delimiter parsers unchanged.
+/// For `QwenXml`, `Qwen4`, and `DeepSeekV4`, native tool-block parsing is
+/// enabled only when `parse_tools` is true so literal tool tags in prose
+/// never fail requests without offered tools. Other model formats keep their
+/// native delimiter parsers unchanged.
 pub fn parser_for_request(
     format: OutputFormat,
     starts_in_thinking: bool,
@@ -228,6 +507,10 @@ pub fn parser_for_request(
         OutputFormat::MuseGlimmer => Box::new(muse_glimmer_atem::MuseGlimmerAtemParser::new(
             starts_in_thinking,
         )),
+        OutputFormat::DeepSeekV4 => Box::new(
+            deepseek_v4::DeepSeekV4ToolParser::new(starts_in_thinking)
+                .with_tool_parsing(parse_tools),
+        ),
     }
 }
 
@@ -265,19 +548,19 @@ impl Assembler {
             .parser
             .as_mut()
             .expect("the parser is consumed only by finish")
-            .feed(delta)
+            .feed_typed(delta)
             .map_err(|error| match error {
                 ToolParseError::Malformed(detail) => ToolError::Malformed(detail),
             })?;
         for outcome in outcomes {
             match outcome {
-                Outcome::Reasoning(text) if !text.is_empty() => {
+                TypedOutcome::Reasoning(text) if !text.is_empty() => {
                     events.push(OutEvent::Reasoning(text));
                 }
-                Outcome::Content(text) if !text.is_empty() => {
+                TypedOutcome::Content(text) if !text.is_empty() => {
                     events.push(OutEvent::Content(text));
                 }
-                Outcome::Call(call) => events.push(OutEvent::ToolCall(self.render(call))),
+                TypedOutcome::Call(call) => events.push(OutEvent::ToolCall(self.render(call))),
                 _ => {}
             }
         }
@@ -297,14 +580,14 @@ impl Assembler {
         engine_reason: FinishReason,
     ) -> Result<(Vec<OutEvent>, CompletionStop), ToolError> {
         let parser = self.parser.take().expect("finish is called at most once");
-        let (trailing, truncated) = parser.finish();
+        let (trailing, truncated) = parser.finish_typed();
         let mut events = Vec::new();
         for outcome in trailing {
             match outcome {
-                Outcome::Reasoning(text) if !text.is_empty() => {
+                TypedOutcome::Reasoning(text) if !text.is_empty() => {
                     events.push(OutEvent::Reasoning(text));
                 }
-                Outcome::Content(text) if !text.is_empty() => {
+                TypedOutcome::Content(text) if !text.is_empty() => {
                     events.push(OutEvent::Content(text));
                 }
                 _ => {}
@@ -335,15 +618,22 @@ impl Assembler {
         Ok((events, stop))
     }
 
-    fn render(&mut self, call: ParsedCall) -> Value {
+    fn render(&mut self, call: TypedParsedCall) -> Value {
         let schema = self
             .offered
             .iter()
             .find(|tool| tool.name == call.name)
             .and_then(|tool| tool.parameters.as_ref());
         let mut arguments = serde_json::Map::new();
-        for (name, raw_value) in call.parameters {
-            arguments.insert(name.clone(), typed_value(&name, raw_value, schema));
+        for param in call.parameters {
+            let decoded = match param.is_string {
+                Some(true) => Value::String(param.value),
+                Some(false) => {
+                    serde_json::from_str(&param.value).unwrap_or(Value::String(param.value))
+                }
+                None => typed_value(&param.name, param.value, schema),
+            };
+            arguments.insert(param.name, decoded);
         }
         let index = self.call_count;
         self.call_count += 1;
@@ -912,5 +1202,78 @@ mod tests {
             typed_value("mixed_union", "42".to_string(), Some(&schema)),
             json!(42)
         );
+    }
+
+    #[test]
+    fn deepseek_v4_format_display_from_str_effort_and_thinking_start() {
+        let fmt = OutputFormat::DeepSeekV4;
+        assert_eq!(fmt.to_string(), "deepseek_v4");
+        assert_eq!(
+            "deepseek_v4".parse::<OutputFormat>().unwrap(),
+            OutputFormat::DeepSeekV4
+        );
+        assert_eq!(
+            "deepseek41".parse::<OutputFormat>().unwrap(),
+            OutputFormat::DeepSeekV4
+        );
+        assert_eq!(
+            "DeepSeekV4".parse::<OutputFormat>().unwrap(),
+            OutputFormat::DeepSeekV4
+        );
+        assert!(fmt.supports_numeric_reasoning_effort());
+        assert!(!OutputFormat::QwenXml.supports_numeric_reasoning_effort());
+
+        for effort in fmt.reasoning_efforts() {
+            assert!(
+                fmt.normalize_reasoning_effort(effort).is_some(),
+                "allow-listed effort '{effort}' must normalize"
+            );
+        }
+        assert_eq!(
+            fmt.normalize_reasoning_effort("0"),
+            Some((Some(false), None))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("none"),
+            Some((Some(false), None))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("OFF"),
+            Some((Some(false), None))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("low"),
+            Some((None, Some("25")))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("medium"),
+            Some((None, Some("50")))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("high"),
+            Some((None, Some("75")))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("xhigh"),
+            Some((None, Some("90")))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("max"),
+            Some((None, Some("100")))
+        );
+        assert_eq!(
+            fmt.normalize_reasoning_effort("42"),
+            Some((None, Some("42")))
+        );
+        assert_eq!(fmt.normalize_reasoning_effort("101"), None);
+        assert_eq!(fmt.normalize_reasoning_effort("-1"), None);
+        assert_eq!(fmt.normalize_reasoning_effort("50.5"), None);
+
+        assert!(fmt.request_starts_in_thinking(None, None));
+        assert!(fmt.request_starts_in_thinking(None, Some("50")));
+        assert!(!fmt.request_starts_in_thinking(Some(false), None));
+        assert!(!fmt.request_starts_in_thinking(None, Some("0")));
+        assert!(!fmt.request_starts_in_thinking(None, Some("off")));
+        assert!(!fmt.request_starts_in_thinking(None, Some("none")));
     }
 }

@@ -736,12 +736,12 @@ async fn model_by_id(
     json_response(StatusCode::OK, body)
 }
 
-fn request_starts_in_thinking(params: &GenerateParams) -> bool {
-    params.enable_thinking != Some(false)
-        && !matches!(
-            params.reasoning_effort.as_deref(),
-            Some("no_think" | "none")
-        )
+fn request_starts_in_thinking(
+    output_format: parsers::OutputFormat,
+    params: &GenerateParams,
+) -> bool {
+    output_format
+        .request_starts_in_thinking(params.enable_thinking, params.reasoning_effort.as_deref())
 }
 
 async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
@@ -809,7 +809,7 @@ async fn chat(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body)
     // generation prompt then opens `<think>` / `<think:opensource>` — so the
     // output starts in reasoning when neither `enable_thinking` nor
     // `reasoning_effort` explicitly disables thinking.
-    let starts_in_thinking = request_starts_in_thinking(&params);
+    let starts_in_thinking = request_starts_in_thinking(output_format, &params);
     let model_id = resolved.id;
     let created = resolved.created;
     let engine = match resolved.runtime.into_generation() {
@@ -917,7 +917,7 @@ async fn messages(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: B
     let declared_tools = declared_tools_for_choice(&request.tools, &request.tool_choice);
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
-    let starts_in_thinking = request_starts_in_thinking(&params);
+    let starts_in_thinking = request_starts_in_thinking(output_format, &params);
     let model = resolved.id;
     let engine = match resolved.runtime.into_generation() {
         Ok(engine) => engine,
@@ -1108,7 +1108,7 @@ async fn responses_handler(
     let tool_namespaces = request.tool_namespaces.clone();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
-    let starts_in_thinking = request_starts_in_thinking(&params);
+    let starts_in_thinking = request_starts_in_thinking(output_format, &params);
     let created_at = resolved.created;
     let model = resolved.id;
     let engine = match resolved.runtime.into_generation() {
@@ -3294,5 +3294,453 @@ mod tests {
             validate_and_pin_public_url("https://1.1.1.1/img.png").unwrap(),
             None
         );
+    }
+
+    struct ScriptedDeepSeekEngine {
+        next_events: Mutex<VecDeque<Vec<crate::engine::StreamEvent>>>,
+        last_params: Mutex<Option<GenerateParams>>,
+    }
+
+    impl ScriptedDeepSeekEngine {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                next_events: Mutex::new(VecDeque::new()),
+                last_params: Mutex::new(None),
+            })
+        }
+
+        fn push_stream(&self, deltas: Vec<&str>, reason: crate::engine::FinishReason) {
+            let mut events = Vec::with_capacity(deltas.len() + 2);
+            events.push(crate::engine::StreamEvent::Admitted);
+            for d in deltas {
+                events.push(crate::engine::StreamEvent::Delta(d.to_string()));
+            }
+            events.push(crate::engine::StreamEvent::Finished {
+                reason,
+                usage: Usage::new(12, 8),
+            });
+            self.next_events.lock().unwrap().push_back(events);
+        }
+
+        fn take_last_params(&self) -> Option<GenerateParams> {
+            self.last_params.lock().unwrap().take()
+        }
+    }
+
+    struct ScriptedJob {
+        events: VecDeque<crate::engine::StreamEvent>,
+    }
+
+    impl crate::engine::Job for ScriptedJob {
+        fn next_event(&mut self) -> Result<Option<crate::engine::StreamEvent>, EngineError> {
+            Ok(self.events.pop_front())
+        }
+    }
+
+    impl Engine for ScriptedDeepSeekEngine {
+        fn submit(
+            &self,
+            params: GenerateParams,
+            _cancel: CancelToken,
+        ) -> Result<Box<dyn crate::engine::Job + Send>, Overloaded> {
+            *self.last_params.lock().unwrap() = Some(params);
+            let events = self
+                .next_events
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default()
+                .into();
+            Ok(Box::new(ScriptedJob { events }))
+        }
+
+        fn sampling_defaults(&self) -> crate::engine::SamplingDefaults {
+            crate::engine::SamplingDefaults {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                suffix_repetition_length: usize::MAX,
+            }
+        }
+
+        fn context_size(&self) -> usize {
+            512
+        }
+
+        fn output_format(&self) -> parsers::OutputFormat {
+            parsers::OutputFormat::DeepSeekV4
+        }
+    }
+
+    async fn post_json(app: &Router, path: &str, body: serde_json::Value) -> (StatusCode, String) {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn dsml_parallel_payload_chunks() -> Vec<&'static str> {
+        vec![
+            "Check Tokyo ",
+            "and Paris.</think>\nCalling tools.",
+            "\n\n<｜DSML｜",
+            " calls>\n<｜DSML｜ invoke name=\"get_weather\">\n",
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_time\">\n",
+            "<｜DSML｜ parameter name=\"tz\" string=\"true\">Europe/Paris</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"fmt\":\"24h\"}</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>\n",
+        ]
+    }
+
+    fn parse_sse_data_events(raw_sse: &str) -> Vec<serde_json::Value> {
+        raw_sse
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|data| !data.is_empty() && *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn http_deepseek_v4_numeric_effort_and_parallel_tools_across_all_three_apis() {
+        let engine = ScriptedDeepSeekEngine::new();
+        let shared = Arc::new(Shared::new(
+            engine.clone(),
+            "ds-v4".to_string(),
+            Limits::default(),
+        ));
+        let app = router(shared);
+        let tools_openai = serde_json::json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
+        ]);
+        let tools_flat = serde_json::json!([
+            {"type": "function", "name": "get_weather", "parameters": {"type": "object"}},
+            {"type": "function", "name": "get_time", "parameters": {"type": "object"}}
+        ]);
+        let tools_anthropic = serde_json::json!([
+            {"name": "get_weather", "input_schema": {"type": "object"}},
+            {"name": "get_time", "input_schema": {"type": "object"}}
+        ]);
+
+        // 1. OpenAI Chat Completions: non-streaming with integer `reasoning_effort: 50`
+        engine.push_stream(
+            dsml_parallel_payload_chunks(),
+            crate::engine::FinishReason::Stop,
+        );
+        let (status, raw) = post_json(
+            &app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "ds-v4",
+                "reasoning_effort": 50,
+                "tools": tools_openai,
+                "messages": [{"role": "user", "content": "weather & time"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw={raw}");
+        let params = engine.take_last_params().unwrap();
+        assert_eq!(params.reasoning_effort.as_deref(), Some("50"));
+        assert_eq!(params.enable_thinking, None);
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            body["choices"][0]["message"]["reasoning_content"],
+            "Check Tokyo and Paris."
+        );
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "Calling tools.\n\n"
+        );
+        let tcs = body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                tcs[0]["function"]["arguments"].as_str().unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"city": "Tokyo", "days": 3})
+        );
+        assert_eq!(tcs[1]["function"]["name"], "get_time");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                tcs[1]["function"]["arguments"].as_str().unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"tz": "Europe/Paris", "meta": {"fmt": "24h"}})
+        );
+
+        // 1b. OpenAI Chat Completions: streaming SSE with `"xhigh"` and `0` disable
+        engine.push_stream(
+            dsml_parallel_payload_chunks(),
+            crate::engine::FinishReason::Stop,
+        );
+        let (status, sse_raw) = post_json(
+            &app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "ds-v4",
+                "stream": true,
+                "reasoning_effort": "xhigh",
+                "tools": tools_openai,
+                "messages": [{"role": "user", "content": "weather & time"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("90")
+        );
+        assert!(sse_raw.contains("data: [DONE]"));
+        let sse_events = parse_sse_data_events(&sse_raw);
+        let streamed_calls: Vec<&serde_json::Value> = sse_events
+            .iter()
+            .filter_map(|ev| ev["choices"][0]["delta"]["tool_calls"].as_array())
+            .flat_map(|arr| arr.iter())
+            .collect();
+        assert_eq!(streamed_calls.len(), 2);
+        assert_eq!(streamed_calls[0]["function"]["name"], "get_weather");
+        assert_eq!(streamed_calls[1]["function"]["name"], "get_time");
+        assert!(sse_events
+            .iter()
+            .any(|ev| ev["choices"][0]["finish_reason"] == "tool_calls"));
+
+        // `reasoning_effort: 0` disables thinking (`starts_in_thinking = false`).
+        engine.push_stream(vec!["Direct text"], crate::engine::FinishReason::Stop);
+        let (status, raw_off) = post_json(
+            &app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "ds-v4",
+                "reasoning_effort": 0,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let off_params = engine.take_last_params().unwrap();
+        assert_eq!(off_params.enable_thinking, Some(false));
+        assert_eq!(off_params.reasoning_effort, None);
+        let off_body: serde_json::Value = serde_json::from_str(&raw_off).unwrap();
+        assert!(off_body["choices"][0]["message"]["reasoning_content"].is_null());
+        assert_eq!(off_body["choices"][0]["message"]["content"], "Direct text");
+
+        // 2. OpenAI Responses: non-streaming + streaming parallel tool calls + `reasoning.effort`
+        engine.push_stream(
+            dsml_parallel_payload_chunks(),
+            crate::engine::FinishReason::Stop,
+        );
+        let (status, resp_raw) = post_json(
+            &app,
+            "/v1/responses",
+            serde_json::json!({
+                "model": "ds-v4",
+                "reasoning": {"effort": 75},
+                "tools": tools_flat,
+                "input": "weather & time"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "resp_raw={resp_raw}");
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("75")
+        );
+        let resp_json: serde_json::Value = serde_json::from_str(&resp_raw).unwrap();
+        let fc_items: Vec<&serde_json::Value> = resp_json["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(fc_items.len(), 2);
+        assert_eq!(fc_items[0]["name"], "get_weather");
+        assert_eq!(fc_items[1]["name"], "get_time");
+
+        engine.push_stream(
+            dsml_parallel_payload_chunks(),
+            crate::engine::FinishReason::Stop,
+        );
+        let (status, resp_sse) = post_json(
+            &app,
+            "/v1/responses",
+            serde_json::json!({
+                "model": "ds-v4",
+                "stream": true,
+                "reasoning": {"effort": "max"},
+                "tools": tools_flat,
+                "input": "weather & time"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("100")
+        );
+        let resp_sse_events = parse_sse_data_events(&resp_sse);
+        let sse_fcs: Vec<&serde_json::Value> = resp_sse_events
+            .iter()
+            .filter(|ev| {
+                ev["type"] == "response.output_item.done" && ev["item"]["type"] == "function_call"
+            })
+            .collect();
+        assert_eq!(sse_fcs.len(), 2);
+
+        // 3. Anthropic Messages: non-streaming + streaming parallel tool calls + `output_config.effort`
+        engine.push_stream(
+            dsml_parallel_payload_chunks(),
+            crate::engine::FinishReason::Stop,
+        );
+        let (status, ant_raw) = post_json(
+            &app,
+            "/v1/messages",
+            serde_json::json!({
+                "model": "ds-v4",
+                "max_tokens": 256,
+                "output_config": {"effort": 50},
+                "tools": tools_anthropic,
+                "messages": [{"role": "user", "content": "weather & time"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "ant_raw={ant_raw}");
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("50")
+        );
+        let ant_json: serde_json::Value = serde_json::from_str(&ant_raw).unwrap();
+        assert_eq!(ant_json["stop_reason"], "tool_use");
+        let tool_uses: Vec<&serde_json::Value> = ant_json["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|blk| blk["type"] == "tool_use")
+            .collect();
+        assert_eq!(tool_uses.len(), 2);
+        assert_eq!(tool_uses[0]["name"], "get_weather");
+        assert_eq!(
+            tool_uses[0]["input"],
+            serde_json::json!({"city": "Tokyo", "days": 3})
+        );
+        assert_eq!(tool_uses[1]["name"], "get_time");
+
+        engine.push_stream(
+            dsml_parallel_payload_chunks(),
+            crate::engine::FinishReason::Stop,
+        );
+        let (status, ant_sse) = post_json(
+            &app,
+            "/v1/messages",
+            serde_json::json!({
+                "model": "ds-v4",
+                "max_tokens": 256,
+                "stream": true,
+                "output_config": {"effort": "low"},
+                "tools": tools_anthropic,
+                "messages": [{"role": "user", "content": "weather & time"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            engine
+                .take_last_params()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("25")
+        );
+        let ant_sse_events = parse_sse_data_events(&ant_sse);
+        let ant_tool_starts: Vec<&serde_json::Value> = ant_sse_events
+            .iter()
+            .filter(|ev| {
+                ev["type"] == "content_block_start" && ev["content_block"]["type"] == "tool_use"
+            })
+            .collect();
+        assert_eq!(ant_tool_starts.len(), 2);
+
+        // 4. HTTP 400 rejections on invalid values across all three endpoints.
+        for bad in [
+            serde_json::json!(50.5),
+            serde_json::json!(-1),
+            serde_json::json!(101),
+            serde_json::json!("101"),
+            serde_json::json!("invalid"),
+        ] {
+            let (s_chat, _) = post_json(
+                &app,
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "ds-v4",
+                    "reasoning_effort": bad,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            )
+            .await;
+            assert_eq!(s_chat, StatusCode::BAD_REQUEST, "chat bad={bad}");
+
+            let (s_resp, _) = post_json(
+                &app,
+                "/v1/responses",
+                serde_json::json!({
+                    "model": "ds-v4",
+                    "reasoning": {"effort": bad},
+                    "input": "hi"
+                }),
+            )
+            .await;
+            assert_eq!(s_resp, StatusCode::BAD_REQUEST, "responses bad={bad}");
+
+            let (s_ant, _) = post_json(
+                &app,
+                "/v1/messages",
+                serde_json::json!({
+                    "model": "ds-v4",
+                    "max_tokens": 64,
+                    "output_config": {"effort": bad},
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            )
+            .await;
+            assert_eq!(s_ant, StatusCode::BAD_REQUEST, "anthropic bad={bad}");
+        }
     }
 }

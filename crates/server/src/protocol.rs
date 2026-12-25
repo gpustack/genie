@@ -264,6 +264,15 @@ pub fn parse_chat_request_for_format(
         "reasoning_effort",
         output_format,
     )?;
+    let kw_effort_val = object
+        .get("chat_template_kwargs")
+        .and_then(Value::as_object)
+        .and_then(|kw| kw.get("reasoning_effort"));
+    let (kw_effort_enable_thinking, kw_reasoning_effort) = parse_reasoning_effort_field(
+        kw_effort_val,
+        "chat_template_kwargs.reasoning_effort",
+        output_format,
+    )?;
     let parsed_reasoning = parse_chat_reasoning_object(object.get("reasoning"), output_format)?;
     let enable_thinking = merge_non_conflicting_bool(
         enable_thinking,
@@ -273,10 +282,28 @@ pub fn parse_chat_request_for_format(
     )?;
     let enable_thinking = merge_non_conflicting_bool(
         enable_thinking,
+        kw_effort_enable_thinking,
+        "enable_thinking",
+        "chat_template_kwargs.reasoning_effort",
+    )?;
+    let enable_thinking = merge_non_conflicting_bool(
+        enable_thinking,
         parsed_reasoning.enable_thinking,
         "enable_thinking",
         "reasoning",
     )?;
+    let top_reasoning_effort = match (top_reasoning_effort, kw_reasoning_effort) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::invalid_value(
+                "chat_template_kwargs.reasoning_effort",
+                format!(
+                    "'reasoning_effort' ({a}) and 'chat_template_kwargs.reasoning_effort' ({b}) disagree"
+                ),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
     let reasoning_effort = match (top_reasoning_effort, parsed_reasoning.effort) {
         (Some(a), Some(b)) if a != b => {
             return Err(ApiError::invalid_value(
@@ -445,25 +472,15 @@ fn parse_reasoning_effort_field(
 ) -> Result<(Option<bool>, Option<String>), ApiError> {
     match value {
         None | Some(Value::Null) => Ok((None, None)),
-        Some(value) => {
-            let text = value.as_str().ok_or_else(|| {
-                ApiError::invalid_value(param, format!("'{param}' must be a string"))
-            })?;
-            let allowed_efforts = output_format.reasoning_efforts();
-            if !allowed_efforts.contains(&text) {
-                return Err(ApiError::invalid_value(
-                    param,
-                    format!(
-                        "'{param}' must be one of {}; the current model supports no other values",
-                        allowed_efforts.join(", ")
-                    ),
-                ));
-            }
-            let (et, norm) = output_format
-                .normalize_reasoning_effort(text)
-                .expect("allow-listed reasoning effort must normalize");
-            Ok((et, norm.map(str::to_string)))
-        }
+        Some(value) => output_format
+            .normalize_reasoning_effort_value(
+                value,
+                param,
+                false,
+                crate::parsers::EffortValidationPolicy::Strict,
+            )
+            .map(|(et, norm)| (et, norm.map(str::to_string)))
+            .map_err(|detail| ApiError::invalid_value(param, detail)),
     }
 }
 
@@ -3145,5 +3162,104 @@ mod tests {
         assert_eq!(params.messages.len(), 1);
         assert_eq!(params.messages[0].role, Role::User);
         assert_eq!(content_plain_text(&params.messages[0].content), "Hi");
+    }
+
+    #[test]
+    fn deepseek_v4_numeric_and_alias_reasoning_effort_validation() {
+        let limits = Limits::default();
+        let parse_ds = |extra: &str| {
+            let body =
+                format!(r#"{{"model":"m",{extra}"messages":[{{"role":"user","content":"hi"}}]}}"#);
+            parse_chat_request_for_format(
+                body.as_bytes(),
+                "m",
+                &limits,
+                crate::parsers::OutputFormat::DeepSeekV4,
+            )
+        };
+
+        let int_50 = parse_ds(r#""reasoning_effort":50,"#).unwrap();
+        assert_eq!(int_50.reasoning_effort.as_deref(), Some("50"));
+        assert_eq!(int_50.enable_thinking, None);
+
+        let int_0 = parse_ds(r#""reasoning_effort":0,"#).unwrap();
+        assert_eq!(int_0.reasoning_effort, None);
+        assert_eq!(int_0.enable_thinking, Some(false));
+
+        let str_75 = parse_ds(r#""reasoning_effort":"75","#).unwrap();
+        assert_eq!(str_75.reasoning_effort.as_deref(), Some("75"));
+
+        for (alias, expected) in [
+            ("\"low\"", Some("25")),
+            ("\"MINIMAL\"", Some("25")),
+            ("\"medium\"", Some("50")),
+            ("\"high\"", Some("75")),
+            ("\"xhigh\"", Some("90")),
+            ("\"max\"", Some("100")),
+            ("\"1\"", Some("1")),
+            ("\"100\"", Some("100")),
+            ("1", Some("1")),
+            ("100", Some("100")),
+        ] {
+            let req = parse_ds(&format!(r#""reasoning_effort":{alias},"#)).unwrap();
+            assert_eq!(req.reasoning_effort.as_deref(), expected, "alias={alias}");
+            assert_eq!(req.enable_thinking, None, "alias={alias}");
+        }
+
+        for disable in ["0", "\"0\"", "\"none\"", "\"OFF\"", "\"no_think\""] {
+            let req = parse_ds(&format!(r#""reasoning_effort":{disable},"#)).unwrap();
+            assert_eq!(req.reasoning_effort, None, "disable={disable}");
+            assert_eq!(req.enable_thinking, Some(false), "disable={disable}");
+        }
+
+        // Nested `reasoning.effort` and `chat_template_kwargs.reasoning_effort` also accept ints.
+        let nested = parse_ds(r#""reasoning":{"effort":42},"#).unwrap();
+        assert_eq!(nested.reasoning_effort.as_deref(), Some("42"));
+        let kwargs = parse_ds(r#""chat_template_kwargs":{"reasoning_effort":88},"#).unwrap();
+        assert_eq!(kwargs.reasoning_effort.as_deref(), Some("88"));
+
+        // Conflicts return 400.
+        let conflict = parse_ds(r#""enable_thinking":true,"reasoning_effort":0,"#).unwrap_err();
+        assert_eq!(conflict.status, 400);
+        let kw_conflict =
+            parse_ds(r#""reasoning_effort":25,"chat_template_kwargs":{"reasoning_effort":50},"#)
+                .unwrap_err();
+        assert_eq!(kw_conflict.status, 400);
+
+        // Invalid numeric/float/out-of-range/unknown values return 400.
+        for bad in [
+            "50.0",
+            "50.5",
+            "\"50.5\"",
+            "-1",
+            "\"-1\"",
+            "101",
+            "\"101\"",
+            "true",
+            "[]",
+            "{}",
+            "\"turbo\"",
+            "\"\"",
+        ] {
+            let err = parse_ds(&format!(r#""reasoning_effort":{bad},"#)).unwrap_err();
+            assert_eq!(err.status, 400, "bad={bad}");
+            assert_eq!(err.param.as_deref(), Some("reasoning_effort"));
+        }
+
+        // Non-DeepSeekV4 formats reject numeric integers and numeric strings.
+        for fmt in [
+            crate::parsers::OutputFormat::QwenXml,
+            crate::parsers::OutputFormat::Qwen4,
+            crate::parsers::OutputFormat::MuseGlimmer,
+        ] {
+            for val in ["50", "\"50\""] {
+                let body = format!(
+                    r#"{{"model":"m","reasoning_effort":{val},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                );
+                let err =
+                    parse_chat_request_for_format(body.as_bytes(), "m", &limits, fmt).unwrap_err();
+                assert_eq!(err.status, 400, "fmt={fmt:?} val={val}");
+            }
+        }
     }
 }

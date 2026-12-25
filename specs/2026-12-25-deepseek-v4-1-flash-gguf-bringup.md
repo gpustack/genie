@@ -280,7 +280,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: Additive `extra_gguf_shards: Vec<PathBuf>` on `EngineConfig` (keeping `EngineOpenOptions` `Copy`); resident-validated numeric `reasoning_effort` (`1..=100` + OpenAI aliases, default `75`); continuous batching (`c = 1..=8`), EWMA chunked prefill, LPM scheduling, unified `uma_remaining` budget shared with host `IQ4_NL` Clock-LRU + `MacOsMemoryPressure` shedding, non-blocking Engram prefetch overlap across step boundaries; RAM radix prefix cache + immutable chunked `cache::cold::ColdTier` with foreground I/O yield storing shared KV, odd-token `ratio = 2` partial compressor state, 8-layer DSA Indexer K + partial L20 block state, SWA rings, and 3-token Engram history, passing `100.0%` greedy parity across cold prefill, RAM replay, ColdTier restore (`pos % 2 == 1` and `pos % 8 == 3`), restart recovery, and corrupt-CRC fail-open.
       Verify: `cargo test -p engine --lib deepseek_v4_flash && cargo test -p engine --lib request && cargo clippy -p engine --all-targets -- -D warnings`
 
-- [ ] **T9 · HTTP Server `DeepSeekV4` Parser, Numeric `reasoning_effort` & Parallel Tool Calls**
+- [x] **T9 · HTTP Server `DeepSeekV4` Parser, Numeric `reasoning_effort` & Parallel Tool Calls**
       Blocked by: T7
       Owns: `crates/server/src/parsers/deepseek_v4.rs`, `crates/server/src/parsers/mod.rs`, `crates/server/src/protocol.rs`, `crates/server/src/responses.rs`, `crates/server/src/api.rs`
       Gate: review
