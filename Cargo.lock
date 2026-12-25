@@ -244,6 +244,7 @@ dependencies = [
 name = "blocks"
 version = "0.0.0"
 dependencies = [
+ "fancy-regex",
  "serde",
  "serde_json",
 ]
