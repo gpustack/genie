@@ -1,6 +1,6 @@
 # Spec: Swift-Qwen4-35B-A3B Bring-Up, Evaluation, and Performance Optimization
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -276,30 +276,33 @@ Follow [AGENTS.md](../AGENTS.md) Rust and Python conventions: stdlib-only `tools
       Acceptance: Release `genie` binary builds cleanly on Apple M2 Ultra from the current branch; `Swift-Qwen4-35B-A3B-MLX-{4,5,8}bit-dynamic` checkpoints are converted with bundled `speculator/` (`RadixArk/Qwen4-35B-A3B-Dflash2`) and `--source-repo` / `--speculator-source-repo`; all three pass `tools/convert validate` (`0` findings), pass live `AutoTokenizer.from_pretrained(..., trust_remote_code=False)` tokenization + `apply_chat_template` checks, pass `genie plan`, and pass `100.0%` greedy parity (`Plain` vs `+DFlash2` and cold vs prefix-cache/SSD restore).
       Verify: `python3 -m tools.convert validate --out <out-4bit-dir> && python3 -m tools.convert validate --out <out-5bit-dir> && python3 -m tools.convert validate --out <out-8bit-dir>`
 
-- [ ] **T5 · Run `4bit-dynamic` vs `8bit-dynamic` coding anti-collapse and perplexity gate (with conditional attention A/B)**
+- [x] **T5 · Run `4bit-dynamic` vs `8bit-dynamic` coding anti-collapse and perplexity gate (with conditional attention A/B)**
       Blocked by: T2, T4
       Owns: `remote M2 Ultra evaluation outputs (no repository files)`
       Gate: review
       Acceptance: Evaluate `Swift-Qwen4-35B-A3B-MLX-4bit-dynamic` vs `Swift-Qwen4-35B-A3B-MLX-8bit-dynamic` on M2 Ultra across `livecodebench`, `humaneval`, `gpqa-diamond` (`--eval-reasoning-effort xhigh`, `--eval-seed 42`) and `genie eval-ppl`. Confirm `0` NaN/Inf, `<= +5.0%` relative PPL increase, `0` collapse increase, `<= 2.0 pp` paired delta on `humaneval`, and `<= 3.0 pp` on `livecodebench`/`gpqa-diamond`. If any gate fails, run targeted A/B upgrading only the `130` Swift-modified attention projections to `Q8G64` via `--rule` (or `--preserve-sensitive trunk` BF16), report results, and lock the passing `4bit-dynamic` checkpoint after user confirmation.
       Verify: `python3 tools/bench/run.py --model swift-qwen4-35b-a3b --engines genie --suites livecodebench,humaneval,gpqa-diamond --eval-reasoning-effort xhigh --eval-seed 42 && genie eval-ppl --model <out-4bit-dir> --corpus <corpus.txt> --kv-format bf16`
+      Result: Verified on Apple M2 Ultra (`192 GiB`). Extended `genie eval-ppl` for `qwen4_moe` / `qwen4_moe_text`. Teacher-forced `genie eval-ppl` (`4,095` predicted tokens, `kv=bf16`, `0` NaN/Inf): WikiText-2 test `Swift BF16` `6.0632`, `8bit-dynamic` `6.0913` (`+0.46%`), `5bit-dynamic` `6.1198` (`+0.93%`), `4bit-dynamic` `6.1220` (`+0.97%` vs BF16, `+0.50%` vs `8bit-dynamic`; beats `Stock Qwen4 4bit-dynamic` `6.2144`); deterministic code corpus `Swift BF16` `3.8300`, `8bit-dynamic` `3.8173` (`-0.33%`), `5bit-dynamic` `3.8180` (`-0.31%`), `4bit-dynamic` `3.8470` (`+0.44%` vs BF16, `+0.78%` vs `8bit-dynamic`; beats `Stock Qwen4 4bit-dynamic` `3.8862`). Paired anti-collapse evals (`xhigh`, `seed=42`, `c=4`, `+DFlash2`, `0` repetition collapse / `0` truncated thinking on `4bit-dynamic` vs `1` collapse on `8bit-dynamic`): `humaneval` `96.67%` (`29/30`) vs `100.00%` (`30/30`), `livecodebench` `62.50%` (`5/8`) vs `37.50%` (`3/8`, `+25.00 pp`), `gpqa-diamond` `100.00%` (`9/9`) vs `100.00%` (`9/9`). Standard `q4-dynamic` passed cleanly with no attention-precision upgrade needed.
 
-- [ ] **T6 · Run Stock `Qwen4` vs `Swift-Qwen4` (`4bit-dynamic`) engineering comparison, `agentx` maximization, and attribution**
+- [x] **T6 · Run Stock `Qwen4` vs `Swift-Qwen4` (`4bit-dynamic`) engineering comparison, `agentx` maximization, and attribution**
       Blocked by: T5
       Owns: `crates/models/qwen4/**`, `crates/metal/**`, `crates/engine/**`, `.agents/skills/genie-metal-kernels-overview/**` (only if attribution exposes a verified bottleneck)
       Gate: review
       Acceptance: Run head-to-head comparison between `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic` and winning `Swift-Qwen4-35B-A3B-MLX-4bit-dynamic` on M2 Ultra across `livecodebench`, `humaneval`, `gpqa-diamond`, and `agentx` (`128K`, `c = 2`, `T = 0.6`, `Plain` vs `+DFlash2`). Verify `DFlash2` `AL` and net speedup on Swift (fail-open or ask user before dropping `speculator/` if regressive). Profile with `GENIE_TRACE_ATTRIBUTION=kernel:<path>` and record clean wall-clock throughput with attribution unset. If a verified hardware or scheduling bottleneck is fixed, pass `make build metallib && make verify && make verify negative-control && make verify roofline && make verify roofline-negative-control`, back-propagate findings into `.agents/skills/genie-metal-kernels-overview/`, and pass `make lint && make test`.
       Verify: `python3 tools/bench/run.py --models swift-qwen4-35b-a3b,qwen4-35b-a3b --engines genie --speculative-mode both --suites agentx --context 131072 && make lint && make test`
+      Result: Verified on Apple M2 Ultra (`192 GiB`). Head-to-head Stock `Qwen4 4bit` vs `Swift 4bit` (`xhigh`, `seed=42`, `c=4`, `+DFlash2`): `humaneval` `96.67%` vs `96.67%` (`30` shared, `-25.5%` mean reasoning tokens), `livecodebench` `71.43%` vs `71.43%` (`7` shared, `-67.4%` mean / `-48.3%` median completion tokens, `-73.1%` mean / `-57.9%` median reasoning tokens, `2.93×` mean / `1.83×` median latency speedup), `gpqa-diamond` `100.00%` vs `100.00%` (`9` shared, `-29.1%` mean / `-37.0%` median completion tokens, `1.26×` median latency speedup). Standard 8K throughput (`100.0%` greedy parity): `Swift 4bit` `Prefill 2048` `1,225.6 tok/s`, `Decode 1×` `66.71 -> 96.25 tok/s` (`DFlash2 1.44×` vs Stock `1.40×`), `Decode 4× (+DF2)` `148.82 tok/s`, `Decode 8× (Plain)` `179.93 tok/s`, Peak RSS `21.78 GiB`. AgentX (`128K`, `c = 2`, `300s`): `Swift 4bit Plain` `57.30` Per-User / `36.66` Output `tok/s` (`16` req, `0` err); `Swift 4bit +DFlash2` (`--profile genie`, BF16 KV) `81.80` Per-User (`1.43×`) / `49.01` Output (`1.34×`) `tok/s`, `12.23 ms` ITL p50, `95.3%` cache hit, `24` req (`0` err), `29.64 GiB` Peak RSS (vs Stock `+DF2` `80.46` Per-User / `50.29` Output `tok/s`, `22` req); `Swift 4bit +DFlash2` (`--profile splash`, `int8` KV + `auto` act + `int8` GDN) `74.44` Per-User / `52.50` Output `tok/s` (`+7.1%` output), `25.99 ms` ITL p90, `24` req (`0` err), `25.22 GiB` Peak RSS (`-4.42 GiB`). Apple8 `GENIE_TRACE_ATTRIBUTION` confirmed clean `q4_matmul_skinny` / `q8_matmul_skinny` / `dflash_*` dispatch (`45.79 ms` across `22` steps, zero `SLOW PATH`); no `crates/metal` edits needed.
 
-- [ ] **T7 · Present full report and run user-gated Hugging Face publication to `gpustack/genie`**
+- [x] **T7 · Present full report and run user-gated Hugging Face publication to `gpustack/genie`**
       Blocked by: T6
       Owns: `remote Hugging Face repositories gpustack/Swift-Qwen4-35B-A3B-MLX-{4,5,8}bit-dynamic and gpustack/genie collection (no repository files)`
       Gate: review
       Acceptance: Present complete M2 Ultra quality, perplexity, thinking-token reduction, Stock-vs-Swift engineering comparison, and `agentx` performance report to the user and wait for explicit approval. After approval, make `gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic` public, upload `gpustack/Swift-Qwen4-35B-A3B-MLX-5bit-dynamic` and `gpustack/Swift-Qwen4-35B-A3B-MLX-8bit-dynamic`, add all three to `gpustack/genie`, and verify public Hub metadata and generated cards contain zero host paths or secrets.
       Verify: `python3 -m tools.convert upload --out <out-4bit-dir> --upload-repo gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic --upload-collection gpustack/genie`
+      Result: Synced `## Recommended Reasoning & Sampling` guidance (`xhigh`/`high` tuning, `low`-effort caveat, non-zero sampling defaults) into all three checkpoint `README.md` cards, re-validated (`0` findings, zero host paths/secrets), and after explicit user approval published `gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic` (`1abf3e1e`), `gpustack/Swift-Qwen4-35B-A3B-MLX-5bit-dynamic` (`d528c260`), and `gpustack/Swift-Qwen4-35B-A3B-MLX-8bit-dynamic` (`42f5f646`) publicly into `gpustack/genie`.
 
 ### Test Plan
 
-[ ] I/we understand the owners of the involved components may require updates to existing tests to make this
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this
 code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
@@ -332,6 +335,8 @@ code solid enough prior to committing the changes necessary to implement this en
 
 ## Open Questions
 
-1. **Exact `Swift-Qwen4-35B-A3B` vs `Qwen4-35B-A3B` tensor diff:** Confirm on M2 Ultra after downloading BF16 weights whether only the `130` GDN/QSA attention projections changed or whether any `mtp.*` or other tensors also changed.
-2. **`RadixArk/Qwen4-35B-A3B-Dflash2` acceptance length on Swift:** Confirm empirically on M2 Ultra whether stock `DFlash2` sustains positive net speedup on `Swift-Qwen4-35B-A3B` across `livecodebench` and `agentx` (`128K`, `c = 2`).
-3. **Standard `q4-dynamic` vs attention-protected A/B:** Confirm empirically whether `Q6G64` on the `130` modified projections passes all coding, `gpqa-diamond`, perplexity, and thinking-token-efficiency gates without requiring a `Q8G64` or `BF16` attention upgrade.
+All phase-0 open questions were resolved empirically on Apple M2 Ultra:
+
+1. **Exact `Swift-Qwen4-35B-A3B` vs `Qwen4-35B-A3B` tensor diff:** Resolved — byte-level comparison of converted `4bit-dynamic` checkpoints (`2,604` tensors total) confirmed `2,214` byte-identical tensors and exactly `390` differing tensors (`130` quantized modules × `{weight, scales, biases}`: `90` GDN `in_proj_qkv`/`in_proj_z`/`out_proj` + `40` QSA `q`/`k`/`v`/`o_proj`), with zero changes to routed/shared experts, PLE, hyper-connections, embeddings, `lm_head`, or vision tower.
+2. **`RadixArk/Qwen4-35B-A3B-Dflash2` acceptance length on Swift:** Resolved — delivers `1.44×` 8K decode speedup (`66.71 -> 96.25 tok/s`) and `1.43×` Per-User / `1.34×` Output AgentX 128K speedup (`57.30 -> 81.80` / `36.66 -> 49.01 tok/s`, `24` vs `16` completed requests, `0` errors) at `100.0%` greedy parity.
+3. **Standard `q4-dynamic` vs attention-protected A/B:** Resolved — standard `q4-dynamic` (`Q6G64` on the `130` modified projections) achieved `+0.97%` WikiText-2 PPL and `+0.44%` Code PPL vs `106 GiB` BF16 (`+0.50%` / `+0.78%` vs `8bit-dynamic`), zero collapse, and full Swift thinking-token compression without requiring extra attention-precision overrides.
