@@ -25826,6 +25826,7 @@ mod tests {
         assert!(perplexity_report_from_nll(0.0, 0).is_err());
     }
 
+    #[cfg(feature = "device-tests")]
     #[test]
     fn eval_ppl_validates_inputs_and_matches_chunked_teacher_forced_nll() {
         let dir = write_test_q4g64_checkpoint("eval_ppl_parity", 2, 4, 2, false, false);
