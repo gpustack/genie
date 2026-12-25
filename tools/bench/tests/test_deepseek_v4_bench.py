@@ -382,6 +382,90 @@ class DeepSeekV4BenchTests(unittest.TestCase):
                     self.assertEqual(row["status"], "dry-run")
                     self.assertIn("--ple", row["server_cmd"])
 
+    def test_aime2025_and_numeric_eval_reasoning_effort(self) -> None:
+        from bench.config import ALL_SUITES, EVAL_SUITES
+        from bench.eval_suite import (
+            DATASET_MANIFESTS,
+            _build_eval_item,
+            _grade_eval_item,
+            normalize_eval_reasoning_effort,
+        )
+
+        self.assertIn("aime2025", EVAL_SUITES)
+        self.assertIn("aime2025", ALL_SUITES)
+        self.assertIn("aime2025", DATASET_MANIFESTS)
+        manifest = DATASET_MANIFESTS["aime2025"]
+        self.assertEqual(
+            manifest.sha256,
+            "b4e273c02d3e7fe1b74b59eae768fc8230bfb0f79539890cb56f4361caac0331",
+        )
+
+        # Handles both non-zero and zero integer answers cleanly.
+        item70 = _build_eval_item("aime2025", 0, {"id": "0", "problem": "Find x.", "answer": 70})
+        self.assertIsNotNone(item70)
+        assert item70 is not None
+        self.assertEqual(item70.gold, "70")
+        ok, extracted = _grade_eval_item(item70, "Therefore \\boxed{070}.")
+        self.assertTrue(ok)
+        self.assertEqual(extracted, "70")
+
+        item0 = _build_eval_item("aime2025", 1, {"id": "1", "problem": "Find y.", "answer": 0})
+        self.assertIsNotNone(item0)
+        assert item0 is not None
+        self.assertEqual(item0.gold, "0")
+        ok0, _ = _grade_eval_item(item0, "\\boxed{0}")
+        self.assertTrue(ok0)
+
+        # Numeric effort 50 matches ISTA-DASLab's GSQ-RCO evaluation setting.
+        cfg = parse_config([
+            "--home",
+            "/tmp/test-dsv4-eval",
+            "--model",
+            "deepseek-v4.1-flash-iq1m",
+            "--engines",
+            "genie",
+            "--suites",
+            "aime2025,gpqa-diamond,livecodebench",
+            "--eval-reasoning-effort",
+            "50",
+            "--eval-temperature",
+            "1.0",
+            "--eval-top-p",
+            "1.0",
+        ])
+        self.assertEqual(cfg.eval_reasoning_effort, "50")
+        self.assertEqual(cfg.context_length, 65536)
+        self.assertEqual(cfg.eval_max_tokens, 32768)
+        self.assertEqual(normalize_eval_reasoning_effort("50"), "50")
+        self.assertEqual(normalize_eval_reasoning_effort("0"), "none")
+
+        with self.assertRaises(SystemExit):
+            parse_config([
+                "--home",
+                "/tmp/test-dsv4-eval",
+                "--model",
+                "deepseek-v4.1-flash-iq1m",
+                "--engines",
+                "genie",
+                "--suites",
+                "aime2025",
+                "--eval-reasoning-effort",
+                "101",
+            ])
+        with self.assertRaises(SystemExit):
+            parse_config([
+                "--home",
+                "/tmp/test-dsv4-eval",
+                "--model",
+                "deepseek-v4.1-flash-iq1m",
+                "--engines",
+                "genie",
+                "--suites",
+                "aime2025",
+                "--eval-reasoning-effort",
+                "50.5",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

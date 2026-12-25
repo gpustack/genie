@@ -23,7 +23,7 @@ DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
 SPLASH_MODEL_FORMATS = ("gguf", "mlx")
-EVAL_SUITES = ("seceval", "humaneval", "livecodebench", "mmmu-pro", "math500", "aime2024", "gpqa-diamond", "zebralogic")
+EVAL_SUITES = ("seceval", "humaneval", "livecodebench", "mmmu-pro", "math500", "aime2024", "aime2025", "gpqa-diamond", "zebralogic")
 DECISION_EVAL_SUITES = ("typed-decisions", "safeagents-judge", "workflow-evals")
 DECISION_PERF_SUITES = ("systemone",)
 DECISION_SUITES = DECISION_EVAL_SUITES + DECISION_PERF_SUITES
@@ -36,8 +36,40 @@ DEFAULT_AGENTX_DATASET = "semianalysis_cc_traces_weka_062126"
 DEFAULT_AGENTX_DURATION_S = 900
 DEFAULT_AGENTX_CONCURRENCY = 2
 DEFAULT_AGENTX_CONTEXT_LENGTH = 131072
-EVAL_REASONING_EFFORTS = ("off", "none", "low", "medium", "high", "xhigh")
-HIGH_REASONING_EFFORTS = ("high", "xhigh")
+EVAL_REASONING_EFFORTS = ("off", "none", "low", "medium", "high", "xhigh", "max")
+HIGH_REASONING_EFFORTS = ("high", "xhigh", "max")
+
+
+def is_valid_eval_reasoning_effort(value: str | None) -> bool:
+    """Return whether `value` is a supported `--eval-reasoning-effort` token.
+
+    Accepts canonical aliases (`off`, `none`, `low`, `medium`, `high`, `xhigh`,
+    `max`) and unsigned integer percentages `"0"`..`"100"` (for models such as
+    DeepSeek-V4.1 that accept numeric reasoning effort like `50`).
+    """
+
+    if value is None:
+        return True
+    norm = value.strip().lower()
+    if norm in EVAL_REASONING_EFFORTS:
+        return True
+    if norm.isdigit():
+        num = int(norm)
+        return 0 <= num <= 100
+    return False
+
+
+def is_high_eval_reasoning_effort(value: str | None) -> bool:
+    """Return whether `value` warrants extended eval context and output token budgets."""
+
+    if value is None:
+        return False
+    norm = value.strip().lower()
+    if norm in HIGH_REASONING_EFFORTS:
+        return True
+    if norm.isdigit():
+        return int(norm) >= 50
+    return False
 DEFAULT_EVAL_CONTEXT_LENGTH = 65536
 DEFAULT_EVAL_MAX_TOKENS_HIGH = 32768
 DEFAULT_EVAL_MAX_TOKENS = 4096
@@ -1175,10 +1207,10 @@ class BenchConfig:
             raise ValueError(f"eval_max_items must be >= 1, got {eval_max_items!r}")
         if eval_concurrency < 1:
             raise ValueError(f"eval_concurrency must be >= 1, got {eval_concurrency!r}")
-        if eval_reasoning_effort is not None and eval_reasoning_effort not in EVAL_REASONING_EFFORTS:
+        if eval_reasoning_effort is not None and not is_valid_eval_reasoning_effort(eval_reasoning_effort):
             raise ValueError(
                 f"invalid eval_reasoning_effort {eval_reasoning_effort!r}; "
-                f"expected one of {EVAL_REASONING_EFFORTS}"
+                f"expected one of {EVAL_REASONING_EFFORTS} or integer 0..100"
             )
         if eval_temperature is not None and eval_temperature < 0.0:
             raise ValueError(f"eval_temperature must be >= 0, got {eval_temperature!r}")
@@ -1229,7 +1261,7 @@ class BenchConfig:
         else:
             resolved_suites = tuple(suites)
         has_eval = any(s in EVAL_SUITES for s in resolved_suites)
-        is_high_reasoning = eval_reasoning_effort in HIGH_REASONING_EFFORTS
+        is_high_reasoning = is_high_eval_reasoning_effort(eval_reasoning_effort)
         if context_length is not None:
             resolved_context_length = int(context_length)
         elif "agentx" in resolved_suites:

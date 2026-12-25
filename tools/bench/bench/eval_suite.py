@@ -81,6 +81,13 @@ DATASET_MANIFESTS: dict[str, DatasetManifest] = {
         sha256="af2b8bd2aa911b6333ad0df32f3ca05c7ae8ed10f1731f4372c8ae26990bf7ac",
         fmt="jsonl",
     ),
+    "aime2025": DatasetManifest(
+        name="aime2025",
+        url="https://huggingface.co/datasets/math-ai/aime25/raw/563bb8404243c5f09de6ec262f2db674fe5bce9b/test.jsonl",
+        filename="test.jsonl",
+        sha256="b4e273c02d3e7fe1b74b59eae768fc8230bfb0f79539890cb56f4361caac0331",
+        fmt="jsonl",
+    ),
     "typed-decisions": DatasetManifest(
         name="typed-decisions",
         url="https://huggingface.co/datasets/LocalLLaMA/typed-decisions/resolve/56e5fa72b1313a16c0b93eeda8ee101ea765583c/all/test-00000-of-00001.parquet",
@@ -190,12 +197,12 @@ class ParsedThinking:
 
 
 def normalize_eval_reasoning_effort(effort: str | None) -> str | None:
-    """Map CLI reasoning effort to OpenAI wire `reasoning_effort` (`off` -> `none`)."""
+    """Map CLI reasoning effort to OpenAI wire `reasoning_effort` (`off`/`0` -> `none`)."""
 
     if effort is None:
         return None
     norm = effort.strip().lower()
-    if norm == "off":
+    if norm in ("off", "0"):
         return "none"
     return norm
 
@@ -290,16 +297,17 @@ def _build_eval_item(suite: str, idx: int, row: dict[str, Any]) -> EvalItem | No
             gold=answer,
         )
 
-    if suite == "aime2024":
+    if suite in ("aime2024", "aime2025"):
         problem = str(row.get("problem") or row.get("question") or "").strip()
-        answer = str(row.get("answer") or "").strip()
+        raw_answer = row.get("answer")
+        answer = "" if raw_answer is None else str(raw_answer).strip()
         prompt = (
             "Solve the following AIME math problem step by step. "
             "The answer is an integer from 0 to 999. Put your final integer answer inside \\boxed{...}.\n\n"
             f"{problem}"
         )
         return EvalItem(
-            item_id=str(row.get("id") or f"aime2024_{idx}"),
+            item_id=str(row.get("id") or f"{suite}_{idx}"),
             suite=suite,
             prompt=prompt,
             gold=answer,
@@ -2182,7 +2190,7 @@ def _grade_eval_item(item: EvalItem, answer: str) -> tuple[bool, str]:
         return grade_seceval(answer, item.gold)
     if item.suite == "math500":
         return grade_math(answer, item.gold, aime=False)
-    if item.suite == "aime2024":
+    if item.suite in ("aime2024", "aime2025"):
         return grade_math(answer, item.gold, aime=True)
     if item.suite == "gpqa-diamond":
         return grade_gpqa_diamond(answer, item.gold)

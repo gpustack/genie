@@ -36,6 +36,7 @@ from bench.config import (
     DEFAULT_EVAL_SEED,
     DEFAULT_TEXT_SUITES,
     EVAL_REASONING_EFFORTS,
+    is_valid_eval_reasoning_effort,
     GENIE_ACTIVATION_FORMATS,
     GENIE_CACHED_STATE_FORMATS,
     GENIE_KV_FORMATS,
@@ -441,8 +442,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval-reasoning-effort",
         default=None,
-        choices=EVAL_REASONING_EFFORTS,
-        help="Reasoning effort for dataset eval suites (`off` maps to wire `'none'`; `high`/`xhigh` auto-raise context and max_tokens).",
+        help=(
+            f"Reasoning effort for dataset eval suites ({'|'.join(EVAL_REASONING_EFFORTS)} or integer 0..100; "
+            "`off`/`0` maps to wire `'none'`; `high`/`xhigh`/`max` or `>= 50` auto-raise context and max_tokens)."
+        ),
     )
     parser.add_argument(
         "--eval-temperature",
@@ -623,6 +626,11 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         parser.error("--eval-max-items must be >= 1")
     if args.eval_concurrency < 1:
         parser.error("--eval-concurrency must be >= 1")
+    if args.eval_reasoning_effort is not None and not is_valid_eval_reasoning_effort(args.eval_reasoning_effort):
+        parser.error(
+            f"invalid --eval-reasoning-effort {args.eval_reasoning_effort!r}; "
+            f"expected one of {', '.join(EVAL_REASONING_EFFORTS)} or integer 0..100"
+        )
     if args.eval_temperature is not None and args.eval_temperature < 0.0:
         parser.error("--eval-temperature must be >= 0")
     if args.eval_top_p is not None and not (0.0 < args.eval_top_p <= 1.0):
