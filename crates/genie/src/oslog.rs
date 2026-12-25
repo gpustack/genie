@@ -1089,9 +1089,31 @@ mod tests {
         assert!(is_download_progress_line(
             "2026-12-08 16:08:06.548 [INFO]  [hub]         downloading owner/repo (11/17 files):  24% |█████                   | 3.74 GiB/15.56 GiB [00:45]"
         ));
+        assert!(is_download_progress_line(
+            "2026-12-08 16:08:06.548 [INFO]  [hub]         model=qwen4 downloading owner/repo (11/17 files):  24% |█████                   | 3.74 GiB/15.56 GiB [00:45]"
+        ));
         assert!(!is_download_progress_line(
             "2026-12-08 16:08:06.548 [INFO]  [hub]         download complete for owner/repo (15.56 GiB, 02:10)"
         ));
+
+        let ndjson = serde_json::json!({
+            "timestamp": "2026-12-25 13:35:00.123456+0800",
+            "messageType": "Default",
+            "category": "hub",
+            "eventMessage": "[INFO] [hub] model=qwen4 downloading owner/repo (1/4 files):  25% |██████                  | 1.00 GiB/4.00 GiB [00:10]"
+        })
+        .to_string();
+        let opts = LogsOptions {
+            follow: false,
+            last: None,
+            level: LogLevel::Info,
+            domains: vec![LogDomain::Hub],
+            models: vec!["qwen4".to_string()],
+        };
+        let formatted = format_ndjson_line(&ndjson, &opts)
+            .expect("model-scoped [hub] line must match -d hub -m qwen4");
+        assert!(formatted.contains("model=qwen4"));
+        assert!(is_download_progress_line(&formatted));
 
         let panic = classify_line_level("thread 'main' panicked at foo.rs:1");
         assert_eq!(panic, LogLevel::Error);

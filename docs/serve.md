@@ -54,6 +54,9 @@ genie plan --model-hf gpustack/MiniCPM5-15B-A2.5B-MLX-5bit-dynamic --json
 ## Local Models, Prefix Caches & Live Status (`genie model` / `cache` / `ps`)
 
 ```sh
+# Pre-download a Hugging Face Hub model into the standard HF Hub cache (zero GPU usage):
+genie model pull --model-hf gpustack/Swift-Qwen4-35B-A3B-MLX-4bit-dynamic
+
 # List locally cached models across HF Hub cache and ~/.cache/genie/models:
 genie model ls
 
@@ -80,6 +83,7 @@ genie ps --args qwen4
 ```
 
 - `genie model ls` (`list`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, bundled speculator status, readiness, size, and cache source.
+- `genie model pull --model-hf <owner/repo[/subdir][@rev]> [--speculative-hf <owner/repo[/subdir][@rev]>]` pre-downloads a model (and optional drafter) directly into the standard Hugging Face Hub cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) via `hf-hub`/Xet without opening a Metal device or starting a server, rendering a live progress bar on interactive terminals and honoring `GENIE_MODEL_HF`, `GENIE_SPECULATIVE_HF`, and standard `HF_*` environment variables. Pressing Ctrl-C cleanly stops the transfer while keeping resumable `.incomplete` blobs in the cache.
 - `genie model rm (<name>... | --all) [-y|--yes] [--control-socket <path>]` deletes selected (or all) cached models and prunes unreferenced shared HF blobs while strictly preserving `datasets--*` and other cached models. It refuses to delete models or drafters referenced by a running Genie service or `attached-models.json` and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie cache ls [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]` (`list`) inspects `~/.cache/genie/prefix-cache` (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing each scoped prefix cache's short ID, model label, entry count, chunk count, disk usage, and last update time (with optional live refresh until Ctrl-C).
 - `genie cache rm (<id|model>... | --all) [-y|--yes] [--prefix-cache-cold-dir <path>] [--control-socket <path>]` removes selected (or all) SSD cold-tier prefix caches. It accepts a full cache ID, unique ID prefix, or unique model label, refuses removal while a loaded model actively holds the cache directory, and prompts for confirmation unless `-y` / `--yes` is passed.
