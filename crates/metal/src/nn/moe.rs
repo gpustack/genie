@@ -1251,12 +1251,32 @@ impl super::Device {
             .iter()
             .all(|k| self.pipelines.contains_key(*k))
     }
+
+    /// Whether this device has the GGML IQ1/IQ2 MoE and pre-clamped SwiGLU kernels loaded.
+    pub fn supports_ggml_moe(&self) -> bool {
+        crate::metallib::GGML_MOE_KERNELS
+            .iter()
+            .all(|k| self.pipelines.contains_key(*k))
+    }
+
+    /// Static threadgroup memory length in bytes for a compiled pipeline on this device.
+    pub fn kernel_static_threadgroup_memory_length(&self, name: &str) -> Option<usize> {
+        use mtl::MTLComputePipelineState;
+        self.pipelines
+            .get(name)
+            .map(|pso| pso.static_threadgroup_memory_length())
+    }
 }
 
 impl Encoder<'_> {
     /// Whether this encoder's device has the zero-copy split gate/up and byte-addressed (`u8`) MoE kernels loaded.
     pub fn supports_split_moe(&self) -> bool {
         self.device.supports_split_moe()
+    }
+
+    /// Whether this encoder's device has the GGML IQ1/IQ2 MoE and pre-clamped SwiGLU kernels loaded.
+    pub fn supports_ggml_moe(&self) -> bool {
+        self.device.supports_ggml_moe()
     }
 
     /// Bind a compute pipeline and dispatch whole 1D threadgroups over a 3D grid `(gx, gy, gz)`.
@@ -1927,9 +1947,27 @@ fn moe_route_plan_4b_small_kernel(num_experts: usize) -> (&'static str, usize) {
 struct FusedMoeRouterLaunch<'a> {
     logits: &'a Buffer,
     bias: Option<&'a Buffer>,
-    scoring: super::loop_ops::MoeScoringKind,
-    route_scale: f32,
-    norm_topk_prob: bool,
+    config: super::loop_ops::MoeRouterConfig,
+}
+
+impl<'a> FusedMoeRouterLaunch<'a> {
+    const fn from_scoring(
+        logits: &'a Buffer,
+        bias: Option<&'a Buffer>,
+        scoring: super::loop_ops::MoeScoringKind,
+        route_scale: f32,
+        norm_topk_prob: bool,
+    ) -> Self {
+        let routing = match scoring {
+            super::loop_ops::MoeScoringKind::Sigmoid => super::loop_ops::MoeRoutingFunc::Sigmoid,
+            super::loop_ops::MoeScoringKind::Softmax => super::loop_ops::MoeRoutingFunc::Softmax,
+        };
+        Self {
+            logits,
+            bias,
+            config: super::loop_ops::MoeRouterConfig::new(routing, route_scale, norm_topk_prob),
+        }
+    }
 }
 
 /// Fuse `moe_route_topk_f32` + `moe_plan_indirect_gemv` into one single-TG (`256`-thread)
@@ -2003,13 +2041,13 @@ pub fn encode_moe_route_and_indirect_gemv_w13_with_epilogue(
 ) -> Result<(), GpuError> {
     encode_moe_indirect_gemv_impl(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         None,
         x,
         w13,
@@ -2055,13 +2093,13 @@ pub fn encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue(
 ) -> Result<(), GpuError> {
     encode_moe_indirect_gemv_impl(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         None,
         x,
         w13,
@@ -2120,13 +2158,13 @@ pub fn encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
     }
     encode_moe_indirect_gemv_impl(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         Some((shared, false)),
         x,
         w13,
@@ -2187,13 +2225,13 @@ pub fn encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_and_epil
     }
     encode_moe_indirect_gemv_impl(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         Some((shared, true)),
         x,
         w13,
@@ -2253,13 +2291,13 @@ pub fn encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_deferred
     }
     encode_moe_indirect_gemv_impl(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         Some((shared, true)),
         x,
         w13,
@@ -2570,13 +2608,19 @@ fn encode_moe_indirect_gemv_impl(
             || top_k == 0
             || top_k > super::loop_ops::MAX_MOE_TOPK
             || top_k > num_experts
-            || !router.route_scale.is_finite()
-            || router.route_scale <= 0.0
+            || !router.config.route_scale.is_finite()
+            || router.config.route_scale <= 0.0
         {
             return Err(GpuError::Encode(
                 "invalid moe_route_topk_plan_indirect_gemv_f32 configuration".into(),
             ));
         }
+        let noaux_packed = if let Some(noaux) = router.config.noaux_tc {
+            noaux.validate(num_experts)?;
+            noaux.pack_u16_pair()
+        } else {
+            0
+        };
         check_buf_bytes(
             router.logits,
             checked_f32_bytes(num_tokens, num_experts, "router logits")?,
@@ -2599,6 +2643,8 @@ fn encode_moe_indirect_gemv_impl(
         let (fused_kernel, fused_threads) = if num_tokens == 1
             && num_experts <= MAX_MOE_EXPERTS_BASE
             && max_tile_tokens == 0
+            && router.config.routing != super::loop_ops::MoeRoutingFunc::SqrtSoftplus
+            && router.config.noaux_tc.is_none()
             && encoder
                 .device
                 .pipelines
@@ -2620,18 +2666,15 @@ fn encode_moe_indirect_gemv_impl(
                 num_tokens: num_tokens as u32,
                 num_experts: num_experts as u32,
                 top_k: top_k as u32,
-                scoring: match router.scoring {
-                    super::loop_ops::MoeScoringKind::Sigmoid => 0,
-                    super::loop_ops::MoeScoringKind::Softmax => 1,
-                },
+                scoring: router.config.routing.as_raw(),
                 has_bias,
-                norm_topk_prob: u32::from(router.norm_topk_prob),
-                route_scale: router.route_scale,
+                norm_topk_prob: u32::from(router.config.norm_topk_prob),
+                route_scale: router.config.route_scale,
                 w13_groups_x: w13_gx as u32,
                 w2_groups_x: w2_gx as u32,
                 max_tile_tokens,
                 shared_mode,
-                pad2: 0,
+                pad2: noaux_packed,
             };
 
             encoder.bind(0, router.logits);
@@ -2647,7 +2690,7 @@ fn encode_moe_indirect_gemv_impl(
             encoder.set_bytes(10, rp.as_bytes());
             encoder.dispatch_threadgroups(fused_kernel, 1, 1, fused_threads)?;
         } else {
-            super::loop_ops::encode_moe_route_topk(
+            super::loop_ops::encode_moe_route_topk_configured(
                 encoder,
                 router.logits,
                 router.bias,
@@ -2656,9 +2699,7 @@ fn encode_moe_indirect_gemv_impl(
                 num_tokens,
                 num_experts,
                 top_k,
-                router.scoring,
-                router.route_scale,
-                router.norm_topk_prob,
+                router.config,
             )?;
             let plan_params = MoePlanParams {
                 num_tokens: num_tokens as u32,
@@ -3830,13 +3871,13 @@ pub fn encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_act_epilogue(
     )?;
     encode_moe_bucketed_gemm_tensor_inner_with_router(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         x,
         x_pre_half,
         w13,
@@ -3892,13 +3933,13 @@ pub fn encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_epilogue(
     )?;
     encode_moe_bucketed_gemm_tensor_inner_with_router(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         x,
         x_pre_half,
         w13,
@@ -3959,13 +4000,13 @@ pub fn encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_chained_epi
     )?;
     encode_moe_bucketed_gemm_tensor_inner_with_router(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         x,
         x_pre_half,
         w13,
@@ -4078,13 +4119,13 @@ pub fn encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_act_concurrent_
     )?;
     encode_moe_bucketed_gemm_tensor_inner_with_router(
         encoder,
-        Some(FusedMoeRouterLaunch {
+        Some(FusedMoeRouterLaunch::from_scoring(
             logits,
             bias,
             scoring,
             route_scale,
             norm_topk_prob,
-        }),
+        )),
         x,
         x_pre_half,
         w13,
@@ -4341,13 +4382,19 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
             || top_k == 0
             || top_k > super::loop_ops::MAX_MOE_TOPK
             || top_k > num_experts
-            || !router.route_scale.is_finite()
-            || router.route_scale <= 0.0
+            || !router.config.route_scale.is_finite()
+            || router.config.route_scale <= 0.0
         {
             return Err(GpuError::Encode(
                 "invalid moe_route_topk_plan_tensor_4b_small_f32 configuration".into(),
             ));
         }
+        let packed_pad0 = if let Some(noaux) = router.config.noaux_tc {
+            noaux.validate(num_experts)?;
+            noaux.pack_into_pad0_upper(pad0_flags)
+        } else {
+            pad0_flags
+        };
         check_buf_bytes(
             router.logits,
             checked_f32_bytes(num_tokens, num_experts, "router logits")?,
@@ -4373,13 +4420,10 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
                 num_tokens: num_tokens as u32,
                 num_experts: num_experts as u32,
                 top_k: top_k as u32,
-                scoring: match router.scoring {
-                    super::loop_ops::MoeScoringKind::Sigmoid => 0,
-                    super::loop_ops::MoeScoringKind::Softmax => 1,
-                },
+                scoring: router.config.routing.as_raw(),
                 has_bias,
-                norm_topk_prob: u32::from(router.norm_topk_prob),
-                route_scale: router.route_scale,
+                norm_topk_prob: u32::from(router.config.norm_topk_prob),
+                route_scale: router.config.route_scale,
                 hidden_size: hidden_size as u32,
                 intermediate_size: intermediate_size as u32,
                 w13_groups_x: plan_w13_gx as u32,
@@ -4388,7 +4432,7 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
                 m64_cut,
                 w13_m128_groups_x: w13_gx as u32,
                 w2_m128_groups_x: w2_gx as u32,
-                pad0: pad0_flags,
+                pad0: packed_pad0,
             };
 
             encoder.bind(0, router.logits);
@@ -4409,7 +4453,7 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
             encoder.dispatch_threadgroups(fused_k, 1, 1, fused_threads)?;
             did_fused_route_plan = true;
         } else {
-            super::loop_ops::encode_moe_route_topk(
+            super::loop_ops::encode_moe_route_topk_configured(
                 encoder,
                 router.logits,
                 router.bias,
@@ -4418,9 +4462,7 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
                 num_tokens,
                 num_experts,
                 top_k,
-                router.scoring,
-                router.route_scale,
-                router.norm_topk_prob,
+                router.config,
             )?;
         }
     }
@@ -13235,6 +13277,867 @@ pub fn encode_moe_block_coreset_mask(
     encoder.dispatch_threadgroups(MOE_BLOCK_CORESET_MASK_F32_KERNEL, num_blocks, 1, threads)
 }
 
+// ===========================================================================
+// GGML IQ1/IQ2 Sparse-MoE & PreClampedSwiGLU Encoders (`nn_ggml_moe.metal`)
+// ===========================================================================
+
+/// Standalone elementwise pre-clamped SwiGLU kernel (`silu(min(gate, limit)) * clamp(up, -limit, limit)`).
+pub const PRE_CLAMPED_SWIGLU_F32_KERNEL: &str = "pre_clamped_swiglu_f32";
+/// Prefix-scan kernel emitting 64-row grouped HMMA tile descriptors (`<= 256` experts).
+pub const GGML_MOE_SCAN_M64_KERNEL: &str = "ggml_moe_scan_m64";
+/// Prefix-scan kernel emitting 64-row grouped HMMA tile descriptors (`256 < E <= 512` experts).
+pub const GGML_MOE_SCAN_M64_E512_KERNEL: &str = "ggml_moe_scan_m64_e512";
+
+const GGML_IQ_SUPERBLOCK_ELEMS: usize = 256;
+
+/// Supported GGML importance-quantized weight formats for sparse MoE experts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgmlMoeFormat {
+    Iq1S,
+    Iq1M,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+}
+
+impl GgmlMoeFormat {
+    /// Bytes per 256-element GGML super-block.
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::Iq1S => 50,
+            Self::Iq1M => 56,
+            Self::Iq2Xxs => 66,
+            Self::Iq2Xs => 74,
+            Self::Iq2S => 82,
+        }
+    }
+
+    /// Dense row stride in bytes for `cols` input features (must be a non-zero multiple of 256).
+    pub fn row_stride_bytes(self, cols: usize) -> Result<usize, GpuError> {
+        if cols == 0 || !cols.is_multiple_of(GGML_IQ_SUPERBLOCK_ELEMS) {
+            return Err(GpuError::Encode(format!(
+                "GGML IQ1/IQ2 cols ({cols}) must be a non-zero multiple of {GGML_IQ_SUPERBLOCK_ELEMS}"
+            )));
+        }
+        (cols / GGML_IQ_SUPERBLOCK_ELEMS)
+            .checked_mul(self.block_bytes())
+            .ok_or_else(|| GpuError::Encode("GGML row_stride_bytes overflow".into()))
+    }
+
+    /// Canonical indirect GEMV `gate_up` kernel name (`M <= 16`).
+    pub const fn gemv_gate_up_kernel(self) -> &'static str {
+        match self {
+            Self::Iq1S => "ggml_moe_gemv_gate_up_iq1s_f32_r16",
+            Self::Iq1M => "ggml_moe_gemv_gate_up_iq1m_f32_r16",
+            Self::Iq2Xxs => "ggml_moe_gemv_gate_up_iq2xxs_f32_r16",
+            Self::Iq2Xs => "ggml_moe_gemv_gate_up_iq2xs_f32_r16",
+            Self::Iq2S => "ggml_moe_gemv_gate_up_iq2s_f32_r16",
+        }
+    }
+
+    /// Canonical indirect GEMV `down` kernel name (`M <= 16`).
+    pub const fn gemv_down_kernel(self) -> &'static str {
+        match self {
+            Self::Iq1S => "ggml_moe_gemv_down_iq1s_f32_r16",
+            Self::Iq1M => "ggml_moe_gemv_down_iq1m_f32_r16",
+            Self::Iq2Xxs => "ggml_moe_gemv_down_iq2xxs_f32_r16",
+            Self::Iq2Xs => "ggml_moe_gemv_down_iq2xs_f32_r16",
+            Self::Iq2S => "ggml_moe_gemv_down_iq2s_f32_r16",
+        }
+    }
+
+    /// Canonical grouped HMMA `gate_up` kernel name (`T > 16`, `bk32_constlut_m64`).
+    pub const fn grouped_gate_up_kernel(self) -> &'static str {
+        match self {
+            Self::Iq1S => "ggml_moe_grouped_gate_up_iq1s_f16_bk32_constlut_m64",
+            Self::Iq1M => "ggml_moe_grouped_gate_up_iq1m_f16_bk32_constlut_m64",
+            Self::Iq2Xxs => "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64",
+            Self::Iq2Xs => "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64",
+            Self::Iq2S => "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64",
+        }
+    }
+
+    /// Canonical grouped HMMA `down` kernel name (`T > 16`, `bk32_constlut_m64`).
+    pub const fn grouped_down_kernel(self) -> &'static str {
+        match self {
+            Self::Iq1S => "ggml_moe_grouped_down_iq1s_f16_bk32_constlut_m64",
+            Self::Iq1M => "ggml_moe_grouped_down_iq1m_f16_bk32_constlut_m64",
+            Self::Iq2Xxs => "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64",
+            Self::Iq2Xs => "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64",
+            Self::Iq2S => "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
+        }
+    }
+}
+
+/// Byte-addressed 3D `[num_experts, rows_per_expert, cols]` weight slice with 64-bit offsets.
+#[derive(Clone, Copy)]
+pub struct GgmlMoeWeightSlice<'a> {
+    pub buffer: &'a Buffer,
+    pub format: GgmlMoeFormat,
+    pub base_byte_offset: u64,
+    pub expert_stride_bytes: u64,
+    pub row_stride_bytes: usize,
+}
+
+impl<'a> GgmlMoeWeightSlice<'a> {
+    /// Construct a densely packed weight slice starting at `base_byte_offset = 0`.
+    pub fn new(
+        buffer: &'a Buffer,
+        format: GgmlMoeFormat,
+        rows_per_expert: usize,
+        cols: usize,
+    ) -> Result<Self, GpuError> {
+        if rows_per_expert == 0 {
+            return Err(GpuError::Encode(
+                "GGML MoE rows_per_expert must be non-zero".into(),
+            ));
+        }
+        let row_stride_bytes = format.row_stride_bytes(cols)?;
+        let expert_stride_bytes = (rows_per_expert as u64)
+            .checked_mul(row_stride_bytes as u64)
+            .ok_or_else(|| GpuError::Encode("GGML expert_stride_bytes overflow".into()))?;
+        Ok(Self {
+            buffer,
+            format,
+            base_byte_offset: 0,
+            expert_stride_bytes,
+            row_stride_bytes,
+        })
+    }
+
+    /// Set a byte offset (must be 2-byte aligned).
+    pub const fn with_offset(mut self, base_byte_offset: u64) -> Self {
+        self.base_byte_offset = base_byte_offset;
+        self
+    }
+
+    /// Override byte offset and explicit row/expert strides (all must be 2-byte aligned).
+    pub const fn with_strides(
+        mut self,
+        base_byte_offset: u64,
+        expert_stride_bytes: u64,
+        row_stride_bytes: usize,
+    ) -> Self {
+        self.base_byte_offset = base_byte_offset;
+        self.expert_stride_bytes = expert_stride_bytes;
+        self.row_stride_bytes = row_stride_bytes;
+        self
+    }
+
+    fn validate(
+        &self,
+        num_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        label: &str,
+    ) -> Result<(), GpuError> {
+        let min_row_stride = self.format.row_stride_bytes(cols)?;
+        if !self.base_byte_offset.is_multiple_of(2)
+            || !self.expert_stride_bytes.is_multiple_of(2)
+            || !self.row_stride_bytes.is_multiple_of(2)
+        {
+            return Err(GpuError::Encode(format!(
+                "{label}: GGML IQ1/IQ2 offsets and strides must be 2-byte aligned"
+            )));
+        }
+        if self.row_stride_bytes < min_row_stride {
+            return Err(GpuError::Encode(format!(
+                "{label}: row_stride_bytes ({}) < dense row bytes ({min_row_stride})",
+                self.row_stride_bytes
+            )));
+        }
+        if rows_per_expert == 0 || num_experts == 0 {
+            return Err(GpuError::Encode(format!(
+                "{label}: num_experts and rows_per_expert must be non-zero"
+            )));
+        }
+        let min_expert_bytes = (rows_per_expert as u64)
+            .checked_mul(self.row_stride_bytes as u64)
+            .ok_or_else(|| GpuError::Encode(format!("{label}: expert matrix size overflow")))?;
+        if self.expert_stride_bytes < min_expert_bytes {
+            return Err(GpuError::Encode(format!(
+                "{label}: expert_stride_bytes ({}) < rows * row_stride ({min_expert_bytes})",
+                self.expert_stride_bytes
+            )));
+        }
+        let required_end = self
+            .base_byte_offset
+            .checked_add(
+                ((num_experts - 1) as u64)
+                    .checked_mul(self.expert_stride_bytes)
+                    .and_then(|s| s.checked_add(min_expert_bytes))
+                    .ok_or_else(|| GpuError::Encode(format!("{label}: byte span overflow")))?,
+            )
+            .ok_or_else(|| GpuError::Encode(format!("{label}: end byte offset overflow")))?;
+        let avail = self.buffer.len() as u64;
+        if required_end > avail {
+            return Err(GpuError::Encode(format!(
+                "{label} (64-bit byte slice) buffer too small: need {required_end} bytes, available {avail} bytes"
+            )));
+        }
+        let _ = u32::try_from(self.row_stride_bytes)
+            .map_err(|_| GpuError::Encode(format!("{label}: row_stride_bytes exceeds u32")))?;
+        Ok(())
+    }
+}
+
+/// Optional fused router launch descriptor for GGML MoE dispatchers.
+#[derive(Clone, Copy)]
+pub struct GgmlMoeRouterLaunch<'a> {
+    pub logits: &'a Buffer,
+    pub bias: Option<&'a Buffer>,
+    pub config: super::loop_ops::MoeRouterConfig,
+}
+
+metal_params! {
+    /// Mirrors `struct GgmlMoeGateUpParams` in `crates/metal/kernels/nn_ggml_moe.metal`.
+    struct GgmlMoeGateUpParams {
+        gate_base_byte_offset: u64,
+        up_base_byte_offset: u64,
+        expert_stride_bytes: u64,
+        row_stride_bytes: u32,
+        hidden_size: u32,
+        intermediate_size: u32,
+        act_kind: u32,
+        gate_softcap: f32,
+        up_softcap: f32,
+    }
+}
+const _: () = assert!(std::mem::size_of::<GgmlMoeGateUpParams>() == 48);
+
+metal_params! {
+    /// Mirrors `struct GgmlMoeDownParams` in `crates/metal/kernels/nn_ggml_moe.metal`.
+    struct GgmlMoeDownParams {
+        base_byte_offset: u64,
+        expert_stride_bytes: u64,
+        row_stride_bytes: u32,
+        intermediate_size: u32,
+        hidden_size: u32,
+        pad0: u32,
+    }
+}
+const _: () = assert!(std::mem::size_of::<GgmlMoeDownParams>() == 32);
+
+metal_params! {
+    /// Mirrors `struct PreClampedSwiGluParams` in `crates/metal/kernels/nn_ggml_moe.metal`.
+    struct PreClampedSwiGluParams {
+        count: u32,
+        limit: f32,
+        pad0: u32,
+        pad1: u32,
+    }
+}
+const _: () = assert!(std::mem::size_of::<PreClampedSwiGluParams>() == 16);
+
+/// Return all Metal kernel names needed for end-to-end GGML IQ1/IQ2 MoE execution
+/// (`nn_ggml_moe.metal` + routers + planners + `f32_to_f16` + combine).
+pub fn required_ggml_moe_kernels() -> Vec<&'static str> {
+    let mut names = Vec::with_capacity(crate::metallib::GGML_MOE_KERNELS.len() + 16);
+    names.extend_from_slice(crate::metallib::GGML_MOE_KERNELS);
+    for &extra in &[
+        "moe_route_topk_f32",
+        super::loop_ops::MOE_ROUTE_TOPK_E512_F32_KERNEL,
+        "moe_plan_indirect_gemv",
+        MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
+        MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL,
+        MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_E512_F32_KERNEL,
+        MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_F32_KERNEL,
+        MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_E512_F32_KERNEL,
+        MOE_HIST_EXPERTS_KERNEL,
+        MOE_PLACE_TOKENS_KERNEL,
+        "moe_f32_to_f16_sat",
+        "moe_combine_topk_f32",
+    ] {
+        if !names.contains(&extra) {
+            names.push(extra);
+        }
+    }
+    names
+}
+
+/// Dispatch elementwise `pre_clamped_swiglu_f32`:
+/// `out[i] = silu(min(gate[i], limit)) * clamp(up[i], -limit, limit)`.
+pub fn encode_pre_clamped_swiglu(
+    encoder: &Encoder<'_>,
+    gate: &Buffer,
+    up: &Buffer,
+    out: &Buffer,
+    count: usize,
+    limit: f32,
+) -> Result<(), GpuError> {
+    if count == 0 || !limit.is_finite() || limit <= 0.0 {
+        return Err(GpuError::Encode(
+            "invalid pre_clamped_swiglu configuration".into(),
+        ));
+    }
+    let bytes = checked_f32_bytes(count, 1, "pre_clamped_swiglu")?;
+    check_buf_bytes(gate, bytes, "pre_clamped_swiglu gate")?;
+    check_buf_bytes(up, bytes, "pre_clamped_swiglu up")?;
+    check_buf_bytes(out, bytes, "pre_clamped_swiglu out")?;
+
+    let params = PreClampedSwiGluParams {
+        count: u32::try_from(count)
+            .map_err(|_| GpuError::Encode("pre_clamped_swiglu count exceeds u32".into()))?,
+        limit,
+        pad0: 0,
+        pad1: 0,
+    };
+
+    encoder.bind(0, gate);
+    encoder.bind(1, up);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_1d(PRE_CLAMPED_SWIGLU_F32_KERNEL, count)
+}
+
+/// Encode `moe_route_topk_plan_tensor_4b_small_{f32,e512_f32}` using an extended [`MoeRouterConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ggml_moe_route_and_plan_4b_small(
+    encoder: &Encoder<'_>,
+    router: GgmlMoeRouterLaunch<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+) -> Result<(), GpuError> {
+    let total_assign = num_tokens.checked_mul(top_k).ok_or_else(|| {
+        GpuError::Encode("moe_route_topk_plan_4b_small assign count overflow".into())
+    })?;
+    if num_tokens == 0
+        || num_experts == 0
+        || num_experts > MAX_MOE_EXPERTS
+        || top_k == 0
+        || top_k > super::loop_ops::MAX_MOE_TOPK
+        || top_k > num_experts
+        || total_assign > 512
+        || !router.config.route_scale.is_finite()
+        || router.config.route_scale <= 0.0
+    {
+        return Err(GpuError::Encode(
+            "invalid moe_route_topk_plan_4b_small configuration".into(),
+        ));
+    }
+    let packed_pad0 = if let Some(noaux) = router.config.noaux_tc {
+        noaux.validate(num_experts)?;
+        noaux.pack_into_pad0_upper(0)
+    } else {
+        0
+    };
+    check_buf_bytes(
+        router.logits,
+        checked_f32_bytes(num_tokens, num_experts, "router logits")?,
+        "router logits",
+    )?;
+    let out_bytes = checked_f32_bytes(num_tokens, top_k, "router topk")?;
+    check_buf_bytes(&ws.topk_ids, out_bytes, "topk_ids")?;
+    check_buf_bytes(&ws.topk_weights, out_bytes, "topk_weights")?;
+    let (bias_buf, has_bias) = match router.bias {
+        Some(b) => {
+            check_buf_bytes(
+                b,
+                checked_f32_bytes(num_experts, 1, "router bias")?,
+                "router bias",
+            )?;
+            (b, 1u32)
+        }
+        None => (router.logits, 0u32),
+    };
+    let (fused_k, fused_threads) = moe_route_plan_4b_small_kernel(num_experts);
+    let w13_gx = intermediate_size.div_ceil(64) as u32;
+    let w2_gx = hidden_size.div_ceil(64) as u32;
+    let rp = MoeRoutePlan4bParams {
+        num_tokens: num_tokens as u32,
+        num_experts: num_experts as u32,
+        top_k: top_k as u32,
+        scoring: router.config.routing.as_raw(),
+        has_bias,
+        norm_topk_prob: u32::from(router.config.norm_topk_prob),
+        route_scale: router.config.route_scale,
+        hidden_size: hidden_size as u32,
+        intermediate_size: intermediate_size as u32,
+        w13_groups_x: w13_gx,
+        w2_groups_x: w2_gx,
+        m128_cut: 128,
+        m64_cut: 64,
+        w13_m128_groups_x: w13_gx,
+        w2_m128_groups_x: w2_gx,
+        pad0: packed_pad0,
+    };
+
+    encoder.bind(0, router.logits);
+    encoder.bind(1, bias_buf);
+    encoder.bind(2, &ws.topk_ids);
+    encoder.bind(3, &ws.topk_weights);
+    encoder.bind(4, &ws.expert_offsets);
+    encoder.bind(5, &ws.grouped_tokens);
+    encoder.bind(6, &ws.grouped_weights);
+    encoder.bind(7, &ws.assign_to_grouped);
+    encoder.bind(8, &scratch.tiles_128);
+    encoder.bind(9, &ws.tiles_64);
+    encoder.bind(10, &ws.tiles_32);
+    encoder.bind(11, &ws.tiles_16);
+    encoder.bind(12, &ws.indirect_args);
+    encoder.bind(13, &scratch.indirect_args_128);
+    encoder.set_bytes(14, rp.as_bytes());
+    encoder.dispatch_threadgroups(fused_k, 1, 1, fused_threads)
+}
+
+struct ValidatedGgmlMoeParams {
+    gate_up: GgmlMoeGateUpParams,
+    down: GgmlMoeDownParams,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_ggml_moe_launch(
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+) -> Result<ValidatedGgmlMoeParams, GpuError> {
+    if num_tokens == 0
+        || num_tokens > ws.max_tokens()
+        || num_experts == 0
+        || num_experts > MAX_MOE_EXPERTS
+        || top_k == 0
+        || top_k > super::loop_ops::MAX_MOE_TOPK
+        || top_k > num_experts
+        || hidden_size == 0
+        || intermediate_size == 0
+    {
+        return Err(GpuError::Encode("invalid GGML MoE dimensions".into()));
+    }
+    if gate.format != up.format
+        || gate.row_stride_bytes != up.row_stride_bytes
+        || gate.expert_stride_bytes != up.expert_stride_bytes
+    {
+        return Err(GpuError::Encode(
+            "GGML MoE gate and up slices must share format and strides".into(),
+        ));
+    }
+    let (act_kind, gate_softcap, up_softcap) = activation.as_raw()?;
+    gate.validate(num_experts, intermediate_size, hidden_size, "ggml gate")?;
+    up.validate(num_experts, intermediate_size, hidden_size, "ggml up")?;
+    down.validate(num_experts, hidden_size, intermediate_size, "ggml down")?;
+
+    let total_assign = num_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| GpuError::Encode("GGML MoE total_assign overflow".into()))?;
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "ggml moe x")?,
+        "ggml moe x",
+    )?;
+    check_buf_bytes(
+        &ws.topk_ids,
+        checked_f32_bytes(num_tokens, top_k, "ggml topk_ids")?,
+        "ggml topk_ids",
+    )?;
+    check_buf_bytes(
+        &ws.topk_weights,
+        checked_f32_bytes(num_tokens, top_k, "ggml topk_weights")?,
+        "ggml topk_weights",
+    )?;
+    check_buf_bytes(
+        &ws.inter_buf,
+        checked_f32_bytes(total_assign, intermediate_size, "ggml inter_buf")?,
+        "ggml inter_buf",
+    )?;
+    check_buf_bytes(
+        &ws.expert_y,
+        checked_f32_bytes(total_assign, hidden_size, "ggml expert_y")?,
+        "ggml expert_y",
+    )?;
+
+    let gate_up = GgmlMoeGateUpParams {
+        gate_base_byte_offset: gate.base_byte_offset,
+        up_base_byte_offset: up.base_byte_offset,
+        expert_stride_bytes: gate.expert_stride_bytes,
+        row_stride_bytes: gate.row_stride_bytes as u32,
+        hidden_size: hidden_size as u32,
+        intermediate_size: intermediate_size as u32,
+        act_kind,
+        gate_softcap,
+        up_softcap,
+    };
+    let down = GgmlMoeDownParams {
+        base_byte_offset: down.base_byte_offset,
+        expert_stride_bytes: down.expert_stride_bytes,
+        row_stride_bytes: down.row_stride_bytes as u32,
+        intermediate_size: intermediate_size as u32,
+        hidden_size: hidden_size as u32,
+        pad0: 0,
+    };
+
+    Ok(ValidatedGgmlMoeParams { gate_up, down })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_ggml_moe_route_for_indirect_gemv(
+    encoder: &Encoder<'_>,
+    router: Option<GgmlMoeRouterLaunch<'_>>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    w13_gx: usize,
+    w2_gx: usize,
+) -> Result<(), GpuError> {
+    if let Some(router) = router {
+        if !router.config.route_scale.is_finite() || router.config.route_scale <= 0.0 {
+            return Err(GpuError::Encode(
+                "invalid GGML MoE router configuration".into(),
+            ));
+        }
+        let noaux_packed = if let Some(noaux) = router.config.noaux_tc {
+            noaux.validate(num_experts)?;
+            noaux.pack_u16_pair()
+        } else {
+            0
+        };
+        check_buf_bytes(
+            router.logits,
+            checked_f32_bytes(num_tokens, num_experts, "router logits")?,
+            "router logits",
+        )?;
+        let (bias_buf, has_bias) = match router.bias {
+            Some(b) => {
+                check_buf_bytes(
+                    b,
+                    checked_f32_bytes(num_experts, 1, "router bias")?,
+                    "router bias",
+                )?;
+                (b, 1u32)
+            }
+            None => (router.logits, 0u32),
+        };
+        let (fused_kernel, fused_threads) = moe_route_plan_indirect_gemv_kernel(num_experts);
+        let rp = MoeRoutePlanGemvParams {
+            num_tokens: num_tokens as u32,
+            num_experts: num_experts as u32,
+            top_k: top_k as u32,
+            scoring: router.config.routing.as_raw(),
+            has_bias,
+            norm_topk_prob: u32::from(router.config.norm_topk_prob),
+            route_scale: router.config.route_scale,
+            w13_groups_x: w13_gx as u32,
+            w2_groups_x: w2_gx as u32,
+            max_tile_tokens: 0,
+            shared_mode: 0,
+            pad2: noaux_packed,
+        };
+        encoder.bind(0, router.logits);
+        encoder.bind(1, bias_buf);
+        encoder.bind(2, &ws.topk_ids);
+        encoder.bind(3, &ws.topk_weights);
+        encoder.bind(4, &ws.active_experts);
+        encoder.bind(5, &ws.expert_offsets);
+        encoder.bind(6, &ws.grouped_tokens);
+        encoder.bind(7, &ws.grouped_weights);
+        encoder.bind(8, &ws.assign_to_grouped);
+        encoder.bind(9, &ws.indirect_args);
+        encoder.set_bytes(10, rp.as_bytes());
+        encoder.dispatch_threadgroups(fused_kernel, 1, 1, fused_threads)
+    } else {
+        let plan_params = MoePlanParams {
+            num_tokens: num_tokens as u32,
+            num_experts: num_experts as u32,
+            top_k: top_k as u32,
+            hidden_size: 0,
+            intermediate_size: 0,
+            w13_groups_x: w13_gx as u32,
+            w2_groups_x: w2_gx as u32,
+            max_tile_tokens: 0,
+        };
+        let (plan_kernel, plan_threads) = moe_plan_indirect_gemv_kernel(num_experts);
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.active_experts);
+        encoder.bind(3, &ws.expert_offsets);
+        encoder.bind(4, &ws.grouped_tokens);
+        encoder.bind(5, &ws.grouped_weights);
+        encoder.bind(6, &ws.assign_to_grouped);
+        encoder.bind(7, &ws.indirect_args);
+        encoder.set_bytes(8, plan_params.as_bytes());
+        encoder.dispatch_threadgroups(plan_kernel, 1, 1, plan_threads)
+    }
+}
+
+/// Encode GGML IQ1/IQ2 Indirect GEMV MoE (`1 <= num_tokens <= 16`) with FP32 activations and accumulation.
+///
+/// When `router` is `Some`, uses the fused single-TG router+planner (`moe_route_topk_plan_indirect_gemv_*`);
+/// otherwise plans from pre-populated `ws.topk_ids` and `ws.topk_weights`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ggml_moe_indirect_gemv(
+    encoder: &Encoder<'_>,
+    router: Option<GgmlMoeRouterLaunch<'_>>,
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if num_tokens > MAX_MOE_INDIRECT_GEMV_TOKENS {
+        return Err(GpuError::Encode(format!(
+            "ggml_moe_indirect_gemv supports num_tokens <= {MAX_MOE_INDIRECT_GEMV_TOKENS}, got {num_tokens}"
+        )));
+    }
+    let validated = validate_ggml_moe_launch(
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+    )?;
+
+    let w13_gx = intermediate_size.div_ceil(4);
+    let w2_gx = hidden_size.div_ceil(4);
+    encode_ggml_moe_route_for_indirect_gemv(
+        encoder,
+        router,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        w13_gx,
+        w2_gx,
+    )?;
+
+    encoder.bind(0, x);
+    encoder.bind(1, gate.buffer);
+    encoder.bind(2, up.buffer);
+    encoder.bind(3, &ws.active_experts);
+    encoder.bind(4, &ws.expert_offsets);
+    encoder.bind(5, &ws.grouped_tokens);
+    encoder.bind(6, &ws.inter_buf);
+    encoder.set_bytes(7, validated.gate_up.as_bytes());
+    encoder.dispatch_threadgroups_indirect(
+        gate.format.gemv_gate_up_kernel(),
+        &ws.indirect_args,
+        0,
+        128,
+    )?;
+
+    encoder.bind(0, &ws.inter_buf);
+    encoder.bind(1, down.buffer);
+    encoder.bind(2, &ws.active_experts);
+    encoder.bind(3, &ws.expert_offsets);
+    encoder.bind(4, &ws.grouped_weights);
+    encoder.bind(5, &ws.expert_y);
+    encoder.set_bytes(6, validated.down.as_bytes());
+    encoder.dispatch_threadgroups_indirect(
+        down.format.gemv_down_kernel(),
+        &ws.indirect_args,
+        12,
+        128,
+    )?;
+
+    encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
+}
+
+/// Encode GGML IQ1/IQ2 Grouped HMMA MoE (`bk32_constlut_m64`, `9,216 B` TG SRAM) for batched/prefill tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ggml_moe_grouped_hmma(
+    encoder: &Encoder<'_>,
+    router: Option<GgmlMoeRouterLaunch<'_>>,
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    let validated = validate_ggml_moe_launch(
+        x,
+        gate,
+        up,
+        down,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+    )?;
+    check_buf_bytes(
+        &ws.x_half,
+        checked_f16_bytes(num_tokens, hidden_size, "ggml x_half")?,
+        "ggml x_half",
+    )?;
+
+    if let Some(router) = router {
+        super::loop_ops::encode_moe_route_topk_configured(
+            encoder,
+            router.logits,
+            router.bias,
+            &ws.topk_ids,
+            &ws.topk_weights,
+            num_tokens,
+            num_experts,
+            top_k,
+            router.config,
+        )?;
+    }
+
+    let w13_gx = intermediate_size.div_ceil(64) as u32;
+    let w2_gx = hidden_size.div_ceil(64) as u32;
+    let plan_params = MoePlanParams {
+        num_tokens: num_tokens as u32,
+        num_experts: num_experts as u32,
+        top_k: top_k as u32,
+        hidden_size: hidden_size as u32,
+        intermediate_size: intermediate_size as u32,
+        w13_groups_x: w13_gx,
+        w2_groups_x: w2_gx,
+        max_tile_tokens: 64,
+    };
+
+    encoder.bind(0, &ws.topk_ids);
+    encoder.bind(1, &ws.expert_counts);
+    encoder.set_bytes(2, plan_params.as_bytes());
+    encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, num_experts, 1, 128)?;
+
+    let (scan_kernel, scan_threads) = if num_experts <= MAX_MOE_EXPERTS_BASE {
+        (GGML_MOE_SCAN_M64_KERNEL, 256)
+    } else {
+        (GGML_MOE_SCAN_M64_E512_KERNEL, 512)
+    };
+    encoder.bind(0, &ws.expert_counts);
+    encoder.bind(1, &ws.expert_offsets);
+    encoder.bind(2, &ws.tiles_64);
+    encoder.bind(3, &ws.indirect_args);
+    encoder.set_bytes(4, plan_params.as_bytes());
+    encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
+
+    encoder.bind(0, &ws.topk_ids);
+    encoder.bind(1, &ws.topk_weights);
+    encoder.bind(2, &ws.expert_offsets);
+    encoder.bind(3, &ws.grouped_tokens);
+    encoder.bind(4, &ws.grouped_weights);
+    encoder.bind(5, &ws.assign_to_grouped);
+    encoder.set_bytes(6, plan_params.as_bytes());
+    encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, num_experts, 1, 32)?;
+
+    let x_elems = num_tokens * hidden_size;
+    encoder.bind(0, x);
+    encoder.bind(1, &ws.x_half);
+    encoder.set_u32(2, x_elems as u32);
+    encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
+
+    encoder.bind(0, &ws.x_half);
+    encoder.bind(1, gate.buffer);
+    encoder.bind(2, up.buffer);
+    encoder.bind(3, &ws.tiles_64);
+    encoder.bind(4, &ws.grouped_tokens);
+    encoder.bind(5, &ws.inter_buf);
+    encoder.set_bytes(6, validated.gate_up.as_bytes());
+    encoder.dispatch_threadgroups_indirect(
+        gate.format.grouped_gate_up_kernel(),
+        &ws.indirect_args,
+        0,
+        128,
+    )?;
+
+    encoder.bind(0, &ws.inter_buf);
+    encoder.bind(1, down.buffer);
+    encoder.bind(2, &ws.tiles_64);
+    encoder.bind(3, &ws.grouped_weights);
+    encoder.bind(4, &ws.expert_y);
+    encoder.set_bytes(5, validated.down.as_bytes());
+    encoder.dispatch_threadgroups_indirect(
+        down.format.grouped_down_kernel(),
+        &ws.indirect_args,
+        12,
+        128,
+    )?;
+
+    encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
+}
+
+/// Encode GGML IQ1/IQ2 MoE, dispatching indirect GEMV for `num_tokens <= 16` and grouped HMMA for `num_tokens > 16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ggml_moe(
+    encoder: &Encoder<'_>,
+    router: Option<GgmlMoeRouterLaunch<'_>>,
+    x: &Buffer,
+    gate: GgmlMoeWeightSlice<'_>,
+    up: GgmlMoeWeightSlice<'_>,
+    down: GgmlMoeWeightSlice<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if num_tokens <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+        encode_ggml_moe_indirect_gemv(
+            encoder,
+            router,
+            x,
+            gate,
+            up,
+            down,
+            ws,
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            epilogue,
+        )
+    } else {
+        encode_ggml_moe_grouped_hmma(
+            encoder,
+            router,
+            x,
+            gate,
+            up,
+            down,
+            ws,
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+            activation,
+            epilogue,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16663,6 +17566,13 @@ mod tests {
                     let sg = (gate * sig).min(lim);
                     let uc = up.clamp(-lim, lim);
                     sg * uc
+                }
+                MoeActivationKind::PreClampedSwiGlu { limit } => {
+                    let lim = limit as f64;
+                    let gc = gate.min(lim);
+                    let sig_gc = 1.0 / (1.0 + (-gc).exp());
+                    let uc = up.clamp(-lim, lim);
+                    (gc * sig_gc) * uc
                 }
             }
         }

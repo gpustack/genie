@@ -1019,6 +1019,40 @@ pub const MOE_SPLIT_GROUPED_KERNELS: &[&str] = &[
     "moe_grouped_f32_w2_u8",
 ];
 
+// ---- BEGIN T4 ADDITIVE BLOCK: GGML IQ1/IQ2 MoE Kernels ----
+
+/// The file stem whose sidecar declares the GGML IQ1/IQ2 MoE kernels.
+pub const GGML_MOE_KERNEL_STEM: &str = "nn_ggml_moe";
+
+/// The MSL functions committed unconditionally in `nn_ggml_moe.metal`.
+pub const GGML_MOE_KERNELS: &[&str] = &[
+    "pre_clamped_swiglu_f32",
+    "ggml_moe_scan_m64",
+    "ggml_moe_scan_m64_e512",
+    "ggml_moe_gemv_gate_up_iq1s_f32_r16",
+    "ggml_moe_gemv_gate_up_iq1m_f32_r16",
+    "ggml_moe_gemv_gate_up_iq2xxs_f32_r16",
+    "ggml_moe_gemv_gate_up_iq2xs_f32_r16",
+    "ggml_moe_gemv_gate_up_iq2s_f32_r16",
+    "ggml_moe_gemv_down_iq1s_f32_r16",
+    "ggml_moe_gemv_down_iq1m_f32_r16",
+    "ggml_moe_gemv_down_iq2xxs_f32_r16",
+    "ggml_moe_gemv_down_iq2xs_f32_r16",
+    "ggml_moe_gemv_down_iq2s_f32_r16",
+    "ggml_moe_grouped_gate_up_iq1s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq1m_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq2xxs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq2xs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_gate_up_iq2s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq1s_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq1m_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq2xxs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq2xs_f16_bk32_constlut_m64",
+    "ggml_moe_grouped_down_iq2s_f16_bk32_constlut_m64",
+];
+
+// ---- END T4 ADDITIVE BLOCK ----
+
 /// The file stem whose sidecar declares the Block-32 Walsh-Hadamard (FWHT32)
 /// online incoherence kernels.
 pub const FWHT32_KERNEL_STEM: &str = "nn_fwht32";
@@ -1759,6 +1793,9 @@ mod tests {
                 "MOE_SPLIT_GROUPED_KERNELS",
                 super::MOE_SPLIT_GROUPED_KERNELS,
             ),
+            // ---- BEGIN T4 ADDITIVE BLOCK: GGML_MOE_KERNELS check ----
+            ("GGML_MOE_KERNELS", super::GGML_MOE_KERNELS),
+            // ---- END T4 ADDITIVE BLOCK ----
             ("FWHT32_KERNEL_FUNCTIONS", super::FWHT32_KERNEL_FUNCTIONS),
             (
                 "GDN_TREE_KERNEL_FUNCTIONS",

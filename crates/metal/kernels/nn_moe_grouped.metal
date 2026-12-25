@@ -59,7 +59,8 @@ MOEG_INLINE float moeg_sigmoid(float x) {
 }
 
 // `act_kind == 0`: `SwiGLU`, `act_kind == 1`: softcapped `SITU(gate_softcap, up_softcap)`,
-// `act_kind == 2`: `ClampedSwiGLU(limit = gate_softcap)`: `min(silu(g), limit) * clamp(u, -limit, limit)`.
+// `act_kind == 2`: `ClampedSwiGLU(limit = gate_softcap)`: `min(silu(g), limit) * clamp(u, -limit, limit)`,
+// `act_kind == 3`: `PreClampedSwiGLU(limit = gate_softcap)`: `silu(min(g, limit)) * clamp(u, -limit, limit)`.
 MOEG_INLINE float moeg_eval_pair(float gate,
                                  float up,
                                  uint act_kind,
@@ -76,9 +77,116 @@ MOEG_INLINE float moeg_eval_pair(float gate,
         float up_clamped = (up < -lim) ? -lim : ((up > lim) ? lim : up);
         return silu_clamped * up_clamped;
     }
+    if (act_kind == 3u) {
+        float lim = gate_softcap;
+        float gate_clamped = (gate > lim) ? lim : gate;
+        float sig_clamped = moeg_sigmoid(gate_clamped);
+        float up_clamped = (up < -lim) ? -lim : ((up > lim) ? lim : up);
+        return (gate_clamped * sig_clamped) * up_clamped;
+    }
     float gt = moeg_tanh_clamped(gate / gate_softcap);
     float ut = moeg_tanh_clamped(up / up_softcap);
     return (gate_softcap * gt * sig) * (up_softcap * ut);
+}
+
+MOEG_INLINE float moeg_sqrt_softplus(float x) {
+    float sp = (x > 20.0f) ? x : precise::log(1.0f + precise::exp(x));
+    return precise::sqrt(sp);
+}
+
+template <uint SLOTS_PER_LANE>
+MOEG_INLINE void moeg_apply_noaux_tc(
+    thread float (&sel)[SLOTS_PER_LANE],
+    uint num_e,
+    uint lane,
+    uint group_count,
+    uint group_used_count
+) {
+    if (group_count <= 1u || group_used_count == 0u || group_used_count >= group_count ||
+        group_count > 64u || (num_e % group_count) != 0u) {
+        return;
+    }
+    const uint group_size = num_e / group_count;
+    float gscore0 = -INFINITY;
+    float gscore1 = -INFINITY;
+
+    for (uint g = 0u; g < group_count; ++g) {
+        const uint g_lo = g * group_size;
+        const uint g_hi = g_lo + group_size;
+        float m1 = -INFINITY;
+        float m2 = -INFINITY;
+        #pragma unroll
+        for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
+            const uint eid = s * 32u + lane;
+            if (eid >= g_lo && eid < g_hi) {
+                const float v = sel[s];
+                if (v > m1) {
+                    m2 = m1;
+                    m1 = v;
+                } else if (v > m2) {
+                    m2 = v;
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort mask = 16; mask >= 1; mask >>= 1) {
+            const float o1 = simd_shuffle_xor(m1, mask);
+            const float o2 = simd_shuffle_xor(m2, mask);
+            if (o1 > m1) {
+                m2 = (m1 > o2) ? m1 : o2;
+                m1 = o1;
+            } else if (o1 > m2) {
+                m2 = o1;
+            }
+        }
+        const float score = m1 + ((group_size > 1u) ? m2 : 0.0f);
+        if (g < 32u) {
+            if (lane == g) {
+                gscore0 = score;
+            }
+        } else if (lane == (g - 32u)) {
+            gscore1 = score;
+        }
+    }
+
+    ulong kept_mask = 0ul;
+    for (uint pick = 0u; pick < group_used_count; ++pick) {
+        const uint g0 = lane;
+        const bool v0 = (g0 < group_count) && (((kept_mask >> g0) & 1ul) == 0ul);
+        float best_s = v0 ? gscore0 : -INFINITY;
+        uint best_g = v0 ? g0 : 0xFFFFFFFFu;
+        if (group_count > 32u) {
+            const uint g1 = 32u + lane;
+            const bool v1 = (g1 < group_count) && (((kept_mask >> g1) & 1ul) == 0ul);
+            if (v1 && (gscore1 > best_s || (gscore1 == best_s && g1 < best_g))) {
+                best_s = gscore1;
+                best_g = g1;
+            }
+        }
+        #pragma unroll
+        for (ushort mask = 16; mask >= 1; mask >>= 1) {
+            const float os = simd_shuffle_xor(best_s, mask);
+            const uint og = simd_shuffle_xor(best_g, mask);
+            if (os > best_s || (os == best_s && og < best_g)) {
+                best_s = os;
+                best_g = og;
+            }
+        }
+        if (best_g < group_count) {
+            kept_mask |= (1ul << ulong(best_g));
+        }
+    }
+
+    #pragma unroll
+    for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
+        const uint eid = s * 32u + lane;
+        if (eid < num_e) {
+            const uint g = eid / group_size;
+            if (((kept_mask >> g) & 1ul) == 0ul) {
+                sel[s] = -INFINITY;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -89,11 +197,11 @@ struct MoeRouterParams {
     uint num_tokens;
     uint num_experts;
     uint top_k;
-    uint scoring;         // 0 = Sigmoid, 1 = Softmax
+    uint scoring;         // 0 = Sigmoid, 1 = Softmax, 2 = SqrtSoftplus
     uint has_bias;        // 0 = no bias, 1 = add bias[e] for selection
     uint norm_topk_prob;  // 1 = normalize winning raw probs to sum to 1 before route_scale
     float route_scale;
-    uint pad0;
+    uint pad0;            // noaux_tc: group_count (bits 0..15) | (group_used_count << 16)
 };
 
 // 4 simdgroups (`128` threads) per threadgroup; 1 simdgroup (`32` lanes) routes 1 token.
@@ -131,6 +239,15 @@ kernel void moe_route_topk_f32(device const float* logits [[buffer(0)]],
                 sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
             }
         }
+    } else if (p.scoring == 2u) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint eid = s * 32u + lane;
+            if (eid < num_e) {
+                float pr = moeg_sqrt_softplus(row[eid]);
+                prob[s] = pr;
+                sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
+            }
+        }
     } else {
         float local_max = -INFINITY;
         for (uint s = 0u; s < 8u; ++s) {
@@ -158,6 +275,10 @@ kernel void moe_route_topk_f32(device const float* logits [[buffer(0)]],
                 sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
             }
         }
+    }
+
+    if (p.pad0 != 0u) {
+        moeg_apply_noaux_tc<8u>(sel, num_e, lane, p.pad0 & 0xFFFFu, p.pad0 >> 16u);
     }
 
     uint chosen_ids[MOEG_MAX_TOPK];
@@ -200,7 +321,8 @@ kernel void moe_route_topk_f32(device const float* logits [[buffer(0)]],
         wsum += win_prob;
     }
 
-    float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / max(wsum, 1.0e-20f)) : p.route_scale;
+    float denom = (p.scoring == 2u) ? (wsum + 1.0e-20f) : max(wsum, 1.0e-20f);
+    float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / denom) : p.route_scale;
     ulong out_base = ulong(tok) * ulong(k_sel);
     for (uint j = lane; j < k_sel; j += 32u) {
         topk_ids[out_base + ulong(j)] = chosen_ids[j];
@@ -244,6 +366,15 @@ kernel void moe_route_topk_e512_f32(device const float* logits [[buffer(0)]],
                 sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
             }
         }
+    } else if (p.scoring == 2u) {
+        for (uint s = 0u; s < 16u; ++s) {
+            uint eid = s * 32u + lane;
+            if (eid < num_e) {
+                float pr = moeg_sqrt_softplus(row[eid]);
+                prob[s] = pr;
+                sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
+            }
+        }
     } else {
         float local_max = -INFINITY;
         for (uint s = 0u; s < 16u; ++s) {
@@ -271,6 +402,10 @@ kernel void moe_route_topk_e512_f32(device const float* logits [[buffer(0)]],
                 sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
             }
         }
+    }
+
+    if (p.pad0 != 0u) {
+        moeg_apply_noaux_tc<16u>(sel, num_e, lane, p.pad0 & 0xFFFFu, p.pad0 >> 16u);
     }
 
     uint chosen_ids[MOEG_MAX_TOPK];
@@ -313,7 +448,8 @@ kernel void moe_route_topk_e512_f32(device const float* logits [[buffer(0)]],
         wsum += win_prob;
     }
 
-    float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / max(wsum, 1.0e-20f)) : p.route_scale;
+    float denom = (p.scoring == 2u) ? (wsum + 1.0e-20f) : max(wsum, 1.0e-20f);
+    float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / denom) : p.route_scale;
     ulong out_base = ulong(tok) * ulong(k_sel);
     for (uint j = lane; j < k_sel; j += 32u) {
         topk_ids[out_base + ulong(j)] = chosen_ids[j];
@@ -577,6 +713,15 @@ kernel void moe_route_topk_plan_indirect_gemv_f32(device const float* logits [[b
             if (e5 < num_e) { p5 = moeg_sigmoid(row[e5]); s5 = (p.has_bias != 0u) ? (p5 + bias[e5]) : p5; }
             if (e6 < num_e) { p6 = moeg_sigmoid(row[e6]); s6 = (p.has_bias != 0u) ? (p6 + bias[e6]) : p6; }
             if (e7 < num_e) { p7 = moeg_sigmoid(row[e7]); s7 = (p.has_bias != 0u) ? (p7 + bias[e7]) : p7; }
+        } else if (p.scoring == 2u) {
+            if (e0 < num_e) { p0 = moeg_sqrt_softplus(row[e0]); s0 = (p.has_bias != 0u) ? (p0 + bias[e0]) : p0; }
+            if (e1 < num_e) { p1 = moeg_sqrt_softplus(row[e1]); s1 = (p.has_bias != 0u) ? (p1 + bias[e1]) : p1; }
+            if (e2 < num_e) { p2 = moeg_sqrt_softplus(row[e2]); s2 = (p.has_bias != 0u) ? (p2 + bias[e2]) : p2; }
+            if (e3 < num_e) { p3 = moeg_sqrt_softplus(row[e3]); s3 = (p.has_bias != 0u) ? (p3 + bias[e3]) : p3; }
+            if (e4 < num_e) { p4 = moeg_sqrt_softplus(row[e4]); s4 = (p.has_bias != 0u) ? (p4 + bias[e4]) : p4; }
+            if (e5 < num_e) { p5 = moeg_sqrt_softplus(row[e5]); s5 = (p.has_bias != 0u) ? (p5 + bias[e5]) : p5; }
+            if (e6 < num_e) { p6 = moeg_sqrt_softplus(row[e6]); s6 = (p.has_bias != 0u) ? (p6 + bias[e6]) : p6; }
+            if (e7 < num_e) { p7 = moeg_sqrt_softplus(row[e7]); s7 = (p.has_bias != 0u) ? (p7 + bias[e7]) : p7; }
         } else {
             const float r0 = (e0 < num_e) ? row[e0] : -INFINITY;
             const float r1 = (e1 < num_e) ? row[e1] : -INFINITY;
@@ -605,6 +750,13 @@ kernel void moe_route_topk_plan_indirect_gemv_f32(device const float* logits [[b
             if (e5 < num_e) { p5 *= inv_sum; s5 = (p.has_bias != 0u) ? (p5 + bias[e5]) : p5; }
             if (e6 < num_e) { p6 *= inv_sum; s6 = (p.has_bias != 0u) ? (p6 + bias[e6]) : p6; }
             if (e7 < num_e) { p7 *= inv_sum; s7 = (p.has_bias != 0u) ? (p7 + bias[e7]) : p7; }
+        }
+
+        if (p.pad2 != 0u) {
+            float sel[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
+            moeg_apply_noaux_tc<8u>(sel, num_e, lane, p.pad2 & 0xFFFFu, p.pad2 >> 16u);
+            s0 = sel[0]; s1 = sel[1]; s2 = sel[2]; s3 = sel[3];
+            s4 = sel[4]; s5 = sel[5]; s6 = sel[6]; s7 = sel[7];
         }
 
         uint my_eid = 0u;
@@ -649,7 +801,8 @@ kernel void moe_route_topk_plan_indirect_gemv_f32(device const float* logits [[b
             wsum += best_prob;
         }
 
-        float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / max(wsum, 1.0e-20f)) : p.route_scale;
+        float denom = (p.scoring == 2u) ? (wsum + 1.0e-20f) : max(wsum, 1.0e-20f);
+        float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / denom) : p.route_scale;
         uint out_base = tok * k_sel;
         if (lane < k_sel) {
             float wt = my_prob * scale;
@@ -778,6 +931,15 @@ kernel void moe_route_topk_plan_indirect_gemv_e512_f32(device const float* logit
                     sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
                 }
             }
+        } else if (p.scoring == 2u) {
+            for (uint s = 0u; s < 16u; ++s) {
+                uint eid = s * 32u + lane;
+                if (eid < num_e) {
+                    float pr = moeg_sqrt_softplus(row[eid]);
+                    prob[s] = pr;
+                    sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
+                }
+            }
         } else {
             float local_max = -INFINITY;
             for (uint s = 0u; s < 16u; ++s) {
@@ -805,6 +967,10 @@ kernel void moe_route_topk_plan_indirect_gemv_e512_f32(device const float* logit
                     sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
                 }
             }
+        }
+
+        if (p.pad2 != 0u) {
+            moeg_apply_noaux_tc<16u>(sel, num_e, lane, p.pad2 & 0xFFFFu, p.pad2 >> 16u);
         }
 
         uint chosen_ids[MOEG_MAX_TOPK];
@@ -847,7 +1013,8 @@ kernel void moe_route_topk_plan_indirect_gemv_e512_f32(device const float* logit
             wsum += win_prob;
         }
 
-        float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / max(wsum, 1.0e-20f)) : p.route_scale;
+        float denom = (p.scoring == 2u) ? (wsum + 1.0e-20f) : max(wsum, 1.0e-20f);
+        float scale = (p.norm_topk_prob != 0u) ? (p.route_scale / denom) : p.route_scale;
         uint out_base = tok * k_sel;
         for (uint j = lane; j < k_sel; j += 32u) {
             uint eid = chosen_ids[j];
@@ -6576,6 +6743,16 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
                     sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
                 }
             }
+        } else if (p.scoring == 2u) {
+            #pragma unroll
+            for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
+                const uint eid = s * 32u + lane;
+                if (eid < num_e) {
+                    const float pr = moeg_sqrt_softplus(row[eid]);
+                    prob[s] = pr;
+                    sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
+                }
+            }
         } else {
             float local_max = -INFINITY;
             #pragma unroll
@@ -6606,6 +6783,12 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
                     sel[s] = (p.has_bias != 0u) ? (pr + bias[eid]) : pr;
                 }
             }
+        }
+
+        const uint noaux_groups = (p.pad0 >> 4u) & 0xFFFu;
+        const uint noaux_used = (p.pad0 >> 16u) & 0xFFFu;
+        if (noaux_groups > 1u) {
+            moeg_apply_noaux_tc<SLOTS_PER_LANE>(sel, num_e, lane, noaux_groups, noaux_used);
         }
 
         float wsum = 0.0f;
@@ -6654,8 +6837,9 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             wsum += best_prob;
         }
 
+        const float denom = (p.scoring == 2u) ? (wsum + 1.0e-20f) : max(wsum, 1.0e-20f);
         const float scale =
-            (p.norm_topk_prob != 0u) ? (p.route_scale / max(wsum, 1.0e-20f)) : p.route_scale;
+            (p.norm_topk_prob != 0u) ? (p.route_scale / denom) : p.route_scale;
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = lane; j < k_sel; j += 32u) {
             const float wt = sh_weights[out_base + j] * scale;

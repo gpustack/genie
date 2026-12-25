@@ -246,7 +246,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: Implements 2-byte-safe MIT-derived `Q8_0`/`Q5_K` dense GEMV (`_r1`), skinny HMMA (`_r8`), direct `64×64×32` HMMA for `9 <= M < 320` and `N % 64 != 0`, `N`-paneled (`<= 16,384` cols, `<= 160 MiB`) `ggml_{q5_k,q8_0}_dequant_f16_tiled` -> `f16_matmul_mma_tiled`, and embedding gather across all `LINEAR_DISPATCH_TABLE` `(RowRegime, HardwareTier)` cells; exposes `supports_f16_matmul_mma_tiled()` decoupled from `apple8`-only `supports_wide_gemm()` so Apple10 local builds run parity tests cleanly; zero warnings from `make build metallib` and `MTL_DEBUG_LAYER=1` clean.
       Verify: `make build metallib && cargo test -p metal --test test_ggml_linear && cargo test -p metal --lib linear_dispatch`
 
-- [ ] **T4 · Metal GGML 384-Expert MoE (`IQ1`/`IQ2`) & `sqrtsoftplus`/`noaux_tc` Router Kernels**
+- [x] **T4 · Metal GGML 384-Expert MoE (`IQ1`/`IQ2`) & `sqrtsoftplus`/`noaux_tc` Router Kernels**
       Blocked by: T0
       Owns: `crates/metal/kernels/nn_ggml_moe.{metal,family}`, `crates/metal/kernels/nn_moe_grouped.metal`, `crates/metal/src/nn/moe.rs`, `crates/metal/src/nn/loop_ops.rs`, `crates/metal/tests/test_ggml_moe.rs`
       Gate: review
