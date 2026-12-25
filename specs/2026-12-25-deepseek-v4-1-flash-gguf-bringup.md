@@ -260,7 +260,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: Additive YaRN RoPE (`factor`, `beta_fast`, `beta_slow`), combined `128`-token SWA + shared compressed KV (`ratio ∈ {1, 2}`) + FP32 `attn_sinks` online-softmax merge + grouped low-rank `o_groups = 8, o_lora_rank = 1024` projection, zero-CPU-sync two-level GPU DSA (`L20` `2048 × 8` candidate blocks -> fine `top-512`, `-ffast-math` signed-zero safe), lagged-`pre_prev` 4-stream Sinkhorn-20 mHC (`precise::exp` if required by `T0`), and `IQ4_NL` (`144 B -> 256`) Engram unpack + gate apply; passes FP64/FP32 CPU parity with zero regression in `test_mla_dsa_kernels`.
       Verify: `make build metallib && cargo test -p metal --test test_deepseek_v4_primitives && cargo test -p metal --test test_mla_dsa_kernels`
 
-- [ ] **T6 · Metal Attribution Registry & `tools/verify` GGML Kernel Suites + Negative Controls**
+- [x] **T6 · Metal Attribution Registry & `tools/verify` GGML Kernel Suites + Negative Controls**
       Blocked by: T3, T4, T5
       Owns: `crates/metal/src/attribution.rs`, `tools/verify/src/kernels/ggml_suites.rs`, `tools/verify/src/kernels.rs`
       Acceptance: Classifies every new GGML/DSA/mHC/Engram kernel under its true `KernelFamily` (`!= KernelFamily::Other`) with unit tests; registers deterministic GPU verification suites and `--negative-control` perturbation checks in `tools/verify` covering aligned/tail shapes, `% 4 == 2` row strides, `> 4 GiB` offsets, `ClampedSwiGlu(10.0)` bounds, and `-0.0f`/`+0.0f` DSA radix keys; all existing `make verify` suites stay green.
