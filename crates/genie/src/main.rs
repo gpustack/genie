@@ -4476,19 +4476,13 @@ fn format_eval_ppl_json(report: &muse_glimmer::PerplexityReport) -> Result<Strin
     .to_string())
 }
 
-fn run_eval_ppl_on_dir(
+fn run_muse_glimmer_eval_ppl(
     model_dir: &Path,
     corpus_path: &Path,
     max_tokens: Option<usize>,
     kv_format: KvFormat,
     activation_format: ActivationFormat,
 ) -> Result<muse_glimmer::PerplexityReport, String> {
-    if !is_muse_glimmer_model(model_dir) {
-        return Err(format!(
-            "eval-ppl currently supports muse_glimmer checkpoints; '{}' is not a muse_glimmer model",
-            model_dir.display()
-        ));
-    }
     let corpus_text = std::fs::read_to_string(corpus_path)
         .map_err(|err| format!("cannot read corpus '{}': {err}", corpus_path.display()))?;
     let tokenizer = muse_glimmer::MuseGlimmerTokenizer::open_dir(model_dir)
@@ -4540,6 +4534,96 @@ fn run_eval_ppl_on_dir(
     model
         .eval_ppl(&tokens, max_batch_tokens)
         .map_err(|err| format!("eval-ppl failed: {err}"))
+}
+
+fn run_qwen4_eval_ppl(
+    model_dir: &Path,
+    corpus_path: &Path,
+    max_tokens: Option<usize>,
+    kv_format: KvFormat,
+    activation_format: ActivationFormat,
+) -> Result<muse_glimmer::PerplexityReport, String> {
+    let corpus_text = std::fs::read_to_string(corpus_path)
+        .map_err(|err| format!("cannot read corpus '{}': {err}", corpus_path.display()))?;
+    let tokenizer = qwen4::Qwen4Tokenizer::open_dir(model_dir)
+        .map_err(|err| format!("cannot load qwen4 tokenizer: {err}"))?;
+    let mut tokens = tokenizer
+        .encode(&corpus_text)
+        .map_err(|err| format!("cannot tokenize corpus: {err}"))?;
+    if let Some(limit) = max_tokens {
+        tokens.truncate(limit);
+    }
+    if tokens.len() < 2 {
+        return Err(format!(
+            "corpus '{}' tokenized to {} tokens; at least 2 tokens are required for perplexity",
+            corpus_path.display(),
+            tokens.len()
+        ));
+    }
+    let cfg = qwen4::Qwen4Config::from_dir(model_dir)
+        .map_err(|err| format!("cannot load qwen4 config: {err}"))?;
+    let max_context = tokens.len().min(cfg.text.max_position_embeddings);
+    if tokens.len() > max_context {
+        eprintln!(
+            "genie: warning: corpus tokenized to {} tokens (exceeds max_position_embeddings {}); \
+             truncating evaluation to the first {} tokens",
+            tokens.len(),
+            cfg.text.max_position_embeddings,
+            max_context,
+        );
+        tokens.truncate(max_context);
+    }
+    let chunk_tokens = qwen4::DEFAULT_EVAL_PPL_CHUNK_TOKENS
+        .min(tokens.len().saturating_sub(1))
+        .max(1);
+    let mut model = qwen4::Qwen4Model::open(
+        model_dir,
+        qwen4::Qwen4RuntimeOptions::default()
+            .with_kv_format(kv_format)
+            .with_activation_format(activation_format)
+            .with_load_vision(false),
+    )
+    .map_err(|err| format!("cannot open qwen4 model: {err}"))?;
+    let report = model
+        .eval_ppl(&tokens, chunk_tokens)
+        .map_err(|err| format!("eval-ppl failed: {err}"))?;
+    Ok(muse_glimmer::PerplexityReport {
+        total_nll: report.total_nll,
+        token_count: report.token_count,
+        mean_nll: report.mean_nll,
+        perplexity: report.perplexity,
+    })
+}
+
+fn run_eval_ppl_on_dir(
+    model_dir: &Path,
+    corpus_path: &Path,
+    max_tokens: Option<usize>,
+    kv_format: KvFormat,
+    activation_format: ActivationFormat,
+) -> Result<muse_glimmer::PerplexityReport, String> {
+    if is_muse_glimmer_model(model_dir) {
+        return run_muse_glimmer_eval_ppl(
+            model_dir,
+            corpus_path,
+            max_tokens,
+            kv_format,
+            activation_format,
+        );
+    }
+    if is_qwen4_model(model_dir) {
+        return run_qwen4_eval_ppl(
+            model_dir,
+            corpus_path,
+            max_tokens,
+            kv_format,
+            activation_format,
+        );
+    }
+    Err(format!(
+        "eval-ppl supports muse_glimmer and qwen4_moe checkpoints; '{}' is not a supported model",
+        model_dir.display()
+    ))
 }
 
 fn eval_ppl_command(arguments: &[String]) -> Result<(), String> {
@@ -12089,6 +12173,32 @@ mod tests {
             perplexity: f64::NAN,
         };
         assert!(format_eval_ppl_json(&bad_report).is_err());
+    }
+
+    #[test]
+    fn run_eval_ppl_on_dir_dispatches_qwen4_moe_and_qwen4_moe_text() {
+        for model_type in ["qwen4_moe", "qwen4_moe_text"] {
+            let dir = TempDir::new(&format!("eval_ppl_{model_type}"));
+            let corpus = dir.path().join("corpus.txt");
+            std::fs::write(&corpus, "hello world").unwrap();
+            std::fs::write(
+                dir.path().join("config.json"),
+                format!(r#"{{"model_type":"{model_type}"}}"#),
+            )
+            .unwrap();
+            let err = run_eval_ppl_on_dir(
+                dir.path(),
+                &corpus,
+                None,
+                KvFormat::Bf16,
+                ActivationFormat::Auto,
+            )
+            .expect_err("incomplete qwen4 dir should fail at tokenizer load");
+            assert!(
+                err.contains("qwen4 tokenizer"),
+                "expected qwen4 dispatch for {model_type}, got: {err}"
+            );
+        }
     }
 
     #[test]

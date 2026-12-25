@@ -262,14 +262,14 @@ Follow [AGENTS.md](../AGENTS.md) Rust and Python conventions: stdlib-only `tools
       Acceptance: `MODEL_CATALOG["swift-qwen4-35b-a3b"]` is added with `base_repo`, `dflash2_bf16_repo`, `bundled_speculator_subdir="speculator"`, `has_gdn_cached_state=True`, and `mlx_variant_repos` for 4/5/8bit-dynamic; `_send_eval_request` and `run_eval_suite` capture per-item `completion_tokens`, `reasoning_tokens` (SSE `usage.completion_tokens_details.reasoning_tokens` fallback to `reasoning_content` SSE chunk count), `reasoning_chars`, `answer_chars`, and `latency_s` and emit mean/median aggregates; `report.py` preserves existing per-model `compute_eval_paired_comparisons` unchanged while adding additive cross-model paired comparison (`compute_eval_cross_model_paired_comparisons` and rendered Markdown table) reporting paired accuracy delta (`pp`), mean/median token reduction (`%`), and paired wall-clock speedup (`x`); touched bench docs stay aligned.
       Verify: `make test harness`
 
-- [ ] **T3 · Stage `Swift-Qwen4-35B-A3B`, `DFlash2`, and Stock `Qwen4` on Apple M2 Ultra and run weight-diff PoC**
+- [x] **T3 · Stage `Swift-Qwen4-35B-A3B`, `DFlash2`, and Stock `Qwen4` on Apple M2 Ultra and run weight-diff PoC**
       Blocked by: None
       Owns: `remote M2 Ultra model staging directories (no repository files)`
       Gate: review
       Acceptance: `ukisai/Swift-Qwen4-35B-A3B` (pinned commit `1b5a2e9eaf9d57d36a89038e9dfcf17cf603e10f`, all `34` shards), `RadixArk/Qwen4-35B-A3B-Dflash2`, and `gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic` are staged on Apple M2 Ultra; exact tensor-diff audit against base `Qwen4-35B-A3B` metadata/weights resolves Open Question 1 and confirms shard alignment and norm centering.
       Verify: `python3 .agents/skills/genie-model-bringup/scripts/inspect_hf_model.py <local-swift-bf16-dir> && ls -1 <local-swift-bf16-dir>/*.safetensors | wc -l`
 
-- [ ] **T4 · Build release `genie` on M2 Ultra and convert/validate `4bit-dynamic`, `5bit-dynamic`, and `8bit-dynamic`**
+- [x] **T4 · Build release `genie` on M2 Ultra and convert/validate `4bit-dynamic`, `5bit-dynamic`, and `8bit-dynamic`**
       Blocked by: T1, T3
       Owns: `remote M2 Ultra build tree and converted checkpoint directories (no repository files)`
       Gate: review
