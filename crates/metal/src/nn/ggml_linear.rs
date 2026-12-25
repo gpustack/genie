@@ -817,9 +817,17 @@ pub fn encode_ggml_linear(
             out_stride: shape.out_features as u32,
             reserved0: 0,
         };
-        let (kernel, backend) = match weight.format {
-            GgmlWeightFormat::Q8_0 => (GGML_Q8_0_F32_GEMV_R1_KERNEL, GgmlLinearBackend::Q8_0GemvR1),
-            GgmlWeightFormat::Q5K => (GGML_Q5_K_F32_GEMV_R1_KERNEL, GgmlLinearBackend::Q5KGemvR1),
+        let (kernel, backend, cols_per_tg) = match weight.format {
+            GgmlWeightFormat::Q8_0 => (
+                GGML_Q8_0_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q8_0GemvR1,
+                8,
+            ),
+            GgmlWeightFormat::Q5K => (
+                GGML_Q5_K_F32_GEMV_R1_KERNEL,
+                GgmlLinearBackend::Q5KGemvR1,
+                16,
+            ),
         };
         encode_ggml_direct_kernel(
             encoder,
@@ -828,7 +836,7 @@ pub fn encode_ggml_linear(
             weight,
             out_f32,
             params,
-            (shape.out_features.div_ceil(4), 1, GGML_GEMV_LANES),
+            (shape.out_features.div_ceil(cols_per_tg), 1, GGML_GEMV_LANES),
         )?;
         return Ok(backend);
     }
@@ -838,6 +846,66 @@ pub fn encode_ggml_linear(
     })?;
     encode_ggml_f32_to_f16(encoder, shape.rows, shape.in_features, x_f32, x_half)?;
     encode_ggml_linear_f16(encoder, shape, x_half, weight, out_f32, scratch.w_tiled)
+}
+
+/// Encode batched grouped `Q5_K` single-token GEMV (`[1, num_groups, in_features]`
+/// -> `[1, num_groups, out_features]`) in a single GPU dispatch along `grid.z`.
+pub fn encode_ggml_q5_k_grouped_gemv_r1(
+    encoder: &Encoder<'_>,
+    num_groups: usize,
+    out_features: usize,
+    in_features: usize,
+    x_f32: &Buffer,
+    weight: GgmlWeight<'_>,
+    out_f32: &Buffer,
+) -> Result<(), GpuError> {
+    if num_groups == 0 || weight.format != GgmlWeightFormat::Q5K {
+        return Err(GpuError::Encode(
+            "encode_ggml_q5_k_grouped_gemv_r1 requires num_groups >= 1 and Q5_K weight".into(),
+        ));
+    }
+    let _ = GgmlLinearShape::new(GgmlWeightFormat::Q5K, 1, out_features, in_features)?;
+    let total_rows = num_groups
+        .checked_mul(out_features)
+        .ok_or_else(|| GpuError::Encode("grouped Q5_K out_features overflow".into()))?;
+    weight.validate_bounds(total_rows, in_features)?;
+    validate_out_buffer(out_f32, num_groups, out_features)?;
+    let req_x = num_groups
+        .checked_mul(in_features)
+        .and_then(|e| e.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("grouped Q5_K x_f32 size overflow".into()))?;
+    if !x_f32.span.start.is_multiple_of(size_of::<[f32; 4]>()) || x_f32.len() < req_x {
+        return Err(GpuError::Encode(format!(
+            "grouped Q5_K x_f32 invalid (len={}, offset={}, needed={req_x})",
+            x_f32.len(),
+            x_f32.span.start
+        )));
+    }
+    let (byte_offset_lo, byte_offset_hi) = split_u64(weight.byte_offset);
+    let params = GgmlLinearParams {
+        byte_offset_lo,
+        byte_offset_hi,
+        rows: 1,
+        out_features: u32::try_from(out_features)
+            .map_err(|_| GpuError::Encode("grouped Q5_K out_features exceeds u32".into()))?,
+        in_features: u32::try_from(in_features)
+            .map_err(|_| GpuError::Encode("grouped Q5_K in_features exceeds u32".into()))?,
+        start_row: 0,
+        out_stride: out_features as u32,
+        reserved0: u32::try_from(num_groups)
+            .map_err(|_| GpuError::Encode("grouped Q5_K num_groups exceeds u32".into()))?,
+    };
+    encoder.bind(0, x_f32);
+    encoder.bind(1, weight.buffer);
+    encoder.bind(2, out_f32);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups_3d(
+        GGML_Q5_K_F32_GEMV_R1_KERNEL,
+        out_features.div_ceil(16),
+        1,
+        num_groups,
+        GGML_GEMV_LANES,
+    )
 }
 
 /// Encode a GGML embedding gather reading `token_ids` (`[token_count]` `u32`)

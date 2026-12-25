@@ -3060,6 +3060,11 @@ pub fn encode_hybrid_kv_attn(
         }
     };
 
+    let vec4_ok = shape.head_dim.is_multiple_of(4)
+        && shape.raw_row_stride.is_multiple_of(4)
+        && comp_row_stride.is_multiple_of(4);
+    let splitk_decode = vec4_ok && shape.tokens <= 2 && shape.num_heads >= 16;
+
     let pos_buf = positions.unwrap_or(attn_sinks_f32);
     let params = HybridKvAttnParams {
         tokens: shape.tokens as u32,
@@ -3074,7 +3079,7 @@ pub fn encode_hybrid_kv_attn(
         comp_capacity: comp_capacity as u32,
         comp_row_stride: comp_row_stride as u32,
         sel_stride: sel_stride as u32,
-        flags: u32::from(positions.is_some()),
+        flags: u32::from(positions.is_some()) | (u32::from(splitk_decode) << 1),
         scale: shape.scale,
         pad0: 0,
         pad1: 0,
@@ -3093,7 +3098,13 @@ pub fn encode_hybrid_kv_attn(
         HybridKvDtype::F16 => HYBRID_KV_ATTN_F16_KERNEL,
         HybridKvDtype::F32 => HYBRID_KV_ATTN_F32_KERNEL,
     };
-    encoder.dispatch_threadgroups(kernel, shape.num_heads.div_ceil(4), shape.tokens, 128)
+    if splitk_decode {
+        // In-TG 4-simdgroup Split-K decode dispatch: `64 TGs x 4 SGs = 256 SGs`
+        // across 60 Apple8 cores (4.3 SGs/core) hiding L2 + exp() latency.
+        encoder.dispatch_threadgroups(kernel, shape.num_heads, shape.tokens, 128)
+    } else {
+        encoder.dispatch_threadgroups(kernel, shape.num_heads.div_ceil(4), shape.tokens, 128)
+    }
 }
 
 /// Encode batched grouped linear `out[t, g, o] = sum_k x[t, g, k] * w[g, o, k]`

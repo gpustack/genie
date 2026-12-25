@@ -13912,8 +13912,8 @@ pub fn encode_ggml_moe_indirect_gemv(
         activation,
     )?;
 
-    let w13_gx = intermediate_size.div_ceil(4);
-    let w2_gx = hidden_size.div_ceil(4);
+    let w13_gx = intermediate_size.div_ceil(8);
+    let w2_gx = hidden_size.div_ceil(8);
     encode_ggml_moe_route_for_indirect_gemv(
         encoder,
         router,

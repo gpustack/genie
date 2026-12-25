@@ -98,9 +98,9 @@ GGML_LIN_INLINE uint2 ggml_m64_swizzle_tile(uint2 gid, uint grid_cols, uint grid
 // ===========================================================================
 
 /// `Q8_0` decode GEMV (`M = 1`, supports arbitrary `rows` via `grid.y`).
-/// Grid: `(ceil(out_features / 4), rows, 1)`, threadgroup: `128` threads (`4` simdgroups).
-/// Each simdgroup computes one output column with 4 lanes per 32-weight block
-/// (8 weights/lane = 256 weights/warp step).
+/// Grid: `(ceil(out_features / 8), rows, 1)`, threadgroup: `128` threads (`4` simdgroups).
+/// Each simdgroup computes two adjacent output columns sharing `x` in registers,
+/// with 4 lanes per 32-weight block (8 weights/lane = 256 weights/warp step).
 kernel void ggml_q8_0_f32_gemv_r1(
     device const float* x [[buffer(0)]],
     device const uchar* weights [[buffer(1)]],
@@ -111,54 +111,84 @@ kernel void ggml_q8_0_f32_gemv_r1(
     uint slid [[thread_index_in_simdgroup]]
 ) {
     const uint row = grid.y;
-    const uint col_local = grid.x * 4u + sgi;
-    if (row >= params.rows || col_local >= params.out_features) {
+    const uint col0 = grid.x * 8u + sgi * 2u;
+    if (row >= params.rows || col0 >= params.out_features) {
         return;
     }
+    const bool has_col1 = (col0 + 1u) < params.out_features;
 
     const uint k = params.in_features;
     const uint num_blocks = k >> 5u;
     const ulong base_off = ggml_lin_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
     const ulong row_bytes = ulong(num_blocks) * GGML_Q8_0_BLOCK_BYTES;
-    const ulong global_col = ulong(params.start_row) + ulong(col_local);
-    device const uchar* w_row = weights + base_off + global_col * row_bytes;
+    const ulong global_col0 = ulong(params.start_row) + ulong(col0);
+    device const uchar* w_row0 = weights + base_off + global_col0 * row_bytes;
+    device const uchar* w_row1 = has_col1 ? (w_row0 + row_bytes) : w_row0;
     device const float* x_row = x + ulong(row) * ulong(k);
 
     const uint blk_in_step = slid >> 2u;   // 0..7
     const uint elem_off = (slid & 3u) * 8u; // 0, 8, 16, 24
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     for (uint b = blk_in_step; b < num_blocks; b += 8u) {
-        device const uchar* blk_ptr = w_row + ulong(b) * GGML_Q8_0_BLOCK_BYTES;
-        const float d = ggml_lin_load_f16(blk_ptr);
-        device const char* q = reinterpret_cast<device const char*>(blk_ptr + 2ul + ulong(elem_off));
         device const float* xp = x_row + ulong(b) * 32ul + ulong(elem_off);
         const float4 x0 = *reinterpret_cast<device const float4*>(xp);
         const float4 x1 = *reinterpret_cast<device const float4*>(xp + 4u);
+        const ulong boff = ulong(b) * GGML_Q8_0_BLOCK_BYTES;
 
-        float dot = 0.0f;
-        dot = fma(float(q[0]), x0.x, dot);
-        dot = fma(float(q[1]), x0.y, dot);
-        dot = fma(float(q[2]), x0.z, dot);
-        dot = fma(float(q[3]), x0.w, dot);
-        dot = fma(float(q[4]), x1.x, dot);
-        dot = fma(float(q[5]), x1.y, dot);
-        dot = fma(float(q[6]), x1.z, dot);
-        dot = fma(float(q[7]), x1.w, dot);
-        acc = fma(d, dot, acc);
+        {
+            device const uchar* bp = w_row0 + boff;
+            const float d = ggml_lin_load_f16(bp);
+            const packed_char4 q0 = *reinterpret_cast<device const packed_char4*>(bp + 2ul + ulong(elem_off));
+            const packed_char4 q1 = *reinterpret_cast<device const packed_char4*>(bp + 6ul + ulong(elem_off));
+            float dot = fma(float(q0[0]), x0.x, 0.0f);
+            dot = fma(float(q0[1]), x0.y, dot);
+            dot = fma(float(q0[2]), x0.z, dot);
+            dot = fma(float(q0[3]), x0.w, dot);
+            dot = fma(float(q1[0]), x1.x, dot);
+            dot = fma(float(q1[1]), x1.y, dot);
+            dot = fma(float(q1[2]), x1.z, dot);
+            dot = fma(float(q1[3]), x1.w, dot);
+            acc0 = fma(d, dot, acc0);
+        }
+        if (has_col1) {
+            device const uchar* bp = w_row1 + boff;
+            const float d = ggml_lin_load_f16(bp);
+            const packed_char4 q0 = *reinterpret_cast<device const packed_char4*>(bp + 2ul + ulong(elem_off));
+            const packed_char4 q1 = *reinterpret_cast<device const packed_char4*>(bp + 6ul + ulong(elem_off));
+            float dot = fma(float(q0[0]), x0.x, 0.0f);
+            dot = fma(float(q0[1]), x0.y, dot);
+            dot = fma(float(q0[2]), x0.z, dot);
+            dot = fma(float(q0[3]), x0.w, dot);
+            dot = fma(float(q1[0]), x1.x, dot);
+            dot = fma(float(q1[1]), x1.y, dot);
+            dot = fma(float(q1[2]), x1.z, dot);
+            dot = fma(float(q1[3]), x1.w, dot);
+            acc1 = fma(d, dot, acc1);
+        }
     }
 
-    const float sum = simd_sum(acc);
+    const float sum0 = simd_sum(acc0);
+    const float sum1 = has_col1 ? simd_sum(acc1) : 0.0f;
     if (slid == 0u) {
         const ulong out_stride = ulong((params.out_stride == 0u) ? params.out_features : params.out_stride);
-        out[ulong(row) * out_stride + ulong(col_local)] = sum;
+        const ulong base_out = ulong(row) * out_stride + ulong(col0);
+        out[base_out] = sum0;
+        if (has_col1) {
+            out[base_out + 1ul] = sum1;
+        }
     }
 }
 
-/// `Q5_K` decode GEMV (`M = 1`, supports arbitrary `rows` via `grid.y`).
-/// Grid: `(ceil(out_features / 4), rows, 1)`, threadgroup: `128` threads (`4` simdgroups).
-/// Each simdgroup maps all 32 lanes 1:1 across the 8 sub-blocks x 4 octets
-/// of every 256-weight `Q5_K` super-block (100% warp utilization).
+/// `Q5_K` decode GEMV (`M = 1`, supports arbitrary `rows` via `grid.y` and optional
+/// batched groups via `grid.z` when `params.reserved0 > 1u`).
+/// Grid: `(ceil(out_features / 16), rows, max(1, groups))`, threadgroup: `128` threads (`4` simdgroups).
+///
+/// 4-super-block-per-warp layout: `ix = slid & 3` processes 4 super-blocks in parallel
+/// (`4 x 176 B = 704 B` per step) while `tid8 = slid >> 2` maps 8 lanes across each
+/// 256-weight super-block (each lane reads `qh`, `q1`, `q2` once for 4 sub-blocks),
+/// computing 4 adjacent output rows per simdgroup sharing `x` in registers.
 kernel void ggml_q5_k_f32_gemv_r1(
     device const float* x [[buffer(0)]],
     device const uchar* weights [[buffer(1)]],
@@ -169,8 +199,9 @@ kernel void ggml_q5_k_f32_gemv_r1(
     uint slid [[thread_index_in_simdgroup]]
 ) {
     const uint row = grid.y;
-    const uint col_local = grid.x * 4u + sgi;
-    if (row >= params.rows || col_local >= params.out_features) {
+    const uint group_idx = grid.z;
+    const uint col0 = grid.x * 16u + sgi * 4u;
+    if (row >= params.rows || col0 >= params.out_features) {
         return;
     }
 
@@ -178,60 +209,128 @@ kernel void ggml_q5_k_f32_gemv_r1(
     const uint num_sb = k >> 8u;
     const ulong base_off = ggml_lin_byte_offset(params.byte_offset_lo, params.byte_offset_hi);
     const ulong row_bytes = ulong(num_sb) * GGML_Q5_K_BLOCK_BYTES;
-    const ulong global_col = ulong(params.start_row) + ulong(col_local);
-    device const uchar* w_row = weights + base_off + global_col * row_bytes;
-    device const float* x_row = x + ulong(row) * ulong(k);
+    const ulong group_w_off = ulong(group_idx) * ulong(params.out_features) * row_bytes;
+    const ulong global_col0 = ulong(params.start_row) + ulong(col0);
+    device const uchar* w_base = weights + base_off + group_w_off + global_col0 * row_bytes;
 
-    const uint is = slid >> 2u;             // 0..7 sub-block of 32 weights
-    const uint p = is >> 1u;                // 0..3 pair of 64 weights
-    const uint is_hi = is & 1u;             // 0 = low nibble, 1 = high nibble
-    const uint l0 = (slid & 3u) * 8u;       // 0, 8, 16, 24 within 32-weight sub-block
-    const uchar qh_mask = uchar(1u << is);
+    const uint num_groups = (params.reserved0 > 1u) ? params.reserved0 : 1u;
+    const ulong x_row_off = (ulong(row) * ulong(num_groups) + ulong(group_idx)) * ulong(k);
+    device const float* x_row = x + x_row_off;
 
-    float acc = 0.0f;
-    for (uint sb = 0u; sb < num_sb; ++sb) {
-        device const uchar* blk_ptr = w_row + ulong(sb) * GGML_Q5_K_BLOCK_BYTES;
-        const float d = ggml_lin_load_f16(blk_ptr);
-        const float dmin = ggml_lin_load_f16(blk_ptr + 2ul);
-        const uchar2 sc_m = ggml_lin_scale_min_k4(is, blk_ptr + 4ul);
-        const float dl = d * float(sc_m.x);
-        const float ml = dmin * float(sc_m.y);
+    const uint ix = slid & 3u;           // 0..3 parallel super-blocks
+    const uint tid8 = slid >> 2u;        // 0..7 lanes within a super-block
+    const uint iq = tid8 >> 2u;          // 0..1 pair of 64-weight blocks
+    const uint ir = tid8 & 3u;           // 0..3 octet within 32-weight sub-block
+    const uint l0 = 8u * ir;             // 0, 8, 16, 24
+    const uint q_off = 32u * iq + l0;
+    const uint y_off = 64u * iq + l0;
 
-        device const uchar* qh = blk_ptr + 16ul + ulong(l0);
-        device const uchar* qs = blk_ptr + 48ul + ulong(p) * 32ul + ulong(l0);
-        device const float* xp = x_row + ulong(sb) * 256ul + ulong(is) * 32ul + ulong(l0);
-        const float4 x0 = *reinterpret_cast<device const float4*>(xp);
-        const float4 x1 = *reinterpret_cast<device const float4*>(xp + 4u);
+    const uchar hm1 = uchar(1u << (2u * iq));
+    const uchar hm2 = uchar(hm1 << 1u);
+    const uchar hm3 = uchar(hm1 << 4u);
+    const uchar hm4 = uchar(hm2 << 4u);
 
-        float dot = 0.0f;
-        if (is_hi == 0u) {
-            dot = fma(float(uint(qs[0] & 0x0Fu) + ((qh[0] & qh_mask) != 0u ? 16u : 0u)), x0.x, dot);
-            dot = fma(float(uint(qs[1] & 0x0Fu) + ((qh[1] & qh_mask) != 0u ? 16u : 0u)), x0.y, dot);
-            dot = fma(float(uint(qs[2] & 0x0Fu) + ((qh[2] & qh_mask) != 0u ? 16u : 0u)), x0.z, dot);
-            dot = fma(float(uint(qs[3] & 0x0Fu) + ((qh[3] & qh_mask) != 0u ? 16u : 0u)), x0.w, dot);
-            dot = fma(float(uint(qs[4] & 0x0Fu) + ((qh[4] & qh_mask) != 0u ? 16u : 0u)), x1.x, dot);
-            dot = fma(float(uint(qs[5] & 0x0Fu) + ((qh[5] & qh_mask) != 0u ? 16u : 0u)), x1.y, dot);
-            dot = fma(float(uint(qs[6] & 0x0Fu) + ((qh[6] & qh_mask) != 0u ? 16u : 0u)), x1.z, dot);
-            dot = fma(float(uint(qs[7] & 0x0Fu) + ((qh[7] & qh_mask) != 0u ? 16u : 0u)), x1.w, dot);
-        } else {
-            dot = fma(float(uint(qs[0] >> 4u) + ((qh[0] & qh_mask) != 0u ? 16u : 0u)), x0.x, dot);
-            dot = fma(float(uint(qs[1] >> 4u) + ((qh[1] & qh_mask) != 0u ? 16u : 0u)), x0.y, dot);
-            dot = fma(float(uint(qs[2] >> 4u) + ((qh[2] & qh_mask) != 0u ? 16u : 0u)), x0.z, dot);
-            dot = fma(float(uint(qs[3] >> 4u) + ((qh[3] & qh_mask) != 0u ? 16u : 0u)), x0.w, dot);
-            dot = fma(float(uint(qs[4] >> 4u) + ((qh[4] & qh_mask) != 0u ? 16u : 0u)), x1.x, dot);
-            dot = fma(float(uint(qs[5] >> 4u) + ((qh[5] & qh_mask) != 0u ? 16u : 0u)), x1.y, dot);
-            dot = fma(float(uint(qs[6] >> 4u) + ((qh[6] & qh_mask) != 0u ? 16u : 0u)), x1.z, dot);
-            dot = fma(float(uint(qs[7] >> 4u) + ((qh[7] & qh_mask) != 0u ? 16u : 0u)), x1.w, dot);
+    const uint valid_rows = min(4u, params.out_features - col0);
+    float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint sb = ix; sb < num_sb; sb += 4u) {
+        device const float* y1 = x_row + ulong(sb) * 256ul + ulong(y_off);
+        device const float* y2 = y1 + 128ul;
+
+        const float4 yl0_a = *reinterpret_cast<device const float4*>(y1 + 0u);
+        const float4 yl0_b = *reinterpret_cast<device const float4*>(y1 + 4u);
+        const float4 yl1_a = *reinterpret_cast<device const float4*>(y1 + 32u);
+        const float4 yl1_b = *reinterpret_cast<device const float4*>(y1 + 36u);
+        const float4 yh0_a = *reinterpret_cast<device const float4*>(y2 + 0u);
+        const float4 yh0_b = *reinterpret_cast<device const float4*>(y2 + 4u);
+        const float4 yh1_a = *reinterpret_cast<device const float4*>(y2 + 32u);
+        const float4 yh1_b = *reinterpret_cast<device const float4*>(y2 + 36u);
+
+        const float4 s0 = yl0_a + yl0_b;
+        const float4 s1 = yl1_a + yl1_b;
+        const float4 s2 = yh0_a + yh0_b;
+        const float4 s3 = yh1_a + yh1_b;
+        const float sumy0 = (s0.x + s0.y) + (s0.z + s0.w);
+        const float sumy1 = (s1.x + s1.y) + (s1.z + s1.w);
+        const float sumy2 = (s2.x + s2.y) + (s2.z + s2.w);
+        const float sumy3 = (s3.x + s3.y) + (s3.z + s3.w);
+
+        const ulong sb_off = ulong(sb) * GGML_Q5_K_BLOCK_BYTES;
+
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r >= valid_rows) {
+                break;
+            }
+            device const uchar* blk = w_base + ulong(r) * row_bytes + sb_off;
+            const float d = ggml_lin_load_f16(blk);
+            const float dmin = ggml_lin_load_f16(blk + 2ul);
+            device const ushort* a = reinterpret_cast<device const ushort*>(blk + 4ul) + iq;
+            const ushort sc0 = a[0] & 0x3f3fu;
+            const ushort sc1 = a[2] & 0x3f3fu;
+            const ushort sc2 = (a[4] & 0x0f0fu) | ((a[0] & 0xc0c0u) >> 2u);
+            const ushort sc3 = ((a[4] >> 4u) & 0x0f0fu) | ((a[2] & 0xc0c0u) >> 2u);
+
+            const float s_l0 = float(sc0 & 0xffu);
+            const float s_l1 = float(sc0 >> 8u);
+            const float m_l0 = float(sc1 & 0xffu);
+            const float m_l1 = float(sc1 >> 8u);
+            const float s_h0 = float(sc2 & 0xffu);
+            const float s_h1 = float(sc2 >> 8u);
+            const float m_h0 = float(sc3 & 0xffu);
+            const float m_h1 = float(sc3 >> 8u);
+
+            device const uchar* qh = blk + 16ul + ulong(l0);
+            device const uchar* q1 = blk + 48ul + ulong(q_off);
+            device const uchar* q2 = q1 + 64ul;
+
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+
+            #define Q5K_STEP(IDX, YL0, YL1, YH0, YH1) \
+                { \
+                    const uchar h = qh[IDX]; \
+                    const uchar v1 = q1[IDX]; \
+                    const uchar v2 = q2[IDX]; \
+                    a0 = fma(YL0, float(v1 & 0x0Fu), a0); \
+                    a1 = fma(YL1, float(v1 & 0xF0u), a1); \
+                    a2 = fma(YH0, float(v2 & 0x0Fu), a2); \
+                    a3 = fma(YH1, float(v2 & 0xF0u), a3); \
+                    b0 += ((h & hm1) != 0u) ? YL0 : 0.0f; \
+                    b1 += ((h & hm2) != 0u) ? YL1 : 0.0f; \
+                    b2 += ((h & hm3) != 0u) ? YH0 : 0.0f; \
+                    b3 += ((h & hm4) != 0u) ? YH1 : 0.0f; \
+                }
+
+            Q5K_STEP(0u, yl0_a.x, yl1_a.x, yh0_a.x, yh1_a.x)
+            Q5K_STEP(1u, yl0_a.y, yl1_a.y, yh0_a.y, yh1_a.y)
+            Q5K_STEP(2u, yl0_a.z, yl1_a.z, yh0_a.z, yh1_a.z)
+            Q5K_STEP(3u, yl0_a.w, yl1_a.w, yh0_a.w, yh1_a.w)
+            Q5K_STEP(4u, yl0_b.x, yl1_b.x, yh0_b.x, yh1_b.x)
+            Q5K_STEP(5u, yl0_b.y, yl1_b.y, yh0_b.y, yh1_b.y)
+            Q5K_STEP(6u, yl0_b.z, yl1_b.z, yh0_b.z, yh1_b.z)
+            Q5K_STEP(7u, yl0_b.w, yl1_b.w, yh0_b.w, yh1_b.w)
+            #undef Q5K_STEP
+
+            const float pos = s_l0 * fma(16.0f, b0, a0)
+                            + s_l1 * fma(16.0f, b1, a1 * 0.0625f)
+                            + s_h0 * fma(16.0f, b2, a2)
+                            + s_h1 * fma(16.0f, b3, a3 * 0.0625f);
+            const float neg = sumy0 * m_l0 + sumy1 * m_l1 + sumy2 * m_h0 + sumy3 * m_h1;
+            sumf[r] = fma(d, pos, fma(-dmin, neg, sumf[r]));
         }
-        const float4 sx = x0 + x1;
-        const float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
-        acc = fma(dl, dot, fma(-ml, sum_x, acc));
     }
 
-    const float sum = simd_sum(acc);
-    if (slid == 0u) {
-        const ulong out_stride = ulong((params.out_stride == 0u) ? params.out_features : params.out_stride);
-        out[ulong(row) * out_stride + ulong(col_local)] = sum;
+    const ulong out_stride = ulong((params.out_stride == 0u) ? params.out_features : params.out_stride);
+    const ulong base_out = (ulong(row) * ulong(num_groups) + ulong(group_idx)) * out_stride + ulong(col0);
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        if (r < valid_rows) {
+            const float tot = simd_sum(sumf[r]);
+            if (slid == 0u) {
+                out[base_out + ulong(r)] = tot;
+            }
+        }
     }
 }
 

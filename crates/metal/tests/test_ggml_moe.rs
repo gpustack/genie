@@ -1114,8 +1114,8 @@ fn test_ggml_moe_pso_static_tg_sram_and_supports_flag() {
                 "{kernel} exceeds 9,216 B static TG SRAM ceiling (got {sram_bytes} B)"
             );
             assert_eq!(
-                sram_bytes, 9_216,
-                "{kernel} expected exact 9,216 B (`w_tile[64][36]` + `x_tile[64][36]`), got {sram_bytes} B"
+                sram_bytes, 5_760,
+                "{kernel} expected exact 5,760 B (`w_tile[64][36]` + `x_tile[16][36]`), got {sram_bytes} B"
             );
         }
         assert!(

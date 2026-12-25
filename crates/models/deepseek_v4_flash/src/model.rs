@@ -23,8 +23,9 @@ use metal::nn::dsa::{
     DEFAULT_DSA_CAND_PIN,
 };
 use metal::nn::ggml_linear::{
-    encode_ggml_embed_gather, encode_ggml_f32_to_f16, encode_ggml_linear, GgmlLinearScratch,
-    GgmlLinearShape, GgmlWeight, GGML_MAX_PANEL_BYTES,
+    encode_ggml_embed_gather, encode_ggml_f32_to_f16, encode_ggml_linear,
+    encode_ggml_q5_k_grouped_gemv_r1, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
+    GgmlWeightFormat, GGML_MAX_PANEL_BYTES,
 };
 use metal::nn::ihc_engram::{
     encode_engram_direct_gate_apply, encode_ihc_expand_4stream, encode_iq4_nl_unpack_rows,
@@ -67,10 +68,14 @@ use crate::weights::{
 };
 
 /// Default chunk size used when [`DeepSeekV4FlashModel::prefill`] splits long prompts.
-pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 128;
+///
+/// Sized to `512` to amortize all 384 sparse-MoE routed experts across 4× more
+/// tokens than `128` and to exceed `GGML_TILED_DEQUANT_MIN_ROWS` (`320`) so
+/// `Q5_K`/`Q8_0` dense projections engage `f16_matmul_mma_tiled`.
+pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 512;
 
 /// Default maximum tokens sized into the reusable GPU forward scratch pool.
-pub const DEFAULT_MAX_BATCH_TOKENS: usize = 128;
+pub const DEFAULT_MAX_BATCH_TOKENS: usize = 512;
 
 /// Default chunk size for [`DeepSeekV4FlashModel::eval_ppl`] keeping full-vocabulary
 /// FP32 logit scratch bounded while amortizing MoE/dense weight bandwidth.
@@ -2431,15 +2436,34 @@ impl DeepSeekV4FlashModel {
                 byte_offset,
                 ..
             } => {
-                encode_transpose_tgd_to_gtd_f32(enc, tokens, num_groups, group_in, x_tgd, in_gtd)?;
+                // Single-token Q5_K grouped projection: launch all `num_groups` along
+                // `grid.z` in 1 dispatch with zero transposes (saves 360 dispatches/token).
+                if tokens == 1 && *format == GgmlWeightFormat::Q5K {
+                    let w_all = GgmlWeight::new(
+                        *format,
+                        &self.weights.shard_buffers[*shard_index],
+                        *byte_offset,
+                    );
+                    return encode_ggml_q5_k_grouped_gemv_r1(
+                        enc, num_groups, group_out, group_in, x_tgd, w_all, out_tgd,
+                    );
+                }
+                let (src_grouped, dst_grouped) = if tokens == 1 {
+                    (x_tgd, out_tgd)
+                } else {
+                    encode_transpose_tgd_to_gtd_f32(
+                        enc, tokens, num_groups, group_in, x_tgd, in_gtd,
+                    )?;
+                    (in_gtd, out_gtd)
+                };
                 let row_bytes = format.row_bytes(group_in)?;
                 let group_weight_bytes = (group_out * row_bytes) as u64;
                 let in_slice_bytes = tokens * group_in * size_of::<f32>();
                 let out_slice_bytes = tokens * group_out * size_of::<f32>();
                 let shape = GgmlLinearShape::new(*format, tokens, group_out, group_in)?;
                 for g in 0..num_groups {
-                    let x_g = in_gtd.byte_slice(g * in_slice_bytes, in_slice_bytes)?;
-                    let out_g = out_gtd.byte_slice(g * out_slice_bytes, out_slice_bytes)?;
+                    let x_g = src_grouped.byte_slice(g * in_slice_bytes, in_slice_bytes)?;
+                    let out_g = dst_grouped.byte_slice(g * out_slice_bytes, out_slice_bytes)?;
                     let w_g = GgmlWeight::new(
                         *format,
                         &self.weights.shard_buffers[*shard_index],
@@ -2457,9 +2481,12 @@ impl DeepSeekV4FlashModel {
                         },
                     )?;
                 }
-                encode_transpose_gtd_to_tgd_f32(
-                    enc, tokens, num_groups, group_out, out_gtd, out_tgd,
-                )
+                if tokens > 1 {
+                    encode_transpose_gtd_to_tgd_f32(
+                        enc, tokens, num_groups, group_out, out_gtd, out_tgd,
+                    )?;
+                }
+                Ok(())
             }
         }
     }
