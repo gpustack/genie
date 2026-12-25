@@ -8,11 +8,12 @@
 use std::mem::size_of;
 
 use metal::nn::{
-    encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_linear, ggml_panel_cols,
-    required_ggml_embed_kernels, required_ggml_linear_kernels, Device, GgmlLinearBackend,
-    GgmlLinearScratch, GgmlLinearShape, GgmlWeight, GgmlWeightFormat, HardwareTier,
-    GGML_MAX_PANEL_COLS, GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES,
-    GGML_Q8_0_BLOCK_ELEMS, GGML_TILE_COLS,
+    encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_linear,
+    encode_ggml_linear_f16, ggml_panel_cols, required_ggml_embed_kernels,
+    required_ggml_linear_kernels, Device, GgmlLinearBackend, GgmlLinearScratch, GgmlLinearShape,
+    GgmlWeight, GgmlWeightFormat, GpuError, HardwareTier, GGML_MAX_PANEL_COLS,
+    GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
+    GGML_TILE_COLS,
 };
 
 const TOLERANCE_F32_ABS: f64 = 1.0e-4;
@@ -946,5 +947,80 @@ fn ggml_negative_control_perturbation_and_invalid_inputs_rejected() {
         GgmlLinearScratch::default(),
     )
     .is_err());
+    enc.finish().unwrap();
+}
+
+#[test]
+fn ggml_even_out_features_rejects_4_byte_only_out_slice_and_allows_odd() {
+    let dev = open_ggml_device();
+    let k = 32usize;
+    let rows_m64 = 64usize;
+    let rows_tiled = 320usize;
+    let even_n = 64usize;
+    let odd_n = 65usize;
+
+    let raw_w = build_q8_0_bytes(odd_n, k, 0, 0xD101);
+    let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+    let x_f32 = build_x_f32(rows_tiled, k, 0xD102);
+    let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+    let x_half = dev.buffer(rows_tiled * k * size_of::<u16>()).unwrap();
+    let w_tiled = dev.buffer(even_n * k * size_of::<u16>()).unwrap();
+
+    // Allocate extra 8 bytes so a +4-byte byte_slice (`span.start % 8 == 4`) has full length.
+    let out_backing = dev
+        .buffer(rows_tiled * odd_n * size_of::<f32>() + size_of::<[f32; 2]>())
+        .unwrap();
+    let out_4byte_only = out_backing
+        .byte_slice(size_of::<f32>(), rows_tiled * odd_n * size_of::<f32>())
+        .unwrap();
+
+    let enc = dev.encode().unwrap();
+
+    // Even out_features (64) on both direct `_m64` and tiled `f16_matmul_mma_tiled`
+    // paths issues `float2` stores and must reject `span.start % 8 == 4`.
+    let err_direct = encode_ggml_linear(
+        &enc,
+        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, rows_m64, even_n, k).unwrap(),
+        &x_buf,
+        GgmlWeight::new(GgmlWeightFormat::Q8_0, &w_buf, 0),
+        &out_4byte_only,
+        GgmlLinearScratch {
+            x_half: Some(&x_half),
+            w_tiled: None,
+        },
+    );
+    assert!(
+        matches!(err_direct, Err(GpuError::Encode(_))),
+        "expected Err(GpuError::Encode(_)) for even out_features with 4-byte-aligned out slice, got {err_direct:?}"
+    );
+
+    let err_tiled = encode_ggml_linear_f16(
+        &enc,
+        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, rows_tiled, even_n, k).unwrap(),
+        &x_half,
+        GgmlWeight::new(GgmlWeightFormat::Q8_0, &w_buf, 0),
+        &out_4byte_only,
+        Some(&w_tiled),
+    );
+    assert!(
+        matches!(err_tiled, Err(GpuError::Encode(_))),
+        "expected Err(GpuError::Encode(_)) for tiled even out_features with 4-byte-aligned out slice, got {err_tiled:?}"
+    );
+
+    // Odd out_features (65) uses scalar `float` stores and accepts 4-byte alignment.
+    let backend_odd = encode_ggml_linear(
+        &enc,
+        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, rows_m64, odd_n, k).unwrap(),
+        &x_buf,
+        GgmlWeight::new(GgmlWeightFormat::Q8_0, &w_buf, 0),
+        &out_4byte_only,
+        GgmlLinearScratch {
+            x_half: Some(&x_half),
+            w_tiled: None,
+        },
+    )
+    .expect("odd out_features must accept 4-byte-aligned out slice");
+    assert_eq!(backend_odd, GgmlLinearBackend::Q8_0MatmulM64);
+
     enc.finish().unwrap();
 }

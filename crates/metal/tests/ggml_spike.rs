@@ -2824,7 +2824,7 @@ kernel void mhc_sinkhorn20_precise_exp_f32(
     }
 
     #[test]
-    fn indirect_gemv_k2304_mod4_eq_2_m1_to_16_parity() {
+    fn indirect_gemv_k2304_mod4_eq_2_r1_to_16_parity() {
         let ctx = SpikeContext::open();
         let num_experts = 4usize;
         let out_features = 97usize;

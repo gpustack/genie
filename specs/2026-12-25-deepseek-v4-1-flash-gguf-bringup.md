@@ -50,7 +50,7 @@ As a Genie maintainer, I want the GGUF v3 multi-shard loader, BPE tokenizer, and
    - Implements a GGUF-native BPE tokenizer reading `tokenizer.ggml.*` metadata (`deepseek-v3`/`deepseek-v4` pre-tokenizer regex matching `llama-vocab.cpp`, byte fallback, special tokens, no double-BOS) with `0` token mismatches against `llama_tokenize`.
    - Fails fast with typed errors on unsupported `ggml_type` kernels, corrupt headers, missing split shards, duplicate tensors, `u64` offset overflows, shape mismatches, or alignment violations.
    - `--model <path>` across `genie generate`, `genie serve`, `genie start`, `genie plan`, `genie attach`, and `genie eval-ppl` accepts either a `.gguf` file path (auto-discovering sibling split shards in the same directory) or a directory (auto-resolving when one backbone build is present; failing fast with a candidate list when multiple builds coexist).
-   - Auto-discovers a single sibling or parent-root PLE-only GGUF (`per_layer_token_embd.weight`), and supports explicit override via repeatable `--gguf-shard <path>` (with `--ple <path>` CLI alias and `GENIE_GGUF_SHARDS` / `GENIE_PLE` env vars) without adding model-branded flags; `genie attach` canonicalizes absolute shard paths over UDS.
+   - Auto-discovers a single sibling or parent-root PLE-only GGUF (`per_layer_token_embd.weight`), supports explicit override via repeatable `--gguf-shard <path>` (with `--ple <path>` CLI alias and `GENIE_GGUF_SHARDS` / `GENIE_PLE` env vars) without adding model-branded flags, and exposes `--reasoning-effort` (`GENIE_REASONING_EFFORT`) on `genie generate`; `genie attach` canonicalizes absolute shard paths over UDS.
    - Maps each backbone shard once via page-aligned `MAP_PRIVATE` `mmap` + `Device::buffer_zero_copy_readonly` (`16 KiB` aligned, verified `<= device.maxBufferLength`), and excludes external NVMe Engram bytes from `probe_auto_context_input` GPU weight budgets.
 
 2. **Model-Agnostic Role-Scoped GGML Metal Kernels (`crates/metal`)**:
@@ -129,7 +129,7 @@ make verify && make verify negative-control
 
 # Focused per-crate and harness checks
 cargo test -p blocks
-cargo test -p metal --test test_ggml_linear --test test_ggml_moe --test test_deepseek_v4_primitives
+cargo test -p metal --test test_ggml_linear --test test_ggml_moe --test test_hybrid_kv_dsa_mhc_engram
 cargo test -p deepseek_v4_flash
 cargo test -p engine --lib deepseek_v4_flash
 cargo test -p server
@@ -165,7 +165,7 @@ crates/
 │   ├── src/
 │   │   ├── attribution.rs                   # Register every new GGML/DSA/mHC/Engram kernel under its true KernelFamily
 │   │   └── nn/                              # ggml_linear.rs, linear_dispatch.rs, moe.rs, loop_ops.rs, mla.rs, dsa.rs, ihc_engram.rs
-│   └── tests/                               # ggml_spike.rs, test_ggml_linear.rs, test_ggml_moe.rs, test_deepseek_v4_primitives.rs
+│   └── tests/                               # ggml_spike.rs, test_ggml_linear.rs, test_ggml_moe.rs, test_hybrid_kv_dsa_mhc_engram.rs
 ├── models/
 │   ├── blocks/src/
 │   │   ├── gguf.rs                          # Pure-Rust (#![forbid(unsafe_code)]) GGUF v3 multi-shard parser & metadata reader
@@ -255,10 +255,10 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
 
 - [x] **T5 · Model-Agnostic YaRN RoPE, Hybrid SWA+Compressed-KV Attention, Two-Level GPU DSA & Lagged mHC/Engram Kernels**
       Blocked by: T0
-      Owns: `crates/metal/kernels/nn_mla.metal`, `crates/metal/kernels/nn_dsa_indexer.metal`, `crates/metal/kernels/nn_ihc_engram.metal`, `crates/metal/src/nn/mla.rs`, `crates/metal/src/nn/dsa.rs`, `crates/metal/src/nn/ihc_engram.rs`, `crates/metal/tests/test_deepseek_v4_primitives.rs`
+      Owns: `crates/metal/kernels/nn_mla.metal`, `crates/metal/kernels/nn_dsa_indexer.metal`, `crates/metal/kernels/nn_ihc_engram.metal`, `crates/metal/src/nn/mla.rs`, `crates/metal/src/nn/dsa.rs`, `crates/metal/src/nn/ihc_engram.rs`, `crates/metal/tests/test_hybrid_kv_dsa_mhc_engram.rs`
       Gate: review
       Acceptance: Additive YaRN RoPE (`factor`, `beta_fast`, `beta_slow`), combined `128`-token SWA + shared compressed KV (`ratio ∈ {1, 2}`) + FP32 `attn_sinks` online-softmax merge + grouped low-rank `o_groups = 8, o_lora_rank = 1024` projection, zero-CPU-sync two-level GPU DSA (`L20` `2048 × 8` candidate blocks -> fine `top-512`, `-ffast-math` signed-zero safe), lagged-`pre_prev` 4-stream Sinkhorn-20 mHC (`precise::exp` if required by `T0`), and `IQ4_NL` (`144 B -> 256`) Engram unpack + gate apply; passes FP64/FP32 CPU parity with zero regression in `test_mla_dsa_kernels`.
-      Verify: `make build metallib && cargo test -p metal --test test_deepseek_v4_primitives && cargo test -p metal --test test_mla_dsa_kernels`
+      Verify: `make build metallib && cargo test -p metal --test test_hybrid_kv_dsa_mhc_engram && cargo test -p metal --test test_mla_dsa_kernels`
 
 - [x] **T6 · Metal Attribution Registry & `tools/verify` GGML Kernel Suites + Negative Controls**
       Blocked by: T3, T4, T5

@@ -6,6 +6,8 @@
 //! `% 4 == 2` row strides (e.g. `Q8_0` `K = 288 -> 306 B/row`) and non-zero
 //! shard offsets execute cleanly without misaligned `buffer_view` binds.
 
+#![forbid(unsafe_code)]
+
 use std::mem::size_of;
 
 use super::{
@@ -93,46 +95,49 @@ const GGML_F32_TO_F16_LANES: usize = 256;
 // 1:1 `#[repr(C)]` Metal constant-buffer parameter structs (`<= 128 B`)
 // ---------------------------------------------------------------------------
 
-/// Constant-buffer parameters for `ggml_{q8_0,q5_k}_dequant_f16_tiled`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GgmlDequantParams {
-    pub byte_offset_lo: u32,
-    pub byte_offset_hi: u32,
-    pub n_panel: u32,
-    pub k: u32,
-    pub start_row: u32,
-    pub reserved0: u32,
-    pub reserved1: u32,
-    pub reserved2: u32,
+metal_params! {
+    /// Constant-buffer parameters for `ggml_{q8_0,q5_k}_dequant_f16_tiled`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct GgmlDequantParams {
+        pub byte_offset_lo: u32,
+        pub byte_offset_hi: u32,
+        pub n_panel: u32,
+        pub k: u32,
+        pub start_row: u32,
+        pub reserved0: u32,
+        pub reserved1: u32,
+        pub reserved2: u32,
+    }
 }
 
-/// Constant-buffer parameters for `ggml_{q8_0,q5_k}_{f32_gemv_r1,f16_skinny_r8,f16_matmul_m64}`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GgmlLinearParams {
-    pub byte_offset_lo: u32,
-    pub byte_offset_hi: u32,
-    pub rows: u32,
-    pub out_features: u32,
-    pub in_features: u32,
-    pub start_row: u32,
-    pub out_stride: u32,
-    pub reserved0: u32,
+metal_params! {
+    /// Constant-buffer parameters for `ggml_{q8_0,q5_k}_{f32_gemv_r1,f16_skinny_r8,f16_matmul_m64}`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct GgmlLinearParams {
+        pub byte_offset_lo: u32,
+        pub byte_offset_hi: u32,
+        pub rows: u32,
+        pub out_features: u32,
+        pub in_features: u32,
+        pub start_row: u32,
+        pub out_stride: u32,
+        pub reserved0: u32,
+    }
 }
 
-/// Constant-buffer parameters for `ggml_{q8_0,q5_k}_embed_gather_f32`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GgmlEmbedParams {
-    pub byte_offset_lo: u32,
-    pub byte_offset_hi: u32,
-    pub token_count: u32,
-    pub hidden_size: u32,
-    pub vocab_size: u32,
-    pub reserved0: u32,
-    pub reserved1: u32,
-    pub reserved2: u32,
+metal_params! {
+    /// Constant-buffer parameters for `ggml_{q8_0,q5_k}_embed_gather_f32`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct GgmlEmbedParams {
+        pub byte_offset_lo: u32,
+        pub byte_offset_hi: u32,
+        pub token_count: u32,
+        pub hidden_size: u32,
+        pub vocab_size: u32,
+        pub reserved0: u32,
+        pub reserved1: u32,
+        pub reserved2: u32,
+    }
 }
 
 const _: () = {
@@ -143,11 +148,6 @@ const _: () = {
     assert!(size_of::<GgmlEmbedParams>() == 32);
     assert!(size_of::<GgmlEmbedParams>() <= 128);
 };
-
-fn as_param_bytes<T>(value: &T) -> &[u8] {
-    // SAFETY: `T` is a plain `#[repr(C)]` struct of `u32` fields with no padding.
-    unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
-}
 
 const fn split_u64(value: u64) -> (u32, u32) {
     (value as u32, (value >> 32) as u32)
@@ -443,7 +443,7 @@ pub fn encode_ggml_dequant_f16_panel(
 
     encoder.bind(0, weight.buffer);
     encoder.bind(1, out_tiled);
-    encoder.set_bytes(2, as_param_bytes(&params));
+    encoder.set_bytes(2, params.as_bytes());
 
     let (kernel, grid_y) = match weight.format {
         GgmlWeightFormat::Q8_0 => (
@@ -498,10 +498,15 @@ fn encode_f16_matmul_mma_tiled_panel(
         .and_then(|e| e.checked_add(panel_cols))
         .and_then(|e| e.checked_mul(size_of::<f32>()))
         .ok_or_else(|| GpuError::Encode("f16_matmul_mma_tiled_panel out overflow".into()))?;
+    let out_align = if out_stride.is_multiple_of(2) {
+        size_of::<[f32; 2]>()
+    } else {
+        size_of::<f32>()
+    };
     for (buf, align, needed, label) in [
         (x_half, size_of::<[u16; 8]>(), req_x, "x_half"),
         (w_tiled, size_of::<[u16; 8]>(), req_w, "w_tiled"),
-        (out_panel, size_of::<f32>(), req_out, "out_panel"),
+        (out_panel, out_align, req_out, "out_panel"),
     ] {
         if !buf.span.start.is_multiple_of(align) || buf.len() < needed {
             return Err(GpuError::Encode(format!(
@@ -545,7 +550,7 @@ fn encode_ggml_direct_kernel(
     encoder.bind(0, x_buf);
     encoder.bind(1, weight.buffer);
     encoder.bind(2, out_buf);
-    encoder.set_bytes(3, as_param_bytes(&params));
+    encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups(kernel, grid_x, grid_y, threads)
 }
 
@@ -554,9 +559,14 @@ fn validate_out_buffer(out_f32: &Buffer, rows: usize, out_features: usize) -> Re
         .checked_mul(out_features)
         .and_then(|e| e.checked_mul(size_of::<f32>()))
         .ok_or_else(|| GpuError::Encode("ggml linear out byte size overflow".into()))?;
-    if !out_f32.span.start.is_multiple_of(size_of::<f32>()) || out_f32.len() < req_out {
+    let out_align = if out_features.is_multiple_of(2) {
+        size_of::<[f32; 2]>()
+    } else {
+        size_of::<f32>()
+    };
+    if !out_f32.span.start.is_multiple_of(out_align) || out_f32.len() < req_out {
         return Err(GpuError::Encode(format!(
-            "ggml linear out buffer invalid (len={}, offset={}, needed={req_out})",
+            "ggml linear out buffer invalid (len={}, offset={}, align={out_align}, needed={req_out})",
             out_f32.len(),
             out_f32.span.start
         )));
@@ -878,7 +888,7 @@ pub fn encode_ggml_embed_gather(
     encoder.bind(0, weight.buffer);
     encoder.bind(1, token_ids);
     encoder.bind(2, out_f32);
-    encoder.set_bytes(3, as_param_bytes(&params));
+    encoder.set_bytes(3, params.as_bytes());
 
     match weight.format {
         GgmlWeightFormat::Q8_0 => encoder.dispatch_threadgroups(

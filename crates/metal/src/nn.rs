@@ -2654,6 +2654,11 @@ impl Device {
             .saturating_sub(self.metal.current_allocated_size() as u64)
     }
 
+    /// Maximum single Metal buffer allocation supported by this device, in bytes.
+    pub fn max_buffer_length(&self) -> usize {
+        self.metal.max_buffer_length()
+    }
+
     /// Copy `bytes` from one buffer into another and wait for the copy.
     ///
     /// The copy runs on the Metal 3 path: a command buffer, a blit command
