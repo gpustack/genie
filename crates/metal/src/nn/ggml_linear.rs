@@ -825,26 +825,32 @@ pub fn encode_ggml_linear(
             out_stride: shape.out_features as u32,
             reserved0: 0,
         };
-        let (kernel, backend, cols_per_tg) = match (weight.format, shape.rows) {
+        let (kernel, backend, cols_per_tg, grid_y) = match (weight.format, shape.rows) {
             (GgmlWeightFormat::Q8_0, 1) => (
                 GGML_Q8_0_F32_GEMV_R1_KERNEL,
                 GgmlLinearBackend::Q8_0GemvR1,
                 8,
+                1,
             ),
             (GgmlWeightFormat::Q8_0, _) => (
                 GGML_Q8_0_F32_GEMV_R4_KERNEL,
                 GgmlLinearBackend::Q8_0GemvR4,
                 8,
+                1,
             ),
             (GgmlWeightFormat::Q5K, 1) => (
                 GGML_Q5_K_F32_GEMV_R1_KERNEL,
                 GgmlLinearBackend::Q5KGemvR1,
                 16,
+                1,
             ),
+            // Q5_K keeps the low-VGPR `_r1` schedule across `grid.y = rows` so Apple8
+            // SLC/L2 shares super-blocks across concurrent lanes without VGPR spilling.
             (GgmlWeightFormat::Q5K, _) => (
-                GGML_Q5_K_F32_GEMV_R4_KERNEL,
+                GGML_Q5_K_F32_GEMV_R1_KERNEL,
                 GgmlLinearBackend::Q5KGemvR4,
                 16,
+                shape.rows,
             ),
         };
         encode_ggml_direct_kernel(
@@ -854,7 +860,11 @@ pub fn encode_ggml_linear(
             weight,
             out_f32,
             params,
-            (shape.out_features.div_ceil(cols_per_tg), 1, GGML_GEMV_LANES),
+            (
+                shape.out_features.div_ceil(cols_per_tg),
+                grid_y,
+                GGML_GEMV_LANES,
+            ),
         )?;
         return Ok(backend);
     }
@@ -920,19 +930,14 @@ pub fn encode_ggml_q5_k_grouped_gemv(
         reserved0: u32::try_from(num_groups)
             .map_err(|_| GpuError::Encode("grouped Q5_K num_groups exceeds u32".into()))?,
     };
-    let (kernel, cols_per_tg) = if rows == 1 {
-        (GGML_Q5_K_F32_GEMV_R1_KERNEL, 16)
-    } else {
-        (GGML_Q5_K_F32_GEMV_R4_KERNEL, 16)
-    };
     encoder.bind(0, x_f32);
     encoder.bind(1, weight.buffer);
     encoder.bind(2, out_f32);
     encoder.set_bytes(3, params.as_bytes());
     encoder.dispatch_threadgroups_3d(
-        kernel,
-        out_features.div_ceil(cols_per_tg),
-        1,
+        GGML_Q5_K_F32_GEMV_R1_KERNEL,
+        out_features.div_ceil(16),
+        rows,
         num_groups,
         GGML_GEMV_LANES,
     )
