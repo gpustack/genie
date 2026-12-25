@@ -232,7 +232,7 @@ Wave parallelism summary: `T0`/`T1`/`T2` run in parallel (Wave 0); `T3`/`T4`/`T5
       Acceptance: `#![forbid(unsafe_code)]` GGUF v3 single- and split-shard parser supporting all 34 active `ggml_type` IDs, `general.alignment`, `split.*` validation, and typed errors on corrupt headers, missing shards, duplicate tensors, `u64` overflow, or unsupported quant kernels; GGUF-native BPE tokenizer reading `tokenizer.ggml.*` (`deepseek-v3`/`deepseek-v4` pre-tokenizer regex, byte fallback, special tokens, no double-BOS) with `0` mismatches against `llama_tokenize` reference vectors.
       Verify: `cargo test -p blocks --test gguf_loader && cargo clippy -p blocks --all-targets -- -D warnings`
 
-- [ ] **T2 · Prefactor `blocks::engram` (4-Gram / Raw Byte Rows) & `blocks::ihc` (Sinkhorn-20)**
+- [x] **T2 · Prefactor `blocks::engram` (4-Gram / Raw Byte Rows) & `blocks::ihc` (Sinkhorn-20)**
       Blocked by: None
       Owns: `crates/models/blocks/src/engram.rs`, `crates/models/blocks/src/ihc.rs`
       Gate: review
