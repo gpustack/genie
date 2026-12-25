@@ -946,6 +946,16 @@ pub async fn download_hf_repo_with_client(
     download_hf_repo_with_client_options(client, spec, &HfDownloadOptions::default()).await
 }
 
+/// Drops an owned tokio [`JoinHandle`] by aborting its task on every exit path
+/// (normal completion, future cancellation/drop, or panic unwind).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Download (or reuse from the standard HF Hub cache) a repository or subdirectory
 /// using an existing [`HFClient`] with explicit logging and progress options.
 pub async fn download_hf_repo_with_client_options(
@@ -977,7 +987,7 @@ pub async fn download_hf_repo_with_client_options(
     let offline = is_hf_offline();
 
     let hb_reporter = Arc::clone(&reporter);
-    let heartbeat = tokio::spawn(async move {
+    let _heartbeat_guard = AbortOnDrop(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(DISK_PROBE_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
@@ -985,7 +995,7 @@ pub async fn download_hf_repo_with_client_options(
             ticker.tick().await;
             hb_reporter.tick();
         }
-    });
+    }));
 
     let snapshot_result = repo
         .snapshot_download()
@@ -995,7 +1005,7 @@ pub async fn download_hf_repo_with_client_options(
         .progress(reporter.clone())
         .send()
         .await;
-    heartbeat.abort();
+    drop(_heartbeat_guard);
 
     let snapshot_root = snapshot_result.map_err(|err| HfDownloadError::DownloadFailed {
         spec: label.clone(),
@@ -1128,7 +1138,19 @@ pub fn download_hf_specs_cancelable_with_options(
     let (sender, receiver) = std::sync::mpsc::channel();
     let model_spec = model_spec.cloned();
     let drafter_spec = drafter_spec.cloned();
-    let task_options = options.clone();
+    // Gate task observer callbacks behind `suppress_progress` so canceling
+    // stops further progress lines before `emit_canceled()` fires and while
+    // `runtime.shutdown_timeout()` drains background workers.
+    let suppress_progress = Arc::new(AtomicBool::new(false));
+    let mut task_options = options.clone();
+    if let Some(inner_cb) = task_options.on_progress.take() {
+        let gate = Arc::clone(&suppress_progress);
+        task_options.on_progress = Some(Arc::new(move |line: &str, in_place: bool| {
+            if !gate.load(Ordering::Acquire) {
+                inner_cb(line, in_place);
+            }
+        }));
+    }
     runtime.spawn(async move {
         let result = download_hf_specs_async_with_options(
             model_spec.as_ref(),
@@ -1140,6 +1162,7 @@ pub fn download_hf_specs_cancelable_with_options(
     });
     let outcome = loop {
         if cancel.load(Ordering::SeqCst) {
+            suppress_progress.store(true, Ordering::Release);
             emit_canceled();
             break Err(HfDownloadError::Canceled { spec: label });
         }

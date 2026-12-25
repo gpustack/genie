@@ -5408,14 +5408,22 @@ fn spawn_cancel_signal_watcher(
     std::thread::JoinHandle<()>,
 )> {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("genie-pull-signal".to_string())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-            else {
-                return;
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "genie: warning: could not start signal watcher ({err}); Ctrl-C will interrupt the download"
+                    );
+                    return;
+                }
             };
             rt.block_on(async move {
                 #[cfg(unix)]
@@ -5450,9 +5458,18 @@ fn spawn_cancel_signal_watcher(
                     }
                 }
             });
-        })
-        .ok()?;
-    Some((done_tx, handle))
+        });
+    match spawned {
+        Ok(handle) => Some((done_tx, handle)),
+        Err(err) => {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "genie: warning: could not spawn signal watcher ({err}); Ctrl-C will interrupt the download"
+            );
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

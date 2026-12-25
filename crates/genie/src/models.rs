@@ -233,6 +233,9 @@ fn resolve_hf_snapshot_dir(repo_cache_dir: &Path) -> Option<PathBuf> {
     dirs.pop().map(|(_, p)| p)
 }
 
+/// Placeholder displayed when a checkpoint metadata field is unavailable.
+const UNKNOWN_METADATA_FIELD: &str = "-";
+
 fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
     let config_path = model_dir.join("config.json");
     let config_val: Option<Value> = fs::read_to_string(&config_path)
@@ -256,14 +259,17 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
                         .and_then(|arr| arr.first())
                         .and_then(Value::as_str)
                 })
-                .unwrap_or("-");
-            if val.get("vision_config").is_some() && !base.contains("vision") && base != "-" {
+                .unwrap_or(UNKNOWN_METADATA_FIELD);
+            if val.get("vision_config").is_some()
+                && !base.contains("vision")
+                && base != UNKNOWN_METADATA_FIELD
+            {
                 format!("{base}+vision")
             } else {
                 base.to_string()
             }
         })
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_else(|| UNKNOWN_METADATA_FIELD.to_string());
 
     let quantization = config_val
         .as_ref()
@@ -297,7 +303,7 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
                 .and_then(Value::as_str)?;
             Some(dtype.to_ascii_uppercase())
         })
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_else(|| UNKNOWN_METADATA_FIELD.to_string());
 
     let is_drafter = architecture.to_ascii_lowercase().contains("dflash")
         || architecture.to_ascii_lowercase().contains("dfly")
@@ -319,7 +325,7 @@ fn parse_model_metadata(model_dir: &Path) -> (String, String, String) {
     } else if is_drafter {
         "drafter".to_string()
     } else {
-        "-".to_string()
+        UNKNOWN_METADATA_FIELD.to_string()
     };
 
     (architecture, quantization, speculator)
@@ -353,13 +359,13 @@ pub fn inspect_pulled_model_dir(model_dir: &Path) -> PulledModelSummary {
 pub fn format_pulled_model_summary(spec_label: &str, resolved_dir: &Path) -> String {
     let summary = inspect_pulled_model_dir(resolved_dir);
     let mut details = vec![format_bytes(summary.size_bytes)];
-    if summary.architecture != "-" {
+    if summary.architecture != UNKNOWN_METADATA_FIELD {
         details.push(summary.architecture);
     }
-    if summary.quantization != "-" {
+    if summary.quantization != UNKNOWN_METADATA_FIELD {
         details.push(summary.quantization);
     }
-    if summary.speculator != "-" {
+    if summary.speculator != UNKNOWN_METADATA_FIELD {
         details.push(format!("spec={}", summary.speculator));
     }
     details.push(if summary.has_weights {

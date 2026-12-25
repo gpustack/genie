@@ -23,7 +23,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 /// Content type used when `genie attach --preload` requests live NDJSON progress streaming.
@@ -31,6 +30,15 @@ pub const ATTACH_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
 
 /// Maximum HTTP header block size accepted from the local control socket.
 const MAX_CONTROL_HEADER_BYTES: usize = 16 * 1024;
+
+/// Maximum cumulative NDJSON stream bytes accepted from a single streaming attach
+/// response (~30 hours of 1 Hz progress lines) to bound client memory and CPU.
+const MAX_CONTROL_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded buffer depth for server-to-client NDJSON attach progress frames.
+/// Intermediate progress updates drop on backpressure while the terminal
+/// `Done` / `Error` event is delivered reliably.
+const ATTACH_PROGRESS_CHANNEL_CAPACITY: usize = 64;
 
 /// Maximum request body size accepted on the local UDS control plane (1 MiB).
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
@@ -179,6 +187,12 @@ pub struct AttachProgressUpdate {
 
 /// One NDJSON event streamed by `POST /v1/admin/models/attach` when the client
 /// sends `Accept: application/x-ndjson`.
+///
+/// Streaming responses always flush HTTP `200 OK` headers up front so progress
+/// lines arrive incrementally; terminal failures are reported in-band via
+/// [`AttachStreamEvent::Error`] carrying the underlying HTTP status code.
+/// Clients that do not send `Accept: application/x-ndjson` receive regular
+/// `application/json` responses with the error's HTTP status code directly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AttachStreamEvent {
@@ -197,6 +211,9 @@ pub enum AttachStreamEvent {
 }
 
 /// Shared callback receiving incremental progress lines from `ControlHandler::attach_with_progress`.
+///
+/// Implementations must be non-blocking and panic-free because `ModelManager` may
+/// invoke this callback while holding model transition guards.
 pub type AttachProgressCallback = Arc<dyn Fn(AttachProgressUpdate) + Send + Sync>;
 
 /// Backend invoked by the local UDS control plane.
@@ -266,7 +283,9 @@ async fn handle_attach(
         };
     }
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, std::io::Error>>();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(
+        ATTACH_PROGRESS_CHANNEL_CAPACITY,
+    );
     let progress_tx = tx.clone();
     tokio::task::spawn_blocking(move || {
         let on_progress: AttachProgressCallback = Arc::new(move |update: AttachProgressUpdate| {
@@ -276,7 +295,10 @@ async fn handle_attach(
             };
             if let Ok(mut line) = serde_json::to_string(&event) {
                 line.push('\n');
-                let _ = progress_tx.send(Ok(line));
+                // Strictly non-blocking: drop intermediate progress frames if
+                // the consumer falls behind or disconnects so server transition
+                // guards and worker threads can never stall.
+                let _ = progress_tx.try_send(Ok(line));
             }
         });
         let final_event = match handler.attach_with_progress(request, on_progress) {
@@ -288,7 +310,9 @@ async fn handle_attach(
         };
         if let Ok(mut line) = serde_json::to_string(&final_event) {
             line.push('\n');
-            let _ = tx.send(Ok(line));
+            // Wait for channel capacity to deliver the terminal event if a
+            // consumer is still attached; returns Err immediately on disconnect.
+            let _ = tx.blocking_send(Ok(line));
         }
     });
 
@@ -296,7 +320,9 @@ async fn handle_attach(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ATTACH_STREAM_CONTENT_TYPE)
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
         .unwrap_or_else(|err| {
             ControlError::internal(format!("failed to build attach progress stream: {err}"))
                 .into_response()
@@ -454,22 +480,37 @@ impl ControlClient {
         let mut reader = BufReader::new(stream);
         let head = read_http_response_head(&mut reader)?;
         if (200..300).contains(&head.status) && head.is_ndjson {
+            // Once the streaming response is established, clear any per-read
+            // timeout so multi-minute Metal loads or slow chunks do not abort
+            // a healthy preload while still keeping header reads bounded.
+            let _ = reader.get_ref().set_read_timeout(None);
             let mut body_reader: Box<dyn BufRead> = if head.is_chunked {
                 Box::new(BufReader::new(ChunkedStreamReader::new(reader)))
             } else {
                 Box::new(reader)
             };
             let mut line = String::new();
+            let mut total_stream_bytes = 0usize;
             loop {
                 line.clear();
-                let n = body_reader.read_line(&mut line).map_err(|err| {
-                    format!("failed to read attach progress from Genie control socket: {err}")
-                })?;
+                let remaining = MAX_CONTROL_STREAM_BYTES.saturating_sub(total_stream_bytes);
+                let line_cap = remaining.min(MAX_CONTROL_BODY_BYTES);
+                if line_cap == 0 {
+                    return Err(
+                        "attach progress stream from Genie control socket exceeded size limit"
+                            .to_string(),
+                    );
+                }
+                let n =
+                    read_bounded_line(&mut *body_reader, &mut line, line_cap).map_err(|err| {
+                        format!("failed to read attach progress from Genie control socket: {err}")
+                    })?;
                 if n == 0 {
                     return Err(
                         "Genie control socket closed attach stream before completion".to_string(),
                     );
                 }
+                total_stream_bytes = total_stream_bytes.saturating_add(n);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -573,17 +614,35 @@ fn write_http_request(
         .map_err(|err| format!("failed to send request to Genie control socket: {err}"))
 }
 
+#[derive(Debug)]
 struct ParsedHttpHead {
     status: u16,
     is_chunked: bool,
     is_ndjson: bool,
 }
 
+/// Read one UTF-8 line capped at `max_bytes` before allocation so a buggy or
+/// hostile peer on the socket cannot trigger unbounded memory growth.
+fn read_bounded_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let cap = max_bytes.saturating_add(1) as u64;
+    let n = reader.take(cap).read_line(buf)?;
+    if n > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("line exceeded {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(n)
+}
+
 fn read_http_response_head<R: BufRead>(reader: &mut R) -> Result<ParsedHttpHead, String> {
     let mut header_bytes = 0usize;
     let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
+    let n = read_bounded_line(reader, &mut status_line, MAX_CONTROL_HEADER_BYTES)
         .map_err(|err| format!("failed to read HTTP status line from control socket: {err}"))?;
     if n == 0 {
         return Err("empty HTTP response from Genie control socket".to_string());
@@ -600,18 +659,18 @@ fn read_http_response_head<R: BufRead>(reader: &mut R) -> Result<ParsedHttpHead,
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader
-            .read_line(&mut line)
+        let remaining = MAX_CONTROL_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            return Err(
+                "HTTP response headers from Genie control socket exceeded limit".to_string(),
+            );
+        }
+        let n = read_bounded_line(reader, &mut line, remaining)
             .map_err(|err| format!("failed to read HTTP headers from control socket: {err}"))?;
         if n == 0 {
             return Err("malformed HTTP response from Genie control socket".to_string());
         }
         header_bytes += n;
-        if header_bytes > MAX_CONTROL_HEADER_BYTES {
-            return Err(
-                "HTTP response headers from Genie control socket exceeded limit".to_string(),
-            );
-        }
         if line == "\r\n" || line == "\n" {
             break;
         }
@@ -655,7 +714,7 @@ impl<R: BufRead> Read for ChunkedStreamReader<R> {
         }
         while self.remaining_in_chunk == 0 {
             let mut size_line = String::new();
-            let n = self.inner.read_line(&mut size_line)?;
+            let n = read_bounded_line(&mut self.inner, &mut size_line, MAX_CONTROL_HEADER_BYTES)?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     ErrorKind::UnexpectedEof,
@@ -677,9 +736,18 @@ impl<R: BufRead> Read for ChunkedStreamReader<R> {
             if size == 0 {
                 // Consume trailing empty line (and any optional trailers).
                 let mut trailer = String::new();
+                let mut trailer_bytes = 0usize;
                 loop {
                     trailer.clear();
-                    let tn = self.inner.read_line(&mut trailer)?;
+                    let remaining = MAX_CONTROL_HEADER_BYTES.saturating_sub(trailer_bytes);
+                    if remaining == 0 {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "chunked trailers exceeded header size limit",
+                        ));
+                    }
+                    let tn = read_bounded_line(&mut self.inner, &mut trailer, remaining)?;
+                    trailer_bytes = trailer_bytes.saturating_add(tn);
                     if tn == 0 || trailer == "\r\n" || trailer == "\n" {
                         break;
                     }
@@ -1160,5 +1228,26 @@ mod tests {
         let mut bad_reader = ChunkedStreamReader::new(std::io::Cursor::new(&truncated[..]));
         let mut bad_out = String::new();
         assert!(bad_reader.read_to_string(&mut bad_out).is_err());
+    }
+
+    #[test]
+    fn bounded_line_and_header_reader_reject_oversized_lines_before_allocation() {
+        let mut line = String::new();
+        let oversized = [b'a'; 64];
+        let err = read_bounded_line(&mut std::io::Cursor::new(&oversized[..]), &mut line, 32)
+            .expect_err("line exceeding cap must be rejected");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(
+            line.len() <= 33,
+            "buffered bytes ({}) must stay bounded by cap + 1",
+            line.len()
+        );
+
+        let mut huge_header = b"HTTP/1.1 200 OK\r\nX-Huge: ".to_vec();
+        huge_header.extend(std::iter::repeat_n(b'x', MAX_CONTROL_HEADER_BYTES + 128));
+        huge_header.extend_from_slice(b"\r\n\r\n");
+        let head_err = read_http_response_head(&mut std::io::Cursor::new(&huge_header[..]))
+            .expect_err("oversized header line must be rejected");
+        assert!(head_err.contains("exceeded"));
     }
 }
