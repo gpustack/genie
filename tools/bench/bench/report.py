@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import statistics
 import time
 
 from .config import ENGINE_REPOS, EVAL_SUITES, ModelSpec
@@ -1105,6 +1106,79 @@ def _eval_suites_in_results(results: list[dict]) -> list[str]:
     return present
 
 
+def _is_num(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _compute_paired_token_latency_stats(
+    ref_recs: list[dict],
+    arm_recs: list[dict],
+) -> dict[str, float | None]:
+    """Compute paired mean/median token reduction (%) and latency speedup (x) when present."""
+
+    out: dict[str, float | None] = {}
+    if not ref_recs or not arm_recs:
+        return out
+
+    if all(_is_num(r.get("completion_tokens")) for r in ref_recs) and all(
+        _is_num(r.get("completion_tokens")) for r in arm_recs
+    ):
+        ref_vals = [float(r["completion_tokens"]) for r in ref_recs]
+        arm_vals = [float(r["completion_tokens"]) for r in arm_recs]
+        ref_mean = float(statistics.mean(ref_vals))
+        arm_mean = float(statistics.mean(arm_vals))
+        ref_med = float(statistics.median(ref_vals))
+        arm_med = float(statistics.median(arm_vals))
+        out["ref_mean_completion_tokens"] = round(ref_mean, 2)
+        out["arm_mean_completion_tokens"] = round(arm_mean, 2)
+        out["ref_median_completion_tokens"] = round(ref_med, 2)
+        out["arm_median_completion_tokens"] = round(arm_med, 2)
+        out["mean_completion_token_delta_pct"] = (
+            round(100.0 * (arm_mean - ref_mean) / ref_mean, 2) if ref_mean > 0 else None
+        )
+        out["median_completion_token_delta_pct"] = (
+            round(100.0 * (arm_med - ref_med) / ref_med, 2) if ref_med > 0 else None
+        )
+
+    if all(_is_num(r.get("reasoning_tokens")) for r in ref_recs) and all(
+        _is_num(r.get("reasoning_tokens")) for r in arm_recs
+    ):
+        ref_rvals = [float(r["reasoning_tokens"]) for r in ref_recs]
+        arm_rvals = [float(r["reasoning_tokens"]) for r in arm_recs]
+        ref_rmean = float(statistics.mean(ref_rvals))
+        arm_rmean = float(statistics.mean(arm_rvals))
+        ref_rmed = float(statistics.median(ref_rvals))
+        arm_rmed = float(statistics.median(arm_rvals))
+        out["ref_mean_reasoning_tokens"] = round(ref_rmean, 2)
+        out["arm_mean_reasoning_tokens"] = round(arm_rmean, 2)
+        out["ref_median_reasoning_tokens"] = round(ref_rmed, 2)
+        out["arm_median_reasoning_tokens"] = round(arm_rmed, 2)
+        out["mean_reasoning_token_delta_pct"] = (
+            round(100.0 * (arm_rmean - ref_rmean) / ref_rmean, 2) if ref_rmean > 0 else None
+        )
+        out["median_reasoning_token_delta_pct"] = (
+            round(100.0 * (arm_rmed - ref_rmed) / ref_rmed, 2) if ref_rmed > 0 else None
+        )
+
+    if all(_is_num(r.get("latency_s")) for r in ref_recs) and all(
+        _is_num(r.get("latency_s")) for r in arm_recs
+    ):
+        ref_lvals = [float(r["latency_s"]) for r in ref_recs]
+        arm_lvals = [float(r["latency_s"]) for r in arm_recs]
+        ref_lmean = float(statistics.mean(ref_lvals))
+        arm_lmean = float(statistics.mean(arm_lvals))
+        ref_lmed = float(statistics.median(ref_lvals))
+        arm_lmed = float(statistics.median(arm_lvals))
+        out["ref_mean_latency_s"] = round(ref_lmean, 2)
+        out["arm_mean_latency_s"] = round(arm_lmean, 2)
+        out["ref_median_latency_s"] = round(ref_lmed, 2)
+        out["arm_median_latency_s"] = round(arm_lmed, 2)
+        out["latency_speedup_x"] = round(ref_lmean / arm_lmean, 2) if arm_lmean > 0 else None
+        out["median_latency_speedup_x"] = round(ref_lmed / arm_lmed, 2) if arm_lmed > 0 else None
+
+    return out
+
+
 def compute_eval_paired_comparisons(results: list[dict]) -> list[dict]:
     """Compute paired intersection accuracy over exact `item_id`s completed by both arms."""
 
@@ -1119,13 +1193,13 @@ def compute_eval_paired_comparisons(results: list[dict]) -> list[dict]:
                 suites_seen.append(s)
 
     for suite in suites_seen:
-        arm_rows: list[tuple[dict, dict[str, bool]]] = []
+        arm_rows: list[tuple[dict, dict[str, dict]]] = []
         for row in results:
             ei = row.get("eval_items")
             if not isinstance(ei, dict) or suite not in ei:
                 continue
             graded_map = {
-                str(rec["item_id"]): bool(rec.get("passed"))
+                str(rec["item_id"]): rec
                 for rec in ei[suite]
                 if rec.get("status") == "graded" and rec.get("item_id") is not None
             }
@@ -1134,7 +1208,7 @@ def compute_eval_paired_comparisons(results: list[dict]) -> list[dict]:
         if len(arm_rows) < 2:
             continue
 
-        grouped_arms: dict[Any, list[tuple[dict, dict[str, bool]]]] = {}
+        grouped_arms: dict[Any, list[tuple[dict, dict[str, dict]]]] = {}
         for row, graded_map in arm_rows:
             grouped_arms.setdefault(row.get("model"), []).append((row, graded_map))
 
@@ -1166,14 +1240,17 @@ def compute_eval_paired_comparisons(results: list[dict]) -> list[dict]:
                 shared_count = len(shared_ids)
                 if shared_count == 0:
                     continue
-                ref_passed = sum(1 for iid in shared_ids if ref_map[iid])
-                arm_passed = sum(1 for iid in shared_ids if other_map[iid])
+                ref_recs = [ref_map[iid] for iid in shared_ids]
+                arm_recs = [other_map[iid] for iid in shared_ids]
+                ref_passed = sum(1 for rec in ref_recs if bool(rec.get("passed")))
+                arm_passed = sum(1 for rec in arm_recs if bool(rec.get("passed")))
                 ref_acc_pct = round(100.0 * ref_passed / shared_count, 2)
                 arm_acc_pct = round(100.0 * arm_passed / shared_count, 2)
                 delta_pp = round(100.0 * (arm_passed - ref_passed) / shared_count, 2)
                 arm_label = _row_label(other_row)
                 if other_row.get("model"):
                     arm_label = f"{other_row['model']}:{arm_label}"
+                tok_lat = _compute_paired_token_latency_stats(ref_recs, arm_recs)
                 comparisons.append({
                     "suite": suite,
                     "ref_label": ref_label,
@@ -1184,14 +1261,145 @@ def compute_eval_paired_comparisons(results: list[dict]) -> list[dict]:
                     "ref_acc_pct": ref_acc_pct,
                     "arm_acc_pct": arm_acc_pct,
                     "delta_pp": delta_pp,
+                    **tok_lat,
                 })
     return comparisons
+
+
+def compute_eval_cross_model_paired_comparisons(results: list[dict]) -> list[dict]:
+    """Pair distinct models sharing `(suite, engine, variant)` over exact `item_id` intersections."""
+
+    comparisons: list[dict] = []
+    suites_seen: list[str] = []
+    for row in results:
+        ei = row.get("eval_items")
+        if not isinstance(ei, dict):
+            continue
+        for s in ei:
+            if s not in suites_seen:
+                suites_seen.append(s)
+
+    for suite in suites_seen:
+        grouped: dict[tuple[str, str], list[tuple[dict, dict[str, dict]]]] = {}
+        group_order: list[tuple[str, str]] = []
+        for row in results:
+            model_key = str(row.get("model") or "")
+            if not model_key:
+                continue
+            ei = row.get("eval_items")
+            if not isinstance(ei, dict) or suite not in ei:
+                continue
+            graded_map = {
+                str(rec["item_id"]): rec
+                for rec in ei[suite]
+                if rec.get("status") == "graded" and rec.get("item_id") is not None
+            }
+            if not graded_map:
+                continue
+            key = (str(row.get("engine") or ""), str(row.get("variant") or "baseline"))
+            if key not in grouped:
+                grouped[key] = []
+                group_order.append(key)
+            grouped[key].append((row, graded_map))
+
+        for engine, variant in group_order:
+            group_arms = grouped[(engine, variant)]
+            distinct_models = {str(r.get("model") or "") for r, _ in group_arms}
+            if len(distinct_models) < 2:
+                continue
+
+            # Prefer stock qwen4-35b-a3b as reference when present; otherwise first model in results order.
+            ref_idx = 0
+            for idx, (row, _) in enumerate(group_arms):
+                if str(row.get("model") or "") == "qwen4-35b-a3b":
+                    ref_idx = idx
+                    break
+
+            ref_row, ref_map = group_arms[ref_idx]
+            ref_model = str(ref_row.get("model") or "")
+            ref_label = f"{ref_model}:{_row_label(ref_row)}"
+
+            for idx, (other_row, other_map) in enumerate(group_arms):
+                other_model = str(other_row.get("model") or "")
+                if idx == ref_idx or other_model == ref_model:
+                    continue
+                shared_ids = sorted(set(ref_map) & set(other_map))
+                shared_count = len(shared_ids)
+                if shared_count == 0:
+                    continue
+                ref_recs = [ref_map[iid] for iid in shared_ids]
+                arm_recs = [other_map[iid] for iid in shared_ids]
+                ref_passed = sum(1 for rec in ref_recs if bool(rec.get("passed")))
+                arm_passed = sum(1 for rec in arm_recs if bool(rec.get("passed")))
+                ref_acc_pct = round(100.0 * ref_passed / shared_count, 2)
+                arm_acc_pct = round(100.0 * arm_passed / shared_count, 2)
+                delta_pp = round(100.0 * (arm_passed - ref_passed) / shared_count, 2)
+                arm_label = f"{other_model}:{_row_label(other_row)}"
+                tok_lat = _compute_paired_token_latency_stats(ref_recs, arm_recs)
+                comparisons.append({
+                    "suite": suite,
+                    "engine": engine,
+                    "variant": variant,
+                    "ref_model": ref_model,
+                    "arm_model": other_model,
+                    "ref_label": ref_label,
+                    "arm_label": arm_label,
+                    "shared_count": shared_count,
+                    "ref_passed": ref_passed,
+                    "arm_passed": arm_passed,
+                    "ref_acc_pct": ref_acc_pct,
+                    "arm_acc_pct": arm_acc_pct,
+                    "delta_pp": delta_pp,
+                    **tok_lat,
+                })
+    return comparisons
+
+
+def _fmt_mean_med_pair(mean_val: float | None, med_val: float | None, suffix: str = "") -> str:
+    if mean_val is None and med_val is None:
+        return "—"
+    left = f"{float(mean_val):.1f}" if mean_val is not None else "—"
+    right = f"{float(med_val):.1f}" if med_val is not None else "—"
+    return f"{left} / {right}{suffix}"
+
+
+def _fmt_pct_delta_pair(mean_pct: float | None, med_pct: float | None) -> str:
+    if mean_pct is None and med_pct is None:
+        return "—"
+    left = f"{float(mean_pct):+.1f}%" if mean_pct is not None else "—"
+    right = f"{float(med_pct):+.1f}%" if med_pct is not None else "—"
+    return f"{left} / {right}"
+
+
+def _fmt_speedup_pair(mean_x: float | None, med_x: float | None) -> str:
+    if mean_x is None and med_x is None:
+        return "—"
+    left = f"{float(mean_x):.2f}×" if mean_x is not None else "—"
+    right = f"{float(med_x):.2f}×" if med_x is not None else "—"
+    return f"{left} / {right}"
 
 
 def _render_eval_table(results: list[dict], *, include_model_col: bool = False) -> list[str]:
     suites = _eval_suites_in_results(results)
     if not suites:
         return []
+    has_tok_lat = any(
+        any(
+            (row.get("metrics") or {}).get(f"eval_{suite}_{k}") is not None
+            for k in (
+                "mean_completion_tokens",
+                "median_completion_tokens",
+                "mean_reasoning_tokens",
+                "median_reasoning_tokens",
+                "mean_latency_s",
+                "median_latency_s",
+            )
+        )
+        for row in results
+        for suite in suites
+    )
+    tok_lat_cols = ["Comp Tok (Mean/Med)", "Reas Tok (Mean/Med)", "Lat (Mean/Med)", "Tok/s (Agg/Item)"] if has_tok_lat else []
+    tok_lat_align = ["---:", "---:", "---:", "---:"] if has_tok_lat else []
     header_cols = (["Model"] if include_model_col else []) + [
         "Engine",
         "Mode",
@@ -1199,6 +1407,7 @@ def _render_eval_table(results: list[dict], *, include_model_col: bool = False) 
         "Accuracy (Passed/Graded)",
         "Completed / Canceled / Err",
         "Duration",
+        *tok_lat_cols,
         "Rep Collapse",
         "Trunc Think",
         "CJK Drift",
@@ -1211,6 +1420,7 @@ def _render_eval_table(results: list[dict], *, include_model_col: bool = False) 
         "---:",
         "---:",
         "---:",
+        *tok_lat_align,
         "---:",
         "---:",
         "---:",
@@ -1235,6 +1445,27 @@ def _render_eval_table(results: list[dict], *, include_model_col: bool = False) 
             dur_s = m.get(f"{prefix}duration_s")
             dur_cell = f"{float(dur_s):.2f} s" if dur_s is not None else "—"
             acc_cell = f"{acc_pct:.2f}% ({passed}/{graded})" if graded > 0 else "— (0/0)"
+            tok_lat_cells: list[str] = []
+            if has_tok_lat:
+                tok_lat_cells = [
+                    _fmt_mean_med_pair(
+                        m.get(f"{prefix}mean_completion_tokens"),
+                        m.get(f"{prefix}median_completion_tokens"),
+                    ),
+                    _fmt_mean_med_pair(
+                        m.get(f"{prefix}mean_reasoning_tokens"),
+                        m.get(f"{prefix}median_reasoning_tokens"),
+                    ),
+                    _fmt_mean_med_pair(
+                        m.get(f"{prefix}mean_latency_s"),
+                        m.get(f"{prefix}median_latency_s"),
+                        suffix=" s",
+                    ),
+                    _fmt_mean_med_pair(
+                        m.get(f"{prefix}agg_tok_s"),
+                        m.get(f"{prefix}mean_tok_s"),
+                    ),
+                ]
             cells = ([f"`{row.get('model', '')}`"] if include_model_col else []) + [
                 _row_label(row),
                 _row_mode(row),
@@ -1242,6 +1473,7 @@ def _render_eval_table(results: list[dict], *, include_model_col: bool = False) 
                 acc_cell,
                 f"{completed} / {canceled} / {errors}",
                 dur_cell,
+                *tok_lat_cells,
                 str(int(m.get(f"{prefix}repetition_collapse", 0))),
                 str(int(m.get(f"{prefix}truncated_thinking", 0))),
                 str(int(m.get(f"{prefix}cjk_drift", 0))),
@@ -1254,17 +1486,72 @@ def _render_eval_table(results: list[dict], *, include_model_col: bool = False) 
 def _render_eval_paired_table(comparisons: list[dict]) -> list[str]:
     if not comparisons:
         return []
-    lines = [
-        "| Dataset | Reference Arm | Compared Arm | Shared Items | Ref Paired Acc | Arm Paired Acc | Delta (pp) |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: |",
-    ]
+    has_tok_lat = any(
+        c.get("mean_completion_token_delta_pct") is not None
+        or c.get("median_completion_token_delta_pct") is not None
+        or c.get("latency_speedup_x") is not None
+        for c in comparisons
+    )
+    if has_tok_lat:
+        lines = [
+            "| Dataset | Reference Arm | Compared Arm | Shared Items | Ref Paired Acc | Arm Paired Acc | Delta (pp) | Comp Tok Delta (Mean/Med) | Lat Speedup |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    else:
+        lines = [
+            "| Dataset | Reference Arm | Compared Arm | Shared Items | Ref Paired Acc | Arm Paired Acc | Delta (pp) |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: |",
+        ]
     for c in comparisons:
-        lines.append(
+        row_str = (
             f"| `{c['suite']}` | {c['ref_label']} | {c['arm_label']} "
             f"| {c['shared_count']} "
             f"| {c['ref_acc_pct']:.2f}% ({c['ref_passed']}/{c['shared_count']}) "
             f"| {c['arm_acc_pct']:.2f}% ({c['arm_passed']}/{c['shared_count']}) "
-            f"| {c['delta_pp']:+.2f} pp |"
+            f"| {c['delta_pp']:+.2f} pp"
+        )
+        if has_tok_lat:
+            tok_cell = _fmt_pct_delta_pair(
+                c.get("mean_completion_token_delta_pct"),
+                c.get("median_completion_token_delta_pct"),
+            )
+            lat_x = c.get("latency_speedup_x")
+            lat_cell = f"{float(lat_x):.2f}×" if lat_x is not None else "—"
+            row_str += f" | {tok_cell} | {lat_cell}"
+        lines.append(row_str + " |")
+    return lines
+
+
+def _render_eval_cross_model_paired_table(comparisons: list[dict]) -> list[str]:
+    if not comparisons:
+        return []
+    lines = [
+        "| Dataset | Engine / Mode | Reference Model | Compared Model | Shared Items | Ref Paired Acc | Comp Paired Acc | Delta (pp) | Comp Tok Delta (Mean / Med) | Reas Tok Delta (Mean / Med) | Lat Speedup (Mean / Med) |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for c in comparisons:
+        comp_tok_cell = _fmt_pct_delta_pair(
+            c.get("mean_completion_token_delta_pct"),
+            c.get("median_completion_token_delta_pct"),
+        )
+        reas_tok_cell = _fmt_pct_delta_pair(
+            c.get("mean_reasoning_token_delta_pct"),
+            c.get("median_reasoning_token_delta_pct"),
+        )
+        lat_cell = _fmt_speedup_pair(
+            c.get("latency_speedup_x"),
+            c.get("median_latency_speedup_x"),
+        )
+        lines.append(
+            f"| `{c['suite']}` | {c['engine']} ({c['variant']}) "
+            f"| `{c['ref_model']}` | `{c['arm_model']}` "
+            f"| {c['shared_count']} "
+            f"| {c['ref_acc_pct']:.2f}% ({c['ref_passed']}/{c['shared_count']}) "
+            f"| {c['arm_acc_pct']:.2f}% ({c['arm_passed']}/{c['shared_count']}) "
+            f"| {c['delta_pp']:+.2f} pp "
+            f"| {comp_tok_cell} "
+            f"| {reas_tok_cell} "
+            f"| {lat_cell} |"
         )
     return lines
 
@@ -1567,6 +1854,14 @@ def render_multi_model_markdown(
                 "",
             ])
             lines.extend(_render_eval_paired_table(paired_all))
+        cross_paired_all = compute_eval_cross_model_paired_comparisons(results)
+        if cross_paired_all:
+            lines.extend([
+                "",
+                "## Cross-Model Paired Evaluation Comparison",
+                "",
+            ])
+            lines.extend(_render_eval_cross_model_paired_table(cross_paired_all))
 
     if _has_workflow_evals_metrics(results):
         lines.extend(["", "## WorkflowEvals Evaluation", ""])
@@ -1619,6 +1914,7 @@ def write_outputs(
                 "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "dflash2_comparisons": compute_dflash2_comparisons(results),
                 "eval_paired_comparisons": compute_eval_paired_comparisons(results),
+                "eval_cross_model_paired_comparisons": compute_eval_cross_model_paired_comparisons(results),
                 "decision_paired_comparisons": compute_decision_paired_comparisons(results),
                 "results": results,
             },

@@ -44,12 +44,13 @@ pub use hc::{
 };
 pub use model::{
     compute_chunk_prefix_ids, required_qwen4_kernels, GdnInt8SnapshotEntry, GdnSnapshotEntry,
-    GpuVisionSpan, PleSnapshotEntry, QsaIndexerFormat, QsaIndexerSnapshotState, QsaKvChunk,
-    QsaSnapshotEntry, Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4GpuCaptureHostMeta,
+    GpuVisionSpan, PerplexityReport, PleSnapshotEntry, QsaIndexerFormat, QsaIndexerSnapshotState,
+    QsaKvChunk, QsaSnapshotEntry, Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4GpuCaptureHostMeta,
     Qwen4GpuStateCapture, Qwen4GpuTreeBuffers, Qwen4InLoopCheckpoint, Qwen4Model, Qwen4ModelError,
     Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot,
     Qwen4Spec1SyncLane, Qwen4SpecLaneInput, Qwen4SpecTreeSpec, Qwen4VisionInput, Qwen4VocabHead,
-    Qwen4VocabularyParts, VisionInjection, QWEN4_KV_CHUNK_TOKENS, QWEN4_PREFILL_CHUNK_TOKENS,
+    Qwen4VocabularyParts, VisionInjection, DEFAULT_EVAL_PPL_CHUNK_TOKENS, QWEN4_KV_CHUNK_TOKENS,
+    QWEN4_PREFILL_CHUNK_TOKENS,
 };
 pub use ple::{
     build_layer_multipliers, encode_ple_residual_gpu, find_nth_prime_after, is_prime,

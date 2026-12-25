@@ -570,6 +570,124 @@ pub enum Qwen4VisionInput<'a> {
 /// `QWEN4_KV_CHUNK_TOKENS` and `indexer_budget` physical boundaries.
 pub const QWEN4_PREFILL_CHUNK_TOKENS: usize = 2048;
 
+/// Default and upper-bound chunk size (`128` tokens) for teacher-forced
+/// [`Qwen4Model::eval_ppl`], aligning to 2x M64 MXU tiles and 4x QSA 32-token
+/// blocks while keeping full-vocabulary FP32 logit scratch memory bounded
+/// (`128 * 248_320 * size_of::<f32>() ~= 121 MiB`).
+pub const DEFAULT_EVAL_PPL_CHUNK_TOKENS: usize = 128;
+
+/// Teacher-forced negative log-likelihood and perplexity summary (`genie eval-ppl`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerplexityReport {
+    pub total_nll: f64,
+    pub token_count: usize,
+    pub mean_nll: f64,
+    pub perplexity: f64,
+}
+
+/// Compute exact FP64 negative log-likelihood `-log_softmax(row)[target]` for
+/// one vocabulary logit row, rejecting non-finite logits or out-of-range
+/// targets.
+fn row_nll_f64(row: &[f32], target: usize) -> Result<f64, Qwen4ModelError> {
+    if row.is_empty() {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "Qwen4Model::eval_ppl",
+            detail: "logit row must be non-empty".to_owned(),
+        });
+    }
+    if target >= row.len() {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "Qwen4Model::eval_ppl",
+            detail: format!("target token {target} >= vocab_size {}", row.len()),
+        });
+    }
+    let mut max_logit = f64::NEG_INFINITY;
+    for (idx, &val) in row.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::eval_ppl",
+                detail: format!("non-finite logit {val} at vocab index {idx}"),
+            });
+        }
+        let v = f64::from(val);
+        if v > max_logit {
+            max_logit = v;
+        }
+    }
+    let sum_exp: f64 = row
+        .iter()
+        .map(|&val| (f64::from(val) - max_logit).exp())
+        .sum();
+    let log_z = max_logit + sum_exp.ln();
+    let nll = -(f64::from(row[target]) - log_z);
+    if !nll.is_finite() {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "Qwen4Model::eval_ppl",
+            detail: format!("non-finite NLL {nll} for target token {target}"),
+        });
+    }
+    Ok(nll)
+}
+
+fn chunk_nll_sum_f64(
+    logits: &[f32],
+    targets: &[u32],
+    vocab_size: usize,
+) -> Result<f64, Qwen4ModelError> {
+    let expected =
+        targets
+            .len()
+            .checked_mul(vocab_size)
+            .ok_or_else(|| Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::eval_ppl",
+                detail: "targets.len() * vocab_size overflow".to_owned(),
+            })?;
+    if logits.len() != expected {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "Qwen4Model::eval_ppl",
+            detail: format!(
+                "expected {expected} logits ({} rows x {vocab_size} vocab), got {}",
+                targets.len(),
+                logits.len()
+            ),
+        });
+    }
+    let mut total = 0.0f64;
+    for (local_row, &target) in targets.iter().enumerate() {
+        let row = &logits[local_row * vocab_size..(local_row + 1) * vocab_size];
+        total += row_nll_f64(row, target as usize)?;
+    }
+    Ok(total)
+}
+
+fn perplexity_report_from_nll(
+    total_nll: f64,
+    token_count: usize,
+) -> Result<PerplexityReport, Qwen4ModelError> {
+    if token_count == 0 {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "Qwen4Model::eval_ppl",
+            detail: "token_count must be >= 1".to_owned(),
+        });
+    }
+    let mean_nll = total_nll / (token_count as f64);
+    let perplexity = mean_nll.exp();
+    if !total_nll.is_finite() || !mean_nll.is_finite() || !perplexity.is_finite() {
+        return Err(Qwen4ModelError::InvalidShape {
+            context: "Qwen4Model::eval_ppl",
+            detail: format!(
+                "non-finite perplexity summary: total_nll={total_nll}, mean_nll={mean_nll}, perplexity={perplexity}"
+            ),
+        });
+    }
+    Ok(PerplexityReport {
+        total_nll,
+        token_count,
+        mean_nll,
+        perplexity,
+    })
+}
+
 /// Return the deduplicated list of Metal kernels required by [`Qwen4Model`].
 pub fn required_qwen4_kernels(
     tier: HardwareTier,
@@ -6520,6 +6638,64 @@ impl Qwen4Model {
             false,
             StepPhase::FinalPrefillChunk,
         )
+    }
+
+    /// Teacher-forced negative log-likelihood and perplexity over `tokens`,
+    /// chunked at `chunk_tokens` (capped at [`DEFAULT_EVAL_PPL_CHUNK_TOKENS`])
+    /// for `genie eval-ppl`.
+    ///
+    /// Feeds `tokens[..tokens.len() - 1]` through [`Self::forward_prefill`] and
+    /// scores each target `tokens[pos + 1]` in exact FP64 log-softmax
+    /// accumulation.
+    pub fn eval_ppl(
+        &mut self,
+        tokens: &[u32],
+        chunk_tokens: usize,
+    ) -> Result<PerplexityReport, Qwen4ModelError> {
+        if tokens.len() < 2 {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::eval_ppl",
+                detail: format!("eval_ppl requires at least 2 tokens, got {}", tokens.len()),
+            });
+        }
+        if chunk_tokens == 0 {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::eval_ppl",
+                detail: "chunk_tokens must be >= 1".to_owned(),
+            });
+        }
+        let input_len = tokens.len() - 1;
+        let text = &self.config.text;
+        let vocab_size = text.vocab_size;
+        if input_len > text.max_position_embeddings {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::eval_ppl",
+                detail: format!(
+                    "input length ({input_len}) exceeds max_position_embeddings ({})",
+                    text.max_position_embeddings
+                ),
+            });
+        }
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if (tok as usize) >= vocab_size {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::eval_ppl",
+                    detail: format!("tokens[{idx}] = {tok} >= vocab_size {vocab_size}"),
+                });
+            }
+        }
+
+        let step = chunk_tokens.min(DEFAULT_EVAL_PPL_CHUNK_TOKENS);
+        let mut session = self.create_session(input_len)?;
+        let mut total_nll = 0.0f64;
+        let mut cursor = 0usize;
+        while cursor < input_len {
+            let end = (cursor + step).min(input_len);
+            let logits = self.forward_prefill(&mut session, &tokens[cursor..end], None, None)?;
+            total_nll += chunk_nll_sum_f64(&logits, &tokens[cursor + 1..end + 1], vocab_size)?;
+            cursor = end;
+        }
+        perplexity_report_from_nll(total_nll, input_len)
     }
 
     /// Like [`Self::forward_prefill`], projecting `lm_head` only for the final
@@ -25591,6 +25767,111 @@ mod tests {
                 }
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_ppl_nll_helpers_compute_exact_fp64_and_reject_non_finite_logits() {
+        // Uniform logits over V = 4 -> exact NLL = ln(4), perplexity = 4.0.
+        let uniform = [1.5f32, 1.5, 1.5, 1.5];
+        let nll_uniform = row_nll_f64(&uniform, 2).expect("uniform row");
+        assert!(
+            (nll_uniform - 4.0f64.ln()).abs() < 1e-12,
+            "uniform nll mismatch: got {nll_uniform}, expected {}",
+            4.0f64.ln()
+        );
+
+        // Large-magnitude logits verify log-sum-exp shift stability in FP64.
+        let shifted = [1000.0f32, 1001.0, 999.0];
+        let expected_shifted = {
+            let z = (-1.0f64).exp() + 1.0 + (-2.0f64).exp();
+            (1001.0 + z.ln()) - 1000.0
+        };
+        let nll_shifted = row_nll_f64(&shifted, 0).expect("shifted row");
+        assert!(
+            (nll_shifted - expected_shifted).abs() < 1e-12,
+            "shifted nll mismatch: got {nll_shifted}, expected {expected_shifted}"
+        );
+
+        // Multi-row chunk accumulation and perplexity report summary.
+        let chunk_logits = [
+            0.0f32, 1.0, 2.0, // target 2
+            -2.0, 0.5, 0.5, // target 1
+        ];
+        let targets = [2u32, 1u32];
+        let total = chunk_nll_sum_f64(&chunk_logits, &targets, 3).expect("chunk nll");
+        let expected_row0 = (2.0 + ((-2.0f64).exp() + (-1.0f64).exp() + 1.0).ln()) - 2.0;
+        let expected_row1 = (0.5 + ((-2.5f64).exp() + 1.0 + 1.0).ln()) - 0.5;
+        let expected_total = expected_row0 + expected_row1;
+        assert!(
+            (total - expected_total).abs() < 1e-12,
+            "chunk total mismatch: got {total}, expected {expected_total}"
+        );
+        let report = perplexity_report_from_nll(total, targets.len()).expect("report");
+        assert_eq!(report.token_count, 2);
+        assert!((report.total_nll - expected_total).abs() < 1e-12);
+        assert!((report.mean_nll - expected_total / 2.0).abs() < 1e-12);
+        assert!((report.perplexity - (expected_total / 2.0).exp()).abs() < 1e-12);
+
+        // Non-finite logits (NaN, +inf, -inf) must be rejected explicitly.
+        assert!(row_nll_f64(&[0.0, f32::NAN, 1.0], 0).is_err());
+        assert!(row_nll_f64(&[0.0, f32::INFINITY, 1.0], 0).is_err());
+        assert!(row_nll_f64(&[0.0, f32::NEG_INFINITY, 1.0], 0).is_err());
+
+        // Out-of-range target and empty rows must be rejected explicitly.
+        assert!(row_nll_f64(&[0.0, 1.0], 2).is_err());
+        assert!(row_nll_f64(&[], 0).is_err());
+        assert!(chunk_nll_sum_f64(&[0.0, 1.0], &[0], 3).is_err());
+        assert!(perplexity_report_from_nll(0.0, 0).is_err());
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn eval_ppl_validates_inputs_and_matches_chunked_teacher_forced_nll() {
+        let dir = write_test_q4g64_checkpoint("eval_ppl_parity", 2, 4, 2, false, false);
+        let mut model = Qwen4Model::open(
+            &dir,
+            Qwen4RuntimeOptions::default()
+                .with_load_vision(false)
+                .with_expert_residency(ExpertResidencyPolicy::ForceResident),
+        )
+        .expect("open tiny Qwen4Model");
+
+        // Reject < 2 tokens, chunk_tokens == 0, and out-of-vocab targets cleanly.
+        assert!(model.eval_ppl(&[], 4).is_err());
+        assert!(model.eval_ppl(&[3], 4).is_err());
+        assert!(model.eval_ppl(&[3, 7], 0).is_err());
+        let oob = model.config().text.vocab_size as u32;
+        assert!(model.eval_ppl(&[3, oob], 4).is_err());
+
+        // Multi-chunk vs single-chunk parity and exact agreement with manual forward_prefill.
+        let tokens = [3u32, 7, 11, 15, 2, 9, 5];
+        let ppl_full = model.eval_ppl(&tokens, 16).expect("eval_ppl single chunk");
+        let ppl_chunk2 = model.eval_ppl(&tokens, 2).expect("eval_ppl chunk=2");
+        assert_eq!(ppl_full.token_count, tokens.len() - 1);
+        assert_eq!(ppl_chunk2.token_count, tokens.len() - 1);
+        assert!(ppl_full.perplexity.is_finite() && ppl_full.perplexity > 0.0);
+
+        let mut sess = model.create_session(tokens.len() - 1).expect("session");
+        let manual_logits = model
+            .forward_prefill(&mut sess, &tokens[..tokens.len() - 1], None, None)
+            .expect("manual forward_prefill");
+        let vocab = model.config().text.vocab_size;
+        let expected_nll =
+            chunk_nll_sum_f64(&manual_logits, &tokens[1..], vocab).expect("manual nll");
+        assert!(
+            (ppl_full.total_nll - expected_nll).abs() < 1e-10,
+            "single-chunk eval_ppl total_nll {} != manual {}",
+            ppl_full.total_nll,
+            expected_nll
+        );
+        assert!(
+            (ppl_full.mean_nll - ppl_chunk2.mean_nll).abs() < 1e-2,
+            "chunk=2 mean_nll drifted: full={} chunk2={}",
+            ppl_full.mean_nll,
+            ppl_chunk2.mean_nll
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
