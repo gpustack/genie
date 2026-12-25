@@ -946,26 +946,102 @@ GGML_MOE_INLINE void run_ggml_moe_gemv_gate_up(
                 u_acc[t] = 0.0f;
             }
 
-            for (uint oct = lane_id; oct < total_octets; oct += 32u) {
-                const uint sb = oct >> 5u;
-                const uint k_oct = oct & 31u;
-                const ulong sb_off = ulong(sb * BLOCK_BYTES);
-                float g8[8];
-                float u8[8];
-                decode_ggml_octet_f32<FORMAT>(gate_row + sb_off, k_oct, g8);
-                decode_ggml_octet_f32<FORMAT>(up_row + sb_off, k_oct, u8);
-                const ulong k_off = ulong(oct << 3u);
-                #pragma unroll
-                for (uint t = 0u; t < 8u; ++t) {
-                    if (t < cnt) {
+            if (FORMAT == GGML_FMT_IQ1_S) {
+                const uint total_blk32 = p.hidden_size >> 5u;
+                for (uint blk32 = lane_id; blk32 < total_blk32; blk32 += 32u) {
+                    const uint sb = blk32 >> 3u;
+                    const uint ib32 = blk32 & 7u;
+                    const ulong sb_off = ulong(sb * BLOCK_BYTES);
+                    device const uchar* g_sb = gate_row + sb_off;
+                    device const uchar* u_sb = up_row + sb_off;
+
+                    const float gd = float(*(device const half*)g_sb);
+                    const uint gqh = uint(((device const ushort*)(g_sb + 34u))[ib32]);
+                    const float gdl = gd * float(2u * ((gqh >> 12u) & 7u) + 1u);
+                    const float gdelta = ((gqh & 0x8000u) != 0u) ? -1.125f : -0.875f;
+                    device const uchar* gqs = g_sb + 2u + 4u * ib32;
+                    const uint gp0 = uint(GGML_IQ1S_GRID_2BIT[uint(gqs[0]) | (((gqh >> 0u) & 7u) << 8u)]);
+                    const uint gp1 = uint(GGML_IQ1S_GRID_2BIT[uint(gqs[1]) | (((gqh >> 3u) & 7u) << 8u)]);
+                    const uint gp2 = uint(GGML_IQ1S_GRID_2BIT[uint(gqs[2]) | (((gqh >> 6u) & 7u) << 8u)]);
+                    const uint gp3 = uint(GGML_IQ1S_GRID_2BIT[uint(gqs[3]) | (((gqh >> 9u) & 7u) << 8u)]);
+
+                    const float ud = float(*(device const half*)u_sb);
+                    const uint uqh = uint(((device const ushort*)(u_sb + 34u))[ib32]);
+                    const float udl = ud * float(2u * ((uqh >> 12u) & 7u) + 1u);
+                    const float udelta = ((uqh & 0x8000u) != 0u) ? -1.125f : -0.875f;
+                    device const uchar* uqs = u_sb + 2u + 4u * ib32;
+                    const uint up0 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[0]) | (((uqh >> 0u) & 7u) << 8u)]);
+                    const uint up1 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[1]) | (((uqh >> 3u) & 7u) << 8u)]);
+                    const uint up2 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[2]) | (((uqh >> 6u) & 7u) << 8u)]);
+                    const uint up3 = uint(GGML_IQ1S_GRID_2BIT[uint(uqs[3]) | (((uqh >> 9u) & 7u) << 8u)]);
+
+                    const ulong k_off = ulong(blk32 << 5u);
+                    #pragma unroll
+                    for (uint t = 0u; t < 8u; ++t) {
+                        if (t >= cnt) {
+                            break;
+                        }
                         device const float4* x4 =
                             (device const float4*)(x + ulong(tids[t]) * ulong(p.hidden_size) + k_off);
-                        const float4 xv0 = x4[0];
-                        const float4 xv1 = x4[1];
-                        g_acc[t] += g8[0] * xv0.x + g8[1] * xv0.y + g8[2] * xv0.z + g8[3] * xv0.w
-                                  + g8[4] * xv1.x + g8[5] * xv1.y + g8[6] * xv1.z + g8[7] * xv1.w;
-                        u_acc[t] += u8[0] * xv0.x + u8[1] * xv0.y + u8[2] * xv0.z + u8[3] * xv0.w
-                                  + u8[4] * xv1.x + u8[5] * xv1.y + u8[6] * xv1.z + u8[7] * xv1.w;
+                        float4 xv[8];
+                        float4 s4 = float4(0.0f);
+                        #pragma unroll
+                        for (uint j = 0u; j < 8u; ++j) {
+                            xv[j] = x4[j];
+                            s4 += xv[j];
+                        }
+                        const float sum_x32 = (s4.x + s4.y) + (s4.z + s4.w);
+
+                        float gdot = gdelta * sum_x32;
+                        float udot = udelta * sum_x32;
+                        #define IQ1S_OCT_DOT2(GP, UP, A, B) \
+                            gdot = fma(float((GP >> 0u) & 3u), A.x, gdot); \
+                            udot = fma(float((UP >> 0u) & 3u), A.x, udot); \
+                            gdot = fma(float((GP >> 2u) & 3u), A.y, gdot); \
+                            udot = fma(float((UP >> 2u) & 3u), A.y, udot); \
+                            gdot = fma(float((GP >> 4u) & 3u), A.z, gdot); \
+                            udot = fma(float((UP >> 4u) & 3u), A.z, udot); \
+                            gdot = fma(float((GP >> 6u) & 3u), A.w, gdot); \
+                            udot = fma(float((UP >> 6u) & 3u), A.w, udot); \
+                            gdot = fma(float((GP >> 8u) & 3u), B.x, gdot); \
+                            udot = fma(float((UP >> 8u) & 3u), B.x, udot); \
+                            gdot = fma(float((GP >> 10u) & 3u), B.y, gdot); \
+                            udot = fma(float((UP >> 10u) & 3u), B.y, udot); \
+                            gdot = fma(float((GP >> 12u) & 3u), B.z, gdot); \
+                            udot = fma(float((UP >> 12u) & 3u), B.z, udot); \
+                            gdot = fma(float((GP >> 14u) & 3u), B.w, gdot); \
+                            udot = fma(float((UP >> 14u) & 3u), B.w, udot);
+                        IQ1S_OCT_DOT2(gp0, up0, xv[0], xv[1])
+                        IQ1S_OCT_DOT2(gp1, up1, xv[2], xv[3])
+                        IQ1S_OCT_DOT2(gp2, up2, xv[4], xv[5])
+                        IQ1S_OCT_DOT2(gp3, up3, xv[6], xv[7])
+                        #undef IQ1S_OCT_DOT2
+                        g_acc[t] = fma(gdl, gdot, g_acc[t]);
+                        u_acc[t] = fma(udl, udot, u_acc[t]);
+                    }
+                }
+            } else {
+                for (uint oct = lane_id; oct < total_octets; oct += 32u) {
+                    const uint sb = oct >> 5u;
+                    const uint k_oct = oct & 31u;
+                    const ulong sb_off = ulong(sb * BLOCK_BYTES);
+                    float g8[8];
+                    float u8[8];
+                    decode_ggml_octet_f32<FORMAT>(gate_row + sb_off, k_oct, g8);
+                    decode_ggml_octet_f32<FORMAT>(up_row + sb_off, k_oct, u8);
+                    const ulong k_off = ulong(oct << 3u);
+                    #pragma unroll
+                    for (uint t = 0u; t < 8u; ++t) {
+                        if (t < cnt) {
+                            device const float4* x4 =
+                                (device const float4*)(x + ulong(tids[t]) * ulong(p.hidden_size) + k_off);
+                            const float4 xv0 = x4[0];
+                            const float4 xv1 = x4[1];
+                            g_acc[t] += g8[0] * xv0.x + g8[1] * xv0.y + g8[2] * xv0.z + g8[3] * xv0.w
+                                      + g8[4] * xv1.x + g8[5] * xv1.y + g8[6] * xv1.z + g8[7] * xv1.w;
+                            u_acc[t] += u8[0] * xv0.x + u8[1] * xv0.y + u8[2] * xv0.z + u8[3] * xv0.w
+                                      + u8[4] * xv1.x + u8[5] * xv1.y + u8[6] * xv1.z + u8[7] * xv1.w;
+                        }
                     }
                 }
             }
@@ -1089,23 +1165,77 @@ GGML_MOE_INLINE void run_ggml_moe_gemv_down(
                 acc[t] = 0.0f;
             }
 
-            for (uint oct = lane_id; oct < total_octets; oct += 32u) {
-                const uint sb = oct >> 5u;
-                const uint k_oct = oct & 31u;
-                float w8[8];
-                decode_ggml_octet_f32<FORMAT>(w_row + ulong(sb * BLOCK_BYTES), k_oct, w8);
-                const ulong k_off = ulong(oct << 3u);
-                #pragma unroll
-                for (uint t = 0u; t < 8u; ++t) {
-                    if (t < cnt) {
+            if (FORMAT == GGML_FMT_IQ1_S) {
+                const uint total_blk32 = p.intermediate_size >> 5u;
+                for (uint blk32 = lane_id; blk32 < total_blk32; blk32 += 32u) {
+                    const uint sb = blk32 >> 3u;
+                    const uint ib32 = blk32 & 7u;
+                    device const uchar* w_sb = w_row + ulong(sb * BLOCK_BYTES);
+                    const float wd = float(*(device const half*)w_sb);
+                    const uint wqh = uint(((device const ushort*)(w_sb + 34u))[ib32]);
+                    const float wdl = wd * float(2u * ((wqh >> 12u) & 7u) + 1u);
+                    const float wdelta = ((wqh & 0x8000u) != 0u) ? -1.125f : -0.875f;
+                    device const uchar* wqs = w_sb + 2u + 4u * ib32;
+                    const uint wp0 = uint(GGML_IQ1S_GRID_2BIT[uint(wqs[0]) | (((wqh >> 0u) & 7u) << 8u)]);
+                    const uint wp1 = uint(GGML_IQ1S_GRID_2BIT[uint(wqs[1]) | (((wqh >> 3u) & 7u) << 8u)]);
+                    const uint wp2 = uint(GGML_IQ1S_GRID_2BIT[uint(wqs[2]) | (((wqh >> 6u) & 7u) << 8u)]);
+                    const uint wp3 = uint(GGML_IQ1S_GRID_2BIT[uint(wqs[3]) | (((wqh >> 9u) & 7u) << 8u)]);
+
+                    const ulong k_off = ulong(blk32 << 5u);
+                    #pragma unroll
+                    for (uint t = 0u; t < 8u; ++t) {
+                        if (t >= cnt) {
+                            break;
+                        }
                         device const float4* in4 = (device const float4*)(
                             inter_in + ulong(tok_start + tok_off + t) * ulong(p.intermediate_size)
                             + k_off
                         );
-                        const float4 iv0 = in4[0];
-                        const float4 iv1 = in4[1];
-                        acc[t] += w8[0] * iv0.x + w8[1] * iv0.y + w8[2] * iv0.z + w8[3] * iv0.w
-                                + w8[4] * iv1.x + w8[5] * iv1.y + w8[6] * iv1.z + w8[7] * iv1.w;
+                        float4 iv[8];
+                        float4 s4 = float4(0.0f);
+                        #pragma unroll
+                        for (uint j = 0u; j < 8u; ++j) {
+                            iv[j] = in4[j];
+                            s4 += iv[j];
+                        }
+                        const float sum_i32 = (s4.x + s4.y) + (s4.z + s4.w);
+                        float dot = wdelta * sum_i32;
+                        #define IQ1S_OCT_DOT_D(P, A, B) \
+                            dot = fma(float((P >> 0u) & 3u), A.x, dot); \
+                            dot = fma(float((P >> 2u) & 3u), A.y, dot); \
+                            dot = fma(float((P >> 4u) & 3u), A.z, dot); \
+                            dot = fma(float((P >> 6u) & 3u), A.w, dot); \
+                            dot = fma(float((P >> 8u) & 3u), B.x, dot); \
+                            dot = fma(float((P >> 10u) & 3u), B.y, dot); \
+                            dot = fma(float((P >> 12u) & 3u), B.z, dot); \
+                            dot = fma(float((P >> 14u) & 3u), B.w, dot);
+                        IQ1S_OCT_DOT_D(wp0, iv[0], iv[1])
+                        IQ1S_OCT_DOT_D(wp1, iv[2], iv[3])
+                        IQ1S_OCT_DOT_D(wp2, iv[4], iv[5])
+                        IQ1S_OCT_DOT_D(wp3, iv[6], iv[7])
+                        #undef IQ1S_OCT_DOT_D
+                        acc[t] = fma(wdl, dot, acc[t]);
+                    }
+                }
+            } else {
+                for (uint oct = lane_id; oct < total_octets; oct += 32u) {
+                    const uint sb = oct >> 5u;
+                    const uint k_oct = oct & 31u;
+                    float w8[8];
+                    decode_ggml_octet_f32<FORMAT>(w_row + ulong(sb * BLOCK_BYTES), k_oct, w8);
+                    const ulong k_off = ulong(oct << 3u);
+                    #pragma unroll
+                    for (uint t = 0u; t < 8u; ++t) {
+                        if (t < cnt) {
+                            device const float4* in4 = (device const float4*)(
+                                inter_in + ulong(tok_start + tok_off + t) * ulong(p.intermediate_size)
+                                + k_off
+                            );
+                            const float4 iv0 = in4[0];
+                            const float4 iv1 = in4[1];
+                            acc[t] += w8[0] * iv0.x + w8[1] * iv0.y + w8[2] * iv0.z + w8[3] * iv0.w
+                                    + w8[4] * iv1.x + w8[5] * iv1.y + w8[6] * iv1.z + w8[7] * iv1.w;
+                        }
                     }
                 }
             }

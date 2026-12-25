@@ -30,8 +30,8 @@ use deepseek_v4_flash::{
     DeepSeekV4FlashConfig, DeepSeekV4FlashModel, DeepSeekV4FlashState, DeepSeekV4FlashWeights,
     DeepSeekV4LogitMode, DeepSeekV4ModelError, DeepSeekV4OpenOptions, DeepSeekV4PrefixSnapshot,
     EncodePromptOptions, EngramPrefetchTicket, ReasoningEffort, ToolDefinition, ARCHITECTURE,
-    DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS, DEFAULT_SWA_CHUNK_HEADROOM,
-    EOS_TOKEN, THINK_END_TOKEN, THINK_START_TOKEN,
+    ASSISTANT_TOKEN, DEFAULT_ENGRAM_CACHE_BYTES, DEFAULT_ENGRAM_PREAD_THREADS,
+    DEFAULT_SWA_CHUNK_HEADROOM, EOS_TOKEN, THINK_END_TOKEN, THINK_START_TOKEN,
 };
 use serde_json::Value as JsonValue;
 
@@ -1721,6 +1721,7 @@ impl Drop for DeepSeekV4PrefixCache {
 fn plan_deepseek_v4_checkpoint_depths(
     prompt_tokens: &[u32],
     turn_end_id: Option<u32>,
+    assistant_turn_id: Option<u32>,
     restored: usize,
     page_size: usize,
 ) -> Vec<usize> {
@@ -1734,16 +1735,31 @@ fn plan_deepseek_v4_checkpoint_depths(
     }
 
     let min_gap = MIN_TURN_CHECKPOINT_GAP_TOKENS.max(page);
+
+    // Locate a trailing `<｜Assistant｜>` generation header closing the user
+    // turn. Capturing `assistant_idx - 1` (1-token BPE-merge margin) ensures
+    // single-turn tail-appended prompts (`prompt + "\nFollow-up..."`) reuse
+    // ~100% of the prompt instead of falling back to the prior 512-token stride.
+    let tail_window_start = prompt_tokens.len().saturating_sub(16);
+    let stable_tail = assistant_turn_id.and_then(|asst_tok| {
+        prompt_tokens[tail_window_start..]
+            .iter()
+            .rposition(|&tok| tok == asst_tok)
+            .map(|rel| (tail_window_start + rel).saturating_sub(1))
+            .filter(|&d| d >= min_gap && d > restored && d < final_depth)
+    });
+
+    let scan_limit = stable_tail.unwrap_or(final_depth);
     let mut candidates = Vec::new();
     if let Some(end_tok) = turn_end_id {
-        for (idx, &tok) in prompt_tokens[..final_depth].iter().enumerate() {
+        for (idx, &tok) in prompt_tokens[..scan_limit].iter().enumerate() {
             if tok == end_tok {
                 let depth = idx + 1;
                 let prev = candidates.last().copied().unwrap_or(restored);
                 if depth > restored
-                    && depth < final_depth
+                    && depth < scan_limit
                     && depth.saturating_sub(prev) >= min_gap
-                    && final_depth.saturating_sub(depth) >= min_gap
+                    && scan_limit.saturating_sub(depth) >= min_gap
                 {
                     candidates.push(depth);
                 }
@@ -1755,9 +1771,9 @@ fn plan_deepseek_v4_checkpoint_depths(
         .max(1)
         .saturating_mul(page);
     let last_boundary = candidates.last().copied().unwrap_or(restored);
-    if final_depth.saturating_sub(last_boundary) > aligned_stride {
+    if scan_limit.saturating_sub(last_boundary) > aligned_stride {
         let mut depth = ((last_boundary / aligned_stride) + 1).saturating_mul(aligned_stride);
-        while depth < final_depth && final_depth.saturating_sub(depth) >= min_gap {
+        while depth < scan_limit && scan_limit.saturating_sub(depth) >= min_gap {
             if depth > last_boundary && candidates.last() != Some(&depth) {
                 candidates.push(depth);
             }
@@ -1777,6 +1793,9 @@ fn plan_deepseek_v4_checkpoint_depths(
         selected.extend_from_slice(&candidates[tail_start..]);
         selected
     };
+    if let Some(tail) = stable_tail {
+        depths.push(tail);
+    }
     depths.push(final_depth);
     depths.sort_unstable();
     depths.dedup();
@@ -2196,6 +2215,7 @@ pub(crate) struct DeepSeekV4FlashResident {
     eos: BTreeSet<u32>,
     mask_eos_on_ignore_eos: bool,
     turn_end_id: Option<u32>,
+    assistant_turn_id: Option<u32>,
     thinking_boundary: Option<ThinkingBoundary>,
     startup_overrides: SamplingOverrides,
     info: EngineInfo,
@@ -2304,6 +2324,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
     if let Some(id) = turn_end_id {
         eos.insert(id);
     }
+    let assistant_turn_id = tok.token_id(ASSISTANT_TOKEN);
 
     let open_think_id = tok.token_id(THINK_START_TOKEN);
     let close_think_id = tok.token_id(THINK_END_TOKEN);
@@ -2453,6 +2474,7 @@ pub(crate) fn load_deepseek_v4_flash_resident(
         eos,
         mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
         turn_end_id,
+        assistant_turn_id,
         thinking_boundary,
         startup_overrides: config.overrides.clone(),
         info,
@@ -2577,6 +2599,7 @@ impl DeepSeekV4FlashResident {
             checkpoint_depths = plan_deepseek_v4_checkpoint_depths(
                 &prompt_tokens,
                 self.turn_end_id,
+                self.assistant_turn_id,
                 cached_tokens,
                 page_size,
             );
@@ -3546,6 +3569,38 @@ mod tests {
         let snap_d1_dup = make_dummy_prefix_snapshot(d1, 4096, 0x33);
         assert!(cache.insert_hot_only(base_chain[..d1].to_vec(), snap_d1_dup, now));
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn plan_deepseek_v4_checkpoint_depths_emits_stable_tail_before_assistant_header() {
+        let eos_id = 1u32;
+        let asst_id = 2u32;
+        let think_id = 3u32;
+
+        // Long single-turn prompt ending with `<｜Assistant｜><think>`:
+        // stable tail must land at `assistant_idx - 1` so tail-appended
+        // user follow-ups reuse ~100% of the prompt instead of falling back
+        // to the prior 512-token stride.
+        let mut long_prompt: Vec<u32> = (100..3098u32).collect();
+        let asst_idx = long_prompt.len();
+        long_prompt.push(asst_id);
+        long_prompt.push(think_id);
+        let depths =
+            plan_deepseek_v4_checkpoint_depths(&long_prompt, Some(eos_id), Some(asst_id), 0, 32);
+        assert!(
+            depths.contains(&(asst_idx - 1)),
+            "expected stable_tail {} before assistant header, got {depths:?}",
+            asst_idx - 1
+        );
+        assert_eq!(depths.last(), Some(&(long_prompt.len() - 1)));
+
+        // Short prompt (< 64 tokens): skips stable_tail so single-chunk decode stays unsplit.
+        let mut short_prompt: Vec<u32> = (100..130u32).collect();
+        short_prompt.push(asst_id);
+        short_prompt.push(think_id);
+        let short_depths =
+            plan_deepseek_v4_checkpoint_depths(&short_prompt, Some(eos_id), Some(asst_id), 0, 32);
+        assert_eq!(short_depths, vec![short_prompt.len() - 1]);
     }
 
     #[test]

@@ -799,6 +799,8 @@ impl KernelFamily {
             | "ggml_q5_k_dequant_f16_tiled"
             | "ggml_q8_0_f32_gemv_r1"
             | "ggml_q5_k_f32_gemv_r1"
+            | "ggml_q8_0_f32_gemv_r4"
+            | "ggml_q5_k_f32_gemv_r4"
             | "ggml_q8_0_f16_skinny_r8"
             | "ggml_q5_k_f16_skinny_r8"
             | "ggml_q8_0_f16_matmul_m64"

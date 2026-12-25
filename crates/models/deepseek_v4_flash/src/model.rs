@@ -24,7 +24,7 @@ use metal::nn::dsa::{
 };
 use metal::nn::ggml_linear::{
     encode_ggml_embed_gather, encode_ggml_f32_to_f16, encode_ggml_linear,
-    encode_ggml_q5_k_grouped_gemv_r1, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
+    encode_ggml_q5_k_grouped_gemv, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
     GgmlWeightFormat, GGML_MAX_PANEL_BYTES,
 };
 use metal::nn::ihc_engram::{
@@ -2436,16 +2436,17 @@ impl DeepSeekV4FlashModel {
                 byte_offset,
                 ..
             } => {
-                // Single-token Q5_K grouped projection: launch all `num_groups` along
-                // `grid.z` in 1 dispatch with zero transposes (saves 360 dispatches/token).
-                if tokens == 1 && *format == GgmlWeightFormat::Q5K {
+                // Small-batch (`1 <= tokens <= 4`) Q5_K grouped projection: launch all
+                // `num_groups` along `grid.z` in 1 dispatch with zero transposes and
+                // 1.0x weight reuse across concurrent decode lanes.
+                if tokens <= 4 && *format == GgmlWeightFormat::Q5K {
                     let w_all = GgmlWeight::new(
                         *format,
                         &self.weights.shard_buffers[*shard_index],
                         *byte_offset,
                     );
-                    return encode_ggml_q5_k_grouped_gemv_r1(
-                        enc, num_groups, group_out, group_in, x_tgd, w_all, out_tgd,
+                    return encode_ggml_q5_k_grouped_gemv(
+                        enc, tokens, num_groups, group_out, group_in, x_tgd, w_all, out_tgd,
                     );
                 }
                 let (src_grouped, dst_grouped) = if tokens == 1 {

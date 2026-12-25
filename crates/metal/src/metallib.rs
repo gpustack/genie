@@ -1252,6 +1252,8 @@ pub const GGML_LINEAR_KERNEL_STEM: &str = "nn_ggml_linear";
 pub const GGML_LINEAR_KERNELS: &[&str] = &[
     "ggml_q8_0_f32_gemv_r1",
     "ggml_q5_k_f32_gemv_r1",
+    "ggml_q8_0_f32_gemv_r4",
+    "ggml_q5_k_f32_gemv_r4",
     "ggml_q8_0_f16_skinny_r8",
     "ggml_q5_k_f16_skinny_r8",
     "ggml_q8_0_f16_matmul_m64",

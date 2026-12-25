@@ -450,11 +450,19 @@ fn ggml_q8_0_and_q5_k_all_regimes_unaligned_and_mod4_eq_2_parity() {
         ),
         (
             GgmlWeightFormat::Q8_0,
+            2,
+            130,
+            288,
+            1026,
+            GgmlLinearBackend::Q8_0GemvR4,
+        ),
+        (
+            GgmlWeightFormat::Q8_0,
             4,
             24,
             288,
             1026,
-            GgmlLinearBackend::Q8_0SkinnyR8,
+            GgmlLinearBackend::Q8_0GemvR4,
         ),
         (
             GgmlWeightFormat::Q8_0,
@@ -515,11 +523,19 @@ fn ggml_q8_0_and_q5_k_all_regimes_unaligned_and_mod4_eq_2_parity() {
         ),
         (
             GgmlWeightFormat::Q5K,
+            2,
+            130,
+            512,
+            514,
+            GgmlLinearBackend::Q5KGemvR4,
+        ),
+        (
+            GgmlWeightFormat::Q5K,
             4,
             24,
             512,
             514,
-            GgmlLinearBackend::Q5KSkinnyR8,
+            GgmlLinearBackend::Q5KGemvR4,
         ),
         (
             GgmlWeightFormat::Q5K,
@@ -618,7 +634,7 @@ fn ggml_q8_0_and_q5_k_all_regimes_unaligned_and_mod4_eq_2_parity() {
 
         let check_rows = sample_indices(m, &[0, 1, 7, 8, 63, 64, 319, 320]);
         let check_cols = sample_indices(n, &[0, 1, 15, 16, 63, 64, 127, 128, 129]);
-        let f16_path = m >= 2;
+        let f16_path = m >= 5;
 
         for &c in &check_cols {
             let w_row = dequant_row_f64(format, &raw_w, byte_offset, c, k);
@@ -937,10 +953,10 @@ fn ggml_negative_control_perturbation_and_invalid_inputs_rejected() {
         GgmlLinearScratch::default(),
     )
     .is_err());
-    // Missing x_half for rows >= 2 rejected.
+    // Missing x_half for rows >= 5 rejected.
     assert!(encode_ggml_linear(
         &enc,
-        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, 4, 8, 32).unwrap(),
+        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, 5, 8, 32).unwrap(),
         &dummy_x,
         GgmlWeight::new(GgmlWeightFormat::Q8_0, &dummy_w, 0),
         &dummy_out,
@@ -1023,4 +1039,65 @@ fn ggml_even_out_features_rejects_4_byte_only_out_slice_and_allows_odd() {
     assert_eq!(backend_odd, GgmlLinearBackend::Q8_0MatmulM64);
 
     enc.finish().unwrap();
+}
+
+#[test]
+fn ggml_q5_k_grouped_gemv_r1_and_r4_parity() {
+    use metal::nn::encode_ggml_q5_k_grouped_gemv;
+
+    let dev = open_ggml_device();
+    let num_groups = 8usize;
+    let in_features = 512usize;
+    let out_features = 130usize;
+    let byte_offset = 514usize;
+    let raw_w = build_q5_k_bytes(num_groups * out_features, in_features, byte_offset, 0x9911);
+    let w_buf = dev.buffer_from_bytes(&raw_w).unwrap();
+
+    for &rows in &[1usize, 2usize, 3usize, 4usize] {
+        let x_f32 = build_x_f32(rows * num_groups, in_features, 0x7700 + rows as u64);
+        let x_buf = buffer_from_f32_slice(&dev, &x_f32);
+        let out_buf = dev
+            .buffer(rows * num_groups * out_features * size_of::<f32>())
+            .unwrap();
+
+        let enc = dev.encode().unwrap();
+        encode_ggml_q5_k_grouped_gemv(
+            &enc,
+            rows,
+            num_groups,
+            out_features,
+            in_features,
+            &x_buf,
+            GgmlWeight::new(GgmlWeightFormat::Q5K, &w_buf, byte_offset as u64),
+            &out_buf,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got = out_buf.read_f32().unwrap();
+        assert!(got.iter().all(|v| v.is_finite()));
+        for g in [0usize, 3, num_groups - 1] {
+            for c in [0usize, 1, 15, 16, out_features - 1] {
+                let w_row = dequant_row_f64(
+                    GgmlWeightFormat::Q5K,
+                    &raw_w,
+                    byte_offset,
+                    g * out_features + c,
+                    in_features,
+                );
+                for r in 0..rows {
+                    let io_row = r * num_groups + g;
+                    assert_close_dot(
+                        &format!("grouped Q5K rows={rows} g={g}"),
+                        r,
+                        c,
+                        got[io_row * out_features + c] as f64,
+                        &x_f32[io_row * in_features..(io_row + 1) * in_features],
+                        &w_row,
+                        false,
+                    );
+                }
+            }
+        }
+    }
 }

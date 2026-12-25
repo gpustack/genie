@@ -259,16 +259,17 @@ pub use gated_hc::{
 };
 pub use ggml_linear::{
     encode_ggml_dequant_f16_panel, encode_ggml_embed_gather, encode_ggml_f32_to_f16,
-    encode_ggml_linear, encode_ggml_linear_f16, ggml_panel_cols, GgmlDequantParams,
-    GgmlEmbedParams, GgmlLinearBackend, GgmlLinearParams, GgmlLinearScratch, GgmlLinearShape,
-    GgmlWeight, GgmlWeightFormat, GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM,
-    GGML_LINEAR_KERNELS, GGML_LINEAR_KERNEL_STEM, GGML_MAX_PANEL_BYTES, GGML_MAX_PANEL_COLS,
-    GGML_Q5_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_ELEMS, GGML_Q5_K_DEQUANT_F16_TILED_KERNEL,
-    GGML_Q5_K_EMBED_GATHER_F32_KERNEL, GGML_Q5_K_F16_MATMUL_M64_KERNEL,
-    GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL, GGML_Q8_0_BLOCK_BYTES,
-    GGML_Q8_0_BLOCK_ELEMS, GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
+    encode_ggml_linear, encode_ggml_linear_f16, encode_ggml_q5_k_grouped_gemv,
+    encode_ggml_q5_k_grouped_gemv_r1, ggml_panel_cols, GgmlDequantParams, GgmlEmbedParams,
+    GgmlLinearBackend, GgmlLinearParams, GgmlLinearScratch, GgmlLinearShape, GgmlWeight,
+    GgmlWeightFormat, GGML_DEQUANT_KERNELS, GGML_DEQUANT_KERNEL_STEM, GGML_LINEAR_KERNELS,
+    GGML_LINEAR_KERNEL_STEM, GGML_MAX_PANEL_BYTES, GGML_MAX_PANEL_COLS, GGML_Q5_K_BLOCK_BYTES,
+    GGML_Q5_K_BLOCK_ELEMS, GGML_Q5_K_DEQUANT_F16_TILED_KERNEL, GGML_Q5_K_EMBED_GATHER_F32_KERNEL,
+    GGML_Q5_K_F16_MATMUL_M64_KERNEL, GGML_Q5_K_F16_SKINNY_R8_KERNEL, GGML_Q5_K_F32_GEMV_R1_KERNEL,
+    GGML_Q5_K_F32_GEMV_R4_KERNEL, GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_ELEMS,
+    GGML_Q8_0_DEQUANT_F16_TILED_KERNEL, GGML_Q8_0_EMBED_GATHER_F32_KERNEL,
     GGML_Q8_0_F16_MATMUL_M64_KERNEL, GGML_Q8_0_F16_SKINNY_R8_KERNEL, GGML_Q8_0_F32_GEMV_R1_KERNEL,
-    GGML_TILED_DEQUANT_MIN_ROWS, GGML_TILE_COLS,
+    GGML_Q8_0_F32_GEMV_R4_KERNEL, GGML_TILED_DEQUANT_MIN_ROWS, GGML_TILE_COLS,
 };
 pub use hc_bf16::{
     encode_gdn_norm_sigmoid_to_bf16_into, encode_grouped_rmsnorm_bf16_into,
