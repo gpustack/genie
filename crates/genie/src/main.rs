@@ -4795,6 +4795,23 @@ impl From<qwen4::PerplexityReport> for EvalPplReport {
     }
 }
 
+impl From<deepseek_v4_flash::PerplexityReport> for EvalPplReport {
+    fn from(report: deepseek_v4_flash::PerplexityReport) -> Self {
+        let deepseek_v4_flash::PerplexityReport {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        } = report;
+        Self {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        }
+    }
+}
+
 fn format_eval_ppl_json(report: &EvalPplReport) -> Result<String, String> {
     if !report.perplexity.is_finite()
         || report.perplexity <= 0.0
@@ -4933,8 +4950,56 @@ fn run_qwen4_eval_ppl(
         .map_err(|err| format!("eval-ppl failed: {err}"))
 }
 
+fn run_deepseek_v4_flash_eval_ppl(
+    model_path: &Path,
+    extra_gguf_shards: &[PathBuf],
+    corpus_path: &Path,
+    max_tokens: Option<usize>,
+) -> Result<EvalPplReport, String> {
+    let model = deepseek_v4_flash::DeepSeekV4FlashModel::open(
+        model_path,
+        deepseek_v4_flash::DeepSeekV4OpenOptions {
+            extra_gguf_shards: extra_gguf_shards.to_vec(),
+            ..Default::default()
+        },
+    )
+    .map_err(|err| format!("cannot open deepseek41 model: {err}"))?;
+    let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
+        model
+            .tokenizer()
+            .encode_with_options(
+                text,
+                blocks::EncodeOptions {
+                    add_bos: true,
+                    add_eos: false,
+                    parse_special: false,
+                },
+            )
+            .map_err(|err| format!("cannot tokenize corpus: {err}"))
+    })?;
+    let max_context = tokens.len().min(model.config().max_context_length);
+    if tokens.len() > max_context {
+        eprintln!(
+            "genie: warning: corpus tokenized to {} tokens (exceeds context_length {}); \
+             truncating evaluation to the first {} tokens",
+            tokens.len(),
+            model.config().max_context_length,
+            max_context,
+        );
+        tokens.truncate(max_context);
+    }
+    let chunk_tokens = deepseek_v4_flash::DEFAULT_EVAL_PPL_CHUNK_TOKENS
+        .min(tokens.len().saturating_sub(1))
+        .max(1);
+    model
+        .eval_ppl(&tokens, chunk_tokens)
+        .map(EvalPplReport::from)
+        .map_err(|err| format!("eval-ppl failed: {err}"))
+}
+
 fn run_eval_ppl_on_dir(
     model_dir: &Path,
+    extra_gguf_shards: &[PathBuf],
     corpus_path: &Path,
     max_tokens: Option<usize>,
     kv_format: KvFormat,
@@ -4958,8 +5023,16 @@ fn run_eval_ppl_on_dir(
             activation_format,
         );
     }
+    if engine::is_deepseek_v4_flash_path(model_dir) {
+        return run_deepseek_v4_flash_eval_ppl(
+            model_dir,
+            extra_gguf_shards,
+            corpus_path,
+            max_tokens,
+        );
+    }
     Err(format!(
-        "eval-ppl supports muse_glimmer, qwen4_moe, and qwen4_moe_text checkpoints; '{}' is not a supported model",
+        "eval-ppl supports muse_glimmer, qwen4_moe, qwen4_moe_text, and deepseek41 checkpoints; '{}' is not a supported model",
         model_dir.display()
     ))
 }
@@ -4980,6 +5053,7 @@ fn eval_ppl_command(arguments: &[String]) -> Result<(), String> {
     validate_local_model_path_and_shards(&model_dir, &options.extra_gguf_shards)?;
     let report = run_eval_ppl_on_dir(
         &model_dir,
+        &options.extra_gguf_shards,
         &options.corpus,
         options.max_tokens,
         options.kv_format,
@@ -12822,6 +12896,7 @@ mod tests {
         .unwrap();
         let err = run_eval_ppl_on_dir(
             dir.path(),
+            &[],
             &corpus,
             None,
             KvFormat::Bf16,
@@ -12831,6 +12906,7 @@ mod tests {
         assert!(err.contains("muse_glimmer"), "unexpected error: {err}");
         assert!(err.contains("qwen4_moe"), "unexpected error: {err}");
         assert!(err.contains("qwen4_moe_text"), "unexpected error: {err}");
+        assert!(err.contains("deepseek41"), "unexpected error: {err}");
 
         // JSON formatter matches tools/bench/bench/perplexity.py schema and rejects NaN.
         let report = EvalPplReport::from(muse_glimmer::PerplexityReport {
@@ -12853,6 +12929,17 @@ mod tests {
         });
         assert_eq!(
             format_eval_ppl_json(&qwen_report).expect("qwen4 JSON line"),
+            line
+        );
+
+        let dsv4_report = EvalPplReport::from(deepseek_v4_flash::PerplexityReport {
+            total_nll: 10.0,
+            token_count: 5,
+            mean_nll: 2.0,
+            perplexity: 2.0f64.exp(),
+        });
+        assert_eq!(
+            format_eval_ppl_json(&dsv4_report).expect("deepseek41 JSON line"),
             line
         );
 
@@ -12882,6 +12969,7 @@ mod tests {
             .unwrap();
             let err = run_eval_ppl_on_dir(
                 dir.path(),
+                &[],
                 &corpus,
                 None,
                 KvFormat::Bf16,
@@ -13522,5 +13610,830 @@ mod tests {
         validate_local_model_path_and_shards(&iq1, &[]).expect("explicit IQ1_M shard validates");
         validate_local_model_path_and_shards(&iq2, std::slice::from_ref(&ple))
             .expect("explicit IQ2_XXS shard + --ple validates");
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn run_eval_ppl_on_dir_evaluates_synthetic_deepseek41_gguf_with_explicit_ple() {
+        use std::io::Write as _;
+
+        struct SynthRng(u64);
+        impl SynthRng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                self.0
+            }
+
+            fn next_f32(&mut self, scale: f32) -> f32 {
+                let unit = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+                (unit * 2.0 - 1.0) * scale
+            }
+        }
+
+        fn f32_to_f16_bits(value: f32) -> u16 {
+            let bits = value.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let abs = bits & 0x7FFF_FFFF;
+            if abs > 0x7F80_0000 {
+                return sign | 0x7E00;
+            }
+            if abs >= 0x477F_F000 {
+                return sign | 0x7C00;
+            }
+            if abs < 0x3880_0000 {
+                return sign;
+            }
+            let exp16 = (((abs >> 23) as i32) - 112) as u32;
+            let mant23 = abs & 0x007F_FFFF;
+            let rem = mant23 & 0x1FFF;
+            let mut out = (exp16 << 10) | (mant23 >> 13);
+            if rem > 0x1000 || (rem == 0x1000 && (out & 1) != 0) {
+                out += 1;
+            }
+            sign | (out as u16)
+        }
+
+        enum SynthKv {
+            U16(u16),
+            U32(u32),
+            I32(i32),
+            F32(f32),
+            Bool(bool),
+            Str(String),
+            ArrU32(Vec<u32>),
+            ArrI32(Vec<i32>),
+            ArrU64(Vec<u64>),
+            ArrStr(Vec<String>),
+        }
+
+        fn write_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn write_kv(buf: &mut Vec<u8>, key: &str, val: &SynthKv) {
+            write_str(buf, key);
+            match val {
+                SynthKv::U16(v) => {
+                    buf.extend_from_slice(&2u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::U32(v) => {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::I32(v) => {
+                    buf.extend_from_slice(&5u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::F32(v) => {
+                    buf.extend_from_slice(&6u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                SynthKv::Bool(v) => {
+                    buf.extend_from_slice(&7u32.to_le_bytes());
+                    buf.push(u8::from(*v));
+                }
+                SynthKv::Str(s) => {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    write_str(buf, s);
+                }
+                SynthKv::ArrU32(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                SynthKv::ArrI32(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&5u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                SynthKv::ArrU64(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&10u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for x in v {
+                        buf.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                SynthKv::ArrStr(v) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    for s in v {
+                        write_str(buf, s);
+                    }
+                }
+            }
+        }
+
+        struct SynthTensor {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+
+        fn write_gguf(path: &Path, kvs: &[(&str, SynthKv)], tensors: &[SynthTensor]) {
+            let alignment = 32usize;
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for (k, v) in kvs {
+                write_kv(&mut header, k, v);
+            }
+            let mut rel = 0usize;
+            let mut offsets = Vec::with_capacity(tensors.len());
+            for t in tensors {
+                let aligned = rel.div_ceil(alignment) * alignment;
+                offsets.push(aligned);
+                rel = aligned + t.data.len();
+            }
+            for (t, &off) in tensors.iter().zip(offsets.iter()) {
+                write_str(&mut header, &t.name);
+                header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+                for &d in &t.dims {
+                    header.extend_from_slice(&d.to_le_bytes());
+                }
+                header.extend_from_slice(&t.ggml_type.to_le_bytes());
+                header.extend_from_slice(&(off as u64).to_le_bytes());
+            }
+            let data_start = header.len().div_ceil(alignment) * alignment;
+            header.resize(data_start, 0);
+            let mut f = std::fs::File::create(path).unwrap();
+            f.write_all(&header).unwrap();
+            let mut cursor = 0usize;
+            for (t, &off) in tensors.iter().zip(offsets.iter()) {
+                if off > cursor {
+                    f.write_all(&vec![0u8; off - cursor]).unwrap();
+                    cursor = off;
+                }
+                f.write_all(&t.data).unwrap();
+                cursor += t.data.len();
+            }
+        }
+
+        fn gen_f32(rng: &mut SynthRng, count: usize, scale: f32, bias: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                out.extend_from_slice(&(rng.next_f32(scale) + bias).to_le_bytes());
+            }
+            out
+        }
+
+        fn gen_q8_0(rng: &mut SynthRng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+            let nblk = rows * (cols / 32);
+            let mut out = Vec::with_capacity(nblk * 34);
+            let d = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                for _ in 0..32 {
+                    out.push((((rng.next_u64() & 0x7F) as i8).wrapping_sub(64)) as u8);
+                }
+            }
+            out
+        }
+
+        fn gen_q5_k(rng: &mut SynthRng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+            let nblk = rows * (cols / 256);
+            let mut out = Vec::with_capacity(nblk * 176);
+            let d = f32_to_f16_bits(scale / 32.0).to_le_bytes();
+            let dmin = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                out.extend_from_slice(&dmin);
+                for _ in 0..12 {
+                    out.push(((rng.next_u64() & 0x07) + 1) as u8);
+                }
+                for _ in 0..160 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+            out
+        }
+
+        fn gen_iq1_m(
+            rng: &mut SynthRng,
+            experts: usize,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+        ) -> Vec<u8> {
+            let nblk = experts * rows * (cols / 256);
+            let mut out = Vec::with_capacity(nblk * 56);
+            let d = f32_to_f16_bits(scale);
+            let sc0 = ((d & 0x000F) << 12) | 0x0249;
+            let sc1 = ((d & 0x00F0) << 8) | 0x0249;
+            let sc2 = ((d & 0x0F00) << 4) | 0x0249;
+            let sc3 = (d & 0xF000) | 0x0249;
+            for _ in 0..nblk {
+                for _ in 0..48 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+                out.extend_from_slice(&sc0.to_le_bytes());
+                out.extend_from_slice(&sc1.to_le_bytes());
+                out.extend_from_slice(&sc2.to_le_bytes());
+                out.extend_from_slice(&sc3.to_le_bytes());
+            }
+            out
+        }
+
+        fn gen_iq2_xxs(
+            rng: &mut SynthRng,
+            experts: usize,
+            rows: usize,
+            cols: usize,
+            scale: f32,
+        ) -> Vec<u8> {
+            let nblk = experts * rows * (cols / 256);
+            let mut out = Vec::with_capacity(nblk * 66);
+            let d = f32_to_f16_bits(scale).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                for _ in 0..64 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+            out
+        }
+
+        fn gen_iq4_nl(rng: &mut SynthRng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+            let nblk = rows * (cols / 32);
+            let mut out = Vec::with_capacity(nblk * 18);
+            let d = f32_to_f16_bits(scale / 64.0).to_le_bytes();
+            for _ in 0..nblk {
+                out.extend_from_slice(&d);
+                for _ in 0..16 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+            out
+        }
+
+        const GGML_TYPE_F32: u32 = 0;
+        const GGML_TYPE_Q8_0: u32 = 8;
+        const GGML_TYPE_Q5_K: u32 = 13;
+        const GGML_TYPE_IQ2_XXS: u32 = 16;
+        const GGML_TYPE_IQ4_NL: u32 = 20;
+        const GGML_TYPE_IQ1_M: u32 = 29;
+
+        let model_dir = TempDir::new("eval_ppl_dsv4_model");
+        let ple_dir = TempDir::new("eval_ppl_dsv4_ple");
+        let mut rng = SynthRng(0xD504_4242_u64 | 1);
+
+        let mut vocab_tokens = Vec::with_capacity(262);
+        let mut token_types = Vec::with_capacity(262);
+        for special in [
+            deepseek_v4_flash::BOS_TOKEN,
+            deepseek_v4_flash::EOS_TOKEN,
+            deepseek_v4_flash::USER_TOKEN,
+            deepseek_v4_flash::ASSISTANT_TOKEN,
+            deepseek_v4_flash::THINK_START_TOKEN,
+            deepseek_v4_flash::THINK_END_TOKEN,
+        ] {
+            vocab_tokens.push(special.to_owned());
+            token_types.push(3i32);
+        }
+        for b in 0u8..=255u8 {
+            vocab_tokens.push(format!("<0x{b:02X}>"));
+            token_types.push(6i32);
+        }
+        let vocab = vocab_tokens.len();
+        let hidden = 256usize;
+        let num_layers = 6usize;
+        let n_head = 8usize;
+        let head_dim = 64usize;
+        let rotary_dim = 32usize;
+        let q_rank = 256usize;
+        let swa = 128usize;
+        let o_groups = 4usize;
+        let o_rank = 64usize;
+        let group_in = (n_head * head_dim) / o_groups;
+        let idx_nh = 4usize;
+        let idx_hd = 32usize;
+        let idx_top_k = 16usize;
+        let cand_src = 4i32;
+        let cand_topk_blocks = 8usize;
+        let cand_bs = 8usize;
+        let hc_mult = 4usize;
+        let hc_dim = hc_mult * hidden;
+        let hc_mix_dim = 24usize;
+        let n_exp = 8usize;
+        let n_exp_used = 2usize;
+        let exp_ff = 256usize;
+        let ple_layers: Vec<u32> = vec![1, 4];
+        let ple_ngram = 4usize;
+        let ple_heads_per_ngram = 8usize;
+        let ple_n_heads = (ple_ngram - 1) * ple_heads_per_ngram;
+        let ple_head_dim = 256usize;
+        let small_primes: [u64; 24] = [
+            17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103,
+            107, 109, 113,
+        ];
+        let mut head_offsets = Vec::with_capacity(48);
+        let mut head_vocab_sizes = Vec::with_capacity(48);
+        let mut total_ple_rows = 0u64;
+        for _ in 0..2 {
+            for &p in &small_primes {
+                head_offsets.push(total_ple_rows);
+                head_vocab_sizes.push(p);
+                total_ple_rows += p;
+            }
+        }
+        let layer_multipliers: Vec<u64> = vec![101, 211, 307, 401, 503, 601, 701, 809];
+        let token_map: Vec<i32> = (0..vocab as i32).collect();
+
+        let mut shard1_tensors = vec![
+            SynthTensor {
+                name: "token_embd.weight".to_owned(),
+                dims: vec![hidden as u64, vocab as u64],
+                ggml_type: GGML_TYPE_Q8_0,
+                data: gen_q8_0(&mut rng, vocab, hidden, 0.25),
+            },
+            SynthTensor {
+                name: "output_norm.weight".to_owned(),
+                dims: vec![hidden as u64],
+                ggml_type: GGML_TYPE_F32,
+                data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+            },
+            SynthTensor {
+                name: "output.weight".to_owned(),
+                dims: vec![hidden as u64, vocab as u64],
+                ggml_type: GGML_TYPE_Q5_K,
+                data: gen_q5_k(&mut rng, vocab, hidden, 0.15),
+            },
+        ];
+        let mut shard2_tensors = Vec::new();
+        let compress_ratios: [u32; 6] = [0, 0, 2, 2, 1, 1];
+        let kv_sources: [u32; 2] = [2, 4];
+        let idx_sources: [u32; 3] = [2, 4, 5];
+
+        for (i, &ratio) in compress_ratios.iter().enumerate() {
+            let dst = if i < 3 {
+                &mut shard1_tensors
+            } else {
+                &mut shard2_tensors
+            };
+            dst.extend([
+                SynthTensor {
+                    name: format!("blk.{i}.hc_attn_fn.weight"),
+                    dims: vec![hc_dim as u64, hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_attn_base.weight"),
+                    dims: vec![hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_attn_scale.weight"),
+                    dims: vec![3],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, 3, 0.05, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_ffn_fn.weight"),
+                    dims: vec![hc_dim as u64, hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, hc_mix_dim, hc_dim, 0.08),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_ffn_base.weight"),
+                    dims: vec![hc_mix_dim as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hc_mix_dim, 0.1, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.hc_ffn_scale.weight"),
+                    dims: vec![3],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, 3, 0.05, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_norm.weight"),
+                    dims: vec![hidden as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_sinks.weight"),
+                    dims: vec![n_head as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, n_head, 0.2, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_q_a.weight"),
+                    dims: vec![hidden as u64, q_rank as u64],
+                    ggml_type: GGML_TYPE_Q5_K,
+                    data: gen_q5_k(&mut rng, q_rank, hidden, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_q_a_norm.weight"),
+                    dims: vec![q_rank as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, q_rank, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_q_b.weight"),
+                    dims: vec![q_rank as u64, (n_head * head_dim) as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, n_head * head_dim, q_rank, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_kv.weight"),
+                    dims: vec![hidden as u64, head_dim as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_kv_a_norm.weight"),
+                    dims: vec![head_dim as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_output_a.weight"),
+                    dims: vec![group_in as u64, (o_groups * o_rank) as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, o_groups * o_rank, group_in, 0.12),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.attn_output_b.weight"),
+                    dims: vec![(o_groups * o_rank) as u64, hidden as u64],
+                    ggml_type: GGML_TYPE_Q5_K,
+                    data: gen_q5_k(&mut rng, hidden, o_groups * o_rank, 0.12),
+                },
+            ]);
+            if kv_sources.contains(&(i as u32)) {
+                dst.extend([
+                    SynthTensor {
+                        name: format!("blk.{i}.attn_compressor_kv.weight"),
+                        dims: vec![hidden as u64, head_dim as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.attn_compressor_norm.weight"),
+                        dims: vec![head_dim as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, head_dim, 0.05, 1.0),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.attn_k.weight"),
+                        dims: vec![head_dim as u64, idx_hd as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, idx_hd, head_dim, 0.12),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.k_norm.weight"),
+                        dims: vec![idx_hd as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, idx_hd, 0.05, 1.0),
+                    },
+                ]);
+                if ratio > 1 {
+                    dst.push(SynthTensor {
+                        name: format!("blk.{i}.attn_compressor_gate.weight"),
+                        dims: vec![hidden as u64, head_dim as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, head_dim, hidden, 0.12),
+                    });
+                }
+            }
+            if idx_sources.contains(&(i as u32)) {
+                dst.extend([
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.attn_q_b.weight"),
+                        dims: vec![q_rank as u64, (idx_nh * idx_hd) as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, idx_nh * idx_hd, q_rank, 0.12),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.indexer.proj.weight"),
+                        dims: vec![hidden as u64, idx_nh as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, idx_nh * hidden, 0.15, 0.0),
+                    },
+                ]);
+            }
+            if ple_layers.contains(&(i as u32)) {
+                let concat_w = ple_n_heads * ple_head_dim;
+                dst.extend([
+                    SynthTensor {
+                        name: format!("blk.{i}.engram_kv.weight"),
+                        dims: vec![concat_w as u64, ((hc_mult + 1) * hidden) as u64],
+                        ggml_type: GGML_TYPE_Q8_0,
+                        data: gen_q8_0(&mut rng, (hc_mult + 1) * hidden, concat_w, 0.04),
+                    },
+                    SynthTensor {
+                        name: format!("blk.{i}.engram_gate.weight"),
+                        dims: vec![hidden as u64, hc_mult as u64],
+                        ggml_type: GGML_TYPE_F32,
+                        data: gen_f32(&mut rng, hc_mult * hidden, 0.1, 1.0),
+                    },
+                ]);
+            }
+            dst.extend([
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_norm.weight"),
+                    dims: vec![hidden as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, hidden, 0.05, 1.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_gate_inp.weight"),
+                    dims: vec![hidden as u64, n_exp as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, n_exp * hidden, 0.15, 0.0),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.exp_probs_b.bias"),
+                    dims: vec![n_exp as u64],
+                    ggml_type: GGML_TYPE_F32,
+                    data: gen_f32(&mut rng, n_exp, 0.05, 0.0),
+                },
+            ]);
+            let (exp_ty, g_data, u_data, d_data) = if i % 2 == 0 {
+                (
+                    GGML_TYPE_IQ1_M,
+                    gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq1_m(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq1_m(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                )
+            } else {
+                (
+                    GGML_TYPE_IQ2_XXS,
+                    gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq2_xxs(&mut rng, n_exp, exp_ff, hidden, 0.02),
+                    gen_iq2_xxs(&mut rng, n_exp, hidden, exp_ff, 0.02),
+                )
+            };
+            dst.extend([
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_gate_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: exp_ty,
+                    data: g_data,
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_up_exps.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64, n_exp as u64],
+                    ggml_type: exp_ty,
+                    data: u_data,
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_down_exps.weight"),
+                    dims: vec![exp_ff as u64, hidden as u64, n_exp as u64],
+                    ggml_type: exp_ty,
+                    data: d_data,
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_gate_shexp.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_up_shexp.weight"),
+                    dims: vec![hidden as u64, exp_ff as u64],
+                    ggml_type: GGML_TYPE_Q8_0,
+                    data: gen_q8_0(&mut rng, exp_ff, hidden, 0.1),
+                },
+                SynthTensor {
+                    name: format!("blk.{i}.ffn_down_shexp.weight"),
+                    dims: vec![exp_ff as u64, hidden as u64],
+                    ggml_type: GGML_TYPE_Q5_K,
+                    data: gen_q5_k(&mut rng, hidden, exp_ff, 0.1),
+                },
+            ]);
+        }
+
+        let total_backbone_tensors = (shard1_tensors.len() + shard2_tensors.len()) as i32;
+        let shard1_kvs = vec![
+            (
+                "general.architecture",
+                SynthKv::Str("deepseek41".to_owned()),
+            ),
+            ("general.alignment", SynthKv::U32(32)),
+            ("split.no", SynthKv::U16(0)),
+            ("split.count", SynthKv::U16(2)),
+            ("split.tensors.count", SynthKv::I32(total_backbone_tensors)),
+            ("deepseek41.context_length", SynthKv::U32(512)),
+            ("deepseek41.embedding_length", SynthKv::U32(hidden as u32)),
+            ("deepseek41.block_count", SynthKv::U32(num_layers as u32)),
+            ("deepseek41.feed_forward_length", SynthKv::U32(0)),
+            (
+                "deepseek41.attention.head_count",
+                SynthKv::U32(n_head as u32),
+            ),
+            ("deepseek41.attention.head_count_kv", SynthKv::U32(1)),
+            (
+                "deepseek41.attention.key_length",
+                SynthKv::U32(head_dim as u32),
+            ),
+            (
+                "deepseek41.attention.value_length",
+                SynthKv::U32(head_dim as u32),
+            ),
+            (
+                "deepseek41.attention.layer_norm_rms_epsilon",
+                SynthKv::F32(1e-20),
+            ),
+            (
+                "deepseek41.attention.q_lora_rank",
+                SynthKv::U32(q_rank as u32),
+            ),
+            (
+                "deepseek41.attention.sliding_window",
+                SynthKv::U32(swa as u32),
+            ),
+            (
+                "deepseek41.attention.output_group_count",
+                SynthKv::U32(o_groups as u32),
+            ),
+            (
+                "deepseek41.attention.output_lora_rank",
+                SynthKv::U32(o_rank as u32),
+            ),
+            (
+                "deepseek41.attention.compress_ratios",
+                SynthKv::ArrU32(compress_ratios.to_vec()),
+            ),
+            (
+                "deepseek41.attention.compress_rope_freq_base",
+                SynthKv::F32(100_000.0),
+            ),
+            (
+                "deepseek41.attention.kv_source_layers",
+                SynthKv::ArrU32(kv_sources.to_vec()),
+            ),
+            (
+                "deepseek41.attention.indexer.head_count",
+                SynthKv::U32(idx_nh as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.key_length",
+                SynthKv::U32(idx_hd as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.top_k",
+                SynthKv::U32(idx_top_k as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.source_layers",
+                SynthKv::ArrU32(idx_sources.to_vec()),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_source_layer",
+                SynthKv::I32(cand_src),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_top_k_blocks",
+                SynthKv::U32(cand_topk_blocks as u32),
+            ),
+            (
+                "deepseek41.attention.indexer.candidate_block_size",
+                SynthKv::U32(cand_bs as u32),
+            ),
+            (
+                "deepseek41.hyper_connection.count",
+                SynthKv::U32(hc_mult as u32),
+            ),
+            (
+                "deepseek41.hyper_connection.sinkhorn_iterations",
+                SynthKv::U32(20),
+            ),
+            ("deepseek41.hyper_connection.epsilon", SynthKv::F32(1e-6)),
+            ("deepseek41.hash_layer_count", SynthKv::U32(0)),
+            ("deepseek41.expert_count", SynthKv::U32(n_exp as u32)),
+            (
+                "deepseek41.expert_used_count",
+                SynthKv::U32(n_exp_used as u32),
+            ),
+            (
+                "deepseek41.expert_feed_forward_length",
+                SynthKv::U32(exp_ff as u32),
+            ),
+            ("deepseek41.expert_shared_count", SynthKv::U32(1)),
+            ("deepseek41.expert_gating_func", SynthKv::U32(4)),
+            ("deepseek41.expert_weights_norm", SynthKv::Bool(true)),
+            ("deepseek41.expert_weights_scale", SynthKv::F32(1.5)),
+            ("deepseek41.expert_group_count", SynthKv::U32(2)),
+            ("deepseek41.expert_group_used_count", SynthKv::U32(1)),
+            ("deepseek41.swiglu_clamp_exp", SynthKv::F32(10.0)),
+            ("deepseek41.swiglu_clamp_shexp", SynthKv::F32(10.0)),
+            (
+                "deepseek41.rope.dimension_count",
+                SynthKv::U32(rotary_dim as u32),
+            ),
+            ("deepseek41.rope.freq_base", SynthKv::F32(10_000.0)),
+            (
+                "deepseek41.rope.scaling.type",
+                SynthKv::Str("yarn".to_owned()),
+            ),
+            ("deepseek41.rope.scaling.factor", SynthKv::F32(4.0)),
+            (
+                "deepseek41.rope.scaling.original_context_length",
+                SynthKv::U32(128),
+            ),
+            ("deepseek41.rope.scaling.finetuned", SynthKv::Bool(true)),
+            ("deepseek41.rope.scaling.yarn_ext_factor", SynthKv::F32(1.0)),
+            (
+                "deepseek41.rope.scaling.yarn_attn_factor",
+                SynthKv::F32(1.0),
+            ),
+            ("deepseek41.rope.scaling.yarn_beta_fast", SynthKv::F32(32.0)),
+            ("deepseek41.rope.scaling.yarn_beta_slow", SynthKv::F32(1.0)),
+            ("deepseek41.ple.layers", SynthKv::ArrU32(ple_layers)),
+            ("deepseek41.ple.ngram_size", SynthKv::U32(ple_ngram as u32)),
+            (
+                "deepseek41.ple.heads_per_ngram",
+                SynthKv::U32(ple_heads_per_ngram as u32),
+            ),
+            (
+                "deepseek41.embedding_length_per_layer_input",
+                SynthKv::U32(ple_head_dim as u32),
+            ),
+            (
+                "deepseek41.ple.layer_multipliers",
+                SynthKv::ArrU64(layer_multipliers),
+            ),
+            ("deepseek41.ple.head_offsets", SynthKv::ArrU64(head_offsets)),
+            (
+                "deepseek41.ple.head_vocab_sizes",
+                SynthKv::ArrU64(head_vocab_sizes),
+            ),
+            ("deepseek41.engram.pad_token_id", SynthKv::U32(0)),
+            ("deepseek41.engram.token_map", SynthKv::ArrI32(token_map)),
+            ("tokenizer.ggml.model", SynthKv::Str("gpt2".to_owned())),
+            ("tokenizer.ggml.pre", SynthKv::Str("deepseek-v3".to_owned())),
+            ("tokenizer.ggml.tokens", SynthKv::ArrStr(vocab_tokens)),
+            ("tokenizer.ggml.merges", SynthKv::ArrStr(Vec::new())),
+            ("tokenizer.ggml.token_type", SynthKv::ArrI32(token_types)),
+            ("tokenizer.ggml.bos_token_id", SynthKv::U32(0)),
+            ("tokenizer.ggml.eos_token_id", SynthKv::U32(1)),
+            ("tokenizer.ggml.add_bos_token", SynthKv::Bool(true)),
+            ("tokenizer.ggml.add_eos_token", SynthKv::Bool(false)),
+        ];
+        let shard2_kvs = vec![
+            ("general.alignment", SynthKv::U32(32)),
+            ("split.no", SynthKv::U16(1)),
+            ("split.count", SynthKv::U16(2)),
+            ("split.tensors.count", SynthKv::I32(total_backbone_tensors)),
+        ];
+
+        let shard1_path = model_dir.path().join("dsv41-eval-00001-of-00002.gguf");
+        let shard2_path = model_dir.path().join("dsv41-eval-00002-of-00002.gguf");
+        write_gguf(&shard1_path, &shard1_kvs, &shard1_tensors);
+        write_gguf(&shard2_path, &shard2_kvs, &shard2_tensors);
+
+        // Place the PLE Engram shard in a separate directory so explicit
+        // `--ple` / `extra_gguf_shards` wiring is exercised end-to-end.
+        let ple_path = ple_dir.path().join("custom-engram-iq4nl.gguf");
+        let ple_tensor = SynthTensor {
+            name: blocks::PLE_TENSOR_NAME.to_owned(),
+            dims: vec![ple_head_dim as u64, total_ple_rows],
+            ggml_type: GGML_TYPE_IQ4_NL,
+            data: gen_iq4_nl(&mut rng, total_ple_rows as usize, ple_head_dim, 0.2),
+        };
+        write_gguf(
+            &ple_path,
+            &[("general.alignment", SynthKv::U32(32))],
+            &[ple_tensor],
+        );
+
+        let corpus_path = model_dir.path().join("corpus.txt");
+        std::fs::write(&corpus_path, "The quick brown fox jumps over the lazy dog.").unwrap();
+
+        let report = run_eval_ppl_on_dir(
+            &shard1_path,
+            std::slice::from_ref(&ple_path),
+            &corpus_path,
+            Some(24),
+            KvFormat::Bf16,
+            ActivationFormat::Auto,
+        )
+        .expect("run_eval_ppl_on_dir must succeed for synthetic deepseek41 GGUF + --ple");
+
+        assert_eq!(report.token_count, 23);
+        assert!(report.total_nll.is_finite() && report.total_nll > 0.0);
+        assert!(report.mean_nll.is_finite() && report.mean_nll > 0.0);
+        assert!(report.perplexity.is_finite() && report.perplexity > 1.0);
+        let json_line = format_eval_ppl_json(&report).expect("valid eval-ppl JSON line");
+        let parsed: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+        assert_eq!(parsed["token_count"], 23);
     }
 }

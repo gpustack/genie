@@ -16,7 +16,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cache::cold::{
@@ -72,6 +72,11 @@ const COLD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Immutable cold-chunk payload size (`256 KiB`), balancing fine-grained
 /// foreground I/O yield against minimal file-handle overhead.
 const COLD_CHUNK_PAYLOAD_BYTES: usize = 256 * 1024;
+
+/// Maximum pending `.dsv4c` background encoding/persistence jobs queued per
+/// resident before new cold-persist requests are skipped so the resident loop
+/// remains strictly non-blocking and host memory stays bounded.
+const MAX_COLD_WRITE_QUEUE_ENTRIES: usize = 16;
 
 /// Magic header for `DeepSeek-V4.1-Flash` chunked cold-tier manifest payloads.
 const DSV4_MANIFEST_MAGIC: &[u8; 8] = b"DSV4MNF1";
@@ -398,6 +403,7 @@ struct DeepSeekV4ColdChunkStore {
     tmp_seq: AtomicU64,
     dirty_dir: AtomicBool,
     foreground_io_active: Arc<AtomicUsize>,
+    foreground_yield_count: AtomicU64,
 }
 
 impl DeepSeekV4ColdChunkStore {
@@ -437,6 +443,7 @@ impl DeepSeekV4ColdChunkStore {
             tmp_seq: AtomicU64::new(0),
             dirty_dir: AtomicBool::new(false),
             foreground_io_active: Arc::new(AtomicUsize::new(0)),
+            foreground_yield_count: AtomicU64::new(0),
         })
     }
 
@@ -449,6 +456,15 @@ impl DeepSeekV4ColdChunkStore {
 
     fn is_foreground_io_active(&self) -> bool {
         self.foreground_io_active.load(Ordering::Acquire) > 0
+    }
+
+    fn record_foreground_yield(&self) {
+        self.foreground_yield_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    fn foreground_yield_count(&self) -> u64 {
+        self.foreground_yield_count.load(Ordering::Acquire)
     }
 
     fn chunk_filename(id: [u64; 2]) -> String {
@@ -753,12 +769,249 @@ struct OutstandingColdAdopt {
     tokens: Vec<u32>,
 }
 
+struct ColdWriteJob {
+    record_ns: Namespace,
+    prefix_tokens: Vec<u32>,
+    fingerprint: ColdCheckpointFingerprint,
+    snapshot: Arc<DeepSeekV4PrefixSnapshot>,
+    hot_depths: HashMap<NamespaceDigest, usize>,
+    submitted_ms: u64,
+}
+
+struct ColdWriteReady {
+    record_ns: Namespace,
+    prefix_tokens: Vec<u32>,
+    fingerprint: ColdCheckpointFingerprint,
+    manifest: ColdSnapshotManifest,
+    hot_depths: HashMap<NamespaceDigest, usize>,
+    submitted_ms: u64,
+}
+
+enum ColdWriteOutcome {
+    Ready(Box<ColdWriteReady>),
+    Failed(ColdCheckpointFingerprint),
+}
+
+struct BackgroundWriterState {
+    queue: VecDeque<ColdWriteJob>,
+    outcomes: VecDeque<ColdWriteOutcome>,
+    closed: bool,
+}
+
+/// Bounded background `.dsv4c` chunk encoder and writer thread.
+///
+/// Offloads `DeepSeekV4PrefixSnapshot::to_bytes()`, content-addressed `.dsv4c`
+/// writes (with [`COLD_CHUNK_FOREGROUND_YIELD`] whenever foreground GPU/Engram
+/// NVMe I/O is active), and directory fsync off the resident loop thread.
+struct ColdBackgroundWriter {
+    shared: Arc<(Mutex<BackgroundWriterState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ColdBackgroundWriter {
+    fn spawn(chunk_store: Arc<DeepSeekV4ColdChunkStore>) -> Result<Self, String> {
+        let shared = Arc::new((
+            Mutex::new(BackgroundWriterState {
+                queue: VecDeque::new(),
+                outcomes: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("dsv4-cold-writer".to_string())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cv) = &*thread_shared;
+                    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if let Some(job) = state.queue.pop_front() {
+                            break Some(job);
+                        }
+                        if state.closed {
+                            break None;
+                        }
+                        state = cv.wait(state).unwrap_or_else(|p| p.into_inner());
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                let outcome = persist_snapshot_chunks_background(&chunk_store, job);
+                let (lock, cv) = &*thread_shared;
+                let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                state.outcomes.push_back(outcome);
+                cv.notify_all();
+            })
+            .map_err(|err| format!("spawn deepseek41 cold writer thread: {err}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(handle),
+        })
+    }
+
+    fn try_enqueue(&self, job: ColdWriteJob) -> bool {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed || state.queue.len() >= MAX_COLD_WRITE_QUEUE_ENTRIES {
+            return false;
+        }
+        state.queue.push_back(job);
+        cv.notify_one();
+        true
+    }
+
+    fn drain_outcomes(&self) -> Vec<ColdWriteOutcome> {
+        let (lock, _) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.outcomes.drain(..).collect()
+    }
+
+    fn shutdown_and_drain(&mut self) -> Vec<ColdWriteOutcome> {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            state.closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.drain_outcomes()
+    }
+}
+
+impl Drop for ColdBackgroundWriter {
+    fn drop(&mut self) {
+        let _ = self.shutdown_and_drain();
+    }
+}
+
+fn persist_snapshot_chunks_background(
+    chunk_store: &DeepSeekV4ColdChunkStore,
+    job: ColdWriteJob,
+) -> ColdWriteOutcome {
+    // Split immutable snapshot payload into content-addressed `.dsv4c`
+    // chunks, yielding `COLD_CHUNK_FOREGROUND_YIELD` whenever foreground
+    // GPU/Engram NVMe I/O is active so background writes never starve
+    // foreground `IQ4_NL` Engram reads.
+    let encoded = job.snapshot.to_bytes();
+    let total_bytes = encoded.len();
+    let mut chunk_refs = Vec::with_capacity(total_bytes.div_ceil(COLD_CHUNK_PAYLOAD_BYTES));
+    let mut chunk_slices: Vec<([u64; 2], &[u8])> = Vec::with_capacity(chunk_refs.capacity());
+    let mut protected = HashSet::new();
+    for slice in encoded.chunks(COLD_CHUNK_PAYLOAD_BYTES) {
+        let id = hash_chunk_id_128(slice);
+        protected.insert(id);
+        chunk_refs.push(ColdChunkRef {
+            id,
+            len: slice.len() as u32,
+        });
+        chunk_slices.push((id, slice));
+    }
+
+    let mut wrote_any = false;
+    for (id, slice) in chunk_slices {
+        match chunk_store.ensure_persisted(id, slice, &protected) {
+            Ok(true) => {
+                wrote_any = true;
+                if chunk_store.is_foreground_io_active() {
+                    chunk_store.record_foreground_yield();
+                    std::thread::sleep(COLD_CHUNK_FOREGROUND_YIELD);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if wrote_any {
+                    chunk_store.flush_pending_dir_sync();
+                }
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = ARCHITECTURE,
+                    "cold chunk store declined prefix chunk: {err}"
+                );
+                return ColdWriteOutcome::Failed(job.fingerprint);
+            }
+        }
+    }
+    if wrote_any {
+        chunk_store.sync_dir();
+    }
+
+    let manifest = ColdSnapshotManifest {
+        seq_len: job.snapshot.seq_len,
+        total_bytes,
+        chunks: chunk_refs,
+    };
+    ColdWriteOutcome::Ready(Box::new(ColdWriteReady {
+        record_ns: job.record_ns,
+        prefix_tokens: job.prefix_tokens,
+        fingerprint: job.fingerprint,
+        manifest,
+        hot_depths: job.hot_depths,
+        submitted_ms: job.submitted_ms,
+    }))
+}
+
+fn submit_ready_cold_write(state: &mut DeepSeekV4ColdState, ready: ColdWriteReady) {
+    state.in_flight_bg_writes.remove(&ready.fingerprint);
+    if state
+        .in_flight_writes
+        .values()
+        .any(|in_flight| *in_flight == ready.fingerprint)
+    {
+        return;
+    }
+    if state.persisted.contains(&ready.fingerprint)
+        && state
+            .tier
+            .contains_record(&ready.record_ns, ready.prefix_tokens.len())
+    {
+        return;
+    }
+
+    let manifest_page: PageRef = Page::new(0, ready.manifest.to_bytes());
+    // Deduplicated by `PageRef` pointer identity inside `RestorePoint::new`:
+    // writes the manifest bytes ONCE on disk while matching arbitrary depth `N`.
+    let pages: Vec<PageRef> = vec![manifest_page; ready.prefix_tokens.len()];
+    let demand =
+        RestorePoint::disk_demand_of(&ready.record_ns, ready.prefix_tokens.len(), &pages, None);
+
+    let submit_res = (|| -> Result<(), ColdError> {
+        let reservation = state.tier.reserve_evicting_with_policy(
+            demand,
+            EvictionPolicy {
+                prefer_namespace: Some(&ready.record_ns),
+                hot_depths: Some(&ready.hot_depths),
+                allow_cold_only_eviction: false,
+            },
+        )?;
+        let point = RestorePoint::new(&ready.record_ns, &ready.prefix_tokens, &pages, None, 1, 1)?;
+        let request = state.tier.submit(point, reservation, ready.submitted_ms)?;
+        state.in_flight_writes.insert(request, ready.fingerprint);
+        Ok(())
+    })();
+
+    if let Err(err) = submit_res {
+        if !cold_refusal_is_ordinary(&err) {
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = ARCHITECTURE,
+                "cold tier declined prefix: {err}"
+            );
+        }
+    }
+}
+
 struct DeepSeekV4ColdState {
     tier: ColdTier,
     chunk_store: Arc<DeepSeekV4ColdChunkStore>,
+    bg_writer: ColdBackgroundWriter,
     min_tokens: usize,
     outstanding_adopt: Option<OutstandingColdAdopt>,
     ready_restore: Option<ColdRestore>,
+    in_flight_bg_writes: HashSet<ColdCheckpointFingerprint>,
     in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
     persisted: HashSet<ColdCheckpointFingerprint>,
 }
@@ -872,12 +1125,16 @@ impl DeepSeekV4PrefixCache {
                     .map_err(|err| DeepSeekV4PrefixOpenError::InvalidConfig(err.to_string()))?;
                 let tier = ColdTier::open(cold_cfg).map_err(DeepSeekV4PrefixOpenError::Cold)?;
                 write_cold_scope_metadata(tier.config().root(), model_key);
+                let bg_writer = ColdBackgroundWriter::spawn(Arc::clone(&chunk_store))
+                    .map_err(DeepSeekV4PrefixOpenError::InvalidConfig)?;
                 Some(DeepSeekV4ColdState {
                     tier,
                     chunk_store,
+                    bg_writer,
                     min_tokens: cold_min_tokens,
                     outstanding_adopt: None,
                     ready_restore: None,
+                    in_flight_bg_writes: HashSet::new(),
                     in_flight_writes: HashMap::new(),
                     persisted: HashSet::new(),
                 })
@@ -917,6 +1174,14 @@ impl DeepSeekV4PrefixCache {
         let Some(state) = self.cold.as_mut() else {
             return;
         };
+        for outcome in state.bg_writer.drain_outcomes() {
+            match outcome {
+                ColdWriteOutcome::Ready(ready) => submit_ready_cold_write(state, *ready),
+                ColdWriteOutcome::Failed(fp) => {
+                    state.in_flight_bg_writes.remove(&fp);
+                }
+            }
+        }
         for event in state.tier.tick(now_ms) {
             match event {
                 ColdEvent::Persisted { request, .. } => {
@@ -958,6 +1223,14 @@ impl DeepSeekV4PrefixCache {
         let Some(mut state) = self.cold.take() else {
             return;
         };
+        for outcome in state.bg_writer.shutdown_and_drain() {
+            match outcome {
+                ColdWriteOutcome::Ready(ready) => submit_ready_cold_write(&mut state, *ready),
+                ColdWriteOutcome::Failed(fp) => {
+                    state.in_flight_bg_writes.remove(&fp);
+                }
+            }
+        }
         state.chunk_store.flush_pending_dir_sync();
         let flush_ms = cold_unix_ms()
             .saturating_add(state.tier.config().write_delay_ms())
@@ -1298,14 +1571,12 @@ impl DeepSeekV4PrefixCache {
         self.purge_expired(now);
         let ns = self.namespace_hash;
 
-        // Supersede exact duplicates and strict-prefix ancestors along this
-        // single continuation chain while leaving divergent branches intact.
+        // Replace only exact duplicate prefixes within the same namespace so
+        // intermediate turn/stride checkpoints stay hot in RAM for diverging
+        // sibling branches (bounded by `hot_budget_bytes` LRU eviction below).
         let mut live_bytes = 0usize;
         self.entries.retain(|entry| {
-            let superseded = entry.namespace_hash == ns
-                && (entry.tokens == prefix_tokens
-                    || (entry.tokens.len() < prefix_tokens.len()
-                        && prefix_tokens.starts_with(&entry.tokens)));
+            let superseded = entry.namespace_hash == ns && entry.tokens == prefix_tokens;
             if !superseded {
                 live_bytes = live_bytes.saturating_add(entry.snapshot.payload_bytes());
             }
@@ -1335,7 +1606,7 @@ impl DeepSeekV4PrefixCache {
     fn persist_to_cold_async(
         &mut self,
         prefix_tokens: &[u32],
-        snapshot: &DeepSeekV4PrefixSnapshot,
+        snapshot: &Arc<DeepSeekV4PrefixSnapshot>,
     ) {
         if self.cold.is_none() {
             return;
@@ -1352,6 +1623,9 @@ impl DeepSeekV4PrefixCache {
         let record_ns = cold_record_namespace(&self.namespace, prefix_tokens, min_tokens);
         let fingerprint = ColdCheckpointFingerprint::of(&record_ns, prefix_tokens);
         if let Some(state) = self.cold.as_mut() {
+            if state.in_flight_bg_writes.contains(&fingerprint) {
+                return;
+            }
             if state
                 .in_flight_writes
                 .values()
@@ -1374,66 +1648,6 @@ impl DeepSeekV4PrefixCache {
             }
         }
 
-        // Split immutable snapshot payload into content-addressed `.dsv4c`
-        // chunks, yielding `COLD_CHUNK_FOREGROUND_YIELD` whenever foreground
-        // GPU/Engram NVMe I/O is active so background writes never starve
-        // foreground `IQ4_NL` Engram reads.
-        let encoded = snapshot.to_bytes();
-        let total_bytes = encoded.len();
-        let mut chunk_refs = Vec::with_capacity(total_bytes.div_ceil(COLD_CHUNK_PAYLOAD_BYTES));
-        let mut chunk_slices: Vec<([u64; 2], &[u8])> = Vec::with_capacity(chunk_refs.capacity());
-        let mut protected = HashSet::new();
-        for slice in encoded.chunks(COLD_CHUNK_PAYLOAD_BYTES) {
-            let id = hash_chunk_id_128(slice);
-            protected.insert(id);
-            chunk_refs.push(ColdChunkRef {
-                id,
-                len: slice.len() as u32,
-            });
-            chunk_slices.push((id, slice));
-        }
-
-        let Some(chunk_store) = self.chunk_store() else {
-            return;
-        };
-        let mut wrote_any = false;
-        for (id, slice) in chunk_slices {
-            match chunk_store.ensure_persisted(id, slice, &protected) {
-                Ok(true) => {
-                    wrote_any = true;
-                    if chunk_store.is_foreground_io_active() {
-                        std::thread::sleep(COLD_CHUNK_FOREGROUND_YIELD);
-                    }
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    if wrote_any {
-                        chunk_store.flush_pending_dir_sync();
-                    }
-                    metal::log_warn!(
-                        metal::log::LogDomain::Cache,
-                        model = ARCHITECTURE,
-                        "cold chunk store declined prefix chunk: {err}"
-                    );
-                    return;
-                }
-            }
-        }
-        if wrote_any {
-            chunk_store.sync_dir();
-        }
-
-        let manifest = ColdSnapshotManifest {
-            seq_len: snapshot.seq_len,
-            total_bytes,
-            chunks: chunk_refs,
-        };
-        let manifest_page: PageRef = Page::new(0, manifest.to_bytes());
-        // Deduplicated by `PageRef` pointer identity inside `RestorePoint::new`:
-        // writes the manifest bytes ONCE on disk while matching arbitrary depth `N`.
-        let pages: Vec<PageRef> = vec![manifest_page; prefix_tokens.len()];
-        let demand = RestorePoint::disk_demand_of(&record_ns, prefix_tokens.len(), &pages, None);
-
         let mut hot_depths: HashMap<NamespaceDigest, usize> = HashMap::new();
         for entry in &self.entries {
             if entry.tokens.len() < min_tokens {
@@ -1447,33 +1661,19 @@ impl DeepSeekV4PrefixCache {
                 .or_insert(entry.tokens.len());
         }
 
-        let submit_res = (|| -> Result<(), ColdError> {
-            let state = self.cold.as_mut().ok_or(ColdError::Disabled)?;
-            let reservation = state.tier.reserve_evicting_with_policy(
-                demand,
-                EvictionPolicy {
-                    prefer_namespace: Some(&record_ns),
-                    hot_depths: Some(&hot_depths),
-                    allow_cold_only_eviction: false,
-                },
-            )?;
-            let point = RestorePoint::new(&record_ns, prefix_tokens, &pages, None, 1, 1)?;
-            let request = state.tier.submit(point, reservation, now_ms)?;
-            state.in_flight_writes.insert(request, fingerprint);
-            Ok(())
-        })();
-
-        if let Err(err) = submit_res {
-            if !cold_refusal_is_ordinary(&err) {
-                metal::log_warn!(
-                    metal::log::LogDomain::Cache,
-                    model = ARCHITECTURE,
-                    "cold tier declined prefix: {err}"
-                );
+        let job = ColdWriteJob {
+            record_ns,
+            prefix_tokens: prefix_tokens.to_vec(),
+            fingerprint,
+            snapshot: Arc::clone(snapshot),
+            hot_depths,
+            submitted_ms: now_ms,
+        };
+        if let Some(state) = self.cold.as_mut() {
+            if state.bg_writer.try_enqueue(job) {
+                state.in_flight_bg_writes.insert(fingerprint);
             }
-            return;
         }
-        self.poll_cold(now_ms);
     }
 
     fn insert(&mut self, prefix_tokens: Vec<u32>, snapshot: Arc<DeepSeekV4PrefixSnapshot>) -> bool {
@@ -2974,23 +3174,25 @@ impl DeepSeekV4FlashResident {
     }
 
     fn shed_under_pressure(&mut self, level: MemoryPressureLevel) {
-        let (prefix_fraction, engram_target, is_critical) = match level {
+        let (prefix_fraction, is_critical) = match level {
             MemoryPressureLevel::Normal => return,
-            MemoryPressureLevel::Warn => {
-                let current_engram = self.current_engram_resident_bytes();
-                let target = (current_engram / 2).min(self.engram_budget_bytes / 2);
-                (0.5, target, false)
-            }
-            MemoryPressureLevel::Critical => (1.0, 0, true),
+            MemoryPressureLevel::Warn => (0.5, false),
+            MemoryPressureLevel::Critical => (1.0, true),
         };
         if let Some(cache_mtx) = &self.prefix_cache {
             let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
             cache.evict_fraction(prefix_fraction);
         }
-        let _ = self.model.shrink_engram_cache_to_bytes(engram_target);
         if is_critical {
+            self.model.clear_engram_cache();
             self.free_states.truncate(1);
             self.free_samplers.truncate(1);
+        } else {
+            let current_engram = self.current_engram_resident_bytes();
+            let target_evict = current_engram / 2;
+            if target_evict > 0 {
+                let _ = self.model.evict_engram_cache_bytes(target_evict);
+            }
         }
     }
 }
@@ -3258,6 +3460,196 @@ mod tests {
         fs::write(&chunk_file, &raw).unwrap();
         assert!(store.load_chunk(id, payload.len()).is_err());
         assert!(!chunk_file.exists(), "corrupt chunk must be invalidated");
+    }
+
+    fn make_dummy_prefix_snapshot(
+        seq_len: usize,
+        payload_len: usize,
+        fill: u8,
+    ) -> Arc<DeepSeekV4PrefixSnapshot> {
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| {
+                fill.wrapping_add((i % 251) as u8)
+                    .wrapping_add((i / COLD_CHUNK_PAYLOAD_BYTES) as u8)
+            })
+            .collect();
+        Arc::new(DeepSeekV4PrefixSnapshot {
+            seq_len,
+            num_layers: 1,
+            head_dim: 64,
+            idx_key_len: 32,
+            sliding_window: 128,
+            swa_ring_capacity: 128,
+            swa_kv_bytes: vec![payload],
+            comp_sources: Vec::new(),
+            engram_history: vec![1, 2, 3],
+        })
+    }
+
+    #[test]
+    fn prefix_cache_insert_hot_only_preserves_intermediate_branch_checkpoints() {
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 4 * 1024 * 1024,
+            admission_session_bytes: 1024 * 1024,
+            salt: "branch-checkpoints".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = DeepSeekV4PrefixCache::open(
+            &pcfg,
+            None,
+            "deepseek41/6",
+            "weights-key",
+            "layout-key",
+            1024 * 1024,
+            512,
+        )
+        .unwrap();
+
+        let d1 = 16usize;
+        let d2 = 48usize;
+        let base_chain: Vec<u32> = (1..=64u32).collect();
+        let snap_d1 = make_dummy_prefix_snapshot(d1, 4096, 0x11);
+        let snap_d2 = make_dummy_prefix_snapshot(d2, 4096, 0x22);
+        let now = Instant::now();
+
+        assert!(cache.insert_hot_only(base_chain[..d1].to_vec(), Arc::clone(&snap_d1), now));
+        assert!(cache.insert_hot_only(base_chain[..d2].to_vec(), Arc::clone(&snap_d2), now));
+        assert_eq!(
+            cache.entries.len(),
+            2,
+            "inserting deeper checkpoint d2 must keep intermediate ancestor checkpoint d1 hot"
+        );
+
+        // Diverging sibling branch sharing `tokens[..d1]` hits `d1` in both probe and match.
+        let mut sibling_branch = base_chain[..d1].to_vec();
+        sibling_branch.extend(1000..1032u32);
+        assert_eq!(cache.probe_affinity(&sibling_branch).matched_tokens, d1);
+        let (matched_depth, matched_snap) = cache
+            .match_longest(&sibling_branch)
+            .expect("diverging sibling branch must hit intermediate checkpoint d1");
+        assert_eq!(matched_depth, d1);
+        assert_eq!(matched_snap.seq_len, d1);
+
+        // Continuation along `base_chain` still hits the deeper checkpoint `d2`.
+        assert_eq!(cache.probe_affinity(&base_chain).matched_tokens, d2);
+        let (deep_depth, _) = cache
+            .match_longest(&base_chain)
+            .expect("continuation must hit deeper checkpoint d2");
+        assert_eq!(deep_depth, d2);
+
+        // Re-inserting exact duplicate `d1` replaces only that entry (no duplicate growth).
+        let snap_d1_dup = make_dummy_prefix_snapshot(d1, 4096, 0x33);
+        assert!(cache.insert_hot_only(base_chain[..d1].to_vec(), snap_d1_dup, now));
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn cold_background_writer_is_non_blocking_yields_to_foreground_io_and_flushes_on_drop() {
+        let cold_dir = TempDir::new("bg-writer-yield");
+        let pcfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 8 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 32 * 1024 * 1024,
+            admission_session_bytes: 8 * 1024 * 1024,
+            salt: "bg-writer-test".to_string(),
+            cold_dir: Some(cold_dir.path.clone()),
+            cold_disk_quota: Some(64 * 1024 * 1024),
+        };
+        let depth = 16usize;
+        let tokens: Vec<u32> = (10..26u32).collect();
+        let query_tokens: Vec<u32> = (10..28u32).collect();
+        // Multi-chunk snapshot (> 3 * 256 KiB) so the background writer performs
+        // multiple `.dsv4c` chunk writes while foreground I/O is held.
+        let payload_len = COLD_CHUNK_PAYLOAD_BYTES * 3 + 4096;
+        let snap = make_dummy_prefix_snapshot(depth, payload_len, 0x5c);
+
+        {
+            let mut cache = DeepSeekV4PrefixCache::open(
+                &pcfg,
+                None,
+                "deepseek41/6",
+                "bg-weights",
+                "bg-layout",
+                8 * 1024 * 1024,
+                512,
+            )
+            .unwrap();
+            let store = cache.chunk_store().expect("cold chunk store");
+
+            // Hold foreground I/O on the resident thread while queueing cold persist.
+            let fg_guard = store.begin_foreground_io();
+            assert!(store.is_foreground_io_active());
+
+            let t0 = Instant::now();
+            cache.persist_to_cold_async(&tokens, &snap);
+            let enqueue_elapsed = t0.elapsed();
+            assert!(
+                enqueue_elapsed < COLD_CHUNK_FOREGROUND_YIELD * 3,
+                "persist_to_cold_async must return immediately without inline multi-chunk sleep ({enqueue_elapsed:?})"
+            );
+
+            // Wait while STILL holding `fg_guard` until the background writer
+            // genuinely observes `is_foreground_io_active() == true` and persists to ColdTier.
+            let mut persisted = false;
+            for _ in 0..500 {
+                cache.poll_cold(cold_unix_ms());
+                if cache.cold.as_ref().is_some_and(|s| {
+                    s.tier.counters().persisted >= 1 && s.tier.pending_entries() == 0
+                }) {
+                    persisted = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let yields = store.foreground_yield_count();
+            drop(fg_guard);
+
+            assert!(
+                persisted,
+                "background writer must complete ColdTier persist"
+            );
+            assert!(
+                yields >= 4,
+                "background writer must observe is_foreground_io_active() == true for every written chunk (got {yields})"
+            );
+
+            // Queue a second distinct prefix right before `Drop` without polling so
+            // `Drop::shutdown_cold` must drain the background writer and flush ColdTier cleanly.
+            let tokens2: Vec<u32> = (100..116u32).collect();
+            let snap2 = make_dummy_prefix_snapshot(depth, 4096, 0x7e);
+            cache.persist_to_cold_async(&tokens2, &snap2);
+        }
+
+        // Reopen fresh cache and verify BOTH persisted entries survived clean `Drop` flush.
+        let mut reopened = DeepSeekV4PrefixCache::open(
+            &pcfg,
+            None,
+            "deepseek41/6",
+            "bg-weights",
+            "bg-layout",
+            8 * 1024 * 1024,
+            512,
+        )
+        .unwrap();
+        let (d1, restored1) = reopened
+            .match_longest(&query_tokens)
+            .expect("first background-persisted prefix must restore after restart");
+        assert_eq!(d1, depth);
+        assert_eq!(*restored1, *snap);
+
+        let query_tokens2: Vec<u32> = (100..118u32).collect();
+        let (d2, restored2) = reopened
+            .match_longest(&query_tokens2)
+            .expect("second prefix queued immediately before Drop must be drained and persisted");
+        assert_eq!(d2, depth);
+        assert_eq!(restored2.swa_kv_bytes[0].len(), 4096);
     }
 
     // -----------------------------------------------------------------------
@@ -4826,7 +5218,8 @@ mod tests {
             "Warn must shrink IQ4_NL Engram Clock-LRU ({engram_after_warn} < {engram_before})"
         );
 
-        // Escalate to `Critical`: BOTH caches must shed completely to 0!
+        // Escalate to `Critical`: BOTH caches must shed completely to 0, while
+        // preserving `IQ4_NL` Engram Clock-LRU capacity for future refill!
         pressure.set(MemoryPressureLevel::Critical);
         resident.on_memory_pressure();
 
@@ -4838,10 +5231,42 @@ mod tests {
             .unwrap()
             .live_bytes();
         let engram_after_crit = resident.current_engram_resident_bytes();
+        let engram_stats_after_crit = resident
+            .model
+            .engram_cache_stats()
+            .expect("engram stats after Critical");
         assert_eq!(prefix_after_crit, 0, "Critical must clear hot prefix cache");
         assert_eq!(
             engram_after_crit, 0,
             "Critical must clear IQ4_NL Engram Clock-LRU"
+        );
+        assert_eq!(engram_stats_after_crit.len, 0);
+        assert!(
+            engram_stats_after_crit.capacity > 0,
+            "Critical shed must preserve IQ4_NL Engram Clock-LRU capacity for recovery"
+        );
+        let hits_at_crit = engram_stats_after_crit.hits;
+
+        // Return to `Normal` and issue new tokens: the Engram Clock-LRU must
+        // refill cleanly and record fresh cache hits (`len > 0`, `hits > 0`).
+        pressure.set(MemoryPressureLevel::Normal);
+        resident.on_memory_pressure();
+        let _ = run_resident_job(&mut resident, &p1);
+        let p1_followup = format!("{p1}xyz");
+        let _ = run_resident_job(&mut resident, &p1_followup);
+
+        let engram_stats_refilled = resident
+            .model
+            .engram_cache_stats()
+            .expect("engram stats after recovery");
+        assert!(
+            engram_stats_refilled.len > 0,
+            "Engram Clock-LRU must refill after returning from Critical to Normal"
+        );
+        assert!(
+            engram_stats_refilled.hits > hits_at_crit && engram_stats_refilled.hits > 0,
+            "Engram Clock-LRU must record new cache hits after recovery (before={hits_at_crit}, after={})",
+            engram_stats_refilled.hits
         );
 
         // Also verify `Engine::open_with_pressure_source` refuses submissions under Critical.
