@@ -307,16 +307,19 @@ impl DeepSeekV4FlashConfig {
         let output_group_count = req_usize(file, "deepseek41.attention.output_group_count")?;
         let output_lora_rank = req_usize(file, "deepseek41.attention.output_lora_rank")?;
 
-        let compress_ratios = req_usize_array(file, "deepseek41.attention.compress_ratios")?;
-        if compress_ratios.len() != num_layers {
+        let mut compress_ratios = req_usize_array(file, "deepseek41.attention.compress_ratios")?;
+        if compress_ratios.len() < num_layers {
             return Err(DeepSeekV4ConfigError::InvalidKey {
                 key: "deepseek41.attention.compress_ratios",
                 reason: format!(
-                    "expected {num_layers} entries, got {}",
+                    "expected at least {num_layers} entries, got {}",
                     compress_ratios.len()
                 ),
             });
         }
+        // Upstream DeepSeek-V4.1 GGUFs may append trailing MTP/DSpark zero entries
+        // (e.g. 43 entries for block_count = 40); keep the active backbone layers.
+        compress_ratios.truncate(num_layers);
 
         let kv_source_layers = req_usize_array(file, "deepseek41.attention.kv_source_layers")?;
         let indexer_num_heads = req_usize(file, "deepseek41.attention.indexer.head_count")?;
@@ -974,19 +977,20 @@ fn parse_per_layer_f32(
         return Ok(vec![default; num_layers]);
     };
     if let Some(arr) = val.as_f32_array() {
-        if arr.len() != num_layers {
+        if arr.len() < num_layers {
             return Err(DeepSeekV4ConfigError::InvalidKey {
                 key,
-                reason: format!("expected {num_layers} floats, got {}", arr.len()),
+                reason: format!("expected at least {num_layers} floats, got {}", arr.len()),
             });
         }
-        if arr.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        let active = &arr[..num_layers];
+        if active.iter().any(|v| !v.is_finite() || *v <= 0.0) {
             return Err(DeepSeekV4ConfigError::InvalidKey {
                 key,
                 reason: "entries must be finite and positive".to_owned(),
             });
         }
-        return Ok(arr.to_vec());
+        return Ok(active.to_vec());
     }
     let scalar = opt_f32(file, key)?.unwrap_or(default);
     if scalar <= 0.0 {

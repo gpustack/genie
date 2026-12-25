@@ -36,7 +36,7 @@ def _create_split_gguf_repo(
 ) -> tuple[Path, Path]:
     """Create a synthetic multi-shard GGUF directory plus root PLE Engram file."""
 
-    quant_dir = root / quant_subdir
+    quant_dir = root / quant_subdir if quant_subdir else root
     quant_dir.mkdir(parents=True, exist_ok=True)
     shard1: Path | None = None
     for idx in range(1, num_shards + 1):
@@ -55,7 +55,7 @@ class DeepSeekV4BenchTests(unittest.TestCase):
         iq1m = MODEL_CATALOG["deepseek-v4.1-flash-iq1m"]
         self.assertEqual(iq1m.display_name, "DeepSeek-V4.1-Flash-1214 (IQ1_M)")
         self.assertEqual(iq1m.gguf_repo, "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
-        self.assertEqual(iq1m.gguf_include, "IQ1_M/*.gguf")
+        self.assertEqual(iq1m.gguf_include, "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf")
         self.assertEqual(iq1m.ple_file, "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf")
         self.assertEqual(iq1m.mlx_repo, "")
         self.assertEqual(iq1m.base_repo, "deepseek-ai/DeepSeek-V4.1-Flash-1214")
@@ -69,7 +69,7 @@ class DeepSeekV4BenchTests(unittest.TestCase):
         iq2xxs = MODEL_CATALOG["deepseek-v4.1-flash-iq2xxs"]
         self.assertEqual(iq2xxs.display_name, "DeepSeek-V4.1-Flash-1214 (IQ2_XXS)")
         self.assertEqual(iq2xxs.gguf_repo, "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
-        self.assertEqual(iq2xxs.gguf_include, "IQ2_XXS/*.gguf")
+        self.assertEqual(iq2xxs.gguf_include, "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf")
         self.assertEqual(iq2xxs.ple_file, "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf")
         self.assertEqual(iq2xxs.mlx_repo, "")
         self.assertIsNone(iq2xxs.unsupported_engine_reason("genie"))
@@ -94,14 +94,14 @@ class DeepSeekV4BenchTests(unittest.TestCase):
             root = Path(tmp)
             shard1, ple_path = _create_split_gguf_repo(
                 root,
-                "IQ1_M",
-                "DeepSeek-V4.1-Flash-1214-IQ1_M",
+                "",
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M",
                 num_shards=5,
             )
 
             resolved = find_gguf_shard1(
                 root,
-                "IQ1_M/*.gguf",
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf",
                 ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
             )
             self.assertEqual(resolved, shard1)
@@ -115,12 +115,12 @@ class DeepSeekV4BenchTests(unittest.TestCase):
             )
 
             # Negative control: missing shard 3 invalidates incomplete split set.
-            shard3 = shard1.parent / "DeepSeek-V4.1-Flash-1214-IQ1_M-00003-of-00005.gguf"
+            shard3 = shard1.parent / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00005.gguf"
             shard3.unlink()
             self.assertIsNone(
                 find_gguf_shard1(
                     root,
-                    "IQ1_M/*.gguf",
+                    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf",
                     ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
                 )
             )
@@ -130,7 +130,7 @@ class DeepSeekV4BenchTests(unittest.TestCase):
             self.assertIsNone(
                 find_gguf_shard1(
                     root,
-                    "IQ1_M/*.gguf",
+                    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf",
                     ple_file="DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
                 )
             )
@@ -163,7 +163,7 @@ class DeepSeekV4BenchTests(unittest.TestCase):
 
             self.assertEqual(len(dry_cmds), 1)
             self.assertIn("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", dry_cmds[0])
-            self.assertIn("IQ1_M/*.gguf", dry_cmds[0])
+            self.assertIn("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-*.gguf", dry_cmds[0])
             self.assertIn("DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf", dry_cmds[0])
             self.assertEqual(resolved_dry["genie"], resolved_dry["llama.cpp"])
             self.assertIsNotNone(resolved_dry["genie"])
@@ -176,8 +176,8 @@ class DeepSeekV4BenchTests(unittest.TestCase):
             (refs_dir / "main").write_text("rev001\n", encoding="utf-8")
             snap_shard1, snap_ple = _create_split_gguf_repo(
                 snap_dir,
-                "IQ1_M",
-                "DeepSeek-V4.1-Flash-1214-IQ1_M",
+                "",
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M",
                 num_shards=5,
             )
 
@@ -196,7 +196,7 @@ class DeepSeekV4BenchTests(unittest.TestCase):
             self.assertEqual(resolved_snap["llama.cpp"], snap_shard1)
             dest_gguf = paths.model_format_dir("gguf", iq1m.key)
             for idx in range(1, 6):
-                link_shard = dest_gguf / "IQ1_M" / f"DeepSeek-V4.1-Flash-1214-IQ1_M-{idx:05d}-of-00005.gguf"
+                link_shard = dest_gguf / f"DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-{idx:05d}-of-00005.gguf"
                 self.assertTrue(link_shard.is_symlink())
                 self.assertEqual(link_shard.resolve(), snap_shard1.parent / link_shard.name)
             link_ple = dest_gguf / iq1m.ple_file
@@ -209,8 +209,8 @@ class DeepSeekV4BenchTests(unittest.TestCase):
                 local_dir = Path(cmd[cmd.index("--local-dir") + 1])
                 _create_split_gguf_repo(
                     local_dir,
-                    "IQ2_XXS",
-                    "DeepSeek-V4.1-Flash-1214-IQ2_XXS",
+                    "",
+                    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS",
                     num_shards=5,
                 )
 
@@ -224,8 +224,7 @@ class DeepSeekV4BenchTests(unittest.TestCase):
             self.assertEqual(
                 shard1_iq2,
                 paths.model_format_dir("gguf", iq2xxs.key)
-                / "IQ2_XXS"
-                / "DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00005.gguf",
+                / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf",
             )
             self.assertEqual(
                 find_ple_sibling(shard1_iq2, iq2xxs),
