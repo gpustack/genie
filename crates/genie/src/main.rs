@@ -4461,8 +4461,54 @@ fn parse_eval_ppl_cli(arguments: &[String]) -> Result<EvalPplOptions, String> {
     })
 }
 
-fn format_eval_ppl_json(report: &muse_glimmer::PerplexityReport) -> Result<String, String> {
-    if !report.perplexity.is_finite() || report.perplexity <= 0.0 || !report.mean_nll.is_finite() {
+#[derive(Debug, Clone, Copy)]
+struct EvalPplReport {
+    total_nll: f64,
+    token_count: usize,
+    mean_nll: f64,
+    perplexity: f64,
+}
+
+impl From<muse_glimmer::PerplexityReport> for EvalPplReport {
+    fn from(report: muse_glimmer::PerplexityReport) -> Self {
+        let muse_glimmer::PerplexityReport {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        } = report;
+        Self {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        }
+    }
+}
+
+impl From<qwen4::PerplexityReport> for EvalPplReport {
+    fn from(report: qwen4::PerplexityReport) -> Self {
+        let qwen4::PerplexityReport {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        } = report;
+        Self {
+            total_nll,
+            token_count,
+            mean_nll,
+            perplexity,
+        }
+    }
+}
+
+fn format_eval_ppl_json(report: &EvalPplReport) -> Result<String, String> {
+    if !report.perplexity.is_finite()
+        || report.perplexity <= 0.0
+        || !report.mean_nll.is_finite()
+        || !report.total_nll.is_finite()
+    {
         return Err(format!(
             "eval-ppl produced invalid non-finite metrics: perplexity={}, mean_nll={}",
             report.perplexity, report.mean_nll
@@ -4476,20 +4522,17 @@ fn format_eval_ppl_json(report: &muse_glimmer::PerplexityReport) -> Result<Strin
     .to_string())
 }
 
-fn run_muse_glimmer_eval_ppl(
-    model_dir: &Path,
+fn load_eval_ppl_corpus_tokens<F>(
     corpus_path: &Path,
     max_tokens: Option<usize>,
-    kv_format: KvFormat,
-    activation_format: ActivationFormat,
-) -> Result<muse_glimmer::PerplexityReport, String> {
+    encode: F,
+) -> Result<Vec<u32>, String>
+where
+    F: FnOnce(&str) -> Result<Vec<u32>, String>,
+{
     let corpus_text = std::fs::read_to_string(corpus_path)
         .map_err(|err| format!("cannot read corpus '{}': {err}", corpus_path.display()))?;
-    let tokenizer = muse_glimmer::MuseGlimmerTokenizer::open_dir(model_dir)
-        .map_err(|err| format!("cannot load muse_glimmer tokenizer: {err}"))?;
-    let mut tokens = tokenizer
-        .encode(&corpus_text)
-        .map_err(|err| format!("cannot tokenize corpus: {err}"))?;
+    let mut tokens = encode(&corpus_text)?;
     if let Some(limit) = max_tokens {
         tokens.truncate(limit);
     }
@@ -4500,6 +4543,23 @@ fn run_muse_glimmer_eval_ppl(
             tokens.len()
         ));
     }
+    Ok(tokens)
+}
+
+fn run_muse_glimmer_eval_ppl(
+    model_dir: &Path,
+    corpus_path: &Path,
+    max_tokens: Option<usize>,
+    kv_format: KvFormat,
+    activation_format: ActivationFormat,
+) -> Result<EvalPplReport, String> {
+    let tokenizer = muse_glimmer::MuseGlimmerTokenizer::open_dir(model_dir)
+        .map_err(|err| format!("cannot load muse_glimmer tokenizer: {err}"))?;
+    let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
+        tokenizer
+            .encode(text)
+            .map_err(|err| format!("cannot tokenize corpus: {err}"))
+    })?;
     let cfg = muse_glimmer::MuseGlimmerConfig::from_dir(model_dir)
         .map_err(|err| format!("cannot load muse_glimmer config: {err}"))?;
     let max_context = tokens
@@ -4533,6 +4593,7 @@ fn run_muse_glimmer_eval_ppl(
     .map_err(|err| format!("cannot open muse_glimmer model: {err}"))?;
     model
         .eval_ppl(&tokens, max_batch_tokens)
+        .map(EvalPplReport::from)
         .map_err(|err| format!("eval-ppl failed: {err}"))
 }
 
@@ -4542,24 +4603,14 @@ fn run_qwen4_eval_ppl(
     max_tokens: Option<usize>,
     kv_format: KvFormat,
     activation_format: ActivationFormat,
-) -> Result<muse_glimmer::PerplexityReport, String> {
-    let corpus_text = std::fs::read_to_string(corpus_path)
-        .map_err(|err| format!("cannot read corpus '{}': {err}", corpus_path.display()))?;
+) -> Result<EvalPplReport, String> {
     let tokenizer = qwen4::Qwen4Tokenizer::open_dir(model_dir)
         .map_err(|err| format!("cannot load qwen4 tokenizer: {err}"))?;
-    let mut tokens = tokenizer
-        .encode(&corpus_text)
-        .map_err(|err| format!("cannot tokenize corpus: {err}"))?;
-    if let Some(limit) = max_tokens {
-        tokens.truncate(limit);
-    }
-    if tokens.len() < 2 {
-        return Err(format!(
-            "corpus '{}' tokenized to {} tokens; at least 2 tokens are required for perplexity",
-            corpus_path.display(),
-            tokens.len()
-        ));
-    }
+    let mut tokens = load_eval_ppl_corpus_tokens(corpus_path, max_tokens, |text| {
+        tokenizer
+            .encode(text)
+            .map_err(|err| format!("cannot tokenize corpus: {err}"))
+    })?;
     let cfg = qwen4::Qwen4Config::from_dir(model_dir)
         .map_err(|err| format!("cannot load qwen4 config: {err}"))?;
     let max_context = tokens.len().min(cfg.text.max_position_embeddings);
@@ -4584,15 +4635,10 @@ fn run_qwen4_eval_ppl(
             .with_load_vision(false),
     )
     .map_err(|err| format!("cannot open qwen4 model: {err}"))?;
-    let report = model
+    model
         .eval_ppl(&tokens, chunk_tokens)
-        .map_err(|err| format!("eval-ppl failed: {err}"))?;
-    Ok(muse_glimmer::PerplexityReport {
-        total_nll: report.total_nll,
-        token_count: report.token_count,
-        mean_nll: report.mean_nll,
-        perplexity: report.perplexity,
-    })
+        .map(EvalPplReport::from)
+        .map_err(|err| format!("eval-ppl failed: {err}"))
 }
 
 fn run_eval_ppl_on_dir(
@@ -4601,7 +4647,7 @@ fn run_eval_ppl_on_dir(
     max_tokens: Option<usize>,
     kv_format: KvFormat,
     activation_format: ActivationFormat,
-) -> Result<muse_glimmer::PerplexityReport, String> {
+) -> Result<EvalPplReport, String> {
     if is_muse_glimmer_model(model_dir) {
         return run_muse_glimmer_eval_ppl(
             model_dir,
@@ -4621,7 +4667,7 @@ fn run_eval_ppl_on_dir(
         );
     }
     Err(format!(
-        "eval-ppl supports muse_glimmer and qwen4_moe checkpoints; '{}' is not a supported model",
+        "eval-ppl supports muse_glimmer, qwen4_moe, and qwen4_moe_text checkpoints; '{}' is not a supported model",
         model_dir.display()
     ))
 }
@@ -12150,28 +12196,41 @@ mod tests {
             KvFormat::Bf16,
             ActivationFormat::Auto,
         )
-        .expect_err("non-muse_glimmer model must fail cleanly");
+        .expect_err("unsupported model must fail cleanly");
         assert!(err.contains("muse_glimmer"), "unexpected error: {err}");
+        assert!(err.contains("qwen4_moe"), "unexpected error: {err}");
+        assert!(err.contains("qwen4_moe_text"), "unexpected error: {err}");
 
         // JSON formatter matches tools/bench/bench/perplexity.py schema and rejects NaN.
-        let report = muse_glimmer::PerplexityReport {
+        let report = EvalPplReport::from(muse_glimmer::PerplexityReport {
             total_nll: 10.0,
             token_count: 5,
             mean_nll: 2.0,
             perplexity: 2.0f64.exp(),
-        };
+        });
         let line = format_eval_ppl_json(&report).expect("valid JSON line");
         let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
         assert_eq!(parsed["token_count"], 5);
         assert!((parsed["mean_nll"].as_f64().unwrap() - 2.0).abs() < 1e-12);
         assert!((parsed["perplexity"].as_f64().unwrap() - 2.0f64.exp()).abs() < 1e-12);
 
-        let bad_report = muse_glimmer::PerplexityReport {
+        let qwen_report = EvalPplReport::from(qwen4::PerplexityReport {
+            total_nll: 10.0,
+            token_count: 5,
+            mean_nll: 2.0,
+            perplexity: 2.0f64.exp(),
+        });
+        assert_eq!(
+            format_eval_ppl_json(&qwen_report).expect("qwen4 JSON line"),
+            line
+        );
+
+        let bad_report = EvalPplReport::from(muse_glimmer::PerplexityReport {
             total_nll: f64::NAN,
             token_count: 5,
             mean_nll: f64::NAN,
             perplexity: f64::NAN,
-        };
+        });
         assert!(format_eval_ppl_json(&bad_report).is_err());
     }
 
