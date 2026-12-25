@@ -1358,6 +1358,185 @@ class Qwen4ConverterTest(unittest.TestCase):
             "<|im_start|>assistant\n<think></think>",
         )
 
+    def test_tokenizer_compat_and_existing_tokenizer_strip_generation_tags(self):
+        # 1. tokenizer-compat/ with {%- generation -%} / {%- endgeneration -%}
+        #    (matching ukisai/Swift-Qwen4-35B-A3B), preserving reasoning_effort and
+        #    preserve_thinking while stripping tags from both chat_template.jinja
+        #    and tokenizer_config.json["chat_template"].
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_compat_gen")
+            (src / "tokenizer.json").unlink()
+            (src / "chat_template.jinja").unlink()
+            (src / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "tokenizer_class": "Qwen4Tokenizer",
+                        "auto_map": {
+                            "AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            compat = src / "tokenizer-compat"
+            compat.mkdir()
+            (compat / "tokenizer.json").write_text('{"model": {}}', encoding="utf-8")
+            swift_template = (
+                "{%- set effort = reasoning_effort | default('high') -%}"
+                "{%- set preserve_thinking = preserve_thinking | default(true) -%}"
+                "{%- for message in messages -%}"
+                "{%- if message.role == 'assistant' -%}"
+                "{%- generation -%}{{ message.content }}{%- endgeneration -%}"
+                "{%- else -%}"
+                "{{ message.content }}"
+                "{%- endif -%}"
+                "{%- endfor -%}"
+            )
+            (compat / "chat_template.jinja").write_text(
+                swift_template, encoding="utf-8"
+            )
+            (compat / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "tokenizer_class": "Qwen2Tokenizer",
+                        "chat_template": swift_template,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out = tmp_path / "out_compat_gen"
+            convert_model(src, out, preset="q4-dynamic", quantize_backend="stdlib")
+            self.assertEqual(validate_output(out), ())
+
+            out_jinja = (out / "chat_template.jinja").read_text(encoding="utf-8")
+            self.assertNotIn("generation", out_jinja)
+            self.assertIn("reasoning_effort", out_jinja)
+            self.assertIn("preserve_thinking", out_jinja)
+            self.assertIn("{{ message.content }}", out_jinja)
+
+            out_tok_cfg = json.loads(
+                (out / "tokenizer_config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(out_tok_cfg["tokenizer_class"], "Qwen2Tokenizer")
+            self.assertNotIn("generation", out_tok_cfg["chat_template"])
+            self.assertIn("reasoning_effort", out_tok_cfg["chat_template"])
+            self.assertIn("preserve_thinking", out_tok_cfg["chat_template"])
+
+        # 2. Root tokenizer.json present with list-of-dicts chat_template and
+        #    chat_template.jinja containing {% generation %} tags.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_list_tpl")
+            (src / "chat_template.jinja").write_text(
+                "{% generation %}{{ messages[0].content }}{% endgeneration %}",
+                encoding="utf-8",
+            )
+            (src / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "tokenizer_class": "Qwen2Tokenizer",
+                        "chat_template": [
+                            {
+                                "name": "default",
+                                "template": "{%- generation -%}{{ bos_token }}{%- endgeneration -%}",
+                            },
+                            {
+                                "name": "tool_use",
+                                "template": "{{ bos_token }}{{ tools }}",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out = tmp_path / "out_list_tpl"
+            convert_model(src, out, preset="q4-dynamic", quantize_backend="stdlib")
+            self.assertEqual(validate_output(out), ())
+            self.assertEqual(
+                (out / "chat_template.jinja").read_text(encoding="utf-8"),
+                "{{ messages[0].content }}",
+            )
+            out_tok_cfg = json.loads(
+                (out / "tokenizer_config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                out_tok_cfg["chat_template"],
+                [
+                    {"name": "default", "template": "{{ bos_token }}"},
+                    {"name": "tool_use", "template": "{{ bos_token }}{{ tools }}"},
+                ],
+            )
+
+        # 3. Non-generation templates (both chat_template.jinja and
+        #    tokenizer_config.json string & list-of-dicts) remain byte-identical.
+        for tpl_value in (
+            "{{ bos_token }}",
+            [{"name": "default", "template": "{{ bos_token }}"}],
+        ):
+            with self.subTest(tpl_value=tpl_value), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_clean_tpl")
+                clean_jinja_bytes = b"{{- bos_token -}}\r\n{{ content }}\r\n"
+                (src / "chat_template.jinja").write_bytes(clean_jinja_bytes)
+                # Deliberately use 4-space indentation to assert byte-for-byte preservation.
+                clean_cfg_bytes = (
+                    json.dumps(
+                        {
+                            "tokenizer_class": "Qwen2Tokenizer",
+                            "chat_template": tpl_value,
+                        },
+                        indent=4,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                (src / "tokenizer_config.json").write_bytes(clean_cfg_bytes)
+
+                out = tmp_path / "out_clean_tpl"
+                convert_model(src, out, preset="q4-dynamic", quantize_backend="stdlib")
+                self.assertEqual(validate_output(out), ())
+                self.assertEqual(
+                    (out / "chat_template.jinja").read_bytes(), clean_jinja_bytes
+                )
+                self.assertEqual(
+                    (out / "tokenizer_config.json").read_bytes(), clean_cfg_bytes
+                )
+
+    def test_nonstandard_extra_shard_name_in_index_converts_and_validates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src, _ = _build_mini_qwen4_checkpoint(tmp_path / "src_extra_shard")
+            rename_map = {
+                "model-00001-of-00003.safetensors": "model-00001-of-00002.safetensors",
+                "model-00002-of-00003.safetensors": "model-00011-weights.safetensors",
+                "model-00003-of-00003.safetensors": "model-00002-of-00002.safetensors",
+            }
+            for old_name, new_name in rename_map.items():
+                (src / old_name).rename(src / new_name)
+
+            idx_path = src / "model.safetensors.index.json"
+            idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+            idx_doc["weight_map"] = {
+                k: rename_map[v] for k, v in idx_doc["weight_map"].items()
+            }
+            idx_path.write_text(json.dumps(idx_doc, indent=2), encoding="utf-8")
+
+            out = tmp_path / "out_extra_shard"
+            convert_model(src, out, preset="q4-dynamic", quantize_backend="stdlib")
+            self.assertEqual(validate_output(out), ())
+
+            out_idx = json.loads(
+                (out / "model.safetensors.index.json").read_text(encoding="utf-8")
+            )
+            emitted_shards = set(out_idx["weight_map"].values())
+            self.assertIn("model-00001-of-00002-mixed-g64.safetensors", emitted_shards)
+            self.assertIn("model-00011-weights-mixed-g64.safetensors", emitted_shards)
+            self.assertTrue(
+                (out / "model-00011-weights-mixed-g64.safetensors").is_file()
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

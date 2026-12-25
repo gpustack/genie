@@ -771,15 +771,79 @@ def synthesize_qwen4_tokenizer_json(
     }
 
 
+def _strip_chat_template_in_config(tok_cfg: dict) -> tuple[bool, str | None]:
+    """Strip HF `{% generation %}` tags from `tok_cfg["chat_template"]` in place.
+
+    Returns `(changed, fallback_template_text)`.
+    """
+    changed = False
+    template_text: str | None = None
+    raw_chat_template = tok_cfg.get("chat_template")
+    if isinstance(raw_chat_template, str):
+        cleaned = strip_jinja_generation_tags(raw_chat_template)
+        changed = cleaned != raw_chat_template
+        if cleaned.strip():
+            tok_cfg["chat_template"] = cleaned
+            template_text = cleaned
+        else:
+            tok_cfg.pop("chat_template", None)
+    elif isinstance(raw_chat_template, list):
+        cleaned_list = []
+        for item in raw_chat_template:
+            if isinstance(item, dict) and isinstance(item.get("template"), str):
+                orig_tpl = item["template"]
+                cleaned_tpl = strip_jinja_generation_tags(orig_tpl)
+                if cleaned_tpl != orig_tpl:
+                    changed = True
+                cleaned_item = dict(item)
+                cleaned_item["template"] = cleaned_tpl
+                cleaned_list.append(cleaned_item)
+                if cleaned_tpl.strip() and (
+                    template_text is None or item.get("name") == "default"
+                ):
+                    template_text = cleaned_tpl
+            else:
+                cleaned_list.append(item)
+        if template_text is not None:
+            tok_cfg["chat_template"] = cleaned_list
+        else:
+            tok_cfg.pop("chat_template", None)
+    elif raw_chat_template is None:
+        tok_cfg.pop("chat_template", None)
+    return changed, template_text
+
+
 def postprocess_qwen4_runtime_files(
     source: Path, out: Path, copied: tuple[str, ...]
 ) -> tuple[str, ...]:
-    """Synthesize HF `tokenizer.json` and pure-Jinja2 template for `tiktoken.model`-only Qwen4 sources."""
-    if (out / "tokenizer.json").is_file() or (source / "tokenizer-compat").is_dir():
-        return copied
+    """Strip HF Jinja extension tags and synthesize HF `tokenizer.json` for `tiktoken.model`-only Qwen4 sources."""
     tiktoken_path = source / "tiktoken.model"
     tok_cfg_path = out / "tokenizer_config.json"
-    if not (tiktoken_path.is_file() and tok_cfg_path.is_file()):
+    jinja_path = out / "chat_template.jinja"
+
+    should_synthesize = (
+        not (out / "tokenizer.json").is_file()
+        and not (source / "tokenizer-compat").is_dir()
+        and tiktoken_path.is_file()
+        and tok_cfg_path.is_file()
+    )
+    if not should_synthesize:
+        if jinja_path.is_file():
+            raw_jinja = jinja_path.read_bytes().decode("utf-8")
+            cleaned_jinja = strip_jinja_generation_tags(raw_jinja)
+            if cleaned_jinja != raw_jinja:
+                jinja_path.write_bytes(cleaned_jinja.encode("utf-8"))
+        if tok_cfg_path.is_file():
+            tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(tok_cfg, dict):
+                raise Qwen4ConvertError("tokenizer_config.json must be a JSON object")
+            updated_cfg = dict(tok_cfg)
+            changed, _ = _strip_chat_template_in_config(updated_cfg)
+            if changed:
+                tok_cfg_path.write_text(
+                    json.dumps(updated_cfg, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
         return copied
 
     tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
@@ -802,37 +866,7 @@ def postprocess_qwen4_runtime_files(
     updated_cfg = dict(tok_cfg)
     updated_cfg.pop("auto_map", None)
     updated_cfg["tokenizer_class"] = "TokenizersBackend"
-
-    template_text: str | None = None
-    raw_chat_template = updated_cfg.get("chat_template")
-    if isinstance(raw_chat_template, str):
-        cleaned = strip_jinja_generation_tags(raw_chat_template)
-        if cleaned.strip():
-            updated_cfg["chat_template"] = cleaned
-            template_text = cleaned
-        else:
-            updated_cfg.pop("chat_template", None)
-    elif isinstance(raw_chat_template, list):
-        cleaned_list = []
-        for item in raw_chat_template:
-            if isinstance(item, dict) and isinstance(item.get("template"), str):
-                cleaned_item = dict(item)
-                cleaned_item["template"] = strip_jinja_generation_tags(
-                    item["template"]
-                )
-                cleaned_list.append(cleaned_item)
-                if cleaned_item["template"].strip() and (
-                    template_text is None or item.get("name") == "default"
-                ):
-                    template_text = cleaned_item["template"]
-            else:
-                cleaned_list.append(item)
-        if template_text is not None:
-            updated_cfg["chat_template"] = cleaned_list
-        else:
-            updated_cfg.pop("chat_template", None)
-    elif raw_chat_template is None:
-        updated_cfg.pop("chat_template", None)
+    _, template_text = _strip_chat_template_in_config(updated_cfg)
 
     tok_cfg_path.write_text(
         json.dumps(updated_cfg, ensure_ascii=False, indent=2) + "\n",
@@ -843,13 +877,12 @@ def postprocess_qwen4_runtime_files(
     if "tokenizer.json" not in emitted:
         emitted.append("tokenizer.json")
 
-    jinja_path = out / "chat_template.jinja"
     if jinja_path.is_file():
-        cleaned_jinja = strip_jinja_generation_tags(
-            jinja_path.read_text(encoding="utf-8")
-        )
+        raw_jinja = jinja_path.read_bytes().decode("utf-8")
+        cleaned_jinja = strip_jinja_generation_tags(raw_jinja)
         if cleaned_jinja.strip():
-            jinja_path.write_text(cleaned_jinja, encoding="utf-8")
+            if cleaned_jinja != raw_jinja:
+                jinja_path.write_bytes(cleaned_jinja.encode("utf-8"))
             if "chat_template.jinja" not in emitted:
                 emitted.append("chat_template.jinja")
             return tuple(emitted)
