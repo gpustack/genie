@@ -810,8 +810,8 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
     }
     if encode_ggml_linear(
         &enc,
-        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, 4, 8, 32)
-            .map_err(|e| gpu_err("guard shape 4", e))?,
+        GgmlLinearShape::new(GgmlWeightFormat::Q8_0, 5, 8, 32)
+            .map_err(|e| gpu_err("guard shape 5", e))?,
         &dummy_x,
         GgmlWeight::new(GgmlWeightFormat::Q8_0, &dummy_w, 0),
         &dummy_out,
@@ -819,7 +819,7 @@ pub(super) fn verify_ggml_dense_linear(inject_perturbation: bool) -> Result<Suit
     )
     .is_ok()
     {
-        return Err("missing x_half for rows=4 unexpectedly succeeded".to_owned());
+        return Err("missing x_half for rows=5 unexpectedly succeeded".to_owned());
     }
     enc.finish().map_err(|e| gpu_err("guard finish", e))?;
 
